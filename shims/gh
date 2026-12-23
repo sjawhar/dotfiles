@@ -609,6 +609,95 @@ if [[ -z "${KNIVES_GH_BYPASS:-}" ]] && command -v knives > /dev/null 2>&1; then
     export KNIVES_GH_SHIM_DEPTH=$((_depth + 1)) KNIVES_REAL_GH="$_real"
     _launch=(knives gh --)
 fi
+
+# GitHub CLI prints this agent-only stderr block after PR reads and creates,
+# and workflow reads and watches, with no switch to disable just the hint.
+# The App route cannot use the recommended subscription. Replace the block,
+# not all hints or all indented diagnostics, and leave the login path alone.
+gh_shim_event_hint() {
+    # Read bytes rather than Bash's read, which removes NULs from diagnostics.
+    # Match the complete block before replacing it, including the original command and footer.
+    # shellcheck disable=SC2016 # The backticks are literals in GitHub CLI output.
+    exec /usr/bin/python3 -Iu -c '
+import re
+import sys
+
+pr = (b"this pull request to be reviewed, merged, or closed", b"review.submitted.v1,"
+      b"com.github.pull_request.state.changed.v1", b"Events carry no details; read the pull request to see what changed.",
+      b"the pull request")
+checks = (b"the checks of this pull request to finish", b"check_suite.status.changed.v1",
+          b"Each check suite, such as a workflow run, sends its own event with its conclusion when it completes; "
+          b"after each event, read the checks with `gh pr checks %s`, and if any are still pending, run the listener again.",
+          b"the checks")
+headers = {
+    b"hint: if you need to wait for %s before continuing, use this instead of polling:\n" % spec[0]: spec
+    for spec in (pr, checks)
+}
+command = re.compile(rb"    gh event listen --resource (https://github\.com/[^/\s]+/[^/\s]+/pull/[0-9]+) --event "
+                     rb"com\.github\.pull_request\.(\S+)\n")
+footer = b"  - See `gh event listen --help` for other event types.\n"
+preview = b"  - Event subscriptions are in preview and may not be enabled for your account.\n"
+replacement = (
+    b"hint: Use Envoy (skill://envoy): notifications.github.<owner>.<repo>.pr.<n>.> for pull requests "
+    b"(.pr.<n>.checks for CI), or notifications.github.<owner>.<repo>.workflow.<file>.completed "
+    b"for workflows without a pull request.\n"
+)
+out = sys.stdout.buffer
+pending = []
+after_footer = False
+for line in sys.stdin.buffer:
+    if after_footer:
+        after_footer = False
+        if line == preview:
+            continue
+    if len(pending) == 1:
+        spec = headers[pending[0]]
+        match = command.fullmatch(line)
+        if match and match[2] == spec[1]:
+            tail = iter((
+                b"  - It prints the first event as a JSON line on stdout and exits; run it again to wait for the next one.\n",
+                b"  - Add `--timeout` to stop waiting after a while, for example `--timeout 30m`; it then exits with status 8.\n",
+                b"  - " + (spec[2] % match[1] if spec == checks else spec[2]) + b"\n",
+                b"  - It misses changes made before it starts, so read %s once it is running.\n" % spec[3],
+                footer,
+            ))
+            pending.append(line)
+            continue
+    elif pending and line == next(tail):
+        if line == footer:
+            out.write(replacement)
+            pending.clear()
+            after_footer = True
+        else:
+            pending.append(line)
+        continue
+    out.writelines(pending)
+    pending.clear()
+    if line in headers:
+        pending.append(line)
+    else:
+        out.write(line)
+out.writelines(pending)
+'
+}
+gh_shim_may_hint() {
+    local group=""
+    while (($#)); do
+        case "$group:$1" in
+            *:-R | *:--repo) (($# > 1)) || return 1; shift ;;
+            *:-R?* | *:--repo=*) ;;
+            :pr | :run) group="$1" ;;
+            :api | pr:view | pr:create | pr:new | run:view | run:watch) return 0 ;;
+            *) return 1 ;;
+        esac
+        shift
+    done
+    return 1
+}
+if ((_gh_agent)) && gh_shim_may_hint "$@"; then
+    exec 2> >(gh_shim_event_hint >&2)
+fi
+
 # The helper decides which writes to scan and hands checked file bytes to
 # the chosen launcher. Let it see leading flags as well as command groups.
 case "${1:-}" in

@@ -30,6 +30,34 @@ ANSWER = (
     b"\x00\xff\n"
     b"last line without a newline"
 )
+EVENT_HINT = (
+    b"hint: if you need to wait for this pull request to be reviewed, merged, or closed before continuing, "
+    b"use this instead of polling:\n"
+    b"    gh event listen --resource https://github.com/o/r/pull/9 "
+    b"--event com.github.pull_request.review.submitted.v1,com.github.pull_request.state.changed.v1\n"
+    b"  - It prints the first event as a JSON line on stdout and exits; run it again to wait for the next one.\n"
+    b"  - Add `--timeout` to stop waiting after a while, for example `--timeout 30m`; it then exits with status 8.\n"
+    b"  - Events carry no details; read the pull request to see what changed.\n"
+    b"  - It misses changes made before it starts, so read the pull request once it is running.\n"
+    b"  - See `gh event listen --help` for other event types.\n"
+)
+CHECKS_HINT = (
+    EVENT_HINT.replace(
+        b"wait for this pull request to be reviewed, merged, or closed",
+        b"wait for the checks of this pull request to finish",
+    ).replace(
+        b"com.github.pull_request.review.submitted.v1,com.github.pull_request.state.changed.v1",
+        b"com.github.pull_request.check_suite.status.changed.v1",
+    ).replace(
+        b"Events carry no details; read the pull request to see what changed.",
+        b"Each check suite, such as a workflow run, sends its own event with its conclusion when it completes; "
+        b"after each event, read the checks with `gh pr checks https://github.com/o/r/pull/9`, "
+        b"and if any are still pending, run the listener again.",
+    ).replace(
+        b"so read the pull request once", b"so read the checks once",
+    )
+)
+PREVIEW_NOTE = b"  - Event subscriptions are in preview and may not be enabled for your account.\n"
 
 
 class GhShimStdout(BoundedTestCase):
@@ -39,6 +67,7 @@ class GhShimStdout(BoundedTestCase):
         self.gh_log: Path
         self.stub_log: Path
         self.sessions: dict[str, dict[str, str]]
+        self.person: dict[str, str]
 
     def setUp(self) -> None:
         super().setUp()
@@ -66,6 +95,59 @@ class GhShimStdout(BoundedTestCase):
             "marker": {**base, "OMP_SESSION_ID": SESSION},
             "ssh": {**base, "SSH_CONNECTION": "10.0.0.1 54321 10.0.0.2 22"},
         }
+        self.person = base
+
+    def test_agent_event_hint_points_to_envoy_without_touching_other_output(self) -> None:
+        write_executable(self.root / "bin" / "knives", '#!/bin/bash\nshift 2\nexec "$KNIVES_REAL_GH" "$@"\n')
+        cases = (
+            (["pr", "view", "9", "-R", "o/r", "--json", "statusCheckRollup"], EVENT_HINT + PREVIEW_NOTE),
+            (["-R", "o/r", "pr", "create"], EVENT_HINT),
+            (["api", "repos/o/r/pulls/9"], EVENT_HINT),
+            (["run", "--repo=o/r", "view", "10"], CHECKS_HINT + PREVIEW_NOTE),
+            (["run", "watch", "10", "-R", "o/r"], CHECKS_HINT),
+        )
+        for argv, notice in cases:
+            with self.subTest(argv=argv):
+                before = b"gh: keep this warning\n"
+                after = b"  - It prints the first event from the cached file.\nother\x00diagnostic\nhint: keep this hint\npartial"
+                # Exercise both the direct launcher and the Knives exec hand-off.
+                env = {**self.sessions["marker"], "KNIVES_GH_BYPASS": "1" if argv[0] == "run" else ""}
+                self.gh_hint_fixture(before + notice + after)
+                result: subprocess.CompletedProcess[bytes] = self.launch(
+                    [str(GH), *argv], cwd=self.root, env=env, text=False, timeout=60)
+                self.assertEqual(result.returncode, 7, result.stderr)
+                self.assertEqual(result.stdout, ANSWER)
+                self.assertNotIn(b"gh event listen", result.stderr)
+                self.assertTrue(result.stderr.startswith(before), result.stderr)
+                self.assertTrue(result.stderr.endswith(after), result.stderr)
+                replacement = result.stderr.removeprefix(before).removesuffix(after).splitlines()
+                self.assertEqual(len(replacement), 1, result.stderr)
+                self.assertIn(b"notifications.github.<owner>.<repo>.pr.<n>.>", replacement[0])
+                self.assertIn(b".pr.<n>.checks", replacement[0])
+                self.assertIn(b"notifications.github.<owner>.<repo>.workflow.<file>.completed", replacement[0])
+                self.assertIn(b"skill://envoy", replacement[0])
+
+    def test_person_keeps_gh_event_hint_unchanged(self) -> None:
+        self.gh_hint_fixture(EVENT_HINT)
+        result: subprocess.CompletedProcess[bytes] = self.launch(
+            [str(GH), "pr", "view", "9", "-R", "o/r", "--json", "statusCheckRollup"],
+            cwd=self.root, env=self.person, text=False, timeout=60)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(result.stdout, ANSWER)
+        self.assertEqual(result.stderr, EVENT_HINT)
+
+    def test_agent_keeps_an_incomplete_event_hint_diagnostic(self) -> None:
+        diagnostic = b"\n".join(EVENT_HINT.splitlines()[:3]) + b"\nactual error\n"
+        self.gh_hint_fixture(diagnostic)
+        result: subprocess.CompletedProcess[bytes] = self.launch(
+            [str(GH), "pr", "view", "9", "-R", "o/r"], cwd=self.root,
+            env=self.sessions["marker"], text=False, timeout=60)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(result.stderr, diagnostic)
+
+    def gh_hint_fixture(self, stderr: bytes) -> None:
+        (self.root / "stderr").write_bytes(stderr)
+        write_executable(self.root / "bin" / "gh", '#!/bin/bash\ncat "$GH_ANSWER"\ncat "${GH_ANSWER%/*}/stderr" >&2\nexit 7\n')
 
     def test_a_read_reaches_the_caller_byte_for_byte(self) -> None:
         argv = ["pr", "view", "9", "-R", "o/r", "--json", "body"]
