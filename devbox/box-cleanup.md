@@ -247,8 +247,9 @@ fails its floors or freshness stops the step; a root setting that is not an abso
 directory that no longer resolves under its root, fails it. `--one-file-system` stops `rm` at another filesystem;
 a bind mount of the same filesystem is caught before, by the mount check, which keeps the directory.
 
-A directory marked as possibly partially removed stays quarantined. On the next run, a fresh process
-scan and the usual hold and mount checks must clear it before removal resumes.
+A directory marked as possibly partially removed stays quarantined. On the next run, removal
+resumes only after the usual hold and mount checks against a fresh process scan that covers the
+staging directories.
 The staged name records which step owns the directory and, for a Bazel output base, the location
 of its server PID file within the directory. Recovery uses that record even if the configured roots
 change. For an older name without that record, recovery checks only the directory's own
@@ -258,8 +259,11 @@ quarantined without blocking recovery of other directories.
 If a restore finds the original name taken, the cleaner removes the staged copy only when a
 distinct live entry exists at the original path, the staged name records which step staged it,
 and a fresh guard finds no holds, mounts or running Bazel server that require keeping the copy.
-The cleaner checks for mounts again before changing permissions and before removing the copy.
-It checks the original again before removal and logs the staged copy's allocated size.
+Recovery can reuse that scan for other entries until the removal guard expires, unless it waits
+on memory pressure. Staging directories are root-owned with mode `0700`, so non-root processes
+cannot open a staged entry by path after the scan. The cleaner checks for mounts again before
+changing permissions and before removing the copy. It checks the original again before removal
+and logs the staged copy's allocated size.
 An interrupted discard stays quarantined and must pass the same checks on the next run.
 
 Docker dates an image by when it was built, not by when it was pulled or last used. An image with no

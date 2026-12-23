@@ -7901,9 +7901,9 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         os.rename(item.q, marked)
         return marked
 
-    def staged_bazel_duplicate(self, *, legacy: bool = False, dangling: bool = False) -> tuple[Path, Path]:
-        base = self.root / "bazel" / "out"
-        base.parent.mkdir()
+    def staged_bazel_duplicate(self, *, name: str = "out", legacy: bool = False, dangling: bool = False) -> tuple[Path, Path]:
+        base = self.root / "bazel" / name
+        base.parent.mkdir(exist_ok=True)
         if legacy:
             staged = self.quarantined(base)
             staged.mkdir()
@@ -7933,6 +7933,68 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertTrue((base / "new").is_file(), out.getvalue())
         self.assertIn("removed staged duplicate", out.getvalue())
         self.assertIn(f"{size} allocated bytes", out.getvalue())
+
+    def scoped_recovery_scan(self, step: Any, quiet: bool = False) -> Any:
+        scan = self.m.Scan()
+        scan.recovery_stagings = step.recovery_stagings
+        scan.finish()
+        return scan
+
+    def test_bazel_recovery_shared_scan_removes_two_duplicates_with_one_read(self) -> None:
+        for initial_scan in (False, True):
+            with self.subTest(unscoped_initial_scan=initial_scan):
+                duplicates = [self.staged_bazel_duplicate(name=f"out-{initial_scan}-{i}") for i in range(2)]
+                step = self.m.Step("staging recovery", True)
+                step.recovery_stagings = (str(self.staging),)
+                if initial_scan:
+                    step.scan = self.m.Scan()  # fresh, but taken without staging in scope
+                with mock.patch.object(self.m, "live_read", side_effect=self.scoped_recovery_scan) as read, \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    for base, staged in duplicates:
+                        self.assertTrue(self.m.recover_removal(step, str(staged), str(base), None, duplicate=True), out.getvalue())
+                        self.assertTrue((base / "new").is_file(), out.getvalue())
+                self.assertEqual(self.staged(), [], out.getvalue())
+                self.assertEqual(read.call_count, 1)
+
+    def test_bazel_recovery_shared_scan_still_checks_a_server_that_opens_the_second_copy(self) -> None:
+        first, staged_first = self.staged_bazel_duplicate(name="first")
+        second, staged_second = self.staged_bazel_duplicate(name="second")
+        step = self.m.Step("staging recovery", True)
+        step.recovery_stagings = (str(self.staging),)
+        with mock.patch.object(self.m, "live_read", side_effect=self.scoped_recovery_scan) as read, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(self.m.recover_removal(step, str(staged_first), str(first), None, duplicate=True), out.getvalue())
+            # The server opens the staged data after the scan and publishes its PID.
+            with (staged_second / "execroot" / "old").open("rb"):
+                (staged_second / "server").mkdir()
+                _ = (staged_second / "server" / "server.pid.txt").write_text(str(os.getpid()), encoding="utf-8")
+                self.assertFalse(self.m.recover_removal(step, str(staged_second), str(second), None, duplicate=True), out.getvalue())
+        self.assertEqual(self.staged(), [staged_second], out.getvalue())
+        self.assertTrue((staged_second / "execroot" / "old").is_file(), out.getvalue())
+        self.assertIn(f"its server, pid {os.getpid()}, runs", out.getvalue())
+        self.assertEqual(read.call_count, 1)
+
+    def test_bazel_recovery_shared_scan_reads_again_at_expiry(self) -> None:
+        duplicates = [self.staged_bazel_duplicate(name=f"out-{i}") for i in range(3)]
+        step = self.m.Step("staging recovery", True)
+        step.recovery_stagings = (str(self.staging),)
+        step.recheck = 10
+        now = time.monotonic()
+        reads = []
+
+        def read(recovery: Any, quiet: bool = False) -> Any:
+            reads.append(now)
+            return self.scoped_recovery_scan(recovery, quiet)
+
+        with mock.patch.object(self.m.time, "monotonic", lambda: now), \
+                mock.patch.object(self.m, "live_read", side_effect=read), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            started = now
+            for elapsed, (base, staged) in zip((0, 9, 10), duplicates, strict=True):
+                now = started + elapsed
+                self.assertTrue(self.m.recover_removal(step, str(staged), str(base), None, duplicate=True), out.getvalue())
+        self.assertEqual(self.staged(), [], out.getvalue())
+        self.assertEqual([taken - started for taken in reads], [0, 10])
 
     def test_bazel_recovery_keeps_a_staged_duplicate_with_a_live_hold(self) -> None:
         base, staged = self.staged_bazel_duplicate()

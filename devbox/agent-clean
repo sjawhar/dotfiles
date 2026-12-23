@@ -4524,7 +4524,11 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
         if not PACER.check():
             raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", "paused out on memory pressure"))
         fresh = step.scan
-        if duplicate or fresh is None or PACER.waited != waited or time.monotonic() >= fresh.taken + step.recheck:
+        # staging_for creates the directory with mode 0700, and restore_leftovers checks it with
+        # staging_trusted. Non-root processes cannot open staged paths after the read; any handles
+        # they already held inside are in the read.
+        if (fresh is None or fresh.recovery_stagings != step.recovery_stagings
+                or PACER.waited != waited or time.monotonic() >= fresh.taken + step.recheck):
             step.scan = fresh = live_read(step, quiet=fresh is not None)
         if fresh is None:
             raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", "the new process scan failed"))
