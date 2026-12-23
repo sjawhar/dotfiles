@@ -1529,7 +1529,7 @@ m = runpy.run_path(script)["main"].__globals__
 real_stat, real_listdir = os.stat, os.listdir
 
 def stat(path, *args, **kwargs):
-    if path == fd + "/3":
+    if path in (fd + "/3", fd + "/6"):
         raise PermissionError(errno.EACCES, "Permission denied", path)
     return real_stat(path, *args, **kwargs)
 
@@ -1543,12 +1543,14 @@ with mock.patch.dict(m, ROOT=True, READER=[*sys.orig_argv[:3], script, fd, block
     sys.exit(m["main"](args) if args else (0 if m["restore_leftovers"]() else 1))
 """
 
-        def recover(fault: str = "") -> subprocess.CompletedProcess[str]:
-            return subprocess.run([sys.executable, "-c", code, str(SCRIPT), str(fd), fault], text=True,
+        log = self.root / "run.jsonl"
+
+        def recover(fault: str = "", *args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, "-c", code, str(SCRIPT), str(fd), fault, *args], text=True,
                                   capture_output=True, timeout=30, check=False,
                                   env={**self.env, "AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_PROC_LINKS": "1",
                                        "AGENT_CLEAN_MIN_PROCESSES": "1", "AGENT_CLEAN_MIN_FDS": "1",
-                                       "AGENT_CLEAN_PROC_WORKERS": "2"})
+                                       "AGENT_CLEAN_PROC_WORKERS": "2", "AGENT_CLEAN_LOG": str(log)})
 
         if blocker:
             if blocker == "same-device":
@@ -1580,11 +1582,18 @@ with mock.patch.dict(m, ROOT=True, READER=[*sys.orig_argv[:3], script, fd, block
                 (fd / "3").unlink()
                 (fd / "3").symlink_to(other)
                 (fake / "mountinfo").write_text(host_row + mount_row, encoding="utf-8")
+        # A second descriptor for the same file is a second diagnostic, not a second filesystem.
+        (fd / "6").symlink_to(other)
+        (info / "6").write_bytes((info / "3").read_bytes())
         # Release only the blocker; the unreadable foreign file is still open.
-        free = recover()
+        free = recover("", "--apply", "docker-volumes")
         self.assertEqual(free.returncode, 0, free.stdout + free.stderr)
         self.assertFalse(staged.exists(), free.stdout)
         self.assertIn(f"passed over {str(other)!r}", free.stdout)
+        passed_over = free.stdout.count("staging recovery: passed over ")
+        self.assertEqual(passed_over, 2, free.stdout)
+        record = json.loads(log.read_text(encoding="utf-8"))
+        self.assertEqual(record["passed_over_count"], passed_over, record)
 
     def test_staged_recovery_passes_over_a_denied_fd_on_another_device(self) -> None:
         self.check_staged_recovery_with_unreadable_fd()
@@ -1618,6 +1627,7 @@ with mock.patch.dict(m, ROOT=True, READER=[*sys.orig_argv[:3], script, fd, block
         line = json.loads((self.root / "run.jsonl").read_text(encoding="utf-8"))
         self.assertEqual(line["steps"][0]["removed"], 1)
         self.assertTrue(any(held in saved for saved in line["steps"][0]["passed_over"]), line)
+        self.assertEqual(line["passed_over_count"], len(line["steps"][0]["passed_over"]), line)
 
     def test_bazel_passes_over_a_denied_cwd_on_another_device(self) -> None:
         base, held, r = self.bazel_with_unstatable_path("other", "cwd")
@@ -9953,6 +9963,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertNotIn(signal.SIGTERM, signal.pthread_sigmask(signal.SIG_BLOCK, []))
         line = json.loads(log.read_text(encoding="utf-8"))
         self.assertFalse(line["ok"])
+        self.assertEqual(line["passed_over_count"], 0)
         self.assertEqual(line["steps"][0]["error"], "OSError: a live process's stat failed")
         [post] = published(self.root / "gcloud")
         notification = post["notification"]
