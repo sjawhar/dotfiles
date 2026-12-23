@@ -104,6 +104,17 @@ class AgentSessionGotmpTest(unittest.TestCase):
         default = str(self.nvme / "gomodcache")
         self.assertEqual(self.run_agent({"GOMODCACHE": default})["GOMODCACHE"], default)
 
+    @unittest.skipIf(os.geteuid() == 0, "root can search a directory without search permission")
+    def test_gomodcache_falls_back_when_scratch_cache_cannot_be_searched(self) -> None:
+        candidate = self.scratch / "gomodcache"
+        candidate.mkdir(parents=True)
+        candidate.chmod(0o200)
+        self.addCleanup(candidate.chmod, 0o700)
+        self.assertTrue(os.access(candidate, os.W_OK))
+        self.assertFalse(os.access(candidate, os.X_OK))
+        default = str(self.nvme / "gomodcache")
+        self.assertEqual(self.run_agent({"GOMODCACHE": default})["GOMODCACHE"], default)
+
     def test_nested_launch_keeps_its_parents_gomodcache(self) -> None:
         parent = self.run_agent()
         self.assertEqual(parent["GOMODCACHE"], str(self.nvme / "gomodcache"))

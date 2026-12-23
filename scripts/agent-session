@@ -522,7 +522,7 @@ if [[ -d "$nvme_home" ]]; then
         # Only a new session replaces the default from .bashrc. Keep it if scratch is unusable.
         if [[ "$scratch_home" != "$nvme_home" && "$GOMODCACHE" == "$nvme_home/gomodcache" ]] \
             && mkdir -p "$scratch_home/gomodcache" 2>/dev/null \
-            && [[ -d "$scratch_home/gomodcache" && -w "$scratch_home/gomodcache" ]]; then
+            && [[ -d "$scratch_home/gomodcache" && -w "$scratch_home/gomodcache" && -x "$scratch_home/gomodcache" ]]; then
             export GOMODCACHE="$scratch_home/gomodcache"
         fi
     fi
