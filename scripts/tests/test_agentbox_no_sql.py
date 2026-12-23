@@ -159,6 +159,19 @@ trap before_new DEBUG
         runner_argv = self.run_args.read_text().splitlines()
         self.assertIn(str(live / "scripts/agentbox-run.ts"), runner_argv)
         self.assertIn(f"{live}:{live}", runner_argv)
+        image_shim = "/opt/sami/dotfiles/shims/omp"
+        mounts = [value for flag, value in zip(runner_argv, runner_argv[1:]) if flag == "-v"]
+        forwarders = [Path(value.removesuffix(f":{image_shim}:ro"))
+                      for value in mounts if value.endswith(f":{image_shim}:ro")]
+        self.assertEqual(len(forwarders), 1, "the image Omp shim must be replaced, read-only")
+        write_stub(live / "shims", "omp", 'printf "%s\\n" "$DOTFILES_DIR" "$@"')
+        launched = subprocess.run(
+            [str(forwarders[0]), "--resume", SID], text=True, capture_output=True, check=False,
+            env={**self.env, "DOTFILES_DIR": "/opt/sami/dotfiles"}, timeout=10,
+        )
+        self.assertEqual(launched.returncode, 0, launched.stderr)
+        self.assertEqual(launched.stdout.splitlines(), [str(live), "--resume", SID])
+        self.assertEqual((overlay.read_bytes(), rules.readlink()), before)
 
 
     def test_sql_route_in_agentbox(self) -> None:
