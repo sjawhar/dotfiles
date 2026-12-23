@@ -245,6 +245,13 @@ change. For an older name without that record, recovery checks only the director
 `server/server.pid.txt`, if present. An unreadable or invalid PID file keeps the directory
 quarantined without blocking recovery of other directories.
 
+If a restore finds the original name taken, the cleaner removes the staged copy only when a
+distinct live entry exists at the original path, the staged name records which step staged it,
+and a fresh guard finds no holds, mounts or running Bazel server that require keeping the copy.
+The cleaner checks for mounts again before changing permissions and before removing the copy.
+It checks the original again before removal and logs the staged copy's allocated size.
+An interrupted discard stays quarantined and must pass the same checks on the next run.
+
 Docker dates an image by when it was built, not by when it was pulled or last used. An image with no
 `RepoDigests` exists only on this box and cannot be pulled again: tag it `:keep` if it matters. Each
 `docker builder prune` walks every build record and takes tens of seconds even when it frees nothing.

@@ -3809,6 +3809,7 @@ def staging_for(path: str) -> tuple[str, str, str | None]:
 # run that ends during the rm leaves a name that says so, and the next one finishes the removal
 # (restore_leftovers) rather than move a tree back that is no longer whole.
 REMOVING = "removing-"
+DISCARDING = "discard-"  # no longer than REMOVING, whose length quarantine_name reserves
 BAZEL_PID_FILE = "server/server.pid.txt"
 BAZEL_PID_TAG = base64.urlsafe_b64encode(BAZEL_PID_FILE.encode("ascii")).decode().rstrip("=")
 BAZEL_SHARED_DIRS = ("cache", "install")
@@ -3821,16 +3822,16 @@ def quarantine_name(path: str, staging: str, step: str, pid_tag: str) -> str | N
     return os.path.join(staging, name) if len(os.fsencode(name)) + len(REMOVING) <= 255 else None
 
 
-def removing_name(q: str) -> str:
-    """The name the staged directory Q takes right before its rm: REMOVING before its random part."""
+def removing_name(q: str, prefix: str = REMOVING) -> str:
+    """Mark the staged entry before removal without losing its provenance."""
     pid, rest = os.path.basename(q).split(".", 1)
-    return os.path.join(os.path.dirname(q), f"{pid}.{REMOVING}{rest}")
+    return os.path.join(os.path.dirname(q), f"{pid}.{prefix}{rest}")
 
 
 def removal_began(q: str) -> bool:
     """Whether the staged name Q says its rm began (removing_name)."""
     parts = os.path.basename(q).split(".", 2)
-    return len(parts) == 3 and parts[1].startswith(REMOVING)
+    return len(parts) == 3 and parts[1].startswith((REMOVING, DISCARDING))
 
 
 def quarantined_from(q: str) -> str | None:
@@ -3845,10 +3846,28 @@ def quarantined_from(q: str) -> str | None:
     return path if os.path.isabs(path) and os.path.normpath(path) == path and path != "/" else None
 
 
+def staging_fields(suffix: str) -> list[str]:
+    return suffix.removeprefix(REMOVING).removeprefix(DISCARDING).split("~")
+
+
+def known_staging_entry(q: str) -> bool:
+    """Whether a trusted staging directory's entry has the cleaner's complete provenance."""
+    pid, suffix, _ = os.path.basename(q).split(".", 2)
+    fields = staging_fields(suffix)
+    if not pid.isascii() or not pid.isdecimal() or len(fields) != 3:
+        return False
+    token, step, pid_tag = fields
+    if not re.fullmatch(r"[0-9a-f]{12}", token):
+        return False
+    if step == "bazel":
+        return pid_tag in ("", BAZEL_PID_TAG)
+    return step in STEP_ROOTS and step != "stale-tmp" and not pid_tag
+
+
 def recovery_server_hold(staged: str) -> Keep | None:
     """Check the recorded Bazel guard, or the entry's own PID file if it predates provenance."""
     _, suffix, _ = os.path.basename(staged).split(".", 2)
-    fields = suffix.removeprefix(REMOVING).split("~")
+    fields = staging_fields(suffix)
     if len(fields) == 1:
         return bazel_pid_holds(os.path.join(staged, BAZEL_PID_FILE), unreadable="server")
     if len(fields) != 3 or fields[1] not in STEPS:
@@ -3898,22 +3917,31 @@ def open_dir(path: str, like: os.stat_result | None = None, purpose: str = "") -
     return fd, chain
 
 
-def restore(q: str, name: str) -> str | None:
-    """Move the staged directory Q back to NAME, never over anything, into NAME's parent as opened by
-    open_dir, each missing part made again with Q's owner and group. Return the reason on failure,
-    otherwise None. On failure Q stays staged, under its name, for the next run to find."""
-    try:
-        fd, _ = open_dir(os.path.dirname(name), os.lstat(q), f"to move {name} back")
-    except OSError as e:
-        say(f"FAILED to rename {q} back to {name}: {e}; it stays staged, and the next run tries again")
-        return f"cannot restore staged directory: {e.strerror or e} ({name})"
+def rename_back(q: str, name: str, on_collision: Callable[[], bool] | None = None) -> bool:
+    """Move Q back without replacing NAME. Return False only if recovery discarded Q instead."""
+    fd, _ = open_dir(os.path.dirname(name), os.lstat(q), f"to move {name} back")
     try:
         rename_noreplace(q, os.path.basename(name), dst_dir=fd)
-    except OSError as e:
-        say(f"FAILED to rename {q} back to {name}: {e}; it stays staged, and the next run tries again")
-        return f"cannot restore staged directory: {e.strerror or e} ({name})"
+    except FileExistsError:
+        if on_collision is not None and on_collision():
+            return False
+        raise
     finally:
         os.close(fd)
+    return True
+
+
+def restore_failure(q: str, name: str, error: OSError) -> str:
+    say(f"FAILED to rename {q} back to {name}: {error}; it stays staged, and the next run tries again")
+    return f"cannot restore staged directory: {error.strerror or error} ({name})"
+
+
+def restore(q: str, name: str) -> str | None:
+    """Move Q back to NAME, never over anything; leave Q staged on failure."""
+    try:
+        _ = rename_back(q, name)
+    except OSError as e:
+        return restore_failure(q, name, e)
     return None
 
 
@@ -4107,7 +4135,8 @@ def restore_leftovers(lock_fd: int | None = None) -> bool:
                 say(f"FAILED: {q} is staged but does not say its path; left as it is")
                 ok = False
                 continue
-            if removal_began(q):
+            discarding = os.path.basename(q).split(".", 2)[1].startswith(DISCARDING)
+            if removal_began(q) and not discarding:
                 ok = recover_removal(recovery, q, path, lock_fd) and ok
                 continue
             try:
@@ -4120,10 +4149,16 @@ def restore_leftovers(lock_fd: int | None = None) -> bool:
                 say(f"FAILED: {q} is staged for {path}, which is under no root a step stages from; left as it is")
                 ok = False
                 continue
-            if restore(q, path) is None:
-                say(f"restored {path}, left staged by an earlier run")
+            discard = partial(recover_removal, recovery, q, path, lock_fd, duplicate=True)
+            if discarding:
+                ok = discard() and ok
             else:
-                ok = False
+                try:
+                    if rename_back(q, path, discard):
+                        say(f"restored {path}, left staged by an earlier run")
+                except OSError as e:
+                    _ = restore_failure(q, path, e)
+                    ok = False
     return ok
 
 
@@ -4150,10 +4185,12 @@ class TreeWalk:
     directory, such as a symlink git would follow; a .git file that names no gitdir; another
     filesystem mounted in Q; a name it cannot place), and the record of any worktree there stays."""
 
-    def __init__(self, q: str, path: str) -> None:
+    def __init__(self, q: str, path: str, *, count_size: bool = False) -> None:
         self.q, self.path = q, path
         self.dev = -1
         self.inos = array.array("Q")
+        self.bytes = 0
+        self.linked: set[int] | None = set() if count_size else None
         self.records: list[str] = []
         self.unknown = False
         self.entries = 0
@@ -4195,6 +4232,8 @@ class TreeWalk:
                 return ("unknown", f"cannot read it: {e}")
             self.dev, self.todo = top.st_dev, [self.q]
             self.inos.append(top.st_ino)
+            if self.linked is not None:
+                self.bytes = top.st_blocks * 512
             if (top.st_dev, top.st_ino) in held:
                 return ("held", f"a process holds it by its inode: {held[(top.st_dev, top.st_ino)]}")
         dev = self.dev
@@ -4237,6 +4276,15 @@ class TreeWalk:
             if (dev, ino) in held:
                 return ("held", f"a process holds {e.path} by its inode: {held[(dev, ino)]}")
             try:  # by d_type: only a directory is stat'ed, for its filesystem
+                st = e.stat(follow_symlinks=False) if self.linked is not None else None
+                if st is not None:
+                    assert self.linked is not None
+                    if st.st_dev != dev:
+                        return ("mount", f"a filesystem is mounted at {e.path}")
+                    if stat.S_ISDIR(st.st_mode) or st.st_nlink < 2 or ino not in self.linked:
+                        self.bytes += st.st_blocks * 512
+                        if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1:
+                            self.linked.add(ino)
                 if e.name == ".git" and e.is_file(follow_symlinks=False):
                     record = worktree_record(os.path.normpath(os.path.join(self.path, os.path.relpath(d, self.q))), e.path)
                     if record is None:
@@ -4244,7 +4292,7 @@ class TreeWalk:
                     else:
                         self.records.append(record)
                 elif e.is_dir(follow_symlinks=False):
-                    if e.stat(follow_symlinks=False).st_dev == dev:
+                    if (st or e.stat(follow_symlinks=False)).st_dev == dev:
                         self.todo.append(e.path)
                     else:
                         self.unknown = True  # another filesystem, mounted in it: not walked
@@ -4287,22 +4335,42 @@ def check_removal_guard(expires: float, server_check: Callable[[], Keep | None] 
         raise RemovalRefused(("unknown", "the removal guard expired"))
 
 
-def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None) -> bool:
-    """Resume a possibly partial rm only after checking names, mounts, inodes and any Bazel server."""
+def check_replacement(path: str, walk: TreeWalk | None = None) -> None:
+    """Require a live replacement at PATH that does not lead into the staged data."""
+    parent, _ = open_dir(os.path.dirname(path))
     try:
+        st = os.stat(os.path.basename(path), dir_fd=parent)
+    finally:
+        os.close(parent)
+    if walk is not None and st.st_dev == walk.dev and st.st_ino in walk.inos:
+        raise RemovalRefused(("unknown", "the original path does not name a distinct live entry"))
+
+
+def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, duplicate: bool = False) -> bool:
+    """Resume a marked rm or discard a proven duplicate after a current removal guard."""
+    if duplicate and not known_staging_entry(staged):
+        return False
+
+    def held(scan: Scan) -> Keep | None:
+        # The replacement may be in use; only the staged copy is discarded in this case.
+        return (None if duplicate else step.guarded(path, scan)) or step.guarded(staged, scan)
+
+    try:
+        if duplicate:
+            check_replacement(path)
         waited = PACER.waited
         if not PACER.check():
             raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", "paused out on memory pressure"))
         fresh = step.scan
-        if fresh is None or PACER.waited != waited or time.monotonic() >= fresh.taken + step.recheck:
+        if duplicate or fresh is None or PACER.waited != waited or time.monotonic() >= fresh.taken + step.recheck:
             step.scan = fresh = live_read(step, quiet=fresh is not None)
         if fresh is None:
             raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", "the new process scan failed"))
-        if why := step.guarded(path, fresh) or step.guarded(staged, fresh):
+        if why := held(fresh):
             raise RemovalRefused(why)
         if not stat.S_ISDIR(os.lstat(staged).st_mode):
             raise RemovalRefused(("unknown", "the staged path is not a directory"))
-        walk = TreeWalk(staged, path)
+        walk = TreeWalk(staged, path, count_size=duplicate)
         try:
             why = walk.go(fresh.inodes, BUDGET.ends)
         finally:
@@ -4315,16 +4383,37 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None) -> 
             step.scan = fresh = live_read(step, quiet=True)
             if fresh is None:
                 raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", "the new process scan failed"))
-            if why := step.guarded(path, fresh) or step.guarded(staged, fresh) or walk.held(fresh.inodes):
+            if why := held(fresh) or walk.held(fresh.inodes):
                 raise RemovalRefused(why)
-        check = partial(check_removal_guard, fresh.taken + step.recheck, partial(recovery_server_hold, staged))
+        expires = fresh.taken + step.recheck
+
+        def check() -> None:
+            check_removal_guard(expires, partial(recovery_server_hold, staged))
+            if duplicate:
+                check_replacement(path, walk)
+                st = os.lstat(staged)
+                if (st.st_dev, st.st_ino) != (walk.dev, walk.inos[0]):
+                    raise RemovalRefused(("unknown", "the staged entry changed after the guard"))
+                if why := mounts_inside(staged):
+                    raise RemovalRefused(why)
+                if BUDGET.spent():
+                    raise RemovalRefused(BUDGET_KEEP)
+                if time.monotonic() >= expires:
+                    raise RemovalRefused(("unknown", "the removal guard expired"))
+
         check()
-        cause = remove(staged, True, writable=True, name=f"{path} (its rm began in an earlier run)", lock_fd=lock_fd,
-                       before_rm=check)
-        return cause is None or BUDGET.reached
+        if duplicate and not os.path.basename(staged).split(".", 2)[1].startswith(DISCARDING):
+            marked = removing_name(staged, DISCARDING)
+            rename_noreplace(staged, marked)
+            staged = marked  # an interrupted discard must never restore a partial copy
+            check()
+        name = (f"staged duplicate {staged} of {path} ({walk.bytes} allocated bytes)" if duplicate
+                else f"{path} (its rm began in an earlier run)")
+        cause = remove(staged, True, writable=True, name=name, lock_fd=lock_fd, before_rm=check)
+        return cause is None or (BUDGET.reached and not duplicate)
     except RemovalRefused as e:
         say(f"keep {path} staged at {staged}: {e}")
-        return e.why[0] != "unknown"
+        return not duplicate and e.why[0] != "unknown"
     except OSError as e:
         say(f"FAILED: cannot check {path} staged at {staged}: {e}")
         return False
