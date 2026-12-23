@@ -1,6 +1,6 @@
 # The readiness report
 
-Read before you write the readiness report (the packet), after `pr-gate`. Which verdicts count is in `review-and-readiness.md`.
+Read before you write the readiness report (the packet). Which verdicts count is in `review-and-readiness.md`.
 
 ## The packet
 
@@ -11,7 +11,7 @@ Read before you write the readiness report (the packet), after `pr-gate`. Which 
 
 ## Notes
 
-- `pr-gate`'s header lists what it checks. It does not read findings or prove paths. An initial UNKNOWN mergeability is not a conflict.
+- An initial UNKNOWN mergeability is not a conflict.
 - Measure deploy consequence from the full file list and diff against the workflow filters, not the body or a stat, and read the incidental changes too.
 - Reread each rollback, version and deploy claim when the event it waits on happens (the deploy, the release, the base move).
 - Reread the PR title and body against the final head: the squash merge message is built from them, and old subjects or retracted claims carry into main.

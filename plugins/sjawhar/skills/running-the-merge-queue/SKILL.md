@@ -54,7 +54,6 @@ Before you declare READY or merge, read [review evidence](references/review-evid
 
 ## 5. Check every gate
 
-- Run `pr-gate` on the PR with the head you check (its header gives the arguments) for GitHub's side of the gates, and read its reasons, not only its exit code.
 - CI, mergeability, holds, the base, the file and commit scope and the Dispatch key at the head: check each as [merge mechanics](references/merge-mechanics.md) lists them.
 - Review: an independent review artifact on the PR, with every blocking finding closed and every other one dispositioned. Your approval is not one.
 - Runtime code, CI configuration, scripts, Dockerfiles and infrastructure: after the ordinary review rounds, the owner (under `sdd`, the task's lead) runs `ce-simplify-code` once, then the thermonuclear pair (`thermonuclear-deep-review` and `thermonuclear-code-quality`) once. Never waived. Order and exceptions: [review evidence](references/review-evidence.md).
