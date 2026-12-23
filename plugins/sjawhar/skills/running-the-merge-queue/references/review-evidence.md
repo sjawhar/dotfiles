@@ -37,8 +37,8 @@ Read before you verify READY, and again when a new review artifact appears.
 For runtime code, CI configuration, scripts, Dockerfiles and infrastructure, in this order:
 
 1. Finish the ordinary review rounds.
-2. The owner (under `sdd`, the coordinator) runs `ce-simplify-code` once, with GPT reviewers, on the PR's own diff. If it changes code, that is the final code head: rerun CI and acceptance for the affected surface there.
-3. The owner (under `sdd`, the coordinator) runs the thermonuclear pair (`thermonuclear-deep-review` and `thermonuclear-code-quality`) once at the final code head; other reviews of that head, such as the `sdd` final reviewer, may run at the same time. Both verdicts and dispositions go on the PR.
+2. The owner (under `sdd`, the task's lead) runs `ce-simplify-code` once, with GPT reviewers, on the PR's own diff. If it changes code, that is the final code head: rerun CI and acceptance for the affected surface there.
+3. The owner runs the thermonuclear pair (`thermonuclear-deep-review` and `thermonuclear-code-quality`) once at the final code head. Under `sdd`, the task's reviewer runs the pair in each of its rounds, and its round at the final code head counts. Both verdicts and dispositions go on the PR.
 
 Not per push, not after merge. The only exceptions, none of them a waiver for runtime code:
 
@@ -47,7 +47,7 @@ Not per push, not after merge. The only exceptions, none of them a waiver for ru
 - A test-only PR: one reviewer and no pair, if adversarial exercises show the assertions are non-vacuous in both directions and no gate was deleted or loosened.
 - A test-only delta on a paired PR keeps the pair, with reviewer confirmation of the new head.
 
-For `sdd` work the packet also names the head the FINAL reviewer (the review `sdd` runs after acceptance) read. The pair does not replace that review or the independent review.
+For `sdd` work the packet also names the head the task's reviewer approved and the architect accepted. The pair does not replace that review or the independent review.
 
 ## Independence and identity
 

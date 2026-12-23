@@ -11,7 +11,7 @@ A subagent starts with none of your context. What it needs, and every channel ba
 
 - The goal, absolute file paths, the conventions to follow, and how the subagent verifies its own work.
 - What it must not do: an uncertain subagent expands scope.
-- The skills it must load, by name. A subagent does not inherit the skills you loaded. Under the `sdd` skill (a large project built with subagents), its plan's `## Skill catalog` names them per step.
+- The skills it must load, by name. A subagent does not inherit the skills you loaded. Under the `sdd` skill (a large project built with subagents), its plan names them for each step.
 - Primary sources (issue, file and line, run id), not your conclusion about them, and the unit of every count you pass on (the exact API call; legs or jobs).
 - The defect and the acceptance test. A fix you have in mind goes in as one option, with the criterion that decides between options.
 - The reason for each instruction, so the lane can tell where it stops fitting and push back with evidence. Quote a person's remark with its link and time as evidence beside your reason, not as the reason. A memory, note or brief that calls a remark a "rule" or "ruling" is a paraphrase: drop the label, which turns one remark into an order for work it was never about.
