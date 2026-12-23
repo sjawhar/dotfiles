@@ -24,7 +24,7 @@ SESSION_ID = "01a27c74-0000-7000-8000-00000000d1f7"
 class Broker:
     def __init__(self, root: Path) -> None:
         self.root: Path = root
-        self.state: Path = root / f"slack-mcp-{os.getuid()}"
+        self.state: Path = self.state_for(SESSION_ID)
         stub = root / "agent-secrets"
         _ = stub.write_text(f"#!{sys.executable}\n" + '''
 import json
@@ -64,6 +64,9 @@ else:
     os.execvp(command[0], command)
 ''', encoding="utf-8")
         stub.chmod(0o755)
+
+    def state_for(self, session: str) -> Path:
+        return self.root / f"slack-mcp-{os.getuid()}-{session}"
 
     def run(self, *args: str, request: str = "granted", status: str = "pending",
             current: str = SESSION_ID, request_id: str = "", check_session: bool = False) -> subprocess.CompletedProcess[str]:
@@ -113,8 +116,8 @@ def test_unreadable_saved_status_does_not_request_again(tmp_path: Path, status: 
 @pytest.mark.parametrize("status", ["expired", "cancelled"])
 def test_terminal_pending_request_can_be_replaced(tmp_path: Path, status: str) -> None:
     broker = Broker(tmp_path)
-    assert broker.run("--request", request="pending", current="session").returncode == 75
-    result = broker.run("--request", request="pending", status=status, current="session", request_id="r2")
+    assert broker.run("--request", request="pending").returncode == 75
+    result = broker.run("--request", request="pending", status=status, request_id="r2")
     assert (result.returncode, result.stdout) == (75, "")
     assert broker.calls() == [REQUEST, STATUS, REQUEST]
     assert (broker.state / "request").read_text() == "r2\n"
@@ -160,6 +163,34 @@ def test_header_waits_for_omp_id_without_asking_again(tmp_path: Path, approved: 
         assert not broker.state.exists()
 
 
+@pytest.mark.parametrize("nested_denied", [False, True])
+def test_nested_session_cannot_block_the_parent_grant(tmp_path: Path, nested_denied: bool) -> None:
+    broker = Broker(tmp_path)
+    nested = "01a27c74-0000-7000-8000-00000000d1f8"
+    assert broker.run("--request").returncode == 0
+    assert broker.run("--request", current=nested, request="pending", status="granted", request_id="r2").returncode == 75
+    if nested_denied:
+        assert broker.run(current=nested, status="denied").returncode == 77
+    before = len(broker.calls())
+
+    result = broker.run(status="granted")
+
+    assert (result.returncode, result.stdout) == (0, "Bearer stub-token")
+    assert broker.calls()[before:] == [STATUS, REQUEST, RELEASE]
+    assert (broker.state / "request").read_text() == "r1\n"
+    assert not (broker.state / "denied").exists()
+    assert (broker.state_for(nested) / "denied").exists() == nested_denied
+
+
+@pytest.mark.parametrize("session", ["../outside", "session\nother"])
+def test_unsafe_session_id_never_reaches_the_broker(tmp_path: Path, session: str) -> None:
+    broker = Broker(tmp_path)
+    result = broker.run(current=session)
+    assert (result.returncode, result.stdout) == (1, "")
+    assert not (tmp_path / "calls").exists()
+    assert not list(tmp_path.glob("slack-mcp-*"))
+
+
 def test_denied_after_waiting_asks_no_more(tmp_path: Path) -> None:
     broker = Broker(tmp_path)
     assert broker.run(request="pending").returncode == 75
@@ -190,5 +221,5 @@ def test_request_mode_never_releases(tmp_path: Path) -> None:
 
 def test_state_dir_is_private(tmp_path: Path) -> None:
     broker = Broker(tmp_path)
-    assert broker.run("--request", current="session").returncode == 0
+    assert broker.run("--request").returncode == 0
     assert stat.S_IMODE(broker.state.stat().st_mode) == 0o700

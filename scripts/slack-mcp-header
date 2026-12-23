@@ -11,10 +11,14 @@ if [ -z "${OMP_SESSION_ID:-}" ]; then
     [ "${1:-}" != --request ] || exit 0
     exit 75
 fi
+case "$OMP_SESSION_ID" in
+    *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-]*) exit 1 ;;
+esac
 # shellcheck source=/dev/null
 . "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh"
 reason="the slack MCP server of Sami's omp sessions (INFRA-9191 task 21)"
-state="${XDG_RUNTIME_DIR:-/tmp}/slack-mcp-$(id -u)"
+# One pod can start several omp sessions. A denial applies only to the session named by the broker.
+state="${XDG_RUNTIME_DIR:-/tmp}/slack-mcp-$(id -u)-$OMP_SESSION_ID"
 umask 077
 { mkdir -p "$state" && [ ! -L "$state" ] && chmod 0700 "$state"; } || exit 1
 [ ! -e "$state/denied" ] || exit 77
