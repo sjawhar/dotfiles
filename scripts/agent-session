@@ -270,7 +270,7 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
     if [[ -f "$dsn" && -s "$dsn" ]]; then
         export OMP_SESSION_STORAGE=sql OMP_SESSION_SQL_DSN_FILE="$dsn" OMP_SESSION_SQL_CREATE_TABLE=0
         # Pass hints for on-demand import; leave omp's argv and resume decision alone.
-        session_dir="${PI_CODING_AGENT_SESSION_DIR:-}" profile="" session_cwd="$PWD" prev=""
+        session_dir="${PI_CODING_AGENT_SESSION_DIR:-}" profile="" session_cwd="$PWD" prev="" resuming=false
         adopt_args=()
         # A standalone full ID can name a session even after intervening options.
         # Check every such token, including prompt arguments, without changing argv.
@@ -302,10 +302,15 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
                     adopt_args+=("--include=${arg#*=}") ;;
             esac
             prev="$arg"
+            case "$arg" in
+                --continue|-c|--resume|-r|--restore|--session|--session-id|--fork) resuming=true ;;
+            esac
         done
         boxed=false
         if [[ -n "${AGENTBOX_BOX:-}" || -e /.dockerenv ]]; then boxed=true; fi
-        if ! "$boxed" || (( ${#adopt_args[@]} )); then
+        # A launch that names no session and asks for no resume starts a new one: it has nothing
+        # to adopt, so it runs no adoption and no live-session check (Sami, INFRA-3905, 16:49Z).
+        if (( ${#adopt_args[@]} )) || { ! "$boxed" && "$resuming"; }; then
             if "$boxed"; then adopt_args+=(--verify-only); fi
             [[ -z "$session_dir" ]] || adopt_args+=(--session-dir "$session_dir")
             [[ -z "$profile" ]] || adopt_args+=(--profile "$profile")
