@@ -474,14 +474,15 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assertEqual(self.version("core-ops"), "2.0.0")
         self.assert_clean_lock()
 
-    def test_checkout_failure_restores_saved_bytes(self) -> None:
+    def test_tools_restore_saved_working_bytes_without_git_checkout(self) -> None:
         self.take_upstream()
-        failed = subprocess.CompletedProcess([], 1, "", "checkout unavailable")
-        with unittest.mock.patch.object(FOLLOW, "git", return_value=failed) as git:
+        lock = self.repo / FOLLOW.MARKETPLACE_LOCK
+        edited = lock.read_bytes() + b"\n"
+        lock.write_bytes(edited)
+        with unittest.mock.patch.object(FOLLOW, "git", side_effect=AssertionError("must not restore from Git")):
             why = FOLLOW.install_tools(self.repo, self.options())
         self.assertEqual(why, "")
-        self.assertTrue(any(call.args[1:] == ("checkout", "--", "omp/plugins/omp-plugins.lock.json") for call in git.call_args_list))
-        self.assert_clean_lock()
+        self.assertEqual(lock.read_bytes(), edited)
 
     def test_follower_reports_failure_retries_at_same_head_and_clears(self) -> None:
         os.environ["FAKE_OMP_FAIL"] = "dev-infra"
@@ -606,35 +607,20 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assertEqual(self.version("core-ops"), "2.0.0")
         self.wait_for_child_write_window(marker)
 
-    def assert_dirty_lock_recovers(self, content: bytes | None, staged: bool = False) -> None:
-        lock = self.repo / "omp/plugins/omp-plugins.lock.json"
+    def assert_dirty_lock_preserved(self, content: bytes | None, headline: str, *, staged: bool = False) -> None:
+        lock = self.repo / FOLLOW.MARKETPLACE_LOCK
         if content is None:
             lock.unlink()
         else:
             lock.write_bytes(content)
         if staged:
-            self.sh("git", "add", "omp/plugins/omp-plugins.lock.json", cwd=self.repo)
-        git = FOLLOW.git
-        saw_merge = []
-
-        def observe_merge(repo, *args, **kwargs):
-            if args[:2] == ("merge", "--ff-only"):
-                # Recovery is to HEAD, before the fast-forward installs the new pin bytes.
-                self.assertEqual(lock.read_bytes(), self.lock_v1.encode())
-                self.assertEqual(self.sh("git", "status", "--porcelain", "--", "omp/plugins/omp-plugins.lock.json", cwd=self.repo), "")
-                saw_merge.append(True)
-            return git(repo, *args, **kwargs)
-
-        with unittest.mock.patch.object(FOLLOW, "git", side_effect=observe_merge):
-            messages = self.run_follow()
-        self.assertEqual(messages, [])
-        self.assertTrue(saw_merge, "the follower never attempted the fast-forward")
-        self.assertEqual(self.head(), self.target)
-        self.assertEqual(self.state_data()["tools_ok_head"], self.target)
-        for name in ("dev-infra", "verification-skills", "core-ops"):
-            self.assertEqual(self.version(name), "2.0.0")
-        self.assertEqual(len(self.calls()), 6)
-        self.assert_clean_lock()
+            self.sh("git", "add", FOLLOW.MARKETPLACE_LOCK, cwd=self.repo)
+        before = self.snapshot()
+        messages = self.run_follow()
+        self.assertIn(headline, "\n".join(messages))
+        self.assertIn(FOLLOW.MARKETPLACE_LOCK, "\n".join(messages))
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.calls(), [])
 
     def test_recovery_does_not_restore_an_inflight_lock_write(self) -> None:
         lock = self.repo / FOLLOW.MARKETPLACE_LOCK
@@ -651,50 +637,44 @@ class MarketplacePlugins(MarketplaceFixture):
             self.assertEqual(self.calls(), [])
         finally:
             os.close(fd)
+        lock.write_text(self.lock_v1)
         self.run_follow()
         self.assert_clean_lock()
 
-    def test_partial_lock_is_restored_before_fast_forward_and_plugins_install(self) -> None:
-        self.assert_dirty_lock_recovers(b'{"plugins":')
+    def test_partial_lock_is_preserved(self) -> None:
+        self.assert_dirty_lock_preserved(b'{"plugins":', "UNCOMMITTED CHANGES")
 
-    def test_wrong_version_lock_is_restored_before_fast_forward_and_plugins_install(self) -> None:
-        self.assert_dirty_lock_recovers(self.want_lock.replace("2.0.0", "999.0.0").encode())
+    def test_valid_lock_edit_blocks_a_fast_forward_that_changes_it(self) -> None:
+        self.assert_dirty_lock_preserved(
+            self.want_lock.replace("2.0.0", "999.0.0").encode(), "MAIN CHANGES A KEPT FILE",
+        )
 
-    def test_garbage_lock_is_restored_before_fast_forward_and_plugins_install(self) -> None:
-        self.assert_dirty_lock_recovers(b"\xff\x00not JSON")
+    def test_garbage_lock_is_preserved(self) -> None:
+        self.assert_dirty_lock_preserved(b"\xff\x00not JSON", "UNCOMMITTED CHANGES")
 
-    def test_target_equal_lock_is_restored_before_fast_forward_and_plugins_install(self) -> None:
-        self.assert_dirty_lock_recovers(self.want_lock.encode())
+    def test_target_equal_lock_is_preserved_without_discarding_working_edit(self) -> None:
+        self.assert_dirty_lock_preserved(self.want_lock.encode(), "MAIN CHANGES A KEPT FILE")
 
-    def test_staged_lock_is_restored_before_fast_forward_and_plugins_install(self) -> None:
-        self.assert_dirty_lock_recovers(b"staged anomaly", staged=True)
+    def test_staged_malformed_lock_is_preserved(self) -> None:
+        self.assert_dirty_lock_preserved(b"staged edit", "UNCOMMITTED CHANGES", staged=True)
 
-    def test_deleted_lock_is_restored_before_fast_forward_and_plugins_install(self) -> None:
-        self.assert_dirty_lock_recovers(None)
+    def test_deleted_lock_stays_deleted(self) -> None:
+        self.assert_dirty_lock_preserved(None, "UNCOMMITTED CHANGES")
 
-    def test_current_head_recovers_dirty_lock_and_rechecks_installed_pins(self) -> None:
+    def test_same_head_refuses_malformed_lock_without_discarding_it(self) -> None:
         self.assertEqual(self.run_follow(), [])
-        installed = json.loads(self.installed_path.read_text())
-        installed["plugins"]["dev-infra@verification-skills"][0]["version"] = "1.0.0"
-        self.installed_path.write_text(json.dumps(installed))
-        (self.repo / "omp/plugins/omp-plugins.lock.json").write_text("interrupted upgrade")
-        self.assertEqual(self.run_follow(now=1_000_600.0), [])
-        self.assertEqual(self.head(), self.target)
-        self.assertEqual(self.version("dev-infra"), "2.0.0")
-        self.assertEqual(self.calls()[6:], [
-            ["plugin", "marketplace", "list"],
-            ["plugin", "marketplace", "update", "verification-skills"],
-            ["plugin", "upgrade", "dev-infra@verification-skills"],
-        ])
+        lock = self.repo / FOLLOW.MARKETPLACE_LOCK
+        lock.write_text("local invalid bytes")
+        before = self.snapshot()
+        self.assertIn("UNCOMMITTED CHANGES", "\n".join(self.run_follow(now=1_000_600.0)))
+        self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.state_data()["tools_ok_head"], self.target)
-        self.assert_clean_lock()
 
-    def test_sigterm_during_same_head_recovery_does_not_lose_tools_retry(self) -> None:
-        self.assertEqual(self.run_follow(), [])
-        installed = json.loads(self.installed_path.read_text())
-        installed["plugins"]["dev-infra@verification-skills"][0]["version"] = "1.0.0"
-        self.installed_path.write_text(json.dumps(installed))
-        (self.repo / "omp/plugins/omp-plugins.lock.json").write_text(self.lock_v1)
+    def test_sigterm_before_tools_complete_does_not_lose_retry_or_local_lock(self) -> None:
+        self.take_upstream()
+        lock = self.repo / FOLLOW.MARKETPLACE_LOCK
+        edited = lock.read_bytes() + b"\n"
+        lock.write_bytes(edited)
         mise = self.home.parent / "bin/mise"
         original_mise = mise.read_text()
         marker = self.home.parent / "mise-recovery.pid"
@@ -717,7 +697,7 @@ class MarketplacePlugins(MarketplaceFixture):
                 proc.terminate()
                 output, _ = proc.communicate(timeout=10)
                 self.fail(f"the recovery run never reached mise install:\n{output}")
-            self.assert_clean_lock()
+            self.assertEqual(lock.read_bytes(), edited)
             self.assertEqual(self.version("dev-infra"), "1.0.0")
             proc.send_signal(signal.SIGTERM)
             output, _ = proc.communicate(timeout=10)
@@ -733,47 +713,25 @@ class MarketplacePlugins(MarketplaceFixture):
                     pass
             mise.write_text(original_mise)
 
-        checkpoint = self.state_data().get("tools_ok_head")
+        self.assertFalse(self.state.exists(), "an interrupted first run must not record tools success")
         self.assertEqual(self.run_follow(now=1_000_600.0), [])
         self.assertEqual(self.version("dev-infra"), "2.0.0")
-        self.assertIsNone(checkpoint)
-        self.assertEqual(self.calls()[6:], [
+        self.assertEqual(self.calls(), [
             ["plugin", "marketplace", "list"],
             ["plugin", "marketplace", "update", "verification-skills"],
             ["plugin", "upgrade", "dev-infra@verification-skills"],
+            ["plugin", "upgrade", "verification-skills@verification-skills"],
+            ["plugin", "marketplace", "update", "core-ops"],
+            ["plugin", "upgrade", "core-ops@core-ops"],
         ])
         self.assertEqual(self.state_data()["tools_ok_head"], self.target)
-        self.assert_clean_lock()
+        self.assertEqual(lock.read_bytes(), edited)
         self.assertEqual(self.run_follow(now=1_001_200.0), [])
-        self.assertEqual(len(self.calls()), 9)
-
-    def test_same_head_recovery_with_matching_pins_runs_no_upgrade(self) -> None:
-        self.assertEqual(self.run_follow(), [])
-        (self.repo / "omp/plugins/omp-plugins.lock.json").write_text("local anomaly")
-        git = FOLLOW.git
-
-        def check_checkpoint(repo, *args, **kwargs):
-            if args == ("checkout", "HEAD", "--", "omp/plugins/omp-plugins.lock.json"):
-                self.assertIsNone(self.state_data()["tools_ok_head"])
-                other = FOLLOW.State(self.state)
-                try:
-                    self.assertFalse(other.locked, "recovery released the state lock")
-                finally:
-                    other.close()
-            return git(repo, *args, **kwargs)
-
-        with unittest.mock.patch.object(FOLLOW, "git", side_effect=check_checkpoint):
-            self.assertEqual(self.run_follow(now=1_000_600.0), [])
-        self.assertEqual(len(self.calls()), 8)
-        self.assertEqual(self.calls()[6:], [
-            ["plugin", "marketplace", "list"],
-            ["plugin", "marketplace", "update", "verification-skills"],
-        ])
-        self.assertEqual(self.state_data()["tools_ok_head"], self.target)
-        self.assert_clean_lock()
+        self.assertEqual(len(self.calls()), 6)
 
     def test_lock_recovery_does_not_discard_other_dirty_files(self) -> None:
-        (self.repo / "omp/plugins/omp-plugins.lock.json").write_text("interrupted upgrade")
+        local = self.lock_v1 + "\n"
+        (self.repo / FOLLOW.MARKETPLACE_LOCK).write_text(local)
         (self.repo / "scripts/tool").write_text("somebody else's edit\n")
         messages = self.run_follow()
         self.assertEqual(len(messages), 1)
@@ -781,23 +739,15 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assertIn(" M scripts/tool", messages[0])
         self.assertNotIn(" M omp/plugins/omp-plugins.lock.json", messages[0])
         self.assertEqual((self.repo / "scripts/tool").read_text(), "somebody else's edit\n")
-        self.assertEqual((self.repo / "omp/plugins/omp-plugins.lock.json").read_text(), self.lock_v1)
+        self.assertEqual((self.repo / FOLLOW.MARKETPLACE_LOCK).read_text(), local)
         self.assertEqual(self.calls(), [])
 
-    def test_timed_out_upgrade_with_failed_restore_recovers_on_next_run(self) -> None:
+    def test_timed_out_upgrade_with_failed_restore_retries_once_lock_is_repaired(self) -> None:
         marker = self.home.parent / "recovery-child.json"
         os.environ["FAKE_OMP_HANG"] = "dev-infra"
         os.environ["FAKE_OMP_MARKER"] = str(marker)
-        git = FOLLOW.git
-
-        def fail_cleanup(repo, *args, **kwargs):
-            if args == ("checkout", "--", "omp/plugins/omp-plugins.lock.json"):
-                return subprocess.CompletedProcess(args, 1, "", "cleanup interrupted")
-            return git(repo, *args, **kwargs)
-
-        with unittest.mock.patch.object(FOLLOW, "git", side_effect=fail_cleanup):
-            with unittest.mock.patch.object(Path, "write_bytes", side_effect=OSError("cleanup interrupted")):
-                messages = self.run_follow(mise_timeout=0.5)
+        with unittest.mock.patch.object(Path, "write_bytes", side_effect=OSError("cleanup interrupted")):
+            messages = self.run_follow(mise_timeout=0.5)
         self.assertEqual(len(messages), 1)
         self.assertIn("timed out", messages[0])
         self.assertIn("Cannot restore", messages[0])
@@ -815,6 +765,8 @@ class MarketplacePlugins(MarketplaceFixture):
         retry_verification = self.version("verification-skills") != "2.0.0"
         retry_core_ops = self.version("core-ops") != "2.0.0"
         os.environ["FAKE_OMP_HANG"] = ""
+        # Restore the known input explicitly; the follower cannot identify who owns the edit.
+        (self.repo / FOLLOW.MARKETPLACE_LOCK).write_text(self.want_lock)
         cleared = self.run_follow(now=1_000_600.0)
         self.assertEqual(len(cleared), 1)
         self.assertIn("TOOLS NOT INSTALLED cleared", cleared[0])
@@ -1462,12 +1414,13 @@ class TeamCatalogStep(unittest.TestCase):
                 machine = self.machine(at(B), [(B, S)], B)
                 self.assert_run(machine, self.run_as(kind, machine), [LIST, update(B)], at(B), [(B, S)])
 
-    def test_st16_follows_run_puts_back_a_lock_a_killed_run_left(self) -> None:
+    def test_full_tools_preserves_valid_uncommitted_lock_bytes(self) -> None:
         machine = self.machine(at(A), [(A, S)], A)
-        killed = json.loads(fake_omp.TEAM_LOCK)
-        del killed["plugins"]["tasks"]
-        machine.lock.write_text(json.dumps(killed, indent=2) + "\n")
-        self.assert_run(machine, self.follow(machine), [LIST, update(A)], at(A), [(A, S)])
+        original = machine.lock.read_bytes() + b"\n"
+        machine.lock.write_bytes(original)
+        run = self.follow(machine)
+        self.assertEqual((run.code, self.calls(machine)), (0, [LIST, update(A)]), run.context())
+        self.assertEqual(machine.lock.read_bytes(), original)
 
     def test_st16b_the_syncs_call_keeps_an_uncommitted_edit_of_the_lock_when_nothing_moves(self) -> None:
         machine = self.machine(at(A), [(A, S)], A)
@@ -1598,6 +1551,146 @@ class TeamCatalogFollow(MarketplaceFixture):
             "catalogs": {S: {"name": catalog}},
             **state,
         })
+
+    def publish_manifest_only(self, *, fail_install: bool = False) -> None:
+        state = fake_omp.read_state(self.fake_state)
+        state["catalogs"][S] = {
+            "name": B, "versions": {"engineering": "2.0.0", "dev-infra": "2.0.0"},
+            "manifest_only": ["engineering", "dev-infra"],
+        }
+        state["catalogs"]["theorem-labs/agent-infra"] = {
+            "name": "agent-infra", "versions": {"agent-infra": "1.0.0"},
+        }
+        if fail_install:
+            state["fail"] = {"install": ["agent-infra@agent-infra"]}
+        fake_omp.write_state(self.fake_state, state)
+
+    def test_full_follow_refusal_keeps_working_lock_and_catalog_cache(self) -> None:
+        self.team_machine(at(B), [(B, S)], B)
+        remote, url = self.published_catalog()
+        registry, cache = self.omp_catalog(url)
+        code, out = FOLLOW.run_step([str(self.repo / "shims/omp"), *update(B)], self.repo, 15, clear_omp_profiles=True)
+        self.assertEqual(code, 0, out)
+        lock = self.repo / FOLLOW.MARKETPLACE_LOCK
+        local = json.loads(lock.read_bytes())
+        local["settings"]["uncommitted"] = {"keep": True}
+        edited = (json.dumps(local) + "\n\n").encode()
+        lock.write_bytes(edited)
+        before = self.snapshot()
+        saved_registry = registry.read_bytes()
+        before_cache = {path.relative_to(cache): path.read_bytes() for path in cache.rglob("*") if path.is_file()}
+        self.assertIn(Path(".git/HEAD"), before_cache)
+        self.sh("git", "commit", "-qm", "manifest-only catalog", "--allow-empty", cwd=remote)
+        self.publish_manifest_only(fail_install=True)
+
+        messages = self.run_follow()
+
+        self.assertIn("plugin install agent-infra@agent-infra", "\n".join(messages))
+        self.assertEqual(lock.read_bytes(), edited)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(registry.read_bytes(), saved_registry)
+        self.assertEqual({path.relative_to(cache): path.read_bytes() for path in cache.rglob("*") if path.is_file()}, before_cache)
+        self.assertFalse(FOLLOW.catalog_witness(self.repo).exists())
+
+    def catalog_probe(self) -> int:
+        done = subprocess.run(
+            [sys.executable, str(SCRIPT), "--catalog-needs-tools", "--repo", str(self.repo)],
+            capture_output=True, timeout=15,
+        )
+        return done.returncode
+
+    def published_catalog(self) -> tuple[Path, str]:
+        remote = self.home.parent / "catalog-source"
+        self.sh("git", "init", "-q", str(remote))
+        self.sh("git", "commit", "-qm", "populated catalog", "--allow-empty", cwd=remote)
+        url = f"https://github.com/{S}.git"
+        self.sh("git", "config", "--global", f"url.{remote.as_uri()}.insteadOf", url)
+        return remote, url
+
+    def omp_catalog(self, url: str) -> tuple[Path, Path]:
+        os.environ["FAKE_OMP_TEAM_REMOTE"] = url
+        registry = self.home / ".omp" / "marketplaces.json"
+        registry.parent.mkdir()
+        cache = self.repo / "omp/plugins/cache/marketplaces" / B
+        registry.write_text(json.dumps({"marketplaces": [{
+            "name": B, "sourceUri": S,
+            "catalogPath": str(cache / "marketplace.json"),
+        }]}))
+        return registry, cache
+
+    def test_follow_detects_new_published_catalog_after_tools_pass_at_same_head(self) -> None:
+        self.team_machine(at(B), [(B, S)], B)
+        remote, url = self.published_catalog()
+        self.omp_catalog(url)
+
+        self.assertEqual(self.catalog_probe(), 0)
+        self.assertEqual(self.run_follow(), [])
+        self.assertEqual(self.catalog_probe(), 1)
+        self.assertEqual(self.state_data()["tools_ok_head"], self.target)
+        previous = self.head()
+        self.sh("git", "commit", "-qm", "manifest-only catalog", "--allow-empty", cwd=remote)
+        self.publish_manifest_only()
+        code, out = FOLLOW.run_step([str(self.repo / "shims/omp"), *update(B)], self.repo, 15, clear_omp_profiles=True)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.catalog_probe(), 0, "an outside refresh must not certify a migration")
+
+        self.assertEqual(self.run_follow(now=1_000_600.0), [])
+
+        self.assertEqual(self.head(), previous)
+        self.assertEqual(self.installed().get("agent-infra@agent-infra"), "1.0.0")
+        self.assertEqual(self.installed()[f"engineering@{B}"], "2.0.0")
+        self.assertEqual(self.catalog_probe(), 1)
+        witness = FOLLOW.catalog_witness(self.repo)
+        saved = witness.read_bytes()
+        remote.rename(remote.with_name("offline-catalog"))
+        self.assertEqual(self.catalog_probe(), 2)
+        self.assertIn("UNKNOWN", "\n".join(self.run_follow(now=1_001_200.0)))
+        self.assertEqual(witness.read_bytes(), saved)
+        self.assertEqual(self.state_data()["tools_ok_head"], self.target)
+
+    def test_claude_only_requires_success_and_actual_fetched_head(self) -> None:
+        self.team_machine({}, [], B)
+        remote, url = self.published_catalog()
+        plugins = self.repo / ".claude/plugins"
+        clone = plugins / "marketplaces" / B
+        clone.parent.mkdir(parents=True)
+        self.sh("git", "clone", "-q", url, str(clone))
+        (plugins / "known_marketplaces.json").write_text(json.dumps({
+            B: {"source": {"source": "github", "repo": S}, "installLocation": str(clone)},
+        }))
+        (plugins / "installed_plugins.json").write_text(json.dumps({
+            "plugins": {f"engineering@{B}": [{"scope": "user", "version": "1.0.0"}]},
+        }))
+        updater = self.repo / "scripts/claude-plugins-update"
+        updater.write_text(
+            '#!/bin/sh\n[ "${CLAUDE_TEST_MODE:-}" != refuse ] || exit 7\n'
+            '[ "${CLAUDE_TEST_MODE:-}" != no-fetch ] || exit 0\n'
+            f'git -C "{clone}" fetch -q origin HEAD && git -C "{clone}" update-ref HEAD FETCH_HEAD\n'
+        )
+        updater.chmod(0o755)
+        with (self.repo / ".gitignore").open("a") as ignore:
+            ignore.write(".claude/plugins/\n")
+        self.sh("git", "add", ".gitignore", "scripts/claude-plugins-update", cwd=self.repo)
+        self.sh("git", "commit", "-qm", "claude fixture", cwd=self.repo)
+        self.sh("git", "push", "-q", "origin", "HEAD:main", cwd=self.repo)
+
+        self.assertEqual(self.run_follow(), [])
+        self.assertEqual(self.catalog_probe(), 1)
+        witness = FOLLOW.catalog_witness(self.repo)
+        before = witness.read_bytes()
+        self.sh("git", "commit", "-qm", "next catalog", "--allow-empty", cwd=remote)
+        with unittest.mock.patch.dict(os.environ, CLAUDE_TEST_MODE="no-fetch"):
+            output = "\n".join(self.run_follow(now=1_000_600.0))
+        self.assertIn("is not at the published catalog commit", output)
+        self.assertEqual(witness.read_bytes(), before)
+        self.sh("git", "fetch", "-q", "origin", "HEAD", cwd=clone)
+        self.sh("git", "update-ref", "HEAD", "FETCH_HEAD", cwd=clone)
+        with unittest.mock.patch.dict(os.environ, CLAUDE_TEST_MODE="refuse"):
+            self.run_follow(now=1_001_200.0)
+        self.assertEqual(self.catalog_probe(), 0)
+        self.assertEqual(witness.read_bytes(), before)
+        self.assertIn("TOOLS NOT INSTALLED cleared", "\n".join(self.run_follow(now=1_001_800.0)))
+        self.assertEqual(self.catalog_probe(), 1)
 
     def test_fi1_follow_moves_the_four_and_its_tools_condition_clears(self) -> None:
         self.team_machine(at(A), [(A, S)], B, fail={"add": True})

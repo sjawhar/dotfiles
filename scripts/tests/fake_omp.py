@@ -222,6 +222,12 @@ def cache_catalog(source, name):
     names = found.get("versions", {})
     if bare(source) == "theorem-labs/verification-skills":
         names = {**dict.fromkeys(("verification", "tasks", "engineering", "dev-infra")), **names}
+        remote = env.get("FAKE_OMP_TEAM_REMOTE")
+        if remote:
+            if not (root / ".git").exists():
+                subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "fetch", "-q", remote, "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(root), "update-ref", "HEAD", "FETCH_HEAD"], check=True)
     entries = []
     for plugin in names:
         version = catalog_version(source, plugin)

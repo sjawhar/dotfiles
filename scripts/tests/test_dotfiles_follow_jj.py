@@ -130,7 +130,9 @@ exec "$FAKE_REAL_GIT" "$@"
 
 class JjFollow(JjHarness):
     def test_moves_a_colocated_checkout_runs_tools_keeps_local_files_and_does_not_push(self) -> None:
-        (self.repo / "omp/plugins/omp-plugins.lock.json").write_text("interrupted marketplace lock\n")
+        lock = self.repo / FOLLOW.MARKETPLACE_LOCK
+        edited = lock.read_bytes() + b"\n"
+        lock.write_bytes(edited)
         push_log = self.watch_git_pushes()
         git = FOLLOW.git
         status_calls: list[tuple[str, ...]] = []
@@ -150,7 +152,8 @@ class JjFollow(JjHarness):
         self.assertFalse(push_log.exists())
         for path, want in self.local_bytes.items():
             self.assertEqual(path.read_bytes(), want)
-        self.assertEqual(self.diff_paths(), {"LOCAL_B.env", "secrets.human.d/LOCAL_A.env"})
+        self.assertEqual(lock.read_bytes(), edited)
+        self.assertEqual(self.diff_paths(), {"LOCAL_B.env", "secrets.human.d/LOCAL_A.env", FOLLOW.MARKETPLACE_LOCK})
         self.assertIn("install", self.fake_log.read_text())
         self.assertIn("bun install --frozen-lockfile", self.fake_log.read_text())
         self.assertEqual([call["args"] for call in self.omp_calls()], [
@@ -161,9 +164,6 @@ class JjFollow(JjHarness):
         self.assertEqual(
             status_calls,
             [
-                ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--", FOLLOW.MARKETPLACE_LOCK),
-                # Recheck under the marketplace lock before restoring, then confirm restoration.
-                ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--", FOLLOW.MARKETPLACE_LOCK),
                 ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--", FOLLOW.MARKETPLACE_LOCK),
             ],
         )
