@@ -8,6 +8,7 @@ model:
   - "openai/gpt-6.2-sol-daybreak:xhigh"
   - "openai-codex/gpt-6.2-sol:xhigh"
   - "openai/gpt-6.2-sol:xhigh"
+  - "openai/gpt-6.1-sol-flex:xhigh"
 color: yellow
 ---
 
