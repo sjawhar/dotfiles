@@ -1794,6 +1794,9 @@ class TeamCatalogFollow(MarketplaceFixture):
         os.environ["FAKE_OMP_FAIL"] = "engineering"
         run = FOLLOW.run_command
         foreign = alias.parent / "sample-market"
+        pending = alias.parent / ".tmp-clone-previous"
+        self.sh("git", "init", "-q", str(pending))
+        self.sh("git", "remote", "add", "origin", f"https://github.com/{S}.git", cwd=pending)
 
         def add_alongside_team(argv, *args, **kwargs):
             result = run(argv, *args, **kwargs)
@@ -1812,7 +1815,58 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.assertEqual(list(team_cache.iterdir()), [orphan])
         self.assertEqual(self.sh("git", "rev-parse", "HEAD", cwd=alias), saved)
         self.assertEqual((foreign / "marketplace.json").read_bytes(), b'{"name":"sample-market","plugins":[]}\n')
+        self.assertTrue((pending / ".git/config").is_file())
         self.assertFalse(FOLLOW.catalog_witness(self.repo).exists())
+
+    def assert_signal_does_not_interrupt_restore(self, *, during_lock: bool) -> None:
+        self.team_machine(at(B), [(B, S)], B)
+        remote, url = self.published_catalog()
+        _, cache = self.omp_catalog(url)
+        code, out = FOLLOW.run_step([str(self.repo / "shims/omp"), *update(B)], self.repo, 15, clear_omp_profiles=True)
+        self.assertEqual(code, 0, out)
+        saved = self.sh("git", "rev-parse", "HEAD", cwd=cache)
+        lock = self.repo / FOLLOW.MARKETPLACE_LOCK
+        before = lock.read_bytes()
+        self.sh("git", "commit", "-qm", "manifest-only catalog", "--allow-empty", cwd=remote)
+        self.publish_manifest_only()
+        os.environ["FAKE_OMP_FAIL"] = "engineering"
+        remove, restore_lock = FOLLOW.shutil.rmtree, FOLLOW.put_back_marketplace_lock
+
+        def stop(_signum, _frame):
+            raise SystemExit(143)
+
+        def restore(path, data):
+            self.assertNotEqual(path.read_bytes(), data)
+            signal.raise_signal(signal.SIGTERM)
+            return restore_lock(path, data)
+
+        def remove_then_interrupt(path, *args, **kwargs):
+            remove(path, *args, **kwargs)
+            if Path(path) == cache:
+                signal.raise_signal(signal.SIGTERM)
+
+        old = signal.signal(signal.SIGTERM, stop)
+        try:
+            patch = (
+                unittest.mock.patch.object(FOLLOW, "put_back_marketplace_lock", side_effect=restore)
+                if during_lock else unittest.mock.patch.object(FOLLOW.shutil, "rmtree", side_effect=remove_then_interrupt)
+            )
+            with patch, self.assertRaises(SystemExit) as exited:
+                self.run_follow()
+        finally:
+            signal.signal(signal.SIGTERM, old)
+
+        self.assertEqual(exited.exception.code, 143)
+        self.assertEqual(lock.read_bytes(), before)
+        self.assertEqual(self.sh("git", "rev-parse", "HEAD", cwd=cache), saved)
+        self.assertFalse((cache.parent / "agent-infra").exists())
+        self.assertFalse(FOLLOW.catalog_witness(self.repo).exists())
+
+    def test_full_follow_delivers_sigterm_after_restoring_lock(self) -> None:
+        self.assert_signal_does_not_interrupt_restore(during_lock=True)
+
+    def test_full_follow_delivers_sigterm_after_restoring_downloads(self) -> None:
+        self.assert_signal_does_not_interrupt_restore(during_lock=False)
 
     def catalog_probe(self) -> int:
         done = subprocess.run(

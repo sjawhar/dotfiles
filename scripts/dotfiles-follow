@@ -1125,12 +1125,14 @@ def team_catalog_step(
             previous_inodes: dict[str, int] = {}
             if save_cache and downloads_root.is_dir():
                 for path in downloads_root.iterdir():
-                    if path.name in names or path.name.startswith(".tmp-clone-") or not path.is_dir():
+                    if path.name in names or not path.is_dir():
+                        continue
+                    previous_inodes[path.name] = path.stat().st_ino
+                    if path.name.startswith(".tmp-clone-"):
                         continue
                     # Native add can replace an unregistered cache when it promotes its clone.
                     save_cache(path.name)
                     add_candidates.add(path.name)
-                    previous_inodes[path.name] = path.stat().st_ino
             try:
                 code, out, err = run(["plugin", "marketplace", "add", TEAM_CATALOG_SOURCE], TEAM_CATALOG_FETCH_TIMEOUT)
             finally:
@@ -1336,6 +1338,16 @@ def team_catalog_step(
     return result
 
 
+@contextmanager
+def defer_sigterm():
+    """Let the rollback finish before the follower's SIGTERM handler can exit."""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
 def put_back_marketplace_lock(lock: Path, saved: bytes) -> str:
     """Restore exactly the pre-command working bytes, without touching the index."""
     try:
@@ -1358,8 +1370,11 @@ def marketplace_transaction(plugins: Path):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         downloads = MarketplaceDownloads(ExitStack())
         try:
-            with downloads.stack:
+            try:
                 yield downloads
+            finally:
+                with defer_sigterm():
+                    downloads.stack.close()
         except BaseException:
             if downloads.restore_failure:
                 print(downloads.restore_failure, file=sys.stderr, flush=True)
@@ -1494,7 +1509,8 @@ def install_marketplace_plugins_locked(
             except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError) as error:
                 failures.append(f"{name}: cannot install marketplace pin: {error}")
     finally:
-        why = put_back_marketplace_lock(lock, saved)
+        with defer_sigterm():
+            why = put_back_marketplace_lock(lock, saved)
         if why:
             failures.append(why)
     return "\n".join(failures) if failures else finish_catalog_tools(repo, team, target, timeout, environment)
@@ -1579,7 +1595,8 @@ def run_team_catalog_locked(
         for note in team.notes:
             print(note, flush=True)
     finally:
-        why = put_back_marketplace_lock(lock, saved)
+        with defer_sigterm():
+            why = put_back_marketplace_lock(lock, saved)
         if why:
             restore_failed = True
             print(f"{prefix}{why}", file=sys.stderr, flush=True)
