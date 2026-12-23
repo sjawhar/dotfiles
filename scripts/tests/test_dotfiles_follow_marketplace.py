@@ -1868,6 +1868,48 @@ class TeamCatalogFollow(MarketplaceFixture):
     def test_full_follow_delivers_sigterm_after_restoring_downloads(self) -> None:
         self.assert_signal_does_not_interrupt_restore(during_lock=False)
 
+    def test_full_follow_delivers_sigterm_after_discovering_promoted_download(self) -> None:
+        self.team_machine(at(B), [(A, S)], A)
+        remote, url = self.published_catalog()
+        _, cache = self.omp_catalog(url)
+        self.assertFalse(cache.exists())
+        self.sh("git", "commit", "-qm", "manifest-only catalog", "--allow-empty", cwd=remote)
+        self.publish_manifest_only()
+        run, git = FOLLOW.run_command, FOLLOW.git
+
+        def fail_after_clone_promotion(argv, *args, **kwargs):
+            code, out, err = run(argv, *args, **kwargs)
+            if argv[1:] == ["plugin", "marketplace", "add", S]:
+                self.assertEqual(code, 0, out + err)
+                self.sh("git", "remote", "add", "origin", f"https://github.com/{S}.git", cwd=cache)
+                return 7, "", "registration failed after clone promotion"
+            return code, out, err
+
+        def interrupt_during_origin_read(repo, *args, **kwargs):
+            done = git(repo, *args, **kwargs)
+            if repo == cache and args == ("config", "--local", "--get", "remote.origin.url"):
+                self.assertEqual(done.returncode, 0, done.stderr)
+                signal.raise_signal(signal.SIGTERM)
+            return done
+
+        def stop(_signum, _frame):
+            raise SystemExit(143)
+
+        old = signal.signal(signal.SIGTERM, stop)
+        try:
+            with (
+                unittest.mock.patch.object(FOLLOW, "run_command", side_effect=fail_after_clone_promotion),
+                unittest.mock.patch.object(FOLLOW, "git", side_effect=interrupt_during_origin_read),
+                self.assertRaises(SystemExit) as exited,
+            ):
+                self.run_follow()
+        finally:
+            signal.signal(signal.SIGTERM, old)
+
+        self.assertEqual(exited.exception.code, 143)
+        self.assertFalse(cache.exists())
+        self.assertFalse(FOLLOW.catalog_witness(self.repo).exists())
+
     def catalog_probe(self) -> int:
         done = subprocess.run(
             [sys.executable, str(SCRIPT), "--catalog-needs-tools", "--repo", str(self.repo)],

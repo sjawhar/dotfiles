@@ -887,7 +887,9 @@ def team_catalog_step(
         result.failures.append(f"cannot read {display_path(skip)}: {error}")
         return result
 
-    def save_team_cache(names: list[str], added: set[str], candidates: set[str]) -> Callable[[str], None]:
+    def save_team_cache(
+        names: list[str], registered: list[str],
+    ) -> tuple[Callable[[str], None], Callable[[], None], set[str]]:
         """Keep the native downloads and registration until the caller certifies success."""
         cache = installed_path.parent / "cache"
         cache.mkdir(exist_ok=True)
@@ -896,6 +898,9 @@ def team_catalog_step(
         copies = backup / "marketplaces"
         ready = False
         saved_names: set[str] = set()
+        added: set[str] = set()
+        candidates: set[str] = set()
+        previous_inodes: dict[str, int] | None = None
 
         def save(name: str) -> None:
             candidates.discard(name)
@@ -910,8 +915,44 @@ def team_catalog_step(
                 shutil.copytree(path, copies / name, symlinks=True)
             saved_names.add(name)
 
+        def prepare_add() -> None:
+            nonlocal previous_inodes
+            before = {}
+            if root.is_dir():
+                for path in root.iterdir():
+                    if path.name in registered or not path.is_dir():
+                        continue
+                    before[path.name] = path.stat().st_ino
+                    if path.name.startswith(".tmp-clone-"):
+                        continue
+                    # Native add can replace an unregistered cache when it promotes its clone.
+                    save(path.name)
+                    candidates.add(path.name)
+            previous_inodes = before
+
+        def find_added_downloads() -> None:
+            # Promotion precedes native registry persistence. Find those downloads inside the
+            # same protected cleanup as restoration, even when `add` never returned.
+            if previous_inodes is None or not root.is_dir():
+                return
+            for path in root.iterdir():
+                if path.name in registered or path.is_symlink() or not (path / ".git/config").is_file():
+                    continue
+                try:
+                    if previous_inodes.get(path.name) == path.stat().st_ino:
+                        continue
+                except FileNotFoundError:
+                    continue
+                origin = git(path, "config", "--local", "--get", "remote.origin.url", timeout=1)
+                if origin.returncode == 0 and is_team_catalog_source(origin.stdout.strip()):
+                    added.add(path.name)
+
         def restore() -> None:
             errors = []
+            try:
+                find_added_downloads()
+            except (OSError, ValueError) as error:
+                errors.append(str(error))
             # Native promotion can stop after removing an old directory.
             missing = {name for name in candidates if not (root / name).exists()}
             for name in sorted((saved_names - candidates) | added | missing):
@@ -962,7 +1003,7 @@ def team_catalog_step(
             if file.is_file():
                 shutil.copyfile(file, saved)
         ready = True
-        return save
+        return save, prepare_add, added
 
     lock = repo / MARKETPLACE_LOCK
     installed_path = repo / "omp/plugins/installed_plugins.json"
@@ -1097,14 +1138,13 @@ def team_catalog_step(
                 f" {', '.join(TEAM_CATALOG_PLUGINS)} under an unregistered catalog name; nothing fetched"
             )
             return
-        save_cache = None
+        save_cache = prepare_add = None
         added_caches: set[str] = set()
-        add_candidates: set[str] = set()
         if install or any(
             ident.rpartition("@")[0] in RETIRED_TEAM_PLUGINS and result.owns(ident.rpartition("@")[2])
             for ident in team_ids
         ):
-            save_cache = save_team_cache(own, added_caches, add_candidates)
+            save_cache, prepare_add, added_caches = save_team_cache(own, names)
 
         # 4. The fetch: `marketplace update` of each registration in list order until one succeeds;
         # only where none does, or none exists, `marketplace add`, which Oh My Pi registers under the
@@ -1121,35 +1161,9 @@ def team_catalog_step(
             tried.append(f"  `omp plugin marketplace update {name}` exited {code}:\n{tail(out + err)}")
         if current is None:
             add = f"omp plugin marketplace add {TEAM_CATALOG_SOURCE}"
-            downloads_root = installed_path.parent / "cache/marketplaces"
-            previous_inodes: dict[str, int] = {}
-            if save_cache and downloads_root.is_dir():
-                for path in downloads_root.iterdir():
-                    if path.name in names or not path.is_dir():
-                        continue
-                    previous_inodes[path.name] = path.stat().st_ino
-                    if path.name.startswith(".tmp-clone-"):
-                        continue
-                    # Native add can replace an unregistered cache when it promotes its clone.
-                    save_cache(path.name)
-                    add_candidates.add(path.name)
-            try:
-                code, out, err = run(["plugin", "marketplace", "add", TEAM_CATALOG_SOURCE], TEAM_CATALOG_FETCH_TIMEOUT)
-            finally:
-                if save_cache and downloads_root.is_dir():
-                    # The clone can be promoted before the native registry write. Only claim
-                    # Git downloads of this source; another native client may add other caches.
-                    for path in downloads_root.iterdir():
-                        if path.name in names or path.is_symlink() or not (path / ".git/config").is_file():
-                            continue
-                        try:
-                            if previous_inodes.get(path.name) == path.stat().st_ino:
-                                continue
-                        except FileNotFoundError:
-                            continue
-                        origin = git(path, "config", "--local", "--get", "remote.origin.url", timeout=1)
-                        if origin.returncode == 0 and is_team_catalog_source(origin.stdout.strip()):
-                            added_caches.add(path.name)
+            if prepare_add is not None:
+                prepare_add()
+            code, out, err = run(["plugin", "marketplace", "add", TEAM_CATALOG_SOURCE], TEAM_CATALOG_FETCH_TIMEOUT)
             if code != 0:
                 tried.append(f"  `{add}` exited {code}:\n{tail(out + err)}")
             else:
