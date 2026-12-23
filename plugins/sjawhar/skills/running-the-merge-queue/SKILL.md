@@ -32,10 +32,10 @@ Owners drive their PRs. You, the controller, check the gates and merge under the
 - Owners drive their PRs while they are live. Every 30 minutes, find orphans: PRs whose owner is gone (`skill://envoy`, "Whether a session is live") and that nobody will packet. Close or reassign one only under a current decision from Sami that names it. Until then it stays yours: keep it registered and report it in each queue status.
 - Who sends the packet:
   - a PR for an issue a coordinator (the `sdd` lead) owns: that coordinator's gate packet, naming the head;
-  - a PR with an active gate session (the session a coordinator assigned to check its gates): that session's packet, or a verdict on the PR naming the head from any other reviewer who is not the author;
+  - a PR with an active gate session (the session a coordinator assigned to check its gates): that session's packet, or a verdict on the PR from any other reviewer who is not the author;
   - a PR from an uncoordinated session: the session itself, with an independent reviewer's verdict.
 - A packet from anyone but the work owner: also ask the owner whether a round is in flight before you merge, since green CI cannot tell "finished" from "between pushes".
-- A self-verdict packet begins `SELF-VERDICT - needs clearance or an independent reader`. Hold it until Sami approves that PR by name, or an independent reviewer posts a verdict on the PR that names the head.
+- A self-verdict packet begins `SELF-VERDICT - needs clearance or an independent reader`. Hold it until Sami approves that PR by name, or an independent reviewer posts a verdict on the PR.
 - For each head, record the registration facts, its gate session and each fact steps 3 to 5 check, each with its read time and source link, plus the disposition and who acts next.
 - GitHub is the live truth, not your record. Re-read held PRs there at each wake before you write "unchanged".
 - Start CI waits as background jobs (for example an async `gh pr checks N --watch --interval 120`) and keep working.
@@ -47,16 +47,16 @@ Before you declare READY or merge, read [review evidence](references/review-evid
 
 - The owner dispositions findings and the independent reviewer states that nothing blocking remains. You check the enumeration and the dispositions, not code or severity. On disagreement, return the exact list of undispositioned findings.
 
-## 4. Bind evidence to the head
+## 4. Keep evidence across head moves
 
-- Take each reviewed SHA from the review body. When the head moved, read [head changes](references/head-changes.md) before you keep any evidence.
-- Prove ancestry before you treat a change as an appended delta. After an amend or rebase, keep the old review only when the reviewer posts a comment naming the new head, backed by the contribution comparison in head changes. Never read hunks yourself to call a change harmless.
+- An approving review stays valid for its PR across later pushes: ask no reviewer to confirm a new head, unless the base branch's rules dismiss stale approvals (`landing-a-pr`'s review-and-readiness reference, "Approvals across pushes").
+- Take each reviewed SHA from the review body. When the head moved, read [head changes](references/head-changes.md) before you keep any evidence. Never read hunks yourself to call a change harmless.
 
 ## 5. Check every gate
 
 - Run `pr-gate` on the PR with the head you check (its header gives the arguments) for GitHub's side of the gates, and read its reasons, not only its exit code.
 - CI, mergeability, holds, the base, the file and commit scope and the Dispatch key at the head: check each as [merge mechanics](references/merge-mechanics.md) lists them.
-- Review: an independent review artifact on the PR names the head, with every blocking finding closed and every other one dispositioned. Your approval is not one.
+- Review: an independent review artifact on the PR approves it, with every blocking finding closed and every other one dispositioned. Your approval is not one.
 - Runtime code, CI configuration, scripts, Dockerfiles and infrastructure: after the ordinary review rounds, the owner (under `sdd`, the task's lead) runs `ce-simplify-code` once, then the thermonuclear pair (`thermonuclear-deep-review` and `thermonuclear-code-quality`) once at the final code head. Never waived. Order and exceptions: [review evidence](references/review-evidence.md).
 - Acceptance: every change to what runs needs its changed end-to-end scenarios run at the intended head before merge. A `.md` or `.yaml` suffix does not make an operative change prose-only: the scenario runs through the program that reads that file. Prose that changes nothing that runs needs no scenario and no oracle. Read [acceptance](references/acceptance.md) before you check that evidence.
 

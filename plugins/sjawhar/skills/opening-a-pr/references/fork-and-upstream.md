@@ -13,7 +13,7 @@
 - Walk `pr-preflight` before `gh pr create`, and follow the project's AGENTS.md or contributing guide.
 - An open upstream PR is the session's own under `maintaining-fork-pr`: reviews, body updates, rebases, the close decision. Answer maintainer comments yourself; hold one for Sami only when it asks for a decision only he can make.
 - Before you open an upstream PR, push to one, or post on one (code, body, comment or reply), it passes this gate, because a weak PR burdens the maintainers and leaves us maintaining code we cannot upstream:
-  1. Reviewers, every verdict naming the final commit: `ce-simplify-code` first for a runtime change, then `reviewer`, `thermonuclear-deep-review` and `thermonuclear-code-quality`. For a post with no new commit, they review the draft text against the diff at the PR head. On an open PR, the review round of `maintaining-fork-pr` serves for both.
+  1. Reviewers: `ce-simplify-code` first for a runtime change, then `reviewer`, `thermonuclear-deep-review` and `thermonuclear-code-quality`. Their approval stays valid at the PR's later commits; an open finding blocks until fixed. For a post with no new commit, they review the draft text against the diff at the PR head. On an open PR, the review round of `maintaining-fork-pr` serves for both.
   2. `pr-preflight` for a new PR; the rest of `maintaining-fork-pr` for an open one.
   3. The project's conventions: its contributing guide, and the size and form of its recently merged PRs.
   4. The feedback its maintainers would predictably give: read every maintainer comment on our PRs to that project, and make the change answer it before they ask.

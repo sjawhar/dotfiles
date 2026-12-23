@@ -77,9 +77,28 @@ elif endpoint == 'graphql':
 elif 'check-runs' in endpoint:
     print(json.dumps(dict(t=1, name='CI', status='completed', conclusion='success', started_at='2026-01-01')))
 elif endpoint.endswith('/comments') and 'select((.user.login' in query and '|{t:' in query:
-    print(json.dumps(dict(b='VERDICT: APPROVE at ' + f['meta']['head'], t='2026-01-01T00:00:00Z', u='independent-reviewer', k='C')))
+    print(json.dumps(dict(b=f['verdict'], t='2026-01-01T00:00:00Z', u='independent-reviewer', k='C')))
 elif endpoint.endswith('/comments') and 'select((.user.login' in query:
-    print('verdict artifact names the fixture head')
+    if f['meta']['head'][:7] in f['verdict']:
+        print('verdict artifact names the fixture head')
+elif '/rules/branches/' in endpoint:
+    if f['rules']['ruleset'] is None:
+        sys.exit(1)
+    for value in f['rules']['ruleset']:
+        print(value)
+elif endpoint.endswith('/protection'):
+    if f['rules']['classic_detail'] is None:
+        sys.exit(1)
+    print(f['rules']['classic_detail'])
+elif endpoint == 'repos/example/project/branches/main':
+    if f['rules']['classic'] is None:
+        sys.exit(1)
+    print(f['rules']['classic'])
+elif endpoint.startswith('repos/example/project/compare/main...'):
+    rows = f['compare'].get(endpoint.rsplit('...', 1)[1])
+    if rows is None:
+        sys.exit(1)
+    print('\\n'.join(rows))
 elif endpoint.endswith(('/commits', '/reviews', '/comments', '/status')):
     pass
 else:
@@ -92,12 +111,15 @@ else:
     def git(cls, *args):
         return subprocess.check_output(['git', *args], cwd=cls.repo, env=cls.env, text=True).strip()
 
-    def run_gate(self, *, head=None, count=3001, partial=None, merge_base=None, cwd=None, changes=None):
+    def run_gate(self, *, head=None, count=3001, partial=None, merge_base=None, cwd=None, changes=None, verdict=None,
+                 rules=None, compare=None):
         head = head or self.head
         f = dict(meta=dict(head=head, base='main', baseSha=self.base_tip, files=count, state='open', draft=False,
                            add=3001, title='fixture'),
                  partial=self.partial if partial is None else partial, merge_base=merge_base or self.base,
-                 changes=changes or {})
+                 changes=changes or {}, verdict=verdict or f'VERDICT: APPROVE at {head}',
+                 rules=dict(dict(ruleset=['false'], classic='false', classic_detail=None), **(rules or {})),
+                 compare=compare or {})
         f['meta']['del'] = 0
         env = dict(self.env, PATH=f'{self.bin}:{self.env["PATH"]}')
         payload = self.root / 'fixture.json'
@@ -176,3 +198,61 @@ else:
         rc, out = self.run_gate(changes={'3': {'head': self.held}})
         self.assertEqual(rc, 1, out)
         self.assertIn('PR changed during', out)
+
+    def own_diff(self, *, changed):
+        rows = [f'{row["filename"]}\t1\t0\t"+x"' for row in self.partial] + ['last\t1\t0\t"+end"']
+        if changed:
+            rows[-1] = 'last\t1\t0\t"+changed"'
+        return rows
+
+    def run_older_verdict(self, verdict_word='APPROVE', *, changed=True, **rules):
+        return self.run_gate(verdict=f'VERDICT: {verdict_word} at {self.held}', rules=rules,
+                             compare={self.held: self.own_diff(changed=changed), self.head: self.own_diff(changed=False)})
+
+    def test_approval_at_an_older_head_counts_where_the_base_keeps_approvals(self):
+        rc, out = self.run_older_verdict()
+        self.assertEqual(rc, 0, out)
+        self.assertIn('stale=no', out)
+        self.assertIn(f'newest verdict names {self.held[:8]}, not {self.head[:8]}: it still counts', out)
+        self.assertNotIn('PR-own diff', out)
+
+    def test_readable_classic_protection_that_keeps_approvals_counts_an_older_approval(self):
+        rc, out = self.run_older_verdict(ruleset=[], classic='true', classic_detail='false')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('stale=no', out)
+
+    def test_rejection_at_an_older_head_still_blocks_where_the_base_keeps_approvals(self):
+        rc, out = self.run_older_verdict('REQUEST_CHANGES')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('stale=no', out)
+        self.assertIn('LATEST verdict is a CHANGE REQUEST', out)
+
+    def test_ruleset_that_dismisses_stale_reviews_needs_a_verdict_that_covers_the_head(self):
+        rc, out = self.run_older_verdict(ruleset=['false', 'true'])
+        self.assertEqual(rc, 1, out)
+        self.assertIn('stale=yes (a ruleset on main', out)
+        self.assertIn('PR-own diff CHANGED', out)
+        self.assertIn('no verdict artifact names', out)
+
+    def test_ruleset_that_dismisses_stale_reviews_carries_an_identical_diff(self):
+        rc, out = self.run_older_verdict(changed=False, ruleset=['true'])
+        self.assertEqual(rc, 0, out)
+        self.assertIn('stale=yes', out)
+        self.assertIn('PR-own diff IDENTICAL', out)
+
+    def test_classic_protection_that_dismisses_stale_reviews_needs_a_verdict_that_covers_the_head(self):
+        rc, out = self.run_older_verdict(ruleset=[], classic='true', classic_detail='true')
+        self.assertEqual(rc, 1, out)
+        self.assertIn('stale=yes (classic protection on main', out)
+        self.assertIn('no verdict artifact names', out)
+
+    def test_unreadable_rules_check_as_stale_and_say_which_read_failed(self):
+        for rules, why in ((dict(ruleset=None), 'could not read the rulesets on main'),
+                           (dict(ruleset=[], classic=None), 'could not read whether main has classic protection'),
+                           (dict(ruleset=[], classic='true', classic_detail=None), 'review settings are unreadable')):
+            with self.subTest(rules=rules):
+                rc, out = self.run_older_verdict(**rules)
+                self.assertEqual(rc, 1, out)
+                self.assertIn('stale=unknown (', out)
+                self.assertIn(why, out)
+                self.assertIn('no verdict artifact names', out)

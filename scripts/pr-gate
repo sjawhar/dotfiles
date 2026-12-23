@@ -8,11 +8,13 @@
 #   - the aggregate check when the repo publishes one (a check named *-result), else every check
 #   - mergeability, draft state, base, the PR's OWN file counts (not a cited upstream diff)
 #   - Legion handoff files: any path under .legion/ the PR adds, modifies or keeps (deleting them is fine)
-#   - every review body and issue comment that names the head (verdict artifacts AT HEAD), the
-#     verdict-bearing reviews by identity, and whether the PR's own diff changed since the newest one
+#   - the base branch's rule on stale approvals (its rulesets and classic protection), every review body and issue
+#     comment that names the head (verdict artifacts AT HEAD), the verdict-bearing reviews by identity, and, where that
+#     rule makes an approval stale on a push, whether the PR's own diff changed since the newest one
 #   - the Omp-Session trailers on the commits (who owns it)
 # Exit 0 = every hard gate reads green (head matches, no .legion/ file left, aggregate success, 0 non-minor
-# unresolved, MERGEABLE, and a verdict-bearing artifact whose newest instance covers the head). Exit 1 otherwise.
+# unresolved, MERGEABLE, and a verdict-bearing artifact whose latest verdict is not a rejection and, where the base's
+# rules make an approval stale on a push, whose newest instance covers the head). Exit 1 otherwise.
 # It never approves or merges.
 set -euo pipefail
 unset GH_TOKEN GH_CONFIG_DIR GH_REPO 2>/dev/null || true
@@ -195,6 +197,28 @@ if [ -n "$prev" ]; then
     fail=1
   fi
 fi
+# Whether a push makes an approval stale is the base branch's rule, read here from GitHub. GitHub dismisses an approval on
+# a push only where a ruleset's pull_request rule sets dismiss_stale_reviews_on_push or require_last_push_approval, or
+# classic protection sets dismiss_stale_reviews or require_last_push_approval. stale=no: neither does, so the newest
+# verdict counts at every later head, and a rejection still blocks until a later approval supersedes it. stale=yes: a
+# verdict must name the head, or carry to it with the PR's own diff unchanged. stale=unknown: a read failed (classic
+# protection's settings need admin), so the gate checks as for yes and names the read that failed.
+basebr=$(jq -r .base <<<"$pr"); benc=$(jq -rn --arg b "$basebr" '$b|@uri')
+stale=no; stale_why="no ruleset or classic protection on $basebr dismisses an approval on a push"
+if ! sr=$(api "repos/$repo/rules/branches/$benc" --paginate --jq '.[]|select(.type=="pull_request")|.parameters|(.dismiss_stale_reviews_on_push or .require_last_push_approval)' 2>/dev/null); then
+  stale=unknown; stale_why="could not read the rulesets on $basebr"
+elif grep -qx true <<<"$sr"; then
+  stale=yes; stale_why="a ruleset on $basebr sets dismiss_stale_reviews_on_push or require_last_push_approval"
+elif ! ce=$(api "repos/$repo/branches/$benc" --jq '.protection.enabled' 2>/dev/null) || { [ "$ce" != true ] && [ "$ce" != false ]; }; then
+  stale=unknown; stale_why="could not read whether $basebr has classic protection"
+elif [ "$ce" = true ]; then
+  if ! cs=$(api "repos/$repo/branches/$benc/protection" --jq '.required_pull_request_reviews // {} | ((.dismiss_stale_reviews // false) or (.require_last_push_approval // false))' 2>/dev/null); then
+    stale=unknown; stale_why="$basebr has classic protection and its review settings are unreadable (reading them needs admin)"
+  elif [ "$cs" = true ]; then
+    stale=yes; stale_why="classic protection on $basebr sets dismiss_stale_reviews or require_last_push_approval"
+  fi
+fi
+echo "approval after a push: stale=$stale ($stale_why)"
 # A GitHub-native review (state APPROVED / CHANGES_REQUESTED, often an empty body - Sami's own approve on #20200)
 # is bound to its commit_id; fold it in as "<state> at <commit_id>" so it names its head and carries grammar. A bot
 # review names its head in the BODY, which is read first and wins (the queue's body-not-commit_id rule, 2026-09-25).
@@ -208,7 +232,7 @@ rv=$(api "repos/$repo/pulls/$n/reviews" --paginate --jq "$RS"".[]|select(notqueu
 cm=$(api "repos/$repo/issues/$n/comments" --paginate --jq ".[]|select(.body|test(\"$h7\"))|select((.user.login|test(\"github-actions\")|not) or (.body|test(\"^Reviewed \`?[0-9a-f]{7,40}\`? \\\\(\`?[0-9a-f]{40}\`?\\\\): \\\\**clean, no findings\")))|\"  C \\(.id) \\(.created_at[5:16]) \\(.user.login) :: \\(.body|gsub(\"\\n\";\" \")|.[0:120])\"")
 printf '%s\n%s\n' "$rv" "$cm" | sed '/^$/d'
 nohead=0; carry=0
-[ -z "$rv$cm" ] && { echo "  (none names this head - it needs one, or an IDENTICAL carry below)"; nohead=1; }
+[ -z "$rv$cm" ] && { if [ "$stale" = no ]; then echo "  (none)"; else echo "  (none names this head - it needs one, or an IDENTICAL carry below)"; fi; nohead=1; }
 # Verdict-bearing artifacts by identity (newest first) on BOTH surfaces - review bodies AND issue comments
 # (self-gating lanes post their halves as comments; a reviews-only read took a superseded review for the
 # newest verdict on #19789, 2026-09-25) - and whether the PR's OWN diff (against its base, per-file patch
@@ -235,7 +259,7 @@ printf '%s\n' "${vr:-  (none)}"
 # "please re-verdict at <head>" names the head, an older verdict carries the grammar, and together they read GREEN
 # with no verdict at the head (agent-c#20214 and a second lane, 2026-09-26). No such artifact -> needs an IDENTICAL carry.
 vh=$(cat "$w0/r.jsonl" "$w0/c.jsonl" | jq -s -r --arg h "$h7" "$VS"'[.[]|select(.b|vs|test("(?i:verdict:|(approved?|accept(ed)?|merge|request[_ ]changes) +at +(head +)?\\**`?[0-9a-f]{7,40}\\b|do not merge)|APPROVE\\b|APPROVED\\b|REQUEST_CHANGES\\b|REQUEST CHANGES\\b|LGTM\\b|(?i)^[ \\t]*\\**(merge|approve|accept(ed)?)(-with-nits)?\\**:? +(at +)?[0-9a-f]{7,40}|^Reviewed `?[0-9a-f]{7,40}`? \\(`?[0-9a-f]{40}`?\\): \\**clean, no findings"))|select(.b|test($h))]|length')
-if [ -n "$vr" ] && [ "$nohead" = 0 ] && [ "${vh:-0}" = 0 ]; then echo "  (artifacts name $h8 and others carry verdict grammar, but none does both - a request or note naming the head is not a verdict)"; nohead=1; fi
+if [ "$stale" != no ] && [ -n "$vr" ] && [ "$nohead" = 0 ] && [ "${vh:-0}" = 0 ]; then echo "  (artifacts name $h8 and others carry verdict grammar, but none does both - a request or note naming the head is not a verdict)"; nohead=1; fi
 # A verdict-bearing artifact is REQUIRED for green (#20167). Distinguish two empties: nothing names the
 # head at all (truly no verdict) vs an artifact NAMES the head but the grammar missed it (a real verdict
 # the matcher cannot parse, #20076) - the latter must be READ, never silently blocked-as-absent or greened.
@@ -314,10 +338,12 @@ SU='def vsha($pos; $neg): cihead // (norefs | gsub("[0-9a-f]{41,}";" ") | . as $
 last=$(cat "$w0/r.jsonl" "$w0/c.jsonl" | jq -s -r --arg neg "$NEG" --arg pos "$POS" "$VS$RF$CR$PL$SU"'[.[]|select(.b|vs|test("(?i:verdict:|(approved?|accept(ed)?|merge|request[_ ]changes) +at +(head +)?\\**`?[0-9a-f]{7,40}\\b|do not merge)|APPROVE\\b|APPROVED\\b|REQUEST_CHANGES\\b|REQUEST CHANGES\\b|LGTM\\b|(?i)^[ \\t]*\\**(merge|approve|accept(ed)?)(-with-nits)?\\**:? +(at +)?[0-9a-f]{7,40}|^Reviewed `?[0-9a-f]{7,40}`? \\(`?[0-9a-f]{40}`?\\): \\**clean, no findings"))]|sort_by(.t)|last|(.b // "")|vs|vsha($pos;$neg)')
 gate=$(cat "$w0/r.jsonl" "$w0/c.jsonl" | jq -s -r --arg neg "$NEG" --arg pos "$POS" "$VS$RF$CR$PL$SU"'gate($pos;$neg)|"\(.negt)\t\(.post)"')
 negt=${gate%%$'\t'*}; post=${gate#*$'\t'}
-if [ -n "$negt" ] && { [ -z "$post" ] || [[ "$negt" > "$post" ]]; }; then echo "  !! LATEST verdict is a CHANGE REQUEST / REJECTION (${negt:0:16}), not superseded by a later clean APPROVE - needs a superseding APPROVE/MERGE at the head, or an explicit documented override (#20188)"; fail=1; fi
+if [ -n "$negt" ] && { [ -z "$post" ] || [[ "$negt" > "$post" ]]; }; then echo "  !! LATEST verdict is a CHANGE REQUEST / REJECTION (${negt:0:16}), not superseded by a later clean APPROVE - needs a superseding APPROVE/MERGE, or an explicit documented override (#20188)"; fail=1; fi
 if [ -n "$vr" ] && [ -z "$negt" ] && [ -z "$post" ]; then echo "  !! verdict grammar found but its polarity is in NEITHER set (not APPROVE/MERGE/LGTM/clean, not a rejection) - READ it; PASS alone is a review half or a tester run, not a merge authorization (#20200, #20291)"; fail=1; fi
 rm -rf "$w0"
-if [ -n "$last" ] && [[ "$head" != "$last"* ]]; then
+if [ "$stale" = no ]; then
+  if [ -n "$last" ] && [[ "$head" != "$last"* ]]; then echo "newest verdict names ${last:0:8}, not $h8: it still counts at $h8 ($stale_why)"; fi
+elif [ -n "$last" ] && [[ "$head" != "$last"* ]]; then
   base=$(jq -r .base <<<"$pr"); w=$(mktemp -d)
   # A compare that fails (a 404 on a sha that is not a commit) prints GitHub's error body on stdout, and that JSON read as a
   # CHANGED file (agent-infra#3861, 2026-11-21). A failed call empties its file, so it reads as no read, below.
@@ -336,9 +362,9 @@ if [ -n "$last" ] && [[ "$head" != "$last"* ]]; then
   elif cmp -s "$w/last.tsv" "$w/head.tsv"; then echo "PR-own diff IDENTICAL between newest verdict sha ${last:0:8} and head - a confirmation, not a round"; carry=1; else echo "!! PR-own diff CHANGED since newest verdict sha ${last:0:8}: $(diff "$w/last.tsv" "$w/head.tsv" | awk -F'\t' '/^[<>] /{sub(/^[<>] /,"",$1); print $1}' | sort -u | tr '\n' ' ' | cut -c1-200) -> that verdict does not cover the head"; fail=1; fi
   rm -rf "$w"
 fi
-# A head no artifact names is covered only by an IDENTICAL carry from the newest verdict (the queue's
-# carry decision, 2026-09-25); requiring both made a valid carry read NOT GREEN and forced a confirmation review.
-if [ "$nohead" = 1 ] && [ "$carry" != 1 ]; then echo "  !! no verdict artifact names $h8 and no IDENTICAL carry covers it"; fail=1; fi
+# Where the base's rules make an approval stale on a push, a head no verdict names is covered only by an IDENTICAL carry
+# from the newest verdict.
+if [ "$stale" != no ] && [ "$nohead" = 1 ] && [ "$carry" != 1 ]; then echo "  !! no verdict artifact names $h8 and no IDENTICAL carry covers it (stale=$stale: $stale_why)"; fail=1; fi
 echo "owner trailers: $(api "repos/$repo/pulls/$n/commits" --paginate --jq '[.[]|.commit.message|capture("Omp-Session: (?<s>[0-9a-f-]+)")|.s]|unique|join(",")')"
 echo "e2e line: (not readable from GitHub - state surface, run/log id, head it ran at, what was observed, negative controls; the queue's oracle red-teams it)"
 if [ "$fail" -eq 0 ]; then pr_unchanged || fail=1; fi

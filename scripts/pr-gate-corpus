@@ -145,7 +145,8 @@ tp neg  "$(app "$NEW" '["2"]' "$PA" APPROVED)"
 tp none "$(app "$NEW" '[]' "$PA")"
 tp none "$(app "$NEW" '["2"]' "$PN")"
 # tv <expected> <head> <json array of {t,u,b}>   expected = the polarity outcome (as ts) and whether the newest verdict's sha
-# (pr-gate's `last`) covers the head; at not-at-head the gate falls to its PR-own diff carry check
+# (pr-gate's `last`) covers the head; at not-at-head, where the base's rules make an approval stale on a push, the gate falls
+# to its PR-own diff carry check
 tv() { local exp="$1" hd="$2" arts="$3"; n=$((n+1)); got=$(jq -n -r --argjson a "$arts" --arg h "$hd" --arg gr "$GR" --arg pos "$POS" --arg neg "$NEG" "$VS$RF$CR$PL$SU"'($a|gate($pos;$neg)|if .negt!="" and (.post=="" or .negt>.post) then "blocked" elif .negt=="" and .post=="" then "neutral" else "green" end) + " " + ([$a[]|select(.b|vs|test($gr))]|sort_by(.t)|last|(.b // "")|vs|vsha($pos;$neg)|. as $s|if $s == "" then "no-sha" elif ($h|startswith($s)) then "at-head" else "not-at-head" end)')
   if [ "$got" = "$exp" ]; then echo "PASS tv=$got :: $(jq -r '[.[]|"\(.t[11:16]) \(.b|scan("ci-review-head ([0-9a-f]{8})")[0]) \(.b|scan("review state ([A-Z_]+)")[0] // "-")"]|join(" | ")' <<<"$arts")"; else echo "FAIL tv got [$got] want [$exp] :: $(jq -c '[.[]|.b[-90:]]' <<<"$arts")"; fail=1; fi; }
 # appseq <body>...: the App's reviews at 01:24, 01:28 and 01:51, as on #4625

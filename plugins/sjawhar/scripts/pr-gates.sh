@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Report which merge gates each PR has at its CURRENT head, so a missing gate is
-# found before a packet rather than by the merge queue.
+# Report which merge gates each PR has, so a missing gate is found before a
+# packet rather than by the merge queue.
 #
 # The six gates (see plugins/sjawhar/skills/running-the-merge-queue/SKILL.md, "Check every gate"):
 #   1 reviewer  2 thermonuclear-deep-review  3 thermonuclear-code-quality
 #   4 acceptance (tester)  5 simplify record  6 queue's own gate (not ours)
 #
 # Each gate posts a PR comment whose FIRST LINE is its verdict and the head it
-# judged. A comment counts only when that line names the current head, because
-# a verdict at an older head says nothing about the code that would merge.
+# judged. A review verdict and a simplify record count at any head of the PR:
+# an approval stays valid across later pushes. Where the base branch's rules
+# dismiss stale approvals, pr-gate checks the verdict against the head. An
+# acceptance result counts only when its line names the current head, because
+# tests run at the commit that merges.
 #
 # Reviewer, deep review and code quality all write "Verdict: <word> at <sha>",
 # and nothing in a comment reliably says which of them posted it: some name
@@ -18,13 +21,13 @@
 #
 # Columns:
 #   VERDICTS  n/3, where n is the number of green verdict lines (MERGE, APPROVE,
-#             clean, DOES NOT BLOCK) at the head that come after the last red
-#             verdict line (CHANGES, FAIL, BLOCKS, REJECT) at the head, by
-#             comment time. A red line voids every green line before it, since
-#             any of them may be the same gate's: a gate that posts MERGE and
-#             then CHANGES at the same head is not counted.
+#             clean, DOES NOT BLOCK) that come after the last red verdict line
+#             (CHANGES, FAIL, BLOCKS, REJECT), by comment time. A red line
+#             voids every green line before it, since any of them may be the
+#             same gate's: a gate that posts MERGE and then CHANGES is not
+#             counted.
 #             A red line is WITHDRAWN, and voids nothing, when a later green
-#             line at the head links its comment (`#issuecomment-<id>`) on the
+#             line links its comment (`#issuecomment-<id>`) on the
 #             first non-empty line after the verdict line, where a gate says
 #             what it re-judges: "Updates the reviewer verdict at df5fe814
 #             (...#issuecomment-7595061464)" (lattice#117), "This supersedes my
@@ -35,20 +38,20 @@
 #             that link (a body-only round) voids the other gates' earlier
 #             greens too, so n reads low; the tail prints the verdicts in time
 #             order. n counts lines, not gates: one gate posting three greens
-#             reads 3/3, a gate whose MERGE, CHANGES and withdrawing MERGE are
-#             all at one head counts twice, and n above 3 means some gate
+#             reads 3/3, a gate whose MERGE, CHANGES and withdrawing MERGE all
+#             stand counts twice, and n above 3 means some gate
 #             posted twice. Other verdict words count neither way.
 #   ACPT      the LATEST "Acceptance: PASS|FAIL at <sha>" at the head: `yes`
 #             for PASS, `FAIL` for FAIL, `NO` for none.
-#   SIMP      `yes` when a "Simplify record at <sha>" names the head.
-#   MISSING   `reviews` when n < 3, `CHANGES(r)` for r red verdict lines at the
-#             head that no green withdrew, `acceptance` when ACPT is not `yes`,
+#   SIMP      `yes` when a "Simplify record at <sha>" is on the PR.
+#   MISSING   `reviews` when n < 3, `CHANGES(r)` for r red verdict lines that
+#             no green withdrew, `acceptance` when ACPT is not `yes`,
 #             `simplify`.
 #
 # A rejection in a review BODY is invisible here: this script reads issue
 # comments only. ~/.dotfiles/scripts/pr-gate answers a different question, and
 # the two are complementary rather than duplicates:
-#   * this script: WHICH of the SDD gates have judged the current head.
+#   * this script: WHICH of the SDD gates have judged the PR.
 #   * pr-gate: is the LATEST verdict green across both surfaces, and are the
 #     review threads resolved. It reads review bodies as well as issue comments,
 #     knows more verdict spellings (HOLD, BLOCK, ACCEPT, MERGE-WITH-NITS and
@@ -79,7 +82,7 @@ fi
 printf '%-7s %-9s %-14s %-8s %-4s %-4s  %s\n' \
   PR HEAD MERGEABLE VERDICTS ACPT SIMP MISSING
 
-# PRs with red verdicts at the head; the tail prints their command.
+# PRs with red verdicts; the tail prints their command.
 red_prs=""
 
 for n in "${prs[@]}"; do
@@ -99,11 +102,12 @@ for n in "${prs[@]}"; do
     printf '%-7s %-9s %-14s %s\n' "#$n" "$short" "$mergeable" "(comments unreadable)"; continue; }
   lines=$(sort -s -t $'\t' -k1,1 -k2,2n <<<"$lines")
 
-  # The head is matched by PREFIX: any hex run of 7 to 40 characters on the
-  # first line counts when the head starts with it, since verdict lines name the
-  # short head ("Verdict: MERGE at b9891193"). A verdict naming an ANCESTOR of
-  # the head reads as absent, which is correct. A bold line (`**Verdict: ...`)
-  # is admitted, since reviewers emit both.
+  # An acceptance line counts only at the head, matched by PREFIX: any hex run
+  # of 7 to 40 characters on the first line counts when the head starts with it,
+  # since result lines name the short head ("Acceptance: PASS at b9891193"). A
+  # result naming an ANCESTOR of the head reads as absent. Verdict and simplify
+  # lines count at any head. A bold line (`**Verdict: ...`) is admitted, since
+  # reviewers emit both.
   read -r green red acpt simp < <(awk -F '\t' -v head="$head" '
     function at_head(s,    tok) {
       while (match(s, /[0-9a-f]{7,40}/)) {
@@ -114,7 +118,7 @@ for n in "${prs[@]}"; do
       return 0
     }
     BEGIN { acpt = simp = "NO" }
-    !at_head($3) { next }
+    $3 ~ /^\**Acceptance:/ && !at_head($3) { next }
     $3 ~ /^\**Verdict:\**[[:space:]]*(MERGE|APPROVE|clean|DOES NOT BLOCK)/ {
       kind[++k] = "G"
       # Each comment this green links on its second line is withdrawn by it.
@@ -152,15 +156,13 @@ done
 
 # A red that no green withdrew may still be superseded by the same gate's later
 # green that did not link it, and the greens it voided may be other gates'.
-# Print the command that settles it: every comment at the head in time order,
+# Print the command that settles it: every verdict comment in time order,
 # with its first two non-empty lines, where a gate that names itself does so.
 if [ -n "$red_prs" ]; then
   echo
-  echo "CHANGES(r): read the verdicts at the head in time order to see whose each one is:"
+  echo "CHANGES(r): read the verdicts in time order to see whose each one is:"
   for n in $red_prs; do
-    head=$(gh pr view "$n" -R "$repo" --json headRefOid --jq .headRefOid 2>/dev/null || true)
-    [ -n "$head" ] || continue
     printf '  gh api repos/%s/issues/%s/comments --paginate --jq %s\n' \
-      "$repo" "$n" "'.[] | select(.body | split(\"\\n\")[0] | test(\"${head:0:8}\")) | \"\\(.created_at) \\(.id) \\(.body | split(\"\\n\") | map(select(test(\"\\\\S\")))[0:2] | join(\" | \") | .[0:160])\"'"
+      "$repo" "$n" "'.[] | select(.body | split(\"\\n\")[0] | test(\"Verdict:\")) | \"\\(.created_at) \\(.id) \\(.body | split(\"\\n\") | map(select(test(\"\\\\S\")))[0:2] | join(\" | \") | .[0:160])\"'"
   done
 fi

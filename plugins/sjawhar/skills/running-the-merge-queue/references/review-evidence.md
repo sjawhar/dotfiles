@@ -13,12 +13,12 @@ Read before you verify READY, and again when a new review artifact appears.
 
 ## Bind each artifact
 
-- Bind each artifact to its subject, reviewed SHA, author and finding scope. An unrelated green artifact never cancels another's open finding, in either direction. A narrow delta review does not clear the whole PR.
-- Take the reviewed SHA from the review body, not `commit_id`, which can name the head at posting time. The body SHA is still a claim to check. If it is missing or contradictory, ask; never substitute metadata.
+- Bind each artifact to its subject, author and finding scope. An unrelated green artifact never cancels another's open finding, in either direction. A narrow delta review does not clear the whole PR.
+- Record the reviewed SHA the review body names, not `commit_id`, which can name the head at posting time. An approval stays valid at the PR's later heads, so a missing SHA blocks nothing. Where the base branch's rules dismiss stale approvals (`landing-a-pr`'s review-and-readiness reference, "Approvals across pushes"), the body SHA is a claim to check: if it is missing or contradictory, ask, and never substitute metadata.
 - Record its URL, author and seat (with any substitution disclosure), body SHA and any metadata mismatch, and scope. Add each finding with its disposition and confirmation, and the later artifact that closes it.
 - "Findings: none" on a comment-only delta does not clear a gate review's open correctness finding. A gate ACCEPT cannot erase another reviewer's open finding. A later or more senior reviewer's verdict on a different subject does not close this finding.
 - An outdated artifact can still hold an open finding. Trace each earlier finding to its closure.
-- A head-naming verdict is a review or issue comment on the PR. A packet quote, an owner's claim or a private report is not enough.
+- A verdict is a review or issue comment on the PR. A packet quote, an owner's claim or a private report is not enough.
 - Do not call a finding harmless from a colored marker, or promote a non-blocking request into a new controller gate. A test-strengthening request can be a non-blocking follow-up; the owner and reviewer decide.
 - A resolved thread with no reply or destination can be a failed mutation: a batched GraphQL reply can fail while its resolution succeeds. Verify each one.
 - Before merging, find each claimed closure posted on the PR.
@@ -40,14 +40,12 @@ For runtime code, CI configuration, scripts, Dockerfiles and infrastructure, in 
 2. The owner (under `sdd`, the task's lead) runs `ce-simplify-code` once, with GPT reviewers, on the PR's own diff. If it changes code, that is the final code head: rerun CI and acceptance for the affected surface there.
 3. The owner runs the thermonuclear pair (`thermonuclear-deep-review` and `thermonuclear-code-quality`) once at the final code head. For `sdd`, the task's review at that head counts if it ran the pair. Both verdicts and dispositions go on the PR.
 
-Not per push, not after merge. The only exceptions, none of them a waiver for runtime code:
+Not per push, not after merge: a push after the pair (a base merge, a conflict resolution, a fix) keeps the verdict and the pair. The only exceptions, none of them a waiver for runtime code:
 
-- A round after the pair that the owner documents as prose-only, and whose diff between the two heads touches only comments and docs, keeps the verdict and the pair. Check that diff by [head changes](head-changes.md) section 3, not the owner's word.
 - A prose, comment or docstring-only PR: one reviewer, no simplify, no pair.
 - A test-only PR: one reviewer and no pair, if adversarial exercises show the assertions are non-vacuous in both directions and no gate was deleted or loosened.
-- A test-only delta on a paired PR keeps the pair, with reviewer confirmation of the new head.
 
-For `sdd` work the packet also names the head the task's reviewer approved and the architect accepted. The pair does not replace that review or the independent review.
+For `sdd` work the packet also links the task reviewer's approval and the architect's acceptance. The pair does not replace that review or the independent review.
 
 ## Independence and identity
 
