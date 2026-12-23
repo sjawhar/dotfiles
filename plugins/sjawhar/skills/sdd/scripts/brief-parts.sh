@@ -7,9 +7,9 @@
 # Legion keeps its role prompts in packages/daemon/internal/prompts/roles/ in one of two layouts:
 # - core/: core/common.md and core/<role>.md hold no daemon mechanics.
 # - whole role files: common.md and the text of <role>.md above "## Working with Legion".
-# This skill adds its own references/worker-mechanics.md in both layouts.
-# The layout is read from the listing of roles/ at that commit, so no part a layout lacks is
-# fetched. In either layout the whole brief, every part, then passes the marker filter Legion
+# The script appends Legion's mechanics/interactive.md in both layouts.
+# The split layout's common file is probed directly. Only HTTP 404 selects the older layout.
+# In either layout every part passes the marker filter Legion
 # applies to every part for a project at `review_on_github: approve`: a line marked `approve` is
 # kept without its marker, a line marked `comment` is left out.
 #
@@ -19,29 +19,34 @@
 # as common.md.
 #
 # Each failure stops with `role prompt unavailable: <why>` and exit 1, and prints no part: a
-# failed fetch, an empty body, a role file that does not hold "## Working with Legion" exactly
-# once with text above it, a review_on_github marker that names neither approve nor comment, or a
-# brief that still holds `<!--`.
+# failed fetch, an empty or blank body, mechanics with no text for approve, a role file without exactly
+# one "## Working with Legion" heading and text above it, a review_on_github marker that names
+# neither approve nor comment, or a brief that still holds `<!--`.
 set -euo pipefail
 
-repo=sjawhar/legion
+repo=cybermonklabs/legion
 roles=packages/daemon/internal/prompts/roles
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 
 die() {
   echo "role prompt unavailable: $*" >&2
   exit 1
 }
 
-# fetch_part URL prints the body at URL; a status other than 200 or an empty body stops.
+# A layout probe may return 44 on HTTP 404. Every other failed read stops.
 fetch_part() {
-  local out code
+  local out code body
   out=$(mktemp)
   code=$(curl -sS -o "$out" -w '%{http_code}' "$1") || { rm -f "$out"; die "$1 (curl: $code)"; }
+  if [ "$code" = 404 ] && [ "${2:-}" = layout-probe ]; then
+    rm -f "$out"
+    return 44
+  fi
   [ "$code" = 200 ] || { rm -f "$out"; die "$1 (HTTP $code)"; }
   [ -s "$out" ] || { rm -f "$out"; die "$1 (HTTP 200, empty body)"; }
-  cat "$out"
-  rm -f "$out"
+  body=$(cat "$out") || { rm -f "$out"; die "$1 (could not read response body)"; }
+  rm -f "$out" || die "$1 (could not remove response file)"
+  [[ $body =~ [^[:space:]] ]] || die "$1 (HTTP 200, blank body)"
+  printf '%s\n' "$body"
 }
 
 # cut_role prints the whole role file on stdin above its one "## Working with Legion".
@@ -108,8 +113,6 @@ else
     die "git ls-remote of $repo failed"
 fi
 [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "no full commit of $repo: '$sha'"
-listing=$(gh api "repos/$repo/contents/$roles?ref=$sha" --jq '.[].name') ||
-  die "the listing of $roles at $sha failed"
 raw=https://raw.githubusercontent.com/$repo/$sha/$roles
 
 # part ARG... appends the output of ARG... to parts; its failure stops the script.
@@ -120,17 +123,17 @@ part() {
 }
 
 parts=()
-if grep -qx core <<<"$listing"; then
-  part fetch_part "$raw/core/common.md"
+if common=$(fetch_part "$raw/core/common.md" layout-probe); then
+  parts+=("$common")
   if [ -n "$role" ]; then part fetch_part "$raw/core/$role.md"; fi
 else
+  [ "$?" -eq 44 ] || exit 1
   part fetch_part "$raw/common.md"
   if [ -n "$role" ]; then
     whole=$(fetch_part "$raw/$role.md")
     part cut_role <<<"$whole"
   fi
 fi
-part cat "$here/../references/worker-mechanics.md"
 # join prints parts separated by blank lines, ending with one newline.
 join() {
   local first=1 text
@@ -142,7 +145,10 @@ join() {
   printf '\n'
 }
 
-# Every part, the common one included, passes for_approve before anything is printed.
+# Finish every read and filter before printing any part of the brief.
 brief=$(join | for_approve)
+mechanics_url=$raw/mechanics/interactive.md
+mechanics=$(fetch_part "$mechanics_url" | for_approve)
+[[ $mechanics =~ [^[:space:]] ]] || die "$mechanics_url has no text for approve"
 echo "brief parts from $repo at $sha" >&2
-printf '%s\n' "$brief"
+printf '%s\n\n%s\n' "$brief" "$mechanics"
