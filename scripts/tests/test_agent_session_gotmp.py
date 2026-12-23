@@ -7,9 +7,8 @@ in <its AGENT_SESSION_SCRATCH>/gotmp, which session-scratch-reap removes with th
 The box-wide value every shell inherits counts as unset; any other value a caller set wins; GOCACHE
 stays shared.
 
-New sessions prefer a writable Go module cache on scratch. The tests point
-AGENT_SESSION_NVME_HOME and AGENT_SESSION_SCRATCH_HOME at temporary paths.
-The secrets wrapper is stubbed; the launched command prints the actual environment.
+Tests point AGENT_SESSION_NVME_HOME and AGENT_SESSION_SCRATCH_HOME at temporary paths, stub
+the filesystem statistics and secrets wrapper, and run the launcher to read its environment.
 """
 
 from __future__ import annotations
@@ -46,15 +45,28 @@ class AgentSessionGotmpTest(unittest.TestCase):
         self.nvme = self.root / "nvme" / USER
         self.nvme.mkdir(parents=True)
         self.scratch = self.root / "scratch"
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        executable(
+            bindir / "stat",
+            '[[ $# == 5 && $1 == -f && $2 == -c && $3 == "%a %S" && $4 == -- ]] || exit 2\n'
+            'case "$5" in\n'
+            '    "$AGENT_SESSION_SCRATCH_HOME") blocks=${TEST_SCRATCH_BLOCKS:-} ;;\n'
+            '    "$AGENT_SESSION_NVME_HOME") blocks=${TEST_NVME_BLOCKS:-} ;;\n'
+            '    *) exit 2 ;;\n'
+            'esac\n'
+            '[[ -n "$blocks" ]] || exit 1\n'
+            'printf "%s 4096\\n" "$blocks"',
+        )
         self.agent = self.root / "omp"
         executable(
             self.agent,
             'printf "%s\\n" "GOTMPDIR=${GOTMPDIR-}" "GOCACHE=${GOCACHE-}" '
             '"AGENT_SESSION_SCRATCH=${AGENT_SESSION_SCRATCH-}" "TMPDIR=${TMPDIR-}" '
-            '"GOMODCACHE=${GOMODCACHE-}"',
+            '"GOMODCACHE=${GOMODCACHE-}" "UV_CACHE_DIR=${UV_CACHE_DIR-}" "CARGO_HOME=${CARGO_HOME-}"',
         )
         self.base = {
-            "PATH": os.environ["PATH"],
+            "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
             "HOME": str(self.root),
             "USER": USER,
             "DOTFILES_DIR": str(dotfiles),
@@ -152,6 +164,58 @@ class AgentSessionGotmpTest(unittest.TestCase):
         )
         self.assertEqual(child["GOTMPDIR"], parent["GOTMPDIR"])
         self.assertEqual(child["AGENT_SESSION_SCRATCH"], parent["AGENT_SESSION_SCRATCH"])
+
+    def test_session_disk_choice_keeps_build_cache_shared(self) -> None:
+        gib_in_blocks = 2**30 // 4096
+        self.scratch.mkdir()
+        for case, scratch_blocks, nvme_blocks, expected in (
+            ("scratch-more", 1500 * gib_in_blocks, 1200 * gib_in_blocks, self.scratch),
+            ("nvme-more", 550 * gib_in_blocks, 1000 * gib_in_blocks + 1, self.nvme),
+            ("both-over-nvme-more", 1200 * gib_in_blocks, 1500 * gib_in_blocks, self.nvme),
+            ("both-under", 550 * gib_in_blocks, 900 * gib_in_blocks, self.scratch),
+            ("at-threshold", 550 * gib_in_blocks, 1000 * gib_in_blocks, self.scratch),
+            ("tie", 1200 * gib_in_blocks, 1200 * gib_in_blocks, self.scratch),
+            ("scratch-stat-failed", "", 1500 * gib_in_blocks, self.scratch),
+            ("nvme-stat-failed", 550 * gib_in_blocks, "", self.scratch),
+        ):
+            with self.subTest(case=case):
+                out = self.run_agent({
+                    "TEST_SCRATCH_BLOCKS": str(scratch_blocks),
+                    "TEST_NVME_BLOCKS": str(nvme_blocks),
+                })
+                temp = Path(out["TMPDIR"])
+                self.assertEqual(temp.parent, expected / "session-tmp")
+                self.assertEqual(out["AGENT_SESSION_SCRATCH"], str(temp))
+                self.assertEqual(out["GOTMPDIR"], str(temp / "gotmp"))
+                self.assertTrue((temp / "gotmp").is_dir())
+                self.assertEqual(out["GOCACHE"], str(self.scratch / "gocache"))
+                self.assertEqual(out["GOMODCACHE"], str(self.scratch / "gomodcache"))
+                self.assertEqual(out["UV_CACHE_DIR"], str(self.scratch / "cache" / "uv"))
+                self.assertEqual(out["CARGO_HOME"], str(self.nvme / "cargo"))
+
+    def test_without_scratch_session_temp_and_build_cache_stay_on_nvme(self) -> None:
+        out = self.run_agent()
+        temp = Path(out["TMPDIR"])
+        self.assertEqual(temp.parent, self.nvme / "session-tmp")
+        self.assertEqual(out["AGENT_SESSION_SCRATCH"], str(temp))
+        self.assertEqual(out["GOTMPDIR"], str(temp / "gotmp"))
+        self.assertEqual(out["GOCACHE"], str(self.nvme / "gocache"))
+
+    def test_nested_launch_keeps_its_parent_temp_after_disk_choice_changes(self) -> None:
+        self.scratch.mkdir()
+        parent = self.run_agent({
+            "TEST_SCRATCH_BLOCKS": str(1500 * 2**18),
+            "TEST_NVME_BLOCKS": str(500 * 2**18),
+        })
+        child = self.run_agent({
+            **parent,
+            "TEST_SCRATCH_BLOCKS": str(500 * 2**18),
+            "TEST_NVME_BLOCKS": str(1500 * 2**18),
+        })
+        self.assertEqual(child["TMPDIR"], parent["TMPDIR"])
+        self.assertEqual(child["AGENT_SESSION_SCRATCH"], parent["AGENT_SESSION_SCRATCH"])
+        self.assertEqual(child["GOTMPDIR"], parent["GOTMPDIR"])
+        self.assertEqual(child["GOCACHE"], str(self.scratch / "gocache"))
 
     def test_gocache_stays_shared(self) -> None:
         first, second = self.run_agent(), self.run_agent()
