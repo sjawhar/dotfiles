@@ -7,9 +7,9 @@ in <its AGENT_SESSION_SCRATCH>/gotmp, which session-scratch-reap removes with th
 The box-wide value every shell inherits counts as unset; any other value a caller set wins; GOCACHE
 stays shared.
 
-Technique: AGENT_SESSION_NVME_HOME points the script at a scratch tree, USER is a name with no
-/mnt/scratch/<user>, agent-secrets-session is a stub that execs its argv, and the agent prints its
-environment.
+The Go module cache and Cargo home prefer scratch when it exists. The tests point
+AGENT_SESSION_NVME_HOME and AGENT_SESSION_SCRATCH_HOME at temporary paths.
+The secrets wrapper is stubbed; the launched command prints the actual environment.
 """
 
 from __future__ import annotations
@@ -45,11 +45,13 @@ class AgentSessionGotmpTest(unittest.TestCase):
             shutil.copy(DOTFILES / "scripts" / "agent-spend-env.sh", dotfiles / "scripts" / "agent-spend-env.sh")
         self.nvme = self.root / "nvme" / USER
         self.nvme.mkdir(parents=True)
+        self.scratch = self.root / "scratch"
         self.agent = self.root / "omp"
         executable(
             self.agent,
             'printf "%s\\n" "GOTMPDIR=${GOTMPDIR-}" "GOCACHE=${GOCACHE-}" '
-            '"AGENT_SESSION_SCRATCH=${AGENT_SESSION_SCRATCH-}" "TMPDIR=${TMPDIR-}"',
+            '"AGENT_SESSION_SCRATCH=${AGENT_SESSION_SCRATCH-}" "TMPDIR=${TMPDIR-}" '
+            '"GOMODCACHE=${GOMODCACHE-}" "CARGO_HOME=${CARGO_HOME-}"',
         )
         self.base = {
             "PATH": os.environ["PATH"],
@@ -59,6 +61,7 @@ class AgentSessionGotmpTest(unittest.TestCase):
             "XDG_CONFIG_HOME": str(self.root / "config"),
             "XDG_CACHE_HOME": str(self.root / "cache"),
             "AGENT_SESSION_NVME_HOME": str(self.nvme),
+            "AGENT_SESSION_SCRATCH_HOME": str(self.scratch),
         }
 
     def run_agent(self, env: dict[str, str] | None = None) -> dict[str, str]:
@@ -71,6 +74,39 @@ class AgentSessionGotmpTest(unittest.TestCase):
             check=True,
         )
         return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+    def test_gomodcache_prefers_scratch_but_keeps_a_caller_override(self) -> None:
+        self.assertEqual(self.run_agent()["GOMODCACHE"], str(self.nvme / "gomodcache"))
+
+        self.scratch.mkdir()
+        custom = str(self.root / "custom-go-mod")
+        self.assertEqual(self.run_agent({"GOMODCACHE": custom})["GOMODCACHE"], custom)
+        self.assertEqual(self.run_agent()["GOMODCACHE"], str(self.scratch / "gomodcache"))
+
+    def test_cargo_home_prefers_scratch_and_links_user_binaries(self) -> None:
+        user_cargo = self.root / ".cargo"
+        user_bin = user_cargo / "bin"
+        user_bin.mkdir(parents=True)
+        self.assertEqual(self.run_agent()["CARGO_HOME"], str(self.nvme / "cargo"))
+        self.assertEqual((self.nvme / "cargo" / "bin").readlink(), user_bin)
+
+        self.scratch.mkdir()
+        custom = str(self.root / "custom-cargo")
+        self.assertEqual(self.run_agent({"CARGO_HOME": custom})["CARGO_HOME"], custom)
+        scratch_cargo = self.scratch / "cargo"
+        self.assertEqual(self.run_agent({"CARGO_HOME": str(user_cargo)})["CARGO_HOME"], str(scratch_cargo))
+        self.assertEqual(self.run_agent()["CARGO_HOME"], str(scratch_cargo))
+        self.assertEqual((scratch_cargo / "bin").readlink(), user_bin)
+
+    def test_gomodcache_replaces_the_inherited_nvme_default(self) -> None:
+        self.scratch.mkdir()
+        out = self.run_agent({"GOMODCACHE": str(self.nvme / "gomodcache")})
+        self.assertEqual(out["GOMODCACHE"], str(self.scratch / "gomodcache"))
+
+    def test_cargo_home_replaces_the_inherited_nvme_default(self) -> None:
+        self.scratch.mkdir()
+        out = self.run_agent({"CARGO_HOME": str(self.nvme / "cargo")})
+        self.assertEqual(out["CARGO_HOME"], str(self.scratch / "cargo"))
 
     def test_two_sessions_get_different_gotmpdirs_under_their_own_scratch(self) -> None:
         shared = str(self.nvme / "gotmp")

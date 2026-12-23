@@ -465,10 +465,10 @@ fi
 # Root holds every session's transcript, so a root that fills wedges the whole box, and on
 # 2026-10-27 it filled in 5h41m - not from one writer, but from thousands of tool runs writing
 # into root-resident scratch and caches (~/.cache/uv 4.4 GB, ~/.cargo 3.1 GB, ~/.cache/go-build,
-# /tmp). .bashrc sets the same cache variables for interactive shells; a session's tool shell is
-# not interactive, which is why they are set here, for the agent and everything it runs.
+# /tmp). .bashrc sets defaults for interactive shells; this launcher sets defaults for the
+# session and its tools, whose shells are not necessarily interactive.
 #
-# A caller's value always wins, and a machine without the directory keeps the home defaults (a
+# A caller's non-default value wins, and a machine without the directory keeps the home defaults (a
 # laptop). An agent box sets its own cache variables (session_env in scripts/agentbox), which win. It
 # has the directory only as the root-owned parent of a path it was given under it, so this block runs
 # there but every mkdir in it fails, and CARGO_HOME, TMPDIR and GOTMPDIR stay as the box had them.
@@ -478,14 +478,14 @@ fi
 # removes a directory no live process holds once the session is gone. A nested launch inherits the
 # session's directory rather than making one that outlives it.
 #
-# On sami-devbox TMPDIR, GOTMPDIR, the session's TMPDIR and the Go build and uv caches go to the
-# local-SSD scratch, /mnt/scratch/<user>, which devbox/gce-disks makes at every boot with the same
-# layout (dispatch://INFRA-993, "Software"); a machine without it keeps them on /mnt/nvme.
-# AGENT_SESSION_NVME_HOME replaces /mnt/nvme/<user> (the tests point it at a scratch tree).
+# TMPDIR, GOTMPDIR and the Go build and uv caches go to /mnt/scratch/<user> where it exists.
+# The Go module cache and Cargo home go there too: a machine stop wipes /mnt/scratch, and Go and
+# Cargo fetch their downloads again on demand. Without scratch, these paths stay on /mnt/nvme.
+# Tests use AGENT_SESSION_NVME_HOME and AGENT_SESSION_SCRATCH_HOME to point at temporary paths.
 nvme_home="${AGENT_SESSION_NVME_HOME:-/mnt/nvme/${USER:-$(id -un)}}"
-scratch_home="$nvme_home"
-if [[ -d "/mnt/scratch/${USER:-$(id -un)}" ]]; then
-    scratch_home="/mnt/scratch/${USER:-$(id -un)}"
+scratch_home="${AGENT_SESSION_SCRATCH_HOME:-/mnt/scratch/${USER:-$(id -un)}}"
+if [[ ! -d "$scratch_home" ]]; then
+    scratch_home="$nvme_home"
 fi
 if [[ -d "$nvme_home" ]]; then
     export UV_CACHE_DIR="${UV_CACHE_DIR:-$scratch_home/cache/uv}"
@@ -495,7 +495,10 @@ if [[ -d "$nvme_home" ]]; then
         export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
     fi
     export GOCACHE="${GOCACHE:-$scratch_home/gocache}"
-    export GOMODCACHE="${GOMODCACHE:-$nvme_home/gomodcache}"
+    # The default from .bashrc also counts as unset for a newly launched session.
+    if [[ -z "${GOMODCACHE:-}" || "$GOMODCACHE" == "$nvme_home/gomodcache" ]]; then
+        export GOMODCACHE="$scratch_home/gomodcache"
+    fi
     # Go writes its build tree to GOTMPDIR, and only falls back to TMPDIR when it is unset. The
     # session's own TMPDIR below already lands on the big disk, so this is what keeps a `go build`
     # off the root disk in a tool shell that sets a TMPDIR of its own (dispatch://INFRA-6). Each
@@ -504,14 +507,14 @@ if [[ -d "$nvme_home" ]]; then
     shared_gotmp="$scratch_home/gotmp"
     # cargo keeps its registry and git checkouts under CARGO_HOME and has no variable for those
     # alone, so the whole directory moves and bin/ links back to ~/.cargo/bin, which is on PATH
-    # and holds rustup's shims and every `cargo install` binary. Its own default, $HOME/.cargo,
-    # counts as unset: `mise env` exports exactly that value, so every session launched through
-    # shims/omp arrives here with it already set and no session would ever move.
-    if [[ "${CARGO_HOME:-$HOME/.cargo}" == "$HOME/.cargo" ]] && mkdir -p "$nvme_home/cargo" 2>/dev/null; then
-        if [[ -d "$HOME/.cargo/bin" && ! -e "$nvme_home/cargo/bin" ]]; then
-            ln -sfn "$HOME/.cargo/bin" "$nvme_home/cargo/bin" 2>/dev/null || true
+    # and holds rustup's shims and every `cargo install` binary. Treat the default set by mise
+    # ($HOME/.cargo) and an inherited NVMe default as unset.
+    if [[ "${CARGO_HOME:-$HOME/.cargo}" == "$HOME/.cargo" || "$CARGO_HOME" == "$nvme_home/cargo" ]] \
+        && mkdir -p "$scratch_home/cargo" 2>/dev/null; then
+        if [[ -d "$HOME/.cargo/bin" && ! -e "$scratch_home/cargo/bin" ]]; then
+            ln -sfn "$HOME/.cargo/bin" "$scratch_home/cargo/bin" 2>/dev/null || true
         fi
-        export CARGO_HOME="$nvme_home/cargo"
+        export CARGO_HOME="$scratch_home/cargo"
     fi
     # shellcheck disable=SC2174 # Only the session-tmp directory needs mode 0700.
     if [[ -n "${AGENT_SESSION_SCRATCH:-}" && -d "${AGENT_SESSION_SCRATCH:-}" ]]; then
