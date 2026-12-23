@@ -56,6 +56,9 @@ agentbox runs each agent session in its own disposable [Sysbox](https://github.c
 - Use the installed `~/.dotfiles/scripts/agentbox` with the machine's home. `agentbox new` refuses
   an alternate checkout with that home before starting a container, because boxes share the
   host's writable omp configuration. Use a separate home to test an alternate checkout.
+- The Omp shim in the pod image delegates to the installed host shim in new boxes. It cannot
+  regenerate the host's Omp settings from the image checkout. Boxes already running on an old
+  image need to be re-created to pick up this mount; `agentbox restart` does not replace mounts.
 
 This is part of Sami's dotfiles, not a stand-alone tool. It expects a host set up by this repository's
 `install.sh`. (`devbox/gce-host.sh` is for Sami's own Google Cloud devbox only: it needs its disks and must run

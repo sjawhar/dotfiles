@@ -2610,6 +2610,19 @@ mount_args() {
     [[ "$DOTFILES_DIR" == "$SRC"/* || "$(readlink -f "$DOTFILES_DIR")" == "$(readlink -f "$HOME/.dotfiles")" ]] \
         || a+=(-v "$DOTFILES_DIR:$DOTFILES_DIR")
     a+=(-v "$HOME/.dotfiles:$HOME/.dotfiles")
+    # The pod image can still carry the old scope renderer. Replace its shim
+    # with a forwarder, not a bind of the host shim's inode: the host replaces
+    # that file atomically on updates.
+    local image_omp="$BOXES/$box/omp-host" image_omp_tmp
+    image_omp_tmp="$(mktemp "$image_omp.XXXXXXXX")" || return 1
+    # shellcheck disable=SC2016 # The forwarder expands its own arguments.
+    if ! { printf '#!/bin/bash\nDOTFILES_DIR=%q exec %q "$@"\n' \
+        "$HOME/.dotfiles" "$HOME/.dotfiles/shims/omp" >"$image_omp_tmp" \
+        && chmod 755 "$image_omp_tmp" && mv -f "$image_omp_tmp" "$image_omp"; }; then
+        rm -f "$image_omp_tmp"
+        return 1
+    fi
+    a+=(-v "$image_omp:/opt/sami/dotfiles/shims/omp:ro")
     # The home allow-list is the surface a lane does not think of: about fifty rw entries bound
     # from the host home into every box, ~/.omp (every session's transcripts) and ~/.ssh among
     # them. Under --no-host-writes each is read-only, so the box still READS the logins and
@@ -2789,9 +2802,8 @@ session_env() {
     # this variable, and only a box made after the change, so a host shell and a box started
     # before it behave exactly as before.
     e+=(-e "AGENTBOX_TMUX_GUARD_SOCK=/run/user/$UID_/tmux/tmux-$BOX_UID/default")
-    # The installed checkout is bound at its own path (mount_args). If the image
-    # supplies a different DOTFILES_DIR for omp, its shim uses its own checkout.
-    # The shim allows only the live bind to write the shared ~/.omp configuration.
+    # The installed checkout is bound at its own path, and the image's omp shim
+    # delegates to it (mount_args).
     e+=(-e "HOME=$HOME" -e USER=ubuntu -e "TERM=${TERM:-xterm-256color}" -e "DOTFILES_DIR=$DOTFILES_DIR")
     local cache="$BOX_CACHE_ROOT/$box"
     e+=(-e "AGENTBOX_CACHE=$cache" -e "XDG_CACHE_HOME=$cache")
