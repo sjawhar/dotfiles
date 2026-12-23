@@ -22,7 +22,7 @@ Read the current queue decision record first. Nothing here creates holds, merge 
 - Use `gh-stack` for stack operations and `using-jj` for version control. Identify each child's intended published parent and actual fork point before changing it.
 - A squash merge makes a new commit without the old branch commits. Retargeting a child's base does not remove them from its history.
 - Enumerate children with a limit that covers the population, or a paginated API; a capped list is not exhaustive: `gh pr list --repo O/R --base <merged-branch> --state open --limit <complete-population>`.
-- A safe restack replays only the identified unmerged owned commits, never the squash-merged parent's contribution. Keep the old base and tip before the remote parent branch disappears. Afterward, check new parents, remote file scope, review confirmation and acceptance.
+- A safe restack replays only the identified unmerged owned commits, never the squash-merged parent's contribution. Keep the old base and tip before the remote parent branch disappears. Afterward, check new parents, remote file scope.
 - In a non-native stack, integrating the topmost PR into its parent first can avoid repeated restacks. Every constituent gate and the intended final trunk still apply. Never change repository merge settings to solve stack order.
 
 ## Shared-store safeguards for every rewrite
@@ -34,7 +34,7 @@ Read the current queue decision record first. Nothing here creates holds, merge 
 
 - The PR's `.stack` field tells a native stack from dependent branches. The per-PR merge endpoint can refuse native members: that is a stack mechanics error.
 - Use the supported `gh stack` path under approved identity routing. Its squash merges the selected prefix into trunk, bottom to top. Read its current `--help` and the full selected member set first.
-- Every selected member needs its own head-pinned evidence and protection. Never use a path that loses them.
+- Every selected member needs its own evidence and protection. Never use a path that loses them.
 - Before merging, get an actual three-way replay against the intended trunk in stack order. A member's green mergeability can describe only its intermediate base, and a refusal that names no file does not prove the stack is conflict-free.
 
 ## Migration consumers

@@ -19,7 +19,7 @@ after_tree=$(git diff $(git merge-base origin/<base> HEAD) HEAD | sha256sum)
 
 The fingerprints must match, except for an intended, explained content change: a reorder or squash can drop a hunk silently. Inspect with `git diff --stat <before-sha> HEAD`.
 
-Squash onto the merge base, never onto a base that moved: after a `git fetch`, `git reset --soft origin/<base>` gives the new commit the new base as its parent but keeps the old base's tree, so the PR's diff silently reverts everything merged in between. Squash with `git reset --soft $(git merge-base origin/<base> HEAD)`, then merge or rebase onto the new base. After each push, compare `gh pr view <PR> --json files` with the files you meant to change: an extra file is this fault, a bad merge, or scope you didn't intend.
+Squash onto the merge base, never onto a base that moved: after a `git fetch`, `git reset --soft origin/<base>` gives the new commit the new base as its parent but keeps the old base's tree, so the PR's diff silently reverts everything merged in between. Squash with `git reset --soft $(git merge-base origin/<base> HEAD)`. After each push, compare `gh pr view <PR> --json files` with the files you meant to change: an extra file is this fault, a bad merge, or scope you didn't intend.
 
 ## The body
 

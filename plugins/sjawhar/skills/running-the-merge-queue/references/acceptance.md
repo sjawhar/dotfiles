@@ -25,9 +25,9 @@ Read for any change to what executes: infrastructure, task data, agent or harnes
 ## Independent oracle
 
 - Reuse a qualifying oracle verdict already posted on the PR. Otherwise run a read-only `oracle` task for the missing coverage only, and require a disposition for each gap it names. A verdict claimed but not posted on the PR is not evidence: ask for it on the PR.
-- Give the `oracle` task the READY packet and exact head, the PR file list with the body's verification section, the acceptance plan and artifacts, known gaps, and any scoped waiver with its source.
-- Ask whether the evidence proves the changed behavior through the surface that executes it, at the intended revision, with each unproven claim and gap named. Relay them as the oracle's findings, with no code-review findings of yours.
-- A reusable verdict is on the PR and names this head, or a shared tree with both SHAs; comes from a session the PR's author did not start and does not coordinate; and covers the evidence now offered. An owner's "oracle done" is not one. A new run, head, or evidence outside its scope needs new coverage.
+- Give the `oracle` task the READY packet, the PR file list with the body's verification section, the acceptance plan and artifacts, known gaps, and any scoped waiver with its source.
+- Ask whether the evidence proves the changed behavior through the surface that executes it, with each unproven claim and gap named. Relay them as the oracle's findings, with no code-review findings of yours.
+- A reusable verdict is on the PR; comes from a session the PR's author did not start and does not coordinate; and covers the evidence now offered. An owner's "oracle done" is not one.
 - When a reviewer seat (the agent and model a review runs on) refuses the material, use another approved seat that accepts it, still independent of the author. Seat rules: [review evidence](review-evidence.md).
 
 ## Order and later changes

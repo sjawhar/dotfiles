@@ -61,7 +61,7 @@ When a lead reports a head that its tester and reviewer passed:
 
 ## 6. Merge and close
 
-- **Leads merge only the accepted head,** through the repository's review, check and merge gates. Load `landing-a-pr` and `running-the-merge-queue` when your session lists them.
+- **Leads merge** through the repository's review, check and merge gates. Load `landing-a-pr` and `running-the-merge-queue` when your session lists them.
 - **Move the issue's status,** and each child issue's you own, at each event. On another tracker, use its nearest states.
 
   | Event | Status |
