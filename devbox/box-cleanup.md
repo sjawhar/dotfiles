@@ -260,10 +260,10 @@ If a restore finds the original name taken, the cleaner removes the staged copy 
 distinct live entry exists at the original path, the staged name records which step staged it,
 and a fresh guard finds no holds, mounts or running Bazel server that require keeping the copy.
 Recovery can reuse that scan for other entries until the removal guard expires, unless it waits
-on memory pressure. Staging directories are root-owned with mode `0700`, so non-root processes
-cannot open a staged entry by path after the scan. The cleaner checks for mounts again before
-changing permissions and before removing the copy. It checks the original again before removal
-and logs the staged copy's allocated size.
+on memory pressure. Reuse widens recovery's exposure to a file descriptor received after the
+scan to the full guard window. The cleaner checks for mounts again before changing permissions
+and before removing the copy. It checks the original again before removal and logs the staged
+copy's allocated size.
 An interrupted discard stays quarantined and must pass the same checks on the next run.
 
 Docker dates an image by when it was built, not by when it was pulled or last used. An image with no
@@ -362,12 +362,13 @@ Each step but `docker-volumes`, which goes by Docker's record of which container
 reads `/proc` once as root before it removes anything, and stops, removing nothing more,
 when that read did not finish, read fewer than 1,000 processes or 10,000 open files (blind), or took
 longer than 10 minutes (stale). Before its `rm`, a directory is staged: moved, never over anything,
-into `.agent-clean-staging` at its filesystem's root mount, root's and mode 0700, so no process but
-root can enter it by any path after the move, only through a handle a process already held. A real
-host root process (systemd services, dockerd, a command run with sudo) could still enter it between
-the judging read and the `rm` and lose its working directory; the owner accepts that, since agents
-run as the box user and a Sysbox box's root is not the host's. `scratch-mktemp` stages up to 200
-directories per batch; `session-tmp` and the other directory steps stage up to 20.
+into `.agent-clean-staging` at its filesystem's root mount. Root owns this directory and sets mode
+`0700`. Non-root processes cannot open staged entries by path through it, but can receive file
+descriptors through a socket. A descriptor queued on a Unix socket (`SCM_RIGHTS`) is invisible to any
+`/proc` scan while in flight. Ordinary removals and recovery can both miss a descriptor received
+after their last scan. Host root processes can still enter staging by path between the scan and
+removal and lose their working directory. `scratch-mktemp` stages up to 200 directories per batch;
+`session-tmp` and the other directory steps stage up to 20.
 `AGENT_CLEAN_QUARANTINE_BATCH` overrides these limits. Each name carries its whole old path.
 One `/proc` read begins after the last move and decides the whole batch: which directories to
 remove and which to move back. The read per batch limits `scratch-mktemp` throughput, so the larger
