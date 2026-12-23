@@ -12411,12 +12411,20 @@ class ParallelProcScan(unittest.TestCase):
                 mock.patch.object(self.m.os, "sched_getaffinity", return_value=set(range(16))):
             self.assertEqual(self.m.proc_workers(), 2)
 
-    def test_a_mount_view_that_changes_once_is_retried_without_extra_holds(self) -> None:
+    def test_a_mount_view_that_changes_once_keeps_verified_mounts_without_scoping_the_scan(self) -> None:
         m = self.m
         process = self.proc / "10001"
         namespace = process / "ns" / "mnt"
         namespace.parent.mkdir()
         namespace.symlink_to("mnt:[first]")
+        # An open namespace descriptor keeps the original view alive after the thread leaves it.
+        mount_fd = process / "fd" / "42"
+        mount_fd.symlink_to("mnt:[first]")
+        _ = (process / "fdinfo" / "42").write_text("mnt_id:\t0\n", encoding="utf-8")
+        real_stat = os.stat
+
+        def stat_path(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            return real_stat("/proc/self/ns/mnt" if str(path) == str(mount_fd) else path, *args, **kwargs)
         old_mount = self.root / "old-view-mount"
         new_mount = self.root / "new-view-mount"
         (self.proc / "self").mkdir()
@@ -12429,8 +12437,8 @@ class ParallelProcScan(unittest.TestCase):
         mount_table = process / "mountinfo"
         original = m.mountinfo
 
-        for change in ("none", "namespace", "root", "open"):
-            with self.subTest(change=change):
+        for workers, change in ((n, c) for n in (1, 4) for c in ("none", "namespace", "root", "open")):
+            with self.subTest(workers=workers, change=change):
                 namespace.unlink()
                 namespace.symlink_to("mnt:[first]")
                 for link in (process / "root", process / "cwd", process / "exe", task / "root", task / "cwd"):
@@ -12470,12 +12478,14 @@ class ParallelProcScan(unittest.TestCase):
 
                 scan = m.Scan()
                 with mock.patch.object(m, "mountinfo", side_effect=mounts), \
-                        mock.patch.object(m, "open", side_effect=at_open, create=True):
-                    m.scan_host(scan, workers=2)
+                        mock.patch.object(m, "open", side_effect=at_open, create=True), \
+                        mock.patch.object(m.os, "stat", side_effect=stat_path):
+                    m.scan_host(scan, workers=workers)
                 self.assertEqual((scan.problems, scan.scoped), ([], []))
                 self.assertEqual(switched, [] if change == "none" else [True])
-                self.assertEqual(str(old_mount) in scan.held, change == "none")
+                self.assertEqual(str(old_mount) in scan.held, change != "open")
                 self.assertEqual(str(new_mount) in scan.held, change != "none")
+                self.assertIsNone(scan.user_of(str(self.root / "unrelated")))
 
     def test_a_short_process_batch_makes_the_guard_refuse_the_read(self) -> None:
         m = self.m
