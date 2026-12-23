@@ -46,14 +46,7 @@
 #             `simplify`.
 #
 # A rejection in a review BODY is invisible here: this script reads issue
-# comments only. ~/.dotfiles/scripts/pr-gate answers a different question, and
-# the two are complementary rather than duplicates:
-#   * this script: WHICH of the SDD gates have judged the current head.
-#   * pr-gate: is the LATEST verdict green across both surfaces, and are the
-#     review threads resolved. It reads review bodies as well as issue comments,
-#     knows more verdict spellings (HOLD, BLOCK, ACCEPT, MERGE-WITH-NITS and
-#     others), and lists unresolved threads with their severity.
-# Run both before a packet.
+# comments only.
 #
 # Usage:
 #   pr-gates.sh                     # every open PR authored by the current user

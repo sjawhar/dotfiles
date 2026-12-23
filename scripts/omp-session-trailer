@@ -7,8 +7,8 @@
 # --overlay each `omp-attribution-*.toml` on JJ_CONFIG, the files that give jj its trailers.
 #
 # Every repository carries the trailer, public ones included: it is how a commit is
-# traced to its session (session attribution, Legion's Delivery page, scripts/pr-gate,
-# the chief of staff's audit), and upstream PRs are opened from commits that carry it
+# traced to its session (session attribution, Legion's Delivery page, the chief of
+# staff's audit), and upstream PRs are opened from commits that carry it
 # (skill://fork-work). A checkout opts out with `git config omp.sessionTrailer false`,
 # and `true` keeps it on everywhere.
 #
