@@ -4,7 +4,7 @@ Read before you post evidence, merge, or jump or remove a queued PR. Write as th
 
 ## Gate, then merge pinned
 
-- Refresh authority, owner completion, head and branch identity, CI, findings and evidence, all for one SHA.
+- Refresh authority, owner completion, head and branch identity, CI, findings and evidence.
 - CI: the required aggregate and required lanes are green at the head. Identify superseded cancelled runs by run ID. "Expected red" and in-progress are not green.
 - Check mergeability, declared holds and the intended base separately; one green result says nothing about the others.
 - Scope: compare the packet's files and count with the paginated PR files API, and its commits with the PR commits API, not local `HEAD`. Return an unexplained scope increase or decrease to the owner. The remote branch tip must match the PR's head association; until the intended head is clear, do not merge.

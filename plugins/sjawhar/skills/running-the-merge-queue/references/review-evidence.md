@@ -18,7 +18,7 @@ Read before you verify READY, and again when a new review artifact appears.
 - Record its URL, author and seat (with any substitution disclosure), body SHA and any metadata mismatch, and scope. Add each finding with its disposition and confirmation, and the later artifact that closes it.
 - "Findings: none" on a comment-only delta does not clear a gate review's open correctness finding. A gate ACCEPT cannot erase another reviewer's open finding. A later or more senior reviewer's verdict on a different subject does not close this finding.
 - An outdated artifact can still hold an open finding. Trace each earlier finding to its closure.
-- A head-naming verdict is a review or issue comment on the PR. A packet quote, an owner's claim or a private report is not enough.
+- A verdict is a review or issue comment on the PR. A packet quote, an owner's claim or a private report is not enough.
 - Do not call a finding harmless from a colored marker, or promote a non-blocking request into a new controller gate. A test-strengthening request can be a non-blocking follow-up; the owner and reviewer decide.
 - A resolved thread with no reply or destination can be a failed mutation: a batched GraphQL reply can fail while its resolution succeeds. Verify each one.
 - Before merging, find each claimed closure posted on the PR.
@@ -38,7 +38,7 @@ For runtime code, CI configuration, scripts, Dockerfiles and infrastructure, in 
 
 1. Finish the ordinary review rounds.
 2. The owner (under `sdd`, the task's lead) runs `ce-simplify-code` once, with GPT reviewers, on the PR's own diff. If it changes code, that is the final code head: rerun CI and acceptance for the affected surface there.
-3. The owner runs the thermonuclear pair (`thermonuclear-deep-review` and `thermonuclear-code-quality`) once at the final code head. For `sdd`, the task's review at that head counts if it ran the pair. Both verdicts and dispositions go on the PR.
+3. The owner runs the thermonuclear pair (`thermonuclear-deep-review` and `thermonuclear-code-quality`) once. For `sdd`, the task's review counts if it ran the pair. Both verdicts and dispositions go on the PR.
 
 Not per push, not after merge. The only exceptions, none of them a waiver for runtime code:
 

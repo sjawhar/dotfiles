@@ -1,6 +1,6 @@
 ---
 name: opening-a-pr
-description: "Use when about to open a pull request or change an open one's head or body, when an open PR's head is not the one its verification ran at, before telling Sami that work is merge-ready, done or blocked on his merge, or when tempted to leave work for later or after the merge."
+description: "Use when about to open a pull request or change an open one's head or body, before telling Sami that work is merge-ready, done or blocked on his merge, or when tempted to leave work for later or after the merge."
 ---
 
 # Opening a PR
@@ -21,7 +21,7 @@ Steps 2, 4 and 6 each use a fresh, strong agent: it did not write the change, it
 10. **Open or update the PR; default to updating.** Read [references/push-and-open.md](references/push-and-open.md) before the first push, after a red CI run, and before `gh pr create`.
     - One line of work gets one PR. A defect you hit while doing it is part of it: fix it in this PR without asking.
     - Push a comment-or-prose-only change ([definition](references/push-and-open.md)) at once; CI checks it. Push every other change only on a pass of the tests it reaches, run on your box; cite it.
-    - A PR without current, observed `## Verification` evidence is not merge-ready: current means at this head, observed means you ran it.
+    - A PR without observed `## Verification` evidence is not merge-ready: observed means you ran it.
 
 ## The plan, spec and PR also carry
 

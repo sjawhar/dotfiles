@@ -20,12 +20,12 @@ thing. Report what you ran, what you saw, and every defect.
 - When the real path is hard to drive, build the test tooling, and any skill or driver the scenario needs. It is in scope.
 - Code that runs only after merge stays untested until you run it against a dev stack yourself.
 - A step you must run by hand that the shipped product should run itself means the proof does not cover the product. Record that gap on the work's issue in Dispatch, the issue tracker the `dispatch` command writes to (`dispatch comment`), not as a GitHub issue nobody asked for, and name it in `## Verification` beside the scenario that needed the step.
-- A page or workflow: walk it as each affected role at the final head. Click every element on the changed pages and read what a user reads. Grep the e2e and spec suites for locators the change breaks, and update them.
+- A page or workflow: walk it as each affected role. Click every element on the changed pages and read what a user reads. Grep the e2e and spec suites for locators the change breaks, and update them.
 - Fix the findings in this change. Production afterwards gets only a smoke test of the changed path.
 
 ## End-to-end scenarios
 
-- Every change to what runs needs them, a pin, prompt, grader or workflow included. The affected scenarios are the ones the change adds, changes or claims to fix, and every existing one that exercises what it changed. Run each at the head under review.
+- Every change to what runs needs them, a pin, prompt, grader or workflow included. The affected scenarios are the ones the change adds, changes or claims to fix, and every existing one that exercises what it changed.
 - In `## Verification`, record per scenario what ran and where, the outcome, the duration, a link, and one marker:
   - `RAN`: observed through the real surface (the command, URL or record a user touches, not a test, a fixture or a log line).
   - `BLOCKED`: the failed command and its authoritative record (the CI run, issue or record, linked), never a person's name. Check a blocker another session reports against that record. Not merge-ready.
