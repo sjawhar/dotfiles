@@ -43,6 +43,7 @@
 # tearing down, and must not be refused for it.
 # --list [--stdin]: print IDs once each. --stdin takes candidate IDs and checks actual writers,
 # not UUID-shaped arguments: the adoption check does not predict a process's session selection.
+# Exit 3 if a box could still hold a session but the census cannot read it after a retry.
 set -uo pipefail
 P="${OMP_SESSION_LIVE_PROC:-/proc}"
 wait_for=0
@@ -150,29 +151,83 @@ if (( ${#pids[@]} )); then
         done < <(stat -L -c $'%d:%i\t%n' -- "${links[@]}" 2>/dev/null || true)
     fi
 fi
-# box_holds PID: device:inode of each transcript of the session that the boxed omp PID holds, one
-# per line, read in its box: the container from its cgroup, its pid there from NSpid. Nothing
-# when PID is in no box or the box does not answer.
+# The command name in /proc/PID/stat can contain spaces and parentheses. Strip it
+# through its last ')' before reading field 22 (start time in clock ticks).
+process_start() {
+    local line
+    { line="$(<"$P/$1/stat")"; } 2>/dev/null || return 1
+    local -a fields
+    read -r -a fields <<<"${line##*) }"
+    [[ "${fields[19]:-}" =~ ^[0-9]+$ ]] && printf '%s\n' "${fields[19]}"
+}
+process_gone() {
+    local now
+    [[ ! -d "$P/$1" ]] && return 0
+    # An unreadable start time is not evidence of exit.
+    if [[ -n "$2" ]] && now="$(process_start "$1")" && [[ "$now" != "$2" ]]; then return 0; fi
+    [[ ! -d "$P/$1" ]]
+}
+
+# Use the same load-per-CPU scale and 5x cap as adopt's host census, with a 10 s
+# base for an individual Docker command. The first attempt keeps the fast limit.
+retry_timeout() {
+    local load=0 cpus
+    { read -r load _ <"$P/loadavg"; } 2>/dev/null || load=0
+    cpus="$(nproc)" || cpus=1
+    LC_ALL=C awk -v avg="$load" -v cpus="$cpus" 'BEGIN {
+        seconds = 10 * avg / cpus
+        printf "%d\n", (seconds < 10 ? 10 : seconds > 50 ? 50 : seconds)
+    }' || printf '10\n'
+}
+
+box_descriptors() {
+    local cid="$1" ns="$2" seconds="$3"
+    # The box's own fdinfo, the same rule: a descriptor the box holds read-only runs nothing.
+    # shellcheck disable=SC2016 # The quoted script expands in the box, not on the host.
+    timeout "$seconds" docker exec "$cid" sh -c '
+        base=/proc/'"$ns"'
+        if '"$list"'; then [ -r "$base/fd" ] && [ -x "$base/fd" ] || exit 1; fi
+        for fd in /proc/'"$ns"'/fd/*; do
+            if ! target=$(readlink "$fd"); then
+                if '"$list"' && [ -L "$fd" ]; then exit 1; fi
+                continue
+            fi
+            case "$target" in (*_'"$want"'*.jsonl) ;; (*) continue;; esac
+            flags=$(awk "/^flags:/ { print \$2 }" "/proc/'"$ns"'/fdinfo/${fd##*/}" 2>/dev/null)
+            if [ -z "$flags" ]; then
+                if '"$list"' && [ -L "$fd" ]; then exit 1; fi
+                continue
+            fi
+            [ $(( 0$flags & 3 )) -ne 0 ] || continue
+            if '"$list"'; then printf "%s\n" "$target"; else stat -L -c %d:%i "$fd"; fi
+        done' 2>/dev/null
+}
+box_pid() { awk '/^NSpid:/ {print $NF}' "$P/$1/status" 2>/dev/null; }
+
+# Single-session path checks keep their conservative argv fallback when Docker fails.
 box_holds() {
     local cg="" ns cid
     { cg="$(<"$P/$1/cgroup")"; } 2>/dev/null
     [[ "$cg" =~ docker-([0-9a-f]{64})\.scope ]] || return 0
     cid="${BASH_REMATCH[1]}"
-    ns="$(awk '/^NSpid:/ {print $NF}' "$P/$1/status" 2>/dev/null)"
+    ns="$(box_pid "$1")"
     [[ "$ns" =~ ^[0-9]+$ ]] || return 0
-    # The box's own fdinfo, the same rule: a descriptor the box holds read-only runs nothing.
-    # shellcheck disable=SC2016 # The quoted script expands in the box, not on the host.
-    timeout 10 docker exec "$cid" sh -c '
-        for fd in /proc/'"$ns"'/fd/*; do
-            target=$(readlink "$fd") || continue
-            case "$target" in (*_'"$want"'*.jsonl) ;; (*) continue;; esac
-            flags=$(awk "/^flags:/ { print \$2 }" "/proc/'"$ns"'/fdinfo/${fd##*/}" 2>/dev/null)
-            [ -n "$flags" ] && [ $(( 0$flags & 3 )) -ne 0 ] || continue
-            if '"$list"'; then printf "%s\n" "$target"; else stat -L -c %d:%i "$fd"; fi
-        done' 2>/dev/null
+    box_descriptors "$cid" "$ns" 10
 }
+declare -A boxed_cids=() boxed_pids=() starts=()
 for pid in ${pids[@]+"${pids[@]}"}; do
     [[ "$pid" == "$$" ]] && continue
+    # Record boxed processes even if their command line cannot identify a writer.
+    # The box's session report can independently prove that one holds a session.
+    if "$list"; then
+        start="$(process_start "$pid")"
+        cg=""
+        { cg="$(<"$P/$pid/cgroup")"; } 2>/dev/null
+        if [[ "$cg" =~ docker-([0-9a-f]{64})\.scope ]]; then
+            boxed_cids[$pid]="${BASH_REMATCH[1]}" starts[$pid]="$start"
+            boxed_pids[$pid]="$(box_pid "$pid")"
+        fi
+    fi
     mapfile -d '' -t args 2>/dev/null <"$P/$pid/cmdline" || continue
     case " ${args[*]} " in *__omp_worker*) continue ;; esac
     how="" byid=""
@@ -199,10 +254,39 @@ for pid in ${pids[@]+"${pids[@]}"}; do
     fi
     if "$list"; then
         for id in ${held_ids[$pid]:-}; do list_id "$id"; done
-        # A namespaced descriptor can be unreadable from the host, even though the host
-        # sees the omp PID. Ask its box when argv and the host descriptor scan found no ID.
-        if [[ -z "${held_ids[$pid]:-}" ]]; then
-            seen="$(box_holds "$pid")" || exit 3
+        # If every candidate is already known live, there is nothing left to prove.
+        if "$limited" && (( ${#listed[@]} == ${#wanted[@]} )); then exit 0; fi
+        # The host can see the omp PID without seeing its descriptors. Ask its box
+        # if the host's scan found no writer for a candidate.
+        cid="${boxed_cids[$pid]:-}"
+        if [[ -n "$cid" && -z "${held_ids[$pid]:-}" ]]; then
+            start="${starts[$pid]}" ns="${boxed_pids[$pid]}"
+            process_gone "$pid" "$start" && continue
+            if [[ ! "$ns" =~ ^[0-9]+$ ]]; then
+                ns="$(box_pid "$pid")"
+                process_gone "$pid" "$start" && continue
+                if [[ ! "$ns" =~ ^[0-9]+$ ]]; then
+                    printf 'omp-session-live: cannot read the namespace PID for box %s (host PID %s)\n' "$cid" "$pid" >&2
+                    exit 3
+                fi
+                boxed_pids[$pid]="$ns"
+            fi
+            if ! seen="$(box_descriptors "$cid" "$ns" 10)"; then
+                process_gone "$pid" "$start" && continue
+                if seen="$(box_descriptors "$cid" "$ns" "$(retry_timeout)")"; then
+                    :
+                else
+                    rc=$?
+                    process_gone "$pid" "$start" && continue
+                    name="$(timeout 2 docker inspect --format '{{.Name}}' "$cid" 2>/dev/null)" || name=""
+                    process_gone "$pid" "$start" && continue
+                    name="${name#/}"
+                    [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || name=""
+                    printf 'omp-session-live: cannot read box %s (host PID %s). Docker exec failed twice (last exit %s).\n' \
+                        "${name:+$name / }$cid" "$pid" "$rc" >&2
+                    exit 3
+                fi
+            fi
             while IFS= read -r held; do
                 if [[ "$held" =~ _(${uuid})\.jsonl$ ]]; then list_id "${BASH_REMATCH[1]}"; fi
             done <<<"$seen"
@@ -231,6 +315,18 @@ done
 run_base="${AGENTBOX_RUN_BASE:-/run/user/$(id -u)/agentbox}"
 declare -A running_boxes=()
 read_boxes=false
+# A session report can only refer to a boxed omp with this namespace PID.
+# With a container ID we can also confirm the box, and not just the PID.
+report_pid() {
+    local pid
+    for pid in "${!boxed_pids[@]}"; do
+        [[ "${boxed_pids[$pid]}" == "$1" && ( -z "$2" || "${boxed_cids[$pid]}" == "$2" ) ]] || continue
+        process_gone "$pid" "${starts[$pid]}" && continue
+        printf '%s\n' "$pid"
+        return 0
+    done
+    return 1
+}
 for f in "$run_base"/agentbox-*/run-user/agentbox-session; do
     [[ -f "$f" && ! -L "$f" ]] || continue
     version="" sid="" inpid="" sfile=""
@@ -253,8 +349,19 @@ for f in "$run_base"/agentbox-*/run-user/agentbox-session; do
     box="${box##*/}"
     if "$list"; then
         [[ "$box" =~ ^agentbox-[0-9a-f]+$ ]] || continue
+        [[ ! -v "listed[$sid]" ]] || continue
         if ! "$read_boxes"; then
-            boxes="$(timeout 10 docker ps --no-trunc --filter 'name=^agentbox-' --format $'{{.Names}}\t{{.ID}}')" || exit 3
+            report_pid "$inpid" "" >/dev/null || continue
+            docker_list=(docker ps --no-trunc --filter 'name=^agentbox-' --format $'{{.Names}}\t{{.ID}}')
+            if ! boxes="$(timeout 10 "${docker_list[@]}" 2>/dev/null)"; then
+                report_pid "$inpid" "" >/dev/null || continue
+                if ! boxes="$(timeout "$(retry_timeout)" "${docker_list[@]}" 2>/dev/null)"; then
+                    pid="$(report_pid "$inpid" "")" || continue
+                    printf 'omp-session-live: cannot verify box %s (possible host PID %s). Docker ps failed twice.\n' \
+                        "$box" "$pid" >&2
+                    exit 3
+                fi
+            fi
             while IFS=$'\t' read -r name container; do
                 if [[ "$name" =~ ^agentbox-[0-9a-f]+$ && "$container" =~ ^[0-9a-f]{64}$ ]]; then
                     running_boxes[$name]="$container"
@@ -263,17 +370,17 @@ for f in "$run_base"/agentbox-*/run-user/agentbox-session; do
             read_boxes=true
         fi
         cid="${running_boxes[$box]:-}"
-    else
-        cid="$(timeout 10 docker inspect -f '{{.Id}}' "$box" 2>/dev/null)" || continue
+        if [[ -n "$cid" ]] && report_pid "$inpid" "$cid" >/dev/null; then list_id "$sid"; fi
+        continue
     fi
+    cid="$(timeout 10 docker inspect -f '{{.Id}}' "$box" 2>/dev/null)" || continue
     [[ "$cid" =~ ^[0-9a-f]{64}$ ]] || continue
     for pid in ${pids[@]+"${pids[@]}"}; do
         [[ -z "${printed[$pid]:-}" ]] || continue
         cg=""
         { cg="$(<"$P/$pid/cgroup")"; } 2>/dev/null
         [[ "$cg" == *"docker-$cid.scope"* ]] || continue
-        [[ "$(awk '/^NSpid:/ {print $NF}' "$P/$pid/status" 2>/dev/null)" == "$inpid" ]] || continue
-        if "$list"; then list_id "$sid"; break; fi
+        [[ "$(box_pid "$pid")" == "$inpid" ]] || continue
         printf '%s\t%s\n' "$pid" "the session file of box $box names $sid"
         found=0
         printed[$pid]=1

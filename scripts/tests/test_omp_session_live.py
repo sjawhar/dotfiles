@@ -65,6 +65,7 @@ class OmpSessionLive(unittest.TestCase):
         (d / "fdinfo").mkdir()
         (d / "comm").write_text(comm + "\n", encoding="utf-8")
         (d / "cmdline").write_text("".join(a + "\0" for a in cmdline), encoding="utf-8")
+        _ = (d / "stat").write_text(f"{pid} ({comm}) S " + "0 " * 18 + "12345 0\n", encoding="utf-8")
         for fd, target, flags in ((21, holds, "02102001"), (22, reads, "02100000")):
             if not target:
                 continue
@@ -101,6 +102,144 @@ class OmpSessionLive(unittest.TestCase):
         if path:
             env["PATH"] = f"{path}:{env['PATH']}"
         return subprocess.run([str(LIVE), target], env=env, capture_output=True, text=True, timeout=60, check=False)
+
+    def boxed_census(self, stubs: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(LIVE), "--list", "--stdin"], input=f"{SID}\n{OTHER}\n",
+            env={**os.environ, "OMP_SESSION_LIVE_PROC": str(self.proc),
+                 "AGENTBOX_RUN_BASE": str(self.root / "run"), "PATH": f"{stubs}:{os.environ['PATH']}"},
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+
+    def test_box_exiting_during_exec_does_not_stop_the_census(self) -> None:
+        self.omp(100, ["omp"])
+        self.omp(101, ["omp"], holds=self.other)
+        stubs = self.box(100, 12)
+        executable(stubs / "docker", f'[[ "$1 $2" == "exec {BOX}" ]] || exit 99\n'
+                   + f'rm -r "{self.proc}/100"\necho "No such container" >&2\nexit 1')
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [OTHER])
+        self.assertFalse((self.proc / "100").exists())
+
+    def test_reused_pid_does_not_keep_an_exited_box_in_the_census(self) -> None:
+        self.omp(100, ["omp"])
+        stubs = self.box(100, 12)
+        replacement = "100 (replacement ) process) S " + "0 " * 18 + "67890 0"
+        executable(stubs / "docker", f'[[ "$1 $2" == "exec {BOX}" ]] || exit 99\n'
+                   + f'echo "{replacement}" >"{self.proc}/100/stat"\nexit 1')
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual((self.proc / "100/stat").read_text(), replacement + "\n")
+
+    def test_slow_box_answers_after_the_census_retries_with_a_scaled_timeout(self) -> None:
+        self.omp(100, ["omp"])
+        stubs = self.box(100, 12)
+        _ = (self.proc / "loadavg").write_text("8.00 1.00 1.00 1/100 101\n", encoding="utf-8")
+        executable(stubs / "nproc", "echo 2")
+        # Simulate a Docker exec that needs 20 seconds, without sleeping in the test.
+        attempts = self.root / "attempts"
+        executable(stubs / "timeout",
+                   '[[ "$1" =~ ^[0-9]+$ && "$2 $3" == "docker exec" ]] || exit 99\n'
+                   + f'echo "$1" >>"{attempts}"\n'
+                   + '(( $1 >= 20 )) || exit 124\nshift\nexec "$@"')
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [SID])
+        self.assertEqual(attempts.read_text().splitlines(), ["10", "40"])
+
+    def test_unreadable_live_box_exits_three_and_names_the_box_and_pid(self) -> None:
+        self.omp(100, ["omp"])
+        stubs = self.box(100, 12)
+        name = "agentbox-0123456789ab"
+        docker = stubs / "docker"
+        docker.rename(stubs / "docker-exec")
+        executable(docker, f'if [[ "$*" == "inspect --format {{{{.Name}}}} {BOX}" ]]; then\n'
+                   + f'    echo "/{name}"\nelse\n    exec "{stubs}/docker-exec" "$@"\nfi')
+        executable(stubs / "timeout", '[[ "$2 $3" == "docker exec" ]] && exit 124\nshift\nexec "$@"')
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn(BOX, result.stderr)
+        self.assertIn(name, result.stderr)
+        self.assertIn("PID 100", result.stderr)
+
+    def test_box_descriptor_directory_missing_while_host_pid_is_live_refuses(self) -> None:
+        self.omp(100, ["omp"])
+        stubs = self.box(100, 12)
+        # A readable directory with no descriptors is a successful lookup.
+        fd_dir = self.root / "box-proc/12/fd"
+        (fd_dir / "32").unlink()
+        self.assertEqual(self.boxed_census(stubs).returncode, 0)
+        fd_dir.rmdir()
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn(BOX, result.stderr)
+        self.assertIn("PID 100", result.stderr)
+
+    def test_adopt_refusal_includes_census_stderr(self) -> None:
+        self.omp(100, ["omp"])
+        stubs = self.box(100, 12)
+        executable(stubs / "timeout", '[[ "$2 $3" == "docker exec" ]] && exit 124\nshift\nexec "$@"')
+        dsn = self.root / "dsn"
+        _ = dsn.write_text("postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable\n")
+        executable(stubs / "psql", "cat >/dev/null")
+        result = subprocess.run(
+            ["/usr/bin/python3", str(DOTFILES / "scripts/omp-session-adopt.py"), "prepare",
+             "--session-dir", str(self.transcript.parent), "--dry-run"],
+            env={"PATH": f"{stubs}:/usr/bin:/bin", "HOME": str(self.root),
+                 "OMP_SESSION_LIVE_PROC": str(self.proc), "AGENTBOX_RUN_BASE": str(self.root / "run"),
+                 "OMP_SESSION_SQL_DSN_FILE": str(dsn)},
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot enumerate live sessions", result.stderr)
+        self.assertIn(BOX, result.stderr)
+        self.assertIn("PID 100", result.stderr)
+
+    def box_session_report(self) -> str:
+        name = "agentbox-0123456789ab"
+        run_user = self.root / "run" / name / "run-user"
+        run_user.mkdir(parents=True)
+        _ = (run_user / "agentbox-session").write_text(
+            f"version=1\npid=12\nsession={SID}\nfile={self.transcript}\n", encoding="utf-8")
+        return name
+
+    def test_docker_list_timeout_retries_to_verify_the_box_session_report(self) -> None:
+        # The argv filter must not mask a report from a real omp with this path.
+        self.omp(100, ["omp", "--session-dir", "/work/__omp_worker-notes"])
+        stubs = self.box(100, 12)
+        name = self.box_session_report()
+        _ = (self.proc / "loadavg").write_text("8.00 1.00 1.00 1/100 101\n", encoding="utf-8")
+        executable(stubs / "nproc", "echo 2")
+        executable(stubs / "timeout", 'if [[ "$2 $3" == "docker ps" ]]; then\n'
+                   + '    [[ "$1" =~ ^[0-9]+$ ]] || exit 99\n    (( $1 >= 20 )) || exit 124\n'
+                   + f'    printf "%s\\t%s\\n" "{name}" "{BOX}"\n    exit 0\nfi\nshift\nexec "$@"')
+        # The agent box's report is the only source for this session ID.
+        (self.root / "box-proc/12/fd/32").unlink()
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [SID])
+
+    def test_docker_list_failure_only_refuses_if_the_report_could_name_a_live_omp(self) -> None:
+        self.omp(100, ["omp"])
+        stubs = self.box(100, 12)
+        name = self.box_session_report()
+        (self.root / "box-proc/12/fd/32").unlink()
+        executable(stubs / "timeout", '[[ "$2 $3" == "docker ps" ]] && exit 124\nshift\nexec "$@"')
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn(name, result.stderr)
+        self.assertIn("PID 100", result.stderr)
+
+        attempted = self.root / "attempted-list"
+        executable(stubs / "timeout", 'if [[ "$2 $3" == "docker ps" ]]; then\n'
+                   + f'    if [[ -e "{attempted}" ]]; then rm -r "{self.proc}/100"; fi\n'
+                   + f'    touch "{attempted}"\n    exit 124\nfi\nshift\nexec "$@"')
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse((self.proc / "100").exists())
 
     def test_list_names_all_live_ids_in_one_pass(self) -> None:
         self.omp(100, ["omp", "--continue", SID])

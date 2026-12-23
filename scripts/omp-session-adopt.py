@@ -481,8 +481,11 @@ def live_ids(candidates: set[str], census: Census) -> set[str]:
         return set()
     result = census.run("--list", "--stdin", input_text="\n".join(candidates) + "\n")
     ids = set(result.stdout.splitlines())
-    if result.returncode != 0 or any(not re.fullmatch(UUID, sid) for sid in ids):
-        raise Refusal("cannot enumerate live sessions; run omp-session-live --list on the host before retrying")
+    if result.returncode != 0:
+        detail = result.stderr.strip() or f"omp-session-live exited {result.returncode}"
+        raise Refusal(f"cannot enumerate live sessions: {detail}")
+    if any(not re.fullmatch(UUID, sid) for sid in ids):
+        raise Refusal("cannot enumerate live sessions: omp-session-live returned an invalid session ID")
     return ids
 
 
