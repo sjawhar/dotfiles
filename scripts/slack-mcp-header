@@ -5,12 +5,12 @@
 # to detect and remember a denial across runs on this machine.
 set +x
 set -u
-# agent-start knows the pod's session before omp can export its ID. Both requests
-# must name that session for the broker to reuse its approval.
-if [ -n "${AGENT_SESSION_OMP_ID:-}" ]; then
-    export OMP_SESSION_ID="$AGENT_SESSION_OMP_ID"
+# omp can start reading headers before session_start assigns OMP_SESSION_ID.
+# An unnamed request would not reuse the approval for the recorded session.
+if [ -z "${OMP_SESSION_ID:-}" ]; then
+    [ "${1:-}" != --request ] || exit 0
+    exit 75
 fi
-[ "${1:-}" != --request ] || [ -n "${OMP_SESSION_ID:-}" ] || exit 0
 # shellcheck source=/dev/null
 . "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh"
 reason="the slack MCP server of Sami's omp sessions (INFRA-9191 task 21)"

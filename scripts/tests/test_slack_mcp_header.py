@@ -18,6 +18,7 @@ REQUEST = ["request", "SLACK_MCP", "--reason", REASON, "--json"]
 STATUS = ["status", "r1", "--json"]
 RELEASE = ["SLACK_MCP", "--reason", REASON, "--wait", "0s", "--", "sh", "-c",
            'printf "Bearer %s" "$SLACK_MCP"']
+SESSION_ID = "01a27c74-0000-7000-8000-00000000d1f7"
 
 
 class Broker:
@@ -36,7 +37,7 @@ with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as log:
     print(json.dumps(args), file=log)
 claim = Path(os.environ["STUB_LOG"]).with_name("requested-session")
 session = os.environ.get("OMP_SESSION_ID", "")
-checks_session = bool(os.environ.get("AGENT_SESSION_OMP_ID"))
+checks_session = os.environ["CHECK_SESSION"] == "1"
 if checks_session:
     with claim.with_name("broker-sessions").open("a", encoding="utf-8") as log:
         print(session, file=log)
@@ -65,13 +66,13 @@ else:
         stub.chmod(0o755)
 
     def run(self, *args: str, request: str = "granted", status: str = "pending",
-            recorded: str = "", current: str = "", request_id: str = "") -> subprocess.CompletedProcess[str]:
+            current: str = SESSION_ID, request_id: str = "", check_session: bool = False) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["sh", str(SCRIPT), *args], capture_output=True, text=True, timeout=5,
             env={"HOME": str(self.root), "XDG_RUNTIME_DIR": str(self.root),
                  "DOTFILES_DIR": str(DOTFILES), "PATH": f"{self.root}:{os.defpath}",
                  "STUB_LOG": str(self.root / "calls"), "REQUEST_STATE": request, "STATUS_STATE": status,
-                 "AGENT_SESSION_OMP_ID": recorded, "OMP_SESSION_ID": current, "REQUEST_ID": request_id},
+                 "OMP_SESSION_ID": current, "REQUEST_ID": request_id, "CHECK_SESSION": str(int(check_session))},
         )
 
     def calls(self) -> list[list[str]]:
@@ -126,24 +127,37 @@ def test_granted_after_waiting_prints_bearer(tmp_path: Path) -> None:
     assert (result.returncode, result.stdout) == (0, "Bearer stub-token")
 
 
-@pytest.mark.parametrize("current", ["", "other-session"])
-def test_launcher_and_omp_use_one_grant_for_the_recorded_session(tmp_path: Path, current: str) -> None:
+def test_launcher_and_omp_use_one_grant_for_the_recorded_session(tmp_path: Path) -> None:
     broker = Broker(tmp_path)
-    recorded = "01a27c74-0000-7000-8000-00000000d1f7"
-    assert broker.run("--request", request="pending", recorded=recorded).returncode == 75
-    result = broker.run(status="granted", recorded=recorded, current=current or recorded)
+    assert broker.run("--request", request="pending", check_session=True).returncode == 75
+    result = broker.run(status="granted", check_session=True)
     assert (result.returncode, result.stdout) == (0, "Bearer stub-token")
-    assert (tmp_path / "requested-session").read_text() == recorded
-    assert (tmp_path / "broker-sessions").read_text().splitlines() == [recorded] * 4
+    assert (tmp_path / "requested-session").read_text() == SESSION_ID
+    assert (tmp_path / "broker-sessions").read_text().splitlines() == [SESSION_ID] * 4
     assert broker.calls() == [REQUEST, STATUS, REQUEST, RELEASE]
 
 
 def test_unidentified_start_does_not_create_an_approval_card(tmp_path: Path) -> None:
     broker = Broker(tmp_path)
-    result = broker.run("--request")
+    result = broker.run("--request", current="")
     assert (result.returncode, result.stdout) == (0, "")
     assert not (tmp_path / "calls").exists()
     assert not broker.state.exists()
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_header_waits_for_omp_id_without_asking_again(tmp_path: Path, approved: bool) -> None:
+    broker = Broker(tmp_path)
+    if approved:
+        assert broker.run("--request", check_session=True).returncode == 0
+    result = broker.run(current="", status="granted", check_session=approved)
+    assert (result.returncode, result.stdout) == (75, "")
+    if approved:
+        assert broker.calls() == [REQUEST]
+        assert (broker.state / "request").read_text() == "r1\n"
+    else:
+        assert not (tmp_path / "calls").exists()
+        assert not broker.state.exists()
 
 
 def test_denied_after_waiting_asks_no_more(tmp_path: Path) -> None:

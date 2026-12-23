@@ -184,7 +184,7 @@ def identity(token: str) -> tuple[str, str]:
 
 def main() -> int:
     if len(sys.argv) != 3 or sys.argv[1] != "--chain" or sys.argv[2] not in ("broker", "none"):
-        print("usage: slack-mcp-probe --chain broker|none", file=sys.stderr)
+        print("usage: slack-mcp-probe --chain broker|none (broker needs the pod's OMP_SESSION_ID)", file=sys.stderr)
         return 2
     chain = sys.argv[2]
     user = team = fingerprint = error = "-"
