@@ -90,12 +90,11 @@ if 'SELECT json_build_array' in query and 'sha256(' not in query:
         log.write('read\\n')
 if 'INSERT INTO public.omp_session_files' in query:
     inserts = [(path.replace("''", "'"), mtime) for path, mtime in re.findall(
-        r"\\('((?:[^']|'')+)', false, (\\d+), NULL, NULL, \\d+, 'verified-digest', NULL\\)", query
+        r"\\('((?:[^']|'')+)', false, (\\d+), NULL, NULL, \\d+, '\\[.*?\\]', NULL\\)", query
     )]
     assert query.count('COMMIT;') == 1 and len(inserts) > 0
     assert query.count('COPY public.omp_session_files_parts') == 1
     assert query.count('INSERT INTO public.omp_session_files (') == 1
-    assert query.count('sha256(') == 2
     if os.environ.get('LOCKED_IMPORT'):
         before_dml = query[:query.index('INSERT INTO')]
         limits = {name: int(ms) for name, ms in re.findall(
@@ -145,7 +144,8 @@ elif "sha256(" in query:
         if path in rows:
             data = contents[path].encode() if path in contents else Path(path).read_bytes()
             if len(data) == int(size):
-                print(json.dumps([path, hashlib.sha256(data[:int(prefix)]).hexdigest()]))
+                cut = data[:int(prefix)]
+                print(json.dumps([path, [[0, len(cut), hashlib.sha256(cut).hexdigest()]] if cut else []]))
 else:
     sizes = json.loads(os.environ.get("ROW_LENGTHS", "{}"))
     dirs = re.findall(r"""path COLLATE "C" >= '([^']+)'""", query)
@@ -175,14 +175,15 @@ def header_session_id(path):
     return json.loads(Path(path).read_text().splitlines()[0])["id"]
 def title_of(head):
     return None, None
-def write_import_script(stream, path, size, mtime_ms):
+def write_import_script_with_parts(stream, path, size, mtime_ms):
     assert size == Path(path).stat().st_size
     with Path(os.environ["ROWS"]).with_name("spool-events").open("a") as events:
         events.write("prepared transcript\\n")
     stream.write("COPY public.omp_session_files_parts (path, start_offset, content) FROM STDIN;\\n")
-    stream.write(f"{path}\\t0\\tfixture\\n")
+    if size:
+        stream.write(f"{path}\\t0\\tfixture\\n")
     stream.write("\\\\.\\n")
-    return "verified-digest", size, 0
+    return "verified-digest", size, 0, [(0, size, "verified-digest")] if size else []
 ''')
     env = {
         "PATH": f"{tmp_path}/bin:/usr/bin:/bin", "HOME": str(home),
@@ -405,9 +406,9 @@ def serialize(stream, path, size, mtime):
     print("serializer stalled", flush=True)
     time.sleep(5)
     stream.write("\\\\\\\\.\\\\n")
-    return "unused", size, 0
+    return "unused", size, 0, []
 fixture = SimpleNamespace(header_session_id=lambda _: path.stem.rsplit("_", 1)[1],
-                          title_of=lambda _: (None, None), write_import_script=serialize)
+                          title_of=lambda _: (None, None), write_import_script_with_parts=serialize)
 try:
     fn("postgres://unused", path, {path: path.stat()}, {}, {}, fixture)
 except module["Refusal"] as error:
@@ -451,35 +452,75 @@ def test_machine_without_dsn_keeps_file_storage(launch: Fixture) -> None:
     assert got.stdout.splitlines() == ["files", "none", "unset", "1"]
 
 
-def list_file_storage(home: Path, *ids: str, mode: int = 0o600) -> None:
-    listed = home / ".config/agent-session/file-storage-sessions"
-    listed.parent.mkdir(parents=True, exist_ok=True)
-    _ = listed.write_text("".join(f"{sid}\n" for sid in ids))
-    listed.chmod(mode)
-
-
-@pytest.mark.parametrize("args", [("--resume", SID), (f"--resume={SID}",), ("--session", SID.upper())])
-def test_listed_session_keeps_file_storage_inside_an_sql_session(
-    launch: Fixture, tmp_path: Path, args: tuple[str, ...],
-) -> None:
-    run, dsn, _, _, rows, _ = launch
-    list_file_storage(tmp_path / "home", "01b1f00d-0000-7000-8000-00000000a099", SID)
-    got = run(*args, OMP_SESSION_STORAGE="sql", OMP_SESSION_SQL_DSN_FILE=str(dsn), OMP_SESSION_SQL_CREATE_TABLE="0")
-    assert got.returncode == 0, got.stderr
-    assert got.stdout.splitlines() == ["files", "none", "unset", "1"]
-    assert json.loads(rows.read_text()) == {}
-    assert "keeps file storage" in got.stderr
-
-
-@pytest.mark.parametrize("mode", [0o600, 0o620])
-def test_unlisted_or_writable_list_keeps_the_sql_import(launch: Fixture, tmp_path: Path, mode: int) -> None:
+def test_obsolete_storage_list_does_not_override_the_runtime_dsn(launch: Fixture, tmp_path: Path) -> None:
     run, dsn, transcript, child, rows, _ = launch
-    list_file_storage(tmp_path / "home", "01b1f00d-0000-7000-8000-00000000a099" if mode == 0o600 else SID, mode=mode)
+    obsolete = tmp_path / "home/.config/agent-session/file-storage-sessions"
+    obsolete.parent.mkdir(parents=True)
+    _ = obsolete.write_text(SID + "\n")
+    obsolete.chmod(0o600)
     got = run("--resume", SID)
     assert got.returncode == 0, got.stderr
     assert got.stdout.splitlines() == ["sql", str(dsn), "0", "1"]
-    assert list(cast(dict[str, int], json.loads(rows.read_text()))) == [str(child), str(transcript)]
-    assert ("ignoring" in got.stderr) == (mode != 0o600)
+    assert set(json.loads(rows.read_text())) == {str(child), str(transcript)}
+
+
+def test_adopt_ignores_jsonl_in_artifact_directories(launch: Fixture) -> None:
+    run, _, transcript, child, rows, _ = launch
+    tree = transcript.with_suffix("")
+    for directory in ("LoCaL/nested", "sub/BTW-History", "annotation-drafts", "sub/URL-SEARCH"):
+        artifact = tree / directory / "event.jsonl"
+        artifact.parent.mkdir(parents=True)
+        artifact.touch()
+    result = run("check-tree", str(transcript))
+    assert result.returncode == 0, result.stderr
+    assert set(json.loads(rows.read_text())) == {str(transcript), str(child)}
+
+
+@pytest.mark.parametrize("boxed", [False, True], ids=["host", "box"])
+def test_named_empty_root_refuses_before_running_omp(launch: Fixture, boxed: bool) -> None:
+    run, _, transcript, _, rows, _ = launch
+    _ = transcript.write_bytes(b"")
+    result = run("--resume", SID, **({"AGENTBOX_BOX": "1"} if boxed else {}))
+    assert result.returncode == 3 and "empty" in result.stderr
+    assert str(transcript) in result.stderr and not result.stdout
+    assert json.loads(rows.read_text()) == {}
+
+
+@pytest.mark.parametrize("boundary", ["tree scan", "move marker"])
+def test_unnamed_tree_read_failure_does_not_stop_the_next_import(
+    launch: Fixture, monkeypatch: pytest.MonkeyPatch, boundary: str,
+) -> None:
+    _, dsn, transcript, child, rows, _ = launch
+    other_id = "01a1f00d-0000-7000-8000-00000000a003"
+    other = transcript.with_name(transcript.name.replace(SID, other_id))
+    _ = other.write_text(transcript.read_text().replace(SID, other_id))
+    env = {"PATH": f"{rows.parent}/bin:/usr/bin:/bin", "HOME": str(rows.parent / "home"),
+           "ROWS": str(rows), "OMP_SESSION_SQL_DSN_FILE": str(dsn), "OMP_SESSION_IMPORT_SCOPE": "1"}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    namespace = runpy.run_path(str(rows.parent / "dotfiles/scripts/omp-session-adopt.py"))
+    prepare = cast("Callable[..., dict[str, int]]", namespace["prepare"])
+    inspect_tree = cast("Callable[[Path], dict[Path, os.stat_result]]", namespace["tree_stats"])
+
+    def unreadable(path: Path) -> dict[Path, os.stat_result]:
+        if path == other:
+            raise PermissionError("unreadable artifact directory")
+        return inspect_tree(path)
+
+    if boundary == "tree scan":
+        monkeypatch.setitem(prepare.__globals__, "tree_stats", unreadable)
+    else:
+        read_text = Path.read_text
+
+        def unreadable_marker(path: Path) -> str:
+            if path == other.with_suffix("") / "agentbox-moved":
+                raise PermissionError("unreadable artifact directory")
+            return read_text(path)
+
+        monkeypatch.setattr(Path, "read_text", unreadable_marker)
+    stats = prepare("fixture", {other: other_id, transcript: SID}, rows.parent / "moved", False, namespace["Census"]())
+    assert stats["conflicts"] == stats["adopted"] == 1
+    assert set(json.loads(rows.read_text())) == {str(transcript), str(child)}
 
 
 @pytest.mark.parametrize("selector", ["id", "prefix", "path"])
@@ -533,6 +574,15 @@ def test_sql_only_resume_sets_exclusive(launch: Fixture) -> None:
     assert got.stdout.splitlines() == ["sql", str(dsn), "0", "1"]
 
 
+
+def test_fresh_import_requires_an_importer_with_part_fingerprints(launch: Fixture) -> None:
+    run, _, _, _, rows, importer = launch
+    old = importer.read_text().replace("def write_import_script_with_parts(", "def write_import_script(")
+    _ = importer.write_text(old)
+    got = run("--resume", SID)
+    assert got.returncode == 3 and "reinstall the sweep" in got.stderr, got.stderr
+    assert not got.stdout and json.loads(rows.read_text()) == {}
+
 @pytest.mark.parametrize("args", [
     (), ("--continue",), ("-c",), ("--resume",), ("-r",), ("--resume=",),
     ("--continue", "--model", "openai/gpt-4o"),
@@ -546,6 +596,25 @@ def test_every_launch_adopts_the_working_directory_before_omp(launch: Fixture, a
     assert got.stdout.splitlines()[-1] == "1"
     assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child), str(other)}
     assert rows.with_name("reads.log").read_text().splitlines() == ["read"]
+
+
+@pytest.mark.parametrize(("flag", "filename", "contents"), [
+    ("-c", "plan.md", "# A prompt, not a transcript\n"),
+    ("--continue", "empty.jsonl", ""),
+])
+def test_continue_accepts_a_path_as_prompt_text(
+    launch: Fixture, tmp_path: Path, flag: str, filename: str, contents: str,
+) -> None:
+    run, dsn, transcript, child, rows, _ = launch
+    prompt_path = tmp_path / "docs" / filename
+    prompt_path.parent.mkdir()
+    _ = prompt_path.write_text(contents)
+    prompt = f"docs/{filename}"
+    got = run(flag, prompt)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout.splitlines() == ["sql", str(dsn), "0", "1"]
+    assert rows.with_suffix(".json.argv").read_bytes().split(b"\0")[:-1] == [flag.encode(), prompt.encode()]
+    assert set(json.loads(rows.read_text())) == {str(transcript), str(child)}
 
 
 def test_live_file_session_is_not_adopted(launch: Fixture) -> None:
@@ -656,8 +725,8 @@ def test_equal_size_requires_identical_contents(launch: Fixture, same_content: b
 
 
 @pytest.mark.parametrize("selector", ["id", "prefix", "path"])
-@pytest.mark.parametrize("change", ["root", "child", "stored-only-child", "identical", "prefix", "tree-prefixes",
-                                    "divergent-prefix", "local-longer"])
+@pytest.mark.parametrize("change", ["root", "child", "stored-only-child", "artifact-rows", "local-only-empty",
+                                    "identical", "prefix", "tree-prefixes", "divergent-prefix", "local-longer"])
 def test_named_resume_requires_matching_stored_tree(launch: Fixture, selector: str, change: str) -> None:
     run, _, transcript, child, rows, _ = launch
     sql_contents = {str(path): path.read_text() for path in (transcript, child)}
@@ -670,6 +739,17 @@ def test_named_resume_requires_matching_stored_tree(launch: Fixture, selector: s
         missing = str(child.with_name("other.jsonl"))
         times[missing] = times[str(child)]
         sql_contents[missing] = sql_contents[str(child)]
+    elif change == "artifact-rows":
+        tree = transcript.with_suffix("")
+        for directory in ("LoCaL/nested", "sub/Annotation-Drafts"):
+            scratch = tree / directory / "event.jsonl"
+            scratch.parent.mkdir(parents=True)
+            scratch.touch()
+            if directory.startswith("LoCaL"):
+                times[str(scratch)] = times[str(child)]
+                sql_contents[str(scratch)] = '{"scratch":"old SQL content"}\n'
+    elif change == "local-only-empty":
+        child.with_name("empty.jsonl").touch()
     elif change in {"prefix", "tree-prefixes", "divergent-prefix"}:
         sql_contents[str(transcript)] += '{"type":"message","content":"SQL-only turn"}\n'
         if change == "tree-prefixes":
@@ -684,7 +764,7 @@ def test_named_resume_requires_matching_stored_tree(launch: Fixture, selector: s
     target = {"id": SID, "prefix": SID[:8], "path": str(transcript)}[selector]
     got = run("--resume", target, ROW_CONTENTS=json.dumps(sql_contents),
               ROW_LENGTHS=json.dumps({path: len(body.encode()) for path, body in sql_contents.items()}))
-    if change in {"identical", "prefix", "tree-prefixes"}:
+    if change in {"identical", "prefix", "tree-prefixes", "stored-only-child", "artifact-rows"}:
         assert got.returncode == 0, got.stderr
     else:
         assert got.returncode == 3 and str(transcript) in got.stderr
@@ -693,6 +773,8 @@ def test_named_resume_requires_matching_stored_tree(launch: Fixture, selector: s
             assert "content differs" in got.stderr
         elif change == "local-longer":
             assert "larger than" in got.stderr
+        elif change == "local-only-empty":
+            assert "missing from the stored session tree" in got.stderr
         # An unnamed launch still leaves all choices to omp.
         assert run("--continue").returncode == 0
     assert rows.read_text() == original
@@ -804,10 +886,10 @@ def test_id_created_under_another_path_after_lookup_is_not_imported(launch: Fixt
     run, _, transcript, _, rows, _ = launch
     alias = transcript.parent / "other" / transcript.name
     got = run("--resume", str(transcript), RACE_ROOT=str(transcript), RACE_ALIAS=str(alias), RACE_SID=SID)
-    assert got.returncode == 0, got.stderr
+    assert got.returncode == 3 and not got.stdout, got.stderr
     contents = cast(dict[str, int], json.loads(rows.read_text()))
     assert str(alias) in contents and str(transcript) not in contents
-    assert "skipped" in got.stderr
+    assert not rows.with_suffix(".json.argv").exists()
 
 
 @pytest.mark.parametrize("account", ["", "test@project.iam.gserviceaccount.com"])
