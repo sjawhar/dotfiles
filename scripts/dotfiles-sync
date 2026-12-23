@@ -26,13 +26,10 @@
 # devbox/install.sh: the devbox runs no dotfiles-follow. Only for ~/.dotfiles, whose list it
 # reads. In an agent box the host manager cannot see the box's unit links, so the step reports host
 # timers as UNKNOWN and leaves them alone. Elsewhere the step says it armed nothing, and a failure
-# stops nothing below. Then
-# `scripts/claude-plugins-update`, which brings Claude Code's plugins (CLAUDE_CONFIG_DIR is
-# ~/.dotfiles/.claude) to what .claude/settings.json declares: it registers a marketplace again
-# where its pin moved, fetches each catalog and updates each installed plugin (its header says
-# why Claude Code's own auto-update does not keep them current). Only for ~/.dotfiles, whose
-# Claude Code configuration it is; elsewhere the step says it updated nothing, and a failure stops
-# nothing below. Then `mise install` in the checkout, then `bun install --frozen-lockfile` in
+# stops nothing below. Older checkouts run `scripts/claude-plugins-update` separately; current
+# checkouts run that updater as part of the team catalog step below. It uses the checkout's
+# `.claude` state and settings, never a different machine's or a different configuration root.
+# Then `mise install` in the checkout, then `bun install --frozen-lockfile` in
 # omp/plugins when its package.json is there, with the mise
 # binary and MISE_DATA_DIR (and MISE_CACHE_DIR where it sets one) that the checkout's .bashrc gives
 # a shell. Last, the team catalog step, `scripts/dotfiles-follow --team-catalog --repo <checkout>`,
@@ -325,11 +322,14 @@ tools_step() (
     else
       tools_run "expected-timers.sh" "$dir" "$limit" bash "$dir/installers/expected-timers.sh" || timers_status=$?
     fi
-    if [[ ! -x "$dir/scripts/claude-plugins-update" ]]; then
-      printf 'tools: %s has no scripts/claude-plugins-update; Claude Code plugins not updated\n' "$dir"
-    else
-      tools_run "claude-plugins-update" "$dir" "$limit" \
-        env DOTFILES_DIR="$dir" "$dir/scripts/claude-plugins-update" || claude_status=$?
+    if [[ ! -x "$dir/scripts/dotfiles-follow" ]] ||
+      ! grep -Fq -- '--catalog-needs-tools' "$dir/scripts/dotfiles-follow"; then
+      if [[ ! -x "$dir/scripts/claude-plugins-update" ]]; then
+        printf 'tools: %s has no scripts/claude-plugins-update; Claude Code plugins not updated\n' "$dir"
+      else
+        tools_run "claude-plugins-update" "$dir" "$limit" \
+          env DOTFILES_DIR="$dir" "$dir/scripts/claude-plugins-update" || claude_status=$?
+      fi
     fi
   fi
   lock="$MISE_DATA_DIR/.dotfiles-install.lock"
