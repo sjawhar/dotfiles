@@ -1,16 +1,19 @@
-#!/bin/sh
-# slack-mcp-probe --chain broker|none: compare the Slack MCP and auth.test identities.
-# Print a single result line, with a fingerprint rather than the credential.
-set +x
-exec python3 -I - "$@" <<'PY'
+#!/usr/bin/python3 -I
+# Compare Slack MCP and auth.test identities without logging the credential.
 import hashlib
 import json
 import os
-from datetime import datetime, timezone
-from pathlib import Path
 import re
 import subprocess
 import sys
+from collections.abc import Iterable, Mapping
+from datetime import datetime, timezone
+from email.message import Message
+from http.client import BadStatusLine, HTTPException, HTTPResponse
+from pathlib import Path
+from typing import IO, cast, override
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 MCP_URL = "https://mcp.slack.com/mcp"
 AUTH_URL = "https://slack.com/api/auth.test"
@@ -24,7 +27,19 @@ class ProbeError(Exception):
     pass
 
 
-def broker_token():
+class NoRedirect(HTTPRedirectHandler):
+    @override
+    def redirect_request(
+        self, req: Request, fp: IO[bytes], code: int, msg: str, headers: Message, newurl: str,
+    ) -> None:
+        # An Authorization header applies only to the two fixed endpoints.
+        return None
+
+
+OPENER = build_opener(NoRedirect())
+
+
+def broker_token() -> str:
     root = Path(os.environ.get("DOTFILES_DIR") or Path.home() / ".dotfiles")
     try:
         header = subprocess.run(
@@ -43,48 +58,32 @@ def broker_token():
     return match[1].decode("ascii")
 
 
-def post(url, payload, headers):
-    # curl's config is a pipe; neither the bearer nor the session id belongs in argv.
-    config = "".join(f"header = {json.dumps(f'{key}: {value}')}\n" for key, value in headers.items())
+def post(url: str, payload: Mapping[str, object], headers: Mapping[str, str]) -> tuple[Message, bytes]:
+    request = Request(
+        url, data=json.dumps(payload).encode(),
+        headers={**headers, "Content-Type": "application/json"}, method="POST",
+    )
     try:
-        response = subprocess.run(
-            ["curl", "-q", "-K", "-", "--silent", "--max-time", "20", "--include",
-             "--suppress-connect-headers", "--header", "Content-Type: application/json",
-             "--data-binary", json.dumps(payload), url],
-            input=config.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        )
-    except OSError:
-        raise ProbeError("curl_exec") from None
-    if response.returncode:
-        raise ProbeError(f"curl_{response.returncode}")
-    data = response.stdout.replace(b"\r\n", b"\n")
-    while True:
-        head, sep, body = data.partition(b"\n\n")
-        fields = head.splitlines()
-        status = re.fullmatch(rb"HTTP/\S+ ([1-5][0-9]{2})(?: .*)?", fields[0]) if fields else None
-        if not sep or not status:
-            raise ProbeError("invalid_http")
-        code = int(status[1])
-        if code >= 200:
-            break
-        data = body
-    if not 200 <= code < 300:
-        raise ProbeError(f"http_{code}")
-    return {
-        name.decode("ascii").lower(): value.strip().decode("latin-1")
-        for line in fields[1:] if b":" in line
-        for name, _, value in [line.partition(b":")]
-    }, body
+        with cast(HTTPResponse, OPENER.open(request, timeout=20)) as response:
+            return response.headers, response.read().replace(b"\r\n", b"\n")
+    except HTTPError as exc:
+        exc.close()
+        raise ProbeError(f"http_{exc.code}") from None
+    except BadStatusLine:
+        raise ProbeError("invalid_http") from None
+    except (OSError, HTTPException):
+        raise ProbeError("http_transport") from None
 
 
-def object_json(raw):
-    value = json.loads(raw)
+def object_json(raw: bytes) -> dict[str, object]:
+    value = cast(object, json.loads(raw))
     if not isinstance(value, dict):
         raise ProbeError("invalid_response")
-    return value
+    return cast(dict[str, object], value)
 
 
-def rpc_result(headers, body, call_id):
+def rpc_result(headers: Message, body: bytes, call_id: int) -> dict[str, object]:
+    messages: Iterable[dict[str, object]]
     content_type = headers.get("content-type", "").partition(";")[0].strip().lower()
     if content_type == "text/event-stream":
         # A response event may follow heartbeats or notifications and span several data lines.
@@ -103,11 +102,11 @@ def rpc_result(headers, body, call_id):
         result = message.get("result")
         if message.get("jsonrpc") != "2.0" or "error" in message or not isinstance(result, dict):
             raise ProbeError("rpc_error")
-        return result
+        return cast(dict[str, object], result)
     raise ProbeError("rpc_missing_response")
 
 
-def initialize(mcp):
+def initialize(mcp: Mapping[str, str]) -> tuple[Message, str]:
     hello = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": PROTOCOL, "capabilities": {},
         "clientInfo": {"name": "slack-mcp-probe", "version": "1"},
@@ -120,7 +119,7 @@ def initialize(mcp):
     return headers, version
 
 
-def identity(token):
+def identity(token: str) -> tuple[str, str]:
     auth = {"Authorization": f"Bearer {token}"}
     mcp = {**MCP_HEADERS, **auth}
     headers, version = initialize(mcp)
@@ -129,7 +128,7 @@ def identity(token):
         if not re.fullmatch(r"[!-~]+", session):
             raise ProbeError("invalid_session_id")
         mcp["Mcp-Session-Id"] = session
-    post(MCP_URL, {"jsonrpc": "2.0", "method": "notifications/initialized"}, mcp)
+    _ = post(MCP_URL, {"jsonrpc": "2.0", "method": "notifications/initialized"}, mcp)
     headers, body = post(MCP_URL, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
         "name": "slack_read_user_profile", "arguments": {},
     }}, mcp)
@@ -140,7 +139,9 @@ def identity(token):
     account = object_json(body)
     if account.get("ok") is not True:
         code = account.get("error")
-        if code not in ("invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive", "ratelimited"):
+        if not isinstance(code, str) or code not in (
+            "invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive", "ratelimited",
+        ):
             code = "auth_test_failed"
         raise ProbeError(code)
     user, team = account.get("user_id"), account.get("team_id")
@@ -149,11 +150,15 @@ def identity(token):
     if not isinstance(team, str) or not re.fullmatch(r"T[A-Z0-9]+", team):
         raise ProbeError("invalid_team_id")
     content = profile.get("content")
-    ids = {
-        found for item in content
-        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
-        for found in re.findall(r"^User ID:[ \t]*([UW][A-Z0-9]+)[ \t]*$", item["text"], re.MULTILINE)
-    } if isinstance(content, list) else set()
+    ids: set[str] = set()
+    if isinstance(content, list):
+        for item in cast(list[object], content):
+            if not isinstance(item, dict):
+                continue
+            block = cast(dict[str, object], item)
+            text = block.get("text")
+            if block.get("type") == "text" and isinstance(text, str):
+                ids.update(re.findall(r"^User ID:[ \t]*([UW][A-Z0-9]+)[ \t]*$", text, re.MULTILINE))
     if ids != {user}:
         raise ProbeError("profile_user_mismatch")
     if user != EXPECTED_USER:
@@ -163,7 +168,7 @@ def identity(token):
     return user, team
 
 
-def main():
+def main() -> int:
     if len(sys.argv) != 3 or sys.argv[1] != "--chain" or sys.argv[2] not in ("broker", "none"):
         print("usage: slack-mcp-probe --chain broker|none", file=sys.stderr)
         return 2
@@ -171,7 +176,7 @@ def main():
     user = team = fingerprint = error = "-"
     try:
         if chain == "none":
-            initialize(MCP_HEADERS)
+            _ = initialize(MCP_HEADERS)
             error = "unexpected_initialize_success"
         else:
             token = broker_token()
@@ -188,5 +193,5 @@ def main():
     return 0 if ok else 1
 
 
-sys.exit(main())
-PY
+if __name__ == "__main__":
+    sys.exit(main())

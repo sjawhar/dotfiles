@@ -91,6 +91,15 @@ def test_unreadable_saved_status_does_not_request_again(tmp_path: Path, status: 
     assert (broker.state / "request").read_text() == "r1\n"
 
 
+@pytest.mark.parametrize("status", ["expired", "cancelled"])
+def test_terminal_pending_request_can_be_replaced(tmp_path: Path, status: str) -> None:
+    broker = Broker(tmp_path)
+    assert broker.run("--request", request="pending").returncode == 75
+    result = broker.run("--request", request="pending", status=status)
+    assert (result.returncode, result.stdout) == (75, "")
+    assert broker.calls() == [REQUEST, STATUS, REQUEST]
+
+
 def test_granted_after_waiting_prints_bearer(tmp_path: Path) -> None:
     broker = Broker(tmp_path)
     assert broker.run(request="pending").returncode == 75

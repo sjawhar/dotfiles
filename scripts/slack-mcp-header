@@ -20,6 +20,7 @@ if [ -s "$state/request" ]; then
     case "$request_state" in
         denied) : >"$state/denied"; exit 77 ;;
         pending) exit 75 ;;
+        expired|cancelled) rm -f -- "$state/request" || exit 1 ;;
         granted) ;;
         *) exit 1 ;;
     esac
