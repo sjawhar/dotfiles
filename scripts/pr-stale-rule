@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# pr-stale-rule <owner/repo> <base-branch>
+# Prints whether a push to a pull request into <base-branch> makes an approval stale, as the branch's rules on GitHub say,
+# as one line: "<no|yes|unknown><TAB><reason>". It exits 0 whatever the answer; 2 on a usage error.
+#   yes      a ruleset's pull_request rule sets dismiss_stale_reviews_on_push or require_last_push_approval, or the branch's
+#            classic protection sets dismiss_stale_reviews or require_last_push_approval in required_pull_request_reviews.
+#   no       every pull_request rule carries both ruleset flags as false, and classic protection is off, requires no
+#            review, or carries both of its flags as false.
+#   unknown  a read failed, or a read succeeded without a field the answer needs. A caller checks as for yes.
+# plugins/sjawhar/scripts/pr-gates.sh reads it. It reads the raw API responses and parses them here.
+set -uo pipefail
+[ $# -eq 2 ] || { echo "usage: pr-stale-rule <owner/repo> <base-branch>" >&2; exit 2; }
+repo=$1; base=$2
+benc=$(jq -rn --arg b "$base" '$b|@uri')
+say() { printf '%s\t%s\n' "$1" "$2"; exit 0; }
+get() { timeout 30 gh api "$@" 2>/dev/null; }
+
+# Rulesets. --paginate prints one JSON array per page; the parse joins them and refuses anything that is not arrays of
+# rule objects, each with a string type.
+rules=$(get "repos/$repo/rules/branches/$benc" --paginate) || say unknown "could not read the rulesets on $base"
+rs=$(jq -rs '
+  if length == 0 or any(.[]; type != "array") or any(add[]; type != "object" or (.type | type) != "string") then "bad"
+  else [add[] | select(.type == "pull_request") | .parameters
+        | if (.dismiss_stale_reviews_on_push | type) == "boolean" and (.require_last_push_approval | type) == "boolean"
+          then (.dismiss_stale_reviews_on_push or .require_last_push_approval) | tostring
+          else "missing" end]
+       | if any(. == "true") then "true" elif any(. == "missing") then "missing" else "false" end
+  end' <<<"$rules" 2>/dev/null) || rs=bad
+case $rs in
+  true) say yes "a ruleset on $base sets dismiss_stale_reviews_on_push or require_last_push_approval" ;;
+  missing) say unknown "a pull_request rule on $base lacks dismiss_stale_reviews_on_push or require_last_push_approval" ;;
+  false) ;;
+  *) say unknown "the rulesets read for $base is not a list of rules" ;;
+esac
+
+# Classic protection: whether it is on is readable without admin; its review settings are not.
+branch=$(get "repos/$repo/branches/$benc") || say unknown "could not read whether $base has classic protection"
+ce=$(jq -r 'if (.protection.enabled? | type) == "boolean" then .protection.enabled | tostring else "bad" end' <<<"$branch" 2>/dev/null) || ce=bad
+case $ce in
+  false) say no "no ruleset or classic protection on $base dismisses an approval on a push" ;;
+  true) ;;
+  *) say unknown "the branch read for $base gives no protection.enabled" ;;
+esac
+prot=$(get "repos/$repo/branches/$benc/protection") || say unknown "$base has classic protection and its review settings are unreadable (reading them needs admin)"
+# GitHub leaves required_pull_request_reviews out when classic protection requires no review: then nothing is dismissed.
+cs=$(jq -r '
+  if type != "object" then "bad"
+  elif has("required_pull_request_reviews") | not then "false"
+  else .required_pull_request_reviews
+       | if type == "object" and (.dismiss_stale_reviews | type) == "boolean" and (.require_last_push_approval | type) == "boolean"
+         then (.dismiss_stale_reviews or .require_last_push_approval) | tostring
+         else "missing" end
+  end' <<<"$prot" 2>/dev/null) || cs=bad
+case $cs in
+  true) say yes "classic protection on $base sets dismiss_stale_reviews or require_last_push_approval" ;;
+  false) say no "no ruleset or classic protection on $base dismisses an approval on a push" ;;
+  missing) say unknown "classic protection on $base lacks dismiss_stale_reviews or require_last_push_approval" ;;
+  *) say unknown "the classic protection read for $base is not an object" ;;
+esac
