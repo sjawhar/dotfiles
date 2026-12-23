@@ -468,3 +468,11 @@ origin = "https://github.com/sjawhar/reclient"
 [repos.kata-containers]
 upstream = "https://github.com/kata-containers/kata-containers.git"
 origin = "https://github.com/sjawhar/kata-containers.git"
+
+[repos.control-tower]
+upstream = "https://github.com/linuxarena/control-tower"
+origin = "https://github.com/theorem-labs/control-tower"
+consumers = ["theorem-labs/verified-software-internal"]
+ledger = "sjawhar/.knives-ledger"
+workspaces = "~/.worktrees/control-tower"
+forbidden = ["SANDBOX-77", "sel4"]
