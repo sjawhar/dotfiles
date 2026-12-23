@@ -6,7 +6,10 @@ import extension from "../compaction-reminder";
 import sddSkill from "../../../plugins/sjawhar/skills/sdd/SKILL.md" with { type: "text" };
 
 type Pi = Parameters<typeof extension>[0];
-type Sent = { message: { customType: string; content: string; display: boolean }; options: { deliverAs?: string } };
+type Sent = {
+	message: { customType: string; content: string; display: boolean; details?: unknown };
+	options: { deliverAs?: string };
+};
 type Entry = Record<string, unknown> & { type: string };
 type Kind = "main" | "sub";
 
@@ -16,6 +19,10 @@ const SHAKEN = "[shaken ~600 tokens — recover: artifact://7 (region 1)]";
 
 const user = (text: string): Entry => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
 const assistant = (text: string): Entry => ({ type: "message", message: { role: "assistant", content: [{ type: "text", text }] } });
+const waitCall = { role: "assistant", content: [{ type: "toolCall", id: "wait-1", name: "wait", arguments: {} }] };
+const waitResult = { role: "toolResult", toolCallId: "wait-1", toolName: "wait", content: [{ type: "text", text: "wait ended" }] };
+const waitHistory = [waitCall, waitResult];
+const waitEntries: Entry[] = waitHistory.map(message => ({ type: "message", message }));
 const sessionInit = (task: string): Entry => ({ type: "session_init", systemPrompt: "you are a subagent", task, tools: [] });
 const compaction: Entry = { type: "compaction", summary: "paraphrase" };
 /** A pasted sdd invocation as omp puts it on the branch: the skill's body, then the arguments. */
@@ -78,11 +85,11 @@ afterAll(() => {
 
 /** One session binding of the extension, driven through a fake `pi`. */
 function bind() {
-	const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const sent: Sent[] = [];
 	const entries: Array<[string, unknown]> = [];
 	const pi = {
-		on: (event: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(event, handler),
+		on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, handler),
 		sendMessage: (message: Sent["message"], options: Sent["options"]) => sent.push({ message, options }),
 		appendEntry: (customType: string, data: unknown) => entries.push([customType, data]),
 	} as unknown as Pi;
@@ -91,8 +98,12 @@ function bind() {
 	return {
 		sent,
 		entries,
-		turnEnd: (toolResults: number) => emit("turn_end", { toolResults: Array(toolResults).fill({}) }),
-		compact: (kind: Kind, branch: Entry[], idle: boolean) => emit("session_compact", {}, context(kind, branch, idle)),
+		compact: (kind: Kind, branch: Entry[], idle: boolean) =>
+			emit("session_compact", { compactionEntry: branch.findLast(entry => entry.type === "compaction") ?? compaction }, context(kind, branch, idle)),
+		request: async (kind: Kind, branch: Entry[], messages: unknown[]) => {
+			const result = await emit("context", { type: "context", messages }, context(kind, branch, false));
+			return (result as { messages?: unknown[] } | undefined)?.messages ?? messages;
+		},
 		shakeStart: (kind: Kind, tokens: number) =>
 			emit("auto_compaction_start", { reason: "threshold", action: "shake" }, context(kind, [], false, tokens)),
 		shakeEnd: (kind: Kind, branch: Entry[], idle: boolean, outcome: Record<string, unknown>, tokens?: number) =>
@@ -336,8 +347,7 @@ describe("compaction-reminder", () => {
 
 	test("a shake that dropped content is a subagent's first compaction", () => {
 		const session = bind();
-		session.turnEnd(1);
-		session.shakeEnd("sub", [sessionInit(ASSIGNMENT), user(SHAKEN)], false, { skipped: false });
+		session.shakeEnd("sub", [sessionInit(ASSIGNMENT), user(SHAKEN), ...waitEntries], false, { skipped: false });
 
 		expect(session.sent.map(s => [s.message.customType, s.options.deliverAs])).toEqual([
 			["post-compaction-subagent-reminder", "aside"],
@@ -384,20 +394,55 @@ describe("compaction-reminder", () => {
 
 	test("a subagent compacting mid-run gets the reminder as an aside", () => {
 		const session = bind();
-		session.turnEnd(2);
-		session.compact("sub", [sessionInit(ASSIGNMENT), compaction], false);
+		session.compact("sub", [sessionInit(ASSIGNMENT), ...waitEntries, compaction], false);
 
 		expect(session.sent).toHaveLength(1);
 		expect(session.sent[0].options.deliverAs).toBe("aside");
 	});
 
+	test.each(["compaction", "shake"])("the first request after a mid-run %s carries the reminder even if the message queue missed it", async (method) => {
+		const session = bind();
+		const branch = [sessionInit(ASSIGNMENT), user(ASSIGNMENT)];
+		const history = [waitCall, waitResult];
+		expect(await session.request("sub", branch, [])).toEqual([]);
+		branch.push(...waitEntries);
+
+		// The fork awaits maintenance, not the turn_end subscribers or the ensuing
+		// sendMessage call. The next request can be prepared before either queue delivers.
+		let next: unknown[];
+		if (method === "compaction") {
+			branch.push({ ...compaction, id: "cut-1" });
+			next = await session.request("sub", branch, history);
+			session.compact("sub", branch, false);
+		} else {
+			session.shakeStart("sub", 64_235);
+			const request = session.request("sub", branch, history);
+			session.shakeEnd("sub", branch, false, { skipped: false }, 41_020);
+			next = await request;
+		}
+		expect(next).toEqual([
+			...history,
+			expect.objectContaining({
+				role: "custom",
+				customType: "post-compaction-subagent-reminder",
+				content: expect.stringContaining(ASSIGNMENT),
+			}),
+		]);
+
+		// Native delivery still owns the single transcript entry. Once it reaches
+		// the request history, the extension must not inject a second copy.
+		expect(session.sent).toHaveLength(1);
+		expect(session.sent[0].options.deliverAs).toBe("aside");
+		const recorded = { role: "custom", ...session.sent[0].message, timestamp: 1 };
+		expect(recorded.display).toBe(true);
+		expect(await session.request("sub", branch, [...history, recorded])).toEqual([...history, recorded]);
+	});
+
 	test("a subagent compacting while idle, or at the end of its run, gets the reminder on the next turn", () => {
 		const idle = bind();
-		idle.turnEnd(2);
-		idle.compact("sub", [sessionInit(ASSIGNMENT), compaction], true);
+		idle.compact("sub", [sessionInit(ASSIGNMENT), ...waitEntries, compaction], true);
 		const runEnd = bind();
-		runEnd.turnEnd(0);
-		runEnd.compact("sub", [sessionInit(ASSIGNMENT), compaction], false);
+		runEnd.compact("sub", [sessionInit(ASSIGNMENT), ...waitEntries, assistant("done"), compaction], false);
 
 		expect(idle.sent.map(s => s.options.deliverAs)).toEqual(["nextTurn"]);
 		expect(runEnd.sent.map(s => s.options.deliverAs)).toEqual(["nextTurn"]);
@@ -426,9 +471,8 @@ describe("compaction-reminder", () => {
 		const session = bind();
 		const branch = [user(ASSIGNMENT), invocation(), compaction];
 		session.compact("main", branch, true);
-		session.turnEnd(1);
-		session.compact("main", [...branch, compaction], false);
-		session.shakeEnd("main", [...branch, compaction], false, { skipped: false });
+		session.compact("main", [...branch, ...waitEntries, compaction], false);
+		session.shakeEnd("main", [...branch, ...waitEntries, compaction], false, { skipped: false });
 
 		expect(session.sent.map(s => [s.message.customType, s.message.content, s.options.deliverAs])).toEqual([
 			["post-compaction-reminder", sddText, "nextTurn"],
@@ -458,8 +502,7 @@ describe("compaction-reminder: a project's goals document", () => {
 			const session = bind();
 			const branch = [user("lead the stream"), compaction];
 			session.compact("main", branch, true);
-			session.turnEnd(1);
-			session.shakeEnd("main", branch, false, { skipped: false });
+			session.shakeEnd("main", [...branch, ...waitEntries], false, { skipped: false });
 
 			expect(session.sent.map(s => [s.message.customType, s.options.deliverAs])).toEqual([
 				["post-compaction-stream-goals", "nextTurn"],
@@ -518,8 +561,7 @@ describe("compaction-reminder: a project's goals document", () => {
 				const session = bind();
 				const branch = [user("lead the stream"), compaction];
 				session.compact("main", branch, true);
-				session.turnEnd(1);
-				session.shakeEnd("main", branch, false, { skipped: false });
+				session.shakeEnd("main", [...branch, ...waitEntries], false, { skipped: false });
 
 				expect(session.sent.map(s => s.message.customType)).toEqual([
 					"post-compaction-stream-goals",
@@ -635,8 +677,7 @@ describe("compaction-reminder: a project's goals document", () => {
 					const branch = [user("lead the stream"), compaction];
 					session.compact("main", branch, true);
 					writeFileSync(DOC, "# Decisions\n\n- A later decision.\n");
-					session.turnEnd(1);
-					session.shakeEnd("main", branch, false, { skipped: false });
+					session.shakeEnd("main", [...branch, ...waitEntries], false, { skipped: false });
 
 					expect(session.sent.map(s => s.options.deliverAs)).toEqual(["nextTurn", "aside"]);
 					expect(session.sent[0].message.content).toContain("No restart of the 343 owners.");
