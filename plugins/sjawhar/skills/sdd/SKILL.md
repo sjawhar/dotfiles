@@ -26,7 +26,7 @@ Write the plan in the issue (its Dispatch plan document, or the GitHub issue bod
 - **Decisions travel.** Carry each decision and rejection, with its reason and source, into the plan and into each brief it applies to.
 - **Tasks that ship.** Each task ends in merged work that the requester can try on its real surface: a command, a page, an endpoint, a job. Cut by end-to-end path, not by layer. Ship the first usable path first, then the riskiest and most valuable.
 - **Complete cutover.** Migrate every caller, and delete the old path, its shims, aliases and dead code, unless the issue owner asked to keep it.
-- **Parallel by default.** A task waits only for work it needs. Give each file one writer. Name each shared contract (interface, schema, file format) and its one owner before any dispatch.
+- **Parallel by default.** A task waits only for work it needs. Name each shared contract (interface, schema, file format) and its one owner before any dispatch.
 - **Each task names** the requirements it carries and the skills its agents load. Name only skills that the session's skill listing shows.
 - **Each task names its acceptance scenario:** who uses it and with which production account, how they reach it, the existing data that show it working, and the script or command that runs it. Before merge, run it where it runs for real: production, else a shared environment such as staging, never a local simulation.
 - **A scenario whose data does not exist is blocked.** Point it at existing data that exercises the same behaviour. Only the issue owner can narrow, swap or defer a scenario.
