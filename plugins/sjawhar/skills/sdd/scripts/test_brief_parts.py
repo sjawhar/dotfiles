@@ -14,7 +14,7 @@ LEGION_COMMIT = "a" * 40
 LEGION_REPO = "cybermonklabs/legion"
 ROLES_PATH = "packages/daemon/internal/prompts/roles"
 REMOTE_MECHANICS = "## How you run\n\n- Text from Legion's mechanics fragment.\n"
-ServeLegion = Callable[[str, str | None], subprocess.CompletedProcess[str]]
+ServeLegion = Callable[..., subprocess.CompletedProcess[str]]
 
 
 def run(tmp_path: Path, mode: str, text: str) -> subprocess.CompletedProcess[str]:
@@ -98,7 +98,9 @@ fi
     curl.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
-    def serve(layout: str, mechanics: str | None) -> subprocess.CompletedProcess[str]:
+    def serve(
+        layout: str, mechanics: str | None, prompts_mechanics: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
         raw = tmp_path / f"raw.githubusercontent.com/{LEGION_REPO}/{LEGION_COMMIT}/{ROLES_PATH}"
         role_dir = raw if layout in {"whole", "unavailable"} else raw / "core"
         role_dir.mkdir(parents=True)
@@ -124,6 +126,8 @@ exec "$(command -p -v cat)" "$@"
         if mechanics is not None:
             (raw / "mechanics").mkdir()
             _ = (raw / "mechanics" / "interactive.md").write_text(mechanics)
+        if prompts_mechanics is not None:
+            _ = (raw.parent / "interactive.md").write_text(prompts_mechanics)
         return subprocess.run(
             ["bash", str(SCRIPT), "implement", LEGION_COMMIT], capture_output=True, text=True
         )
@@ -134,6 +138,19 @@ exec "$(command -p -v cat)" "$@"
 @pytest.mark.parametrize("layout", ["core", "whole"])
 def test_appends_legion_mechanics_at_the_role_commit(legion: ServeLegion, layout: str) -> None:
     done = legion(layout, REMOTE_MECHANICS)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == f"# Common\n\n# Implementer\n\n{REMOTE_MECHANICS}"
+
+
+def test_reads_the_mechanics_moved_out_of_roles_first(legion: ServeLegion) -> None:
+    moved = "## How you run\n\n- Text from Legion's moved mechanics file.\n"
+    done = legion("core", REMOTE_MECHANICS, moved)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == f"# Common\n\n# Implementer\n\n{moved}"
+
+
+def test_reads_the_moved_mechanics_alone(legion: ServeLegion) -> None:
+    done = legion("whole", None, REMOTE_MECHANICS)
     assert done.returncode == 0, done.stderr
     assert done.stdout == f"# Common\n\n# Implementer\n\n{REMOTE_MECHANICS}"
 

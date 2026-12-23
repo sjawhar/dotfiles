@@ -7,7 +7,8 @@
 # Legion keeps its role prompts in packages/daemon/internal/prompts/roles/ in one of two layouts:
 # - core/: core/common.md and core/<role>.md hold no daemon mechanics.
 # - whole role files: common.md and the text of <role>.md above "## Working with Legion".
-# The script appends Legion's mechanics/interactive.md in both layouts.
+# The script appends Legion's interactive mechanics in both layouts: prompts/interactive.md, or
+# roles/mechanics/interactive.md in commits from before that file moved out of roles/.
 # The split layout's common file is probed directly. Only HTTP 404 selects the older layout.
 # In either layout every part passes the marker filter Legion
 # applies to every part for a project at `review_on_github: approve`: a line marked `approve` is
@@ -147,8 +148,15 @@ join() {
 
 # Finish every read and filter before printing any part of the brief.
 brief=$(join | for_approve)
-mechanics_url=$raw/mechanics/interactive.md
-mechanics=$(fetch_part "$mechanics_url" | for_approve)
+mechanics_url=https://raw.githubusercontent.com/$repo/$sha/${roles%/roles}/interactive.md
+if mechanics=$(fetch_part "$mechanics_url" layout-probe); then
+  :
+else
+  [ "$?" -eq 44 ] || exit 1
+  mechanics_url=$raw/mechanics/interactive.md
+  mechanics=$(fetch_part "$mechanics_url")
+fi
+mechanics=$(for_approve <<<"$mechanics")
 [[ $mechanics =~ [^[:space:]] ]] || die "$mechanics_url has no text for approve"
 echo "brief parts from $repo at $sha" >&2
 printf '%s\n\n%s\n' "$brief" "$mechanics"
