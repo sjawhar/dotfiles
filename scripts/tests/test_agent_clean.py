@@ -1518,6 +1518,7 @@ with mock.patch.dict(m, read_in_child=reader, stat_in_root=stat_in_root):
         (proc / "self" / "mountinfo").write_text(host_row, encoding="utf-8")
         (fake / "mountinfo").write_text(host_row + mount_row, encoding="utf-8")
         (info / "3").write_text("pos:\t0\nflags:\t0100000\nmnt_id:\t2\nino:\t11\n", encoding="utf-8")
+        (info / "4").write_text("pos:\t0\nflags:\t0100000\nmnt_id:\t1\nino:\t12\n", encoding="utf-8")
 
         code = """
 import errno, os, runpy, sys
@@ -1559,6 +1560,14 @@ with mock.patch.dict(m, ROOT=True, READER=[*sys.orig_argv[:3], script, fd, block
                 (fd / "5").symlink_to(alias)
                 (info / "5").write_text(f"pos:\t0\nflags:\t0100000\nmnt_id:\t3\nino:\t{payload.stat().st_ino}\n",
                                         encoding="utf-8")
+            elif blocker in ("btrfs", "named"):
+                target = alias if blocker == "btrfs" else payload
+                fs = "btrfs" if blocker == "btrfs" else "tmpfs"
+                (fd / "3").unlink()
+                (fd / "3").symlink_to(target)
+                # mountinfo can report the superblock device, not the subvolume's stat device.
+                (fake / "mountinfo").write_text(
+                    host_row + f"2 1 {independent} {payload} {target} rw - {fs} fixture rw\n", encoding="utf-8")
             held = recover(blocker)
             self.assertTrue(payload.is_file(), held.stdout + held.stderr)
             self.assertIn("a process holds" if blocker == "bind" else "the read of /proc is not complete",
@@ -1567,6 +1576,10 @@ with mock.patch.dict(m, ROOT=True, READER=[*sys.orig_argv[:3], script, fd, block
                 (info / "3").write_text("pos:\t0\nflags:\t0100000\nmnt_id:\t2\nino:\t11\n", encoding="utf-8")
             elif blocker == "bind":
                 (fd / "5").unlink()
+            elif blocker in ("btrfs", "named"):
+                (fd / "3").unlink()
+                (fd / "3").symlink_to(other)
+                (fake / "mountinfo").write_text(host_row + mount_row, encoding="utf-8")
         # Release only the blocker; the unreadable foreign file is still open.
         free = recover()
         self.assertEqual(free.returncode, 0, free.stdout + free.stderr)
@@ -1584,6 +1597,12 @@ with mock.patch.dict(m, ROOT=True, READER=[*sys.orig_argv[:3], script, fd, block
 
     def test_staged_recovery_keeps_a_bind_of_a_staged_inode(self) -> None:
         self.check_staged_recovery_with_unreadable_fd("bind")
+
+    def test_staged_recovery_keeps_a_denied_btrfs_alias_with_a_different_mount_device(self) -> None:
+        self.check_staged_recovery_with_unreadable_fd("btrfs")
+
+    def test_staged_recovery_keeps_a_denied_path_that_names_the_staged_payload(self) -> None:
+        self.check_staged_recovery_with_unreadable_fd("named")
 
     def test_staged_recovery_passes_over_a_denied_view_lookup_on_another_device(self) -> None:
         _, held, r = self.bazel_with_unstatable_path("other", "view", step="recovery")

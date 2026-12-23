@@ -98,9 +98,10 @@ thread's own mountinfo places it on a filesystem outside every candidate device.
 devices come from the staging directories, even if the original roots are no longer configured.
 A root scan that gets a permission error looking up a text path in the thread's root can walk the
 whole path from that root, following symlinks, and use the same mount check. A bind of a candidate's
-filesystem, an overlay, or an unknown mount still fails closed. Recovery also keeps a path that
-names anything in staging and requires a complete process read. The run prints each passed-over
-path and records it in passed_over. Other errors on a live process make the scan incomplete:
+filesystem, an overlay, or an unknown mount still fails closed. Recovery cannot use a Btrfs mount's
+device to rule out a hold: stat can report a subvolume's device instead of the mount's device.
+Recovery also keeps a path that names anything in staging and requires a complete process read.
+The run prints each passed-over path and records it in passed_over. Other errors make the scan incomplete:
 a process in another mount namespace blocks only the directories at, under or above what its view's mounts
 reach (the host paths they show, a host mount of part of one, an overlay's lower, upper and work
 directories; a thread that cannot be read, what its own view reaches), each kept and logged with
@@ -2677,6 +2678,9 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         mount = next((m for m in table if m.id == mnt), None)
         # A detached mount is absent. An overlay can still hold objects through its backing dirs.
         if mount is None or not mount.fstype or mount.fstype == "overlay" or not re.fullmatch(r"[0-9]+:[0-9]+", mount.dev):
+            return False
+        # Btrfs mountinfo reports the superblock device, but stat reports a subvolume's device.
+        if scan.recovery_stagings and mount.fstype == "btrfs":
             return False
         if mount.dev in devices:
             return False
