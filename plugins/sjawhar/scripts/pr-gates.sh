@@ -146,7 +146,7 @@ for n in "${prs[@]}"; do
     $3 ~ /^\**Verdict:\**[[:space:]]*(CHANGES|FAIL|BLOCKS|REJECT)/ { kind[++k] = "R"; id[k] = $2; next }
     $3 ~ /^\**Acceptance:\**[[:space:]]*PASS/ { acpt = "yes"; next }
     $3 ~ /^\**Acceptance:\**[[:space:]]*FAIL/ { acpt = "FAIL"; next }
-    tolower($3) ~ /^\**simplify record at [0-9a-f]{7,40}/ && (!strict || at_head($3)) { simp = "yes" }
+    match(line = tolower($3), /^\**simplify( record|:\**[[:space:]]*(applied [0-9]+ changes|no change)) at [0-9a-f]{7,40}([^[:alnum:]_]|$)/) && (!strict || at_head(substr(substr(line, 1, RLENGTH), index(line, " at ") + 4))) { simp = "yes" }
     END {
       green = red = 0
       for (i = 1; i <= k; i++) {
