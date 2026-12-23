@@ -7,7 +7,7 @@ Read before you brief `ce-babysit-pr`, start a watcher, diagnose a silent one, o
 Give `ce-babysit-pr` these instructions before its first tick:
 
 1. No automatic base update: no `update-branch` and no base merge of your own. Where "When to integrate the base" in `landing-a-pr`'s `references/history-and-pushes.md` gives a reason, message the person who owns the work and integrate only when they decide to.
-2. Wake on the PR's Envoy topic (`skill://envoy`, "Wait for CI or a merge") and run `pr-snapshot watch` in the background. Do not block on `gh pr checks --watch`, `gh run watch` or a sleep loop: the turn misses review events. On a repo our GitHub App is not installed on (every upstream project) the subscription is accepted but never fires (`skill://envoy`, "Subscribe to a topic"). There, `pr-snapshot watch` or another timed re-check is the only wake.
+2. Wake on the PR's Envoy topic (`skill://envoy`, "Wait for CI or a merge"). Do not block on `gh pr checks --watch`, `gh run watch` or a sleep loop: the turn misses review events. On a repo our GitHub App is not installed on, the subscription is accepted but never fires (`skill://envoy`, "Subscribe to a topic"). There, run one `gh pr checks` without `--watch` every 120 seconds or more. On a rate-limit error, back off; do not retry sooner.
 3. When one check completes, wait without a full tick until every expected check is present and done: each check the branch rules require (`gh pr checks <N> -R <owner>/<repo> --required`) and each check the previous head ran. Tick then, on a review event, or on a push. Zero checks is not "all passed".
 4. Skip your checkout step; edit the PR title, body and `## Verification` directly. Your sub-skills do not approve gated runs or merge.
 5. `MERGEABLE`, `CLEAN`, no open review items and settled checks do not make the PR ready. Proof and a review decide.
@@ -15,8 +15,6 @@ Give `ce-babysit-pr` these instructions before its first tick:
 
 ## The watcher
 
-- One watcher per PR across all sessions; watching three PRs is one loop over three. Do other work while it runs, as a background job whose output or exit reaches you as an Envoy message or a tool follow-up.
-- Do not run a bare `gh run watch` or `gh pr checks --watch`: they poll every 3 and 10 seconds, and every agent on the organisation shares one App installation's REST budget. Pass `--interval 120` or longer, or run one `gh pr checks` without `--watch` every 120 seconds or more. On a rate-limit error, back off; do not retry sooner.
 - Read its first poll. Silence fits a missing command, a broken parser, an expired token and no event alike. Before you act on its exit, read the run's own status.
 - List the real job names before you write a filter. Match the full nested name, not a substring such as "deploy", and record the exact job and conclusion you wait for.
 - A review someone acknowledged but has not posted keeps the PR not ready, green CI included. Events wake you; a fresh snapshot says what is true.
