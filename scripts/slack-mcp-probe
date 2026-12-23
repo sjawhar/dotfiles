@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 from collections.abc import Iterable, Mapping
@@ -11,7 +12,8 @@ from datetime import datetime, timezone
 from email.message import Message
 from http.client import BadStatusLine, HTTPException, HTTPResponse
 from pathlib import Path
-from typing import IO, cast, override
+from types import FrameType
+from typing import IO, Never, cast, override
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -21,6 +23,7 @@ PROTOCOL = "2025-03-26"
 MCP_HEADERS = {"Accept": "application/json, text/event-stream"}
 EXPECTED_USER = "U0C27K7UMRP"
 EXPECTED_TEAM = "T09GS3LJ8PP"
+HTTP_TIMEOUT = 20.0
 
 
 class ProbeError(Exception):
@@ -58,14 +61,25 @@ def broker_token() -> str:
     return match[1].decode("ascii")
 
 
+def http_deadline(_signal: int, _frame: FrameType | None) -> Never:
+    raise TimeoutError
+
+
 def post(url: str, payload: Mapping[str, object], headers: Mapping[str, str]) -> tuple[Message, bytes]:
     request = Request(
         url, data=json.dumps(payload).encode(),
         headers={**headers, "Content-Type": "application/json"}, method="POST",
     )
     try:
-        with cast(HTTPResponse, OPENER.open(request, timeout=20)) as response:
-            return response.headers, response.read().replace(b"\r\n", b"\n")
+        # A stream that keeps sending data need not hit the socket's idle timeout.
+        previous = signal.signal(signal.SIGALRM, http_deadline)
+        try:
+            _ = signal.setitimer(signal.ITIMER_REAL, HTTP_TIMEOUT)
+            with cast(HTTPResponse, OPENER.open(request, timeout=HTTP_TIMEOUT)) as response:
+                return response.headers, response.read().replace(b"\r\n", b"\n")
+        finally:
+            _ = signal.setitimer(signal.ITIMER_REAL, 0)
+            _ = signal.signal(signal.SIGALRM, previous)
     except HTTPError as exc:
         exc.close()
         raise ProbeError(f"http_{exc.code}") from None

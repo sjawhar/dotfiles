@@ -395,6 +395,7 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # Roll back the roster-wait fix to 18.18.6-sami.20261221-153502.
 # Roll back to 18.18.6-sami.20261221-171620 after setting
 # session.captureProviderRequests: false in omp/config.yml.
+# Roll back Slack MCP startup retries to 18.18.6-sami.20261221-184018.
 "github:sjawhar/oh-my-pi" = "18.18.6-sami.20261222-071131"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
@@ -623,6 +624,7 @@ platforms.linux-x64 = { asset_pattern = "secrets-x86_64-unknown-linux-gnu.tar.gz
 # On a later bump, check identity exit codes and machine login-status states;
 # shims/gh-app-token reads the last agent-secrets stderr line, and agentbox
 # treats ENROLL_FAILED, DRAINING and UNENROLL_FAILED as known outcomes.
+# Roll back to legion-envoy-v40.52.0 with its four checksums. That client cannot write a slack-login seed.
 version = "legion-envoy-v43.0.0"
 platforms.linux-x64   = { asset_pattern = "agent-secrets-amd64.tar.gz", checksum = "sha256:94b617e174a6da80015385516cd606f43fae09186311c47d9522c9605d8a7574" }
 platforms.linux-arm64 = { asset_pattern = "agent-secrets-arm64.tar.gz", checksum = "sha256:43ebbe5dde0509b310b15b9b3c5ba8a1e1995cbca2d27a91101a7da1b1b1e581" }

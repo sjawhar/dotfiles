@@ -16,6 +16,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 from threading import Thread
+from time import sleep
 from typing import Protocol, cast, final, override
 from urllib.request import OpenerDirector, build_opener
 
@@ -32,6 +33,7 @@ class Probe(Protocol):
     MCP_URL: str
     AUTH_URL: str
     OPENER: OpenerDirector
+    HTTP_TIMEOUT: float
 
     def main(self) -> int: ...
 
@@ -132,7 +134,16 @@ printf 'Bearer stub-broker'
                 for name, value in extra.items():
                     self.send_header(name, value)
                 self.end_headers()
-                _ = self.wfile.write(data)
+                if scenario != "trickle" or method != "initialize":
+                    _ = self.wfile.write(data)
+                    return
+                chunk = len(data) // 10
+                try:
+                    for at in range(0, len(data), chunk):
+                        _ = self.wfile.write(data[at:at + chunk])
+                        sleep(0.06)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
         return Handler
 
@@ -214,6 +225,12 @@ def test_probe_without_header_only_checks_initialize(slack: Slack, scenario: str
     assert call.path == MCP
     assert call.request["method"] == "initialize"
     assert "authorization" not in call.headers
+
+
+def test_probe_bounds_a_response_that_keeps_sending_data(slack: Slack) -> None:
+    slack.probe.HTTP_TIMEOUT = 0.25
+    assert_line(slack.run("broker", scenario="trickle"), error="http_transport")
+    assert [call.path for call in slack.calls] == [MCP]
 
 
 def test_probe_does_not_forward_bearer_on_redirect(slack: Slack) -> None:
