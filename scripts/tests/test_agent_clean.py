@@ -1442,7 +1442,7 @@ pathlib.Path({str(continued)!r}).touch()
 import errno, json, os, runpy, sys
 from unittest import mock
 
-script, link, path, kind, mount, *args = sys.argv[1:]
+script, link, path, kind, mount, base, *args = sys.argv[1:]
 m = runpy.run_path(script)
 main = m["main"]
 m = main.__globals__
@@ -1475,12 +1475,139 @@ def reader(scan):
 
 with mock.patch.dict(m, read_in_child=reader, stat_in_root=stat_in_root):
     with mock.patch.object(os, "stat", stat), mock.patch.object(os, "open", open_path):
+        if args == ["--apply", "recovery"]:
+            staging = os.environ["AGENT_CLEAN_STAGING"]
+            os.mkdir(staging, mode=0o700)
+            q = m["quarantine_name"](base, staging, "bazel", m["BAZEL_PID_TAG"])
+            staged = m["removing_name"](q)
+            os.rename(base, staged)
+            sys.exit(0 if m["restore_leftovers"]() and not os.path.exists(staged) else 1)
         sys.exit(main(args))
 """
         pos = cmd.index(sys.executable)
         cmd[pos + 1:pos + 1] = ["-c", code]
-        cmd[pos + 4:pos + 4] = [str(link), str(held), kind, mount]
+        cmd[pos + 4:pos + 4] = [str(link), str(held), kind, mount, str(base)]
         return base, str(held), subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+
+    def check_staged_recovery_with_unreadable_fd(self, blocker: str = "") -> None:
+        # No current cleanup root points at this leftover from an earlier configuration.
+        base = self.root / "old-bazel" / "out"
+        encoded = base64.urlsafe_b64encode(os.fsencode(base)).decode().rstrip("=")
+        staging = Path(self.env["AGENT_CLEAN_STAGING"])
+        staged = staging / f"123.removing-fixture.{encoded}"
+        payload = staged / "payload"
+        staging.mkdir(mode=0o700)
+        staged.mkdir()
+        payload.touch()
+        alias = self.root / "alias"
+        alias.hardlink_to(payload)  # the synthetic bind exposes the same device and inode
+        other = self.root / "podcert" / "credential-bundle.pem"
+        other.parent.mkdir()
+        other.touch()
+        proc = self.fake_proc(4242, files=(other, self.root / "pressure"), cmdline=b"")
+        fake = proc / "4242"
+        fd = fake / "fd"
+        info = fake / "fdinfo"
+        info.mkdir()
+        dev = staged.stat().st_dev
+        device = f"{os.major(dev)}:{os.minor(dev)}"
+        independent = "0:12345" if device != "0:12345" else "0:12346"
+        host_row = f"1 0 {device} / / rw - ext4 fixture rw\n"
+        mount_row = f"2 1 {independent} / {other.parent} rw - tmpfs tmpfs rw\n"
+        (proc / "self").mkdir()
+        (proc / "self" / "mountinfo").write_text(host_row, encoding="utf-8")
+        (fake / "mountinfo").write_text(host_row + mount_row, encoding="utf-8")
+        (info / "3").write_text("pos:\t0\nflags:\t0100000\nmnt_id:\t2\nino:\t11\n", encoding="utf-8")
+        (info / "4").write_text("pos:\t0\nflags:\t0100000\nmnt_id:\t1\nino:\t12\n", encoding="utf-8")
+
+        code = """
+import errno, os, runpy, sys
+from unittest import mock
+
+script, fd, blocker, *args = sys.argv[1:]
+m = runpy.run_path(script)["main"].__globals__
+real_stat, real_listdir = os.stat, os.listdir
+
+def stat(path, *args, **kwargs):
+    if path == fd + "/3":
+        raise PermissionError(errno.EACCES, "Permission denied", path)
+    return real_stat(path, *args, **kwargs)
+
+def listdir(path):
+    if blocker == "unlistable" and path == fd:
+        raise PermissionError(errno.EACCES, "Permission denied", path)
+    return real_listdir(path)
+
+with mock.patch.dict(m, ROOT=True, READER=[*sys.orig_argv[:3], script, fd, blocker, "--read-proc"]), \\
+     mock.patch.object(os, "stat", stat), mock.patch.object(os, "listdir", listdir):
+    sys.exit(m["main"](args) if args else (0 if m["restore_leftovers"]() else 1))
+"""
+
+        def recover(fault: str = "") -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, "-c", code, str(SCRIPT), str(fd), fault], text=True,
+                                  capture_output=True, timeout=30, check=False,
+                                  env={**self.env, "AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_PROC_LINKS": "1",
+                                       "AGENT_CLEAN_MIN_PROCESSES": "1", "AGENT_CLEAN_MIN_FDS": "1",
+                                       "AGENT_CLEAN_PROC_WORKERS": "2"})
+
+        if blocker:
+            if blocker == "same-device":
+                (info / "3").write_text("pos:\t0\nflags:\t0100000\nmnt_id:\t1\nino:\t11\n", encoding="utf-8")
+            elif blocker == "bind":
+                (fake / "mountinfo").write_text(
+                    host_row + mount_row + f"3 1 {device} {payload} {alias} rw - ext4 fixture rw\n",
+                    encoding="utf-8")
+                (fd / "5").symlink_to(alias)
+                (info / "5").write_text(f"pos:\t0\nflags:\t0100000\nmnt_id:\t3\nino:\t{payload.stat().st_ino}\n",
+                                        encoding="utf-8")
+            elif blocker in ("btrfs", "named"):
+                target = alias if blocker == "btrfs" else payload
+                fs = "btrfs" if blocker == "btrfs" else "tmpfs"
+                (fd / "3").unlink()
+                (fd / "3").symlink_to(target)
+                # mountinfo can report the superblock device, not the subvolume's stat device.
+                (fake / "mountinfo").write_text(
+                    host_row + f"2 1 {independent} {payload} {target} rw - {fs} fixture rw\n", encoding="utf-8")
+            held = recover(blocker)
+            self.assertTrue(payload.is_file(), held.stdout + held.stderr)
+            self.assertIn("a process holds" if blocker == "bind" else "the read of /proc is not complete",
+                          held.stdout)
+            if blocker == "same-device":
+                (info / "3").write_text("pos:\t0\nflags:\t0100000\nmnt_id:\t2\nino:\t11\n", encoding="utf-8")
+            elif blocker == "bind":
+                (fd / "5").unlink()
+            elif blocker in ("btrfs", "named"):
+                (fd / "3").unlink()
+                (fd / "3").symlink_to(other)
+                (fake / "mountinfo").write_text(host_row + mount_row, encoding="utf-8")
+        # Release only the blocker; the unreadable foreign file is still open.
+        free = recover()
+        self.assertEqual(free.returncode, 0, free.stdout + free.stderr)
+        self.assertFalse(staged.exists(), free.stdout)
+        self.assertIn(f"passed over {str(other)!r}", free.stdout)
+
+    def test_staged_recovery_passes_over_a_denied_fd_on_another_device(self) -> None:
+        self.check_staged_recovery_with_unreadable_fd()
+
+    def test_staged_recovery_keeps_a_denied_fd_on_its_device(self) -> None:
+        self.check_staged_recovery_with_unreadable_fd("same-device")
+
+    def test_staged_recovery_keeps_an_unlistable_fd_table(self) -> None:
+        self.check_staged_recovery_with_unreadable_fd("unlistable")
+
+    def test_staged_recovery_keeps_a_bind_of_a_staged_inode(self) -> None:
+        self.check_staged_recovery_with_unreadable_fd("bind")
+
+    def test_staged_recovery_keeps_a_denied_btrfs_alias_with_a_different_mount_device(self) -> None:
+        self.check_staged_recovery_with_unreadable_fd("btrfs")
+
+    def test_staged_recovery_keeps_a_denied_path_that_names_the_staged_payload(self) -> None:
+        self.check_staged_recovery_with_unreadable_fd("named")
+
+    def test_staged_recovery_passes_over_a_denied_view_lookup_on_another_device(self) -> None:
+        _, held, r = self.bazel_with_unstatable_path("other", "view", step="recovery")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"passed over {held!r}", r.stdout)
 
     def test_bazel_passes_over_a_denied_fd_on_another_device(self) -> None:
         base, held, r = self.bazel_with_unstatable_path("other")
