@@ -887,18 +887,18 @@ def team_catalog_step(
         result.failures.append(f"cannot read {display_path(skip)}: {error}")
         return result
 
-    def save_team_cache(names: list[str], added: set[str]) -> Callable[[str], None]:
+    def save_team_cache(names: list[str], added: set[str], candidates: set[str]) -> Callable[[str], None]:
         """Keep the native downloads and registration until the caller certifies success."""
         cache = installed_path.parent / "cache"
         cache.mkdir(exist_ok=True)
         root = cache / "marketplaces"
-        original_names = {path.name for path in root.iterdir()} if root.is_dir() else set()
         backup = Path(tempfile.mkdtemp(prefix=".team-before-", dir=cache))
         copies = backup / "marketplaces"
         ready = False
         saved_names: set[str] = set()
 
         def save(name: str) -> None:
+            candidates.discard(name)
             if name in saved_names:
                 return
             if not name or name != Path(name).name or name in (".", ".."):
@@ -912,8 +912,12 @@ def team_catalog_step(
 
         def restore() -> None:
             errors = []
-            for name in sorted(saved_names | (added - original_names)):
+            # Native promotion can stop after removing an old directory.
+            missing = {name for name in candidates if not (root / name).exists()}
+            for name in sorted((saved_names - candidates) | added | missing):
                 try:
+                    if not name or name != Path(name).name or name in (".", ".."):
+                        raise OSError(f"invalid team marketplace name: {name!r}")
                     path = root / name
                     if path.is_symlink():
                         path.unlink()
@@ -924,16 +928,16 @@ def team_catalog_step(
                         saved.rename(path)
                 except OSError as error:
                     errors.append(str(error))
-            try:
-                saved_registry = backup / "marketplaces.json"
-                if not saved_registry.exists():
-                    registry.unlink(missing_ok=True)
-                else:
-                    data = saved_registry.read_bytes()
-                    if not registry.is_file() or registry.read_bytes() != data:
-                        registry.write_bytes(data)
-            except OSError as error:
-                errors.append(str(error))
+            for file, saved in ((registry, backup / "registry"), (witness, backup / "witness")):
+                try:
+                    if not saved.exists():
+                        file.unlink(missing_ok=True)
+                    else:
+                        data = saved.read_bytes()
+                        if not file.is_file() or file.read_bytes() != data:
+                            file.write_bytes(data)
+                except OSError as error:
+                    errors.append(str(error))
             if errors:
                 raise OSError("; ".join(errors))
 
@@ -943,15 +947,20 @@ def team_catalog_step(
                     restore()
                 shutil.rmtree(backup)
             except (OSError, ValueError) as error:
-                downloads.restore_failure = f"cannot finish team marketplace download backup {display_path(backup)}: {error}"
+                why = f"cannot finish team marketplace download backup {display_path(backup)}: {error}"
+                if downloads.committed:
+                    log(why)
+                else:
+                    downloads.restore_failure = why
 
         downloads.stack.callback(finish)
         copies.mkdir()
         for name in names:
             save(name)
-        registry = omp_marketplace_registry()
-        if registry.is_file():
-            shutil.copyfile(registry, backup / "marketplaces.json")
+        registry, witness = omp_marketplace_registry(), catalog_witness(repo)
+        for file, saved in ((registry, backup / "registry"), (witness, backup / "witness")):
+            if file.is_file():
+                shutil.copyfile(file, saved)
         ready = True
         return save
 
@@ -1090,11 +1099,12 @@ def team_catalog_step(
             return
         save_cache = None
         added_caches: set[str] = set()
+        add_candidates: set[str] = set()
         if install or any(
             ident.rpartition("@")[0] in RETIRED_TEAM_PLUGINS and result.owns(ident.rpartition("@")[2])
             for ident in team_ids
         ):
-            save_cache = save_team_cache(own, added_caches)
+            save_cache = save_team_cache(own, added_caches, add_candidates)
 
         # 4. The fetch: `marketplace update` of each registration in list order until one succeeds;
         # only where none does, or none exists, `marketplace add`, which Oh My Pi registers under the
@@ -1112,12 +1122,32 @@ def team_catalog_step(
         if current is None:
             add = f"omp plugin marketplace add {TEAM_CATALOG_SOURCE}"
             downloads_root = installed_path.parent / "cache/marketplaces"
-            before_add = {path.name for path in downloads_root.iterdir()} if save_cache and downloads_root.is_dir() else set()
+            previous_inodes: dict[str, int] = {}
+            if save_cache and downloads_root.is_dir():
+                for path in downloads_root.iterdir():
+                    if path.name in names or path.name.startswith(".tmp-clone-") or not path.is_dir():
+                        continue
+                    # Native add can replace an unregistered cache when it promotes its clone.
+                    save_cache(path.name)
+                    add_candidates.add(path.name)
+                    previous_inodes[path.name] = path.stat().st_ino
             try:
                 code, out, err = run(["plugin", "marketplace", "add", TEAM_CATALOG_SOURCE], TEAM_CATALOG_FETCH_TIMEOUT)
             finally:
                 if save_cache and downloads_root.is_dir():
-                    added_caches.update(path.name for path in downloads_root.iterdir() if path.name not in before_add)
+                    # The clone can be promoted before the native registry write. Only claim
+                    # Git downloads of this source; another native client may add other caches.
+                    for path in downloads_root.iterdir():
+                        if path.name in names or path.is_symlink() or not (path / ".git/config").is_file():
+                            continue
+                        try:
+                            if previous_inodes.get(path.name) == path.stat().st_ino:
+                                continue
+                        except FileNotFoundError:
+                            continue
+                        origin = git(path, "config", "--local", "--get", "remote.origin.url", timeout=1)
+                        if origin.returncode == 0 and is_team_catalog_source(origin.stdout.strip()):
+                            added_caches.add(path.name)
             if code != 0:
                 tried.append(f"  `{add}` exited {code}:\n{tail(out + err)}")
             else:
@@ -1125,6 +1155,7 @@ def team_catalog_step(
                 added = [] if after is None else [
                     name for name, source in after if is_team_catalog_source(source) and name not in own
                 ]
+                added_caches.update(name for name in added if name not in names)
                 if after is None:
                     tried.append(f"  `{add}` exited 0, but {why}")
                 elif len(added) != 1:
@@ -1485,10 +1516,6 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
     tools_run) raises SystemExit(143), so the running command's process group is killed and the
     lock is put back before the mode exits."""
 
-    def stop(_signum: int, _frame: object) -> None:
-        raise SystemExit(143)
-
-    signal.signal(signal.SIGTERM, stop)
     prefix = "dotfiles-follow: team catalog: "
     lock = repo / MARKETPLACE_LOCK
     try:
@@ -2270,6 +2297,11 @@ def main() -> int:
     # (one under a UTF-8 locale) would stop the run at its first line that names the checkout.
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="surrogateescape")
+
+    def stop(_signum: int, _frame: object) -> None:
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, stop)
     if options.catalog_needs_tools:
         try:
             target = catalog_target(options.repo, options.fetch_timeout)

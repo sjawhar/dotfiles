@@ -1688,9 +1688,11 @@ class TeamCatalogFollow(MarketplaceFixture):
         before = lock.read_bytes()
         self.sh("git", "commit", "-qm", "manifest-only catalog", "--allow-empty", cwd=remote)
         self.publish_manifest_only()
-        updater = self.repo / "scripts/claude-plugins-update"
+        updater = self.upstream / "scripts/claude-plugins-update"
         updater.write_text("#!/bin/sh\nexit 13\n")
         updater.chmod(0o755)
+        self.target = self.commit_upstream("seed a failing catalog updater")
+        self.take_upstream()
 
         output = "\n".join(self.run_follow())
 
@@ -1700,6 +1702,116 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.assertEqual(lock.read_bytes(), before)
         self.assertEqual(self.sh("git", "rev-parse", "HEAD", cwd=team_cache), saved)
         self.assertFalse((team_cache.parent / "agent-infra").exists())
+        self.assertFalse(FOLLOW.catalog_witness(self.repo).exists())
+
+    def test_full_follow_interrupted_witness_publication_restores_downloads_and_prior_witness(self) -> None:
+        self.team_machine(at(B), [(B, S)], B)
+        remote, url = self.published_catalog()
+        _, team_cache = self.omp_catalog(url)
+        self.assertEqual(self.run_follow(), [])
+        witness = FOLLOW.catalog_witness(self.repo)
+        original = witness.read_bytes()
+        saved = self.sh("git", "rev-parse", "HEAD", cwd=team_cache)
+        self.sh("git", "commit", "-qm", "manifest-only catalog", "--allow-empty", cwd=remote)
+        self.publish_manifest_only()
+        replace = os.replace
+
+        def interrupt_after_replace(source: Path, target: Path) -> None:
+            replace(source, target)
+            if target == witness:
+                self.assertNotEqual(witness.read_bytes(), original)
+                raise SystemExit(143)
+
+        with unittest.mock.patch.object(FOLLOW.os, "replace", side_effect=interrupt_after_replace):
+            with self.assertRaises(SystemExit) as exited:
+                self.run_follow(now=1_000_600.0)
+
+        self.assertEqual(exited.exception.code, 143)
+        self.assertEqual(witness.read_bytes(), original)
+        self.assertEqual(self.sh("git", "rev-parse", "HEAD", cwd=team_cache), saved)
+        self.assertFalse((team_cache.parent / "agent-infra").exists())
+
+    def test_full_follow_legacy_upgrade_sigterm_restores_downloads_and_stops_native_child(self) -> None:
+        self.team_machine(at(B), [(B, S)], B)
+        remote, url = self.published_catalog()
+        _, team_cache = self.omp_catalog(url)
+        code, out = FOLLOW.run_step([str(self.repo / "shims/omp"), *update(B)], self.repo, 15, clear_omp_profiles=True)
+        self.assertEqual(code, 0, out)
+        saved = self.sh("git", "rev-parse", "HEAD", cwd=team_cache)
+        lock = self.repo / FOLLOW.MARKETPLACE_LOCK
+        before = lock.read_bytes()
+        self.sh("git", "commit", "-qm", "manifest-only catalog", "--allow-empty", cwd=remote)
+        self.publish_manifest_only()
+        state = fake_omp.read_state(self.fake_state)
+        marker = self.home.parent / "upgrade.pid"
+        state["sleep"] = {"args": upgrade(f"engineering@{B}"), "seconds": 3 * GUARD, "marker": str(marker)}
+        fake_omp.write_state(self.fake_state, state)
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "--repo", str(self.repo), "--state", str(self.state)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        native = None
+        try:
+            deadline = time.monotonic() + GUARD
+            while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(marker.exists(), "full follow never reached the legacy upgrade")
+            native = json.loads(marker.read_bytes())["pid"]
+            self.assertNotEqual(lock.read_bytes(), before)
+            self.assertNotEqual(self.sh("git", "rev-parse", "HEAD", cwd=team_cache), saved)
+            proc.send_signal(signal.SIGTERM)
+            out, err = proc.communicate(timeout=GUARD)
+            self.assertEqual(proc.returncode, 143, out + err)
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(native, 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+            if native is not None:
+                try:
+                    os.killpg(native, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        self.assertEqual(lock.read_bytes(), before)
+        self.assertEqual(self.sh("git", "rev-parse", "HEAD", cwd=team_cache), saved)
+        self.assertFalse((team_cache.parent / "agent-infra").exists())
+        self.assertFalse(FOLLOW.catalog_witness(self.repo).exists())
+
+    def test_full_follow_failed_add_path_restores_orphan_without_deleting_foreign_download(self) -> None:
+        self.team_machine(at(B), [(A, S)], A)
+        remote, url = self.published_catalog()
+        _, team_cache = self.omp_catalog(url)
+        team_cache.mkdir(parents=True)
+        orphan = team_cache / "marketplace.json"
+        orphan.write_bytes(b'{"name":"orphan","plugins":[]}\n')
+        code, out = FOLLOW.run_step([str(self.repo / "shims/omp"), *update(A)], self.repo, 15, clear_omp_profiles=True)
+        self.assertEqual(code, 0, out)
+        alias = team_cache.parent / A
+        saved = self.sh("git", "rev-parse", "HEAD", cwd=alias)
+        self.sh("git", "commit", "-qm", "manifest-only catalog", "--allow-empty", cwd=remote)
+        self.publish_manifest_only()
+        os.environ["FAKE_OMP_FAIL"] = "engineering"
+        run = FOLLOW.run_command
+        foreign = alias.parent / "sample-market"
+
+        def add_alongside_team(argv, *args, **kwargs):
+            result = run(argv, *args, **kwargs)
+            if argv[1:] == ["plugin", "marketplace", "add", S]:
+                self.sh("git", "init", "-q", str(foreign))
+                self.sh("git", "remote", "add", "origin", "https://example.invalid/sample/market.git", cwd=foreign)
+                (foreign / "marketplace.json").write_bytes(b'{"name":"sample-market","plugins":[]}\n')
+            return result
+
+        with unittest.mock.patch.object(FOLLOW, "run_command", side_effect=add_alongside_team):
+            output = "\n".join(self.run_follow())
+
+        self.assertIn(f"`omp plugin upgrade engineering@{B} --scope=user` exited 7", output)
+        self.assertIn(["plugin", "marketplace", "add", S], self.calls())
+        self.assertEqual(orphan.read_bytes(), b'{"name":"orphan","plugins":[]}\n')
+        self.assertEqual(list(team_cache.iterdir()), [orphan])
+        self.assertEqual(self.sh("git", "rev-parse", "HEAD", cwd=alias), saved)
+        self.assertEqual((foreign / "marketplace.json").read_bytes(), b'{"name":"sample-market","plugins":[]}\n')
         self.assertFalse(FOLLOW.catalog_witness(self.repo).exists())
 
     def catalog_probe(self) -> int:
