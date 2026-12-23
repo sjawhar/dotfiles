@@ -930,27 +930,31 @@ def team_catalog_step(
                     candidates.add(path.name)
             previous_inodes = before
 
-        def find_added_downloads() -> None:
+        def find_added_downloads(errors: list[str]) -> None:
             # Promotion precedes native registry persistence. Find those downloads inside the
             # same protected cleanup as restoration, even when `add` never returned.
             if previous_inodes is None or not root.is_dir():
                 return
             for path in root.iterdir():
-                if path.name in registered or path.is_symlink() or not (path / ".git/config").is_file():
+                if path.name in registered or path.name in added or path.is_symlink() or not (path / ".git/config").is_file():
                     continue
                 try:
                     if previous_inodes.get(path.name) == path.stat().st_ino:
                         continue
+                    origin = git(path, "config", "--local", "--get", "remote.origin.url", timeout=1)
+                    if origin.returncode:
+                        errors.append(f"cannot identify marketplace download {display_path(path)}: Git exited {origin.returncode}")
+                    elif is_team_catalog_source(origin.stdout.strip()):
+                        added.add(path.name)
                 except FileNotFoundError:
                     continue
-                origin = git(path, "config", "--local", "--get", "remote.origin.url", timeout=1)
-                if origin.returncode == 0 and is_team_catalog_source(origin.stdout.strip()):
-                    added.add(path.name)
+                except (OSError, ValueError) as error:
+                    errors.append(f"cannot identify marketplace download {display_path(path)}: {error}")
 
         def restore() -> None:
-            errors = []
+            errors: list[str] = []
             try:
-                find_added_downloads()
+                find_added_downloads(errors)
             except (OSError, ValueError) as error:
                 errors.append(str(error))
             # Native promotion can stop after removing an old directory.

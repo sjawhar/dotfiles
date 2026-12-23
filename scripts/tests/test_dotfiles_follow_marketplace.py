@@ -1910,6 +1910,41 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.assertFalse(cache.exists())
         self.assertFalse(FOLLOW.catalog_witness(self.repo).exists())
 
+    def test_full_follow_keeps_backup_when_promoted_download_origin_is_unknown(self) -> None:
+        self.team_machine(at(B), [(A, S)], A)
+        remote, url = self.published_catalog()
+        _, cache = self.omp_catalog(url)
+        cache.mkdir(parents=True)
+        (cache / "marketplace.json").write_bytes(b'{"name":"orphan","plugins":[]}\n')
+        self.sh("git", "commit", "-qm", "manifest-only catalog", "--allow-empty", cwd=remote)
+        self.publish_manifest_only()
+        run, git = FOLLOW.run_command, FOLLOW.git
+
+        def fail_after_clone_promotion(argv, *args, **kwargs):
+            if argv[1:] == ["plugin", "marketplace", "add", S]:
+                cache.rename(self.home.parent / "old-native-download")
+                code, out, err = run(argv, *args, **kwargs)
+                self.assertEqual(code, 0, out + err)
+                return 7, "", "registration failed after clone promotion"
+            return run(argv, *args, **kwargs)
+
+        def time_out_origin_read(repo, *args, **kwargs):
+            if repo == cache and args == ("config", "--local", "--get", "remote.origin.url"):
+                return subprocess.CompletedProcess(args, 124, "", "timed out")
+            return git(repo, *args, **kwargs)
+
+        with (
+            unittest.mock.patch.object(FOLLOW, "run_command", side_effect=fail_after_clone_promotion),
+            unittest.mock.patch.object(FOLLOW, "git", side_effect=time_out_origin_read),
+        ):
+            output = "\n".join(self.run_follow())
+
+        self.assertIn("registration failed after clone promotion", output)
+        self.assertIn("cannot identify marketplace download", output)
+        backup, = cache.parent.parent.glob(".team-before-*")
+        self.assertEqual((backup / "marketplaces" / B / "marketplace.json").read_bytes(), b'{"name":"orphan","plugins":[]}\n')
+        self.assertFalse(FOLLOW.catalog_witness(self.repo).exists())
+
     def catalog_probe(self) -> int:
         done = subprocess.run(
             [sys.executable, str(SCRIPT), "--catalog-needs-tools", "--repo", str(self.repo)],

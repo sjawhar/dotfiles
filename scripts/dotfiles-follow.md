@@ -201,8 +201,9 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
      entry, with no second fetch.
    - A manifest-only release requires the replacement plugin to be installed and active before
      either legacy plugin upgrades. If the marketplace step fails, it restores the saved Oh My Pi
-     downloads and their registrations. It does not undo installed package changes: if one
-     upgrade succeeded before another failed, the next run retries with that progress intact.
+     downloads and their registrations. If it cannot confirm or restore a download, it keeps the
+     backup and reports its path. It does not undo installed package changes: if one upgrade
+     succeeded before another failed, the next run retries with that progress intact.
 
    `dotfiles-sync`'s tools step and `installers/omp.sh` run the same step through
    `dotfiles-follow --team-catalog` (above).
