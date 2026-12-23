@@ -2246,7 +2246,7 @@ def read_map(scan: Scan, add: Callable[..., None], path: str, link: str,
     except (FileNotFoundError, ProcessLookupError) as e:
         raise MapRace(f"{link} ({path}) vanished") from e
     except OSError as e:
-        if scan.unrelated(through, link, None, path, e):
+        if (scan.bazel or scan.recovery_stagings) and scan.unrelated(through, link, None, path, e):
             return False
         if ROOT or not isinstance(e, PermissionError):
             scan.problems.append(f"cannot tell what {link} is: {e}")
