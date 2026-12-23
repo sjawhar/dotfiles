@@ -163,15 +163,15 @@ parent is still under its root (the root's device and inode on the parent's way)
 directory under a bind of part of a filesystem, through that filesystem's root mount, and kept when
 that is not mounted), a directory of the run's user (root) with mode 0700 (made when missing; one
 of another owner or mode is not used), under a name that carries its old path in URL-safe base64,
-the cleanup step and any relative server PID file. After the move no process but root can enter it by
-any path; only a handle a process already held reaches inside. The one exception,
-accepted by the owner: a real host root process (uid 0: systemd services, dockerd, a command run
-with sudo) can still enter the staging directory in the seconds between the judging read and the
-rm, and would lose its working directory, because the kernel lets root past directory permissions.
-Agents run as the box user, a Sysbox box's root maps to a non-root host uid, and no root service has
-a reason to enter a hidden staging directory. Where a directory cannot be staged (another mount, no
-renameat2, an untrusted staging directory, a path too long to carry), it is kept and the step
-fails. AGENT_CLEAN_QUARANTINE_BATCH limits each batch to 200 directories for scratch-mktemp and 20
+the cleanup step and any relative server PID file. After the move, non-root processes cannot open
+staged entries by path through that directory. A file descriptor queued on a Unix socket
+(SCM_RIGHTS) is not visible in /proc until a process receives it. Ordinary removal and recovery can
+both miss a descriptor received after their last read. A real host root process (uid 0: systemd
+services, dockerd, a command run with sudo) can also enter staging between the judging read and
+rm, and lose its working directory. The owner accepts that root can enter: agents run as the box
+user, and a Sysbox box's root maps to a non-root host uid. Where a directory cannot be staged
+(another mount, no renameat2, an untrusted staging directory, a path too long to carry), it is kept
+and the step fails. AGENT_CLEAN_QUARANTINE_BATCH limits each batch to 200 directories for scratch-mktemp and 20
 for other directory steps by default. One read of /proc begun after a batch's last move judges
 each by its old path and by its staged one (the kernel names a working directory, root, fd or map
 by where it is now), the step's last check, and its one walk in the run, on its own filesystem after
@@ -4524,7 +4524,12 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
         if not PACER.check():
             raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", "paused out on memory pressure"))
         fresh = step.scan
-        if duplicate or fresh is None or PACER.waited != waited or time.monotonic() >= fresh.taken + step.recheck:
+        # staging_for creates root-owned staging with mode 0700; staging_trusted checks it.
+        # The mode blocks new non-root opens by path only. A descriptor queued on a Unix socket
+        # (SCM_RIGHTS) is invisible to /proc until received. Ordinary removals share that gap;
+        # reusing the read widens recovery's exposure to step.recheck.
+        if (fresh is None or fresh.recovery_stagings != step.recovery_stagings
+                or PACER.waited != waited or time.monotonic() >= fresh.taken + step.recheck):
             step.scan = fresh = live_read(step, quiet=fresh is not None)
         if fresh is None:
             raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", "the new process scan failed"))
