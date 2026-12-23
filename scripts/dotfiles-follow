@@ -846,9 +846,17 @@ class TeamCatalogStopped(Exception):
     installed_plugins.json. The message is the failure to report."""
 
 
+class MarketplaceDownloads:
+    def __init__(self, stack: ExitStack) -> None:
+        self.stack = stack
+        self.committed = False
+        self.restore_failure = ""
+
+
 def team_catalog_step(
     repo: Path,
     *,
+    downloads: MarketplaceDownloads,
     install: bool,
     upgrade: bool,
     omp: str,
@@ -879,51 +887,73 @@ def team_catalog_step(
         result.failures.append(f"cannot read {display_path(skip)}: {error}")
         return result
 
-    def save_team_cache(stack: ExitStack, names: list[str]) -> tuple[Callable[[str], None], Callable[[str], None]]:
-        """Save the native download cache, including the Git objects and registration, before refresh."""
-        cache = repo / "omp/plugins/cache"
+    def save_team_cache(names: list[str], added: set[str]) -> Callable[[str], None]:
+        """Keep the native downloads and registration until the caller certifies success."""
+        cache = installed_path.parent / "cache"
         cache.mkdir(exist_ok=True)
         root = cache / "marketplaces"
         original_names = {path.name for path in root.iterdir()} if root.is_dir() else set()
-        backup = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".team-before-", dir=cache)))
+        backup = Path(tempfile.mkdtemp(prefix=".team-before-", dir=cache))
+        copies = backup / "marketplaces"
+        ready = False
         saved_names: set[str] = set()
 
         def save(name: str) -> None:
             if name in saved_names:
                 return
-            if name != Path(name).name or name in (".", ".."):
+            if not name or name != Path(name).name or name in (".", ".."):
                 raise ValueError(f"invalid team marketplace name: {name!r}")
             path = root / name
             if path.is_symlink():
                 raise ValueError(f"unexpected symlink at {path}")
             if path.exists():
-                shutil.copytree(path, backup / name, symlinks=True)
+                shutil.copytree(path, copies / name, symlinks=True)
             saved_names.add(name)
 
+        def restore() -> None:
+            errors = []
+            for name in sorted(saved_names | (added - original_names)):
+                try:
+                    path = root / name
+                    if path.is_symlink():
+                        path.unlink()
+                    elif path.exists():
+                        shutil.rmtree(path)
+                    saved = copies / name
+                    if saved.exists():
+                        saved.rename(path)
+                except OSError as error:
+                    errors.append(str(error))
+            try:
+                saved_registry = backup / "marketplaces.json"
+                if not saved_registry.exists():
+                    registry.unlink(missing_ok=True)
+                else:
+                    data = saved_registry.read_bytes()
+                    if not registry.is_file() or registry.read_bytes() != data:
+                        registry.write_bytes(data)
+            except OSError as error:
+                errors.append(str(error))
+            if errors:
+                raise OSError("; ".join(errors))
+
+        def finish() -> None:
+            try:
+                if ready and not downloads.committed:
+                    restore()
+                shutil.rmtree(backup)
+            except (OSError, ValueError) as error:
+                downloads.restore_failure = f"cannot finish team marketplace download backup {display_path(backup)}: {error}"
+
+        downloads.stack.callback(finish)
+        copies.mkdir()
         for name in names:
             save(name)
         registry = omp_marketplace_registry()
-        saved_registry = registry.read_bytes() if registry.is_file() else None
-
-        def restore(current: str) -> None:
-            new = {current, REPLACEMENT_NAME} - original_names
-            for name in saved_names | new:
-                if name != Path(name).name or name in (".", ".."):
-                    raise ValueError(f"invalid team marketplace name: {name!r}")
-                path = root / name
-                if path.is_symlink():
-                    path.unlink()
-                elif path.exists():
-                    shutil.rmtree(path)
-                saved = backup / name
-                if saved.exists():
-                    saved.rename(path)
-            if saved_registry is None:
-                registry.unlink(missing_ok=True)
-            elif not registry.is_file() or registry.read_bytes() != saved_registry:
-                registry.write_bytes(saved_registry)
-
-        return save, restore
+        if registry.is_file():
+            shutil.copyfile(registry, backup / "marketplaces.json")
+        ready = True
+        return save
 
     lock = repo / MARKETPLACE_LOCK
     installed_path = repo / "omp/plugins/installed_plugins.json"
@@ -1028,7 +1058,7 @@ def team_catalog_step(
             if record.get("enabled") is not True or not is_current(record):
                 raise TeamCatalogStopped(f"`omp plugin enable {REPLACEMENT_ID}` did not enable its installed copy")
 
-    def steps(stack: ExitStack) -> None:
+    def steps() -> None:
         # 1. What Oh My Pi holds, and the lock's entries.
         installed = read_installed()
         try:
@@ -1058,12 +1088,13 @@ def team_catalog_step(
                 f" {', '.join(TEAM_CATALOG_PLUGINS)} under an unregistered catalog name; nothing fetched"
             )
             return
-        save_cache, restore = None, None
+        save_cache = None
+        added_caches: set[str] = set()
         if install or any(
             ident.rpartition("@")[0] in RETIRED_TEAM_PLUGINS and result.owns(ident.rpartition("@")[2])
             for ident in team_ids
         ):
-            save_cache, restore = save_team_cache(stack, own)
+            save_cache = save_team_cache(own, added_caches)
 
         # 4. The fetch: `marketplace update` of each registration in list order until one succeeds;
         # only where none does, or none exists, `marketplace add`, which Oh My Pi registers under the
@@ -1080,7 +1111,13 @@ def team_catalog_step(
             tried.append(f"  `omp plugin marketplace update {name}` exited {code}:\n{tail(out + err)}")
         if current is None:
             add = f"omp plugin marketplace add {TEAM_CATALOG_SOURCE}"
-            code, out, err = run(["plugin", "marketplace", "add", TEAM_CATALOG_SOURCE], TEAM_CATALOG_FETCH_TIMEOUT)
+            downloads_root = installed_path.parent / "cache/marketplaces"
+            before_add = {path.name for path in downloads_root.iterdir()} if save_cache and downloads_root.is_dir() else set()
+            try:
+                code, out, err = run(["plugin", "marketplace", "add", TEAM_CATALOG_SOURCE], TEAM_CATALOG_FETCH_TIMEOUT)
+            finally:
+                if save_cache and downloads_root.is_dir():
+                    added_caches.update(path.name for path in downloads_root.iterdir() if path.name not in before_add)
             if code != 0:
                 tried.append(f"  `{add}` exited {code}:\n{tail(out + err)}")
             else:
@@ -1109,8 +1146,6 @@ def team_catalog_step(
         if expected_revision is not None:
             clone = installed_path.parent / "cache/marketplaces" / current
             if not (clone / ".git").exists() or rev(clone, "HEAD") != expected_revision:
-                if restore is not None:
-                    restore(current)
                 raise TeamCatalogStopped(f"the native team checkout does not match published Git HEAD {expected_revision}")
         result.current = current
         result.notes.append(f"team catalog: fetched {TEAM_CATALOG_SOURCE}, whose catalog is named {current}")
@@ -1150,11 +1185,6 @@ def team_catalog_step(
             try:
                 enable_replacement(listed, save_cache)
             except (TeamCatalogStopped, OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, SystemExit):
-                if restore is not None:
-                    try:
-                        restore(current)
-                    except (OSError, ValueError) as error:
-                        result.failures.append(f"cannot restore the team marketplace download cache: {error}")
                 result.current = None
                 raise
 
@@ -1267,8 +1297,7 @@ def team_catalog_step(
                 result.failures.append(f"{plugin}: cannot install marketplace pin: {error}")
 
     try:
-        with ExitStack() as stack:
-            steps(stack)
+        steps()
     except TeamCatalogStopped as stopped:
         result.failures.append(str(stopped))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError) as error:
@@ -1296,7 +1325,14 @@ def marketplace_transaction(plugins: Path):
     fd = os.open(plugins, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
+        downloads = MarketplaceDownloads(ExitStack())
+        try:
+            with downloads.stack:
+                yield downloads
+        except BaseException:
+            if downloads.restore_failure:
+                print(downloads.restore_failure, file=sys.stderr, flush=True)
+            raise
     finally:
         os.close(fd)
 
@@ -1318,17 +1354,19 @@ def install_marketplace_plugins(
     if not plugins.is_dir():
         return finish_catalog_tools(repo, None, target, timeout, environment)
     try:
-        with marketplace_transaction(plugins):
+        with marketplace_transaction(plugins) as downloads:
             if not lock.is_file() or omp_profile_is_legion():
                 return finish_catalog_tools(repo, None, target, timeout, environment)
-            return install_marketplace_plugins_locked(repo, lock, timeout, environment, target)
+            why = install_marketplace_plugins_locked(repo, lock, timeout, environment, target, downloads)
+            downloads.committed = not why
+        return "\n".join(filter(None, (why, downloads.restore_failure)))
     except OSError as error:
         return f"Cannot lock the Oh My Pi marketplace step in {display_path(plugins)}: {error}"
 
 
 def install_marketplace_plugins_locked(
     repo: Path, lock: Path, timeout: float, environment: dict[str, str] | None,
-    target: CatalogTarget | None,
+    target: CatalogTarget | None, downloads: MarketplaceDownloads,
 ) -> str:
     plugins = lock.parent
     installed_path = plugins / "installed_plugins.json"
@@ -1346,7 +1384,7 @@ def install_marketplace_plugins_locked(
     deadline = time.monotonic() + MARKETPLACE_TIMEOUT
     try:
         team = team_catalog_step(
-            repo, install=False, upgrade=True, omp=omp, clear_profiles=True,
+            repo, downloads=downloads, install=False, upgrade=True, omp=omp, clear_profiles=True,
             timeout=timeout, deadline=deadline, environment=environment,
             expected_revision=target.revision if target and target.omp else None,
         )
@@ -1454,7 +1492,7 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
     prefix = "dotfiles-follow: team catalog: "
     lock = repo / MARKETPLACE_LOCK
     try:
-        with marketplace_transaction(lock.parent):
+        with marketplace_transaction(lock.parent) as downloads:
             target = None if installer else catalog_target(repo, MARKETPLACE_COMMAND_TIMEOUT)
             if not installer and omp_profile_is_legion():
                 why = (
@@ -1472,7 +1510,12 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
                     print(f"{prefix}{why}", file=sys.stderr, flush=True)
                     return 1
                 return 0
-            return run_team_catalog_locked(repo, lock, installer, prefix, target)
+            code = run_team_catalog_locked(repo, lock, installer, prefix, target, downloads)
+            downloads.committed = code == 0
+        if downloads.restore_failure:
+            print(f"{prefix}{downloads.restore_failure}", file=sys.stderr, flush=True)
+            return 1
+        return code
     except BlockingIOError as error:
         print(f"{prefix}cannot lock the Oh My Pi marketplace step in {display_path(lock.parent)}: {error}", file=sys.stderr, flush=True)
         return 1
@@ -1483,6 +1526,7 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
 
 def run_team_catalog_locked(
     repo: Path, lock: Path, installer: bool, prefix: str, target: CatalogTarget | None,
+    downloads: MarketplaceDownloads,
 ) -> int:
     try:
         saved = lock.read_bytes()
@@ -1494,6 +1538,7 @@ def run_team_catalog_locked(
     try:
         team = team_catalog_step(
             repo,
+            downloads=downloads,
             install=installer,
             upgrade=installer,
             omp="omp" if installer else str(repo / "shims/omp"),

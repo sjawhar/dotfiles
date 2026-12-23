@@ -1627,6 +1627,81 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.assertIn(update("agent-infra"), self.calls())
         self.assertEqual((producer_cache / "marketplace.json").read_bytes(), original)
 
+    def test_full_follow_legacy_upgrade_failure_restores_downloads_after_producer_enable(self) -> None:
+        producer = "agent-infra@agent-infra"
+        self.team_machine(at(B), [(B, S), ("agent-infra", "theorem-labs/agent-infra")], B)
+        remote, url = self.published_catalog()
+        registry, team_cache = self.omp_catalog(url)
+        producer_cache = team_cache.parent / "agent-infra"
+        producer_cache.mkdir(parents=True)
+        (producer_cache / "marketplace.json").write_bytes(b'{"name":"agent-infra","plugins":[]}\n')
+        code, out = FOLLOW.run_step([str(self.repo / "shims/omp"), *update(B)], self.repo, 15, clear_omp_profiles=True)
+        self.assertEqual(code, 0, out)
+        lock = self.repo / FOLLOW.MARKETPLACE_LOCK
+        local = json.loads(lock.read_bytes())
+        local["settings"]["uncommitted"] = {"keep": True}
+        edited = (json.dumps(local) + "\n\n").encode()
+        lock.write_bytes(edited)
+        index = self.sh("git", "ls-files", "-s", cwd=self.repo)
+        saved_registry = registry.read_bytes()
+
+        def download(cache: Path) -> dict[Path, bytes]:
+            return {path.relative_to(cache): path.read_bytes() for path in cache.rglob("*") if path.is_file()}
+
+        saved_team = download(team_cache)
+        saved_producer = download(producer_cache)
+        self.assertIn(Path(".git/HEAD"), saved_team)
+        self.sh("git", "commit", "-qm", "manifest-only catalog", "--allow-empty", cwd=remote)
+        self.publish_manifest_only()
+        os.environ["FAKE_OMP_FAIL"] = "engineering"
+
+        output = "\n".join(self.run_follow())
+
+        self.assertIn(f"`omp plugin upgrade engineering@{B} --scope=user` exited 7", output)
+        calls = self.calls()
+        self.assertLess(
+            calls.index(["plugin", "enable", producer, "--scope=user"]),
+            calls.index(["plugin", "upgrade", f"engineering@{B}", "--scope=user"]),
+        )
+        producer_row, = json.loads(self.installed_path.read_bytes())["plugins"][producer]
+        self.assertTrue(producer_row["enabled"])
+        self.assertTrue((Path(producer_row["installPath"]) / "skills/sample/SKILL.md").is_file())
+        self.assertEqual(self.installed()[f"engineering@{B}"], "partial")
+        self.assertEqual(lock.read_bytes(), edited)
+        self.assertEqual(self.sh("git", "ls-files", "-s", cwd=self.repo), index)
+        self.assertEqual(registry.read_bytes(), saved_registry)
+        self.assertFalse(FOLLOW.catalog_witness(self.repo).exists())
+        with self.subTest(cache=B):
+            self.assertEqual(download(team_cache), saved_team)
+        with self.subTest(cache="agent-infra"):
+            self.assertEqual(download(producer_cache), saved_producer)
+        self.assertFalse(list(team_cache.parent.parent.glob(".team-before-*")))
+
+    def test_full_follow_catalog_finalization_failure_restores_downloads(self) -> None:
+        self.team_machine(at(B), [(B, S)], B)
+        remote, url = self.published_catalog()
+        _, team_cache = self.omp_catalog(url)
+        code, out = FOLLOW.run_step([str(self.repo / "shims/omp"), *update(B)], self.repo, 15, clear_omp_profiles=True)
+        self.assertEqual(code, 0, out)
+        saved = self.sh("git", "rev-parse", "HEAD", cwd=team_cache)
+        lock = self.repo / FOLLOW.MARKETPLACE_LOCK
+        before = lock.read_bytes()
+        self.sh("git", "commit", "-qm", "manifest-only catalog", "--allow-empty", cwd=remote)
+        self.publish_manifest_only()
+        updater = self.repo / "scripts/claude-plugins-update"
+        updater.write_text("#!/bin/sh\nexit 13\n")
+        updater.chmod(0o755)
+
+        output = "\n".join(self.run_follow())
+
+        self.assertIn("`scripts/claude-plugins-update` exited 13", output)
+        self.assertEqual(self.installed()[f"engineering@{B}"], "2.0.0")
+        self.assertEqual(self.installed()[f"dev-infra@{B}"], "2.0.0")
+        self.assertEqual(lock.read_bytes(), before)
+        self.assertEqual(self.sh("git", "rev-parse", "HEAD", cwd=team_cache), saved)
+        self.assertFalse((team_cache.parent / "agent-infra").exists())
+        self.assertFalse(FOLLOW.catalog_witness(self.repo).exists())
+
     def catalog_probe(self) -> int:
         done = subprocess.run(
             [sys.executable, str(SCRIPT), "--catalog-needs-tools", "--repo", str(self.repo)],
@@ -1674,6 +1749,7 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.assertEqual(self.head(), previous)
         self.assertEqual(self.installed().get("agent-infra@agent-infra"), "1.0.0")
         self.assertEqual(self.installed()[f"engineering@{B}"], "2.0.0")
+        self.assertEqual(self.installed()[f"dev-infra@{B}"], "2.0.0")
         self.assertEqual(self.catalog_probe(), 1)
         witness = FOLLOW.catalog_witness(self.repo)
         saved = witness.read_bytes()
