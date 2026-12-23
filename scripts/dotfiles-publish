@@ -106,7 +106,7 @@ on_exit() {
             "$tools" --tools "$PWD" || { [[ "$rc" -ne 0 ]] || rc=1; }
         elif [[ -n "$end" && "$rc" == 0 && "$PWD" -ef "$HOME/.dotfiles" ]]; then
             follow="$PWD/scripts/dotfiles-follow"
-            if [[ -x "$follow" ]] && grep -Fq -- '--catalog-needs-tools' "$follow"; then
+            if [[ -x "$follow" && "$("$follow" --help 2>/dev/null)" == *--catalog-needs-tools* ]]; then
                 if "$follow" --catalog-needs-tools --repo "$PWD"; then
                     "$tools" --tools "$PWD" || rc=1
                 else

@@ -323,7 +323,7 @@ tools_step() (
       tools_run "expected-timers.sh" "$dir" "$limit" bash "$dir/installers/expected-timers.sh" || timers_status=$?
     fi
     if [[ ! -x "$dir/scripts/dotfiles-follow" ]] ||
-      ! grep -Fq -- '--catalog-needs-tools' "$dir/scripts/dotfiles-follow"; then
+      [[ "$("$dir/scripts/dotfiles-follow" --help 2>/dev/null)" != *--catalog-needs-tools* ]]; then
       if [[ ! -x "$dir/scripts/claude-plugins-update" ]]; then
         printf 'tools: %s has no scripts/claude-plugins-update; Claude Code plugins not updated\n' "$dir"
       else

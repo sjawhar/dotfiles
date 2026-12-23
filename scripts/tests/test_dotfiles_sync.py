@@ -120,7 +120,7 @@ class SyncHere(DotfilesCheckout):
                 marker.unlink(missing_ok=True)
                 follow.write_text(
                     '#!/bin/sh\n'
-                    + ('[ "$1" != --catalog-needs-tools ] || exit 90\n' if combined else '')
+                    + ('if [ "$1" = --help ]; then printf "%s\\n" "--catalog-needs-tools"; exit 0; fi\n' if combined else '')
                     + '[ "$1" = --team-catalog ] || exit 90\n'
                     + f'printf "%s\\n" "team{" + claude" if combined else ""}" >>"$HOME/catalog-calls"\n'
                 )
