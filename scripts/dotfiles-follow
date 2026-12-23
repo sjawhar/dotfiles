@@ -715,7 +715,16 @@ class CatalogTarget(NamedTuple):
 
 
 def has_legacy_user_plugin(plugins: dict[str, Any], name: str) -> bool:
-    return any(user_install(plugins, f"{plugin}@{name}") for plugin in RETIRED_TEAM_PLUGINS)
+    present = False
+    for plugin in RETIRED_TEAM_PLUGINS:
+        ident = f"{plugin}@{name}"
+        rows = plugins.get(ident, [])
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("scope"), str) for row in rows
+        ):
+            raise ValueError(f"{ident} has invalid installed rows")
+        present |= bool(user_install(plugins, ident))
+    return present
 
 
 def catalog_target(repo: Path, timeout: float) -> CatalogTarget | None:
@@ -734,10 +743,9 @@ def catalog_target(repo: Path, timeout: float) -> CatalogTarget | None:
         ):
             raise ValueError(f"{display_path(registry)} has invalid marketplace records")
         plugins = installed_plugins(repo / "omp/plugins/installed_plugins.json")
-        omp = any(
-            is_team_catalog_source(record["sourceUri"]) and has_legacy_user_plugin(plugins, record["name"])
-            for record in records
-        )
+        for record in records:
+            if is_team_catalog_source(record["sourceUri"]):
+                omp |= has_legacy_user_plugin(plugins, record["name"])
     claude_root = repo / ".claude/plugins"
     claude_records = installed_plugins(claude_root / "installed_plugins.json")
     claude = []

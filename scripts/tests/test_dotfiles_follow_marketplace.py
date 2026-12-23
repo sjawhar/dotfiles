@@ -1671,6 +1671,19 @@ class TeamCatalogFollow(MarketplaceFixture):
         registry.write_text('{"marketplaces": {}}\n')
         self.assertEqual(self.catalog_probe(), 2)
 
+    def test_catalog_probe_refuses_malformed_installed_rows(self) -> None:
+        self.team_machine(at(B), [(B, S)], B)
+        _, url = self.published_catalog()
+        self.omp_catalog(url)
+        installed = json.loads(self.installed_path.read_bytes())
+        self.assertEqual(self.catalog_probe(), 0)
+        for rows in ({}, "", [{"version": "1.0.0"}]):
+            for plugin in ("engineering", "dev-infra"):
+                with self.subTest(plugin=plugin, rows=rows):
+                    malformed = {**installed["plugins"], f"{plugin}@{B}": rows}
+                    self.installed_path.write_text(json.dumps({**installed, "plugins": malformed}))
+                    self.assertEqual(self.catalog_probe(), 2)
+
     def test_claude_only_requires_success_and_actual_fetched_head(self) -> None:
         self.team_machine({}, [], B)
         remote, url = self.published_catalog()
