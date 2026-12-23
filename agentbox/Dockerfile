@@ -6,10 +6,11 @@
 # in a pod: Docker, the `chromium` that omp's browser and agent-browser launch, and
 # mise with the dotfiles' pins, where a pin the image leaves out installs at its
 # first call.
-# Pinned to theorem-labs/sami 107731e (#21, published 2026-12-21 00:23Z by its devpods-image workflow as
-# devpods/1429964253:git-107731eac2d1): dotfiles 2ed66f34, so a box's knives gh (7.4.0) writes one record of each
-# agent gh call to the durable disk, its agent-secrets is v40.37.0, and the image ships no gcloud state of its build's.
-ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/devpods/1429964253@sha256:428ef7fb8b915b32391a7a1c7e5d0cd19130061c48cdc061753086d1f6d141be
+# Pinned to theorem-labs/sami 9ff797c (#45, built 2026-12-22 11:17Z by its devpods-image workflow as
+# devpods/1429964253:git-9ff797c94682): dotfiles 4bea8b51, so the image's scripts/agent-secrets-session, which a box's
+# omp runs after the host's copy, keeps the box's enrolled key dir (#715). The image removes the Legion base's
+# /opt/legion/bin/agent-secrets, which came first on PATH, so `agent-secrets` is the mise pin, v40.52.0.
+ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/devpods/1429964253@sha256:a58b178796857445eb46dc50c7b9f27e85c21eb518fb2f12ac885cdb0d80da71
 FROM ${POD_IMAGE}
 
 USER root
