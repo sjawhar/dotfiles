@@ -1,14 +1,14 @@
 """PostgreSQL controls for session adoption and resume.
 
-Run every case on the dev box from the repository root:
+Use the pinned omp binary and a disposable PostgreSQL server on loopback port 5432:
 
-    OMP_TEST_BINARY="$(mise which omp)" \
-    OMP_TEST_DSN_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omp-session-sql/dsn" \
-    OMP_TEST_IMPORTER="$HOME/.local/libexec/omp-session-sql/sweep" \
-    PYTHONPATH=. uvx pytest@9.2.0 scripts/tests/test_agent_session_sql_limits.py
+    OMP_TEST_BINARY="$(mise which omp)" OMP_TEST_DSN_FILE="$fixture_dsn_file" \
+      OMP_TEST_IMPORTER="$fixture_importer" PYTHONPATH=. \
+      uvx pytest@9.2.0 scripts/tests/test_agent_session_sql_limits.py
 
-The scripts-tests workflow uses the pinned omp and a disposable PostgreSQL
-database. It runs the stored-prefix cases without the private importer.
+Do not point this suite at a runtime session database. The scripts-tests workflow
+uses a disposable PostgreSQL database and runs the stored-prefix cases without
+the private importer.
 """
 
 import asyncio
@@ -319,26 +319,63 @@ COMMIT;
 
 
 @requires_importer
-def test_batched_digest_mismatch_rolls_back_the_tree(runtime: Runtime) -> None:
+@pytest.mark.parametrize("fault", ["changed-byte", "shifted-offset", "missing-part", "extra-part",
+                                  "invalid-utf8", "truncated-utf8", "lost-carry", "duplicated-emission"])
+def test_batched_part_verification_rolls_back_the_tree(runtime: Runtime, fault: str) -> None:
     _, work, env, dsn, transcript, _, _ = runtime
     importer = Path(env["HOME"]) / ".local/libexec/omp-session-sql/sweep"
     with importer.open("a") as fixture:
         _ = fixture.write("""
-_real_write_import_script = write_import_script
-def write_import_script(stream, path, size, mtime_ms):
-    _, stored_size, nuls = _real_write_import_script(stream, path, size, mtime_ms)
-    return "0" * 64, stored_size, nuls
+_real_write_import_script = write_import_script_with_parts
+_trim = trim_incomplete
+def write_import_script_with_parts(stream, path, size, mtime_ms):
+    import os
+    global PART, trim_incomplete
+    fault = os.environ["PART_FAULT"]
+    if not path.endswith("/child.jsonl"):
+        return _real_write_import_script(stream, path, size, mtime_ms)
+
+    def split(buf):
+        if fault == "lost-carry":
+            buf = buf.removeprefix("€".encode())
+        part, carry = _trim(buf)
+        return (part + part if fault == "duplicated-emission" and carry else part), carry
+
+    class ModifyCopy:
+        def write(self, text):
+            fields = text.split("\\t")
+            if len(fields) != 3 or fields[0] != path or fields[1] != "0":
+                return stream.write(text)
+            if fault == "changed-byte":
+                text = text.replace("alpha", "Alpha")
+            elif fault == "shifted-offset":
+                text = "\\t".join((fields[0], "1", fields[2]))
+            elif fault == "missing-part":
+                return len(text)
+            elif fault == "extra-part":
+                stream.write(f"{path}\\t{size}\\t\\n")
+            return stream.write(text)
+
+    if fault in {"lost-carry", "duplicated-emission"}:
+        PART = len(b'{"type":"message","content":"alpha') + 1
+        trim_incomplete = split
+    return _real_write_import_script(ModifyCopy(), path, size, mtime_ms)
 """)
     child = transcript.with_suffix("") / "child.jsonl"
     child.parent.mkdir()
-    _ = child.write_text('{"type":"message"}\n')
+    prefix = b'{"type":"message","content":"alpha'
+    body = {"invalid-utf8": b"\xff", "truncated-utf8": b"\xe2\x82"}.get(fault, '€z"}\n'.encode())
+    _ = child.write_bytes(prefix + body)
     proc_dir = work / "proc"
     proc_dir.mkdir()
     result = subprocess.run(
         ["/usr/bin/python3", str(DOTFILES / "scripts/omp-session-adopt.py"), "adopt", str(transcript)],
         cwd=work, env=env | {"OMP_SESSION_SQL_DSN_FILE": str(dsn), "OMP_SESSION_LIVE_PROC": str(proc_dir),
-                             "AGENTBOX_RUN_BASE": str(work / "boxes")},
+                             "AGENTBOX_RUN_BASE": str(work / "boxes"), "PART_FAULT": fault},
         text=True, capture_output=True, timeout=65, check=False,
     )
-    assert result.returncode == 3 and "could not import and verify the session tree" in result.stderr, result
+    expected = (f"cannot import {child}" if fault in {
+        "invalid-utf8", "truncated-utf8", "lost-carry", "duplicated-emission",
+    } else f"could not import and verify the session tree at {transcript}")
+    assert result.returncode == 3 and expected in result.stderr, result
     assert stored_rows(dsn, transcript) == stored_rows(dsn, child) == 0
