@@ -208,7 +208,12 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
   that box stays out of Envoy after its lease lapses until it is moved into a new box. The plugin's client
   waits up to 20 s (`AGENT_SECRETS_ENROLL_WAIT`) while the launcher's `enrollment.pending` is fresh for the
   key and the enrollment, then tries again at its next call, so `agentbox` writes that marker before it
-  starts the box.
+  starts the box. A box whose key dir holds neither its enrollment (`key.pem` beside a non-empty
+  `enrollment`) nor a fresh `enrollment.pending` (no broker identity, a failed first enrollment, a launcher
+  that died while enrolling) takes no other identity: `scripts/agent-secrets-session` starts its omp with
+  `AGENT_SECRETS_URL` and the route unset and `NATS_AUTH=broker`, so Envoy refuses to connect, and starts no
+  pod helper. The box image carries this checkout's `scripts/agent-secrets-session` in place of the pod
+  image's own copy (`agentbox/Dockerfile`), so both copies a box's omp runs through decide the same way.
 - **Envoy.** The host API is relayed into the box. `ENVOY_MACHINE_ID` is the physical host's short name,
   not the container name. Profile connection settings still come from `envoy.json` without launcher overrides.
   See [the access audit](access-audit.md) for the restriction history and authorization.

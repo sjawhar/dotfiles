@@ -7,8 +7,7 @@
 # mise with the dotfiles' pins, where a pin the image leaves out installs at its
 # first call.
 # Pinned to theorem-labs/sami 9ff797c (#45, built 2026-12-22 11:17Z by its devpods-image workflow as
-# devpods/1429964253:git-9ff797c94682): dotfiles 4bea8b51, so the image's scripts/agent-secrets-session, which a box's
-# omp runs after the host's copy, keeps the box's enrolled key dir (#715). The image removes the Legion base's
+# devpods/1429964253:git-9ff797c94682), with dotfiles 4bea8b51. The image removes the Legion base's
 # /opt/legion/bin/agent-secrets, which came first on PATH, so `agent-secrets` is the mise pin, v40.52.0.
 ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/devpods/1429964253@sha256:a58b178796857445eb46dc50c7b9f27e85c21eb518fb2f12ac885cdb0d80da71
 FROM ${POD_IMAGE}
@@ -43,6 +42,13 @@ RUN --mount=type=bind,from=dotfiles-scripts,source=private-names-pre-push,target
         install -m 0755 /tmp/private-names-pre-push "$hooks/private-names"; \
         install -m 0755 /tmp/pre-push-with-private-names "$hooks/pre-push"; \
     fi
+
+# The second wrapper a box's omp runs: the pod image's omp-real execs
+# /opt/sami/dotfiles/scripts/agent-secrets-session, which the pod image baked from its own dotfiles
+# commit. This checkout's copy replaces it, so it decides as the host checkout's copy, which runs
+# first, does: a box that is not enrolled refuses Envoy and starts no helper (its header says how).
+# scripts/agentbox's image_tag hashes the file, so an edit to it builds a new image.
+COPY --from=dotfiles-scripts --chmod=0755 agent-secrets-session /opt/sami/dotfiles/scripts/agent-secrets-session
 
 # bubblewrap, setuid root (sandboxed tests run their commands inside
 # `bwrap --unshare-net`). Unprivileged, bwrap cannot run in a box: Sysbox refuses its loopback
