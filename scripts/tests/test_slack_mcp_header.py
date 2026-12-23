@@ -1,0 +1,194 @@
+"""Exercise the Slack header command with a broker client stand-in."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+DOTFILES = Path(__file__).resolve().parents[2]
+SCRIPT = DOTFILES / "scripts/slack-mcp-header"
+REASON = "the slack MCP server of Sami's omp sessions (INFRA-9191 task 21)"
+REQUEST = ["request", "SLACK_MCP", "--reason", REASON, "--json"]
+STATUS = ["status", "r1", "--json"]
+RELEASE = ["SLACK_MCP", "--reason", REASON, "--wait", "0s", "--", "sh", "-c",
+           'printf "Bearer %s" "$SLACK_MCP"']
+SESSION_ID = "01a27c74-0000-7000-8000-00000000d1f7"
+
+
+class Broker:
+    def __init__(self, root: Path) -> None:
+        self.root: Path = root
+        self.state: Path = root / f"slack-mcp-{os.getuid()}"
+        stub = root / "agent-secrets"
+        _ = stub.write_text(f"#!{sys.executable}\n" + '''
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as log:
+    print(json.dumps(args), file=log)
+claim = Path(os.environ["STUB_LOG"]).with_name("requested-session")
+session = os.environ.get("OMP_SESSION_ID", "")
+checks_session = os.environ["CHECK_SESSION"] == "1"
+if checks_session:
+    with claim.with_name("broker-sessions").open("a", encoding="utf-8") as log:
+        print(session, file=log)
+if args[0] == "status":
+    state = os.environ["STATUS_STATE"]
+    print(json.dumps({"state": "granted" if state == "read_failed" else state}))
+    sys.exit(1 if state == "read_failed" else 0)
+elif args[0] == "request":
+    state = os.environ["REQUEST_STATE"]
+    if checks_session:
+        if not claim.exists():
+            claim.write_text(session, encoding="utf-8")
+        elif claim.read_text(encoding="utf-8") != session:
+            print(json.dumps({"request_id": "r2", "state": "pending"}))
+            sys.exit(75)
+    request_id = os.environ["REQUEST_ID"] or ("r2" if state == "denied" else "r1")
+    print(json.dumps({"request_id": request_id, "state": state}))
+    sys.exit({"granted": 0, "pending": 75, "denied": 77}[state])
+else:
+    if checks_session and claim.read_text(encoding="utf-8") != session:
+        sys.exit(77)
+    command = args[args.index("--") + 1:]
+    os.environ["SLACK_MCP"] = "stub-token"
+    os.execvp(command[0], command)
+''', encoding="utf-8")
+        stub.chmod(0o755)
+
+    def run(self, *args: str, request: str = "granted", status: str = "pending",
+            current: str = SESSION_ID, request_id: str = "", check_session: bool = False) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["sh", str(SCRIPT), *args], capture_output=True, text=True, timeout=5,
+            env={"HOME": str(self.root), "XDG_RUNTIME_DIR": str(self.root),
+                 "DOTFILES_DIR": str(DOTFILES), "PATH": f"{self.root}:{os.defpath}",
+                 "STUB_LOG": str(self.root / "calls"), "REQUEST_STATE": request, "STATUS_STATE": status,
+                 "OMP_SESSION_ID": current, "REQUEST_ID": request_id, "CHECK_SESSION": str(int(check_session))},
+        )
+
+    def calls(self) -> list[list[str]]:
+        return [json.loads(line) for line in (self.root / "calls").read_text().splitlines()]
+
+
+def test_granted_prints_bearer(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    result = broker.run()
+    assert (result.returncode, result.stdout) == (0, "Bearer stub-token")
+    assert broker.calls() == [REQUEST, RELEASE]
+    assert (broker.state / "request").read_text() == "r1\n"
+
+
+def test_pending_exits_75_and_records_the_request(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    result = broker.run(request="pending")
+    assert (result.returncode, result.stdout) == (75, "")
+    assert (broker.state / "request").read_text() == "r1\n"
+    assert broker.calls() == [REQUEST]
+    result = broker.run()
+    assert broker.calls() == [REQUEST, STATUS]
+    assert (result.returncode, result.stdout) == (75, "")
+    assert (broker.state / "request").read_text() == "r1\n"
+
+
+@pytest.mark.parametrize("status", ["read_failed", "unknown"])
+def test_unreadable_saved_status_does_not_request_again(tmp_path: Path, status: str) -> None:
+    broker = Broker(tmp_path)
+    assert broker.run(request="pending").returncode == 75
+    result = broker.run(status=status)
+    assert broker.calls() == [REQUEST, STATUS]
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert (broker.state / "request").read_text() == "r1\n"
+
+
+@pytest.mark.parametrize("status", ["expired", "cancelled"])
+def test_terminal_pending_request_can_be_replaced(tmp_path: Path, status: str) -> None:
+    broker = Broker(tmp_path)
+    assert broker.run("--request", request="pending", current="session").returncode == 75
+    result = broker.run("--request", request="pending", status=status, current="session", request_id="r2")
+    assert (result.returncode, result.stdout) == (75, "")
+    assert broker.calls() == [REQUEST, STATUS, REQUEST]
+    assert (broker.state / "request").read_text() == "r2\n"
+
+
+def test_granted_after_waiting_prints_bearer(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    assert broker.run(request="pending").returncode == 75
+    result = broker.run(status="granted")
+    assert (result.returncode, result.stdout) == (0, "Bearer stub-token")
+
+
+def test_launcher_and_omp_use_one_grant_for_the_recorded_session(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    assert broker.run("--request", request="pending", check_session=True).returncode == 75
+    result = broker.run(status="granted", check_session=True)
+    assert (result.returncode, result.stdout) == (0, "Bearer stub-token")
+    assert (tmp_path / "requested-session").read_text() == SESSION_ID
+    assert (tmp_path / "broker-sessions").read_text().splitlines() == [SESSION_ID] * 4
+    assert broker.calls() == [REQUEST, STATUS, REQUEST, RELEASE]
+
+
+def test_unidentified_start_does_not_create_an_approval_card(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    result = broker.run("--request", current="")
+    assert (result.returncode, result.stdout) == (0, "")
+    assert not (tmp_path / "calls").exists()
+    assert not broker.state.exists()
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_header_waits_for_omp_id_without_asking_again(tmp_path: Path, approved: bool) -> None:
+    broker = Broker(tmp_path)
+    if approved:
+        assert broker.run("--request", check_session=True).returncode == 0
+    result = broker.run(current="", status="granted", check_session=approved)
+    assert (result.returncode, result.stdout) == (75, "")
+    if approved:
+        assert broker.calls() == [REQUEST]
+        assert (broker.state / "request").read_text() == "r1\n"
+    else:
+        assert not (tmp_path / "calls").exists()
+        assert not broker.state.exists()
+
+
+def test_denied_after_waiting_asks_no_more(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    assert broker.run(request="pending").returncode == 75
+    result = broker.run(status="denied")
+    assert (result.returncode, result.stdout) == (77, "")
+    assert (broker.state / "denied").is_file()
+    assert broker.calls() == [REQUEST, STATUS]
+    assert broker.run().returncode == 77
+    assert broker.calls() == [REQUEST, STATUS]
+
+
+def test_refused_at_once_asks_no_more(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    result = broker.run(request="denied")
+    assert (result.returncode, result.stdout) == (77, "")
+    assert (broker.state / "request").read_text() == "r2\n"
+    assert (broker.state / "denied").is_file()
+    assert broker.run().returncode == 77
+    assert broker.calls() == [REQUEST]
+
+
+def test_request_mode_never_releases(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    result = broker.run("--request", current="session")
+    assert (result.returncode, result.stdout) == (0, "")
+    assert broker.calls() == [REQUEST]
+
+
+def test_state_dir_is_private(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    assert broker.run("--request", current="session").returncode == 0
+    assert stat.S_IMODE(broker.state.stat().st_mode) == 0o700

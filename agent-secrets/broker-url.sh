@@ -1,8 +1,5 @@
 # shellcheck shell=sh
-# Sourced, never run: exports AGENT_SECRETS_URL, the secrets broker's address (AGENTC-393), for
-# .bashrc (bash or zsh), scripts/agent-secrets-session, scripts/gcloud-reader,
-# shims/gh-app-token, scripts/agent-secrets-login and scripts/agentbox. The rule is written here
-# and nowhere else.
+# Source this from launchers and clients so every broker call uses the same URL precedence.
 #
 # broker.env holds the committed URL, and ~/.config/agent-secrets/env.local (optional, uncommitted)
 # overrides it on one machine. A URL loaded from them is recorded in DOTFILES_AGENT_SECRETS_URL,
