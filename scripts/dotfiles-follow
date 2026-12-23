@@ -144,7 +144,7 @@ import tempfile
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, Callable, NamedTuple, cast
 
 # Where ~/.dotfiles's state file goes, as the sibling watches place theirs: the big disk where there
 # is one, ~/.local/state elsewhere. Each checkout other than ~/.dotfiles keeps a file of its own
@@ -695,14 +695,14 @@ def skipped_marketplaces() -> set[str]:
         for line in path.read_text(encoding="utf-8", errors="surrogateescape").split("\n")
     }
 
-def native_object(path: Path) -> dict:
+def native_object(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_bytes())
     except FileNotFoundError:
         return {}
     if not isinstance(data, dict):
         raise ValueError(f"{path} does not contain an object")
-    return data
+    return cast(dict[str, Any], data)
 
 
 class CatalogTarget(NamedTuple):
@@ -710,11 +710,11 @@ class CatalogTarget(NamedTuple):
     omp: bool
     claude: tuple[Path, ...]
 
-    def witness(self) -> dict:
+    def witness(self) -> dict[str, str | bool | list[str]]:
         return {"revision": self.revision, "omp": self.omp, "claude": sorted(map(str, self.claude))}
 
 
-def has_legacy_user_plugin(plugins: dict, name: str) -> bool:
+def has_legacy_user_plugin(plugins: dict[str, Any], name: str) -> bool:
     return any(user_install(plugins, f"{plugin}@{name}") for plugin in RETIRED_TEAM_PLUGINS)
 
 
@@ -724,7 +724,15 @@ def catalog_target(repo: Path, timeout: float) -> CatalogTarget | None:
         return None
     omp = False
     if not omp_profile_is_legion() and TEAM_CATALOG_SOURCE not in skipped_marketplaces():
-        records = native_object(omp_marketplace_registry()).get("marketplaces", [])
+        registry = omp_marketplace_registry()
+        records = native_object(registry).get("marketplaces", [])
+        if not isinstance(records, list) or any(
+            not isinstance(row, dict)
+            or not isinstance(row.get("name"), str)
+            or not isinstance(row.get("sourceUri"), str)
+            for row in records
+        ):
+            raise ValueError(f"{display_path(registry)} has invalid marketplace records")
         plugins = installed_plugins(repo / "omp/plugins/installed_plugins.json")
         omp = any(
             is_team_catalog_source(record["sourceUri"]) and has_legacy_user_plugin(plugins, record["name"])
@@ -772,7 +780,10 @@ def finish_catalog_tools(
         return ""
     updater = repo / "scripts/claude-plugins-update"
     if updater.is_file() and os.access(updater, os.X_OK):
-        code, out = run_step([str(updater)], repo, timeout, environment=environment)
+        updater_env = environment
+        if target is not None and target.claude:
+            updater_env = {**(environment or {}), "DOTFILES_TEAM_CATALOG_REVISION": target.revision}
+        code, out = run_step([str(updater)], repo, timeout, environment=updater_env)
         if code:
             return f"`scripts/claude-plugins-update` exited {code}:\n{tail(out)}"
     elif target is not None and target.claude:
@@ -860,14 +871,18 @@ def team_catalog_step(
         result.failures.append(f"cannot read {display_path(skip)}: {error}")
         return result
 
-    def save_team_cache(stack: ExitStack, names: list[str]):
+    def save_team_cache(stack: ExitStack, names: list[str]) -> tuple[Callable[[str], None], Callable[[str], None]]:
         """Save the native download cache, including the Git objects and registration, before refresh."""
         cache = repo / "omp/plugins/cache"
         cache.mkdir(exist_ok=True)
         root = cache / "marketplaces"
         original_names = {path.name for path in root.iterdir()} if root.is_dir() else set()
         backup = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".team-before-", dir=cache)))
-        for name in names:
+        saved_names: set[str] = set()
+
+        def save(name: str) -> None:
+            if name in saved_names:
+                return
             if name != Path(name).name or name in (".", ".."):
                 raise ValueError(f"invalid team marketplace name: {name!r}")
             path = root / name
@@ -875,12 +890,16 @@ def team_catalog_step(
                 raise ValueError(f"unexpected symlink at {path}")
             if path.exists():
                 shutil.copytree(path, backup / name, symlinks=True)
+            saved_names.add(name)
+
+        for name in names:
+            save(name)
         registry = omp_marketplace_registry()
         saved_registry = registry.read_bytes() if registry.is_file() else None
 
         def restore(current: str) -> None:
             new = {current, REPLACEMENT_NAME} - original_names
-            for name in set(names) | new:
+            for name in saved_names | new:
                 if name != Path(name).name or name in (".", ".."):
                     raise ValueError(f"invalid team marketplace name: {name!r}")
                 path = root / name
@@ -896,7 +915,7 @@ def team_catalog_step(
             elif not registry.is_file() or registry.read_bytes() != saved_registry:
                 registry.write_bytes(saved_registry)
 
-        return restore
+        return save, restore
 
     lock = repo / MARKETPLACE_LOCK
     installed_path = repo / "omp/plugins/installed_plugins.json"
@@ -947,12 +966,14 @@ def team_catalog_step(
         if code:
             raise TeamCatalogStopped(f"`omp {' '.join(args)}` exited {code}:\n{tail(out + err)}")
 
-    def enable_replacement(listed: list[tuple[str, str]]) -> None:
+    def enable_replacement(listed: list[tuple[str, str]], save_cache: Callable[[str], None] | None) -> None:
         registrations = [github_source(source) for name, source in listed if name == REPLACEMENT_NAME]
         if registrations and registrations != [REPLACEMENT_SOURCE]:
             raise TeamCatalogStopped(f"{REPLACEMENT_NAME} is registered to a different marketplace")
         if REPLACEMENT_SOURCE in skipped:
             raise TeamCatalogStopped(f"{skip} skips {REPLACEMENT_SOURCE}; legacy plugins were not changed")
+        if save_cache is not None:
+            save_cache(REPLACEMENT_NAME)
         if registrations:
             fetch = ["update", REPLACEMENT_NAME]
         else:
@@ -1029,10 +1050,12 @@ def team_catalog_step(
                 f" {', '.join(TEAM_CATALOG_PLUGINS)} under an unregistered catalog name; nothing fetched"
             )
             return
-        restore = save_team_cache(stack, own) if install or any(
+        save_cache, restore = None, None
+        if install or any(
             ident.rpartition("@")[0] in RETIRED_TEAM_PLUGINS and result.owns(ident.rpartition("@")[2])
             for ident in team_ids
-        ) else None
+        ):
+            save_cache, restore = save_team_cache(stack, own)
 
         # 4. The fetch: `marketplace update` of each registration in list order until one succeeds;
         # only where none does, or none exists, `marketplace add`, which Oh My Pi registers under the
@@ -1117,7 +1140,7 @@ def team_catalog_step(
             result.failures.append(f"the manifest-only release has catalog name {current}; keeping {', '.join(blocked)}")
         elif any(install or user_install(installed, f"{plugin}@{current}") for plugin in retired.keys() - kept):
             try:
-                enable_replacement(listed)
+                enable_replacement(listed, save_cache)
             except (TeamCatalogStopped, OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, SystemExit):
                 if restore is not None:
                     try:

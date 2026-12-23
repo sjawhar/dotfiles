@@ -1592,6 +1592,22 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.assertEqual({path.relative_to(cache): path.read_bytes() for path in cache.rglob("*") if path.is_file()}, before_cache)
         self.assertFalse(FOLLOW.catalog_witness(self.repo).exists())
 
+    def test_full_follow_refusal_restores_registered_producer_download(self) -> None:
+        self.team_machine(at(B), [(B, S), ("agent-infra", "theorem-labs/agent-infra")], B)
+        _, url = self.published_catalog()
+        _, legacy_cache = self.omp_catalog(url)
+        producer_cache = legacy_cache.parent / "agent-infra"
+        producer_cache.mkdir(parents=True)
+        original = b'{"name":"agent-infra","plugins":[]}\n'
+        (producer_cache / "marketplace.json").write_bytes(original)
+        self.publish_manifest_only(fail_install=True)
+
+        output = "\n".join(self.run_follow())
+
+        self.assertIn("plugin install agent-infra@agent-infra", output)
+        self.assertIn(update("agent-infra"), self.calls())
+        self.assertEqual((producer_cache / "marketplace.json").read_bytes(), original)
+
     def catalog_probe(self) -> int:
         done = subprocess.run(
             [sys.executable, str(SCRIPT), "--catalog-needs-tools", "--repo", str(self.repo)],
@@ -1648,6 +1664,13 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.assertEqual(witness.read_bytes(), saved)
         self.assertEqual(self.state_data()["tools_ok_head"], self.target)
 
+    def test_catalog_probe_refuses_a_malformed_omp_registry(self) -> None:
+        self.team_machine(at(B), [(B, S)], B)
+        _, url = self.published_catalog()
+        registry, _ = self.omp_catalog(url)
+        registry.write_text('{"marketplaces": {}}\n')
+        self.assertEqual(self.catalog_probe(), 2)
+
     def test_claude_only_requires_success_and_actual_fetched_head(self) -> None:
         self.team_machine({}, [], B)
         remote, url = self.published_catalog()
@@ -1665,7 +1688,9 @@ class TeamCatalogFollow(MarketplaceFixture):
         updater.write_text(
             '#!/bin/sh\n[ "${CLAUDE_TEST_MODE:-}" != refuse ] || exit 7\n'
             '[ "${CLAUDE_TEST_MODE:-}" != no-fetch ] || exit 0\n'
-            f'git -C "{clone}" fetch -q origin HEAD && git -C "{clone}" update-ref HEAD FETCH_HEAD\n'
+            f'git -C "{clone}" fetch -q origin HEAD && git -C "{clone}" update-ref HEAD FETCH_HEAD'
+            f' && test -n "$DOTFILES_TEAM_CATALOG_REVISION"'
+            f' && test "$(git -C "{clone}" rev-parse HEAD)" = "$DOTFILES_TEAM_CATALOG_REVISION"\n'
         )
         updater.chmod(0o755)
         with (self.repo / ".gitignore").open("a") as ignore:
