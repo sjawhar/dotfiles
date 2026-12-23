@@ -52,8 +52,8 @@
 # would get no further. Without it a run has no deadline. Each run ends with `reclaimed-bytes: N`,
 # the bytes of the directories it removed; --dry-run removes nothing and says 0.
 #
-# SESSION_SCRATCH_ROOT (default /mnt/nvme/<user>/session-tmp, or /mnt/scratch/<user>/session-tmp
-# where that exists), SESSION_SCRATCH_GRACE_SECONDS (default 600) and
+# Both /mnt/{scratch,nvme}/<user>/session-tmp roots are checked by default. SESSION_SCRATCH_ROOT
+# restricts the run to one root. SESSION_SCRATCH_GRACE_SECONDS (default 600) and
 # SESSION_SCRATCH_IO_PRESSURE_MAX (default 20) override the defaults, so a test
 # can run the unit against a scratch root. --dry-run decides and prints, removing nothing.
 #
@@ -477,12 +477,19 @@ fi
 # The session-tmp root
 # ---------------------------------------------------------------------------------------------
 
-# /mnt/scratch/<user>/session-tmp where devbox/gce-disks made /mnt/scratch/<user> (sami-devbox):
-# scripts/agent-session puts each session's TMPDIR there on that machine.
-root="/mnt/nvme/$(id -un)/session-tmp"
-if [[ -d "/mnt/scratch/$(id -un)/session-tmp" ]]; then root="/mnt/scratch/$(id -un)/session-tmp"; fi
-root="${SESSION_SCRATCH_ROOT:-$root}"
-root="${root%/}"
+user="$(id -un)"
+if [[ -n "${SESSION_SCRATCH_ROOT:-}" ]]; then
+    roots=("${SESSION_SCRATCH_ROOT%/}")
+else
+    roots=("${AGENT_SESSION_SCRATCH_HOME:-/mnt/scratch/$user}/session-tmp"
+           "${AGENT_SESSION_NVME_HOME:-/mnt/nvme/$user}/session-tmp")
+    if [[ "${roots[0]}" -ef "${roots[1]}" ]]; then
+        # The liveness and mount checks compare path names. One spelling could hide a holder.
+        printf 'session-scratch-reap: %s and %s name the same directory; nothing removed\n' \
+            "${roots[0]}" "${roots[1]}" >&2
+        exit 1
+    fi
+fi
 grace="${SESSION_SCRATCH_GRACE_SECONDS:-600}"
 pressure_max="${SESSION_SCRATCH_IO_PRESSURE_MAX:-20}"
 run_seconds="${SESSION_SCRATCH_RUN_SECONDS:-}"
@@ -494,17 +501,12 @@ if [[ -n "$run_seconds" ]]; then
     deadline=$((EPOCHSECONDS + run_seconds))
 fi
 
-if [[ ! -d "$root" ]]; then
-    echo "session-scratch-reap: $root is absent; nothing to reap"
-    exit 0
-fi
-
 if [[ -z "$dry" ]] && io_pressure_over "$pressure_max"; then
     echo "session-scratch-reap: reclaimed-bytes: 0"
     exit 0
 fi
 
-kept_live=0 kept_young=0 kept_handmade=0 kept_foreign=0 kept_mount=0 removed=0 removed_bytes=0 failed=0
+removed_bytes=0 failed=0 removing=""
 
 # probe DIR: one walk of DIR, over all that its removal will reach: -xdev, since the removal does
 # not cross a mount either. Prints `foreign<TAB><path>, uid <n>` at the first entry another
@@ -533,6 +535,18 @@ holds() {
 }
 
 now="$(date +%s)"
+for root in "${roots[@]}"; do
+    if [[ ! -d "$root" ]]; then
+        echo "session-scratch-reap: $root is absent; nothing to reap"
+        continue
+    fi
+    if [[ -n "$deadline" ]] && ((EPOCHSECONDS >= deadline)); then
+        echo "session-scratch-reap: $root: deadline reached before checking this root"
+        break
+    fi
+    CANDIDATE=() HELD=()
+    kept_live=0 kept_young=0 kept_handmade=0 kept_foreign=0 kept_mount=0 removed=0 root_failed=0
+
 for dir in "$root"/*; do
     [[ -d "$dir" && ! -L "$dir" ]] || continue
     # Only what scripts/agent-session allocates, `<pid>-XXXXXXXX`, is this reaper's to judge. A
@@ -573,7 +587,7 @@ done
 # of this user that holds one of these directories. `removing` is set once this run has started
 # an rm -rf: from then on the deadline is a stop with progress made, and before it, a walk the
 # deadline ends is a run that could do nothing.
-total=${#CANDIDATE[@]} decided=0 removing="" stopped=""
+total=${#CANDIDATE[@]} decided=0 stopped=""
 if ((total)); then
     find_holders "$root"
 
@@ -602,7 +616,7 @@ if ((total)); then
                 stopped="during the walk of $dir"
             else
                 echo "session-scratch-reap: FAILED: the ${run_seconds}s deadline ended the walk of $dir before this run had removed anything" >&2
-                failed=$((failed + 1))
+                root_failed=$((root_failed + 1))
             fi
             break
         fi
@@ -630,7 +644,7 @@ if ((total)); then
             break
         else
             echo "session-scratch-reap: FAILED to remove $dir" >&2
-            failed=$((failed + 1))
+            root_failed=$((root_failed + 1))
         fi
     done
 fi
@@ -638,7 +652,9 @@ if [[ -n "$stopped" ]]; then
     echo "session-scratch-reap: $root: stopped at its deadline $stopped, ${run_seconds}s after the run began; $((total - decided)) of ${total} directories left for the next run"
 fi
 
-echo "session-scratch-reap: $root: ${removed} removed, ${kept_live} live, ${kept_young} inside the grace, ${kept_handmade} made by hand, ${kept_foreign} holding another user's files, ${kept_mount} holding a mount, ${failed} failed; $(df -h --output=avail "$root" | tail -1 | tr -d ' ') free"
+echo "session-scratch-reap: $root: ${removed} removed, ${kept_live} live, ${kept_young} inside the grace, ${kept_handmade} made by hand, ${kept_foreign} holding another user's files, ${kept_mount} holding a mount, ${root_failed} failed; $(df -h --output=avail "$root" | tail -1 | tr -d ' ') free"
+failed=$((failed + root_failed))
+done
 # What a caller may count as reclaimed: the bytes of the directories this run removed, as each
 # one's walk measured it just before its removal. Zero for --dry-run, which removes nothing.
 echo "session-scratch-reap: reclaimed-bytes: $removed_bytes"

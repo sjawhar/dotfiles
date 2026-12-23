@@ -31,6 +31,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import cast
 
 from shims.tests.bounded_launch import BoundedTestCase
 
@@ -98,7 +99,7 @@ class SessionRootTest(BoundedTestCase):
         self.session_root = self.root / "session-tmp"
         self.session_root.mkdir()
 
-    def session(self, name, files):
+    def session(self, name: str, files: dict[str, bytes]) -> Path:
         """A session's scratch directory holding FILES ({relative path: bytes}), an hour old."""
         path = self.session_root / name
         path.mkdir()
@@ -107,11 +108,13 @@ class SessionRootTest(BoundedTestCase):
             (path / rel).write_bytes(data)
         return path
 
-    def age(self, path):
+    def age(self, path: Path) -> None:
         when = time.time() - HOUR
         os.utime(path, (when, when))
 
-    def run_reaper(self, *args, private_proc=False, **env):
+    def run_reaper(
+        self, *args: str, private_proc: bool = False, **env: str | Path | int,
+    ) -> subprocess.CompletedProcess[str]:
         environment = {
             "SESSION_SCRATCH_ROOT": str(self.session_root),
             "SESSION_SCRATCH_GRACE_SECONDS": "600",
@@ -123,7 +126,7 @@ class SessionRootTest(BoundedTestCase):
             command = [*PRIVATE_PROC, "/bin/bash", "-c", 'TIMEFORMAT="fixture-reaper-seconds: %3R"; time "$@"',
                        "reaper-fixture", str(SCRIPT), *args]
             isolated_env = {"HOME": str(self.root), "PATH": os.environ["PATH"], "LC_ALL": "C", **environment}
-            return self.launch(command, env=isolated_env)
+            return cast("subprocess.CompletedProcess[str]", self.launch(command, env=isolated_env))
         return subprocess.run(
             [str(SCRIPT), *args],
             capture_output=True,
@@ -140,10 +143,78 @@ class SessionRootTest(BoundedTestCase):
                 return line
         self.fail(f"no summary line in:\n{out}")
 
-    def reclaimed(self, out):
+    def reclaimed(self, out: str) -> int:
         lines = [line for line in out.splitlines() if "reclaimed-bytes:" in line]
         self.assertEqual(len(lines), 1, out)
         return int(lines[0].rsplit(":", 1)[1])
+
+    def test_default_pass_reaps_both_session_roots(self) -> None:
+        scratch_home, nvme_home = self.root / "scratch", self.root / "nvme"
+        scratch_root = scratch_home / "session-tmp"
+        nvme_root = nvme_home / "session-tmp"
+        for root in (scratch_root, nvme_root):
+            root.mkdir(parents=True)
+        scratch_dead = scratch_root / f"{DEAD_PID}-dead0001"
+        nvme_dead = nvme_root / f"{DEAD_PID}-dead0002"
+        for path in (scratch_dead, nvme_dead):
+            path.mkdir()
+            self.age(path)
+        expected = tree_bytes(scratch_dead) + tree_bytes(nvme_dead)
+
+        done = self.run_reaper(
+            SESSION_SCRATCH_ROOT="",
+            AGENT_SESSION_SCRATCH_HOME=scratch_home,
+            AGENT_SESSION_NVME_HOME=nvme_home,
+        )
+
+        out = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 0, out)
+        for path in (scratch_dead, nvme_dead):
+            self.assertIn(f"removed {path} (", done.stdout)
+            self.assertFalse(path.exists())
+        self.assertEqual(self.reclaimed(done.stdout), expected)
+
+    def test_aliased_default_roots_refuse_to_reap(self) -> None:
+        nvme_home = self.root / "nvme"
+        nvme_root = nvme_home / "session-tmp"
+        nvme_root.mkdir(parents=True)
+        scratch_home = self.root / "scratch"
+        scratch_home.symlink_to(nvme_home, target_is_directory=True)
+        dead = nvme_root / f"{DEAD_PID}-dead0001"
+        dead.mkdir()
+        self.age(dead)
+
+        done = self.run_reaper(
+            SESSION_SCRATCH_ROOT="",
+            AGENT_SESSION_SCRATCH_HOME=scratch_home,
+            AGENT_SESSION_NVME_HOME=nvme_home,
+        )
+
+        out = done.stdout + done.stderr
+        self.assertNotEqual(done.returncode, 0, out)
+        self.assertIn("name the same directory", done.stderr)
+        self.assertTrue(dead.is_dir(), out)
+
+    def test_explicit_root_limits_the_pass_to_that_root(self) -> None:
+        scratch_home, nvme_home = self.root / "scratch", self.root / "nvme"
+        decoys = [home / "session-tmp" / f"{DEAD_PID}-dead0001"
+                  for home in (scratch_home, nvme_home)]
+        for decoy in decoys:
+            decoy.mkdir(parents=True)
+            self.age(decoy)
+        dead = self.session(f"{DEAD_PID}-dead0001", {})
+        self.age(dead)
+
+        done = self.run_reaper(
+            AGENT_SESSION_SCRATCH_HOME=scratch_home,
+            AGENT_SESSION_NVME_HOME=nvme_home,
+        )
+
+        out = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 0, out)
+        self.assertFalse(dead.exists(), out)
+        for decoy in decoys:
+            self.assertTrue(decoy.is_dir(), out)
 
     @unittest.skipUnless(sudo_works(), "needs `sudo -n` to make an entry another user owns")
     def test_another_users_entry_keeps_the_whole_directory(self):
