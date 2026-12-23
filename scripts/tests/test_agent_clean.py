@@ -3238,7 +3238,8 @@ class HostScan(unittest.TestCase):
 
         scan = m.Scan()
         with mock.patch.object(m.os, "readlink", side_effect=readlink), mock.patch.object(m, "ROOT", True), \
-                mock.patch.object(m, "mountinfo", side_effect=lambda path: [] if path == f"/proc/{kid.pid}/mountinfo" else real_mountinfo(path)):
+                mock.patch.object(m, "mountinfo", side_effect=lambda path, **kw: (
+                    [] if path == f"/proc/{kid.pid}/mountinfo" else real_mountinfo(path, **kw))):
             m.scan_host(scan)
         self.assertEqual([p for p, _ in scan.scoped if str(kid.pid) in p], [])
         self.assertEqual(len([p for p in scan.problems if f"process {kid.pid} " in p]), 1, scan.problems)
@@ -3388,7 +3389,8 @@ class HostScan(unittest.TestCase):
                 self.assertEqual(scan.problems, [])
                 self.assertIn(str(mounted), scan.held)
 
-    def fake_view_process(self, proc: Path, leader_mounts: str, worker_mounts: str, worker_cwd: str) -> None:
+    @staticmethod
+    def fake_view_process(proc: Path, leader_mounts: str, worker_mounts: str, worker_cwd: str) -> None:
         """Process 4242 in a scratch /proc, its leader in view mnt:[1] and its worker 4243 in mnt:[2]."""
         (proc / "self").mkdir(exist_ok=True)
         _ = (proc / "self" / "mountinfo").write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
@@ -5302,8 +5304,12 @@ class HostScan(unittest.TestCase):
                     raise PermissionError(13, "Permission denied", str(path))
                 return real_readlink(path, *args, **kwargs)
 
-            def mounts(path: str) -> Any:
-                return [m.Mount("11", "10", "/workspace", dev, within, [])] if path == f"/proc/{kid.pid}/mountinfo" else real_mountinfo(path)
+            def mounts(path: str, **kwargs: Any) -> Any:
+                if path == f"/proc/{kid.pid}/mountinfo":
+                    if opened := kwargs.get("opened"):
+                        opened()
+                    return [m.Mount("11", "10", "/workspace", dev, within, [])]
+                return real_mountinfo(path, **kwargs)
 
             scan = m.Scan()
             with mock.patch.object(m.os, "readlink", side_effect=readlink), mock.patch.object(m, "mountinfo", side_effect=mounts), \
@@ -8718,6 +8724,166 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertIn("bazel: batch complete: 23 staged, 22 removed", said)
         self.assertTrue((kept / "execroot" / "file").exists(), said)
         self.assertTrue(all(not base.exists() for base in bases[:-1]), said)
+
+    def bazel_with_changing_worker_view(self, change: str) -> tuple[int, str, list[list[str]], Path]:
+        root = self.root / "bazel"
+        names = ["old", "new", "free", "leader"]
+        if change == "last":
+            names.append("last")
+        for name in names:
+            (root / name / "execroot").mkdir(parents=True)
+        proc = self.root / "proc"
+        proc.mkdir()
+        overlay = "10 9 0:77 / / rw - overlay overlay rw,lowerdir=/d/l,upperdir=/d/u,workdir=/d/w\n"
+        old = overlay + "11 10 259:3 /old /workspace rw - ext4 /dev/nvme0n3 rw\n"
+        new_root = "10 9 0:78 / / rw - overlay overlay rw\n" if change == "unknown" else overlay
+        new = new_root + "12 10 259:3 /new /workspace rw - ext4 /dev/nvme0n3 rw\n"
+        last = overlay + "13 10 259:3 /last /workspace rw - ext4 /dev/nvme0n3 rw\n"
+        HostScan.fake_view_process(proc, overlay, old, "/")
+        with (proc / "self" / "mountinfo").open("a", encoding="utf-8") as f:
+            _ = f.write(f"4 1 259:3 / {root} rw - ext4 /dev/nvme0n3 rw\n")
+        # The later leader fd read still has to protect what it sees, outside the worker's reach.
+        (proc / "4242" / "fd" / "3").symlink_to(root / "leader" / "execroot")
+        worker = proc / "4242" / "task" / "4243"
+        namespace, table = worker / "ns" / "mnt", worker / "mountinfo"
+        scans: list[list[str]] = []
+        other = "mnt:[host]" if change == "own" else "mnt:[3]"
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_PROC_LINKS": ""}):
+            self.m = load_agent_clean()
+        real_mountinfo, real_scan_mounts = self.m.mountinfo, self.m.scan_mounts
+        real_link_name = self.m.link_name
+        real_view_key = self.m.MountSpaces.key
+        real_read_maps = self.m.read_maps
+        denied = False
+        map_raced = False
+        views = {"mnt:[2]": old, other: new, "mnt:[4]": last}
+
+        def switch(after: str) -> None:
+            namespace.unlink()
+            namespace.symlink_to(after)
+            _ = table.write_text(views[after], encoding="utf-8")
+
+        def mounts(path: str, **kwargs: Any) -> Any:
+            if path == str(table) and change == "exit" and scans[-1]:
+                _ = (worker / "stat").write_text("4243 (x) Z 1 1 1\n", encoding="utf-8")
+                raise FileNotFoundError(errno.ENOENT, "thread exited", path)
+            snapshot = real_mountinfo(path, **kwargs)
+            if path == str(table) and change != "unread":
+                before = os.readlink(namespace)
+                scans[-1].append(before)
+                if change == "last" and len(scans[-1]) >= 3:
+                    switch("mnt:[4]")
+                elif change != "unread_after" or len(scans[-1]) == 1:
+                    switch(other if before == "mnt:[2]" else "mnt:[2]")
+            return snapshot
+
+        def link_name(scan: Any, path: str) -> Any:
+            nonlocal denied
+            if change in ("unread", "unread_after") and path == str(worker / "cwd"):
+                denied = change == "unread"
+                raise PermissionError(errno.EACCES, "worker cwd unreadable", path)
+            return real_link_name(scan, path)
+
+        def key(spaces: Any, through: str) -> Any:
+            nonlocal denied
+            before = real_view_key(spaces, through)
+            if denied and through == str(worker):
+                denied = False
+                switch(other)
+            return before
+
+        def read_maps(*args: Any, **kwargs: Any) -> None:
+            nonlocal map_raced
+            real_read_maps(*args, **kwargs)
+            if change == "map" and not map_raced:
+                map_raced = True
+                raise self.m.MapRace("maps changed")
+
+        def scan_mounts(scan: Any) -> Any:
+            spaces = real_scan_mounts(scan)
+            spaces.own = "mnt:[host]"
+            return spaces
+
+        def scan_processes(*, bazel: bool) -> Any:
+            nonlocal map_raced
+            map_raced = False
+            if change == "exit":
+                _ = (worker / "stat").write_text("4243 (x) S 1 1 1\n", encoding="utf-8")
+            scans.append([])
+            switch("mnt:[2]")
+            scan = self.m.Scan()
+            scan.bazel = bazel
+            self.m.scan_host(scan, workers=2)
+            return self.m.report_read(scan)
+
+        code, said = self.run_main(
+            ["--apply", "bazel"], mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}),
+            mock.patch.object(self.m, "mountinfo", side_effect=mounts),
+            mock.patch.object(self.m, "scan_mounts", side_effect=scan_mounts),
+            mock.patch.object(self.m, "link_name", side_effect=link_name),
+            mock.patch.object(self.m.MountSpaces, "key", autospec=True, side_effect=key),
+            mock.patch.object(self.m, "read_maps", side_effect=read_maps),
+            mock.patch.object(self.m, "scan_processes", side_effect=scan_processes),
+            LOCK=str(self.root / "agent-clean.lock"), MIN_PROCESSES=0, MIN_FDS=0,
+        )
+        return code, said, scans, root
+
+    def test_a_changing_worker_mount_view_holds_both_reaches_but_bazel_removes_an_unrelated_base(self) -> None:
+        code, said, scans, root = self.bazel_with_changing_worker_view("known")
+        self.assertFalse((root / "free").exists(), said)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(scans, [["mnt:[2]", "mnt:[3]", "mnt:[2]"]] * 2, said)
+        self.assertIn("cannot tell what holds what under", said)
+        self.assertNotIn("the read of /proc is not complete", said)
+        for name in ("old", "new"):
+            self.assertTrue((root / name).is_dir(), said)
+            self.assertIn(f"keep {root / name}: a process that may reach it could not be read: the mount view of", said)
+        self.assertTrue((root / "leader").is_dir(), said)
+
+    def test_a_changing_worker_mount_view_also_holds_a_new_view_at_the_retry_limit(self) -> None:
+        code, said, scans, root = self.bazel_with_changing_worker_view("last")
+        self.assertEqual(code, 0, said)
+        self.assertFalse((root / "free").exists(), said)
+        self.assertEqual(scans, [["mnt:[2]", "mnt:[3]", "mnt:[2]", "mnt:[4]"]] * 2, said)
+        self.assertTrue((root / "last").is_dir(), said)
+        self.assertIn(f"keep {root / 'last'}: a process that may reach it could not be read: the mount view of", said)
+
+    def test_a_changing_worker_mount_view_in_the_own_namespace_still_fails_closed(self) -> None:
+        code, said, _, root = self.bazel_with_changing_worker_view("own")
+        self.assertEqual(code, 1, said)
+        self.assertIn("the read of /proc is not complete", said)
+        self.assertIn("changed while its mount table was read", said)
+        self.assertTrue((root / "free").is_dir(), said)
+
+    def test_a_changing_worker_mount_view_with_unknown_reach_still_fails_closed(self) -> None:
+        code, said, _, root = self.bazel_with_changing_worker_view("unknown")
+        self.assertEqual(code, 1, said)
+        self.assertIn("the read of /proc is not complete", said)
+        self.assertIn("changed while its mount table was read", said)
+        self.assertTrue((root / "free").is_dir(), said)
+
+    def test_a_changing_worker_mount_view_does_not_skip_a_map_retry(self) -> None:
+        code, said, _, root = self.bazel_with_changing_worker_view("map")
+        self.assertEqual(code, 0, said)
+        self.assertFalse((root / "free").exists(), said)
+        self.assertIn("map_files retries: 1 processes succeeded (second attempt: 1", said)
+
+    def test_a_changing_worker_mount_view_fails_closed_if_a_separate_read_fails(self) -> None:
+        for change in ("unread", "unread_after"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory(dir=self.root) as tmp, \
+                    mock.patch.object(self, "root", Path(tmp)):
+                code, said, _, root = self.bazel_with_changing_worker_view(change)
+                self.assertEqual(code, 1, said)
+                for name in ("old", "new", "free", "leader"):
+                    self.assertTrue((root / name).is_dir(), said)
+                self.assertIn("the read of /proc is not complete", said)
+                self.assertIn("worker cwd unreadable", said)
+
+    def test_a_changing_worker_mount_view_does_not_stop_cleanup_if_the_thread_exits(self) -> None:
+        code, said, _, root = self.bazel_with_changing_worker_view("exit")
+        self.assertEqual(code, 0, said)
+        self.assertFalse((root / "free").exists(), said)
+        self.assertTrue((root / "leader").is_dir(), said)
 
     def test_a_staging_directory_changed_after_its_check_is_not_used(self) -> None:
         # Review of 76c5d6b5: the staging directory was checked by path (staging_for), then used. Its
@@ -12245,43 +12411,71 @@ class ParallelProcScan(unittest.TestCase):
                 mock.patch.object(self.m.os, "sched_getaffinity", return_value=set(range(16))):
             self.assertEqual(self.m.proc_workers(), 2)
 
-    def test_a_view_that_changes_while_mountinfo_is_read_makes_the_scan_incomplete(self) -> None:
+    def test_a_mount_view_that_changes_once_is_retried_without_extra_holds(self) -> None:
         m = self.m
         process = self.proc / "10001"
         namespace = process / "ns" / "mnt"
         namespace.parent.mkdir()
         namespace.symlink_to("mnt:[first]")
-        _ = (process / "mountinfo").write_text("10 9 8:1 / / rw - ext4 /dev/sda1 rw\n", encoding="utf-8")
+        old_mount = self.root / "old-view-mount"
+        new_mount = self.root / "new-view-mount"
+        (self.proc / "self").mkdir()
+        _ = (self.proc / "self" / "mountinfo").write_text(
+            f"1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 8:2 / {old_mount} rw - ext4 /dev/sda2 rw\n"
+            f"3 1 8:3 / {new_mount} rw - ext4 /dev/sda3 rw\n", encoding="utf-8")
+        old = "10 9 0:77 / / rw - tmpfs tmpfs rw\n11 10 8:2 / /workspace rw - ext4 /dev/sda2 rw\n"
+        new = "10 9 0:78 / / rw - tmpfs tmpfs rw\n12 10 8:3 / /workspace rw - ext4 /dev/sda3 rw\n"
+        task = process / "task" / "10001"
+        mount_table = process / "mountinfo"
         original = m.mountinfo
 
-        for change in ("none", "namespace", "root"):
+        for change in ("none", "namespace", "root", "open"):
             with self.subTest(change=change):
                 namespace.unlink()
                 namespace.symlink_to("mnt:[first]")
-                (process / "root").unlink()
-                (process / "root").symlink_to("/")
+                for link in (process / "root", process / "cwd", process / "exe", task / "root", task / "cwd"):
+                    link.unlink()
+                    link.symlink_to("/")
+                _ = mount_table.write_text(new if change == "open" else old, encoding="utf-8")
                 switched: list[bool] = []
 
-                def mounts(path: str) -> Any:
-                    table = original(path)
-                    if path == str(process / "mountinfo") and not switched and change != "none":
+                def at_open(path: str, *args: Any, **kwargs: Any) -> Any:
+                    if path == str(mount_table) and change == "open" and not switched:
+                        namespace.unlink()
+                        namespace.symlink_to("mnt:[second]")
+                        _ = mount_table.write_text(old, encoding="utf-8")
+                        switched.append(True)
+                    return open(path, *args, **kwargs)
+
+                def mounts(path: str, **kwargs: Any) -> Any:
+                    table = original(path, **kwargs)
+                    if path != str(mount_table) or change == "none":
+                        return table
+                    if change == "open" and os.readlink(namespace) == "mnt:[second]":
+                        # The table opened in the second view, but the closing view matches the first.
+                        namespace.unlink()
+                        namespace.symlink_to("mnt:[first]")
+                        _ = mount_table.write_text(new, encoding="utf-8")
+                    elif not switched:
                         if change == "namespace":
                             namespace.unlink()
                             namespace.symlink_to("mnt:[second]")
                         else:
-                            (process / "root").unlink()
-                            (process / "root").symlink_to(self.root)
+                            for link in (process / "root", process / "cwd", process / "exe", task / "root", task / "cwd"):
+                                link.unlink()
+                                link.symlink_to(self.root)
+                        _ = mount_table.write_text(new, encoding="utf-8")
                         switched.append(True)
                     return table
 
                 scan = m.Scan()
-                with mock.patch.object(m, "mountinfo", side_effect=mounts):
+                with mock.patch.object(m, "mountinfo", side_effect=mounts), \
+                        mock.patch.object(m, "open", side_effect=at_open, create=True):
                     m.scan_host(scan, workers=2)
-                if change == "none":
-                    self.assertEqual(scan.problems, [])
-                else:
-                    self.assertEqual(switched, [True])
-                    self.assertTrue(scan.problems, f"{change} changed during mountinfo read")
+                self.assertEqual((scan.problems, scan.scoped), ([], []))
+                self.assertEqual(switched, [] if change == "none" else [True])
+                self.assertEqual(str(old_mount) in scan.held, change == "none")
+                self.assertEqual(str(new_mount) in scan.held, change != "none")
 
     def test_a_short_process_batch_makes_the_guard_refuse_the_read(self) -> None:
         m = self.m

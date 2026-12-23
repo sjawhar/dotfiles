@@ -1793,11 +1793,14 @@ PSEUDO_FILESYSTEMS = frozenset({"proc", "sysfs", "bpf", "cgroup", "cgroup2", "tr
 OVERLAY_DIRS = ("lowerdir", "lowerdir+", "datadir+", "upperdir", "workdir")
 
 
-def mountinfo(path: str) -> list[Mount]:
+def mountinfo(path: str, *, opened: Callable[[], None] | None = None) -> list[Mount]:
     """The mounts in the mountinfo file at PATH, in its order: every one, so a mount another hides
     (stacked on the same point) is still there. OSError when it cannot be read."""
+    # procfs pins the mount namespace and root when it opens mountinfo, not as its rows are read.
     found: list[Mount] = []
     with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        if opened is not None:
+            opened()
         for line in f:
             fields = line.split()
             if len(fields) < 5:
@@ -1908,14 +1911,15 @@ class MountSpaces:
         root = os.stat(os.path.join(src, "root"))
         return ns, root.st_dev, root.st_ino
 
-    def table(self, key: tuple[str, int, int], pid_dir: str) -> list[Mount]:
+    def table(self, key: tuple[str, int, int], pid_dir: str, *, opened: Callable[[], None] | None = None) -> list[Mount]:
         """KEY's mounts, read through the process at PID_DIR the first time, with KEY's root. OSError
         when they cannot be. A mount on a filesystem the steps clean that the walk from the root does
         not reach at its own point (stacked over, or on a mount stacked over) is a doubt at that
         point: a path the view's process holds there may be on it or on what covers it (doubt)."""
         if key not in self.tables:
             self.roots[key] = os.readlink(os.path.join(pid_dir, "root"))
-            mounts = mountinfo(os.path.join(pid_dir, "mountinfo"))
+            path = os.path.join(pid_dir, "mountinfo")
+            mounts = mountinfo(path) if opened is None else mountinfo(path, opened=opened)
             self.tables[key] = mounts
             ids = self.ids[key] = {m.id: m for m in mounts}
             self.kids[key] = mount_tree(mounts)
@@ -2026,8 +2030,8 @@ class MapRace(Exception):
     """A mapped-file link or maps listing changed: read the process whole again, keeping its holds."""
 
 
-# A mapped-file race becomes unsettled after this many whole attempts; fd or executable churn enters
-# its settling read after this many reads.
+# A mapped-file or mount-view race becomes unsettled after this many attempts. Fd or executable
+# churn enters its settling read after this many reads.
 READS = 3
 # How many fd-table checks after reads may find changes before the settling read stops checking
 # (read_fds): what every read showed is held either way.
@@ -2608,8 +2612,10 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
     As root this covers every container's processes too, read from here: a process in another mount
     namespace names its paths as its namespace sees them, so each is held both as named and as the
     host path its namespace's mounts give it (MountSpaces), and each mount of such a namespace is held
-    as used. Such a process that cannot be read blocks only what its namespace's mounts reach
-    (Scan.scoped); one whose namespace cannot be read, or one in this namespace, blocks everything."""
+    as used. If a thread changes view while its mount table is read, retry the read. A thread that
+    still changes blocks the union of the host paths its observed views reach (Scan.scoped). A view
+    that cannot be placed, the cleaner's own namespace, or an unread view in staging recovery
+    blocks everything, as does a separate failure to read the process whole after a view changed."""
     if shared is None:
         EAGAIN.reset()  # each read of /proc has its own budget of waits on EAGAIN (openat2)
         DOING.now("reading /proc", "processes")
@@ -2635,24 +2641,87 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
     applied_views = shared.applied_views if shared is not None else set()
     pending_views: set[tuple[str, int, int]] = set()
     pending_namespaces: dict[str, list[tuple[str, str]]] = {}
+    unsettled_views: set[str] = set()
+    pending_scopes: list[tuple[str, list[str]]] = []
+    raced_view = ""
 
-    def view_table(key: tuple[str, int, int], through: str) -> tuple[list[Mount], bool]:
-        """Publish a view only after its entire mount snapshot is ready; caller holds spaces_lock."""
-        fresh = key not in spaces.tables
-        try:
-            table = spaces.table(key, through)
-            if spaces.key(through) != key:
-                problem = f"the mount view of {through} changed while its mount table was read"
+    def view_reach(key: tuple[str, int, int]) -> list[str] | None:
+        # A chroot hides mounts outside its root, where even a live fd might still reach.
+        if key[0] == spaces.own or key not in spaces.tables or spaces.chrooted(key) or key in spaces.doubts:
+            return None
+        return spaces.reach(key)
+
+    def view_table(key: tuple[str, int, int], through: str) -> tuple[str, int, int] | None:
+        """Return the current view with its table cached, or record its unsettled reach. Hold spaces_lock."""
+        nonlocal raced_view
+        observed: set[tuple[str, int, int]] = set()
+        reaches: dict[tuple[str, int, int], set[str] | None] = {}
+        problem = f"the mount view of {through} changed while its mount table was read"
+        for attempt in range(READS + 1):
+            # The last read only tries to place a new view seen at the end of the last attempt.
+            if attempt == READS and (key in reaches or key in spaces.tables or key[0] == spaces.own
+                                     or scan.recovery_stagings):
+                break
+            fresh = key not in spaces.tables
+            opened_as = key
+            settled = False
+
+            def opened() -> None:
+                nonlocal opened_as
+                opened_as = spaces.key(through)
+
+            try:
+                _ = spaces.table(key, through, opened=opened)
+                current = spaces.key(through)
+                settled = key == opened_as == current
+                if settled and attempt < READS:
+                    return key
+                if not settled and not raced_view:
+                    raced_view = problem
+                observed.update((key, opened_as, current))
+                # An opened file still shows its old view after the thread switches. Only use its
+                # table for reach if the view was the same on both sides of the open.
+                if key == opened_as:
+                    this_reach = view_reach(key)
+                    if key not in reaches:
+                        reaches[key] = None if this_reach is None else set(this_reach)
+                    elif this_reach is None:
+                        reaches[key] = None
+                    elif (previous := reaches[key]) is not None:
+                        previous.update(this_reach)
+                if settled:
+                    break
+            except OSError as error:
+                if opened_as != key and not raced_view:
+                    raced_view = problem
+                if ((not observed and opened_as == key)
+                        or (isinstance(error, (FileNotFoundError, ProcessLookupError)) and leaving_or_unread(through))):
+                    raise
+                scan.problems.append(f"{problem}; a retry could not read its view: {error}")
+                unsettled_views.add(through)
+                return None
+            finally:
+                if fresh and not settled:
+                    for mapping in (spaces.tables, spaces.ids, spaces.kids, spaces.doubts, spaces.roots):
+                        _ = mapping.pop(key, None)
+                    for cached in [entry for entry in spaces.cache if entry[0] == key]:
+                        del spaces.cache[cached]
+            key = current
+        unsettled_views.add(through)
+        reach: set[str] = set()
+        for key in observed:
+            paths = reaches[key] if key in reaches else view_reach(key)
+            if paths is None:
                 scan.problems.append(problem)
-                raise OSError(errno.ESTALE, problem)
-            return table, fresh
-        except BaseException:
-            if fresh:
-                for mapping in (spaces.tables, spaces.ids, spaces.kids, spaces.doubts, spaces.roots):
-                    mapping.pop(key, None)
-                for cached in [entry for entry in spaces.cache if entry[0] == key]:
-                    del spaces.cache[cached]
-            raise
+                return None
+            reach.update(paths)
+        if scan.recovery_stagings or not reach:
+            scan.problems.append(problem)
+        else:
+            # This does not make the rest of the process unreadable. In particular, a separate
+            # map race still needs its own retries before these scopes are added (read_whole).
+            pending_scopes.append((problem, sorted(reach)))
+        return None
 
     def unrelated(through: str, link: str, info: str | None, path: str, error: OSError,
                   view: tuple[str, int, int] | None = None) -> bool:
@@ -2820,10 +2889,15 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         """The host paths of NAME, as the kernel names a handle of THREAD's view: from its namespace's
         root, taken under its root (in_root) and through its mounts (to_host), as translated() takes a
         kernel name; None when that cannot be told (outside its root, under a hidden mount)."""
+        if thread in unsettled_views:
+            return None  # the table already used its retries; hold walked paths by inode
         try:
             key = spaces.key(thread)
             with spaces_lock:
-                _ = view_table(key, thread)
+                found = view_table(key, thread)
+                if found is None:
+                    return None
+                key = found
                 where = spaces.in_root(key, name)
                 if where is None or spaces.doubt(key, where) is not None:
                     return None
@@ -2839,27 +2913,41 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         ns_pid = os.path.join(through, "ns", "pid")
         return (os.readlink(ns_pid) if REAL_PROC or os.path.islink(ns_pid) else OWN_PIDNS) != OWN_PIDNS
 
-    def adder(view: tuple[str, int, int] | None, through: str) -> Callable[..., None]:
+    def adder(view: tuple[str, int, int] | None, through: str
+              ) -> tuple[tuple[str, int, int] | None, Callable[..., None]]:
         """How to hold a path seen in VIEW (read through the thread at THROUGH): as it is, in this mount
         namespace; else also at each host path VIEW's mounts give it, VIEW's own mounts held as in use.
         A path given with its magic link is checked (check). A kernel's name outside the view's root
         has its object held by the device and inode a stat through its link gives; one without a link
         of its own (a later range of a mapped file, whose first range's link holds the file) adds
         nothing: neither is a reason the read is incomplete."""
+        if view is not None and (view[0] != spaces.own or view[1:] != spaces.own_root):
+            with spaces_lock:
+                result = view_table(view, through)
+                if result is None:
+                    # The reach is already guarded. Keep reading other threads, and keep handles
+                    # this one shows by inode without using an unverified path translation.
+                    def unplaced(path: str, kind: str = "named", link: str | None = None,
+                                 info: str | None = None, given: os.stat_result | None = None) -> None:
+                        scan.add(path, kind, through=through, link=link, info=info)
+                        if link is not None and path.startswith("/") and CHECK_LINKS:
+                            check(path, [], link, info, set(), through, kind,
+                                  unclear=f"{link} ({path}): its mount view did not settle", given=given)
+                    return None, unplaced
+                view = result
         if view is None or (view[0] == spaces.own and view[1:] == spaces.own_root):
             def held(path: str, kind: str = "named", link: str | None = None, info: str | None = None,
                      given: os.stat_result | None = None) -> None:
                 scan.add(path, kind, through=through, link=link, info=info)
                 if link is not None and path.startswith("/") and not path.endswith(" (deleted)"):
                     check(path, [path], link, info, spaces.host_ids, through, kind, given=given)
-            return held
+            return view, held
         mounts: list[str] = []
         backing: list[str] = []
         with spaces_lock:
-            table, _ = view_table(view, through)
             ids = set(spaces.ids[view])
             if view not in applied_views and view not in pending_views:
-                for mount in table:
+                for mount in spaces.tables[view]:
                     mounts.extend(used for used in (*spaces.through(mount, mount.point), *spaces.covered(view, mount))
                                   if used != "/")
                     for named in mount.backing or []:
@@ -2906,7 +2994,7 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                 check(path, hosts, link, info, ids, through, kind, given=given)
             elif link is None and kind == "named":
                 looked_up(where, hosts, through, view)
-        return translated
+        return view, translated
 
     def unrelated_view_path(root_link: str, text: str, through: str, error: OSError,
                             view: tuple[str, int, int]) -> bool:
@@ -3011,28 +3099,33 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         saved_saw = scan.saw
         pending_views.clear()
         pending_namespaces.clear()
+        unsettled_views.clear()
+        pending_scopes.clear()
+        raced_view = ""
         view: tuple[str, int, int] | None = None
         scope_src: str | None = src
 
         def unread(problem: str, through: str | None = None) -> None:
             """A process that cannot be read: it blocks what the view it was read through reaches, when
-            that is known (THROUGH, a thread's directory, when that thread could not be read). A
-            chrooted view's mountinfo leaves out what is outside its root, where the process may
-            still hold an fd it opened before: then it blocks everything."""
+            that is known (THROUGH, the directory of the thread that could not be read)."""
             if scan.recovery_stagings:
                 scan.problems.append(problem)  # an unread fd may reach a staged inode under another name
                 return
             seen = view
-            if through is not None:
+            if through is not None and not raced_view:
                 try:
                     seen = spaces.key(through)
                     with spaces_lock:
-                        _ = view_table(seen, through)
+                        seen = view_table(seen, through)
                 except OSError:
                     seen = None
+            if raced_view:
+                # The separate error may have skipped other threads or handles. The reach of the
+                # changing thread's mounts cannot guard what the rest of the process was holding.
+                scan.problems.append(f"{problem}; {raced_view}")
+                return
             with spaces_lock:
-                reach = (spaces.reach(seen) if seen is not None and seen[0] != spaces.own and seen in spaces.tables
-                         and not spaces.chrooted(seen) and seen not in spaces.doubts else None)
+                reach = view_reach(seen) if seen is not None else None
             if reach:
                 scan.scoped.append((problem, reach))
             else:
@@ -3085,18 +3178,19 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                         if scan.late():
                             break
                         retrying = False
-                    add = adder(view, src)
+                    before_view = view
+                    view, add = adder(view, src)
 
                     def view_of(task: str) -> Callable[..., None]:
                         """The adder of TASK's own view: a thread may have unshared its mounts or root."""
                         if not (REAL_PROC or os.path.islink(os.path.join(task, "ns", "mnt"))):
                             return add
                         own_view = spaces.key(task)
-                        return add if own_view == view else adder(own_view, task)
+                        return add if own_view == view else adder(own_view, task)[1]
                     reads += 1
                     scan.restless = []
                     read_whole(scan, d, src, pid, add, thread_namespace, view_of, hosts_of, settling[0],
-                               foreign(view, src))
+                               foreign(view or before_view, src))
                     if settling[0]:  # what it was seen to hold, in every read, is held by inode
                         before = len(scan.inodes)
                         for key, why in seen.items():
@@ -3226,6 +3320,7 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
             continue
         finally:
             scan.saw = saved_saw
+            scan.scoped.extend(pending_scopes)
             with spaces_lock:
                 applied_views.update(pending_views)
             for namespace, members in pending_namespaces.items():

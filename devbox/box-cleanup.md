@@ -96,8 +96,15 @@ thing it was about, and the run exits 1. A process whose maps race on every atte
 unsettled below. What processes hold is read for this user's processes from `/proc`; run as root,
 that one read covers every process in every container too. A container's
 process names its paths as its mount namespace sees them, so each is also held at the host path that
-namespace's `mountinfo` gives it, and each mount of such a namespace is held as in use. A path such a
-process names is looked up through its own root. Every `openat2` lookup the kernel answers with
+namespace's `mountinfo` gives it, and each mount of such a namespace is held as in use. A thread
+that changes view during its mount table read gets up to three attempts. If it still changes,
+the scan keeps paths reached by any of the observed views and continues elsewhere. It can make
+one final read to place the last view. If a view cannot be placed, is in the cleaner's own mount
+namespace, or the read is for staging recovery, the scan is incomplete and the step removes
+nothing. It also removes nothing if a separate error prevents reading the process whole after a
+view changed.
+
+A path a process names is looked up through its own root. Every `openat2` lookup the kernel answers with
 `EAGAIN` (a rename or mount raced a `..` on the way, as in an npm bin's relative link or a Bazel
 linux-sandbox, which mounts for each action) is tried again at once, up to 200 tries, then every
 10 ms, until 2 s have passed since its first `EAGAIN` (`OPENAT2_EAGAIN_SECONDS`). Time waiting for
