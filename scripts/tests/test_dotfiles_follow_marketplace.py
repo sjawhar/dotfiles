@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Marketplace pins upgrade, report failures and recover a dirty follow-managed lock.
+"""Marketplace pins upgrade, failures are reported, and the working lock is preserved.
 
-Run with: python3 -m unittest -v scripts.tests.test_dotfiles_follow_marketplace
+Run with: pytest scripts/tests/test_dotfiles_follow_marketplace.py
 The shared follower harness supplies throwaway git repositories and fake mise and bun;
 only the fake omp of scripts/tests/fake_omp.py handles marketplace commands, with no real omp or
 network access.
@@ -17,7 +17,8 @@ import tempfile
 import time
 import unittest
 import unittest.mock
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -597,12 +598,28 @@ class MarketplacePlugins(MarketplaceFixture):
             except ProcessLookupError:
                 pass
 
+    @contextmanager
+    def time_out_only_the_dev_infra_upgrade(self) -> Iterator[None]:
+        run_command = FOLLOW.run_command
+
+        def run(
+            argv: list[str], cwd: Path, timeout: float, *,
+            clear_omp_profiles: bool = False, environment: dict[str, str] | None = None,
+        ) -> tuple[int, str, str]:
+            if argv[1:] == ["plugin", "upgrade", "dev-infra@verification-skills"]:
+                timeout = 1.5
+            return run_command(argv, cwd, timeout, clear_omp_profiles=clear_omp_profiles, environment=environment)
+
+        with unittest.mock.patch.object(FOLLOW, "run_command", side_effect=run):
+            yield
+
     def test_timeout_kills_delayed_child_before_restoring_lock(self) -> None:
         self.take_upstream()
         marker = self.home.parent / "timeout-child.json"
         os.environ["FAKE_OMP_HANG"] = "dev-infra"
         os.environ["FAKE_OMP_MARKER"] = str(marker)
-        why = FOLLOW.install_tools(self.repo, self.options(mise_timeout=0.5))
+        with self.time_out_only_the_dev_infra_upgrade():
+            why = FOLLOW.install_tools(self.repo, self.options())
         self.assertIn("timed out", why)
         self.assertEqual(self.version("core-ops"), "2.0.0")
         self.wait_for_child_write_window(marker)
@@ -746,16 +763,18 @@ class MarketplacePlugins(MarketplaceFixture):
         marker = self.home.parent / "recovery-child.json"
         os.environ["FAKE_OMP_HANG"] = "dev-infra"
         os.environ["FAKE_OMP_MARKER"] = str(marker)
-        with unittest.mock.patch.object(Path, "write_bytes", side_effect=OSError("cleanup interrupted")):
-            messages = self.run_follow(mise_timeout=0.5)
+        with (
+            self.time_out_only_the_dev_infra_upgrade(),
+            unittest.mock.patch.object(Path, "write_bytes", side_effect=OSError("cleanup interrupted")),
+        ):
+            messages = self.run_follow()
         self.assertEqual(len(messages), 1)
         self.assertIn("timed out", messages[0])
         self.assertIn("Cannot restore", messages[0])
         self.assertNotEqual((self.repo / "omp/plugins/omp-plugins.lock.json").read_text(), self.want_lock)
         self.assertEqual(self.state_data()["last_outcome"], "tools")
         self.assertNotEqual(self.state_data().get("tools_ok_head"), self.target)
-        # The short first timeout can also affect the other commands. Retry exactly the
-        # versions the failed run did not bring to their pins.
+        # The retry should act only on versions not brought to their pins.
         failed_calls = self.calls()
         self.assertEqual(failed_calls[:3], [
             ["plugin", "marketplace", "list"],
