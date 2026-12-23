@@ -5,65 +5,71 @@ description: "Use when building a large project autonomously with subagents (sev
 
 # Subagent-driven development
 
-Where this skill and a stock workflow skill (`subagent-driven-development`, `writing-plans`, `executing-plans` or another) disagree, follow this one. Load `subagent-driven-development` and `using-subagents`.
+Run Legion's workflow inside this session as the architect of one issue, from planning through its production check. Each task gets a lead: a `task` subagent that builds it with its own subagents, has its own tester and reviewer check it, and lands it. You plan, unblock and accept.
 
-## Who does what
+**Done when:** each requirement works at the merged head in production, the issue is `done`, and the final audit finds nothing open; or when only an open ask waits for a person's answer.
 
-- Plan: you, with `writing-plans`. When the request has several independent avenues, one `planner` per avenue (`task` with `agent: "planner"`); you integrate their plans.
-- Implement, debug, acceptance: `task` with `agent: "deep"`.
-- Review plans and PRs: `task` with `agent: "reviewer"`.
-- Bounded research or advice: `task` with `agent: "deep"` (read-only).
+Where a stock workflow skill (`subagent-driven-development`, `executing-plans`) disagrees with this one, follow this one.
 
-You do not implement, hand the plan to another session, or serialize disjoint work. Put no cheap agent (`sonic`, `scout`, a bare `task`) in these roles: its confident plan or review misses the decision the work turns on.
+## 1. Adopt the work
 
-## 1. Adopt the existing work
+1. **Read the record.** Read the issue's goal, its approved spec and what changed since, its plan, and each answered question, decision and rejection with its reason and source (`skill://using-dispatch`). With no tracker reachable, say in one line what failed, and read the repository (checked-in plans and specs, `git log`, the branch diff) and the conversation.
+2. **Have a research subagent read what is really built:** each branch's diff, CI and reviews, each item marked done, and each claim about existing code, checked against the code, not a pull request's description.
+3. **Keep approved things approved.** Ask no answered question again. Propose a rejected approach again only with new evidence against its reason. Reuse an existing spec, plan or review, and repair its gaps.
+4. **No spec, or a change to the approved design:** write the spec version as `skill://dispatch-writing-specs` says. While the issue owner answers, plan and launch the tasks it does not touch.
 
-1. Find the tracker that answers with a command that exits 0, such as `dispatch issue --help` or `gh issue list`. On Dispatch, search for related work first (`skill://using-dispatch`). None reachable: say what failed in one line, work from the repo (checked-in plans and specs, `git log`, the branch diff) and the conversation, and do not skip this step or restart approval.
-2. Read what is settled and what is really built, and keep an approved design approved: read `references/adopting.md` before you plan.
-3. Carry the decisions and rejections into the plan and every brief they apply to, each with its reason and where it was decided: a worker without them re-proposes what was rejected, and one without the reason cannot tell where a decision stops applying.
+## 2. Write the plan
 
-## 2. Classify each slice
+Write the plan in the issue (its Dispatch plan document, or the GitHub issue body), using `writing-plans` when listed but skipping its execution handoff: you run the plan. Write the first draft from the record before you open more files, and send a research subagent for each gap it names.
 
-Each slice has one class (platform or application, infrastructure, task authoring, task queueing), proven only its own way. Read `references/slice-classes.md` before you write the verification plan: a slice proven with another class's checks ships unverified.
+- **The whole request.** Plan every requirement. A smaller first version is not the plan.
+- **Decisions travel.** Carry each decision and rejection, with its reason and source, into the plan and into each brief it applies to.
+- **Tasks that ship.** Each task ends in merged work that the requester can try on its real surface: a command, a page, an endpoint, a job. Cut by end-to-end path, not by layer. Ship the first usable path first, then the riskiest and most valuable.
+- **Complete cutover.** Migrate every caller, and delete the old path, its shims, aliases and dead code, unless the issue owner asked to keep it.
+- **Parallel by default.** A task waits only for work it needs. Give each file one writer. Name each shared contract (interface, schema, file format) and its one owner before any dispatch.
+- **Each task names** the requirements it carries and the skills its agents load. Name only skills that the session's skill listing shows.
+- **Each task names its acceptance scenario:** who uses it and with which production account, how they reach it, the existing data that show it working, and the script or command that runs it. Before merge, run it where it runs for real: production, else a shared environment such as staging, never a local simulation.
+- **A scenario whose data does not exist is blocked.** Point it at existing data that exercises the same behaviour. Only the issue owner can narrow, swap or defer a scenario.
+- **Keep the plan current:** each task's lead, branch, pull request and state. After a compaction, re-read this skill and the plan before you act.
 
-## 3. List the skills
+## 3. Launch the leads
 
-List the repo's skill directories (for example `ls .claude/skills .agents/skills ~/.dotfiles/plugins/sjawhar/skills`) and use only names they print. Load what planning needs yourself, and pick the design, implementation, testing and infrastructure skills for the rest: the plan's `## Skill catalog` maps each step to the skills its worker loads, and each brief names them. A step that adds or changes a CI workflow maps `developing-ci`, read before the first workflow edit: a workflow written without it runs the whole suite on every push.
+Load `using-subagents` before you brief if your session lists it.
 
-## 4. Write the plan
+- **Every agent is a `task` subagent** under this session, at any depth. A plan step gets no new session, tmux pane or pod.
+- **One lead per task.** Use the `deep` agent when listed; otherwise omit `agent` to use the general-purpose task agent. The brief is the output of `bash "$SKILL/scripts/brief-parts.sh" implement`, verbatim, then `assets/task-block.md` filled in with the script's absolute path. `SKILL` is this skill's directory. A non-zero exit stops the dispatch.
+- **Research** that changes nothing: use the same agent selection, briefed with `brief-parts.sh research`.
+- **Workspaces.** Each lead makes its own tree of the repository outside `/tmp`: use `agent-workspace` where installed, or `jj workspace add` in a Legion pod. You make none.
+- **Launch every task that can start, at once.** A task that needs another's unmerged work starts from that task's branch. Use `wait` when only a subagent result can move the work.
 
-- Write the first draft from what step 1 read before you open more files, then fan subagents out to fill the gaps it names. Research never restarts an approved design, and a research brief never asks for a plan.
-- Reuse an existing spec, plan or review: repair its gap, then have a `reviewer` check what the repair affects.
-- The plan lives in the issue (its Dispatch document or GitHub issue body), not in a repo file or a PR.
-- Plan the full request. Split parallel work into units no two workers edit, and name the shared contracts before dispatch: two workers who meet an interface mid-flight both rewrite it.
-- Check every claim about existing code against what it names and cite file:line. A number read in a skill is a claim too.
-- Each slice merges as one PR and ends in something the requester can try: a command that runs, a page that renders, a real record that moves. Cut thin end-to-end paths, not layers; ship the first usable one first. A slice is a merge and acceptance boundary, not a work assignment: its tasks still split, and independent slices run at once. Later slices extend the contracts named up front. A slice that needs scaffolding you would later delete merges with the next.
-- Cut over completely: migrate every caller and remove obsolete paths, shims, aliases and dead code, unless Sami requires compatibility.
-- Read `references/plan-sections.md` when you write the plan: its sections, workspaces, and a major design change.
-- A `reviewer` gates every new plan before implementation, and, before it is built, every later plan edit that changes a slice, a shared contract, an acceptance scenario or which requirement a step meets. It checks the plan against the issue's goal and every requirement, not only whether it can be built. A requirement the plan leaves out fails unless the requester recorded it as out of scope.
+## 4. Stay out of their loop
 
-## 5. Dispatch the work
+- **Each lead runs its own loop.** Its tester and reviewer report to it, and it fixes what they find. Relay nothing between a lead and its agents.
+- **Answer only what needs the architect:** a lead's missing fact (`NEEDS_CONTEXT`), a plan change, your acceptance. Answer from the spec and the record. Ask the issue owner only for their authority, taste or risk appetite, with a Dispatch ask, and keep every other task moving while it waits. Authorized work needs no second approval.
+- **Do no task work yourself:** no edits, builds, deploys, merges, worktrees, task measurements, or research past the record. Your own runs are your acceptance and the production check. A failing task goes back to its lead with the evidence.
+- **Before you end a turn, start every task that can start.** Until the issue is `done`, end a turn only while subagents run or while only a person's answer is left. Subagent results arrive on their own: run no sleep or polling loop.
+- **Message a person or a session only** with a question, a plan change, your acceptance or the close.
 
-Read `references/briefs.md` before the first dispatch, and `references/acceptance.md` for the scenario every brief carries. Dispatch independent work at once and keep unblocked work moving.
+## 5. Accept against the goal
 
-## 6. Acceptance after each slice
+When a lead reports a head that its tester and reviewer passed:
 
-Once a slice's tasks are merged into its branch, dispatch `deep` acceptance for its outcome; the last slice runs every driver in the plan (the script or command that runs a scenario through the real surface). The acceptance worker dispatches no reviewer: it writes a failing test for each defect and sends both to the implementer session that built the slice. Mark every scenario with its marker as `references/acceptance.md` says. A `BLOCKED` scenario holds that slice's merge until every scenario runs or Sami waives its named blocker; independent work continues.
+1. **Red-team the goal.** Give `task(agent="goal-red-team")` the goal, the requirements the task carries, the plan and the diff.
+2. **Answer each gap.** Cite the file, test or run at that head that meets the requirement, or send the gap to the lead. Accept zero records only if the check proves it read the intended population and zero was expected.
+3. **Hold the bar.** A requirement leaves the work only through a spec version the issue owner approved. A note in the pull request, a follow-up issue or a narrower reading removes nothing.
+4. **Record and release.** Your acceptance comment on the issue names the head, each red-team finding and what you did with it. Then send the lead your acceptance, and it lands the pull request.
 
-## 7. Review, then merge
+## 6. Merge and close
 
-Run `ce-simplify-code` once for a runtime change, scoped to the PR's diff, before the reviews (a change it applies is the new head for CI, review and proof); then run the final `reviewer`, `thermonuclear-deep-review` and `thermonuclear-code-quality` at that one head, in parallel. Fill the gate ledger and send the merge packet (`running-the-merge-queue`). Read `references/review-and-merge.md` before the final review.
+- **Leads merge only the accepted head,** through the repository's review, check and merge gates. Load `landing-a-pr` and `running-the-merge-queue` when your session lists them.
+- **Move the issue's status,** and each child issue's you own, at each event. On another tracker, use its nearest states.
 
-The reviewers and the implementer talk to each other; you relay nothing between them. Each review brief names the implementer's agent and the other two reviewers' agents (`write agent://<name>`), and the implementer's brief names the reviewers. The other two send their findings to the final reviewer, which weighs them before it posts its verdict or approves. Each reviewer sends what must change straight to the implementer, as an exact change where it can. The implementer sends each new head straight to the reviewers whose findings it answers, and they judge it themselves. Only the final verdict at the final head, and the gate ledger, come back to you.
+  | Event | Status |
+  | --- | --- |
+  | The first lead starts | `in_progress` |
+  | Your first acceptance starts | `testing` |
+  | You accept the last task | `needs_review` |
+  | Your own check on the real surface in production shows it working | `done` |
 
-Judge the result against the issue's goal and every requirement, not only the plan's scenarios, and say so in each review brief. What passes, and what the `reviewer`'s verdict must hold: `references/review-and-merge.md`, "Judging the result".
-
-## 8. Keep the issue status current
-
-- Move the root and every child issue you own at each transition: `in_progress` when implementation starts, `testing` when acceptance starts, `needs_review` once the PR is open and its merge packet sent, `done` when your own check through the real surface (what a user of the change touches, not a test, fixture or log line) shows it working in production. A green suite, a harness screenshot or a merge is groundwork, not `done`. On another tracker keep the same states.
-- A wait on Sami is an ask on the issue.
-- Read `references/review-and-merge.md` before each status move: it holds the other status rules and producer-contract visibility.
-
-## 9. Finish
-
-Before you report anything done or move an issue to `done`, run `finding-dropped-work` over this session's transcript, close each row it finds as that skill says, and report its row counts.
+- A merge or a green suite is not `done`. Close with a reason naming what shipped and the check that showed it. Ask no person to look at the result before `done`; a code owner's required approval is the one exception.
+- **Finish.** Before `done`, audit the goal, every requirement, each request, pending answer and local-only result against the plan and merged work. Use `finding-dropped-work` when listed for this same audit. Close every open row and report the counts.

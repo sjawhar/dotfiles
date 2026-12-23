@@ -11,7 +11,7 @@ The top PR becomes the consolidated PR: its branch already holds the full diff. 
 
 - `gh stack view --json` lists the stack: every branch is on the remote, every PR open.
 - Each PR has a reviewer agent's review. Fix a finding on the branch whose diff introduced the line, then run `gh stack rebase --upstack` so the branches above carry it.
-- From an `sdd` plan: the smoke test passes and the final review has no open findings.
+- From an `sdd` plan: the architect accepted each task, and each task's reviewer has no open findings.
 
 ## Keep the stack ungrouped while you push
 
