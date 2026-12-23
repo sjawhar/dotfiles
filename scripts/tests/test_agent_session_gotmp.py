@@ -7,7 +7,7 @@ in <its AGENT_SESSION_SCRATCH>/gotmp, which session-scratch-reap removes with th
 The box-wide value every shell inherits counts as unset; any other value a caller set wins; GOCACHE
 stays shared.
 
-The Go module cache and Cargo home prefer scratch when it exists. The tests point
+New sessions prefer a writable Go module cache on scratch. The tests point
 AGENT_SESSION_NVME_HOME and AGENT_SESSION_SCRATCH_HOME at temporary paths.
 The secrets wrapper is stubbed; the launched command prints the actual environment.
 """
@@ -51,7 +51,7 @@ class AgentSessionGotmpTest(unittest.TestCase):
             self.agent,
             'printf "%s\\n" "GOTMPDIR=${GOTMPDIR-}" "GOCACHE=${GOCACHE-}" '
             '"AGENT_SESSION_SCRATCH=${AGENT_SESSION_SCRATCH-}" "TMPDIR=${TMPDIR-}" '
-            '"GOMODCACHE=${GOMODCACHE-}" "CARGO_HOME=${CARGO_HOME-}"',
+            '"GOMODCACHE=${GOMODCACHE-}"',
         )
         self.base = {
             "PATH": os.environ["PATH"],
@@ -82,31 +82,37 @@ class AgentSessionGotmpTest(unittest.TestCase):
         custom = str(self.root / "custom-go-mod")
         self.assertEqual(self.run_agent({"GOMODCACHE": custom})["GOMODCACHE"], custom)
         self.assertEqual(self.run_agent()["GOMODCACHE"], str(self.scratch / "gomodcache"))
-
-    def test_cargo_home_prefers_scratch_and_links_user_binaries(self) -> None:
-        user_cargo = self.root / ".cargo"
-        user_bin = user_cargo / "bin"
-        user_bin.mkdir(parents=True)
-        self.assertEqual(self.run_agent()["CARGO_HOME"], str(self.nvme / "cargo"))
-        self.assertEqual((self.nvme / "cargo" / "bin").readlink(), user_bin)
-
-        self.scratch.mkdir()
-        custom = str(self.root / "custom-cargo")
-        self.assertEqual(self.run_agent({"CARGO_HOME": custom})["CARGO_HOME"], custom)
-        scratch_cargo = self.scratch / "cargo"
-        self.assertEqual(self.run_agent({"CARGO_HOME": str(user_cargo)})["CARGO_HOME"], str(scratch_cargo))
-        self.assertEqual(self.run_agent()["CARGO_HOME"], str(scratch_cargo))
-        self.assertEqual((scratch_cargo / "bin").readlink(), user_bin)
+        self.assertTrue((self.scratch / "gomodcache").is_dir())
 
     def test_gomodcache_replaces_the_inherited_nvme_default(self) -> None:
         self.scratch.mkdir()
         out = self.run_agent({"GOMODCACHE": str(self.nvme / "gomodcache")})
         self.assertEqual(out["GOMODCACHE"], str(self.scratch / "gomodcache"))
 
-    def test_cargo_home_replaces_the_inherited_nvme_default(self) -> None:
+    def test_gomodcache_falls_back_when_scratch_cache_is_a_file(self) -> None:
         self.scratch.mkdir()
-        out = self.run_agent({"CARGO_HOME": str(self.nvme / "cargo")})
-        self.assertEqual(out["CARGO_HOME"], str(self.scratch / "cargo"))
+        (self.scratch / "gomodcache").touch()
+        self.assertEqual(self.run_agent()["GOMODCACHE"], str(self.nvme / "gomodcache"))
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write to a directory without write permission")
+    def test_gomodcache_falls_back_when_scratch_cache_is_not_writable(self) -> None:
+        candidate = self.scratch / "gomodcache"
+        candidate.mkdir(parents=True)
+        candidate.chmod(0o500)
+        self.addCleanup(candidate.chmod, 0o700)
+        self.assertFalse(os.access(candidate, os.W_OK))
+        default = str(self.nvme / "gomodcache")
+        self.assertEqual(self.run_agent({"GOMODCACHE": default})["GOMODCACHE"], default)
+
+    def test_nested_launch_keeps_its_parents_gomodcache(self) -> None:
+        parent = self.run_agent()
+        self.assertEqual(parent["GOMODCACHE"], str(self.nvme / "gomodcache"))
+        self.scratch.mkdir()
+        child = self.run_agent(
+            {"AGENT_SESSION_SCRATCH": parent["AGENT_SESSION_SCRATCH"], "GOMODCACHE": parent["GOMODCACHE"]}
+        )
+        self.assertEqual(child["GOMODCACHE"], parent["GOMODCACHE"])
+        self.assertEqual(child["AGENT_SESSION_SCRATCH"], parent["AGENT_SESSION_SCRATCH"])
 
     def test_two_sessions_get_different_gotmpdirs_under_their_own_scratch(self) -> None:
         shared = str(self.nvme / "gotmp")

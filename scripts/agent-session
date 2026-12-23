@@ -479,8 +479,8 @@ fi
 # session's directory rather than making one that outlives it.
 #
 # TMPDIR, GOTMPDIR and the Go build and uv caches go to /mnt/scratch/<user> where it exists.
-# The Go module cache and Cargo home go there too: a machine stop wipes /mnt/scratch, and Go and
-# Cargo fetch their downloads again on demand. Without scratch, these paths stay on /mnt/nvme.
+# New sessions also prefer a writable Go module cache there. A machine stop wipes scratch, and
+# Go fetches modules again on demand. Without scratch, these paths stay on /mnt/nvme.
 # Tests use AGENT_SESSION_NVME_HOME and AGENT_SESSION_SCRATCH_HOME to point at temporary paths.
 nvme_home="${AGENT_SESSION_NVME_HOME:-/mnt/nvme/${USER:-$(id -un)}}"
 scratch_home="${AGENT_SESSION_SCRATCH_HOME:-/mnt/scratch/${USER:-$(id -un)}}"
@@ -495,10 +495,7 @@ if [[ -d "$nvme_home" ]]; then
         export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
     fi
     export GOCACHE="${GOCACHE:-$scratch_home/gocache}"
-    # The default from .bashrc also counts as unset for a newly launched session.
-    if [[ -z "${GOMODCACHE:-}" || "$GOMODCACHE" == "$nvme_home/gomodcache" ]]; then
-        export GOMODCACHE="$scratch_home/gomodcache"
-    fi
+    export GOMODCACHE="${GOMODCACHE:-$nvme_home/gomodcache}"
     # Go writes its build tree to GOTMPDIR, and only falls back to TMPDIR when it is unset. The
     # session's own TMPDIR below already lands on the big disk, so this is what keeps a `go build`
     # off the root disk in a tool shell that sets a TMPDIR of its own (dispatch://INFRA-6). Each
@@ -507,14 +504,14 @@ if [[ -d "$nvme_home" ]]; then
     shared_gotmp="$scratch_home/gotmp"
     # cargo keeps its registry and git checkouts under CARGO_HOME and has no variable for those
     # alone, so the whole directory moves and bin/ links back to ~/.cargo/bin, which is on PATH
-    # and holds rustup's shims and every `cargo install` binary. Treat the default set by mise
-    # ($HOME/.cargo) and an inherited NVMe default as unset.
-    if [[ "${CARGO_HOME:-$HOME/.cargo}" == "$HOME/.cargo" || "$CARGO_HOME" == "$nvme_home/cargo" ]] \
-        && mkdir -p "$scratch_home/cargo" 2>/dev/null; then
-        if [[ -d "$HOME/.cargo/bin" && ! -e "$scratch_home/cargo/bin" ]]; then
-            ln -sfn "$HOME/.cargo/bin" "$scratch_home/cargo/bin" 2>/dev/null || true
+    # and holds rustup's shims and every `cargo install` binary. Its own default, $HOME/.cargo,
+    # counts as unset: `mise env` exports exactly that value, so every session launched through
+    # shims/omp arrives here with it already set and no session would ever move.
+    if [[ "${CARGO_HOME:-$HOME/.cargo}" == "$HOME/.cargo" ]] && mkdir -p "$nvme_home/cargo" 2>/dev/null; then
+        if [[ -d "$HOME/.cargo/bin" && ! -e "$nvme_home/cargo/bin" ]]; then
+            ln -sfn "$HOME/.cargo/bin" "$nvme_home/cargo/bin" 2>/dev/null || true
         fi
-        export CARGO_HOME="$scratch_home/cargo"
+        export CARGO_HOME="$nvme_home/cargo"
     fi
     # shellcheck disable=SC2174 # Only the session-tmp directory needs mode 0700.
     if [[ -n "${AGENT_SESSION_SCRATCH:-}" && -d "${AGENT_SESSION_SCRATCH:-}" ]]; then
@@ -522,6 +519,12 @@ if [[ -d "$nvme_home" ]]; then
     elif mkdir -p -m 700 "$scratch_home/session-tmp" 2>/dev/null \
         && scratch="$(mktemp -d "$scratch_home/session-tmp/$$-XXXXXXXX" 2>/dev/null)"; then
         export AGENT_SESSION_SCRATCH="$scratch" TMPDIR="$scratch"
+        # Only a new session replaces the default from .bashrc. Keep it if scratch is unusable.
+        if [[ "$scratch_home" != "$nvme_home" && "$GOMODCACHE" == "$nvme_home/gomodcache" ]] \
+            && mkdir -p "$scratch_home/gomodcache" 2>/dev/null \
+            && [[ -d "$scratch_home/gomodcache" && -w "$scratch_home/gomodcache" ]]; then
+            export GOMODCACHE="$scratch_home/gomodcache"
+        fi
     fi
     # GOTMPDIR is the session's own <scratch>/gotmp, removed with the scratch directory by
     # devbox/session-scratch-reap. On 2026-11-03 at 16:20:04Z one session's cleanup,
