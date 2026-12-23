@@ -54,6 +54,7 @@ exec "$@"
 ''')
     executable(tmp_path / "bin/curl", '#!/bin/sh\n[ -n "$DSN_ACCOUNT" ] && printf "%s\\n" "$DSN_ACCOUNT"\n')
     executable(scripts / "omp-session-live", '''#!/bin/bash
+printf '%s\\n' "${1:-}" >>"$ROWS.live-checks"
 if [[ "${1:-}" == --list ]]; then
     [[ -z ${CENSUS_FAIL:-} ]] || exit 3
     [[ "${OMP_SESSION_IMPORT_SCOPE:-}" == 1 ]] && printf '%s\\n' in-scope >"$ROWS.census"
@@ -233,7 +234,7 @@ def test_import_uses_a_weighted_user_scope(launch: Fixture) -> None:
 @pytest.mark.parametrize("message", ["instance closed the connection", "FATAL: no more connections allowed"])
 def test_startup_retries_transient_reads(launch: Fixture, message: str) -> None:
     run, _, _, _, rows, _ = launch
-    got = run(FAILURE_TEXT=message, STARTUP_FAILURE="2")
+    got = run("-c", FAILURE_TEXT=message, STARTUP_FAILURE="2")
     assert got.returncode == 0, got.stderr
     assert int(rows.with_suffix(".attempts").read_text()) >= 3
 
@@ -378,7 +379,7 @@ def test_host_check_timeout_scales_with_load_and_is_capped(monkeypatch: pytest.M
 @pytest.mark.parametrize("failure", ["exit", "hang"])
 def test_scope_startup_failure_retries_then_imports_without_scope(launch: Fixture, failure: str) -> None:
     run, _, transcript, _, rows, _ = launch
-    got = run(FAIL_SCOPE=failure)
+    got = run("-c", FAIL_SCOPE=failure)
     assert got.returncode == 0, got.stderr
     assert rows.with_suffix(".json.scope-attempts").read_text().splitlines() == [".", "."]
     assert "CPUWeight scope unavailable" in got.stderr
@@ -583,11 +584,34 @@ def test_fresh_import_requires_an_importer_with_part_fingerprints(launch: Fixtur
     assert got.returncode == 3 and "reinstall the sweep" in got.stderr, got.stderr
     assert not got.stdout and json.loads(rows.read_text()) == {}
 
+
+def test_plain_launch_skips_adoption_that_continue_requires(launch: Fixture) -> None:
+    run, dsn, _, _, rows, _ = launch
+    argv = rows.with_suffix(".json.argv")
+    live_checks = rows.with_suffix(".json.live-checks")
+
+    plain = run(CENSUS_FAIL="1")
+    assert plain.returncode == 0, plain.stderr
+    assert plain.stdout.splitlines() == ["sql", str(dsn), "0", "1"]
+    assert argv.read_bytes() == b"\0"
+    assert not live_checks.exists()
+    assert not rows.with_name("reads.log").exists()
+    assert rows.read_text() == "{}"
+    assert "Retry with:" not in plain.stderr
+
+    argv.unlink()
+    continued = run("-c", CENSUS_FAIL="1")
+    assert continued.returncode == 3, continued.stderr
+    assert "--list" in live_checks.read_text().splitlines()
+    assert "Retry with:" in continued.stderr
+    assert not argv.exists()
+
+
 @pytest.mark.parametrize("args", [
-    (), ("--continue",), ("-c",), ("--resume",), ("-r",), ("--resume=",),
+    ("--continue",), ("-c",), ("--resume",), ("-r",), ("--resume=",),
     ("--continue", "--model", "openai/gpt-4o"),
 ])
-def test_every_launch_adopts_the_working_directory_before_omp(launch: Fixture, args: tuple[str, ...]) -> None:
+def test_resume_adopts_the_working_directory_before_omp(launch: Fixture, args: tuple[str, ...]) -> None:
     run, _, transcript, child, rows, _ = launch
     other = transcript.with_name(transcript.name.replace(SID, "01a1f00d-0000-7000-8000-00000000a003"))
     _ = other.write_text(transcript.read_text().replace(SID, "01a1f00d-0000-7000-8000-00000000a003"))
@@ -619,11 +643,11 @@ def test_continue_accepts_a_path_as_prompt_text(
 
 def test_live_file_session_is_not_adopted(launch: Fixture) -> None:
     run, _, transcript, _, rows, _ = launch
-    got = run(PI_CODING_AGENT_SESSION_DIR=str(transcript.parent), LIVE_IDS=SID)
+    got = run("-c", PI_CODING_AGENT_SESSION_DIR=str(transcript.parent), LIVE_IDS=SID)
     assert got.returncode == 0, got.stderr
     assert got.stdout.splitlines()[-1] == "1"
     assert rows.read_text() == "{}"
-    got = run(PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
+    got = run("-c", PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
     assert got.returncode == 0, got.stderr
     assert str(transcript) in cast(dict[str, int], json.loads(rows.read_text()))
 
@@ -636,7 +660,7 @@ def test_newer_sql_row_is_not_overwritten_when_launching(launch: Fixture) -> Non
     stored = transcript.stat().st_mtime_ns // 1_000_000 + 30_000
     _ = rows.write_text(json.dumps({str(transcript): stored}))
     for _ in range(2):
-        got = run(PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
+        got = run("-c", PI_CODING_AGENT_SESSION_DIR=str(transcript.parent))
         assert got.returncode == 0, got.stderr
         contents = cast(dict[str, int], json.loads(rows.read_text()))
         assert set(contents) == {str(transcript), str(ready)}
@@ -666,7 +690,7 @@ def test_background_adoption_only_imports_recent_trees(launch: Fixture) -> None:
     sid = "01b1f00d-0000-7000-8000-00000000a003"
     recent = transcript.with_name(transcript.name.replace(SID, sid))
     _ = recent.write_text(transcript.read_text().replace(SID, sid))
-    got = run()
+    got = run("-c")
     assert got.returncode == 0, got.stderr
     assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(recent)}
     assert transcript.is_file()
@@ -823,7 +847,7 @@ def test_existing_sql_row_at_another_path_keeps_same_id_out_of_adoption(launch: 
     other = transcript.parent.with_name("-other") / transcript.name
     original = json.dumps({str(other): 1})
     _ = rows.write_text(original)
-    got = run(UNINDEXED_ID="" if indexed else SID)
+    got = run("-c", UNINDEXED_ID="" if indexed else SID)
     assert got.returncode == 0, got.stderr
     assert rows.read_text() == original
 
@@ -876,7 +900,7 @@ def test_private_config_prepares_original_session_directory(launch: Fixture) -> 
     work.mkdir()
     bucket = transcript.parent.with_name("-project")
     _ = transcript.parent.rename(bucket)
-    got = run("--cwd", str(work), OMP_CONFIG_ROOT=str(work / "private"),
+    got = run("-c", "--cwd", str(work), OMP_CONFIG_ROOT=str(work / "private"),
               DOTFILES_OMP_ADOPTION_AGENT_DIR=str(bucket.parents[1]), PI_CODING_AGENT_SESSION_DIR="")
     assert got.returncode == 0, got.stderr
     assert str(bucket / transcript.name) in cast(dict[str, int], json.loads(rows.read_text()))
