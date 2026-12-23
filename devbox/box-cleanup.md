@@ -104,7 +104,8 @@ namespace, or the read is for staging recovery, the scan is incomplete and the s
 nothing. It also removes nothing if a separate error prevents reading the process whole after a
 view changed.
 The cleaner keeps mounts it verified in the earlier view even if the retry succeeds: an open
-namespace handle can keep those mounts alive after the thread leaves the view.
+namespace handle can keep those mounts alive after the thread leaves the view. If the cleaner
+cannot tell what an earlier view reaches, the scan is incomplete even after a successful retry.
 
 A path a process names is looked up through its own root. Every `openat2` lookup the kernel answers with
 `EAGAIN` (a rename or mount raced a `..` on the way, as in an npm bin's relative link or a Bazel

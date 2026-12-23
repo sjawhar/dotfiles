@@ -1983,9 +1983,9 @@ class MountSpaces:
     def reach(self, key: tuple[str, int, int]) -> list[str] | None:
         """The host paths KEY's mounts show, all a process there can reach of the host: each mount's
         directory wherever the host shows it, every host mount of the same device that shows only a
-        part of it (a host mount of a subdirectory), and the directories an overlay is made of. None
-        when that is not known: no mount data, or an overlay whose options do not name its
-        directories; the caller must then keep everything."""
+        part of it (a host mount of a subdirectory), and the directories an overlay is made of. An
+        empty list means no host paths. None means the reach is unknown: no mount data, or an
+        overlay whose options do not name its directories."""
         mounts = self.tables[key]
         if not mounts:
             return None
@@ -1999,7 +1999,7 @@ class MountSpaces:
             for under in m.backing:
                 found.add(under)
                 found.update(self.to_host(key, under))
-        return sorted(found) or None
+        return sorted(found)
 
 
 def mount_id(link: str, info: str | None = None) -> str | None:
@@ -2669,6 +2669,10 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
             scan.add(under, "tree")
             scan.backing.update({os.path.normpath(under), os.path.realpath(under)})
 
+    def remember_earlier_mounts(key: tuple[str, int, int], reach: Iterable[str]) -> None:
+        mounted_paths(key, earlier_mounts, earlier_backing)
+        earlier_mounts.extend(path for path in reach if path != "/")
+
     def view_table(key: tuple[str, int, int], through: str) -> tuple[str, int, int] | None:
         """Return the current view with its table cached, or record its unsettled reach. Hold spaces_lock."""
         nonlocal raced_view
@@ -2693,6 +2697,15 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                 current = spaces.key(through)
                 settled = key == opened_as == current
                 if settled and attempt < READS:
+                    for past in observed:
+                        if past == key and past not in reaches:
+                            continue  # the ordinary read will cover the current view
+                        known = reaches[past] if past in reaches else view_reach(past)
+                        if known is None:
+                            scan.problems.append(f"{problem}; an earlier view's reach cannot be established")
+                            break
+                        if past not in reaches:  # reached from a previously verified cached table
+                            remember_earlier_mounts(past, known)
                     return key
                 if not settled and not raced_view:
                     raced_view = problem
@@ -2704,8 +2717,7 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                     if not settled and (key[0] != spaces.own or key[1:] != spaces.own_root):
                         # Retain positive holds before evicting this table. A namespace handle can
                         # keep its mounts alive, but it cannot make this an adder for the new view.
-                        mounted_paths(key, earlier_mounts, earlier_backing)
-                        earlier_mounts.extend(path for path in this_reach or () if path != "/")
+                        remember_earlier_mounts(key, this_reach or ())
                     if key not in reaches:
                         reaches[key] = None if this_reach is None else set(this_reach)
                     elif this_reach is None:
@@ -2734,7 +2746,7 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         reach: set[str] = set()
         for key in observed:
             paths = reaches[key] if key in reaches else view_reach(key)
-            if paths is None:
+            if not paths:
                 scan.problems.append(problem)
                 return None
             reach.update(paths)

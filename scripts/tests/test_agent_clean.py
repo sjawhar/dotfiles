@@ -12411,7 +12411,7 @@ class ParallelProcScan(unittest.TestCase):
                 mock.patch.object(self.m.os, "sched_getaffinity", return_value=set(range(16))):
             self.assertEqual(self.m.proc_workers(), 2)
 
-    def test_a_mount_view_that_changes_once_keeps_verified_mounts_without_scoping_the_scan(self) -> None:
+    def test_a_mount_view_that_changes_once_keeps_verified_mounts_and_refuses_unknown_reach(self) -> None:
         m = self.m
         process = self.proc / "10001"
         namespace = process / "ns" / "mnt"
@@ -12431,20 +12431,27 @@ class ParallelProcScan(unittest.TestCase):
         _ = (self.proc / "self" / "mountinfo").write_text(
             f"1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 8:2 / {old_mount} rw - ext4 /dev/sda2 rw\n"
             f"3 1 8:3 / {new_mount} rw - ext4 /dev/sda3 rw\n", encoding="utf-8")
-        old = "10 9 0:77 / / rw - tmpfs tmpfs rw\n11 10 8:2 / /workspace rw - ext4 /dev/sda2 rw\n"
+        bind = "11 10 8:2 / /workspace rw - ext4 /dev/sda2 rw\n"
+        private = "10 9 0:77 / / rw - tmpfs tmpfs rw\n"
+        overlay = "10 9 0:77 / / rw - overlay overlay rw"
+        lower = self.root / "overlay-lower"
+        old = private + bind
+        variants = {"opaque": overlay + "\n" + bind,
+                    "overlay": f"{overlay},lowerdir={lower}\n" + bind, "empty": private}
         new = "10 9 0:78 / / rw - tmpfs tmpfs rw\n12 10 8:3 / /workspace rw - ext4 /dev/sda3 rw\n"
         task = process / "task" / "10001"
         mount_table = process / "mountinfo"
         original = m.mountinfo
 
-        for workers, change in ((n, c) for n in (1, 4) for c in ("none", "namespace", "root", "open")):
+        cases = ("none", "namespace", "root", "open", "opaque", "overlay", "empty")
+        for workers, change in ((n, c) for n in (1, 4) for c in cases):
             with self.subTest(workers=workers, change=change):
                 namespace.unlink()
                 namespace.symlink_to("mnt:[first]")
                 for link in (process / "root", process / "cwd", process / "exe", task / "root", task / "cwd"):
                     link.unlink()
                     link.symlink_to("/")
-                _ = mount_table.write_text(new if change == "open" else old, encoding="utf-8")
+                _ = mount_table.write_text(new if change == "open" else variants.get(change, old), encoding="utf-8")
                 switched: list[bool] = []
 
                 def at_open(path: str, *args: Any, **kwargs: Any) -> Any:
@@ -12465,7 +12472,7 @@ class ParallelProcScan(unittest.TestCase):
                         namespace.symlink_to("mnt:[first]")
                         _ = mount_table.write_text(new, encoding="utf-8")
                     elif not switched:
-                        if change == "namespace":
+                        if change != "root":
                             namespace.unlink()
                             namespace.symlink_to("mnt:[second]")
                         else:
@@ -12481,11 +12488,17 @@ class ParallelProcScan(unittest.TestCase):
                         mock.patch.object(m, "open", side_effect=at_open, create=True), \
                         mock.patch.object(m.os, "stat", side_effect=stat_path):
                     m.scan_host(scan, workers=workers)
-                self.assertEqual((scan.problems, scan.scoped), ([], []))
+                self.assertEqual(scan.scoped, [])
+                if change in ("open", "opaque"):
+                    self.assertEqual(len(scan.problems), 1, scan.problems)
+                    self.assertIn("an earlier view's reach cannot be established", scan.problems[0])
+                else:
+                    self.assertEqual(scan.problems, [])
                 self.assertEqual(switched, [] if change == "none" else [True])
-                self.assertEqual(str(old_mount) in scan.held, change != "open")
+                self.assertEqual(str(old_mount) in scan.held, change not in ("open", "empty"))
                 self.assertEqual(str(new_mount) in scan.held, change != "none")
                 self.assertIsNone(scan.user_of(str(self.root / "unrelated")))
+                self.assertEqual(str(lower) in scan.backing, change == "overlay")
 
     def test_a_short_process_batch_makes_the_guard_refuse_the_read(self) -> None:
         m = self.m
