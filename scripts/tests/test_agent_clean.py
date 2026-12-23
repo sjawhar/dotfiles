@@ -9696,6 +9696,8 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_SCRATCH_ROOTS": str(scratch)}), \
                 mock.patch.object(self.m, "live_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()):
             step = self.m.Step("scratch-mktemp", True)
+            # This fixture checks one complete batch; other tests exercise guard expiry.
+            step.recheck = float("inf")
             self.m.step_scratch_mktemp(step)
         self.assertEqual(reads, 1)
         self.assertEqual(self.staged(), [])
