@@ -32,7 +32,7 @@ SCRIPT = DOTFILES / "scripts" / "claude-plugins-update"
 SYNC = DOTFILES / "scripts" / "dotfiles-sync"
 
 FAKE_CLAUDE = r"""#!/usr/bin/env python3
-import json, os, sys
+import json, os, subprocess, sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -69,7 +69,10 @@ def refuse(text):
 def fetch_catalog(name, source):
     catalog = state["catalogs"][key(source)]
     location = config / "plugins" / "marketplaces" / name
-    if "packages" in catalog:
+    if "revision" in catalog:
+        subprocess.run(["git", "-C", str(location), "reset", "--hard", catalog["revision"]],
+                       check=True, capture_output=True)
+    elif "packages" in catalog:
         entries = []
         for plugin, skills in catalog["packages"].items():
             package = location / "plugins" / plugin
@@ -552,6 +555,75 @@ class ClaudeLegacyMigration(FakeClaudeMachine):
         self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
         self.assertEqual(self.calls(), ["plugin list --json", "plugin update dev-infra@theorem-skills --scope user"])
         self.assertEqual(self.installed()["dev-infra@theorem-skills"]["version"], "2.0.0")
+
+    def seed_revision_checkout(self) -> tuple[str, str]:
+        self.prepare("dev-infra", producer_enabled=True)
+        checkout = self.plugins_dir / "marketplaces/theorem-skills"
+        catalog = checkout / ".claude-plugin"
+        catalog.mkdir(parents=True)
+        _ = (catalog / "marketplace.json").write_text(json.dumps({
+            "name": "theorem-skills", "plugins": [{"name": "dev-infra", "source": "./plugins/dev-infra"}],
+        }))
+        plugin = checkout / "plugins/dev-infra"
+        (plugin / ".claude-plugin").mkdir(parents=True)
+        _ = (plugin / ".claude-plugin/plugin.json").write_text('{"name":"dev-infra"}')
+        skill = plugin / "skills/example-two/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        _ = skill.write_text("synthetic older skill\n")
+        (checkout / "plugins/tasks").mkdir()
+        _ = (checkout / "plugins/tasks/keep.txt").write_text("synthetic retained payload\n")
+        _ = self.git("-C", str(checkout), "init", "-q")
+        _ = self.git("-C", str(checkout), "add", ".")
+        _ = self.git("-C", str(checkout), "commit", "-qm", "old catalog")
+        old = self.git("-C", str(checkout), "rev-parse", "HEAD")
+        _ = self.git("-C", str(checkout), "rm", str(skill))
+        _ = self.git("-C", str(checkout), "commit", "-qm", "manifest-only catalog")
+        new = self.git("-C", str(checkout), "rev-parse", "HEAD")
+        _ = self.git("-C", str(checkout), "reset", "--hard", old)
+        known = self.known()
+        known["theorem-skills"].update(installLocation=str(checkout), lastUpdated=now_text())
+        _ = (self.plugins_dir / "known_marketplaces.json").write_text(json.dumps(known))
+        state = cast(dict[str, dict[str, dict[str, object]]], json.loads(self.state.read_bytes()))
+        state["catalogs"]["theorem-labs/verification-skills"]["revision"] = new
+        _ = self.state.write_text(json.dumps(state))
+        return old, new
+
+    def test_expected_revision_refreshes_recent_native_checkout_before_updating(self) -> None:
+        _, new = self.seed_revision_checkout()
+        self.env["DOTFILES_TEAM_CATALOG_REVISION"] = new
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        calls = self.calls()
+        self.assertLess(calls.index("plugin marketplace update theorem-skills"),
+                        calls.index("plugin update dev-infra@theorem-skills --scope user"))
+        self.assertEqual(self.installed()["dev-infra@theorem-skills"]["version"], "2.0.0")
+
+    def test_wrong_fetched_revision_leaves_user_installs_unchanged(self) -> None:
+        _, new = self.seed_revision_checkout()
+        expected = "e"*40
+        self.env["DOTFILES_TEAM_CATALOG_REVISION"] = expected
+        before = self.installed()
+        r = self.update()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(expected, r.stdout)
+        self.assertIn(new, r.stdout)
+        self.assertEqual(self.calls(), ["plugin marketplace update theorem-skills"])
+        self.assertEqual(self.installed(), before)
+
+    def test_already_matching_revision_does_not_refresh_recent_catalog(self) -> None:
+        old, _ = self.seed_revision_checkout()
+        self.env["DOTFILES_TEAM_CATALOG_REVISION"] = old
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_invalid_expected_revision_is_refused_before_any_native_call(self) -> None:
+        self.prepare("dev-infra", producer_enabled=True)
+        self.env["DOTFILES_TEAM_CATALOG_REVISION"] = "main"
+        r = self.update()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("DOTFILES_TEAM_CATALOG_REVISION", r.stdout)
+        self.assertEqual(self.calls(), [])
 
     def test_a_machine_with_a_legacy_install_reports_missing_claude(self) -> None:
         self.prepare("engineering")

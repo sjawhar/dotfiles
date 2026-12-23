@@ -30,6 +30,8 @@ none. A marketplace declared but not registered is normally left to Claude Code.
 Before replacing a legacy theorem-skills user install with a manifest-only release, check that
 agent-infra is already installed and enabled at user scope in the same Claude configuration.
 If it is not ready, leave the legacy installs alone and continue the other updates.
+When DOTFILES_TEAM_CATALOG_REVISION names a commit, refresh the canonical team catalog if its
+checkout differs, even if the last fetch was recent. Do not update its plugins from another commit.
 
 The run exits 1 if any command fails, or if `claude` is missing with a legacy user install present.
 The `shims/claude` shim is a `claude` on PATH: wherever .bashrc
@@ -45,6 +47,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -290,7 +293,30 @@ def pending_legacy_updates(claude: Claude, config: Path, plugins: dict[str, Json
     return retiring
 
 
+def catalog_head(record: JsonObject) -> str | None:
+    """Return the registered checkout's Git HEAD, never that of an enclosing repository."""
+    location = record.get("installLocation")
+    if not isinstance(location, str) or not Path(location).is_absolute():
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", location, "rev-parse", "--show-toplevel", "HEAD"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+        )
+        if result.returncode == 0:
+            top, head = result.stdout.splitlines()
+            if Path(top).resolve() == Path(location).resolve():
+                return head
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def main() -> int:
+    expected = os.environ.get("DOTFILES_TEAM_CATALOG_REVISION")
+    if expected is not None and re.fullmatch(r"[0-9a-f]{40}", expected) is None:
+        log("DOTFILES_TEAM_CATALOG_REVISION must be a full lowercase Git commit SHA")
+        return 1
     dotfiles = Path(os.environ.get("DOTFILES_DIR") or Path(__file__).resolve().parents[1])
     config = dotfiles / ".claude"
     have_claude = shutil.which("claude") is not None
@@ -323,12 +349,20 @@ def main() -> int:
         have = as_object(record.get("source"))
         want = as_object(as_object(declared.get(name)).get("source"))
         plugins = {plugin: entry for plugin, entry in before.items() if plugin.rpartition("@")[2] == name}
+        canonical_team = name == TEAM_MARKET and (
+            is_github_source(record, TEAM_SOURCE) or is_github_source({"source": want}, TEAM_SOURCE)
+        )
+        team_revision = expected if canonical_team else None
         moved = bool(want) and not same_source(want, have)
         why = (
             f"declared as {want}, registered as {have}" if moved
             else fetched_long_ago(record, now)
             or (behind_checkout(dotfiles, own_paths, plugins) if name == own.get("name") else None)
         )
+        if team_revision is not None and why is None:
+            head = catalog_head(record)
+            if head != team_revision:
+                why = f"catalog HEAD is {head or 'unknown'}, expected {team_revision}"
         if why is not None:
             log(f"{name}: {why}")
             if moved:
@@ -343,10 +377,21 @@ def main() -> int:
             if claude.run(fetch) is None:
                 continue
             done.add(name)
+            if team_revision is not None:
+                try:
+                    updated = read_object(config / "plugins/known_marketplaces.json")
+                    team = as_object(updated.get(TEAM_MARKET))
+                    head = catalog_head(team) if is_github_source(team, TEAM_SOURCE) else None
+                except (OSError, ValueError) as error:
+                    head = None
+                    log(f"{name}: cannot read the refreshed registration: {error}")
+                if head != team_revision:
+                    reason = f"{name}: refreshed catalog HEAD is {head or 'unknown'}, expected {team_revision}; plugins were not updated"
+                    claude.failures.append(reason)
+                    log(reason)
+                    continue
         retiring: set[str] | None = set()
-        if name == TEAM_MARKET and LEGACY_IDS & plugins.keys() and (
-            is_github_source(record, TEAM_SOURCE) or is_github_source({"source": want}, TEAM_SOURCE)
-        ):
+        if canonical_team and LEGACY_IDS & plugins.keys():
             try:
                 # A previous run may have fetched the catalog and then refused the cutover.
                 retiring = pending_legacy_updates(claude, config, plugins)
