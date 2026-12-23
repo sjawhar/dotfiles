@@ -101,7 +101,8 @@ whole path from that root, following symlinks, and use the same mount check. A b
 filesystem, an overlay, or an unknown mount still fails closed. Recovery cannot use a Btrfs mount's
 device to rule out a hold: stat can report a subvolume's device instead of the mount's device.
 Recovery also keeps a path that names anything in staging and requires a complete process read.
-The run prints each passed-over path and records it in passed_over. Other errors make the scan incomplete:
+The run prints each passed-over path. The JSON record counts these messages in passed_over_count.
+Other errors make the scan incomplete:
 a process in another mount namespace blocks only the directories at, under or above what its view's mounts
 reach (the host paths they show, a host mount of part of one, an overlay's lower, upper and work
 directories; a thread that cannot be read, what its own view reaches), each kept and logged with
@@ -4137,7 +4138,7 @@ def under_a_root(path: str) -> bool:
     return False
 
 
-def restore_leftovers(lock_fd: int | None = None) -> bool:
+def restore_leftovers(lock_fd: int | None = None, *, recovery: Step | None = None) -> bool:
     """Move back every directory an earlier removing run left staged, found in every staging directory
     (stagings), its parent made again when it has gone (restore); False, said, when one cannot be
     (its old name taken, say), which stays staged, under its name, for the next run. A marked directory
@@ -4148,7 +4149,8 @@ def restore_leftovers(lock_fd: int | None = None) -> bool:
     except OSError as e:
         say(f"FAILED: cannot find what earlier runs left staged: {e}")
         return False
-    recovery = Step("staging recovery", True)
+    if recovery is None:
+        recovery = Step("staging recovery", True)
     recovery.recovery_stagings = tuple(os.path.normpath(staging) for staging in found_stagings)
     for mount in unreadable:
         say(f"not looking for what earlier runs left staged on {mount}")
@@ -4430,6 +4432,8 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
                 st = os.lstat(staged)
                 if (st.st_dev, st.st_ino) != (walk.dev, walk.inos[0]):
                     raise RemovalRefused(("unknown", "the staged entry changed after the guard"))
+                # Backstop: unrelated() already refuses to pass over a staging device, so the
+                # recovery scan cannot report this match today.
                 if f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}" in fresh.passed_over.values():
                     raise RemovalRefused(("unknown", "the scan passed over a path on its filesystem"))
                 if why := mounts_inside(staged):
@@ -6212,7 +6216,8 @@ def tell(message: str, key: str) -> str:
     return NOT_POSTED + message
 
 
-def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[int, int]]) -> None:
+def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[int, int]], *,
+           recovery_passed_over_count: int = 0) -> None:
     """The run's notice, when AGENT_CLEAN_NOTIFY=1 and it failed or left a disk low, and its line in
     AGENT_CLEAN_LOG, when that is set."""
     after = free_space()
@@ -6224,7 +6229,7 @@ def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[
         told = notice(steps, ok, low, floor, log, started)
     if not log:
         return
-    record_line(steps, ok, started, before, after, told, log)
+    record_line(steps, ok, started, before, after, told, log, recovery_passed_over_count=recovery_passed_over_count)
 
 
 def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, started: float) -> str:
@@ -6294,7 +6299,8 @@ def map_retry_counts(steps: list[Step]) -> dict[str, int]:
 
 
 def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[int, int]],
-                after: dict[str, tuple[int, int]], told: str | None, log: str) -> None:
+                after: dict[str, tuple[int, int]], told: str | None, log: str, *,
+                recovery_passed_over_count: int = 0) -> None:
     """The run's line in LOG."""
     priority_warnings = sorted({warning for step in steps if step.bazel_removals is not None
                                 for warning in step.bazel_removals.priority_warnings})
@@ -6307,6 +6313,7 @@ def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, t
                    "not_entered": dict(s.not_entered), "error": s.error or None, "paused": s.paused,
                    "map_problems": s.map_problems,
                    **({"passed_over": sorted(s.passed_over)} if s.passed_over else {})} for s in steps],
+        "passed_over_count": recovery_passed_over_count + sum(len(s.passed_over) for s in steps),
         "map_retry_successes": map_retry_counts(steps),
         **({"bazel_worker_priority_warnings": priority_warnings} if priority_warnings else {}),
         "map_retry_exhaustions": len({key for step in steps for key in step.map_unsettled}),
@@ -6368,7 +6375,8 @@ def main(argv: list[str]) -> int:
     BUDGET.begin()
     stop_beat = heartbeat()
     try:
-        leftovers_ok = restore_leftovers(lock_fd) if apply else True
+        recovery = Step("staging recovery", True) if apply else None
+        leftovers_ok = restore_leftovers(lock_fd, recovery=recovery) if recovery is not None else True
         started = time.time()
         before = free_space()
         disks("before")
@@ -6376,7 +6384,8 @@ def main(argv: list[str]) -> int:
         put_back = take_sigterm()
         try:
             return run_steps(names, apply, steps, leftovers_ok, started, before, bazel_workers=bazel_workers,
-                             bazel_batch=bazel_batch, lock_fd=lock_fd)
+                             bazel_batch=bazel_batch, lock_fd=lock_fd,
+                             recovery_passed_over_count=len(recovery.passed_over) if recovery is not None else 0)
         finally:
             put_back()
     finally:
@@ -6385,7 +6394,7 @@ def main(argv: list[str]) -> int:
 
 def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bool, started: float,
               before: dict[str, tuple[int, int]], *, bazel_workers: int = 1, bazel_batch: int | None = None,
-              lock_fd: int | None = None) -> int:
+              lock_fd: int | None = None, recovery_passed_over_count: int = 0) -> int:
     """main's steps, one at a time, into STEPS; then the run's record. The exit code."""
     workers = BazelRemovals(bazel_workers, lock_fd) if bazel_workers > 1 and lock_fd is not None else None
     for n, name in enumerate(names):  # one step at a time
@@ -6441,7 +6450,7 @@ def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bo
         f"(second attempt: {retries['second']}, third attempt: {retries['third']})")
     disks("after")
     ok = leftovers_ok and all(s.ok for s in steps)
-    record(steps, ok, started, before)
+    record(steps, ok, started, before, recovery_passed_over_count=recovery_passed_over_count)
     return 0 if ok else 1
 
 
