@@ -4394,6 +4394,8 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
                 st = os.lstat(staged)
                 if (st.st_dev, st.st_ino) != (walk.dev, walk.inos[0]):
                     raise RemovalRefused(("unknown", "the staged entry changed after the guard"))
+                if why := mounts_inside(staged):
+                    raise RemovalRefused(why)
                 if BUDGET.spent():
                     raise RemovalRefused(BUDGET_KEEP)
                 if time.monotonic() >= expires:

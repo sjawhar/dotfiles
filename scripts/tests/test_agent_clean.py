@@ -7846,6 +7846,47 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertFalse(remaining.exists(), said)
         self.assertTrue(base.is_dir(), said)
 
+    def check_staged_duplicate_late_bind(self, *, after_mark: bool) -> None:
+        base, staged = self.staged_bazel_duplicate()
+        device = staged.stat().st_dev
+        mounted: Path | None = None
+        commands: list[str] = []
+        real_rename = self.m.rename_noreplace
+
+        def rename(source: str, destination: str, **kwargs: Any) -> None:
+            nonlocal mounted
+            real_rename(source, destination, **kwargs)
+            if after_mark and source == str(staged):
+                mounted = Path(destination) / "execroot"
+
+        def run(args: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal mounted
+            commands.append(args[0])
+            if not after_mark and args[0] == "chmod":
+                mounted = Path(args[-1]) / "execroot"
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        def open_with_bind(path: str, *args: Any, **kwargs: Any) -> Any:
+            if path == "/proc/self/mountinfo" and mounted is not None:
+                return io.BytesIO(f"99 1 {os.major(device)}:{os.minor(device)} /other {mounted} rw - xfs /dev/test rw\n".encode())
+            return open(path, *args, **kwargs)
+
+        said = self.recover({"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)},
+                            mock.patch.object(self.m, "rename_noreplace", side_effect=rename),
+                            mock.patch.object(self.m, "run", side_effect=run),
+                            mock.patch.object(self.m, "open", side_effect=open_with_bind, create=True))
+        self.assertEqual(commands, [] if after_mark else ["chmod"], said)
+        self.assertIn(f"a filesystem is mounted at {mounted}", said)
+        self.assertTrue((base / "new").is_file(), said)
+        [quarantined] = self.staged()
+        self.assertTrue((quarantined / "execroot" / "old").is_file(), said)
+
+    def test_bazel_recovery_refuses_a_bind_added_after_marking_a_staged_duplicate(self) -> None:
+        self.check_staged_duplicate_late_bind(after_mark=True)
+
+    def test_bazel_recovery_refuses_a_bind_added_during_staged_duplicate_chmod(self) -> None:
+        self.check_staged_duplicate_late_bind(after_mark=False)
+
     def test_bazel_recovery_server_checks_follow_staging_step_not_current_roots(self) -> None:
         sessions, bazel = self.root / "sessions", self.root / "bazel"
         for root in (sessions, bazel):
