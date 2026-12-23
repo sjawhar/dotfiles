@@ -39,7 +39,7 @@ fi
 if ! dpkg -V cosmic-comp 2>/dev/null | grep -q "/usr/bin/cosmic-comp$"; then
     echo "NOTE: /usr/bin/cosmic-comp is the stock build, not the patched fork."
     echo "  git clone -b sami https://github.com/sjawhar/cosmic-comp"
-    echo "  cd cosmic-comp && mise x rust@1.93.0 -- cargo build --release"
+    echo "  cd cosmic-comp && mise x rust@1.95.0 -- cargo build --release --locked"
     echo "  sudo test -e /usr/bin/cosmic-comp.stock || sudo install -m 755 /usr/bin/cosmic-comp /usr/bin/cosmic-comp.stock"
     echo "  sudo install -m 755 target/release/cosmic-comp /usr/bin/cosmic-comp"
 fi
