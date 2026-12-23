@@ -1078,12 +1078,18 @@ copy_keyfile() {
 # the box's `agentbox doctor --here` reports, and in ENROLL_ERROR, which the host's `agentbox
 # doctor` reports without reading the box-writable file. Then key.pem and the enrollment.pending
 # marker are removed, so the box has no broker identity of its own, as when the
-# host could not enroll it.
+# host could not enroll it. The marker goes only once enrollment.error is written: a box's broker
+# client that saw the marker then finds one of the two and refuses to trade, where an empty key
+# dir would read as one no launcher touched, and it would trade with a key of its own
+# (cybermonklabs/legion#12502). A stale marker refuses the same way.
 enroll_failed() {
     local keydir; keydir="$(box_keydir "$1")"
     ENROLL_ERROR="$2"
-    put_keyfile "$1" enrollment.error "$2"$'\n'
-    rm -f "$keydir/key.pem" "$keydir/enrollment.pending"
+    if put_keyfile "$1" enrollment.error "$2"$'\n'; then
+        rm -f "$keydir/key.pem" "$keydir/enrollment.pending"
+    else
+        rm -f "$keydir/key.pem"
+    fi
     return 1
 }
 
@@ -1224,7 +1230,7 @@ enroll_attempts() {
         if eid="$(AGENT_SECRETS_URL="$AGENT_SECRETS_URL" AGENT_SECRETS_KEY_DIR="$keydir" \
             agent-secrets "${args[@]}" 2>"$errfile")"; then
             if [[ -z "$eid" || -L "$keydir/enrollment" || ! -s "$keydir/enrollment" ]]; then
-                ENROLL_ERROR="agent-secrets enroll gave no enrollment id, or left no plain, non-empty enrollment file in $keydir (it printed '$eid')"
+                ENROLL_ERROR="agent-secrets enroll gave no enrollment id, or left no plain, non-empty enrollment file in the box's key dir (it printed '$eid')"
                 enroll_open_add
                 return 1
             fi
