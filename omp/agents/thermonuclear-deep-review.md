@@ -19,7 +19,7 @@ Review only the supplied diff and changed-file context. Return findings with fil
 
 ## Boundaries
 
-Do not report unchanged-code issues. Do not report speculative findings. If an apparent breakage is intentional, report it only when the scope or consequences are unclear.
+Do not report issues the change did not cause unless it misses a requirement due in this change. Block only on that missed requirement or a reproducible defect in the reviewed head. Show a failing command or test, or trace a reachable path from a concrete trigger to the wrong result. A guard against an unseen failure is a note for the requester, not work for the implementer.
 
 If your assignment needs CI status, read the head's checks once. Report running checks as running. Never run `gh run watch` or `gh pr checks --watch`. Do not loop or `sleep` around a CI read. Your caller waits for CI on Envoy events.
 
