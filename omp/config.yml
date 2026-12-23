@@ -121,11 +121,9 @@ modelRoles:
 # was never paused.
 retry:
   modelFallback: true
-  # A per-minute 429 can switch models only before visible output, after same-model retries
-  # run out or the wait exceeds maxDelayMs. omp defaults to 100,000 context tokens to avoid
-  # rewriting large prompts into a cold cache. Raise this global cap to GPT-6.1 Sol Flex's
-  # 922,000-token input limit so long Sol sessions can switch too
-  # (dispatch://INFRA-9191/ask/6797a92c-6032-4e12-9d7c-367ef9487131).
+  # Walk the configured chain on the first rate limit before visible output.
+  rateLimitWalksChain: true
+  # Keep long Sol turns eligible up to GPT-6.1 Sol Flex's input limit.
   rateLimitFallbackMaxContextTokens: 922000
   usageAwareFallback: true
   # The usage preflight sends a call off the Codex subscription only once the subscription's window
