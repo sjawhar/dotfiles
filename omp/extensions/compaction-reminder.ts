@@ -73,26 +73,13 @@
 // `auto_compaction_start`, `tokensAfter` after the shake, which folds its own
 // savings into that estimate. The fork's trigger figure is computed differently
 // (from the last response's billed usage and a stored-context estimate), so
-// `tokensBefore` need not equal the logged number. Each reminder is a
-// persisted, displayed custom message; only the queue differs, because omp has
-// no single delivery that fits every moment a compaction can land:
-//
-//   idle (/compact, idle compaction): `nextTurn` appends to context at once.
-//   mid-run (compaction at a tool-loop boundary and the turn just ended with
-//     tool calls, so another provider request follows): `aside`. The agent
-//     loop polls asides at that same boundary, so the reminder rides the very
-//     next request and stays in context for the rest of the run. `nextTurn`
-//     here would sit in the hidden queue until the next user prompt while the
-//     model kept working blind.
-//   run end (the turn ended without tool calls, so the loop is stopping):
-//     `nextTurn`, drained into the next prompt. An `aside` here would be found
-//     by the loop's stop-boundary poll and force an extra model turn whose only
-//     input is this reminder.
-//
-// `turn_end` reliably precedes `session_compact` and `auto_compaction_end` at
-// the same boundary (it is pushed before the loop's onTurnEnd hook that hosts
-// mid-turn maintenance), which is what makes the last turn's tool-call count a
-// valid signal here.
+// `tokensBefore` need not equal the logged number. Oh My Pi records each
+// reminder as a displayed custom message. While idle or stopping, `nextTurn`
+// does not start a request. While working, `aside` normally joins the next
+// request at the tool boundary. Maintenance has already saved the tool result
+// even if `turn_end` has not reached extensions. If the send misses that
+// boundary, the `context` hook supplies the reminder until the native message
+// arrives, without writing a second transcript entry or waking an idle agent.
 //
 // Subagents rebind the parent's extensions to their own runtime, so these
 // handlers also run for their compactions. `ctx.agent.kind` tells the two
@@ -160,10 +147,11 @@
 // in pi-agent-core 18.13.1's `shake.ts`), so an uppercase name never matches. A
 // large fenced or lowercase-XML block *inside* the restated text or the goals
 // document is still a region of its own.
+import { randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import type { ContextEvent, ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import sddReminder from "./compaction-reminder.md" with { type: "text" };
 import subagentReminder from "./compaction-reminder-subagent.md" with { type: "text" };
 import sddSkill from "../../plugins/sjawhar/skills/sdd/SKILL.md" with { type: "text" };
@@ -246,6 +234,19 @@ type CompactCtx = {
 	isIdle: () => boolean;
 	getContextUsage: () => { tokens: number } | undefined;
 };
+type Reminder = {
+	role: "custom";
+	customType: string;
+	content: string;
+	display: true;
+	details: { compactionReminderId: string };
+	timestamp: number;
+};
+
+function latestCompactionId(ctx: CompactCtx): string | undefined {
+	const entry = ctx.sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+	return entry && "id" in entry && typeof entry.id === "string" ? entry.id : undefined;
+}
 
 /** True when the branch shows this session loaded the sdd skill, in any of its three forms. */
 function sddInvoked(ctx: CompactCtx): boolean {
@@ -313,46 +314,98 @@ function subagentRestatement(ctx: CompactCtx): string {
 }
 
 export default function (pi: ExtensionAPI) {
-	let runContinues = false;
 	let subagentReminded = false;
 	let shakeStartTokens: number | undefined;
 
-	const deliver = (customType: string, content: string, ctx: CompactCtx) =>
-		pi.sendMessage(
-			{ customType, content, display: true },
-			{ deliverAs: !ctx.isIdle() && runContinues ? "aside" : "nextTurn" }
-		);
+	let sessionId: string | undefined;
+	let lastCompactionId: string | undefined;
+	let shakeDone: PromiseWithResolvers<void> | undefined;
+	let pending: Reminder[] = [];
+
+	const resetSession = (_event: unknown, ctx: CompactCtx) => {
+		sessionId = ctx.sessionManager.getSessionId();
+		lastCompactionId = latestCompactionId(ctx);
+		pending = [];
+		shakeDone?.resolve();
+		shakeDone = undefined;
+		shakeStartTokens = undefined;
+	};
 	const remind = (ctx: CompactCtx) => {
+		sessionId = ctx.sessionManager.getSessionId();
+		pending = [];
+		const idle = ctx.isIdle();
+		const lastMessage = idle ? undefined
+			: ctx.sessionManager.getBranch().findLast((entry): entry is MessageEntry => entry.type === "message");
+		const deliverAs = lastMessage?.message.role === "toolResult" ? "aside" : "nextTurn";
+		const deliver = (customType: string, content: string) => {
+			const message: Reminder = {
+				role: "custom", customType, content, display: true, timestamp: Date.now(),
+				details: { compactionReminderId: randomUUID() },
+			};
+			if (!idle) pending.push(message);
+			void pi.sendMessage(message, { deliverAs });
+		};
 		if (ctx.agent.kind === "main") {
 			const goals = streamGoals(ctx);
-			if (goals) deliver("post-compaction-stream-goals", streamGoalsReminder(goals), ctx);
-			if (sddInvoked(ctx)) deliver("post-compaction-reminder", SDD_REMINDER, ctx);
+			if (goals) deliver("post-compaction-stream-goals", streamGoalsReminder(goals));
+			if (sddInvoked(ctx)) deliver("post-compaction-reminder", SDD_REMINDER);
 			return;
 		}
 		if (subagentReminded) return;
 		subagentReminded = true;
-		deliver("post-compaction-subagent-reminder", subagentRestatement(ctx), ctx);
+		deliver("post-compaction-subagent-reminder", subagentRestatement(ctx));
 	};
 
-	pi.on("turn_end", (event: { toolResults: unknown[] }) => {
-		runContinues = event.toolResults.length > 0;
+	pi.on("session_start", resetSession);
+	pi.on("session_switch", resetSession);
+	pi.on("session_tree", resetSession);
+	pi.on("session_compact", (event, ctx) => {
+		const id = event.compactionEntry.id;
+		if (id === lastCompactionId && id !== undefined) return;
+		lastCompactionId = id;
+		remind(ctx);
 	});
-	pi.on("agent_end", () => {
-		runContinues = false;
+	pi.on("context", async (event: ContextEvent, ctx) => {
+		// Shake itself makes no provider call. Its end notification can still
+		// be running when the loop reaches this request.
+		if (shakeDone) await shakeDone.promise;
+		if (sessionId !== undefined && sessionId !== ctx.sessionManager.getSessionId()) resetSession(event, ctx);
+		const id = latestCompactionId(ctx);
+		if (id !== undefined && id !== lastCompactionId) {
+			// A committed compaction can resume the loop before its notification.
+			lastCompactionId = id;
+			remind(ctx);
+		}
+		if (pending.length === 0) return;
+		const missing = pending.filter(reminder => !event.messages.some(message => {
+			if (message.role !== "custom") return false;
+			const details = message.details;
+			return details != null && typeof details === "object" &&
+				"compactionReminderId" in details && details.compactionReminderId === reminder.details.compactionReminderId;
+		}));
+		if (missing.length > 0) return { messages: [...event.messages, ...missing] };
 	});
-	pi.on("session_compact", (_event: unknown, ctx: CompactCtx) => remind(ctx));
-	pi.on("auto_compaction_start", (event: { action: string }, ctx: CompactCtx) => {
-		if (event.action === "shake") shakeStartTokens = ctx.getContextUsage()?.tokens;
+	pi.on("auto_compaction_start", (event, ctx) => {
+		if (event.action !== "shake") return;
+		shakeDone?.resolve();
+		shakeDone = Promise.withResolvers<void>();
+		shakeStartTokens = ctx.getContextUsage()?.tokens;
 	});
 	pi.on("auto_compaction_end", (event: ShakeEndEvent, ctx: CompactCtx) => {
+		if (event.action !== "shake") return;
 		// A shake that fell through carries an errorMessage; the method after it commits and reminds.
-		if (event.action !== "shake" || event.aborted || event.skipped || event.errorMessage !== undefined) return;
-		pi.appendEntry("compaction-marker", {
-			action: event.action,
-			tokensBefore: shakeStartTokens,
-			tokensAfter: ctx.getContextUsage()?.tokens,
-		});
-		shakeStartTokens = undefined;
-		remind(ctx);
+		try {
+			if (event.aborted || event.skipped || event.errorMessage !== undefined) return;
+			pi.appendEntry("compaction-marker", {
+				action: event.action,
+				tokensBefore: shakeStartTokens,
+				tokensAfter: ctx.getContextUsage()?.tokens,
+			});
+			remind(ctx);
+		} finally {
+			shakeStartTokens = undefined;
+			shakeDone?.resolve();
+			shakeDone = undefined;
+		}
 	});
 }

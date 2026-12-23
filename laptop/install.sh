@@ -114,10 +114,10 @@ LAPTOP_PKGS=(
     libnotify-bin
     tailscale
     v4l-utils
-    # build-xdg-desktop-portal-cosmic (debian/control Build-Depends)
-    libclang-dev libegl-dev libgbm-dev libglib2.0-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev pkg-config
+    # build-cosmic-applet-network (debian/control Build-Depends)
+    libclang-dev libdbus-1-dev libegl-dev libinput-dev libpipewire-0.3-dev libpulse-dev libudev-dev libwayland-dev libxkbcommon-dev pkg-config
     # cosmic-greeter-fork.sh (debian/control Build-Depends)
-    libdav1d-dev libinput-dev libpam0g-dev
+    libdav1d-dev libpam0g-dev
 )
 MISSING=()
 for pkg in "${LAPTOP_PKGS[@]}"; do
@@ -259,8 +259,8 @@ source "${LAPTOP_DIR}/pam-u2f.sh"
 source "${LAPTOP_DIR}/cosmic-greeter-fork.sh"
 # shellcheck source=laptop/cosmic-comp-fork.sh
 source "${LAPTOP_DIR}/cosmic-comp-fork.sh"
-# shellcheck source=laptop/xdg-desktop-portal-cosmic-fork.sh
-source "${LAPTOP_DIR}/xdg-desktop-portal-cosmic-fork.sh"
+# shellcheck source=laptop/cosmic-applet-network-fork.sh
+source "${LAPTOP_DIR}/cosmic-applet-network-fork.sh"
 # shellcheck source=laptop/local-kernel.sh
 source "${LAPTOP_DIR}/local-kernel.sh"
 

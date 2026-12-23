@@ -249,7 +249,8 @@ if [[ -f "$session_env" && -O "$session_env" ]]; then
 fi
 fi
 
-if [[ "${agent##*/}" == omp ]]; then
+# Oh My Pi's plugin commands use its plugin registry and do not open a session.
+if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; then
     # Do not use the sweep's DSN in ~/.local/share: the runtime DSN matches the box-account
     # pod connection (agent-infra sessions/workload/person.go:126-129): loopback Auth Proxy, no
     # application_name. An explicit route supplied elsewhere (e.g. a pod) stays as it was
@@ -262,7 +263,31 @@ if [[ "${agent##*/}" == omp ]]; then
         if [[ -n "$login_home" && "$HOME" -ef "$login_home" ]]; then runtime_dir="/run/user/$UID"; fi
     fi
     dsn="${runtime_dir:+$runtime_dir/omp-session-sql/dsn}"
-    if [[ ! -s "$dsn" && -x "$DOTFILES_DIR/scripts/omp-session-dsn" ]]; then
+    # A session named in this list keeps file storage: the SQL import cannot yet take a root
+    # transcript over PostgreSQL's 1 GB value limit. Sami approved it for his owner proxy alone
+    # (dispatch://INFRA-2897/ask/d913021f-da3c-445c-9ff4-9e7f99652132); the store fix removes it.
+    file_storage=false
+    file_storage_list="${XDG_CONFIG_HOME:-$HOME/.config}/agent-session/file-storage-sessions"
+    if [[ -s "$file_storage_list" ]]; then
+        if [[ ! -O "$file_storage_list" || -n "$(find "$file_storage_list" -perm /022 -print -quit 2>/dev/null)" ]]; then
+            printf 'agent-session: ignoring %s: not owned by this user, or group- or world-writable\n' "$file_storage_list" >&2
+        else
+            for arg in "$@"; do
+                listed_id="${arg#*=}"
+                if [[ "${listed_id,,}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] \
+                    && grep -qixF -- "$listed_id" "$file_storage_list"; then
+                    file_storage=true
+                    printf 'agent-session: %s keeps file storage: it is listed in %s\n' "$listed_id" "$file_storage_list" >&2
+                    break
+                fi
+            done
+        fi
+    fi
+    if "$file_storage"; then
+        # A self-restart runs inside an omp that already exported the SQL settings.
+        unset OMP_SESSION_STORAGE OMP_SESSION_SQL_DSN_FILE OMP_SESSION_SQL_CREATE_TABLE
+        dsn=""
+    elif [[ ! -s "$dsn" && -x "$DOTFILES_DIR/scripts/omp-session-dsn" ]]; then
         "$DOTFILES_DIR/scripts/omp-session-dsn" --ensure "$dsn" "$@" || exit "$?"
     fi
     export OMP_SESSION_EXCLUSIVE=1
@@ -440,10 +465,10 @@ fi
 # Root holds every session's transcript, so a root that fills wedges the whole box, and on
 # 2026-10-27 it filled in 5h41m - not from one writer, but from thousands of tool runs writing
 # into root-resident scratch and caches (~/.cache/uv 4.4 GB, ~/.cargo 3.1 GB, ~/.cache/go-build,
-# /tmp). .bashrc sets the same cache variables for interactive shells; a session's tool shell is
-# not interactive, which is why they are set here, for the agent and everything it runs.
+# /tmp). .bashrc sets defaults for interactive shells; this launcher sets defaults for the
+# session and its tools, whose shells are not necessarily interactive.
 #
-# A caller's value always wins, and a machine without the directory keeps the home defaults (a
+# A caller's non-default value wins, and a machine without the directory keeps the home defaults (a
 # laptop). An agent box sets its own cache variables (session_env in scripts/agentbox), which win. It
 # has the directory only as the root-owned parent of a path it was given under it, so this block runs
 # there but every mkdir in it fails, and CARGO_HOME, TMPDIR and GOTMPDIR stay as the box had them.
@@ -453,14 +478,14 @@ fi
 # removes a directory no live process holds once the session is gone. A nested launch inherits the
 # session's directory rather than making one that outlives it.
 #
-# On sami-devbox TMPDIR, GOTMPDIR, the session's TMPDIR and the Go build and uv caches go to the
-# local-SSD scratch, /mnt/scratch/<user>, which devbox/gce-disks makes at every boot with the same
-# layout (dispatch://INFRA-993, "Software"); a machine without it keeps them on /mnt/nvme.
-# AGENT_SESSION_NVME_HOME replaces /mnt/nvme/<user> (the tests point it at a scratch tree).
+# TMPDIR, GOTMPDIR and the Go build and uv caches go to /mnt/scratch/<user> where it exists.
+# New sessions also prefer a writable Go module cache there. A machine stop wipes scratch, and
+# Go fetches modules again on demand. Without scratch, these paths stay on /mnt/nvme.
+# Tests use AGENT_SESSION_NVME_HOME and AGENT_SESSION_SCRATCH_HOME to point at temporary paths.
 nvme_home="${AGENT_SESSION_NVME_HOME:-/mnt/nvme/${USER:-$(id -un)}}"
-scratch_home="$nvme_home"
-if [[ -d "/mnt/scratch/${USER:-$(id -un)}" ]]; then
-    scratch_home="/mnt/scratch/${USER:-$(id -un)}"
+scratch_home="${AGENT_SESSION_SCRATCH_HOME:-/mnt/scratch/${USER:-$(id -un)}}"
+if [[ ! -d "$scratch_home" ]]; then
+    scratch_home="$nvme_home"
 fi
 if [[ -d "$nvme_home" ]]; then
     export UV_CACHE_DIR="${UV_CACHE_DIR:-$scratch_home/cache/uv}"
@@ -494,6 +519,12 @@ if [[ -d "$nvme_home" ]]; then
     elif mkdir -p -m 700 "$scratch_home/session-tmp" 2>/dev/null \
         && scratch="$(mktemp -d "$scratch_home/session-tmp/$$-XXXXXXXX" 2>/dev/null)"; then
         export AGENT_SESSION_SCRATCH="$scratch" TMPDIR="$scratch"
+        # Only a new session replaces the default from .bashrc. Keep it if scratch is unusable.
+        if [[ "$scratch_home" != "$nvme_home" && "$GOMODCACHE" == "$nvme_home/gomodcache" ]] \
+            && mkdir -p "$scratch_home/gomodcache" 2>/dev/null \
+            && [[ -d "$scratch_home/gomodcache" && -w "$scratch_home/gomodcache" && -x "$scratch_home/gomodcache" ]]; then
+            export GOMODCACHE="$scratch_home/gomodcache"
+        fi
     fi
     # GOTMPDIR is the session's own <scratch>/gotmp, removed with the scratch directory by
     # devbox/session-scratch-reap. On 2026-11-03 at 16:20:04Z one session's cleanup,

@@ -1,0 +1,64 @@
+#!/bin/bash
+# build-cosmic-applet-network — rebuild the installed cosmic-applets with nmrs's
+# fix for leaked NetworkManager signal subscriptions, and install it to
+# ~/.local/libexec, where laptop/cosmic-applet-network-fork.sh links
+# ~/.local/bin/cosmic-applet-network to it.
+#
+# cosmic-applet-network, through nmrs 3.5.13, adds a system-bus match rule for
+# every access point and device NetworkManager announces and never drops it
+# (pop-os/cosmic-applets#1648, freedesktop-rs/nmrs#634). The rules and the
+# signals queued for them count against this user's system-bus quota. On
+# 2026-12-21 one applet held 96.5% of the quota, and the bus disconnected
+# WirePlumber, which left Bluetooth headphones without A2DP. nmrs fixed it in
+# freedesktop-rs/nmrs#635 (merge commit 2e4e5328); no nmrs release has it yet.
+#
+# Builds the exact revision the installed package was built from, with nmrs
+# patched to that commit. The checkout lives in ~/Code/cosmic-applets (cloned
+# when missing) and is moved to that revision. Records the package version
+# beside the binary, so the fork installer can tell when Pop has shipped newer
+# applets than the build.
+#
+# Does not restart the applet; the panel starts the new build when the running
+# one exits: pkill -fx cosmic-applet-network
+set -euo pipefail
+
+NMRS_REMOTE=https://github.com/freedesktop-rs/nmrs
+NMRS_REV=2e4e53282d8ad915175bfa4c16880d81a8bff88b
+APPLETS=$HOME/Code/cosmic-applets
+BIN=$HOME/.local/libexec/cosmic-applets
+
+error() {
+    printf 'build-cosmic-applet-network: %s\n' "$*" >&2
+    exit 1
+}
+
+pkgver=$(dpkg-query -W -f='${Version}' cosmic-applets)
+rev=${pkgver##*~}
+
+# --- applets at the packaged revision ---
+[[ -d $APPLETS ]] || git clone -q https://github.com/pop-os/cosmic-applets "$APPLETS"
+git -C "$APPLETS" fetch -q origin
+git -C "$APPLETS" checkout -q -- Cargo.lock  # rewritten by the previous build's [patch]
+git -C "$APPLETS" checkout -q --detach "$rev"
+
+# A newer nmrs in Pop's lock may already carry the fix: check it, then retire
+# this build rather than patch over it.
+nmrs_ver=$(sed -n '/^name = "nmrs"$/{n;s/^version = "\(.*\)"$/\1/p;}' "$APPLETS/Cargo.lock")
+[[ $nmrs_ver == 3.5.13 ]] \
+    || error "cosmic-applets $rev locks nmrs ${nmrs_ver:-(none)}, not 3.5.13; check whether it has freedesktop-rs/nmrs#635"
+
+# --- build with nmrs at the fix ---
+mkdir -p "$APPLETS/.cargo"
+cat >"$APPLETS/.cargo/config.toml" <<EOF
+# Written by build-cosmic-applet-network: nmrs with freedesktop-rs/nmrs#635.
+[patch.crates-io]
+nmrs = { git = "$NMRS_REMOTE", rev = "$NMRS_REV" }
+EOF
+grep -qx '/.cargo/' "$APPLETS/.git/info/exclude" || echo '/.cargo/' >>"$APPLETS/.git/info/exclude"
+
+(cd "$APPLETS" && nice -n 19 cargo build --release -p cosmic-applets)
+grep -qF "source = \"git+$NMRS_REMOTE?rev=$NMRS_REV#$NMRS_REV\"" "$APPLETS/Cargo.lock" \
+    || error "the build's Cargo.lock does not take nmrs from $NMRS_REV"
+install -D -m 755 "$APPLETS/target/release/cosmic-applets" "$BIN"
+printf '%s\n' "$pkgver" >"$BIN.pkgver"
+echo "Installed $BIN for cosmic-applets $pkgver"
