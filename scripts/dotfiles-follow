@@ -1442,6 +1442,9 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
                     return 1
                 return 0
             return run_team_catalog_locked(repo, lock, installer, prefix, target)
+    except BlockingIOError as error:
+        print(f"{prefix}cannot lock the Oh My Pi marketplace step in {display_path(lock.parent)}: {error}", file=sys.stderr, flush=True)
+        return 1
     except (OSError, ValueError, AttributeError, KeyError, TypeError) as error:
         print(f"{prefix}marketplace state is UNKNOWN: {error}", file=sys.stderr, flush=True)
         return 1
