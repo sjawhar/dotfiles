@@ -58,10 +58,13 @@
 # Usage:
 #   pr-gates.sh                     # every open PR authored by the current user
 #   pr-gates.sh 1611 1612 1620      # named PRs
-#   REPO=owner/name pr-gates.sh     # another repo (default sjawhar/legion)
+#   REPO=owner/name pr-gates.sh     # another repo (default sjawhar/legion,
+#                                   # whatever directory it runs in; the repo
+#                                   # it read goes to stderr)
 set -euo pipefail
 
 repo=${REPO:-sjawhar/legion}
+echo "pr-gates.sh: repo $repo" >&2
 
 prs=("$@")
 if [ ${#prs[@]} -eq 0 ]; then

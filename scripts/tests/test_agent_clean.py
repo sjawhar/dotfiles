@@ -1442,7 +1442,7 @@ pathlib.Path({str(continued)!r}).touch()
 import errno, json, os, runpy, sys
 from unittest import mock
 
-script, link, path, kind, mount, *args = sys.argv[1:]
+script, link, path, kind, mount, base, *args = sys.argv[1:]
 m = runpy.run_path(script)
 main = m["main"]
 m = main.__globals__
@@ -1475,12 +1475,139 @@ def reader(scan):
 
 with mock.patch.dict(m, read_in_child=reader, stat_in_root=stat_in_root):
     with mock.patch.object(os, "stat", stat), mock.patch.object(os, "open", open_path):
+        if args == ["--apply", "recovery"]:
+            staging = os.environ["AGENT_CLEAN_STAGING"]
+            os.mkdir(staging, mode=0o700)
+            q = m["quarantine_name"](base, staging, "bazel", m["BAZEL_PID_TAG"])
+            staged = m["removing_name"](q)
+            os.rename(base, staged)
+            sys.exit(0 if m["restore_leftovers"]() and not os.path.exists(staged) else 1)
         sys.exit(main(args))
 """
         pos = cmd.index(sys.executable)
         cmd[pos + 1:pos + 1] = ["-c", code]
-        cmd[pos + 4:pos + 4] = [str(link), str(held), kind, mount]
+        cmd[pos + 4:pos + 4] = [str(link), str(held), kind, mount, str(base)]
         return base, str(held), subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+
+    def check_staged_recovery_with_unreadable_fd(self, blocker: str = "") -> None:
+        # No current cleanup root points at this leftover from an earlier configuration.
+        base = self.root / "old-bazel" / "out"
+        encoded = base64.urlsafe_b64encode(os.fsencode(base)).decode().rstrip("=")
+        staging = Path(self.env["AGENT_CLEAN_STAGING"])
+        staged = staging / f"123.removing-fixture.{encoded}"
+        payload = staged / "payload"
+        staging.mkdir(mode=0o700)
+        staged.mkdir()
+        payload.touch()
+        alias = self.root / "alias"
+        alias.hardlink_to(payload)  # the synthetic bind exposes the same device and inode
+        other = self.root / "podcert" / "credential-bundle.pem"
+        other.parent.mkdir()
+        other.touch()
+        proc = self.fake_proc(4242, files=(other, self.root / "pressure"), cmdline=b"")
+        fake = proc / "4242"
+        fd = fake / "fd"
+        info = fake / "fdinfo"
+        info.mkdir()
+        dev = staged.stat().st_dev
+        device = f"{os.major(dev)}:{os.minor(dev)}"
+        independent = "0:12345" if device != "0:12345" else "0:12346"
+        host_row = f"1 0 {device} / / rw - ext4 fixture rw\n"
+        mount_row = f"2 1 {independent} / {other.parent} rw - tmpfs tmpfs rw\n"
+        (proc / "self").mkdir()
+        (proc / "self" / "mountinfo").write_text(host_row, encoding="utf-8")
+        (fake / "mountinfo").write_text(host_row + mount_row, encoding="utf-8")
+        (info / "3").write_text("pos:\t0\nflags:\t0100000\nmnt_id:\t2\nino:\t11\n", encoding="utf-8")
+        (info / "4").write_text("pos:\t0\nflags:\t0100000\nmnt_id:\t1\nino:\t12\n", encoding="utf-8")
+
+        code = """
+import errno, os, runpy, sys
+from unittest import mock
+
+script, fd, blocker, *args = sys.argv[1:]
+m = runpy.run_path(script)["main"].__globals__
+real_stat, real_listdir = os.stat, os.listdir
+
+def stat(path, *args, **kwargs):
+    if path == fd + "/3":
+        raise PermissionError(errno.EACCES, "Permission denied", path)
+    return real_stat(path, *args, **kwargs)
+
+def listdir(path):
+    if blocker == "unlistable" and path == fd:
+        raise PermissionError(errno.EACCES, "Permission denied", path)
+    return real_listdir(path)
+
+with mock.patch.dict(m, ROOT=True, READER=[*sys.orig_argv[:3], script, fd, blocker, "--read-proc"]), \\
+     mock.patch.object(os, "stat", stat), mock.patch.object(os, "listdir", listdir):
+    sys.exit(m["main"](args) if args else (0 if m["restore_leftovers"]() else 1))
+"""
+
+        def recover(fault: str = "") -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, "-c", code, str(SCRIPT), str(fd), fault], text=True,
+                                  capture_output=True, timeout=30, check=False,
+                                  env={**self.env, "AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_PROC_LINKS": "1",
+                                       "AGENT_CLEAN_MIN_PROCESSES": "1", "AGENT_CLEAN_MIN_FDS": "1",
+                                       "AGENT_CLEAN_PROC_WORKERS": "2"})
+
+        if blocker:
+            if blocker == "same-device":
+                (info / "3").write_text("pos:\t0\nflags:\t0100000\nmnt_id:\t1\nino:\t11\n", encoding="utf-8")
+            elif blocker == "bind":
+                (fake / "mountinfo").write_text(
+                    host_row + mount_row + f"3 1 {device} {payload} {alias} rw - ext4 fixture rw\n",
+                    encoding="utf-8")
+                (fd / "5").symlink_to(alias)
+                (info / "5").write_text(f"pos:\t0\nflags:\t0100000\nmnt_id:\t3\nino:\t{payload.stat().st_ino}\n",
+                                        encoding="utf-8")
+            elif blocker in ("btrfs", "named"):
+                target = alias if blocker == "btrfs" else payload
+                fs = "btrfs" if blocker == "btrfs" else "tmpfs"
+                (fd / "3").unlink()
+                (fd / "3").symlink_to(target)
+                # mountinfo can report the superblock device, not the subvolume's stat device.
+                (fake / "mountinfo").write_text(
+                    host_row + f"2 1 {independent} {payload} {target} rw - {fs} fixture rw\n", encoding="utf-8")
+            held = recover(blocker)
+            self.assertTrue(payload.is_file(), held.stdout + held.stderr)
+            self.assertIn("a process holds" if blocker == "bind" else "the read of /proc is not complete",
+                          held.stdout)
+            if blocker == "same-device":
+                (info / "3").write_text("pos:\t0\nflags:\t0100000\nmnt_id:\t2\nino:\t11\n", encoding="utf-8")
+            elif blocker == "bind":
+                (fd / "5").unlink()
+            elif blocker in ("btrfs", "named"):
+                (fd / "3").unlink()
+                (fd / "3").symlink_to(other)
+                (fake / "mountinfo").write_text(host_row + mount_row, encoding="utf-8")
+        # Release only the blocker; the unreadable foreign file is still open.
+        free = recover()
+        self.assertEqual(free.returncode, 0, free.stdout + free.stderr)
+        self.assertFalse(staged.exists(), free.stdout)
+        self.assertIn(f"passed over {str(other)!r}", free.stdout)
+
+    def test_staged_recovery_passes_over_a_denied_fd_on_another_device(self) -> None:
+        self.check_staged_recovery_with_unreadable_fd()
+
+    def test_staged_recovery_keeps_a_denied_fd_on_its_device(self) -> None:
+        self.check_staged_recovery_with_unreadable_fd("same-device")
+
+    def test_staged_recovery_keeps_an_unlistable_fd_table(self) -> None:
+        self.check_staged_recovery_with_unreadable_fd("unlistable")
+
+    def test_staged_recovery_keeps_a_bind_of_a_staged_inode(self) -> None:
+        self.check_staged_recovery_with_unreadable_fd("bind")
+
+    def test_staged_recovery_keeps_a_denied_btrfs_alias_with_a_different_mount_device(self) -> None:
+        self.check_staged_recovery_with_unreadable_fd("btrfs")
+
+    def test_staged_recovery_keeps_a_denied_path_that_names_the_staged_payload(self) -> None:
+        self.check_staged_recovery_with_unreadable_fd("named")
+
+    def test_staged_recovery_passes_over_a_denied_view_lookup_on_another_device(self) -> None:
+        _, held, r = self.bazel_with_unstatable_path("other", "view", step="recovery")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"passed over {held!r}", r.stdout)
 
     def test_bazel_passes_over_a_denied_fd_on_another_device(self) -> None:
         base, held, r = self.bazel_with_unstatable_path("other")
@@ -7628,7 +7755,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertIn("not complete (process 4242 could not be read whole", said)
         self.assertTrue((x / "sub" / "f").exists(), said)
 
-    def run_bazel_with_worker_start(self, base: Path, start: Callable[[Path], None], age: float) -> tuple[int, str]:
+    def run_bazel_with_worker_start(self, base: Path, start: Callable[[Path], None], *, expire: bool = False) -> tuple[int, str]:
         real_popen = subprocess.Popen
         dispatched = False
 
@@ -7640,23 +7767,30 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         def popen(argv: list[str], *args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
             nonlocal dispatched
             if argv[1:3] == ["-I", "-c"] and "remove_guarded_bazel" in argv[3]:
-                [staged] = self.staged()
+                [staged] = [p for p in self.staged() if self.m.quarantined_from(str(p)) == str(base)]
                 dispatched = True
                 start(staged)
+                if expire:
+                    # Expire the worker's deadline after the parent has decided, without a short
+                    # guard or a sleep that also makes the parent's own check fail on a loaded host.
+                    self.assertGreater(float(argv[6]), time.monotonic())
+                    argv = [*argv[:6], repr(time.monotonic() - 1), *argv[7:]]
             return real_popen(argv, *args, **kwargs)
 
         code, said = self.run_main(["--apply", "bazel", "--bazel-workers=2"],
-                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)}),
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent),
+                                                                "AGENT_CLEAN_STAGING": str(self.staging)}),
                                    mock.patch.object(self.m, "live_read", side_effect=fresh_scan),
                                    mock.patch.object(self.m.subprocess, "Popen", side_effect=popen),
-                                   LOCK=str(self.root / f"{base.name}.lock"), RECHECK_SECONDS=age, RECHECK_SET=True)
+                                   LOCK=str(self.root / f"{base.name}.lock"), RECHECK_SECONDS=60, RECHECK_SET=True)
         self.assertTrue(dispatched, said)
         return code, said
 
     def test_bazel_worker_rechecks_its_guard_age_and_server_after_launch(self) -> None:
-        for name, age in (("expired", 0.25), ("live-server", 60.0)):
+        for name in ("expired", "live-server"):
             with self.subTest(name=name), contextlib.ExitStack() as handles:
-                base = self.root / "bazel" / name
+                _ = handles.enter_context(mock.patch.object(self, "staging", self.root / f"staging-{name}"))
+                base = self.root / name / name
                 (base / "server").mkdir(parents=True)
                 payload = base / "server" / "payload"
                 _ = payload.write_bytes(b"held")
@@ -7665,10 +7799,8 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                     _ = handles.enter_context((staged / "server" / "payload").open("rb"))
                     if name == "live-server":
                         _ = (staged / "server" / "server.pid.txt").write_text(str(os.getpid()), encoding="utf-8")
-                    else:
-                        time.sleep(0.35)
 
-                _, said = self.run_bazel_with_worker_start(base, after_guard, age)
+                _, said = self.run_bazel_with_worker_start(base, after_guard, expire=name == "expired")
                 self.assertTrue(payload.is_file(), said)
                 self.assertEqual(self.staged(), [], said)
                 self.assertIn("guard expired" if name == "expired" else "its server, pid", said)
@@ -7683,7 +7815,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         def fail(_: Path) -> None:
             raise OSError(errno.EAGAIN, "could not spawn test worker")
 
-        code, said = self.run_bazel_with_worker_start(base, fail, 60)
+        code, said = self.run_bazel_with_worker_start(base, fail)
         self.assertEqual(code, 1, said)
         self.assertIn("could not spawn test worker", said)
         self.assertTrue(payload.is_file(), said)
@@ -7752,6 +7884,135 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         marked = Path(self.m.removing_name(item.q))
         os.rename(item.q, marked)
         return marked
+
+    def staged_bazel_duplicate(self, *, legacy: bool = False, dangling: bool = False) -> tuple[Path, Path]:
+        base = self.root / "bazel" / "out"
+        base.parent.mkdir()
+        if legacy:
+            staged = self.quarantined(base)
+            staged.mkdir()
+        else:
+            base.mkdir()
+            step = self.m.Step("bazel", True)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertTrue(step.take(str(base), str(base.parent)), out.getvalue())
+            [item] = step.pending
+            staged = Path(item.q)
+        (staged / "execroot").mkdir()
+        _ = (staged / "execroot" / "old").write_bytes(b"x" * 8192)
+        if dangling:
+            base.symlink_to("missing")
+        else:
+            base.mkdir()
+            (base / "new").touch()
+        return base, staged
+
+    def test_bazel_recovery_removes_only_the_unheld_staged_duplicate_and_logs_its_size(self) -> None:
+        base, staged = self.staged_bazel_duplicate()
+        size = sum(p.lstat().st_blocks * 512 for p in (staged, *staged.rglob("*")))
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+        self.assertFalse(staged.exists(), out.getvalue())
+        self.assertTrue((base / "new").is_file(), out.getvalue())
+        self.assertIn("removed staged duplicate", out.getvalue())
+        self.assertIn(f"{size} allocated bytes", out.getvalue())
+
+    def test_bazel_recovery_keeps_a_staged_duplicate_with_a_live_hold(self) -> None:
+        base, staged = self.staged_bazel_duplicate()
+        with (staged / "execroot" / "old").open("rb") as f:
+            opened = os.fstat(f.fileno())
+            self.guard.inodes[(opened.st_dev, opened.st_ino)] = "a live open file"
+            said = self.recover({"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)})
+        self.assertTrue(staged.is_dir(), said)
+        self.assertTrue((base / "new").is_file(), said)
+        self.assertIn("a process holds", said)
+
+    def test_bazel_recovery_keeps_a_staged_duplicate_without_provenance(self) -> None:
+        base, staged = self.staged_bazel_duplicate(legacy=True)
+        said = self.recover({"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)})
+        self.assertTrue(staged.is_dir(), said)
+        self.assertTrue((base / "new").is_file(), said)
+        self.assertIn("FAILED to rename", said)
+
+    def test_bazel_recovery_keeps_a_staged_duplicate_when_only_a_dangling_link_exists(self) -> None:
+        base, staged = self.staged_bazel_duplicate(dangling=True)
+        said = self.recover({"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)})
+        self.assertTrue(staged.is_dir(), said)
+        self.assertTrue(base.is_symlink(), said)
+        self.assertIn("FAILED to rename", said)
+
+    def test_bazel_recovery_keeps_a_staged_duplicate_with_its_own_running_server(self) -> None:
+        base, staged = self.staged_bazel_duplicate()
+        (staged / "server").mkdir()
+        _ = (staged / "server" / "server.pid.txt").write_text(str(os.getpid()), encoding="utf-8")
+        said = self.recover({"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)})
+        self.assertTrue(staged.is_dir(), said)
+        self.assertIn(f"its server, pid {os.getpid()}, runs", said)
+
+    def test_bazel_recovery_rechecks_the_live_original_before_removing_a_staged_duplicate(self) -> None:
+        base, staged = self.staged_bazel_duplicate()
+        real_run = self.m.run
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            result = real_run(args, **kwargs)
+            if args[0] == "chmod":
+                shutil.rmtree(base)
+            return result
+
+        roots = {"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)}
+        said = self.recover(roots, mock.patch.object(self.m, "run", side_effect=run))
+        self.assertFalse(base.exists(), said)
+        remaining, = self.staged()
+        self.assertTrue((remaining / "execroot" / "old").is_file(), said)
+        said = self.recover(roots)
+        self.assertFalse(base.exists(), said)
+        self.assertTrue(remaining.is_dir(), said)
+        base.mkdir()
+        said = self.recover(roots)
+        self.assertFalse(remaining.exists(), said)
+        self.assertTrue(base.is_dir(), said)
+
+    def check_staged_duplicate_late_bind(self, *, after_mark: bool) -> None:
+        base, staged = self.staged_bazel_duplicate()
+        device = staged.stat().st_dev
+        mounted: Path | None = None
+        commands: list[str] = []
+        real_rename = self.m.rename_noreplace
+
+        def rename(source: str, destination: str, **kwargs: Any) -> None:
+            nonlocal mounted
+            real_rename(source, destination, **kwargs)
+            if after_mark and source == str(staged):
+                mounted = Path(destination) / "execroot"
+
+        def run(args: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal mounted
+            commands.append(args[0])
+            if not after_mark and args[0] == "chmod":
+                mounted = Path(args[-1]) / "execroot"
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        def open_with_bind(path: str, *args: Any, **kwargs: Any) -> Any:
+            if path == "/proc/self/mountinfo" and mounted is not None:
+                return io.BytesIO(f"99 1 {os.major(device)}:{os.minor(device)} /other {mounted} rw - xfs /dev/test rw\n".encode())
+            return open(path, *args, **kwargs)
+
+        said = self.recover({"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)},
+                            mock.patch.object(self.m, "rename_noreplace", side_effect=rename),
+                            mock.patch.object(self.m, "run", side_effect=run),
+                            mock.patch.object(self.m, "open", side_effect=open_with_bind, create=True))
+        self.assertEqual(commands, [] if after_mark else ["chmod"], said)
+        self.assertIn(f"a filesystem is mounted at {mounted}", said)
+        self.assertTrue((base / "new").is_file(), said)
+        [quarantined] = self.staged()
+        self.assertTrue((quarantined / "execroot" / "old").is_file(), said)
+
+    def test_bazel_recovery_refuses_a_bind_added_after_marking_a_staged_duplicate(self) -> None:
+        self.check_staged_duplicate_late_bind(after_mark=True)
+
+    def test_bazel_recovery_refuses_a_bind_added_during_staged_duplicate_chmod(self) -> None:
+        self.check_staged_duplicate_late_bind(after_mark=False)
 
     def test_bazel_recovery_server_checks_follow_staging_step_not_current_roots(self) -> None:
         sessions, bazel = self.root / "sessions", self.root / "bazel"
