@@ -63,9 +63,11 @@ sessions from the last 14 days. Name an older session with
 `omp --resume <id-or-prefix>` to import it on demand. If an explicitly named
 session already has a stored copy, each local transcript must be identical to
 its stored counterpart or be an exact byte prefix of it. The launcher uses
-the stored copy without importing or overwriting that session. It refuses if
-the trees have different paths, a local file is longer, any bytes differ, or
-the stored parts do not make one contiguous transcript.
+the stored copy without importing or overwriting that session. It ignores
+`local/`, `btw-history/`, `annotation-drafts/` and `url-search/` and allows stored
+children with no local counterpart. It refuses a local transcript with no
+stored counterpart, a longer local file, different bytes or noncontiguous
+stored parts.
 A full session ID passed as a standalone argument is checked, even if it is
 prompt text.
 If an ID or prefix matches more than one local transcript, use the exact path.

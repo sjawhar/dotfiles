@@ -418,6 +418,8 @@ def check_named_trees(dsn: str, named: dict[Path, str]) -> None:
                 + f"WHERE right(f.path, 43) = {quote(f'_{sid}.jsonl')};"
             )]
         ) if local not in exact else [local]
+        if not alternatives:
+            require_root_bytes(local, local.stat())
         for remote in alternatives:
             rows = exact if remote == local else store_rows(
                 dsn, [remote], descendants=remote.with_suffix(""),
@@ -523,14 +525,17 @@ def prepare(dsn: str, roots: dict[Path, str], marker_index: Path, dry_run: bool,
         local.setdefault(sid, []).append(path)
     candidates: dict[Path, str] = {}
     for path, sid in roots.items():
-        if str(path) in known or sid in known:
-            counts["stored"] += 1
-        elif has_moved(path, sid, marker_index, machine):
-            counts["moved"] += 1
-        elif len(local[sid]) != 1:
-            counts["conflicts"] += 1  # Do not pick an arbitrary copy of a duplicated ID.
-        else:
-            candidates[path] = sid
+        try:
+            if str(path) in known or sid in known:
+                counts["stored"] += 1
+            elif has_moved(path, sid, marker_index, machine):
+                counts["moved"] += 1
+            elif len(local[sid]) != 1:
+                counts["conflicts"] += 1  # Do not pick an arbitrary copy of a duplicated ID.
+            else:
+                candidates[path] = sid
+        except (Refusal, OSError, ValueError) as error:
+            refused(path, error)
     if not candidates:
         return counts
     if in_box():

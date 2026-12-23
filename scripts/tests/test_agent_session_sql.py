@@ -476,16 +476,20 @@ def test_adopt_ignores_jsonl_in_artifact_directories(launch: Fixture) -> None:
     assert set(json.loads(rows.read_text())) == {str(transcript), str(child)}
 
 
-def test_named_empty_root_refuses_before_running_omp(launch: Fixture) -> None:
+@pytest.mark.parametrize("boxed", [False, True], ids=["host", "box"])
+def test_named_empty_root_refuses_before_running_omp(launch: Fixture, boxed: bool) -> None:
     run, _, transcript, _, rows, _ = launch
     _ = transcript.write_bytes(b"")
-    result = run("--resume", SID)
+    result = run("--resume", SID, **({"AGENTBOX_BOX": "1"} if boxed else {}))
     assert result.returncode == 3 and "empty" in result.stderr
     assert str(transcript) in result.stderr and not result.stdout
     assert json.loads(rows.read_text()) == {}
 
 
-def test_unnamed_tree_read_failure_does_not_stop_the_next_import(launch: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("boundary", ["tree scan", "move marker"])
+def test_unnamed_tree_read_failure_does_not_stop_the_next_import(
+    launch: Fixture, monkeypatch: pytest.MonkeyPatch, boundary: str,
+) -> None:
     _, dsn, transcript, child, rows, _ = launch
     other_id = "01a1f00d-0000-7000-8000-00000000a003"
     other = transcript.with_name(transcript.name.replace(SID, other_id))
@@ -503,7 +507,17 @@ def test_unnamed_tree_read_failure_does_not_stop_the_next_import(launch: Fixture
             raise PermissionError("unreadable artifact directory")
         return inspect_tree(path)
 
-    monkeypatch.setitem(prepare.__globals__, "tree_stats", unreadable)
+    if boundary == "tree scan":
+        monkeypatch.setitem(prepare.__globals__, "tree_stats", unreadable)
+    else:
+        read_text = Path.read_text
+
+        def unreadable_marker(path: Path) -> str:
+            if path == other.with_suffix("") / "agentbox-moved":
+                raise PermissionError("unreadable artifact directory")
+            return read_text(path)
+
+        monkeypatch.setattr(Path, "read_text", unreadable_marker)
     stats = prepare("fixture", {other: other_id, transcript: SID}, rows.parent / "moved", False, namespace["Census"]())
     assert stats["conflicts"] == stats["adopted"] == 1
     assert set(json.loads(rows.read_text())) == {str(transcript), str(child)}
@@ -582,6 +596,25 @@ def test_every_launch_adopts_the_working_directory_before_omp(launch: Fixture, a
     assert got.stdout.splitlines()[-1] == "1"
     assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child), str(other)}
     assert rows.with_name("reads.log").read_text().splitlines() == ["read"]
+
+
+@pytest.mark.parametrize(("flag", "filename", "contents"), [
+    ("-c", "plan.md", "# A prompt, not a transcript\n"),
+    ("--continue", "empty.jsonl", ""),
+])
+def test_continue_accepts_a_path_as_prompt_text(
+    launch: Fixture, tmp_path: Path, flag: str, filename: str, contents: str,
+) -> None:
+    run, dsn, transcript, child, rows, _ = launch
+    prompt_path = tmp_path / "docs" / filename
+    prompt_path.parent.mkdir()
+    _ = prompt_path.write_text(contents)
+    prompt = f"docs/{filename}"
+    got = run(flag, prompt)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout.splitlines() == ["sql", str(dsn), "0", "1"]
+    assert rows.with_suffix(".json.argv").read_bytes().split(b"\0")[:-1] == [flag.encode(), prompt.encode()]
+    assert set(json.loads(rows.read_text())) == {str(transcript), str(child)}
 
 
 def test_live_file_session_is_not_adopted(launch: Fixture) -> None:

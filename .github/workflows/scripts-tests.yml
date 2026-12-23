@@ -126,4 +126,4 @@ jobs:
             scripts/tests/test_agent_session_sql_limits.py::test_implicit_resume_leaves_skipped_transcript_recoverable
             scripts/tests/test_agent_session_sql_limits.py::test_named_resume_never_opens_an_older_sql_copy
             scripts/tests/test_agent_session_sql_limits.py::test_resume_compares_local_bytes_with_sql_prefix
-            scripts/tests/test_agent_session_sql_limits.py::test_batched_digest_mismatch_rolls_back_the_tree
+            scripts/tests/test_agent_session_sql_limits.py::test_batched_part_verification_rolls_back_the_tree

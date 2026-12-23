@@ -285,8 +285,11 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
                 --session-dir) session_dir="$arg" ;;
                 --profile) profile="$arg" ;;
                 --cwd) session_cwd="$arg" ;;
-                --resume|-r|--restore|--session|--session-id|--continue|-c|--fork)
+                --resume|-r|--restore|--session|--session-id|--fork)
                     if [[ "$arg" != -* ]]; then adopt_args+=("--include=$arg"); fi ;;
+                --continue|-c)
+                    # Continue takes no path; its next word can be prompt text.
+                    if [[ "$arg" != -* && "${arg,,}" =~ ^[0-9a-f-]+$ ]]; then adopt_args+=("--include=$arg"); fi ;;
             esac
             case "$arg" in
                 --session-dir=*) session_dir="${arg#*=}" ;;
