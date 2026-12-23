@@ -10,10 +10,11 @@
 # judged. Where the base branch's rules keep an approval across a push
 # (scripts/pr-stale-rule says stale=no), a review verdict and a simplify record
 # count at any head of the PR. Where they make an approval stale on a push
-# (stale=yes, or unknown when the rules could not be read), they count only when
-# their line names the current head, and GitHub's reviewDecision must not be
-# REVIEW_REQUIRED or CHANGES_REQUESTED. An acceptance result counts only when its
-# line names the current head, because tests run at the commit that merges.
+# (stale=yes, or unknown when the rules could not be read), an approving verdict
+# and a simplify record count only when their line names the current head, and
+# GitHub's reviewDecision must not be REVIEW_REQUIRED or CHANGES_REQUESTED. A
+# rejection counts at any head. An acceptance result counts only when its line
+# names the current head, because tests run at the commit that merges.
 #
 # Reviewer, deep review and code quality all write "Verdict: <word> at <sha>",
 # and nothing in a comment reliably says which of them posted it: some name
@@ -55,14 +56,7 @@
 #             and GitHub's reviewDecision is REVIEW_REQUIRED or CHANGES_REQUESTED.
 #
 # A rejection in a review BODY is invisible here: this script reads issue
-# comments only. ~/.dotfiles/scripts/pr-gate answers a different question, and
-# the two are complementary rather than duplicates:
-#   * this script: WHICH of the SDD gates have judged the PR.
-#   * pr-gate: is the LATEST verdict green across both surfaces, and are the
-#     review threads resolved. It reads review bodies as well as issue comments,
-#     knows more verdict spellings (HOLD, BLOCK, ACCEPT, MERGE-WITH-NITS and
-#     others), and lists unresolved threads with their severity.
-# Run both before a packet.
+# comments only.
 #
 # Usage:
 #   pr-gates.sh                     # every open PR authored by the current user
@@ -124,9 +118,9 @@ for n in "${prs[@]}"; do
   # characters on the first line counts when the head starts with it, since
   # verdict and result lines name the short head ("Acceptance: PASS at
   # b9891193"). A line naming an ANCESTOR of the head reads as absent. An
-  # acceptance line must always be at the head; a verdict or simplify line only
-  # where STALE is not `no`. A bold line (`**Verdict: ...`) is admitted, since
-  # reviewers emit both.
+  # acceptance line must always be at the head; a green verdict or a simplify
+  # record only where STALE is not `no`. A red verdict counts at any head. A bold
+  # line (`**Verdict: ...`) is admitted, since reviewers emit both.
   read -r green red acpt simp < <(awk -F '\t' -v head="$head" -v strict="$strict" '
     function at_head(s,    tok) {
       while (match(s, /[0-9a-f]{7,40}/)) {
@@ -138,8 +132,8 @@ for n in "${prs[@]}"; do
     }
     BEGIN { acpt = simp = "NO" }
     $3 ~ /^\**Acceptance:/ && !at_head($3) { next }
-    strict && !at_head($3) { next }
     $3 ~ /^\**Verdict:\**[[:space:]]*(MERGE|APPROVE|clean|DOES NOT BLOCK)/ {
+      if (strict && !at_head($3)) next
       kind[++k] = "G"
       # Each comment this green links on its second line is withdrawn by it.
       s = $4
@@ -152,7 +146,7 @@ for n in "${prs[@]}"; do
     $3 ~ /^\**Verdict:\**[[:space:]]*(CHANGES|FAIL|BLOCKS|REJECT)/ { kind[++k] = "R"; id[k] = $2; next }
     $3 ~ /^\**Acceptance:\**[[:space:]]*PASS/ { acpt = "yes"; next }
     $3 ~ /^\**Acceptance:\**[[:space:]]*FAIL/ { acpt = "FAIL"; next }
-    tolower($3) ~ /^\**simplify record/ { simp = "yes" }
+    tolower($3) ~ /^\**simplify record at [0-9a-f]{7,40}/ && (!strict || at_head($3)) { simp = "yes" }
     END {
       green = red = 0
       for (i = 1; i <= k; i++) {

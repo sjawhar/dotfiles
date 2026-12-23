@@ -7,7 +7,7 @@
 #   no       every pull_request rule carries both ruleset flags as false, and classic protection is off, requires no
 #            review, or carries both of its flags as false.
 #   unknown  a read failed, or a read succeeded without a field the answer needs. A caller checks as for yes.
-# pr-gate and plugins/sjawhar/scripts/pr-gates.sh read it. It reads the raw API responses and parses them here.
+# plugins/sjawhar/scripts/pr-gates.sh reads it. It reads the raw API responses and parses them here.
 set -uo pipefail
 [ $# -eq 2 ] || { echo "usage: pr-stale-rule <owner/repo> <base-branch>" >&2; exit 2; }
 repo=$1; base=$2
@@ -15,10 +15,11 @@ benc=$(jq -rn --arg b "$base" '$b|@uri')
 say() { printf '%s\t%s\n' "$1" "$2"; exit 0; }
 get() { timeout 30 gh api "$@" 2>/dev/null; }
 
-# Rulesets. --paginate prints one JSON array per page; the parse joins them and refuses anything that is not arrays.
+# Rulesets. --paginate prints one JSON array per page; the parse joins them and refuses anything that is not arrays of
+# rule objects, each with a string type.
 rules=$(get "repos/$repo/rules/branches/$benc" --paginate) || say unknown "could not read the rulesets on $base"
 rs=$(jq -rs '
-  if length == 0 or any(.[]; type != "array") then "bad"
+  if length == 0 or any(.[]; type != "array") or any(add[]; type != "object" or (.type | type) != "string") then "bad"
   else [add[] | select(.type == "pull_request") | .parameters
         | if (.dismiss_stale_reviews_on_push | type) == "boolean" and (.require_last_push_approval | type) == "boolean"
           then (.dismiss_stale_reviews_on_push or .require_last_push_approval) | tostring

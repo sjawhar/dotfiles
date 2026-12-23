@@ -89,3 +89,14 @@ def test_acceptance_at_an_older_head_does_not_count(tmp_path):
 def test_a_line_that_says_simplify_did_not_run_is_no_record(tmp_path):
     row = run(tmp_path, ROUND[:3] + ['Simplify did not run: the PR changes prose only', ROUND[4]])
     assert row[5] == 'NO' and 'simplify' in row, row
+
+
+def test_a_late_rejection_at_an_older_head_counts_where_the_base_makes_approvals_stale(tmp_path):
+    at_head = [line.replace(OLD[:8], HEAD[:8]) for line in ROUND]
+    row = run(tmp_path, at_head + [f'Verdict: CHANGES at {OLD[:8]}'], stale=True)
+    assert row[3] == '0/3' and 'CHANGES(1)' in row, row
+
+
+def test_a_line_that_says_the_simplify_record_is_missing_is_no_record(tmp_path):
+    row = run(tmp_path, ROUND[:3] + ['Simplify record is missing for this PR', ROUND[4]])
+    assert row[5] == 'NO' and 'simplify' in row, row

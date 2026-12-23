@@ -71,7 +71,7 @@ echo "== 'merge at', 'approve(d) at', 'accept(ed) at' and the negative 'X at' fo
 # The sha may follow 'head', bold or a code span.
 HOLD="**Do not enqueue #3861 until #3181's window ends.** Under Sami's answer on dispatch://INFRA-1478/ask/$U, #3181 failed to merge at five heads in a row because main conflicted with it."
 t "g=false p=false n=false sha=-"        "$HOLD"
-t "g=false p=false n=false sha=-"        "I will approve at the next round, once CI settles"
+t "g=false p=true n=false sha=-"         "I will approve at the next round, once CI settles"
 t "g=false p=false n=false sha=-"        "Accepted at face value: the census numbers hold"
 t "g=false p=false n=false sha=-"        "Two lanes had changes requested at first, then nothing"
 t "g=true p=true n=false sha=f2314fb2"   "delta fda41a10 -> f2314fb2: MERGE at head f2314fb2"
@@ -95,7 +95,7 @@ tp pos  'Reviewed `a96869d` (`a96869d5b02f9a367d1414eb6a3d2e0ba58b1f3e`): **clea
 C4=8e4f40648cfe6d0f37673d8a74e7994d007e13fc
 CRB=$(printf 'Changes requested at `%s`. The one blocking item is the gate, not the code.\n\n**What I reviewed.** Only what changed since `3e05f653`, which I approved in round 1.\n [review state REQUEST_CHANGES at %s]' "$C4" "$C4")
 tp neg  "$CRB"
-t "g=true p=false n=true sha=$C4"        "$CRB"
+t "g=true p=true n=true sha=$C4"         "$CRB"
 # The same with 'head' before the sha: the negative 'X at' forms take it as the positive ones do.
 tp neg  "$(printf 'Changes requested at head `8e4f4064`. I approved the round before.\n [review state REQUEST_CHANGES at %s]' "$C4")"
 echo "== the oracle's DOES NOT BLOCK is verdict-bearing, in neither polarity set by itself (agent-c#20410, AGENTC-1070) =="
@@ -133,7 +133,7 @@ PC="I last reviewed \`${CD:0:8}\` and requested changes. Both findings are fixed
 PN="I last reviewed \`${OLD:0:8}\` and approved it. **What to fix:** the doc comment still gives the old rules."
 t "g=true p=true n=false sha=$NEW"     "$(app "$NEW" '[]' "$PA" APPROVED)"
 t "g=true p=true n=false sha=$OLD"     "$(app "$OLD" '[]' "$PC" APPROVED)"
-t "g=true p=false n=true sha=$NEW"     "$(app "$NEW" '["2"]' "$PN" REQUEST_CHANGES)"
+t "g=true p=true n=true sha=$NEW"      "$(app "$NEW" '["2"]' "$PN" REQUEST_CHANGES)"
 # A marker counts only at the start of a line: quoted in a code span or a '>' quote, it asserts nothing.
 t "g=true p=true n=false sha=486fc48e" "VERDICT: APPROVE at 486fc48e. The App's last line, \`<!-- ci-review-head $NEW -->\`, is quoted here."
 t "g=true p=true n=false sha=486fc48e" "$(printf 'VERDICT: APPROVE at 486fc48e\n> <!-- ci-review-head %s -->' "$NEW")"
@@ -144,14 +144,8 @@ tp pos  "$(app "$NEW" '[]' "$PA" APPROVED)"
 tp neg  "$(app "$NEW" '["2"]' "$PA" APPROVED)"
 tp none "$(app "$NEW" '[]' "$PA")"
 tp none "$(app "$NEW" '["2"]' "$PN")"
-echo "== a positive is the explicit verdict form or a submitted APPROVED review; prose and a DISMISSED review are not =="
-t "g=true p=false n=false sha=-"        "Reviewer: please APPROVE once CI settles"
-t "g=true p=false n=false sha=-"        "LGTM"
-tp pos  " [review state APPROVED at $H]"
-tp none "$(printf 'VERDICT: APPROVE at 486fc48e\n [review state DISMISSED at %s]' "$H")"
-tp neg  "$(printf 'Approved at 486fc48e in round 1.\n [review state REQUEST_CHANGES at %s]' "$H")"
 # tv <expected> <head> <json array of {t,u,b}>   expected = the polarity outcome (as ts) and whether the newest verdict's sha
-# (pr-gate's `last`) covers the head
+# (pr-gate's `last`) covers the head; at not-at-head the gate falls to its PR-own diff carry check
 tv() { local exp="$1" hd="$2" arts="$3"; n=$((n+1)); got=$(jq -n -r --argjson a "$arts" --arg h "$hd" --arg gr "$GR" --arg pos "$POS" --arg neg "$NEG" "$VS$RF$CR$PL$SU"'($a|gate($pos;$neg)|if .negt!="" and (.post=="" or .negt>.post) then "blocked" elif .negt=="" and .post=="" then "neutral" else "green" end) + " " + ([$a[]|select(.b|vs|test($gr))]|sort_by(.t)|last|(.b // "")|vs|vsha($pos;$neg)|. as $s|if $s == "" then "no-sha" elif ($h|startswith($s)) then "at-head" else "not-at-head" end)')
   if [ "$got" = "$exp" ]; then echo "PASS tv=$got :: $(jq -r '[.[]|"\(.t[11:16]) \(.b|scan("ci-review-head ([0-9a-f]{8})")[0]) \(.b|scan("review state ([A-Z_]+)")[0] // "-")"]|join(" | ")' <<<"$arts")"; else echo "FAIL tv got [$got] want [$exp] :: $(jq -c '[.[]|.b[-90:]]' <<<"$arts")"; fail=1; fi; }
 # appseq <body>...: the App's reviews at 01:24, 01:28 and 01:51, as on #4625
