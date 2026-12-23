@@ -26,24 +26,28 @@ Work is `claude plugin marketplace update <name>`, which fetches its catalog (th
 pinned one), then `claude plugin update <id>` for each user-scope plugin of it. Each fetch and
 update costs a Claude Code process: at a load of 1,500 on sami-devbox, one run over all five
 marketplaces and ten plugins took 5 min 16 s and 20 CPU-minutes, so a run with nothing to do runs
-none. A marketplace that settings.json declares and Claude Code has not registered is left to
-Claude Code, which registers it at a session's start and installs its enabled plugins: this script
-installs nothing.
+none. A marketplace declared but not registered is normally left to Claude Code.
+Before replacing a legacy theorem-skills user install with a manifest-only release, check that
+agent-infra is already installed and enabled at user scope in the same Claude configuration.
+If it is not ready, leave the legacy installs alone and continue the other updates.
+When DOTFILES_TEAM_CATALOG_REVISION names a commit, refresh the canonical team catalog if its
+checkout differs, even if the last fetch was recent. Do not update its plugins from another commit.
 
-Every command runs even when another fails; the run prints each failure and exits 1. A machine with
-no `claude` on PATH gets one line and exit 0. shims/claude is a `claude` on PATH: wherever .bashrc
+The run exits 1 if any command fails, or if `claude` is missing with a legacy user install present.
+The `shims/claude` shim is a `claude` on PATH: wherever .bashrc
 set PATH it comes first, and where it finds no Claude Code each call exits 127, so a run that needs
 a call fails. That is meant: the root install.sh runs installers/claude.sh, which installs Claude
 Code, on every machine it sets up, so a machine without it needs its install fixed.
 scripts/dotfiles-sync's tools step runs it for ~/.dotfiles alone, so `dotfiles-sync local` and
 dotfiles-publish run it after each move.
-The run leaves .claude/settings.json, which this repository tracks, as it found it (Claude.put_back).
+The run leaves tracked .claude/settings.json as it found it (Claude.put_back).
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -55,6 +59,13 @@ NAME = "claude-plugins-update"
 STALE_AFTER = timedelta(hours=24)
 # The keys of a declared source that a `claude plugin marketplace add` argument can carry.
 GITHUB_KEYS = {"source", "repo", "ref"}
+TEAM_SOURCE = "theorem-labs/verification-skills"
+TEAM_MARKET = "theorem-skills"
+LEGACY_IDS = {"engineering@theorem-skills", "dev-infra@theorem-skills"}
+PRODUCER_SOURCE = "theorem-labs/agent-infra"
+PRODUCER_MARKET = "agent-infra"
+PRODUCER_ID = "agent-infra@agent-infra"
+USER_SCOPE = ["--scope", "user"]
 JsonObject = dict[str, object]
 
 
@@ -99,8 +110,8 @@ class Claude:
         self.held: bytes | None = self.settings.read_bytes() if self.settings.exists() else None
         self.failures: list[str] = []
 
-    def run(self, args: list[str]) -> bool:
-        """Run `claude ARGS`; on failure record it, its status and the last lines of its output."""
+    def run(self, args: list[str]) -> str | None:
+        """Return stdout on success; on failure record the command, status and last output."""
         result = subprocess.run(
             ["claude", *args], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
         )
@@ -108,11 +119,11 @@ class Claude:
         shown = "`claude " + " ".join(args) + "`"
         if result.returncode == 0:
             log(f"{shown} passed")
-            return True
+            return result.stdout
         tail = "\n".join((result.stdout + result.stderr).strip().splitlines()[-5:])
         self.failures.append(f"{shown} exited {result.returncode}: {tail}")
         log(f"{shown} exited {result.returncode}:\n{tail}")
-        return False
+        return None
 
     def put_back(self) -> None:
         """Undo Claude Code's rewrite of settings.json, which here is the tracked .claude/settings.json.
@@ -189,18 +200,139 @@ def behind_checkout(dotfiles: Path, paths: list[str], plugins: dict[str, JsonObj
     return None
 
 
+def is_github_source(record: JsonObject, repo: str) -> bool:
+    source = as_object(record.get("source"))
+    if source.get("source") == "github":
+        return source.get("repo") == repo
+    url = source.get("url")
+    if source.get("source") == "git" and isinstance(url, str):
+        return any(url.rstrip("/").removesuffix(".git") == prefix + repo
+                   for prefix in ("https://github.com/", "git@github.com:", "ssh://git@github.com/"))
+    return False
+
+
+def catalog_package(record: JsonObject, market: str, plugin: str) -> Path:
+    location = record.get("installLocation")
+    if not isinstance(location, str) or not location:
+        raise ValueError(f"{market} has no catalog checkout")
+    root = Path(location).resolve()
+    manifest = read_object(root / ".claude-plugin/marketplace.json")
+    entries = manifest.get("plugins")
+    if manifest.get("name") != market or not isinstance(entries, list):
+        raise ValueError(f"invalid marketplace catalog at {root}")
+    matches = [entry for entry in map(as_object, cast(list[object], entries)) if entry.get("name") == plugin]
+    if len(matches) != 1:
+        raise ValueError(f"{root} does not list {plugin} exactly once")
+    source = matches[0].get("source")
+    if not isinstance(source, str) or not source.startswith("./"):
+        raise ValueError(f"{plugin}@{market} has no repository-relative source")
+    package = (root / source).resolve()
+    if not package.is_relative_to(root) or read_object(package / ".claude-plugin/plugin.json").get("name") != plugin:
+        raise ValueError(f"invalid package for {plugin}@{market} in {root}")
+    return package
+
+
+def manifest_only(package: Path) -> bool:
+    metadata = package / ".claude-plugin"
+    return set(package.iterdir()) == {metadata} and set(metadata.iterdir()) == {metadata / "plugin.json"}
+
+
+def skill_paths(package: Path) -> set[Path]:
+    return {p.relative_to(package) for p in (package / "skills").rglob("SKILL.md") if p.is_file()}
+
+
+def producer_ready(claude: Claude, registered: JsonObject, record: JsonObject, needed: set[Path]) -> bool:
+    marketplace = as_object(registered.get(PRODUCER_MARKET))
+    location = record.get("installPath")
+    if not is_github_source(marketplace, PRODUCER_SOURCE) or not isinstance(location, str) or not location:
+        raise ValueError(f"{PRODUCER_ID} is not installed at user scope from its canonical marketplace")
+    settings = as_object(read_object(claude.settings).get("enabledPlugins"))
+    if settings.get(PRODUCER_ID) is not True:
+        raise ValueError(f"{PRODUCER_ID} is not enabled at user scope")
+    package = Path(location)
+    skills = skill_paths(package)
+    if (read_object(package / ".claude-plugin/plugin.json").get("name") != PRODUCER_MARKET
+            or not skills or not needed <= skills):
+        raise ValueError(f"{PRODUCER_ID} does not provide all the retiring skills")
+    failure_count = len(claude.failures)
+    listing = claude.run(["plugin", "list", "--json"])
+    if listing is None or len(claude.failures) != failure_count:
+        return False
+    rows = cast(object, json.loads(listing))
+    if not isinstance(rows, list) or not any(
+        r.get("id") == PRODUCER_ID and r.get("scope") == "user" and r.get("enabled") is True
+        and r.get("installPath") == location
+        for r in map(as_object, cast(list[object], rows))
+    ):
+        raise ValueError(f"{PRODUCER_ID} was not enabled at user scope")
+    return True
+
+
+def pending_legacy_updates(claude: Claude, config: Path, plugins: dict[str, JsonObject]) -> set[str] | None:
+    """IDs still to retire, or None after a failed native check of the replacement."""
+    known = read_object(config / "plugins/known_marketplaces.json")
+    team = as_object(known.get(TEAM_MARKET))
+    if not is_github_source(team, TEAM_SOURCE):
+        raise ValueError(f"could not confirm the source of {TEAM_MARKET}")
+    retiring: set[str] = set()
+    needed: set[Path] = set()
+    for plugin in sorted(LEGACY_IDS & plugins.keys()):
+        package = catalog_package(team, TEAM_MARKET, plugin.partition("@")[0])
+        if not manifest_only(package):
+            continue
+        location = plugins[plugin].get("installPath")
+        if isinstance(location, str) and location and Path(location).is_dir():
+            old = Path(location)
+            if manifest_only(old):
+                continue
+            needed.update(skill_paths(old))
+        retiring.add(plugin)
+    if retiring and not producer_ready(claude, known, installed(config).get(PRODUCER_ID, {}), needed):
+        log(f"legacy {TEAM_MARKET} installs were not changed")
+        return None
+    return retiring
+
+
+def catalog_head(record: JsonObject) -> str | None:
+    """Return the registered checkout's Git HEAD, never that of an enclosing repository."""
+    location = record.get("installLocation")
+    if not isinstance(location, str) or not Path(location).is_absolute():
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", location, "rev-parse", "--show-toplevel", "HEAD"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+        )
+        if result.returncode == 0:
+            top, head = result.stdout.splitlines()
+            if Path(top).resolve() == Path(location).resolve():
+                return head
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def main() -> int:
+    expected = os.environ.get("DOTFILES_TEAM_CATALOG_REVISION")
+    if expected is not None and re.fullmatch(r"[0-9a-f]{40}", expected) is None:
+        log("DOTFILES_TEAM_CATALOG_REVISION must be a full lowercase Git commit SHA")
+        return 1
     dotfiles = Path(os.environ.get("DOTFILES_DIR") or Path(__file__).resolve().parents[1])
     config = dotfiles / ".claude"
-    if shutil.which("claude") is None:
-        log("no claude on PATH; Claude Code plugins not updated")
-        return 0
+    have_claude = shutil.which("claude") is not None
     try:
+        before = installed(config)
+        if not have_claude:
+            legacy = sorted(LEGACY_IDS & before.keys())
+            if legacy:
+                log(f"no claude on PATH; cannot update {', '.join(legacy)}")
+                return 1
+            log("no claude on PATH; Claude Code plugins not updated")
+            return 0
         claude = Claude(config)
         declared = as_object(read_object(config / "settings.json").get("extraKnownMarketplaces"))
         registered = read_object(config / "plugins" / "known_marketplaces.json")
         own = read_object(dotfiles / ".claude-plugin" / "marketplace.json")
-        before = installed(config)
     except (OSError, ValueError) as error:
         log(f"Claude Code plugins not updated: {error}")
         return 1
@@ -217,29 +349,62 @@ def main() -> int:
         have = as_object(record.get("source"))
         want = as_object(as_object(declared.get(name)).get("source"))
         plugins = {plugin: entry for plugin, entry in before.items() if plugin.rpartition("@")[2] == name}
+        canonical_team = name == TEAM_MARKET and (
+            is_github_source(record, TEAM_SOURCE) or is_github_source({"source": want}, TEAM_SOURCE)
+        )
+        team_revision = expected if canonical_team else None
         moved = bool(want) and not same_source(want, have)
         why = (
             f"declared as {want}, registered as {have}" if moved
             else fetched_long_ago(record, now)
             or (behind_checkout(dotfiles, own_paths, plugins) if name == own.get("name") else None)
         )
-        if why is None:
-            continue
-        log(f"{name}: {why}")
-        if moved:
-            if want.get("source") != "github" or not set(want) <= GITHUB_KEYS or not want.get("repo"):
-                claude.failures.append(f"{name}: registered as {have}, declared as {want}")
-                log(f"{name}: only a github source of a repo and a ref is registered again")
+        if team_revision is not None and why is None:
+            head = catalog_head(record)
+            if head != team_revision:
+                why = f"catalog HEAD is {head or 'unknown'}, expected {team_revision}"
+        if why is not None:
+            log(f"{name}: {why}")
+            if moved:
+                if want.get("source") != "github" or not set(want) <= GITHUB_KEYS or not want.get("repo"):
+                    claude.failures.append(f"{name}: registered as {have}, declared as {want}")
+                    log(f"{name}: only a github source of a repo and a ref is registered again")
+                    continue
+                target = str(want["repo"]) + (f"#{want['ref']}" if want.get("ref") else "")
+                fetch = ["plugin", "marketplace", "add", target]
+            else:
+                fetch = ["plugin", "marketplace", "update", name]
+            if claude.run(fetch) is None:
                 continue
-            target = str(want["repo"]) + (f"#{want['ref']}" if want.get("ref") else "")
-            fetch = ["plugin", "marketplace", "add", target]
-        else:
-            fetch = ["plugin", "marketplace", "update", name]
-        if not claude.run(fetch):
-            continue
-        done.add(name)
+            done.add(name)
+            if team_revision is not None:
+                try:
+                    updated = read_object(config / "plugins/known_marketplaces.json")
+                    team = as_object(updated.get(TEAM_MARKET))
+                    head = catalog_head(team) if is_github_source(team, TEAM_SOURCE) else None
+                except (OSError, ValueError) as error:
+                    head = None
+                    log(f"{name}: cannot read the refreshed registration: {error}")
+                if head != team_revision:
+                    reason = f"{name}: refreshed catalog HEAD is {head or 'unknown'}, expected {team_revision}; plugins were not updated"
+                    claude.failures.append(reason)
+                    log(reason)
+                    continue
+        retiring: set[str] | None = set()
+        if canonical_team and LEGACY_IDS & plugins.keys():
+            try:
+                # A previous run may have fetched the catalog and then refused the cutover.
+                retiring = pending_legacy_updates(claude, config, plugins)
+            except (OSError, ValueError) as error:
+                retiring = None
+                reason = f"{error}; legacy {TEAM_MARKET} installs were not changed"
+                claude.failures.append(reason)
+                log(reason)
         for plugin in plugins:
-            _ = claude.run(["plugin", "update", plugin])
+            if (retiring is None and plugin in LEGACY_IDS) or (why is None and plugin not in (retiring or ())):
+                continue
+            scope = USER_SCOPE if name == TEAM_MARKET else []
+            _ = claude.run(["plugin", "update", plugin, *scope])
 
     try:
         after = installed(config)

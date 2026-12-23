@@ -65,7 +65,8 @@
 # checkout (`mise install` under the install lock, then the frozen Bun install; see its header).
 # That covers a successful push, a run whose every push try was refused, and a later failure
 # under set -e or die; a step that fails makes a run that would exit 0 exit 1, and a run that
-# already failed keeps its status. A run that moves no file on disk installs nothing.
+# already failed keeps its status. A successful no-op publication runs tools only if the live
+# checkout's team catalog changed since the last successful catalog update.
 set -euo pipefail
 
 TRIES="${DOTFILES_PUBLISH_TRIES:-3}"
@@ -97,12 +98,25 @@ drop_copies() {
     copies=""
 }
 on_exit() {
-    local rc=$? end
+    local rc=$? end follow freshness
     drop_copies || true
     if [[ -n "${start:-}" ]]; then
         end="$(jj log -r @- --no-graph -T 'commit_id ++ " "' 2>/dev/null)" || end=""
         if [[ -n "$end" && "$end" != "$start" ]]; then
             "$tools" --tools "$PWD" || { [[ "$rc" -ne 0 ]] || rc=1; }
+        elif [[ -n "$end" && "$rc" == 0 && "$PWD" -ef "$HOME/.dotfiles" ]]; then
+            follow="$PWD/scripts/dotfiles-follow"
+            if [[ -x "$follow" && "$("$follow" --help 2>/dev/null)" == *--catalog-needs-tools* ]]; then
+                if "$follow" --catalog-needs-tools --repo "$PWD"; then
+                    "$tools" --tools "$PWD" || rc=1
+                else
+                    freshness=$?
+                    if [[ "$freshness" != 1 ]]; then
+                        echo 'dotfiles-publish: could not check team catalog freshness; tools not run' >&2
+                        rc=1
+                    fi
+                fi
+            fi
         fi
     fi
     exit "$rc"

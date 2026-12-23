@@ -26,13 +26,10 @@
 # devbox/install.sh: the devbox runs no dotfiles-follow. Only for ~/.dotfiles, whose list it
 # reads. In an agent box the host manager cannot see the box's unit links, so the step reports host
 # timers as UNKNOWN and leaves them alone. Elsewhere the step says it armed nothing, and a failure
-# stops nothing below. Then
-# `scripts/claude-plugins-update`, which brings Claude Code's plugins (CLAUDE_CONFIG_DIR is
-# ~/.dotfiles/.claude) to what .claude/settings.json declares: it registers a marketplace again
-# where its pin moved, fetches each catalog and updates each installed plugin (its header says
-# why Claude Code's own auto-update does not keep them current). Only for ~/.dotfiles, whose
-# Claude Code configuration it is; elsewhere the step says it updated nothing, and a failure stops
-# nothing below. Then `mise install` in the checkout, then `bun install --frozen-lockfile` in
+# stops nothing below. Older checkouts run `scripts/claude-plugins-update` separately; current
+# checkouts run that updater as part of the team catalog step below. It uses the checkout's
+# `.claude` state and settings, never a different machine's or a different configuration root.
+# Then `mise install` in the checkout, then `bun install --frozen-lockfile` in
 # omp/plugins when its package.json is there, with the mise
 # binary and MISE_DATA_DIR (and MISE_CACHE_DIR where it sets one) that the checkout's .bashrc gives
 # a shell. Last, the team catalog step, `scripts/dotfiles-follow --team-catalog --repo <checkout>`,
@@ -46,10 +43,11 @@
 # new name, so the next run ends a move that failed half way. On a machine with no registration of
 # that repository and none of the four under a catalog name that no registration holds, it
 # fetches nothing and runs only `omp plugin marketplace list`. It installs one of the four only to
-# end a move: bootstrapping stays an install.sh job. It runs no `omp plugin upgrade`. It writes
-# omp/plugins/omp-plugins.lock.json itself only to take an entry out of an install's way, and puts
-# the lock back (`git checkout --`) only when the run changed it, so a run with no move keeps an
-# uncommitted edit of the lock. The tools step runs after every move that ends on main, also
+# end a move: bootstrapping stays an install.sh job. When the catalog offers manifest-only
+# engineering or dev-infra, the step upgrades those installed plugins in place only after it
+# installs or updates and enables agent-infra. The step restores the managed plugin lock
+# after commands that change it; a run that does not touch it keeps an uncommitted edit.
+# The tools step runs after every move that ends on main, also
 # when main brought nothing new, so a later sync installs a pin an earlier step did not.
 # `mise install` holds an exclusive lock on $MISE_DATA_DIR/.dotfiles-install.lock, the one
 # oryx/install.sh's op step, dotfiles-follow, agent-session, shims/knives, installers/mise.sh
@@ -324,11 +322,14 @@ tools_step() (
     else
       tools_run "expected-timers.sh" "$dir" "$limit" bash "$dir/installers/expected-timers.sh" || timers_status=$?
     fi
-    if [[ ! -x "$dir/scripts/claude-plugins-update" ]]; then
-      printf 'tools: %s has no scripts/claude-plugins-update; Claude Code plugins not updated\n' "$dir"
-    else
-      tools_run "claude-plugins-update" "$dir" "$limit" \
-        env DOTFILES_DIR="$dir" "$dir/scripts/claude-plugins-update" || claude_status=$?
+    if [[ ! -x "$dir/scripts/dotfiles-follow" ]] ||
+      [[ "$("$dir/scripts/dotfiles-follow" --help 2>/dev/null)" != *--catalog-needs-tools* ]]; then
+      if [[ ! -x "$dir/scripts/claude-plugins-update" ]]; then
+        printf 'tools: %s has no scripts/claude-plugins-update; Claude Code plugins not updated\n' "$dir"
+      else
+        tools_run "claude-plugins-update" "$dir" "$limit" \
+          env DOTFILES_DIR="$dir" "$dir/scripts/claude-plugins-update" || claude_status=$?
+      fi
     fi
   fi
   lock="$MISE_DATA_DIR/.dotfiles-install.lock"

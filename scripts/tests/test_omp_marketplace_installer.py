@@ -9,6 +9,7 @@ network requests and does not run the installer's setup steps.
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
 import os
 import re
@@ -195,6 +196,22 @@ class OmpMarketplaceInstaller(unittest.TestCase):
             env=self.env,
             check=False,
         )
+
+    def test_installer_does_not_snapshot_an_inflight_lock_write(self) -> None:
+        self.prepare("0.3.0", "0.3.1")
+        fd = os.open(self.plugins, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.install()
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("another marketplace update holds", result.stderr)
+            self.assertFalse(self.log_path.exists())
+            self.assertEqual(self.lock_path.read_bytes(), self.lock_bytes)
+        finally:
+            os.close(fd)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("INSTALLER-STEP-RETURNED", result.stdout)
 
     def calls(self) -> list[str]:
         if not self.log_path.exists():

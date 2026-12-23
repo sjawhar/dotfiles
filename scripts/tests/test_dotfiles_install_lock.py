@@ -807,13 +807,19 @@ class InstallLock(unittest.TestCase):
         # plugins.
         registrations = Path(__file__).resolve().with_name("omp-marketplace-list") / "one.txt"
         list_registrations = f'[[ "${{1-}} ${{2-}} ${{3-}}" != "plugin marketplace list" ]] || cat {shlex.quote(str(registrations))}'
+        catalog = plugins / "cache" / "marketplaces" / "agent-skills" / "marketplace.json"
+        catalog.parent.mkdir(parents=True)
+        download = shlex.quote(json.dumps({"name": "agent-skills", "plugins": []}) + "\n")
+        write_catalog = (
+            '[[ "${1-} ${2-} ${3-} ${4-}" != "plugin marketplace update agent-skills" ]]'
+            f" || printf %s {download} > {shlex.quote(str(catalog))}"
+        )
         # The step reads the installed record again after `plugin upgrade`, and a record still below
         # the lock fails it before the pin check; so the upgrade raises it, as the real one does.
         raise_record = f'[[ "${{1-}} ${{2-}}" != "plugin upgrade" ]] || printf %s {shlex.quote(record("2.0.0"))} > {shlex.quote(str(installed))}'
-        tool(self.checkout / "shims" / "omp", "marketplace", f"{list_registrations}\n{raise_record}")
+        tool(self.checkout / "shims" / "omp", "marketplace", f"{list_registrations}\n{write_catalog}\n{raise_record}")
         tool(self.checkout / "devbox" / "sami-devbox-check", "pin check")
-        # After its omp calls follow restores the lock with `git checkout`. This git fails as git
-        # does outside a repository, so follow writes the lock back itself and no git runs.
+        # Restoring the working lock bytes does not need Git.
         executable(self.bin / "git", "#!/bin/bash\nexit 128\n")
 
         def run(what: str) -> dict[str, list[str]]:

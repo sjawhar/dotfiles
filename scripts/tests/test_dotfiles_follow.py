@@ -1461,6 +1461,19 @@ with open(os.environ["FAKE_LOG"], "a") as log:
     log.write("omp " + " ".join(sys.argv[1:]) + " in " + str(repo) + "\\n")
 if sys.argv[1:] == ["plugin", "marketplace", "list"]:
     sys.stdout.write("Configured Marketplaces:\\n\\n  verification-skills  theorem-labs/verification-skills\\n")
+if sys.argv[1:] == ["plugin", "marketplace", "update", "verification-skills"]:
+    cached = repo / "omp/plugins/cache/marketplaces/verification-skills"
+    plugin = cached / "dev-infra"
+    manifest = plugin / ".claude-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(json.dumps({"name": "dev-infra", "version": "2.0.0"}))
+    skill = plugin / "skills/example/SKILL.md"
+    skill.parent.mkdir(parents=True, exist_ok=True)
+    skill.write_text("Synthetic dev-infra skill\\n")
+    (cached / "marketplace.json").write_text(json.dumps({
+        "name": "verification-skills",
+        "plugins": [{"name": "dev-infra", "source": "./dev-infra", "version": "2.0.0"}],
+    }))
 if sys.argv[1:3] == ["plugin", "upgrade"]:
     plugins = repo / "omp/plugins"
     want = json.loads((plugins / "omp-plugins.lock.json").read_text())["plugins"][sys.argv[3].rpartition("@")[0]]
@@ -1539,7 +1552,7 @@ class OneRule(RegistryCopy, Harness):
             "knives/repos.toml": REGISTRY_V1,
             "scripts/omp-link-rules": RECORDING_LINKER,
             "omp/plugins/omp-plugins.lock.json": MATRIX_LOCK,
-            ".gitignore": ignored + "omp/plugins/installed_plugins.json\n",
+            ".gitignore": ignored + "omp/plugins/installed_plugins.json\nomp/plugins/cache/\n",
         })
         self.sh("git", "pull", "-q", "--ff-only", cwd=self.repo)
         self.other = Path(self.tmp.name) / "other"

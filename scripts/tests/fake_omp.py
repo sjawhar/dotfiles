@@ -113,6 +113,9 @@ with Path(env["FAKE_OMP_LOG"]).open("a") as log:
 if env.get("RECORD"):
     with Path(env["RECORD"]).open("a") as log:
         log.write("omp " + " ".join(args) + "\n")
+explicit_user = args[-1:] == ["--scope=user"]
+if explicit_user:
+    args = args[:-1]
 if env.get("FAKE_OMP_DATA_LOG"):
     with Path(env["FAKE_OMP_DATA_LOG"]).open("a") as log:
         log.write(env.get("MISE_DATA_DIR", "unset") + "\n")
@@ -196,6 +199,43 @@ def read_json(path, empty):
 def write_json(path, data):
     path.write_text(json.dumps(data, indent=2) + "\n")
 
+def write_payload(package, plugin, version, retired):
+    manifest = package / ".claude-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    write_json(manifest, {"name": plugin, "version": version})
+    skill = package / "skills/sample/SKILL.md"
+    if retired:
+        skill.unlink(missing_ok=True)
+        if skill.parent.is_dir():
+            skill.parent.rmdir()
+            skill.parent.parent.rmdir()
+    else:
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        skill.write_text("Synthetic skill\n")
+
+
+def cache_catalog(source, name):
+    """Model the cache of a fetched Git-backed catalog, not the installed payloads."""
+    root = plugins_dir() / "cache" / "marketplaces" / name
+    root.mkdir(parents=True, exist_ok=True)
+    found = catalog(source) or {}
+    names = found.get("versions", {})
+    if bare(source) == "theorem-labs/verification-skills":
+        names = {**dict.fromkeys(("verification", "tasks", "engineering", "dev-infra")), **names}
+        remote = env.get("FAKE_OMP_TEAM_REMOTE")
+        if remote:
+            if not (root / ".git").exists():
+                subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "fetch", "-q", remote, "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(root), "update-ref", "HEAD", "FETCH_HEAD"], check=True)
+    entries = []
+    for plugin in names:
+        version = catalog_version(source, plugin)
+        write_payload(root / "plugins" / plugin, plugin, version, plugin in found.get("manifest_only", []))
+        entries.append({"name": plugin, "version": version, "source": f"./plugins/{plugin}"})
+    write_json(root / "marketplace.json", {"name": name, "plugins": entries})
+
+
 
 if args == ["plugin", "marketplace", "list"]:
     if "list_output" in state:
@@ -223,6 +263,7 @@ if args[:3] == ["plugin", "marketplace", "update"] and len(args) == 4:
             f'Failed to update marketplace: Error: Marketplace catalog name changed from "{name}" to "{current}".'
             " Remove and re-add the marketplace to update."
         )
+    cache_catalog(source, name)
     print(f"\u2714 Updated marketplace {name}")
     sys.exit(0)
 
@@ -238,6 +279,7 @@ if args[:3] == ["plugin", "marketplace", "add"] and len(args) == 4:
         refuse(f'Failed to add marketplace: Marketplace "{name}" already exists')
     registrations.append([name, source])
     save_state()
+    cache_catalog(source, name)
     print(f"\u2714 Added marketplace {name}")
     sys.exit(0)
 
@@ -284,11 +326,39 @@ if args[:2] in (["plugin", "install"], ["plugin", "uninstall"]) and len(args) ==
     if ident in fail.get("install_noop", []):
         sys.exit(0)
     version = catalog_version(source, plugin)
-    plugins[ident] = [{"scope": "user", "version": version}]
+    record = {"scope": "user", "version": version}
+    if explicit_user:
+        package = plugins_dir() / "cache/plugins" / ident
+        write_payload(package, plugin, version, plugin in (catalog(source) or {}).get("manifest_only", []))
+        record["installPath"] = str(package)
+        plugins.setdefault(ident, []).append(record)
+    else:
+        plugins[ident] = [record]
     write_json(installed_path, installed)
     lock.setdefault("plugins", {})[plugin] = {"version": version, "enabledFeatures": None, "enabled": True}
     write_json(lock_path(), lock)
     print(f"\u2714 Installed {ident}")
+    sys.exit(0)
+
+if args[:2] == ["plugin", "enable"] and len(args) == 3 and args[2] in fail.get("enable_noop", []):
+    sys.exit(0)
+
+if args[:2] in (["plugin", "enable"], ["plugin", "disable"]) and len(args) == 3:
+    ident = args[2]
+    if ident in fail.get("enable", []):
+        refuse(f"Failed to enable {ident}")
+    path = plugins_dir() / "installed_plugins.json"
+    installed = read_json(path, {})
+    records = installed.get("plugins", {}).get(ident)
+    if not records:
+        refuse(f'Plugin "{ident}" is not installed')
+    enabled = args[1] == "enable"
+    record = next(row for row in records if not explicit_user or row["scope"] == "user")
+    record["enabled"] = enabled
+    write_json(path, installed)
+    lock = read_json(lock_path(), {"plugins": {}})
+    lock.setdefault("plugins", {}).setdefault(ident.rpartition("@")[0], {})["enabled"] = enabled
+    write_json(lock_path(), lock)
     sys.exit(0)
 
 if args[:2] == ["plugin", "upgrade"] and len(args) == 3:
@@ -296,7 +366,7 @@ if args[:2] == ["plugin", "upgrade"] and len(args) == 3:
     plugin, _, name = ident.rpartition("@")
     installed_path = plugins_dir() / "installed_plugins.json"
     installed = json.loads(installed_path.read_text())
-    record = installed["plugins"][ident][0]
+    record = next(row for row in installed["plugins"][ident] if not explicit_user or row["scope"] == "user")
     if plugin in env.get("FAKE_OMP_FAIL", "").split(","):
         record["version"] = "partial"
         installed_path.write_text(json.dumps(installed))
@@ -324,6 +394,11 @@ if args[:2] == ["plugin", "upgrade"] and len(args) == 3:
             refuse(f'Marketplace "{name}" not found')
         version = catalog_version(source, plugin)
     record["version"] = version
+    if explicit_user:
+        package = plugins_dir() / "cache/plugins" / ident
+        retired = plugin in (catalog(registered(name)) or {}).get("manifest_only", [])
+        write_payload(package, plugin, version, retired)
+        record["installPath"] = str(package)
     installed_path.write_text(json.dumps(installed))
     lock = read_json(lock_path(), {"plugins": {}})
     lock.setdefault("plugins", {}).setdefault(plugin, {})["version"] = version
