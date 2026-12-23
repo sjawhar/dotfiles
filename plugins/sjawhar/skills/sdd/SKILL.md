@@ -54,8 +54,8 @@ Load `using-subagents` before you brief if your session lists it.
 
 When a lead reports a head that its tester and reviewer passed:
 
-1. **Red-team the goal.** Give `task(agent="goal-red-team")` the goal, the requirements the task carries, the plan and the diff. Before `done`, give it the goal, every requirement and the merged result.
-2. **Answer each gap.** For each requirement it reports unmet, cite the file, test or run at that head that meets it, or send the gap to the lead.
+1. **Red-team the goal.** Give `task(agent="goal-red-team")` the goal, the requirements the task carries, the plan and the diff.
+2. **Answer each gap.** Cite the file, test or run at that head that meets the requirement, or send the gap to the lead. Accept zero records only if the check proves it read the intended population and zero was expected.
 3. **Hold the bar.** A requirement leaves the work only through a spec version the issue owner approved. A note in the pull request, a follow-up issue or a narrower reading removes nothing.
 4. **Record and release.** Your acceptance comment on the issue names the head, each red-team finding and what you did with it. Then send the lead your acceptance, and it lands the pull request.
 
@@ -72,4 +72,4 @@ When a lead reports a head that its tester and reviewer passed:
   | Your own check on the real surface in production shows it working | `done` |
 
 - A merge or a green suite is not `done`. Close with a reason naming what shipped and the check that showed it. Ask no person to look at the result before `done`; a code owner's required approval is the one exception.
-- **Finish.** Before moving the issue to `done`, audit each request, pending answer and local-only result against the plan and the merged work. Use `finding-dropped-work` when listed, close every open row, and report the counts.
+- **Finish.** Before `done`, audit the goal, every requirement, each request, pending answer and local-only result against the plan and merged work. Use `finding-dropped-work` when listed for this same audit. Close every open row and report the counts.

@@ -38,7 +38,7 @@ For runtime code, CI configuration, scripts, Dockerfiles and infrastructure, in 
 
 1. Finish the ordinary review rounds.
 2. The owner (under `sdd`, the task's lead) runs `ce-simplify-code` once, with GPT reviewers, on the PR's own diff. If it changes code, that is the final code head: rerun CI and acceptance for the affected surface there.
-3. The owner runs the thermonuclear pair (`thermonuclear-deep-review` and `thermonuclear-code-quality`) once at the final code head. Under `sdd`, the task's reviewer runs the pair in each of its rounds, and its round at the final code head counts. Both verdicts and dispositions go on the PR.
+3. The owner runs the thermonuclear pair (`thermonuclear-deep-review` and `thermonuclear-code-quality`) once at the final code head. For `sdd`, the task's review at that head counts if it ran the pair. Both verdicts and dispositions go on the PR.
 
 Not per push, not after merge. The only exceptions, none of them a waiver for runtime code:
 
