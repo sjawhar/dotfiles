@@ -87,7 +87,13 @@ arm_user_timer devbox unit-health-watch
 # its links, so they come off here: the timer is disabled and stopped (a run under way ends by
 # itself), and each link is removed only when it points at this repository's unit.
 if "${DOTFILES_DIR}/scripts/on-google-vm"; then
+    # Stop networkd-dispatcher from querying every link change on this box.
+    bash "${DOTFILES_DIR}/installers/devbox-mask-networkd-dispatcher.sh"
+
     disarm_user_timer devbox dotfiles-follow
+
+    # Keep the unused NFS client from generating udev events as sandboxes create network namespaces.
+    bash "${DOTFILES_DIR}/installers/devbox-no-nfs.sh"
 fi
 
 # Scratch on the big disk for the box's systemd --user services, which read environment.d and

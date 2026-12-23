@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The gws tier commands (gws/accounts.json), the mailbox credential commands (mailbox.toml) and the
-Retell MCP server (omp/mcp.json) that ask the secrets broker run its client, agent-secrets, after
+Retell MCP server (omp/mcp.personal.json) that ask the secrets broker run its client, agent-secrets, after
 agent-secrets/broker-url.sh.
 
 The client exits 2 ("AGENT_SECRETS_URL is required") when the process has no broker URL. On a
@@ -46,7 +46,7 @@ def broker_commands() -> dict[str, list[str]]:
         for key, value in entry.items():
             if key.endswith("_credential_cmd") and "agent-secrets" in " ".join(value):
                 commands[f"mailbox {account} {key}"] = list(value)
-    for name, server in json.loads((DOTFILES / "omp" / "mcp.json").read_text())["mcpServers"].items():
+    for name, server in json.loads((DOTFILES / "omp" / "mcp.personal.json").read_text())["mcpServers"].items():
         argv = [server.get("command", ""), *server.get("args", [])]
         if "agent-secrets" in " ".join(argv):
             commands[f"omp mcp {name}"] = argv
@@ -104,9 +104,9 @@ def problems(command: list[str], dotfiles_dir_set: bool = True) -> list[str]:
 
 class BrokerCallersTest(unittest.TestCase):
     def test_there_are_commands_to_check(self) -> None:
-        # Seven gws tiers, five mailbox commands and the Retell MCP server ask the broker today; an
+        # Eight gws tiers, six mailbox commands and the Retell MCP server ask the broker today; an
         # empty set would pass every row below with nothing checked.
-        self.assertEqual(len(broker_commands()), 13, sorted(broker_commands()))
+        self.assertEqual(len(broker_commands()), 15, sorted(broker_commands()))
 
     def test_each_command_gives_the_client_the_url_its_name_and_its_own_reason(self) -> None:
         for name, command in broker_commands().items():

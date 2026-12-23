@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Tests for installers/git.sh: git from ppa:git-core/ppa at the one release shims/git reads as.
+"""Tests for installers/git.sh: git at the one release shims/git reads as, from ppa:git-core/ppa where
+sudo needs no password, else conda-forge's build of it through mise, linked into the checkout's bin/.
 
 The installer runs with a PATH of fakes and real tools only. Each fake (sudo, curl, apt-get,
-apt-cache, dpkg-query) writes one line per call to a log; the fake sudo runs its command as the
-test user, and the git at INSTALL_ROOT/usr/bin/git prints the version the fake dpkg-query has.
+apt-cache, dpkg-query, mise) writes one line per call to a log; the fake sudo runs its command as the
+test user (`sudo -n` fails when SUDO_NEEDS_PASSWORD=1), the fake mise installs a git that prints
+CONDA_GIT_VERSION, and the git at INSTALL_ROOT/usr/bin/git prints the version the fake dpkg-query has.
 gpg, dpkg (only --compare-versions), mktemp, install, tee, mv, grep and awk are real. The keys are
 real OpenPGP keys this test makes, and the installer copy pins the first one's fingerprint in
 place of the PPA's. Every path the installer writes or reads is under INSTALL_ROOT, a temporary
-directory.
+directory, or HOME and the copy's checkout, which are in the same one.
 """
 
 from __future__ import annotations
@@ -28,6 +30,8 @@ LIBRARY = DOTFILES / "installers" / "lib.sh"
 LINE = re.search(r"^GIT_LINE=(\S+)$", INSTALLER.read_text(encoding="utf-8"), re.MULTILINE)
 assert LINE is not None, "installers/git.sh sets no GIT_LINE"
 GIT_LINE = LINE.group(1)
+USER_VERSION_MATCH = re.search(r"^GIT_USER_VERSION=(\S+)$", INSTALLER.read_text(encoding="utf-8"), re.MULTILINE)
+GIT_USER_VERSION = USER_VERSION_MATCH.group(1) if USER_VERSION_MATCH else f"{GIT_LINE}.1"
 NEXT_LINE = f"{GIT_LINE.split('.')[0]}.{int(GIT_LINE.split('.')[1]) + 1}"
 VERSION = f"1:{GIT_LINE}.1-0ppa1~ubuntu24.04.1"
 POINT_RELEASE = f"1:{GIT_LINE}.0-0ppa1~ubuntu24.04.2"
@@ -59,12 +63,47 @@ PREFERENCES_TEXT = (
 # so the machine's own apt-get, dpkg-query and git are never reached.
 REAL_TOOLS = (
     "bash", "sh", "env", "mktemp", "install", "tee", "chmod", "mv", "rm", "cat", "grep", "awk",
-    "dirname", "gpg", "dpkg",
+    "dirname", "gpg", "dpkg", "ln", "readlink", "mkdir", "cmp", "true",
 )
 
 FAKES = {
     "sudo": r'''echo "sudo $*" >> "$CALL_LOG"
+if [[ "${1:-}" == -n ]]; then
+    shift
+    if [[ "${SUDO_NEEDS_PASSWORD:-}" == 1 ]]; then
+        echo "sudo: a password is required" >&2
+        exit 1
+    fi
+fi
 exec "$@"''',
+    # mise's conda backend: `latest conda:git@LINE` prints CONDA_LATEST, `install [--force] conda:git@V`
+    # puts a git that prints CONDA_GIT_VERSION (V unless set) under MISE_DATA_DIR (an install already
+    # there stays unless --force, as mise's does), and `where conda:git@V` names that directory. Each
+    # call logs its directory too.
+    "mise": r'''echo "mise $* MISE_DATA_DIR=${MISE_DATA_DIR:-} PWD=$PWD" >> "$CALL_LOG"
+[[ "${MISE_FAILS:-}" != 1 ]] || { echo "mise ERROR fake failure" >&2; exit 1; }
+command="$1" force=0 tool=""
+shift
+for argument in "$@"; do
+    case "$argument" in
+        --force) force=1 ;;
+        conda:git@*) tool="$argument" ;;
+        *) echo "fake mise: unexpected argument: $argument" >&2; exit 2 ;;
+    esac
+done
+[[ -n "$tool" ]] || { echo "fake mise: no tool" >&2; exit 2; }
+dir="$MISE_DATA_DIR/installs/conda-git/${tool#conda:git@}"
+case "$command" in
+    latest) [[ -z "$CONDA_LATEST" ]] || printf '%s\n' "$CONDA_LATEST" ;;
+    install)
+        if [[ ! -d "$dir" || "$force" == 1 ]]; then
+            mkdir -p "$dir/bin"
+            printf '#!/bin/bash\necho "git version %s"\n' "${CONDA_GIT_VERSION:-${tool#conda:git@}}" > "$dir/bin/git"
+            chmod +x "$dir/bin/git"
+        fi ;;
+    where) [[ -d "$dir" ]] || { echo "mise ERROR $tool is not installed" >&2; exit 1; }; echo "$dir" ;;
+    *) echo "fake mise: unexpected call: $command" >&2; exit 2 ;;
+esac''',
     "curl": r'''echo "curl $*" >> "$CALL_LOG"
 [[ "${CURL_FAILS:-}" != 1 ]] || exit 22
 case "${!#}" in
@@ -196,6 +235,7 @@ class Machine:
             "PKG_STATE": str(self.pkg_state),
             "SERVED_KEY": str(self.served_key),
             "APT_CANDIDATE": VERSION,
+            "CONDA_LATEST": GIT_USER_VERSION,
         }
 
     def close(self) -> None:
@@ -411,6 +451,264 @@ class Install(GitInstallerCase):
                 self.assertEqual(m.sources.read_text(encoding="utf-8"), SOURCES_TEXT)
 
 
+USER_DATA = Path(".local/share/dotfiles-git")
+
+
+class UserBuild(GitInstallerCase):
+    """Sami's laptop on 2026-12-21: Ubuntu's 2.43, and sudo asks for a password."""
+
+    @staticmethod
+    def link(m: Machine) -> Path:
+        return m.root / "dotfiles" / "bin" / "git"
+
+    @staticmethod
+    def build(m: Machine, version: str = GIT_USER_VERSION) -> Path:
+        return m.root / USER_DATA / "installs" / "conda-git" / version / "bin" / "git"
+
+    @staticmethod
+    def mise_call(m: Machine, command: str) -> str:
+        """How the fake mise logs COMMAND run with the user build's data directory, in the checkout."""
+        return f"mise {command} MISE_DATA_DIR={m.root / USER_DATA} PWD={m.root / 'dotfiles'}"
+
+    def test_where_sudo_needs_a_password_an_older_git_gets_the_conda_forge_build(self) -> None:
+        m = self.machine()
+        m.set_installed(UBUNTU_VERSION)
+
+        result = m.install(SUDO_NEEDS_PASSWORD="1")
+
+        self.assert_ok(result)
+        self.assertEqual(m.calls_of("sudo "), ["sudo -n true"])
+        for command in ("curl ", "apt-get ", "apt-cache "):
+            self.assertEqual(m.calls_of(command), [], command)
+        where = self.mise_call(m, f"where conda:git@{GIT_USER_VERSION}")
+        self.assertEqual(m.calls_of("mise "), [self.mise_call(m, f"latest conda:git@{GIT_LINE}"), where,
+                                               self.mise_call(m, f"install --force conda:git@{GIT_USER_VERSION}"), where])
+        self.assertEqual(self.link(m).readlink(), self.build(m))
+        self.assertFalse(m.apt_dir.exists())
+        self.assertEqual(m.installed("git"), UBUNTU_VERSION)
+        self.assertEqual(result.stdout.splitlines()[-1],
+                         f"git.sh: git version {GIT_USER_VERSION} (conda-forge's build, linked as {self.link(m)})")
+
+    def test_a_second_run_keeps_the_link_and_the_build(self) -> None:
+        m = self.machine()
+        m.set_installed(UBUNTU_VERSION)
+        self.assert_ok(m.install(SUDO_NEEDS_PASSWORD="1"))
+        before = (self.link(m).lstat().st_ino, self.build(m).stat().st_ino, self.build(m).stat().st_mtime_ns)
+
+        result = m.install(SUDO_NEEDS_PASSWORD="1")
+
+        self.assert_ok(result)
+        self.assertEqual(m.calls_of("mise install"), [])
+        self.assertEqual((self.link(m).lstat().st_ino, self.build(m).stat().st_ino, self.build(m).stat().st_mtime_ns),
+                         before)
+        self.assertEqual(self.link(m).readlink(), self.build(m))
+
+    def test_a_later_point_release_of_the_line_replaces_the_build(self) -> None:
+        """As the PPA's pin takes the line's point releases, a run takes conda-forge's newest one."""
+        m = self.machine()
+        m.set_installed(UBUNTU_VERSION)
+        self.assert_ok(m.install(SUDO_NEEDS_PASSWORD="1"))
+        later = f"{GIT_LINE}.99"
+
+        result = m.install(SUDO_NEEDS_PASSWORD="1", CONDA_LATEST=later)
+
+        self.assert_ok(result)
+        self.assertEqual(m.calls_of("mise install"), [self.mise_call(m, f"install --force conda:git@{later}")])
+        self.assertEqual(self.link(m).readlink(), self.build(m, later))
+        self.assertEqual(result.stdout.splitlines()[-1],
+                         f"git.sh: git version {later} (conda-forge's build, linked as {self.link(m)})")
+
+    def test_a_newest_release_off_the_line_or_below_the_floor_links_nothing(self) -> None:
+        floor = GIT_USER_VERSION.split(".")
+        below = ".".join([*floor[:2], str(int(floor[2]) - 1)]) if int(floor[2]) > 0 else f"{GIT_LINE}rc"
+        for latest in ("", below, f"{NEXT_LINE}.0"):
+            with self.subTest(latest=latest):
+                m = self.machine()
+                m.set_installed(UBUNTU_VERSION)
+
+                result = m.install(SUDO_NEEDS_PASSWORD="1", CONDA_LATEST=latest)
+
+                self.assert_failed(result)
+                self.assertIn(f'mise names "{latest}" as conda-forge\'s newest git {GIT_LINE}', result.stderr)
+                self.assertEqual(m.calls_of("mise install"), [])
+                self.assertFalse(self.link(m).is_symlink())
+
+    def test_a_build_there_that_prints_another_version_is_installed_again(self) -> None:
+        m = self.machine()
+        m.set_installed(UBUNTU_VERSION)
+        write_command(self.build(m).parent, "git", 'echo "git version 0.0.1"')
+
+        result = m.install(SUDO_NEEDS_PASSWORD="1")
+
+        self.assert_ok(result)
+        self.assertEqual(m.calls_of("mise install"),
+                         [self.mise_call(m, f"install --force conda:git@{GIT_USER_VERSION}")])
+        self.assertEqual(self.link(m).readlink(), self.build(m))
+        self.assertEqual(subprocess.run([str(self.build(m)), "--version"], capture_output=True, text=True,
+                                        check=True).stdout.strip(), f"git version {GIT_USER_VERSION}")
+
+    def test_an_older_newest_release_keeps_the_newer_linked_build(self) -> None:
+        m = self.machine()
+        m.set_installed(UBUNTU_VERSION)
+        later = f"{GIT_LINE}.99"
+        self.assert_ok(m.install(SUDO_NEEDS_PASSWORD="1", CONDA_LATEST=later))
+
+        result = m.install(SUDO_NEEDS_PASSWORD="1")
+
+        self.assert_ok(result)
+        self.assertIn(f"mise names git {GIT_USER_VERSION}, older than the linked git {later}; kept {later}", result.stdout)
+        self.assertEqual(m.calls_of("mise install"), [])
+        self.assertEqual(self.link(m).readlink(), self.build(m, later))
+
+    def test_when_mise_names_no_release_a_rerun_keeps_the_linked_build(self) -> None:
+        """Also when mise fails outright, or the data directory moved: nothing else is asked of mise."""
+        for env in ({"CONDA_LATEST": ""}, {"MISE_FAILS": "1"}, {"CONDA_LATEST": "", "XDG_DATA_HOME": "elsewhere"}):
+            with self.subTest(env=env):
+                m = self.machine()
+                m.set_installed(UBUNTU_VERSION)
+                self.assert_ok(m.install(SUDO_NEEDS_PASSWORD="1"))
+                if "XDG_DATA_HOME" in env:
+                    env = {**env, "XDG_DATA_HOME": str(m.root / env["XDG_DATA_HOME"])}
+
+                result = m.install(SUDO_NEEDS_PASSWORD="1", **env)
+
+                self.assert_ok(result)
+                self.assertIn(f"kept the linked git {GIT_USER_VERSION}", result.stderr)
+                self.assertEqual([call.split(" MISE_DATA_DIR=")[0] for call in m.calls_of("mise ")],
+                                 [f"mise latest conda:git@{GIT_LINE}"])
+                self.assertEqual(self.link(m).readlink(), self.build(m))
+                self.assertEqual(result.stdout.splitlines()[-1],
+                                 f"git.sh: git version {GIT_USER_VERSION} (conda-forge's build, linked as {self.link(m)})")
+
+    def test_a_linked_build_that_is_gone_or_wrong_is_installed_again(self) -> None:
+        for damage in ("gone", "wrong"):
+            with self.subTest(damage=damage):
+                m = self.machine()
+                m.set_installed(UBUNTU_VERSION)
+                self.assert_ok(m.install(SUDO_NEEDS_PASSWORD="1"))
+                if damage == "gone":
+                    shutil.rmtree(m.root / USER_DATA)
+                else:
+                    write_command(self.build(m).parent, "git", 'echo "git version 0.0.1"')
+
+                result = m.install(SUDO_NEEDS_PASSWORD="1")
+
+                self.assert_ok(result)
+                self.assertEqual(m.calls_of("mise install"),
+                                 [self.mise_call(m, f"install --force conda:git@{GIT_USER_VERSION}")])
+                self.assertEqual(self.link(m).readlink(), self.build(m))
+                self.assertEqual(subprocess.run([str(self.link(m)), "--version"], capture_output=True, text=True,
+                                                check=True).stdout.strip(), f"git version {GIT_USER_VERSION}")
+
+    def test_a_linked_build_off_the_line_is_not_kept_when_mise_fails(self) -> None:
+        """A build of an earlier line, as after GIT_LINE moves, or one below the floor: no fallback to it."""
+        for release in ("2.55.9", ".".join([*GIT_USER_VERSION.split(".")[:2], "0"])):
+            if release == GIT_USER_VERSION:
+                continue
+            with self.subTest(release=release):
+                m = self.machine()
+                m.set_installed(UBUNTU_VERSION)
+                old = self.build(m, release)
+                write_command(old.parent, "git", f'echo "git version {release}"')
+                self.link(m).parent.mkdir(parents=True)
+                self.link(m).symlink_to(old)
+
+                result = m.install(SUDO_NEEDS_PASSWORD="1", MISE_FAILS="1")
+
+                self.assert_failed(result)
+                self.assertIn("linked nothing", result.stderr)
+                self.assertEqual(self.link(m).readlink(), old)
+
+    def test_where_sudo_needs_no_password_the_ppa_build_comes_as_before(self) -> None:
+        m = self.machine()
+        m.set_installed(UBUNTU_VERSION)
+
+        result = m.install()
+
+        self.assert_ok(result)
+        self.assertEqual(m.calls_of("mise "), [])
+        self.assertEqual(m.installed("git"), VERSION)
+        self.assertFalse(self.link(m).exists())
+
+    def test_once_the_package_is_at_the_line_the_link_goes(self) -> None:
+        """A machine that gained passwordless sudo: the shell then runs the package's git, not the link."""
+        m = self.machine()
+        m.set_installed(UBUNTU_VERSION)
+        self.assert_ok(m.install(SUDO_NEEDS_PASSWORD="1"))
+        self.assertTrue(self.link(m).is_symlink())
+
+        result = m.install()
+
+        self.assert_ok(result)
+        self.assertEqual(m.installed("git"), VERSION)
+        self.assertFalse(self.link(m).is_symlink())
+        self.assertIn(f"removed {self.link(m)}, the link to conda-forge's build", result.stdout)
+        self.assert_last_line(result, VERSION)
+
+    def test_a_link_of_someone_elses_stays(self) -> None:
+        """Another git, also one kept in the user build's data directory but not a build mise made there."""
+        for other in (Path("my-git"), USER_DATA / "my-git"):
+            with self.subTest(other=other):
+                m = self.machine()
+                m.set_installed(UBUNTU_VERSION)
+                target = m.root / other
+                write_command(target.parent, target.name, 'echo "git version 9.9.9"')
+                self.link(m).parent.mkdir(parents=True)
+                self.link(m).symlink_to(target)
+
+                self.assert_ok(m.install())
+
+                self.assertEqual(self.link(m).readlink(), target)
+
+    def test_the_link_goes_also_after_the_data_directory_moved(self) -> None:
+        m = self.machine()
+        m.set_installed(UBUNTU_VERSION)
+        self.assert_ok(m.install(SUDO_NEEDS_PASSWORD="1"))
+        self.assertTrue(self.link(m).is_symlink())
+
+        self.assert_ok(m.install(XDG_DATA_HOME=str(m.root / "elsewhere")))
+
+        self.assertFalse(self.link(m).is_symlink())
+
+    def test_another_distribution_gets_the_user_build_too(self) -> None:
+        """The PPA is Ubuntu's; conda-forge's build needs no particular distribution."""
+        m = self.machine()
+        _ = m.os_release.write_text("ID=debian\nVERSION_CODENAME=trixie\n", encoding="utf-8")
+        m.set_installed(UBUNTU_VERSION)
+
+        result = m.install(SUDO_NEEDS_PASSWORD="1")
+
+        self.assert_ok(result)
+        self.assertEqual(self.link(m).readlink(), self.build(m))
+
+    def test_a_git_at_the_line_asks_for_neither(self) -> None:
+        m = self.machine()
+        m.set_installed(VERSION)
+        m.write(m.sources, SOURCES_TEXT)
+        m.write(m.preferences, PREFERENCES_TEXT)
+        m.write(m.keyring, self.key)
+
+        result = m.install(SUDO_NEEDS_PASSWORD="1")
+
+        self.assert_ok(result)
+        for command in ("sudo ", "mise ", "apt-get "):
+            self.assertEqual(m.calls_of(command), [], command)
+        self.assertIn(f"git {VERSION} is at {GIT_LINE} already", result.stdout)
+
+    def test_a_build_of_another_release_or_a_failed_install_links_nothing(self) -> None:
+        for env, said in (({"CONDA_GIT_VERSION": "2.55.0"}, f"not git version {GIT_USER_VERSION}"),
+                          ({"MISE_FAILS": "1"}, "mise ERROR fake failure")):
+            with self.subTest(env=env):
+                m = self.machine()
+                m.set_installed(UBUNTU_VERSION)
+
+                result = m.install(SUDO_NEEDS_PASSWORD="1", **env)
+
+                self.assert_failed(result)
+                self.assertIn(said, result.stderr)
+                self.assertFalse(self.link(m).is_symlink())
+
+
 class Refusals(GitInstallerCase):
     def test_a_newer_git_fails_and_changes_nothing(self) -> None:
         m = self.machine()
@@ -518,6 +816,10 @@ class Pins(unittest.TestCase):
         text = INSTALLER.read_text(encoding="utf-8")
         self.assertRegex(text, r"(?m)^GIT_PPA_KEY_FINGERPRINT=[0-9A-F]{40}$")
         self.assertRegex(GIT_LINE, r"^[0-9]+\.[0-9]+$")
+
+    def test_the_conda_forge_build_is_a_release_of_the_line(self) -> None:
+        self.assertRegex(INSTALLER.read_text(encoding="utf-8"),
+                         rf"(?m)^GIT_USER_VERSION={re.escape(GIT_LINE)}\.[0-9]+$")
 
 
 if __name__ == "__main__":

@@ -297,7 +297,8 @@ class AgentboxMove(unittest.TestCase):
         self.git("config", "user.name", "T", cwd=path)
         (path / "file").write_text("x\n", encoding="utf-8")
         self.git("add", "file", cwd=path)
-        self.git("commit", "-qm", "one", cwd=path)
+        # The fixture moves this object store as soon as commit returns.
+        self.git("-c", "maintenance.auto=false", "commit", "-qm", "one", cwd=path)
         return path
 
     # A run of the script under test. The cap is generous because this host carries ~100 agent
@@ -2093,6 +2094,21 @@ class AgentboxMove(unittest.TestCase):
     def move_log(self) -> list[list[str]]:
         log = self.cutover / "move-log.tsv"
         return [line.split("\t") for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+    def test_move_refuses_if_session_switches_to_sql_after_the_hold(self) -> None:
+        self.moving_session()
+        self.set_pids(999999901)
+        self.set_panes({999999900: ("%81", "agents:4.1")})
+        self.target()
+        self.assertEqual(self.move_to().returncode, 0)
+        [job] = self.jobs()
+        env_file = self.proc / "999999901/environ"
+        run = self.run_bash(
+            f'move_to_hold() {{ printf "OMP_SESSION_STORAGE=sql\\0" >{shlex.quote(str(env_file))}; }}\n'
+            f'move_to_run "{job}"')
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn("theorem-session launch --move", run.stdout + run.stderr)
+        self.assertNotIn("hung up after", run.stdout)
 
     def test_a_session_moves_to_another_machine_and_resumes_there_by_its_transcript_path(self) -> None:
         transcript = self.moving_session()

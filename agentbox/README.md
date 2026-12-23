@@ -40,7 +40,22 @@ agentbox runs each agent session in its own disposable [Sysbox](https://github.c
   running, removes nothing, and prints the commands that attach to it or stop it. A launcher keeps the code it
   started with: `agentbox adopt <box>` puts a box started by an older launcher under this one in its own pane,
   stopping nothing in the box.
-- The box gets no route to omp's session database, so a box resumes a session only from its transcript file.
+- When the host has the session database route, a new box uses the host's Cloud SQL Auth Proxy and
+  writes omp transcripts directly to `omp_sessions`, including with `--no-host-writes`. Otherwise
+  it uses file storage. An in-place restart or same-host re-box keeps the stored path and session
+  ID. `agentbox move --to` refuses SQL-backed sessions before stopping them: that move copies
+  transcript files, which may be absent or stale. Use `theorem-session launch --move store:<session-id>`
+  to move a SQL-backed session into a pod from `omp_sessions` under the same ID. See
+  [the session store guide](../README.md#omp-session-store) for adoption, when an implicit resume
+  starts a new ID, and how to import or resume the original session by name.
+- If an old box fails to start omp because it has no database route, use the host command in the
+  error after that box exits. It starts a replacement with the recorded transcript. A box-owned
+  repository gets a new clone, not the old box's uncommitted changes.
+  Replace any marked field with the original workspace or transcript. A named resume refuses while
+  the old writer still runs, even if PostgreSQL already has a copy.
+- Use the installed `~/.dotfiles/scripts/agentbox` with the machine's home. `agentbox new` refuses
+  an alternate checkout with that home before starting a container, because boxes share the
+  host's writable omp configuration. Use a separate home to test an alternate checkout.
 
 This is part of Sami's dotfiles, not a stand-alone tool. It expects a host set up by this repository's
 `install.sh`. (`devbox/gce-host.sh` is for Sami's own Google Cloud devbox only: it needs its disks and must run

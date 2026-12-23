@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """shims/omp under a named profile: the profile's symlinks track the installer's in ~/.omp, unless
-the profile holds .no-shared-setup. A profile's mcp.json is no link and no plain copy: the shim builds
-it from omp/mcp.json (scripts/tests/test_omp_scopes.py has the scoping)."""
+the profile holds .no-shared-setup. The shim copies the context's mcp.<context>.json instead of
+linking it (scripts/tests/test_omp_scopes.py covers context selection)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import stat
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -18,14 +19,11 @@ from pathlib import Path
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SHIM = DOTFILES / "shims" / "omp"
-# The real yq, found through mise before a test moves HOME and PATH: the shim builds each profile's
-# mcp.json and skill overlay with it.
+# The real yq, found through mise before a test moves HOME and PATH: the shim uses it for model overlays.
 REAL_YQ = subprocess.run(
     [str(DOTFILES / "bin" / "mise") if (DOTFILES / "bin" / "mise").exists() else "mise", "which", "yq"],
     capture_output=True, text=True, check=True,
 ).stdout.strip()
-# The scratch omp/mcp.json: one server, which an empty omp/scopes.yml loads everywhere.
-SHARED_MCP = {"mcpServers": {"shared": {"command": "true"}}}
 
 
 def write_stub(directory: Path, name: str, body: str) -> None:
@@ -53,24 +51,24 @@ class Scratch:
 
     def run(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(SHIM), *args], capture_output=True, text=True, env={**self.env, **extra}, check=False, timeout=60
+            [str(self.dotfiles / "shims/omp"), *args], capture_output=True, text=True,
+            env={**self.env, **extra}, check=False, timeout=60,
         )
 
 
 def dotfiles_tree(root: Path) -> Path:
-    """ROOT/dotfiles: the repository, a link per entry, but for omp/, whose entries are links too but
-    for the two files the shim builds a profile's mcp.json from, which are the test's own: omp/mcp.json
-    (SHARED_MCP) and omp/scopes.yml (empty). No machine's local overlay is carried over."""
+    """ROOT/dotfiles links to the repository except for the MCP configs the tests edit.
+    No machine's local overlay is carried over."""
     dotfiles = root / "dotfiles"
     (dotfiles / "omp").mkdir(parents=True)
     for entry in DOTFILES.iterdir():
         if entry.name != "omp":
             (dotfiles / entry.name).symlink_to(entry)
     for entry in (DOTFILES / "omp").iterdir():
-        if entry.name not in ("mcp.json", "scopes.yml") and not entry.name.endswith("local.yml"):
+        if entry.name in ("mcp.personal.json", "mcp.theorem.json"):
+            _ = (dotfiles / "omp" / entry.name).write_bytes(entry.read_bytes())
+        elif not entry.name.endswith("local.yml"):
             (dotfiles / "omp" / entry.name).symlink_to(entry)
-    (dotfiles / "omp" / "mcp.json").write_text(json.dumps(SHARED_MCP) + "\n", encoding="utf-8")
-    (dotfiles / "omp" / "scopes.yml").write_text("{}\n", encoding="utf-8")
     return dotfiles
 
 
@@ -110,10 +108,18 @@ def default_layout(root: Path, config_dir: str = ".omp") -> Scratch:
     )
     write_stub(stubs, "mise", f"echo 'export PATH=\"{tool}:$PATH\"'")
     dotfiles = dotfiles_tree(root)
+    (dotfiles / "shims").unlink()
+    (dotfiles / "shims").mkdir()
+    for entry in SHIM.parent.iterdir():
+        if entry.name != SHIM.name:
+            (dotfiles / "shims" / entry.name).symlink_to(entry)
+    _ = shutil.copy2(SHIM, dotfiles / "shims/omp")
+    (home / ".dotfiles").symlink_to(dotfiles)
     env = {
         "DOTFILES_DIR": str(dotfiles),
         "HOME": str(home),
         "PATH": f"{stubs}:/usr/bin:/bin",
+        "TMPDIR": str(root),
         "XDG_CONFIG_HOME": str(home / ".config"),
         # No memory scope: with no user manager here each launch would wait out the shim's
         # 10 s scope retry, and the memory ceiling has its own test.
@@ -146,13 +152,13 @@ def mark(scratch: Scratch, overlay: bool) -> Path:
     (agent / "agents").symlink_to(scratch.targets / "old-agents")
     # The overlay setup moves a real file into the default and links to it there.
     (agent / "own.txt").write_text("the profile's own", encoding="utf-8")
-    # A copy as last built, which the shim rebuilds when omp/mcp.json changes.
+    # The shim refreshes a copy that still matches its recorded source.
     for path in (agent / "mcp.json", agent / ".mirror-src" / "mcp.json"):
         path.write_text("old copy", encoding="utf-8")
     if overlay:
         (agent / "models.overlay.yml").write_text("providers: {}\n", encoding="utf-8")
         (agent / "models.yml").write_text("old: models\n", encoding="utf-8")
-    (scratch.dotfiles / "omp" / "mcp.json").write_text('{"mcpServers": {"new": {}}}\n', encoding="utf-8")
+    _ = (scratch.dotfiles / "omp" / "mcp.theorem.json").write_text('{"mcpServers": {"new": {}}}\n', encoding="utf-8")
     return profile
 
 
@@ -227,8 +233,8 @@ class OmpProfileLinks(unittest.TestCase):
         return omp_profile, in_default
 
     def assert_mirrors_canonical(self, profile: Path, scratch: Scratch | None = None) -> None:
-        """PROFILE holds the installer's entries as the mirror leaves them, and an mcp.json built from
-        omp/mcp.json, from SCRATCH (the test's own by default)."""
+        """PROFILE holds the installer's entries as the mirror leaves them, and a copy of
+        omp/mcp.theorem.json from SCRATCH (the test's own by default)."""
         scratch = scratch or self.scratch
         targets = scratch.targets
         self.assertEqual(link_target(profile / "plugins"), str(targets / "plugins"))
@@ -237,9 +243,9 @@ class OmpProfileLinks(unittest.TestCase):
         # A shared config file is a copy, so a write to the profile's file cannot reach the shared one.
         self.assertFalse(os.path.islink(profile / "agent" / "lsp.json"))
         self.assertEqual((profile / "agent" / "lsp.json").read_bytes(), (targets / "lsp.json").read_bytes())
-        # mcp.json is built, so it holds omp/mcp.json's servers, which an empty omp/scopes.yml all loads.
         self.assertFalse(os.path.islink(profile / "agent" / "mcp.json"))
-        self.assertEqual(read_json(profile / "agent" / "mcp.json"), read_json(scratch.dotfiles / "omp" / "mcp.json"))
+        self.assertEqual(read_json(profile / "agent" / "mcp.json"),
+                         read_json(scratch.dotfiles / "omp" / "mcp.theorem.json"))
         # Extension code stays linked: a copy would resolve its imports from the profile.
         self.assertEqual(link_target(profile / "agent/extensions/viewport.ts"), str(targets / "viewport.ts"))
 
@@ -334,7 +340,7 @@ class OmpProfileLinks(unittest.TestCase):
     def test_a_write_to_the_profiles_mcp_json_does_not_reach_the_shared_file(self) -> None:
         """2026-11-01: a probe harness wrote `{ "mcpServers": {} }` to its profile's agent/mcp.json,
         a link to the shared file, and every session on the box started with no MCP servers."""
-        shared = self.scratch.dotfiles / "omp" / "mcp.json"
+        shared = self.scratch.dotfiles / "omp" / "mcp.theorem.json"
         shared.write_text('{"mcpServers": {"slack": {}}}', encoding="utf-8")
         agent = self.omp / "profiles" / "probe" / "agent"
         self.assert_launched(self.omp_run("--profile", "probe"))
@@ -346,11 +352,11 @@ class OmpProfileLinks(unittest.TestCase):
 
     def shared_versions(self, name: str) -> tuple[Path, tuple[str, ...], Callable[[str], object]]:
         """The file a profile's NAME comes from, three versions of it, and how to read the profile's
-        copy for comparing with one: mcp.json is built from omp/mcp.json, so as JSON; a mirrored
+        copy for comparing with one: mcp.json comes from omp/mcp.theorem.json, so compare as JSON; a mirrored
         file such as lsp.json is a byte copy of the default's link."""
         if name == "mcp.json":
             versions = tuple(json.dumps({"mcpServers": {v: {}}}) for v in ("v1", "v2", "v3"))
-            return self.scratch.dotfiles / "omp" / "mcp.json", versions, lambda text: json.loads(text)
+            return self.scratch.dotfiles / "omp" / "mcp.theorem.json", versions, lambda text: json.loads(text)
         return self.targets / name, ("v1", "v2", "v3"), lambda text: text
 
     def test_the_copy_follows_the_shared_file_until_the_profile_changes_it(self) -> None:

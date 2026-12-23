@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# omp-session-dsn -- keep this machine's omp session-store DSN in tmpfs, for the host's sessions
-# (dispatch://INFRA-1192).
+# omp-session-dsn -- keep the machine's omp session-store DSN in tmpfs for host and box sessions.
 #
 # omp's Postgres session store reads its connection string from the file `session.sql.dsnFile`
 # names. The database is omp_sessions on agents-postgres, which agent-infra's postgres/ declares
@@ -12,15 +11,113 @@
 # (postgres/README.md, "The developer boxes").
 #
 # It is written 0600 to $XDG_RUNTIME_DIR/omp-session-sql/dsn, which is tmpfs, so it is gone after a
-# reboot and the timer puts it back. It serves host sessions only: scripts/agentbox gives a box no
-# route to the database, neither this directory nor the proxy's 127.0.0.1:5432
-# (dispatch://INFRA-1720/ask/16322992), so a box resumes a session only from its transcript file.
+# reboot and the timer puts it back. scripts/agentbox binds the directory read-only and relays
+# the proxy on 127.0.0.1:5432 so the same DSN works from both places. This matches the box-account
+# pod URL in agent-infra sessions/workload/person.go:126-129 (no sweep application_name).
 # The file is replaced by a rename, so a reader never sees half of it.
 set -uo pipefail
 # The unit runs in systemd's non-login environment. shims/gcloud finds the SDK on either machine.
 export PATH="$HOME/.dotfiles/shims:$HOME/.dotfiles/bin:$HOME/.mise/shims:$PATH"
 d="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omp-session-sql"
 f="$d/dsn"
+marker="$HOME/.omp/session-sql-enabled"
+boxed=false
+if [[ -n "${AGENTBOX_BOX:-}" || -e /.dockerenv ]]; then boxed=true; fi
+
+box_sql_recovery() {
+    local box="${AGENTBOX_BOX:-$(hostname -s)}" sid="" file="" line repo="" dir previous="" arg candidate
+    local report="${d%/*}/agentbox-session" working
+    local uuid='[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+    local workspace clone_root=""
+    local dirs=() roots=() command=(agentbox new --drop-gone-dirs) missing=()
+    working="$(pwd -L)"
+    if [[ -f "$report" && ! -L "$report" ]]; then
+        while IFS= read -r line; do
+            case "$line" in
+                session=*) sid="${line#session=}" ;;
+                file=*) file="${line#file=}" ;;
+            esac
+        done < <(timeout 5 head -c 65536 -- "$report")
+    fi
+    [[ "$sid" =~ ^$uuid$ ]] || sid=""
+    [[ -n "$sid" && "$file" == /*_"$sid".jsonl ]] || file="$sid"
+    for arg in "$@"; do
+        [[ "$arg" != -- ]] || break
+        candidate=""
+        case "$previous" in --resume|-r|--restore|--session|--session-id) candidate="$arg" ;; esac
+        case "$arg" in --resume=*|-r=*|--restore=*|--session=*|--session-id=*) candidate="${arg#*=}" ;; esac
+        if [[ -n "$candidate" && "$candidate" != -* ]]; then
+            # SQL-only paths need not exist on disk. Keep the logical path,
+            # including the archive symlink that names its subagent tree.
+            case "$candidate" in
+                /*) file="$candidate" ;;
+                */*|*.jsonl) file="$working/$candidate" ;;
+                *) file="$candidate" ;;
+            esac
+        fi
+        previous="$arg"
+    done
+    if [[ -z "$file" ]]; then file='<transcript>'; missing+=("the transcript is unknown"); fi
+
+    if [[ -n "${AGENTBOX_WORKSPACE:-}" ]]; then
+        # Even a pre-rollout box has the root that contains its own clones.
+        roots=("${AGENTBOX_WORKSPACE%/}")
+    elif [[ -n "${AGENTBOX_BOXES:-}" ]]; then
+        roots=("${AGENTBOX_BOXES%/}/$box")
+    else
+        roots=("$HOME/boxes/$box" "/mnt/nvme/${HOME##*/}/agentbox/boxes/$box")
+    fi
+    for workspace in "${roots[@]}"; do
+        if [[ "$working" == "$workspace/"* ]]; then
+            repo="${working#"$workspace/"}"
+            repo="${repo%%/*}"
+            clone_root="$workspace/$repo"
+            break
+        fi
+    done
+    IFS=: read -r -a dirs <<<"${AGENTBOX_DIRS:-}"
+    for dir in "${dirs[@]}"; do
+        [[ "$dir" == /* ]] && command+=(--dir "$dir")
+    done
+    if [[ -z "$repo" ]] && (( ${#command[@]} == 3 )); then
+        command+=(--dir '<host-directory>')
+        missing+=("the host workspace is unknown")
+    fi
+    [[ -z "$repo" ]] || command+=("$repo")
+    command+=(-- omp --resume "$file")
+    [[ -z "$repo" ]] || command+=(--resume-in-cwd)
+    [[ -z "${OMP_PROFILE:-}" ]] || command+=(--profile "$OMP_PROFILE")
+    printf 'omp-session-dsn: %s has no SQL route. ' "$box" >&2
+    if [[ -n "$repo" ]]; then
+        printf 'Save or push the clone at %q before the old box exits. ' "$clone_root" >&2
+    fi
+    for line in "${missing[@]}"; do printf 'Replace the marked field: %s. ' "$line" >&2; done
+    printf 'After it exits, on the host run ' >&2
+    printf '%q ' "${command[@]:0:${#command[@]}-1}" >&2
+    printf '%q\n' "${command[-1]}" >&2
+}
+
+if [[ "${1:-}" == --ensure ]]; then
+    requested="${2:-}"
+    [[ -f "$requested" && -s "$requested" ]] && exit 0
+    # ~/.omp is shared with pre-rollout boxes; they cannot ask the host's systemd.
+    if [[ ! -f "$marker" && ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/omp/session-sql-enabled" ]]; then
+        "$boxed" && exit 0
+        login_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+        [[ -n "$login_home" && "$HOME" -ef "$login_home" ]] || exit 0
+        systemctl --user is-enabled --quiet cloud-sql-proxy-agents-postgres.service 2>/dev/null || exit 0
+    fi
+    if [[ "$requested" == "$f" ]] && ! "$boxed"; then "$0" || :; fi
+    if [[ ! -f "$requested" || ! -s "$requested" ]]; then
+        if "$boxed"; then
+            box_sql_recovery "${@:3}"
+        else
+            echo "omp-session-dsn: this machine uses SQL, but its runtime connection file is missing; run systemctl --user start omp-session-dsn.service on the host" >&2
+        fi
+        exit 3
+    fi
+    exit 0
+fi
 install -d -m 700 "$d" || exit 1
 
 # The account the proxy signs in as, which is whatever Application Default Credentials resolve to
@@ -61,12 +158,18 @@ if [[ $account != *.gserviceaccount.com ]]; then
 fi
 login=${account%.gserviceaccount.com}
 dsn="postgres://${login/@/%40}@127.0.0.1:5432/omp_sessions?sslmode=disable"
+# The host timer also records the opt-in for machines already provisioned before the marker.
+if ! "$boxed" && [[ ! -f "$marker" ]]; then
+    mkdir -p "${marker%/*}" && install -m 600 /dev/null "$marker" || exit 1
+fi
 
 # Unchanged: leave the file alone, so a reader never sees a rename it did not need.
 if [[ -s $f && "$(cat "$f")" == "$dsn" ]]; then
     exit 0
 fi
 umask 077
-printf '%s\n' "$dsn" > "$f.new" || exit 1
-mv -f "$f.new" "$f" || exit 1
+tmp="$(mktemp "$d/dsn.XXXXXXXX")" || exit 1
+trap 'rm -f -- "$tmp"' EXIT
+printf '%s\n' "$dsn" >"$tmp" || exit 1
+mv -f -- "$tmp" "$f" || exit 1
 logger -t omp-session-dsn -- "DSN written to $f for $login"

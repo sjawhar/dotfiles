@@ -1,19 +1,19 @@
 default_account = "personal"
 
-# The accounts of gws/accounts.json, with the same keys. Reads use the account's agent-tier key
-# from secretsd. Where the credential broker holds a write (gmail.modify) or send key, it comes
-# through the broker's client, `agent-secrets`: one Dispatch grant per session from the broker.
-# The client runs after agent-secrets/broker-url.sh, which gives it the broker's URL where the
-# caller's environment has none. The other write and send keys come from secretsd, one YubiKey
-# touch per grant. The broker waits up to 4 minutes for a grant, so the credential timeout is
-# longer than that. The wren account is Wren's own mailbox: its write and send keys are agent tier
-# too, so none of its calls needs an approval.
+# The accounts of gws/accounts.json, with the same keys. The personal and theorem accounts get
+# every key through the broker's client, `agent-secrets`: their reads at the agent tier, given at
+# once to Sami's own sessions, and their writes (gmail.modify) and sends with one Dispatch grant
+# per session from the broker. The client runs after agent-secrets/broker-url.sh, which gives it
+# the broker's URL where the caller's environment has none. A write or send waits up to 4 minutes
+# for its grant (`--wait 4m`; a read waits for none), so the credential timeout is longer than that.
+# The wren account is Wren's own mailbox: its read, write and send keys are agent tier in secretsd,
+# so none of its calls needs an approval.
 credential_timeout_secs = 300
 scrub_env = ["SECRETSD_SESSION_TOKEN_FILE"]
 scrub_env_patterns = ["GWS_*_OAUTH"]
 
 [accounts.personal]
-read_credential_cmd  = ["secrets", "GWS_PERSONAL_READ_OAUTH", "--", "mailbox", "__mint", "--env", "GWS_PERSONAL_READ_OAUTH"]
+read_credential_cmd  = ["sh", "-c", '. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh" && exec agent-secrets "$@"', "agent-secrets", "GWS_PERSONAL_READ_OAUTH", "--reason", "mailbox personal read", "--", "mailbox", "__mint", "--env", "GWS_PERSONAL_READ_OAUTH"]
 write_credential_cmd = ["sh", "-c", '. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh" && exec agent-secrets "$@"', "agent-secrets", "GWS_PERSONAL_MODIFY_OAUTH", "--reason", "mailbox personal write", "--wait", "4m", "--", "mailbox", "__mint", "--env", "GWS_PERSONAL_MODIFY_OAUTH"]
 write_label          = "broker grant on Dispatch"
 send_credential_cmd  = ["sh", "-c", '. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh" && exec agent-secrets "$@"', "agent-secrets", "GWS_PERSONAL_SEND_OAUTH", "--reason", "mailbox personal send", "--wait", "4m", "--", "mailbox", "__mint", "--env", "GWS_PERSONAL_SEND_OAUTH"]

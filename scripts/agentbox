@@ -42,6 +42,9 @@
 #                                       ask each host session over Envoy to run
 #                                       `agentbox move --self` when safe; --now relaunches
 #                                       its pane at once
+#   agentbox relaunch <session-id> | --all [--dry-run]
+#                                       relaunch host tmux omp through the SQL-enabled
+#                                       launcher when idle; dry-run only lists eligibility
 #   agentbox adopt <box>                put a running box under a launcher of this version, in
 #                                       its own pane, stopping nothing in it (the launcher a box
 #                                       started with stays its launcher otherwise)
@@ -126,6 +129,13 @@ if [[ -z "${DOTFILES_DIR:-}" ]]; then
     DOTFILES_DIR="${DOTFILES_DIR%/scripts/*}"
 fi
 export DOTFILES_DIR
+
+# The host relaunch CLI needs none of the box setup below, which creates scratch.
+# Keep the internal pane respawn entry on the normal dispatcher.
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == relaunch && "${2:-}" != --host-respawn ]]; then
+    shift
+    exec /usr/bin/python3 -B "$DOTFILES_DIR/scripts/agentbox-relaunch.py" "$@"
+fi
 SRC="${AGENTBOX_SRC:-$HOME/src}"
 # `agentbox new --no-host-writes`: the box gets no writable host path at all except the ones
 # its caller names with --dir. For a harness that runs untrusted or replayed sessions with
@@ -415,6 +425,13 @@ IMDS_PORT="${AGENTBOX_IMDS_PORT:-8169}"
 # session too.
 ENVOY_PORT="${AGENTBOX_ENVOY_PORT:-9020}"
 UID_="$(id -u)"
+session_runtime="${XDG_RUNTIME_DIR:-}"
+if [[ -z "$session_runtime" ]]; then
+    login_home="$(getent passwd "$UID_" 2>/dev/null | cut -d: -f6 || true)"
+    if [[ -n "$login_home" && "$HOME" -ef "$login_home" ]]; then session_runtime="/run/user/$UID_"; fi
+fi
+SESSION_SQL_DIR="${session_runtime:+$session_runtime/omp-session-sql}"
+SESSION_SQL_DSN="${SESSION_SQL_DIR:+$SESSION_SQL_DIR/dsn}"
 # AGENTBOX_RUN_BASE: the tests' own tree, and it reaches a detached child that runs this script
 # again (the collector, `agentbox collect`, which `agentbox new` starts), which a shell variable
 # would not.
@@ -2297,11 +2314,12 @@ ensure_forward_channels() {
 # 2026-11-02 every route to it from a box failed and two lanes waited on it - the box's own
 # loopback, the box network's gateway, docker0's 172.17.0.1, and the tailnet (`tailscale serve`'s
 # :8449 listener is bound to the tailscale0 device, so a packet from a box bridge never reaches
-# it). The database proxy on 5432 (omp/cloud-sql-proxy-agents-postgres.service) is not relayed:
-# agentbox has no route to omp's session database, and a box resumes a session only from its
-# transcript file (Sami, dispatch://INFRA-1720/ask/16322992). AGENTBOX_LOOPBACK_PORTS
-# (space-separated ports) replaces the list.
+# it). AGENTBOX_LOOPBACK_PORTS (space-separated ports) replaces the optional list. The session
+# store, when configured, also needs the host's loopback Cloud SQL Auth Proxy on port 5432.
 read -r -a LOOPBACK_SERVICE_PORTS <<<"${AGENTBOX_LOOPBACK_PORTS-5005}"
+if [[ -s "$SESSION_SQL_DSN" && " ${LOOPBACK_SERVICE_PORTS[*]} " != *" 5432 "* ]]; then
+    LOOPBACK_SERVICE_PORTS+=(5432)
+fi
 LOOPBACK_SERVICES=()
 loopback_services() {
     LOOPBACK_SERVICES=()
@@ -2677,8 +2695,6 @@ mount_args() {
     a+=(-v "/run/user/$UID_/envoy:/run/user/$UID_/envoy")
     # The verified-grader stream's gateway key is shared writable. A named --dir already supplies
     # the same destination, so avoid a duplicate bind. A directory shows an atomic refresh.
-    # Nothing of omp's session database is bound: no connection file, no proxy, no store setting,
-    # so a box resumes a session only from its transcript file (dispatch://INFRA-1720/ask/16322992).
     # /run/user/<uid>/ossv-box was here until 2026-11-04 and is not any more: the gateway providers
     # mint this machine's identity token per call through the metadata relay a box already has
     # (scripts/gateway-token), so there is no gateway credential file for a box to read
@@ -2687,6 +2703,10 @@ mount_args() {
     mkdir -p -m 700 "/run/user/$UID_/verified-grader"
     box_dir_named "/run/user/$UID_/verified-grader" \
         || a+=(-v "/run/user/$UID_/verified-grader:/run/user/$UID_/verified-grader")
+    if [[ -s "$SESSION_SQL_DSN" ]]; then
+        # A directory bind carries atomic DSN refreshes; the box cannot change the host's DSN.
+        a+=(-v "$SESSION_SQL_DIR:/run/user/$UID_/omp-session-sql:ro")
+    fi
     # The shared ssh identity bin/ossv-vm uses to reach the gateway VM, where the host has it:
     # without it `ossv-vm` in a box cannot reach that VM at all (agentvm, 2026-11-03). A box is
     # for segregation, not for keeping a session from what its host gives it (Sami,
@@ -2735,8 +2755,9 @@ box_broker_route() {
 }
 
 session_env() {
-    local box="$1" e=()
+    local box="$1" resume="${2:-}" e=()
     e+=(-e "XDG_RUNTIME_DIR=/run/user/$UID_")
+    e+=(-e "AGENTBOX_BOXES=$BOXES")
     e+=(-e "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$UID_/bus/bus")
     # What this box was given with --dir, so a session inside it can move again into a new box
     # holding these plus whatever else it has since found it needs (move_self_in_box). The
@@ -2757,10 +2778,9 @@ session_env() {
     # this variable, and only a box made after the change, so a host shell and a box started
     # before it behave exactly as before.
     e+=(-e "AGENTBOX_TMUX_GUARD_SOCK=/run/user/$UID_/tmux/tmux-$BOX_UID/default")
-    # DOTFILES_DIR is this checkout, bound at its own path (mount_args). The image's omp launcher
-    # sets it to the image's copy, /opt/sami/dotfiles, for the box's omp and what that omp starts, so
-    # shims/omp in a box takes the checkout it is in instead: the box shares the machine's ~/.omp,
-    # and the paths a launch writes there must be ones the machine has.
+    # The installed checkout is bound at its own path (mount_args). If the image
+    # supplies a different DOTFILES_DIR for omp, its shim uses its own checkout.
+    # The shim allows only the live bind to write the shared ~/.omp configuration.
     e+=(-e "HOME=$HOME" -e USER=ubuntu -e "TERM=${TERM:-xterm-256color}" -e "DOTFILES_DIR=$DOTFILES_DIR")
     local cache="$BOX_CACHE_ROOT/$box"
     e+=(-e "AGENTBOX_CACHE=$cache" -e "XDG_CACHE_HOME=$cache")
@@ -2791,7 +2811,7 @@ session_env() {
     # ~/.codegraph is its own, so no `codegraph telemetry off` on the host reaches it. The
     # launcher's own value wins.
     e+=(-e "CODEGRAPH_TELEMETRY=${CODEGRAPH_TELEMETRY:-0}")
-    # The box session's omp context (omp/scopes.yml): theorem, as scripts/agent-session exports it
+    # The box session's omp context: theorem, as scripts/agent-session exports it
     # for each omp a host session starts, so a box loads no MCP server or skill scoped to Sami's
     # personal context. Without it the box reads its machine's ~/.config/omp/context, which it mounts
     # (agentbox/mounts), and oryx's says `personal`.
@@ -2817,6 +2837,12 @@ session_env() {
             comm -13 <(printf "%s\n" "$before") <(compgen -e | sort) | while read -r n; do
                 printf "%s=%s\n" "$n" "${!n}"
             done' _ "$session_env_file")
+    fi
+    if [[ -s "$SESSION_SQL_DSN" ]]; then
+        e+=(-e OMP_SESSION_STORAGE=sql -e "OMP_SESSION_SQL_DSN_FILE=/run/user/$UID_/omp-session-sql/dsn" \
+            -e OMP_SESSION_SQL_CREATE_TABLE=0 -e OMP_SESSION_EXCLUSIVE=1)
+    elif [[ -n "$resume" ]]; then
+        e+=(-e OMP_SESSION_EXCLUSIVE=1)
     fi
     # The team memory graph's server, which `ctx` (mise.toml) sends every command to, as host
     # shells get it from .bashrc. A box reaches the tailnet through the host, so the server names
@@ -3981,9 +4007,45 @@ box_record_launcher() {
     return 0
 }
 
+# Run the same selection check as the session launcher, but in the host namespace.
+prepare_box_session() (
+    local dir="$1" spec key overrides=()
+    shift
+    while [[ "${1:-}" == -e ]]; do
+        spec="$2"
+        key="${spec%%=*}"
+        case "$key" in
+            OMP_PROFILE|PI_PROFILE|PI_CONFIG_DIR|PI_CODING_AGENT_DIR|PI_CODING_AGENT_SESSION_DIR|OMP_CONFIG_ROOT|PI_CONFIG_FILES)
+                if [[ "$spec" == *=* ]]; then overrides+=("$spec")
+                elif [[ -v "$key" ]]; then overrides+=("$key=${!key}")
+                fi ;;
+        esac
+        shift 2
+    done
+    unset PI_CODING_AGENT_SESSION_DIR PI_CODING_AGENT_DIR OMP_CONFIG_ROOT PI_CONFIG_DIR PI_CONFIG_FILES PI_PROFILE
+    cd -- "$dir" || exit
+    env AGENT_SESSION_PREPARE_ONLY=1 "${overrides[@]}" "$DOTFILES_DIR/scripts/agent-session" "$@"
+)
+
+print_box_session_retry() {
+    local key retry_env=()
+    # Include configuration selectors read by host preparation, including its inherited -e names.
+    # Do not print arbitrary environment values: a box's -e NAME can refer to a credential.
+    for key in HOME DOTFILES_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR \
+        TMPDIR TEMP TMP OMP_CONTEXT OMP_PROFILE PI_PROFILE OMP_IN_DEFAULT_PROFILE OMP_CONFIG_ROOT PI_CONFIG_DIR \
+        PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR PI_CONFIG_FILES; do
+        [[ ! -v "$key" ]] || retry_env+=("$key=${!key}")
+    done
+    printf 'cd -- %q &&' "$PWD" >&2
+    if (( ${#retry_env[@]} )); then printf ' %q' env "${retry_env[@]}" >&2; fi
+    printf ' %q' agentbox "$@" >&2
+    printf '\n' >&2
+}
+
 cmd_new() {
     local usage="usage: agentbox new [-e NAME[=VALUE]]… [--memory SIZE] [--cpus N] [--pids N] [--disk SIZE] [--dir PATH]… [--no-host-writes] [--drop-gone-dirs] [<repo>…] -- <cmd> [args…]"
     local user_env=() box_repos=() repo a drop_gone=false dirs_seen=0
+    local launch_argv=("$@") prepare_rc
     # --drop-gone-dirs: this launch RESUMES a session (move_pane_command, tmux-resurrect-omp),
     # so its --dir paths were right when they were recorded, and
     # the session is already hung up: a refusal here leaves its pane a shell until a person runs
@@ -4107,15 +4169,30 @@ cmd_new() {
     # own agent-session sees only the box's processes. On 2026-11-03 tmux-resurrect-omp started
     # 15 live boxed sessions a second time, each in a new box (scripts/omp-session-live; it waits
     # up to 60 s for an omp a hang-up is ending, as after a move's respawn).
-    local resume_sid=""
+    local resume_sid="" is_resume=""
+    if [[ ! -s "$SESSION_SQL_DSN" && -x "$DOTFILES_DIR/scripts/omp-session-dsn" ]]; then
+        "$DOTFILES_DIR/scripts/omp-session-dsn" --ensure "$SESSION_SQL_DSN" || return "$?"
+        if [[ -s "$SESSION_SQL_DSN" && " ${LOOPBACK_SERVICE_PORTS[*]} " != *" 5432 "* ]]; then
+            LOOPBACK_SERVICE_PORTS+=(5432)
+        fi
+    fi
     if [[ "$1" == omp ]]; then
-        local a prev="" resume_target="" live
+        local a prev="" resume_target="" continue_target="" live
         for a in "$@"; do
             [[ "$a" == -- ]] && break
-            case "$prev" in --resume|-r|--session) resume_target="$a" ;; esac
-            case "$a" in --resume=*|--session=*) resume_target="${a#*=}" ;; esac
+            case "$prev" in
+                --resume|-r|--session|--restore|--session-id)
+                    [[ "$a" == -* ]] || resume_target="$a" ;;
+                --continue|-c)
+                    if [[ "${a,,}" =~ $BOX_SID_RE ]]; then continue_target="${a,,}"; fi ;;
+            esac
+            case "$a" in
+                --resume=*|-r=*|--session=*|--restore=*|--session-id=*) resume_target="${a#*=}"; is_resume=1 ;;
+                --resume|-r|--session|--restore|--continue|-c|--session-id) is_resume=1 ;;
+            esac
             prev="$a"
         done
+        resume_target="${resume_target:-$continue_target}"
         # The session this box resumes, for its record and for its enrollment (BOX_RESUME_SID).
         if [[ -n "$resume_target" ]]; then
             resume_sid="$(basename "$resume_target")"
@@ -4124,10 +4201,15 @@ cmd_new() {
             [[ "$resume_sid" =~ $BOX_SID_RE ]] || resume_sid=""
         fi
         BOX_RESUME_SID="$resume_sid"
-        if [[ -n "$resume_target" ]] \
-            && live="$("$DOTFILES_DIR/scripts/omp-session-live" --wait "${AGENT_SESSION_LIVE_WAIT:-60}" "$resume_target")"; then
-            # shellcheck disable=SC2001 # sed formats every line of the session listing, not just one match.
-            die "session $resume_target is running already on this machine ($(sed 's/\t/: /' <<<"$live" | paste -sd ';')); one session must not run twice, so no box is started for it. If that omp is stuck, end it by its pid first."
+        if [[ -n "$resume_target" ]]; then
+            local live_rc=0
+            live="$("$DOTFILES_DIR/scripts/omp-session-live" --wait "${AGENT_SESSION_LIVE_WAIT:-60}" "${resume_sid:-$resume_target}")" || live_rc=$?
+            if (( live_rc == 0 )); then
+                # shellcheck disable=SC2001 # sed formats every line of the session listing, not just one match.
+                die "session $resume_target is running already on this machine ($(sed 's/\t/: /' <<<"$live" | paste -sd ';')); one session must not run twice, so no box is started for it."
+            elif (( live_rc != 1 )); then
+                die "could not check whether session $resume_target is running; no box was started"
+            fi
         fi
     fi
     for repo in "${box_repos[@]}"; do
@@ -4207,6 +4289,19 @@ cmd_new() {
     (( failed )) && exit 1
     (( interrupted )) && exit 130
 
+    # Where the box works: its first clone, as always, or - for a box given directories instead
+    # of repositories - the first of those.
+    local workdir="${BOX_DIRS[0]:-}"
+    if (( ${#box_repos[@]} )); then workdir="$BOXES/$box/${box_repos[0]}"; fi
+    # Re-boxes also start here, after the old writer has exited.
+    if [[ "$1" == omp && -s "$SESSION_SQL_DSN" ]]; then
+        prepare_box_session "$workdir" "${user_env[@]}" "$@" || {
+            prepare_rc=$?
+            printf 'agentbox: session was not started. Retry with:\n' >&2
+            print_box_session_retry new "${launch_argv[@]}"
+            exit "$prepare_rc"
+        }
+    fi
     local mounts=() env=()
     # Not `mapfile < <(mount_args …)`: a refusal inside a process substitution does not stop the
     # launch, and the box then started with no mount at all (measured 2026-11-02 on a host with
@@ -4220,16 +4315,12 @@ cmd_new() {
     # write into the key dir is (put_keyfile), and a failure ends the launch.
     if (( use_broker )); then put_keyfile "$box" enrollment.pending ""; fi
     local env_out
-    env_out="$(session_env "$box")" || exit 1
+    env_out="$(session_env "$box" "$is_resume")" || exit 1
     mapfile -t env <<<"$env_out"
     # omp runs under the in-box runner so `restart` can relaunch it in the same
     # container (scripts/agentbox-run.ts); any other command runs bare.
     local cmd=("$@")
     if [[ "$1" == omp ]]; then cmd=(bun "$DOTFILES_DIR/scripts/agentbox-run.ts" "$@"); fi
-    # Where the box works: its first clone, as always, or - for a box given directories instead
-    # of repositories - the first of those.
-    local workdir="${BOX_DIRS[0]:-}"
-    if (( ${#box_repos[@]} )); then workdir="$BOXES/$box/${box_repos[0]}"; fi
     local tty=(-i)
     [[ -t 0 && -t 1 ]] && tty=(-it)
     # This machine's tailnet names, pointed at the gateway its serve relays listen on
@@ -4452,10 +4543,36 @@ restart_in_box() {
     return 0
 }
 
+box_has_session_store() {
+    local env
+    env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$1")" || return 2
+    [[ $'\n'"$env"$'\n' == *$'\nOMP_SESSION_STORAGE=sql\n'* ]]
+}
+
 # restart_box BOX NOW: one box from the host, saying what happened. Status 0 when it restarted (or
 # its session was told to), 1 with the reason on stderr when it did not.
 restart_box() {
-    local box="$1" now="$2" run_user answers request line old_pid end log last
+    local box="$1" now="$2" run_user answers request line old_pid end log last route=0
+    if [[ -s "$SESSION_SQL_DSN" ]]; then box_has_session_store "$box" || route=$?; fi
+    if (( route == 2 )); then
+        echo "agentbox: could not determine the SQL route for $box; nothing was restarted" >&2
+        return 1
+    fi
+    if (( route == 1 )); then
+        if [[ "$now" == true ]]; then
+            echo "agentbox: $box needs a new box to mount the SQL route; use agentbox restart $box without --now to request this at a safe point" >&2
+            return 1
+        fi
+        if ! box_session_read "$box"; then
+            echo "agentbox: $box has no session report; run agentbox move --self inside it at a safe point to get the SQL route" >&2
+            return 1
+        fi
+        # Docker cannot add the mount or loopback relay to an existing container.
+        # shellcheck disable=SC2016 # Backticks belong to the session's instructions.
+        envoy_send_text "$BOX_SESSION_SID" 'This box predates the SQL session route. At a safe point, run `agentbox move --self` to relaunch this conversation in a new box with the same session ID.' >/dev/null || return 1
+        echo "agentbox: $box notified to re-box at a safe point for the SQL route"
+        return 0
+    fi
     if [[ -z "$(box_runner_pid "$box")" ]]; then
         echo "agentbox: $box does not run omp under the runner (scripts/agentbox-run.ts), so nothing can restart it in place; quit its session and resume it with \`omp --resume\`" >&2
         return 1
@@ -4466,6 +4583,21 @@ restart_box() {
     if [[ -z "$(box_file_lines "$run_user/agentbox-runner")" ]]; then
         echo "agentbox: $box runs a runner older than this change (dispatch://INFRA-1720), which cannot say whether it restarted, so no signal was sent; its session moves to a new box, which restarts in place, with \`agentbox move --self\` run in its own bash tool" >&2
         return 1
+    fi
+    if [[ -s "$SESSION_SQL_DSN" ]]; then
+        if ! box_session_read "$box" || [[ -z "$BOX_SESSION_FILE" ]]; then
+            echo "agentbox: $box has not reported its transcript; nothing was restarted" >&2
+            return 1
+        fi
+        prepare_box_session "$PWD" omp --session-dir "${BOX_SESSION_FILE%/*}" || {
+            local prepare_rc=$?
+            local retry=(restart)
+            [[ "$now" != true ]] || retry+=(--now)
+            retry+=("$box")
+            printf 'agentbox: session was not restarted. Retry with:\n' >&2
+            print_box_session_retry "${retry[@]}"
+            return "$prepare_rc"
+        }
     fi
     if [[ "$now" == true ]]; then
         answers="$run_user/agentbox-restart"
@@ -4504,10 +4636,22 @@ restart_box() {
         echo "agentbox: $box: its session is not known: no session file at $run_user/agentbox-session, so no session can be told to restart. omp writes it at its start; retry, or use --now" >&2
         return 1
     fi
-    # The path the box's runner would resume, tested in the box, where a --no-host-writes box's
-    # transcripts live at the same path as nowhere on the host.
-    if [[ -z "$BOX_SESSION_FILE" ]] || ! docker exec --user ubuntu "$box" test -f "$BOX_SESSION_FILE" 2>/dev/null; then
-        echo "agentbox: $box: the transcript of session $BOX_SESSION_SID, ${BOX_SESSION_FILE:-(none recorded)}, is not a regular file in the box, so a restart could not resume it; nothing was sent" >&2
+    # Test in the box's store and namespace: a SQL row need not have a file, and a
+    # --no-host-writes box's local transcript may be private to the box.
+    local resume_why=""
+    # shellcheck disable=SC2016 # Variables other than positional arguments come from the box.
+    if [[ -z "$BOX_SESSION_FILE" ]] || ! resume_why="$(docker exec --user ubuntu "$box" bash -c '
+        if [[ "${OMP_SESSION_STORAGE:-}" == sql ]]; then
+            /usr/bin/python3 "$DOTFILES_DIR/scripts/omp-session-adopt.py" stored -- "$1" || {
+                echo "no readable row in omp_sessions"
+                exit 1
+            }
+        elif [[ ! -f "$1" ]]; then
+            echo "not a regular file in the box"
+            exit 1
+        fi
+    ' _ "$BOX_SESSION_FILE" 2>&1)"; then
+        echo "agentbox: $box: cannot resume session $BOX_SESSION_SID at ${BOX_SESSION_FILE:-(none recorded)}: ${resume_why:-no transcript available}; nothing was sent" >&2
         return 1
     fi
     if ! envoy_send_text "$BOX_SESSION_SID" "$RESTART_NOTICE" >/dev/null; then
@@ -5657,9 +5801,8 @@ move_env_pane() {
 # agent and config directories, the session directory, and the XDG roots omp puts its data and
 # state under. A moved session's box gets each one the omp had, through `-e`, since the caller's
 # environment never reaches a box: METARQ (01a170d9, 2026-11-02) ran with OMP_PROFILE=pbc and its
-# box's omp started without it. omp's session-store setting and its database connection file are
-# not among them: agentbox gives a box no session-store setting, so a box resumes a session only
-# from its transcript file (dispatch://INFRA-1720/ask/16322992).
+# box's omp started without it. The destination launcher sets the store and its own DSN; the
+# source machine's runtime path and credentials do not travel.
 MOVE_SESSION_ENV=(OMP_PROFILE PI_PROFILE PI_CONFIG_DIR PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR
     XDG_DATA_HOME XDG_STATE_HOME XDG_CONFIG_HOME)
 
@@ -5703,10 +5846,25 @@ move_agent_dir() {
 # `sessions` directory; its own `--resume` argument when that is such a file; the one file of that
 # name under the agent directory its environment selects. Nothing, when none of them answers, and
 # nothing when the one chosen is not a regular file (a dangling symlink, a directory, a path with
-# no file), because a relaunch of a path that is gone ends the box, and the end of a box deletes
-# everything in it (dispatch://INFRA-1720). There is no route through omp's session database: a
-# transcript the database's import sweep took is a session no move can resume.
+# no file), because a relaunch of a path that is gone ends the box. For an omp using SQL,
+# look up its id in that store, never using a stale local copy as evidence it can resume.
 move_transcript_take() { [[ -f "$1" ]] && printf '%s\n' "$1"; }
+
+move_uses_sql() {
+    local kv
+    [[ -r "$PROC/$1/environ" ]] || return 1
+    while IFS= read -r -d '' kv; do
+        [[ "$kv" != OMP_SESSION_STORAGE=sql ]] || return 0
+    done <"$PROC/$1/environ"
+    return 1
+}
+
+move_sql_transcript() {
+    OMP_SESSION_SQL_DSN_FILE="$SESSION_SQL_DSN" \
+        /usr/bin/python3 "$DOTFILES_DIR/scripts/omp-session-adopt.py" "$@"
+}
+
+MOVE_CROSS_HOST_SQL_REFUSAL="agentbox move --to cannot move a SQL-backed session; nothing was hung up. Use theorem-session launch --move store:<session-id> to resume it in a pod from omp_sessions under the same session ID."
 # Set by a command that asks about many sessions (move_to_index_transcripts): a directory holding
 # one walk of each agent directory, which move_transcript then reads instead of walking again.
 MOVE_DEEP_INDEX_DIR=""
@@ -5774,6 +5932,10 @@ move_exit() {
 move_transcript() {
     local pid="$1" sid="$2" fd link arg found=() dir
     [[ -n "$sid" ]] || return 1
+    if move_uses_sql "$pid"; then
+        move_sql_transcript stored-id -- "$sid"
+        return
+    fi
     # One `find` over the descriptors, not a `readlink` fork per descriptor: a lead's omp holds
     # thousands, and at load 500 the forks made a group's plan run for half an hour (2026-11-02).
     # Any path, not only one under a `sessions/` directory: an archived transcript is open at its
@@ -5835,6 +5997,14 @@ move_resume_check() {
     local pid="$1" sid="$2" path real a prev="" d
     shift 2
     MOVE_RESUME="" MOVE_RESUME_WHY=""
+    if move_uses_sql "$pid"; then
+        if [[ -s "$SESSION_SQL_DSN" ]] && path="$(move_sql_transcript stored-id -- "$sid")"; then
+            MOVE_RESUME="$path"
+            return 0
+        fi
+        MOVE_RESUME_WHY="no unique readable SQL transcript for session $sid; check the host's session database route"
+        return 1
+    fi
     if ! path="$(move_transcript "$pid" "$sid")"; then
         MOVE_RESUME_WHY="no transcript of session $sid can be read (no open file, no --resume path, no single *_${sid}.jsonl under $(move_agent_dir "$pid")/sessions, or the one found is not a regular file), so the box could not resume it"
         return 1
@@ -6404,21 +6574,37 @@ move_one_omp() {
 
 move_respawn() {
     local sid="$1" pane="$2" cwd="$3" inner="$4" what="$5" attempt=0 err run two
+    local expected_pane_pid="${6:-}" completed="agentbox new $what"
+    local expected_chain="${7:-}"
     # An interactive bash, as scripts/agent-new starts a pane: the box launcher needs the
     # session environment .bashrc sets up (shims first on PATH). The shell that stays behind is
     # what makes a box that ends leave a usable pane instead of a dead one.
     run="$inner; echo; echo 'agentbox: the box has exited; this pane is a shell again'; exec bash -i"
+    if [[ -n "$expected_pane_pid" ]]; then
+        run="$inner; exec bash -i"
+        completed="$what"
+    fi
     while (( attempt < MOVE_RESPAWN_TRIES )); do
         attempt=$((attempt + 1))
         local run_file
-        run_file="$(move_pane_script "$sid" "$run")" || run_file=""
+        run_file=""
+        if [[ -n "$expected_pane_pid" ]]; then
+            if [[ "$("$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" display-message -p -t "$pane" '#{pane_id}:#{pane_pid}' 2>/dev/null)" != "$pane:$expected_pane_pid" ]] ||
+                ! /usr/bin/python3 "$DOTFILES_DIR/scripts/agentbox-relaunch.py" --check-vacated "$expected_chain"; then
+                echo "agentbox: pane $pane changed after omp exited; not respawned" >&2
+                return 2
+            fi
+        else
+            run_file="$(move_pane_script "$sid" "$run")" || run_file=""
+        fi
         if err="$(if [[ -n "$run_file" ]]; then
                 "$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" respawn-pane -k -t "$pane" -c "$cwd" bash -i "$run_file" 2>&1
             else
                 "$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" respawn-pane -k -t "$pane" -c "$cwd" bash -i -c "$run" 2>&1
             fi)"; then
-            echo "$(date -u +%FT%TZ) move $sid: pane $pane respawned into agentbox new $what"
-            if ! two="$(move_one_omp "$sid")"; then
+            echo "$(date -u +%FT%TZ) move $sid: pane $pane respawned into $completed"
+            # The host launcher checks for a live writer before opening the session.
+            if [[ -z "$expected_pane_pid" ]] && ! two="$(move_one_omp "$sid")"; then
                 echo "$(date -u +%FT%TZ) move $sid: TWO omp processes hold this session after the respawn: $(tr '\n' ' ' <<<"$two"); end the older one by its pid" >&2
                 return 3
             fi
@@ -6433,6 +6619,8 @@ move_respawn() {
         esac
         if (( attempt < MOVE_RESPAWN_TRIES )); then sleep "$MOVE_RESPAWN_WAIT"; fi
     done
+    # Never type into a host pane: after teardown it may no longer be our shell.
+    [[ -z "$expected_pane_pid" ]] || return 1
     if [[ -n "$("$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)" ]] \
         && "$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" send-keys -t "$pane" "$inner" Enter 2>/dev/null; then
         echo "$(date -u +%FT%TZ) move $sid: pane $pane would not respawn; the launcher was typed into the shell it still runs"
@@ -6678,6 +6866,21 @@ move_target_tmux() {
     return 0
 }
 
+cmd_relaunch() {
+    [[ "${1:-}" == --host-respawn ]] || die "invalid relaunch operation"
+    shift
+    (( $# == 9 )) || die "host relaunch received an invalid pane description"
+    local sid="$1" socket="$2" server_pid="$3" pane="$4" pane_pid="$5" cwd="$6" context="$7" transcript="$8" inner
+    MOVE_TMUX=(-S "$socket")
+    move_tmux_bin "$server_pid"
+    # The launcher also makes its own exclusive-session check. Leave the pane
+    # at a shell if the former writer is still live or the check cannot answer.
+    # shellcheck disable=SC2016 # Expand HOME and the guard's status in the new pane.
+    printf -v inner '"$HOME/.dotfiles/scripts/omp-session-live" --wait 60 %q >/dev/null; case $? in 1) OMP_CONTEXT=%q "$HOME/.dotfiles/shims/omp" --restore %q;; *) echo "agentbox: cannot verify the previous omp is gone" >&2;; esac' \
+        "$sid" "$context" "$transcript"
+    move_respawn "$sid" "$pane" "$cwd" "$inner" "the host omp launcher" "$pane_pid" "$9"
+}
+
 # move_relaunch PID SID PANE CWD RESUME SPEC… [-- FLAG…]
 move_relaunch() {
     local pid="$1" sid="$2" pane="$3" cwd="$4" resume="$5" waited=0 inner omp_line
@@ -6880,11 +7083,13 @@ move_self_in_box() {
     [[ -n "$pane" ]] || die "this box has no TMUX_PANE, so it cannot respawn its own pane; run the line above from a host session"
     if [[ -n "${own:-}" ]]; then move_orphans_gate "$own" "$$" "$dry" || die "nothing was hung up: $MOVE_ORPHANS_WHY"; fi
     if [[ "$dry" == true ]]; then return 0; fi
-    # The chosen transcript must be a regular file before the pane respawns, since a /move not yet
-    # written down or a rename leaves the session's own word for its file pointing at nothing, and
-    # resuming a path that is gone ends the new box (dispatch://INFRA-1720). After the dry run,
-    # which stops nothing and only prints the plan.
-    [[ -f "$resume" ]] || die "the transcript of session $sid, $resume, is not a regular file, so a new box could not resume it; nothing was hung up"
+    # Check the store before respawning: the box ends if the next omp cannot resume.
+    if [[ "${OMP_SESSION_STORAGE:-}" == sql ]]; then
+        move_sql_transcript stored -- "$resume" \
+            || die "no readable SQL transcript for session $sid at $resume; nothing was hung up"
+    else
+        [[ -f "$resume" ]] || die "the transcript of session $sid, $resume, is not a regular file, so a new box could not resume it; nothing was hung up"
+    fi
     # MOVE_SPEC_KEEP_GONE: the paths are the HOST's, and a box sees only what it was given. A
     # re-box exists to ADD a path, so testing existence in the box's own namespace dropped
     # exactly the new one ("a box may not be given it": LINUX-1301 and
@@ -9453,6 +9658,7 @@ move_to_member() {
     local sid="$1" target="$2" class pid _sid pane at cwd detail dirs=() reroot=false hc
     IFS="$SEP" read -r class pid _sid pane at cwd detail <<<"${MT_ROW[$sid]}"
     [[ "$class" == host ]] || { echo "session $sid is $class ($detail), which only a person can move" >&2; return 1; }
+    if move_uses_sql "$pid"; then echo "$MOVE_CROSS_HOST_SQL_REFUSAL" >&2; return 1; fi
     [[ -n "$pane" ]] || { echo "session $sid has no tmux pane" >&2; return 1; }
     mapfile -t dirs <<<"${MT_DIRS[$sid]}"
     [[ -n "${dirs[0]:-}" ]] || { echo "session $sid: $(move_dirs_why "$cwd" "$pid" "$sid" 2>&1 >/dev/null || true)" >&2; return 1; }
@@ -9753,6 +9959,7 @@ move_to_box_only_paths() {
 move_to_in_box() {
     local target="$1" dry="$2" sid cwd pane own resume="" spec=() dirs=() d copy=""
     shift 2
+    [[ "${OMP_SESSION_STORAGE:-}" != sql ]] || die "$MOVE_CROSS_HOST_SQL_REFUSAL"
     if ! $MOVE_ONLY_DIRS; then
         [[ -n "${AGENTBOX_DIRS:-}" ]] && IFS=: read -r -a dirs <<<"$AGENTBOX_DIRS"
     fi
@@ -9766,6 +9973,7 @@ move_to_in_box() {
     cwd="$PWD"
     local flags=()
     if own="$(move_own_omp)"; then
+        ! move_uses_sql "$own" || die "$MOVE_CROSS_HOST_SQL_REFUSAL"
         resume="$(move_transcript "$own" "$sid" || true)"
         mapfile -t spec < <(move_session_env "$own")
         move_omp_flags "$own" || die "session $sid cannot be moved: $MOVE_OMP_FLAGS_WHY; nothing was hung up"
@@ -10287,6 +10495,37 @@ move_to_run() {
         move_refused "$MOVE_TO_WHY" "${sids[@]}"
         return 2
     fi
+    # The job can wait across a relaunch, including the first resume of a file-backed
+    # session in SQL. Validate the whole group before copying or hanging up any member.
+    validate_go_members() {
+        local i live_pid box_env switched
+        for ((i = 0; i < n; i++)); do
+            switched=false
+            if [[ -n "${boxes[i]}" ]]; then
+                box_env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${boxes[i]}" 2>/dev/null || true)"
+                if grep -qxF OMP_SESSION_STORAGE=sql <<<"$box_env"; then switched=true; fi
+            else
+                live_pid="$("$DOTFILES_DIR/scripts/omp-session-live" "${sids[i]}" 2>/dev/null | cut -f1 | head -1 || true)"
+                if [[ -n "$live_pid" && "$live_pid" != "${pids[i]}" ]]; then
+                    say "${sids[i]}: the job named pid ${pids[i]}, which is not its omp; its live omp is $live_pid"
+                    pids[i]="$live_pid"
+                fi
+                if move_uses_sql "${pids[i]}"; then switched=true; fi
+                if [[ -z "$live_pid" && "$(cat "$PROC/${pids[i]}/comm" 2>/dev/null || true)" != omp ]]; then
+                    reason="failed: ${sids[i]} has no live omp here (the job named pid ${pids[i]}); nothing was hung up"
+                    say "$reason"
+                    log_all "$reason" "${all[@]}"
+                    return 1
+                fi
+            fi
+            if "$switched"; then
+                say "${sids[i]}: $MOVE_CROSS_HOST_SQL_REFUSAL"
+                move_refused "$MOVE_CROSS_HOST_SQL_REFUSAL" "${sids[@]}"
+                return 2
+            fi
+        done
+    }
+    validate_go_members || return "$?"
     # A path the session removed while the move held for its `--go` is dropped here, not after the
     # hang-up: the librarian removed its worktree ~/src/legion-turnfix during the hold, and the
     # native push then failed AFTER the hang-up and rolled the group back (17:27:06Z, 2026-11-03).
@@ -10298,6 +10537,7 @@ move_to_run() {
         move_refused "$MOVE_TO_WHY" "${sids[@]}"
         return 2
     fi
+    validate_go_members || return "$?"
     MOVE_TO_STATE="hanging up ${sids[*]}"
     MOVE_TO_COMMITTED=1
     # 1. The hang-up, of every member, before anything is copied.
@@ -10310,22 +10550,6 @@ move_to_run() {
             while (( waited < MOVE_TO_HANGUP_WAIT )) && docker inspect "${boxes[i]}" >/dev/null 2>&1; do sleep 1; waited=$((waited + 1)); done
             if docker inspect "${boxes[i]}" >/dev/null 2>&1; then alive+=("$i"); else down+=("$i"); fi
         else
-            # The job's recorded pid is only a hint: R3A's job held 3161136 while the session had
-            # been resumed as 3150562, so the hang-up killed nothing, the move went on, and two
-            # copies of the session ran for four minutes (01:37-01:44Z, 2026-11-04). What is hung
-            # up is the omp that runs THIS session now.
-            local live_pid
-            live_pid="$("$DOTFILES_DIR/scripts/omp-session-live" "${sids[i]}" 2>/dev/null | cut -f1 | head -1 || true)"
-            if [[ -n "$live_pid" && "$live_pid" != "${pids[i]}" ]]; then
-                say "${sids[i]}: the job named pid ${pids[i]}, which is not its omp; its live omp is $live_pid"
-                pids[i]="$live_pid"
-            fi
-            if [[ -z "$live_pid" && "$(cat "$PROC/${pids[i]}/comm" 2>/dev/null || true)" != omp ]]; then
-                reason="failed: ${sids[i]} has no live omp here (the job named pid ${pids[i]}); nothing was hung up"
-                say "$reason"
-                log_all "$reason" "${all[@]}"
-                return 1
-            fi
             if [[ "$(cat "$PROC/${pids[i]}/comm" 2>/dev/null || true)" == omp ]]; then kill -HUP "${pids[i]}" 2>/dev/null || true; fi
             while (( waited < MOVE_TO_HANGUP_WAIT )) && kill -0 "${pids[i]}" 2>/dev/null; do sleep 1; waited=$((waited + 1)); done
             if kill -0 "${pids[i]}" 2>/dev/null; then alive+=("$i"); else down+=("$i"); fi
@@ -11454,6 +11678,15 @@ cmd_doctor_here() {
 # Sourced (scripts/tests/test_agentbox_enroll.py), it defines its functions and runs nothing.
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 
+# Boxes share the installed checkout's writable ~/.omp. Refuse an alternate
+# launcher before it can select its own runner, PATH, or bind mounts.
+if [[ "${1:-}" == new && -d "$HOME/.dotfiles" ]] \
+    && { [[ ! "$DOTFILES_DIR" -ef "$HOME/.dotfiles" ]] \
+        || [[ -z "${AGENTBOX_SELF_COPY:-}" && ! "${BASH_SOURCE[0]}" -ef "$HOME/.dotfiles/scripts/agentbox" ]]; }; then
+    echo "agentbox: use the installed agentbox at $HOME/.dotfiles/scripts/agentbox with DOTFILES_DIR unset to start a box with this HOME" >&2
+    exit 3
+fi
+
 # `agentbox new` RE-EXECS FROM A PRIVATE COPY OF THIS FILE.
 #
 # This script is bash, and bash reads a script incrementally by byte offset: a file replaced
@@ -11502,6 +11735,7 @@ case "${1:-}" in
     doctor)  shift; case "${1:-}" in --here|--box) cmd_doctor_here ;; "") cmd_doctor ;; *) die "doctor takes --here (this box) or no argument (host)" ;; esac ;;
     rebuild) cmd_rebuild ;;
     restart) shift; cmd_restart "$@" ;;
+    relaunch) shift; cmd_relaunch "$@" ;;
     finish)  shift; cmd_finish "$@" ;;
     # Started by `new` itself, detached, for every box (collect_start).
     collect) shift; cmd_collect "$@" ;;
@@ -11509,5 +11743,5 @@ case "${1:-}" in
     adopt)   shift; cmd_adopt "$@" ;;
     # The usage block at the top of this file, which every command above is listed in: a
     # command missing from this case would otherwise print its own documentation as the usage.
-    *) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    *) sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac

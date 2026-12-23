@@ -9,6 +9,15 @@
 # through JJ_CONFIG too, followed by a file of its own that turns signing off
 # (the pod holds no key) and the watchman monitor off (the pod runs none).
 
+[revsets]
+# Keep short IDs for the working copy and its parents. On frozen Legion refs,
+# the default log scope took 88.08 s and this scope took 0.86 s. The immutable
+# policy is unchanged.
+short-prefixes = "present(@) | parents(present(@))"
+# Jujutsu 0.48 defaults to the nearest immutable ancestor. Keep the previous
+# parent set (or root without a working copy); use ordered -r flags if needed.
+workspace-add = "coalesce(present(@-), root())"
+
 [revset-aliases]
 'closest_bookmark(to)' = 'heads(::to & bookmarks())'
 
