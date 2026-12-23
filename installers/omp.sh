@@ -198,6 +198,17 @@ install_marketplace_plugin() {
         echo "omp: ${plugin} not installed: ${skip} names ${marketplace}"
         return 0
     fi
+    # Share dotfiles-follow's directory lock while reading, changing and restoring the pin file.
+    local lock_fd
+    if ! exec {lock_fd}<"${lock%/*}"; then
+        echo "omp: cannot open ${lock%/*} for marketplace updates" >&2
+        return 1
+    fi
+    if ! flock -n "$lock_fd"; then
+        exec {lock_fd}<&-
+        echo "omp: another marketplace update holds ${lock%/*}" >&2
+        return 1
+    fi
     omp plugin marketplace list | grep -q "$marketplace" || omp plugin marketplace add "$marketplace"
     want=$(marketplace_lock_version "${plugin%@*}")
     have=$(marketplace_plugin_version "$plugin")
@@ -233,6 +244,7 @@ install_marketplace_plugin() {
             echo "omp: ${plugin} is ${have#str:}, below ${want#str:}, the lowest version omp-plugins.lock.json records" >&2
         fi
     fi
+    exec {lock_fd}<&-
 }
 # theorem-labs/verification-skills: the team catalog. All four of its plugins are installed
 # because the fleet uses skills from each: validation-loop (verification); designing-tasks and
@@ -252,8 +264,9 @@ install_marketplace_plugin() {
 # installs them under the new one, and removes the old registration last, only once all four are
 # under the new name, so a run that fails half way leaves that registration to mark the move for
 # the next run. `omp plugin marketplace update` refuses a rename, so the step reads the name from
-# the refreshed registration instead of hardcoding it. The machine's skip-marketplaces list can
-# skip the step without moving or removing its installed plugins.
+# the refreshed registration. Before installing or upgrading a manifest-only engineering or
+# dev-infra release, it installs or updates and enables agent-infra. It retains the old plugin
+# IDs. The machine's skip-marketplaces list can skip the step without changing installed plugins.
 # The step is a python3 program and needs python3 3.9 or newer from the image (install.sh installs
 # none). Without python3 the call exits 127, env's message and the line below say so on stderr, and
 # install.sh goes on, as after any failure of the step.

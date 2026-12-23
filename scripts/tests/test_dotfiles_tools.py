@@ -1272,7 +1272,7 @@ class TeamCatalogTools(ToolsStep):
         fake_omp.write(self.upstream / "shims" / "omp")
         (self.upstream / "omp" / "plugins" / "omp-plugins.lock.json").write_text(fake_omp.TEAM_LOCK)
         gitignore = self.upstream / ".gitignore"
-        gitignore.write_text(gitignore.read_text() + "omp/plugins/installed_plugins.json\n")
+        gitignore.write_text(gitignore.read_text() + "omp/plugins/installed_plugins.json\nomp/plugins/cache/\n")
         self.commit_upstream("the team catalog step")
         # The installed records are this machine's, never a commit's, and the checkout is still on
         # the base commit, which ignores nothing.
@@ -1323,6 +1323,31 @@ class TeamCatalogTools(ToolsStep):
         self.assertEqual(self.installed(), {f"{plugin}@{NEW}": "0.2.0" for plugin in FOUR})
         self.assertEqual(self.registrations(), [[NEW, TEAM_SOURCE]])
         self.assertEqual((self.checkout / "omp" / "plugins" / "omp-plugins.lock.json").read_text(), fake_omp.TEAM_LOCK)
+
+    def test_tools_migrates_existing_team_plugins(self) -> None:
+        initial = self.sync("local")
+        self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+        self.omp_log.unlink()
+        producer = "theorem-labs/agent-infra"
+        self.write_omp_state(
+            registrations=[[NEW, TEAM_SOURCE]],
+            catalogs={
+                TEAM_SOURCE: {
+                    "name": NEW, "manifest_only": ["engineering", "dev-infra"],
+                    "versions": {"engineering": "2.0.0", "dev-infra": "2.0.0"},
+                },
+                producer: {"name": "agent-infra", "versions": {"agent-infra": "1.0.0"}},
+            },
+        )
+
+        result = self._run(SYNC, "--tools", str(self.checkout))
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.installed(), {
+            "agent-infra@agent-infra": "1.0.0",
+            f"verification@{NEW}": "0.2.0", f"tasks@{NEW}": "0.2.0",
+            f"engineering@{NEW}": "2.0.0", f"dev-infra@{NEW}": "2.0.0",
+        })
 
     def test_sy2_a_failed_install_fails_the_sync_and_keeps_the_move(self) -> None:
         self.write_omp_state(fail={"install": [f"tasks@{NEW}"]})

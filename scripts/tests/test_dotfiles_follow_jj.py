@@ -58,7 +58,7 @@ class JjHarness(Harness):
             json.dumps({"plugins": {"dev-infra": {"version": "2.0.0"}}}) + "\n"
         )
         (self.upstream / ".gitignore").write_text(
-            (self.upstream / ".gitignore").read_text() + "omp/plugins/installed_plugins.json\n"
+            (self.upstream / ".gitignore").read_text() + "omp/plugins/installed_plugins.json\nomp/plugins/cache/\n"
         )
         self.sh("git", "add", "-A", cwd=self.upstream)
         self.sh("git", "commit", "-q", "-m", "jj follow fixture", cwd=self.upstream)
@@ -161,6 +161,8 @@ class JjFollow(JjHarness):
         self.assertEqual(
             status_calls,
             [
+                ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--", FOLLOW.MARKETPLACE_LOCK),
+                # Recheck under the marketplace lock before restoring, then confirm restoration.
                 ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--", FOLLOW.MARKETPLACE_LOCK),
                 ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--", FOLLOW.MARKETPLACE_LOCK),
             ],

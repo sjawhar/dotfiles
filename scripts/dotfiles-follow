@@ -61,8 +61,11 @@ What one run does:
      install.sh job. With no registration of the repository and none of the four under a catalog
      name that no registration holds, the step fetches nothing and runs only
      `plugin marketplace list`. It upgrades each of the four that is below its lock entry, with no
-     second fetch. dotfiles-sync's tools step and installers/omp.sh run the same step through
-     --team-catalog.
+     second fetch. A manifest-only engineering or dev-infra release is an exception to the lock
+     threshold: the step installs or updates and enables agent-infra first, then upgrades the
+     installed team plugin in place to that release. If agent-infra is not ready, the step
+     leaves the team's installed copies alone. dotfiles-sync and installers/omp.sh run this
+     same step through --team-catalog.
      Every other lock entry with one installed marketplace record gets, below its entry, a refresh
      of its catalog (`plugin marketplace update`) and `plugin upgrade`; a plugin of the team
      catalog outside the four gets the upgrade alone, since the step fetched that catalog. A plugin
@@ -135,6 +138,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 # Where ~/.dotfiles's state file goes, as the sibling watches place theirs: the big disk where there
@@ -397,6 +401,10 @@ MARKETPLACE_TIMEOUT = 300.0
 # each fetch.
 TEAM_CATALOG_SOURCE = "theorem-labs/verification-skills"
 TEAM_CATALOG_PLUGINS = ("verification", "tasks", "engineering", "dev-infra")
+RETIRED_TEAM_PLUGINS = ("engineering", "dev-infra")
+REPLACEMENT_SOURCE = "theorem-labs/agent-infra"
+REPLACEMENT_NAME = "agent-infra"
+REPLACEMENT_ID = f"{REPLACEMENT_NAME}@{REPLACEMENT_NAME}"
 # The limit on one fetch of the team catalog (`marketplace update` or `marketplace add`, each a
 # clone or fetch of its repository), as theorem-labs/agent-infra's verification-skills-setup.sh
 # gives its own.
@@ -571,11 +579,8 @@ def marketplace_registrations(stdout: str) -> list[tuple[str, str]]:
     return registrations
 
 
-def is_team_catalog_source(source: str) -> bool:
-    """True when SOURCE, a registration's source, is TEAM_CATALOG_SOURCE: compared without case,
-    as owner/repository or after one of GITHUB_SOURCE_PREFIXES, with or without a final .git or /.
-    (install_marketplace_plugin in installers/omp.sh finds a registration by `grep`, so one may be
-    spelled as a URL.)"""
+def github_source(source: str) -> str:
+    """Normalize the GitHub spellings Oh My Pi uses for a marketplace source."""
     text = source.lower()
     for prefix in GITHUB_SOURCE_PREFIXES:
         if text.startswith(prefix):
@@ -585,7 +590,87 @@ def is_team_catalog_source(source: str) -> bool:
         text = text[:-1]
     elif text.endswith(".git"):
         text = text[:-4]
-    return text == TEAM_CATALOG_SOURCE.lower()
+    return text
+
+
+def is_team_catalog_source(source: str) -> bool:
+    return github_source(source) == TEAM_CATALOG_SOURCE
+
+
+def cached_catalog(plugins: Path, name: str) -> tuple[Path, dict]:
+    """Read the catalog saved by the native marketplace add/update, not the installed copies."""
+    root = plugins / "cache/marketplaces" / name
+    data = json.loads((root / "marketplace.json").read_bytes())
+    entries = data["plugins"]
+    if data["name"] != name or not isinstance(entries, list):
+        raise ValueError(f"invalid marketplace catalog at {root}")
+    by_name = {entry["name"]: entry for entry in entries}
+    if len(by_name) != len(entries):
+        raise ValueError(f"duplicate plugin names in {root}")
+    return root.resolve(), by_name
+
+
+def catalog_package(root: Path, entry: dict) -> Path:
+    source = entry["source"]
+    if not isinstance(source, str) or not source.startswith("./"):
+        raise ValueError(f"{entry['name']} has no repository-relative source in {root}")
+    package = (root / source).resolve()
+    if not package.is_relative_to(root):
+        raise ValueError(f"{entry['name']} points outside {root}")
+    return package
+
+
+def plugin_manifest(package: Path, name: str) -> dict:
+    path = package / ".claude-plugin/plugin.json"
+    data = json.loads(path.read_bytes())
+    if data["name"] != name:
+        raise ValueError(f"{path} does not declare {name}")
+    return data
+
+
+def installed_package(record: dict, name: str) -> Path | None:
+    path = record.get("installPath")
+    if not isinstance(path, str) or not path:
+        return None
+    package = Path(path)
+    try:
+        plugin_manifest(package, name)
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    return package
+
+
+def skill_files(package: Path) -> list[Path]:
+    return [path.relative_to(package) for path in (package / "skills").rglob("SKILL.md") if path.is_file()]
+
+
+def user_install(installed: dict, ident: str) -> dict:
+    rows = [row for row in installed.get(ident, []) if row.get("scope") == "user"]
+    if len(rows) > 1:
+        raise ValueError(f"{ident} has more than one user install record")
+    return rows[0] if rows else {}
+
+
+def manifest_only(package: Path) -> bool:
+    metadata = package / ".claude-plugin"
+    return set(package.iterdir()) == {metadata} and set(metadata.iterdir()) == {metadata / "plugin.json"}
+
+
+def retired_team_versions(plugins: Path, name: str) -> dict[str, str]:
+    root, entries = cached_catalog(plugins, name)
+    retired = {}
+    for plugin in RETIRED_TEAM_PLUGINS:
+        if plugin not in entries:
+            continue
+        entry = entries[plugin]
+        package = catalog_package(root, entry)
+        plugin_manifest(package, plugin)
+        if manifest_only(package):
+            version = entry.get("version")
+            if not isinstance(version, str) or not version:
+                raise ValueError(f"manifest-only plugin {plugin}@{name} has no catalog version")
+            retired[plugin] = version
+    return retired
 
 
 class TeamCatalog:
@@ -639,10 +724,11 @@ def team_catalog_step(
     result = TeamCatalog()
     skip = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "omp/skip-marketplaces"
     try:
-        if skip.is_file() and any(
-            line.partition("#")[0].strip(" \t") == TEAM_CATALOG_SOURCE
+        skipped = {
+            line.partition("#")[0].strip(" \t")
             for line in skip.read_text(encoding="utf-8", errors="surrogateescape").split("\n")
-        ):
+        } if skip.is_file() else set()
+        if TEAM_CATALOG_SOURCE in skipped:
             result.notes.append(f"team catalog: {skip} names {TEAM_CATALOG_SOURCE}; nothing fetched")
             return result
     except OSError as error:
@@ -692,6 +778,63 @@ def team_catalog_step(
         if plugin in entries:
             del entries[plugin]
             lock.write_text(json.dumps(data, indent=2) + "\n")
+
+    def require(args: list[str], limit: float) -> None:
+        code, out, err = run(args, limit)
+        if code:
+            raise TeamCatalogStopped(f"`omp {' '.join(args)}` exited {code}:\n{tail(out + err)}")
+
+    def enable_replacement(listed: list[tuple[str, str]]) -> None:
+        registrations = [github_source(source) for name, source in listed if name == REPLACEMENT_NAME]
+        if registrations and registrations != [REPLACEMENT_SOURCE]:
+            raise TeamCatalogStopped(f"{REPLACEMENT_NAME} is registered to a different marketplace")
+        if REPLACEMENT_SOURCE in skipped:
+            raise TeamCatalogStopped(f"{skip} skips {REPLACEMENT_SOURCE}; legacy plugins were not changed")
+        if registrations:
+            fetch = ["update", REPLACEMENT_NAME]
+        else:
+            fetch = ["add", REPLACEMENT_SOURCE]
+        require(["plugin", "marketplace", *fetch], TEAM_CATALOG_FETCH_TIMEOUT)
+        if not registrations:
+            after, why = read_registrations()
+            if after is None or not any(
+                name == REPLACEMENT_NAME and github_source(source) == REPLACEMENT_SOURCE
+                for name, source in after
+            ):
+                raise TeamCatalogStopped(f"the replacement marketplace could not be confirmed after add: {why}")
+        root, entries = cached_catalog(installed_path.parent, REPLACEMENT_NAME)
+        entry = entries[REPLACEMENT_NAME]
+        version = entry.get("version")
+        if not isinstance(version, str) or not version:
+            raise TeamCatalogStopped(f"{REPLACEMENT_ID} has no catalog version")
+        source = catalog_package(root, entry)
+        plugin_manifest(source, REPLACEMENT_NAME)
+        skills = skill_files(source)
+        if not skills:
+            raise TeamCatalogStopped(f"{REPLACEMENT_ID} has no skills in the fetched catalog")
+
+        def is_current(record: dict) -> bool:
+            package = installed_package(record, REPLACEMENT_NAME)
+            return (
+                version_at_least(record.get("version"), version)
+                and package is not None
+                and all((package / skill).is_file() for skill in skills)
+            )
+
+        record = user_install(read_installed(), REPLACEMENT_ID)
+        if not is_current(record):
+            action = "upgrade" if record else "install"
+            if not record:
+                take_lock_entry(REPLACEMENT_NAME)
+            require(["plugin", action, REPLACEMENT_ID, "--scope=user"], MARKETPLACE_COMMAND_TIMEOUT)
+            record = user_install(read_installed(), REPLACEMENT_ID)
+            if not is_current(record):
+                raise TeamCatalogStopped(f"`omp plugin {action} {REPLACEMENT_ID}` did not install version {version} with its skills")
+        if record.get("enabled") is not True:
+            require(["plugin", "enable", REPLACEMENT_ID, "--scope=user"], MARKETPLACE_COMMAND_TIMEOUT)
+            record = user_install(read_installed(), REPLACEMENT_ID)
+            if record.get("enabled") is not True or not is_current(record):
+                raise TeamCatalogStopped(f"`omp plugin enable {REPLACEMENT_ID}` did not enable its installed copy")
 
     def steps() -> None:
         # 1. What Oh My Pi holds, and the lock's entries.
@@ -757,6 +900,7 @@ def team_catalog_step(
                 else:
                     current = added[0]
                     own, _names = record_registrations(after)
+                    listed = after
         if current is None:
             # The fetch failed: nothing is uninstalled and no registration is removed (R2).
             result.failures.append(
@@ -781,10 +925,31 @@ def team_catalog_step(
         old_names = [name for name in own if name != current]
         moving = bool(to_move or old_names)
 
+        # Refreshes only write catalog metadata. A manifest-only release no longer supplies the
+        # skills those installed IDs still own, so get the replacement ready before any move,
+        # install or upgrade can write the legacy payloads.
+        retired = retired_team_versions(installed_path.parent, current)
+        # A retired ID must remain installed for plugins that depend on it. An older catalog
+        # name cannot be upgraded through the refreshed registration without deleting the ID.
+        blocked = [ident for ident in to_move if ident.rpartition("@")[0] in retired]
+        kept = {ident.rpartition("@")[0] for ident in blocked}
+        if any(
+            record.get("enabled", True)
+            for ident in blocked
+            if (record := user_install(installed, ident))
+        ):
+            # The replacement supplies both sets of skills. Enabling it while an active old ID
+            # cannot move would leave duplicate owners even if we upgraded the other ID.
+            kept.update(retired)
+            result.failures.append(f"the manifest-only release has catalog name {current}; keeping {', '.join(blocked)}")
+        elif any(install or user_install(installed, f"{plugin}@{current}") for plugin in retired.keys() - kept):
+            enable_replacement(listed)
+
         # 6. Uninstall each plugin to move: Oh My Pi refuses the new ID while the old one is
         # installed, so a plugin whose old ID stays gets no install in this run.
-        kept: set[str] = set()
         for ident in to_move:
+            if ident in blocked:
+                continue
             code, out, err = run(["plugin", "uninstall", ident], MARKETPLACE_COMMAND_TIMEOUT)
             if ident in read_installed():
                 plugin = ident.rpartition("@")[0]
@@ -804,16 +969,21 @@ def team_catalog_step(
         if moving or install:
             for plugin in TEAM_CATALOG_PLUGINS:
                 ident = f"{plugin}@{current}"
-                if plugin in kept or ident in holding:
+                if plugin in retired and not install:
+                    continue  # Sync only upgrades existing installations to the manifest-only release.
+                scoped = plugin in retired
+                if plugin in kept or (user_install(holding, ident) if scoped else ident in holding):
                     continue
                 try:
                     take_lock_entry(plugin)
                 except (OSError, ValueError, TypeError, AttributeError) as error:
                     result.failures.append(f"{ident}: cannot take {plugin} out of {display_path(lock)} for its install: {error}")
                     continue
-                code, out, err = run(["plugin", "install", ident], MARKETPLACE_COMMAND_TIMEOUT)
+                scope = ["--scope=user"] if scoped else []
+                code, out, err = run(["plugin", "install", ident, *scope], MARKETPLACE_COMMAND_TIMEOUT)
                 holding = read_installed()
-                if ident in holding:
+                present = code == 0 and user_install(holding, ident) if scoped else ident in holding
+                if present:
                     installed_now.append(ident)
                 else:
                     result.failures.append(
@@ -828,6 +998,8 @@ def team_catalog_step(
         if moving and old_names:
             if all(f"{plugin}@{current}" in holding for plugin in TEAM_CATALOG_PLUGINS):
                 for name in old_names:
+                    if any(ident.rpartition("@")[2] == name for ident in holding):
+                        continue
                     code, out, err = run(["plugin", "marketplace", "remove", name], MARKETPLACE_COMMAND_TIMEOUT)
                     if code != 0:
                         result.failures.append(
@@ -838,14 +1010,31 @@ def team_catalog_step(
                         result.notes.append(f"team catalog: removed the registration {name}")
                 holding = read_installed()
 
-        # 9. Versions against the lock's entries: with UPGRADE, `plugin upgrade` (no second fetch)
-        # for one below its entry, then a failure for one still below; without it, only a plugin
-        # this run installed is judged.
+        # 9. Versions against the lock or a newer manifest-only release. The sync-only call
+        # upgrades to that release too; the other plugins still follow UPGRADE and the lock.
         for plugin in TEAM_CATALOG_PLUGINS:
             ident = f"{plugin}@{current}"
-            if ident not in holding or plugin not in wanted or not (upgrade or ident in installed_now):
+            release = retired.get(plugin)
+            if ident not in holding or plugin in kept:
                 continue
             try:
+                if release is not None:
+                    record = user_install(holding, ident)
+                    if not record:
+                        continue
+                    package = installed_package(record, plugin)
+                    if version_at_least(record.get("version"), release) and package and manifest_only(package):
+                        continue
+                    require(["plugin", "upgrade", ident, "--scope=user"], MARKETPLACE_COMMAND_TIMEOUT)
+                    updated = user_install(read_installed(), ident)
+                    package = installed_package(updated, plugin)
+                    if not version_at_least(updated.get("version"), release) or not package or not manifest_only(package):
+                        raise TeamCatalogStopped(f"`omp plugin upgrade {ident}` did not install its manifest-only release")
+                    if updated.get("enabled", True) != record.get("enabled", True):
+                        raise TeamCatalogStopped(f"`omp plugin upgrade {ident}` changed its enabled state")
+                    continue
+                if plugin not in wanted or not (upgrade or ident in installed_now):
+                    continue
                 want = wanted[plugin].get("version")
                 if not want:
                     result.failures.append(no_committed_version(plugin, lock))
@@ -868,6 +1057,8 @@ def team_catalog_step(
         steps()
     except TeamCatalogStopped as stopped:
         result.failures.append(str(stopped))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError) as error:
+        result.failures.append(f"cannot read the marketplace state for the team catalog: {error}")
     return result
 
 
@@ -888,6 +1079,17 @@ def put_back_marketplace_lock(repo: Path, saved: bytes) -> str:
     return ""
 
 
+@contextmanager
+def marketplace_transaction(plugins: Path):
+    # Lock the stable directory, not a registry or lock document which Oh My Pi can replace.
+    fd = os.open(plugins, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
 def install_marketplace_plugins(
     repo: Path, timeout: float, *, environment: dict[str, str] | None = None
 ) -> str:
@@ -903,6 +1105,17 @@ def install_marketplace_plugins(
     lock = repo / MARKETPLACE_LOCK
     if not lock.is_file():
         return ""
+    try:
+        with marketplace_transaction(plugins):
+            return install_marketplace_plugins_locked(repo, lock, timeout, environment)
+    except OSError as error:
+        return f"Cannot lock the Oh My Pi marketplace step in {display_path(plugins)}: {error}"
+
+
+def install_marketplace_plugins_locked(
+    repo: Path, lock: Path, timeout: float, environment: dict[str, str] | None
+) -> str:
+    plugins = lock.parent
     installed_path = plugins / "installed_plugins.json"
     package = plugins / "package.json"
     try:
@@ -1013,9 +1226,8 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
     `dotfiles-follow: team catalog: ` and omp's last lines indented under it. Returns 1 after a
     failure, else 0.
 
-    The lock is put back (put_back_marketplace_lock) only when its bytes changed during the run: a
-    run that moved and installed nothing leaves an uncommitted edit of it as it was, since the sync
-    runs this in a working copy that other sessions edit. SIGTERM (`timeout` in the sync's
+    The step puts back the lock's original bytes, including any uncommitted edit.
+    SIGTERM (`timeout` in the sync's
     tools_run) raises SystemExit(143), so the running command's process group is killed and the
     lock is put back before the mode exits."""
 
@@ -1031,6 +1243,15 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
     if not lock.is_file():
         print(f"team catalog: {display_path(lock)} does not exist, so no omp plugin command runs.", flush=True)
         return 0
+    try:
+        with marketplace_transaction(lock.parent):
+            return run_team_catalog_locked(repo, lock, installer, prefix)
+    except OSError as error:
+        print(f"{prefix}cannot lock the Oh My Pi marketplace step in {display_path(lock.parent)}: {error}", file=sys.stderr, flush=True)
+        return 1
+
+
+def run_team_catalog_locked(repo: Path, lock: Path, installer: bool, prefix: str) -> int:
     try:
         saved = lock.read_bytes()
     except OSError as error:
@@ -1058,10 +1279,11 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
         except OSError:
             changed = True
         if changed:
-            why = put_back_marketplace_lock(repo, saved)
-            if why:
+            try:
+                lock.write_bytes(saved)
+            except OSError as error:
                 restore_failed = True
-                print(f"{prefix}{why}", file=sys.stderr, flush=True)
+                print(f"{prefix}cannot restore {display_path(lock)}: {error}", file=sys.stderr, flush=True)
     for line in failures:
         print(f"{prefix}{line}", file=sys.stderr, flush=True)
     return 1 if failures or restore_failed else 0
@@ -1358,22 +1580,28 @@ def restore_marketplace_lock(
     """Restore the generated marketplace lock before judging or moving the checkout."""
     if not any(path == MARKETPLACE_LOCK for _code, path in entries):
         return entries, error, "", False
-    # This lock is a follow-managed generated pin: followers change its pins only by pulling
-    # commits, never by hand-editing the live checkout. Any local change is an anomaly to discard.
-    # Persist the retry before removing its dirty-lock trigger: termination afterward must not
-    # leave a clean lock and a stale tools-success marker that skips installation.
-    state.data["tools_ok_head"] = None
-    state.commit()
-    discarded = git(repo, "checkout", "HEAD", "--", MARKETPLACE_LOCK, timeout=15)
-    if discarded.returncode != 0:
-        return (
-            entries,
-            "",
-            f"Cannot restore follow-managed {MARKETPLACE_LOCK} to HEAD in {display};"
-            f" git checkout exited {discarded.returncode}:\n{tail(discarded.stdout + discarded.stderr)}",
-            False,
-        )
-    entries, error = worktree_status(repo, *status_paths)
+    try:
+        with marketplace_transaction((repo / MARKETPLACE_LOCK).parent):
+            # The initial read could have seen a temporary native rewrite. Judge it again under
+            # the same lock as the writer before treating it as an interrupted update.
+            entries, error = worktree_status(repo, *status_paths)
+            if error or not any(path == MARKETPLACE_LOCK for _code, path in entries):
+                return entries, error, "", False
+            # Make sure a termination after clearing the lock still leaves the tools retry due.
+            state.data["tools_ok_head"] = None
+            state.commit()
+            discarded = git(repo, "checkout", "HEAD", "--", MARKETPLACE_LOCK, timeout=15)
+            if discarded.returncode != 0:
+                return (
+                    entries,
+                    "",
+                    f"Cannot restore follow-managed {MARKETPLACE_LOCK} to HEAD in {display};"
+                    f" git checkout exited {discarded.returncode}:\n{tail(discarded.stdout + discarded.stderr)}",
+                    False,
+                )
+            entries, error = worktree_status(repo, *status_paths)
+    except OSError as lock_error:
+        return entries, error, f"Cannot lock the Oh My Pi marketplace step in {display}: {lock_error}", False
     at_head = f" {short(head)}" if head else ""
     log(f"note: restored follow-managed {MARKETPLACE_LOCK} to HEAD{at_head}; discarded local pin anomaly")
     return entries, error, "", True

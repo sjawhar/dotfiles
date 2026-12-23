@@ -46,10 +46,11 @@
 # new name, so the next run ends a move that failed half way. On a machine with no registration of
 # that repository and none of the four under a catalog name that no registration holds, it
 # fetches nothing and runs only `omp plugin marketplace list`. It installs one of the four only to
-# end a move: bootstrapping stays an install.sh job. It runs no `omp plugin upgrade`. It writes
-# omp/plugins/omp-plugins.lock.json itself only to take an entry out of an install's way, and puts
-# the lock back (`git checkout --`) only when the run changed it, so a run with no move keeps an
-# uncommitted edit of the lock. The tools step runs after every move that ends on main, also
+# end a move: bootstrapping stays an install.sh job. When the catalog offers manifest-only
+# engineering or dev-infra, the step upgrades those installed plugins in place only after it
+# installs or updates and enables agent-infra. The step restores the managed plugin lock
+# after commands that change it; a run that does not touch it keeps an uncommitted edit.
+# The tools step runs after every move that ends on main, also
 # when main brought nothing new, so a later sync installs a pin an earlier step did not.
 # `mise install` holds an exclusive lock on $MISE_DATA_DIR/.dotfiles-install.lock, the one
 # oryx/install.sh's op step, dotfiles-follow, agent-session, shims/knives, installers/mise.sh

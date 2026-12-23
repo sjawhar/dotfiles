@@ -7,6 +7,7 @@ only the fake omp of scripts/tests/fake_omp.py handles marketplace commands, wit
 network access.
 """
 
+import fcntl
 import json
 import os
 import signal
@@ -73,7 +74,7 @@ class MarketplaceFixture(Harness):
             "marketplace fixtures",
             **{
                 "omp__plugins__omp-plugins.lock.json": self.lock_v1,
-                ".gitignore": ignored + "omp/plugins/installed_plugins.json\n",
+                ".gitignore": ignored + "omp/plugins/installed_plugins.json\nomp/plugins/cache/\n",
             },
         )
         self.take_upstream()
@@ -635,6 +636,24 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assertEqual(len(self.calls()), 6)
         self.assert_clean_lock()
 
+    def test_recovery_does_not_restore_an_inflight_lock_write(self) -> None:
+        lock = self.repo / FOLLOW.MARKETPLACE_LOCK
+        before = self.head()
+        transient = b'{"plugins": {}}\n'
+        lock.write_bytes(transient)
+        fd = os.open(lock.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            messages = self.run_follow()
+            self.assertIn("Cannot lock the Oh My Pi marketplace step", "\n".join(messages))
+            self.assertEqual(self.head(), before)
+            self.assertEqual(lock.read_bytes(), transient)
+            self.assertEqual(self.calls(), [])
+        finally:
+            os.close(fd)
+        self.run_follow()
+        self.assert_clean_lock()
+
     def test_partial_lock_is_restored_before_fast_forward_and_plugins_install(self) -> None:
         self.assert_dirty_lock_recovers(b'{"plugins":')
 
@@ -785,6 +804,16 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assertNotEqual((self.repo / "omp/plugins/omp-plugins.lock.json").read_text(), self.want_lock)
         self.assertEqual(self.state_data()["last_outcome"], "tools")
         self.assertNotEqual(self.state_data().get("tools_ok_head"), self.target)
+        # The short first timeout can also affect the other commands. Retry exactly the
+        # versions the failed run did not bring to their pins.
+        failed_calls = self.calls()
+        self.assertEqual(failed_calls[:3], [
+            ["plugin", "marketplace", "list"],
+            ["plugin", "marketplace", "update", "verification-skills"],
+            ["plugin", "upgrade", "dev-infra@verification-skills"],
+        ])
+        retry_verification = self.version("verification-skills") != "2.0.0"
+        retry_core_ops = self.version("core-ops") != "2.0.0"
         os.environ["FAKE_OMP_HANG"] = ""
         cleared = self.run_follow(now=1_000_600.0)
         self.assertEqual(len(cleared), 1)
@@ -792,11 +821,18 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assertEqual(self.state_data()["last_outcome"], "ok")
         self.assertEqual(self.state_data()["tools_ok_head"], self.target)
         self.assertEqual(self.version("dev-infra"), "2.0.0")
-        self.assertEqual(self.calls()[6:], [
+        expected = [
             ["plugin", "marketplace", "list"],
             ["plugin", "marketplace", "update", "verification-skills"],
             ["plugin", "upgrade", "dev-infra@verification-skills"],
-        ])
+        ]
+        if retry_verification:
+            expected.append(["plugin", "upgrade", "verification-skills@verification-skills"])
+        if retry_core_ops:
+            expected.extend([["plugin", "marketplace", "update", "core-ops"], ["plugin", "upgrade", "core-ops@core-ops"]])
+        self.assertEqual(self.calls()[len(failed_calls):], expected)
+        self.assertEqual(self.version("verification-skills"), "2.0.0")
+        self.assertEqual(self.version("core-ops"), "2.0.0")
         self.wait_for_child_write_window(marker)
 
     def test_invalid_output_bytes_report_failure_and_follow_keeps_going(self) -> None:
@@ -1038,7 +1074,7 @@ class TeamCatalogStep(unittest.TestCase):
         lock = repo / FOLLOW.MARKETPLACE_LOCK
         lock.parent.mkdir(parents=True)
         lock.write_text(fake_omp.TEAM_LOCK)
-        (repo / ".gitignore").write_text("omp/plugins/installed_plugins.json\n")
+        (repo / ".gitignore").write_text("omp/plugins/installed_plugins.json\nomp/plugins/cache/\n")
         self.git(repo, "init", "-q")
         self.git(repo, "add", "-A")
         self.git(repo, "commit", "-q", "-m", "a machine")
@@ -1108,6 +1144,166 @@ class TeamCatalogStep(unittest.TestCase):
                 self.assertIn(word, block, run.context())
         self.assertEqual(run.code, 1 if failures else 0, run.context())
         self.assert_lock_at_head(machine)
+
+    def with_replacement(self, machine: SimpleNamespace, *, retired: bool = True) -> None:
+        state = fake_omp.read_state(machine.state)
+        team = state["catalogs"][S]
+        team["versions"].update(engineering="2.0.0", **{"dev-infra": "2.0.0"})
+        if retired:
+            team["manifest_only"] = ["engineering", "dev-infra"]
+        state["catalogs"]["theorem-labs/agent-infra"] = {
+            "name": "agent-infra", "versions": {"agent-infra": "2.0.0"},
+        }
+        fake_omp.write_state(machine.state, state)
+
+    def test_replacement_failure_leaves_legacy_records_untouched(self) -> None:
+        ident = "agent-infra@agent-infra"
+        for failure, command in (
+            ("install", "install"), ("install_noop", "install"),
+            ("enable", "enable"), ("enable_noop", "enable"),
+        ):
+            with self.subTest(failure=failure):
+                machine = self.machine(at(B), [(B, S)], B, fail={failure: [ident]})
+                self.with_replacement(machine)
+                records = machine.lock.parent / "installed_plugins.json"
+                before = json.loads(records.read_text())["plugins"]
+
+                run = self.mode(machine)
+
+                self.assertEqual(run.code, 1, run.context())
+                self.assertIn(f"plugin {command} {ident}", run.err)
+                after = json.loads(records.read_text())["plugins"]
+                self.assertEqual({key: rows for key, rows in after.items() if key != ident}, before)
+                self.assertEqual(self.calls(machine)[-1], ["plugin", command, ident, "--scope=user"])
+                self.assert_lock_at_head(machine)
+
+    def test_refresh_of_populated_catalog_does_not_install_replacement(self) -> None:
+        machine = self.machine(at(B), [(B, S)], B)
+        self.with_replacement(machine, retired=False)
+        self.assert_run(machine, self.mode(machine), [LIST, update(B)], at(B), [(B, S)])
+
+    def test_manifest_only_release_does_not_remove_older_catalog_ids(self) -> None:
+        machine = self.machine(at(A), [(A, S)], B)
+        self.with_replacement(machine)
+        self.assert_run(
+            machine, self.mode(machine), [
+                LIST, update(A), ADD, LIST, uninstall(f"verification@{A}"),
+                uninstall(f"tasks@{A}"), install(f"verification@{B}"), install(f"tasks@{B}"),
+            ],
+            {**at(A, plugins=("engineering", "dev-infra")), **at(B, plugins=("verification", "tasks"))},
+            [(A, S), (B, S)], (("keeping", f"engineering@{A}", f"dev-infra@{A}"),),
+        )
+
+    def test_manifest_only_release_upgrades_selected_installs_after_enable(self) -> None:
+        producer = "agent-infra@agent-infra"
+        unrelated = f"sample@{O}"
+        existing = {**at(B), unrelated: "0.1.0"}
+        registrations = [(B, S), (O, fake_omp.OTHER_SOURCE)]
+        machine = self.machine(existing, registrations, B)
+        self.with_replacement(machine)
+        # A project's newer row and a same-version user payload must not hide the old skills.
+        records_path = machine.lock.parent / "installed_plugins.json"
+        records = json.loads(records_path.read_text())
+        legacy = machine.repo / "legacy"
+        skill = legacy / "skills/sample/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("Installed skill from the old release\n")
+        manifest = legacy / ".claude-plugin/plugin.json"
+        manifest.parent.mkdir()
+        manifest.write_text('{"name":"engineering","version":"2.0.0"}')
+        project = {"scope": "project", "version": "3.0.0"}
+        records["plugins"][f"engineering@{B}"] = [
+            project, {"scope": "user", "version": "2.0.0", "installPath": str(legacy), "enabled": False},
+        ]
+        records_path.write_text(json.dumps(records))
+        wanted = {**existing, producer: "2.0.0", f"engineering@{B}": "3.0.0", f"dev-infra@{B}": "2.0.0"}
+        registered = [*registrations, ("agent-infra", "theorem-labs/agent-infra")]
+
+        self.assert_run(machine, self.mode(machine), [
+            LIST, update(B), ["plugin", "marketplace", "add", "theorem-labs/agent-infra"],
+            LIST, [*install(producer), "--scope=user"], ["plugin", "enable", producer, "--scope=user"],
+            [*upgrade(f"engineering@{B}"), "--scope=user"],
+            [*upgrade(f"dev-infra@{B}"), "--scope=user"],
+        ], wanted, registered)
+        project_now, user_now = json.loads(records_path.read_text())["plugins"][f"engineering@{B}"]
+        self.assertEqual(project_now, project)
+        self.assertEqual(user_now["version"], "2.0.0")
+        self.assertFalse(user_now["enabled"])
+        self.assertFalse(list(Path(user_now["installPath"]).rglob("SKILL.md")))
+        machine.log.unlink()
+        self.assert_run(machine, self.mode(machine), [
+            LIST, update(B), update("agent-infra"),
+        ], wanted, registered)
+
+    def test_installer_installs_manifest_only_plugin_in_user_scope(self) -> None:
+        machine = self.machine(at(B), [(B, S)], B)
+        self.with_replacement(machine)
+        path = machine.lock.parent / "installed_plugins.json"
+        installed = json.loads(path.read_bytes())
+        ident = f"engineering@{B}"
+        project = {"scope": "project", "version": "1.0.0"}
+        installed["plugins"][ident] = [project]
+        path.write_text(json.dumps(installed))
+
+        result = self.mode(machine, "--installer")
+
+        self.assertEqual(result.code, 0, result.context())
+        self.assertIn([*install(ident), "--scope=user"], self.calls(machine))
+        project_now, user_now = json.loads(path.read_bytes())["plugins"][ident]
+        self.assertEqual(project_now, project)
+        self.assertEqual((user_now["scope"], user_now["version"]), ("user", "2.0.0"))
+
+    def test_release_with_non_skill_payload_is_not_manifest_only(self) -> None:
+        machine = self.machine(at(B), [(B, S)], B)
+        self.with_replacement(machine)
+        state = fake_omp.read_state(machine.state)
+        state["catalogs"][S]["manifest_only"] = ["engineering"]
+        fake_omp.write_state(machine.state, state)
+        command = machine.lock.parent / "cache/marketplaces" / B / "plugins/engineering/commands/run.md"
+        command.parent.mkdir(parents=True)
+        command.write_text("Synthetic command\n")
+
+        self.assert_run(machine, self.mode(machine), [LIST, update(B)], at(B), [(B, S)])
+
+    def test_failed_replacement_upgrade_does_not_upgrade_legacy(self) -> None:
+        producer = "agent-infra@agent-infra"
+        installed = {**at(B), producer: "1.0.0"}
+        machine = self.machine(installed, [(B, S), ("agent-infra", "theorem-labs/agent-infra")], B)
+        self.with_replacement(machine)
+        result = self.mode(machine, env={**machine.env, "FAKE_OMP_FAIL": "agent-infra"})
+        self.assertEqual(result.code, 1, result.context())
+        self.assertIn(f"plugin upgrade {producer}", result.err)
+        self.assertEqual(self.calls(machine)[-1], ["plugin", "upgrade", producer, "--scope=user"])
+        self.assertEqual(self.installed(machine), {**installed, producer: "partial"})
+        self.assert_lock_at_head(machine)
+
+    def test_replacement_preserves_uncommitted_lock_bytes(self) -> None:
+        machine = self.machine(at(B), [(B, S)], B)
+        self.with_replacement(machine)
+        local = json.loads(machine.lock.read_text())
+        local["settings"]["local"] = True
+        edited = (json.dumps(local) + "\n").encode()
+        machine.lock.write_bytes(edited)
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 0, run.context())
+        self.assertIn("agent-infra@agent-infra", self.installed(machine))
+        self.assertEqual(machine.lock.read_bytes(), edited)
+
+    def test_catalog_commands_are_refused_while_another_run_locks_plugins(self) -> None:
+        machine = self.machine(at(B), [(B, S)], B)
+        fd = os.open(machine.lock.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for kind in ("F", "I", "follow"):
+                run = self.run_as(kind, machine)
+                self.assertEqual(run.code, 1, run.context())
+                self.assertIn("cannot lock", run.err.lower())
+            self.assertEqual(self.calls(machine), [])
+        finally:
+            os.close(fd)
+        self.assert_run(machine, self.mode(machine), [LIST, update(B)], at(B), [(B, S)])
 
     def test_st01_a_change_of_name_moves_the_four_to_the_new_name(self) -> None:
         for kind in ("F", "I", "follow"):
