@@ -57,11 +57,11 @@ When a lead reports a head that its tester and reviewer passed:
 1. **Red-team the goal.** Give `task(agent="goal-red-team")` the goal, the requirements the task carries, the plan and the diff.
 2. **Answer each gap.** Cite the file, test or run at that head that meets the requirement, or send the gap to the lead. Accept zero records only if the check proves it read the intended population and zero was expected.
 3. **Hold the bar.** A requirement leaves the work only through a spec version the issue owner approved. A note in the pull request, a follow-up issue or a narrower reading removes nothing.
-4. **Record and release.** Your acceptance comment on the issue names the pull request and the head you checked, each red-team finding and what you did with it. Then send the lead your acceptance, and it lands the pull request. The acceptance stays valid across the pull request's later pushes.
+4. **Record and release.** Your acceptance comment on the issue names the head, each red-team finding and what you did with it. Then send the lead your acceptance, and it lands the pull request.
 
 ## 6. Merge and close
 
-- **Leads merge the accepted pull request** through the repository's review, check and merge gates. Load `landing-a-pr` and `running-the-merge-queue` when your session lists them.
+- **Leads merge only the accepted head,** through the repository's review, check and merge gates. Load `landing-a-pr` and `running-the-merge-queue` when your session lists them.
 - **Move the issue's status,** and each child issue's you own, at each event. On another tracker, use its nearest states.
 
   | Event | Status |

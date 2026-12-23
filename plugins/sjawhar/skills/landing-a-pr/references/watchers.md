@@ -10,7 +10,7 @@ Give `ce-babysit-pr` these instructions before its first tick:
 2. Wake on the PR's Envoy topic (`skill://envoy`, "Wait for CI or a merge") and run `pr-snapshot watch` in the background. Do not block on `gh pr checks --watch`, `gh run watch` or a sleep loop: the turn misses review events. On a repo our GitHub App is not installed on (every upstream project) the subscription is accepted but never fires (`skill://envoy`, "Subscribe to a topic"). There, `pr-snapshot watch` or another timed re-check is the only wake.
 3. When one check completes, wait without a full tick until every expected check is present and done: each check the branch rules require (`gh pr checks <N> -R <owner>/<repo> --required`) and each check the previous head ran. Tick then, on a review event, or on a push. Zero checks is not "all passed".
 4. Skip your checkout step; edit the PR title, body and `## Verification` directly. Your sub-skills do not approve gated runs or merge.
-5. `MERGEABLE`, `CLEAN`, no open review items and settled checks do not make the PR ready. Proof at the current head and the PR's review decide.
+5. `MERGEABLE`, `CLEAN`, no open review items and settled checks do not make the PR ready. Proof and a review of the current head decide.
 6. Keep your dedup, stale-sha cancellation, trajectory triggers, settle window and backstop, so one event does not start two fix rounds. The trajectory triggers are your own `references/tick.md` thresholds over `pr-snapshot`'s `trajectory` facts.
 
 ## The watcher

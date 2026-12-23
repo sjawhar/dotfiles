@@ -21,7 +21,7 @@ Do not decide from `gh api repos/<owner>/<repo> -q .permissions`: it reports a u
 
 - Where a code owner owns the files changed, the approval is that person's: ask them through Dispatch, with the pull request, its head and the review verdict it got.
 - You may approve a pull request your own session wrote when the work had review under `sdd` from an agent that did not write it, and Sami authorized the work.
-- An approval stays valid across later pushes, so ask no one to approve again because the head moved. Where the base branch's rules dismiss stale approvals (`review-and-readiness.md`, "Approvals across pushes"), GitHub dismisses it on a push, and the new head needs a new approval.
+- An approval counts only at the head it names: a push after approval needs a new review and approval at the new head.
 
 ## A check over a shared budget or a total
 

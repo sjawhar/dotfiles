@@ -30,7 +30,7 @@ A jump to the front of a merge queue, or the removal of a queued PR, makes GitHu
 
 ## Write the record literally
 
-- The squash title and message carry the verified head, CI run links, review and acceptance artifacts, any scoped waiver and the named follow-up destinations. An APPROVE body is not the squash record.
+- The squash title and message carry the verified head, CI run links, review and acceptance artifacts, justified review reuse, any scoped waiver and the named follow-up destinations. An APPROVE body is not the squash record.
 - Write prose to a file with the file-write tool or a quoted heredoc; never pass backticks or `$` through a double-quoted shell string. Use `--body-file` where a command offers it. In `gh api`, `-F body=@<file>` reads the file and `-f body=@<file>` posts the filename.
 - A 201 and a valid URL do not prove the body: read it back from the API. Edit a wrong comment in place; do not delete and repost.
 - For a batched GraphQL reply-and-resolve, check both mutation results and the resulting reply and thread state.

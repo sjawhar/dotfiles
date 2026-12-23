@@ -13,7 +13,7 @@ You make the PR ready; auto-merge (`gh pr merge --auto`) merges it. `ce-babysit-
 
 ## Merging
 
-- The PR is ready when `opening-a-pr`'s step 4 proof ran at the current head, every finding has a disposition (fixed at a commit, or rejected with evidence), the required checks pass or still run at that head with no failure, and the required reviews pass. Then run `gh pr merge <N> -R <owner>/<repo> --auto --squash --match-head-commit <sha>`, with `--subject`/`--body` for the merge message.
+- The PR is ready when `opening-a-pr`'s step 4 proof ran at the current head, every finding has a disposition (fixed at a commit, or rejected with evidence), and the required checks and reviews pass or still run at that head with no failure. Then run `gh pr merge <N> -R <owner>/<repo> --auto --squash --match-head-commit <sha>`, with `--subject`/`--body` for the merge message.
 - Auto-merge stays on across a push, so a push can merge unreviewed work. Push only ready work to such a PR, or first run `gh pr merge <N> --disable-auto`.
 - Before you enable auto-merge, tell every session that can push to the branch, including a subagent that handed you the PR, to stop pushing, amending or editing the body.
 - Do not use `--admin` or any bypass that skips a check that tests the work.
@@ -38,7 +38,7 @@ Invoke `ce-babysit-pr` with posture `target`, and give it "The babysitter's brie
 
 ## 3. One fix round
 
-Fix conflicts, then findings, then CI, and push the round as `opening-a-pr`'s step 10 says. While the previous head's checks run, push only to fix a red. While a reviewer that must approve the PR (a review `pr-gate` tracks) judges it, push nothing; stage on an unpushed child or a scratch copy (`references/history-and-pushes.md`).
+Fix conflicts, then findings, then CI, and push the round as `opening-a-pr`'s step 10 says. While the previous head's checks run, push only to fix a red. While a reviewer that must approve this head (a review `pr-gate` tracks) judges it, push nothing; stage on an unpushed child or a scratch copy (`references/history-and-pushes.md`).
 
 Review findings:
 
@@ -46,7 +46,7 @@ Review findings:
 - Fix every valid finding: "cosmetic", "suggestion" and "non-blocking" are labels, not dispositions. Reject only with technical evidence.
 - On an upstream PR, read "Upstream PRs" in [fork-and-upstream.md](../opening-a-pr/references/fork-and-upstream.md) before any push or post, and pass its gate.
 
-Read `references/review-and-readiness.md` to find every finding, close it, get a rejection's fixes re-reviewed, keep an approval across pushes, and decide which verdicts count.
+Read `references/review-and-readiness.md` to find every finding, close it, get the fixed head re-reviewed, and decide which verdicts count.
 
 CI:
 
@@ -61,7 +61,7 @@ A push ends readiness. Rerun the step 4 proof at the new head for each surface t
 ## 5. Report readiness
 
 1. Reread the live PR, checks, reviews, mergeability and deploy claims.
-2. Run `pr-gate` on the PR (its header gives the arguments) and read its reasons, not only its exit code. Run it also before you request a review, and after a base move that may conflict. Decide readiness from its output and cite that output in the report: a script or checklist of your own drifts from what the gate checks.
+2. Run `pr-gate` on the PR (its header gives the arguments) and read its reasons, not only its exit code. Run it also before a review gate tied to a head, and after a base move that may conflict. Decide readiness from its output and cite that output in the report: a script or checklist of your own drifts from what the gate checks.
 3. Not ready while any item is unread, a finding is unresolved, an expected review has not posted and branch rules would let auto-merge go without it, or a required scenario has neither passed nor been waived by the person who owns the work. Report the blocker, the command that shows it and a link to its record; keep watching, and finish each item that does not wait on that blocker.
 4. Write the report as `references/readiness-report.md` says.
 5. Once ready, enable auto-merge (or merge a migration by hand). Then change the head only for a failed check or review.
