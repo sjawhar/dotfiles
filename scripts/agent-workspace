@@ -91,12 +91,12 @@ git still registers it (`registering_source`). A jj workspace folder that is not
 it (moved by hand, or copied) is refused with what to run, since a deletion would leave its
 workspace and registration.
 
-WHERE THEY GO. `/mnt/nvme/<user>/worktrees` on a machine with that disk, else `~/.worktrees`
-(`ws_roots`). Trees already under `~/.worktrees` stay there and keep working: `list`, `rm` and
-every other lookup walk both roots. In an agent box the root must be a HOST path: the box's
-`$HOME`, its `/tmp` and its own layer die with the container, so a new workspace goes under one
-of the box's `--dir` directories (`AGENTBOX_DIRS`), and with none `new` refuses and names
-AGENT_WORKSPACE_ROOT (`ws_root`).
+WHERE THEY GO. `/mnt/nvme/<user>/worktrees` on a machine with that disk, `/work/worktrees` in a
+session pod, else `~/.worktrees` (`ws_roots`). Trees already under `~/.worktrees` stay there and
+keep working: `list`, `rm` and every other lookup walk every root. In an agent box the root must
+be a HOST path: the box's `$HOME`, its `/tmp` and its own layer die with the container, so a new
+workspace goes under one of the box's `--dir` directories (`AGENTBOX_DIRS`), and with none `new`
+refuses and names AGENT_WORKSPACE_ROOT (`ws_root`).
 """
 
 from __future__ import annotations
@@ -119,6 +119,9 @@ BORROWERS = "agent-workspace-borrowers"
 # The machine's big disk, where it has one. Tested exactly as `scripts/agentbox` tests it for a
 # box's checkouts; a constant so a test can point it somewhere else.
 NVME = Path("/mnt/nvme")
+# A session pod's kept disk. Its HOME is on the container root, which a restart empties and whose
+# ephemeral-storage limit evicts the pod; a constant so a test can point it somewhere else.
+WORK = Path("/work")
 # The agent add-locks (AGENTC-431): shims/git puts the first on every `git worktree add` an agent
 # session runs, `new` included, and shims/jj the second on the git worktree of a `jj workspace add`
 # the git shim did not lock. Each shim lets a `git worktree remove` past either only inside a
@@ -264,10 +267,14 @@ def ws_roots() -> list[Path]:
 
     Trees made before that are under `~/.worktrees` and none of them is moved: `git worktree
     move` across devices fails with `Invalid cross-device link`, so an old tree is removed and
-    made again, never moved. Both roots are therefore walked by every lookup. A machine without
-    the big disk has only the one root, and AGENT_WORKSPACE_ROOT overrides the whole list.
+    made again, never moved. Both roots are therefore walked by every lookup. A machine with
+    neither the big disk nor `/work` has only the one root, and AGENT_WORKSPACE_ROOT overrides the
+    whole list.
 
-    In a box the `--dir` roots are walked too, since that is where a box's own workspaces go.
+    In a box the `--dir` roots are walked too, since that is where a box's own workspaces go. A
+    session pod has `/work`: on 2026-12-24 at 14:56:30Z about 8 trees under the pod's
+    `~/.worktrees`, on its container root, passed its 9920Mi ephemeral-storage limit and the pod
+    was evicted, losing their uncommitted edits.
     """
     override = os.environ.get("AGENT_WORKSPACE_ROOT")
     if override:
@@ -278,6 +285,8 @@ def ws_roots() -> list[Path]:
         roots.append(big / "worktrees")
     if in_box():
         roots += [d / "worktrees" for d in box_dirs() if d / "worktrees" not in roots]
+    if WORK.is_dir() and os.access(WORK, os.W_OK | os.X_OK) and WORK / "worktrees" not in roots:
+        roots.append(WORK / "worktrees")
     legacy = Path.home() / ".worktrees"
     if legacy not in roots:
         roots.append(legacy)
