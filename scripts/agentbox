@@ -4807,38 +4807,90 @@ census_nspid() {
     local line
     while IFS= read -r line; do
         [[ "$line" == NSpid:* ]] && { printf '%s\n' "${line#NSpid:}"; return 0; }
-    done <"$PROC/$1/status" 2>/dev/null
+    done 2>/dev/null <"$PROC/$1/status"
     return 1
 }
 
 # census_procs CID INIT IN_PID: among the processes of container CID's cgroup, its runner (`bun
-# …/agentbox-run.ts`) and the omp whose pid in the box is IN_PID: in the box's own pid namespace,
-# the one its init (host pid INIT) is in, not one of its inner containers'. Sets CENSUS_RUNNER,
-# CENSUS_OMP and their start times, and CENSUS_WHY when the cgroup lists no process.
-CENSUS_RUNNER="" CENSUS_RUNNER_START="" CENSUS_OMP="" CENSUS_OMP_START="" CENSUS_WHY=""
+# …/agentbox-run.ts`) and the omp whose pid in the box is IN_PID: in the box's own pid namespace
+# (the depth of its init's, host pid INIT, not an inner container's), and an omp (its comm is `omp`
+# and it is no omp worker), as omp-session-live tells an omp. Sets CENSUS_RUNNER, CENSUS_OMP and
+# their start times, and CENSUS_NOT_OMP for a process with that pid that is no omp. Status 1, with
+# CENSUS_WHY, when a read that could hide either fails: what cannot be read is unknown, not absent.
+CENSUS_RUNNER="" CENSUS_RUNNER_START="" CENSUS_OMP="" CENSUS_OMP_START="" CENSUS_NOT_OMP="" CENSUS_WHY=""
 census_procs() {
-    local cid="$1" init="$2" inpid="$3" p depth ns args=()
+    local cid="$1" init="$2" inpid="$3" p depth comm start line args=()
     local -a ids=() init_ids=()
-    CENSUS_RUNNER="" CENSUS_RUNNER_START="" CENSUS_OMP="" CENSUS_OMP_START="" CENSUS_WHY=""
+    CENSUS_RUNNER="" CENSUS_RUNNER_START="" CENSUS_OMP="" CENSUS_OMP_START="" CENSUS_NOT_OMP="" CENSUS_WHY=""
     census_cgroups
     if [[ -z "${CENSUS_CGROUP[$cid]:-}" ]]; then
         CENSUS_WHY="no process of this host lists container $cid in its cgroup"
         return 1
     fi
-    read -r -a init_ids <<<"$(census_nspid "$init")"
+    if ! line="$(census_nspid "$init")"; then
+        CENSUS_WHY="the pid namespaces of its init (host pid $init) cannot be read"
+        return 1
+    fi
+    read -r -a init_ids <<<"$line"
     depth="${#init_ids[@]}"
+    if (( depth < 2 )); then
+        CENSUS_WHY="its init (host pid $init) has no pid namespace of its own"
+        return 1
+    fi
     for p in ${CENSUS_CGROUP[$cid]}; do
-        mapfile -d '' -t args <"$PROC/$p/cmdline" 2>/dev/null || continue
+        if ! mapfile -d '' -t args 2>/dev/null <"$PROC/$p/cmdline" || ! line="$(census_nspid "$p")"; then
+            [[ -e "$PROC/$p" ]] || continue
+            CENSUS_WHY="process $p of its container cannot be read"
+            return 1
+        fi
         if [[ "${args[0]:-}" == bun || "${args[0]:-}" == */bun ]] && [[ "${args[1]:-}" == */agentbox-run.ts ]]; then
-            CENSUS_RUNNER+="${CENSUS_RUNNER:+ }$p" CENSUS_RUNNER_START+="${CENSUS_RUNNER_START:+ }$(proc_start "$PROC/$p")"
+            if ! start="$(proc_start "$PROC/$p")"; then
+                CENSUS_WHY="the start time of its runner (pid $p) cannot be read"
+                return 1
+            fi
+            CENSUS_RUNNER+="${CENSUS_RUNNER:+ }$p" CENSUS_RUNNER_START+="${CENSUS_RUNNER_START:+ }$start"
         fi
         [[ -n "$inpid" ]] || continue
-        read -r -a ids <<<"$(census_nspid "$p")"
-        ns="${ids[*]: -1}"
-        if (( depth > 1 && ${#ids[@]} == depth )) && [[ "$ns" == "$inpid" ]]; then
-            CENSUS_OMP+="${CENSUS_OMP:+ }$p" CENSUS_OMP_START+="${CENSUS_OMP_START:+ }$(proc_start "$PROC/$p")"
+        read -r -a ids <<<"$line"
+        (( ${#ids[@]} == depth )) && [[ "${ids[*]: -1}" == "$inpid" ]] || continue
+        comm=""
+        if ! { read -r comm <"$PROC/$p/comm"; } 2>/dev/null; then
+            CENSUS_WHY="what process $p (pid $inpid in the box) is cannot be read"
+            return 1
         fi
+        if [[ "$comm" != omp || " ${args[*]} " == *__omp_worker* ]]; then
+            CENSUS_NOT_OMP+="${CENSUS_NOT_OMP:+; }pid $p is ${comm:-nothing} (${args[*]:0:3})"
+            continue
+        fi
+        if ! start="$(proc_start "$PROC/$p")"; then
+            CENSUS_WHY="the start time of its omp (pid $p) cannot be read"
+            return 1
+        fi
+        CENSUS_OMP+="${CENSUS_OMP:+ }$p" CENSUS_OMP_START+="${CENSUS_OMP_START:+ }$start"
     done
+}
+
+# census_readable PATH: what reading PATH gives: `absent` (nothing there, and its directory could be
+# searched), `there`, or `unknown` (its directory cannot be searched, or it cannot be read).
+census_readable() {
+    local dir="${1%/*}"
+    if [[ -e "$1" || -L "$1" ]]; then
+        if [[ -r "$1" ]]; then echo there; else echo unknown; fi
+    elif [[ -e "$dir" && ! ( -d "$dir" && -x "$dir" ) ]]; then
+        echo unknown
+    else
+        echo absent
+    fi
+}
+
+# census_holders OUTPUT SELF: the pids omp-session-live's process read names as running the session
+# (a lease line is not process evidence, whatever pid it maps to), one a line; the box's own omp,
+# SELF, included when named.
+census_holders() {
+    local pid why
+    while IFS=$'\t' read -r pid why; do
+        [[ "$pid" =~ ^[0-9]+$ && "$why" != *"SQL lease"* ]] && printf '%s\n' "$pid"
+    done <<<"$1"
 }
 
 # census_box BOX: one box's census, printed; status 0 when every read was made, 3 when one was not.
@@ -4846,11 +4898,18 @@ census_box() { ( census_one "$@" ); }
 
 census_one() {
     local box="$1" state cid running init prc=0 detail sid="" file="" inpid="" store=0 store_name
-    local run_user target live live_rc=0 leases leases_rc=0 line lpid lhost lsid d hold marker age moved from
-    local here rec_pid rec_start unknown=false
+    local run_user target live="" out rc live_unknown="" leases leases_rc=0 line lpid lhost lsid d hold
+    local marker age moved from here rec rec_pid rec_start report seen unknown=false holders pane
     local -a refuse=() holds=() extra=()
     printf 'box %s\n' "$box"
     if ! state="$(timeout "$BOX_DOCKER_READ_TIMEOUT" docker inspect -f '{{.Id}} {{.State.Running}} {{.State.Pid}}' "$box" 2>&1)"; then
+        # Docker saying the box is gone (it ended after it was listed) is an answer; any other
+        # failure is not.
+        if [[ "${state,,}" == *"no such object"* || "${state,,}" == *"no such container"* ]]; then
+            census_line "container: gone (docker: ${state//$'\n'/ })"
+            census_line "a recovery would refuse: it does not run"
+            return 0
+        fi
         census_line "container: unknown: docker inspect failed (${state//$'\n'/ })"
         census_line "a recovery would refuse: what it holds could not be read"
         return 3
@@ -4862,42 +4921,55 @@ census_one() {
         return 0
     fi
 
-    # Its exec state, read by root on the host: no exec.
+    # Its /proc, read by root on the host: no exec, so what works is the host's read, not exec.
     detail="$("$DOTFILES_DIR/scripts/agentbox-exec-probe" --no-exec "$box")" || prc=$?
     detail="${detail#*$'\t'}"
     case "$prc" in
-        0) census_line "exec exec-ok: $detail"; refuse+=("its docker exec works: nothing to recover") ;;
+        0) census_line "exec: the host read of its /proc/uptime succeeded (docker exec not tried)"
+           refuse+=("the host read of its /proc/uptime succeeded: it shows no sign of a lost docker exec") ;;
         3) census_line "exec lost-exec: $detail" ;;
         *) census_line "exec unknown: ${detail:-agentbox-exec-probe exited $prc}"; refuse+=("its exec state is unknown"); unknown=true ;;
     esac
 
-    # Its pane, and whether the pane still runs the launcher's shell; and the launcher's paths
-    # (its AGENTBOX_RUN_BASE and disks), where the box's report and record are.
+    # Its pane, whether the pane still runs the launcher's shell, and the launcher's paths (its
+    # AGENTBOX_RUN_BASE and disks), where the box's report and record are.
     if box_launcher "$box"; then
-        if box_pane_ours; then
-            census_line "pane $RL_PANE: runs the shell of its launcher (pid $RL_LAUNCHER, start $RL_LSTART${RL_SUBSHELL:+, box_client $RL_SUBSHELL}, docker client $RL_CLIENT; pane shell pid $RL_UPPER)"
-        else
-            census_line "pane $RL_PANE: does NOT run the shell its launcher (pid $RL_LAUNCHER) started from (pid $RL_UPPER)"
-            refuse+=("its pane $RL_PANE is gone or runs another shell")
-        fi
+        pane="$(box_pane_state)"
+        case "${pane%%$'\t'*}" in
+            ours) census_line "pane $RL_PANE: runs the shell of its launcher (pid $RL_LAUNCHER, start $RL_LSTART${RL_SUBSHELL:+, box_client $RL_SUBSHELL}, docker client $RL_CLIENT; pane shell pid $RL_UPPER)" ;;
+            other) census_line "pane $RL_PANE: runs another shell than the one its launcher (pid $RL_LAUNCHER) started from (pid $RL_UPPER)"
+                   refuse+=("its pane $RL_PANE runs another shell") ;;
+            gone) census_line "pane $RL_PANE: gone from its tmux server"; refuse+=("its pane $RL_PANE is gone") ;;
+            *) census_line "pane $RL_PANE: unknown: ${pane#*$'\t'}"; refuse+=("its pane is unknown"); unknown=true ;;
+        esac
         adopt_take_paths ${RL_CARRY[@]+"${RL_CARRY[@]}"}
-        rec_pid="$(box_record_get "$box" launcher)" rec_start="$(box_record_get "$box" launcher_start)"
-        if [[ -n "$rec_pid" ]] && [[ "$rec_pid" != "$RL_LAUNCHER" || "$rec_start" != "$RL_LSTART" ]]; then
-            census_line "record: names launcher pid $rec_pid (start $rec_start)"
-            refuse+=("its record names launcher pid $rec_pid, not pid $RL_LAUNCHER, which runs its docker client")
-        fi
+    elif [[ -n "$RL_UNKNOWN" ]]; then
+        census_line "pane: unknown: $RL_WHY"; refuse+=("its launcher is unknown"); unknown=true
     else
-        census_line "pane: none: $RL_WHY"
-        refuse+=("no launcher runs it from a tmux pane that could take it back")
+        census_line "pane: none: $RL_WHY"; refuse+=("no launcher runs it from a tmux pane that could take it back")
     fi
+    rec="$(box_record "$box")"
+    case "$(census_readable "$rec")" in
+        unknown) census_line "record: unknown: $rec cannot be read"; refuse+=("its record is unknown"); unknown=true ;;
+        there)
+            rec_pid="$(box_record_get "$box" launcher)" rec_start="$(box_record_get "$box" launcher_start)"
+            if [[ -n "$rec_pid" && -n "$RL_LAUNCHER" ]] && [[ "$rec_pid" != "$RL_LAUNCHER" || "$rec_start" != "$RL_LSTART" ]]; then
+                census_line "record: names launcher pid $rec_pid (start $rec_start)"
+                refuse+=("its record names launcher pid $rec_pid, not pid $RL_LAUNCHER, which runs its docker client")
+            fi ;;
+    esac
 
     # The session its report names, and where it keeps it.
-    run_user="$(box_run_user "$box")"
-    if box_session_read "$box" && [[ -n "$BOX_SESSION_FILE" && -n "$BOX_SESSION_PID" ]]; then
-        sid="$BOX_SESSION_SID" file="$BOX_SESSION_FILE" inpid="$BOX_SESSION_PID"
-    else
-        refuse+=("its session report ($run_user/agentbox-session) names no session, file and pid")
-    fi
+    run_user="$(box_run_user "$box")" report="$(box_run_user "$box")/agentbox-session"
+    case "$(census_readable "$report")" in
+        unknown) census_line "session: unknown: its report $report cannot be read"; refuse+=("its session report is unknown"); unknown=true ;;
+        *)
+            if box_session_read "$box" && [[ -n "$BOX_SESSION_FILE" && -n "$BOX_SESSION_PID" ]]; then
+                sid="$BOX_SESSION_SID" file="$BOX_SESSION_FILE" inpid="$BOX_SESSION_PID"
+            else
+                refuse+=("its session report ($report) names no session, file and pid")
+            fi ;;
+    esac
     box_has_session_store "$box" || store=$?
     case "$store" in
         0) store_name="sql" ;;
@@ -4914,12 +4986,16 @@ census_one() {
         else
             census_line "runner pid $CENSUS_RUNNER (start $CENSUS_RUNNER_START)"
         fi
+        if [[ -n "$CENSUS_NOT_OMP" ]]; then
+            census_line "not omp: $CENSUS_NOT_OMP"
+            refuse+=("the process with the reported omp's pid $inpid in the box is not an omp")
+        fi
         if [[ -z "$inpid" ]]; then
-            census_line "omp: unknown: no session report names its pid"
+            census_line "omp: none named (no session report)"
         elif [[ -z "$CENSUS_OMP" ]]; then
             census_line "omp: none with pid $inpid in the box"; refuse+=("the omp its report names (pid $inpid in the box) does not run")
         elif [[ "$CENSUS_OMP" == *" "* ]]; then
-            census_line "omp: pids $CENSUS_OMP have pid $inpid in the box"; refuse+=("more than one process has the reported omp's pid $inpid in the box")
+            census_line "omp: pids $CENSUS_OMP are omps with pid $inpid in the box"; refuse+=("more than one omp has the reported pid $inpid in the box")
         else
             census_line "omp pid $CENSUS_OMP (pid $inpid in the box, start $CENSUS_OMP_START)"
         fi
@@ -4935,7 +5011,7 @@ census_one() {
     [[ "$store_name" != file ]] || refuse+=("it keeps its session in a file: a file-backed recovery waits for a file claim the host and the box share")
 
     if [[ -n "$sid" ]]; then
-        # Holds, its relaunch marker, and both move markers.
+        # Holds, its relaunch marker, and both move markers: a place that cannot be read is unknown.
         holds=(${CENSUS_HOLDS[@]+"${CENSUS_HOLDS[@]}"})
         if [[ -n "${AGENTBOX_RECOVER_HOLDS:-}" ]]; then
             IFS=: read -r -a extra <<<"$AGENTBOX_RECOVER_HOLDS"
@@ -4945,48 +5021,69 @@ census_one() {
         line=""
         for d in "${holds[@]}"; do
             hold="$d/$sid"
-            [[ -e "$hold" || -L "$hold" ]] || continue
-            line+="${line:+; }$hold: $(box_file_lines "$hold" | head -n 1)"
-            refuse+=("a hold names it ($hold)")
+            case "$(census_readable "$hold")" in
+                absent) ;;
+                there) line+="${line:+; }$hold: $(box_file_lines "$hold" | head -n 1)"; refuse+=("a hold names it ($hold)") ;;
+                *) line+="${line:+; }$d: unknown (it cannot be read)"; refuse+=("whether $d holds it is unknown"); unknown=true ;;
+            esac
         done
         census_line "holds: ${line:-none}"
         marker="$BOX_LOG_DIR/restarting-$sid"
-        if [[ -e "$marker" || -L "$marker" ]]; then
-            age=$(( $(date +%s) - $(stat -c %Y -- "$marker" 2>/dev/null || echo 0) ))
-            if (( age < MOVE_WAKE_TOTAL )); then
-                census_line "relaunch marker: $marker, ${age}s old: agentbox-run.ts relaunches it"
-                refuse+=("its runner relaunches it (marker $marker)")
-            else
-                census_line "relaunch marker: $marker, ${age}s old: stale (older than ${MOVE_WAKE_TOTAL}s)"
-            fi
-        else
-            census_line "relaunch marker: none"
-        fi
+        case "$(census_readable "$marker")" in
+            absent) census_line "relaunch marker: none" ;;
+            there)
+                if ! age="$(stat -c %Y -- "$marker" 2>/dev/null)"; then
+                    census_line "relaunch marker: $marker: its age is unknown"; refuse+=("its relaunch marker's age is unknown"); unknown=true
+                elif (( $(date +%s) - age < MOVE_WAKE_TOTAL )); then
+                    census_line "relaunch marker: $marker, $(( $(date +%s) - age ))s old: agentbox-run.ts relaunches it"
+                    refuse+=("its runner relaunches it (marker $marker)")
+                else
+                    census_line "relaunch marker: $marker, $(( $(date +%s) - age ))s old: stale (older than ${MOVE_WAKE_TOTAL}s)"
+                fi ;;
+            *) census_line "relaunch marker: unknown: $marker cannot be read"; refuse+=("its relaunch marker is unknown"); unknown=true ;;
+        esac
         here="${AGENTBOX_HOST:-$(hostname -s)}" line=""
         for moved in "${file%.jsonl}/$MOVE_MARKER" "$MOVE_MARKER_INDEX/$sid"; do
-            [[ -e "$moved" ]] || continue
-            from="$(sed -n 's/^from=//p' "$moved" 2>/dev/null | head -n 1)"
-            line+="${line:+; }$moved (from=$from)"
-            [[ "$from" != "$here" ]] || refuse+=("it moved off this machine (marker $moved)")
+            case "$(census_readable "$moved")" in
+                absent) ;;
+                there)
+                    if ! from="$(sed -n 's/^from=//p' "$moved" 2>/dev/null | head -n 1)" || [[ -z "$from" ]]; then
+                        line+="${line:+; }$moved (its machine cannot be read)"; refuse+=("its move marker $moved is unknown"); unknown=true
+                    else
+                        line+="${line:+; }$moved (from=$from)"
+                        [[ "$from" != "$here" ]] || refuse+=("it moved off this machine (marker $moved)")
+                    fi ;;
+                *) line+="${line:+; }$moved: unknown (it cannot be read)"; refuse+=("its move marker $moved is unknown"); unknown=true ;;
+            esac
         done
         census_line "move markers: ${line:-none}"
 
-        # Who runs it, by its processes and by its leases, each read on its own.
-        target="$file"
-        live="$(census_live "$target")" || live_rc=$?
-        case "$live_rc" in
-            0)
-                census_line "process read: ${live//$'\n'/; }"
-                while IFS=$'\t' read -r lpid _; do
-                    if [[ "$lpid" =~ ^[0-9]+$ && "$lpid" != "$CENSUS_OMP" ]]; then
-                        refuse+=("another omp, pid $lpid, runs it")
-                    fi
-                done <<<"$live"
-                ;;
-            1) census_line "process read: no omp runs it"; refuse+=("no omp runs it") ;;
-            *) census_line "process read: unknown (exit $live_rc): ${live//$'\n'/ }"; refuse+=("who runs it is unknown"); unknown=true ;;
-        esac
-        leases="$(census_leases "$target")" || leases_rc=$?
+        # Who runs it by its processes, asked by its id and by its path (two omps of one id on two
+        # files both show), and by its SQL leases, each read on its own.
+        for target in "$sid" "$file"; do
+            rc=0
+            out="$(census_live "$target")" || rc=$?
+            case "$rc" in
+                0) live+="${live:+$'\n'}$out" ;;
+                1) ;;
+                *) live_unknown+="${live_unknown:+; }$target: exit $rc: ${out//$'\n'/ }" ;;
+            esac
+        done
+        holders="$(census_holders "$live" | sort -u)"
+        if [[ -n "$live_unknown" ]]; then
+            census_line "process read: unknown ($live_unknown)"; refuse+=("who runs it is unknown"); unknown=true
+        elif [[ -z "$holders" ]]; then
+            census_line "process read: no omp process runs it${live:+ (${live//$'\n'/; })}"; refuse+=("no omp process runs it")
+        else
+            census_line "process read: $(sort -u <<<"$live" | paste -sd ';' | sed 's/;/; /g')"
+            while IFS= read -r lpid; do
+                [[ "$lpid" == "$CENSUS_OMP" ]] || refuse+=("another omp, pid $lpid, runs it")
+            done <<<"$holders"
+            seen=false
+            while IFS= read -r lpid; do [[ "$lpid" != "$CENSUS_OMP" ]] || seen=true; done <<<"$holders"
+            "$seen" || refuse+=("the process read does not name the box's omp")
+        fi
+        leases="$(census_leases "$file")" || leases_rc=$?
         case "$leases_rc" in
             0)
                 line="${leases//$'\n'/; }"
@@ -5025,13 +5122,13 @@ census_one() {
 # box_client); the same with box_client between them, a subshell of the launcher with its command
 # line; and `bash <copy> adopt --pane BOX`, whose box_client runs `docker attach BOX`. Sets
 # RL_CLIENT, RL_SUBSHELL (empty in the first shape), RL_LAUNCHER, RL_LSTART, RL_UPPER (the pane's
-# shell), RL_PANE, RL_SERVER and RL_CARRY (adopt_launcher_env); MOVE_TMUX_BIN is that server's tmux.
-# Status 1 with the reason in RL_WHY. It reads /proc and nothing else.
-RL_CLIENT="" RL_SUBSHELL="" RL_LAUNCHER="" RL_LSTART="" RL_UPPER="" RL_PANE="" RL_SERVER="" RL_WHY=""
+# shell), RL_PANE, RL_SERVER and RL_CARRY (adopt_launcher_env). Status 1 with the reason in RL_WHY,
+# and RL_UNKNOWN set when what failed was a read. It reads /proc and nothing else.
+RL_CLIENT="" RL_SUBSHELL="" RL_LAUNCHER="" RL_LSTART="" RL_UPPER="" RL_PANE="" RL_SERVER="" RL_WHY="" RL_UNKNOWN=""
 RL_CARRY=()
 box_launcher() {
     local box="$1" p parent upper args=() clients=() pargs=() uargs=() matches=()
-    RL_CLIENT="" RL_SUBSHELL="" RL_LAUNCHER="" RL_LSTART="" RL_UPPER="" RL_PANE="" RL_SERVER="" RL_WHY=""
+    RL_CLIENT="" RL_SUBSHELL="" RL_LAUNCHER="" RL_LSTART="" RL_UPPER="" RL_PANE="" RL_SERVER="" RL_WHY="" RL_UNKNOWN=""
     RL_CARRY=()
     # Only a process whose command line holds the box's name can be its client: one grep reads them
     # all (a read of each in this shell, over this user's 2,600 processes on sami-devbox, took 53 s
@@ -5052,8 +5149,8 @@ box_launcher() {
         return 1
     fi
     RL_CLIENT="${clients[0]}"
-    parent="$(adopt_ppid "$RL_CLIENT")" || { RL_WHY="cannot read the parent of its docker client (pid $RL_CLIENT)"; return 1; }
-    mapfile -d '' -t pargs <"$PROC/$parent/cmdline" 2>/dev/null || pargs=()
+    parent="$(adopt_ppid "$RL_CLIENT")" || { RL_WHY="cannot read the parent of its docker client (pid $RL_CLIENT)"; RL_UNKNOWN=1; return 1; }
+    mapfile -d '' -t pargs <"$PROC/$parent/cmdline" 2>/dev/null || { RL_WHY="cannot read the command line of pid $parent, the parent of its docker client"; RL_UNKNOWN=1; return 1; }
     if [[ "${pargs[0]:-}" != *bash || "${pargs[1]:-}" != */agentbox* ]] \
         || ! [[ "${pargs[2]:-}" == new || ( "${pargs[2]:-}" == adopt && "${pargs[3]:-}" == --pane && "${pargs[4]:-}" == "$box" ) ]]; then
         RL_WHY="pid $parent, the parent of its docker client (pid $RL_CLIENT), is not an agentbox launcher (${pargs[*]:0:3})"
@@ -5064,51 +5161,75 @@ box_launcher() {
         && [[ "${uargs[*]}" == "${pargs[*]}" ]]; then
         RL_SUBSHELL="$parent" RL_LAUNCHER="$upper"
     fi
-    [[ -r "$PROC/$RL_LAUNCHER/environ" ]] || { RL_WHY="cannot read the environment of its launcher (pid $RL_LAUNCHER)"; return 1; }
+    [[ -r "$PROC/$RL_LAUNCHER/environ" ]] || { RL_WHY="cannot read the environment of its launcher (pid $RL_LAUNCHER)"; RL_UNKNOWN=1; return 1; }
     adopt_launcher_env "$RL_LAUNCHER"
     RL_PANE="$ADOPT_PANE" RL_SERVER="$ADOPT_SERVER" RL_CARRY=(${ADOPT_CARRY[@]+"${ADOPT_CARRY[@]}"})
     if [[ ! "$RL_PANE" =~ ^%[0-9]+$ || ! -S "$RL_SERVER" ]]; then
         RL_WHY="its launcher (pid $RL_LAUNCHER) names no tmux pane and server (TMUX_PANE='$RL_PANE', TMUX='$ADOPT_TMUX')"
         return 1
     fi
-    move_tmux_bin "$ADOPT_SPID"
-    RL_LSTART="$(proc_start "$PROC/$RL_LAUNCHER")" || { RL_WHY="its launcher (pid $RL_LAUNCHER) ended while it was read"; return 1; }
-    RL_UPPER="$(adopt_ppid "$RL_LAUNCHER")" || { RL_WHY="cannot read the parent of its launcher (pid $RL_LAUNCHER)"; return 1; }
+    RL_LSTART="$(proc_start "$PROC/$RL_LAUNCHER")" || { RL_WHY="the start time of its launcher (pid $RL_LAUNCHER) cannot be read"; RL_UNKNOWN=1; return 1; }
+    RL_UPPER="$(adopt_ppid "$RL_LAUNCHER")" || { RL_WHY="cannot read the parent of its launcher (pid $RL_LAUNCHER)"; RL_UNKNOWN=1; return 1; }
 }
 
-# box_pane_ours: the launcher's pane is still there and runs the shell the launcher was started
-# from (RL_UPPER), as move_respawn asks before it respawns a pane. A tmux query; it changes nothing.
-box_pane_ours() {
-    [[ "$("$MOVE_TMUX_BIN" -S "$RL_SERVER" display-message -p -t "$RL_PANE" '#{pane_id}:#{pane_pid}' 2>/dev/null)" == "$RL_PANE:$RL_UPPER" ]]
+# box_pane_state: what the launcher's pane runs, asked of its tmux server with this host's own tmux
+# client (CENSUS_TMUX, the `tmux` on PATH, found once), never with the executable of a pid the
+# launcher's environment names: `ours` (the pane runs the shell the launcher was started from,
+# RL_UPPER), `other`, `gone` (the server has no such pane), or `unknown<TAB>why` (the server did not
+# answer, or no tmux client is on PATH). A tmux query; it changes nothing.
+CENSUS_TMUX=""
+box_pane_state() {
+    local out rc=0
+    if [[ -z "$CENSUS_TMUX" ]]; then
+        printf 'unknown\tno tmux client is on PATH\n'
+        return 0
+    fi
+    out="$("$CENSUS_TMUX" -S "$RL_SERVER" display-message -p -t "$RL_PANE" '#{pane_id}:#{pane_pid}' 2>&1)" || rc=$?
+    if (( rc == 0 )) && [[ "$out" == "$RL_PANE:$RL_UPPER" ]]; then printf 'ours\n'
+    elif (( rc == 0 )) && [[ "$out" =~ ^%[0-9]+:[0-9]+$ ]]; then printf 'other\n'
+    elif [[ "$out" == *"can't find pane"* ]]; then printf 'gone\n'
+    else printf 'unknown\tits tmux server (%s) did not answer: %s\n' "$RL_SERVER" "${out//$'\n'/ }"
+    fi
+}
+
+# census_usage TEXT: a usage error, exit 2, before anything is read.
+census_usage() {
+    echo "agentbox: $1" >&2
+    exit 2
 }
 
 cmd_exec_census() {
     local usage="usage: agentbox exec-census <box|session-id>… | --all [--holds DIR]…"
     local all=false t box rc=0 listing targets=() boxes=()
-    [[ ! -e "$AGENTBOX_IDENTITY_FILE" && -z "${AGENTBOX_RUNNER_PID:-}" ]] \
-        || die "exec-census runs on the host, where the box's container and launcher are"
+    # The arguments first, before anything is read: a usage error is exit 2.
     while (( $# )); do
         case "$1" in
             --all) all=true ;;
             --holds)
                 # An option's value is never an option, nor empty: `--holds --all` must not take
                 # --all as the directory.
-                [[ -n "${2:-}" && "$2" != -* ]] || die "--holds takes a directory, not '${2:-}'; nothing was read. $usage"
+                [[ -n "${2:-}" && "$2" != -* ]] || census_usage "--holds takes a directory, not '${2:-}'; nothing was read. $usage"
                 CENSUS_HOLDS+=("$2")
                 shift
                 ;;
-            -*) die "unknown option $1; $usage" ;;
+            -*) census_usage "unknown option $1; nothing was read. $usage" ;;
             *) targets+=("$1") ;;
         esac
         shift
     done
+    if "$all"; then (( ${#targets[@]} == 0 )) || census_usage "$usage"
+    else (( ${#targets[@]} )) || census_usage "$usage"; fi
+    [[ ! -e "$AGENTBOX_IDENTITY_FILE" && -z "${AGENTBOX_RUNNER_PID:-}" ]] \
+        || census_usage "exec-census runs on the host, where the box's container and launcher are"
+    CENSUS_TMUX="$(type -P tmux 2>/dev/null || true)"
+    [[ -z "$CENSUS_TMUX" || "${CENSUS_TMUX##*/}" == tmux ]] || CENSUS_TMUX=""
     if "$all"; then
-        (( ${#targets[@]} == 0 )) || die "$usage"
-        listing="$(docker ps --filter name='^agentbox-' --format '{{.Names}}')" \
-            || die "docker ps failed, so the boxes of this host are not known; nothing was read"
+        if ! listing="$(docker ps --filter name='^agentbox-' --format '{{.Names}}')"; then
+            echo "agentbox: docker ps failed, so the boxes of this host are not known; nothing was read" >&2
+            return 3
+        fi
         [[ -z "$listing" ]] || mapfile -t boxes <<<"$listing"
     else
-        (( ${#targets[@]} )) || die "$usage"
         for t in "${targets[@]}"; do
             if box="$(resolve_box "$t")"; then boxes+=("$box"); else echo "agentbox: $(no_box_reason "$t")" >&2; rc=3; fi
         done
@@ -12184,7 +12305,9 @@ fi
 # The same holds for a move's relauncher and the collector, which run from copies of their own
 # (move_hand_off, collect_start). The name is dropped with the file, so a child that runs
 # `agentbox new` makes a copy of its own rather than take this one's as done.
-[[ -z "${AGENTBOX_SELF_COPY:-}" ]] || { rm -f "$AGENTBOX_SELF_COPY"; unset AGENTBOX_SELF_COPY; }
+# exec-census writes nothing, and removes nothing either: a variable it inherited names no copy of
+# its own, so it only forgets it.
+[[ -z "${AGENTBOX_SELF_COPY:-}" ]] || { [[ "${1:-}" == exec-census ]] || rm -f "$AGENTBOX_SELF_COPY"; unset AGENTBOX_SELF_COPY; }
 
 case "${1:-}" in
     new)     shift; cmd_new "$@" ;;

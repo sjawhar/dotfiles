@@ -246,6 +246,91 @@ class OmpSessionLive(unittest.TestCase):
                    + f'printf "%s\\n" "$q" >"{self.root}/PSQL-IN"\n' + answer)
         return pg
 
+    def test_no_exec_single_target_is_unknown_when_root_cannot_read_a_boxed_omp(self) -> None:
+        """OMP_SESSION_LIVE_NO_EXEC=1 with one target (agentbox exec-census asks by id and by
+        path): a boxed omp root cannot read is not known not to run the session, so the answer is
+        unknown (exit 3), never "nothing runs it" (1) nor the argv fallback's "it runs" (0), and no
+        box is asked. When root reads it, its descriptors decide."""
+        def fresh(argv: list[str], root: bool) -> Path:
+            for p in (self.proc / "100", self.root / "box-proc", self.root / "root-proc", self.root / "stubs"):
+                shutil.rmtree(p, ignore_errors=True)
+            (self.root / "DOCKER").unlink(missing_ok=True)
+            self.omp(100, argv)
+            return self.box(100, 12, root=root)
+
+        # An omp whose command line names no session, asked by id or by path; and one whose command
+        # line names the id, asked by path, which the id on a command line does not answer (it names
+        # no file): each unknown. (Asked by id, a command line that names the id is the rule's own
+        # evidence, and it runs: exit 0.)
+        for argv, targets in ((["omp"], (SID, str(self.transcript))), (["omp", "--resume", SID], (str(self.transcript),))):
+            with self.subTest(argv=argv):
+                stubs = fresh(argv, root=False)
+                for target in targets:
+                    result = self.ask(target, path=stubs, env={"OMP_SESSION_LIVE_NO_EXEC": "1"})
+                    self.assertEqual(result.returncode, 3, f"{target}: {result.stdout}{result.stderr}")
+                    self.assertIn("docker exec is not used (OMP_SESSION_LIVE_NO_EXEC)", result.stderr)
+                docker = self.root / "DOCKER"
+                self.assertNotIn("exec", docker.read_text() if docker.exists() else "", "no box was asked")
+        # Root reads the boxed omp: it holds the transcript for writing, so it runs the session.
+        stubs = fresh(["omp"], root=True)
+        for target in (SID, str(self.transcript)):
+            result = self.ask(target, path=stubs, env={"OMP_SESSION_LIVE_NO_EXEC": "1"})
+            self.assertEqual(result.returncode, 0, f"{target}: {result.stdout}{result.stderr}")
+            self.assertIn("open in its box", result.stdout)
+
+    def test_no_exec_reads_each_boxed_omp_alone_when_a_read_of_all_fails(self) -> None:
+        """A read of every boxed omp at once fails whole when one of them exits while it runs (find
+        cannot read a directory that went, here: a read of two fails); each is then read alone, so
+        the answer is still made, and not unknown."""
+        self.omp(100, ["omp"])
+        stubs = self.box(100, 12, root=True)
+        self.omp(101, ["omp"])
+        d = self.proc / "101"
+        (d / "cgroup").write_text((self.proc / "100" / "cgroup").read_text())
+        (d / "status").write_text("Name:\tomp\nNSpid:\t101\t13\n")
+        box13 = self.root / "box-proc" / "13"
+        (box13 / "fd").mkdir(parents=True)
+        (box13 / "fdinfo").mkdir()
+        os.symlink(box13, self.root / "root-proc" / "101")
+        executable(stubs / "find", 'n=0\nfor a in "$@"; do [[ "$a" == */fd ]] && n=$((n + 1)); done\n'
+                   + '(( n > 1 )) && exit 1\nexec /usr/bin/find "$@"')
+        result = self.ask(SID, path=stubs, env={"OMP_SESSION_LIVE_NO_EXEC": "1"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, f"100\tit holds a transcript of {SID} open in its box\n")
+        self.assertEqual(len((self.root / "SUDO").read_text().splitlines()), 4, "two reads of both, then one of each")
+
+    def test_no_exec_retries_a_lone_read_that_fails_in_a_bad_moment(self) -> None:
+        """A busy omp's descriptors change under find (seen on sami-devbox on 2026-12-24: two lone
+        reads of one omp failed, and twelve in a row after succeeded): its lone read is tried up to
+        three times. Here find fails three times (the read of all, its retry, the first lone read),
+        then succeeds; and when every read fails the answer is unknown and names why."""
+        self.omp(100, ["omp"])
+        stubs = self.box(100, 12, root=True)
+        count = self.root / "FIND-CALLS"
+        executable(stubs / "find", '[[ "$*" == *root-proc* ]] || exec /usr/bin/find "$@"\n'
+                   + f'n=$(( $(cat "{count}" 2>/dev/null || echo 0) + 1 )); echo "$n" >"{count}"\n'
+                   + '(( n <= ${FIND_FAILS:-3} )) && exit 1\nexec /usr/bin/find "$@"')
+        result = self.ask(SID, path=stubs, env={"OMP_SESSION_LIVE_NO_EXEC": "1"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len((self.root / "SUDO").read_text().splitlines()), 4)
+        count.unlink()
+        result = self.ask(SID, path=stubs, env={"OMP_SESSION_LIVE_NO_EXEC": "1", "FIND_FAILS": "99"})
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("(sudo -n: the read failed (status 3))", result.stderr)
+
+    def test_a_psql_row_never_passes_for_an_error(self) -> None:
+        """psql's rows and its errors come back tagged by the stream each came on: a row that reads
+        like an error (`!…`) after the end line is a row after the end, and the read fails closed;
+        and a real error line is still set aside as one."""
+        self.hostname(HOST)
+        pg = self.lease_db([], psql="echo E\necho '!unexpected'")
+        result = self.ask(SID, path=pg)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("psql printed a line after its end line: !unexpected", result.stderr)
+        pg = self.lease_db([], psql="echo 'NOTICE:  a notice psql printed' >&2\necho E")
+        result = self.ask(SID, path=pg)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+
     def test_box_exiting_during_exec_does_not_stop_the_census(self) -> None:
         self.omp(100, ["omp"])
         self.omp(101, ["omp"], holds=self.other)

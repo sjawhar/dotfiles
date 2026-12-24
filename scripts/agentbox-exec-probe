@@ -103,13 +103,16 @@ state="$(timeout "$EXEC_WAIT" docker inspect -f '{{.State.Running}} {{.State.Pid
 read -r running pid <<<"$state"
 [[ "$running" == true && "$pid" =~ ^[1-9][0-9]*$ ]] || verdict unknown "$box does not run (docker inspect: $state)"
 
+# Root's read of the box's own /proc/uptime. Only cat's own error for that path, and nothing else,
+# is the signature: sudo, timeout or anything else that fails with those words is not the box's /proc.
 root_rc=0
-root_out="$(timeout "$EXEC_WAIT" sudo -n cat "/proc/$pid/root/proc/uptime" 2>&1)" || root_rc=$?
-if (( root_rc != 0 )) && [[ "$root_out" == *"$NOT_CONNECTED"* ]]; then
-    verdict lost-exec "its /proc/uptime, read by root on the host, fails: $(first_line "$root_out")"
+root_path="/proc/$pid/root/proc/uptime"
+root_out="$(timeout "$EXEC_WAIT" sudo -n cat "$root_path" 2>&1)" || root_rc=$?
+if (( root_rc == 1 )) && [[ "$root_out" == "cat: $root_path: $NOT_CONNECTED" ]]; then
+    verdict lost-exec "its /proc/uptime, read by root on the host, fails: $root_out"
 fi
 if "$no_exec"; then
-    (( root_rc == 0 )) && verdict ok "its /proc/uptime reads (read by root on the host; exec not tried)"
+    (( root_rc == 0 )) && verdict ok "the host read of its /proc/uptime succeeded (docker exec not tried)"
     verdict unknown "root on the host could not read its /proc/uptime (status $root_rc: $(first_line "$root_out")), and exec was not tried"
 fi
 

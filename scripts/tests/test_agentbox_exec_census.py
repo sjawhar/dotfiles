@@ -62,7 +62,10 @@ case "$1" in
         if [[ "$*" == *'{{.State}}'* ]]; then echo running; else echo "$BOX"; fi ;;
     inspect)
         case "$*" in
-            *'{{.Id}} {{.State.Running}} {{.State.Pid}}'*) echo "$CID true 4242" ;;
+            *'{{.Id}} {{.State.Running}} {{.State.Pid}}'*)
+                [[ ! -e "$S/gone" ]] || { echo "Error: No such object: $BOX" >&2; exit 1; }
+                [[ ! -e "$S/inspect-fails" ]] || { echo "error during connect: context deadline exceeded" >&2; exit 1; }
+                echo "$CID true 4242" ;;
             *'{{.State.Running}} {{.State.Pid}}'*) echo "true 4242" ;;
             *'.Config.Env'*) echo "OMP_SESSION_STORAGE=$(cat "$S/store")" ;;
             *'{{.Id}}'*) echo "$CID" ;;
@@ -85,20 +88,34 @@ echo "sudo $*" >>"$STUB_LOG"
 case "$(cat "$STUB_STATE/proc" 2>/dev/null)" in
     notconnected) echo "cat: ${*: -1}: Transport endpoint is not connected" >&2; exit 1 ;;
     ok) echo "1234.56 1234.56" ;;
+    # sudo's own failure, whose words name a transport too: not the box's /proc.
+    sudoerr) echo "sudo: unable to send audit message: Transport endpoint is not connected" >&2; exit 1 ;;
     *) echo "sudo: a password is required" >&2; exit 1 ;;
 esac
 """
 
-# tmux: every call logged; `display-message` answers what $S/pane says (`<pane>:<its pid>`).
+# tmux: every call logged; `display-message` answers what $S/pane says (`<pane>:<its pid>`), or as
+# a server with no such pane (`gone`), or one that does not answer (`noanswer`).
 TMUX_STUB = r"""
 { printf "tmux"; printf " [%s]" "$@"; echo; } >>"$STUB_LOG"
-[[ " $* " != *" display-message "* ]] || cat "$STUB_STATE/pane" 2>/dev/null
-exit 0
+[[ " $* " == *" display-message "* ]] || exit 0
+case "$(cat "$STUB_STATE/pane" 2>/dev/null)" in
+    gone) echo "can't find pane: %7" >&2; exit 1 ;;
+    noanswer) echo "error connecting to /tmp/tmux.sock (Connection refused)" >&2; exit 1 ;;
+    *) cat "$STUB_STATE/pane" ;;
+esac
 """
 
-# omp-session-live's two reads, as the fixture's $S/live and $S/leases say, with their exit codes.
+# omp-session-live's two reads, as the fixture's $S/live and $S/leases say, with their exit codes;
+# asked by id, the process read answers $S/live-id instead when there is one.
 LIVE_STAND_IN = r"""
-census_live() { echo "live $*" >>"$STUB_LOG"; cat "$STUB_STATE/live"; return "$(cat "$STUB_STATE/live-rc")"; }
+census_live() {
+    local f="$STUB_STATE/live"
+    echo "live $*" >>"$STUB_LOG"
+    [[ "$1" == */* || ! -e "$STUB_STATE/live-id" ]] || f="$STUB_STATE/live-id"
+    cat "$f"
+    return "$(cat "$f-rc" 2>/dev/null || cat "$STUB_STATE/live-rc")"
+}
 census_leases() { echo "leases $*" >>"$STUB_LOG"; cat "$STUB_STATE/leases"; return "$(cat "$STUB_STATE/leases-rc")"; }
 """
 
@@ -206,6 +223,7 @@ class Fixture(unittest.TestCase):
         fields = ["S", str(ppid), "0", str(session)] + ["0"] * 15 + [str(start)] + ["0"] * 30
         (d / "stat").write_text(f"{pid} ({os.path.basename(argv[0])}) {' '.join(fields)}\n", encoding="utf-8")
         (d / "status").write_text(f"Name:\t{os.path.basename(argv[0])}\nNSpid:\t{nspid or pid}\n", encoding="utf-8")
+        (d / "comm").write_text(os.path.basename(argv[0]) + "\n", encoding="utf-8")
         if cgroup:
             (d / "cgroup").write_text(f"0::/system.slice/docker-{CID}.scope\n", encoding="utf-8")
         if environ is not None:
@@ -248,7 +266,18 @@ class Fixture(unittest.TestCase):
         (self.state / "live-rc").write_text("0")
         (self.state / "leases").write_text(f"{SID}\t{BOX}\t77\t900\n" if store == "sql" else "")
         (self.state / "leases-rc").write_text("0")
-        return {"upper": upper.pid, "launcher": launcher.pid, "subshell": subshell.pid, "client": client.pid}
+        self.box_ids = {"upper": upper.pid, "launcher": launcher.pid, "subshell": subshell.pid, "client": client.pid}
+        return self.box_ids
+
+    def tearDown_box(self) -> None:
+        """Clear the fixture /proc and the box's files, for another box() in the same test."""
+        self.end_everything()
+        self.procs.clear()
+        shutil.rmtree(self.proc)
+        self.proc.mkdir()
+        for path in (self.disks / f"{BOX}.info", self.run_user / "agentbox-session", self.logs / f"restarting-{SID}",
+                     self.state / "live-id"):
+            path.unlink(missing_ok=True)
 
     def census(self, args: str = BOX, **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["bash", "-c", f'source "{AGENTBOX}"\n{LIVE_STAND_IN}\ncmd_exec_census {args}'],
@@ -285,8 +314,8 @@ class Census(Fixture):
                      f"process read: 4400\tthe session file of box {BOX} names {SID}",
                      f"lease read: {SID}\t{BOX}\t77\t900", "a recovery would refuse: nothing"):
             self.assertIn(line, lines, said)
-        # Both reads were made, each on its own, by the transcript's path.
-        self.assertEqual(self.calls("live"), [f"live {self.transcript}"], said)
+        # The process read was made by the session's id and by its path, and the lease read on its own.
+        self.assertEqual(self.calls("live"), [f"live {SID}", f"live {self.transcript}"], said)
         self.assertEqual(self.calls("leases"), [f"leases {self.transcript}"], said)
         self.assert_read_only(said)
 
@@ -304,8 +333,9 @@ class Census(Fixture):
         (self.state / "proc").write_text("ok")
         got = self.census()
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-        self.assertIn("exec exec-ok: its /proc/uptime reads (read by root on the host; exec not tried)", got.stdout)
-        self.assertIn("its docker exec works: nothing to recover", got.stdout)
+        self.assertIn("exec: the host read of its /proc/uptime succeeded (docker exec not tried)", got.stdout)
+        self.assertIn("the host read of its /proc/uptime succeeded: it shows no sign of a lost docker exec", got.stdout)
+        self.assertNotIn("docker exec works", got.stdout)
         (self.state / "proc").write_text("refused")
         got = self.census()
         self.assertEqual(got.returncode, 3, got.stdout + got.stderr)
@@ -348,7 +378,7 @@ class Census(Fixture):
     def test_a_process_read_that_cannot_be_made_is_unknown(self) -> None:
         got = self.unknown_read("live", "omp-session-live: cannot ask Docker about box")
         self.assertEqual(got.returncode, 3, got.stdout + got.stderr)
-        self.assertIn("process read: unknown (exit 3)", got.stdout)
+        self.assertIn(f"process read: unknown ({SID}: exit 3: omp-session-live: cannot ask Docker about box", got.stdout)
         self.assertIn("who runs it is unknown", got.stdout)
 
     def test_a_sql_box_on_a_host_with_no_session_database_route_is_unknown(self) -> None:
@@ -388,16 +418,165 @@ class Census(Fixture):
         self.assertNotIn("its runner relaunches it", got.stdout)
         self.assertNotIn("it moved off this machine", got.stdout)
 
-    def test_a_pane_that_is_gone_or_taken_or_no_launcher_is_refused(self) -> None:
+    def test_a_pane_that_is_taken_gone_unanswered_or_has_no_launcher(self) -> None:
         self.box()
         (self.state / "pane").write_text("%7:4242\n")
         got = self.census()
-        self.assertIn("pane %7: does NOT run the shell its launcher", got.stdout)
-        self.assertIn("its pane %7 is gone or runs another shell", got.stdout)
+        self.assertIn("pane %7: runs another shell than the one its launcher", got.stdout)
+        self.assertIn("its pane %7 runs another shell", got.stdout)
+        (self.state / "pane").write_text("gone")
+        got = self.census()
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn("pane %7: gone from its tmux server", got.stdout)
+        self.assertIn("its pane %7 is gone", got.stdout)
+        # A server that does not answer says nothing of the pane: unknown, not gone.
+        (self.state / "pane").write_text("noanswer")
+        got = self.census()
+        self.assertEqual(got.returncode, 3, got.stdout + got.stderr)
+        self.assertIn("pane %7: unknown: its tmux server", got.stdout)
         shutil.rmtree(next(d for d in self.proc.iterdir() if (d / "cmdline").read_bytes().startswith(b"docker\0run")))
         got = self.census()
         self.assertIn("pane: none: 0 launcher docker clients", got.stdout)
         self.assertIn("no launcher runs it from a tmux pane that could take it back", got.stdout)
+
+    def test_the_pane_is_asked_with_the_host_tmux_never_a_recorded_pid_executable(self) -> None:
+        """The launcher's TMUX names its server's pid (4242 here). The pane is asked with the tmux
+        client on PATH, never with whatever executable /proc/<that pid>/exe is."""
+        self.box()
+        sentinel = self.root / "RAN-THE-RECORDED-EXE"
+        exe = write_stub(self.root / "evil", "tmux", f'touch "{sentinel}"\necho "%7:{self.box_ids["upper"]}"')
+        os.symlink(exe, self.proc / "4242" / "exe")
+        got = self.census()
+        said = got.stdout + got.stderr
+        self.assertFalse(sentinel.exists(), said)
+        self.assertEqual(len([c for c in self.calls("tmux") if "[display-message]" in c]), 1, said)
+        self.assertIn("pane %7: runs the shell of its launcher", got.stdout)
+
+    def test_two_omps_of_one_session_at_different_files_both_show(self) -> None:
+        """Asked by path, only the omp of that file shows; asked by id, the other omp of the same
+        session, on another file, shows too, and is refused."""
+        self.box()
+        (self.state / "live-id").write_text(f"4400\tthe session file of box {BOX} names {SID}\n"
+                                            f"5500\tit holds a transcript of {SID} open in its box\n")
+        got = self.census()
+        said = got.stdout + got.stderr
+        self.assertIn("another omp, pid 5500, runs it", said)
+        self.assertNotIn("a recovery would refuse: nothing", said)
+
+    def test_a_report_naming_a_process_that_is_no_omp_does_not_count(self) -> None:
+        """A stale report whose in-box pid is now a `sleep` in the box's own namespace: that process
+        is not the box's omp, whatever the report says."""
+        self.box(omp_argv=["sleep", "inf"])
+        got = self.census()
+        said = got.stdout + got.stderr
+        self.assertIn("not omp: pid 4400 is sleep", said)
+        self.assertIn("omp: none with pid 77 in the box", said)
+        self.assertIn("the process with the reported omp's pid 77 in the box is not an omp", said)
+
+    def test_lease_evidence_is_not_process_evidence(self) -> None:
+        """omp-session-live names a pid for a fresh lease when no process shows the session; that
+        line is lease evidence, and the process read finds no omp process."""
+        self.box()
+        line = f"4400\tit holds the SQL lease of {SID} (renewed 2 s ago)\n"
+        (self.state / "live").write_text(line)
+        (self.state / "live-id").write_text(line)
+        got = self.census()
+        said = got.stdout + got.stderr
+        self.assertIn("no omp process runs it", said)
+        self.assertNotIn("a recovery would refuse: nothing", said)
+
+    def test_unreadable_is_unknown_never_absent(self) -> None:
+        """A holds directory, a relaunch marker, a record or a session report that cannot be read,
+        and an omp whose start time cannot be read, are each unknown (exit 3), never "none"."""
+        for case in ("holds", "marker", "record", "report", "omp start"):
+            with self.subTest(case=case):
+                self.tearDown_box()
+                self.box()
+                holds = self.root / f"holds-{case.replace(' ', '-')}"
+                holds.mkdir()
+                undo = holds
+                if case == "holds":
+                    holds.chmod(0)
+                elif case == "marker":
+                    undo = self.logs / f"restarting-{SID}"
+                    undo.write_text(f"session={SID}\n")
+                    undo.chmod(0)
+                elif case == "record":
+                    undo = self.disks / f"{BOX}.info"
+                    undo.chmod(0)
+                elif case == "report":
+                    undo = self.run_user / "agentbox-session"
+                    undo.chmod(0)
+                else:
+                    (self.proc / "4400" / "stat").write_text("4400 (omp) S 4300\n")
+                try:
+                    got = self.census(f"--holds {holds} {BOX}")
+                finally:
+                    undo.chmod(0o700)
+                said = got.stdout + got.stderr
+                self.assertEqual(got.returncode, 3, said)
+                self.assertIn("unknown", said)
+                self.assertNotIn("a recovery would refuse: nothing", said)
+
+    def test_a_host_read_failing_with_other_words_is_no_lost_exec(self) -> None:
+        """Only cat's own error for the box's /proc/uptime is the signature; sudo failing with the
+        same words is not, and the exec state is unknown."""
+        self.box(proc="sudoerr")
+        got = self.census()
+        self.assertEqual(got.returncode, 3, got.stdout + got.stderr)
+        self.assertIn("exec unknown: root on the host could not read its /proc/uptime", got.stdout)
+        self.assertNotIn("lost-exec", got.stdout)
+
+    def test_a_box_that_ended_after_it_was_listed_does_not_run_and_one_docker_cannot_say_is_unknown(self) -> None:
+        self.box()
+        (self.state / "gone").write_text("")
+        got = self.census()
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn("container: gone (docker: Error: No such object", got.stdout)
+        self.assertIn("a recovery would refuse: it does not run", got.stdout)
+        (self.state / "gone").unlink()
+        (self.state / "inspect-fails").write_text("")
+        got = self.census()
+        self.assertEqual(got.returncode, 3, got.stdout + got.stderr)
+        self.assertIn("container: unknown: docker inspect failed", got.stdout)
+
+    def test_a_usage_error_is_exit_2_and_reads_nothing(self) -> None:
+        for args in ("--bogus", "", f"--all {BOX}"):
+            with self.subTest(args=args):
+                self.log.write_text("")
+                got = self.census(args)
+                self.assertEqual(got.returncode, 2, got.stdout + got.stderr)
+                self.assertEqual(self.log.read_text(), "", got.stdout + got.stderr)
+
+    def test_the_command_line_leaves_an_inherited_self_copy_alone(self) -> None:
+        """agentbox removes the private copy named by AGENTBOX_SELF_COPY when it starts; exec-census
+        writes and removes nothing, so a file that variable names survives, also when the arguments
+        are refused, and nothing is read before they are."""
+        sentinel = self.root / "not-a-copy"
+        for args in (["--bogus"], ["--all"]):
+            with self.subTest(args=args):
+                sentinel.write_text("someone's file\n")
+                self.log.write_text("")
+                got = subprocess.run([str(AGENTBOX), "exec-census", *args], capture_output=True, text=True,
+                                     env={**self.env, "AGENTBOX_SELF_COPY": str(sentinel)}, check=False, timeout=120)
+                self.assertTrue(sentinel.exists(), got.stdout + got.stderr)
+                if args == ["--bogus"]:
+                    self.assertEqual(got.returncode, 2, got.stdout + got.stderr)
+                    self.assertEqual(self.log.read_text(), "", got.stdout + got.stderr)
+
+    def test_a_process_that_ends_while_it_is_read_is_skipped_quietly(self) -> None:
+        """A process of the container's cgroup that is gone by the time its command line is read
+        (it ended) is skipped, and nothing is printed for it."""
+        self.box()
+        ended = self.proc / "4700"
+        ended.mkdir()
+        (ended / "cgroup").write_text(f"0::/system.slice/docker-{CID}.scope\n")
+        got = subprocess.run(["bash", "-c", f'source "{AGENTBOX}"\n{LIVE_STAND_IN}\n'
+                              f'census_cgroups; rm -r "{ended}"; cmd_exec_census {BOX}'],
+                             capture_output=True, text=True, env=self.env, check=False, timeout=120)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(got.stderr, "")
+        self.assertIn("a recovery would refuse: nothing", got.stdout)
 
     def test_an_omp_that_does_not_run_is_refused(self) -> None:
         self.box(omp=False)
@@ -411,7 +590,7 @@ class Census(Fixture):
             with self.subTest(args=args):
                 self.log.write_text("")
                 got = self.census(args)
-                self.assertNotEqual(got.returncode, 0, got.stdout + got.stderr)
+                self.assertEqual(got.returncode, 2, got.stdout + got.stderr)
                 self.assertIn("--holds takes a directory", got.stderr)
                 self.assertEqual(self.calls("docker"), [], got.stdout + got.stderr)
                 self.assertEqual(self.calls("sudo"), [], got.stdout + got.stderr)
@@ -430,7 +609,7 @@ class Census(Fixture):
     def test_all_with_a_docker_that_does_not_answer_fails(self) -> None:
         (self.state / "ps-fails").write_text("")
         got = self.census("--all")
-        self.assertNotEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(got.returncode, 3, got.stdout + got.stderr)
         self.assertIn("docker ps failed", got.stderr)
 
     def test_the_command_line_census_writes_nothing_and_execs_nothing(self) -> None:

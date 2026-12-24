@@ -359,15 +359,17 @@ read_leases() {
         # libpq reads the connection from the environment, exported in this subshell before it
         # becomes timeout: no process of the read, timeout or psql, has it among its arguments.
         # The caller's own libpq and psql variables are dropped, so only the DSN file's connection
-        # is used. psql's errors come back on the same pipe as its rows, each line marked with `!`,
-        # so the read makes no file for them and writes nothing (agentbox exec-census reads leases
-        # with nothing written, under a TMPDIR no one may write).
+        # is used. psql's two streams come back on one pipe, each line tagged with the stream it
+        # came on (`>` its rows, `!` its errors), so the read makes no file for them and writes
+        # nothing (agentbox exec-census reads leases with nothing written, under a TMPDIR no one may
+        # write), and no row can pass for an error, nor an error for a row. Each tagger writes line by
+        # line (`sed -u`), so the two never cut into each other's lines on the shared pipe.
         out="$(
             unset "${!PG@}" "${!PSQL@}"
             for line in "${pg_env[@]}"; do export "${line?}"; done
             export LC_ALL=C PGCONNECT_TIMEOUT="$seconds"
             set -o pipefail
-            { timeout "$seconds" psql -XqAt -F $'\t' -v ON_ERROR_STOP=1 -v key="$1" -f - 2>&1 1>&3 3>&- <<'SQL' | sed 's/^/!/' >&3; } 3>&1
+            { { timeout "$seconds" psql -XqAt -F $'\t' -v ON_ERROR_STOP=1 -v key="$1" -f - 2>&1 1>&3 3>&- <<'SQL' | sed -u 's/^/!/' >&4; } 3>&1 | sed -u 's/^/>/'; } 4>&1
 BEGIN READ ONLY;
 SET LOCAL search_path = pg_catalog, pg_temp;
 SET LOCAL restrict_nonsystem_relation_kind = 'view, foreign-table';
@@ -385,10 +387,11 @@ SQL
 )" || rc=$?
         if [[ -n "$out" ]]; then
             while IFS= read -r line; do
-                if [[ "$line" == '!'* ]]; then
-                    err+="${line#!}"$'\n'
-                    continue
-                fi
+                case "$line" in
+                    '!'*) err+="${line#!}"$'\n'; continue ;;
+                    '>'*) line="${line#>}" ;;
+                    *) bad="the read printed an untagged line: ${line//[^[:print:]]/?}"; break ;;
+                esac
                 if "$ended"; then
                     bad="psql printed a line after its end line: ${line//[^[:print:]]/?}"
                     break
@@ -608,6 +611,43 @@ if "$list"; then
         host_descriptors 10 "${unread[@]}" || if (( $? == 124 || $? == 3 )); then host_descriptors "$(retry_timeout)" "${unread[@]}" || :; fi
     fi
 fi
+# With no exec (OMP_SESSION_LIVE_NO_EXEC=1, agentbox exec-census), a single target's boxed omps are
+# judged by root's read of their descriptors alone, made once for all of them: an omp root cannot
+# read is not known not to run the session, so the answer is unknown (exit 3), as --list's is, and
+# the argv fallback below, which counts an omp by the id on its command line, is not used.
+declare -A noexec_cids=() noexec_starts=() noexec_why=()
+if ! "$list" && [[ "${OMP_SESSION_LIVE_NO_EXEC:-}" == 1 ]]; then
+    unread=()
+    for pid in ${pids[@]+"${pids[@]}"}; do
+        [[ "$pid" == "$$" ]] && continue
+        cg=""
+        { cg="$(<"$P/$pid/cgroup")"; } 2>/dev/null
+        [[ "$cg" =~ docker-([0-9a-f]{64})\.scope ]] || continue
+        noexec_cids[$pid]="${BASH_REMATCH[1]}" noexec_starts[$pid]="$(process_start "$pid")"
+        unread+=("$P/$pid")
+    done
+    if (( ${#unread[@]} )); then
+        host_descriptors 10 "${unread[@]}" || if (( $? == 124 || $? == 3 )); then host_descriptors "$(retry_timeout)" "${unread[@]}" || :; fi
+        # A read of them all fails whole when one of them exits while it runs (find cannot read a
+        # directory that went), and a busy omp's descriptors can change under find: each one root
+        # did not read is read alone, up to three times, so an omp that exited, or one read in a
+        # bad moment, is told apart from one root cannot read. Why the last read failed is kept.
+        for d in "${unread[@]}"; do
+            pid="${d##*/}"
+            for attempt in 1 2 3; do
+                [[ -z "${host_read[$pid]:-}" ]] || break
+                process_gone "$pid" "${noexec_starts[$pid]}" && break
+                rc=0
+                host_descriptors "$( (( attempt == 1 )) && echo 10 || retry_timeout)" "$d" || rc=$?
+                case "$rc" in
+                    0) noexec_why[$pid]="it holds a descriptor root cannot judge" ;;
+                    124) noexec_why[$pid]="the read ran out of time" ;;
+                    *) noexec_why[$pid]="the read failed (status $rc)" ;;
+                esac
+            done
+        done
+    fi
+fi
 for pid in ${pids[@]+"${pids[@]}"}; do
     [[ "$pid" == "$$" ]] && continue
     mapfile -d '' -t args 2>/dev/null <"$P/$pid/cmdline" || continue
@@ -680,7 +720,18 @@ for pid in ${pids[@]+"${pids[@]}"}; do
         continue
     fi
     [[ -z "$how" && -n "${holds[$pid]:-}" ]] && how="it holds ${holds[$pid]} open"
-    if [[ -z "$how" && -n "$byid" && -z "${other[$pid]:-}" ]]; then
+    if [[ -z "$how" && -n "${noexec_cids[$pid]:-}" ]]; then
+        if [[ -n "${host_read[$pid]:-}" ]]; then
+            seen="${host_seen[$pid]:-}"
+            if [[ -n "$seen" ]] && { [[ -z "$inode" ]] || [[ $'\n'"$seen" == *$'\n'"$inode"$'\n'* ]]; }; then
+                how="it holds ${file:-a transcript of $want} open in its box"
+            fi
+        elif ! process_gone "$pid" "${noexec_starts[$pid]}"; then
+            printf 'omp-session-live: cannot read box %s (host PID %s). Root on this host could not read its descriptors (sudo -n: %s), and docker exec is not used (OMP_SESSION_LIVE_NO_EXEC).\n' \
+                "${noexec_cids[$pid]}" "$pid" "${noexec_why[$pid]:-not read}" >&2
+            exit 3
+        fi
+    elif [[ -z "$how" && -n "$byid" && -z "${other[$pid]:-}" ]]; then
         seen="$(box_holds "$pid")"
         if [[ -z "$seen" ]]; then how="its command line names $want"
         elif [[ -n "$inode" && $'\n'"$seen"$'\n' == *$'\n'"$inode"$'\n'* ]]; then how="it holds $file open in its box"; fi
