@@ -23,8 +23,8 @@
 # deployment. Like failed.sh, it mints an access token for the publisher from the Application
 # Default Credentials, and falls back to the Application Default Credentials' own token when that
 # mint fails (a box whose credentials are the publisher's own, as an agent box's metadata relay
-# serves, cannot mint its own token that way) or the publisher is set empty. Each gcloud call has
-# 20 s.
+# serves, cannot mint its own token that way) or the publisher is set empty. The publisher mint
+# gets FLEET_ALERT_MINT_SECONDS (default 60 s); the fallback mint and publish get 20 s each.
 #
 # Exit 0 when Pub/Sub took the message. Exit 1 when it was not published: one line on stderr that
 # starts `fleet-alert: NOT POSTED: ` and says why, and one line appended to the refusal log
@@ -69,6 +69,7 @@ DEFAULT_TOPIC=projects/theorem-agent-infra/topics/alerts-to-slack
 DEFAULT_PUBLISHER=dev-box@theorem-agent-infra.iam.gserviceaccount.com
 topic=${FLEET_ALERT_TOPIC-$DEFAULT_TOPIC}
 publisher=${FLEET_ALERT_PUBLISHER-$DEFAULT_PUBLISHER}
+mint_seconds=${FLEET_ALERT_MINT_SECONDS:-60}
 [[ -n $topic ]] || not_posted "no route: FLEET_ALERT_TOPIC is set, and empty"
 
 if [[ $message_file == - ]]; then
@@ -95,12 +96,27 @@ payload=$(printf '%s' "$message" | jq -cRs --arg program "$program" --arg key "$
 dir=$(mktemp -d) || not_posted "no temporary directory for the access token"
 trap 'rm -rf "$dir"' EXIT
 token=$dir/token
-if [[ -z $publisher ]] || ! timeout -k 2 20 gcloud auth application-default print-access-token \
-  --impersonate-service-account="$publisher" > "$token" 2> /dev/null || [[ ! -s $token ]]; then
-  [[ -z $publisher ]] ||
-    printf 'fleet-alert: could not mint an access token for the publisher; using the Application Default Credentials token\n' >&2
+mint_failure='' mint_status=0
+if [[ -n $publisher ]]; then
+  timeout -k 2 -- "$mint_seconds" gcloud auth application-default print-access-token \
+    --impersonate-service-account="$publisher" > "$token" 2> /dev/null || mint_status=$?
+  if ((mint_status == 124)); then
+    mint_failure="publisher token mint failed (exit 124: past $mint_seconds s)"
+  elif ((mint_status != 0)); then
+    mint_failure="publisher token mint failed (exit $mint_status)"
+  elif [[ ! -s $token ]]; then
+    mint_failure="publisher token mint failed (exit 0: no token)"
+  fi
+fi
+
+fallback_note=''
+if [[ -z $publisher || -n $mint_failure ]]; then
   if ! timeout -k 2 20 gcloud auth application-default print-access-token > "$token" 2> /dev/null || [[ ! -s $token ]]; then
     not_posted "gcloud could not make an access token from the Application Default Credentials"
+  fi
+  if [[ -n $mint_failure ]]; then
+    printf 'fleet-alert: could not mint an access token for the publisher; using the Application Default Credentials token\n' >&2
+    fallback_note="$mint_failure, so the ADC token was used; "
   fi
 fi
 
@@ -109,5 +125,9 @@ timeout -k 2 20 gcloud pubsub topics publish "$topic" --message="$payload" --acc
   > /dev/null 2> "$dir/err" || status=$?
 if ((status != 0)); then
   last=$(grep -v '^[[:space:]]*$' "$dir/err" | tail -n 1)
-  not_posted "gcloud pubsub topics publish exited $status${last:+: $last}"
+  access_token=$(< "$token")
+  if [[ -n $access_token ]]; then
+    last=${last//"$access_token"/[redacted]}
+  fi
+  not_posted "${fallback_note}gcloud pubsub topics publish exited $status${last:+: $last}"
 fi

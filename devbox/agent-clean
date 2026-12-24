@@ -320,7 +320,7 @@ FLEET_ALERT_PUBLISHER override them), with that user's Application Default Crede
 helper runs as the box user, never as root: through runuser, in a clean environment of that user's
 (HOME, USER, LOGNAME, a PATH of that home's tools and /usr/bin, where gcloud is, LANG), so it takes
 the default route. Otherwise it runs as this user, in this environment. Each run is cut off after
-AGENT_CLEAN_ALERT_SECONDS (90: the helper's gcloud calls, 20 s each, and their start). Until this
+AGENT_CLEAN_ALERT_SECONDS (default 120 s). Until this
 change the notices went over Envoy, to the retired box-health lead's role and then to a fixed
 session, and reached nobody (dispatch://INFRA-2397).
 
@@ -6282,10 +6282,9 @@ def free_space() -> dict[str, tuple[int, int]]:
     return found
 
 
-# How long one run of the box user's scripts/fleet-alert may take: its gcloud calls, 20 s each (the
-# publisher's access token, the Application Default Credentials' own when that mint fails, and the
-# publish), and their start.
-ALERT_SECONDS = setting("AGENT_CLEAN_ALERT_SECONDS", 90)
+# fleet-alert defaults: 60 s for the publisher mint + 20 s for the fallback mint + 20 s to
+# publish + 6 s of kill grace (2 s per call) + 14 s for startup and reporting.
+ALERT_SECONDS = setting("AGENT_CLEAN_ALERT_SECONDS", 120)
 
 
 def alert_command(args: list[str]) -> list[str] | str:

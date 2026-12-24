@@ -200,8 +200,7 @@ posts. A box that goes down twice in one UTC day is posted once.
 The route is fleet-alert's own default, so the machine the watch runs on needs nothing installed
 for it beyond `gcloud`, `jq` and `timeout`; `FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER` in the
 service's environment override it. The log says `told #fleet-alerts: <message>`, or `COULD NOT
-POST to #fleet-alerts: fleet-alert exited <n>: <its last line>: <message>`. Each post has 70 s: its
-at most three `gcloud` calls have 20 s each.
+POST to #fleet-alerts: fleet-alert exited <n>: <its last line>: <message>`. Each post has up to 120 s.
 
 A role topic or a session id given with `--owner` or `BOX_HEALTH_OWNER` hears the box's notices
 over Envoy instead, as before. The merge train's alarms are not box notices: they go to LINUX's
