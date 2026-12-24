@@ -1,7 +1,7 @@
-"""The refusals of devbox-offbox-watch: the five reasons it does not restart a dead session.
+"""The refusals of devbox-offbox-watch: the six reasons it does not restart a dead session.
 
 A restarter's refusals are the whole of its safety, and the watch is moving off sami-rocqperf into
-a CronJob in the dispatch cluster (dispatch://INFRA-993), where the same five must hold. Each one
+a CronJob in the dispatch cluster (dispatch://INFRA-993), where the same six must hold. Each one
 is here:
 
 1. a writeback stall on the watched box -- a resume into a stalled box hangs, as 87 did on
@@ -13,7 +13,9 @@ is here:
    2026-11-05 a pass read such a session as dead -- it is, for those seconds -- and asked the host
    to restart it; only `agentbox new`'s own duplicate guard stopped there being two of it. The
    marker expires, because a session nothing may ever restart again is worse than one restarted
-   twice.
+   twice;
+6. an answer omp-session-live could not give (`live <id> unknown`): an omp on SQL storage started
+   from a prompt is seen by its lease alone, so a lease read that failed is not "dead".
 
 The watch is driven here with a stand-in for the box: the probe's and the acting half's own output
 as text, which is what it reads in a real run. The transport (ssh over stdin on sami-rocqperf, a
@@ -125,7 +127,7 @@ def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return run
 
 
-# --- the five refusals -------------------------------------------------------------------------
+# --- the six refusals --------------------------------------------------------------------------
 
 
 def test_a_writeback_stall_refuses_every_restart(harness) -> None:
@@ -185,6 +187,30 @@ def test_the_marker_does_not_make_a_session_look_alive(harness) -> None:
     session as live and clear the state a real restart needs."""
     _, _, state = harness(live_text(f"live {SESSION} 0", f"restarting {SESSION} 5"))
     assert not state.get("sessions", {}).get(SESSION, {}).get("last_seen_live")
+
+
+def test_an_answer_omp_session_live_could_not_give_refuses_a_restart(harness) -> None:
+    """The sixth refusal. An omp on SQL storage started from a prompt is seen by its lease alone,
+    so a session omp-session-live could not answer for (exit 3, a lease read that failed) looks
+    dead to every other reading, and is not."""
+    why = "omp-session-live exited 3: omp-session-live: cannot read the SQL session leases"
+    box, sent, state = harness(live_text(f"live {SESSION} unknown {why}"))
+    assert box.restarted == []
+    message = [text for kind, text in sent if kind == "refuse-unknown"]
+    assert len(message) == 1 and SESSION in message[0] and why in message[0], sent
+    assert not state.get("sessions", {}).get(SESSION, {}).get("last_seen_live")
+    # The control: the same session read dead is restarted.
+    box, _, _ = harness(live_text(f"live {SESSION} 0"))
+    assert box.restarted == [SESSION]
+
+
+def test_a_restart_whose_check_gets_no_answer_says_so(harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(FakeBox, "ask_await", lambda self, session, seconds, timeout=None: self._done("unknown\n", 1))
+    box, sent, _ = harness(live_text(f"live {SESSION} 0"))
+    assert box.restarted == [SESSION]
+    restarted = [text for kind, text in sent if kind == "restart"]
+    assert len(restarted) == 1 and "could not tell whether it is up" in restarted[0], sent
+
 
 
 # --- report-only, the shadow log and the two transports ------------------------------------------

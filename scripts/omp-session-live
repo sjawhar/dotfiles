@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # omp-session-live <session id, id prefix, or transcript path>: print "<pid>\t<how>" for each live
-# omp process on this machine that runs that session, and exit 0 when there is one, 1 when there
-# is none. scripts/agent-session and `agentbox new` ask it before any `omp --resume`, so no
-# resume path (tmux-resurrect-omp, a pane restarter, a move's relauncher, a person) starts a
-# session a second time: on 2026-11-03 a second tmux server's restore resumed 50 live sessions
-# again (00:30Z), and a pane restarter resumed one whose omp was alive because a CHILD of it had
-# been killed (00:37Z).
+# omp process on this machine that runs that session, and a line for its SQL lease (below), and
+# exit 0 when there is one, 1 when there is none. scripts/agent-session and `agentbox new` ask it
+# before any `omp --resume`, so no resume path (tmux-resurrect-omp, a pane restarter, a move's
+# relauncher, a person) starts a session a second time: on 2026-11-03 a second tmux server's
+# restore resumed 50 live sessions again (00:30Z), and a pane restarter resumed one whose omp was
+# alive because a CHILD of it had been killed (00:37Z).
 #
 # An omp runs a session when its own command line names it (`--resume <id>` or a path ending in
 # `_<id>.jsonl`), when it holds that transcript open FOR WRITING (a new session or one
@@ -45,6 +45,43 @@
 # --list [--stdin]: print IDs once each. --stdin takes candidate IDs and checks actual writers,
 # not UUID-shaped arguments: the adoption check does not predict a process's session selection.
 # Exit 3 if a box could still hold a session but the census cannot read it after a retry.
+#
+# An omp on SQL session storage (OMP_SESSION_STORAGE=sql, the launchers' choice wherever the DSN
+# file below exists) writes no local transcript, so one started from a prompt names its session
+# nowhere the readings above see: at 08:23Z on 2026-12-24, 16 such sessions on sami-devbox were
+# missing from `--list`, and a single id of them exited 1. Each holds its session's row in
+# public.omp_session_leases (session_id, holder, host, pid, acquired_at, heartbeat_at) and renews
+# it every 10 s; omp lets another omp take a lease over only when its heartbeat is more
+# than 30 s behind or ahead of the database's clock (SESSION_LEASE_EXPIRY_MS and `stale`,
+# packages/coding-agent/src/session/sql-session-storage.ts:225-228 and :3033-3043 in oh-my-pi at
+# ecd0e610). So a session is live while its lease is, by that rule and that clock: the server
+# writes heartbeat_at from its own clock_timestamp(), not the holder, so it is compared with the
+# server's clock read in the same query; this machine's clock would add its skew from the server.
+# One table serves every machine and Legion pod that uses the database, and a session leased
+# anywhere runs somewhere, so its lease counts wherever its holder is. omp keys a lease by the id
+# of the outermost `<stamp>_<id>` part of the transcript's path (sessionLeaseRoot,
+# session-storage.ts:392-415), so a path target asks about that id: a subagent's transcript, under
+# its parent's directory, is under its parent's lease.
+#
+# The database is the one the launchers give omp: the file OMP_SESSION_SQL_DSN_FILE names, else
+# (outside an agent box only) $XDG_RUNTIME_DIR/omp-session-sql/dsn, else /run/user/<uid>/... for
+# the login HOME only, as scripts/agent-session finds it. With no such file no lease is read; a
+# path under a directory this user may not search, or through a symbolic link it cannot follow,
+# is no such answer. With one, at most one read-only psql call per run, bounded as retry_timeout
+# bounds a read, with the connection in libpq's environment and on no command line. When the file
+# cannot be read, the read fails or runs out of time, or its answer is anything but lease rows and
+# one end line, a session that no process shows live cannot be called dead: exit 3, naming the
+# failure. A single target is asked only when no process shows it live already, since a lease can
+# add an answer and never take one away. The first field of a lease's line is the HOST's pid of
+# its holder where that is exact: a lease from this machine (its host is this kernel's hostname)
+# whose pid /proc shows is an omp session, or one from a box that runs here (its host is the box's
+# name, which is its hostname) when exactly one omp of that container has that pid in its box and
+# it is an omp session too, not omp's helper. Otherwise it is `lease`, which no caller can take
+# for a pid: agentbox's move hangs up only an omp this names by its pid; agent-session, `agentbox
+# new` and omp-session-adopt print the line and refuse on any exit but 1; devbox-offbox-act says
+# exit 3 as `unknown`, which its watch never restarts. --wait: an omp that exits releases its
+# lease, and one killed keeps it, and this answer, for up to 30 s, as long as omp's own claim
+# waits.
 set -uo pipefail
 P="${OMP_SESSION_LIVE_PROC:-/proc}"
 wait_for=0
@@ -105,6 +142,19 @@ elif [[ "${target,,}" =~ ^[0-9a-f][0-9a-f-]{0,35}$ ]]; then
     want="${target,,}"
 else
     exit 1
+fi
+# The id omp keys this target's SQL lease by: for a path, the id of its outermost `<stamp>_<id>`
+# part, read lexically as omp reads it (path.resolve, symlinks left alone), else the target itself.
+lease_key="$want"
+if [[ -n "$file" ]]; then
+    stem='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z_([^./\]+)(\.[^/\]*)?$'
+    IFS=/ read -r -a parts <<<"$(realpath -m -s -- "$target")"
+    for part in "${parts[@]}"; do
+        [[ "$part" =~ $stem ]] || continue
+        id="${BASH_REMATCH[1]}"
+        if [[ "$id" =~ ^$uuid$ ]]; then lease_key="$id"; fi
+        break
+    done
 fi
 found=1
 pids=()
@@ -179,6 +229,217 @@ retry_timeout() {
         seconds = 10 * avg / cpus
         printf "%d\n", (seconds < 10 ? 10 : seconds > 50 ? 50 : seconds)
     }' || printf '10\n'
+}
+
+# The SQL session database the launchers give omp on this machine (the header says how it is
+# found), or empty where there is none. A path that cannot be looked at, under a directory this
+# user may not search, is no answer: it stays, and sql_unknown says why, so a reading that needs
+# the leases fails as a failed read does. In an agent box only the file its environment names
+# counts: `agentbox new` gives a box made with the route OMP_SESSION_SQL_DSN_FILE, and a DSN file
+# in a box's runtime directory is no route (scripts/agent-session: one that omp-session-dsn wrote
+# in agentbox-ffcfd86bfcac sent its relaunch to an SQL store the box cannot reach, 2026-12-24
+# 11:24Z). Read there, it would fail and refuse the in-place relaunch of the box's own session.
+sql_dsn="${OMP_SESSION_SQL_DSN_FILE:-}"
+if [[ -z "$sql_dsn" && -z "${AGENTBOX_BOX:-}" && ! -e /.dockerenv ]]; then
+    runtime_dir="${XDG_RUNTIME_DIR:-}"
+    if [[ -z "$runtime_dir" ]]; then
+        login_home="$(getent passwd "$UID" 2>/dev/null | cut -d: -f6)"
+        if [[ -n "$login_home" && "$HOME" -ef "$login_home" ]]; then runtime_dir="/run/user/$UID"; fi
+    fi
+    sql_dsn="${runtime_dir:+$runtime_dir/omp-session-sql/dsn}"
+fi
+sql_unknown=""
+if [[ -n "$sql_dsn" && ! -e "$sql_dsn" ]]; then
+    # Absent only if no part of the path is a symbolic link this user cannot follow (to a file
+    # under a directory it may not search, or to nothing), and the nearest directory above it that
+    # can be seen may be searched.
+    up="$sql_dsn"
+    while :; do
+        if [[ -L "$up" ]]; then
+            sql_unknown="whether it exists cannot be told, since $up is a symbolic link this user cannot follow"
+            break
+        fi
+        next="$(dirname -- "$up")"
+        [[ "$next" != "$up" ]] || break
+        up="$next"
+        if [[ -e "$up" ]]; then
+            if [[ -d "$up" && ! -x "$up" ]]; then
+                sql_unknown="whether it exists cannot be told, since this user may not search $up"
+            fi
+            break
+        fi
+    done
+    [[ -n "$sql_unknown" ]] || sql_dsn=""
+elif [[ -n "$sql_dsn" ]] && ! [[ -f "$sql_dsn" && -s "$sql_dsn" ]]; then
+    sql_dsn=""
+fi
+lease_rows=() lease_error="" pg_env=() pg_why=""
+# pg_env_of DSN: the libpq environment of the URL omp-session-dsn writes,
+# postgres://USER[:PASSWORD]@HOST[:PORT]/DATABASE[?PARAMETER=VALUE&...], into pg_env, so that the
+# connection string, which may hold a password, goes on no command line of the read: every user can
+# read /proc/<pid>/cmdline, and only its owner /proc/<pid>/environ (scripts/AGENTS.md). libpq does
+# not read a URL from PGDATABASE, so each part goes in its own variable. Fails, with pg_why set, for
+# any other form, a parameter with no libpq variable, or a malformed %-escape.
+pct_decode() {
+    local s
+    [[ "$1" =~ ^([^%]|%[0-9A-Fa-f]{2})*$ && "$1" != *%00* ]] || return 1
+    s="${1//\\/\\\\}"
+    printf -v "$2" '%b' "${s//%/\\x}"
+}
+pg_env_of() {
+    local re='^postgres(ql)?://([^:@/?#]+)(:([^@/?#]*))?@([^:@/?#]+)(:([0-9]+))?/([^/?#]+)(\?([^#]*))?$'
+    local user password="" database host port query pair key value var pairs=() raw=()
+    pg_env=() pg_why=""
+    if [[ ! "$1" =~ $re ]]; then
+        pg_why="it is not a postgres:// URL with a user, a host and a database"
+        return 1
+    fi
+    # pct_decode matches a pattern of its own, so the parts are kept before it runs.
+    raw=("${BASH_REMATCH[2]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[8]}")
+    host="${BASH_REMATCH[5]}" port="${BASH_REMATCH[7]}" query="${BASH_REMATCH[10]}"
+    if ! { pct_decode "${raw[0]}" user && pct_decode "${raw[1]}" password && pct_decode "${raw[2]}" database; }; then
+        pg_why="it holds a malformed %-escape"
+        return 1
+    fi
+    pg_env=(PGUSER="$user" PGHOST="$host" PGDATABASE="$database")
+    [[ -z "$port" ]] || pg_env+=(PGPORT="$port")
+    [[ -z "$password" ]] || pg_env+=(PGPASSWORD="$password")
+    [[ -z "$query" ]] || IFS='&' read -r -a pairs <<<"$query"
+    for pair in ${pairs[@]+"${pairs[@]}"}; do
+        if ! { [[ "$pair" == *=* ]] && pct_decode "${pair%%=*}" key && pct_decode "${pair#*=}" value; }; then
+            pg_why="its parameter ${pair%%=*} is malformed"
+            return 1
+        fi
+        case "$key" in
+            sslmode) var=PGSSLMODE ;;
+            application_name) var=PGAPPNAME ;;
+            options) var=PGOPTIONS ;;
+            target_session_attrs) var=PGTARGETSESSIONATTRS ;;
+            sslrootcert) var=PGSSLROOTCERT ;;
+            sslcert) var=PGSSLCERT ;;
+            sslkey) var=PGSSLKEY ;;
+            password) var=PGPASSWORD ;;
+            passfile) var=PGPASSFILE ;;
+            channel_binding) var=PGCHANNELBINDING ;;
+            gssencmode) var=PGGSSENCMODE ;;
+            *) pg_why="its parameter $key has no libpq environment variable"; return 1 ;;
+        esac
+        pg_env+=("$var=$value")
+    done
+}
+# read_leases KEY: one read-only read of the leases of the sessions whose id starts with KEY, into
+# lease_rows as `id<TAB>host<TAB>pid<TAB>age in ms`, the live ones only: those whose heartbeat is
+# at most 30 s behind or ahead of the database's clock, read in the same row (omp's `stale`,
+# negated). The server shapes each field, so no value can break a line: an id is a UUID, and a
+# host keeps the characters a hostname has and reads `?` for any other. psql's answer is lease
+# rows and then one `E` line, and nothing else. Returns 1, with lease_error set, when the
+# database's file cannot be read, the read fails or runs out of time, or its answer has any other
+# shape: any of these could hide a lease.
+read_leases() {
+    local seconds dsn="" out="" err="" errf rc=0 line sid host pid beat now ended=false why="" bad=""
+    local row_re=$'^L\t('"$uuid"$')\t([A-Za-z0-9._?-]+)\t(-?[0-9]+)\t(-?[0-9]+)\t([0-9]{1,18})$'
+    lease_rows=()
+    seconds="$(retry_timeout)"
+    if [[ -n "$sql_unknown" ]]; then
+        why="$sql_unknown"
+    elif ! { dsn="$(<"$sql_dsn")"; } 2>/dev/null || [[ -z "$dsn" ]]; then
+        why="the file cannot be read"
+    elif ! pg_env_of "$dsn"; then
+        why="its connection string cannot be passed outside psql's command line: $pg_why"
+    elif ! errf="$(mktemp -t omp-session-live.XXXXXX)"; then
+        why="no file could be made for psql's errors"
+    else
+        # libpq reads the connection from the environment, exported in this subshell before it
+        # becomes timeout: no process of the read, timeout or psql, has it among its arguments.
+        # The caller's own libpq and psql variables are dropped, so only the DSN file's connection
+        # is used.
+        out="$(
+            unset "${!PG@}" "${!PSQL@}"
+            for line in "${pg_env[@]}"; do export "${line?}"; done
+            export LC_ALL=C PGCONNECT_TIMEOUT="$seconds"
+            exec timeout "$seconds" psql -XqAt -F $'\t' -v ON_ERROR_STOP=1 -v key="$1" -f - 2>"$errf" <<'SQL'
+BEGIN READ ONLY;
+SET LOCAL search_path = pg_catalog, pg_temp;
+SET LOCAL restrict_nonsystem_relation_kind = 'view, foreign-table';
+SET LOCAL standard_conforming_strings = on;
+SET LOCAL row_security = off;
+SELECT 'L', session_id, regexp_replace(host, '[^A-Za-z0-9._-]', '?', 'g'), pid, heartbeat_at,
+       (extract(epoch FROM clock_timestamp()) * 1000)::bigint
+  FROM public.omp_session_leases
+ WHERE starts_with(session_id, :'key')
+   AND session_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+ ORDER BY session_id;
+SELECT 'E';
+COMMIT;
+SQL
+)" || rc=$?
+        { err="$(<"$errf")"; } 2>/dev/null
+        rm -f -- "$errf"
+        if [[ -n "$out" ]]; then
+            while IFS= read -r line; do
+                if "$ended"; then
+                    bad="psql printed a line after its end line: ${line//[^[:print:]]/?}"
+                    break
+                fi
+                if [[ "$line" == E ]]; then
+                    ended=true
+                    continue
+                fi
+                if [[ ! "$line" =~ $row_re ]]; then
+                    bad="psql printed a line this cannot read: ${line//[^[:print:]]/?}"
+                    break
+                fi
+                sid="${BASH_REMATCH[1]}" host="${BASH_REMATCH[2]}" pid="${BASH_REMATCH[3]}"
+                beat="${BASH_REMATCH[4]}" now="${BASH_REMATCH[5]}"
+                # A heartbeat of more than 18 digits is ages away from any clock: expired.
+                [[ "${beat#-}" =~ ^[0-9]{1,18}$ ]] || continue
+                (( beat >= now - 30000 && beat <= now + 30000 )) || continue
+                lease_rows+=("$sid"$'\t'"$host"$'\t'"$pid"$'\t'"$((now - beat))")
+            done <<<"$out"
+        fi
+        line="${err%%$'\n'*}"
+        line="${line//[^[:print:]]/?}"
+        if (( rc == 124 )); then why="psql did not answer within $seconds s"
+        elif (( rc )); then why="psql exited $rc${line:+: ${line:0:300}}"
+        elif [[ -n "$bad" ]]; then why="${bad:0:400}"
+        elif ! "$ended"; then why="psql printed no end line, so its answer may be cut short"
+        fi
+    fi
+    [[ -n "$why" ]] || return 0
+    lease_rows=()
+    lease_error="cannot read the SQL session leases of the database $sql_dsn names: $why. An omp on SQL storage started without its session id on its command line is seen by its lease alone, so a session that no process shows live here is not called dead. On the host: systemctl --user status cloud-sql-proxy-agents-postgres.service"
+    return 1
+}
+# session_omp PID: true when /proc shows PID is an omp that runs a session, not omp's helper.
+session_omp() {
+    local c="" args=()
+    { read -r c <"$P/$1/comm"; } 2>/dev/null && [[ "$c" == omp ]] || return 1
+    mapfile -d '' -t args 2>/dev/null <"$P/$1/cmdline" || return 1
+    case " ${args[*]} " in *__omp_worker*) return 1 ;; esac
+}
+# lease_holder HOST PID: the HOST's pid of the omp that holds a lease from HOST as PID, where that
+# is exact (the header says when); fails otherwise. host_name is this kernel's hostname.
+host_name=""
+{ read -r host_name <"$P/sys/kernel/hostname"; } 2>/dev/null
+lease_holder() {
+    local cid cg p match=""
+    [[ "$2" =~ ^[1-9][0-9]{0,9}$ ]] || return 1
+    if [[ -n "$host_name" && "$1" == "$host_name" ]]; then
+        session_omp "$2" || return 1
+        printf '%s\n' "$2"
+        return 0
+    fi
+    [[ "$1" =~ ^agentbox-[0-9a-f]+$ ]] || return 1
+    cid="$(timeout 10 docker inspect -f '{{.Id}}' "$1" 2>/dev/null)" && [[ "$cid" =~ ^[0-9a-f]{64}$ ]] || return 1
+    for p in ${pids[@]+"${pids[@]}"}; do
+        cg=""
+        { cg="$(<"$P/$p/cgroup")"; } 2>/dev/null
+        [[ "$cg" == *"docker-$cid.scope"* && "$(box_pid "$p")" == "$2" ]] || continue
+        [[ -z "$match" ]] || return 1  # Two (one in a namespace nested in the box): not exact.
+        match="$p"
+    done
+    # The one omp with that pid in the box runs a session, and is not omp's helper.
+    [[ -n "$match" ]] && session_omp "$match" && printf '%s\n' "$match"
 }
 
 box_descriptors() {
@@ -296,6 +557,15 @@ box_holds() {
     [[ "$ns" =~ ^[0-9]+$ ]] || return 0
     box_descriptors "$cid" "$ns" 10
 }
+# A census lists every session whose lease is live, before it reads any box: when they cover every
+# candidate there is nothing left to prove. A read that fails is held against the census only at
+# its end, and only if some candidate is still unproven then.
+if "$list" && [[ -n "$sql_dsn" ]]; then
+    if read_leases ""; then
+        for row in ${lease_rows[@]+"${lease_rows[@]}"}; do list_id "${row%%$'\t'*}"; done
+        if "$limited" && (( ${#listed[@]} == ${#wanted[@]} )); then exit 0; fi
+    fi
+fi
 declare -A boxed_cids=() boxed_pids=() starts=()
 if "$list"; then
     # Record boxed processes even if their command line cannot identify a writer.
@@ -482,11 +752,36 @@ for f in "$run_base"/agentbox-*/run-user/agentbox-session; do
         printed[$pid]=1
     done
 done
-if "$list"; then exit 0; fi
+if "$list"; then
+    if [[ -n "$lease_error" ]] && ! { "$limited" && (( ${#listed[@]} == ${#wanted[@]} )); }; then
+        printf 'omp-session-live: %s\n' "$lease_error" >&2
+        exit 3
+    fi
+    exit 0
+fi
 for pid in "${pids[@]}"; do
     if [[ -z "${printed[$pid]:-}" && -n "${reason_by_pid[$pid]:-}" ]]; then
         printf '%s\t%s\n' "$pid" "${reason_by_pid[$pid]}"
         found=0
     fi
 done
+# No process shows the session live, so its SQL lease decides (the header says when it counts).
+if (( found )) && [[ -n "$sql_dsn" ]]; then
+    read_leases "$lease_key" || { printf 'omp-session-live: %s\n' "$lease_error" >&2; exit 3; }
+    for row in ${lease_rows[@]+"${lease_rows[@]}"}; do
+        IFS=$'\t' read -r sid host pid age <<<"$row"
+        (( age > 0 )) || age=0
+        renewed="renewed $((age / 1000)).$((age % 1000 / 100)) s ago"
+        if holder="$(lease_holder "$host" "$pid")"; then
+            printf '%s\t%s\n' "$holder" "it holds the SQL lease of $sid ($renewed)"
+        elif [[ "$host" == "$host_name" ]]; then
+            printf 'lease\t%s\n' "pid $pid on this machine holds the SQL lease of $sid ($renewed), and no omp session runs as that pid now"
+        elif [[ "$host" =~ ^agentbox-[0-9a-f]+$ ]]; then
+            printf 'lease\t%s\n' "pid $pid in box $host holds the SQL lease of $sid ($renewed); it matches no single omp of a box of that name that runs here"
+        else
+            printf 'lease\t%s\n' "pid $pid on $host holds the SQL lease of $sid ($renewed)"
+        fi
+        found=0
+    done
+fi
 exit "$found"

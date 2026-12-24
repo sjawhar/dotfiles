@@ -145,7 +145,7 @@ never inferred from a title or directory. There is no separate window key or pla
    fails with a report: rebuild the layout before retrying. When omp-session-live says it is
    live, its `after` message is sent.
 
-## The five refusals
+## The six refusals
 
 * **A writeback stall.** Nothing is restarted while one holds.
 * **3 restarts in 10 minutes, 10 in an hour**, across every session. Past that it reports and
@@ -176,6 +176,12 @@ never inferred from a title or directory. There is no separate window key or pla
   come, so a relaunch that died must not make a session unrestartable for ever.
   `scripts/tests/test_devbox_offbox_watch_refusals.py` holds a fresh marker refusing and an
   expired one not.
+* **An answer omp-session-live could not give.** `devbox-offbox-act live` prints
+  `live <id> unknown <why>` when omp-session-live exits other than 0 or 1 (3: a box, or the SQL
+  session leases, it could not read). An omp on SQL storage started from a prompt names its
+  session nowhere but its lease in `public.omp_session_leases`, so on a failed lease read a live
+  session looks dead to every other reading. Such a session is refused, reported once, and judged
+  again on the next run. `scripts/tests/test_devbox_offbox_watch_refusals.py` holds it.
 
 Every one of them goes, deduped to one per condition, to the box's owner and over Envoy to the
 holder of the session's role. Every restart names the full `--dir` list its resume gave the box: a

@@ -49,6 +49,9 @@ class Importer(Protocol):
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 NAME = re.compile(rf"^.+_({UUID})\.jsonl$")
+# A session file's stem, `<time stamp>_<id>`, as omp's sessionLeaseRoot reads it (oh-my-pi
+# packages/coding-agent/src/session/session-storage.ts:392-415 at ecd0e610).
+STEM = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_([^./\\]+)(?:\.[^/\\]*)?")
 ID_TEMPLATE = "00000000-0000-0000-0000-000000000000"
 ARTIFACT_DIRS = frozenset({"local", "btw-history", "annotation-drafts", "url-search"})
 
@@ -60,6 +63,11 @@ def is_id_prefix(key: str) -> bool:
 
 def is_transcript_path(key: str) -> bool:
     return key.endswith(".jsonl") or "/" in key or "\\" in key
+
+
+def lease_key(path: str) -> str | None:
+    """The session id omp keys PATH's SQL lease by: that of its outermost `<stamp>_<id>` part."""
+    return next((match[1] for part in Path(path).parts if (match := STEM.fullmatch(part))), None)
 
 
 def agent_dir(profile_flag: str | None, *, adoption: bool = False) -> Path:
@@ -564,16 +572,24 @@ class Census:
         return Refusal(f"cannot check live sessions: the host census timed out after {self.budget:.0f} seconds")
 
 
-def refuse_live_named_resume(selectors: list[str], named: dict[Path, str], census: Census) -> None:
-    # A legacy writer has no SQL lease, even when a sweep already stored its row.
+def refuse_live_named_resume(selectors: list[str], named: dict[Path, str], census: Census, cwd: Path) -> None:
+    # A legacy writer has no SQL lease, even when a sweep already stored its row. omp keys an SQL
+    # lease by the outermost `<stamp>_<id>` part of a transcript's path (lease_key), so a
+    # subagent's transcript, under its parent's directory, is under its parent's lease, which its
+    # own id does not name: such a path is asked about as a path too, which omp-session-live reads
+    # by the same rule. A path whose lease is its own id's costs no second census.
     targets = set(named.values())
+    paths = {str(path) for path, sid in named.items() if lease_key(str(path)) not in (None, sid)}
     for selector in selectors:
         if is_id_prefix(selector.lower()):
             if not any(sid.startswith(selector.lower()) for sid in targets):
                 targets.add(selector.lower())
         elif selector.endswith(".jsonl") and (match := NAME.fullmatch(Path(selector).name)):
             targets.add(match[1])
-    for target in sorted(targets):
+            path = os.path.abspath(cwd / selector)
+            if lease_key(path) not in (None, match[1]):
+                paths.add(path)
+    for target in [*sorted(targets), *sorted(paths)]:
         result = census.run(target)
         if result.returncode == 0:
             owners = "; ".join(line.replace("\t", ": ", 1) for line in result.stdout.splitlines())
@@ -1177,7 +1193,7 @@ def main() -> int:
                         else project_dirs(Path(args.target), root))
             named = resolve_imports(dsn, dsn_file, root, dirs, Path(args.target).resolve(), args.include or [])
             if args.mode == "prepare" and not (args.dry_run or args.verify_only or in_box()):
-                refuse_live_named_resume(args.include or [], named, census)
+                refuse_live_named_resume(args.include or [], named, census, Path(args.target).resolve())
             check_named_trees(dsn, named, backfill=not args.dry_run)
             if args.verify_only:
                 return 0
