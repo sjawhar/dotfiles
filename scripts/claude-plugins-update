@@ -14,8 +14,9 @@ when one of these holds:
     tag. Claude Code 2.1.316 then leaves it out of `claude plugin marketplace list` and answers
     `claude plugin marketplace update` with "Marketplace '<name>' not found" until
     `claude plugin marketplace add <repo>#<ref>` registers it again and fetches that tag, which this
-    script runs in the place of the update. It registers again only a github source of a repo and
-    an optional ref.
+    script runs in the place of the update.
+  - settings.json declares an inline marketplace. Reconcile it through Claude Code before installing
+    or updating an exact npm pin; do not update a plugin from the superseded catalog.
   - its record says it was last fetched more than STALE_AFTER ago, or does not say when: a catalog
     on a branch (claude-plugins-official, this repository's sjawhar) moves without a commit here,
     and a plugin update that failed after its catalog was fetched is tried again then.
@@ -51,6 +52,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast
@@ -59,6 +61,7 @@ NAME = "claude-plugins-update"
 STALE_AFTER = timedelta(hours=24)
 # The keys of a declared source that a `claude plugin marketplace add` argument can carry.
 GITHUB_KEYS = {"source", "repo", "ref"}
+LEGION_MARKET = "legion-plugins"
 TEAM_SOURCE = "theorem-labs/verification-skills"
 TEAM_MARKET = "theorem-skills"
 LEGACY_IDS = {"engineering@theorem-skills", "dev-infra@theorem-skills"}
@@ -110,10 +113,11 @@ class Claude:
         self.held: bytes | None = self.settings.read_bytes() if self.settings.exists() else None
         self.failures: list[str] = []
 
-    def run(self, args: list[str]) -> str | None:
+    def run(self, args: list[str], *, sync_plugins: bool = False) -> str | None:
         """Return stdout on success; on failure record the command, status and last output."""
+        env = {**self.env, "CLAUDE_CODE_SYNC_PLUGIN_INSTALL": "1"} if sync_plugins else self.env
         result = subprocess.run(
-            ["claude", *args], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
+            ["claude", *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
         )
         self.put_back()
         shown = "`claude " + " ".join(args) + "`"
@@ -163,6 +167,54 @@ class Claude:
 def same_source(declared: JsonObject, registered: JsonObject) -> bool:
     """True when the registration has every field of the declaration, and the same ref or none."""
     return all(registered.get(key) == declared.get(key) for key in {*declared, "ref"})
+
+
+def legion_npm_pins(source: JsonObject) -> dict[str, str]:
+    entries = source.get("plugins")
+    if source.get("source") != "settings" or not isinstance(entries, list):
+        return {}
+    pins: dict[str, str] = {}
+    for entry in map(as_object, cast(list[object], entries)):
+        package = as_object(entry.get("source"))
+        plugin, version = entry.get("name"), package.get("version")
+        if package.get("source") == "npm" and isinstance(plugin, str) and isinstance(version, str):
+            pins[f"{plugin}@{LEGION_MARKET}"] = version
+    return pins
+
+
+def reconcile_legion_marketplace(claude: Claude, config: Path, source: JsonObject,
+                                 registered: JsonObject, pins: dict[str, str]) -> bool:
+    moved = not same_source(source, as_object(registered.get("source")))
+    if moved:
+        with tempfile.TemporaryDirectory(prefix="claude-legion-") as scratch:
+            overlay = Path(scratch) / "settings.json"
+            _ = overlay.write_text(json.dumps({"extraKnownMarketplaces": {LEGION_MARKET: {"source": source}}}),
+                                   encoding="utf-8")
+            args = ["--setting-sources", "", "--settings", str(overlay), "-p", "/usage"]
+            if claude.run(args, sync_plugins=True) is None:
+                return False
+        record = read_object(config / "plugins/known_marketplaces.json").get(LEGION_MARKET)
+        if not same_source(source, as_object(as_object(record).get("source"))):
+            reason = f"{LEGION_MARKET}: Claude Code did not register the declared settings source"
+            claude.failures.append(reason)
+            log(reason)
+            return False
+    before = installed(config)
+    enabled = as_object(read_object(claude.settings).get("enabledPlugins"))
+    changed = moved
+    for plugin_id, version in pins.items():
+        if before.get(plugin_id, {}).get("version") == version:
+            continue
+        if plugin_id not in before and enabled.get(plugin_id) is not True:
+            continue
+        action = "update" if plugin_id in before else "install"
+        if claude.run(["plugin", action, plugin_id, *USER_SCOPE]) is not None:
+            if installed(config).get(plugin_id, {}).get("version") != version:
+                reason = f"{plugin_id}: Claude Code did not install {version}"
+                claude.failures.append(reason)
+                log(reason)
+            changed = True
+    return changed
 
 
 def fetched_long_ago(record: JsonObject, now: datetime) -> str | None:
@@ -322,7 +374,16 @@ def main() -> int:
     have_claude = shutil.which("claude") is not None
     try:
         before = installed(config)
+        declared = as_object(read_object(config / "settings.json").get("extraKnownMarketplaces"))
+        legion_source = as_object(as_object(declared.get(LEGION_MARKET)).get("source"))
+        legion_pins = legion_npm_pins(legion_source)
         if not have_claude:
+            stale = [f"{plugin}: {before[plugin].get('version')} -> {version}"
+                     for plugin, version in legion_pins.items()
+                     if plugin in before and before[plugin].get("version") != version]
+            if stale:
+                log(f"no claude on PATH; cannot update {', '.join(stale)}")
+                return 1
             legacy = sorted(LEGACY_IDS & before.keys())
             if legacy:
                 log(f"no claude on PATH; cannot update {', '.join(legacy)}")
@@ -330,7 +391,6 @@ def main() -> int:
             log("no claude on PATH; Claude Code plugins not updated")
             return 0
         claude = Claude(config)
-        declared = as_object(read_object(config / "settings.json").get("extraKnownMarketplaces"))
         registered = read_object(config / "plugins" / "known_marketplaces.json")
         own = read_object(dotfiles / ".claude-plugin" / "marketplace.json")
     except (OSError, ValueError) as error:
@@ -344,10 +404,19 @@ def main() -> int:
 
     now = datetime.now(timezone.utc)
     done: set[str] = set()
-    for name, record in registered.items():
+    inline: set[str] = {LEGION_MARKET} if legion_pins else set()
+    for name in (*registered, *(inline - registered.keys())):
+        record = registered.get(name)
         record = as_object(record)
         have = as_object(record.get("source"))
         want = as_object(as_object(declared.get(name)).get("source"))
+        if name in inline:
+            try:
+                if reconcile_legion_marketplace(claude, config, want, record, legion_pins):
+                    done.add(name)
+            except (OSError, ValueError) as error:
+                claude.failures.append(f"{name}: {error}")
+            continue
         plugins = {plugin: entry for plugin, entry in before.items() if plugin.rpartition("@")[2] == name}
         canonical_team = name == TEAM_MARKET and (
             is_github_source(record, TEAM_SOURCE) or is_github_source({"source": want}, TEAM_SOURCE)
@@ -418,7 +487,7 @@ def main() -> int:
     if claude.failures:
         log(f"{len(claude.failures)} failed")
         return 1
-    log(f"{len(done)} of {len(registered)} marketplaces fetched; the others needed nothing")
+    log(f"{len(done)} of {len(registered.keys() | inline)} marketplaces fetched; the others needed nothing")
     return 0
 
 
