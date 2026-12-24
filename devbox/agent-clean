@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """agent-clean: the disk cleanup of a dev box (devbox/box-cleanup.md). An agent runs it by hand, and
-agent-clean.timer runs its docker-volumes, session-tmp, scratch-mktemp and stale-tmp steps as root
-every 6 hours.
+agent-clean.timer runs the steps in agent-clean.service as root every 6 hours.
 
     agent-clean [--apply] [--bazel-workers=N] [--bazel-batch=N] STEP...
-    STEP: go-caches bazel buck2 worktrees session-tmp scratch-mktemp stale-tmp docker docker-volumes, or all
+    STEP: go-caches bazel bazel-orphans buck2 worktrees session-tmp scratch-mktemp stale-tmp
+          docker docker-volumes, or all (which uses bazel, not both Bazel steps)
 
 Without --apply it removes nothing: it prints each candidate with what it would do, and why it keeps
 the rest. A run prints `df -h` of /mnt/nvme and /mnt/scratch before and after it, and one line,
@@ -116,6 +116,8 @@ The steps, biggest first:
                   never the shared GOCACHE, gocache at the top of a root (SHARED_GOCACHE)
   bazel           each Bazel output base whose server is not running; the repository cache and the
                   unpacked releases only while no Bazel server runs at all
+  bazel-orphans   only output bases whose workspace is confirmed gone by DO_NOT_BUILD_HERE;
+                  never cache or install; an unreadable marker or undecidable lookup keeps it
   buck2           each buck-out directory
   worktrees       each linked git worktree nothing holds, whole, whatever it holds
   session-tmp     as root: each dead top-level directory of the session roots; anything else there
@@ -179,8 +181,9 @@ that read, for an object a read holds by its inode (what the batch's earlier rea
 then rm, or it is moved back.
 With --bazel-workers=N, the Bazel apply can remove up to N already-judged directories at
 once (1–16, default 1). Bazel removal workers run at nice 19 and I/O scheduling class idle.
-Use --bazel-batch=N (1–200) to override the staging batch size for that step. Discovery and staging
-still run one at a time; each worker checks the guard's age and the server before chmod and rm.
+Use --bazel-batch=N (1–200) to override the staging batch size for either Bazel step. Discovery and
+staging still run one at a time; each worker checks the guard's age and the server before chmod and
+rm. The orphan step also checks the workspace again before rm.
 A read after the walk is checked against the inodes the walk kept, with no new walk. A walk that
 passes AGENT_CLEAN_WALK_SECONDS (600) leaves its directory staged, its walk where it stopped, and
 the step decides the rest; at the step's end that walk goes on from there (it holds no fd while it
@@ -265,7 +268,7 @@ removing nothing, when that read is not complete, is blind (it read fewer than
 AGENT_CLEAN_MIN_PROCESSES processes, 1000, or AGENT_CLEAN_MIN_FDS open files, 10000) or is stale
 (it took longer than AGENT_CLEAN_GUARD_SECONDS, 600). The box user is AGENT_CLEAN_USER, else
 SUDO_USER, else USER. Without root, session-tmp, scratch-mktemp, stale-tmp and docker-volumes refuse
-to run; a dry run of go-caches, bazel, buck2 or worktrees reads what this user's processes hold, and
+to run; a dry run of go-caches, either Bazel step, buck2 or worktrees reads what this user's processes hold, and
 stops while a container runs or `docker ps` fails: a box's processes run as other users (Sysbox maps
 its uids), so only root reads them and what is bound into the box.
 
@@ -3563,7 +3566,7 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
             step.fail(why)
             return None
     started = time.monotonic()
-    if ROOT and step.name == "bazel":
+    if ROOT and step.name in BAZEL_STEPS:
         scan = scan_processes(bazel=True)
     elif ROOT and step.recovery_stagings:
         scan = scan_processes(recovery_stagings=step.recovery_stagings)
@@ -3702,12 +3705,13 @@ def as_owner(repo: str, args: list[str], timeout: int = 300) -> subprocess.Compl
 
 
 def remove(path: str, apply: bool, writable: bool = False, name: str = "", *, lock_fd: int | None = None,
-           before_rm: Callable[[], None] | None = None) -> str | None:
+           before_rm: Callable[[], str | None] | None = None) -> str | None:
     """Remove PATH whole, in place: `rm -rf --one-file-system`, which never descends into another
     filesystem mounted inside it, said as NAME (its name before its quarantine). WRITABLE gives
     write access back first (Bazel makes parts read-only). Neither command starts once the run's time
     budget is spent (Budget), checked before each, and one under way stops at it: what is left stays
-    where it is, said, for the next run to finish. Return the reason on failure, otherwise None."""
+    where it is, said, for the next run to finish. BEFORE_RM can return the marked path to remove.
+    Return the reason on failure, otherwise None."""
     if not apply:
         say(f"would remove {name or path}")
         return None
@@ -3731,7 +3735,7 @@ def remove(path: str, apply: bool, writable: bool = False, name: str = "", *, lo
         if spent():
             return "the run's time budget is spent"
     if before_rm is not None:
-        before_rm()
+        path = before_rm() or path
     r = run_removal(["rm", "-rf", "--one-file-system", "--", path], timeout=min(36000.0, max(1.0, BUDGET.left())))
     try:
         _ = os.lstat(path)
@@ -3974,6 +3978,7 @@ DISCARDING = "discard-"  # no longer than REMOVING, whose length quarantine_name
 BAZEL_PID_FILE = "server/server.pid.txt"
 BAZEL_PID_TAG = base64.urlsafe_b64encode(BAZEL_PID_FILE.encode("ascii")).decode().rstrip("=")
 BAZEL_SHARED_DIRS = ("cache", "install")
+BAZEL_STEPS = ("bazel", "bazel-orphans")
 
 
 def quarantine_name(path: str, staging: str, step: str, pid_tag: str) -> str | None:
@@ -3987,6 +3992,12 @@ def removing_name(q: str, prefix: str = REMOVING) -> str:
     """Mark the staged entry before removal without losing its provenance."""
     pid, rest = os.path.basename(q).split(".", 1)
     return os.path.join(os.path.dirname(q), f"{pid}.{prefix}{rest}")
+
+
+def mark_removal(path: str, prefix: str = REMOVING) -> str:
+    marked = removing_name(path, prefix)
+    rename_noreplace(path, marked)
+    return marked
 
 
 def removal_began(q: str) -> bool:
@@ -4022,11 +4033,13 @@ def known_staging_entry(q: str) -> bool:
         return False
     if step == "bazel":
         return pid_tag in ("", BAZEL_PID_TAG)
+    if step == "bazel-orphans":
+        return pid_tag == BAZEL_PID_TAG
     return step in STEP_ROOTS and step != "stale-tmp" and not pid_tag
 
 
-def recovery_server_hold(staged: str) -> Keep | None:
-    """Check the recorded Bazel guard, or the entry's own PID file if it predates provenance."""
+def recovery_removal_hold(staged: str) -> Keep | None:
+    """Recheck the recorded Bazel guards, or the entry's own PID file for an older staged name."""
     _, suffix, _ = os.path.basename(staged).split(".", 2)
     fields = staging_fields(suffix)
     if len(fields) == 1:
@@ -4034,8 +4047,8 @@ def recovery_server_hold(staged: str) -> Keep | None:
     if len(fields) != 3 or fields[1] not in STEPS:
         return ("unknown", "the staged name has invalid cleanup provenance")
     _, step, pid_tag = fields
-    if step == "bazel":
-        if not pid_tag:
+    if step in BAZEL_STEPS:
+        if not pid_tag and step == "bazel":
             return bazel_servers_running()
         if pid_tag == BAZEL_PID_TAG:
             return bazel_pid_holds(os.path.join(staged, BAZEL_PID_FILE), unreadable="server")
@@ -4079,7 +4092,7 @@ def open_dir(path: str, like: os.stat_result | None = None, purpose: str = "") -
 
 
 def rename_back(q: str, name: str, on_collision: Callable[[], bool] | None = None) -> bool:
-    """Move Q back without replacing NAME. Return False only if recovery discarded Q instead."""
+    """Move Q back without replacing NAME. Return False when recovery handled the collision instead."""
     fd, _ = open_dir(os.path.dirname(name), os.lstat(q), f"to move {name} back")
     try:
         rename_noreplace(q, os.path.basename(name), dst_dir=fd)
@@ -4498,6 +4511,13 @@ def check_removal_guard(expires: float | None, server_check: Callable[[], Keep |
         raise RemovalRefused(("unknown", "the removal guard expired"))
 
 
+def mark_orphan_removal(staged: str) -> str:
+    try:
+        return mark_removal(staged)
+    except OSError as e:
+        raise RemovalRefused(("mark", f"cannot mark its rm as begun: {e}")) from e
+
+
 def check_replacement(path: str, walk: TreeWalk | None = None) -> None:
     """Require a live replacement at PATH that does not lead into the staged data."""
     parent, _ = open_dir(os.path.dirname(path))
@@ -4513,6 +4533,13 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
     """Resume a marked rm or discard a proven duplicate after a current removal guard."""
     if duplicate and not known_staging_entry(staged):
         return False
+    suffix = os.path.basename(staged).split(".", 2)[1]
+    pending_orphan = not removal_began(staged) and staging_fields(suffix)[1:2] == ["bazel-orphans"]
+
+    def workspace_hold() -> Keep | None:
+        if pending_orphan and (why := bazel_workspace_hold(staged)):
+            return ("workspace", why[1])
+        return None
 
     def held(scan: Scan) -> Keep | None:
         # The replacement may be in use; only the staged copy is discarded in this case.
@@ -4521,6 +4548,8 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
     try:
         if duplicate:
             check_replacement(path)
+        if pending_orphan:
+            check_removal_guard(None, workspace_hold)
         waited = PACER.waited
         if not PACER.check():
             raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", "paused out on memory pressure"))
@@ -4559,7 +4588,7 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
         expires = fresh.taken + step.recheck if duplicate else None
 
         def check() -> None:
-            check_removal_guard(expires, partial(recovery_server_hold, staged))
+            check_removal_guard(expires, lambda: recovery_removal_hold(staged) or workspace_hold())
             if duplicate:
                 check_replacement(path, walk)
             if duplicate or fresh.passed_over:
@@ -4578,18 +4607,20 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
                     raise RemovalRefused(("unknown", "the removal guard expired"))
 
         check()
-        if duplicate and not os.path.basename(staged).split(".", 2)[1].startswith(DISCARDING):
-            marked = removing_name(staged, DISCARDING)
-            rename_noreplace(staged, marked)
-            staged = marked  # an interrupted discard must never restore a partial copy
+        if duplicate and not pending_orphan and not suffix.startswith(DISCARDING):
+            staged = mark_removal(staged, DISCARDING)
             check()
+
+        def before_rm() -> str | None:
+            check()
+            return mark_removal(staged, DISCARDING) if pending_orphan else None
         name = (f"staged duplicate {staged} of {path} ({walk.bytes} allocated bytes)" if duplicate
                 else f"{path} (its rm began in an earlier run)")
-        cause = remove(staged, True, writable=True, name=name, lock_fd=lock_fd, before_rm=check)
+        cause = remove(staged, True, writable=True, name=name, lock_fd=lock_fd, before_rm=before_rm)
         return cause is None or (BUDGET.reached and not duplicate)
     except RemovalRefused as e:
         say(f"keep {path} staged at {staged}: {e}")
-        return not duplicate and e.why[0] != "unknown"
+        return (pending_orphan and e.why[0] == "workspace") or (not duplicate and e.why[0] != "unknown")
     except OSError as e:
         say(f"FAILED: cannot check {path} staged at {staged}: {e}")
         return False
@@ -4629,7 +4660,7 @@ try:
 except (OSError, subprocess.TimeoutExpired):
     warnings += b"i"
 try:
-    os.write(int(sys.argv[-1]), warnings + b"\n")
+    os.write(int(sys.argv[8]), warnings + b"\n")  # priority_fd, before the optional orphan flag
 except OSError:
     pass
 
@@ -4639,18 +4670,21 @@ sys.exit(runpy.run_path(sys.argv[1])["remove_guarded_bazel"](*sys.argv[2:]))
 
 
 def remove_guarded_bazel(ends: str, expires: str, staged: str, name: str, writable: str, lock_fd: str,
-                         priority_fd: str) -> int:
+                         priority_fd: str, orphans_only: str = "0") -> int:
     """Child of the guarded parent only; not a mode of the public CLI."""
     BUDGET.ends = float(ends)
     fd = int(priority_fd)
     unlink_started = False
 
-    check = partial(check_removal_guard, float(expires), partial(bazel_running, name, staged))
+    check = partial(check_removal_guard, float(expires),
+                    partial(bazel_removal_hold, name, staged, orphans_only == "1"))
 
-    def before_rm() -> None:
+    def before_rm() -> str | None:
         nonlocal unlink_started
         check()
+        marked = mark_orphan_removal(staged) if orphans_only == "1" else None
         unlink_started = True
+        return marked
 
     try:
         check()
@@ -4690,7 +4724,7 @@ class BazelRemovals:
                     child = subprocess.Popen(
                         [sys.executable, "-I", "-c", BAZEL_WORKER_START, os.path.abspath(__file__),
                          repr(BUDGET.ends), repr(expires), staged, item.path, "1" if item.writable else "0",
-                         str(self.lock_fd), str(writer)],
+                         str(self.lock_fd), str(writer), "1" if step.name == "bazel-orphans" else "0"],
                         stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(self.lock_fd, writer))
                 except BaseException:
                     os.close(reader)
@@ -4763,16 +4797,17 @@ class BazelRemovals:
                 step.removed += 1
                 step.removed_staged.append(item.walk)
             elif status == BAZEL_WORKER_KEPT:
-                step.keep(item.path, refusal or ("unknown", "the removal worker could not confirm its guard"))
-                if why := restore(removing_name(item.q), item.source):
+                step.removal_refused(item.path, refusal or ("unknown", "the removal worker could not confirm its guard"))
+                staged = item.q if step.name == "bazel-orphans" else removing_name(item.q)
+                if why := restore(staged, item.source):
                     step.fail(why)
                 if refusal == BUDGET_KEEP:
                     _ = BUDGET.spent()
             elif status == BAZEL_WORKER_BUDGET:
                 _ = BUDGET.spent()  # update the parent record, not the outcome of another worker
             else:
-                cause = (f"removal worker pid {child.pid} exited {status}; "
-                         f"{item.path} stays staged at {removing_name(item.q)}")
+                location = item.staging if step.name == "bazel-orphans" else removing_name(item.q)
+                cause = f"removal worker pid {child.pid} exited {status}; {item.path} stays staged at {location}"
                 say(cause)
                 if not aborted or status != -signal.SIGKILL:
                     step.fail(cause)
@@ -4905,6 +4940,11 @@ class Step:
         self.kept[why[0]] += 1
         say(f"keep {path}: {why[1]}")
 
+    def removal_refused(self, path: str, why: Keep) -> None:
+        if why[0] == "mark":
+            self.fail(f"{path}: {why[1]}")
+        self.keep(path, why)
+
     def take(self, path: str, root: str, writable: bool = False, also: Callable[[str], Keep | None] | None = None) -> bool:
         """Remove PATH, an entry of ROOT, counted, in this order: nothing once the run's time budget is
         spent; wait out the memory pressure (a run paused out on it removes nothing more); the guard,
@@ -4967,7 +5007,7 @@ class Step:
             self.keep(path, ("unknown", f"cannot be staged: {untrusted}"))
             return False
         q, why = "", ("unknown", "no free name in its staging directory")
-        pid_tag = BAZEL_PID_TAG if self.name == "bazel" and os.path.basename(path) not in BAZEL_SHARED_DIRS else ""
+        pid_tag = BAZEL_PID_TAG if self.name in BAZEL_STEPS and os.path.basename(path) not in BAZEL_SHARED_DIRS else ""
         for _ in range(5):
             name = quarantine_name(source, staging, self.name, pid_tag)
             if name is None:
@@ -5020,7 +5060,7 @@ class Step:
         self.forget_records()
         if self.bazel_progress:
             kind = "staged" if cap else "resumed"
-            say(f"bazel: batch complete: {size} {kind}, {self.removed - removed} removed "
+            say(f"{self.name}: batch complete: {size} {kind}, {self.removed - removed} removed "
                 f"in {time.monotonic() - started:.1f} s")
 
     def finish_slow(self) -> None:
@@ -5227,9 +5267,10 @@ class Step:
                                   if PACER.paused else ("unknown", "the step stopped on its read of /proc"))
                     return
                 continue
-            gone = removing_name(item.q)
+            staged = item.q
             try:
-                rename_noreplace(item.q, gone)
+                if self.name != "bazel-orphans":
+                    staged = mark_removal(item.q)
             except OSError as e:
                 item.walk.close()
                 self.fail(f"cannot mark {item.path}'s rm as begun: {e}")
@@ -5242,14 +5283,44 @@ class Step:
             item.walk.close()
             if workers is not None:
                 assert fresh is not None
-                workers.start(self, gone, item, fresh.taken + self.recheck)
+                workers.start(self, staged, item, fresh.taken + self.recheck)
                 continue
-            if cause := remove(gone, True, item.writable, name=item.path):
+            assert fresh is not None
+            try:
+                cause = self.remove_judged(item, staged, fresh.taken + self.recheck)
+            except RemovalRefused as e:
+                self.removal_refused(item.path, e.why)
+                if cause := restore(staged, item.source):
+                    self.fail(cause)
+                continue
+            if cause:
                 if not BUDGET.reached:  # one stopped at the budget is said, and the next run finishes it
                     self.fail(cause)
                 continue
             self.removed += 1
             self.removed_staged.append(item.walk)
+
+    def remove_judged(self, item: Staged, staged: str, expires: float) -> str | None:
+        if self.name != "bazel-orphans":
+            return remove(staged, True, item.writable, name=item.path)
+        assert item.also is not None
+        guard = partial(item.also, staged)
+        check_removal_guard(expires, guard)
+        marked = False
+
+        def before_rm() -> str:
+            nonlocal marked
+            # Authorize removal only after chmod. Recovery can then finish a marked tree even
+            # if that rm already deleted its workspace marker.
+            check_removal_guard(None, guard)
+            path = mark_orphan_removal(staged)
+            marked = True
+            return path
+
+        cause = remove(staged, True, item.writable, name=item.path, before_rm=before_rm)
+        if BUDGET.reached and not marked:
+            raise RemovalRefused(BUDGET_KEEP)
+        return cause
 
     def walked(self, item: Staged, fresh: Scan, cap: bool) -> Keep | None:
         """Why ITEM stays for an object FRESH holds by its inode: its walk (TreeWalk) goes on, checking
@@ -5434,7 +5505,67 @@ def bazel_pid_holds(pid_file: str, *, unreadable: str = "unknown") -> Keep | Non
     return ("running", f"its server, pid {pid}, runs") if not exited(os.path.join(PROC, pid)) else None
 
 
+# The probe does no writes. Run it outside the cleaner so a stalled mount cannot block the run.
+# Bazel records a path, not a line of prose: preserve the bytes, including trailing spaces.
+BAZEL_WORKSPACE_PROBE = r"""
+import os, stat, sys
+
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as marker:
+        if not stat.S_ISREG(os.fstat(marker.fileno()).st_mode):
+            sys.exit("DO_NOT_BUILD_HERE is not a regular file")
+        workspace = marker.read(4096)
+    if not os.path.isabs(workspace) or len(workspace) == 4096 or b"\0" in workspace:
+        sys.exit("DO_NOT_BUILD_HERE does not name an absolute workspace path")
+except OSError as error:
+    sys.exit(f"cannot read DO_NOT_BUILD_HERE: {error}")
+try:
+    os.stat(workspace)
+except (FileNotFoundError, NotADirectoryError):
+    sys.exit(0)
+except OSError as error:
+    sys.exit(f"cannot look up its workspace: {error}")
+sys.exit(2)
+"""
+
+
+def bazel_workspace_hold(base: str) -> Keep | None:
+    if BUDGET.spent():
+        return BUDGET_KEEP
+    marker = os.path.join(base, "DO_NOT_BUILD_HERE")
+    try:
+        child = subprocess.Popen([sys.executable, "-I", "-c", BAZEL_WORKSPACE_PROBE, marker],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except OSError as e:
+        return ("unknown", f"cannot start the workspace check: {e}")
+    try:
+        _, error = child.communicate(timeout=max(0.0, min(2.0, BUDGET.left())))
+    except BaseException as e:
+        child.kill()
+        # Do not wait for an uninterruptible lookup after sending SIGKILL.
+        if child.stderr is not None:
+            child.stderr.close()
+        _ = child.poll()
+        if isinstance(e, subprocess.TimeoutExpired):
+            return BUDGET_KEEP if BUDGET.spent() else ("unknown", "its workspace check timed out")
+        raise
+    if BUDGET.spent():
+        return BUDGET_KEEP
+    if child.returncode == 0:
+        return None
+    if child.returncode == 2:
+        return ("workspace", "its workspace still exists")
+    detail = error.decode(errors="replace").strip() or f"probe exited {child.returncode}"
+    return ("unknown", detail)
+
+
+def bazel_removal_hold(base: str, at: str, orphans_only: bool) -> Keep | None:
+    return bazel_running(base, at) or (bazel_workspace_hold(at) if orphans_only else None)
+
+
 def step_bazel(step: Step) -> None:
+    orphans_only = step.name == "bazel-orphans"
     if not step.first_read(dry_as_user=True):
         return
     for root in roots("AGENT_CLEAN_BAZEL_ROOTS"):
@@ -5442,7 +5573,7 @@ def step_bazel(step: Step) -> None:
             found = listed(step, root)
         except OSError as e:
             cause = f"cannot read {root}: {e}"
-            say(f"bazel: {cause}")
+            say(f"{step.name}: {cause}")
             step.fail(cause)
             continue
         if found is None:
@@ -5451,7 +5582,9 @@ def step_bazel(step: Step) -> None:
         for n, base in enumerate(entries):
             if budget_stops(step, len(entries) - n):
                 break
-            shared = os.path.basename(base) in ("cache", "install")
+            shared = os.path.basename(base) in BAZEL_SHARED_DIRS
+            if shared and orphans_only:
+                continue
             if not shared and not (os.path.isdir(os.path.join(base, "server")) or os.path.isdir(os.path.join(base, "execroot"))):
                 continue
             failures = step.failures
@@ -5461,7 +5594,8 @@ def step_bazel(step: Step) -> None:
             if why:
                 step.keep(base, why)
                 continue
-            _ = step.take(base, root, writable=True, also=lambda at, base=base: bazel_running(base, at))
+            _ = step.take(base, root, writable=True,
+                          also=lambda at, base=base: bazel_removal_hold(base, at, orphans_only))
     step.flush()
 
 
@@ -6268,7 +6402,7 @@ def step_docker_volumes(step: Step) -> None:
 
 STEPS = {"go-caches": step_go_caches, "bazel": step_bazel, "buck2": step_buck2, "worktrees": step_worktrees,
          "session-tmp": step_session_tmp, "scratch-mktemp": step_scratch_mktemp, "stale-tmp": step_stale_tmp,
-         "docker": step_docker, "docker-volumes": step_docker_volumes}
+         "docker": step_docker, "docker-volumes": step_docker_volumes, "bazel-orphans": step_bazel}
 
 
 # --- the run's record and its notice -----------------------------------------------------------
@@ -6389,15 +6523,18 @@ def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, st
             labels = [f"{', '.join(names)} (" for names in failed.values()]
             counts = [f"; {count} {'failure' if count == 1 else 'failures'}{' each' if len(names) > 1 else ''})"
                       for (_, count), names in failed.items()]
-            fixed = len(head) + len(" failed") + sum(map(len, labels)) + 2 * (len(labels) - 1)
-            available = MESSAGE_LIMIT - fixed - len(totals) - len(where) - sum(map(len, counts))
+            names_size = sum(map(len, labels)) + 2 * (len(labels) - 1)
+            suffix = " failed"
+            available = MESSAGE_LIMIT - len(head) - len(suffix) - names_size - len(totals) - len(where) - sum(map(len, counts))
             room = available - sum(len(fact) + 2 for fact in facts)
-            if room < 40 * len(labels):  # shorten the counts and omit totals before shortening the causes
+            if room < 40 * len(labels):  # shorten the framing before shortening the individual causes
+                head = f"FAILED on {host}: "  # the alert program and journal command already name agent-clean
+                suffix = ""
                 totals = "."
-                where = f" Read {journal}"
+                where = f" {journal}"
                 facts = [f"{len(low)} {'disk' if len(low) == 1 else 'disks'} under {floor} GiB"] if low else []
                 counts = [f"; {count}×{' each' if len(names) > 1 else ''})" for (_, count), names in failed.items()]
-                room = MESSAGE_LIMIT - fixed - len(totals) - len(where) - sum(map(len, counts))
+                room = MESSAGE_LIMIT - len(head) - names_size - len(totals) - len(where) - sum(map(len, counts))
                 room -= sum(len(fact) + 2 for fact in facts)
             limit = max(1, room // len(labels))
             details = []
@@ -6406,7 +6543,7 @@ def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, st
                 if len(cause) > limit:
                     cause = cause[:limit - 1] + "…"
                 details.append(f"{label}{cause}{count}")
-            facts.insert(0, f"{', '.join(details)} failed")
+            facts.insert(0, f"{', '.join(details)}{suffix}")
         elif not ok:  # every step worked: what an earlier run left staged did not go back
             facts.insert(0, "moving back what earlier runs left staged failed")
         message = f"{head}{'; '.join(facts)}{totals}{where}"
@@ -6487,7 +6624,7 @@ def main(argv: list[str]) -> int:
         elif arg != "--apply":
             names.append(arg)
     if names == ["all"]:
-        names = list(STEPS)
+        names = [name for name in STEPS if name != "bazel-orphans"]  # the full bazel step already covers it
     if not names or any(n not in STEPS for n in names):
         print("usage: agent-clean [--apply] [--bazel-workers=N] [--bazel-batch=N] STEP..."
               f"   (STEP: {', '.join(STEPS)}, or all)\n"
@@ -6536,7 +6673,7 @@ def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bo
             break
         say(f"{name}{'' if apply else ' (dry run: nothing is removed)'}")
         step = Step(name, apply)
-        if name == "bazel" and apply:
+        if name in BAZEL_STEPS and apply:
             step.bazel_progress = bazel_batch is not None or bazel_workers > 1
             if bazel_batch is not None:
                 step.quarantine_batch = bazel_batch

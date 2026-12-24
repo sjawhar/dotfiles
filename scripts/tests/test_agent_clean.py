@@ -55,9 +55,9 @@ from pathlib import Path
 from typing import Any, final, override
 from unittest import mock
 
-from envoy_cli_stub import ENVOY_CLI, Listener, envoy_cli_env
-from gcloud_stub import FLEET_ALERT, gcloud_env, published, refusals
-from gcloud_stub import calls as gcloud_calls
+from scripts.tests.envoy_cli_stub import ENVOY_CLI, Listener, envoy_cli_env
+from scripts.tests.gcloud_stub import FLEET_ALERT, gcloud_env, published, refusals
+from scripts.tests.gcloud_stub import calls as gcloud_calls
 from shims.tests.bounded_launch import BoundedTestCase
 
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "agent-clean"
@@ -1187,6 +1187,83 @@ class AgentClean(BoundedTestCase):
         self.assertFalse(no_pid.exists(), r.stdout)
         self.assertIn(f"keep {running}: its server, pid {os.getpid()}, runs", r.stdout)
         self.assertIn(f"keep {garbled}: its server.pid.txt holds no pid", r.stdout)
+
+    def test_bazel_orphans_removes_a_serverless_base_with_a_gone_workspace(self) -> None:
+        base = self.bazel_base("orphan", "4194303999")
+        _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(self.root / "gone "))
+        (self.root / "gone").mkdir()  # The exact path matters: this is not the workspace.
+        r = self.clean_fixture("--apply", "bazel-orphans", "--bazel-workers=2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(base.exists(), r.stdout)
+
+    def test_bazel_orphans_keeps_a_base_with_an_existing_workspace(self) -> None:
+        base = self.bazel_base("idle", None)
+        workspace = self.root / "still here"
+        workspace.mkdir()
+        _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(workspace))
+        r = self.clean_fixture("bazel-orphans")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"keep {base}:", r.stdout)
+
+    def test_bazel_orphans_keeps_a_base_with_a_missing_or_empty_marker(self) -> None:
+        missing = self.bazel_base("missing", None)
+        empty = self.bazel_base("empty", None)
+        (empty / "DO_NOT_BUILD_HERE").touch()
+        r = self.clean_fixture("bazel-orphans")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for base in (missing, empty):
+            self.assertIn(f"keep {base}:", r.stdout)
+
+    @unittest.skipIf(IS_ROOT, "root can read protected directories")
+    def test_bazel_orphans_keeps_a_base_when_workspace_lookup_is_denied(self) -> None:
+        base = self.bazel_base("undecidable", None)
+        protected = self.root / "protected"
+        protected.mkdir()
+        self.addCleanup(protected.chmod, 0o700)
+        protected.chmod(0)
+        workspace = protected / "workspace"
+        with self.assertRaises(PermissionError):
+            _ = workspace.stat()
+        _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(workspace))
+        r = self.clean_fixture("bazel-orphans")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"keep {base}:", r.stdout)
+        self.assertIn("Permission denied", r.stdout)
+
+    def test_bazel_orphans_keeps_a_live_server_even_when_the_workspace_is_gone(self) -> None:
+        base = self.bazel_base("running", str(os.getpid()))
+        _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(self.root / "gone"))
+        proc = self.fake_proc(os.getpid(), files=(self.root / "pressure",))
+        r = self.clean_fixture("bazel-orphans", proc=proc)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"keep {base}: its server, pid {os.getpid()}, runs", r.stdout)
+
+    def test_bazel_orphans_never_removes_cache_or_install(self) -> None:
+        shared = [self.bazel_base(name, None) for name in ("cache", "install")]
+        for base in shared:
+            _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(self.root / "gone"))
+        r = self.clean_fixture("--apply", "bazel-orphans")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(all(base.is_dir() for base in shared), r.stdout)
+
+    def test_bazel_orphans_rechecks_the_workspace_after_chmod(self) -> None:
+        for workers in (1, 2):
+            with self.subTest(workers=workers):
+                base = self.bazel_base(f"returns-{workers}", None)
+                workspace = self.root / f"workspace-{workers}"
+                _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(workspace))
+                chmod = self.root / "bin" / "chmod"
+                _ = chmod.write_text(f"""#!/usr/bin/python3
+import os, pathlib, sys
+pathlib.Path({str(workspace)!r}).mkdir()
+os.execv("/usr/bin/chmod", ["/usr/bin/chmod", *sys.argv[1:]])
+""", encoding="utf-8")
+                chmod.chmod(0o755)
+                r = self.clean_fixture("--apply", "bazel-orphans", f"--bazel-workers={workers}")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertTrue(workspace.is_dir(), r.stdout)
+                self.assertTrue(base.is_dir(), r.stdout)
+                self.assertIn(f"keep {base}: its workspace still exists", r.stdout)
 
     def test_bazel_overlaps_only_the_configured_number_of_guarded_removals(self) -> None:
         idle = [self.bazel_base(f"idle-{i}", None) for i in range(5)]
@@ -2462,7 +2539,8 @@ class DockerVolumes(unittest.TestCase):
         volume_step = self.m.Step("docker-volumes", False)
         with mock.patch.dict(os.environ, {"PATH": str(self.root / "missing")}), contextlib.redirect_stdout(io.StringIO()):
             self.m.step_docker_volumes(volume_step)
-        with mock.patch.object(self.m, "alerted", return_value="") as post, contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(self.m, "alerted", return_value="") as post, \
+                mock.patch.object(socket, "gethostname", return_value="test-devbox"), contextlib.redirect_stdout(io.StringIO()):
             _ = self.m.notice([*steps, volume_step], False, ["/mnt/nvme 1 GiB free", "/mnt/scratch 2 GiB free"], 300,
                               "/var/lib/agent-clean/log.jsonl", time.time())
         summary = post.call_args.args[1]
@@ -7936,7 +8014,8 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         os.rename(item.q, marked)
         return marked
 
-    def staged_bazel_duplicate(self, *, name: str = "out", legacy: bool = False, dangling: bool = False) -> tuple[Path, Path]:
+    def staged_bazel_duplicate(self, *, name: str = "out", legacy: bool = False, dangling: bool = False,
+                               step_name: str = "bazel") -> tuple[Path, Path]:
         base = self.root / "bazel" / name
         base.parent.mkdir(exist_ok=True)
         if legacy:
@@ -7944,7 +8023,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
             staged.mkdir()
         else:
             base.mkdir()
-            step = self.m.Step("bazel", True)
+            step = self.m.Step(step_name, True)
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertTrue(step.take(str(base), str(base.parent)), out.getvalue())
             [item] = step.pending
@@ -8074,6 +8153,104 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         said = self.recover({"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)})
         self.assertTrue(staged.is_dir(), said)
         self.assertIn(f"its server, pid {os.getpid()}, runs", said)
+
+    def test_bazel_orphans_recovery_keeps_a_duplicate_when_its_workspace_returns(self) -> None:
+        base, staged = self.staged_bazel_duplicate(step_name="bazel-orphans")
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        _ = (staged / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(workspace))
+        said = self.recover({"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)})
+        self.assertTrue(staged.is_dir(), said)
+        self.assertTrue((base / "new").is_file(), said)
+        self.assertIn("its workspace still exists", said)
+
+    def test_bazel_orphans_recovery_finishes_a_partial_removal_without_its_marker(self) -> None:
+        root = self.root / "bazel"
+        base = root / "output"
+        (base / "execroot").mkdir(parents=True)
+        _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(self.root / "missing"))
+        original_run = self.m.run
+
+        def stop(args: list[str], **kwargs: Any) -> Any:
+            if args[0] == "rm":
+                staged = Path(args[-1])
+                self.assertTrue(self.m.removal_began(str(staged)))
+                (staged / "DO_NOT_BUILD_HERE").unlink()
+                raise InterruptedError("stopped after the first unlink")
+            return original_run(args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}), contextlib.redirect_stdout(io.StringIO()) as out:
+            with mock.patch.object(self.m, "run", side_effect=stop), self.assertRaises(InterruptedError):
+                self.m.step_bazel(self.m.Step("bazel-orphans", True))
+            self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+        self.assertFalse(base.exists(), out.getvalue())
+        self.assertEqual(self.staged(), [])
+
+    def test_bazel_orphans_restores_a_base_interrupted_during_chmod(self) -> None:
+        root = self.root / "bazel"
+        base = root / "output"
+        (base / "execroot").mkdir(parents=True)
+        workspace = self.root / "workspace"
+        _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(workspace))
+        original_run = self.m.run
+
+        def stop(args: list[str], **kwargs: Any) -> Any:
+            if args[0] == "chmod":
+                workspace.mkdir()
+                raise InterruptedError("stopped before the final workspace check")
+            return original_run(args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}), contextlib.redirect_stdout(io.StringIO()) as out:
+            with mock.patch.object(self.m, "run", side_effect=stop), self.assertRaises(InterruptedError):
+                self.m.step_bazel(self.m.Step("bazel-orphans", True))
+            self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+        self.assertTrue(base.is_dir(), out.getvalue())
+        self.assertEqual(self.staged(), [])
+
+    def test_bazel_orphans_restores_a_base_when_chmod_spends_the_budget(self) -> None:
+        root = self.root / "bazel"
+        base = root / "output"
+        (base / "execroot").mkdir(parents=True)
+        _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(self.root / "missing"))
+        original_run = self.m.run
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            if args[0] == "chmod":
+                self.m.BUDGET.ends = time.monotonic()
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return original_run(args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}), \
+                mock.patch.object(self.m, "run", side_effect=run), contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.m.Step("bazel-orphans", True)
+            self.m.step_bazel(step)
+        self.assertTrue(base.is_dir(), out.getvalue())
+        self.assertEqual(self.staged(), [])
+        self.assertTrue(step.ok, out.getvalue())
+        self.assertEqual(step.kept["budget"], 1, out.getvalue())
+
+    def test_bazel_orphans_restores_a_base_if_marking_its_removal_fails(self) -> None:
+        root = self.root / "bazel"
+        base = root / "output"
+        (base / "execroot").mkdir(parents=True)
+        _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(self.root / "missing"))
+        original_rename = self.m.rename_noreplace
+
+        def rename(source: str, destination: str, dst_dir: int = -100, src_dir: int = -100) -> None:
+            if self.m.removal_began(destination):
+                raise OSError(errno.EIO, "mark failed")
+            original_rename(source, destination, dst_dir=dst_dir, src_dir=src_dir)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}), \
+                mock.patch.object(self.m, "rename_noreplace", side_effect=rename), \
+                mock.patch.object(self.m, "run", wraps=self.m.run) as commands, contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.m.Step("bazel-orphans", True)
+            self.m.step_bazel(step)
+        self.assertTrue(base.is_dir(), out.getvalue())
+        self.assertEqual(self.staged(), [])
+        self.assertFalse(step.ok, out.getvalue())
+        self.assertIn("mark failed", step.error)
+        self.assertIn("chmod", [call.args[0][0] for call in commands.call_args_list], out.getvalue())
 
     def test_bazel_recovery_rechecks_the_live_original_before_removing_a_staged_duplicate(self) -> None:
         base, staged = self.staged_bazel_duplicate()
@@ -8769,6 +8946,28 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertFalse((trees / "a").exists())
         self.assertFalse(step.ok)
         self.assertEqual(self.records(main), ["b"], out)
+
+    def test_bazel_orphans_keeps_a_base_when_the_workspace_probe_stalls(self) -> None:
+        root = self.root / "bazel"
+        base = root / "stalled"
+        (base / "execroot").mkdir(parents=True)
+        marker = base / "DO_NOT_BUILD_HERE"
+        _ = marker.write_bytes(os.fsencode(self.root / "gone"))
+        popen = subprocess.Popen
+
+        def launch(args: list[str], *, stdin: int, stdout: int, stderr: int) -> subprocess.Popen[bytes]:
+            if args[-1] == str(marker):
+                # Answer "gone" only after the cleaner should already have refused the lookup.
+                args = [sys.executable, "-c", "import time; time.sleep(4)"]
+            return popen(args, stdin=stdin, stdout=stdout, stderr=stderr)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}), \
+                mock.patch.object(subprocess, "Popen", side_effect=launch), contextlib.redirect_stdout(out):
+            self.m.STEPS["bazel-orphans"](self.m.Step("bazel-orphans", True))
+        self.assertIn(f"keep {base}: its workspace check timed out", out.getvalue())
+        self.assertTrue(base.is_dir(), out.getvalue())
+        self.assertEqual(self.staged(), [])
 
     def test_bazel_shared_cache_fails_closed_when_the_mount_table_cannot_be_read(self) -> None:
         root = self.root / "bazel"
