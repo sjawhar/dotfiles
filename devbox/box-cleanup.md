@@ -63,8 +63,17 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   since a namespace kept alive only by a socket's handle or a bound nsfs can hold a bound path no
   thread can show; so it is when the table is still unread after the 3 passes, or a pass cannot
   finish: it cannot list `/proc` or a process's threads, or cannot read a live thread's namespace or
-  state (without root, another user's thread, whose namespace the kernel does not let this user
-  read, is passed over). A live thread whose table cannot be read makes the scan incomplete too;
+  state. If a thread's network namespace link returns `EACCES`, `ENOENT` or `ESRCH`, the scan and
+  the pass check that thread's state. The scan does the same for a mount namespace link. They skip
+  the thread only if it is gone, a zombie, dead, or has the kernel's `PF_EXITING` flag
+  (`test_a_gone_thread_with_a_denied_namespace_link_does_not_stop_the_scan`,
+  `test_a_gone_thread_with_a_denied_mount_namespace_link_does_not_stop_the_scan`,
+  `test_an_exiting_thread_with_a_denied_namespace_link_does_not_stop_the_scan`,
+  `test_a_live_thread_with_a_denied_namespace_link_still_stops_the_scan`,
+  `test_a_namespace_pass_skips_a_zombie_with_a_denied_namespace_link`,
+  `test_a_namespace_pass_fails_closed_when_a_live_thread_has_no_namespace_link`).
+  The pass still skips permission errors without root, when another user's thread may be unreadable.
+  A live thread whose socket table cannot be read makes the scan incomplete too;
 - **anything an agent box uses**: a path bound into a running container, or held by a process inside
   one in the same ways, both as the box names it and as the host path its mount namespace gives it
   (with the host's `/mnt/scratch/sami` bound at `/workspace`, the box's `/workspace/used` is the
