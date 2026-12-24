@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -21,8 +22,9 @@ TRACKED = tuple(
 )
 SHARED = (*TRACKED, "plugins/")
 PER_ACCOUNT = (".claude.json", ".credentials.json", "policy-limits.json", "remote-settings.json", "projects/")
-# The stub claude reports the --settings value it got and the variables that override an
-# envoy.json field.
+# The stub claude reports the --settings value it got, the variables that override an
+# envoy.json field, and the secrets-broker route Claude Code would run with: a --settings file's
+# env map applies over the environment it was started with.
 STUB = """#!/bin/bash
 echo "CONFIG=${CLAUDE_CONFIG_DIR:-unset}"
 echo "ARGS=$*"
@@ -30,6 +32,18 @@ settings=unset
 while (($#)); do [[ $1 == --settings ]] && settings=$2; shift; done
 echo "SETTINGS=$settings"
 echo "ENVOY=${ENVOY_URL-unset} ${ENVOY_NATS_URL-unset} ${NATS_NKEY_SEED_FILE-unset}"
+route=$(python3 - "$settings" <<'PY'
+import json, os, sys
+env = dict(os.environ)
+try:
+    with open(sys.argv[1], encoding="utf-8") as settings:
+        env.update(json.load(settings).get("env", {}))
+except (OSError, ValueError, AttributeError):
+    pass
+print(env.get("AGENT_SECRETS_MACHINE_IDENTITY", "unset"), env.get("AGENT_SECRETS_MACHINE_AUDIENCE", "unset"))
+PY
+)
+echo "ROUTE=$route"
 """
 
 
@@ -98,6 +112,53 @@ class CldProfiles(unittest.TestCase):
             (directory / "cld-settings.json").write_text('{"apiKeyHelper": "x"}', encoding="utf-8")
             with self.subTest(name):
                 self.assertEqual(self.fields(self.cld(*args))["SETTINGS"], str(directory / "cld-settings.json"))
+
+    def with_env_local(self, identity: str, audience: str) -> None:
+        """This machine's env.local names a route, as box-identity/move's switch leaves it."""
+        (self.dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
+        env_local = Path(self.env["HOME"]) / ".config" / "agent-secrets" / "env.local"
+        env_local.parent.mkdir(parents=True)
+        env_local.write_text(
+            f"AGENT_SECRETS_MACHINE_IDENTITY={identity}\nAGENT_SECRETS_MACHINE_AUDIENCE={audience}\n",
+            encoding="utf-8")
+
+    def test_a_session_takes_the_route_of_env_local(self) -> None:
+        """With no route in its environment, a cld session runs with env.local's route, which
+        scripts/agent-session reads for every launcher."""
+        self.with_env_local("metadata", "https://broker.example/box-a")
+        self.assertEqual(self.fields(self.cld())["ROUTE"], "metadata https://broker.example/box-a")
+
+    def test_a_route_an_earlier_box_move_wrote_into_cld_settings_loses_to_env_local(self) -> None:
+        """A box move once wrote the route into cld-settings.json's env map, and Claude Code applies
+        that map over the environment: a stale entry there would send the session as the old
+        machine. cld takes the three route names out of the file before claude starts, and keeps
+        every other byte of meaning in it, and its mode."""
+        self.with_env_local("metadata", "https://broker.example/box-b")
+        settings = self.canonical / "cld-settings.json"
+        settings.write_text(json.dumps({
+            "apiKeyHelper": "secrets get --value KEY",
+            "env": {"AGENT_SECRETS_URL": "https://old.example", "AGENT_SECRETS_MACHINE_IDENTITY": "metadata",
+                    "AGENT_SECRETS_MACHINE_AUDIENCE": "https://broker.example/box-a", "KEEP": "1"},
+        }), encoding="utf-8")
+        settings.chmod(0o600)
+        fields = self.fields(self.cld())
+        self.assertEqual(fields["ROUTE"], "metadata https://broker.example/box-b")
+        self.assertEqual(json.loads(settings.read_text(encoding="utf-8")),
+                         {"apiKeyHelper": "secrets get --value KEY", "env": {"KEEP": "1"}})
+        self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o600)
+        self.assertEqual(fields["SETTINGS"], str(settings))
+
+    def test_a_cld_settings_without_route_names_or_that_cld_cannot_read_is_left_as_it_is(self) -> None:
+        settings = self.canonical / "cld-settings.json"
+        for name, text in (("no route names", '{"apiKeyHelper": "x",  "env": {"KEEP": "1"}}\n'),
+                           ("not JSON", '{"apiKeyHelper": \n'),
+                           ("env is not a map", '{"env": ["AGENT_SECRETS_URL"]}\n')):
+            with self.subTest(name):
+                settings.write_text(text, encoding="utf-8")
+                before = settings.stat().st_mtime_ns
+                self.assertEqual(self.fields(self.cld())["SETTINGS"], str(settings))
+                self.assertEqual(settings.read_text(encoding="utf-8"), text)
+                self.assertEqual(settings.stat().st_mtime_ns, before)
 
     def test_trajectory_profile_keeps_its_own_login_without_cld_settings(self) -> None:
         trajectory = str(self.dotfiles / ".claude-profiles" / "trajectory")
