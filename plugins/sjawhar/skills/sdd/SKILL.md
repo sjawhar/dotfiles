@@ -28,7 +28,7 @@ Write the plan in the issue (its Dispatch plan document, or the GitHub issue bod
 - **Complete cutover.** Migrate every caller, and delete the old path, its shims, aliases and dead code, unless the issue owner asked to keep it.
 - **Parallel by default.** A task waits only for work it needs. Name each shared contract (interface, schema, file format) and its one owner before any dispatch.
 - **Each task names** the requirements it carries and the skills its agents load. Name only skills that the session's skill listing shows.
-- **Each task names its acceptance scenario:** who uses it and with which production account, how they reach it, the existing data that show it working, and the script or command that runs it. Before merge, run it where it runs for real: production, else a shared environment such as staging, never a local simulation.
+- **Each task names its acceptance scenario:** who uses it and with which production account, how they reach it, the existing data that show it working, and the script or command that runs it. Before merge, run it where it runs for real: production, else a shared environment such as staging, never a local simulation. A test step gives exact values for behaviour only. A value that a code step declares, such as a list member, a grant or a mapping, gets no test that restates it, not even "a test that fails without it": the scenario proves it.
 - **A scenario whose data does not exist is blocked.** Point it at existing data that exercises the same behaviour. Only the issue owner can narrow, swap or defer a scenario.
 - **Keep the plan current:** each task's lead, branch, pull request and state. After a compaction, re-read this skill and the plan before you act.
 
@@ -62,14 +62,6 @@ When a lead reports a head that its tester and reviewer passed:
 ## 6. Merge and close
 
 - **Leads merge** through the repository's review, check and merge gates. Load `landing-a-pr` and `running-the-merge-queue` when your session lists them.
-- **Move the issue's status,** and each child issue's you own, at each event. On another tracker, use its nearest states.
-
-  | Event | Status |
-  | --- | --- |
-  | The first lead starts | `in_progress` |
-  | Your first acceptance starts | `testing` |
-  | You accept the last task | `needs_review` |
-  | Your own check on the real surface in production shows it working | `done` |
-
+- **Move the issue's status,** and each child issue's you own, at each event that `references/status.md` lists. On another tracker, use its nearest states.
 - A merge or a green suite is not `done`. Close with a reason naming what shipped and the check that showed it. Ask no person to look at the result before `done`; a code owner's required approval is the one exception.
 - **Finish.** Before `done`, audit the goal, every requirement, each request, pending answer and local-only result against the plan and merged work. Use `finding-dropped-work` when listed for this same audit. Close every open row and report the counts.
