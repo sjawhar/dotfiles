@@ -184,12 +184,13 @@ still run one at a time; each worker checks the guard's age and the server befor
 A read after the walk is checked against the inodes the walk kept, with no new walk. A walk that
 passes AGENT_CLEAN_WALK_SECONDS (600) leaves its directory staged, its walk where it stopped, and
 the step decides the rest; at the step's end that walk goes on from there (it holds no fd while it
-waits: the directory it stopped in is listed again, the names it had looked at passed over). A directory goes only
-after a read begun after its move and still within the guard age when its rm starts (read again,
-up to READS times, else kept), with the memory pressure waited out first. Right before its rm it
-prefixes its suffix with "removing-". A run stopped in between (a SIGTERM, an error)
-moves back each directory it has not decided before it ends. The next removing run keeps marked
-directories staged until a fresh guard clears them for removal, since they may no longer be whole.
+waits: the directory it stopped in is listed again, the names it had looked at passed over). A
+newly staged directory is cleared for removal only against a read begun after its move and still
+within the guard age (read again, up to READS times, else kept), with the memory pressure waited
+out first. Before removal the cleaner prefixes its suffix with "removing-". A run stopped in
+between (a SIGTERM, an error) moves back each directory it has not decided before it ends. The
+next removing run never restores marked directories, since they may no longer be whole. It
+checks for holders before resuming removal. Once the checks pass, scan age does not limit removal.
 It moves back anything else a run left staged, found
 in .agent-clean-staging at every filesystem's root mount but a pseudo filesystem's (proc, sysfs,
 bpf, cgroup and the like), whatever the roots are now (one not of the run's user with mode 0700,
@@ -4483,17 +4484,17 @@ class RemovalRefused(Exception):
         self.why = why
 
 
-def check_removal_guard(expires: float, server_check: Callable[[], Keep | None] | None) -> None:
-    """Check the deadline and, for Bazel, the server at the point of removal."""
+def check_removal_guard(expires: float | None, server_check: Callable[[], Keep | None] | None) -> None:
+    """Check the run budget, any scan deadline, and the server at the point of removal."""
     if BUDGET.spent():
         raise RemovalRefused(BUDGET_KEEP)
-    if time.monotonic() >= expires:
+    if expires is not None and time.monotonic() >= expires:
         raise RemovalRefused(("unknown", "the removal guard expired"))
     if server_check is not None and (why := server_check()):
         raise RemovalRefused(why)
     if BUDGET.spent():
         raise RemovalRefused(BUDGET_KEEP)
-    if time.monotonic() >= expires:
+    if expires is not None and time.monotonic() >= expires:
         raise RemovalRefused(("unknown", "the removal guard expired"))
 
 
@@ -4526,8 +4527,9 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
         fresh = step.scan
         # staging_for creates root-owned staging with mode 0700; staging_trusted checks it.
         # The mode blocks new non-root opens by path only. A descriptor queued on a Unix socket
-        # (SCM_RIGHTS) is invisible to /proc until received. Ordinary removals share that gap;
-        # reusing the read widens recovery's exposure to step.recheck.
+        # (SCM_RIGHTS) is invisible to /proc until received. Recovery can miss a descriptor
+        # received after the scan and before rm starts. Duplicate discards are still limited
+        # to step.recheck; resumed removals can start after that.
         if (fresh is None or fresh.recovery_stagings != step.recovery_stagings
                 or PACER.waited != waited or time.monotonic() >= fresh.taken + step.recheck):
             step.scan = fresh = live_read(step, quiet=fresh is not None)
@@ -4552,7 +4554,9 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
                 raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", "the new process scan failed"))
             if why := held(fresh) or walk.held(fresh.inodes):
                 raise RemovalRefused(why)
-        expires = fresh.taken + step.recheck
+        # A marked removal may proceed past the scan deadline once it passes the hold checks.
+        # A duplicate discard must still begin within the scan's guard window.
+        expires = fresh.taken + step.recheck if duplicate else None
 
         def check() -> None:
             check_removal_guard(expires, partial(recovery_server_hold, staged))
@@ -4570,7 +4574,7 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
                     raise RemovalRefused(why)
                 if BUDGET.spent():
                     raise RemovalRefused(BUDGET_KEEP)
-                if time.monotonic() >= expires:
+                if expires is not None and time.monotonic() >= expires:
                     raise RemovalRefused(("unknown", "the removal guard expired"))
 
         check()

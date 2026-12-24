@@ -247,9 +247,16 @@ fails its floors or freshness stops the step; a root setting that is not an abso
 directory that no longer resolves under its root, fails it. `--one-file-system` stops `rm` at another filesystem;
 a bind mount of the same filesystem is caught before, by the mount check, which keeps the directory.
 
-A directory marked as possibly partially removed stays quarantined. On the next run, removal
-resumes only after the usual hold and mount checks against a fresh process scan that covers the
-staging directories.
+A directory marked as possibly partially removed stays quarantined. Before resuming removal,
+the cleaner checks for mounts and uses a recent process scan that covers staging to check for
+holders, including files held by inode. Root-only staging blocks new opens by path for other users,
+but a process can still write through a file descriptor it opened before staging. A holder keeps
+the item staged and is logged without failing the run. Once the hold checks pass, the scan's
+deadline does not stop a resumed removal. The run's time budget still applies. The cleaner
+checks for a running Bazel server before changing permissions and again before removal. If the
+scan passed over an unreadable path, the cleaner also rechecks the staged entry's identity and
+mounts at both points.
+The scan can miss a file descriptor received after it ran, up to the start of `rm`.
 The staged name records which step owns the directory and, for a Bazel output base, the location
 of its server PID file within the directory. Recovery uses that record even if the configured roots
 change. For an older name without that record, recovery checks only the directory's own
@@ -259,9 +266,9 @@ quarantined without blocking recovery of other directories.
 If a restore finds the original name taken, the cleaner removes the staged copy only when a
 distinct live entry exists at the original path, the staged name records which step staged it,
 and a fresh guard finds no holds, mounts or running Bazel server that require keeping the copy.
-Recovery can reuse that scan for other entries until the removal guard expires, unless it waits
-on memory pressure. Reuse widens recovery's exposure to a file descriptor received after the
-scan to the full guard window. The cleaner checks for mounts again before changing permissions
+Recovery can reuse that scan for other staged copies until the removal guard expires, unless it
+waits on memory pressure. That leaves the full guard window in which recovery can miss a file
+descriptor received after the scan. The cleaner checks for mounts again before changing permissions
 and before removing the copy. It checks the original again before removal and logs the staged
 copy's allocated size.
 An interrupted discard stays quarantined and must pass the same checks on the next run.
@@ -380,13 +387,16 @@ with no new walk. A walk that passes 10 minutes
 (`AGENT_CLEAN_WALK_SECONDS`) leaves its directory staged, its walk where it stopped, and the step
 decides the rest of the batch and goes on; at the step's end that walk goes on from where it
 stopped, with what is left of the budget (it holds no handle in the folder while it waits: the
-directory it stopped in is listed again, the names it had looked at passed over). A directory goes only after a read begun after its move
-and still within the guard age when its `rm` starts: 60 s, or the first read's time and half again
-plus 10 s when that is longer. A run stopped in between (systemd's SIGTERM, an error) moves back
-each directory it has not decided before it ends. Before removal, the cleaner marks the staged
-name with `removing-`. A later run checks marked entries again before resuming removal and never
-moves a possibly partial tree back. It moves back anything else left staged. The step says the guard
-age it uses. The floors and the limits are settings (`devbox/agent-clean`'s header).
+directory it stopped in is listed again, the names it had looked at passed over). A newly staged
+directory is cleared for removal only against a read begun after its move and still within the
+guard age: 60 s, or the first read's time and half again plus 10 s when that is longer. When Bazel
+uses more than one removal worker, each worker also checks the guard age again before `rm`.
+A run stopped in between (systemd's SIGTERM, an error) moves back each directory it has not decided
+before it ends.
+Before removal, the cleaner marks the staged name with `removing-`. A later run checks marked
+entries again before resuming removal and never moves a possibly partial tree back. It moves back
+anything else left staged. The step says the guard age it uses. The floors and the limits are
+settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes,
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...) and first failure (`error`, or `null` if

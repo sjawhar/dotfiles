@@ -7837,6 +7837,39 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertTrue(payload.is_file(), said)
         self.assertEqual(self.staged(), [], said)
 
+    def recover_after_slow_chmod(self) -> tuple[bool, str]:
+        """Run staging recovery with a chmod that takes longer than the scan's guard window."""
+        recovery = self.m.Step("staging recovery", True)
+        recovery.recheck = 1
+        now = time.monotonic()
+        self.guard.taken = now
+        real_run = self.m.run
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            nonlocal now
+            result = real_run(args, **kwargs)
+            if args[0] == "chmod":
+                now += 2
+            return result
+
+        with mock.patch.object(self.m.time, "monotonic", lambda: now), \
+                mock.patch.object(self.m, "run", side_effect=run), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            ok = self.m.restore_leftovers(recovery=recovery)
+        return ok, out.getvalue()
+
+    def test_bazel_recovery_resumes_removal_after_the_scan_would_expire(self) -> None:
+        base = self.root / "bazel" / "out"
+        staged = Path(self.m.removing_name(str(self.quarantined(base))))
+        (staged / "execroot").mkdir(parents=True)
+        _ = (staged / "execroot" / "payload").write_bytes(b"unheld")
+
+        ok, said = self.recover_after_slow_chmod()
+        self.assertTrue(ok, said)
+        self.assertEqual(self.staged(), [], said)
+        self.assertFalse(base.exists(), said)
+        self.assertIn(f"removed {base} (its rm began in an earlier run)", said)
+
     def test_bazel_recovery_checks_new_holds_before_resuming_removal(self) -> None:
         base = self.root / "bazel" / "out"
         staged = Path(self.m.removing_name(str(self.quarantined(base))))
@@ -7845,12 +7878,14 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         _ = payload.write_bytes(b"held")
         with payload.open("rb") as f:
             st = os.fstat(f.fileno())
-            self.guard.inodes[(st.st_dev, st.st_ino)] = "a new hold in a previously marked base"
+            holder = f"pid {os.getpid()} holds the staged payload open"
+            self.guard.inodes[(st.st_dev, st.st_ino)] = holder
             with contextlib.redirect_stdout(io.StringIO()) as out:
-                _ = self.m.restore_leftovers()
-            self.assertTrue(payload.is_file(), out.getvalue())
+                self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+            self.assertEqual(payload.read_bytes(), b"held", out.getvalue())
             self.assertFalse(base.exists(), out.getvalue())
-            self.assertIn("a process holds", out.getvalue())
+            self.assertIn(f"keep {base} staged at {staged}: a process holds", out.getvalue())
+            self.assertIn(holder, out.getvalue())
         self.guard.inodes.clear()
         self.assertTrue(self.m.restore_leftovers())
         self.assertEqual(self.staged(), [])
@@ -7922,6 +7957,18 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
             base.mkdir()
             (base / "new").touch()
         return base, staged
+
+    def test_bazel_recovery_keeps_a_staged_duplicate_when_its_scan_expires(self) -> None:
+        base, staged = self.staged_bazel_duplicate()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)}):
+            ok, said = self.recover_after_slow_chmod()
+
+        self.assertFalse(ok, said)
+        discarded = Path(self.m.removing_name(str(staged), self.m.DISCARDING))
+        self.assertEqual(self.staged(), [discarded], said)
+        self.assertTrue((discarded / "execroot" / "old").is_file(), said)
+        self.assertTrue((base / "new").is_file(), said)
+        self.assertIn("the removal guard expired", said)
 
     def test_bazel_recovery_removes_only_the_unheld_staged_duplicate_and_logs_its_size(self) -> None:
         base, staged = self.staged_bazel_duplicate()
