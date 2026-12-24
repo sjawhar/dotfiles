@@ -66,6 +66,9 @@ Five limits on restarting, all mandatory:
   restarted in place, which only `agentbox new`'s duplicate guard stopped. The marker
   agentbox-run.ts writes is a `restarting` reading of the acting half, and it expires after
   BOX_RESTART_SECONDS, since a relaunch that died must not make a session unrestartable.
+* Never on an answer omp-session-live could not give (`live <id> unknown`: exit 3, a box or an SQL
+  lease read it could not read). An omp on SQL storage started from a prompt is seen by its lease
+  alone, so "could not read the leases" is not "dead".
 
 Every restart and every refusal goes to the box's owner and over Envoy to the holder of the
 session's role. A restart line names every `--dir` its resume gave the box: a box with too few of
@@ -780,12 +783,13 @@ FRESH_SECONDS = 120
 BOX_RESTART_SECONDS = 180
 
 
-def liveness(remote: Remote, ids: list[str], run_started: float) -> tuple[dict[str, list[str]], dict[str, str], dict[str, int], str]:
+def liveness(remote: Remote, ids: list[str], run_started: float) -> tuple[dict[str, list[str]], dict[str, str], dict[str, int], str, dict[str, str]]:
     """Every reading sami-devbox has about each session, and whether the box scan can be trusted.
 
     Returns, per id, the reasons it is alive (strongest first); separately the host and box
     processes that merely name it; separately again the age in seconds of a box relaunch in
-    flight for it; and "" when every agent box answered.
+    flight for it; "" when every agent box answered; and, per id, why omp-session-live gave no
+    answer about it (`live <id> unknown <why>`), which is never "dead".
 
     The file is the test that works. At 21:26Z on 2026-11-04 session 01a1a7fc was writing its
     transcript and sending Envoy messages while no process on the host and none inside any of the
@@ -799,7 +803,7 @@ def liveness(remote: Remote, ids: list[str], run_started: float) -> tuple[dict[s
     the next pass after the relaunch finishes finds it live by the readings above.
     """
     if not ids:
-        return {}, {}, {}, ""
+        return {}, {}, {}, "", {}
     # One `omp-session-live` per id (about 0.75 s), one `ps` and one descriptor pass on the host,
     # and the box scan: 24 s over 116 containers, measured 2026-11-04.
     #
@@ -816,6 +820,7 @@ def liveness(remote: Remote, ids: list[str], run_started: float) -> tuple[dict[s
     alive: dict[str, list[str]] = {}
     named: dict[str, str] = {}
     restarting: dict[str, int] = {}
+    unknown: dict[str, str] = {}
     scan = "the box scan printed no verdict"
     for line in done.stdout.splitlines():
         parts = line.split(" ", 3)
@@ -832,11 +837,13 @@ def liveness(remote: Remote, ids: list[str], run_started: float) -> tuple[dict[s
             named[parts[1]] = f"box {parts[2]}: {parts[3]}"
         elif parts[0] == "live" and len(parts) >= 3 and parts[2] == "1":
             alive.setdefault(parts[1], []).append("omp-session-live says it is live")
+        elif parts[0] == "live" and len(parts) >= 3 and parts[2] == "unknown":
+            unknown[parts[1]] = parts[3] if len(parts) > 3 else "omp-session-live gave no answer"
         elif parts[0] == "restarting" and len(parts) >= 3 and parts[2].lstrip("-").isdigit():
             restarting[parts[1]] = int(parts[2])
         elif parts[0] == "boxscan":
             scan = "" if parts[1] == "ok" else " ".join(parts[1:])
-    return alive, named, restarting, scan
+    return alive, named, restarting, scan, unknown
 
 
 def restart(remote: Remote, entry: dict[str, str], report: Reporter, state: dict, now: float,
@@ -886,9 +893,14 @@ def restart(remote: Remote, entry: dict[str, str], report: Reporter, state: dict
         record["pending_after"] = True
     else:
         after_said = "it has no after message"
-    live_said = ("omp-session-live sees it live" if came_back else
-                 f"omp-session-live has not seen it live within {AWAIT_SECONDS} s; the next run"
-                 f" looks again, and reports it as dead-again if it is still not up")
+    if came_back:
+        live_said = "omp-session-live sees it live"
+    elif waited.stdout.strip() == "unknown":
+        live_said = (f"omp-session-live could not tell whether it is up within {AWAIT_SECONDS} s (it"
+                     f" gave no answer, exit 3); the next run looks again")
+    else:
+        live_said = (f"omp-session-live has not seen it live within {AWAIT_SECONDS} s; the next run"
+                     f" looks again, and reports it as dead-again if it is still not up")
     recent = len([r for r in state["restarts"] if now - r["at"] < 3600])
     report.send(targets, "restart",
                 f"RESTARTED {title} ({session}) on {host} at {utc(now)}. It was dead by"
@@ -973,8 +985,8 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
     watched.sort(key=lambda e: (int(e["order"]) if e.get("order", "").lstrip("-").isdigit() else 999,
                                 e["title"]))
     try:
-        alive, named, restarting, scan_failed = liveness(remote, [e["session"] for e in watched],
-                                                         run_started)
+        alive, named, restarting, scan_failed, unknown = liveness(remote, [e["session"] for e in watched],
+                                                                  run_started)
     except (OSError, subprocess.SubprocessError, RuntimeError) as error:
         log(f"liveness check failed: {error}")
         save_state(state_path, state)
@@ -988,6 +1000,7 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
         "live": sorted(alive),
         "named": sorted(named),
         "restarting": dict(sorted(restarting.items())),
+        "unknown": dict(sorted(unknown.items())),
         "stalled": bool(stalled),
         "scan_failed": scan_failed,
     })
@@ -1052,10 +1065,11 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
     # Sessions this run had no wall-clock room left to restart; the next run takes them.
     left_for_budget: list[str] = []
     left_for_box_restart: list[str] = []
+    left_for_unknown: list[str] = []
     would_restart: list[str] = []
     # The sessions behind each notice about several: its key names that set (session_set), so
     # another episode for other sessions the same day is a post of its own.
-    refused_ids: dict[str, list[str]] = {"stall": [], "limit": [], "box_restart": []}
+    refused_ids: dict[str, list[str]] = {"stall": [], "limit": [], "box_restart": [], "unknown": []}
     # The two notices meant for every pass, report-only and defer-budget, name the run instead,
     # since the sink would post a set it already posted that day only once.
     this_run = f"run-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(now))}"
@@ -1066,6 +1080,17 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
             record.pop("stall_hold_since", None)
             record["stall_handover_reported"] = False
         targets = [args.owner] + ([f"notifications.role.{entry['role']}"] if entry.get("role") else [])
+
+        # The sixth refusal: omp-session-live gave no answer about this session (exit 3, a box or
+        # an SQL lease read it could not read). "Could not test" is never "dead": an omp on SQL
+        # storage started from a prompt is seen by its lease alone, so a failed lease read is
+        # exactly where a live session looks dead to every other reading.
+        why_unknown = unknown.get(session)
+        if why_unknown is not None:
+            left_for_unknown.append(f"{title} ({session}): {why_unknown}")
+            refused_ids["unknown"].append(session)
+            log(f"{title} ({session}): omp-session-live gave no answer ({why_unknown}): not restarted")
+            continue
 
         # The fifth refusal: this session's box is being relaunched right now. `agentbox restart`
         # hangs omp up and spawns a fresh one in the same container, and for those seconds the
@@ -1231,10 +1256,19 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
                     f" `agentbox new`'s own duplicate guard stopped that. The marker expires after"
                     f" {BOX_RESTART_SECONDS} s, so a relaunch that died leaves the session"
                     f" restartable. Nothing was killed.", about=session_set(refused_ids["box_restart"]))
+    if once(state, "unknown_reported", bool(left_for_unknown)):
+        report.send([args.owner], "refuse-unknown",
+                    f"NOT RESTARTED, {len(left_for_unknown)} session(s) on {args.host} that no reading"
+                    f" shows live: {'; '.join(left_for_unknown)}. omp-session-live gave no answer about"
+                    f" them, and an answer it could not give is not \"dead\": an omp on SQL storage"
+                    f" started from a prompt is seen by its SQL lease alone, and a resumed copy of a"
+                    f" session that is alive takes its Envoy registration and leaves the original"
+                    f" unaddressable. They are judged again on the next run. Nothing was killed.",
+                    about=session_set(refused_ids["unknown"]))
 
     shadow["would_restart"] = sorted(e.split("(")[-1].split(")")[0] for e in would_restart)
     shadow["refused"] = {"stall": sorted(left_for_stall), "limit": sorted(left_for_limit),
-                         "box_restart": sorted(left_for_box_restart)}
+                         "box_restart": sorted(left_for_box_restart), "unknown": sorted(left_for_unknown)}
     state["restarts"] = [r for r in state["restarts"] if now - r["at"] < 3600]
     save_state(state_path, state)
     return 0

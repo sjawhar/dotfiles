@@ -4239,14 +4239,21 @@ cmd_new() {
         fi
         BOX_RESUME_SID="$resume_sid"
         if [[ -n "$resume_target" ]]; then
-            local live_rc=0
-            live="$("$DOTFILES_DIR/scripts/omp-session-live" --wait "${AGENT_SESSION_LIVE_WAIT:-60}" "${resume_sid:-$resume_target}")" || live_rc=$?
-            if (( live_rc == 0 )); then
-                # shellcheck disable=SC2001 # sed formats every line of the session listing, not just one match.
-                die "session $resume_target is running already on this machine ($(sed 's/\t/: /' <<<"$live" | paste -sd ';')); one session must not run twice, so no box is started for it."
-            elif (( live_rc != 1 )); then
-                die "could not check whether session $resume_target is running; no box was started"
-            fi
+            # Its id, and for a transcript path the path too: omp keys an SQL lease by the outermost
+            # `<stamp>_<id>` part of the path (scripts/omp-session-live), so a subagent's transcript,
+            # under its parent's directory, is under its parent's lease, which its own id does not name.
+            local live_rc ask asks=("${resume_sid:-$resume_target}")
+            [[ -z "$resume_sid" || "$resume_target" != *.jsonl ]] || asks+=("$resume_target")
+            for ask in "${asks[@]}"; do
+                live_rc=0
+                live="$("$DOTFILES_DIR/scripts/omp-session-live" --wait "${AGENT_SESSION_LIVE_WAIT:-60}" "$ask")" || live_rc=$?
+                if (( live_rc == 0 )); then
+                    # shellcheck disable=SC2001 # sed formats every line of the session listing, not just one match.
+                    die "session $resume_target is running already on this machine ($(sed 's/\t/: /' <<<"$live" | paste -sd ';')); one session must not run twice, so no box is started for it."
+                elif (( live_rc != 1 )); then
+                    die "could not check whether session $resume_target is running; no box was started"
+                fi
+            done
         fi
     fi
     for repo in "${box_repos[@]}"; do
@@ -5884,6 +5891,16 @@ move_uses_sql() {
         [[ "$kv" != OMP_SESSION_STORAGE=sql ]] || return 0
     done <"$PROC/$1/environ"
     return 1
+}
+
+# move_live_pid SID: the host pid of the omp that runs SID here, from scripts/omp-session-live:
+# the first field of its first line that has a pid there. A session it sees only by an SQL lease it
+# cannot tie to a process here has `lease` in that field, which is no pid to read or hang up. The
+# census reads the same /proc as the move (AGENTBOX_PROC, the tests' own tree).
+move_live_pid() {
+    local live_env=()
+    [[ -z "${AGENTBOX_PROC:-}" ]] || live_env=(env OMP_SESSION_LIVE_PROC="$PROC")
+    "${live_env[@]}" "$DOTFILES_DIR/scripts/omp-session-live" "$1" 2>/dev/null | awk -F'\t' '$1 ~ /^[0-9]+$/ { print $1; exit }'
 }
 
 move_sql_transcript() {
@@ -10549,18 +10566,21 @@ move_to_run() {
                 box_env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${boxes[i]}" 2>/dev/null || true)"
                 if grep -qxF OMP_SESSION_STORAGE=sql <<<"$box_env"; then switched=true; fi
             else
-                live_pid="$("$DOTFILES_DIR/scripts/omp-session-live" "${sids[i]}" 2>/dev/null | cut -f1 | head -1 || true)"
-                if [[ -n "$live_pid" && "$live_pid" != "${pids[i]}" ]]; then
-                    say "${sids[i]}: the job named pid ${pids[i]}, which is not its omp; its live omp is $live_pid"
-                    pids[i]="$live_pid"
-                fi
-                if move_uses_sql "${pids[i]}"; then switched=true; fi
-                if [[ -z "$live_pid" && "$(cat "$PROC/${pids[i]}/comm" 2>/dev/null || true)" != omp ]]; then
-                    reason="failed: ${sids[i]} has no live omp here (the job named pid ${pids[i]}); nothing was hung up"
+                live_pid="$(move_live_pid "${sids[i]}" || true)"
+                # Only an omp that omp-session-live names by its pid is hung up. The job's pid is the
+                # plan's record: with no such answer (no omp of the session seen, only an SQL lease
+                # it cannot tie to a process here, or no answer at all) nothing is signalled from it.
+                if [[ -z "$live_pid" ]]; then
+                    reason="failed: omp-session-live names no omp here by its pid that runs ${sids[i]} (the job named pid ${pids[i]}); nothing was hung up"
                     say "$reason"
                     log_all "$reason" "${all[@]}"
                     return 1
                 fi
+                if [[ "$live_pid" != "${pids[i]}" ]]; then
+                    say "${sids[i]}: the job named pid ${pids[i]}, which is not its omp; its live omp is $live_pid"
+                    pids[i]="$live_pid"
+                fi
+                if move_uses_sql "${pids[i]}"; then switched=true; fi
             fi
             if "$switched"; then
                 say "${sids[i]}: $MOVE_CROSS_HOST_SQL_REFUSAL"

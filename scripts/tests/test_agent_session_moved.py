@@ -8,7 +8,7 @@ refuses a resume of that session by path, by id or by a prefix of it, exit 3. A 
 on the machine it names as `from=`, so one a later bulk copy carries to the target is inert there.
 
 Technique, as test_agent_session_spend.py: a scratch DOTFILES_DIR whose agent-secrets-session execs
-its argv, and an agent named `omp` that prints LAUNCHED.
+its argv and whose omp-session-live finds no omp, and an agent named `omp` that prints LAUNCHED.
 """
 
 from __future__ import annotations
@@ -42,6 +42,9 @@ class AgentSessionMovedTest(unittest.TestCase):
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
         executable(dotfiles / "scripts" / "gh-agent-config", "echo /nonexistent")
         (dotfiles / "scripts" / "agent-spend-env.sh").write_text("agent_spend_env() { :; }\n", encoding="utf-8")
+        # No omp runs any session here. agent-session resumes only on that answer (exit 1): a
+        # liveness check that is missing, or exits otherwise, refuses the resume.
+        executable(dotfiles / "scripts" / "omp-session-live", "exit 1")
         self.agent = self.root / "bin" / "omp"
         self.agent.parent.mkdir()
         executable(self.agent, 'echo LAUNCHED "$@"')

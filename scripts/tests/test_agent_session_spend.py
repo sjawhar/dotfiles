@@ -73,6 +73,9 @@ class AgentSessionSpendTest(unittest.TestCase):
         (dotfiles / "agent-spend" / "person").write_text("sami@theorem.dev\n")
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
         shutil.copy(DOTFILES / "scripts" / "agent-spend-env.sh", dotfiles / "scripts" / "agent-spend-env.sh")
+        # No omp runs any session here. agent-session resumes only on that answer (exit 1): a
+        # liveness check that is missing, or exits otherwise, refuses the resume.
+        executable(dotfiles / "scripts" / "omp-session-live", "exit 1")
         self.config = self.root / "config"
         (self.config / "agent-spend").mkdir(parents=True)
         (self.config / "agent-spend" / "endpoint").write_text(f"{ENDPOINT}\n")

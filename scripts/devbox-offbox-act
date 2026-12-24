@@ -20,6 +20,8 @@
 #         proc   <id> <pid> <command line>     a host process whose words include `omp` and the id
 #         box    <id> <container> <command>    the same, inside an agent box
 #         live   <id> 0|1                      what `omp-session-live` says
+#         live   <id> unknown <why>            it gave no answer (exit 3: a box or an SQL lease
+#                                              read it could not read): never dead
 #         restarting <id> <age seconds>      agentbox-run.ts is relaunching that box's omp
 #                                            right now (its marker's age); the session is dead
 #                                            in that gap and must not be restarted from here
@@ -43,8 +45,8 @@
 #       cannot ask for an arbitrary `agentbox new`.
 #
 #   await <session-id> <seconds>
-#       Ask omp-session-live every 5 s until the session is live or <seconds> pass. `live` or
-#       `dead`, exit 0 or 1.
+#       Ask omp-session-live every 5 s until the session is live or <seconds> pass. `live`, exit
+#       0; else `dead`, or `unknown` when its last answer was no answer (exit 3), exit 1.
 #
 # It never kills, signals or stops anything.
 #
@@ -269,12 +271,20 @@ function owns_session(line, sid,   n, word, w, arg) {
     return 0
 }'
 
+    # Exit 1 is "no omp runs it"; any other failure (3: a box or an SQL lease read omp-session-live
+    # could not read) is no answer, and is said as one, since the watch restarts what is dead.
     for id in "$@"; do
-        if "$live_test" "$id" >/dev/null 2>&1; then
-            printf 'live %s 1\n' "$id"
-        else
-            printf 'live %s 0\n' "$id"
-        fi
+        rc=0
+        why="$("$live_test" "$id" 2>&1 >/dev/null)" || rc=$?
+        case "$rc" in
+            0) printf 'live %s 1\n' "$id" ;;
+            1) printf 'live %s 0\n' "$id" ;;
+            *)
+                why="${why%%$'\n'*}"
+                why="${why//[^[:print:]]/?}"
+                printf 'live %s unknown omp-session-live exited %s%s\n' "$id" "$rc" "${why:+: ${why:0:300}}"
+                ;;
+        esac
     done
     # One `ps` for every id at once, taken before the awk that reads it, so neither this ssh
     # command nor the filter appears in its own answer. A bash loop over /proc instead took most
@@ -435,15 +445,19 @@ restart-entry)
 await)
     id="${1:?session id}" seconds="${2:-180}"
     deadline=$((SECONDS + seconds))
+    answer=dead
     while :; do
-        if "$live_test" "$id" >/dev/null 2>&1; then
+        rc=0
+        "$live_test" "$id" >/dev/null 2>&1 || rc=$?
+        if (( rc == 0 )); then
             echo live
             exit 0
         fi
+        if (( rc == 1 )); then answer=dead; else answer=unknown; fi
         ((SECONDS < deadline)) || break
         sleep 5
     done
-    echo dead
+    echo "$answer"
     exit 1
     ;;
 *)
