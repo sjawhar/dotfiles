@@ -10,7 +10,7 @@ A mount's name does not say: `/mnt/nvme` has been a persistent disk on one machi
 
 ## Inside an agent box
 
-- `/mnt/scratch` in a box is the container overlay, not the local SSD. The SSD reaches a box only as its own filesystem: `/tmp` and `$HOME` live in the box's sparse disk image.
+- A box made or recreated after its launcher bound `/work` and `/mnt/scratch/<user>` to its own disk image has them on that image, with `/tmp` and `$HOME`; in an older box they are the container's writable layer, which sits on the host's disk and fills it. Run `path-outlives-box <path>` inside the box to tell the box's own disk, a host mount and the container layer apart.
 - Put a large sort, extract or build in box `/tmp`. When it fills, grow the image online with `agentbox grow` (its usage gives the arguments); never move `TMPDIR` to a `--dir` path, which is a disk every session on the host shares.
 - Check a mount from inside the namespace that writes to it (`findmnt -T <path>`, `stat -f <path>`), never from the host.
 - From a box, `systemd-run --user` starts its command on the host, through the relayed session bus (`agentbox/README.md`), where the box's own paths (`/tmp`, `$HOME`) are other files. Never run a delete that way; run a long one as a named bash service, or with `setsid <cmd> </dev/null >log 2>&1 &`.
