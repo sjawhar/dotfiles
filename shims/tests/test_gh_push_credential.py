@@ -43,6 +43,12 @@ class GhPushCredential(BoundedTestCase):
         write_executable(self.root / "bin" / "agent-secrets", CLIENT_STUB)
         self.secrets_log = self.root / "secrets.log"
         self.client_log = self.root / "agent-secrets.log"
+        # secretsd's config, which a sami-devbox session has: gh-app-token reads the fallback token through
+        # secretsd where that config exists, and from the broker where it does not, as in a pod (7c157d56;
+        # test_gh_app_token covers the pod's way). This case is the box's push, so the config is there.
+        secretsd_config = self.root / "secretsd" / "config.toml"
+        secretsd_config.parent.mkdir()
+        secretsd_config.write_text('[source.dotfiles]\npath = "~/.dotfiles"\n', encoding="utf-8")
         # An agent session's environment, and nothing else. shims/gh execs gh-app-token by name, and gh-app-token's
         # git is then shims/git, as in an agent session; the stubs come first. USER names no user, so gh-app-token
         # keeps its cache under this HOME and off /mnt/nvme/<user>.
@@ -56,6 +62,7 @@ class GhPushCredential(BoundedTestCase):
             "GIT_CONFIG_NOSYSTEM": "1",
             "AGENT_SECRETS_KEY_DIR": str(self.root / "agent-secrets"),
             "SECRETS_STUB_LOG": str(self.secrets_log),
+            "SECRETSD_CONFIG": str(secretsd_config),
             "CLIENT_STUB_LOG": str(self.client_log),
             "CLIENT_STUB_RESPONSE": BROKER_RESPONSE,
             "DOTFILES_DIR": str(DOTFILES),
