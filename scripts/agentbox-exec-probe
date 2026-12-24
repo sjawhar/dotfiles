@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# agentbox-exec-probe: whether `docker exec` into a running agent box works, and when it does not,
+# whether the box lost it to a restart of Sysbox under it, which only a restart of its container
+# mends, or to something else, which nothing here should touch.
+#
+#   agentbox-exec-probe [--no-exec] <box>   probe a running box
+#   agentbox-exec-probe --classify STATUS   classify one exec that failed: STATUS is its exit
+#                                           status, its output (stdout and stderr) comes on stdin
+#
+# It prints one line, `<verdict><TAB><detail>`, and exits with the verdict's status:
+#   0  ok           exec works (with --no-exec: the box's /proc reads, and exec was not tried)
+#   3  lost-exec    the box shows the signature of a Sysbox restart under it (below); a restart
+#                   of its container restores exec (`agentbox recover-exec`)
+#   4  exec-failed  exec fails for another reason: report it, and restart nothing for it
+#   5  unknown      no answer: the box does not run, Docker does not say, or with --no-exec root
+#                   could not read the box's /proc
+#   2  usage
+#
+# THE SIGNATURE. On sami-devbox on 2026-12-24 unattended-upgrades took libc6 at 06:32Z, and
+# needrestart restarted sysbox (sysbox-fs, sysbox-mgr) and containerd at 06:53Z under 43 running
+# boxes. From 06:56Z every `docker exec` into a box started before then exited 128 with
+#   OCI runtime exec failed: exec failed: ... get handle to /proc/thread-self/fd: unsafe procfs
+#   detected: openat2 fsmount:fscontext:proc/thread-self/fd/: operation not permitted: unknown
+# and in each of them /proc/uptime read `Transport endpoint is not connected`: Sysbox mounts its
+# own FUSE file system (sysbox-fs) over parts of a box's /proc, and the restarted sysbox-fs does
+# not serve the mounts of the boxes it found running (nestybox/sysbox#227). The box's processes,
+# its omp too, run on; anything that execs into it fails. So `lost-exec` is exactly:
+#   - an exec that exits 128 and whose output holds `unsafe procfs detected`, or
+#   - a read of the box's /proc/uptime that fails with `Transport endpoint is not connected`.
+# Anything else that fails is `exec-failed`, and its first line is the detail.
+#
+# THE READ THAT EXECS NOTHING. The box's /proc/uptime is read by root on the host through the box's
+# init process (`sudo -n cat /proc/<pid>/root/proc/uptime`, which resolves in the box's mount
+# namespace, so it reaches the same sysbox-fs mount a process in the box reads). It enters no
+# namespace, starts nothing in the box and signals nothing, so a dry run can use it; this user
+# cannot do it (the box's root is another host uid). It is tried first: when it shows the
+# signature, no exec is needed. --no-exec stops there. Measured on sami-devbox on 2026-12-24: for
+# agentbox-6b22fa59a9b6 (started 2026-12-20) it failed `Transport endpoint is not connected`, and
+# for agentbox-1289abb15e99 (started at 09:29Z, after the restart) it printed the uptime.
+set -uo pipefail
+
+LOST_EXEC='unsafe procfs detected'
+NOT_CONNECTED='Transport endpoint is not connected'
+# How long one exec may take, and one Docker or root read: a box at load answers slowly.
+EXEC_WAIT="${AGENTBOX_EXEC_PROBE_WAIT:-20}"
+
+usage() {
+    echo "usage: agentbox-exec-probe [--no-exec] <box> | agentbox-exec-probe --classify STATUS (output on stdin)" >&2
+    exit 2
+}
+
+# verdict WORD DETAIL: the one line, and the verdict's status.
+verdict() {
+    local detail="${2//$'\t'/ }"
+    printf '%s\t%s\n' "$1" "${detail//$'\n'/ }"
+    case "$1" in
+        ok) exit 0 ;;
+        lost-exec) exit 3 ;;
+        exec-failed) exit 4 ;;
+        *) exit 5 ;;
+    esac
+}
+
+# first_line TEXT: its first line that holds anything, cut to 300 characters.
+first_line() {
+    local line
+    while IFS= read -r line; do
+        [[ -n "${line// /}" ]] || continue
+        printf '%s' "${line:0:300}"
+        return 0
+    done <<<"$1"
+}
+
+# classify STATUS OUTPUT: the verdict of one exec that ran `cat /proc/uptime` in the box. The
+# not-connected words count only as cat's own failure in the box (status 1, `cat: /proc/uptime:`),
+# never anywhere in Docker's output: `Cannot connect to the Docker daemon … Transport endpoint is not
+# connected` (status 125) is Docker's failure, not the box's, and is reported only.
+classify() {
+    local rc="$1" out="$2"
+    if (( rc == 0 )); then
+        verdict ok "docker exec works"
+    elif (( rc == 128 )) && [[ "$out" == *"$LOST_EXEC"* ]]; then
+        verdict lost-exec "docker exec exits 128: $(first_line "$out")"
+    elif (( rc == 1 )) && [[ "$(first_line "$out")" == "cat: /proc/uptime: $NOT_CONNECTED" ]]; then
+        verdict lost-exec "its /proc/uptime, read through docker exec, fails: $(first_line "$out")"
+    fi
+    verdict exec-failed "docker exec exits $rc: $(first_line "$out")"
+}
+
+no_exec=false
+case "${1:-}" in
+    --classify)
+        [[ "${2:-}" =~ ^[0-9]+$ ]] || usage
+        classify "$2" "$(cat)"
+        ;;
+    --no-exec) no_exec=true; shift ;;
+esac
+box="${1:-}"
+(( $# == 1 )) && [[ "$box" != -* ]] || usage
+
+state="$(timeout "$EXEC_WAIT" docker inspect -f '{{.State.Running}} {{.State.Pid}}' "$box" 2>&1)" \
+    || verdict unknown "docker inspect $box failed: $(first_line "$state")"
+read -r running pid <<<"$state"
+[[ "$running" == true && "$pid" =~ ^[1-9][0-9]*$ ]] || verdict unknown "$box does not run (docker inspect: $state)"
+
+root_rc=0
+root_out="$(timeout "$EXEC_WAIT" sudo -n cat "/proc/$pid/root/proc/uptime" 2>&1)" || root_rc=$?
+if (( root_rc != 0 )) && [[ "$root_out" == *"$NOT_CONNECTED"* ]]; then
+    verdict lost-exec "its /proc/uptime, read by root on the host, fails: $(first_line "$root_out")"
+fi
+if "$no_exec"; then
+    (( root_rc == 0 )) && verdict ok "its /proc/uptime reads (read by root on the host; exec not tried)"
+    verdict unknown "root on the host could not read its /proc/uptime (status $root_rc: $(first_line "$root_out")), and exec was not tried"
+fi
+
+exec_rc=0
+exec_out="$(timeout "$EXEC_WAIT" docker exec "$box" cat /proc/uptime 2>&1)" || exec_rc=$?
+classify "$exec_rc" "$exec_out"

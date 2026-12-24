@@ -48,6 +48,9 @@
 #   agentbox adopt <box>                put a running box under a launcher of this version, in
 #                                       its own pane, stopping nothing in it (the launcher a box
 #                                       started with stays its launcher otherwise)
+#   agentbox exec-census <box|session-id>… | --all [--holds DIR]…
+#                                       what a box that lost docker exec holds, and what a
+#                                       recovery would refuse; reads only (no exec, no writes)
 #
 # Each <repo> is a canonical checkout under ~/src. The box holds a git clone of
 # its own of each, from the canonical checkout's origin, at <boxes>/<box>/<repo>
@@ -174,7 +177,10 @@ fi
 # mount keeps /mnt/nvme, so nothing changes anywhere else.
 BOX_SCRATCH=""
 if [[ "${1:-}" != finish ]] && { [[ -n "${AGENTBOX_SCRATCH:-}" ]] || mountpoint -q /mnt/scratch 2>/dev/null; }; then
-    if mkdir -p "${AGENTBOX_SCRATCH:-/mnt/scratch}/$(id -un)" 2>/dev/null; then
+    # Made only when it is not there, and never by `exec-census`, which writes nothing: it takes
+    # the directory only if it is there already.
+    if [[ -d "${AGENTBOX_SCRATCH:-/mnt/scratch}/$(id -un)" ]] \
+        || { [[ "${1:-}" != exec-census ]] && mkdir -p "${AGENTBOX_SCRATCH:-/mnt/scratch}/$(id -un)" 2>/dev/null; }; then
         BOX_SCRATCH="${AGENTBOX_SCRATCH:-/mnt/scratch}/$(id -un)"
     fi
 fi
@@ -3788,7 +3794,7 @@ cmd_adopt() {
         cmd_adopt_pane "$@"
     fi
     local usage="usage: agentbox adopt <box>  (the full name of a running box, agentbox-<12 hex>)"
-    local box="${1:-}" state p client="" launcher upper cstart lstart pane="" server="" cwd kv inner
+    local box="${1:-}" state p client="" launcher upper cstart lstart pane="" server="" cwd inner
     local args=() largs=() uargs=() carry=()
     (( $# == 1 )) && [[ "$box" =~ ^agentbox-[0-9a-f]{12}$ ]] || die "$usage"
     [[ ! -e "$AGENTBOX_IDENTITY_FILE" ]] || die "adopt runs on the host, where the box's launcher runs"
@@ -3823,33 +3829,11 @@ cmd_adopt() {
         return 0
     fi
     [[ -r "$PROC/$launcher/environ" ]] || die "cannot read the environment of $box's launcher (pid $launcher); nothing was done"
-    local tmux_env="" spid
-    while IFS= read -r -d '' kv; do
-        case "$kv" in
-            TMUX_PANE=*) pane="${kv#*=}" ;;
-            TMUX=*) tmux_env="${kv#*=}" ;;
-            AGENTBOX_SELF_COPY=*) ;;
-            AGENTBOX_*=*) carry+=("$kv") ;;
-        esac
-    done <"$PROC/$launcher/environ"
-    # TMUX is "<socket>,<server pid>,<session>"; the server is asked with its own binary
-    # (move_tmux_bin), as a client of another version cannot talk to it.
-    server="${tmux_env%%,*}" spid="${tmux_env#*,}" spid="${spid%%,*}"
-    [[ "$pane" =~ ^%[0-9]+$ && -S "$server" ]] || die "$box's launcher (pid $launcher) names no tmux pane and server (TMUX_PANE='$pane', TMUX='$tmux_env'), so its pane cannot be given to a new launcher; nothing was done"
-    move_tmux_bin "$spid"
-    # The box's runtime directory and record are where its launcher put them: its own
-    # AGENTBOX_RUN_BASE, AGENTBOX_DISKS and AGENTBOX_RECORDS, when it had them, not this shell's.
-    local rb="" dk="" rc=""
-    for kv in ${carry[@]+"${carry[@]}"}; do
-        case "$kv" in
-            AGENTBOX_RUN_BASE=*) rb="${kv#*=}" ;;
-            AGENTBOX_DISKS=*) dk="${kv#*=}" ;;
-            AGENTBOX_RECORDS=*) rc="${kv#*=}" ;;
-        esac
-    done
-    [[ -z "$rb" ]] || RUN_BASE="$rb"
-    [[ -z "$dk" ]] || BOX_DISKS="$dk" BOX_RECORDS="$dk"
-    [[ -z "$rc" ]] || BOX_RECORDS="$rc"
+    adopt_launcher_env "$launcher"
+    pane="$ADOPT_PANE" server="$ADOPT_SERVER" carry=(${ADOPT_CARRY[@]+"${ADOPT_CARRY[@]}"})
+    [[ "$pane" =~ ^%[0-9]+$ && -S "$server" ]] || die "$box's launcher (pid $launcher) names no tmux pane and server (TMUX_PANE='$pane', TMUX='$ADOPT_TMUX'), so its pane cannot be given to a new launcher; nothing was done"
+    move_tmux_bin "$ADOPT_SPID"
+    adopt_take_paths ${carry[@]+"${carry[@]}"}
     # One adopt of a box at a time, from its first read to its respawn: a second adopt that also
     # found the old launcher would respawn the pane again, and that respawn's hangup reaches the
     # first adopt's new launcher, whose HUP trap hangs the box up. The lock is in the box's
@@ -3876,12 +3860,7 @@ cmd_adopt() {
     local lsid
     lsid="$(adopt_session "$launcher")" || die "cannot read the session of $box's launcher (pid $launcher); nothing was done"
     [[ "$lsid" != "$launcher" ]] || die "$box's launcher (pid $launcher) is its pane's own command, so ending it would close the pane and hang the box up; nothing was done. Move the box at a safe point instead (agentbox move --self), which resumes its session in a new box"
-    # The new launcher runs this checkout's agentbox, with this checkout as its DOTFILES_DIR (the
-    # script reads files beside itself through it), and the old launcher's AGENTBOX_* settings.
-    inner="env DOTFILES_DIR=$(printf '%q' "$DOTFILES_DIR")"
-    if (( ${#carry[@]} )); then inner+="$(printf ' %q' "${carry[@]}")"; fi
-    inner+=" $(printf '%q' "$DOTFILES_DIR/scripts/agentbox") adopt --pane $box"
-    inner="$inner; echo; echo 'agentbox: the box has exited; this pane is a shell again'; exec bash -i"
+    inner="$(adopt_pane_command "$box" ${carry[@]+"${carry[@]}"})"
     echo "agentbox: $box: launcher pid $launcher, docker client pid $client, pane $pane; ending both, then respawning the pane into: $inner"
     # Who acts when. A SIGKILL'd launcher runs no trap and, once kill returns, runs no more of its
     # code, so it cannot take its client's end for the box's end. The client is sent its SIGKILL at
@@ -3900,6 +3879,54 @@ cmd_adopt() {
         || die "$box's launcher and client are gone, and pane $pane would not respawn; the box runs on with no launcher. Start a launcher in a pane: $inner"
     echo "agentbox: $box now runs under a new launcher in pane $pane; Docker says it is $(box_container_state "$box")"
     adopt_link_home "$box"
+}
+
+# adopt_launcher_env PID: from the environment of a box's launcher, its tmux pane (ADOPT_PANE), its
+# TMUX (ADOPT_TMUX: "<socket>,<server pid>,<session>"), that server's socket and pid (ADOPT_SERVER,
+# ADOPT_SPID: the server is asked with its own binary, move_tmux_bin, as a client of another version
+# cannot talk to it), and its AGENTBOX_* settings but its private copy's name (ADOPT_CARRY).
+ADOPT_PANE="" ADOPT_TMUX="" ADOPT_SERVER="" ADOPT_SPID="" ADOPT_CARRY=()
+adopt_launcher_env() {
+    local kv
+    ADOPT_PANE="" ADOPT_TMUX="" ADOPT_SERVER="" ADOPT_SPID="" ADOPT_CARRY=()
+    while IFS= read -r -d '' kv; do
+        case "$kv" in
+            TMUX_PANE=*) ADOPT_PANE="${kv#*=}" ;;
+            TMUX=*) ADOPT_TMUX="${kv#*=}" ;;
+            AGENTBOX_SELF_COPY=*) ;;
+            AGENTBOX_*=*) ADOPT_CARRY+=("$kv") ;;
+        esac
+    done <"$PROC/$1/environ"
+    ADOPT_SERVER="${ADOPT_TMUX%%,*}" ADOPT_SPID="${ADOPT_TMUX#*,}" ADOPT_SPID="${ADOPT_SPID%%,*}"
+}
+
+# adopt_take_paths [AGENTBOX_*=…]…: the box's runtime directory and record are where its launcher put
+# them: its own AGENTBOX_RUN_BASE, AGENTBOX_DISKS and AGENTBOX_RECORDS, when it had them, not this
+# shell's. Sets RUN_BASE, BOX_DISKS and BOX_RECORDS.
+adopt_take_paths() {
+    local kv rb="" dk="" rc=""
+    for kv in "$@"; do
+        case "$kv" in
+            AGENTBOX_RUN_BASE=*) rb="${kv#*=}" ;;
+            AGENTBOX_DISKS=*) dk="${kv#*=}" ;;
+            AGENTBOX_RECORDS=*) rc="${kv#*=}" ;;
+        esac
+    done
+    [[ -z "$rb" ]] || RUN_BASE="$rb"
+    [[ -z "$dk" ]] || BOX_DISKS="$dk" BOX_RECORDS="$dk"
+    [[ -z "$rc" ]] || BOX_RECORDS="$rc"
+}
+
+# adopt_pane_command BOX [AGENTBOX_*=…]…: the command a box's pane is respawned into so that it runs
+# `agentbox adopt --pane BOX`: this checkout's agentbox, with this checkout as its DOTFILES_DIR (the
+# script reads files beside itself through it), and the old launcher's AGENTBOX_* settings.
+adopt_pane_command() {
+    local box="$1" inner
+    shift
+    inner="env DOTFILES_DIR=$(printf '%q' "$DOTFILES_DIR")"
+    if (( $# )); then inner+="$(printf ' %q' "$@")"; fi
+    inner+=" $(printf '%q' "$DOTFILES_DIR/scripts/agentbox") adopt --pane $box"
+    printf '%s\n' "$inner; echo; echo 'agentbox: the box has exited; this pane is a shell again'; exec bash -i"
 }
 
 # adopt_link_home BOX: in the running BOX, make each rw home entry that is a link into ~/.dotfiles
@@ -4720,6 +4747,374 @@ cmd_restart() {
     fi
     for box in ${boxes[@]+"${boxes[@]}"}; do
         restart_box "$box" "$now" || rc=1
+    done
+    return "$rc"
+}
+
+# ── exec-census: a box that lost docker exec, read and never touched ─────────────────────────────
+#
+# On sami-devbox on 2026-12-24 needrestart restarted sysbox and containerd under 43 running boxes
+# (06:53Z), and from then on every `docker exec` into them failed (scripts/agentbox-exec-probe has
+# the signature). Their omp ran on; nothing that execs into a box worked, and only a restart of the
+# container mends that (nestybox/sysbox#227). Before anything restarts such a box, what it holds
+# must be bound exactly (recovery-design.md, "Recover one box"). `agentbox exec-census` reads that,
+# for each box it is given (or every box, --all), and prints it:
+#   - its container id, and its exec state: lost-exec, exec-ok or unknown, with the reason
+#     (agentbox-exec-probe --no-exec: root on the host reads the box's /proc/uptime);
+#   - the host pids and start times of its runner (scripts/agentbox-run.ts) and of the omp its
+#     session report names, among the processes of its container's cgroup;
+#   - the session the report names and where it keeps it: a transcript file, or the session
+#     database (the box's OMP_SESSION_STORAGE);
+#   - the tmux pane its launcher runs it from, and whether the pane still runs the launcher's shell;
+#   - holds that name the session (a file named by the session id in each --holds DIR, in each
+#     directory of AGENTBOX_RECOVER_HOLDS, colon-separated, and in $MOVE_TO_HOLD), its relaunch
+#     marker (restarting-<id>), and both move markers (beside its transcript, and in the index);
+#   - a process read and a lease read, each on its own (scripts/omp-session-live, and
+#     omp-session-live --leases): the process answer reads no lease while a process shows the
+#     session, so a lease another omp renews would hide behind the box's own omp;
+#   - and last, everything a recovery would have to refuse it for.
+# It execs into no box (omp-session-live runs with OMP_SESSION_LIVE_NO_EXEC=1), signals, stops and
+# starts nothing, makes no directory and writes no file (agentbox's own copy of itself and its
+# scratch directory included). A read that cannot be made is unknown, never a clean answer: the
+# census exits 3 when any read of any box is unknown, 0 when every read was made, whatever it
+# found.
+CENSUS_HOLDS=()
+
+census_line() { printf '  %s\n' "$*"; }
+
+# census_live TARGET and census_leases TARGET: who runs the session by its processes, with no exec
+# into any box, and by its SQL leases (scripts/omp-session-live), each with its messages.
+census_live() { OMP_SESSION_LIVE_NO_EXEC=1 "$DOTFILES_DIR/scripts/omp-session-live" "$1" 2>&1; }
+census_leases() { "$DOTFILES_DIR/scripts/omp-session-live" --leases "$1" 2>&1; }
+
+# CENSUS_CGROUP[cid]: the host pids in each container's cgroup, from one read of every process's
+# cgroup (census_cgroups), made once for a census of many boxes.
+declare -A CENSUS_CGROUP=()
+CENSUS_CGROUP_READ=false
+census_cgroups() {
+    local line pid cid
+    "$CENSUS_CGROUP_READ" && return 0
+    while IFS= read -r line; do
+        [[ "$line" =~ ^$PROC/([0-9]+)/cgroup:.*docker-([0-9a-f]{64})\.scope ]] || continue
+        pid="${BASH_REMATCH[1]}" cid="${BASH_REMATCH[2]}"
+        CENSUS_CGROUP[$cid]+="$pid "
+    done < <(grep -sH -- 'docker-' "$PROC"/[0-9]*/cgroup 2>/dev/null || true)
+    CENSUS_CGROUP_READ=true
+}
+
+# census_nspid PID: the pids of PID in each of its namespaces, the host's first (its NSpid line).
+census_nspid() {
+    local line
+    while IFS= read -r line; do
+        [[ "$line" == NSpid:* ]] && { printf '%s\n' "${line#NSpid:}"; return 0; }
+    done <"$PROC/$1/status" 2>/dev/null
+    return 1
+}
+
+# census_procs CID INIT IN_PID: among the processes of container CID's cgroup, its runner (`bun
+# …/agentbox-run.ts`) and the omp whose pid in the box is IN_PID: in the box's own pid namespace,
+# the one its init (host pid INIT) is in, not one of its inner containers'. Sets CENSUS_RUNNER,
+# CENSUS_OMP and their start times, and CENSUS_WHY when the cgroup lists no process.
+CENSUS_RUNNER="" CENSUS_RUNNER_START="" CENSUS_OMP="" CENSUS_OMP_START="" CENSUS_WHY=""
+census_procs() {
+    local cid="$1" init="$2" inpid="$3" p depth ns args=()
+    local -a ids=() init_ids=()
+    CENSUS_RUNNER="" CENSUS_RUNNER_START="" CENSUS_OMP="" CENSUS_OMP_START="" CENSUS_WHY=""
+    census_cgroups
+    if [[ -z "${CENSUS_CGROUP[$cid]:-}" ]]; then
+        CENSUS_WHY="no process of this host lists container $cid in its cgroup"
+        return 1
+    fi
+    read -r -a init_ids <<<"$(census_nspid "$init")"
+    depth="${#init_ids[@]}"
+    for p in ${CENSUS_CGROUP[$cid]}; do
+        mapfile -d '' -t args <"$PROC/$p/cmdline" 2>/dev/null || continue
+        if [[ "${args[0]:-}" == bun || "${args[0]:-}" == */bun ]] && [[ "${args[1]:-}" == */agentbox-run.ts ]]; then
+            CENSUS_RUNNER+="${CENSUS_RUNNER:+ }$p" CENSUS_RUNNER_START+="${CENSUS_RUNNER_START:+ }$(proc_start "$PROC/$p")"
+        fi
+        [[ -n "$inpid" ]] || continue
+        read -r -a ids <<<"$(census_nspid "$p")"
+        ns="${ids[*]: -1}"
+        if (( depth > 1 && ${#ids[@]} == depth )) && [[ "$ns" == "$inpid" ]]; then
+            CENSUS_OMP+="${CENSUS_OMP:+ }$p" CENSUS_OMP_START+="${CENSUS_OMP_START:+ }$(proc_start "$PROC/$p")"
+        fi
+    done
+}
+
+# census_box BOX: one box's census, printed; status 0 when every read was made, 3 when one was not.
+census_box() { ( census_one "$@" ); }
+
+census_one() {
+    local box="$1" state cid running init prc=0 detail sid="" file="" inpid="" store=0 store_name
+    local run_user target live live_rc=0 leases leases_rc=0 line lpid lhost lsid d hold marker age moved from
+    local here rec_pid rec_start unknown=false
+    local -a refuse=() holds=() extra=()
+    printf 'box %s\n' "$box"
+    if ! state="$(timeout "$BOX_DOCKER_READ_TIMEOUT" docker inspect -f '{{.Id}} {{.State.Running}} {{.State.Pid}}' "$box" 2>&1)"; then
+        census_line "container: unknown: docker inspect failed (${state//$'\n'/ })"
+        census_line "a recovery would refuse: what it holds could not be read"
+        return 3
+    fi
+    read -r cid running init <<<"$state"
+    census_line "container $cid"
+    if [[ "$running" != true ]]; then
+        census_line "a recovery would refuse: it does not run"
+        return 0
+    fi
+
+    # Its exec state, read by root on the host: no exec.
+    detail="$("$DOTFILES_DIR/scripts/agentbox-exec-probe" --no-exec "$box")" || prc=$?
+    detail="${detail#*$'\t'}"
+    case "$prc" in
+        0) census_line "exec exec-ok: $detail"; refuse+=("its docker exec works: nothing to recover") ;;
+        3) census_line "exec lost-exec: $detail" ;;
+        *) census_line "exec unknown: ${detail:-agentbox-exec-probe exited $prc}"; refuse+=("its exec state is unknown"); unknown=true ;;
+    esac
+
+    # Its pane, and whether the pane still runs the launcher's shell; and the launcher's paths
+    # (its AGENTBOX_RUN_BASE and disks), where the box's report and record are.
+    if box_launcher "$box"; then
+        if box_pane_ours; then
+            census_line "pane $RL_PANE: runs the shell of its launcher (pid $RL_LAUNCHER, start $RL_LSTART${RL_SUBSHELL:+, box_client $RL_SUBSHELL}, docker client $RL_CLIENT; pane shell pid $RL_UPPER)"
+        else
+            census_line "pane $RL_PANE: does NOT run the shell its launcher (pid $RL_LAUNCHER) started from (pid $RL_UPPER)"
+            refuse+=("its pane $RL_PANE is gone or runs another shell")
+        fi
+        adopt_take_paths ${RL_CARRY[@]+"${RL_CARRY[@]}"}
+        rec_pid="$(box_record_get "$box" launcher)" rec_start="$(box_record_get "$box" launcher_start)"
+        if [[ -n "$rec_pid" ]] && [[ "$rec_pid" != "$RL_LAUNCHER" || "$rec_start" != "$RL_LSTART" ]]; then
+            census_line "record: names launcher pid $rec_pid (start $rec_start)"
+            refuse+=("its record names launcher pid $rec_pid, not pid $RL_LAUNCHER, which runs its docker client")
+        fi
+    else
+        census_line "pane: none: $RL_WHY"
+        refuse+=("no launcher runs it from a tmux pane that could take it back")
+    fi
+
+    # The session its report names, and where it keeps it.
+    run_user="$(box_run_user "$box")"
+    if box_session_read "$box" && [[ -n "$BOX_SESSION_FILE" && -n "$BOX_SESSION_PID" ]]; then
+        sid="$BOX_SESSION_SID" file="$BOX_SESSION_FILE" inpid="$BOX_SESSION_PID"
+    else
+        refuse+=("its session report ($run_user/agentbox-session) names no session, file and pid")
+    fi
+    box_has_session_store "$box" || store=$?
+    case "$store" in
+        0) store_name="sql" ;;
+        1) store_name="file" ;;
+        *) store_name="unknown"; unknown=true; refuse+=("where it keeps its session is unknown (docker inspect of its environment failed)") ;;
+    esac
+
+    # Its runner and its omp, by host pid and start time.
+    if census_procs "$cid" "$init" "$inpid"; then
+        if [[ -z "$CENSUS_RUNNER" ]]; then
+            census_line "runner: none"; refuse+=("no runner (scripts/agentbox-run.ts) runs in it")
+        elif [[ "$CENSUS_RUNNER" == *" "* ]]; then
+            census_line "runner: pids $CENSUS_RUNNER (starts $CENSUS_RUNNER_START)"; refuse+=("more than one runner runs in it")
+        else
+            census_line "runner pid $CENSUS_RUNNER (start $CENSUS_RUNNER_START)"
+        fi
+        if [[ -z "$inpid" ]]; then
+            census_line "omp: unknown: no session report names its pid"
+        elif [[ -z "$CENSUS_OMP" ]]; then
+            census_line "omp: none with pid $inpid in the box"; refuse+=("the omp its report names (pid $inpid in the box) does not run")
+        elif [[ "$CENSUS_OMP" == *" "* ]]; then
+            census_line "omp: pids $CENSUS_OMP have pid $inpid in the box"; refuse+=("more than one process has the reported omp's pid $inpid in the box")
+        else
+            census_line "omp pid $CENSUS_OMP (pid $inpid in the box, start $CENSUS_OMP_START)"
+        fi
+    else
+        census_line "runner and omp: unknown: $CENSUS_WHY"; refuse+=("its processes could not be read"); unknown=true
+    fi
+    if [[ -n "$sid" ]]; then
+        if [[ "$store_name" == sql ]]; then census_line "session $sid, store sql (the session database; its file $file)"
+        else census_line "session $sid, store $store_name ($file)"; fi
+    else
+        census_line "session: none reported"
+    fi
+    [[ "$store_name" != file ]] || refuse+=("it keeps its session in a file: a file-backed recovery waits for a file claim the host and the box share")
+
+    if [[ -n "$sid" ]]; then
+        # Holds, its relaunch marker, and both move markers.
+        holds=(${CENSUS_HOLDS[@]+"${CENSUS_HOLDS[@]}"})
+        if [[ -n "${AGENTBOX_RECOVER_HOLDS:-}" ]]; then
+            IFS=: read -r -a extra <<<"$AGENTBOX_RECOVER_HOLDS"
+            holds+=(${extra[@]+"${extra[@]}"})
+        fi
+        holds+=("$MOVE_TO_HOLD")
+        line=""
+        for d in "${holds[@]}"; do
+            hold="$d/$sid"
+            [[ -e "$hold" || -L "$hold" ]] || continue
+            line+="${line:+; }$hold: $(box_file_lines "$hold" | head -n 1)"
+            refuse+=("a hold names it ($hold)")
+        done
+        census_line "holds: ${line:-none}"
+        marker="$BOX_LOG_DIR/restarting-$sid"
+        if [[ -e "$marker" || -L "$marker" ]]; then
+            age=$(( $(date +%s) - $(stat -c %Y -- "$marker" 2>/dev/null || echo 0) ))
+            if (( age < MOVE_WAKE_TOTAL )); then
+                census_line "relaunch marker: $marker, ${age}s old: agentbox-run.ts relaunches it"
+                refuse+=("its runner relaunches it (marker $marker)")
+            else
+                census_line "relaunch marker: $marker, ${age}s old: stale (older than ${MOVE_WAKE_TOTAL}s)"
+            fi
+        else
+            census_line "relaunch marker: none"
+        fi
+        here="${AGENTBOX_HOST:-$(hostname -s)}" line=""
+        for moved in "${file%.jsonl}/$MOVE_MARKER" "$MOVE_MARKER_INDEX/$sid"; do
+            [[ -e "$moved" ]] || continue
+            from="$(sed -n 's/^from=//p' "$moved" 2>/dev/null | head -n 1)"
+            line+="${line:+; }$moved (from=$from)"
+            [[ "$from" != "$here" ]] || refuse+=("it moved off this machine (marker $moved)")
+        done
+        census_line "move markers: ${line:-none}"
+
+        # Who runs it, by its processes and by its leases, each read on its own.
+        target="$file"
+        live="$(census_live "$target")" || live_rc=$?
+        case "$live_rc" in
+            0)
+                census_line "process read: ${live//$'\n'/; }"
+                while IFS=$'\t' read -r lpid _; do
+                    if [[ "$lpid" =~ ^[0-9]+$ && "$lpid" != "$CENSUS_OMP" ]]; then
+                        refuse+=("another omp, pid $lpid, runs it")
+                    fi
+                done <<<"$live"
+                ;;
+            1) census_line "process read: no omp runs it"; refuse+=("no omp runs it") ;;
+            *) census_line "process read: unknown (exit $live_rc): ${live//$'\n'/ }"; refuse+=("who runs it is unknown"); unknown=true ;;
+        esac
+        leases="$(census_leases "$target")" || leases_rc=$?
+        case "$leases_rc" in
+            0)
+                line="${leases//$'\n'/; }"
+                census_line "lease read: ${line:-none}"
+                if [[ -z "$leases" && "$store_name" == sql ]]; then
+                    refuse+=("no lease of the box's omp holds its SQL session")
+                fi
+                while IFS=$'\t' read -r lsid lhost lpid _; do
+                    [[ -n "$lsid" ]] || continue
+                    if [[ "$store_name" == file ]]; then
+                        refuse+=("a lease (host $lhost, pid $lpid) holds this file-backed session in the database")
+                    elif [[ "$lhost" != "$box" || "$lpid" != "$inpid" ]]; then
+                        refuse+=("a lease of host $lhost pid $lpid is not the box's omp's (host $box, pid $inpid)")
+                    fi
+                done <<<"$leases"
+                ;;
+            4)
+                census_line "lease read: this host has no session-database route"
+                if [[ "$store_name" == sql ]]; then refuse+=("its SQL leases cannot be read here"); unknown=true; fi
+                ;;
+            *) census_line "lease read: unknown (exit $leases_rc): ${leases//$'\n'/ }"; refuse+=("its leases are unknown"); unknown=true ;;
+        esac
+    fi
+
+    if (( ${#refuse[@]} )); then
+        census_line "a recovery would refuse: $(printf '%s; ' "${refuse[@]}" | sed 's/; $//')"
+    else
+        census_line "a recovery would refuse: nothing"
+    fi
+    "$unknown" && return 3
+    return 0
+}
+
+# box_launcher BOX: the launcher that runs BOX from a tmux pane, in any of the three shapes a
+# launcher has: `bash <copy> new …` whose child is `docker run … --name BOX` (a launcher from before
+# box_client); the same with box_client between them, a subshell of the launcher with its command
+# line; and `bash <copy> adopt --pane BOX`, whose box_client runs `docker attach BOX`. Sets
+# RL_CLIENT, RL_SUBSHELL (empty in the first shape), RL_LAUNCHER, RL_LSTART, RL_UPPER (the pane's
+# shell), RL_PANE, RL_SERVER and RL_CARRY (adopt_launcher_env); MOVE_TMUX_BIN is that server's tmux.
+# Status 1 with the reason in RL_WHY. It reads /proc and nothing else.
+RL_CLIENT="" RL_SUBSHELL="" RL_LAUNCHER="" RL_LSTART="" RL_UPPER="" RL_PANE="" RL_SERVER="" RL_WHY=""
+RL_CARRY=()
+box_launcher() {
+    local box="$1" p parent upper args=() clients=() pargs=() uargs=() matches=()
+    RL_CLIENT="" RL_SUBSHELL="" RL_LAUNCHER="" RL_LSTART="" RL_UPPER="" RL_PANE="" RL_SERVER="" RL_WHY=""
+    RL_CARRY=()
+    # Only a process whose command line holds the box's name can be its client: one grep reads them
+    # all (a read of each in this shell, over this user's 2,600 processes on sami-devbox, took 53 s
+    # against the grep's 2.8 s, 2026-12-24).
+    mapfile -t matches < <(grep -lsaF -- "$box" "$PROC"/[0-9]*/cmdline 2>/dev/null || true)
+    for p in ${matches[@]+"${matches[@]}"}; do
+        p="${p%/cmdline}"
+        [[ -O "$p" ]] || continue
+        mapfile -d '' -t args <"$p/cmdline" 2>/dev/null || continue
+        [[ "${args[0]:-}" == docker || "${args[0]:-}" == */docker ]] || continue
+        if [[ "${args[1]:-}" == attach && "${args[*]: -1}" == "$box" ]] \
+            || { [[ "${args[1]:-}" == run ]] && adopt_names "$box" "${args[@]}"; }; then
+            clients+=("${p##*/}")
+        fi
+    done
+    if (( ${#clients[@]} != 1 )); then
+        RL_WHY="${#clients[@]} launcher docker clients (\`docker run\` or \`docker attach\` of $box) run on this host${clients[*]:+ (pids ${clients[*]})}"
+        return 1
+    fi
+    RL_CLIENT="${clients[0]}"
+    parent="$(adopt_ppid "$RL_CLIENT")" || { RL_WHY="cannot read the parent of its docker client (pid $RL_CLIENT)"; return 1; }
+    mapfile -d '' -t pargs <"$PROC/$parent/cmdline" 2>/dev/null || pargs=()
+    if [[ "${pargs[0]:-}" != *bash || "${pargs[1]:-}" != */agentbox* ]] \
+        || ! [[ "${pargs[2]:-}" == new || ( "${pargs[2]:-}" == adopt && "${pargs[3]:-}" == --pane && "${pargs[4]:-}" == "$box" ) ]]; then
+        RL_WHY="pid $parent, the parent of its docker client (pid $RL_CLIENT), is not an agentbox launcher (${pargs[*]:0:3})"
+        return 1
+    fi
+    RL_LAUNCHER="$parent"
+    if upper="$(adopt_ppid "$parent")" && mapfile -d '' -t uargs <"$PROC/$upper/cmdline" 2>/dev/null \
+        && [[ "${uargs[*]}" == "${pargs[*]}" ]]; then
+        RL_SUBSHELL="$parent" RL_LAUNCHER="$upper"
+    fi
+    [[ -r "$PROC/$RL_LAUNCHER/environ" ]] || { RL_WHY="cannot read the environment of its launcher (pid $RL_LAUNCHER)"; return 1; }
+    adopt_launcher_env "$RL_LAUNCHER"
+    RL_PANE="$ADOPT_PANE" RL_SERVER="$ADOPT_SERVER" RL_CARRY=(${ADOPT_CARRY[@]+"${ADOPT_CARRY[@]}"})
+    if [[ ! "$RL_PANE" =~ ^%[0-9]+$ || ! -S "$RL_SERVER" ]]; then
+        RL_WHY="its launcher (pid $RL_LAUNCHER) names no tmux pane and server (TMUX_PANE='$RL_PANE', TMUX='$ADOPT_TMUX')"
+        return 1
+    fi
+    move_tmux_bin "$ADOPT_SPID"
+    RL_LSTART="$(proc_start "$PROC/$RL_LAUNCHER")" || { RL_WHY="its launcher (pid $RL_LAUNCHER) ended while it was read"; return 1; }
+    RL_UPPER="$(adopt_ppid "$RL_LAUNCHER")" || { RL_WHY="cannot read the parent of its launcher (pid $RL_LAUNCHER)"; return 1; }
+}
+
+# box_pane_ours: the launcher's pane is still there and runs the shell the launcher was started
+# from (RL_UPPER), as move_respawn asks before it respawns a pane. A tmux query; it changes nothing.
+box_pane_ours() {
+    [[ "$("$MOVE_TMUX_BIN" -S "$RL_SERVER" display-message -p -t "$RL_PANE" '#{pane_id}:#{pane_pid}' 2>/dev/null)" == "$RL_PANE:$RL_UPPER" ]]
+}
+
+cmd_exec_census() {
+    local usage="usage: agentbox exec-census <box|session-id>… | --all [--holds DIR]…"
+    local all=false t box rc=0 listing targets=() boxes=()
+    [[ ! -e "$AGENTBOX_IDENTITY_FILE" && -z "${AGENTBOX_RUNNER_PID:-}" ]] \
+        || die "exec-census runs on the host, where the box's container and launcher are"
+    while (( $# )); do
+        case "$1" in
+            --all) all=true ;;
+            --holds)
+                # An option's value is never an option, nor empty: `--holds --all` must not take
+                # --all as the directory.
+                [[ -n "${2:-}" && "$2" != -* ]] || die "--holds takes a directory, not '${2:-}'; nothing was read. $usage"
+                CENSUS_HOLDS+=("$2")
+                shift
+                ;;
+            -*) die "unknown option $1; $usage" ;;
+            *) targets+=("$1") ;;
+        esac
+        shift
+    done
+    if "$all"; then
+        (( ${#targets[@]} == 0 )) || die "$usage"
+        listing="$(docker ps --filter name='^agentbox-' --format '{{.Names}}')" \
+            || die "docker ps failed, so the boxes of this host are not known; nothing was read"
+        [[ -z "$listing" ]] || mapfile -t boxes <<<"$listing"
+    else
+        (( ${#targets[@]} )) || die "$usage"
+        for t in "${targets[@]}"; do
+            if box="$(resolve_box "$t")"; then boxes+=("$box"); else echo "agentbox: $(no_box_reason "$t")" >&2; rc=3; fi
+        done
+    fi
+    for box in ${boxes[@]+"${boxes[@]}"}; do
+        census_box "$box" || rc=3
     done
     return "$rc"
 }
@@ -11805,7 +12200,8 @@ case "${1:-}" in
     collect) shift; cmd_collect "$@" ;;
     move)    shift; cmd_move "$@" ;;
     adopt)   shift; cmd_adopt "$@" ;;
+    exec-census) shift; cmd_exec_census "$@" ;;
     # The usage block at the top of this file, which every command above is listed in: a
     # command missing from this case would otherwise print its own documentation as the usage.
-    *) sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    *) sed -n '2,54p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac

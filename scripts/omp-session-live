@@ -85,6 +85,15 @@
 set -uo pipefail
 P="${OMP_SESSION_LIVE_PROC:-/proc}"
 wait_for=0
+# --leases <id | transcript path>: print every fresh SQL lease of that session, whoever holds it,
+# as `id<TAB>host<TAB>pid<TAB>age ms`, and exit 0; exit 3 when they cannot be read (read_leases),
+# and 4 when this machine has no session-database route at all. The process answer below reads the
+# leases only when no process shows the session, so a caller that must know every holder
+# (agentbox exec-census) asks both, each on its own.
+# OMP_SESSION_LIVE_NO_EXEC=1: never `docker exec` into a box; a box whose omp root cannot read is
+# read no further (agentbox exec-census runs nothing in any box).
+leases_only=false
+if [[ "${1:-}" == --leases ]]; then leases_only=true; shift; fi
 if [[ "${1:-}" == --wait ]]; then wait_for="${2:-0}"; shift 2; fi
 target="${1:-}"
 [[ -n "$target" ]] || { echo "usage: omp-session-live [--wait SECONDS] <session id | id prefix | transcript path>" >&2; exit 2; }
@@ -336,7 +345,7 @@ pg_env_of() {
 # database's file cannot be read, the read fails or runs out of time, or its answer has any other
 # shape: any of these could hide a lease.
 read_leases() {
-    local seconds dsn="" out="" err="" errf rc=0 line sid host pid beat now ended=false why="" bad=""
+    local seconds dsn="" out="" err="" rc=0 line sid host pid beat now ended=false why="" bad=""
     local row_re=$'^L\t('"$uuid"$')\t([A-Za-z0-9._?-]+)\t(-?[0-9]+)\t(-?[0-9]+)\t([0-9]{1,18})$'
     lease_rows=()
     seconds="$(retry_timeout)"
@@ -346,18 +355,19 @@ read_leases() {
         why="the file cannot be read"
     elif ! pg_env_of "$dsn"; then
         why="its connection string cannot be passed outside psql's command line: $pg_why"
-    elif ! errf="$(mktemp -t omp-session-live.XXXXXX)"; then
-        why="no file could be made for psql's errors"
     else
         # libpq reads the connection from the environment, exported in this subshell before it
         # becomes timeout: no process of the read, timeout or psql, has it among its arguments.
         # The caller's own libpq and psql variables are dropped, so only the DSN file's connection
-        # is used.
+        # is used. psql's errors come back on the same pipe as its rows, each line marked with `!`,
+        # so the read makes no file for them and writes nothing (agentbox exec-census reads leases
+        # with nothing written, under a TMPDIR no one may write).
         out="$(
             unset "${!PG@}" "${!PSQL@}"
             for line in "${pg_env[@]}"; do export "${line?}"; done
             export LC_ALL=C PGCONNECT_TIMEOUT="$seconds"
-            exec timeout "$seconds" psql -XqAt -F $'\t' -v ON_ERROR_STOP=1 -v key="$1" -f - 2>"$errf" <<'SQL'
+            set -o pipefail
+            { timeout "$seconds" psql -XqAt -F $'\t' -v ON_ERROR_STOP=1 -v key="$1" -f - 2>&1 1>&3 3>&- <<'SQL' | sed 's/^/!/' >&3; } 3>&1
 BEGIN READ ONLY;
 SET LOCAL search_path = pg_catalog, pg_temp;
 SET LOCAL restrict_nonsystem_relation_kind = 'view, foreign-table';
@@ -373,10 +383,12 @@ SELECT 'E';
 COMMIT;
 SQL
 )" || rc=$?
-        { err="$(<"$errf")"; } 2>/dev/null
-        rm -f -- "$errf"
         if [[ -n "$out" ]]; then
             while IFS= read -r line; do
+                if [[ "$line" == '!'* ]]; then
+                    err+="${line#!}"$'\n'
+                    continue
+                fi
                 if "$ended"; then
                     bad="psql printed a line after its end line: ${line//[^[:print:]]/?}"
                     break
@@ -441,9 +453,17 @@ lease_holder() {
     # The one omp with that pid in the box runs a session, and is not omp's helper.
     [[ -n "$match" ]] && session_omp "$match" && printf '%s\n' "$match"
 }
+if "$leases_only"; then
+    [[ -n "$target" && "$target" != --list ]] || { echo "usage: omp-session-live --leases <session id | transcript path>" >&2; exit 2; }
+    [[ -n "$sql_dsn" || -n "$sql_unknown" ]] || exit 4
+    read_leases "$lease_key" || { printf 'omp-session-live: %s\n' "$lease_error" >&2; exit 3; }
+    if (( ${#lease_rows[@]} )); then printf '%s\n' "${lease_rows[@]}"; fi
+    exit 0
+fi
 
 box_descriptors() {
     local cid="$1" ns="$2" seconds="$3"
+    [[ "${OMP_SESSION_LIVE_NO_EXEC:-}" != 1 ]] || return 1
     # The box's own fdinfo, the same rule: a descriptor the box holds read-only runs nothing.
     # shellcheck disable=SC2016 # The quoted script expands in the box, not on the host.
     timeout "$seconds" docker exec "$cid" sh -c '
@@ -647,8 +667,8 @@ for pid in ${pids[@]+"${pids[@]}"}; do
                         process_gone "$pid" "$start" && continue
                         name="${name#/}"
                         [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || name=""
-                        printf 'omp-session-live: cannot read box %s (host PID %s). Root on this host could not read its descriptors (sudo -n), and docker exec failed twice (last exit %s).\n' \
-                            "${name:+$name / }$cid" "$pid" "$rc" >&2
+                        printf 'omp-session-live: cannot read box %s (host PID %s). Root on this host could not read its descriptors (sudo -n), and %s.\n' \
+                            "${name:+$name / }$cid" "$pid" "$([[ "${OMP_SESSION_LIVE_NO_EXEC:-}" == 1 ]] && echo "docker exec is not used (OMP_SESSION_LIVE_NO_EXEC)" || echo "docker exec failed twice (last exit $rc)")" >&2
                         exit 3
                     fi
                 fi
@@ -739,7 +759,13 @@ for f in "$run_base"/agentbox-*/run-user/agentbox-session; do
         if [[ -n "$cid" ]] && report_pid "$inpid" "$cid" >/dev/null; then list_id "$sid"; fi
         continue
     fi
-    cid="$(timeout 10 docker inspect -f '{{.Id}}' "$box" 2>/dev/null)" || continue
+    # A box Docker says is gone runs nothing; any other failure (a timeout) could hide its omp, and
+    # its session file names this session, so the answer is unknown.
+    if ! cid="$(timeout 10 docker inspect -f '{{.Id}}' "$box" 2>&1)"; then
+        [[ "$cid" == *"No such object"* || "$cid" == *"No such container"* ]] && continue
+        printf 'omp-session-live: cannot ask Docker about box %s, whose session file names %s: %s\n' "$box" "$sid" "${cid:-no answer within 10 s}" >&2
+        exit 3
+    fi
     [[ "$cid" =~ ^[0-9a-f]{64}$ ]] || continue
     for pid in ${pids[@]+"${pids[@]}"}; do
         [[ -z "${printed[$pid]:-}" ]] || continue

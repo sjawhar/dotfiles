@@ -761,8 +761,11 @@ class OmpSessionLive(unittest.TestCase):
         stubs = self.root / "stubs"
         running = self.root / "RUNNING"
         running.touch()
+        # A box that does not run is gone to Docker, which says so (a failure that says nothing could
+        # be a Docker that did not answer: test_a_box_docker_cannot_say_about_is_no_answer).
         executable(stubs / "docker", f'echo "$*" >>"{self.root}/DOCKER"\n'
-                                     f'[[ "$1" == inspect && -e "{running}" ]] || exit 1\n'
+                                     f'[[ "$1" == inspect ]] || exit 1\n'
+                                     f'[[ -e "{running}" ]] || {{ echo "Error: No such object: {box_name}" >&2; exit 1; }}\n'
                                      f'case "$*" in *.State.Running*) echo true ;; *.Id*) echo {BOX} ;; esac')
         for target in (SID, SID[:13], str(self.transcript)):
             with self.subTest(target=target):
@@ -832,6 +835,79 @@ class OmpSessionLive(unittest.TestCase):
         result = self.live(SID, stubs)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, f"900\tthe session file of box {box_name} names {SID}\n")
+
+    def test_a_box_docker_cannot_say_about_is_no_answer(self) -> None:
+        """A boxed omp its box's session file names is found through `docker inspect`. One that
+        fails (a timeout) could hide that omp, so the answer is 3, never 1, which agentbox
+        exec-census would take for "nothing runs it"; only Docker saying the box is gone is 1."""
+        box_name = "agentbox-0123456789ab"
+        self.omp(900, ["omp"])
+        self.box(900, 42)
+        shutil.rmtree(self.root / "box-proc")
+        run_user = self.root / "run" / box_name / "run-user"
+        run_user.mkdir(parents=True)
+        (run_user / "agentbox-session").write_text(
+            f"version=1\npid=42\nsession={SID}\nfile={self.transcript}\n", encoding="utf-8")
+        stubs = self.root / "stubs"
+        executable(stubs / "docker", f'echo "$*" >>"{self.root}/DOCKER"\n'
+                   + 'echo "error during connect: context deadline exceeded" >&2\nexit 1')
+        result = self.live(SID, stubs)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn(f"cannot ask Docker about box {box_name}", result.stderr)
+        executable(stubs / "docker", f'echo "Error: No such object: {box_name}" >&2\nexit 1')
+        self.assertEqual(self.live(SID, stubs).returncode, 1)
+
+    def test_leases_names_every_holder_even_while_a_process_shows_the_session(self) -> None:
+        """The process answer reads no lease while it sees a process. agentbox exec-census asks
+        --leases beside it: a lease another holder renews is a second run of the session all the
+        same. A failed read is 3; a machine with no session-database route is 4, never 0."""
+        self.hostname(HOST)
+        self.omp(800, ["omp", "--resume", SID])
+        pg = self.lease_db([(SID, "sami-leanperf", 4242, 1_000), (OTHER, HOST, 7, 1_000)])
+        result = self.live(SID, pg)
+        self.assertEqual((result.returncode, result.stdout), (0, f"800\tits command line names {SID}\n"), result.stderr)
+        for target in (SID, str(self.transcript)):
+            with self.subTest(target=target):
+                result = self.ask("--leases", target, path=pg)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([line.split("\t")[:3] for line in result.stdout.splitlines()],
+                                 [[SID, "sami-leanperf", "4242"]])
+        failing = self.lease_db([], psql="exit 2")
+        self.assertEqual(self.ask("--leases", SID, path=failing).returncode, 3)
+        self.dsn.unlink()
+        result = self.ask("--leases", SID, path=pg)
+        self.assertEqual((result.returncode, result.stdout), (4, ""), result.stderr)
+
+    def test_a_lease_read_makes_no_file(self) -> None:
+        """The lease read writes nothing: under a TMPDIR no one may write it still reads the
+        leases, and psql's errors still come back (agentbox exec-census reads under such a TMPDIR)."""
+        self.hostname(HOST)
+        tmp = self.root / "no-writes"
+        tmp.mkdir()
+        tmp.chmod(0o500)
+        self.addCleanup(tmp.chmod, 0o700)
+        pg = self.lease_db([(SID, "sami-leanperf", 4242, 1_000)])
+        result = self.ask(SID, path=pg, env={"TMPDIR": str(tmp)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pid 4242 on sami-leanperf holds the SQL lease", result.stdout)
+        failing = self.lease_db([], psql='echo "FATAL:  the database is starting up" >&2\nexit 2')
+        result = self.ask(SID, path=failing, env={"TMPDIR": str(tmp)})
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("psql exited 2: FATAL:  the database is starting up", result.stderr)
+        self.assertEqual(list(tmp.iterdir()), [])
+
+    def test_no_exec_never_execs_into_a_box(self) -> None:
+        """OMP_SESSION_LIVE_NO_EXEC=1 (agentbox exec-census): a box whose omp root cannot read is
+        read no further, and no answer is made of it: exit 3, and no `docker exec` at all."""
+        self.omp(100, ["omp"])
+        stubs = self.box(100, 12)
+        result = self.ask("--list", "--stdin", path=stubs, stdin=f"{SID}\n", timeout=15,
+                          env={"OMP_SESSION_LIVE_NO_EXEC": "1"})
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("docker exec is not used (OMP_SESSION_LIVE_NO_EXEC)", result.stderr)
+        docker = self.root / "DOCKER"
+        calls = docker.read_text().splitlines() if docker.exists() else []
+        self.assertEqual([c for c in calls if c.startswith("exec ")], [])
 
     # -- SQL session leases --------------------------------------------------------------------
 

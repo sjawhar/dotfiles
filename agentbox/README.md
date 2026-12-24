@@ -40,6 +40,13 @@ agentbox runs each agent session in its own disposable [Sysbox](https://github.c
   running, removes nothing, and prints the commands that attach to it or stop it. A launcher keeps the code it
   started with: `agentbox adopt <box>` puts a box started by an older launcher under this one in its own pane,
   stopping nothing in the box.
+- When Sysbox restarts under running boxes (needrestart after a library upgrade did it on 2026-12-24), `docker
+  exec` into each of them fails until its container restarts, while its omp runs on. `agentbox exec-census
+  <box|session-id>…|--all [--holds DIR]…` reads, per box, what a recovery must bind and what it would refuse:
+  the container id, whether exec is lost (`scripts/agentbox-exec-probe`), the runner's and the omp's host pids
+  and start times, the reported session and its store, the box's pane, holds, the relaunch marker, both move
+  markers, and who runs the session by its processes and by its SQL leases, each read on its own. It execs into
+  no box and writes nothing; a read it cannot make makes it exit 3.
 - When the host has the session database route, a new box uses the host's Cloud SQL Auth Proxy and
   writes omp transcripts directly to `omp_sessions`, including with `--no-host-writes`. Otherwise
   it uses file storage. An in-place restart or same-host re-box keeps the stored path and session
