@@ -277,7 +277,7 @@ class AgentboxLimits(unittest.TestCase):
         """A machine without the sudo rule for `mount -o loop` can still run boxes."""
         args = self.run_args_of("--disk", "0")
         self.assertIn("AGENTBOX_DISK=0", args)
-        self.assertFalse(self.disks.exists(), "an image was made for a box with no disk limit")
+        self.assertFalse(list(self.disks.glob("*.img")), "an image was made for a box with no disk limit")
         self.assertFalse(self.sudo_args.exists(), "sudo was called for a box with no disk limit")
 
     def test_creation_below_500_gib_is_refused_even_without_a_disk_limit(self) -> None:

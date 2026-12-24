@@ -1,18 +1,9 @@
 #!/usr/bin/env bash
 # Does a write to this path outlive this box, and this machine?
 #
-# A lane cannot learn one rule for this, because there is no one rule. /home/<user>/src and
-# /mnt/durable/<user> are host disk in EVERY agent box, but /mnt/nvme/<anything> is host disk
-# only in a box that was given a --dir covering it, and the box's own private overlay in every
-# other box. Measured 2026-11-08 15:49Z on sami-devbox, same path, same moment:
-#
-#   agentbox-57869c9c891d  /mnt/nvme/sami/tmp -> /dev/nvme46n1[/sami/tmp] xfs   (host disk)
-#   agentbox-ecdd9de2d619  /mnt/nvme/sami/tmp -> overlay                        (dies with the box)
-#
-# So a handoff saying "preserved at /mnt/nvme/..." is true for its writer and false for its
-# reader, and neither can tell from the path. Two lanes lost work to this on 2026-11-08: a
-# reflect run's 1,415 holdout cases and four of an eval lane's files, both "kept" in an overlay.
-# Ask the box, never the path.
+# Read the mount rather than guessing from the path. The same /mnt/nvme path can
+# be host storage in one box and the container's writable layer in another.
+# A bind from the box's own workspace disk dies with the box, not with its session.
 #
 #   path-outlives-box /mnt/nvme/sami/holdout /mnt/durable/sami/keep
 #
@@ -25,10 +16,10 @@ usage() {
 usage: path-outlives-box <path>... [--quiet]
 
 Prints one line per path:
-  HOST       the write lands on a host disk and outlives this box and a machine stop
-  EPHEMERAL  a real disk, but local SSD: it outlives this box and is EMPTY after a machine stop
-  BOX        this box's private overlay: the write DIES when the box ends
-  MEMORY     tmpfs: the write dies when the machine stops
+  HOST       the write lands on a host disk and outlives the box
+  EPHEMERAL  container writable layer (lost when removed) or host local SSD (lost at machine stop)
+  BOX        the box disk, kept on session restart but deleted with the box
+  MEMORY     memory-backed mount
 
 Exit 0 when every path is HOST, 1 otherwise.
 EOF
@@ -59,9 +50,39 @@ where="${where:-this host}"
 # the raid0 scratch mounts; a machine without one matches nothing here.
 is_local_ssd() { [[ "$1" == /mnt/scratch || "$1" == /mnt/scratch/* ]]; }
 
+# Match the mounted workspace's device and filesystem subtree, not a path name.
+# An unlimited box shares its device with the host; FSROOT still distinguishes it.
+workspace="${AGENTBOX_WORKSPACE:-}"
+if [[ -z "$workspace" && -n "$box" && -n "${AGENTBOX_BOXES:-}" ]]; then
+    workspace="$AGENTBOX_BOXES/$box"
+fi
+private_devs=() private_roots=() missing_mount=""
+for mount in "$workspace" "${AGENTBOX_PRIVATE_STORAGE:-}"; do
+    [[ -n "$mount" ]] || continue
+    read -r _ _ _ mount_dev mount_root < <(findmnt -rn -o SOURCE,FSTYPE,TARGET,MAJ:MIN,FSROOT -M "$mount" 2>/dev/null)
+    if [[ -z "$mount_dev" || -z "$mount_root" ]]; then
+        missing_mount="$mount"
+    else
+        private_devs+=("$mount_dev")
+        private_roots+=("$mount_root")
+    fi
+done
+
+is_box_disk() {
+    local i root
+    [[ -n "$2" ]] || return 1
+    for i in "${!private_devs[@]}"; do
+        root="${private_roots[i]}"
+        if [[ "$1" == "${private_devs[i]}" && ( "$root" == / || "$2" == "$root" || "$2" == "$root"/* ) ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 rc=0
 for p in "${paths[@]}"; do
-    read -r src fstype target < <(findmnt -no SOURCE,FSTYPE,TARGET -T "$p" 2>/dev/null)
+    read -r src fstype target dev fsroot < <(findmnt -rn -o SOURCE,FSTYPE,TARGET,MAJ:MIN,FSROOT -T "$p" 2>/dev/null)
     if [[ -z "${fstype:-}" ]]; then
         printf 'UNKNOWN    %s\n           findmnt could not resolve it; the path may not exist in %s\n' "$p" "$where"
         rc=1
@@ -69,7 +90,9 @@ for p in "${paths[@]}"; do
     fi
     case "$fstype" in
         overlay)
-            printf 'BOX        %s\n           %s %s - DIES when %s ends\n' "$p" "$src" "$fstype" "$where"
+            printf 'EPHEMERAL  %s\n           %s %s - container writable layer, lost when the container is removed\n' \
+                "$p" "$src" "$fstype"
+            [[ -z "$box" ]] || printf '           container: %s\n' "$box"
             rc=1
             ;;
         tmpfs | ramfs)
@@ -77,7 +100,14 @@ for p in "${paths[@]}"; do
             rc=1
             ;;
         *)
-            if is_local_ssd "$target"; then
+            if is_box_disk "$dev" "$fsroot"; then
+                printf 'BOX        %s\n           %s %s - kept on session restart, deleted with %s\n' \
+                    "$p" "$src" "$fstype" "$where"
+                rc=1
+            elif [[ -n "$missing_mount" ]]; then
+                printf 'UNKNOWN    %s\n           could not identify the box disk at %s\n' "$p" "$missing_mount"
+                rc=1
+            elif is_local_ssd "$target"; then
                 printf 'EPHEMERAL  %s\n           %s %s on %s - outlives %s, EMPTY after a machine stop\n' \
                     "$p" "$src" "$fstype" "$target" "$where"
                 rc=1

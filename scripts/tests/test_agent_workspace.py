@@ -1026,6 +1026,17 @@ class BoxWorkspaceRootTest(WorkspaceCase):
         self.assertEqual(code, 0, listing)
         self.assertEqual(listing.count("alpha"), 1, listing)
 
+    def test_a_writable_private_work_mount_is_not_a_workspace_default(self) -> None:
+        AW.WORK = self.bind  # Writable, and on a device other than the container's root.
+        os.environ["AGENTBOX_DIRS"] = ""
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+            AW.ws_root()
+        self.assertEqual(caught.exception.code, 1)
+        self.assertIn("no workspace root here is a host path", err.getvalue())
+        os.environ["AGENTBOX_DIRS"] = str(self.bind)
+        self.assertEqual(AW.ws_root(), self.bind / "worktrees")
+
     def test_a_bound_dir_that_is_not_a_checkout_is_preferred(self) -> None:
         checkout = self.base / "bound-checkout"
         (checkout / ".git").mkdir(parents=True)

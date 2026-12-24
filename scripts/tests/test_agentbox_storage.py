@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host caches, disk defaults, admission and online growth for agent boxes."""
 import os
+import pwd
 import shlex
 import subprocess
 import tempfile
@@ -35,16 +36,31 @@ class BoxStorage(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), size)
 
-    def test_environment_has_per_box_cache_paths_not_a_cargo_target(self):
-        result = self.run_shell('NETWORK_GATEWAY=172.31.0.1; forward_channels() { :; }; loopback_services() { :; }; session_env agentbox-cachetest')
+    def test_environment_keeps_build_caches_and_temp_on_the_box_disk(self):
+        config = self.root / "config" / "agent-session"
+        config.mkdir(parents=True)
+        (config / "env").write_text(
+            "export TMPDIR=/mnt/nvme/host/session-tmp/old GOTMPDIR=/mnt/nvme/host/gotmp\n"
+            "export GOCACHE=/mnt/scratch/host/gocache GOMODCACHE=/mnt/nvme/host/gomodcache\n"
+            "export OTHER_SETTING=kept\n"
+        )
+        (config / "env").chmod(0o600)
+        result = self.run_shell(
+            'NETWORK_GATEWAY=172.31.0.1; forward_channels() { :; }; loopback_services() { :; }; session_env agentbox-cachetest',
+            XDG_CONFIG_HOME=str(config.parent),
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         args = result.stdout.splitlines()
-        cache = self.root / "box-cache/agentbox-cachetest"
-        for key, suffix in (("XDG_CACHE_HOME", ""), ("GOCACHE", "go-build"),
+        cache = Path("/mnt/scratch") / pwd.getpwuid(os.getuid()).pw_name / "cache"
+        for key, suffix in (("AGENTBOX_CACHE", ""), ("XDG_CACHE_HOME", ""), ("GOCACHE", "go-build"),
                             ("GOMODCACHE", "go-mod"), ("npm_config_cache", "npm"),
                             ("BUN_INSTALL_CACHE_DIR", "bun"), ("UV_CACHE_DIR", "uv"),
                             ("PIP_CACHE_DIR", "pip")):
-            self.assertIn(f"{key}={cache / suffix}", args)
+            self.assertEqual([arg for arg in args if arg.startswith(f"{key}=")], [f"{key}={cache / suffix}"])
+        for key in ("TMPDIR", "GOTMPDIR"):
+            self.assertEqual([arg for arg in args if arg.startswith(f"{key}=")], [f"{key}=/tmp"])
+        self.assertIn("OTHER_SETTING=kept", args)
+        self.assertIn("AGENTBOX_SESSION_ENV_LOADED=1", args)
         self.assertFalse(any(x.startswith("CARGO_TARGET_DIR=") for x in args))
 
     def test_environment_takes_the_images_tools_and_none_of_the_host_mise_store(self):
@@ -101,16 +117,16 @@ class BoxStorage(unittest.TestCase):
         self.assertEqual(kept.returncode, 0, kept.stderr)
         self.assertEqual(kept.stdout.strip(), str(tree))
 
-    def test_cache_mounts_are_created_outside_the_image(self):
-        # Other mount construction is covered by test_agentbox_dirs. Exercise the cache helper.
-        result = self.run_shell('box_cache_mounts agentbox-cachetest')
+    def test_cargo_cache_mounts_come_from_the_box_disk(self):
+        result = self.run_shell('BOX_DISK_BYTES=1; box_cache_mounts agentbox-cachetest')
         self.assertEqual(result.returncode, 0, result.stderr)
-        cache = self.root / "box-cache/agentbox-cachetest"
+        cache = self.root / "boxes/agentbox-cachetest/.agentbox-storage/scratch/cache"
         for child in ("go-build", "go-mod", "npm", "bun", "uv", "pip", "cargo-registry", "cargo-git"):
             self.assertTrue((cache / child).is_dir(), child)
-        self.assertIn(f"{cache}:{cache}", result.stdout.splitlines())
-        self.assertIn(f"{cache}/cargo-registry:/opt/mise/cargo/registry", result.stdout.splitlines())
-        self.assertIn(f"{cache}/cargo-git:/opt/mise/cargo/git", result.stdout.splitlines())
+        self.assertEqual(result.stdout.splitlines(), [
+            "-v", f"{cache}/cargo-registry:/opt/mise/cargo/registry",
+            "-v", f"{cache}/cargo-git:/opt/mise/cargo/git",
+        ])
 
     def test_closed_box_removes_only_its_own_host_cache(self):
         first = self.root / "box-cache/agentbox-one"
@@ -136,9 +152,27 @@ class BoxStorage(unittest.TestCase):
             self.assertIn(f"rm -rf {cache}", result.stderr)
             self.assertNotIn("kept", result.stderr)
 
+    def test_an_unlimited_box_storage_directory_is_collected_and_removed_on_close(self):
+        first = "agentbox-000000000001"
+        second = "agentbox-000000000002"
+        for box in (first, second):
+            (self.root / "disks" / f"{box}.storage" / "work").mkdir(parents=True)
+        result = self.run_shell(
+            f'docker() {{ :; }}; systemctl() {{ :; }}; mountpoint() {{ return 1; }}; '
+            f'collect_candidates; close_box_dir {first}',
+            AGENTBOX_RUN_BASE=str(self.root / "run"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [first, second])
+        self.assertFalse((self.root / "disks" / f"{first}.storage").exists())
+        self.assertTrue((self.root / "disks" / f"{second}.storage" / "work").is_dir())
+
+
     def test_failed_cache_creation_never_emits_a_bind_for_docker_to_create(self):
-        (self.root / "box-cache").write_text("not a directory")
-        result = self.run_shell('out="$(box_cache_mounts agentbox-cachetest)" || exit 7; printf "%s" "$out"')
+        scratch = self.root / "boxes" / "agentbox-cachetest" / ".agentbox-storage" / "scratch"
+        scratch.mkdir(parents=True)
+        (scratch / "cache").write_text("not a directory")
+        result = self.run_shell('BOX_DISK_BYTES=1; out="$(box_cache_mounts agentbox-cachetest)" || exit 7; printf "%s" "$out"')
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertEqual(result.stdout, "")
 

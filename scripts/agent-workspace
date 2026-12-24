@@ -285,7 +285,8 @@ def ws_roots() -> list[Path]:
         roots.append(big / "worktrees")
     if in_box():
         roots += [d / "worktrees" for d in box_dirs() if d / "worktrees" not in roots]
-    if WORK.is_dir() and os.access(WORK, os.W_OK | os.X_OK) and WORK / "worktrees" not in roots:
+    elif WORK.is_dir() and os.access(WORK, os.W_OK | os.X_OK) and WORK / "worktrees" not in roots:
+        # Pods keep /work; an AgentBox's /work is disposable unless named as a host bind.
         roots.append(WORK / "worktrees")
     legacy = Path.home() / ".worktrees"
     if legacy not in roots:

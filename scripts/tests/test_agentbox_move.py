@@ -106,7 +106,7 @@ def process_group_listing(pgid: int) -> str:
 
 # The script refuses every path under these as too broad for a box (move_dir_too_broad), so a
 # fixture tree there is in no spec a test expects. Inside a box TMPDIR is outside them.
-REFUSED_ROOTS = ("/tmp", "/var", "/run", "/dev")
+REFUSED_ROOTS = ("/tmp", "/var", "/run", "/dev", "/mnt/scratch")
 
 
 def fixture_parent() -> str | None:
@@ -471,6 +471,44 @@ class AgentboxMove(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
                 self.assertIn(reason, result.stderr)
+
+    def test_saved_work_dir_is_refused_before_move_sends_hangup(self) -> None:
+        self.make_proc(460, comm="omp", ppid=1, cwd=self.home)
+        result = self.run_bash(
+            'move_target_tmux() { :; }\nkill() { echo KILL; return 1; }\n'
+            'move_relaunch 460 saved %7 /work/project session --dir /work/project'
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("/work/project", result.stderr)
+        self.assertIn("nothing was hung up", result.stderr)
+        self.assertNotIn("KILL", result.stdout)
+
+    def test_secondary_work_dir_is_refused_before_move_sends_hangup(self) -> None:
+        self.make_proc(460, comm="omp", ppid=1, cwd=self.home)
+        result = self.run_bash(
+            'move_target_tmux() { :; }\nkill() { echo KILL; return 1; }\n'
+            'move_relaunch 460 saved %7 "$HOME" session --dir "$HOME" --dir /work/project'
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("--dir /work/project", result.stderr)
+        self.assertIn("nothing was hung up", result.stderr)
+        self.assertNotIn("KILL", result.stdout)
+
+    def test_box_self_move_refuses_secondary_private_dir_before_respawn(self) -> None:
+        lane = self.root / "lane"
+        lane.mkdir()
+        transcript = self.home / f"_{self.METARQ}.jsonl"
+        transcript.write_text("{}\n", encoding="utf-8")
+        result = self.run_bash(
+            'move_own_omp() { return 1; }\ntmux() { echo RESPAWN; }\n'
+            'move_self_in_box false /work/project',
+            {"AGENTBOX_DIRS": str(lane), "OMP_SESSION_ID": self.METARQ,
+             "PI_SESSION_FILE": str(transcript), "TMUX_PANE": "%7"},
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("/work/project", result.stderr)
+        self.assertIn("nothing was hung up", result.stderr)
+        self.assertNotIn("RESPAWN", result.stdout)
 
     # ── the paths inferred from the session's own processes ─────────────────────────────────
     def test_a_live_child_s_working_directory_is_in_the_spec_with_its_reason(self) -> None:
@@ -954,7 +992,7 @@ class AgentboxMove(unittest.TestCase):
         self.make_proc(502, cwd=lane, ppid=501, session="01a19700-0000-7000-8000-00000000a002")
         self.make_proc(
             503,
-            cwd=lane,
+            cwd="/work/private",
             ppid=1,
             session="01a19700-0000-7000-8000-00000000a003",
             cgroup="0::/system.slice/docker-aaaaaaaaaaaabbbbbbbbbbbb.scope",

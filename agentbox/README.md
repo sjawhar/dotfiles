@@ -29,11 +29,11 @@ agentbox runs each agent session in its own disposable [Sysbox](https://github.c
   nested containers work without host privileges.
 - A box's `/proc` lists only the box's processes. A tool in a box that sweeps scratch by testing pids in its own
   `/proc` reads every host run as dead, so a sweeper keeps what it cannot prove dead, and an in-box tool's `TMPDIR` never points at a host run's, or the reverse.
-- Each box has its own cpu, memory, pids and disk limit. When the session ends, everything in the box is deleted:
-  its clones (uncommitted changes and commits no remote has too), its home, `/tmp` and its inner Docker store.
-  Push what you want kept before the session ends. A box whose launcher died is deleted later by the collector
-  that every `agentbox new` starts.
-  `scripts/path-outlives-box <path>…` says whether a write there outlives the box.
+- Each box has its own CPU, memory, process and disk limits. When it ends, its private files are deleted,
+  including uncommitted changes and commits no remote has. Push or copy what you want to keep into a host
+  directory before the session ends. The collector removes boxes whose launchers died.
+  Run [`path-outlives-box`](../scripts/path-outlives-box) on an existing path to check its backing mount.
+  `BOX` means the path survives an in-place session restart but is deleted with the box.
 - A box ends when its container stops, not when the launcher's Docker client ends. When dockerd restarts (an
   upgrade, a crash) with `live-restore` on, the container runs on, and the launcher attaches to it again in the
   same pane. When Docker does not answer within `AGENTBOX_REATTACH_WAIT`, the launcher leaves the box
@@ -179,18 +179,26 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
 
 ## What it assumes about the host
 
-- **Where boxes live.** `scripts/agentbox`'s header says where `<boxes>` is. Each box's disk limit is a sparse ext4
-  image loop-mounted at `<boxes>/<box>`; it holds the clones, the box's `$HOME` and its `/tmp`.
-- **Build caches.** Each box has a build cache directory of its own, outside its disk image (`BOX_CACHE_ROOT` in
-  `scripts/agentbox` says where; `AGENTBOX_CACHE_ROOT` changes the parent on the launcher).
-  The launcher creates and binds the directory read-write before starting the box,
-  and removes it once docker confirms the box's container is gone.
-  The language and package caches point there (`scripts/agentbox` lists them). Project-local `target/` directories
-  stay in place.
-- **Mounts.** A box gets `~/src`, `~/.dotfiles`, and the shared home paths in `mounts`, all at their own paths.
-  Shared configuration and SSH state are writable. `/mnt/durable/<host-user>` is bound when present;
-  other host paths (trees under `/mnt/nvme/<host-user>`) only through a named or inferred `--dir`. The box keeps its own home and `/tmp`.
-  Docker state is a complete host snapshot in that private home. A later host Docker login needs a new box.
+- **Box disk.** A sparse ext4 image mounted at `<boxes>/<box>` holds the box's clones, private home,
+  `/tmp`, `/work` and `/mnt/scratch/<host-user>`. The last two paths bind the `work` and `scratch` directories
+  on that box's disk; they do not mount the host's scratch disk or another box's files.
+  Build caches, including the Go build and module caches, live under `/mnt/scratch/<host-user>/cache`;
+  Go's build temporary files and other temporary files default to `/tmp`.
+  With `--disk 0` or `--disk none`, the launcher keeps scratch, work and the caches in a private directory beside
+  the images instead, without a disk limit. The launcher removes that directory when the box is deleted.
+  The launch and resume checks are `test_new_box_binds_only_its_own_scratch_and_work` and
+  `test_resumed_box_binds_only_its_own_scratch_and_work` in `scripts/tests/test_agentbox_dirs.py`.
+- **Host mounts.** `~/src`, `~/.dotfiles`, the home paths in `mounts`, `/mnt/durable/<host-user>` when present,
+  and paths named or inferred with `--dir` are host files. Some services also get specific host binds, such as
+  the compute inventory under `/mnt/nvme/<host-user>`. The whole `/mnt/nvme/<host-user>` directory is not mounted.
+  Shared configuration and SSH state are writable. Docker state is a complete host snapshot in the private
+  home. A later host Docker login needs a new box.
+  In a box, `agent-workspace` uses a named host directory for kept worktrees, not the private `/work`.
+  If a saved launch named host scratch, `/work` or another box's directory, the new launcher refuses that
+  bind. Resume with `agentbox new --dir <host-directory> -- omp --resume <session-id>` from a directory
+  that outlives the box.
+  For `agentbox move --self --dir`, use the resolved host path: a box cannot resolve a host symlink
+  that has not been mounted into it.
   The launcher preserves home symlinks that point into `~/.dotfiles` instead of binding their
   target files. The session image can replace `~/.gitconfig` with its own configuration on startup.
   Own-host GitHub and Azure configuration is visible. App/machine defaults and existing login approvals stay unchanged.
@@ -199,6 +207,9 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
   The box image runs the private-names check through Legion's Git wrapper even on Git older than
   2.54. If the base image does not carry the scanner, the box image adds it ahead of the inherited
   pre-push checks.
+- **Container writable layer.** Files not covered by a bind or a runtime mount, such as `/mnt/nvme/<host-user>/session-tmp`
+  when it has not been named with `--dir`, land in the container's writable layer. On the dev box this uses the
+  host's `/mnt/nvme`, outside the box disk limit. The inner Docker store is a separate disposable volume.
 - **The user.** The session runs as `ubuntu` (uid 1000). To host daemons a box process is a subordinate uid,
   not yours, which is why the session bus, tmux and the metadata service reach the box through relays.
 - **Metadata service.** A relay on the box network's gateway reaches `169.254.169.254`. On a Google

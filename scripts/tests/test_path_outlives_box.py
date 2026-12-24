@@ -18,16 +18,27 @@ from pathlib import Path
 TOOL = Path(__file__).resolve().parent.parent / "path-outlives-box"
 
 
-def run(findmnt_output, args, extra_env=None):
-    """Run the tool with a stub findmnt that prints findmnt_output for any path."""
+def run(findmnt_output, args, extra_env=None, workspace_mount="", storage_mount=""):
+    """Return separate findmnt fixtures for the exact workspace mount and the requested path."""
     with tempfile.TemporaryDirectory() as d:
         stub = Path(d) / "findmnt"
-        stub.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$FINDMNT_OUT\"\n")
+        stub.write_text(
+            '#!/usr/bin/env bash\n'
+            'case " $* " in\n'
+            '*" -M $AGENTBOX_PRIVATE_STORAGE ") printf "%s\\n" "$FINDMNT_STORAGE" ;;\n'
+            '*" -M "*) printf "%s\\n" "$FINDMNT_WORKSPACE" ;;\n'
+            '*) printf "%s\\n" "$FINDMNT_OUT" ;; esac\n'
+        )
         stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
         env = dict(os.environ)
         env["PATH"] = f"{d}:{env['PATH']}"
         env["FINDMNT_OUT"] = findmnt_output
+        env["FINDMNT_WORKSPACE"] = workspace_mount
+        env["FINDMNT_STORAGE"] = storage_mount
         env.pop("AGENTBOX_BOX", None)
+        env.pop("AGENTBOX_WORKSPACE", None)
+        env.pop("AGENTBOX_BOXES", None)
+        env.pop("AGENTBOX_PRIVATE_STORAGE", None)
         env.update(extra_env or {})
         p = subprocess.run([str(TOOL)] + args, capture_output=True, text=True, env=env)
         return p
@@ -43,8 +54,8 @@ class PathOutlivesBox(unittest.TestCase):
     def test_overlay_is_box_private(self):
         """The case that cost two lanes their work: overlay means the write dies."""
         p = run("overlay overlay /", ["/mnt/nvme/sami/holdout"])
-        self.assertIn("BOX", p.stdout)
-        self.assertIn("DIES", p.stdout)
+        self.assertTrue(p.stdout.startswith("EPHEMERAL"), p.stdout)
+        self.assertIn("container", p.stdout)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
 
     def test_same_path_both_ways(self):
@@ -59,7 +70,7 @@ class PathOutlivesBox(unittest.TestCase):
         private = run("overlay overlay /", [path])
         self.assertIn("HOST", bound.stdout)
         self.assertEqual(bound.returncode, 0)
-        self.assertIn("BOX", private.stdout)
+        self.assertTrue(private.stdout.startswith("EPHEMERAL"), private.stdout)
         self.assertEqual(private.returncode, 1)
 
     def test_local_ssd_is_not_safe(self):
@@ -68,6 +79,39 @@ class PathOutlivesBox(unittest.TestCase):
         self.assertIn("EPHEMERAL", p.stdout)
         self.assertIn("machine stop", p.stdout)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+
+    def test_home_work_and_scratch_binds_of_this_box_disk_are_private(self):
+        env = {"AGENTBOX_BOX": "agentbox-example", "AGENTBOX_WORKSPACE": "/boxes/agentbox-example"}
+        for target, root in (("/home/sami", "/home"), ("/work", "/work"), ("/mnt/scratch/sami", "/scratch")):
+            with self.subTest(target=target):
+                p = run(f"/dev/loop23[{root}] ext4 {target} 7:23 {root}", [target],
+                        extra_env=env, workspace_mount="/dev/loop23 ext4 /boxes/agentbox-example 7:23 /")
+                self.assertTrue(p.stdout.startswith("BOX"), p.stdout)
+                self.assertIn("agentbox-example", p.stdout)
+                self.assertEqual(p.returncode, 1)
+
+    def test_a_host_bind_on_the_same_filesystem_as_an_unlimited_box_is_not_box_private(self):
+        env = {"AGENTBOX_BOX": "agentbox-example", "AGENTBOX_WORKSPACE": "/boxes/agentbox-example"}
+        workspace = "/dev/nvme0[/boxes/agentbox-example] xfs /boxes/agentbox-example 259:1 /boxes/agentbox-example"
+        host = run("/dev/nvme0[/src] xfs /home/sami/src 259:1 /src", ["/home/sami/src"],
+                   extra_env=env, workspace_mount=workspace)
+        private = run("/dev/nvme0[/boxes/agentbox-example/work] xfs /work 259:1 /boxes/agentbox-example/work",
+                      ["/work"], extra_env=env, workspace_mount=workspace)
+        self.assertTrue(host.stdout.startswith("HOST"), host.stdout)
+        self.assertEqual(host.returncode, 0)
+        self.assertTrue(private.stdout.startswith("BOX"), private.stdout)
+        self.assertEqual(private.returncode, 1)
+
+    def test_unlimited_scratch_on_the_images_disk_still_dies_with_the_box(self):
+        target = "/boxes/agentbox-example/.agentbox-storage"
+        env = {"AGENTBOX_BOX": "agentbox-example", "AGENTBOX_WORKSPACE": "/boxes/agentbox-example",
+               "AGENTBOX_PRIVATE_STORAGE": target}
+        p = run("/dev/md0[/disks/agentbox-example.storage/scratch] xfs /mnt/scratch/sami 9:0 /disks/agentbox-example.storage/scratch",
+                ["/mnt/scratch/sami"], extra_env=env,
+                workspace_mount="/dev/nvme0[/boxes/agentbox-example] xfs /boxes/agentbox-example 259:1 /boxes/agentbox-example",
+                storage_mount=f"/dev/md0[/disks/agentbox-example.storage] xfs {target} 9:0 /disks/agentbox-example.storage")
+        self.assertTrue(p.stdout.startswith("BOX"), p.stdout)
+        self.assertEqual(p.returncode, 1)
 
     def test_tmpfs_is_memory(self):
         p = run("tmpfs tmpfs /dev/shm", ["/dev/shm/x"])
