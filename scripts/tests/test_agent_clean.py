@@ -5223,14 +5223,94 @@ class HostScan(unittest.TestCase):
             scan.finish()
             self.assertEqual(scan.problems, [])
 
-    def test_dev_stderr_through_the_hosts_procfs_in_another_namespace_names_nothing_more(self) -> None:
-        # The reader of 27ad3192: a process in another mount and pid namespace that still has the
-        # host's procfs (unshare --mount --pid --fork without --mount-proc), its root the host's /,
-        # names /dev/stderr. Its lookup in its root reaches the magic link /proc/self/fd/2, which
-        # openat2 with RESOLVE_IN_ROOT refuses (EXDEV), and the scan was incomplete. EXDEV is taken as
-        # ENOSYS is now: the host text is held already, and the read goes on.
-        if not os.path.islink("/dev/stderr"):
-            self.skipTest("this machine's /dev/stderr is not a link")
+    def scan_named_fd(self, source: str, text: str, number: str, fault: str = "", *,
+                      foreign: bool = False) -> tuple[Any, Any, Path]:
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        root = Path(tmpdir.name)
+        staged = root / "staged"
+        staged.mkdir()
+        payload = staged / "payload"
+        payload.touch()
+        proc = self.real_mount_proc(root / "proc", Path("/"), Path("/dev/null"), self.real_mount_id(payload))
+        process = proc / "4242"
+        if foreign:
+            for at in (process, process / "task" / "4242"):
+                (at / "ns").mkdir()
+                (at / "ns" / "pid").symlink_to("pid:[4026532999]")
+        (process / "fd" / "3").unlink()
+        (process / "fdinfo" / "3").unlink()
+        names = process / source
+        names.write_bytes(os.fsencode(text) + b"\0")
+        link = process / "fd" / number
+        real_readlink, real_listdir = os.readlink, os.listdir
+        table_listed = False
+
+        def listdir(path: Any) -> list[str]:
+            nonlocal table_listed
+            if path == str(link.parent):
+                table_listed = True
+            return real_listdir(path)
+
+        def open_path(path: Any, *args: Any, **kwargs: Any) -> Any:
+            # Model an fd opened just after the table read. Only reading the named fd can see it.
+            if path == str(names) and fault != "closed" and not link.is_symlink():
+                self.assertTrue(table_listed, "the fixture's fd must appear after the ordinary fd scan")
+                link.symlink_to(payload)
+                (process / "fdinfo" / number).write_text(f"mnt_id:\t{self.real_mount_id(payload)}\n")
+            return open(path, *args, **kwargs)
+
+        def readlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if fault == "unreadable" and path == str(link):
+                raise OSError(errno.EIO, "fixture cannot read fd", path)
+            return real_readlink(path, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_PROC_LINKS": "1"}):
+            m = load_agent_clean()
+        scan = m.Scan()
+        scan.recovery_stagings = (str(staged),)
+        with mock.patch.object(m, "ROOT", True), mock.patch.object(m, "open", open_path, create=True), \
+                mock.patch.object(m.os, "readlink", readlink), mock.patch.object(m.os, "listdir", listdir), \
+                mock.patch.object(m, "proc_numbers", return_value=None):
+            m.scan_host(scan)
+        scan.finish()
+        return m, scan, staged
+
+    def test_named_fd_in_argv_keeps_a_staged_directory(self) -> None:
+        m, scan, staged = self.scan_named_fd("cmdline", "/dev/fd/3#asset", "3")
+        self.assertEqual(scan.problems, [])
+        self.assertIsNotNone(walk_held(m, staged, scan))
+
+    def test_named_fd_in_environment_keeps_a_staged_directory(self) -> None:
+        m, scan, staged = self.scan_named_fd("environ", "INPUT=/proc/self/fd/0", "0")
+        self.assertEqual(scan.problems, [])
+        self.assertIsNotNone(walk_held(m, staged, scan))
+
+    def test_named_fd_aliases_keep_a_staged_directory(self) -> None:
+        for path, number in (("/proc/thread-self/fd/3#asset", "3"), ("/dev/stdin#in", "0"),
+                             ("/dev/stdout#out", "1"), ("/dev/stderr#err", "2")):
+            with self.subTest(path=path):
+                m, scan, staged = self.scan_named_fd("cmdline", path, number, foreign=True)
+                self.assertEqual(scan.problems, [])
+                self.assertIsNotNone(walk_held(m, staged, scan))
+
+    def test_named_fd_that_is_closed_holds_nothing(self) -> None:
+        m, scan, staged = self.scan_named_fd("cmdline", "/dev/fd/3#asset", "3", "closed")
+        self.assertEqual(scan.problems, [])
+        self.assertIsNone(walk_held(m, staged, scan))
+
+    def test_named_fd_that_is_unreadable_makes_the_scan_incomplete(self) -> None:
+        _, scan, _ = self.scan_named_fd("cmdline", "/dev/fd/3#asset", "3", "unreadable")
+        self.assertTrue(any("fixture cannot read fd" in problem and "/4242/fd/3" in problem
+                            for problem in scan.problems), scan.problems)
+
+    def test_unplaceable_procfs_path_in_this_namespace_makes_the_scan_incomplete(self) -> None:
+        _, scan, _ = self.scan_named_fd("cmdline", "/proc/self/cwd", "3", "closed")
+        self.assertTrue(any("cannot place" in problem and "/proc/self/cwd" in problem
+                            for problem in scan.problems), scan.problems)
+
+    def test_unplaceable_procfs_path_in_another_namespace_does_not_stop_the_scan(self) -> None:
+        # An ordinary procfs magic link still goes through the root lookup and the thread walk.
         with tempfile.TemporaryDirectory() as tmp:
             proc = self.real_mount_proc(Path(tmp) / "proc", Path(tmp), Path("/dev/null"), "0")
             d = proc / "4242"
@@ -5243,16 +5323,19 @@ class HostScan(unittest.TestCase):
             with open("/proc/self/mountinfo", encoding="utf-8") as f:
                 root_line = next(line for line in f if line.split()[4] == "/")
             _ = (d / "mountinfo").write_text(root_line, encoding="utf-8")
-            _ = (d / "cmdline").write_bytes(b"tool\0--log\0/dev/stderr\0")
+            _ = (d / "cmdline").write_bytes(b"tool\0--work\0/proc/self/cwd\0")
             with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
                                               "AGENT_CLEAN_PROC_LINKS": "1"}):
                 m = load_agent_clean()
             scan = m.Scan()
-            with mock.patch.object(m, "ROOT", True):
+            with mock.patch.object(m, "ROOT", True), mock.patch.object(m, "stat_in_root", wraps=m.stat_in_root) as lookup, \
+                    mock.patch.object(m, "proc_numbers", return_value=None) as proc_numbers:
                 m.scan_host(scan)
+            lookup.assert_any_call(str(d / "root"), "/proc/self/cwd")
+            proc_numbers.assert_called()
             scan.finish()
             self.assertEqual(scan.problems, [])
-            self.assertIsNotNone(scan.user_of("/dev/stderr"))
+            self.assertIn("/proc/self/cwd", scan.held)
 
     def test_a_host_spelling_longer_than_the_kernel_takes_is_held_and_the_read_goes_on(self) -> None:
         # The review of 4d354378: a process in another mount namespace held a text under PATH_MAX
@@ -5276,12 +5359,9 @@ class HostScan(unittest.TestCase):
             self.assertIn(long, scan.held)
             self.assertIsNotNone(scan.user_of(control))
 
-    def test_a_process_in_another_pid_namespace_names_its_own_fds_in_dev_stderr(self) -> None:
-        # The dry run of a05083af: "/dev/stderr, which /proc/76228 names, cannot be resolved as it
-        # would: [Errno 18] cannot place /proc/76228 in the procfs its /proc/self is on", a process in
-        # another pid namespace. A path such a process's walk cannot place names nothing now
-        # (/dev/stderr is its own fd 2, which its fd links hold). And a [heap] map, which has no
-        # map_files entry, adds nothing (the reader of 514da67a).
+    def test_unplaceable_procfs_path_in_another_pid_namespace_leaves_other_holds_intact(self) -> None:
+        # Even when a procfs `self` cannot be placed, the process's open files and working directory
+        # still count. An anonymous [heap] map has no map_files entry to read.
         with tempfile.TemporaryDirectory() as tmp:
             dead = Path(tmp) / "dead"
             (dead / "sub").mkdir(parents=True)
@@ -5291,13 +5371,14 @@ class HostScan(unittest.TestCase):
             for at in (d, d / "task" / "4242"):
                 (at / "ns").mkdir()
                 (at / "ns" / "pid").symlink_to("pid:[4026532999]")
-            _ = (d / "cmdline").write_bytes(b"tool\0--log\0/dev/stderr\0")
+            _ = (d / "cmdline").write_bytes(b"tool\0--work\0/proc/self/cwd\0")
             _ = (d / "maps").write_text("00005000-00006000 rw-p 00000000 00:00 0 [heap]\n", encoding="utf-8")
             with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_STALE_ROOTS": tmp,
                                               "AGENT_CLEAN_PROC_LINKS": "1"}):
                 m = load_agent_clean()
             scan = m.Scan()
-            m.scan_host(scan)
+            with mock.patch.object(m, "proc_numbers", return_value=None):
+                m.scan_host(scan)
             scan.finish()
             self.assertEqual(scan.problems, [])
             for held in (dead / "open", dead / "sub"):

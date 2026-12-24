@@ -80,9 +80,8 @@ changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
   chrooted process's paths are taken from under its root, and one outside it is held by its inode
   (a later range of a mapped file, which has no link of its own, adds nothing). A process in another
   root or pid namespace (every box's, Chrome's sandbox) is read as any other, its arguments and
-  environment walked from its threads' roots and working directories; a name of it that cannot be
-  placed on the host (a `/proc/self` of its own pid namespace, as `/dev/stderr` leads to) holds
-  nothing more and does not stop the read.
+  environment walked from its threads' roots and working directories; other names that cannot be
+  placed on the host hold nothing more and do not stop the read.
   An overlay's lower, upper, work and data directories are held as its options name them and at
   their host paths. A box that has a parent of the path
   bound (every box has all of `~/src`) does not hold the path by that alone;
@@ -107,7 +106,15 @@ The cleaner keeps mounts it verified in the earlier view even if the retry succe
 namespace handle can keep those mounts alive after the thread leaves the view. If the cleaner
 cannot tell what an earlier view reaches, the scan is incomplete even after a successful retry.
 
-A path a process names is looked up through its own root. Every `openat2` lookup the kernel answers with
+A path a process names is looked up through its own root, except for its file descriptor names:
+`/dev/fd/<n>`, `/proc/self/fd/<n>`, `/proc/thread-self/fd/<n>`, and `/dev/stdin`, `/dev/stdout`, or
+`/dev/stderr`. The scan ignores a `#` suffix such as `#asset` and holds the object through the
+process's file descriptor table (`test_named_fd_in_argv_keeps_a_staged_directory`,
+`test_named_fd_in_environment_keeps_a_staged_directory`). A closed descriptor holds nothing
+(`test_named_fd_that_is_closed_holds_nothing`); an unreadable live descriptor follows the same
+rules as any other open file (`test_named_fd_that_is_unreadable_makes_the_scan_incomplete`).
+
+Every `openat2` lookup the kernel answers with
 `EAGAIN` (a rename or mount raced a `..` on the way, as in an npm bin's relative link or a Bazel
 linux-sandbox, which mounts for each action) is tried again at once, up to 200 tries, then every
 10 ms, until 2 s have passed since its first `EAGAIN` (`OPENAT2_EAGAIN_SECONDS`). Time waiting for
