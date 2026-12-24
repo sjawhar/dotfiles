@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # brief-parts.sh PURPOSE prints the role prompt parts of one sdd worker brief, joined with blank
 # lines, for PURPOSE implement, acceptance, review or research. It reads Legion's main once
-# (`git ls-remote`) and takes every part from that one commit, so a merge on main between two
-# fetches cannot mix two layouts in one brief.
+# (`git ls-remote`) and takes each of Legion's parts from that one commit, so a merge on main
+# between two fetches cannot mix two layouts in one brief.
 #
 # Legion keeps its role prompts in packages/daemon/internal/prompts/roles/ in one of two layouts:
 # - core/: core/common.md and core/<role>.md hold no daemon mechanics.
 # - whole role files: common.md and the text of <role>.md above "## Working with Legion".
-# The script appends Legion's interactive mechanics in both layouts: prompts/interactive.md, or
-# roles/mechanics/interactive.md in commits from before that file moved out of roles/.
+# After Legion's parts the script appends the interactive mechanics that this skill keeps in
+# assets/interactive.md, in both layouts.
 # The split layout's common file is probed directly. Only HTTP 404 selects the older layout.
-# In either layout every part passes the marker filter Legion
+# Every part, the mechanics included, passes the marker filter Legion
 # applies to every part for a project at `review_on_github: approve`: a line marked `approve` is
 # kept without its marker, a line marked `comment` is left out.
 #
@@ -20,13 +20,14 @@
 # as common.md.
 #
 # Each failure stops with `role prompt unavailable: <why>` and exit 1, and prints no part: a
-# failed fetch, an empty or blank body, mechanics with no text for approve, a role file without exactly
-# one "## Working with Legion" heading and text above it, a review_on_github marker that names
-# neither approve nor comment, or a brief that still holds `<!--`.
+# failed fetch, an empty or blank body, a missing assets/interactive.md or one with no text for
+# approve, a role file without exactly one "## Working with Legion" heading and text above it, a
+# review_on_github marker that names neither approve nor comment, or a brief that still holds `<!--`.
 set -euo pipefail
 
 repo=cybermonklabs/legion
 roles=packages/daemon/internal/prompts/roles
+mechanics=$(dirname "${BASH_SOURCE[0]}")/../assets/interactive.md
 
 die() {
   echo "role prompt unavailable: $*" >&2
@@ -148,15 +149,8 @@ join() {
 
 # Finish every read and filter before printing any part of the brief.
 brief=$(join | for_approve)
-mechanics_url=https://raw.githubusercontent.com/$repo/$sha/${roles%/roles}/interactive.md
-if mechanics=$(fetch_part "$mechanics_url" layout-probe); then
-  :
-else
-  [ "$?" -eq 44 ] || exit 1
-  mechanics_url=$raw/mechanics/interactive.md
-  mechanics=$(fetch_part "$mechanics_url")
-fi
-mechanics=$(for_approve <<<"$mechanics")
-[[ $mechanics =~ [^[:space:]] ]] || die "$mechanics_url has no text for approve"
+[[ -f $mechanics && -r $mechanics ]] || die "$mechanics is missing or unreadable"
+mechanics_text=$(for_approve <"$mechanics")
+[[ $mechanics_text =~ [^[:space:]] ]] || die "$mechanics has no text for approve"
 echo "brief parts from $repo at $sha" >&2
-printf '%s\n\n%s\n' "$brief" "$mechanics"
+printf '%s\n\n%s\n' "$brief" "$mechanics_text"
