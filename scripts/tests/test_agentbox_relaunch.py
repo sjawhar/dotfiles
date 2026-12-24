@@ -508,19 +508,23 @@ def test_check_vacated_reads_a_chain_from_a_worker_started_before_executables_we
             pane.kill()
 
 
-def test_check_vacated_waits_out_a_legacy_launcher_whose_executable_cannot_be_read() -> None:
+def test_check_vacated_waits_out_a_legacy_launcher_whose_executable_cannot_be_read(tmp_path: Path) -> None:
     # A pid:start entry carries no executable, so none is read: a launcher that is not dumpable
     # (its /proc/PID/exe closed to its own user) is waited out as before #833, not refused.
     gone = subprocess.Popen(["true"])
     _ = gone.wait()
     hidden = "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); time.sleep(1.5)"
-    sleep_exe = Path(shutil.which("sleep") or "/usr/bin/sleep").resolve().stat()
+    fifo = tmp_path / "pane-fifo"
+    os.mkfifo(fifo)
 
     def start(pid: int) -> str:
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
 
-    with subprocess.Popen(["bash", "-c", f"/usr/bin/python3 -c {shlex.quote(hidden)}; exec sleep 30"]) as pane:
+    # The pane's shell then waits in a builtin, with no child, as itself.
+    shell = f'/usr/bin/python3 -c {shlex.quote(hidden)}; read -r -t 30 _ <>"$1"'
+    with subprocess.Popen(["bash", "-c", shell, "pane", str(fifo)]) as pane:
         try:
+            pane_exe = Path(f"/proc/{pane.pid}/exe").stat()
             children = Path(f"/proc/{pane.pid}/task/{pane.pid}/children")
             eventually(lambda: children.read_text().strip() != "")
             launcher = int(children.read_text().split()[0])
@@ -535,7 +539,7 @@ def test_check_vacated_waits_out_a_legacy_launcher_whose_executable_cannot_be_re
             eventually(hidden_exe)
             chain = f"{gone.pid}:1,{launcher}:{start(launcher)},{pane.pid}:{start(pane.pid)}"
             checked = subprocess.run(["/usr/bin/python3", str(DOTFILES / "scripts/agentbox-relaunch.py"),
-                                      "--check-vacated", f"{sleep_exe.st_dev}:{sleep_exe.st_ino},{chain}"],
+                                      "--check-vacated", f"{pane_exe.st_dev}:{pane_exe.st_ino},{chain}"],
                                      capture_output=True, text=True, timeout=60, check=False)
             assert checked.returncode == 0, checked.stderr
         finally:
