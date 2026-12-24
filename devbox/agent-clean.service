@@ -1,5 +1,5 @@
 [Unit]
-Description=Remove anonymous Docker volumes no container uses, old session-tmp folders, old mktemp folders on /mnt/scratch and stale temporary files that no process holds (devbox/box-cleanup.md)
+Description=Remove unused anonymous Docker volumes, old session and temporary files, and orphaned Bazel output bases (devbox/box-cleanup.md)
 # A system unit: the steps read what every process holds, and each Docker volume's files, as root
 # (devbox/agent-clean). Copied, not linked, by installers/agent-clean-timer.sh to
 # /etc/systemd/system, with the script at /usr/local/sbin/agent-clean, so root runs a root-owned
@@ -24,7 +24,7 @@ Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=AGENT_CLEAN_LOG=/var/lib/agent-clean/log.jsonl AGENT_CLEAN_NOTIFY=1
 # docker-volumes first: a later step that pauses out on memory pressure, or runs out of its time
 # budget, would otherwise keep it from running at all.
-ExecStart=/usr/local/sbin/agent-clean docker-volumes session-tmp scratch-mktemp stale-tmp --apply
+ExecStart=/usr/local/sbin/agent-clean docker-volumes session-tmp scratch-mktemp stale-tmp bazel-orphans --apply
 # A run walks every folder and every temporary file, and fetches the remotes of each checkout that
 # looks unpushed; 5 h stays inside the timer's 6. The script stops itself at its 4 h budget
 # (AGENT_CLEAN_BUDGET_SECONDS), leaves the rest for the next run and exits 0: no walk, read of /proc,

@@ -2,7 +2,7 @@
 
 An agent cleans this box by hand, with `devbox/agent-clean`. This file says what it removes, what it
 keeps, and how to run it, biggest first. Two timers run on their own: `agent-clean.timer`, which
-runs four of its steps as root every 6 hours, and the daily temporary-file sweeps, both at the end
+runs five of its steps as root every 6 hours, and the daily temporary-file sweeps, both at the end
 of this file. Nothing else cleans the disks.
 
 ## How to run it
@@ -206,7 +206,7 @@ The kernel does not let this user inspect some processes: another user's outside
 one of this user's that holds capabilities this user lacks or is not dumpable. Of those, only the
 paths in their arguments are read and held. The run names each such process of this user, so you
 can stop it or leave what it may hold. Run as root, `agent-clean` reads every process whole.
-For an unreadable kernel-held path, `bazel` can pass over the error if the object's mount ID
+For an unreadable kernel-held path, `bazel` and `bazel-orphans` can pass over the error if the object's mount ID
 appears in that thread's `/proc/<tid>/mountinfo` on a filesystem outside the Bazel roots. If
 looking up an argument or environment path through the thread's root gets a permission error,
 any root scan can pass it over after walking the whole path from that root, following symlinks,
@@ -222,6 +222,7 @@ the scan incomplete. Failures reading whole processes or file descriptor tables 
 | --- | --- | --- |
 | `go-caches` | each Go build cache, whole: a directory holding `trim.txt` and Go's `README`, at most four levels below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache`. That covers Go's default `~/.cache/go-build`, each worktree's own and each agent box's. **Never the shared `GOCACHE`**, `gocache` at the top of one of these roots (`/mnt/scratch/<user>/gocache`, or `/mnt/nvme/<user>/gocache` on a machine without the scratch disk), which `.bashrc`, `scripts/agent-session` and `installers/go-env.sh` give every session: at its size (about 1.5 TB) a delete runs for minutes, and every build that starts meanwhile fails (on 2026-12-17 one ran 33 minutes and failed 268 builds, dispatch://INFRA-3905) | no `go`, `compile`, `link`, `asm`, `cgo` or `vet` process runs on the box, for any user (read again before each cache), and nothing holds the cache |
 | `bazel` | each Bazel output base under `~/.cache/bazel/_bazel_<user>`; the repository cache (`cache`) and the unpacked releases (`install`) there | its server is not running: its `server/server.pid.txt` is absent or names a process that is gone, and a pid file it cannot read keeps it. For `cache` and `install`, no Bazel server (`A-server.jar`) runs at all. Write access is given back first, since Bazel makes parts read-only |
+| `bazel-orphans` | Bazel output bases only; never `cache` or `install` | the `bazel` guards pass and the absolute workspace path in `DO_NOT_BUILD_HERE` is confirmed missing. An absent, empty or unreadable marker, or a workspace lookup that fails for any reason other than a missing path or non-directory path component, keeps the base (`test_bazel_orphans_keeps_a_base_with_a_missing_or_empty_marker`, `test_bazel_orphans_keeps_a_base_when_workspace_lookup_is_denied`) |
 | `buck2` | each `buck-out` directory, at most four levels below `~/src`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt` | nothing holds it: a running daemon keeps files in it open |
 | `worktrees` | each linked git worktree directly under `~/src/<repo>/.worktrees`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt`, whole, with `rm -rf --one-file-system`, then its record in its repository (the record's own directory, `<git dir>/worktrees/<name>`, removed as the repository's owner, never the path it names), so its branch can be checked out again; never `git worktree prune`, which passes over a locked record, and every worktree an agent session adds is locked (`shims/git`, AGENTC-431). Remove your own worktree with `agent-workspace rm <path>` or `git worktree remove <path>`, never `rm -rf`, which leaves its locked record for good (on 2026-12-19 two clones held 1,122 such records), and make a temporary worktree under `$TMPDIR`, not `/tmp` | nothing holds it, whatever it holds: a change, an untracked or ignored file and a commit on no branch go with it |
 | `session-tmp` | as root: each top-level directory of `/mnt/{scratch,nvme}/<user>/session-tmp`, whole, with the record of each linked git worktree in it, as for `worktrees`; anything else there (a file, a symlink) is left and counted | it is dead, below |
@@ -262,6 +263,13 @@ of its server PID file within the directory. Recovery uses that record even if t
 change. For an older name without that record, recovery checks only the directory's own
 `server/server.pid.txt`, if present. An unreadable or invalid PID file keeps the directory
 quarantined without blocking recovery of other directories.
+`bazel-orphans` checks the workspace after changing permissions, then marks the base immediately
+before `rm`. Recovery can put an unmarked base back, or finish a marked removal even if `rm`
+already deleted the workspace marker. Before discarding an unmarked duplicate, recovery still
+requires proof that the workspace is gone
+(`test_bazel_orphans_restores_a_base_interrupted_during_chmod`,
+`test_bazel_orphans_recovery_finishes_a_partial_removal_without_its_marker`,
+`test_bazel_orphans_recovery_keeps_a_duplicate_when_its_workspace_returns`).
 
 If a restore finds the original name taken, the cleaner removes the staged copy only when a
 distinct live entry exists at the original path, the staged name records which step staged it,
@@ -309,7 +317,7 @@ A `--disk_cache` directory a repository's `.bazelrc` names, or an output base it
 `--output_user_root` or `--output_base`, is outside the roots above: point `AGENT_CLEAN_BAZEL_ROOTS`
 at it. Each step's roots can be set the same way (`devbox/agent-clean`'s header names the settings).
 
-Use `--bazel-workers=N` with `--apply bazel` to set how many separate Bazel directories can be
+Use `--bazel-workers=N` with `--apply bazel` or `--apply bazel-orphans` to set how many separate Bazel directories can be
 removed at the same time (1–16, default 1). Bazel removal workers run at nice 19 and I/O scheduling
 class idle; if either priority cannot be set, the run logs it once and continues. Use
 `--bazel-batch=N` to set how many directories are staged before each batch's first process scan
@@ -323,10 +331,16 @@ If the cleaner cannot track a worker, it stops without running later cleanup ste
 When using these options, the cleaner reports how many directories it staged or resumed and removed
 in each batch. Neither option changes the dry run.
 
+`bazel-orphans` bounds each workspace check to two seconds
+(`test_bazel_orphans_keeps_a_base_when_the_workspace_probe_stalls`) and checks again just before
+removal (`test_bazel_orphans_rechecks_the_workspace_after_chmod`). The full `bazel` step stays by hand:
+it can discard reusable outputs of workspaces that still exist, and it can remove the shared Bazel caches.
+`all` uses the full `bazel` step rather than running both.
+
 ## Every 6 hours, as root (`agent-clean.timer`)
 
 `agent-clean.timer`, a system timer, runs `agent-clean docker-volumes session-tmp scratch-mktemp
-stale-tmp --apply` as root at 00:00, 06:00, 12:00 and 18:00 in the box's time zone, plus up to 10
+stale-tmp bazel-orphans --apply` as root at 00:00, 06:00, 12:00 and 18:00 in the box's time zone, plus up to 10
 minutes, and catches up a run missed while the box was down. Each run may take 5 hours
 (`TimeoutStartSec`), and stops itself at 4 (`AGENT_CLEAN_BUDGET_SECONDS=14400`, set in the unit): past
 its budget it starts nothing new (no step, folder, volume, file, walk, read of `/proc`, `chmod`, `rm`
@@ -400,7 +414,7 @@ settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes,
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...) and first failure (`error`, or `null` if
-there was none). For `bazel`, `passed_over` lists the unreadable paths the scan proved were on
+there was none). For `bazel` and `bazel-orphans`, `passed_over` lists the unreadable paths the scan proved were on
 other filesystems; the run prints them too. The line also records which directories `stale-tmp`
 did not enter and why, the free and total bytes of `/mnt/scratch` and `/mnt/nvme` before and after,
 what came of the run's notice (`told`), and whether the run reached its time budget (`budget_reached`).
