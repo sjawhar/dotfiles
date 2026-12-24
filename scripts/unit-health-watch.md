@@ -194,9 +194,11 @@ All of one run's news is one message of at most 600 characters:
   <timer> EXPECTED TIMER MISSING - <timer> (owner <who>) is in <list> but this user
   manager has no such timer (not-found); nothing starts its service, and nothing will say so.
   Full report: <path>`;
-- or, when the run only clears, one line: `UNIT HEALTH CLEARED on <host>: <name> <CONDITION>
-  cleared after <time>; ...`;
 - and last, always, `Full report: <path>`.
+
+A run that only clears posts nothing: fleet-alert cannot reply in the thread of the alert it
+clears, and a clear posted alone in #fleet-alerts reads as a new alert there. Its
+`-clear.txt` report below keeps it.
 
 The report, `reports/<UTC YYYYmmddTHHMMSSZ>-open.txt` or `-clear.txt` beside the state file
 (kept 7 days, pruned by each run), holds what the message used to: for each new condition the
@@ -251,7 +253,7 @@ it needs, so the next pass says it: <message>`.
 A notice that was not tried waits for a later pass: a gone session is not recorded as said, and a
 run's message is kept in the state file with its key (`pending_alerts`), since its news is already
 recorded, and the next pass tries it before its own message, oldest first, inside its own 150 s.
-A clear is a run's message like any other.
+A run that only clears has no message, so nothing waits for it.
 
 The log says what came of each notice that was tried: `told #fleet-alerts: <message>`, or `COULD
 NOT POST to #fleet-alerts: fleet-alert exited <n>: <its last line>: <message>`, and fleet-alert
