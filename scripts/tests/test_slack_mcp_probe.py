@@ -112,6 +112,10 @@ printf 'Bearer stub-broker'
                         if scenario == "wrapped_error":
                             # An error object that quotes the expected ID is not a profile (Sol's review).
                             text = json.dumps({"error": "profile unavailable", "result": f"Profile lookup failed\n{text}"})
+                        elif scenario == "wrapped_twice":
+                            # Two "result" members, a wrong ID first: json.loads alone would keep the last (Sol's review).
+                            wrong, right = json.dumps(text.replace(user, "U0DIFFERENT")), json.dumps(text)
+                            text = f'{{"result": {wrong}, "result": {right}}}'
                         elif scenario.startswith("wrapped"):
                             # Slack MCP's text block since 2026-12-24 20:12Z: the profile as a JSON object's result.
                             text = json.dumps({"result": text})
@@ -275,7 +279,8 @@ def test_probe_does_not_call_slack_when_header_fails(slack: Slack) -> None:
 
 @pytest.mark.parametrize(("scenario", "error", "call_count"), [
     ("mismatch", "profile_user_mismatch", 4), ("wrapped_mismatch", "profile_user_mismatch", 4),
-    ("wrapped_error", "profile_user_mismatch", 4), ("auth_error", "invalid_auth", 4),
+    ("wrapped_error", "profile_user_mismatch", 4), ("wrapped_twice", "profile_user_mismatch", 4),
+    ("auth_error", "invalid_auth", 4),
     ("wrong_user", "unexpected_user_id", 4), ("wrong_team", "unexpected_team_id", 4),
     ("tool_error", "profile_error", 3), ("notification_error", "http_400", 2),
 ])

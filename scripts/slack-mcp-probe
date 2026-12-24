@@ -137,9 +137,15 @@ def profile_text(text: str) -> str:
     """The profile text of a tool result's text block. Since 2026-12-24 20:12Z Slack MCP wraps it as a
     JSON object, {"result": "User ID: …"}; before, the block was the profile text itself. Only an
     object whose one key is "result" is that wrapper: one that also carries "error" or any other key
-    is not a profile, so its text is matched as it stands, which holds no "User ID:" line."""
+    is not a profile, so its text is matched as it stands, which holds no "User ID:" line. JSON with a
+    member named twice (two "result"s) is not read as a wrapper either: json.loads would keep the last."""
+    def no_repeats(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        if len({name for name, _ in pairs}) != len(pairs):
+            raise ValueError("a member named twice")
+        return dict(pairs)
+
     try:
-        value = cast(object, json.loads(text))
+        value = cast(object, json.loads(text, object_pairs_hook=no_repeats))
     except ValueError:
         return text
     if isinstance(value, dict):
