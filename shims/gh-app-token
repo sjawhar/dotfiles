@@ -684,10 +684,13 @@ def resolve_secret(name: str) -> str:
 
 def secretsd_config() -> Path:
     """The config `secrets` reads, in its own order (and shims/secrets'): SECRETSD_CONFIG, else
-    $XDG_CONFIG_HOME/secretsd/config.toml, else ~/.config/secretsd/config.toml."""
+    $XDG_CONFIG_HOME/secretsd/config.toml, else ~/.config/secretsd/config.toml. A relative path is
+    taken from OWN_CHECKOUT, the directory resolve_secret runs `secrets` in."""
     if os.environ.get("SECRETSD_CONFIG"):
-        return Path(os.environ["SECRETSD_CONFIG"])
-    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "secretsd" / "config.toml"
+        config = Path(os.environ["SECRETSD_CONFIG"])
+    else:
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "secretsd" / "config.toml"
+    return OWN_CHECKOUT / config
 
 
 def fallback_token(profile: str, owner: str) -> str:
@@ -844,16 +847,13 @@ def run_client(secret_name: str, owner: str, narrowing: list[str] | None = None,
         raise AppTokenError("sh is not available to run the agent-secrets client") from error
     except (OSError, UnicodeDecodeError) as error:
         raise AppTokenError("failed to run the agent-secrets client") from error
-    if result.returncode == 75:
-        raise AppTokenError(
-            f"broker request for {secret_name} is pending; run agent-secrets-login before retrying"
-        )
-    if result.returncode == 77:
-        raise AppTokenError(
-            f"broker request for {secret_name} was denied; run agent-secrets-login before retrying"
-        )
     if result.returncode:
         cause = broker_failure_cause(result.stderr)
+        state = {75: "is pending", 77: "was denied"}.get(result.returncode)
+        if state:
+            raise AppTokenError(
+                f"broker request for {secret_name} {state} ({cause}); run agent-secrets-login before retrying{failure_note}"
+            )
         raise AppTokenError(f"broker request for {secret_name} failed (exit {result.returncode}): {cause}{failure_note}")
     return result.stdout
 
