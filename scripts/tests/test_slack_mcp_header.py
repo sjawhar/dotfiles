@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import fcntl
 import json
 import os
 import stat
@@ -47,6 +49,14 @@ if args[0] == "status":
     sys.exit(1 if state == "read_failed" else 0)
 elif args[0] == "request":
     state = os.environ["REQUEST_STATE"]
+    if state == "unknown":
+        import time
+        time.sleep(float(os.environ["STUB_SLEEP"]))
+        print("agent-secrets request: no agent secret has this name (UNKNOWN_SECRET) (answer a1)", file=sys.stderr)
+        sys.exit(1)
+    if state == "transport":
+        print("agent-secrets request: POST https://broker/v1/requests: connection refused", file=sys.stderr)
+        sys.exit(1)
     if checks_session:
         if not claim.exists():
             claim.write_text(session, encoding="utf-8")
@@ -69,13 +79,15 @@ else:
         return self.root / f"slack-mcp-{os.getuid()}-{session}"
 
     def run(self, *args: str, request: str = "granted", status: str = "pending",
-            current: str = SESSION_ID, request_id: str = "", check_session: bool = False) -> subprocess.CompletedProcess[str]:
+            current: str = SESSION_ID, request_id: str = "", check_session: bool = False,
+            delay: float = 0) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["sh", str(SCRIPT), *args], capture_output=True, text=True, timeout=5,
+            ["sh", str(SCRIPT), *args], capture_output=True, text=True, timeout=15,
             env={"HOME": str(self.root), "XDG_RUNTIME_DIR": str(self.root),
                  "DOTFILES_DIR": str(DOTFILES), "PATH": f"{self.root}:{os.defpath}",
                  "STUB_LOG": str(self.root / "calls"), "REQUEST_STATE": request, "STATUS_STATE": status,
-                 "OMP_SESSION_ID": current, "REQUEST_ID": request_id, "CHECK_SESSION": str(int(check_session))},
+                 "OMP_SESSION_ID": current, "REQUEST_ID": request_id, "CHECK_SESSION": str(int(check_session)),
+                 "STUB_SLEEP": str(delay)},
         )
 
     def calls(self) -> list[list[str]]:
@@ -223,3 +235,68 @@ def test_state_dir_is_private(tmp_path: Path) -> None:
     broker = Broker(tmp_path)
     assert broker.run("--request").returncode == 0
     assert stat.S_IMODE(broker.state.stat().st_mode) == 0o700
+
+
+def test_unknown_secret_is_asked_once_an_hour(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    for _ in range(3):
+        result = broker.run(request="unknown")
+        assert (result.returncode, result.stdout) == (1, "")
+    assert broker.calls() == [REQUEST]
+    assert broker.run("--request", request="unknown").returncode == 1
+    assert broker.calls() == [REQUEST]
+    marked = (broker.state / "unknown").stat().st_mtime
+    os.utime(broker.state / "unknown", (marked - 3540, marked - 3540))
+    assert broker.run().returncode == 1
+    assert broker.calls() == [REQUEST]
+    os.utime(broker.state / "unknown", (marked - 3601, marked - 3601))
+    result = broker.run()
+    assert (result.returncode, result.stdout) == (0, "Bearer stub-token")
+    assert broker.calls() == [REQUEST, REQUEST, RELEASE]
+    assert not (broker.state / "unknown").exists()
+    assert [p.name for p in broker.state.iterdir() if p.name.startswith("request.err")] == []
+
+
+def test_denial_after_an_unknown_refusal_clears_the_mark(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    assert broker.run(request="unknown").returncode == 1
+    marked = (broker.state / "unknown").stat().st_mtime - 3601
+    os.utime(broker.state / "unknown", (marked, marked))
+    assert broker.run(request="denied").returncode == 77
+    assert not (broker.state / "unknown").exists()
+
+
+def test_overlapping_calls_of_one_session_ask_once(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        runs = [pool.submit(broker.run, request="unknown", delay=1.0) for _ in range(2)]
+        results = [run.result() for run in runs]
+    assert [r.returncode for r in results] == [1, 1]
+    assert broker.calls() == [REQUEST]
+    assert (broker.state / "unknown").exists()
+
+
+def test_a_failure_without_an_answer_keeps_the_mark(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    assert broker.run(request="unknown").returncode == 1
+    marked = (broker.state / "unknown").stat().st_mtime - 3601
+    os.utime(broker.state / "unknown", (marked, marked))
+    assert broker.run(request="transport").returncode == 1
+    assert (broker.state / "unknown").exists()
+
+
+def test_a_lock_left_by_a_dead_call_does_not_block_the_session(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    broker.state.mkdir(parents=True)
+    (broker.state / "lock").write_text("")
+    result = broker.run()
+    assert (result.returncode, result.stdout) == (0, "Bearer stub-token")
+
+
+def test_a_held_lock_makes_the_call_give_up_without_asking(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    broker.state.mkdir(parents=True)
+    with (broker.state / "lock").open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert broker.run(request="unknown").returncode == 1
+    assert not (broker.root / "calls").exists()
