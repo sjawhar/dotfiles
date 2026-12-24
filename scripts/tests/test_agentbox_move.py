@@ -2150,6 +2150,43 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("theorem-session launch --move", run.stdout + run.stderr)
         self.assertNotIn("hung up after", run.stdout)
 
+    def hangs_up_nothing_without_a_named_pid(self, psql: str | None) -> None:
+        """The relauncher signals the session's omp. It kept the job's recorded pid whenever the
+        census named no pid, if that pid's process was an omp, so a pid nobody had tied to the
+        session reached the hang-up. Here the omp writes no transcript the census can see, and
+        PSQL, when given, is the session database's answer."""
+        self.moving_session()
+        self.set_pids(999999901)
+        self.set_panes({999999900: ("%81", "agents:4.1")})
+        self.target()
+        self.assertEqual(self.move_to().returncode, 0)
+        [job] = self.jobs()
+        for name in ("fd", "fdinfo"):
+            for entry in (self.proc / "999999901" / name).iterdir():
+                entry.unlink()
+        env: dict[str, str] = {}
+        if psql is not None:
+            dsn = self.root / "dsn"
+            _ = dsn.write_text("postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable\n", encoding="utf-8")
+            write_stub(self.stubs, "psql", psql)
+            env["OMP_SESSION_SQL_DSN_FILE"] = str(dsn)
+        run = self.run_bash(f'move_to_hold() {{ :; }}\nmove_to_run "{job}"', env)
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn(f"omp-session-live names no omp here by its pid that runs {self.TO} (the job named pid"
+                      " 999999901); nothing was hung up", run.stdout)
+        self.assertNotIn("hung up after", run.stdout)
+
+    def test_a_move_hangs_up_no_omp_the_census_does_not_see(self) -> None:
+        self.hangs_up_nothing_without_a_named_pid(None)
+
+    def test_a_move_hangs_up_no_omp_for_a_lease_it_cannot_tie_to_a_process(self) -> None:
+        self.hangs_up_nothing_without_a_named_pid(
+            'q="$(cat)"\n[[ "$q" == *omp_session_leases* ]] || exit 0\n'
+            + f'printf "L\\t%s\\tagent-session-x\\t1\\t1798100000000\\t1798100000000\\nE\\n" "{self.TO}"')
+
+    def test_a_move_hangs_up_no_omp_on_a_census_that_gave_no_answer(self) -> None:
+        self.hangs_up_nothing_without_a_named_pid('cat >/dev/null\necho "psql: error: connection refused" >&2\nexit 2')
+
     def test_a_session_moves_to_another_machine_and_resumes_there_by_its_transcript_path(self) -> None:
         transcript = self.moving_session()
         self.set_pids(999999901)
