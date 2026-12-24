@@ -1246,24 +1246,52 @@ class AgentClean(BoundedTestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(all(base.is_dir() for base in shared), r.stdout)
 
+    @contextlib.contextmanager
+    def after_directory_chmod(self, hook: str) -> Iterator[None]:
+        # A worker also loads this copy, so the hook runs after the real permission walk in both modes.
+        source = SCRIPT.read_text(encoding="utf-8")
+        start = source.index('WRITABLE_DIRECTORIES = """')
+        end = source.index('\n"""', start)
+        script = self.root / "agent-clean-with-chmod-hook"
+        _ = script.write_text(source[:end] + "\n" + hook + source[end:], encoding="utf-8")
+        with mock.patch.object(sys.modules[__name__], "SCRIPT", script):
+            yield
+
     def test_bazel_orphans_rechecks_the_workspace_after_chmod(self) -> None:
         for workers in (1, 2):
             with self.subTest(workers=workers):
                 base = self.bazel_base(f"returns-{workers}", None)
                 workspace = self.root / f"workspace-{workers}"
                 _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(workspace))
-                chmod = self.root / "bin" / "chmod"
-                _ = chmod.write_text(f"""#!/usr/bin/python3
-import os, pathlib, sys
-pathlib.Path({str(workspace)!r}).mkdir()
-os.execv("/usr/bin/chmod", ["/usr/bin/chmod", *sys.argv[1:]])
-""", encoding="utf-8")
-                chmod.chmod(0o755)
-                r = self.clean_fixture("--apply", "bazel-orphans", f"--bazel-workers={workers}")
+                with self.after_directory_chmod(f"os.mkdir({str(workspace)!r})"):
+                    r = self.clean_fixture("--apply", "bazel-orphans", f"--bazel-workers={workers}")
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertTrue(workspace.is_dir(), r.stdout)
                 self.assertTrue(base.is_dir(), r.stdout)
                 self.assertIn(f"keep {base}: its workspace still exists", r.stdout)
+
+    def test_bazel_orphans_discards_a_duplicate_after_a_workspace_refusal(self) -> None:
+        for workers in (1, 2):
+            with self.subTest(workers=workers):
+                base = self.bazel_base(f"duplicate-{workers}", None)
+                workspace = self.root / f"workspace-{workers}"
+                _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(workspace))
+                hook = f"""
+from pathlib import Path
+os.mkdir({str(workspace)!r})
+os.mkdir({str(base)!r})
+(Path({str(base)!r}) / "new").write_text("replacement")
+"""
+                log = self.root / f"run-{workers}.jsonl"
+                with self.after_directory_chmod(hook):
+                    r = self.clean_fixture("--apply", "bazel-orphans", f"--bazel-workers={workers}", AGENT_CLEAN_LOG=str(log))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([(p.name, p.read_text()) for p in base.iterdir()], [("new", "replacement")])
+                remaining = subprocess.check_output(["sudo", "-n", "ls", "-A", "--", str(self.root / ".staging")],
+                                                    text=True, timeout=CAPABILITY_TIMEOUT)
+                self.assertEqual(remaining, "", r.stdout)
+                [step] = json.loads(log.read_text())["steps"]
+                self.assertEqual((step["removed"], step.get("kept", {})), (1, {}), r.stdout)
 
     def test_bazel_overlaps_only_the_configured_number_of_guarded_removals(self) -> None:
         idle = [self.bazel_base(f"idle-{i}", None) for i in range(5)]
@@ -1335,16 +1363,13 @@ os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
 
     def test_bazel_worker_checks_server_again_after_chmod_before_rm(self) -> None:
         base = self.bazel_base("idle", None)
-        chmod = self.root / "bin" / "chmod"
-        _ = chmod.write_text(f"""#!/usr/bin/python3
-import os, pathlib, sys
-staged = pathlib.Path(sys.argv[-1])
-(staged / "server" / "server.pid.txt").write_text({str(os.getpid())!r})
-os.execv("/usr/bin/chmod", ["/usr/bin/chmod", *sys.argv[1:]])
-""", encoding="utf-8")
-        chmod.chmod(0o755)
+        hook = f"""
+from pathlib import Path
+(Path(path) / "server" / "server.pid.txt").write_text({str(os.getpid())!r})
+"""
         proc = self.fake_proc(os.getpid(), files=(self.root / "pressure",))
-        r = self.clean_fixture("--apply", "bazel", "--bazel-workers=2", proc=proc)
+        with self.after_directory_chmod(hook):
+            r = self.clean_fixture("--apply", "bazel", "--bazel-workers=2", proc=proc)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue((base / "execroot" / "ro" / "f").is_file(), r.stdout)
         self.assertTrue((base / "server" / "server.pid.txt").is_file(), r.stdout)
@@ -3318,11 +3343,10 @@ class HostScan(unittest.TestCase):
                 raise PermissionError(13, "Permission denied", str(path))
             return real_readlink(path, *args, **kwargs)
 
-        scan = m.Scan()
         with mock.patch.object(m.os, "readlink", side_effect=readlink), mock.patch.object(m, "ROOT", True), \
                 mock.patch.object(m, "mountinfo", side_effect=lambda path, **kw: (
                     [] if path == f"/proc/{kid.pid}/mountinfo" else real_mountinfo(path, **kw))):
-            m.scan_host(scan)
+            scan = fixture_scan(m, kid.pid)
         self.assertEqual([p for p, _ in scan.scoped if str(kid.pid) in p], [])
         self.assertEqual(len([p for p in scan.problems if f"process {kid.pid} " in p]), 1, scan.problems)
 
@@ -3361,10 +3385,8 @@ class HostScan(unittest.TestCase):
                     return d  # the leader was alive when its state was read
                 return real_live_dir(pid_dir)
 
-            scan = m.Scan()
             with mock.patch.object(m, "live_dir", side_effect=stale_then_real):
-                m.scan_host(scan)
-            scan.finish()
+                scan = fixture_scan(m, kid.pid)
             self.assertTrue(calls)
             self.assertIsNotNone(scan.user_of(str(held)), scan.problems)
 
@@ -4512,9 +4534,7 @@ class HostScan(unittest.TestCase):
             self.assertTrue(any(os.stat(link).st_ino == deep.st_ino for link in links))
             with self.assertRaises(OSError):
                 _ = [os.readlink(link) for link in links]  # one of them is longer than the kernel gives
-            scan = m.Scan()
-            m.scan_host(scan)
-            scan.finish()
+            scan = fixture_scan(m, p.pid)
             self.assertEqual([q for q in scan.problems if str(p.pid) in q], [])
             self.assertIn((deep.st_dev, deep.st_ino), scan.inodes)
 
@@ -5474,11 +5494,9 @@ class HostScan(unittest.TestCase):
                     return [m.Mount("11", "10", "/workspace", dev, within, [])]
                 return real_mountinfo(path, **kwargs)
 
-            scan = m.Scan()
             with mock.patch.object(m.os, "readlink", side_effect=readlink), mock.patch.object(m, "mountinfo", side_effect=mounts), \
                     mock.patch.object(m, "ROOT", True):
-                m.scan_host(scan)
-            scan.finish()
+                scan = fixture_scan(m, kid.pid)
             # Unrelated paths and mapped addresses can contain these digits too.
             mentions_child = re.compile(rf"\bprocess {kid.pid}\b|/proc/{kid.pid}/")
             ours = [(problem, reach) for problem, reach in scan.scoped if mentions_child.search(problem)]
@@ -7173,7 +7191,7 @@ class InProcess(unittest.TestCase):
         self.assertEqual(self.staged(), [])
         self.assertIn("session-tmp: stopped by Terminated: SIGTERM from a test", said)
 
-    def test_an_interrupted_guard_alerts_before_a_failed_move_back(self) -> None:
+    def test_an_interrupted_guard_alerts_but_a_restore_collision_does_not(self) -> None:
         root, (x,) = self.session_folders("x")
 
         def read(step: Any, **kwargs: Any) -> Any:
@@ -7193,10 +7211,10 @@ class InProcess(unittest.TestCase):
         self.assertTrue((x / "precious").exists())
         [staged] = self.staged()
         self.assertTrue((staged / "sub" / "f").exists())
-        self.assertIn("File exists", out.getvalue())
-        self.assertIn("session-tmp (Terminated: SIGTERM from a test; 2 failures)", post.call_args.args[1])
+        self.assertIn(f"keep {x} staged at {staged}", out.getvalue())
+        self.assertIn("session-tmp (Terminated: SIGTERM from a test; 1 failure)", post.call_args.args[1])
 
-    def test_a_pressure_stop_alerts_before_a_failed_move_back(self) -> None:
+    def test_a_pressure_stop_alerts_but_a_restore_collision_does_not(self) -> None:
         root, (x,) = self.session_folders("x")
         check = self.m.PACER.check
 
@@ -7217,8 +7235,8 @@ class InProcess(unittest.TestCase):
         self.assertTrue((x / "precious").exists())
         [staged] = self.staged()
         self.assertTrue((staged / "sub" / "f").exists())
-        self.assertIn("File exists", out.getvalue())
-        self.assertIn("session-tmp (paused out on memory pressure; 2 failures)", post.call_args.args[1])
+        self.assertIn(f"keep {x} staged at {staged}", out.getvalue())
+        self.assertIn("session-tmp (paused out on memory pressure; 1 failure)", post.call_args.args[1])
 
     def test_a_folder_whose_rm_began_is_finished_by_the_next_run_and_never_moved_back(self) -> None:
         # A SIGTERM during x's rm: x is part removed. Right before its rm a staged folder takes a name
@@ -7463,7 +7481,7 @@ class InProcess(unittest.TestCase):
             return real_stagings()
 
         def run(args: list[str], *rest: Any, **kwargs: Any) -> Any:
-            commands.append(args[0])
+            commands.append("chmod" if self.is_directory_chmod(args) else args[0])
             return real_run(args, *rest, **kwargs)
 
         code, said = self.run_main(["session-tmp", "--apply"], mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}),
@@ -7484,11 +7502,11 @@ class InProcess(unittest.TestCase):
         real_restore = self.m.restore
         calls: list[str] = []
 
-        def restore(q: str, name: str) -> Any:
+        def restore(q: str, name: str, on_collision: Any) -> Any:
             calls.append(name)
             if len(calls) == 1:
                 raise self.m.Terminated("SIGTERM from a test")  # the stop comes as it goes back
-            return real_restore(q, name)
+            return real_restore(q, name, on_collision)
 
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}), \
@@ -8000,6 +8018,9 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertTrue(payload.is_file(), said)
         self.assertEqual(self.staged(), [], said)
 
+    def is_directory_chmod(self, args: list[str]) -> bool:
+        return args[:4] == [sys.executable, "-I", "-c", self.m.WRITABLE_DIRECTORIES]
+
     def recover_after_slow_chmod(self) -> tuple[bool, str]:
         """Run staging recovery with a chmod that takes longer than the scan's guard window."""
         recovery = self.m.Step("staging recovery", True)
@@ -8011,7 +8032,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         def run(args: list[str], **kwargs: Any) -> Any:
             nonlocal now
             result = real_run(args, **kwargs)
-            if args[0] == "chmod":
+            if self.is_directory_chmod(args):
                 now += 2
             return result
 
@@ -8099,6 +8120,89 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         os.rename(item.q, marked)
         return marked
 
+    def test_bazel_orphans_collision_checks_the_staged_copy_not_the_replacement(self) -> None:
+        for staged_hold in ("none", "inode", "unreadable"):
+            with self.subTest(staged_hold=staged_hold):
+                root = self.root / f"bazel-{staged_hold}"
+                base = root / "output"
+                (base / "execroot").mkdir(parents=True)
+                (base / "execroot" / "old").touch()
+                workspace = self.root / f"workspace-{staged_hold}"
+                _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(workspace))
+                original_inode = base.stat().st_ino
+                replacement_inode = None
+                self.guard = self.m.Scan()
+                self.guard.finish()
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    nonlocal replacement_inode
+                    if not base.exists():
+                        [staged] = [q for q in self.staged() if self.m.quarantined_from(str(q)) == str(base)]
+                        self.assertEqual(staged.stat().st_ino, original_inode)
+                        workspace.mkdir()
+                        (base / "server").mkdir(parents=True)
+                        _ = (base / "server" / "server.pid.txt").write_text(str(os.getpid()))
+                        replacement_inode = base.stat().st_ino
+                        self.guard = self.m.Scan()
+                        self.guard.add(str(base / "server"), "the replacement's server")
+                        self.guard.finish()
+                        if staged_hold == "inode":
+                            old = (staged / "execroot" / "old").stat()
+                            self.guard.inodes[(old.st_dev, old.st_ino)] = "the old output's open file"
+                    if step.recovery_stagings and staged_hold != "none":
+                        if staged_hold == "unreadable":
+                            return None
+                        # A newer scan may no longer see an object held by inode in a batch read.
+                        return self.scoped_recovery_scan(step)
+                    return self.guard
+
+                step = self.m.Step("bazel-orphans", True)
+                with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}), \
+                        mock.patch.object(self.m, "live_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.m.step_bazel(step)
+                said = out.getvalue()
+                self.assertIsNotNone(replacement_inode, said)
+                self.assertEqual(base.stat().st_ino, replacement_inode, said)
+                self.assertEqual(sorted(p.name for p in base.iterdir()), ["server"], said)
+                self.assertEqual((base / "server" / "server.pid.txt").read_text(), str(os.getpid()), said)
+                self.assertTrue(step.ok, said)
+                if staged_hold == "none":
+                    self.assertEqual(self.staged(), [], said)
+                    self.assertEqual(step.removed, 1, said)
+                else:
+                    [staged] = [q for q in self.staged() if self.m.quarantined_from(str(q)) == str(base)]
+                    self.assertTrue((staged / "execroot" / "old").is_file(), said)
+                    self.assertEqual(step.removed, 0, said)
+                    self.assertIn(f"keep {base} staged at {staged}", said)
+                    reason = "the old output's open file" if staged_hold == "inode" else "the new process scan failed"
+                    self.assertIn(reason, said)
+
+    def test_bazel_orphans_recovery_checks_the_staged_copy_not_the_replacement(self) -> None:
+        for staged_held in (False, True):
+            with self.subTest(staged_held=staged_held):
+                base, staged = self.staged_bazel_duplicate(name=f"out-{staged_held}", step_name="bazel-orphans")
+                workspace = self.root / f"workspace-{staged_held}"
+                workspace.mkdir()
+                _ = (staged / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(workspace))
+                replacement = (base / "new").stat()
+                self.guard = self.m.Scan()
+                self.guard.add(str(base / "new"), "a hold on the replacement")
+                self.guard.finish()
+                if staged_held:
+                    old = (staged / "execroot" / "old").stat()
+                    self.guard.inodes[(old.st_dev, old.st_ino)] = "a hold on the staged output"
+                with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)}), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+                said = out.getvalue()
+                self.assertEqual(sorted(p.name for p in base.iterdir()), ["new"], said)
+                self.assertEqual((base / "new").stat().st_ino, replacement.st_ino, said)
+                self.assertEqual(staged.exists(), staged_held, said)
+                if staged_held:
+                    self.assertTrue((staged / "execroot" / "old").is_file(), said)
+                    self.assertIn(f"keep {base} staged at {staged}", said)
+                    self.assertIn("a hold on the staged output", said)
+
     def staged_bazel_duplicate(self, *, name: str = "out", legacy: bool = False, dangling: bool = False,
                                step_name: str = "bazel") -> tuple[Path, Path]:
         base = self.root / "bazel" / name
@@ -8167,6 +8271,31 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                 self.assertEqual(self.staged(), [], out.getvalue())
                 self.assertEqual(read.call_count, 1)
 
+    def test_bazel_recovery_keeps_a_layer_named_by_an_overlay_before_staging(self) -> None:
+        base, staged = self.staged_bazel_duplicate()
+        self.guard.backing.add(str(base / "execroot"))
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+        self.assertTrue((staged / "execroot" / "old").is_file(), out.getvalue())
+        self.assertTrue((base / "new").is_file(), out.getvalue())
+        self.assertIn("overlay", out.getvalue())
+
+    def test_bazel_recovery_keeps_a_tree_bound_outside_staging(self) -> None:
+        base, staged = self.staged_bazel_duplicate()
+        payload = staged / "execroot"
+        mounts = self.m.mountinfo("/proc/self/mountinfo")
+        host = max((m for m in mounts if payload.is_relative_to(m.point)), key=lambda m: len(m.point))
+        source = str(Path(host.root) / payload.relative_to(host.point))
+        bind = self.m.Mount("99999999", host.id, str(self.root / "elsewhere"), host.dev, source, [])
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)}), \
+                mock.patch.object(self.m, "mountinfo", return_value=[*mounts, bind]), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+        self.assertTrue((payload / "old").is_file(), out.getvalue())
+        self.assertTrue((base / "new").is_file(), out.getvalue())
+        self.assertIn(str(self.root / "elsewhere"), out.getvalue())
+
     def test_bazel_recovery_shared_scan_still_checks_a_server_that_opens_the_second_copy(self) -> None:
         first, staged_first = self.staged_bazel_duplicate(name="first")
         second, staged_second = self.staged_bazel_duplicate(name="second")
@@ -8179,7 +8308,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
             with (staged_second / "execroot" / "old").open("rb"):
                 (staged_second / "server").mkdir()
                 _ = (staged_second / "server" / "server.pid.txt").write_text(str(os.getpid()), encoding="utf-8")
-                self.assertFalse(self.m.recover_removal(step, str(staged_second), str(second), None, duplicate=True), out.getvalue())
+                self.assertTrue(self.m.recover_removal(step, str(staged_second), str(second), None, duplicate=True), out.getvalue())
         self.assertEqual(self.staged(), [staged_second], out.getvalue())
         self.assertTrue((staged_second / "execroot" / "old").is_file(), out.getvalue())
         self.assertIn(f"its server, pid {os.getpid()}, runs", out.getvalue())
@@ -8231,6 +8360,37 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertTrue(base.is_symlink(), said)
         self.assertIn("FAILED to rename", said)
 
+    def test_bazel_removal_does_not_chmod_files_linked_outside_the_staged_copy(self) -> None:
+        for recovery in (False, True):
+            with self.subTest(recovery=recovery):
+                if recovery:
+                    base, staged = self.staged_bazel_duplicate()
+                    (base / "new").unlink()
+                    old = staged / "execroot" / "old"
+                    surviving_file = base / "new"
+                else:
+                    base = self.root / "bazel" / "ordinary"
+                    (base / "execroot").mkdir(parents=True)
+                    old = base / "execroot" / "old"
+                    _ = old.write_bytes(b"shared data")
+                    surviving_file = self.root / "other-base-file"
+                old.chmod(0o444)
+                os.link(old, surviving_file)
+                old.parent.chmod(0o555)
+                original = surviving_file.stat()
+                with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)}), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    if recovery:
+                        self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+                    else:
+                        step = self.m.Step("bazel", True)
+                        self.m.step_bazel(step)
+                        self.assertTrue(step.ok, out.getvalue())
+                        self.assertFalse(base.exists(), out.getvalue())
+                self.assertEqual(self.staged(), [], out.getvalue())
+                remaining = surviving_file.stat()
+                self.assertEqual((remaining.st_ino, remaining.st_mode), (original.st_ino, original.st_mode), out.getvalue())
+
     def test_bazel_recovery_keeps_a_staged_duplicate_with_its_own_running_server(self) -> None:
         base, staged = self.staged_bazel_duplicate()
         (staged / "server").mkdir()
@@ -8238,16 +8398,6 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         said = self.recover({"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)})
         self.assertTrue(staged.is_dir(), said)
         self.assertIn(f"its server, pid {os.getpid()}, runs", said)
-
-    def test_bazel_orphans_recovery_keeps_a_duplicate_when_its_workspace_returns(self) -> None:
-        base, staged = self.staged_bazel_duplicate(step_name="bazel-orphans")
-        workspace = self.root / "workspace"
-        workspace.mkdir()
-        _ = (staged / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(workspace))
-        said = self.recover({"AGENT_CLEAN_BAZEL_ROOTS": str(base.parent)})
-        self.assertTrue(staged.is_dir(), said)
-        self.assertTrue((base / "new").is_file(), said)
-        self.assertIn("its workspace still exists", said)
 
     def test_bazel_orphans_recovery_finishes_a_partial_removal_without_its_marker(self) -> None:
         root = self.root / "bazel"
@@ -8280,7 +8430,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         original_run = self.m.run
 
         def stop(args: list[str], **kwargs: Any) -> Any:
-            if args[0] == "chmod":
+            if self.is_directory_chmod(args):
                 workspace.mkdir()
                 raise InterruptedError("stopped before the final workspace check")
             return original_run(args, **kwargs)
@@ -8300,7 +8450,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         original_run = self.m.run
 
         def run(args: list[str], **kwargs: Any) -> Any:
-            if args[0] == "chmod":
+            if self.is_directory_chmod(args):
                 self.m.BUDGET.ends = time.monotonic()
                 return subprocess.CompletedProcess(args, 0, "", "")
             return original_run(args, **kwargs)
@@ -8335,7 +8485,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertEqual(self.staged(), [])
         self.assertFalse(step.ok, out.getvalue())
         self.assertIn("mark failed", step.error)
-        self.assertIn("chmod", [call.args[0][0] for call in commands.call_args_list], out.getvalue())
+        self.assertTrue(any(self.is_directory_chmod(call.args[0]) for call in commands.call_args_list), out.getvalue())
 
     def test_bazel_recovery_rechecks_the_live_original_before_removing_a_staged_duplicate(self) -> None:
         base, staged = self.staged_bazel_duplicate()
@@ -8343,7 +8493,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
 
         def run(args: list[str], **kwargs: Any) -> Any:
             result = real_run(args, **kwargs)
-            if args[0] == "chmod":
+            if self.is_directory_chmod(args):
                 shutil.rmtree(base)
             return result
 
@@ -8375,8 +8525,9 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
 
         def run(args: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
             nonlocal mounted
-            commands.append(args[0])
-            if not after_mark and args[0] == "chmod":
+            chmod = self.is_directory_chmod(args)
+            commands.append("chmod" if chmod else args[0])
+            if not after_mark and chmod:
                 mounted = Path(args[-1]) / "execroot"
             return subprocess.CompletedProcess(args, 0, "", "")
 
@@ -9811,8 +9962,8 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         main, trees = self.worktrees("a", "b")
         real_restore = self.m.restore
 
-        def restore(q: str, name: str) -> str | None:
-            return "test restore failed" if name == str(trees / "b") else real_restore(q, name)
+        def restore(q: str, name: str, on_collision: Any) -> str | None:
+            return "test restore failed" if name == str(trees / "b") else real_restore(q, name, on_collision)
 
         def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
             if quiet:  # the read after the move holds b

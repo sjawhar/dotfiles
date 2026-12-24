@@ -279,23 +279,33 @@ of its server PID file within the directory. Recovery uses that record even if t
 change. For an older name without that record, recovery checks only the directory's own
 `server/server.pid.txt`, if present. An unreadable or invalid PID file keeps the directory
 quarantined without blocking recovery of other directories.
+When a tree needs write access before removal, the cleaner changes only directories. It does not
+change file permissions, because a file in the tree can also be linked from another output base
+(`test_bazel_removal_does_not_chmod_files_linked_outside_the_staged_copy`).
 `bazel-orphans` checks the workspace after changing permissions, then marks the base immediately
 before `rm`. Recovery can put an unmarked base back, or finish a marked removal even if `rm`
-already deleted the workspace marker. Before discarding an unmarked duplicate, recovery still
-requires proof that the workspace is gone
-(`test_bazel_orphans_restores_a_base_interrupted_during_chmod`,
-`test_bazel_orphans_recovery_finishes_a_partial_removal_without_its_marker`,
-`test_bazel_orphans_recovery_keeps_a_duplicate_when_its_workspace_returns`).
+already deleted the workspace marker (`test_bazel_orphans_restores_a_base_interrupted_during_chmod`,
+`test_bazel_orphans_recovery_finishes_a_partial_removal_without_its_marker`).
 
-If a restore finds the original name taken, the cleaner removes the staged copy only when a
-distinct live entry exists at the original path, the staged name records which step staged it,
-and a fresh guard finds no holds, mounts or running Bazel server that require keeping the copy.
-Recovery can reuse that scan for other staged copies until the removal guard expires, unless it
-waits on memory pressure. That leaves the full guard window in which recovery can miss a file
-descriptor received after the scan. The cleaner checks for mounts again before changing permissions
-and before removing the copy. It checks the original again before removal and logs the staged
-copy's allocated size.
-An interrupted discard stays quarantined and must pass the same checks on the next run.
+If the original name is free, a restore moves the staged directory back. If a different live
+entry now takes that name, the cleaner does not rename over it, change it, or remove it. It
+checks the staged copy instead, even if its Bazel workspace has returned. A fresh process scan
+must cover staging. A hold by name or by inode, a mount that uses the staged tree, a Go build
+or a Bazel server can keep it. Overlay mount options can still name an old path after staging;
+such a name does not prove that only the replacement is in use. The cleaner logs why a held
+or unreadable copy stays staged without failing the step for the collision. If the step is
+stopping, or another guard has already refused removal, the next run checks the copy. Only an entry
+whose staged name records which step staged it can be discarded
+(`test_bazel_orphans_collision_checks_the_staged_copy_not_the_replacement`,
+`test_bazel_orphans_recovery_checks_the_staged_copy_not_the_replacement`,
+`test_bazel_recovery_keeps_a_layer_named_by_an_overlay_before_staging`,
+`test_bazel_recovery_keeps_a_tree_bound_outside_staging`).
+
+Recovery can reuse its scan until the guard expires, unless it waits on memory pressure. A file
+descriptor received after that scan can escape the check. The cleaner checks the replacement and
+the staged copy's mounts again before changing permissions and before deletion. It logs the
+discarded copy's allocated size. An interrupted discard stays quarantined and must pass the same
+checks on the next run.
 
 Docker dates an image by when it was built, not by when it was pulled or last used. An image with no
 `RepoDigests` exists only on this box and cannot be pulled again: tag it `:keep` if it matters. Each
@@ -360,16 +370,16 @@ stale-tmp bazel-orphans --apply` as root at 00:00, 06:00, 12:00 and 18:00 in the
 minutes, and catches up a run missed while the box was down. Each run may take 5 hours
 (`TimeoutStartSec`), and stops itself at 4 (`AGENT_CLEAN_BUDGET_SECONDS=14400`, set in the unit): past
 its budget it starts nothing new (no step, folder, volume, file, walk, read of `/proc`, `chmod`, `rm`
-or git call), a walk, read of `/proc` or `rm` under way stops, what a step staged and has not decided
-goes back, each step says what it left ("session-tmp: time budget reached; 12 folders left for the
+or git call), a walk, read of `/proc` or `rm` under way stops, the cleaner tries to restore what a step
+staged and has not decided, each step says what it left ("session-tmp: time budget reached; 12 folders left for the
 next run"), and the run exits 0. What can still run past the budget is a Docker call (10 minutes at
 most), moving back what was staged, and the run's record and notice. A read of `/proc` runs in a
 child process, in a process group of its own, which is killed at 10 minutes
 (`AGENT_CLEAN_GUARD_SECONDS`) or at the budget, the namespace readers it started too: the read is
-then not complete, its step removes nothing more and moves back what it staged, and past the 10
+then not complete, its step removes nothing more and tries to restore what it staged, and past the 10
 minutes the run ends, failed. The budget is checked between operations; a single directory read or a
 single process's thread scan may finish past it, bounded by the unit's `TimeoutStartSec`. A run
-interrupted in between (a SIGTERM, an error) moves back every staged folder it has not decided.
+interrupted in between (a SIGTERM, an error) tries to restore each undecided staged folder.
 On 2026-12-19 a run with no budget walked one session-tmp folder of about 217,000 directories for
 3.5 hours, saying nothing, and systemd stopped it at 5 hours. While a run says nothing for 60 s
 (`AGENT_CLEAN_PROGRESS_SECONDS`), it says what it is doing and how far it has got ("still session-tmp:
@@ -421,12 +431,12 @@ directory it stopped in is listed again, the names it had looked at passed over)
 directory is cleared for removal only against a read begun after its move and still within the
 guard age: 60 s, or the first read's time and half again plus 10 s when that is longer. When Bazel
 uses more than one removal worker, each worker also checks the guard age again before `rm`.
-A run stopped in between (systemd's SIGTERM, an error) moves back each directory it has not decided
-before it ends.
-Before removal, the cleaner marks the staged name with `removing-`. A later run checks marked
-entries again before resuming removal and never moves a possibly partial tree back. It moves back
-anything else left staged. The step says the guard age it uses. The floors and the limits are
-settings (`devbox/agent-clean`'s header).
+A run stopped in between (systemd's SIGTERM, an error) tries to restore each undecided directory.
+A collision leaves the copy in staging for recovery. Before removal the cleaner adds `removing-` to
+the staged name, or `discard-` if a replacement already exists. A later run checks these entries
+again before resuming removal and never restores a possibly partial tree. For unmarked entries it
+tries a restore and checks any collision as described above. The step logs the age limit on its
+process scan. The floors and limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes,
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...) and first failure (`error`, or `null` if
@@ -436,7 +446,7 @@ did not enter and why, the free and total bytes of `/mnt/scratch` and `/mnt/nvme
 what came of the run's notice (`told`), and whether the run reached its time budget (`budget_reached`).
 `journalctl -u agent-clean` has every line it printed.
 
-A step that raises, or a run systemd stops at its time limit, moves back what it staged and had not decided, still writes its line, with the error, and still speaks; the run then exits 1.
+A step that raises, or a run systemd stops at its time limit, tries to restore what it staged and had not decided, still writes its line with the error, and sends a notice; the run exits 1.
 
 It speaks only when the run fails or either disk has under 300 GiB free after it, as the removed
 15-minute pass did for a disk under its floor: it posts in `#fleet-alerts` (below), as program
