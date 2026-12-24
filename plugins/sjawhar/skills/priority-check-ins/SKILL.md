@@ -18,6 +18,8 @@ Your check-in thread is the thread where the person checks in on your project; a
 3. **Red-team the list.** Dispatch one subagent that did not write it, with the list and the sources from step 1. Have it look for:
    - false blockers: a wait you could remove yourself;
    - dependencies that are not real;
+   - a task that looks in progress but has not moved;
+   - a task left unstarted whose wait has already cleared, or never needed the wait;
    - wrong priorities;
    - work beyond what the person asked for;
    - something hand-built where the standard tool or practice would do.
@@ -31,6 +33,8 @@ Set your own in-process timer to wake you every 2 hours for this.
 
 1. **Red-team yourself.** Dispatch one fresh subagent with your task list, the thread since your last check-in, and the pull requests, merges and CI runs since then. It asks:
    - Is each blocker really a blocker, and each dependency real?
+   - Is each task the list shows as in progress actually moving, by its last commit, run or message?
+   - For each task not in progress, why not now? If it waits on something, has that already happened, has the task's own result already happened, or does it need the wait at all?
    - Is the order still right?
    - Is any work beyond what was asked, or hand-rolling the standard thing?
    - Where can the work go faster?
