@@ -24,18 +24,18 @@
 // is logged through omp's logger and its feature stays off until the next resolution; the others
 // keep running. The installer links only this file; its imports resolve from its real path.
 //
-// OMP_LIVE_EXPERIMENT accepts one declaration or a chronological array for the same passage.
-// A root's confirmed Dispatch issue is assigned by creation time, including startsAt and excluding
-// endsAt (if set). Outside a phase's assignment window, use the latest started phase's current
-// arm, or the first phase's current arm before any start. Unclaimed sessions use the current time.
-// OMP commits the system override at run preparation, not at each provider request.
-// A claim changed within a run can therefore differ from the text the provider receives.
+// Live instruction experiments (live.ts) change system prompt text for a share of root session trees,
+// declared in the machine-local ~/.omp/live-experiment.json (OMP_LIVE_EXPERIMENT_FILE names another
+// path). Each run's assignment and the sha256 of its blocks go into the same `experiments` entry,
+// under `live`, whenever they differ from the last one the session recorded.
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import bashGate from "./bash-gate";
 import gateFile from "./gates.json" with { type: "json" };
 import { ENTRY_TYPE, type ExperimentRecord, type Feature, resolve, resolveGates, rootIdFromPath, rootSessionId } from "./gates";
 import judgeLog from "./judge-log";
-import { configureLiveExperiment, type LiveAssignment, type LiveRequestIntent, type LiveResolver, requestIntent } from "./live";
+import { type LiveRecord, type LiveRun, liveExperiments } from "./live";
 import proactiveMemory from "./proactive-memory";
 import rulesRefresh from "./rules-refresh";
 import selfcompact from "./selfcompact";
@@ -50,11 +50,11 @@ const REGISTRATIONS: ReadonlyArray<[Feature, (pi: ExtensionAPI) => void]> = [
 	["rules_refresh", rulesRefresh],
 ];
 
-const LIVE_TEXT = "live-experiment-instructions";
-type SessionRecord = ExperimentRecord & { live?: LiveRequestIntent };
+type SessionRecord = ExperimentRecord & { live?: LiveRecord };
 type Handler = (event: unknown, ctx: unknown) => unknown;
 type Ctx = {
-	agent?: { kind: "main" | "sub" };
+	agent?: { kind: "main" | "sub"; name?: string };
+	model?: { provider: string; id: string; api?: string };
 	sessionManager: {
 		getSessionFile(): string | undefined;
 		getSessionId(): string;
@@ -64,47 +64,20 @@ type Ctx = {
 
 export default function experiments(pi: ExtensionAPI): void {
 	const gates = resolveGates(gateFile, process.env);
-	let live: LiveResolver | undefined;
-	try {
-		live = configureLiveExperiment(process.env.OMP_LIVE_EXPERIMENT, message => pi.logger.warn(message), async issue => {
-			try {
-				// Return an unknown claim before Oh My Pi's 30-second context-hook deadline.
-				const result = await pi.exec("dispatch", ["api", "--path", `/api/v1/issues/${issue}?exclude=artifacts`], { timeout: 25_000 });
-				if (result.code !== 0) return undefined;
-				const answer: { key?: string; created_at?: string; claim?: { actor?: { kind?: string; id?: string } } | null } = JSON.parse(result.stdout);
-				const createdAt = Date.parse(answer.created_at ?? "");
-				if (answer.key !== issue || !Number.isFinite(createdAt)) return undefined;
-				if (answer.claim === null) return { holder: null, createdAt };
-				const actor = answer.claim?.actor;
-				if (typeof actor?.id !== "string") return undefined;
-				return { holder: actor.kind === "session" ? actor.id : null, createdAt };
-			} catch {
-				return undefined;
-			}
-		});
-	} catch (error) {
-		pi.logger.error(`Live experiment disabled: ${String(error)}`);
-	}
+	const live = liveExperiments(process.env.OMP_LIVE_EXPERIMENT_FILE || join(homedir(), ".omp", "live-experiment.json"));
 	let current: ExperimentRecord | undefined;
-	let prepared: { session: string; assignment: LiveAssignment } | undefined;
-	let pending: { session: string; record: ExperimentRecord; assignment: LiveAssignment } | undefined;
 	const stopped = new Set<Feature>();
-	const lastRecord = (sm: Ctx["sessionManager"], liveRoot?: string) =>
-		sm.getEntries().findLast(entry => {
-			if (entry.type !== "custom" || entry.customType !== ENTRY_TYPE) return false;
-			if (liveRoot === undefined) return true;
-			const record = entry.data as SessionRecord | undefined;
-			return record?.live !== undefined && record.rootSessionId === liveRoot;
-		})?.data as SessionRecord | undefined;
+	const records = (sm: Ctx["sessionManager"]) =>
+		sm.getEntries().filter(entry => entry.type === "custom" && entry.customType === ENTRY_TYPE).map(entry => entry.data as SessionRecord | undefined);
+	const lastLive = (sm: Ctx["sessionManager"], layer: LiveRecord["layer"]) =>
+		(sm.getEntries().findLast(entry => entry.type === "custom" && entry.customType === ENTRY_TYPE && (entry.data as SessionRecord | undefined)?.live?.layer === layer)?.data as SessionRecord | undefined)?.live;
 
 	const resolveSession = (_event: unknown, ctx: Ctx) => {
 		const sm = ctx.sessionManager;
 		current = resolve(gates, rootSessionId(sm.getSessionFile(), sm.getSessionId()));
 		stopped.clear();
-		prepared = undefined;
-		pending = undefined;
-		const last = lastRecord(sm);
-		const previous = live && last?.live ? { v: last.v, rootSessionId: last.rootSessionId, features: last.features } : last;
+		const last = records(sm).at(-1);
+		const previous = last && { v: last.v, rootSessionId: last.rootSessionId, features: last.features };
 		if (!Bun.deepEquals(previous, current)) pi.appendEntry(ENTRY_TYPE, current);
 	};
 	pi.on("session_start", resolveSession);
@@ -140,41 +113,43 @@ export default function experiments(pi: ExtensionAPI): void {
 		register(view);
 	}
 
-	const selected = async (ctx: Ctx, resolveLive: LiveResolver) => {
+	// A subagent whose file names no root gets no arm: its own id would split it from its root.
+	const liveRun = (ctx: Ctx): LiveRun => {
 		const sm = ctx.sessionManager;
-		const session = sm.getSessionId();
-		const ancestor = rootIdFromPath(sm.getSessionFile());
-		const root = ancestor ?? session;
-		const assignment = await resolveLive.resolve(ctx.agent?.kind === "sub" ? ancestor : session, lastRecord(sm, root)?.live?.issueKey);
-		const record = current?.rootSessionId === root ? current : resolve(gates, root);
-		return { session, record, assignment };
+		const subagent = ctx.agent?.kind === "sub";
+		const model = ctx.model && { provider: ctx.model.provider, id: ctx.model.id, ...(ctx.model.api ? { api: ctx.model.api } : {}) };
+		return { rootId: rootIdFromPath(sm.getSessionFile()) ?? (subagent ? undefined : sm.getSessionId()), agent: ctx.agent?.name, subagent, model, now: Date.now() };
 	};
-
-	if (live) {
-		const resolver = live;
-		pi.on("before_agent_start", async ({ reason, systemPrompt }, ctx) => {
-			if (reason === "revive") return;
-			prepared = undefined;
-			const { session, assignment } = await selected(ctx, resolver);
-			prepared = { session, assignment };
-			return { systemPrompt: resolver.systemPrompt(systemPrompt, assignment), replaceSystemPromptPrefix: true };
-		});
-		pi.on("before_provider_request", (_event, ctx) => {
-			const sm = ctx.sessionManager;
-			const session = sm.getSessionId();
-			if (pending?.session !== session) return;
-			if (prepared?.session !== session) return;
-			const previous = lastRecord(sm, pending.record.rootSessionId);
-			const live = requestIntent(pending.assignment, prepared.assignment, previous?.live);
-			const record = { ...pending.record, live };
-			if (!Bun.deepEquals(previous, record)) pi.appendEntry(ENTRY_TYPE, record);
-		});
-	}
-
-	const isLiveText = (message: object) => "customType" in message && message.customType === LIVE_TEXT;
-	pi.on("context", async (event, ctx) => {
-		pending = live && await selected(ctx, live);
-		// A resumed session can still have a developer message from an earlier extension.
-		if (event.messages.some(isLiveText)) return { messages: event.messages.filter(message => !isLiveText(message)) };
+	const journal = (ctx: Ctx, run: LiveRun, record: LiveRecord) => {
+		const sm = ctx.sessionManager;
+		const previous = lastLive(sm, record.layer);
+		// A session that never had an experiment and has none now records nothing.
+		if (!previous && record.experiments.length === 0 && record.configError === undefined) return;
+		if (Bun.deepEquals(previous, record)) return;
+		const root = run.rootId ?? sm.getSessionId();
+		pi.appendEntry(ENTRY_TYPE, { ...(current?.rootSessionId === root ? current : resolve(gates, root)), live: record });
+	};
+	pi.on("before_agent_start", async ({ reason, systemPrompt }, ctx) => {
+		if (reason === "revive") return;
+		try {
+			const run = liveRun(ctx);
+			const { blocks, record } = await live.prepare(systemPrompt, run);
+			journal(ctx, run, record);
+			return blocks ? { systemPrompt: blocks, replaceSystemPromptPrefix: true } : undefined;
+		} catch (error) {
+			pi.logger.error("experiments: live experiment preparation failed; the run keeps omp's prompt", { error: String(error) });
+			return undefined;
+		}
+	});
+	pi.on("before_provider_request", async ({ payload }, ctx) => {
+		try {
+			const run = liveRun(ctx);
+			const { payload: corrected, record } = await live.request(payload, run);
+			if (record) journal(ctx, run, record);
+			return corrected;
+		} catch (error) {
+			pi.logger.error("experiments: live experiment request check failed; the request goes as omp built it", { error: String(error) });
+			return undefined;
+		}
 	});
 }
