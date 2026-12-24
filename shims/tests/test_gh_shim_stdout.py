@@ -104,7 +104,7 @@ class GhShimStdout(BoundedTestCase):
             (["-R", "o/r", "pr", "create"], EVENT_HINT),
             (["api", "repos/o/r/pulls/9"], EVENT_HINT),
             (["run", "--repo=o/r", "view", "10"], CHECKS_HINT + PREVIEW_NOTE),
-            (["run", "watch", "10", "-R", "o/r"], CHECKS_HINT),
+            (["run", "view", "10", "-R", "o/r"], CHECKS_HINT),
         )
         for argv, notice in cases:
             with self.subTest(argv=argv):
@@ -145,6 +145,56 @@ class GhShimStdout(BoundedTestCase):
             env=self.sessions["marker"], text=False, timeout=60)
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertEqual(result.stderr, diagnostic)
+
+    def test_agent_run_watch_is_refused_before_gh_runs(self) -> None:
+        # gh 2.106's `run watch` reads the run and its jobs every 3 seconds, and --interval only spaces the reads out:
+        # in the hour ending 05:32Z on 24 Dec 2026, 15 agent watches made about 6,100 of the agents' 12,400 calls to
+        # the shared GitHub App (INFRA-3663).
+        write_executable(self.root / "bin" / "knives", '#!/bin/bash\nshift 2\nexec "$KNIVES_REAL_GH" "$@"\n')
+        cases = (
+            ["run", "watch", "10", "-R", "o/r"],
+            ["-R", "o/r", "run", "watch", "10"],
+            ["run", "--repo=o/r", "watch", "10", "--interval", "120"],
+            ["run", "watch", "--exit-status", "-i", "60"],
+        )
+        for session, env in self.sessions.items():
+            for bypass in ("1", ""):
+                for argv in cases:
+                    with self.subTest(session=session, knives_bypass=bypass, argv=argv):
+                        self.gh_log.write_text("", encoding="utf-8")
+                        self.stub_log.write_text("", encoding="utf-8")
+                        result: subprocess.CompletedProcess[bytes] = self.launch(
+                            [str(GH), *argv], cwd=self.root,
+                            env={**env, "KNIVES_GH_BYPASS": bypass, "PUBLIC_LEAK_CHECK": str(self.stub)},
+                            text=False, timeout=60)
+                        self.assertEqual(self.gh_log.read_text(), "", "gh ran although the call was refused")
+                        self.assertEqual(self.stub_log.read_text(), "", "the leak check ran although the call was refused")
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertEqual(result.stdout, b"")
+                        self.assertEqual(result.stderr.count(b"gh shim: REFUSED"), 1, result.stderr)
+                        for text in (b"skill://envoy", b"notifications.github.<owner>.<repo>.job.<run_id>.completed",
+                                     b"notifications.github.<owner>.<repo>.workflow.<file>.completed",
+                                     b"workflow.ci_yaml.completed", b"notifications.github.<owner>.<repo>.pr.<n>.>",
+                                     b"gh run view <run_id> --json"):
+                            self.assertIn(text, result.stderr)
+
+    def test_person_run_watch_reaches_gh(self) -> None:
+        result: subprocess.CompletedProcess[bytes] = self.launch(
+            [str(GH), "run", "watch", "10", "-R", "o/r"], cwd=self.root, env=self.person, text=False, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, ANSWER)
+        self.assertEqual(result.stderr, b"")
+        self.assertEqual(self.gh_log.read_text(), "run watch 10 -R o/r\n")
+
+    def test_agent_run_view_and_list_reach_gh(self) -> None:
+        for argv in (["run", "view", "10", "-R", "o/r", "--json", "status,conclusion,jobs"], ["run", "list", "-R", "o/r"]):
+            with self.subTest(argv=argv):
+                self.gh_log.write_text("", encoding="utf-8")
+                result: subprocess.CompletedProcess[bytes] = self.launch(
+                    [str(GH), *argv], cwd=self.root, env=self.sessions["marker"], text=False, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, ANSWER)
+                self.assertEqual(self.gh_log.read_text(), " ".join(argv) + "\n")
 
     def gh_hint_fixture(self, stderr: bytes) -> None:
         (self.root / "stderr").write_bytes(stderr)

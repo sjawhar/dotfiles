@@ -113,6 +113,23 @@ gh_shim_target_owner() {
     fi
     [[ -n "$_owner" ]] || _owner=theorem-labs
 }
+# gh_shim_leaf ARGV…: sets _leaf to the command the call names: `api`, or a `pr` or `run` verb with its group
+# (`pr view`, `run watch`), past the -R/--repo option gh reads before the group or the verb; empty for any other call.
+gh_shim_leaf() {
+    local group=""
+    _leaf=""
+    while (($#)); do
+        case "$group:$1" in
+            *:-R | *:--repo) (($# > 1)) || return 0; shift ;;
+            *:-R?* | *:--repo=*) ;;
+            :pr | :run) group="$1" ;;
+            :api) _leaf=api; return 0 ;;
+            pr:* | run:*) _leaf="$group $1"; return 0 ;;
+            *) return 0 ;;
+        esac
+        shift
+    done
+}
 # gh_shim_call_digest ARGV…: sets _digest to the SHA-256 of ARGV, each argument ended by a NUL (no argument
 # can hold one), so one digest names one exact call; empty when it cannot be computed.
 gh_shim_call_digest() {
@@ -289,6 +306,21 @@ if ((_gh_agent)); then
             echo "gh shim: REFUSED: \`$(gh_shim_quote "$@")\`"
             echo "  Why: gh auth ${2:-} reads or changes the user's own GitHub login (gh's hosts.yml and keyring). A call that acts as that login is Sami's own signature on GitHub; no agent process may use it."
             echo "  Instead: run the call itself (gh pr …, gh api repos/<owner>/<repo>/…) with -R <owner>/<repo>: it is routed to the GitHub App for that owner, or to the upstream token for an owner the App is not installed on. Do not look for another credential."
+        } >&2
+        exit 1
+    fi
+    # `gh run watch` reads the run and its jobs every 3 seconds until the run ends (gh 2.106; --interval only spaces
+    # the reads out). In the hour ending 05:32Z on 24 Dec 2026 the shared GitHub App closed at about 79% of its hourly
+    # budget, and 15 agent watches made about 6,100 of the agents' 12,400 calls (INFRA-3663). Skills and agent briefs
+    # already said to wait on Envoy, and each hour's repeated readers were asked to stop, yet new watches started every
+    # hour. So an agent's watch is refused before gh runs; `gh run view` and `gh run list` read once and reach gh, and
+    # the person's own watch is not an agent's call. The event hint below reads _leaf too.
+    gh_shim_leaf "$@"
+    if [[ "$_leaf" == "run watch" ]]; then
+        {
+            echo "gh shim: REFUSED: \`$(gh_shim_quote "$@")\`"
+            echo "  Why: gh run watch reads the run and its jobs from GitHub every few seconds until the run ends (--interval only spaces the reads out). Every agent session spends one shared GitHub App hourly budget, and watches made about half of all agent calls in one hour (INFRA-3663)."
+            echo "  Instead: wait on Envoy (skill://envoy) for notifications.github.<owner>.<repo>.job.<run_id>.completed (each job of a default-branch run), notifications.github.<owner>.<repo>.workflow.<file>.completed (a run with no pull request), or notifications.github.<owner>.<repo>.pr.<n>.> (the checks of a pull request). Write each dot in the owner, the repository and the file name as _ (ci.yaml is workflow.ci_yaml.completed). Then read the run once: gh run view <run_id> --json status,conclusion,jobs"
         } >&2
         exit 1
     fi
@@ -611,7 +643,7 @@ if [[ -z "${KNIVES_GH_BYPASS:-}" ]] && command -v knives > /dev/null 2>&1; then
 fi
 
 # GitHub CLI prints this agent-only stderr block after PR reads and creates,
-# and workflow reads and watches, with no switch to disable just the hint.
+# and workflow reads and watches (an agent's watch is refused above), with no switch to disable just the hint.
 # The App route cannot use the recommended subscription. Replace the block,
 # not all hints or all indented diagnostics, and leave the login path alone.
 gh_shim_event_hint() {
@@ -680,22 +712,10 @@ for line in sys.stdin.buffer:
 out.writelines(pending)
 '
 }
-gh_shim_may_hint() {
-    local group=""
-    while (($#)); do
-        case "$group:$1" in
-            *:-R | *:--repo) (($# > 1)) || return 1; shift ;;
-            *:-R?* | *:--repo=*) ;;
-            :pr | :run) group="$1" ;;
-            :api | pr:view | pr:create | pr:new | run:view | run:watch) return 0 ;;
-            *) return 1 ;;
-        esac
-        shift
-    done
-    return 1
-}
-if ((_gh_agent)) && gh_shim_may_hint "$@"; then
-    exec 2> >(gh_shim_event_hint >&2)
+if ((_gh_agent)); then
+    case "$_leaf" in
+        api | "pr view" | "pr create" | "pr new" | "run view") exec 2> >(gh_shim_event_hint >&2) ;;
+    esac
 fi
 
 # The helper decides which writes to scan and hands checked file bytes to
