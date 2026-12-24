@@ -339,14 +339,17 @@ def import_hint(dsn_file: str, selector: str) -> str:
 
 
 def resolve_imports(dsn: str, dsn_file: str, root: Path, dirs: list[Path],
-                    cwd: Path, selectors: list[str]) -> dict[Path, str]:
+                    cwd: Path, selectors: list[str], *, named_only: bool,
+                    custom_session_dir: bool) -> dict[Path, str]:
     prefixes = tuple({key.lower() for key in selectors if is_id_prefix(key.lower())})
+    filename_prefixes = {key.lower() for key in selectors
+                         if named_only and key and not is_transcript_path(key) and key.lower() not in prefixes}
     index: dict[Path, str] = {}
-    if prefixes:
+    if prefixes or filename_prefixes:
         buckets = set(dirs)
-        if root.is_dir():
+        if (prefixes or not custom_session_dir) and root.is_dir():
             buckets.update(path for path in root.iterdir() if path.is_dir())
-        index = collect_roots(sorted(buckets), prefixes)
+        index = collect_roots(sorted(buckets), () if filename_prefixes else prefixes)
     selected: dict[Path, str] = {}
     for key in dict.fromkeys(selectors):
         if is_transcript_path(key):
@@ -364,9 +367,14 @@ def resolve_imports(dsn: str, dsn_file: str, root: Path, dirs: list[Path],
                 continue
             if store_rows(dsn, [path]):
                 continue
-        elif key.lower() in prefixes:
-            prefix = key.lower()
-            matches = [(path, sid) for path, sid in index.items() if sid.startswith(prefix)]
+        elif (prefix := key.lower()) in prefixes or prefix in filename_prefixes:
+            if prefix in prefixes:
+                matches = [(path, sid) for path, sid in index.items() if sid.startswith(prefix)]
+            else:
+                matches = [(path, sid) for path, sid in index.items() if path.name.lower().startswith(prefix)]
+                # omp looks in the launch directory before falling back to other projects.
+                scoped = [(path, sid) for path, sid in matches if path.parent == dirs[0]]
+                matches = scoped if scoped or custom_session_dir else matches
             if len(matches) > 1:
                 names = ", ".join(shlex.quote(str(path)) for path, _ in sorted(matches))
                 raise Refusal(f"ambiguous local session selector {key}: {names}; "
@@ -375,8 +383,8 @@ def resolve_imports(dsn: str, dsn_file: str, root: Path, dirs: list[Path],
                 path, sid = matches[0]
                 selected[path] = sid
                 continue
-            if indexed_paths(dsn, prefix, prefix=not re.fullmatch(UUID, prefix)):
-                continue
+            if prefix in filename_prefixes or indexed_paths(dsn, prefix, prefix=not re.fullmatch(UUID, prefix)):
+                continue  # With no local match, omp can still resolve a stored selector.
         else:
             continue  # A continue argument can also be a prompt.
         print(f"omp-session-adopt: local transcript {key} not found; "
@@ -1102,6 +1110,7 @@ class Arguments(argparse.Namespace):
     moved_index: Path | None = None
     dry_run: bool = False
     include: list[str] | None = None
+    named_only: bool = False
     verify_only: bool = False
     audited_digests: Path | None = None
 
@@ -1149,6 +1158,8 @@ def main() -> int:
     _ = parser.add_argument("--moved-index", type=Path)
     _ = parser.add_argument("--dry-run", action="store_true")
     _ = parser.add_argument("--include", action="append")
+    _ = parser.add_argument("--named-only", action="store_true",
+                            help="prepare only the named trees, not the workspace's recent sessions")
     _ = parser.add_argument("--verify-only", action="store_true")
     _ = parser.add_argument("--audited-digests", type=Path,
                             help="for record-audited: map transcript paths relative to the root's directory to SHA-256 digests")
@@ -1191,16 +1202,22 @@ def main() -> int:
             else:
                 dirs = ([Path(os.path.abspath(args.session_dir))] if args.session_dir
                         else project_dirs(Path(args.target), root))
-            named = resolve_imports(dsn, dsn_file, root, dirs, Path(args.target).resolve(), args.include or [])
+            named = resolve_imports(dsn, dsn_file, root, dirs, Path(args.target).resolve(), args.include or [],
+                                    named_only=args.named_only, custom_session_dir=args.session_dir is not None)
             if args.mode == "prepare" and not (args.dry_run or args.verify_only or in_box()):
                 refuse_live_named_resume(args.include or [], named, census, Path(args.target).resolve())
             check_named_trees(dsn, named, backfill=not args.dry_run)
             if args.verify_only:
                 return 0
-            local_roots = collect_roots(dirs)
-            if args.mode == "prepare":
-                local_roots = recent_roots(local_roots)
-                local_roots.update(named)
+            if args.mode == "all":
+                local_roots = collect_roots(dirs)
+            elif not args.named_only:
+                local_roots = recent_roots(collect_roots(dirs)) | named
+            elif named:
+                # Keep the duplicate-ID check without importing unrelated workspace trees.
+                local_roots = recent_roots(collect_roots(dirs, tuple(named.values()))) | named
+            else:
+                local_roots = {}
             counts = prepare(dsn, local_roots, index, args.dry_run, census, named=named.keys())
             if args.dry_run:
                 print(json.dumps(counts))

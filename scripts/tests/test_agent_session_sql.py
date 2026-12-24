@@ -556,6 +556,91 @@ def test_missing_row_imports_tree_before_resume(launch: Fixture, selector: str) 
     assert got.stdout.splitlines() == ["sql", str(dsn), "0", "1"]
 
 
+@pytest.mark.parametrize("selector", ["id", "prefix", "path"])
+@pytest.mark.parametrize("local_copy", [True, False], ids=["local-copy", "sql-only"])
+def test_named_restart_imports_nothing_from_its_workspace(
+    launch: Fixture, selector: str, local_copy: bool,
+) -> None:
+    run, dsn, transcript, child, rows, _ = launch
+    seeded = run("check-tree", str(transcript))
+    assert seeded.returncode == 0, seeded.stderr
+    original = rows.read_bytes()
+    events = rows.with_name("spool-events")
+    before = events.read_bytes()
+    if not local_copy:
+        child.unlink()
+        transcript.unlink()
+    other_id = "01a2f00d-0000-7000-8000-00000000a003"
+    other = transcript.with_name(transcript.name.replace(SID, other_id))
+    _ = other.write_text('{"type":"session","id":"' + other_id + '"}\n')
+    target = {"id": SID, "prefix": SID[:8], "path": str(transcript)}[selector]
+
+    resumed = run("--resume", target)
+
+    assert resumed.returncode == 0, resumed.stderr
+    assert resumed.stdout.splitlines() == ["sql", str(dsn), "0", "1"]
+    assert events.read_bytes() == before  # No new payload or COPY.
+    assert rows.read_bytes() == original
+
+
+def test_named_legacy_resume_imports_only_the_requested_tree(launch: Fixture) -> None:
+    run, _, transcript, child, rows, _ = launch
+    other_id = "01a2f00d-0000-7000-8000-00000000a003"
+    other = transcript.with_name(transcript.name.replace(SID, other_id))
+    _ = other.write_text(transcript.read_text().replace(SID, other_id))
+
+    resumed = run("--resume", SID, "--", other_id)
+
+    assert resumed.returncode == 0, resumed.stderr
+    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child)}
+
+
+@pytest.mark.parametrize(("args", "selection"), [
+    (("--resume", "root", "--system-prompt", "--resume=other"), "root"),
+    (("--fork", "other", "--resume", "root"), "other"),
+    (("--resume", "root", "--resume"), "both"),
+    (("--continue", "root"), "root"),
+    (("--continue", "--model", "openai/gpt-4o", "root"), "root"),
+    (("--continue=root",), "both"),
+    (("--continue", "This is a prompt", "root"), "both"),
+    (("--resume", "2026-12-21T00-00-00-000Z_"), "root"),
+    (("launch", "--continue", "--system-prompt", "system", "root"), "root"),
+    (("--continue", "--profile", "default", "root", "prompt"), "root"),
+])
+def test_launcher_adopts_the_session_that_omp_selects(
+    launch: Fixture, args: tuple[str, ...], selection: str,
+) -> None:
+    run, _, transcript, child, rows, _ = launch
+    other_id = "01a2f00d-0000-7000-8000-00000000a003"
+    other = transcript.with_name(transcript.name.replace("00-00-00-000Z", "00-00-01-000Z").replace(SID, other_id))
+    _ = other.write_text(transcript.read_text().replace(SID, other_id))
+    argv = tuple(arg.replace("root", SID).replace("other", other_id) for arg in args)
+
+    result = run(*argv)
+
+    assert result.returncode == 0, result.stderr
+    expected = {"root": {str(transcript), str(child)}, "other": {str(other)},
+                "both": {str(transcript), str(child), str(other)}}
+    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == expected[selection]
+
+
+@pytest.mark.parametrize("selector", ["flag", "env", "default"])
+def test_filename_prefix_searches_only_configured_scope(launch: Fixture, selector: str) -> None:
+    run, _, transcript, child, rows, _ = launch
+    custom = transcript.parent / "custom"
+    custom.mkdir()
+    prefix = transcript.name.split("_", 1)[0] + "_"
+    if selector == "flag":
+        result = run("--session-dir", str(custom), "--resume", prefix)
+    else:
+        session_dir = str(custom) if selector == "env" else ""
+        result = run("--resume", prefix, PI_CODING_AGENT_SESSION_DIR=session_dir)
+
+    assert result.returncode == 0, result.stderr  # The fixture omp does not resolve the selector.
+    expected = {str(transcript), str(child)} if selector == "default" else set()
+    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == expected
+
+
 def test_existing_newer_row_is_not_replaced_on_second_resume(launch: Fixture) -> None:
     run, dsn, transcript, child, rows, importer = launch
     stored_ms = transcript.stat().st_mtime_ns // 1_000_000 + 30_000

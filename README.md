@@ -66,18 +66,18 @@ supply the rules.
 
 ## omp session store
 
-On a dev box configured for PostgreSQL, the launcher imports idle file-only
-sessions from the last 14 days. Name an older session with
-`omp --resume <id-or-prefix>` to import it on demand. If an explicitly named
-session already has a stored copy, each local transcript must be an exact
-byte prefix of its stored counterpart or match a verified digest for that path.
+On a dev box configured for PostgreSQL, a resume without a target imports idle
+file-only sessions from the workspace from the last 14 days. A resume with an
+explicit target (`omp --resume <id-or-prefix>`) imports only that tree, of any age.
+If the named session already has a stored copy, each local transcript must be
+an exact byte prefix of its stored counterpart or match a verified digest for that path.
 This lets omp use the stored copy after it rewrites or shortens a transcript
 without ignoring local-only edits. The launcher ignores `local/`, `btw-history/`,
 `annotation-drafts/` and `url-search/` and allows stored children with no local
 counterpart. It refuses missing SQL counterparts and noncontiguous stored
 parts even for unchanged local files.
-A full session ID passed as a standalone argument is checked, even if it is
-prompt text.
+A standalone full session ID is checked as a hint when no explicit target is
+given, even if it is prompt text.
 If an ID or prefix matches more than one local transcript, use the exact path.
 
 Implicit resume has two limits:
@@ -89,9 +89,9 @@ Implicit resume has two limits:
   new ID. The old transcript stays on disk. Use `omp --resume <id-or-prefix>`
   to import and resume it.
 
-Use `--resume` to select an ID. `--continue=<id>` does not select it: omp
-ignores the attached value, even though the launcher can use it to import or
-check the local transcript.
+Use `--resume` to select an ID. `--continue <full-id>` can also select a
+session. `--continue=<id>` does not select it: omp ignores the attached value,
+even though the launcher can use it to import or check the local transcript.
 
 If tmux cannot identify the session for a saved unnamed resume that it would
 otherwise replay, it restores only the shell. Run `omp --resume <id-or-prefix>`
