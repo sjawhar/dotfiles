@@ -4193,7 +4193,21 @@ cmd_new() {
     # 15 live boxed sessions a second time, each in a new box (scripts/omp-session-live; it waits
     # up to 60 s for an omp a hang-up is ending, as after a move's respawn).
     local resume_sid="" is_resume=""
-    if [[ ! -s "$SESSION_SQL_DSN" && -x "$DOTFILES_DIR/scripts/omp-session-dsn" ]]; then
+    # `-e OMP_SESSION_STORAGE=file`, which `agentbox move --self` gives for a session on file
+    # storage: the box keeps the session on file storage, as an in-place restart does, so it gets
+    # no session database route (no DSN, no relay of the proxy, no adoption into SQL on the host),
+    # and scripts/agent-session keeps its runner's launches on file storage.
+    local storage_env file_storage=false
+    for storage_env in ${user_env[@]+"${user_env[@]}"}; do
+        case "$storage_env" in
+            OMP_SESSION_STORAGE=*) [[ "$storage_env" == OMP_SESSION_STORAGE=file ]] && file_storage=true || file_storage=false ;;
+            OMP_SESSION_STORAGE) [[ "${OMP_SESSION_STORAGE:-}" == file ]] && file_storage=true || file_storage=false ;;
+        esac
+    done
+    if "$file_storage"; then
+        SESSION_SQL_DSN=""
+        read -r -a LOOPBACK_SERVICE_PORTS <<<"${AGENTBOX_LOOPBACK_PORTS-5005}"
+    elif [[ ! -s "$SESSION_SQL_DSN" && -x "$DOTFILES_DIR/scripts/omp-session-dsn" ]]; then
         "$DOTFILES_DIR/scripts/omp-session-dsn" --ensure "$SESSION_SQL_DSN" || return "$?"
         if [[ -s "$SESSION_SQL_DSN" && " ${LOOPBACK_SERVICE_PORTS[*]} " != *" 5432 "* ]]; then
             LOOPBACK_SERVICE_PORTS+=(5432)
@@ -4573,28 +4587,18 @@ box_has_session_store() {
 }
 
 # restart_box BOX NOW: one box from the host, saying what happened. Status 0 when it restarted (or
-# its session was told to), 1 with the reason on stderr when it did not.
+# its session was told to), 1 with the reason on stderr when it did not. A box made without the
+# session database route restarts in place on file storage, as a box with it restarts on SQL: its
+# runner's relaunch keeps the store the box was made with (scripts/agent-session).
 restart_box() {
-    local box="$1" now="$2" run_user answers request line old_pid end log last route=0
-    if [[ -s "$SESSION_SQL_DSN" ]]; then box_has_session_store "$box" || route=$?; fi
-    if (( route == 2 )); then
-        echo "agentbox: could not determine the SQL route for $box; nothing was restarted" >&2
-        return 1
-    fi
-    if (( route == 1 )); then
-        if [[ "$now" == true ]]; then
-            echo "agentbox: $box needs a new box to mount the SQL route; use agentbox restart $box without --now to request this at a safe point" >&2
+    local box="$1" now="$2" run_user answers request line old_pid end log last sql_box=false store=0
+    if [[ -s "$SESSION_SQL_DSN" ]]; then
+        box_has_session_store "$box" || store=$?
+        if (( store == 2 )); then
+            echo "agentbox: could not read whether $box uses the session database; nothing was restarted" >&2
             return 1
         fi
-        if ! box_session_read "$box"; then
-            echo "agentbox: $box has no session report; run agentbox move --self inside it at a safe point to get the SQL route" >&2
-            return 1
-        fi
-        # Docker cannot add the mount or loopback relay to an existing container.
-        # shellcheck disable=SC2016 # Backticks belong to the session's instructions.
-        envoy_send_text "$BOX_SESSION_SID" 'This box predates the SQL session route. At a safe point, run `agentbox move --self` to relaunch this conversation in a new box with the same session ID.' >/dev/null || return 1
-        echo "agentbox: $box notified to re-box at a safe point for the SQL route"
-        return 0
+        if (( store == 0 )); then sql_box=true; fi
     fi
     if [[ -z "$(box_runner_pid "$box")" ]]; then
         echo "agentbox: $box does not run omp under the runner (scripts/agentbox-run.ts), so nothing can restart it in place; quit its session and resume it with \`omp --resume\`" >&2
@@ -4607,7 +4611,7 @@ restart_box() {
         echo "agentbox: $box runs a runner older than this change (dispatch://INFRA-1720), which cannot say whether it restarted, so no signal was sent; its session moves to a new box, which restarts in place, with \`agentbox move --self\` run in its own bash tool" >&2
         return 1
     fi
-    if [[ -s "$SESSION_SQL_DSN" ]]; then
+    if "$sql_box"; then
         if ! box_session_read "$box" || [[ -z "$BOX_SESSION_FILE" ]]; then
             echo "agentbox: $box has not reported its transcript; nothing was restarted" >&2
             return 1
@@ -7102,6 +7106,9 @@ move_self_in_box() {
     fi
     [[ -n "$resume" || "${PI_SESSION_FILE:-}" != *_"$sid".jsonl ]] || resume="$PI_SESSION_FILE"
     [[ -n "$resume" ]] || die "no transcript of session $sid can be read here, so a new box could not resume it; nothing was hung up"
+    # A session on file storage stays on it in the new box, as an in-place restart keeps it there:
+    # with this `agentbox new` makes the box without the session database route (cmd_new).
+    [[ "${OMP_SESSION_STORAGE:-}" == sql ]] || spec+=(-e OMP_SESSION_STORAGE=file)
     for d in "${dirs[@]}"; do spec+=(--dir "$d"); done
     echo "agentbox: this session is already in box ${AGENTBOX_BOX:-a box}; moving again into a new one with:"
     echo "  agentbox new ${spec[*]} -- $(move_omp_line "$resume" ${flags[@]+"${flags[@]}"})"
@@ -7115,6 +7122,17 @@ move_self_in_box() {
             || die "no readable SQL transcript for session $sid at $resume; nothing was hung up"
     else
         [[ -f "$resume" ]] || die "the transcript of session $sid, $resume, is not a regular file, so a new box could not resume it; nothing was hung up"
+    fi
+    # The new box registers the session with Envoy under its own key, and the listener lets a
+    # session change its key only when it shows the proof it gave the session's last
+    # registration, which pi-envoy keeps in ~/.omp/agent/envoy-proofs/<session id> (shared with the
+    # host and every box). Without one the session receives no Envoy message until a hub operator
+    # clears its record: I9378 (01a294ea), moved off its box on 2026-12-24, had none. A session
+    # whose omp started before pi-envoy kept proofs has none yet; an in-place restart keeps the
+    # box's key and gets one.
+    if [[ -f "${ENVOY_CONFIG_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/legion/envoy.json}" \
+        && ! -s "$HOME/.omp/agent/envoy-proofs/$sid" ]]; then
+        die "session $sid has no Envoy registration proof (~/.omp/agent/envoy-proofs/$sid), so a new box could not register it under its own key and the session would receive no Envoy message; run \`agentbox restart\` first, which keeps this box's key and records the proof, then move. Nothing was hung up"
     fi
     # MOVE_SPEC_KEEP_GONE: the paths are the HOST's, and a box sees only what it was given. A
     # re-box exists to ADD a path, so testing existence in the box's own namespace dropped

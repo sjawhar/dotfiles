@@ -20,7 +20,9 @@
 //
 // Normally omp's exit is the box's exit (same code), and the launcher's
 // close_box runs. SIGUSR1 asks for a restart instead: the session is the one
-// the box's omp last reported in the session file (below), omp is hung up (its
+// the box's omp last reported in the session file (below); its transcript is
+// checked in the box's store, scripts/agent-session (which the relaunch runs
+// through) is asked whether it would start it (launcherRefusal), and only then is omp hung up (its
 // ordinary graceful teardown: draft saved, session_shutdown handlers run), and
 // a fresh `omp --resume <that session's file>` is spawned through the shim on
 // PATH - so the new process picks up the current mise pin, plugin tree and
@@ -474,10 +476,15 @@ function appendStderr(chunk: Uint8Array): void {
 /** The omp the runner runs: its stdin and stdout are the pane's, its stderr a pipe it tees. */
 type OmpProcess = Bun.Subprocess<"inherit", "inherit", "pipe">;
 
+// The environment of the omp the runner starts, and of the launcher check before a restart.
+function ompEnv(argv: string[]): Record<string, string | undefined> {
+	return { ...process.env, ...dispatchEnv(argv, process.env), AGENTBOX_RUNNER_PID: String(process.pid) };
+}
+
 function spawnOmp(argv: string[]): OmpProcess {
 	const child = Bun.spawn(argv, {
 		stdio: ["inherit", "inherit", "pipe"],
-		env: { ...process.env, ...dispatchEnv(argv, process.env), AGENTBOX_RUNNER_PID: String(process.pid) },
+		env: ompEnv(argv),
 	});
 	// Straight through to the pane as before, and into the file on the way.
 	(async () => {
@@ -491,6 +498,34 @@ function spawnOmp(argv: string[]): OmpProcess {
 		}
 	})();
 	return child;
+}
+
+// `omp` on PATH is shims/omp, which execs scripts/agent-session: the launcher decides the session's
+// store and checks the session, and refuses a launch it cannot make. It decides at the relaunch,
+// after the hang-up, where a refusal ends the box: on 2026-12-22 and 2026-12-24 it refused four
+// relaunches the runner's own check had passed ("omp-session-dsn: agentbox-… has no SQL route"),
+// and each box ended with its session. So before a restart the runner asks the launcher in its
+// prepare-only mode (AGENT_SESSION_PREPARE_ONLY, as the host asks it before `agentbox new`), which
+// runs those decisions and starts nothing, as a child of this runner with the relaunch's argv and
+// environment, as the relaunch will be. Returns the refusal, or undefined when the launcher would
+// start the relaunch.
+const LAUNCHER_CHECK_MS = 120_000;
+async function launcherRefusal(argv: string[]): Promise<string | undefined> {
+	try {
+		const check = Bun.spawn([path.join(import.meta.dir, "agent-session"), ...argv], {
+			env: { ...ompEnv(argv), AGENT_SESSION_PREPARE_ONLY: "1" },
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "pipe",
+			timeout: LAUNCHER_CHECK_MS,
+		});
+		const [status, error] = await Promise.all([check.exited, new Response(check.stderr).text()]);
+		if (status === 0) return undefined;
+		const why = error.trim() || (check.signalCode ? `no answer within ${LAUNCHER_CHECK_MS / 1000} s` : "no reason given");
+		return `the launcher (scripts/agent-session) would refuse the relaunch (exit ${status ?? check.signalCode}): ${why}`;
+	} catch (error) {
+		return `could not ask the launcher (scripts/agent-session) about the relaunch (${error})`;
+	}
 }
 
 // OOM bias inside the box (dispatch://INFRA-702). At the box's memory limit the kernel kills
@@ -616,6 +651,11 @@ if (import.meta.main) {
 		const argv = relaunchArgv(launchArgv, session.file);
 		const moved = movedRefusal(argv, home, machine);
 		if (moved) return reply("refused", moved);
+		checking = true;
+		const launcher = await launcherRefusal(argv);
+		checking = false;
+		if (shuttingDown || child !== running) return reply("refused", "omp ended during the restart check");
+		if (launcher) return reply("refused", `${launcher}; omp left running`);
 		restarting = true;
 		relaunch = { argv, sid: session.sid };
 		// Before the hang-up, never after it: the gap this marker covers starts here.

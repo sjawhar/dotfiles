@@ -1576,6 +1576,46 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(bare.returncode, 1)
         self.assertIn("no --dir", bare.stderr)
 
+    def test_a_boxed_session_keeps_its_store_and_envoy_registration_when_it_moves_again(self) -> None:
+        """A session on file storage moves into a box made without the session database route
+        (`agentbox new -e OMP_SESSION_STORAGE=file`), as an in-place restart keeps it on file
+        storage; a session on SQL moves into a box with the route, as before. The new box
+        registers the session with Envoy under another key, which the listener takes only with the
+        session's registration proof: a session with none (I9378, 2026-12-24) is refused before
+        the hang-up and told to restart in place first, which keeps the box's key."""
+        sid = "01a19700-0000-7000-8000-000000000d09"
+        nested = self.home / ".omp/agent/sessions/-lane" / f"2026-10-25T02-17-36-102Z_{sid}.jsonl"
+        nested.parent.mkdir(parents=True, exist_ok=True)
+        nested.write_text("{}\n", encoding="utf-8")
+        env = {"AGENTBOX_BOX": "agentbox-aaaaaaaaaaaa", "AGENTBOX_DIRS": f"{self.home}/lane",
+               "OMP_SESSION_ID": sid, "PI_SESSION_FILE": str(nested), "TMUX_PANE": "%7"}
+        for storage, kept in (("", True), ("file", True), ("sql", False)):
+            with self.subTest(storage=storage or "unset"):
+                dry = self.run_bash("cmd_move_self --dry-run", {**env, **({"OMP_SESSION_STORAGE": storage} if storage else {})})
+                self.assertEqual(dry.returncode, 0, dry.stderr)
+                words = shlex.split(next(l for l in dry.stdout.splitlines() if l.startswith("  agentbox new ")))
+                self.assertEqual("OMP_SESSION_STORAGE=file" in words[:words.index("--")], kept, words)
+        # The pane's own command, not only the line the move prints.
+        self.target()
+        envoy = self.home / ".config/legion/envoy.json"
+        envoy.parent.mkdir(parents=True, exist_ok=True)
+        envoy.write_text("{}\n", encoding="utf-8")
+        self.local_tmux.write_text("", encoding="utf-8")
+        refused = self.run_bash('move_own_omp() { return 1; }\ncmd_move_self', env)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn("no Envoy registration proof", refused.stderr)
+        self.assertIn("run `agentbox restart` first", refused.stderr)
+        self.assertIn("Nothing was hung up", refused.stderr)
+        self.assertNotIn("respawn-pane", self.local_tmux.read_text(encoding="utf-8"))
+        proofs = self.home / ".omp/agent/envoy-proofs"
+        proofs.mkdir(parents=True, exist_ok=True)
+        (proofs / sid).write_text("p" * 43, encoding="utf-8")
+        moved = self.run_bash('move_own_omp() { return 1; }\ncmd_move_self', env)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        respawn = self.local_tmux.read_text(encoding="utf-8")
+        self.assertIn("respawn-pane", respawn)
+        self.assertIn("agentbox new --drop-gone-dirs -e OMP_SESSION_STORAGE=file --dir", respawn)
+
     def test_only_dirs_drops_the_binds_a_box_inherited(self) -> None:
         """A re-box adds to the box's own --dir list, so a session could not shed a bind it had
         been given: SQLPAGE's box carried the whole shared /mnt/nvme/sami/wt into every new box

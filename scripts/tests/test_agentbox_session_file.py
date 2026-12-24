@@ -504,18 +504,43 @@ class RestartReasons(SessionFileFixture):
                 self.assertTrue((runtime / "signals").exists(), "the runner got its signal")
                 self.assertEqual(list((runtime / "agentbox-restart.d").glob("*")), [], "the request is gone")
 
-    def test_restart_requests_rebox_when_running_box_has_no_sql_route(self) -> None:
+    def test_a_box_without_the_sql_route_restarts_in_place(self) -> None:
+        """A box made without the session database route restarts in place, on file storage, as a
+        box with the route restarts on SQL: scripts/agent-session keeps its runner's relaunch on
+        file storage. The host told such a box to re-box with `agentbox move --self` instead, and
+        the box's own `agentbox restart` ended its session (four sessions, 2026-12-22 and
+        2026-12-24). The host prepares the session for SQL only in a box that uses SQL."""
+        waits = {"AGENTBOX_RESTART_ANSWER_WAIT": "2", "AGENTBOX_RESTART_REPORT_WAIT": "2"}
+        self.set_lines("running", BOX)
+        self.set_lines("runner-boxes", BOX)
+        self.runner_file()
         self.session_file()
         dsn = self.root / "dsn"
-        dsn.touch()
-        dsn.write_text("configured\n")
-        got = self.run_bash(f'''SESSION_SQL_DSN="{dsn}"
-box_has_session_store() {{ return 1; }}
-envoy_send_text() {{ printf '%s\\n' "$*" >>"$STUB_CALLS"; }}
-restart_box {BOX} false''')
-        self.assertEqual(got.returncode, 0, got.stderr)
-        self.assertIn("agentbox move --self", self.calls.read_text())
-        self.assertFalse(any(call.startswith("docker kill") for call in self.docker_calls()))
+        dsn.write_text("configured\n", encoding="utf-8")
+        stubs = f'''SESSION_SQL_DSN="{dsn}"
+box_has_session_store() {{ return "$STORE"; }}
+prepare_box_session() {{ echo "prepare $*" >>"$STUB_CALLS"; }}
+'''
+        with self.subTest("the notice"):
+            got = self.run_bash(f"{stubs}restart_box {BOX} false", {**waits, "STORE": "1"})
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            calls = self.calls.read_text(encoding="utf-8")
+            self.assertRegex(calls, rf"envoy send .*{SID}")
+            self.assertIn("run `agentbox restart` from your bash tool", calls)
+            self.assertNotIn("move --self", calls)
+            self.assertNotIn("prepare ", calls)
+        with self.subTest("--now"):
+            self.calls.write_text("", encoding="utf-8")
+            self.on_usr1(reply(str(self.run_user()), "started", f"session {SID}: hanging up omp (pid 77) to resume x"))
+            got = self.run_bash(f"{stubs}restart_box {BOX} true", {**waits, "STORE": "1"})
+            self.assertIn("hanging up omp (pid 77)", got.stdout, got.stdout + got.stderr)
+            self.assertTrue(self.usr1_sent())
+            self.assertNotIn("prepare ", self.calls.read_text(encoding="utf-8"))
+        with self.subTest("a box with the route: the host prepares its session first"):
+            self.calls.write_text("", encoding="utf-8")
+            got = self.run_bash(f"{stubs}restart_box {BOX} false", {**waits, "STORE": "0"})
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            self.assertIn("prepare ", self.calls.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

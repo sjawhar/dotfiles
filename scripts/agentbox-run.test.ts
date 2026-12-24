@@ -208,8 +208,9 @@ describe("dispatchEnv", () => {
 });
 
 // The runner itself, run as a process in a scratch home and runtime directory, with an `omp` first
-// on PATH that records its argv and pid, keeps running until it is hung up, and records on SIGHUP
-// what the box held then; and an `agentbox` that records the waker's argv.
+// on PATH that records its argv, its session store, the Envoy registration proof it would read and
+// the box key directory it would register under, and its pid, keeps running until it is hung up,
+// and records on SIGHUP what the box held then; and an `agentbox` that records the waker's argv.
 const RUNNER = path.join(import.meta.dir, "agentbox-run.ts");
 const SID = "01a1e000-0000-7000-8000-0000000000e1";
 const FAKE_OMP = `#!/bin/sh
@@ -218,6 +219,9 @@ trap 'kill "$sleeper" 2>/dev/null; exit 0' TERM
 [ -n "$FAKE_OMP_HOLD" ] && exec 3>>"$FAKE_OMP_HOLD"
 cat "$XDG_RUNTIME_DIR/agentbox-runner" >"$REC/runner-at-start.$$" 2>/dev/null
 printf '%s\\0' "$@" >"$REC/argv.$$"
+printf '%s' "\${OMP_SESSION_STORAGE:-files}" >"$REC/storage.$$"
+cat "$HOME/.omp/agent/envoy-proofs/${SID}" >"$REC/proof.$$" 2>/dev/null
+printf '%s' "\${AGENT_SECRETS_KEY_DIR:-}" >"$REC/keydir.$$"
 echo $$ >>"$REC/pids"
 sleep 3600 &
 sleeper=$!
@@ -438,6 +442,113 @@ describe("the runner's restart", () => {
 		expect(answers(box)).toEqual([expect.stringMatching(/^refused this session moved to sami-devbox at 2026-11-15T12:00:00Z/)]);
 		fs.rmSync(sessionDir, { recursive: true });
 		await expectOmpUntouched(box);
+	}, TEST_LIMIT_MS);
+});
+
+// A box whose omp the runner starts through the real launcher: a shim first on PATH that execs
+// scripts/agent-session, which runs the real scripts/omp-session-dsn and then execs the fake omp
+// (agent-session passes over the shim, a wrapper in a shims/ directory). The box has no session
+// database route: no DSN in its runtime directory, as in a box made before its host opted in.
+function throughTheLauncher(home: string): Record<string, string> {
+	const scripts = path.join(home, "dotfiles/scripts");
+	const shims = path.join(home, "shims");
+	for (const dir of [scripts, shims]) fs.mkdirSync(dir, { recursive: true });
+	for (const name of ["omp-session-dsn", "omp-session-adopt.py", "agent-spend-env.sh"]) {
+		fs.symlinkSync(path.join(import.meta.dir, name), path.join(scripts, name));
+	}
+	fs.writeFileSync(path.join(scripts, "agent-secrets-session"), '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
+	// No other omp runs the session (scripts/omp-session-live answers 1).
+	fs.writeFileSync(path.join(scripts, "omp-session-live"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+	fs.writeFileSync(path.join(shims, "omp"), `#!/bin/sh\nexec '${path.join(import.meta.dir, "agent-session")}' omp "$@"\n`, { mode: 0o755 });
+	return {
+		DOTFILES_DIR: path.dirname(scripts),
+		PATH: `${shims}:${home}/bin:/usr/bin:/bin`,
+		AGENT_SESSION_NVME_HOME: path.join(home, "nvme"),
+		AGENT_SESSION_SCRATCH_HOME: path.join(home, "scratch"),
+	};
+}
+/** The host opts in to the session database after the box started, as sami-devbox did at 01:48Z on 2026-12-22. */
+function optInToSql(home: string): void {
+	fs.mkdirSync(path.join(home, ".omp"), { recursive: true });
+	fs.writeFileSync(path.join(home, ".omp/session-sql-enabled"), "");
+}
+function boxLog(box: Box): string {
+	const read = (name: string) => {
+		try {
+			return fs.readFileSync(path.join(box.home, ".cache/omp/agentbox", name), "utf8");
+		} catch {
+			return "";
+		}
+	};
+	return `${read("agentbox-test.log")}${read("agentbox-test.stderr.log")}`;
+}
+
+describe("a box without the session database route, on a host that opted in to it", () => {
+	// On 2026-12-22 and 2026-12-24 an in-box `agentbox restart` hung up four such boxes' omp, the
+	// relaunch exited 3 ("omp-session-dsn: agentbox-… has no SQL route"), and each box ended with its session.
+	test("restartKeepsTheSession: the box's restart resumes its session on file storage, through the real launcher", async () => {
+		const keys = (home: string) => path.join(home, "box-keys");
+		const box = await startBox(["omp"], (home) => ({ ...throughTheLauncher(home), AGENT_SECRETS_KEY_DIR: keys(home) }));
+		const [omp] = ompPids(box);
+		expect(recorded(box, `storage.${omp}`)).not.toBe("sql");
+		// The proof the listener gave the session, where pi-envoy keeps it (registrationProofStore):
+		// ~/.omp/agent/envoy-proofs/<session id>, under the ~/.omp every box binds from the host.
+		const proof = "p".repeat(43);
+		fs.mkdirSync(path.join(box.home, ".omp/agent/envoy-proofs"), { recursive: true, mode: 0o700 });
+		fs.writeFileSync(path.join(box.home, ".omp/agent/envoy-proofs", SID), proof, { mode: 0o600 });
+		optInToSql(box.home);
+		const file = transcript(box.home);
+		report(box, omp, file);
+		box.runner.kill("SIGUSR1");
+		await until("the relaunch, or the end of the box", () => ompPids(box).length === 2 || box.runner.exitCode !== null);
+		if (box.runner.exitCode !== null) throw new Error(`the box ended (runner exit ${box.runner.exitCode}):\n${boxLog(box)}`);
+		expect(answers(box)).toEqual([`started session ${SID}: hanging up omp (pid ${omp}) to resume ${file}`]);
+		const relaunched = ompPids(box)[1];
+		expect(words(recorded(box, `argv.${relaunched}`))).toEqual(["--resume", file]);
+		expect(recorded(box, `storage.${relaunched}`)).toBe("file");
+		// It can register again by itself: it reads the proof, and registers under the box key the
+		// listener holds for the session (I9378, moved off its box, had neither, 2026-12-24).
+		expect(recorded(box, `proof.${relaunched}`)).toBe(proof);
+		expect(recorded(box, `keydir.${relaunched}`)).toBe(keys(box.home));
+		expect(recorded(box, `keydir.${omp}`)).toBe(keys(box.home));
+		expect(box.runner.exitCode).toBeNull();
+	}, TEST_LIMIT_MS);
+
+	test("a session with no transcript file to resume is refused before omp is hung up", async () => {
+		const box = await startBox(["omp"], throughTheLauncher);
+		const [omp] = ompPids(box);
+		optInToSql(box.home);
+		const gone = path.join(box.home, "gone.jsonl");
+		report(box, omp, gone);
+		box.runner.kill("SIGUSR1");
+		await until("the answer", () => answers(box).length === 1);
+		expect(answers(box)).toEqual([expect.stringMatching(/^refused /)]);
+		expect(answers(box)[0]).toContain(`${gone} is not a regular file`);
+		expect(fs.existsSync(path.join(box.rec, `hup.${omp}`))).toBe(false);
+		await expectOmpUntouched(box);
+	}, TEST_LIMIT_MS);
+
+	test("launcherAskedBeforeTheHangUp: a session the launcher would refuse is refused before omp is hung up", async () => {
+		// The runner's own check passes (the box says SQL and the store has the row), but the
+		// launcher has no route for a SQL session in this box: it refuses, as it refused the four.
+		const box = await startBox(["omp"], (home) => {
+			const dsn = path.join(home, "dsn");
+			fs.writeFileSync(dsn, "postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable");
+			fs.writeFileSync(path.join(home, "bin/psql"),
+				`#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '${JSON.stringify([path.join(home, "stored.jsonl"), 100, 1])}'\n`,
+				{ mode: 0o755 });
+			return { ...throughTheLauncher(home), OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsn };
+		});
+		const [omp] = ompPids(box);
+		optInToSql(box.home);
+		report(box, omp, path.join(box.home, "stored.jsonl"));
+		box.runner.kill("SIGUSR1");
+		await until("the answer, or the end of the box", () => answers(box).length === 1 || box.runner.exitCode !== null);
+		if (box.runner.exitCode !== null) throw new Error(`the box ended (runner exit ${box.runner.exitCode}):\n${boxLog(box)}`);
+		expect(answers(box)).toEqual([expect.stringMatching(/^refused .*has no SQL route.*; omp left running$/)]);
+		expect(fs.existsSync(path.join(box.rec, `hup.${omp}`))).toBe(false);
+		expect(ompPids(box)).toEqual([omp]);
+		expect(box.runner.exitCode).toBeNull();
 	}, TEST_LIMIT_MS);
 });
 

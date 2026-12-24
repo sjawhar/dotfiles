@@ -262,6 +262,28 @@ trap before_new DEBUG
         self.assertIn("127.0.0.1:5005", channels)
         self.assertNotIn(":5432", channels)
 
+    def test_file_storage_box_gets_no_sql_route_on_a_host_with_one(self) -> None:
+        """`agentbox move --self` gives `-e OMP_SESSION_STORAGE=file` for a session on file storage:
+        the new box keeps the session there, as an in-place restart does, so it gets no DSN, no
+        relay of the proxy and no adoption into SQL on the host (test_sql_route_in_agentbox is the
+        same launch without it)."""
+        self.dsn.parent.mkdir(parents=True)
+        _ = self.dsn.write_text("postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable\n")
+        prepared = self.root / "prepared"
+        write_stub(Path(self.env["DOTFILES_DIR"]) / "scripts", "agent-session", f'echo "$*" >>"{prepared}"')
+        got = self.run_bash(
+            f"SECRETSD_SOCK={self.secretsd}\n{NO_HOST}cmd_new -e OMP_SESSION_STORAGE=file repo1 -- omp --resume {SID}")
+        self.assertEqual(got.returncode, 0, got.stderr[-3000:])
+        args = self.run_args.read_text(encoding="utf-8").splitlines()
+        self.assertIn("OMP_SESSION_STORAGE=file", args)
+        self.assertIn("OMP_SESSION_EXCLUSIVE=1", args)
+        self.assertFalse([a for a in args if "omp-session-sql" in a or a.startswith("OMP_SESSION_SQL")
+                          or a == "OMP_SESSION_STORAGE=sql"])
+        channels = next(a for a in args if a.startswith("AGENTBOX_FORWARD_CHANNELS="))
+        self.assertIn("127.0.0.1:5005", channels)
+        self.assertNotIn(":5432", channels)
+        self.assertFalse(prepared.exists(), "the host adopts nothing into SQL for this box")
+
     def test_opted_in_box_refuses_missing_runtime_dsn(self) -> None:
         marker = self.home / ".config/omp/session-sql-enabled"
         marker.parent.mkdir(parents=True)
