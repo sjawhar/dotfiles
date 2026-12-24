@@ -133,6 +133,29 @@ def initialize(mcp: Mapping[str, str]) -> tuple[Message, str]:
     return headers, version
 
 
+def profile_text(text: str) -> str:
+    """The profile text of a tool result's text block. Since 2026-12-24 20:12Z Slack MCP wraps it as a
+    JSON object, {"result": "User ID: …"}; before, the block was the profile text itself. Only an
+    object whose one key is "result" is that wrapper: one that also carries "error" or any other key
+    is not a profile, so its text is matched as it stands, which holds no "User ID:" line. JSON with a
+    member named twice (two "result"s) is not read as a wrapper either: json.loads would keep the last."""
+    def no_repeats(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        if len({name for name, _ in pairs}) != len(pairs):
+            raise ValueError("a member named twice")
+        return dict(pairs)
+
+    try:
+        value = cast(object, json.loads(text, object_pairs_hook=no_repeats))
+    except ValueError:
+        return text
+    if isinstance(value, dict):
+        wrapper = cast(dict[str, object], value)
+        result = wrapper.get("result")
+        if set(wrapper) == {"result"} and isinstance(result, str):
+            return result
+    return text
+
+
 def identity(token: str) -> tuple[str, str]:
     auth = {"Authorization": f"Bearer {token}"}
     mcp = {**MCP_HEADERS, **auth}
@@ -172,7 +195,7 @@ def identity(token: str) -> tuple[str, str]:
             block = cast(dict[str, object], item)
             text = block.get("text")
             if block.get("type") == "text" and isinstance(text, str):
-                ids.update(re.findall(r"^User ID:[ \t]*([UW][A-Z0-9]+)[ \t]*$", text, re.MULTILINE))
+                ids.update(re.findall(r"^User ID:[ \t]*([UW][A-Z0-9]+)[ \t]*$", profile_text(text), re.MULTILINE))
     if ids != {user}:
         raise ProbeError("profile_user_mismatch")
     if user != EXPECTED_USER:
