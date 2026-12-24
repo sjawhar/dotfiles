@@ -1241,6 +1241,55 @@ def test_old_box_without_any_session_prints_a_marked_transcript_field(launch: Fi
     assert shlex.split(got.stderr.partition("on the host run ")[2])[-3:] == ["omp", "--resume", "<transcript>"]
 
 
+@pytest.mark.parametrize(("launcher", "storage", "file_storage"), [
+    ("runner", "", True), ("another process", "", False), ("runner", "sql", False),
+])
+def test_box_without_route_keeps_its_runner_launch_on_file_storage(
+    launch: Fixture, tmp_path: Path, launcher: str, storage: str, file_storage: bool,
+) -> None:
+    """A box made without the route runs its session on file storage, and its runner
+    (scripts/agentbox-run.ts, here this test process) relaunches it there on a restart. The
+    launcher refused that relaunch after the hang-up and ended four box sessions (2026-12-22 and
+    2026-12-24). Any other omp in the box, and a box whose session is on SQL, are still refused
+    with the host command."""
+    run, dsn, transcript, _, rows, _ = launch
+    dsn.unlink()
+    (tmp_path / "home/.omp/session-sql-enabled").touch()
+    got = run("--resume", str(transcript), AGENTBOX_BOX="agentbox-1234", AGENTBOX_DIRS=str(tmp_path),
+              AGENTBOX_RUNNER_PID=str(os.getpid() if launcher == "runner" else 1),
+              **({"OMP_SESSION_STORAGE": storage} if storage else {}))
+    if file_storage:
+        assert got.returncode == 0, got.stderr
+        assert got.stdout.splitlines() == ["file", "none", "unset", "1"]
+        assert rows.with_suffix(".json.argv").read_bytes() == f"--resume\0{transcript}\0".encode()
+    else:
+        assert got.returncode == 3 and "has no SQL route" in got.stderr, got.stderr
+        assert not rows.with_suffix(".json.argv").exists()
+    assert not dsn.exists() and rows.read_text() == "{}"
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_file_storage_knob_keeps_one_host_launch_on_file_storage(launch: Fixture, tmp_path: Path, held: bool) -> None:
+    """OMP_SESSION_FILE_STORAGE=1 resumes a file-storage session on file storage on a host with the
+    route (the host's restart loop of INFRA-9191 ran a copy of this script with its SQL tests set
+    false). It is unset for omp, the SQL settings a caller passed are dropped, nothing is adopted,
+    and the live-writer guard still applies. The same launch without it uses SQL."""
+    run, dsn, transcript, _, rows, _ = launch
+    executable(tmp_path / "bin/omp", '#!/bin/bash\nprintf "%s\\n" "${OMP_SESSION_STORAGE:-files}" '
+               '"${OMP_SESSION_SQL_DSN_FILE:-none}" "${OMP_SESSION_FILE_STORAGE-unset}"\n')
+    knob = {"OMP_SESSION_FILE_STORAGE": "1", "OMP_SESSION_STORAGE": "sql", "OMP_SESSION_SQL_DSN_FILE": str(dsn)}
+    got = run("--resume", str(transcript), **knob, **({"HELD": "1"} if held else {}))
+    if held:
+        assert got.returncode == 3 and "running already" in got.stderr, got.stderr
+    else:
+        assert got.returncode == 0, got.stderr
+        assert got.stdout.splitlines() == ["file", "none", "unset"]
+    assert dsn.exists() and rows.read_text() == "{}"
+    control = run("--resume", str(transcript))
+    assert control.returncode == 0 and control.stdout.splitlines()[0] == "sql", control.stderr
+    assert str(transcript) in cast(dict[str, int], json.loads(rows.read_text()))
+
+
 def test_host_sql_resume_rejects_live_owner_even_for_known_row(launch: Fixture) -> None:
     run, _, transcript, child, rows, _ = launch
     _ = rows.write_text(json.dumps({str(p): 1 for p in (transcript, child)}))

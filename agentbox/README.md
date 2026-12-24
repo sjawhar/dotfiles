@@ -48,8 +48,21 @@ agentbox runs each agent session in its own disposable [Sysbox](https://github.c
   to move a SQL-backed session into a pod from `omp_sessions` under the same ID. See
   [the session store guide](../README.md#omp-session-store) for adoption, when an implicit resume
   starts a new ID, and how to import or resume the original session by name.
-- If an old box fails to start omp because it has no database route, use the host command in the
-  error after that box exits. It starts a replacement with the recorded transcript. A box-owned
+- A box made without the route (before the host had one, or by
+  `agentbox new -e OMP_SESSION_STORAGE=file`) keeps its session on file storage. `agentbox restart` in the box,
+  `agentbox restart <box>` on the host and `agentbox move --self` resume it on file storage, as they
+  resume a SQL-backed session on SQL; `move --self` gives the new box `-e OMP_SESSION_STORAGE=file`.
+  Before any restart hangs omp up, the box's runner checks the transcript in the box's store, and a
+  runner that has `launcherRefusal` (`scripts/agentbox-run.ts`, which a box reads once, when it
+  starts) also asks `scripts/agent-session` whether it would start the relaunch. Either refusal
+  leaves omp running and says why.
+- An in-place restart keeps the box's key, under which the listener knows the session, and its Envoy
+  registration proof in `~/.omp/agent/envoy-proofs/<session id>` (part of `~/.omp`, which the host
+  and every box share), so the session registers again by itself. A new box registers it under
+  another key, which the listener takes only with that proof, so `agentbox move --self` refuses a
+  session with no proof before it hangs omp up: run `agentbox restart` first, which records one.
+- Any other omp launch in a box without the route refuses and prints a host command. Run it after
+  that box exits: it starts a replacement with the route and the recorded transcript. A box-owned
   repository gets a new clone, not the old box's uncommitted changes.
   Replace any marked field with the original workspace or transcript. A named resume refuses while
   the old writer still runs, even if PostgreSQL already has a copy.
