@@ -356,9 +356,15 @@ def encode_chain(chain: list[Process]) -> str:
                     for dev, ino in [executable_identity(node.pid)])
 
 
-def parse_chain_node(item: str) -> tuple[int, int, tuple[int, int]]:
-    pid, start, dev, ino = item.split(":")
-    return int(pid), int(start), (int(dev), int(ino))
+def parse_chain_node(item: str) -> tuple[int, int, tuple[int, int] | None]:
+    """pid:start:dev:ino, or pid:start from a worker started before 2026-12-24 09:00Z (dotfiles#833),
+    which waits for its session to be idle and so can still run: that one gets no executable check."""
+    pid, start, *exe = (int(field) for field in item.split(":"))
+    if len(exe) == 2:
+        return pid, start, (exe[0], exe[1])
+    if exe:
+        raise ValueError(f"bad pane chain entry {item!r}")
+    return pid, start, None
 
 
 def check_vacated(encoded: str) -> bool:
@@ -388,7 +394,8 @@ def check_vacated(encoded: str) -> bool:
         while running:
             pid = running.pop()
             try:
-                if pid in known and (process(pid).start, executable_identity(pid)) != known[pid]:
+                if pid in known and (process(pid).start != known[pid][0]
+                                     or known[pid][1] not in (None, executable_identity(pid))):
                     return False
                 running.update(child_pids(pid))
             except FileNotFoundError:

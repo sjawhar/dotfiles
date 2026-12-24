@@ -484,6 +484,28 @@ def test_refuses_a_pane_given_a_new_process_while_its_shim_unwinds(h: Harness) -
     assert h.tmux("display-message", "-p", "-t", SID, "#{pane_current_command}").strip() == "sleep"
 
 
+def test_check_vacated_reads_a_chain_from_a_worker_started_before_executables_were_sent() -> None:
+    # A relaunch worker waits for its session to be idle, so it can outlive a publish: one started
+    # before dotfiles#833 sends pid:start entries, and a checker that refused those would strand
+    # the session it had just hung up.
+    gone = subprocess.Popen(["true"])
+    _ = gone.wait()
+    with subprocess.Popen(["sleep", "30"]) as pane:
+        try:
+            start = (Path(f"/proc/{pane.pid}/stat").read_text().rsplit(")", 1)[1].split())[19]
+            exe = Path(f"/proc/{pane.pid}/exe").stat()
+            shell = f"{exe.st_dev}:{exe.st_ino}"
+            for chain, vacated in ((f"{gone.pid}:1,{pane.pid}:{start}", 0),
+                                   (f"{gone.pid}:1:0:0,{pane.pid}:{start}:{shell}", 0),
+                                   (f"{gone.pid}:1:0,{pane.pid}:{start}", 1)):
+                checked = subprocess.run(["/usr/bin/python3", str(DOTFILES / "scripts/agentbox-relaunch.py"),
+                                          "--check-vacated", f"{shell},{chain}"],
+                                         capture_output=True, text=True, timeout=60, check=False)
+                assert checked.returncode == vacated, (chain, checked.stderr)
+        finally:
+            pane.kill()
+
+
 def test_dry_run_does_not_create_agentbox_scratch(h: Harness) -> None:
     h.start("idle")
     scratch = h.home / "uncreated-scratch"
