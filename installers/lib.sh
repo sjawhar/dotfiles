@@ -110,6 +110,69 @@ write_root_file() {
     fi
 }
 
+# ensure_needrestart_keeps NAME UNIT...: needrestart, which apt runs after each upgrade
+# (unattended-upgrades' too), restarts every service that still maps a library the upgrade
+# replaced. Make it list each UNIT (a systemd unit name, or its start: `sysbox` also covers
+# sysbox-fs.service) and restart none, by setting its override_rc to 0 in
+# /etc/needrestart/conf.d/NAME.conf. That file is replaced unless it holds this text already, and
+# its old text is printed first. Then needrestart's own configuration is read as needrestart reads
+# it (Perl, conf.d included), one line per UNIT, and the step fails unless every override that
+# matches each UNIT is 0: needrestart takes the first match in Perl's hash order, so any other
+# match would make the result a coin toss. A machine with no needrestart.conf gets the file and is
+# told so. Paths are under INSTALL_ROOT, empty unless a test sets it.
+ensure_needrestart_keeps() {
+    if (($# < 2)); then
+        echo "usage: ensure_needrestart_keeps <conf.d name> <unit>..." >&2
+        return 2
+    fi
+    local name="$1" root="${INSTALL_ROOT:-}" unit conf main text said
+    shift
+    conf="$root/etc/needrestart/conf.d/$name.conf"
+    main="$root/etc/needrestart/needrestart.conf"
+    text="# Written by installers/lib.sh (ensure_needrestart_keeps): needrestart lists these services after an upgrade and restarts none."
+    for unit; do
+        if [[ ! "$unit" =~ ^[A-Za-z0-9_@-][A-Za-z0-9_@.-]*$ ]]; then
+            echo "ensure_needrestart_keeps: $unit is not a systemd unit name" >&2
+            return 2
+        fi
+        text+=$'\n'"\$nrconf{override_rc}{qr(^${unit//./\\.})} = 0;"
+    done
+    if [[ -f "$conf" && "$(<"$conf")" == "$text" ]]; then
+        echo "ensure_needrestart_keeps: $conf is in place already"
+    else
+        if [[ -e "$conf" ]]; then
+            echo "ensure_needrestart_keeps: replacing $conf, which held: $(paste -sd ' ' -- "$conf" 2>&1)"
+        fi
+        write_root_file "$conf" 0644 "$text" || return 1
+        echo "ensure_needrestart_keeps: wrote $conf"
+    fi
+    if [[ ! -f "$main" ]]; then
+        echo "ensure_needrestart_keeps: $main is missing (needrestart is not installed); $conf waits for it"
+        return 0
+    fi
+    # shellcheck disable=SC2016 # Perl expands these, as needrestart does.
+    if ! said="$(perl -e '
+        our %nrconf = (override_rc => {});
+        our $LOGPREF = "ensure_needrestart_keeps:";
+        my $main = shift;
+        eval do { local $/; open my $fh, "<", $main or die "cannot read $main: $!\n"; <$fh> };
+        die "cannot parse $main: $@" if $@;
+        my $bad = 0;
+        for my $unit (@ARGV) {
+            my $rc = $unit =~ /\.[a-z]+$/ ? $unit : "$unit.service";
+            my @hits = grep { $rc =~ /$_/ } keys %{$nrconf{override_rc}};
+            my @on = grep { $nrconf{override_rc}{$_} } @hits;
+            $bad = 1 if !@hits || @on;
+            print "$rc: ", (!@hits ? "would restart (no override)"
+                : @on ? "would restart (" . join(", ", @on) . ")" : "listed, not restarted"), "\n";
+        }
+        exit $bad;' "$main" "$@" 2>&1)"; then
+        echo "ensure_needrestart_keeps: needrestart could still restart a unit $conf names: ${said//$'\n'/; }" >&2
+        return 1
+    fi
+    printf 'ensure_needrestart_keeps: %s\n' "${said//$'\n'/; }"
+}
+
 # Installs the sysctl.d file $1 at $2 and applies it, for a role installer that sets kernel values
 # (installers/docker.sh's conntrack step, devbox/gce-host.sh's pipe limit); $3 is the key $1 must
 # set. $2 is replaced unless it holds $1 byte for byte, so a file written there by hand is replaced
