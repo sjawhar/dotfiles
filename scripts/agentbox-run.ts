@@ -255,7 +255,8 @@ const RESTART_WAKE_NOTICE =
 // Wake the resumed session over Envoy (scripts/agentbox move_wake), appending to this box's log,
 // and remove the relaunch marker once that session has registered -- which is what the waker
 // waits for. A wake that never comes (a resume that does not register) leaves the marker to
-// expire on the reader's side, which devbox-offbox-watch does after 180 s.
+// expire on the reader's side, which devbox-offbox-watch does after 180 s; a waker that stops on
+// a credential refused again and again removes it when it stops.
 function wakeOverEnvoy(sid: string): void {
 	try {
 		Bun.spawn(["sh", "-c", 'agentbox move --wake "$1" "$2" >>"$3" 2>&1; rm -f "$4"', "sh", sid, RESTART_WAKE_NOTICE, logPath, restartMarkerPath(sid)], {

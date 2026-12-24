@@ -6672,19 +6672,41 @@ move_respawn() {
 # its own text (MOVE_PANE_WAKE_NOTICE): S3 was told "the move is done" at 03:57:58Z on 2026-11-04
 # when its move had failed and it was resumed back on the machine it started on.
 MOVE_WAKE_NOTICE='agentbox: the move is done: this session was resumed in its agent box on %HOST%. Go on with the work you were doing before the move. (An automated notice from agentbox, not a person.)'
-# The waker polls fast for MOVE_WAKE_WAIT seconds (every 5 s), then slowly (every
-# MOVE_WAKE_SLOW) until MOVE_WAKE_TOTAL, because a box that is slow to come up is the normal
-# case on a loaded host and not a reason to leave a session asleep: after the 17:0xZ resumes on
-# 2026-11-04, 76 of 83 wake logs in ~/.cache/omp/agentbox ended in the give-up line (35 at
-# 17:09Z alone) and each of those sessions then sat at its prompt for about an hour, about 70
-# agent-hours in one afternoon. A poll costs one `envoy ps --json` (0.34 s on this host,
-# measured 2026-11-04) and nothing else: the /proc census of move_wake_landed, 5.7 s here, runs
-# only after a registration newer than the waker is seen, so it is paid once. At 60 s the slow
-# phase costs a twelfth of what the fast phase costs, and 90 waiting sessions together spend
-# about half a core.
+# The waker polls at once, then waits 5 s and twice as long each time after, up to MOVE_WAKE_SLOW
+# (5, 10, 20, 40, 60 s), and goes on every MOVE_WAKE_SLOW until MOVE_WAKE_TOTAL; no wait runs past
+# MOVE_WAKE_WAIT, where it says once that the box is slow, or past MOVE_WAKE_TOTAL. A box that is
+# slow to come up is the normal case on a loaded host and not a reason to leave a session asleep:
+# after the 17:0xZ resumes on 2026-11-04, 76 of 83 wake logs in ~/.cache/omp/agentbox ended in the
+# give-up line (35 at 17:09Z alone) and each of those sessions then sat at its prompt for about an
+# hour, about 70 agent-hours in one afternoon. A poll costs one `envoy ps --json`, and in a box
+# that is one credential trade at the secrets broker: at a poll every 5 s, a box whose trade was
+# refused made 104 refused trades from 22:57:01Z to 23:08:25Z on 2026-12-21, until it was stopped.
+# The /proc census of move_wake_landed, 5.7 s here, runs only on a poll that sees a registration
+# newer than the waker.
 MOVE_WAKE_WAIT="${AGENTBOX_WAKE_WAIT:-600}"
 MOVE_WAKE_SLOW="${AGENTBOX_WAKE_SLOW:-60}"
 MOVE_WAKE_TOTAL="${AGENTBOX_WAKE_TOTAL:-7200}"
+# The waker stops after MOVE_WAKE_REFUSALS requests in a row whose credential could not be minted.
+# One is not final: the Dispatch CLI fails fast, so a broker's 429 or 503 or a dropped connection
+# ends the credential command at once, and no answer ends it at its 20 s deadline, with the exit a
+# refusal has; and a relaunch is when the box's new omp and its waker trade together. Five in a row
+# on the backoff span 75 s of sleep (polls at 0, 5, 15, 35 and 75 s), past the one minute the
+# clients wait at most after a broker's 503; a box whose trade is refused for good makes five
+# trades, where it made 230 in 7200 s.
+MOVE_WAKE_REFUSALS="${AGENTBOX_WAKE_REFUSALS:-5}"
+# What the waker counts as a request whose credential could not be minted: after the credential
+# command's own reason, `envoy ps` or `envoy send` writes "error: Envoy at <url> failed <method>
+# <path>: " and scripts/envoy's listener_curl line for each exit of the credential command but 0
+# and 3, last; curl never ran, and nothing was sent. The waker counts that line only where it ends
+# the text, and only in a text with no curl error ("curl: (22) ..."). A listener's error answer
+# comes through a curl that failed, so curl's error comes with it, before a short answer or inside
+# a long one, and an answer that quotes the line, "error: Envoy at" and all, is another failure.
+# One kind of answer passes curl without an error: an answer other than 200 that curl does not
+# fail (a 2xx, or a 3xx it does not follow) to the notice's POST, which `envoy send` reports as
+# "answered POST ...: <body>". A body that ended with the line would count once, but a notice goes
+# only right after a read that minted, which starts the count again. The credential command's file
+# name and its reason may hold any text but "curl: (", which `dispatch` and its reasons never hold.
+MOVE_WAKE_UNMINTED='(^|[[:space:]])error: Envoy at [^[:space:]]+ failed (GET|POST) [^[:space:]]+: envoy: the credential for (GET|POST) [^[:space:]]+ could not be minted: .+ envoy-credential exited [0-9]+, with its reason on stderr; nothing was sent$'
 # move_wake_landed SID: true when the session really is running HERE - an omp of its own on this
 # machine (scripts/omp-session-live, which reads a box's processes too) and no move marker saying
 # it left this machine.
@@ -6751,15 +6773,42 @@ move_wake() {
         export AGENT_SECRETS_SESSION
     fi
     since="$(date +%s%3N)"
-    local said_why=""
+    local said_why="" why limit nap refused=0 status
     while (( waited < MOVE_WAKE_TOTAL )); do
-        if box_registered "$sid" "$since" \
-            && envoy_send_text --source envoy "$sid" "$notice" >/dev/null; then
-            echo "$(date -u +%FT%TZ) move $sid: the resumed session registered on Envoy; wake notice sent"
-            return 0
+        why=""
+        if box_registered "$sid" "$since"; then
+            # The read's credential minted, so the count starts again; the notice's own trade
+            # comes next.
+            refused=0
+            status=0
+            why="$(envoy_send_text --source envoy "$sid" "$notice" 2>&1 >/dev/null)" || status=$?
+            # What the notice wrote on stderr goes to the log, as it did before it was read here.
+            [[ -z "$why" ]] || printf '%s\n' "$why" >&2
+            if (( status == 0 )); then
+                echo "$(date -u +%FT%TZ) move $sid: the resumed session registered on Envoy; wake notice sent"
+                return 0
+            fi
+        else
+            why="$BOX_REGISTERED_ERROR"
+        fi
+        # A credential that could not be minted (MOVE_WAKE_UNMINTED), for the read or for the
+        # notice. After MOVE_WAKE_REFUSALS in a row, in either phase, the waker stops: each further
+        # poll would fail the same way, most often with one more trade the broker refuses (an exit
+        # 2 of the credential command, Envoy off or another origin, trades nothing and does not
+        # pass either). Where box_registered could keep no stderr (no temporary file), a refusal
+        # cannot be told from another failure; the backoff bounds it.
+        if [[ "$why" != *"curl: ("* && "$why" =~ $MOVE_WAKE_UNMINTED ]]; then
+            refused=$((refused + 1))
+        else
+            refused=0
+        fi
+        if (( refused >= MOVE_WAKE_REFUSALS )); then
+            echo "$(date -u +%FT%TZ) move $sid: this machine's Envoy credential could not be minted for $refused requests in a row, so Envoy cannot be read or written, and each further poll would fail the same way, most often with one more refused trade at the secrets broker. Stopped polling; no wake notice sent, so the session waits at its prompt until something reaches it: ${why//$'\n'/ }"
+            return 1
         fi
         # Why the listing could not be read, the first time and each time it changes: a refused
-        # credential is otherwise the same few lines as a box slow to come up.
+        # credential or a listener that does not answer is otherwise the same few lines as a box
+        # slow to come up.
         if [[ -n "$BOX_REGISTERED_ERROR" && "$BOX_REGISTERED_ERROR" != "$said_why" ]]; then
             said_why="$BOX_REGISTERED_ERROR"
             echo "$(date -u +%FT%TZ) move $sid: Envoy's session list could not be read, so this waker cannot see the session register: $said_why"
@@ -6772,8 +6821,14 @@ move_wake() {
             slow_said=true
             echo "$(date -u +%FT%TZ) move $sid: still not registered after ${MOVE_WAKE_WAIT}s; this box is slow to come up. Polling every ${MOVE_WAKE_SLOW}s now, up to ${MOVE_WAKE_TOTAL}s in all"
         fi
-        sleep "$step"
-        waited=$((waited + step))
+        # Each wait ends at MOVE_WAKE_WAIT and at MOVE_WAKE_TOTAL at the latest, so the slow phase
+        # begins, and the waker gives up, on time. The waker's clock counts its sleeps only, not the
+        # time its requests take.
+        limit=$(( waited < MOVE_WAKE_WAIT && MOVE_WAKE_WAIT < MOVE_WAKE_TOTAL ? MOVE_WAKE_WAIT : MOVE_WAKE_TOTAL ))
+        nap=$(( step < limit - waited ? step : limit - waited ))
+        sleep "$nap"
+        waited=$((waited + nap))
+        step=$(( step * 2 < MOVE_WAKE_SLOW ? step * 2 : MOVE_WAKE_SLOW ))
     done
     echo "$(date -u +%FT%TZ) move $sid: the resumed session did not register on Envoy within ${MOVE_WAKE_TOTAL}s; no wake notice sent, so it waits at its prompt until something reaches it"
     return 1
