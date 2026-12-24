@@ -2647,8 +2647,8 @@ def run_once(options: argparse.Namespace) -> int:
                 else f"{HEADLINE[first_kind]} on {short}, for the box's owner: "
             )
             message = fit(head, items + [f"also {line}" for line in cleared], tail)
-        else:
-            message = fit(f"UNIT HEALTH CLEARED on {host.split('.')[0]}: ", cleared, tail)
+        # A run that only clears posts nothing: fleet-alert cannot reply in its alert's thread, and
+        # a clear posted alone in #fleet-alerts reads as a new alert there. The report keeps it.
     prune_reports(options)
 
     # The run's message, under a key of its own: this watch says each fact once by itself, so every

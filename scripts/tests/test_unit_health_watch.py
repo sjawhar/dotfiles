@@ -64,13 +64,15 @@ RUN_KEY = "unit-health-watch/sami-devbox/20261102T110000Z"
 
 class Told:
     """What one run said: each post the stand-in gcloud published for #fleet-alerts, as (key,
-    summary), and each request the Envoy listener stand-in got, as (path, body)."""
+    summary), each request the Envoy listener stand-in got, as (path, body), and the text of each
+    report file the run wrote, which is where a run that only clears says it."""
 
-    def __init__(self, notifications: list[dict], envoy: list[tuple[str, dict]]) -> None:
+    def __init__(self, notifications: list[dict], envoy: list[tuple[str, dict]], reports: list[str] = ()) -> None:
         self.notifications = notifications
         self.posts = [(notification["key"], notification["summary"]) for notification in notifications]
         self.texts = [summary for _, summary in self.posts]
         self.envoy = envoy
+        self.reports = list(reports)
 
     @property
     def said(self) -> list:
@@ -300,10 +302,17 @@ class Harness(unittest.TestCase):
         """Make the Envoy listener stand-in answer CODE to a publish and to a send."""
         self.listener.codes.update({"/v1/messages/publish": code, "/v1/messages/send": code})
 
-    def told_since(self, posts: int, requests: int) -> Told:
-        """What was said after the stand-in gcloud had POSTS publishes and the listener REQUESTS."""
+    def reports_now(self) -> dict[Path, str]:
+        """Each report file beside the state file, with its text."""
+        return {path: path.read_text() for path in (self.state.parent / "reports").glob("*.txt")}
+
+    def told_since(self, posts: int, requests: int, reports: dict[Path, str] | None = None) -> Told:
+        """What was said after the stand-in gcloud had POSTS publishes and the listener REQUESTS,
+        with each report file written or rewritten since REPORTS (reports_now())."""
+        written = [text for path, text in sorted(self.reports_now().items())
+                   if reports is not None and reports.get(path) != text]
         return Told([post["notification"] for post in published(self.gcloud)[posts:]],
-                    self.listener.posts[requests:])
+                    self.listener.posts[requests:], written)
 
     def run_watch(
         self, units: list[dict], records: list[dict], now: float, **overrides
@@ -321,7 +330,7 @@ class Harness(unittest.TestCase):
                 if since <= int(r["__REALTIME_TIMESTAMP"]) / 1e6 <= until + 1
             ]
 
-        before = len(published(self.gcloud)), len(self.listener.posts)
+        before = len(published(self.gcloud)), len(self.listener.posts), self.reports_now()
         with (
             unittest.mock.patch.object(WATCH, "discover", lambda: units),
             unittest.mock.patch.object(WATCH, "journal_records", read),
@@ -696,7 +705,7 @@ class UserManagerReadFailures(Harness):
     def drive(self, failure: str = "", system_enabled: bool | None = None,
               user_missing: bool = True, report: bool = False, json_report: bool = False) -> tuple[Told, str]:
         output = io.StringIO()
-        before = len(published(self.gcloud)), len(self.listener.posts)
+        before = len(published(self.gcloud)), len(self.listener.posts), self.reports_now()
         self.user_journal_calls = []
         opts = options(
             self.state, expected=self.expected, report=report, json=json_report,
@@ -810,7 +819,7 @@ class UserManagerReadFailures(Harness):
         incidents = json.loads(self.state.read_text())["incidents"]
         self.assertEqual(incidents[user], original)
         self.assertNotIn(system, incidents)
-        self.assertTrue(any("EXPECTED TIMER NOT ENABLED cleared" in text for text in told.texts))
+        self.assertTrue(any("EXPECTED TIMER NOT ENABLED cleared" in text for text in told.texts + told.reports))
 
     def test_failed_user_journal_keeps_json_report_parseable(self) -> None:
         self.expected.write_text(f"{self.present_timer}\n")
@@ -825,7 +834,7 @@ class UserManagerReadFailures(Harness):
         told, output = self.drive("journal-unicode-separators")
         self.assertNotIn(key, json.loads(self.state.read_text())["incidents"])
         self.assertNotIn("UNKNOWN", output)
-        self.assertTrue(any("RUNS KILLED AT THE TIME LIMIT cleared" in text for text in told.texts))
+        self.assertTrue(any("RUNS KILLED AT THE TIME LIMIT cleared" in text for text in told.texts + told.reports))
 
     def test_user_journal_accepts_binary_message_byte_arrays(self) -> None:
         self.expected.write_text(f"{self.present_timer}\n")
@@ -834,7 +843,7 @@ class UserManagerReadFailures(Harness):
         told, output = self.drive("journal-binary-message")
         self.assertNotIn(key, json.loads(self.state.read_text())["incidents"])
         self.assertNotIn("UNKNOWN", output)
-        self.assertTrue(any("RUNS KILLED AT THE TIME LIMIT cleared" in text for text in told.texts))
+        self.assertTrue(any("RUNS KILLED AT THE TIME LIMIT cleared" in text for text in told.texts + told.reports))
 
     def test_partial_user_journal_missing_a_started_service_freezes_user_scope(self) -> None:
         self.expected.write_text(f"{self.present_timer}\n{self.other_timer}\n{self.system_timer} scope=system\n")
@@ -958,7 +967,7 @@ class UserManagerReadFailures(Harness):
         self.assertTrue(self.user_own_calls)
         self.assertEqual(incidents[user], original)
         self.assertNotIn(system, incidents)
-        self.assertTrue(any("EXPECTED TIMER NOT ENABLED cleared" in text for text in told.texts))
+        self.assertTrue(any("EXPECTED TIMER NOT ENABLED cleared" in text for text in told.texts + told.reports))
 
     def test_empty_but_successful_service_output_read_allows_user_incident(self) -> None:
         self.expected.write_text(f"{self.present_timer}\n")
@@ -1087,7 +1096,8 @@ class UserManagerReadFailures(Harness):
         told, output = self.drive("system-journal-unicode-separators", system_enabled=True)
         self.assertNotIn(key, json.loads(self.state.read_text())["incidents"])
         self.assertNotIn("UNKNOWN", output)
-        self.assertTrue(any(f"{self.system_timer} EXPECTED TIMER NOT ENABLED cleared" in text for text in told.texts))
+        self.assertTrue(any(f"{self.system_timer} EXPECTED TIMER NOT ENABLED cleared" in text
+                            for text in told.texts + told.reports))
 
     def test_failed_system_journal_does_not_prevent_user_clear(self) -> None:
         self.expected.write_text(f"{self.missing_timer}\n{self.system_timer} scope=system\n")
@@ -1101,7 +1111,7 @@ class UserManagerReadFailures(Harness):
         incidents = json.loads(self.state.read_text())["incidents"]
         self.assertNotIn(user, incidents)
         self.assertEqual(incidents[system], original)
-        self.assertTrue(any("EXPECTED TIMER MISSING cleared" in text for text in told.texts))
+        self.assertTrue(any("EXPECTED TIMER MISSING cleared" in text for text in told.texts + told.reports))
 
     def test_partial_system_journal_missing_a_started_service_freezes_system_scope(self) -> None:
         self.expected.write_text(
@@ -1275,7 +1285,7 @@ class UserManagerReadFailures(Harness):
         cleared, _ = self.drive("list-timeout", system_enabled=True)
         state = json.loads(self.state.read_text())["incidents"]
         self.assertTrue(any(f"{self.system_timer} EXPECTED TIMER NOT ENABLED cleared" in text
-                            for text in cleared.texts))
+                            for text in cleared.texts + cleared.reports))
         self.assertEqual({key: state[key] for key in original}, original)
         self.assertNotIn(f"{self.system_timer}|timer-disabled", state)
 
@@ -1290,7 +1300,7 @@ class UserManagerReadFailures(Harness):
         cleared, _ = self.drive(system_enabled=None, user_missing=False)
         state = json.loads(self.state.read_text())["incidents"]
         self.assertTrue(any(f"{self.missing_timer} EXPECTED TIMER MISSING cleared" in text
-                            for text in cleared.texts))
+                            for text in cleared.texts + cleared.reports))
         self.assertEqual({key: state[key] for key in original}, original)
 
     def test_system_subread_failure_freezes_system_but_not_user_scope(self) -> None:
@@ -1346,7 +1356,7 @@ class UserManagerReadFailures(Harness):
         self.state.write_text(json.dumps({"incidents": {key: original}}), encoding="utf-8")
         told, _ = self.drive("list-timeout", system_enabled=True)
         self.assertNotIn(key, json.loads(self.state.read_text())["incidents"])
-        self.assertTrue(any("EXPECTED TIMER NOT ENABLED cleared" in text for text in told.texts))
+        self.assertTrue(any("EXPECTED TIMER NOT ENABLED cleared" in text for text in told.texts + told.reports))
 
     def test_unscoped_user_incident_stays_when_user_read_fails(self) -> None:
         self.expected.write_text(f"{self.missing_timer}\n")
@@ -1696,7 +1706,7 @@ class ExpectedCompletion(Harness):
             cleared = self.run_watch([], [], self.at + 1)
             quiet = self.run_watch([], [], self.at + 2)
         self.assertTrue(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in opened.texts))
-        self.assertTrue(any("NO RUN COMPLETED IN 3 PERIODS cleared" in text for text in cleared.texts))
+        self.assertTrue(any("NO RUN COMPLETED IN 3 PERIODS cleared" in text for text in cleared.texts + cleared.reports))
         self.assertFalse(any("NO RUN COMPLETED IN 3 PERIODS" in text for text in quiet.texts))
 
     def test_skip_ok_does_not_count_a_skip_before_the_completion_window(self) -> None:
@@ -2014,11 +2024,12 @@ class AHealthyHour(Harness):
         told = self.run_watch(
             [timer_unit(last_trigger=ELEVEN_Z + 3590)], recovered, ELEVEN_Z + 3600
         )
-        self.assertEqual(len(told.posts), 1)
-        text = told.texts[0]
-        self.assertTrue(text.startswith("UNIT HEALTH CLEARED"))
-        self.assertIn("NO RUN COMPLETED cleared", text)
-        self.assertIn("RUNS KILLED AT THE TIME LIMIT cleared", text)
+        self.assertEqual(told.posts, [], "a run that only clears posts nothing")
+        clears = sorted((self.state.parent / "reports").glob("*-clear.txt"))
+        self.assertEqual(len(clears), 1)
+        report = clears[0].read_text()
+        self.assertIn("NO RUN COMPLETED cleared", report)
+        self.assertIn("RUNS KILLED AT THE TIME LIMIT cleared", report)
 
 
 class TheKillShare(Harness):
@@ -2145,10 +2156,8 @@ class AUnitThatIsRemoved(Harness):
     def test_its_open_conditions_close(self) -> None:
         self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z)
         told = self.run_watch([], [], ELEVEN_Z + 300)
-        self.assertEqual(len(told.posts), 1)
-        self.assertIn(
-            "no loaded timer starts this unit any more", told.texts[0]
-        )
+        self.assertEqual(told.posts, [], "a run that only clears posts nothing")
+        self.assertIn("no loaded timer starts this unit any more", "".join(told.reports))
         told = self.run_watch([], [], ELEVEN_Z + 600)
         self.assertEqual(told.said, [])
 
@@ -2352,14 +2361,13 @@ class EveryMessage(Harness):
             incident_hour(),
             ELEVEN_Z + 600,
         ).texts
-        self.assertEqual(len(sent), 3)
+        self.assertEqual(len(sent), 2, "the pass that only clears posts nothing")
+        self.assertEqual(len(sorted((self.state.parent / "reports").glob("*-clear.txt"))), 1)
         for text in sent:
             self.assertLessEqual(len(text), 600, text)
             self.report_of(text)
-        self.assertTrue(sent[1].startswith("UNIT HEALTH CLEARED on "))
-        self.assertNotIn("\n", sent[1], "a clear is one line")
-        self.assertTrue(sent[2].startswith("UNIT RUNS NOT COMPLETING on "))
-        self.assertIn("also lane-4-watch.service TIMER STOPPED FIRING closed", sent[2])
+        self.assertTrue(sent[1].startswith("UNIT RUNS NOT COMPLETING on "))
+        self.assertIn("also lane-4-watch.service TIMER STOPPED FIRING closed", sent[1])
 
     def test_reports_older_than_a_week_are_pruned(self) -> None:
         reports = self.state.parent / "reports"
@@ -2693,8 +2701,7 @@ class DeliveryDeadline(Harness):
         self.assertEqual([call["key"] for call in quick.calls], [RUN_KEY])
         self.assertTrue(quick.calls[0]["text"].startswith("UNIT RUNS NOT COMPLETING on sami-devbox"))
         self.assertNotIn("pending_alerts", json.loads(self.state.read_text()))
-        # A clear the same way: the run that finds the recovery has no time, and the next pass
-        # posts the clear under that run's key.
+        # A clear posts nothing, now or on the next pass, and keeps no pending message.
         recovered: list[dict] = []
         for index in range(119):
             recovered += run_records(ELEVEN_Z + 10 + index * 30.0, "done", f"rec{index:04d}", seconds=2.0)
@@ -2704,8 +2711,8 @@ class DeliveryDeadline(Harness):
         self.assertEqual(slow.calls, [])
         quick = SlowPosts(1.0, self.state)
         self.deliver(quick, [timer_unit(last_trigger=ELEVEN_Z + 3650)], recovered, ELEVEN_Z + 3660, gone=[])
-        self.assertEqual([call["key"] for call in quick.calls], ["unit-health-watch/sami-devbox/20261102T120000Z"])
-        self.assertTrue(quick.calls[0]["text"].startswith("UNIT HEALTH CLEARED on sami-devbox"))
+        self.assertEqual(quick.calls, [])
+        self.assertNotIn("pending_alerts", json.loads(self.state.read_text()))
 
     def test_a_pass_with_no_time_to_try_a_failed_message_counts_no_failed_try(self) -> None:
         # A refused try counts; a pass that had no time to try counts nothing, so the message is
