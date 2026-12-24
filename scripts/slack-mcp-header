@@ -38,12 +38,14 @@ if [ -s "$state/request" ]; then
         *) exit 1 ;;
     esac
 fi
-answer=$(agent-secrets request SLACK_MCP --reason "$reason" --json 2>"$state/request.err")
+err="$state/request.err.$$"
+answer=$(agent-secrets request SLACK_MCP --reason "$reason" --json 2>"$err")
 rc=$?
+if grep -q '(UNKNOWN_SECRET)' "$err"; then : >"$state/unknown"; else rm -f -- "$state/unknown"; fi
+rm -f -- "$err"
 id=$(printf '%s' "$answer" | jq -r '.request_id // empty' 2>/dev/null)
 [ -z "$id" ] || printf '%s\n' "$id" >"$state/request"
 [ "$rc" -ne 77 ] || { : >"$state/denied"; exit 77; }
-if grep -q '(UNKNOWN_SECRET)' "$state/request.err"; then : >"$state/unknown"; else rm -f -- "$state/unknown"; fi
 [ "$rc" -eq 0 ] || exit "$rc"
 [ "${1:-}" != --request ] || exit 0
 # The child shell alone has the released credential.

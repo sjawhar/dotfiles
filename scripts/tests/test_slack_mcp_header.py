@@ -236,9 +236,22 @@ def test_unknown_secret_is_asked_once_an_hour(tmp_path: Path) -> None:
     assert broker.calls() == [REQUEST]
     assert broker.run("--request", request="unknown").returncode == 1
     assert broker.calls() == [REQUEST]
-    hour_ago = (broker.state / "unknown").stat().st_mtime - 3601
-    os.utime(broker.state / "unknown", (hour_ago, hour_ago))
+    marked = (broker.state / "unknown").stat().st_mtime
+    os.utime(broker.state / "unknown", (marked - 3540, marked - 3540))
+    assert broker.run().returncode == 1
+    assert broker.calls() == [REQUEST]
+    os.utime(broker.state / "unknown", (marked - 3601, marked - 3601))
     result = broker.run()
     assert (result.returncode, result.stdout) == (0, "Bearer stub-token")
     assert broker.calls() == [REQUEST, REQUEST, RELEASE]
+    assert not (broker.state / "unknown").exists()
+    assert [p.name for p in broker.state.iterdir() if p.name.startswith("request.err")] == []
+
+
+def test_denial_after_an_unknown_refusal_clears_the_mark(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    assert broker.run(request="unknown").returncode == 1
+    marked = (broker.state / "unknown").stat().st_mtime - 3601
+    os.utime(broker.state / "unknown", (marked, marked))
+    assert broker.run(request="denied").returncode == 77
     assert not (broker.state / "unknown").exists()
