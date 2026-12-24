@@ -427,7 +427,24 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It does not change packages/mnemopi,
 # so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
 # Roll back the lookups and restore changes to 18.18.6-sami.20261224-004522.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261224-061508"
+# v18.18.6-sami.20261224-212242 (commit 47d86a62, sami-build run 51669081677 on release-candidate,
+# published by run 51677980965) adds on 20261224-061508, for dispatch://INFRA-9191:
+# - INFRA-9191/restore-last-run-sami (2a4af288, backport of can1357/oh-my-pi#16868): `omp --restore`
+#   continues only the subagents the session's last run left mid-turn, not ones an earlier run cut
+#   off (on 20261224-061508 a restore relaunched five subagents that a 2026-12-18 SIGTERM had cut
+#   off). The first --restore after this upgrade restores no subagent: older processes wrote no
+#   activation record.
+# - INFRA-9191/auth-broker-credential-file (d2b133af): OMP_AUTH_BROKER_TOKEN_FILE names one private
+#   JSON file with the broker URL and bearer together; a file that others can read or write is
+#   refused. Unset, nothing changes.
+# Linux x64 SHA-256: 1e2485459530ff485221491b9ed623a03959ca0a9e5626e39d0c4376d1a0164f (equal to
+# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0, and a
+# truncated copy was refused. Installed bin/omp SHA-256
+# a2543b25c31ce1844f14072fffec6f8d4add5e42f441354be93d0a82e149070a equals the archive's;
+# `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It does not change packages/mnemopi,
+# so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
+# Roll back the restore and credential-file changes to 18.18.6-sami.20261224-061508.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261224-212242"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
