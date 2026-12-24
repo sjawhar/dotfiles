@@ -321,11 +321,13 @@ export default function (pi: ExtensionAPI) {
 	let lastCompactionId: string | undefined;
 	let shakeDone: PromiseWithResolvers<void> | undefined;
 	let pending: Reminder[] = [];
+	let pendingSlot: { index: number; role: string | undefined; timestamp: number | undefined } | undefined;
 
 	const resetSession = (_event: unknown, ctx: CompactCtx) => {
 		sessionId = ctx.sessionManager.getSessionId();
 		lastCompactionId = latestCompactionId(ctx);
 		pending = [];
+		pendingSlot = undefined;
 		shakeDone?.resolve();
 		shakeDone = undefined;
 		shakeStartTokens = undefined;
@@ -333,6 +335,7 @@ export default function (pi: ExtensionAPI) {
 	const remind = (ctx: CompactCtx) => {
 		sessionId = ctx.sessionManager.getSessionId();
 		pending = [];
+		pendingSlot = undefined;
 		const idle = ctx.isIdle();
 		const lastMessage = idle ? undefined
 			: ctx.sessionManager.getBranch().findLast((entry): entry is MessageEntry => entry.type === "message");
@@ -383,7 +386,22 @@ export default function (pi: ExtensionAPI) {
 			return details != null && typeof details === "object" &&
 				"compactionReminderId" in details && details.compactionReminderId === reminder.details.compactionReminderId;
 		}));
-		if (missing.length > 0) return { messages: [...event.messages, ...missing] };
+		if (missing.length === 0) {
+			pending = [];
+			pendingSlot = undefined;
+			return;
+		}
+		// A provider that matches only whole stored prefixes re-bills the full history on every
+		// request if the reminder moves behind each new message. So it keeps the slot of its first
+		// request until native delivery, or takes the current end if the history lost that anchor.
+		const anchor = pendingSlot && event.messages[pendingSlot.index - 1];
+		if (!pendingSlot || (pendingSlot.index > 0 &&
+			(!anchor || anchor.role !== pendingSlot.role || anchor.timestamp !== pendingSlot.timestamp))) {
+			const last = event.messages.at(-1);
+			pendingSlot = { index: event.messages.length, role: last?.role, timestamp: last?.timestamp };
+		}
+		const { index } = pendingSlot;
+		return { messages: [...event.messages.slice(0, index), ...missing, ...event.messages.slice(index)] };
 	});
 	pi.on("auto_compaction_start", (event, ctx) => {
 		if (event.action !== "shake") return;

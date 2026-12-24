@@ -438,6 +438,27 @@ describe("compaction-reminder", () => {
 		expect(await session.request("sub", branch, [...history, recorded])).toEqual([...history, recorded]);
 	});
 
+	test("a pending next-turn reminder keeps its first request as the prefix of later requests", async () => {
+		const session = bind();
+		const last = { role: "assistant", content: [{ type: "text", text: "continue the work" }], timestamp: 100 };
+		const branch = [sddInvocation, { type: "message", message: last }, { ...compaction, id: "cut-1" }];
+		session.compact("main", branch, false);
+		expect(session.sent.map(s => s.options.deliverAs)).toEqual(["nextTurn"]);
+
+		const history = [last];
+		const first = await session.request("main", branch, history);
+		expect(first).toEqual([...history, expect.objectContaining({ customType: "post-compaction-reminder" })]);
+
+		const next = await session.request("main", branch, [{ ...last }, ...waitHistory]);
+		expect(JSON.stringify(next.slice(0, first.length))).toBe(JSON.stringify(first));
+		expect(next.slice(first.length)).toEqual(waitHistory);
+
+		const rewritten = [{ ...last, timestamp: 200 }];
+		const afterRewrite = await session.request("main", branch, rewritten);
+		expect(afterRewrite).toEqual([...rewritten, first[1]]);
+		expect(await session.request("main", branch, [...rewritten, ...waitHistory])).toEqual([...afterRewrite, ...waitHistory]);
+	});
+
 	test("a subagent compacting while idle, or at the end of its run, gets the reminder on the next turn", () => {
 		const idle = bind();
 		idle.compact("sub", [sessionInit(ASSIGNMENT), ...waitEntries, compaction], true);
