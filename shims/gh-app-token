@@ -36,7 +36,7 @@ the secrets-broker secret holding the App's key; a fallback secret is optional:
   [gh-app "<profile>"]
       app-id          = ...
       broker-secret   = GITHUB_APP_<PERSON>  ; a github-app secret of the secrets broker
-      fallback-secret = NAME_OF_SECRET       ; a personal access token, from `secrets get`
+      fallback-secret = NAME_OF_SECRET       ; a personal access token: secretsd's, else the broker's
       key-secret      = NAME_OF_SECRET       ; this machine only: mint from secretsd (below)
       refuse-owner    = LOGIN                ; this machine only, one value per owner (below)
 
@@ -109,9 +109,10 @@ request:
 - Owner missing from the release but in the covered-owner file: refuse. A release that drops
   an owner it covered before is a contradiction, not permission to act as the human.
 - Owner never covered: answer with the profile's fallback secret (the user's personal access
-  token for upstream repositories the App is not installed on). No fallback-secret
-  configured, or the secret unreadable: `quit=1` naming the cause. Nothing ever falls through
-  to the next helper or to the user's keyring login.
+  token for upstream repositories the App is not installed on), read with `secrets get`, or, on a
+  machine with no secretsd config (a pod of Sami's image), from the broker under the same name.
+  No fallback-secret configured, or the secret unreadable: `quit=1` naming the cause. Nothing
+  ever falls through to the next helper or to the user's keyring login.
 """
 
 import argparse
@@ -681,12 +682,21 @@ def resolve_secret(name: str) -> str:
     return value
 
 
+def secretsd_config() -> Path:
+    """The config `secrets` reads, in its own order (and shims/secrets'): SECRETSD_CONFIG, else
+    $XDG_CONFIG_HOME/secretsd/config.toml, else ~/.config/secretsd/config.toml."""
+    if os.environ.get("SECRETSD_CONFIG"):
+        return Path(os.environ["SECRETSD_CONFIG"])
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "secretsd" / "config.toml"
+
+
 def fallback_token(profile: str, owner: str) -> str:
     """The profile's personal access token for an owner the App is not installed on.
 
-    Read from secretsd on every request; the token is static, so no cache file is written
-    for it. Never silent: the identity about to act is the human's, and the caller has no
-    other way to tell.
+    Read on every request, from secretsd, or from the broker where this machine has no secretsd
+    config: a pod of Sami's image has none, and there `secrets get` failed every upstream call
+    (INFRA-9191). The token is static, so no cache file is written for it. Never silent: the
+    identity about to act is the human's, and the caller has no other way to tell.
     """
     app_id = git_config(f"gh-app.{profile}.app-id")
     known = covered_owners(app_id).get(owner.casefold())
@@ -710,6 +720,11 @@ def fallback_token(profile: str, owner: str) -> str:
         f"{fallback_secret} - this call will act as its user, not as the App",
         file=sys.stderr,
     )
+    if not secretsd_config().exists():
+        value = run_client(fallback_secret, owner).strip()
+        if not value:
+            raise AppTokenError(f"empty secret {fallback_secret}")
+        return value
     return resolve_secret(fallback_secret)
 
 
@@ -807,26 +822,18 @@ def wait_for_box_enrollment() -> None:
         time.sleep(1)
 
 
-def request_broker_installations(
-    secret_name: str, owner: str, scope: dict[str, Any] | None = None
-) -> dict[str, BrokerInstallation]:
-    """Ask the broker for a release of secret_name through its client, capturing its stdout
-    without logging it. With scope, the release is narrowed with --target to owner's installation,
-    or to each of its repositories; a read-only scope's secret_name is the read profile
-    (broker_secret_for)."""
+def run_client(secret_name: str, owner: str, narrowing: list[str] | None = None, failure_note: str = "") -> str:
+    """Ask the broker for secret_name through its client, which prints it with `printenv`, and
+    return the client's stdout, never logging it. A failure raises AppTokenError naming the
+    client's cause, with failure_note after it."""
     wait_for_box_enrollment()
     client, environment = client_command()
-    narrowing: list[str] = []
-    if scope:
-        targets = [f"{owner}/{repository}" for repository in scope.get("repositories", [])] or [owner]
-        for target in targets:
-            narrowing += ["--target", target]
     command = [
         *client,
         secret_name,
         "--reason",
         f"gh-app-token {owner}",
-        *narrowing,
+        *(narrowing or []),
         "--",
         "printenv",
         secret_name,
@@ -847,11 +854,23 @@ def request_broker_installations(
         )
     if result.returncode:
         cause = broker_failure_cause(result.stderr)
-        detail = f"broker request for {secret_name} failed (exit {result.returncode}): {cause}"
-        if scope:
-            detail += "; a --repo/--read-only token has no fallback"
-        raise AppTokenError(detail)
-    return parse_broker_installations(result.stdout)
+        raise AppTokenError(f"broker request for {secret_name} failed (exit {result.returncode}): {cause}{failure_note}")
+    return result.stdout
+
+
+def request_broker_installations(
+    secret_name: str, owner: str, scope: dict[str, Any] | None = None
+) -> dict[str, BrokerInstallation]:
+    """Ask the broker for a release of secret_name (run_client). With scope, the release is
+    narrowed with --target to owner's installation, or to each of its repositories; a read-only
+    scope's secret_name is the read profile (broker_secret_for)."""
+    narrowing: list[str] = []
+    if scope:
+        targets = [f"{owner}/{repository}" for repository in scope.get("repositories", [])] or [owner]
+        for target in targets:
+            narrowing += ["--target", target]
+    note = "; a --repo/--read-only token has no fallback" if scope else ""
+    return parse_broker_installations(run_client(secret_name, owner, narrowing, note))
 
 
 def b64url(data: bytes) -> str:
