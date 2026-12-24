@@ -5,9 +5,10 @@
 In a role pod, whose projected token names the account agent-session of the role namespace
 engineering or research, it enrolls the pod with `agent-secrets enroll --pod` and keeps the pod's
 key dir. In an agent box (AGENTBOX_BOX) whose key dir holds its enrollment or the launcher's fresh
-enrollment.pending, it keeps the key dir and registers nothing. In any other pod or box, a pod of
-the legacy namespace agent-sessions among them, it starts the pod's own helper first, files no
-machine login (it prints the command that starts one), and registers with the pod's key dir unset.
+enrollment.pending, it keeps the key dir and registers nothing; any other box keeps the key dir with
+no broker and no machine route, so Envoy refuses to connect, and starts no helper. In any other pod,
+a pod of the legacy namespace agent-sessions among them, it starts the pod's own helper first, files
+no machine login (it prints the command that starts one), and registers with the pod's key dir unset.
 
 Technique: stub `agent-secrets`, `agent-secrets-helper` and the agent first on PATH, as
 test_agent_secrets_launchers.py does for a host.
@@ -108,11 +109,11 @@ class PodHelper(unittest.TestCase):
     When its projected token names a role pod's account, agent-session of the role namespace
     engineering or research, the session enrolls the pod with `enroll --pod` and the agent keeps the
     pod's key dir. In an agent box (AGENTBOX_BOX) whose key dir holds its enrollment, or the
-    launcher's fresh marker that it is on its way, the agent keeps the key dir and nothing registers.
-    Otherwise, with one line on stderr that says why, it starts the pod's own helper unless it
-    answers and registers with the pod's key dir unset. It files no machine login: while the helper
-    holds none and none is pending, one more line names the command that starts one on purpose. A
-    helper that never answers leaves the agent the pod's identity."""
+    launcher's fresh marker that it is on its way, the agent keeps the key dir and nothing registers;
+    any other box fails closed. Otherwise, with one line on stderr that says why, it starts the pod's
+    own helper unless it answers and registers with the pod's key dir unset. It files no machine
+    login: while the helper holds none and none is pending, one more line names the command that
+    starts one on purpose. A helper that never answers leaves the agent the pod's identity."""
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -126,7 +127,7 @@ class PodHelper(unittest.TestCase):
         write_stub(
             stub_dir,
             "agent",
-            'date +%s%N >"$STUB_ROOT/agent-at"; echo "AGENT pid=$$ KEYDIR=${AGENT_SECRETS_KEY_DIR:-unset}"',
+            'date +%s%N >"$STUB_ROOT/agent-at"; env >"$STUB_ROOT/agent-env"; echo "AGENT pid=$$ KEYDIR=${AGENT_SECRETS_KEY_DIR:-unset}"',
         )
         self.pod_dir = self.root / "work" / ".agent-secrets"
         self.run_dir = self.root / "run"
@@ -153,9 +154,11 @@ class PodHelper(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def session(self, **extra: str) -> tuple[subprocess.CompletedProcess[str], int]:
+    def session(self, *wrappers: str, **extra: str) -> tuple[subprocess.CompletedProcess[str], int]:
+        """Run the wrapper on the agent stub; wrappers are argv words that come between them, such
+        as a second wrapper the first one execs."""
         proc = subprocess.Popen(
-            [str(SESSION), "agent"],
+            [str(SESSION), *wrappers, "agent"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -163,6 +166,11 @@ class PodHelper(unittest.TestCase):
         )
         out, err = proc.communicate(timeout=60)
         return subprocess.CompletedProcess(proc.args, proc.returncode, out, err), proc.pid
+
+    def agent_env(self) -> dict[str, str]:
+        """The environment the agent stub started with (its `env`, one NAME=value a line)."""
+        lines = (self.root / "agent-env").read_text().splitlines()
+        return {name: value for name, _, value in (line.partition("=") for line in lines)}
 
     def lines(self, name: str) -> list[str]:
         path = self.root / name
@@ -599,33 +607,95 @@ exec /usr/bin/stat "$@"
                 self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={keys}"])
                 self.assertEqual(result.stderr, "")
 
-    def test_a_box_without_an_enrollment_keeps_the_pod_path(self) -> None:
-        """A box with no broker identity (the host's helper held no launcher credential: no key, no
-        marker), an agent started after a failed first enrollment (the launcher removed key.pem and
-        the marker and left enrollment.error), a marker older than the client trusts (a launcher that
-        died while enrolling), and key dirs with a key but no enrollment id: the helper, with the key
-        dir unset, as before."""
+    # A box's broker route as its launcher passes it (scripts/agentbox, session_env and
+    # box_broker_route on a Google host), and NATS_AUTH=none: a box whose Envoy setting is none would
+    # connect to the hub with no credential, and a hub request with no credential can act as any
+    # session.
+    BOX_ROUTE: dict[str, str] = {
+        "AGENTBOX_BOX": BOX,
+        "AGENT_SECRETS_MACHINE_IDENTITY": "metadata",
+        "AGENT_SECRETS_MACHINE_AUDIENCE": "agent-secrets-vm",
+        "NATS_AUTH": "none",
+    }
+    # Every key dir of a box that is not enrolled and not being enrolled: no broker identity (the
+    # host's helper held no launcher credential: no key, no marker), an agent started after a failed
+    # first enrollment (the launcher removed key.pem and the marker and left enrollment.error), a
+    # marker older than the client trusts (a launcher that died while enrolling), a key with no
+    # enrollment id, and an enrollment id with no key.
+    UNENROLLED: dict[str, tuple[dict[str, str], bool]] = {
+        "empty": ({}, False),
+        "failed": ({"enrollment.error": "agent-secrets enroll failed: broker 503\n"}, False),
+        "stale marker": (ENROLLING, True),
+        "missing enrollment": ({"key.pem": ENROLLED["key.pem"]}, False),
+        "empty enrollment": ({"key.pem": ENROLLED["key.pem"], "enrollment": ""}, False),
+        "missing key": ({"enrollment": ENROLLED["enrollment"]}, False),
+    }
+
+    def box_refused(self, keys: Path) -> str:
+        """The one line a box that is not enrolled prints."""
+        return (
+            f"agent-secrets-session: this box's key dir {keys} holds no enrollment (key.pem beside a "
+            "non-empty enrollment) and no fresh enrollment.pending; this session has no secrets-broker "
+            "identity, and Envoy refuses to connect"
+        )
+
+    def assert_refused(self, result: subprocess.CompletedProcess[str], pid: int, keys: Path) -> None:
+        """The agent started in the box's key dir with no broker to trade at, no machine route and
+        NATS_AUTH=broker, so Envoy refuses to connect (pi-envoy's natsCredential: `NATS_AUTH is
+        broker, but AGENT_SECRETS_URL names no secrets broker to trade it at`). No helper started,
+        nothing registered or enrolled, and one line says why."""
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={keys}"], result.stderr)
+        self.assertEqual(result.stderr.splitlines(), [self.box_refused(keys)])
+        self.assertEqual(self.lines("calls"), [])
+        self.assertEqual(self.lines("serves"), [])
+        self.assertEqual(self.lines("enrolls"), [])
+        given = self.agent_env()
+        self.assertEqual(given.get("NATS_AUTH"), "broker")
+        for name in (
+            "AGENT_SECRETS_URL", "AGENT_SECRETS_HELPER_SOCK", "AGENT_SECRETS_MACHINE_IDENTITY",
+            "AGENT_SECRETS_MACHINE_AUDIENCE", "AGENT_SECRETS_MACHINE_TOKEN_FILE",
+        ):
+            self.assertNotIn(name, given)
+
+    def test_a_box_without_its_enrollment_refuses_envoy(self) -> None:
+        """A box the launcher has not enrolled, with no fresh marker that it is on its way, takes no
+        other identity: not the pod's helper (whose login is the pod's operator's), and not the
+        machine's own trade. Its agent keeps the key dir and gets no broker and no machine route."""
         self.helper_answers("issued")
-        cases: dict[str, tuple[dict[str, str], bool]] = {
-            "empty": ({}, False),
-            "failed": ({"enrollment.error": "agent-secrets enroll failed: broker 503\n"}, False),
-            "stale marker": (self.ENROLLING, True),
-            "key alone": ({"key.pem": self.ENROLLED["key.pem"]}, False),
-            "empty enrollment": ({"key.pem": self.ENROLLED["key.pem"], "enrollment": ""}, False),
-        }
-        for case, (files, stale) in cases.items():
+        for case, (files, stale) in self.UNENROLLED.items():
             with self.subTest(case=case):
                 keys = self.key_dir_holding(case.replace(" ", "-"), files, stale)
-                result, pid = self.session(AGENTBOX_BOX=self.BOX, AGENT_SECRETS_KEY_DIR=str(keys))
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(
-                    result.stdout.splitlines(),
-                    [f"REGISTER --wait 10 --exec KEYDIR=unset SOCK={self.sock}", f"AGENT pid={pid} KEYDIR=unset"],
-                )
-                self.assertEqual(
-                    result.stderr.splitlines(),
-                    [self.not_enrolled(f"this pod has no readable projected token at {self.token}")],
-                )
+                result, pid = self.session(**self.BOX_ROUTE, AGENT_SECRETS_KEY_DIR=str(keys))
+                self.assert_refused(result, pid, keys)
+
+    def test_both_wrappers_a_box_runs_refuse_envoy_without_its_enrollment(self) -> None:
+        """A box's omp runs through two copies of this wrapper: the host checkout's, which
+        scripts/agent-session execs, then the box image's /opt/sami/dotfiles copy, which the image's
+        omp-real execs with DOTFILES_DIR=/opt/sami/dotfiles (theorem-labs/sami devpods/omp-real).
+        agentbox/Dockerfile installs this tree's file as that copy (test_agentbox_image_wrapper.py),
+        so the second wrapper here is this file too. A missing key and a missing enrollment: the
+        first copy refuses, the second passes the refusal on, and no helper starts. The enrolled
+        control keeps the key dir, the broker and the route through both, and nothing is said."""
+        image = self.root / "image-dotfiles"
+        second = ["/usr/bin/env", f"DOTFILES_DIR={image}", str(SESSION)]
+        self.helper_answers("issued")
+        for case in ("missing key", "missing enrollment"):
+            with self.subTest(case=case):
+                files, stale = self.UNENROLLED[case]
+                keys = self.key_dir_holding(f"two-{case.replace(' ', '-')}", files, stale)
+                result, pid = self.session(*second, **self.BOX_ROUTE, AGENT_SECRETS_KEY_DIR=str(keys))
+                self.assert_refused(result, pid, keys)
+        keys = self.key_dir_holding("two-enrolled", self.ENROLLED)
+        result, pid = self.session(*second, **self.BOX_ROUTE, AGENT_SECRETS_KEY_DIR=str(keys))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={keys}"], result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(self.lines("serves"), [])
+        given = self.agent_env()
+        self.assertEqual(given.get("AGENT_SECRETS_URL"), "https://broker.example")
+        self.assertEqual(given.get("AGENT_SECRETS_MACHINE_IDENTITY"), "metadata")
+        self.assertEqual(given.get("NATS_AUTH"), "none")
 
 
 if __name__ == "__main__":
