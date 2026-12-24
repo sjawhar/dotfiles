@@ -173,6 +173,8 @@ class BoundedPassTest(unittest.TestCase):
     def test_a_stalled_removal_leaves_its_rest_for_the_next_pass_and_resumes_after_it(self):
         self.entries("a-held", "b-stale", "m-slow", "z-stale")
         holder = self.hold("a-held")
+        completed = self.root / "b-stale"
+        reclaimed = completed.stat().st_size + (completed / "data").stat().st_size
 
         status, out, elapsed = self.reap(REAP_TEST_STALL_RM=str(self.root / "m-slow"))
         self.assertIn(self.stop_line(1, 3, self.root / "z-stale"), out)
@@ -187,6 +189,8 @@ class BoundedPassTest(unittest.TestCase):
         )
         self.assertFalse((self.root / "m-slow").exists())
         self.assertEqual(self.cursor(), str(self.root / "z-stale"))
+        self.assertFalse(completed.exists())
+        self.assertIn(f"tmp-stale-reap: reclaimed-bytes: {reclaimed}", out.splitlines(), out)
 
         holder.unlink()
         status, out, _ = self.reap()
@@ -195,6 +199,32 @@ class BoundedPassTest(unittest.TestCase):
             self.removed(out), [str(self.root / name) for name in (remains[0], "z-stale", "a-held")]
         )
         self.assertEqual(sorted(os.listdir(self.root)), [])
+
+    def test_reclaimed_bytes_include_a_remainder_removed_on_the_next_pass(self):
+        name = ".tmp-stale-reap-removing.123.456"
+        self.entries(name, settle=0)
+        remainder = self.root / name
+        reclaimed = remainder.stat().st_size + (remainder / "data").stat().st_size
+
+        status, out, _ = self.reap()
+        self.assertEqual(status, 0, out)
+        self.assertFalse(remainder.exists())
+        self.assertIn(f"tmp-stale-reap: reclaimed-bytes: {reclaimed}", out.splitlines(), out)
+
+    def test_a_failed_size_walk_does_not_prevent_removing_a_remainder(self):
+        name = ".tmp-stale-reap-removing.123.456"
+        self.entries(name, settle=0)
+        remainder = self.root / name
+        self.shim(
+            self.shims,
+            "find",
+            f'#!/bin/sh\n[ "$1" != "$UNREADABLE_REMAINDER" ] || exit 1\nexec {shutil.which("find")} "$@"\n',
+        )
+
+        status, out, _ = self.reap(UNREADABLE_REMAINDER=str(remainder))
+        self.assertEqual(status, 0, out)
+        self.assertFalse(remainder.exists())
+        self.assertIn("tmp-stale-reap: reclaimed-bytes: 0", out.splitlines(), out)
 
     def test_a_child_no_signal_ends_does_not_hold_the_pass_past_its_deadline(self):
         self.entries("a-held", "b-stale", "m-slow", "z-stale")

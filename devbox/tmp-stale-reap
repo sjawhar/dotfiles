@@ -41,11 +41,11 @@
 # and before each removal, and every one of those disk steps runs in a child under a hard limit of
 # the time left, read through a pipe with the same timeout, so a stat or an unlink stuck on a
 # stalled disk is left behind instead of waited for. At the deadline the run stops at the entry it
-# was on, logs one line saying how far it got, keeps that entry as its cursor (TMP_REAP_STATE) and
-# exits 0. The next pass starts at the cursor and goes on in name order, wrapping at the end, so
-# no entry waits more than one full turn. A removal the deadline cuts leaves its rest under the
-# name .tmp-stale-reap-removing.*, which the next pass removes first, so no name of /tmp is ever
-# left half-empty. A hand run has no deadline unless TMP_REAP_RUN_SECONDS is set.
+# was on, logs how far it got and the bytes reclaimed, keeps that entry as its cursor
+# (TMP_REAP_STATE) and exits 0 unless a removal failed. The next pass starts at the cursor and
+# goes on in name order, wrapping at the end, so no entry waits more than one full turn. A
+# removal the deadline cuts leaves its rest under .tmp-stale-reap-removing.*, which the next
+# pass removes first. A hand run has no deadline unless TMP_REAP_RUN_SECONDS is set.
 #
 # A hand run reports and removes nothing; --apply removes, and is what the service passes.
 # TMP_REAP_ROOT, TMP_REAP_AGE_HOURS, TMP_REAP_KEEP, TMP_REAP_PROBE_SECONDS,
@@ -185,6 +185,13 @@ save_cursor() {
     ((status == 0)) || echo "tmp-stale-reap: could not save the cursor in $state_dir/cursor (status $status)"
 }
 
+# A dry run can tally what would go but never reports those bytes as reclaimed.
+report_reclaimed() {
+    local bytes=0
+    [[ -z "$apply" ]] || bytes=$removed_bytes
+    printf 'tmp-stale-reap: reclaimed-bytes: %s\n' "$bytes"
+}
+
 # stop NEXT [STEP]: the deadline has come. NEXT is the first candidate this pass did not finish.
 # Only the walk of pass 3 moves the cursor to it, and only with --apply; a stop in an earlier STEP
 # leaves the cursor where it was. Say how far this pass got, and exit 0 unless a removal failed.
@@ -199,6 +206,7 @@ stop() {
         save_cursor "$next"
     fi
     echo "tmp-stale-reap: $root: stopped at its deadline after ${removed} removals, ${checked} entries checked; next pass resumes at ${next:-the first entry of $root}$note"
+    report_reclaimed
     exit $((failed > 0))
 }
 
@@ -280,6 +288,16 @@ done < <(stream "$((deadline - EPOCHSECONDS))" '\0' find "$root" -mindepth 1 -ma
     -ignore_readdir_race -printf '%y\t%U\t%Ts\t%Cs\t%f\0')
 ((EPOCHSECONDS < deadline)) || stop "$cursor" "the listing of $root"
 
+# One bounded walk for the newest mtime or ctime and the apparent size of an entry.
+# shellcheck disable=SC2016  # the child shell and awk expand their own fields
+entry_stats() {
+    local limit=$((deadline - EPOCHSECONDS))
+    ((limit <= probe_timeout)) || limit=$probe_timeout
+    bounded "$limit" bash -o pipefail -c \
+        'find "$1" -xdev -ignore_readdir_race -printf "%Ts\t%Cs\t%s\n" | awk -F"\t" "$2"' \
+        bash "$1" '{ if ($1 > m) m = $1; if ($2 > m) m = $2; s += $3 } END { printf "%d %d\n", m + 0, s + 0 }'
+}
+
 # What an earlier pass's removal left when its deadline cut it. That pass proved the entry dead by
 # every rule below and renamed what was left, so it is removed here without being judged again.
 for entry in "${remains[@]}"; do
@@ -290,10 +308,23 @@ for entry in "${remains[@]}"; do
         continue
     fi
     status=0
+    entry_stats "$entry" || status=$?
+    if ((status == 124 && EPOCHSECONDS >= deadline)); then
+        stop "$cursor" "the size walk of $entry"
+    fi
+    if ((status == 0)); then
+        bytes="${out#* }"
+    else
+        # Measurement can fail on a tree that remove() can still delete after fixing permissions.
+        echo "tmp-stale-reap: could not measure $entry (status $status); not counting its bytes" >&2
+        bytes=0
+    fi
+    status=0
     remove "$entry" || status=$?
     if ((status == 0)); then
         echo "tmp-stale-reap: removed $entry (what an earlier pass's removal left at its deadline)"
         removed=$((removed + 1))
+        removed_bytes=$((removed_bytes + bytes))
     elif ((status == 124)); then
         stop "$cursor" "the removal of $entry"
     else
@@ -304,6 +335,7 @@ done
 
 if ((${#candidate[@]} == 0)); then
     echo "tmp-stale-reap: $root: nothing is both this user's and older than ${age_hours}h; ${kept_young} too young, ${kept_pattern} on the keep list, ${kept_other_owner} another user's, ${kept_type} not a plain file or directory"
+    ((removed == 0)) || report_reclaimed
     exit $((failed > 0))
 fi
 
@@ -323,7 +355,8 @@ mark() { # mark PID HOW PATH
 # A scan that did not finish leaves liveness unknown, and nothing is removed on an unknown.
 if ! proc_holds "$proc" "$root" mark TMPDIR AGENT_SESSION_SCRATCH; then
     [[ "$stream_end" != deadline ]] || stop "$cursor" "the scan of $proc"
-    echo "tmp-stale-reap: $root: the scan of $proc ended early ($stream_end); nothing removed in this pass" >&2
+    echo "tmp-stale-reap: $root: the scan of $proc ended early ($stream_end); no new candidates removed" >&2
+    ((removed == 0)) || report_reclaimed
     exit 1
 fi
 
@@ -341,9 +374,6 @@ if [[ -n "$cursor" ]]; then
     done
     ((first < total)) || first=0
 fi
-# The size walk's arithmetic: the newest mtime or ctime in the tree, and its bytes.
-# shellcheck disable=SC2016  # an awk program; its $1 $2 $3 are awk's fields
-newest_and_size='{ if ($1 > m) m = $1; if ($2 > m) m = $2; s += $3 } END { printf "%d %d\n", m + 0, s + 0 }'
 
 for ((k = 0; k < total; k++)); do
     entry="${order[(first + k) % total]}"
@@ -403,14 +433,9 @@ for ((k = 0; k < total; k++)); do
         continue
     fi
 
-    # The line this entry's removal is answered from. One walk for both numbers, and no
-    # `sort | head`: head quitting SIGPIPEs the writer, which under pipefail ends the run at
-    # the first entry it reports (seen 2026-10-30, exit 141, 87 entries in).
+    # Measure the entry before removal so the report can count its bytes.
     status=0
-    # shellcheck disable=SC2016  # the child shell expands $1 and $2
-    bounded $((deadline - EPOCHSECONDS < probe_timeout ? deadline - EPOCHSECONDS : probe_timeout)) \
-        sh -c 'find "$1" -xdev -ignore_readdir_race -printf "%Ts\t%Cs\t%s\n" | awk -F"\t" "$2"' \
-        sh "$entry" "$newest_and_size" || status=$?
+    entry_stats "$entry" || status=$?
     if ((status == 124 && EPOCHSECONDS >= deadline)); then
         stop "$entry"
     fi
@@ -470,8 +495,5 @@ if ((status == 0)); then
     free="${free// /} free on $root"
 fi
 echo "tmp-stale-reap: $root: ${removed} $([[ -z "$apply" ]] && echo "would be removed" || echo "removed") ($(size "$removed_bytes")), ${kept_live} live, ${kept_young} written inside the ${age_hours}h window, ${kept_pattern} on the keep list, ${kept_other_owner} another user's, ${kept_foreign} holding another user's files, ${kept_mount} holding a mount, ${kept_type} not a plain file or directory, ${kept_unsure} unreadable; ${failed} failed; ${free}"
-# What a caller may count as reclaimed: zero without --apply, where removed_bytes is only what
-# would have gone. See the same line in session-scratch-reap for why a caller must not measure
-# this with a df delta of its own.
-echo "tmp-stale-reap: reclaimed-bytes: $([[ -z "$apply" ]] && echo 0 || echo "$removed_bytes")"
+report_reclaimed
 ((failed == 0))
