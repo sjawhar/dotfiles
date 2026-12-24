@@ -114,7 +114,7 @@
       "source": {
         "source": "github",
         "repo": "sjawhar/ctx-memory",
-        "ref": "v0.4.22"
+        "ref": "v0.4.26"
       }
     }
   },
