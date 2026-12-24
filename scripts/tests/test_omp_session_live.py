@@ -570,6 +570,18 @@ class OmpSessionLive(unittest.TestCase):
         result = self.live(str(self.copy), stubs)
         self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
         self.assertFalse((self.root / "DOCKER").exists(), "no box was asked")
+        # A tab in the path it writes breaks no line here, where root prints a device and inode:
+        # the copy is still not it.
+        tabbed = self.root / "tab\tdir" / self.transcript.name
+        tabbed.parent.mkdir()
+        _ = shutil.copyfile(self.transcript, tabbed)
+        (self.root / "box-proc/884/fd/32").unlink()
+        os.symlink(tabbed, self.root / "box-proc/884/fd/32")
+        result = self.live(str(self.copy), stubs)
+        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+        self.assertIn(f"620\tit holds {tabbed} open in its box", self.live(str(tabbed), stubs).stdout)
+        (self.root / "box-proc/884/fd/32").unlink()
+        os.symlink(self.transcript, self.root / "box-proc/884/fd/32")
         # It also writes a copy of the transcript, and root cannot stat the one asked about: the
         # copy alone is no answer, so the box is asked, and as it fails, the command line counts.
         os.symlink(self.copy, self.root / "box-proc/884/fd/33")
