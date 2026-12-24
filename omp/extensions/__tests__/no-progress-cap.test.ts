@@ -151,12 +151,14 @@ async function runningScript(dir: string): Promise<string> {
 	return script;
 }
 
-/** The experiments entry with every gated feature off except those in `on`, its gates read at binding. */
-function experimentsWith(on: Record<string, string>): Extension {
+/**
+ * The experiments entry with judge_log off, its gates read at binding: its bash gate (the `off` arm,
+ * omp's rules) refuses `cat` and runs `echo`.
+ */
+function bashGate(): Extension {
 	const saved = { ...process.env };
-	const off = { OMP_EXPERIMENT_SELFCOMPACT: "off", OMP_EXPERIMENT_PROACTIVE_MEMORY: "off", OMP_EXPERIMENT_SKILL_GATE: "off", OMP_EXPERIMENT_JUDGE_LOG: "off", OMP_EXPERIMENT_RULES_REFRESH: "off" };
 	return pi => {
-		Object.assign(process.env, off, on);
+		process.env.OMP_EXPERIMENT_JUDGE_LOG = "off";
 		try {
 			experiments(pi);
 		} finally {
@@ -166,11 +168,8 @@ function experimentsWith(on: Record<string, string>): Extension {
 	};
 }
 
-/** The experiments entry's bash gate (its `off` arm, omp's rules): `cat` is refused, `echo` runs. */
-const bashGate = () => experimentsWith({});
 const REFUSED: Call = { toolName: "bash", input: { command: "cat notes.txt" } };
 const RUNS: Call = { toolName: "bash", input: { command: "echo ok" } };
-const GH: Call = { toolName: "bash", input: { command: "gh pr create --fill" } };
 
 type Case = { name: string; setup(): Promise<{ extensions: Extension[]; call: Call; shown: string; opts?: Parameters<typeof session>[1] }> };
 const CASES: Case[] = [
@@ -180,12 +179,6 @@ const CASES: Case[] = [
 			const dir = scratch();
 			const script = await runningScript(dir);
 			return { extensions: [runningScriptGuard], call: { toolName: "write", input: { path: script, content: "echo new\n" } }, shown: `write \`${script}\``, opts: { cwd: dir } };
-		},
-	},
-	{
-		name: "skill gate",
-		async setup() {
-			return { extensions: [experimentsWith({ OMP_EXPERIMENT_SKILL_GATE: "on" })], call: GH, shown: "bash `gh pr create --fill`" };
 		},
 	},
 	{

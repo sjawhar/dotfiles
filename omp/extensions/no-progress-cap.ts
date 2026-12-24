@@ -6,8 +6,8 @@
 // 228372bd, 30 replies whose call a hook blocked made 31 model requests, and the same host stopped
 // them at 8 with hooks that exist today. A placement red-team ruled that this budget belongs in each
 // host that refuses the model, not in omp (dispatch://INFRA-204, PlaceOmp2, 2026-12-18). The
-// running-script guard and the experiments extension's skill gate and bash gate are the extensions
-// here that refuse calls, and each refuses through this.
+// running-script guard and the experiments extension's bash gate are the extensions here that
+// refuse calls, and each refuses through this.
 //
 // Progress is any of: a tool that runs (omp fires `tool_result` only for a call that executed, never
 // for a blocked one); new input (a user message after the reply: a prompt, a follow-up or a steer);
