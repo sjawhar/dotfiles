@@ -1,4 +1,4 @@
 {
-	"judge_log": "on",
+	"judge_log": "off",
 	"bash_gate_leading": "off"
 }
