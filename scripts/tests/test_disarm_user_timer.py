@@ -191,9 +191,7 @@ class DevboxInstallCleaners(unittest.TestCase):
     def test_arms_box_cleanup_and_disarms_the_rest(self) -> None:
         install = (DOTFILES / "devbox" / "install.sh").read_text()
         steps = re.findall(r'^\s*"([a-z0-9-]+)\|/', (DOTFILES / "devbox" / "box-cleanup").read_text(), re.M)
-        # The steps that once ran from a timer of their own.
-        timed = [s for s in steps if (DOTFILES / "devbox" / f"{s}.timer").exists()]
-        self.assertEqual(len(timed), 3, timed)
+        self.assertEqual(len(steps), 3, steps)
         armed = re.findall(r"^\s*arm_user_timer devbox ([a-z0-9-]+)\s*$", install, re.M)
         self.assertIn("box-cleanup", armed)
         self.assertEqual([s for s in steps if s in armed], [], "a step box-cleanup runs has its own timer armed")
@@ -202,9 +200,9 @@ class DevboxInstallCleaners(unittest.TestCase):
         self.assertIsNotNone(loop, "no disarm loop over the retired timers")
         assert loop is not None
         retired = loop.group(1).replace("\\\n", " ").split()
-        for name in timed:
-            self.assertIn(name, retired)
-        for name in ("box-cleanup-caps", "gocache-cap", "nvme-cache-cap", "docker-cap", "session-scratch-reap"):
+        # Each step, and each cleaner retired before them: a timer of their own stays disarmed, and
+        # the unit files this repository once had for them are gone.
+        for name in (*steps, "box-cleanup-caps", "gocache-cap", "nvme-cache-cap", "docker-cap", "session-scratch-reap"):
             self.assertIn(name, retired)
             self.assertFalse((DOTFILES / "devbox" / f"{name}.timer").exists(), name)
         self.assertEqual([name for name in retired if name in armed], [])
