@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""omp-scope-leftovers CGROUP_DIR: sort the processes in the systemd scope of an omp session whose omp ended by a
+signal into the ones shims/omp stops and the ones it leaves running, and name the session.
+
+shims/omp runs each session in a scope of its own and, when omp ends by a signal, stops what the session left there
+(scope_cleanup). Not everything in the scope is the session's. omp's daemon broker (`omp __omp_worker_daemon_broker`)
+serves every session in one project directory and is meant to outlive the omp that started it, yet it runs in that
+omp's scope, and so do the services it starts. At 09:24Z on 2026-12-24 one broker ran in session 01a280fc's scope with
+35 services of about 15 other sessions; at 09:02:10Z that day a planned restart of session 01a29a1d stopped its
+scope's broker and the detached service sb77-restored-resume-quota with it (dispatch://INFRA-9191).
+
+Left running (keep):
+  - each broker;
+  - a detached service, wherever its broker is: a process whose stdout or stderr is the output.log of a broker record
+    (<runtime dir>/daemons/<name>/), where the broker sends a detached service's output;
+  - a process that carries another session's OMP_SESSION_ID: only the broker brings one into this scope, and what it
+    started can outlive its service (a bazel server a service's build forked, in the readings of 2026-12-24);
+  - a process the broker started (its child) that the session started in persist mode, that has no record found,
+    or that is one of omp's own daemons (a record with no owner). The record is the meta.json the broker writes
+    beside output.log;
+  - what each of those started: its children, the members of the process sessions they lead and, for a service, every
+    process with the service's OMP_SESSION_ID and PI_TOOL_CALL_ID (the bash tool call that started it). The last
+    catches a daemon a service starts the way `ssh -f` does: a second fork into a session of its own, its parent
+    gone, its output elsewhere, only its environment kept.
+Stopped: every other process, among them each session-mode service of the session.
+
+The session is the OMP_SESSION_ID most brokers in the scope carry (an omp gives the broker it starts its own), else
+the one most of the other processes carry; none, when no process carries one. With none, every child of a broker
+stays.
+
+Output, tab-separated, one line each: `session <id or empty>`, then `keep <pid> <reason>` and `stop <pid>`.
+"""
+
+import collections
+import json
+import os
+import re
+import sys
+
+BROKER = b"__omp_worker_daemon_broker"
+DETACHED_LOG = re.compile(r"^(/.+/daemons/([^/]+))/output(?:\.previous)?\.log(?: \(deleted\))?$")
+UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+WANTED = ("OMP_SESSION_ID", "PI_TOOL_CALL_ID", "OMP_DAEMON_RUNTIME_DIR")
+# A record is written after its process starts; this much earlier still counts, for the rounding of btime.
+RECORD_SLACK_S = 60
+# A broker record's `daemon` snapshot (meta.json): name, pid, processStart, persist, detached, owner, …
+Record = dict[str, object]
+
+
+class Proc:
+    pid: int
+    ppid: int
+    sid: int
+    start: int
+    argv: list[bytes]
+    env: dict[str, str]
+    log: str
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        self.ppid, self.sid, self.start = int(fields[1]), int(fields[3]), int(fields[19])
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            self.argv = f.read().split(b"\0")
+        self.env = {}
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            for item in f.read().split(b"\0"):
+                key, _, value = item.decode(errors="replace").partition("=")
+                if key in WANTED:
+                    self.env[key] = value
+        self.log = ""
+        for fd in (1, 2):
+            try:
+                found = DETACHED_LOG.match(os.readlink(f"/proc/{pid}/fd/{fd}"))
+            except OSError:
+                continue
+            if found:
+                self.log = found.group(2)
+                break
+
+    @property
+    def session(self) -> str:
+        return self.env.get("OMP_SESSION_ID", "")
+
+    @property
+    def call(self) -> tuple[str, str] | None:
+        call = self.env.get("PI_TOOL_CALL_ID", "")
+        return (self.session, call) if self.session and call else None
+
+
+def scope_pids(cgroup: str) -> set[int]:
+    pids: set[int] = set()
+    for path, _, files in os.walk(cgroup):
+        if "cgroup.procs" in files:
+            try:
+                with open(os.path.join(path, "cgroup.procs"), encoding="ascii") as f:
+                    pids.update(int(pid) for pid in f.read().split())
+            except OSError:
+                pass
+    return pids
+
+
+def boot() -> tuple[str, int]:
+    with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+        boot_id = f.read().strip()
+    with open("/proc/stat", encoding="ascii") as f:
+        btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
+    return boot_id, btime
+
+
+def records(runtime: str, wanted: dict[int, Proc]) -> dict[int, Record]:
+    """The broker's record of each process in WANTED, from RUNTIME/daemons/*/meta.json, matched by pid and start
+    (processStart is `<boot id>:<start time>`). A runtime directory can hold thousands of records (26,237 for
+    ~/src/legion on 2026-12-24), so only those written since the oldest of these processes started are read."""
+    boot_id, btime = boot()
+    hz = os.sysconf("SC_CLK_TCK")
+    since = btime + min(proc.start for proc in wanted.values()) / hz - RECORD_SLACK_S
+    found: dict[int, Record] = {}
+    try:
+        entries = list(os.scandir(os.path.join(runtime, "daemons")))
+    except OSError:
+        return found
+    for entry in entries:
+        meta = os.path.join(entry.path, "meta.json")
+        try:
+            if os.stat(meta).st_mtime < since:
+                continue
+            with open(meta, encoding="utf-8") as f:
+                loaded: object = json.load(f)
+        except (OSError, ValueError):
+            continue
+        daemon = loaded.get("daemon") if isinstance(loaded, dict) else None
+        if not isinstance(daemon, dict):
+            continue
+        record: Record = {str(key): value for key, value in daemon.items()}
+        pid = record.get("pid")
+        proc = wanted.get(pid) if isinstance(pid, int) else None
+        if proc and record.get("processStart") in (None, f"{boot_id}:{proc.start}"):
+            found[proc.pid] = record
+    return found
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("usage: omp-scope-leftovers CGROUP_DIR", file=sys.stderr)
+        return 2
+    procs: dict[int, Proc] = {}
+    for pid in scope_pids(sys.argv[1]):
+        try:
+            procs[pid] = Proc(pid)
+        except (OSError, IndexError, ValueError):
+            pass  # it ended while being read
+    children: dict[int, list[int]] = collections.defaultdict(list)
+    led: dict[int, list[int]] = collections.defaultdict(list)
+    calls: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
+    for proc in procs.values():
+        children[proc.ppid].append(proc.pid)
+        if proc.sid != proc.pid:
+            led[proc.sid].append(proc.pid)
+        if proc.call:
+            calls[proc.call].append(proc.pid)
+    brokers = {pid for pid, proc in procs.items() if BROKER in proc.argv}
+
+    def family(seed: int, by_call: bool) -> set[int]:
+        out, todo = {seed}, [seed]
+        call = procs[seed].call
+        for pid in calls[call] if by_call and call else ():
+            if pid not in out and pid not in brokers:
+                out.add(pid)
+                todo.append(pid)
+        while todo:
+            for pid in children[todo[-1]] + led[todo.pop()]:
+                if pid not in out and pid not in brokers:
+                    out.add(pid)
+                    todo.append(pid)
+        return out
+
+    keep = {pid: "omp's daemon broker" for pid in brokers}
+
+    def hold(members: set[int], reason: str) -> None:
+        for member in members - set(keep):
+            keep[member] = reason
+
+    for pid, proc in sorted(procs.items()):
+        if proc.log and pid not in brokers:
+            hold(family(pid, by_call=True), f"detached service {proc.log}")
+    session = ""
+    for voters in (brokers, set(procs) - set(keep)):
+        counts = collections.Counter(procs[pid].session for pid in voters if UUID.match(procs[pid].session))
+        if counts:
+            session = counts.most_common(1)[0][0]
+            break
+    for pid, proc in sorted(procs.items()):
+        if session and pid not in keep and UUID.match(proc.session) and proc.session != session:
+            hold(family(pid, by_call=False), f"a process of session {proc.session}")
+    roots = [pid for pid, proc in sorted(procs.items()) if proc.ppid in brokers and pid not in keep]
+
+    own: dict[str, dict[int, Proc]] = collections.defaultdict(dict)
+    for root in roots:
+        runtime = procs[procs[root].ppid].env.get("OMP_DAEMON_RUNTIME_DIR", "")
+        if session and runtime:
+            own[runtime][root] = procs[root]
+    found: dict[int, Record] = {}
+    for runtime, wanted in own.items():
+        found.update(records(runtime, wanted))
+
+    for root in roots:
+        record = found.get(root)
+        name = str(record.get("name", "?")) if record else ""
+        by_call = True
+        if not session:
+            reason, by_call = "a process omp's broker runs, for a session not known", False
+        elif record is None:
+            reason, by_call = "a process omp's broker runs, with no record found", False
+        elif record.get("detached") or record.get("persist"):
+            reason = f"{'detached' if record.get('detached') else 'persist'} service {name}"
+        elif not record.get("owner"):
+            reason, by_call = f"omp's daemon {name}", False
+        else:
+            continue  # a session-mode service of this session: it ends with the session
+        hold(family(root, by_call), reason)
+
+    lines = [f"session\t{session}"]
+    lines += [f"keep\t{pid}\t{keep[pid]}" for pid in sorted(keep)]
+    lines += [f"stop\t{pid}" for pid in sorted(set(procs) - set(keep))]
+    print("\n".join(lines))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
