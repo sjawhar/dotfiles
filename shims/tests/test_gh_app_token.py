@@ -437,6 +437,29 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertIn("UNKNOWN_SECRET", stderr)
         self.assertEqual(self.secrets_calls(), [])
 
+    def test_a_relative_secretsd_config_is_looked_for_where_secrets_runs(self):
+        # secrets runs in this shim's own checkout (OWN_CHECKOUT), so a relative SECRETSD_CONFIG names a file
+        # there. Looked for from the caller's directory, a config secrets reads was taken for none, and the
+        # personal token came from the broker in place of secretsd (Sol's review of ec63ce98).
+        own = Path(self.temp_dir.name) / "own"
+        (own / "cfg").mkdir(parents=True)
+        (own / "cfg" / "config.toml").write_text('[source.dotfiles]\npath = "~/.dotfiles"\n')
+        caller = Path(self.temp_dir.name) / "caller-checkout"
+        caller.mkdir()
+        previous = os.getcwd()
+        os.chdir(caller)
+        try:
+            with patch.object(gh_app_token, "OWN_CHECKOUT", own), patch.dict(os.environ, {"SECRETSD_CONFIG": "cfg/config.toml"}):
+                rc, stdout, stderr = self.run_main(
+                    ["agent", "get"], stdin="host=github.com\npath=can1357/oh-my-pi.git\n\n"
+                )
+        finally:
+            os.chdir(previous)
+        self.assertEqual(rc, 0, stderr)
+        self.assertIn("password=ghp_stub_upstream_token", stdout)
+        self.assertEqual(self.secrets_calls(), ["get GH_PUBLIC_REPO_PAT --value"])
+        self.assertEqual(self.client_calls(), self.broker_command("can1357"))
+
     def test_an_agents_write_to_a_covered_owner_is_untouched(self):
         with self.as_agent():
             rc, stdout, _ = self.run_main(["agent", "--owner", "sjawhar"])
@@ -718,18 +741,23 @@ class GhAppTokenTests(unittest.TestCase):
             (1, "", self.refusal_detail("agent", owner) + "\n"),
         )
 
-    def test_broker_pending_or_denied_names_machine_login(self):
+    def test_broker_pending_or_denied_names_machine_login_and_the_brokers_cause(self):
         # This catches propagating a broker refusal without the actionable
-        # machine-login remedy, or swapping identity to the personal token.
-        for exit_code in ("75", "77"):
+        # machine-login remedy, swapping identity to the personal token, or dropping what the
+        # broker said: a request waiting for a person and a denial read alike without it.
+        for exit_code, cause in (
+            ("75", "agent-secrets: request 1 is waiting for approval"),
+            ("77", "agent-secrets: request 2 was denied: requester-not-listed"),
+        ):
             with self.subTest(exit_code=exit_code), patch.dict(
-                os.environ, {"CLIENT_STUB_EXIT": exit_code}
+                os.environ, {"CLIENT_STUB_EXIT": exit_code, "CLIENT_STUB_STDERR": cause}
             ):
                 rc, stdout, stderr = self.run_main(
                     ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
                 )
             self.assertEqual((rc, stdout), (1, "quit=1\n"))
             self.assertIn("agent-secrets-login", stderr)
+            self.assertIn(cause, stderr)
         self.assertEqual(self.secrets_calls(), [])
 
     def test_broker_unreachable_quits_naming_the_cause_and_never_reads_secretsd(self):
