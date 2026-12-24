@@ -47,6 +47,9 @@ if args[0] == "status":
     sys.exit(1 if state == "read_failed" else 0)
 elif args[0] == "request":
     state = os.environ["REQUEST_STATE"]
+    if state == "unknown":
+        print("agent-secrets request: no agent secret has this name (UNKNOWN_SECRET) (answer a1)", file=sys.stderr)
+        sys.exit(1)
     if checks_session:
         if not claim.exists():
             claim.write_text(session, encoding="utf-8")
@@ -223,3 +226,19 @@ def test_state_dir_is_private(tmp_path: Path) -> None:
     broker = Broker(tmp_path)
     assert broker.run("--request").returncode == 0
     assert stat.S_IMODE(broker.state.stat().st_mode) == 0o700
+
+
+def test_unknown_secret_is_asked_once_an_hour(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    for _ in range(3):
+        result = broker.run(request="unknown")
+        assert (result.returncode, result.stdout) == (1, "")
+    assert broker.calls() == [REQUEST]
+    assert broker.run("--request", request="unknown").returncode == 1
+    assert broker.calls() == [REQUEST]
+    hour_ago = (broker.state / "unknown").stat().st_mtime - 3601
+    os.utime(broker.state / "unknown", (hour_ago, hour_ago))
+    result = broker.run()
+    assert (result.returncode, result.stdout) == (0, "Bearer stub-token")
+    assert broker.calls() == [REQUEST, REQUEST, RELEASE]
+    assert not (broker.state / "unknown").exists()
