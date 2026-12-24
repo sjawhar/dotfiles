@@ -237,8 +237,7 @@ posted: it says each fact once by itself. A gone session's has
 
 The route is fleet-alert's own default, so a machine needs nothing installed for it;
 `FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER` in the service's environment override it.
-fleet-alert needs `gcloud`, `jq` and `timeout` on the unit's `PATH`; its at most three `gcloud`
-calls have 20 s each, so one post has at most 70 s here.
+fleet-alert needs `gcloud`, `jq` and `timeout` on the unit's `PATH`. One post has up to 120 s.
 
 **Every notice of a run is delivered by 150 s after the run starts**, 30 s inside the unit's 180 s
 `TimeoutStartSec`: a run that systemd kills there writes no state, so its next pass would post the

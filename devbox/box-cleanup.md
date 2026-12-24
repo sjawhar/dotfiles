@@ -473,7 +473,7 @@ said, and is one of two:
 
 - **Posted**: Pub/Sub took it (the helper exited 0): `told #fleet-alerts: <message>`.
 - **COULD NOT POST**: it was not posted (no access token, a refused publish, or the helper cut off
-  after 90 s), said as `COULD NOT POST to #fleet-alerts: fleet-alert exited <n>: <its last stderr
+  after 120 s), said as `COULD NOT POST to #fleet-alerts: fleet-alert exited <n>: <its last stderr
   line>: <message>`. When the helper itself refused (no route, no token, a refused publish), that
   line names the count in its refusal log (above); a helper cut off by the timeout counts nothing.
 

@@ -69,8 +69,9 @@ from pathlib import Path
 # alert route names a fan's role). The alert sink posts one line per key and UTC day.
 FLEET_ALERT = Path(__file__).resolve().parent / "fleet-alert"
 PROGRAM = "unit-health-watch"
-# fleet-alert gives each of its at most three gcloud calls 20 s, and 2 s more to die.
-POST_TIMEOUT = 70.0
+# fleet-alert defaults: 60 s for the publisher mint + 20 s for the fallback mint + 20 s to
+# publish + 6 s of kill grace (2 s per call) + 14 s for startup and reporting.
+POST_TIMEOUT = 120.0
 # Every notice of a run is delivered by DELIVERY_BUDGET seconds after the run starts, or not tried.
 # The unit's TimeoutStartSec is 180 s (devbox/unit-health-watch.service), and a run systemd kills
 # there saves no state: its next pass would post the same notices again and could die the same way.

@@ -73,6 +73,21 @@ class FleetAlert(unittest.TestCase):
         self.assertIn("could not mint an access token for the publisher", r.stderr)
         self.assertNotIn("adc-token", r.stdout + r.stderr)
 
+    def test_a_timed_out_mint_is_named_on_the_final_publish_refusal(self) -> None:
+        r = self.post(FLEET_ALERT_MINT_SECONDS="1", STUB_GCLOUD_MINT_DELAY="4",
+                      STUB_GCLOUD_DENY_ADC_PUBLISH="1")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        [post] = published(self.root)
+        self.assertEqual(post["token"], "adc-token")
+        reason = ("publisher token mint failed (exit 124: past 1 s), so the ADC token was used; "
+                  "gcloud pubsub topics publish exited 1: "
+                  "ERROR: (gcloud.pubsub.topics.publish) IAM_PERMISSION_DENIED: ADC cannot publish")
+        self.assertIn(f"fleet-alert: NOT POSTED: {reason}", r.stderr.splitlines()[-1])
+        [line] = refusals(self.root)
+        self.assertIn(reason, line)
+        self.assertNotIn("adc-token", r.stdout + r.stderr + line)
+        self.assertNotIn("minted-token", r.stdout + r.stderr + line)
+
     def test_a_refused_publish_is_said_with_gclouds_last_line_counted_and_exits_1(self) -> None:
         r = self.post(STUB_GCLOUD_PUBLISH_EXIT="1")
         self.assertEqual(r.returncode, 1)
