@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -222,7 +222,7 @@ describe("the extension", () => {
 		const rootFile = (rootId: string) => ROOT_FILE.replace(ROOT, rootId);
 		const childFile = (rootId: string, name: string) => rootFile(rootId).replace(/\.jsonl$/, `/${name}.jsonl`);
 		const sha = (blocks: string[]) => createHash("sha256").update(JSON.stringify(blocks)).digest("hex");
-		const armOf = (experiment: Record<string, unknown>, rootId: string) => assign(parseConfig(JSON.stringify({ experiments: [experiment] }), new Set(["vendor"]))[0], rootId);
+		const armOf = (experiment: Record<string, unknown>, rootId: string) => assign(parseConfig(JSON.stringify({ experiments: [experiment] }), new Set(["vendor", "vendor-base"])).experiments[0], rootId);
 		function rootIn(experiment: Record<string, unknown>, arm: string, from = 1): string {
 			for (let i = from; i < from + 200; i++) if (armOf(experiment, id(i)) === arm) return id(i);
 			throw new Error(`no root in ${arm} among 200 ids`);
@@ -317,7 +317,7 @@ describe("the extension", () => {
 		});
 
 		test("GrowthBook v2 weighted bucketing matches Legion's ordered 1,000-key fixture", () => {
-			const [experiment] = parseConfig(JSON.stringify({ experiments: [report({ name: "live-v1", arms: [{ name: "current", weight: 3 }, { name: "rewrite", weight: 7 }] })] }));
+			const [experiment] = parseConfig(JSON.stringify({ experiments: [report({ name: "live-v1", arms: [{ name: "current", weight: 3 }, { name: "rewrite", weight: 7 }] })] })).experiments;
 			const digest = createHash("sha256");
 			for (let i = 1; i <= 1_000; i++) digest.update(assign(experiment, `DEMO-${i}`) === "current" ? "A" : "B", "ascii");
 			expect(digest.digest("hex")).toBe("ab32d35c94e9850f0511b8e2de19e38eb0fcc7253dc19395e97610594f78ecb8");
@@ -325,12 +325,12 @@ describe("the extension", () => {
 
 		test("an exact bucket boundary belongs to the next arm", () => {
 			const three = [{ name: "a", weight: 1 }, { name: "b", weight: 2 }, { name: "c", weight: 7 }];
-			const [experiment] = parseConfig(JSON.stringify({ experiments: [report({ name: "live-v1", current: "a", arms: three, passages: [{ texts: { a: "one", b: "two", c: "three" } }] })] }));
+			const [experiment] = parseConfig(JSON.stringify({ experiments: [report({ name: "live-v1", current: "a", arms: three, passages: [{ texts: { a: "one", b: "two", c: "three" } }] })] })).experiments;
 			expect(assign(experiment, "DEMO-659")).toBe("c");
 		});
 
 		test("experiments with different names split independently", () => {
-			const [scope, approval] = parseConfig(JSON.stringify({ experiments: [report({ name: "e1-scope-v1" }), report({ name: "e2-approval-v1" })] }));
+			const [scope, approval] = parseConfig(JSON.stringify({ experiments: [report({ name: "e1-scope-v1" }), report({ name: "e2-approval-v1" })] })).experiments;
 			const cells = new Map<string, number>();
 			for (let i = 0; i < 400; i++) {
 				const cell = `${assign(scope, id(i))}/${assign(approval, id(i))}`;
@@ -594,6 +594,127 @@ describe("the extension", () => {
 			expect(await control.beforeAgentStart([BASE_PROMPT])).toBeUndefined();
 			expect(lastRun(control)!.experiments[0]).toEqual({ experiment: "base-v1", arm: "current", status: "control", version: "v2-test" });
 			expect(await control.providerRequest({ system: "omp base" })).toBeUndefined();
+		});
+
+		describe("the default transform", () => {
+			// Each run-layer call marks block 0 again, so a second application shows; the request change,
+			// like vendorBasePayload, leaves a request that already carries the vendor text alone.
+			const VENDOR_BASE = [
+				"export const VERSION = \"v2-test\";",
+				"export function vendorBase(blocks) { return [\"[vendor] \" + blocks[0], ...blocks.slice(1)]; }",
+				"export function vendorBasePayload(payload) { return payload.system.startsWith(\"[vendor] \") ? undefined : { ...payload, system: \"[vendor] \" + payload.system }; }",
+			].join("\n");
+			const VENDOR_PROMPT = [`[vendor] ${BASE_PROMPT}`, PROMPT[1]];
+			const APPLIED = { experiment: "default", arm: null, status: "applied", version: "v2-test" };
+			const holdbackArms = [{ name: "vendor", weight: 90 }, { name: "current", weight: 10 }];
+			const holdback = { name: "base-default-v1", startsAt, current: "current", arms: holdbackArms, transform: "vendor-base" };
+			const declareWithDefault = (...experiments: unknown[]) => {
+				writeFileSync(`${file}.next`, JSON.stringify({ experiments, default: { transform: "vendor-base" } }));
+				renameSync(`${file}.next`, file);
+			};
+			beforeEach(() => {
+				process.env.PI_CODING_AGENT_DIR = join(directory, "agent");
+				mkdirSync(join(directory, "agent", "vendor-base"), { recursive: true });
+				writeFileSync(join(directory, "agent", "vendor-base", "vendor-base.ts"), VENDOR_BASE);
+			});
+
+			test("a tree outside every experiment gets the default in its runs and its requests, recorded as experiment default", async () => {
+				declareWithDefault();
+				const rootId = id(7);
+				const root = await bindLive(rootId);
+				await root.start();
+				expect((await root.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(VENDOR_PROMPT);
+				expect(lastRun(root)!.experiments).toEqual([APPLIED]);
+				expect(lastRun(root)!.promptSha256).toBe(sha(VENDOR_PROMPT));
+				const worker = await bindLive(id(907), { file: childFile(rootId, "Worker"), kind: "sub" });
+				await worker.start();
+				expect((await worker.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(VENDOR_PROMPT);
+				// A turn omp starts without a preparation carries omp's text; the request gets the vendor text.
+				expect(await root.providerRequest({ system: "omp base" })).toEqual({ system: "[vendor] omp base" });
+				expect(liveRecords(root, "request")).toEqual([expect.objectContaining({ experiments: [APPLIED] })]);
+				expect(await root.providerRequest({ system: "[vendor] omp base" })).toBeUndefined();
+			});
+
+			test("the default acts after the experiments, on the text the rule edits left", async () => {
+				declareWithDefault(report());
+				const root = await bindLive(rootIn(report(), "rewrite"));
+				await root.start();
+				expect((await root.beforeAgentStart(PROMPT))?.systemPrompt).toEqual([`[vendor] ${BASE_PROMPT}`, REWRITTEN[1]]);
+				expect(lastRun(root)!.experiments).toEqual([{ experiment: "e3-report-v1", arm: "rewrite", status: "applied" }, APPLIED]);
+			});
+
+			test("in the holdback the current arm keeps omp's prompt and the vendor arm gets the vendor text once; a tree it cannot assign gets the default", async () => {
+				declareWithDefault(holdback, report());
+				const controlRoot = rootIn(holdback, "current");
+				for (const control of [await bindLive(controlRoot), await bindLive(id(908), { file: childFile(controlRoot, "Worker"), kind: "sub" })]) {
+					await control.start();
+					expect(await control.beforeAgentStart([BASE_PROMPT])).toBeUndefined();
+					expect(lastRun(control)!.experiments).toEqual([
+						{ experiment: "base-default-v1", arm: "current", status: "control", version: "v2-test" },
+						expect.objectContaining({ experiment: "e3-report-v1", status: "not_applicable" }),
+					]);
+					expect(await control.providerRequest({ system: "omp base" })).toBeUndefined();
+				}
+
+				const vendor = await bindLive(rootIn(holdback, "vendor"));
+				await vendor.start();
+				expect((await vendor.beforeAgentStart([BASE_PROMPT]))?.systemPrompt).toEqual([`[vendor] ${BASE_PROMPT}`]);
+				expect(lastRun(vendor)!.experiments.map(exposure => exposure.experiment)).toEqual(["base-default-v1", "e3-report-v1"]);
+				expect(await vendor.providerRequest({ system: "omp base" })).toEqual({ system: "[vendor] omp base" });
+				expect(liveRecords(vendor, "request").at(-1)!.experiments).toEqual([{ experiment: "base-default-v1", arm: "vendor", status: "applied", version: "v2-test" }]);
+
+				const orphan = await bindLive(id(909), { file: "/tmp/no-root-here.jsonl", kind: "sub" });
+				await orphan.start();
+				expect((await orphan.beforeAgentStart([BASE_PROMPT]))?.systemPrompt).toEqual([`[vendor] ${BASE_PROMPT}`]);
+				expect(lastRun(orphan)!.experiments.at(-1)).toEqual(APPLIED);
+			});
+
+			test("when the holdback ends at 2027-01-07T16:00:00Z, its current arm gets the default too", async () => {
+				const production = { ...holdback, startsAt: "2026-12-24T16:00:00Z", endsAt: "2027-01-07T16:00:00Z" };
+				declareWithDefault(production);
+				const root = await bindLive(rootIn(production, "current"));
+				await root.start();
+				try {
+					setSystemTime(new Date("2027-01-07T15:59:59Z"));
+					expect(await root.beforeAgentStart([BASE_PROMPT])).toBeUndefined();
+					expect(lastRun(root)!.experiments).toEqual([{ experiment: "base-default-v1", arm: "current", status: "control", version: "v2-test" }]);
+					for (const at of ["2027-01-07T16:00:00Z", "2027-02-01T00:00:00Z"]) {
+						setSystemTime(new Date(at));
+						expect((await root.beforeAgentStart([BASE_PROMPT]))?.systemPrompt).toEqual([`[vendor] ${BASE_PROMPT}`]);
+						expect(lastRun(root)!.experiments).toEqual([{ experiment: "base-default-v1", arm: null, status: "inactive" }, APPLIED]);
+						expect(await root.providerRequest({ system: "omp base" })).toEqual({ system: "[vendor] omp base" });
+					}
+				} finally {
+					setSystemTime();
+				}
+			});
+
+			test("a default that fails or does not apply keeps the experiments' prompt and records why", async () => {
+				declareWithDefault(report());
+				const next = join(directory, "agent", "vendor-base", "vendor-base.ts.next");
+				writeFileSync(next, [
+					"export function vendorBase(blocks, model) { if (model?.provider === \"anthropic\") throw new Error(\"no section markers\"); }",
+					"export function vendorBasePayload() { throw new Error(\"no section markers\"); }",
+				].join("\n"));
+				renameSync(next, join(directory, "agent", "vendor-base", "vendor-base.ts"));
+				const root = await bindLive(rootIn(report(), "rewrite"));
+				await root.start();
+				expect((await root.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(REWRITTEN);
+				expect(lastRun(root)!.experiments.at(-1)).toMatchObject({ experiment: "default", arm: null, status: "failed", detail: expect.stringContaining("no section markers") });
+				expect(await root.providerRequest({ system: "omp base" })).toBeUndefined();
+
+				const live = liveExperiments(file, { "vendor-base": { blocks: () => undefined } });
+				const prepared = await live.prepare(PROMPT, { rootId: id(10), agent: "main", subagent: false, model: { provider: "anthropic", id: "claude-haiku" }, now: Date.now() });
+				expect(prepared.record.experiments.at(-1)).toEqual({ experiment: "default", arm: null, status: "not_applicable", detail: "the transform does not apply" });
+			});
+
+			test("refuses a default that is not an object naming a registered transform, and an experiment named default", () => {
+				const names = new Set(["vendor-base"]);
+				expect(parseConfig(JSON.stringify({ experiments: [], default: { transform: "vendor-base" } }), names).default).toEqual({ transform: "vendor-base" });
+				expect(() => parseConfig(JSON.stringify({ experiments: [], default: { transform: "vendor" } }), names)).toThrow(/default: transform must be one of: vendor-base/);
+				expect(() => parseConfig(JSON.stringify({ experiments: [], default: "vendor-base" }), names)).toThrow(/default must be an object/);
+				expect(() => parseConfig(JSON.stringify({ experiments: [report({ name: "default" })] }))).toThrow(/kept for the default's record/);
+			});
 		});
 	});
 });
