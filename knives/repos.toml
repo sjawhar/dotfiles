@@ -210,6 +210,7 @@ base = "stable/1.106.x"
 [repos.lean4]
 upstream = "https://github.com/leanprover/lean4"
 origin = "https://github.com/sjawhar/lean4"
+release = "https://github.com/theorem-labs/lean4.git"
 base = "releases/v4.36.0"
 ledger = "sjawhar/.knives-ledger"
 workspaces = "/theorem/knives-ws/lean4"
