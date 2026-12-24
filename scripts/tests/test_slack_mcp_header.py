@@ -299,4 +299,4 @@ def test_a_held_lock_makes_the_call_give_up_without_asking(tmp_path: Path) -> No
     with (broker.state / "lock").open("a") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         assert broker.run(request="unknown").returncode == 1
-    assert not (broker.state / "calls").exists()
+    assert not (broker.root / "calls").exists()
