@@ -21,6 +21,17 @@ reason="the slack MCP server of Sami's omp sessions (INFRA-9191 task 21)"
 state="${XDG_RUNTIME_DIR:-/tmp}/slack-mcp-$(id -u)-$OMP_SESSION_ID"
 umask 077
 { mkdir -p "$state" && [ ! -L "$state" ] && chmod 0700 "$state"; } || exit 1
+# One call of a session at a time, so overlapping calls cannot both ask or undo each other's
+# mark. A lock older than two minutes belongs to a call that died.
+lock="$state/lock"
+tries=0
+until mkdir "$lock" 2>/dev/null; do
+    [ -z "$(find "$lock" -maxdepth 0 -mmin +2 2>/dev/null)" ] || { rmdir "$lock" 2>/dev/null; continue; }
+    tries=$((tries + 1))
+    [ "$tries" -lt 50 ] || exit 1
+    sleep 0.2
+done
+trap 'rmdir "$lock" 2>/dev/null' EXIT
 [ ! -e "$state/denied" ] || exit 77
 # The broker refuses a name it does not serve (UNKNOWN_SECRET), as SLACK_MCP before Sami's sign-in.
 # omp reruns this header on each reconnect, so ask again at most once an hour.
@@ -41,13 +52,19 @@ fi
 err="$state/request.err.$$"
 answer=$(agent-secrets request SLACK_MCP --reason "$reason" --json 2>"$err")
 rc=$?
-if grep -q '(UNKNOWN_SECRET)' "$err"; then : >"$state/unknown"; else rm -f -- "$state/unknown"; fi
+if grep -q '(UNKNOWN_SECRET)' "$err"; then
+    : >"$state/unknown"
+elif [ "$rc" -eq 0 ] || [ "$rc" -eq 75 ] || [ "$rc" -eq 77 ]; then
+    rm -f -- "$state/unknown"
+fi
 rm -f -- "$err"
 id=$(printf '%s' "$answer" | jq -r '.request_id // empty' 2>/dev/null)
 [ -z "$id" ] || printf '%s\n' "$id" >"$state/request"
 [ "$rc" -ne 77 ] || { : >"$state/denied"; exit 77; }
 [ "$rc" -eq 0 ] || exit "$rc"
 [ "${1:-}" != --request ] || exit 0
+trap - EXIT
+rmdir "$lock" 2>/dev/null
 # The child shell alone has the released credential.
 # shellcheck disable=SC2016
 exec agent-secrets SLACK_MCP --reason "$reason" --wait 0s -- sh -c 'printf "Bearer %s" "$SLACK_MCP"'
