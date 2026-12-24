@@ -34,7 +34,7 @@ Write the plan in the issue (its Dispatch plan document, or the GitHub issue bod
 
 ## 3. Launch the leads
 
-Load `using-subagents` before you brief if your session lists it.
+Before the first lead starts and after each plan change, `task(agent="astra")` reviews the plan against every requirement and you fix each blocker it backs with evidence; then load `using-subagents`, if your session lists it, and brief.
 
 - **Every agent is a `task` subagent** under this session, at any depth. A plan step gets no new session, tmux pane or pod.
 - **One lead per task.** Use the `deep` agent when listed; otherwise omit `agent` to use the general-purpose task agent. The brief is the output of `bash "$SKILL/scripts/brief-parts.sh" implement`, verbatim, then `assets/task-block.md` filled in with the script's absolute path. `SKILL` is this skill's directory. A non-zero exit stops the dispatch.
