@@ -3,11 +3,12 @@
 // appends the record to the session's `experiments` entry).
 //
 // The machine-local file ~/.omp/live-experiment.json (OMP_LIVE_EXPERIMENT_FILE names another path)
-// declares them as `{"experiments": [...]}`. It is read again whenever it changes, so an edit to it
-// (an earlier endsAt to stop an experiment, a new experiment) reaches every running session at its
-// next request. No file means no experiment. A file that does not parse or validate changes no
-// prompt, and each run records why. Stop an experiment with endsAt; do not delete its entry while
-// sessions may still hold its text, since only a declared experiment's text is put back.
+// declares them as `{"experiments": [...], "default": {"transform": <name>}}` (default optional). It
+// is read again whenever it changes, so an edit to it (an earlier endsAt to stop an experiment, a
+// new experiment) reaches every running session at its next request. No file means no experiment
+// and no default. A file that does not parse or validate changes no prompt, and each run records
+// why. Stop an experiment with endsAt; do not delete its entry while sessions may still hold its
+// text, since only a declared experiment's text is put back.
 //
 // Assignment is GrowthBook v2 bucketing: fnv32a(String(fnv32a(name + rootId))) % 10000, scaled
 // against the arms' relative weights. rootId is the root session's id (gates.ts rootIdFromPath), so a
@@ -25,6 +26,10 @@
 //              there a missing passage is a failure.
 //   transform  the name of a transform index.ts registers (`vendor-base`): code whose text must not
 //              be in this repository, given the blocks (and the provider payload) and the model.
+// `default` names a transform for every tree that no active transform experiment decides: a tree
+// assigned in one decides it in either arm, so a holdback's current arm keeps omp's prompt. The
+// default acts after the experiments, and the record lists it as experiment `default`, arm null (so
+// no experiment may take that name).
 // The change is made at two points: at before_agent_start on the blocks omp prepares (a run's
 // policy), and at before_provider_request on the request's system and instruction fields only,
 // because turns omp starts without a preparation (wakes, continuations after a prompt rebuild) can
@@ -80,6 +85,8 @@ type Experiment = {
 	when?: { experiment: string; arm: string };
 	change: Passages | { kind: "transform"; name: string };
 };
+type Config = { experiments: Experiment[]; default?: { transform: string } };
+const DEFAULT = "default";
 
 function fnv1a32(text: string): number {
 	let hash = 0x811c9dc5;
@@ -126,12 +133,18 @@ function parsePassages(name: string, config: Record<string, unknown>, arms: Arm[
 	return { kind: "passages", passages, agents: config.agents };
 }
 
+function transformName(label: string, value: unknown, transforms: ReadonlySet<string>): string {
+	if (typeof value !== "string" || !transforms.has(value)) invalid(`${label}: transform must be one of: ${[...transforms].join(", ") || "(none registered)"}`);
+	return value;
+}
+
 function parseExperiment(value: unknown, earlier: Map<string, Experiment>, transforms: ReadonlySet<string>): Experiment {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) invalid("each experiment must be an object");
 	const config = value as Record<string, unknown>;
 	const name = config.name;
 	if (typeof name !== "string" || !EXPERIMENT_NAME.test(name)) invalid("each experiment needs a name of 1–48 lowercase letters, digits or hyphens");
 	if (earlier.has(name)) invalid(`${name}: the name is used twice`);
+	if (name === DEFAULT) invalid(`${DEFAULT}: the name is kept for the default's record`);
 	const start = parseDate(name, "startsAt", config.startsAt);
 	const end = config.endsAt === undefined ? Infinity : parseDate(name, "endsAt", config.endsAt);
 	if (end <= start) invalid(`${name}: endsAt must be after startsAt`);
@@ -162,14 +175,11 @@ function parseExperiment(value: unknown, earlier: Map<string, Experiment>, trans
 	const hasPassages = config.passages !== undefined;
 	if (hasPassages === (config.transform !== undefined)) invalid(`${name}: give exactly one of passages and transform`);
 	if (hasPassages) return { name, current, start, end, arms, total, when, change: parsePassages(name, config, arms, current) };
-	if (typeof config.transform !== "string" || !transforms.has(config.transform)) {
-		invalid(`${name}: transform must be one of: ${[...transforms].join(", ") || "(none registered)"}`);
-	}
-	return { name, current, start, end, arms, total, when, change: { kind: "transform", name: config.transform } };
+	return { name, current, start, end, arms, total, when, change: { kind: "transform", name: transformName(name, config.transform, transforms) } };
 }
 
-/** The experiments a configuration file declares, in order. Throws, naming what is wrong. */
-export function parseConfig(text: string, transforms: ReadonlySet<string> = new Set()): Experiment[] {
+/** The experiments a configuration file declares, in order, and its default. Throws, naming what is wrong. */
+export function parseConfig(text: string, transforms: ReadonlySet<string> = new Set()): Config {
 	let config: unknown;
 	try {
 		config = JSON.parse(text);
@@ -183,7 +193,11 @@ export function parseConfig(text: string, transforms: ReadonlySet<string> = new 
 		const experiment = parseExperiment(value, experiments, transforms);
 		experiments.set(experiment.name, experiment);
 	}
-	return [...experiments.values()];
+	const fallback = typeof config === "object" && config !== null && "default" in config ? config.default : undefined;
+	if (fallback === undefined) return { experiments: [...experiments.values()] };
+	if (typeof fallback !== "object" || fallback === null || Array.isArray(fallback)) invalid(`${DEFAULT} must be an object naming a transform`);
+	const transform = "transform" in fallback ? fallback.transform : undefined;
+	return { experiments: [...experiments.values()], default: { transform: transformName(DEFAULT, transform, transforms) } };
 }
 
 /** The arm of root tree `rootId` in `experiment`: GrowthBook v2 bucketing of the experiment name and the id. */
@@ -262,12 +276,36 @@ function systemSurfaces(payload: unknown): Surface[] {
 	return out;
 }
 
+type Stamp = { version?: string };
+
+// One call of a transform on a copy of the blocks: its blocks (undefined where it does not apply)
+// and the installed version it used, or why it failed.
+async function transformBlocks(named: NamedTransform, blocks: string[], run: LiveRun): Promise<{ failure: string } | { changed: string[] | undefined; stamp: Stamp }> {
+	try {
+		const changed = await named.blocks([...blocks], run.model, run);
+		const version = await named.version?.();
+		return { changed, stamp: version === undefined ? {} : { version } };
+	} catch (failure) {
+		return { failure: String(failure) };
+	}
+}
+
+// A transform's change to a request and the installed version it used; undefined where it changes nothing.
+async function transformPayload(named: NamedTransform, payload: unknown, run: LiveRun): Promise<{ changed: unknown; stamp: Stamp } | undefined> {
+	if (!named.payload) return undefined;
+	const changed = await named.payload(structuredClone(payload), run.model, run);
+	if (changed === undefined || Bun.deepEquals(changed, payload)) return undefined;
+	const version = await named.version?.();
+	return { changed, stamp: version === undefined ? {} : { version } };
+}
+
 /** Experiments read from `path`; `transforms` are the named changes a configuration may use. */
 export function liveExperiments(path: string, transforms: Readonly<Record<string, NamedTransform>> = {}): LiveExperiments {
 	const names = new Set(Object.keys(transforms));
-	let cached: { device: number; inode: number; size: number; modified: number; changed: number; sha: string; experiments: Experiment[]; error?: string } | undefined;
+	type Loaded = Config & { sha: string | null; error?: string };
+	let cached: (Loaded & { device: number; inode: number; size: number; modified: number; changed: number }) | undefined;
 
-	function config(): { sha: string | null; experiments: Experiment[]; error?: string } {
+	function config(): Loaded {
 		try {
 			const info = statSync(path, { throwIfNoEntry: false });
 			if (!info) {
@@ -278,7 +316,7 @@ export function liveExperiments(path: string, transforms: Readonly<Record<string
 				const text = readFileSync(path, "utf8");
 				const file = { device: info.dev, inode: info.ino, size: info.size, modified: info.mtimeMs, changed: info.ctimeMs, sha: sha256(text) };
 				try {
-					cached = { ...file, experiments: parseConfig(text, names) };
+					cached = { ...file, ...parseConfig(text, names) };
 				} catch (error) {
 					if (!(error instanceof ConfigError)) throw error;
 					cached = { ...file, experiments: [], error: error.message };
@@ -318,9 +356,11 @@ export function liveExperiments(path: string, transforms: Readonly<Record<string
 	}
 
 	async function prepare(base: string[], run: LiveRun): Promise<PreparedRun> {
-		const { sha, experiments, error } = config();
+		const { sha, experiments, default: fallback, error } = config();
 		const exposures: LiveExposure[] = [];
 		let blocks = base;
+		// Whether an active transform experiment assigned this tree, in either arm: then the default does not act.
+		let decided = false;
 		for (const { experiment, arm, target, status, detail } of decide(run, experiments)) {
 			const control = arm === experiment.current;
 			if (experiment.change.kind === "passages") {
@@ -336,46 +376,53 @@ export function liveExperiments(path: string, transforms: Readonly<Record<string
 				exposures.push({ experiment: experiment.name, arm, status, ...(detail ? { detail } : {}) });
 				continue;
 			}
+			decided = true;
 			// Called in every arm, so a control run records whether the transform would apply to it.
-			const named = transforms[experiment.change.name];
-			let changed: string[] | undefined;
-			let version: string | undefined;
-			try {
-				changed = await named.blocks([...blocks], run.model, run);
-				version = await named.version?.();
-			} catch (failure) {
-				exposures.push({ experiment: experiment.name, arm, status: "failed", detail: String(failure) });
+			const call = await transformBlocks(transforms[experiment.change.name], blocks, run);
+			if ("failure" in call) {
+				exposures.push({ experiment: experiment.name, arm, status: "failed", detail: call.failure });
 				continue;
 			}
-			const stamp = version === undefined ? {} : { version };
-			if (changed === undefined) {
-				exposures.push({ experiment: experiment.name, arm, status: "not_applicable", detail: "the transform does not apply", ...stamp });
+			if (call.changed === undefined) {
+				exposures.push({ experiment: experiment.name, arm, status: "not_applicable", detail: "the transform does not apply", ...call.stamp });
 				continue;
 			}
-			if (!control) blocks = changed;
-			exposures.push({ experiment: experiment.name, arm, status: control ? "control" : "applied", ...stamp });
+			if (!control) blocks = call.changed;
+			exposures.push({ experiment: experiment.name, arm, status: control ? "control" : "applied", ...call.stamp });
+		}
+		if (fallback && !decided) {
+			const call = await transformBlocks(transforms[fallback.transform], blocks, run);
+			if ("failure" in call) {
+				exposures.push({ experiment: DEFAULT, arm: null, status: "failed", detail: call.failure });
+			} else if (call.changed === undefined) {
+				exposures.push({ experiment: DEFAULT, arm: null, status: "not_applicable", detail: "the transform does not apply", ...call.stamp });
+			} else {
+				blocks = call.changed;
+				exposures.push({ experiment: DEFAULT, arm: null, status: "applied", ...call.stamp });
+			}
 		}
 		const record: LiveRecord = { ...header(run, "run", sha, error), experiments: exposures, promptSha256: sha256(JSON.stringify(blocks)) };
 		return blocks === base ? { record } : { blocks, record };
 	}
 
 	async function request(payload: unknown, run: LiveRun): Promise<PreparedRequest> {
-		const { sha, experiments, error } = config();
-		if (error || experiments.length === 0) return {};
+		const { sha, experiments, default: fallback, error } = config();
+		if (error || (experiments.length === 0 && !fallback)) return {};
 		let current = payload;
 		const corrected: LiveExposure[] = [];
+		let decided = false;
 		for (const { experiment, arm, target, status, detail } of decide(run, experiments)) {
 			const exposure: LiveExposure = { experiment: experiment.name, arm, status: status ?? (arm === experiment.current ? "control" : "applied"), ...(detail ? { detail } : {}) };
 			try {
 				if (experiment.change.kind === "transform") {
+					if (status !== undefined) continue;
+					decided = true;
 					// A transform's text cannot be recognized in a request, so only an assigned arm other than current acts.
-					const named = transforms[experiment.change.name];
-					if (status !== undefined || arm === experiment.current || !named.payload) continue;
-					const changed = await named.payload(structuredClone(current), run.model, run);
-					if (changed === undefined || Bun.deepEquals(changed, current)) continue;
-					current = changed;
-					const version = await named.version?.();
-					if (version !== undefined) exposure.version = version;
+					if (arm === experiment.current) continue;
+					const call = await transformPayload(transforms[experiment.change.name], current, run);
+					if (!call) continue;
+					current = call.changed;
+					Object.assign(exposure, call.stamp);
 				} else {
 					const plan = planPassages(experiment.change, target, systemSurfaces(current).map(surface => surface.get()), run.agent);
 					if (plan.state !== "ok" || !plan.corrected) continue;
@@ -389,6 +436,17 @@ export function liveExperiments(path: string, transforms: Readonly<Record<string
 				continue;
 			}
 			corrected.push(exposure);
+		}
+		if (fallback && !decided) {
+			try {
+				const call = await transformPayload(transforms[fallback.transform], current, run);
+				if (call) {
+					current = call.changed;
+					corrected.push({ experiment: DEFAULT, arm: null, status: "applied", ...call.stamp });
+				}
+			} catch {
+				// As for an experiment: the run layer applied the default or recorded why it could not.
+			}
 		}
 		if (corrected.length === 0) return {};
 		return { payload: current, record: { ...header(run, "request", sha, error), experiments: corrected } };

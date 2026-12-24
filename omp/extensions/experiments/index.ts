@@ -25,9 +25,11 @@
 // under `live`, whenever they differ from the last one the session recorded.
 //
 // The transform `vendor-base` puts the vendor's system prompt (Claude Code's on Anthropic models,
-// Codex's on OpenAI models) in place of omp's base sections. Its code and the vendors' texts are
-// installed from internal theorem-labs/agent-infra into <agent dir>/vendor-base/vendor-base.ts and
-// never enter this public repository; with no installed file the transform does not apply.
+// Codex's on OpenAI models) in place of omp's base sections, in an experiment's arm or, as the
+// configuration's `default`, for every tree no active transform experiment decides. Its code and
+// the vendors' texts are installed from internal theorem-labs/agent-infra into
+// <agent dir>/vendor-base/vendor-base.ts and never enter this public repository; with no installed
+// file the transform does not apply.
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
