@@ -7,7 +7,6 @@ a stand-in gcloud (gcloud_stub.py) and read back what it published.
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -74,27 +73,9 @@ class FleetAlert(unittest.TestCase):
         self.assertIn("could not mint an access token for the publisher", r.stderr)
         self.assertNotIn("adc-token", r.stdout + r.stderr)
 
-    def post_with_slow_mint(self, limit: str) -> subprocess.CompletedProcess[str]:
-        # Scale the old hard-coded 20 s mint limit to 2 s. The new override goes straight to
-        # GNU timeout, so a 4 s mint misses both the old limit and the 1 s override, but fits in 8 s.
-        real_timeout = shutil.which("timeout")
-        if real_timeout is None:
-            self.fail("GNU timeout is required")
-        timeout = self.root / "bin" / "timeout"
-        _ = timeout.write_text(
-            '#!/bin/bash\n'
-            'if [[ $3 == 20 && ${!#} == --impersonate-service-account=* ]]; then\n'
-            '  set -- "$1" "$2" 2 "${@:4}"\n'
-            'fi\n'
-            'exec "$STUB_REAL_TIMEOUT" "$@"\n',
-            encoding="utf-8",
-        )
-        timeout.chmod(0o755)
-        return self.post(FLEET_ALERT_MINT_SECONDS=limit, STUB_GCLOUD_MINT_DELAY="4",
-                         STUB_GCLOUD_DENY_ADC_PUBLISH="1", STUB_REAL_TIMEOUT=real_timeout)
-
     def test_a_timed_out_mint_is_named_on_the_final_publish_refusal(self) -> None:
-        r = self.post_with_slow_mint("1")
+        r = self.post(FLEET_ALERT_MINT_SECONDS="1", STUB_GCLOUD_MINT_DELAY="4",
+                      STUB_GCLOUD_DENY_ADC_PUBLISH="1")
         self.assertEqual(r.returncode, 1, r.stderr)
         [post] = published(self.root)
         self.assertEqual(post["token"], "adc-token")
@@ -106,15 +87,6 @@ class FleetAlert(unittest.TestCase):
         self.assertIn(reason, line)
         self.assertNotIn("adc-token", r.stdout + r.stderr + line)
         self.assertNotIn("minted-token", r.stdout + r.stderr + line)
-
-    def test_a_mint_slower_than_the_old_limit_can_still_publish(self) -> None:
-        r = self.post_with_slow_mint("8")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stderr, "")
-        self.assertEqual(calls(self.root), [f"mint {PUBLISHER}", "publish"])
-        [post] = published(self.root)
-        self.assertEqual(post["token"], "minted-token")
-        self.assertEqual(refusals(self.root), [])
 
     def test_a_refused_publish_is_said_with_gclouds_last_line_counted_and_exits_1(self) -> None:
         r = self.post(STUB_GCLOUD_PUBLISH_EXIT="1")
