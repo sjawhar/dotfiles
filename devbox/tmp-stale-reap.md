@@ -293,9 +293,5 @@ keeps a complaint is ever about (live, keep list), so the hourly journal stays r
 
 ## Rollback
 
-```sh
-systemctl --user disable --now tmp-stale-reap.timer
-```
-
-Nothing else changes: the script is the only thing that removes anything, the units are links
-from `~/.dotfiles/devbox`, and `devbox/install.sh` arms the timer again on the next run.
+It runs as the `tmp-stale-reap` step of `devbox/box-cleanup`'s `STEPS`; delete that step to stop
+it. Nothing else changes: the script is the only thing that removes anything.
