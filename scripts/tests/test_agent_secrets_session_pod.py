@@ -652,20 +652,26 @@ class PodHelper(unittest.TestCase):
         self.assertEqual(self.lines("serves"), [])
 
     def test_a_refused_key_dir_that_is_the_clients_default_gets_no_broker(self) -> None:
-        """With AGENT_SECRETS_KEY_DIR unset the client reads $XDG_RUNTIME_DIR/agent-secrets. A refused
-        pod whose key dir is that directory would still sign with the refused enrollment, so the
-        agent gets no broker (AGENT_SECRETS_URL unset, NATS_AUTH=broker) and no helper starts; one
-        line says why. The same refusal over another directory takes the helper
-        (test_a_refused_enroll_keeps_nothing_of_the_start_enrollment)."""
+        """With AGENT_SECRETS_KEY_DIR unset the client reads $XDG_RUNTIME_DIR/agent-secrets, and it
+        reads the broker's address from its own settings file where the environment names none. A
+        refused pod whose key dir is that directory would still sign with the refused enrollment.
+        So the agent's key dir becomes one that holds only enrollment.error, which the client refuses
+        outright (cybermonklabs/legion cipher/chain.go, unfinishedEnrollment); AGENT_SECRETS_URL is
+        unset and NATS_AUTH=broker; no helper starts; one line says why. The same refusal over another
+        directory takes the helper (test_a_refused_enroll_keeps_nothing_of_the_start_enrollment)."""
         subject = "system:serviceaccount:engineering:agent-session"
         self.write_token(pod_token(subject))
         keys = self.run_dir / "agent-secrets"
         keys.mkdir(parents=True)
         for name, text in self.ENROLLED.items():
             (keys / name).write_text(text)
+        refused = self.pod_dir / "refused-key-dir"
         result, pid = self.session(STUB_ENROLL_REFUSED="1", AGENT_SECRETS_KEY_DIR=str(keys))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR=unset"], result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={refused}"], result.stderr)
+        self.assertEqual(sorted(p.name for p in refused.iterdir()), ["enrollment.error"])
+        self.assertIn("PERSON_NOT_ENTITLED", (refused / "enrollment.error").read_text())
+        self.assertEqual(sorted(p.name for p in keys.iterdir()), sorted(self.ENROLLED), "the start's files stay as they were")
         self.assertEqual(self.lines("serves"), [])
         given = self.agent_env()
         self.assertNotIn("AGENT_SECRETS_URL", given)
