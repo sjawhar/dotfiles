@@ -273,7 +273,11 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
     #    `agentbox move --self` made for a session on file storage, and Docker cannot add the
     #    route's mount or relay to a running box. omp-session-dsn refused those relaunches after the
     #    runner had hung the old omp up, and four box sessions ended so, on 2026-12-22 and 2026-12-24
-    #    (01a27705, 01a294ea, 01a294cf, 01a294cd-48b9). Any other omp in such a box, a tool's or a
+    #    (01a27705, 01a294ea, 01a294cf, 01a294cd-48b9). The box's own environment says which store it
+    #    was made with: `agentbox new` gives OMP_SESSION_STORAGE=sql with the route's mount, and
+    #    nothing else does. A DSN file in the box's runtime directory is no route: one written there
+    #    by a run of omp-session-dsn in agentbox-ffcfd86bfcac sent its relaunch to SQL, which the box
+    #    cannot reach, and ended it (2026-12-24 11:24Z). Any other omp in such a box, a tool's or a
     #    person's, is still refused below, with the host command that starts it in a box with the
     #    route;
     #  - a launch whose caller sets OMP_SESSION_FILE_STORAGE=1 to resume a file-storage session on
@@ -283,8 +287,8 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
     file_launch=false
     [[ "${OMP_SESSION_FILE_STORAGE:-}" != 1 ]] || file_launch=true
     unset OMP_SESSION_FILE_STORAGE
-    if [[ ! -s "$dsn" && "${OMP_SESSION_STORAGE:-}" != sql && -n "${AGENTBOX_RUNNER_PID:-}" \
-        && "$PPID" == "$AGENTBOX_RUNNER_PID" ]] && [[ -n "${AGENTBOX_BOX:-}" || -e /.dockerenv ]]; then
+    if [[ "${OMP_SESSION_STORAGE:-}" != sql && -n "${AGENTBOX_RUNNER_PID:-}" && "$PPID" == "$AGENTBOX_RUNNER_PID" ]] \
+        && [[ -n "${AGENTBOX_BOX:-}" || -e /.dockerenv ]]; then
         file_launch=true
     fi
     if "$file_launch"; then

@@ -14,7 +14,8 @@
 # reboot and the timer puts it back. scripts/agentbox binds the directory read-only and relays
 # the proxy on 127.0.0.1:5432 so the same DSN works from both places. This matches the box-account
 # pod URL in agent-infra sessions/workload/person.go:126-129 (no sweep application_name).
-# The file is replaced by a rename, so a reader never sees half of it.
+# The file is replaced by a rename, so a reader never sees half of it. Only the host writes it: in a
+# box this script writes nothing (below).
 set -uo pipefail
 # The unit runs in systemd's non-login environment. shims/gcloud finds the SDK on either machine.
 export PATH="$HOME/.dotfiles/shims:$HOME/.dotfiles/bin:$HOME/.mise/shims:$PATH"
@@ -117,6 +118,14 @@ if [[ "${1:-}" == --ensure ]]; then
         exit 3
     fi
     exit 0
+fi
+# A box's DSN is the host's file, which scripts/agentbox binds read-only with the relay to the
+# proxy; a box without them has no route, and a DSN written in it names a database it cannot reach.
+# A run of this script in agentbox-ffcfd86bfcac (2026-12-22 21:25) wrote one into the box's runtime
+# directory, and on 2026-12-24 at 11:24Z it sent that box's relaunch to SQL and ended the box.
+if "$boxed"; then
+    echo "omp-session-dsn: in an agent box the DSN is the host's, bound read-only with the route; nothing was written" >&2
+    exit 1
 fi
 install -d -m 700 "$d" || exit 1
 
