@@ -404,7 +404,7 @@ def main() -> int:
 
     now = datetime.now(timezone.utc)
     done: set[str] = set()
-    inline = {LEGION_MARKET} if legion_pins else set()
+    inline: set[str] = {LEGION_MARKET} if legion_pins else set()
     for name in (*registered, *(inline - registered.keys())):
         record = registered.get(name)
         record = as_object(record)
