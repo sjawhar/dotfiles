@@ -22,6 +22,7 @@ Read this before you size, rank or watch disk use, or before you delete by a pat
 - A watcher reports the extreme of its samples, not the extreme. Give the interval with the number ("the lowest of 60 one-minute samples"). For a bound that misses nothing, read a counter that accumulates: `total=` in `/proc/pressure/io`, or an ENOSPC in the kernel log.
 - A shared volume sawtooths as sessions write and delete. A rate needs a window longer than one cycle: take a reading a full cycle later, or show that the floor moves.
 - Write throughput far above any change in free space is write-then-delete churn, not a runaway writer.
+- When free space falls and no tree you size grows, the growth is spread over many small files or made where your instruments cannot look. `fatrace` and `fanotify` see writes through one mount only, so they miss what a session writes through its private mount namespace, what a box writes through its bind mounts, and loop-device writes into box disk images; their net-zero is not evidence. On XFS, `sudo python3 $SKILL/scripts/xfs_net_writers.py <mount>` ranks writers by the space they still hold a minute later, per cgroup and per inode, whatever the mount or namespace.
 
 ## Deleting by pattern or with `find`
 
