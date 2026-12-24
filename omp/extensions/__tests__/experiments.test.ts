@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import gateFile from "../experiments/gates.json" with { type: "json" };
@@ -83,7 +83,7 @@ describe("the extension", () => {
 	type Message = { customType: string; content: string; display?: boolean };
 	type PromptResult = { systemPrompt?: string[]; replaceSystemPromptPrefix?: boolean; message?: Message };
 	type ContextMessage = { role: string; content: string };
-	const LIVE_ENV = ["OMP_LIVE_EXPERIMENT_FILE"];
+	const LIVE_ENV = ["OMP_LIVE_EXPERIMENT_FILE", "PI_CODING_AGENT_DIR"];
 	const BASE_PROMPT = "Keep the base instructions.";
 	const startsAt = "2026-10-01T00:00:00Z";
 	const saved = { ...process.env };
@@ -545,6 +545,42 @@ describe("the extension", () => {
 			expect(control.blocks).toBeUndefined();
 			expect(control.record.experiments[0]).toEqual({ experiment: "base-v1", arm: "current", status: "control" });
 			expect(await live.request({ system: "omp base" }, run(controlRoot))).toEqual({});
+		});
+
+		test("the vendor-base transform loads <agent dir>/vendor-base/vendor-base.ts, applies it in its arm with the subagent flag, and finds a later install", async () => {
+			// Outside omp the agent directory comes from PI_CODING_AGENT_DIR (omp-interceptor stubs @oh-my-pi/pi-utils without getAgentDir).
+			const agentDir = join(directory, "agent");
+			process.env.PI_CODING_AGENT_DIR = agentDir;
+			const base = { name: "base-v1", startsAt, current: "current", arms, transform: "vendor-base" };
+			const nested = report({ name: "e4b-checks-v1", when: { experiment: "base-v1", arm: "current" } });
+			declare(base, nested);
+			const vendorRoot = rootIn({ ...base, transform: "vendor" }, "rewrite");
+			const root = await bindLive(vendorRoot);
+			await root.start();
+			expect(await root.beforeAgentStart(PROMPT)).toBeUndefined();
+			expect(lastRun(root)!.experiments[0]).toMatchObject({ experiment: "base-v1", arm: "rewrite", status: "not_applicable" });
+
+			mkdirSync(join(agentDir, "vendor-base"), { recursive: true });
+			writeFileSync(join(agentDir, "vendor-base", "vendor-base.ts"), [
+				"export function vendorBase(blocks, model, opts) {",
+				"\treturn model?.provider === \"anthropic\" ? [`Vendor base for ${opts.subagent ? \"a subagent\" : \"a main agent\"}.`, ...blocks.slice(1)] : undefined;",
+				"}",
+				"export function vendorBasePayload(payload, model, opts) {",
+				"\treturn { ...payload, system: `Vendor base for ${opts.subagent ? \"a subagent\" : \"a main agent\"}.` };",
+				"}",
+			].join("\n"));
+			expect((await root.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(["Vendor base for a main agent.", PROMPT[1]]);
+			expect(lastRun(root)!.experiments.map(exposure => exposure.status)).toEqual(["applied", "excluded"]);
+			const worker = await bindLive(id(906), { file: childFile(vendorRoot, "Worker"), kind: "sub" });
+			await worker.start();
+			expect((await worker.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(["Vendor base for a subagent.", PROMPT[1]]);
+			expect(await worker.providerRequest({ system: "omp base" })).toEqual({ system: "Vendor base for a subagent." });
+
+			const control = await bindLive(rootIn({ ...base, transform: "vendor" }, "current"));
+			await control.start();
+			expect(await control.beforeAgentStart([BASE_PROMPT])).toBeUndefined();
+			expect(lastRun(control)!.experiments[0]).toMatchObject({ experiment: "base-v1", arm: "current", status: "control" });
+			expect(await control.providerRequest({ system: "omp base" })).toBeUndefined();
 		});
 	});
 });
