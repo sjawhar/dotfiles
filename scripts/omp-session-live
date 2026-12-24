@@ -25,9 +25,10 @@
 # A transcript path names one file, not every file of its session. So an omp runs a path when it
 # holds that same file open (device and inode) or its command line names that same real path (a
 # relative one read from that omp's directory). One that names the session by id alone runs the
-# transcript of it that it holds; for a boxed omp the box is asked (`docker exec`), since the
-# host cannot read its descriptors. When it holds none that can be seen (a transcript not opened
-# yet, a box that does not answer), it may run this one, and it counts.
+# transcript of it that it holds; for a boxed omp root on this host reads its descriptors
+# (`sudo -n`), since this user cannot, and where root cannot, the box is asked (`docker exec`).
+# When it holds none that can be seen (a transcript not opened yet, a box that no read reaches),
+# it may run this one, and it counts.
 #
 # A transcript path names one file, not every file of its session, and a path on a command line
 # counts for a bare id when its file name ends `_<id>.jsonl` -- wherever that file is. It used to
@@ -169,7 +170,7 @@ process_gone() {
 }
 
 # Use the same load-per-CPU scale and 5x cap as adopt's host census, with a 10 s
-# base for an individual Docker command. The first attempt keeps the fast limit.
+# base for one read of boxes' descriptors (root's or a box's). The first attempt keeps the fast limit.
 retry_timeout() {
     local load=0 cpus
     { read -r load _ <"$P/loadavg"; } 2>/dev/null || load=0
@@ -204,30 +205,111 @@ box_descriptors() {
 }
 box_pid() { awk '/^NSpid:/ {print $NF}' "$P/$1/status" 2>/dev/null; }
 
-# Single-session path checks keep their conservative argv fallback when Docker fails.
+# The sh program root runs on this host (`sudo -n sh -c`) to read the descriptors of boxed omps.
+# A boxed omp runs under its box's user namespace (host uid 101000 on sami-devbox), so this user
+# cannot list its /proc/<pid>/fd, and root can, by its HOST pid, with no help from the box or its
+# container runtime: from 2026-12-24 06:56Z `docker exec` into every agent box on sami-devbox
+# failed (exit 128, "unsafe procfs detected") after unattended-upgrades restarted sysbox under
+# them, and this census, which then asked each box, refused every resume. The rule is the box's:
+# a descriptor held read-only runs nothing. Arguments: the id prefix, true for --list, then each
+# omp's /proc directory. It prints `R<TAB>pid` for each directory whose descriptors it can list,
+# `W<TAB>pid<TAB>x` for each descriptor open for writing on a transcript of the session (x its
+# path with --list, else its device:inode), `U<TAB>pid` for a descriptor of that omp it cannot
+# judge (its link or fdinfo unreadable while the link is there, or a target with a tab or newline,
+# which would break these lines), and `E` last. find prints only the descriptor's own path, which
+# the kernel names; the box names the target, so it is read per match and never framed raw. One
+# `find` reads every box: one sudo for a census, not one per box.
+# shellcheck disable=SC2016 # The sh that root runs expands it.
+host_reader='
+want=$1 list=$2
+shift 2
+n=$#
+for base do
+    if [ -r "$base/fd" ] && [ -x "$base/fd" ]; then printf "R\t%s\n" "${base##*/}"; fi
+    set -- "$@" "$base/fd"
+done
+shift "$n"
+tab=$(printf "\t") nl=$(printf "\nx")
+nl=${nl%x}
+find "$@" -maxdepth 1 -type l -lname "*_${want}*.jsonl" -printf "%p\n" 2>/dev/null |
+while IFS= read -r fd; do
+    base=${fd%/fd/*}
+    pid=${base##*/}
+    if ! target=$(readlink "$fd"); then
+        if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi
+        continue
+    fi
+    case $target in *"$tab"*|*"$nl"*) printf "U\t%s\n" "$pid"; continue ;; esac
+    flags=$(awk "/^flags:/ { print \$2 }" "$base/fdinfo/${fd##*/}" 2>/dev/null)
+    case $flags in
+        ""|*[!0-7]*) if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi; continue ;;
+    esac
+    [ $(( 0$flags & 3 )) -ne 0 ] || continue
+    if [ "$list" = true ]; then x=$target; else x=$(stat -L -c %d:%i "$fd" 2>/dev/null) || continue; fi
+    printf "W\t%s\t%s\n" "$pid" "$x"
+done
+echo E'
+declare -A host_read=() host_seen=()
+# host_descriptors SECONDS DIR...: run host_reader as root over these /proc directories. Record in
+# host_read each pid whose descriptors root listed and judged, and in host_seen what it holds open
+# for writing; a pid with a descriptor root could not judge is left to its box, as is every pid of
+# a read cut off before its `E`, since that could have hidden a writer. Returns timeout's 124 when
+# the read ran out of time, so a caller can retry it.
+host_descriptors() {
+    local seconds="$1" out rc=0 kind pid x
+    local -A unsure=()
+    shift
+    out="$(timeout "$seconds" sudo -n sh -c "$host_reader" sh "$want" "$list" "$@" 2>/dev/null)" || rc=$?
+    [[ "$out" == E || "$out" == *$'\n'E ]] || return "$(( rc ? rc : 1 ))"
+    while IFS=$'\t' read -r kind pid x; do
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        case "$kind" in
+            R) host_read[$pid]=1 ;;
+            W) host_seen[$pid]+="$x"$'\n' ;;
+            U) unsure[$pid]=1 ;;
+        esac
+    done <<<"$out"
+    for pid in "${!unsure[@]}"; do unset "host_read[$pid]"; done
+}
+
+# Single-session path checks keep their conservative argv fallback when no read reaches the box.
 box_holds() {
     local cg="" ns cid
     { cg="$(<"$P/$1/cgroup")"; } 2>/dev/null
     [[ "$cg" =~ docker-([0-9a-f]{64})\.scope ]] || return 0
     cid="${BASH_REMATCH[1]}"
+    if host_descriptors 10 "$P/$1" && [[ -n "${host_read[$1]:-}" ]]; then
+        printf '%s' "${host_seen[$1]:-}"
+        return 0
+    fi
     ns="$(box_pid "$1")"
     [[ "$ns" =~ ^[0-9]+$ ]] || return 0
     box_descriptors "$cid" "$ns" 10
 }
 declare -A boxed_cids=() boxed_pids=() starts=()
-for pid in ${pids[@]+"${pids[@]}"}; do
-    [[ "$pid" == "$$" ]] && continue
+if "$list"; then
     # Record boxed processes even if their command line cannot identify a writer.
     # The box's session report can independently prove that one holds a session.
-    if "$list"; then
+    unread=()
+    for pid in ${pids[@]+"${pids[@]}"}; do
+        [[ "$pid" == "$$" ]] && continue
         start="$(process_start "$pid")"
         cg=""
         { cg="$(<"$P/$pid/cgroup")"; } 2>/dev/null
         if [[ "$cg" =~ docker-([0-9a-f]{64})\.scope ]]; then
             boxed_cids[$pid]="${BASH_REMATCH[1]}" starts[$pid]="$start"
             boxed_pids[$pid]="$(box_pid "$pid")"
+            [[ -n "${held_ids[$pid]:-}" ]] || unread+=("$P/$pid")
         fi
+    done
+    # Root reads every box at once, after each start time was read: a pid reused since then
+    # is caught below by that start time. A box root cannot read is asked itself, one by one.
+    if (( ${#unread[@]} )); then
+        host_descriptors 10 "${unread[@]}" || if (( $? == 124 )); then host_descriptors "$(retry_timeout)" "${unread[@]}" || :; fi
     fi
+fi
+for pid in ${pids[@]+"${pids[@]}"}; do
+    [[ "$pid" == "$$" ]] && continue
     mapfile -d '' -t args 2>/dev/null <"$P/$pid/cmdline" || continue
     case " ${args[*]} " in *__omp_worker*) continue ;; esac
     how="" byid=""
@@ -256,35 +338,39 @@ for pid in ${pids[@]+"${pids[@]}"}; do
         for id in ${held_ids[$pid]:-}; do list_id "$id"; done
         # If every candidate is already known live, there is nothing left to prove.
         if "$limited" && (( ${#listed[@]} == ${#wanted[@]} )); then exit 0; fi
-        # The host can see the omp PID without seeing its descriptors. Ask its box
-        # if the host's scan found no writer for a candidate.
+        # The host can see the omp PID without seeing its descriptors. Use root's read of them,
+        # or else ask its box, if the host's scan found no writer for a candidate.
         cid="${boxed_cids[$pid]:-}"
         if [[ -n "$cid" && -z "${held_ids[$pid]:-}" ]]; then
             start="${starts[$pid]}" ns="${boxed_pids[$pid]}"
             process_gone "$pid" "$start" && continue
-            if [[ ! "$ns" =~ ^[0-9]+$ ]]; then
-                ns="$(box_pid "$pid")"
-                process_gone "$pid" "$start" && continue
+            if [[ -n "${host_read[$pid]:-}" ]]; then
+                seen="${host_seen[$pid]:-}"
+            else
                 if [[ ! "$ns" =~ ^[0-9]+$ ]]; then
-                    printf 'omp-session-live: cannot read the namespace PID for box %s (host PID %s)\n' "$cid" "$pid" >&2
-                    exit 3
+                    ns="$(box_pid "$pid")"
+                    process_gone "$pid" "$start" && continue
+                    if [[ ! "$ns" =~ ^[0-9]+$ ]]; then
+                        printf 'omp-session-live: cannot read the namespace PID for box %s (host PID %s)\n' "$cid" "$pid" >&2
+                        exit 3
+                    fi
+                    boxed_pids[$pid]="$ns"
                 fi
-                boxed_pids[$pid]="$ns"
-            fi
-            if ! seen="$(box_descriptors "$cid" "$ns" 10)"; then
-                process_gone "$pid" "$start" && continue
-                if seen="$(box_descriptors "$cid" "$ns" "$(retry_timeout)")"; then
-                    :
-                else
-                    rc=$?
+                if ! seen="$(box_descriptors "$cid" "$ns" 10)"; then
                     process_gone "$pid" "$start" && continue
-                    name="$(timeout 2 docker inspect --format '{{.Name}}' "$cid" 2>/dev/null)" || name=""
-                    process_gone "$pid" "$start" && continue
-                    name="${name#/}"
-                    [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || name=""
-                    printf 'omp-session-live: cannot read box %s (host PID %s). Docker exec failed twice (last exit %s).\n' \
-                        "${name:+$name / }$cid" "$pid" "$rc" >&2
-                    exit 3
+                    if seen="$(box_descriptors "$cid" "$ns" "$(retry_timeout)")"; then
+                        :
+                    else
+                        rc=$?
+                        process_gone "$pid" "$start" && continue
+                        name="$(timeout 2 docker inspect --format '{{.Name}}' "$cid" 2>/dev/null)" || name=""
+                        process_gone "$pid" "$start" && continue
+                        name="${name#/}"
+                        [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || name=""
+                        printf 'omp-session-live: cannot read box %s (host PID %s). Root on this host could not read its descriptors (sudo -n), and docker exec failed twice (last exit %s).\n' \
+                            "${name:+$name / }$cid" "$pid" "$rc" >&2
+                        exit 3
+                    fi
                 fi
             fi
             while IFS= read -r held; do
