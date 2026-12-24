@@ -2150,11 +2150,13 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("theorem-session launch --move", run.stdout + run.stderr)
         self.assertNotIn("hung up after", run.stdout)
 
-    def hangs_up_nothing_without_a_named_pid(self, psql: str | None) -> None:
+    def hangs_up_nothing_without_a_named_pid(self, psql: str | None, live_stub: str | None = None,
+                                             says: str | None = None) -> None:
         """The relauncher signals the session's omp. It kept the job's recorded pid whenever the
         census named no pid, if that pid's process was an omp, so a pid nobody had tied to the
         session reached the hang-up. Here the omp writes no transcript the census can see, and
-        PSQL, when given, is the session database's answer."""
+        PSQL, when given, is the session database's answer. LIVE_STUB, when given, replaces
+        scripts/omp-session-live itself; SAYS is the refusal the move must print."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
@@ -2170,9 +2172,20 @@ class AgentboxMove(unittest.TestCase):
             _ = dsn.write_text("postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable\n", encoding="utf-8")
             write_stub(self.stubs, "psql", psql)
             env["OMP_SESSION_SQL_DSN_FILE"] = str(dsn)
+        if live_stub is not None:
+            fake = self.root / "dotfiles"
+            (fake / "scripts").mkdir(parents=True)
+            for entry in DOTFILES.iterdir():
+                if entry.name != "scripts":
+                    (fake / entry.name).symlink_to(entry)
+            for entry in (DOTFILES / "scripts").iterdir():
+                if entry.name != "omp-session-live":
+                    (fake / "scripts" / entry.name).symlink_to(entry)
+            write_stub(fake / "scripts", "omp-session-live", live_stub)
+            env["DOTFILES_DIR"] = str(fake)
         run = self.run_bash(f'move_to_hold() {{ :; }}\nmove_to_run "{job}"', env)
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
-        self.assertIn(f"omp-session-live names no omp here by its pid that runs {self.TO} (the job named pid"
+        self.assertIn(says or f"omp-session-live names no omp here by its pid that runs {self.TO} (the job named pid"
                       " 999999901); nothing was hung up", run.stdout)
         self.assertNotIn("hung up after", run.stdout)
 
@@ -2185,7 +2198,16 @@ class AgentboxMove(unittest.TestCase):
             + f'printf "L\\t%s\\tagent-session-x\\t1\\t1798100000000\\t1798100000000\\nE\\n" "{self.TO}"')
 
     def test_a_move_hangs_up_no_omp_on_a_census_that_gave_no_answer(self) -> None:
-        self.hangs_up_nothing_without_a_named_pid('cat >/dev/null\necho "psql: error: connection refused" >&2\nexit 2')
+        self.hangs_up_nothing_without_a_named_pid(
+            'cat >/dev/null\necho "psql: error: connection refused" >&2\nexit 2',
+            says=f"omp-session-live could not tell whether {self.TO} runs here (exit 3); nothing was hung up")
+
+    def test_a_move_hangs_up_no_pid_from_an_answer_that_ended_unknown(self) -> None:
+        # omp-session-live can print an omp's pid and still end in 3 when a later read fails (a
+        # second report's box could not be inspected); the move took that first pid and hung it up.
+        self.hangs_up_nothing_without_a_named_pid(
+            None, live_stub='printf "999999901\\tthe session file of a box names it\\n"\nexit 3',
+            says=f"omp-session-live could not tell whether {self.TO} runs here (exit 3); nothing was hung up")
 
     def test_a_session_moves_to_another_machine_and_resumes_there_by_its_transcript_path(self) -> None:
         transcript = self.moving_session()
