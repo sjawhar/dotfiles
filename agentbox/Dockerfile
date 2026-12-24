@@ -18,9 +18,8 @@ USER root
 # --user ubuntu`), whatever image the box started from, so uid 1000, legion in the pod
 # image, takes that name here. Passwordless sudo is the whole point of the box: root here
 # is Sysbox fake-root, unprivileged on the host.
-# The marker file is what a tool checks to know it is inside a box: shims/omp (which says the
-# box cgroup is the memory ceiling instead of reporting the systemd scope it cannot get) and
-# the disk-hygiene skill (which then sweeps the box tree alone).
+# shims/omp checks the marker file to report the box cgroup as the memory ceiling
+# instead of a systemd scope it cannot get.
 # The session's HOME is the host user's path on the box's own disk, so the entrypoint copies
 # the image user's .bashrc there: its first line gives omp's bash tool mise's not-found handler.
 RUN usermod -l ubuntu legion && groupmod -n ubuntu legion \

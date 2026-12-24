@@ -359,7 +359,7 @@ class CommittedScopes(unittest.TestCase):
         theorem, personal = [set(self.read_list(f"config.{context}.yml", ".skills.ignoredSkills[]"))
                              for context in ("theorem", "personal")]
         self.assertEqual(theorem - personal, {"skiplagged", "story-development", "chat-hub"})
-        self.assertEqual(personal - theorem, {"disk-hygiene", "making-explainer-videos", "outside-message",
+        self.assertEqual(personal - theorem, {"making-explainer-videos", "outside-message",
                                               "skill-librarian", "writing-a-standup-recap"})
         self.assertIn("ctx-memory-ingest", theorem & personal)
 

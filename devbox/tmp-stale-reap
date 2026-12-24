@@ -20,7 +20,7 @@
 #   - no process this script can see holds it: not as cwd, exe or root, not an open fd, not a
 #     mapped file, not a command-line argument, and not named in TMPDIR or AGENT_SESSION_SCRATCH
 #     (devbox/proc-holds.sh). One pass over /proc answers that for every candidate at once -
-#     never an lsof per candidate, which walks the whole tree (skill://disk-hygiene);
+#     never an lsof per candidate, which walks the whole tree;
 #   - nothing in it, at any depth, is a unix socket, because a daemon may still be serving it;
 #   - nothing in it, at any depth, belongs to another user. A container that runs as root writes
 #     root-owned files into a directory this user made (/tmp/r22651/.coq-native on 2026-10-30),
@@ -31,8 +31,8 @@
 #     filesystem's files, or through a bind mount another directory's. The removal is rm -rf
 #     --one-file-system besides, so a mount the check misses is skipped and that removal fails.
 #
-# Age is the last gate and never the first: it can only keep an entry longer, never mark one dead
-# (skill://disk-hygiene). atime is deliberately ignored - du, find, trivy or any other scanner
+# Age is the last gate and never the first: it can only keep an entry longer, never mark one dead.
+# atime is deliberately ignored - du, find, trivy or any other scanner
 # rewrites it (this box's own audit did, on 2026-10-30), so it reports a 60-hour-old tree as
 # fresh and makes the window mean nothing.
 #
@@ -106,7 +106,7 @@ if [[ ! -d "$root" ]]; then
 fi
 root="${root%/}"
 
-# Deleting under IO pressure hangs every shell on the box (skill://disk-hygiene). The next run is
+# Deleting under IO pressure hangs every shell on the box. The next run is
 # an hour away, so skipping a period costs nothing.
 pressure=0
 if [[ -r "$proc/pressure/io" ]]; then
