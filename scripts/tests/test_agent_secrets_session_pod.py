@@ -34,7 +34,9 @@ from scripts.tests.test_agent_secrets_launchers import DOTFILES, SESSION, write_
 # leaves the login pending; register prints its flags and the environment the agent's client reads;
 # enroll --pod records its arguments, one per bracket, and the key dir it got, then enrolls unless
 # STUB_ENROLL_REFUSED is set, when it exits 1 with a progress line and the broker's refusal last, or
-# STUB_ENROLL_RATE_LIMITED is, when each of its first that many calls exits 1 with the broker's 429.
+# STUB_ENROLL_RATE_LIMITED is, when each of its first that many calls exits 1 with the broker's 429
+# (as `HTTP 429:` with no reason where STUB_ENROLL_REDACTED is set, as the client prints it for a
+# broker URL that holds user info).
 POD_AGENT_SECRETS_STUB = r"""
 case "$1 ${2:-}" in
     "machine login-status")
@@ -67,7 +69,11 @@ case "$1 ${2:-}" in
             exit 1
         fi
         if [[ -n "${STUB_ENROLL_RATE_LIMITED:-}" ]] && (( $(wc -l <"$STUB_ROOT/enrolls") <= STUB_ENROLL_RATE_LIMITED )); then
-            echo "agent-secrets enroll --pod: this pod (account system:serviceaccount:engineering:agent-session, pod uid 5a1d) could not log in: HTTP 429 RATE_LIMITED: too many token logins for this ServiceAccount; try again later; asked the broker AGENT_SECRETS_URL names" >&2
+            if [[ -n "${STUB_ENROLL_REDACTED:-}" ]]; then
+                echo "agent-secrets enroll --pod: this pod (account system:serviceaccount:engineering:agent-session, pod uid 5a1d) could not log in: HTTP 429: the broker URL holds user info, so its response is not shown" >&2
+            else
+                echo "agent-secrets enroll --pod: this pod (account system:serviceaccount:engineering:agent-session, pod uid 5a1d) could not log in: HTTP 429 RATE_LIMITED: too many token logins for this ServiceAccount; try again later; asked the broker AGENT_SECRETS_URL names" >&2
+            fi
             exit 1
         fi
         echo "agent-secrets enroll --pod: enrolled; keep this lease alive with: AGENT_SECRETS_KEY_DIR=dir agent-secrets renew --pod-token-file file" >&2
@@ -553,25 +559,54 @@ class PodHelper(unittest.TestCase):
         )
         self.assertEqual(result.stdout.splitlines()[-1], f"AGENT pid={pid} KEYDIR=unset")
 
-    def test_a_refused_enroll_keeps_the_enrollment_the_pod_start_wrote(self) -> None:
-        """Any other failed enroll over the start's enrollment keeps it too, with no retry: the
-        start owns that lease, and the pod's helper holds no login to fall to."""
+    def test_a_rate_limited_enroll_whose_response_is_withheld_is_tried_again(self) -> None:
+        """For a broker URL that holds user info the client prints `HTTP 429:` with no reason
+        (cybermonklabs/legion packages/envoy/cmd/cipher/pod.go); that 429 is tried again too."""
+        subject = "system:serviceaccount:engineering:agent-session"
+        self.write_token(pod_token(subject))
+        result, pid = self.session(
+            STUB_ENROLL_RATE_LIMITED="1", STUB_ENROLL_REDACTED="1", DOTFILES_AGENT_SECRETS_ENROLL_RETRY_DELAYS="0 0"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.lines("enrolls")), 2)
+        self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={self.key_dir}"], result.stderr)
+        self.assertEqual(self.lines("serves"), [])
+
+    def test_a_refused_enroll_keeps_nothing_of_the_start_enrollment(self) -> None:
+        """A refusal (403 PERSON_NOT_ENTITLED here) over the start's enrollment keeps nothing of it:
+        that enrollment may name an owner the pod no longer has. No retry; the agent takes the
+        helper with the key dir unset, as before this change."""
         subject = "system:serviceaccount:engineering:agent-session"
         self.write_token(pod_token(subject))
         keys = self.key_dir_holding("started-refused", self.ENROLLED)
         result, pid = self.session(STUB_ENROLL_REFUSED="1", AGENT_SECRETS_KEY_DIR=str(keys))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={keys}"], result.stderr)
         self.assertEqual(len(self.lines("enrolls")), 1)
-        self.assertEqual(self.lines("serves"), [])
-        self.assertEqual(len(result.stderr.splitlines()), 1)
-        self.assertTrue(result.stderr.startswith("agent-secrets-session: this pod's enroll did not complete ("), result.stderr)
-        self.assertTrue(result.stderr.rstrip().endswith(f"it keeps the enrollment its start wrote in {keys}"), result.stderr)
+        self.assertEqual(len(self.lines("serves")), 1)
+        self.assertTrue(result.stderr.startswith("agent-secrets-session: this pod does not enroll as its owner: "), result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-1], f"AGENT pid={pid} KEYDIR=unset")
 
-    def test_a_box_or_another_account_never_keeps_an_enrollment_it_did_not_try(self) -> None:
-        """The fallback is a role pod's alone: a pod whose token names another account, over a key
-        dir holding an enrollment, still takes the helper (test_a_pod_with_an_enrolled_key_dir_keeps_its_helper
-        covers no token at all)."""
+    def test_a_refused_enroll_with_no_helper_hands_on_no_key_dir(self) -> None:
+        """When the helper does not answer either, a refused role pod's agent gets no key dir: the
+        line says the session has no secrets-broker identity. A pod with no projected token keeps
+        the earlier behavior, the pod's key dir (test_a_helper_that_never_answers_leaves_the_pod_identity)."""
+        subject = "system:serviceaccount:engineering:agent-session"
+        self.write_token(pod_token(subject))
+        keys = self.key_dir_holding("refused-dead", self.ENROLLED)
+        result, pid = self.session(STUB_ENROLL_REFUSED="1", STUB_HELPER_DEAD="1", AGENT_SECRETS_KEY_DIR=str(keys))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR=unset"], result.stderr)
+        self.assertTrue(
+            result.stderr.rstrip().endswith(
+                f"agent-secrets-session: this pod's agent-secrets helper is not running: it did not answer ({self.pod_dir}/helper.log); this session has no secrets-broker identity"
+            ),
+            result.stderr,
+        )
+
+    def test_a_legacy_namespace_pod_never_keeps_an_enrollment_it_did_not_try(self) -> None:
+        """The fallback is a role pod's alone: a pod of the legacy namespace agent-sessions, over a
+        key dir holding an enrollment, still takes the helper (test_a_pod_with_an_enrolled_key_dir_keeps_its_helper
+        covers no token at all, and the box tests cover AGENTBOX_BOX)."""
         subject = "system:serviceaccount:agent-sessions:agent-session"
         self.write_token(pod_token(subject))
         keys = self.key_dir_holding("legacy", self.ENROLLED)
