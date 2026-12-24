@@ -514,6 +514,31 @@ describe("a box without the session database route, on a host that opted in to i
 		expect(box.runner.exitCode).toBeNull();
 	}, TEST_LIMIT_MS);
 
+	test("a DSN file in the box's own runtime directory gives the box no route: its restart stays on file storage", async () => {
+		// agentbox-ffcfd86bfcac (INFRA-9366, no route) held $XDG_RUNTIME_DIR/omp-session-sql/dsn,
+		// written in the box at 2026-12-22 21:25; its relaunch at 11:24:47Z on 2026-12-24 took the
+		// SQL branch, psql had no proxy to reach ("omp-session-adopt: cannot read omp_sessions"),
+		// and the box ended. Here psql fails as it does in such a box.
+		const box = await startBox(["omp"], (home) => {
+			fs.writeFileSync(path.join(home, "bin/psql"), "#!/bin/sh\necho 'psql: error: connection refused' >&2\nexit 2\n", { mode: 0o755 });
+			return throughTheLauncher(home);
+		});
+		const [omp] = ompPids(box);
+		fs.mkdirSync(path.join(box.runtime, "omp-session-sql"), { mode: 0o700 });
+		fs.writeFileSync(path.join(box.runtime, "omp-session-sql/dsn"), "postgres://box@127.0.0.1:5432/omp_sessions?sslmode=disable\n");
+		optInToSql(box.home);
+		const file = transcript(box.home);
+		report(box, omp, file);
+		box.runner.kill("SIGUSR1");
+		await until("the relaunch, an answer, or the end of the box",
+			() => ompPids(box).length === 2 || box.runner.exitCode !== null || (answers(box)[0] ?? "").startsWith("refused"));
+		if (box.runner.exitCode !== null) throw new Error(`the box ended (runner exit ${box.runner.exitCode}):\n${boxLog(box)}`);
+		expect(answers(box)).toEqual([`started session ${SID}: hanging up omp (pid ${omp}) to resume ${file}`]);
+		await until("the relaunch", () => ompPids(box).length === 2);
+		expect(words(recorded(box, `argv.${ompPids(box)[1]}`))).toEqual(["--resume", file]);
+		expect(recorded(box, `storage.${ompPids(box)[1]}`)).toBe("file");
+	}, TEST_LIMIT_MS);
+
 	test("a session with no transcript file to resume is refused before omp is hung up", async () => {
 		const box = await startBox(["omp"], throughTheLauncher);
 		const [omp] = ompPids(box);

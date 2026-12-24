@@ -1241,19 +1241,23 @@ def test_old_box_without_any_session_prints_a_marked_transcript_field(launch: Fi
     assert shlex.split(got.stderr.partition("on the host run ")[2])[-3:] == ["omp", "--resume", "<transcript>"]
 
 
-@pytest.mark.parametrize(("launcher", "storage", "file_storage"), [
-    ("runner", "", True), ("another process", "", False), ("runner", "sql", False),
+@pytest.mark.parametrize(("launcher", "storage", "stray_dsn", "file_storage"), [
+    ("runner", "", False, True), ("runner", "", True, True),
+    ("another process", "", False, False), ("runner", "sql", False, False),
 ])
 def test_box_without_route_keeps_its_runner_launch_on_file_storage(
-    launch: Fixture, tmp_path: Path, launcher: str, storage: str, file_storage: bool,
+    launch: Fixture, tmp_path: Path, launcher: str, storage: str, stray_dsn: bool, file_storage: bool,
 ) -> None:
     """A box made without the route runs its session on file storage, and its runner
     (scripts/agentbox-run.ts, here this test process) relaunches it there on a restart. The
     launcher refused that relaunch after the hang-up and ended four box sessions (2026-12-22 and
-    2026-12-24). Any other omp in the box, and a box whose session is on SQL, are still refused
-    with the host command."""
+    2026-12-24). A DSN file in the box's own runtime directory gives it no route: one written in
+    agentbox-ffcfd86bfcac sent its relaunch to SQL, which it could not reach, and ended it
+    (2026-12-24 11:24Z). Any other omp in the box, and a box whose session is on SQL, are still
+    refused with the host command."""
     run, dsn, transcript, _, rows, _ = launch
-    dsn.unlink()
+    if not stray_dsn:
+        dsn.unlink()
     (tmp_path / "home/.omp/session-sql-enabled").touch()
     got = run("--resume", str(transcript), AGENTBOX_BOX="agentbox-1234", AGENTBOX_DIRS=str(tmp_path),
               AGENTBOX_RUNNER_PID=str(os.getpid() if launcher == "runner" else 1),
@@ -1265,7 +1269,25 @@ def test_box_without_route_keeps_its_runner_launch_on_file_storage(
     else:
         assert got.returncode == 3 and "has no SQL route" in got.stderr, got.stderr
         assert not rows.with_suffix(".json.argv").exists()
-    assert not dsn.exists() and rows.read_text() == "{}"
+    assert dsn.exists() == stray_dsn and rows.read_text() == "{}"
+
+
+def test_dsn_writer_writes_no_dsn_in_a_box(launch: Fixture, tmp_path: Path) -> None:
+    """A box's DSN is the host's, bound read-only with the route; a box without the route has
+    none. A run of this script inside agentbox-ffcfd86bfcac (2026-12-22 21:25) wrote one into the
+    box's runtime directory anyway, and that file later sent the box's relaunch to SQL."""
+    _, dsn, _, _, _, _ = launch
+    dsn.unlink()
+    env = {"PATH": f"{tmp_path}/bin:/usr/bin:/bin", "HOME": str(tmp_path / "home"),
+           "XDG_RUNTIME_DIR": str(dsn.parents[1]), "DSN_ACCOUNT": "test@project.iam.gserviceaccount.com"}
+    writer = [str(DOTFILES / "scripts/omp-session-dsn")]
+    boxed = subprocess.run(writer, env=env | {"AGENTBOX_BOX": "agentbox-1234"},
+                           capture_output=True, text=True, timeout=30, check=False)
+    assert boxed.returncode == 1 and "nothing was written" in boxed.stderr, boxed.stderr
+    assert not dsn.exists()
+    host = subprocess.run(writer, env=env, capture_output=True, text=True, timeout=30, check=False)
+    assert host.returncode == 0, host.stderr
+    assert dsn.read_text() == "postgres://test%40project.iam@127.0.0.1:5432/omp_sessions?sslmode=disable\n"
 
 
 @pytest.mark.parametrize("held", [False, True])
