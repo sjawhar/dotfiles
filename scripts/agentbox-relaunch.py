@@ -394,9 +394,11 @@ def check_vacated(encoded: str) -> bool:
         while running:
             pid = running.pop()
             try:
-                if pid in known and (process(pid).start != known[pid][0]
-                                     or known[pid][1] not in (None, executable_identity(pid))):
-                    return False
+                if pid in known:
+                    launcher_start, launcher_exe = known[pid]
+                    if process(pid).start != launcher_start or (
+                            launcher_exe is not None and executable_identity(pid) != launcher_exe):
+                        return False
                 running.update(child_pids(pid))
             except FileNotFoundError:
                 continue

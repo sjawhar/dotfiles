@@ -176,8 +176,10 @@ class Harness:
                 command = f'trap "" HUP; mkfifo "$HOME/pane-fifo"; {command}'
                 then = '; read -r -t 20 _ <>"$HOME/pane-fifo"'
         elif mode == "exec-shim":
-            # A launcher that runs another program in its own place after omp exits.
-            command = shlex.join(["bash", "-c", command + "; exec sleep 3"])
+            # A launcher that runs another program in its own place after omp exits, for longer
+            # than a loaded host takes to reach the check (a program that already ended left the
+            # pane vacant, and respawning it then is right).
+            command = shlex.join(["bash", "-c", command + "; exec sleep 20"])
         _ = self.tmux("new-session", "-d", "-s", sid, "-c", str(self.home), "bash", "-c", command + then)
         eventually(lambda: "╭──" in self.tmux("capture-pane", "-p", "-t", sid))
 
@@ -502,6 +504,40 @@ def test_check_vacated_reads_a_chain_from_a_worker_started_before_executables_we
                                           "--check-vacated", f"{shell},{chain}"],
                                          capture_output=True, text=True, timeout=60, check=False)
                 assert checked.returncode == vacated, (chain, checked.stderr)
+        finally:
+            pane.kill()
+
+
+def test_check_vacated_waits_out_a_legacy_launcher_whose_executable_cannot_be_read() -> None:
+    # A pid:start entry carries no executable, so none is read: a launcher that is not dumpable
+    # (its /proc/PID/exe closed to its own user) is waited out as before #833, not refused.
+    gone = subprocess.Popen(["true"])
+    _ = gone.wait()
+    hidden = "import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); time.sleep(1.5)"
+    sleep_exe = Path(shutil.which("sleep") or "/usr/bin/sleep").resolve().stat()
+
+    def start(pid: int) -> str:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+
+    with subprocess.Popen(["bash", "-c", f"/usr/bin/python3 -c {shlex.quote(hidden)}; exec sleep 30"]) as pane:
+        try:
+            children = Path(f"/proc/{pane.pid}/task/{pane.pid}/children")
+            eventually(lambda: children.read_text().strip() != "")
+            launcher = int(children.read_text().split()[0])
+
+            def hidden_exe() -> bool:
+                try:
+                    _ = Path(f"/proc/{launcher}/exe").stat()
+                except PermissionError:
+                    return True
+                return False
+
+            eventually(hidden_exe)
+            chain = f"{gone.pid}:1,{launcher}:{start(launcher)},{pane.pid}:{start(pane.pid)}"
+            checked = subprocess.run(["/usr/bin/python3", str(DOTFILES / "scripts/agentbox-relaunch.py"),
+                                      "--check-vacated", f"{sleep_exe.st_dev}:{sleep_exe.st_ino},{chain}"],
+                                     capture_output=True, text=True, timeout=60, check=False)
+            assert checked.returncode == 0, checked.stderr
         finally:
             pane.kill()
 
