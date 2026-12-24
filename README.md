@@ -69,13 +69,13 @@ supply the rules.
 On a dev box configured for PostgreSQL, the launcher imports idle file-only
 sessions from the last 14 days. Name an older session with
 `omp --resume <id-or-prefix>` to import it on demand. If an explicitly named
-session already has a stored copy, each local transcript must be identical to
-its stored counterpart or be an exact byte prefix of it. The launcher uses
-the stored copy without importing or overwriting that session. It ignores
-`local/`, `btw-history/`, `annotation-drafts/` and `url-search/` and allows stored
-children with no local counterpart. It refuses a local transcript with no
-stored counterpart, a longer local file, different bytes or noncontiguous
-stored parts.
+session already has a stored copy, each local transcript must be an exact
+byte prefix of its stored counterpart or match a verified digest for that path.
+This lets omp use the stored copy after it rewrites or shortens a transcript
+without ignoring local-only edits. The launcher ignores `local/`, `btw-history/`,
+`annotation-drafts/` and `url-search/` and allows stored children with no local
+counterpart. It refuses missing SQL counterparts and noncontiguous stored
+parts even for unchanged local files.
 A full session ID passed as a standalone argument is checked, even if it is
 prompt text.
 If an ID or prefix matches more than one local transcript, use the exact path.
@@ -106,6 +106,34 @@ OMP_SESSION_SQL_DSN_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omp-session-sql
 
 The import never overwrites a stored row. It prepares the transcript in a
 temporary file with no directory entry before opening the database transaction.
+After verification and commit, the importer records each file's size,
+modification time, and SHA-256 digest in a private file under
+`~/.omp/session-adoptions-v1/`. At resume, it checks the local bytes against
+the set of verified digests for that path, not just their timestamps.
+A successful byte-prefix check adds the current digest to the set without
+discarding earlier verified digests. The record contains no transcript text.
+
+If SQL already rewrote local bytes that have no verified digest, stop the session
+and use `record-audited` on the host. It reads each SQL transcript's base content
+and ordered parts and requires every local entry ID and header session ID to be
+present. A rewritten entry body is allowed. The command refuses and names any ID
+found only in a local transcript.
+
+```sh
+OMP_SESSION_SQL_DSN_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omp-session-sql/dsn" \
+  ~/.dotfiles/scripts/omp-session-adopt.py record-audited '<root-transcript-path>' \
+  --audited-digests '<audit-digests.json>'
+```
+
+The JSON object must map each local transcript path (including the root),
+relative to the directory containing the root transcript, to its SHA-256
+digest. These digests guard against changes between the audit and recording;
+they do not substitute for the SQL audit. The command refuses missing or
+invalid SQL counterparts. It adds the audited digests to the same set,
+without changing SQL or the local transcripts. If the launcher cannot save
+an additional digest, it logs the reason without refusing an otherwise
+matching byte-prefix check. It waits at most five seconds for the record lock.
+
 The launcher announces the host liveness checks and gives them one shared,
 load-scaled deadline of 60 to 300 seconds. The checks and importer share a
 systemd user scope with `CPUWeight=1000`; if it cannot start after two attempts,

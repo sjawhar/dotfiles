@@ -1,5 +1,7 @@
 """Exercise launcher configuration and adoption, with Postgres at the psql boundary."""
 
+import fcntl
+import hashlib
 import json
 import os
 import runpy
@@ -138,11 +140,22 @@ elif match := re.search(r"WHERE i.session_id (LIKE|=) '([0-9a-f-]+)%?'", query):
         sid = Path(path).stem.rsplit("_", 1)[-1]
         if (sid.startswith(match[2]) if match[1] == 'LIKE' else sid == match[2]):
             print(json.dumps(path))
+elif 'SELECT json_build_array(path, start_offset, total_bytes, content)' in query:
+    contents = json.loads(os.environ["ROW_CONTENTS"])
+    for path, data in sorted(contents.items()):
+        if path in rows:
+            cut = len(data) // 2
+            total = len(data.encode())
+            print(json.dumps([path, 0, total, data[:cut]]))
+            print(json.dumps([path, len(data[:cut].encode()), total, data[cut:]]))
 elif "sha256(" in query:
     contents = json.loads(os.environ.get("ROW_CONTENTS", "{}"))
     for path, prefix, size in re.findall(r"\\('((?:[^']|'')+)', (\\d+)::bigint, (\\d+)::bigint\\)", query):
         path = path.replace("''", "'")
         if path in rows:
+            if path == os.environ.get("UNVERIFIED_PATH"):
+                print(json.dumps([path, None]))
+                continue
             data = contents[path].encode() if path in contents else Path(path).read_bytes()
             if len(data) == int(size):
                 cut = data[:int(prefix)]
@@ -169,6 +182,7 @@ else:
     importer = home / ".local/libexec/omp-session-sql/sweep"
     importer.parent.mkdir(parents=True)
     _ = importer.write_text('''import json
+import hashlib
 from pathlib import Path
 import os
 PINNED_BEGIN = "BEGIN;\\n"
@@ -184,7 +198,10 @@ def write_import_script_with_parts(stream, path, size, mtime_ms):
     if size:
         stream.write(f"{path}\\t0\\tfixture\\n")
     stream.write("\\\\.\\n")
-    return "verified-digest", size, 0, [(0, size, "verified-digest")] if size else []
+    raw = Path(path).read_bytes()
+    stored = raw.replace(bytes(1), b"\\\\u0000")
+    digest = hashlib.sha256(stored).hexdigest()
+    return digest, len(stored), raw.count(bytes(1)), [(0, len(stored), digest)] if size else []
 ''')
     env = {
         "PATH": f"{tmp_path}/bin:/usr/bin:/bin", "HOME": str(home),
@@ -194,12 +211,16 @@ def write_import_script_with_parts(stream, path, size, mtime_ms):
     }
 
     def run(*args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        timeout = float(extra.pop("FIXTURE_TIMEOUT", "10"))
         command = [str(DOTFILES / "scripts/agent-session"), "omp", *args]
         if args and args[0] == "check-tree":
             command = ["/usr/bin/python3", str(scripts / "omp-session-adopt.py"), "adopt", *args[1:]]
             extra["OMP_SESSION_SQL_DSN_FILE"] = str(dsn)
+        elif args and args[0] in {"stored", "record-audited"}:
+            command = ["/usr/bin/python3", str(scripts / "omp-session-adopt.py"), *args]
+            extra["OMP_SESSION_SQL_DSN_FILE"] = str(dsn)
         return subprocess.run(command, cwd=tmp_path, env=env | extra,
-                              capture_output=True, text=True, timeout=10)
+                              capture_output=True, text=True, timeout=timeout)
 
     return run, dsn, transcript, child, rows, importer
 
@@ -219,6 +240,7 @@ def test_import_sets_server_deadlines_before_dml_and_reports_lock_timeout(launch
     assert got.returncode == 3 and str(transcript) in got.stderr
     assert "SQL session store lock timed out" in got.stderr
     assert rows.read_text() == "{}"
+    assert not (transcript.parents[3] / "session-adoptions-v1").exists()
 
 
 def test_import_uses_a_weighted_user_scope(launch: Fixture) -> None:
@@ -804,6 +826,208 @@ def test_named_resume_requires_matching_stored_tree(launch: Fixture, selector: s
     assert rows.read_text() == original
     assert {path: path.read_bytes() for path in local} == local
     assert not rows.with_name("spool-events").exists()
+
+
+@pytest.mark.parametrize(("case", "refusal"), [
+    ("rewrite", ""),
+    ("shorter-sql", ""),
+    ("edited-local", "content differs"),
+    ("grown-local", "larger than"),
+    ("unverified-sql", "noncontiguous"),
+    ("edited-but-prefix", ""),
+    ("escaped-nul", ""),
+])
+def test_named_resume_after_adopted_sql_rewrite(launch: Fixture, case: str, refusal: str) -> None:
+    run, dsn, transcript, child, rows, _ = launch
+    _ = child.write_text(child.read_text() + '{"type":"toolResult","output":"old result"}\n')
+    if case == "escaped-nul":
+        _ = child.write_text(child.read_text().replace("old result", "old\0result"))
+    adopted = run("--resume", SID, AGENT_SESSION_PREPARE_ONLY="1")
+    assert adopted.returncode == 0, adopted.stderr
+    assert not rows.with_suffix(".json.argv").exists()
+    sql = {str(transcript): transcript.read_text(), str(child): child.read_text().replace("old result", "new result")}
+    if case in {"rewrite", "shorter-sql"}:
+        sql[str(transcript)] = sql[str(transcript)].replace('{"type":"session",', '{"type":"session","captured":true,')
+    if case in {"shorter-sql", "grown-local"}:
+        sql[str(child)] = '{"type":"session","id":"child"}\n'
+    elif case == "escaped-nul":
+        sql[str(child)] = sql[str(child)].replace("old\0result", "redacted")
+    if case == "edited-local":
+        before = child.stat()
+        _ = child.write_text(child.read_text().replace("old result", "my own log"))
+        os.utime(child, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert child.stat().st_size == before.st_size
+    elif case == "grown-local":
+        _ = child.write_text(child.read_text() + '{"type":"message","content":"local-only"}\n')
+    elif case == "edited-but-prefix":
+        _ = child.write_text('{"type":"session","id":"child"}\n')
+    before_rows = rows.read_bytes()
+    before_local = {path: path.read_bytes() for path in (transcript, child)}
+    got = run("--resume", SID, ROW_CONTENTS=json.dumps(sql),
+              ROW_LENGTHS=json.dumps({path: len(body.encode()) for path, body in sql.items()}),
+              UNVERIFIED_PATH=str(child) if case == "unverified-sql" else "")
+    if refusal:
+        assert got.returncode == 3 and refusal in got.stderr and str(child) in got.stderr, got.stderr
+        assert not rows.with_suffix(".json.argv").exists()
+    else:
+        assert got.returncode == 0 and got.stdout.splitlines() == ["sql", str(dsn), "0", "1"], got.stderr
+        assert rows.with_suffix(".json.argv").read_bytes() == b"--resume\0" + SID.encode() + b"\0"
+    assert rows.read_bytes() == before_rows
+    assert {path: path.read_bytes() for path in before_local} == before_local
+
+
+@pytest.mark.parametrize("case", ["matches-audit", "edited-after-audit", "no-sql-child", "local-only-id", "wrong-header"])
+def test_legacy_divergence_requires_matching_audit(launch: Fixture, case: str, tmp_path: Path) -> None:
+    run, _, transcript, child, rows, _ = launch
+    _ = child.write_text(child.read_text() + '{"type":"message","id":"kept","content":"old"}\n')
+    sql = {str(transcript): transcript.read_text().replace('"session",', '"session","captured":true,'),
+           str(child): child.read_text().replace('"old"', '"rewritten"')}
+    if case == "local-only-id":
+        _ = child.write_text(child.read_text() + '{"type":"message","id":"unstored","content":"local-only"}\n')
+    elif case == "wrong-header":
+        sql[str(child)] = sql[str(child)].replace('"child"', '"different-session"')
+    recorded = {str(transcript): 1, str(child): 1} if case != "no-sql-child" else {str(transcript): 1}
+    _ = rows.write_text(json.dumps(recorded))
+    audit = tmp_path / "audit.json"
+    _ = audit.write_text(json.dumps({str(p.relative_to(transcript.parent)): hashlib.sha256(p.read_bytes()).hexdigest()
+                                    for p in (transcript, child)}))
+    if case == "edited-after-audit":
+        _ = child.write_text(child.read_text().replace('"child"', '"Child"'))
+    env = {"ROW_CONTENTS": json.dumps(sql),
+           "ROW_LENGTHS": json.dumps({path: len(body.encode()) for path, body in sql.items()})}
+    before = run("--resume", SID, **env)
+    assert before.returncode == 3 and not rows.with_suffix(".json.argv").exists(), before.stderr
+    admitted = run("record-audited", str(transcript), "--audited-digests", str(audit), **env)
+    after = run("--resume", SID, **env)
+    if case == "matches-audit":
+        assert admitted.returncode == 0 and after.returncode == 0, admitted.stderr + after.stderr
+        _ = child.write_text(child.read_text() + '{"type":"message","id":"new-local-only"}\n')
+        _ = audit.write_text(json.dumps({str(p.relative_to(transcript.parent)): hashlib.sha256(p.read_bytes()).hexdigest()
+                                        for p in (transcript, child)}))
+        rejected = run("record-audited", str(transcript), "--audited-digests", str(audit), **env)
+        assert rejected.returncode == 3 and "local-only entry ID 'new-local-only'" in rejected.stderr, rejected.stderr
+        still_refused = run("--resume", SID, **env)
+        assert still_refused.returncode == 3 and "larger than" in still_refused.stderr, still_refused.stderr
+    else:
+        reason = {"edited-after-audit": "does not match the audited digest",
+                  "local-only-id": "unstored", "wrong-header": "header session ID",
+                  "no-sql-child": "missing from the stored session tree"}[case]
+        assert admitted.returncode == 3 and reason in admitted.stderr, admitted.stderr
+        assert after.returncode == 3 and not rows.with_suffix(".json.argv").exists(), after.stderr
+    assert json.loads(rows.read_text()) == recorded
+
+
+def test_stored_backfills_a_legacy_prefix_then_accepts_sql_rewrites(launch: Fixture) -> None:
+    run, _, transcript, child, rows, _ = launch
+    # Seed rows as the old importer left them: matching bytes and no adoption record.
+    _ = rows.write_text(json.dumps({str(path): 1 for path in (transcript, child)}))
+    checked = run("stored", str(transcript))
+    assert checked.returncode == 0, checked.stderr
+    assert list((transcript.parents[3] / "session-adoptions-v1").glob("*.json"))
+    sql = {str(transcript): transcript.read_text().replace('"session",', '"session","captured":true,'),
+           str(child): child.read_text()}
+    rewrote = run("stored", str(transcript), ROW_CONTENTS=json.dumps(sql),
+                  ROW_LENGTHS=json.dumps({path: len(body.encode()) for path, body in sql.items()}))
+    assert rewrote.returncode == 0, rewrote.stderr
+    # A later SQL child can be recorded, but even an edited file that now matches
+    # SQL must not displace a previously recorded copy.
+    original_child = child.read_text()
+    sql[str(child)] = original_child.replace('"child"', '"Child"')
+    _ = child.write_text(sql[str(child)])
+    other = child.with_name("other.jsonl")
+    _ = other.write_text('{"type":"session","id":"another-child"}\n')
+    sql[str(other)] = other.read_text()
+    _ = rows.write_text(json.dumps({path: 1 for path in sql}))
+    lengths = json.dumps({path: len(body.encode()) for path, body in sql.items()})
+    merged = run("stored", str(transcript), ROW_CONTENTS=json.dumps(sql), ROW_LENGTHS=lengths)
+    assert merged.returncode == 0, merged.stderr
+    _ = child.write_text(original_child)
+    sql[str(other)] = sql[str(other)].replace('"session"', '"Session"')
+    both_recorded = run("stored", str(transcript), ROW_CONTENTS=json.dumps(sql), ROW_LENGTHS=lengths)
+    assert both_recorded.returncode == 0, both_recorded.stderr
+
+
+@pytest.mark.parametrize("recover", ["prefix", "audit"])
+def test_stored_accepts_reconciled_bytes_and_keeps_the_imported_digest(
+    launch: Fixture, recover: str, tmp_path: Path,
+) -> None:
+    run, _, transcript, child, rows, _ = launch
+    original = transcript.read_text() + '{"type":"message","id":"kept","content":"original"}\n'
+    _ = transcript.write_text(original)
+    imported = run("check-tree", str(transcript))
+    assert imported.returncode == 0, imported.stderr
+    reconciled = original.replace('"original"', '"SQL first rewrite"')
+    latest = original.replace('"original"', '"SQL second rewrite"')
+
+    def store_args(body: str) -> dict[str, str]:
+        sql = {str(transcript): body, str(child): child.read_text()}
+        return {"ROW_CONTENTS": json.dumps(sql),
+                "ROW_LENGTHS": json.dumps({path: len(text.encode()) for path, text in sql.items()})}
+
+    first = run("stored", str(transcript), **store_args(reconciled))
+    assert first.returncode == 0, first.stderr
+    _ = transcript.write_text(original + '{"type":"message","id":"local-only"}\n')
+    refused = run("stored", str(transcript), **store_args(reconciled))
+    assert refused.returncode == 3, refused.stderr
+
+    _ = transcript.write_text(reconciled)
+    if recover == "prefix":
+        recovered = run("stored", str(transcript), **store_args(reconciled))
+    else:
+        audit = tmp_path / "audit.json"
+        _ = audit.write_text(json.dumps({str(p.relative_to(transcript.parent)): hashlib.sha256(p.read_bytes()).hexdigest()
+                                        for p in (transcript, child)}))
+        recovered = run("record-audited", str(transcript), "--audited-digests", str(audit), **store_args(latest))
+    assert recovered.returncode == 0, recovered.stderr
+    for content in (reconciled, original):
+        _ = transcript.write_text(content)
+        checked = run("stored", str(transcript), **store_args(latest))
+        assert checked.returncode == 0, checked.stderr
+    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child)}
+
+
+@pytest.mark.parametrize("obstacle", ["non-private", "contended"])
+def test_stored_skips_unavailable_backfill(launch: Fixture, obstacle: str) -> None:
+    run, _, transcript, child, rows, _ = launch
+    _ = rows.write_text(json.dumps({str(path): 1 for path in (transcript, child)}))
+    directory = transcript.parents[3] / "session-adoptions-v1"
+    directory.mkdir(mode=0o700)
+    if obstacle == "non-private":
+        directory.chmod(0o755)
+        reason = "not a private adoption-record directory"
+        result = run("stored", str(transcript))
+    else:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            reason = "timed out locking"
+            result = run("stored", str(transcript), FIXTURE_TIMEOUT="30")
+        finally:
+            os.close(fd)
+    assert result.returncode == 0 and "skipped adoption backfill" in result.stderr and reason in result.stderr, result.stderr
+    assert not any(directory.iterdir())
+
+
+def test_stored_names_an_ignored_adoption_record(launch: Fixture) -> None:
+    run, _, transcript, child, _, _ = launch
+    imported = run("check-tree", str(transcript))
+    assert imported.returncode == 0, imported.stderr
+    record, = (transcript.parents[3] / "session-adoptions-v1").glob("*.json")
+    record.chmod(0o644)
+    sql = {str(transcript): transcript.read_text().replace('"session"', '"Session"'),
+           str(child): child.read_text()}
+    refused = run("stored", str(transcript), ROW_CONTENTS=json.dumps(sql))
+    assert refused.returncode == 3 and str(record) in refused.stderr and "ignored" in refused.stderr, refused.stderr
+
+
+def test_import_reports_commit_when_adoption_record_cannot_be_written(launch: Fixture) -> None:
+    run, _, transcript, child, rows, _ = launch
+    directory = transcript.parents[3] / "session-adoptions-v1"
+    directory.mkdir()
+    directory.chmod(0o755)
+    imported = run("check-tree", str(transcript))
+    assert imported.returncode == 3 and f"imported {transcript} but could not save" in imported.stderr, imported.stderr
+    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child)}
 
 
 @pytest.mark.parametrize("args", [
