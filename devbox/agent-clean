@@ -377,7 +377,7 @@ from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Callable, Iterable, Iterator
 from functools import partial
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 ROOT = os.geteuid() == 0
 USER = (os.environ.get("AGENT_CLEAN_USER") or os.environ.get("SUDO_USER") or os.environ.get("USER")
@@ -1679,13 +1679,11 @@ def threads_in(namespaces: set[str], ends: float = math.inf) -> tuple[dict[str, 
             task = os.path.join(PROC, pid, "task", tid)
             try:
                 namespace = net_namespace(task)
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            except PermissionError as e:
-                if ROOT:
-                    return found, f"cannot read the network namespace of {task}: {e}"
-                continue
             except OSError as e:
+                if not ROOT and isinstance(e, PermissionError):
+                    continue
+                if e.errno in (errno.EACCES, errno.ENOENT, errno.ESRCH) and leaving_or_unread(task):
+                    continue
                 return found, f"cannot read the network namespace of {task}: {e}"
             if namespace not in namespaces:
                 continue
@@ -2384,8 +2382,6 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
             # process not read whole, scoped by that thread's own view (UnreadThread).
             if leaving(task):
                 continue
-            if tid != src_tid:
-                (shared if shares_fs(src_tid, tid) else live).append(task)  # an fs of its own, or one walked with src
             task_add = view_of(task) if view_of else add
             for name in ("cwd", "root"):
                 link = os.path.join(task, name)
@@ -2394,12 +2390,16 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
                     task_add(held, "tree", link)
             if threads:
                 threads(task)
+            if tid != src_tid:
+                (shared if shares_fs(src_tid, tid) else live).append(task)  # an fs of its own, or one walked with src
             # A thread with an fd table of its own holds files its process's table does not show.
             if tid == src_tid or shares_files(src_tid, tid):
                 continue
             read_fds(scan, task_add, os.path.join(task, "fd"), os.path.join(task, "fdinfo"), settling)
         except OSError as e:
-            if isinstance(e, (FileNotFoundError, ProcessLookupError)) and exited(task):
+            # proc_ns_readlink can return EACCES as well as ENOENT when a task disappears.
+            ns_denied = e.errno == errno.EACCES and cast(object, e.filename) in (f"{task}/ns/mnt", f"{task}/ns/net")
+            if (ns_denied or isinstance(e, (FileNotFoundError, ProcessLookupError))) and exited(task):
                 continue  # the thread exited, or began to, while it was read: it holds nothing
             raise UnreadThread(task, e) from e
     read_fds(scan, add, os.path.join(src, "fd"), os.path.join(src, "fdinfo"), settling)

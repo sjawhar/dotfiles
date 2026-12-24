@@ -2982,16 +2982,20 @@ class HostScan(unittest.TestCase):
         m = load_agent_clean()
         if not m.REAL_PROC:
             self.skipTest("needs the real /proc")
-        me = os.path.join(m.PROC, str(os.getpid()), "task", str(os.getpid()))
-        real_ns = m.net_namespace
+        pid = str(os.getpid())
+        tasks = os.path.join(m.PROC, pid, "task")
+        me = os.path.join(tasks, pid)
 
-        def ns(src: str) -> str:
-            return FAKE_NS if src == me else real_ns(src)
+        def listdir(path: Any = ".") -> list[str]:
+            self.assertIn(path, (m.PROC, tasks))
+            return [pid]
 
         def leaving(task: str) -> bool:
+            self.assertEqual(task, me)
             raise OSError(errno.EIO, "Input/output error", task)
 
-        with mock.patch.object(m, "net_namespace", ns), mock.patch.object(m, "leaving", leaving):
+        with mock.patch.object(m, "net_namespace", return_value=FAKE_NS), \
+                mock.patch.object(m, "leaving", leaving), mock.patch.object(m.os, "listdir", side_effect=listdir):
             _, why = m.threads_in({FAKE_NS})
         self.assertEqual(why, f"cannot read the state of {me}: [Errno 5] Input/output error: '{me}'")
 
@@ -10536,6 +10540,109 @@ class ParallelProcScan(unittest.TestCase):
             m.scan_host(scan, workers=workers)
         scan.finish()
         return scan
+
+    def thread_namespace_fault(self, error: int, state: str, *, namespace_pass: bool = False,
+                               kind: str = "net", root: bool = True) -> tuple[Any, str]:
+        m = self.m
+        process = self.proc / "10001"
+        worker = process / "task" / "10002"
+        (worker / "fd").mkdir(parents=True)
+        (worker / "fdinfo").mkdir()
+        (worker / "cwd").symlink_to("/")
+        (worker / "root").symlink_to("/")
+        (worker / "fd" / "3").symlink_to(self.mapped)
+        stat = worker / "stat"
+        running = "10002 (fixture) R 1 1 1 0 0 0\n"
+        _ = stat.write_text(running, encoding="utf-8")
+        self_pid = str(os.getpid())
+        self_dir = self.proc / "40004"
+        if not (self.proc / self_pid).exists():
+            (self_dir / "task" / "40004").rename(self_dir / "task" / self_pid)
+            self_dir.rename(self.proc / self_pid)
+        (self.proc / "self").symlink_to(self_pid)
+        _ = shutil.copyfile("/proc/self/mountinfo", self.proc / "self" / "mountinfo")
+        for d in self.proc.iterdir():
+            if not d.name.isdigit():
+                continue
+            for task in (d, *(d / "task").iterdir()):
+                (task / "ns").mkdir()
+                (task / "ns" / "mnt").symlink_to("mnt:[1]")
+                (task / "ns" / "pid").symlink_to("pid:[1]")
+                (task / "ns" / "net").symlink_to("net:[1]")
+        link = str(worker / "ns" / kind)
+        real_readlink = os.readlink
+
+        def readlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if str(path) == link:
+                if state == "gone":
+                    shutil.rmtree(worker)
+                elif state == "zombie":
+                    _ = stat.write_text(running.replace(" R ", " Z "), encoding="utf-8")
+                elif state == "exiting":
+                    _ = stat.write_text("10002 (fixture) R 1 1 1 0 0 4\n", encoding="utf-8")
+                raise OSError(error, os.strerror(error), link)
+            return real_readlink(path, *args, **kwargs)
+
+        scan = m.Scan()
+        with mock.patch.object(m, "REAL_PROC", True), mock.patch.object(m, "ROOT", root), \
+                mock.patch.object(m, "OWN_PIDNS", "pid:[1]"), mock.patch.object(m, "KCMP", None), \
+                mock.patch.object(m.os, "readlink", side_effect=readlink):
+            if namespace_pass:
+                return m.threads_in({"net:[1]"}), link
+            m.scan_host(scan, workers=1)
+            scan.finish()
+        return scan, link
+
+    def test_a_gone_thread_with_a_denied_namespace_link_does_not_stop_the_scan(self) -> None:
+        scan, _ = self.thread_namespace_fault(errno.EACCES, "gone")
+        self.assertEqual(scan.problems, [])
+        self.assertEqual(scan.scoped, [])
+        self.assertIsNotNone(scan.user_of(str(self.mapped)))
+
+    def test_a_gone_thread_with_a_denied_mount_namespace_link_does_not_stop_the_scan(self) -> None:
+        scan, _ = self.thread_namespace_fault(errno.EACCES, "gone", kind="mnt")
+        self.assertEqual(scan.problems, [])
+        self.assertEqual(scan.scoped, [])
+        self.assertIsNotNone(scan.user_of(str(self.mapped)))
+
+    def test_an_exiting_thread_with_a_denied_namespace_link_does_not_stop_the_scan(self) -> None:
+        for state in ("zombie", "exiting"):
+            with self.subTest(state=state):
+                fixture = ParallelProcScan()
+                fixture.setUp()
+                try:
+                    scan, _ = fixture.thread_namespace_fault(errno.EACCES, state)
+                    self.assertEqual(scan.problems, [])
+                    self.assertEqual(scan.scoped, [])
+                    self.assertIsNotNone(scan.user_of(str(fixture.mapped)))
+                finally:
+                    _ = fixture.doCleanups()
+
+    def test_a_live_thread_with_a_denied_namespace_link_still_stops_the_scan(self) -> None:
+        scan, net_link = self.thread_namespace_fault(errno.EACCES, "live")
+        self.assertEqual(len(scan.problems), 1, scan.problems)
+        self.assertIn("could not be read whole", scan.problems[0])
+        self.assertIn(net_link, scan.problems[0])
+
+    def test_a_namespace_pass_skips_a_zombie_with_a_denied_namespace_link(self) -> None:
+        (members, problem), _ = self.thread_namespace_fault(errno.EACCES, "zombie", namespace_pass=True)
+        self.assertEqual(problem, "")
+        self.assertIn((str(self.proc / "10001/task/10001"), ""), members["net:[1]"])
+
+    def test_a_namespace_pass_fails_closed_when_a_live_thread_has_no_namespace_link(self) -> None:
+        (_, problem), net_link = self.thread_namespace_fault(errno.ENOENT, "live", namespace_pass=True)
+        self.assertIn("cannot read the network namespace", problem)
+        self.assertIn(net_link, problem)
+
+    def test_a_namespace_pass_fails_closed_when_a_live_thread_denies_its_link(self) -> None:
+        (_, problem), link = self.thread_namespace_fault(errno.EACCES, "live", namespace_pass=True)
+        self.assertIn("cannot read the network namespace", problem)
+        self.assertIn(link, problem)
+
+    def test_an_unprivileged_namespace_pass_skips_a_denied_link(self) -> None:
+        (members, problem), _ = self.thread_namespace_fault(errno.EACCES, "live", namespace_pass=True, root=False)
+        self.assertEqual(problem, "")
+        self.assertNotIn((str(self.proc / "10001/task/10002"), ""), members["net:[1]"])
 
     def test_finished_scan_releases_its_process_mount_snapshot(self) -> None:
         m = self.m
