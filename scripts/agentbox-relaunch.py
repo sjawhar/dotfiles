@@ -33,6 +33,8 @@ LIMIT = 50_000_000
 SCRIPTS = Path(__file__).resolve().parent
 JOBS = re.compile(rb"Backgrounded as job (bg_\d+)|Spawned agent `[^`]+` \(job `([^`]+)`\)")
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+# Seconds check_vacated waits for a pane's launchers to unwind after its omp exits.
+VACATE_WAIT = 30.0
 
 
 @dataclass(frozen=True)
@@ -355,10 +357,13 @@ def check_vacated(encoded: str) -> bool:
     if not launchers or (PROC / str(old[0])).exists():
         return False
     pane, start = launchers[-1]
-    # Let the original shim unwind after omp exits. An unrelated child is
-    # cause to refuse, not something we wait to kill with respawn-pane.
+    # Let the original launchers (the omp shim) unwind after omp exits: the pane is vacated when
+    # its shell has no child left. The shim needs more than 2 s on a loaded host: on 2026-12-24 at
+    # 08:32Z the old 2 s limit refused the respawn of pane %112, and CLEAN 01a2a0d9 stayed down until
+    # it was resumed by hand. An unrelated child, or a shell that changed, is cause to refuse at
+    # once, not something to wait out and kill with respawn-pane.
     known = dict(launchers[:-1])
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + VACATE_WAIT
     while process(pane).start == start:
         running = child_pids(pane)
         if not running:
