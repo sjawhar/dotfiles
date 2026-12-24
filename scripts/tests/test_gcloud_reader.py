@@ -2,8 +2,10 @@
 """scripts/gcloud-reader: one Google read as an agent reader account, through the broker.
 
 gcloud-reader asks the agent-secrets client for METADATA_READ (a token of
-metadata-reader@theorem-agent-infra) or, under --as legion, LEGION_READ (a token of
-legion-reader@theorem-agent-infra), always with --ttl 1h: the broker refuses a request with no lifetime on a secret whose
+metadata-reader@theorem-agent-infra), under --as legion LEGION_READ (a token of
+legion-reader@theorem-agent-infra) or under --as root-state ROOT_STATE_READ (a token of
+root-state-reader@theorem-agent-root), always with the caller's GCLOUD_READER_REASON as --reason and
+with --ttl 1h: the broker refuses a request with no lifetime on a secret whose
 max-grant is an hour. The broker releases a google-service-account secret as a bare access token
 (cybermonklabs/legion packages/envoy/internal/broker/secrets/googleserviceaccount.go, Minted{Value:
 token.AccessToken}), which the fake client below hands over the same way. The token goes to
@@ -86,6 +88,7 @@ TOOL = r"""#!/bin/bash
   printf 'impersonate %s\n' "${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-}"
   printf 'env_metadata %s\n' "${METADATA_READ:-}"
   printf 'env_legion %s\n' "${LEGION_READ:-}"
+  printf 'env_root_state %s\n' "${ROOT_STATE_READ:-}"
   printf 'file_logging %s\n' "${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:-}"
   printf 'bigqueryrc %s\n' "${BIGQUERYRC:-}"
   printf 'bigqueryrc_mode %s\n' "$(stat -c %a "${BIGQUERYRC:-/nonexistent}" 2>/dev/null)"
@@ -219,7 +222,8 @@ class _IamCredentialsHandler(http.server.BaseHTTPRequestHandler):
 def ttl_problems(script: Path, env_extra: dict[str, str] | None = None) -> list[str]:
     """Runs script as gcloud-reader for each --as, and returns what the client's argv lacks."""
     problems = []
-    for as_args, key in (((), "METADATA_READ"), (("--as", "metadata"), "METADATA_READ"), (("--as", "legion"), "LEGION_READ")):
+    for as_args, key in (((), "METADATA_READ"), (("--as", "metadata"), "METADATA_READ"), (("--as", "legion"), "LEGION_READ"),
+                         (("--as", "root-state"), "ROOT_STATE_READ")):
         with Fixture(script) as f:
             result = f.run(*as_args, "storage", "buckets", "list", env_extra=env_extra)
             argv = f.client_argv()
@@ -333,6 +337,23 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertEqual(argv[0], "LEGION_READ")
             self.assertNotIn("METADATA_READ", argv)
 
+    def test_as_root_state_asks_for_root_state_read_with_the_reason(self) -> None:
+        """--as root-state asks for ROOT_STATE_READ alone, a token of root-state-reader@theorem-agent-root that
+        reads the objects of gs://theorem-agent-root-pulumi-state, with an hour and the caller's reason."""
+        reason = "INFRA-5373: the object list of gs://theorem-agent-root-pulumi-state"
+        with Fixture(SCRIPT) as f:
+            result = f.run("--as", "root-state", "--", "gcloud", "storage", "ls", "gs://theorem-agent-root-pulumi-state", reason=reason)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            argv = f.client_argv()
+            self.assertEqual(argv[: argv.index("--")], ["ROOT_STATE_READ", "--ttl", "1h", "--reason", reason])
+            self.assertNotIn("METADATA_READ", argv)
+            self.assertNotIn("LEGION_READ", argv)
+            log = f.tool_log()
+            self.assertRegex(log["argv"], r"/gcloud storage ls gs://theorem-agent-root-pulumi-state$")
+            self.assertEqual(log["token"], TOKEN)
+            self.assertEqual(log["env_root_state"], "", "the command still holds ROOT_STATE_READ")
+            self.assertEqual(f.curl_argv(), [], "--as root-state minted an ID token")
+
     def test_the_client_gets_broker_env_s_url_when_the_caller_has_none(self) -> None:
         """A unit may lack AGENT_SECRETS_URL, an eval kernel has it only if its omp had it, and the client refuses without one."""
         committed = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
@@ -375,11 +396,14 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertEqual(f.tool_log(), {})
 
     def test_no_reason_exits_2_before_any_call(self) -> None:
-        with Fixture(SCRIPT) as f:
-            result = f.run("storage", "buckets", "list", reason=None)
-            self.assertEqual(result.returncode, 2, result.stderr)
-            self.assertIn("GCLOUD_READER_REASON", result.stderr)
-            self.assertEqual(f.client_argv(), [])
+        for as_args in ((), ("--as", "metadata"), ("--as", "legion"), ("--as", "root-state")):
+            for reason in (None, ""):
+                with self.subTest(as_args=as_args, reason=reason), Fixture(SCRIPT) as f:
+                    result = f.run(*as_args, "storage", "buckets", "list", reason=reason)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("gcloud-reader: set GCLOUD_READER_REASON", result.stderr, "refused for another reason than the missing reason")
+                    self.assertEqual(f.client_argv(), [])
+                    self.assertEqual(f.tool_log(), {})
 
     def test_help_and_no_command_ask_nothing(self) -> None:
         with Fixture(SCRIPT) as f:
@@ -387,6 +411,7 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertEqual(help_.returncode, 0)
             self.assertIn("--id-token", help_.stdout)
             self.assertIn("--aws-role", help_.stdout)
+            self.assertIn("root-state", help_.stdout)
             self.assertEqual(f.run().returncode, 2)
             self.assertEqual(f.run("--as", "legion").returncode, 2)
             self.assertEqual(f.run("--as", "legion", "--id-token", AZURE_AUDIENCE).returncode, 2)
@@ -647,6 +672,8 @@ class GcloudReaderTest(unittest.TestCase):
             "--id-token under the default --as": ("--id-token", AZURE_AUDIENCE, *command),
             "--as metadata --id-token": ("--as", "metadata", "--id-token", AZURE_AUDIENCE, *command),
             "--as metadata --aws-role": ("--as", "metadata", "--aws-role", AWS_ROLE, *command),
+            "--as root-state --id-token": ("--as", "root-state", "--id-token", AZURE_AUDIENCE, *command),
+            "--as root-state --aws-role": ("--as", "root-state", "--aws-role", AWS_ROLE, *command),
             "--id-token before --as metadata": ("--id-token", AZURE_AUDIENCE, "--as", "metadata", *command),
             "both": ("--as", "legion", "--id-token", AZURE_AUDIENCE, "--aws-role", AWS_ROLE, *command),
             "both, the other way round": ("--as", "legion", "--aws-role", AWS_ROLE, "--id-token", AZURE_AUDIENCE, *command),
