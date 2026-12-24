@@ -33,7 +33,7 @@
 // Codex's on OpenAI models) in place of omp's base sections. Its code and the vendors' texts are
 // installed from internal theorem-labs/agent-infra into <agent dir>/vendor-base/vendor-base.ts and
 // never enter this public repository; with no installed file the transform does not apply.
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
@@ -69,6 +69,8 @@ type Ctx = {
 };
 
 type VendorBase = {
+	/** Absent before version 2 of the vendor code. */
+	VERSION?: string;
 	vendorBase(blocks: readonly string[], model: LiveModel | undefined, opts: { subagent: boolean }): string[] | undefined;
 	vendorBasePayload(payload: unknown, model: LiveModel | undefined, opts: { subagent: boolean }): unknown;
 };
@@ -83,23 +85,35 @@ async function agentDir(): Promise<string> {
 	}
 }
 
+// The file is checked at every use and imported again when it changed (a new install renames a new
+// directory over the old), so running sessions take an install at their next run or request.
 function vendorBaseTransform(): NamedTransform {
-	let loaded: Promise<VendorBase | undefined> | undefined;
-	// A missing file is looked for again at the next run, so an install reaches running sessions.
-	const load = () => (loaded ??= (async () => {
+	let loaded: { key: string; module: Promise<VendorBase> } | undefined;
+	const load = async (): Promise<VendorBase | undefined> => {
 		const path = join(await agentDir(), "vendor-base", "vendor-base.ts");
-		if (!existsSync(path)) return undefined;
-		return (await import(path)) as VendorBase;
-	})().then(module => {
-		if (!module) loaded = undefined;
-		return module;
-	}, error => {
-		loaded = undefined;
-		throw error;
-	}));
+		const info = statSync(path, { throwIfNoEntry: false });
+		if (!info) {
+			loaded = undefined;
+			return undefined;
+		}
+		const key = `${info.dev}-${info.ino}-${info.size}-${info.mtimeMs}`;
+		if (loaded?.key !== key) {
+			// The query names a new module for a changed file; Bun would return the cached one otherwise.
+			const module = import(`${path}?v=${key}`) as Promise<VendorBase>;
+			loaded = { key, module };
+			module.catch(() => {
+				if (loaded?.module === module) loaded = undefined;
+			});
+		}
+		return loaded.module;
+	};
 	return {
 		blocks: async (blocks, model, run) => (await load())?.vendorBase(blocks, model, { subagent: run.subagent }),
 		payload: async (payload, model, run) => (await load())?.vendorBasePayload(payload, model, { subagent: run.subagent }),
+		version: async () => {
+			const module = await load();
+			return module && (module.VERSION ?? "v1");
+		},
 	};
 }
 
