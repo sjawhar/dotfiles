@@ -1,6 +1,7 @@
-"""Checks of the Legion parts that brief-parts.sh fetches and keeps in a worker brief."""
+"""Checks of the brief that brief-parts.sh builds from Legion's role parts and the skill's mechanics."""
 
 import os
+import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -13,7 +14,7 @@ COMMENT = " <!-- review_on_github: comment -->"
 LEGION_COMMIT = "a" * 40
 LEGION_REPO = "cybermonklabs/legion"
 ROLES_PATH = "packages/daemon/internal/prompts/roles"
-REMOTE_MECHANICS = "## How you run\n\n- Text from Legion's mechanics fragment.\n"
+MECHANICS = SCRIPT.parent.parent / "assets" / "interactive.md"
 ServeLegion = Callable[..., subprocess.CompletedProcess[str]]
 
 
@@ -69,10 +70,6 @@ def test_a_stray_comment_in_a_common_part_stops(tmp_path: Path) -> None:
     assert "role prompt unavailable" in done.stderr
 
 
-def test_no_local_worker_mechanics_copy() -> None:
-    assert not os.path.lexists(SCRIPT.parent.parent / "references" / "worker-mechanics.md")
-
-
 @pytest.fixture
 def legion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ServeLegion:
     # Unknown URLs return 404, including a wrong commit.
@@ -98,9 +95,7 @@ fi
     curl.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
-    def serve(
-        layout: str, mechanics: str | None, prompts_mechanics: str | None = None
-    ) -> subprocess.CompletedProcess[str]:
+    def serve(layout: str, script: Path = SCRIPT) -> subprocess.CompletedProcess[str]:
         raw = tmp_path / f"raw.githubusercontent.com/{LEGION_REPO}/{LEGION_COMMIT}/{ROLES_PATH}"
         role_dir = raw if layout in {"whole", "unavailable"} else raw / "core"
         role_dir.mkdir(parents=True)
@@ -123,47 +118,41 @@ fi
 exec "$(command -p -v cat)" "$@"
 """)
             cat.chmod(0o755)
-        if mechanics is not None:
-            (raw / "mechanics").mkdir()
-            _ = (raw / "mechanics" / "interactive.md").write_text(mechanics)
-        if prompts_mechanics is not None:
-            _ = (raw.parent / "interactive.md").write_text(prompts_mechanics)
         return subprocess.run(
-            ["bash", str(SCRIPT), "implement", LEGION_COMMIT], capture_output=True, text=True
+            ["bash", str(script), "implement", LEGION_COMMIT], capture_output=True, text=True
         )
 
     return serve
 
 
+def skill_copy(tmp_path: Path, mechanics: str | None) -> Path:
+    """Copies the script into a skill with mechanics in assets/interactive.md, or no assets for None."""
+    scripts = tmp_path / "skill" / "scripts"
+    scripts.mkdir(parents=True)
+    script = scripts / SCRIPT.name
+    _ = shutil.copy2(SCRIPT, script)
+    if mechanics is not None:
+        (tmp_path / "skill" / "assets").mkdir()
+        _ = (tmp_path / "skill" / "assets" / "interactive.md").write_text(mechanics)
+    return script
+
+
 @pytest.mark.parametrize("layout", ["core", "whole"])
-def test_appends_legion_mechanics_at_the_role_commit(legion: ServeLegion, layout: str) -> None:
-    done = legion(layout, REMOTE_MECHANICS)
+def test_appends_the_skill_mechanics(legion: ServeLegion, layout: str) -> None:
+    done = legion(layout)
     assert done.returncode == 0, done.stderr
-    assert done.stdout == f"# Common\n\n# Implementer\n\n{REMOTE_MECHANICS}"
-
-
-def test_reads_the_mechanics_moved_out_of_roles_first(legion: ServeLegion) -> None:
-    moved = "## How you run\n\n- Text from Legion's moved mechanics file.\n"
-    done = legion("core", REMOTE_MECHANICS, moved)
-    assert done.returncode == 0, done.stderr
-    assert done.stdout == f"# Common\n\n# Implementer\n\n{moved}"
-
-
-def test_reads_the_moved_mechanics_alone(legion: ServeLegion) -> None:
-    done = legion("whole", None, REMOTE_MECHANICS)
-    assert done.returncode == 0, done.stderr
-    assert done.stdout == f"# Common\n\n# Implementer\n\n{REMOTE_MECHANICS}"
+    assert done.stdout == f"# Common\n\n# Implementer\n\n{MECHANICS.read_text()}"
 
 
 def test_core_fetch_error_does_not_fall_back_to_whole_layout(legion: ServeLegion) -> None:
-    done = legion("unavailable", REMOTE_MECHANICS)
+    done = legion("unavailable")
     assert done.returncode == 1
     assert done.stdout == ""
     assert "core/common.md (HTTP 503)" in done.stderr
 
 
 def test_core_body_read_error_prints_no_brief(legion: ServeLegion) -> None:
-    done = legion("partial", REMOTE_MECHANICS)
+    done = legion("partial")
     assert done.returncode == 1
     assert done.stdout == ""
     assert "core/common.md (could not read response body)" in done.stderr
@@ -171,7 +160,7 @@ def test_core_body_read_error_prints_no_brief(legion: ServeLegion) -> None:
 
 @pytest.mark.parametrize(("layout", "path"), [("blank-common", "common.md"), ("blank-role", "implementer.md")])
 def test_blank_core_part_prints_no_brief(legion: ServeLegion, layout: str, path: str) -> None:
-    done = legion(layout, REMOTE_MECHANICS)
+    done = legion(layout)
     assert done.returncode == 1
     assert done.stdout == ""
     assert f"core/{path} (HTTP 200, blank body)" in done.stderr
@@ -180,17 +169,18 @@ def test_blank_core_part_prints_no_brief(legion: ServeLegion, layout: str, path:
 @pytest.mark.parametrize(
     ("mechanics", "why"),
     [
-        (None, "HTTP 404"),
-        ("", "empty body"),
-        ("\n\t \n", "blank body"),
+        (None, "is missing or unreadable"),
+        ("", "no text for approve"),
+        ("\n\t \n", "no text for approve"),
         (f"- for comment-only projects{COMMENT}\n", "no text for approve"),
     ],
 )
-def test_unavailable_legion_mechanics_prints_no_brief(
-    legion: ServeLegion, mechanics: str | None, why: str
+def test_unusable_skill_mechanics_prints_no_brief(
+    legion: ServeLegion, tmp_path: Path, mechanics: str | None, why: str
 ) -> None:
-    done = legion("core", mechanics)
+    done = legion("core", skill_copy(tmp_path, mechanics))
     assert done.returncode == 1
     assert done.stdout == ""
-    assert "mechanics/interactive.md" in done.stderr
+    assert "role prompt unavailable" in done.stderr
+    assert "assets/interactive.md" in done.stderr
     assert why in done.stderr
