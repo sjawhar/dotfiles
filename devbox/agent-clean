@@ -20,7 +20,7 @@ is read through a live thread, the next one when that one starts exiting during 
 process every thread of which is exiting is skipped; an argument or environment value is held
 whole, and in its pieces split at `=`, `:` and `,`; a piece of PATH_MAX bytes or more, which the
 kernel refuses whole by its length alone, is only walked part by part, as `mkdir -p` or `rm -r`
-follows it),
+follows it; a named descriptor such as /dev/fd/3#asset is read as an open file),
 the path of every live unix socket (a socket shows in a process's fds only as socket:[inode]; the
 table of every network namespace any thread is in is read through a thread seen in it, one that is
 in it before and after the read; a thread gone by then, or whose id a later thread has, holds
@@ -38,8 +38,8 @@ than this one's (a container's, a chrooted sandbox such as Chrome's) is read as 
 name of it that cannot be placed on the host is no reason the read is incomplete: a name the kernel
 gives outside its root has its object held by the device and inode a stat through its link gives (a
 later range of a mapped file, which has no link of its own, adds nothing: its first range's link
-holds the file), and a path in its arguments or environment that its walk cannot place (a procfs
-`self` of its own pid namespace, as /dev/stderr leads to) names nothing. A process in another mount
+holds the file), and a path in its arguments or environment that its walk cannot place names
+nothing there. A process in another mount
 namespace names its paths as that namespace sees them, so each is held both as named and as the
 host path its view's mountinfo gives it (the mount at or above it, to the same device's directory
 wherever the host mounts it); a view is a mount namespace and a root, and each thread is read
@@ -863,6 +863,8 @@ def box_uid() -> int | None:
 # --- what the processes hold --------------------------------------------------------------------
 
 PATH_IN_TEXT = re.compile(r"/[^\s:;'\"=,|&<>()]+")
+NAMED_FD = re.compile(r"(?:/dev/fd|/proc/(?:self|thread-self)/fd)/(0|[1-9][0-9]{0,9})")
+STD_FDS = {"/dev/stdin": "0", "/dev/stdout": "1", "/dev/stderr": "2"}
 # The kernel refuses a pathname of PATH_MAX bytes or more (its NUL counted) before any lookup, with
 # ENAMETOOLONG: such a text names nothing to a lookup of it whole, whatever is on disk (nameable).
 PATH_MAX = 4096
@@ -894,6 +896,16 @@ def text_paths(text: str, env: bool = False) -> list[str]:
     """The absolute paths one argument, or (ENV) one environment entry's value, may name (pieces)."""
     value = text.split("=", 1)[1] if env and "=" in text else text
     return [p for p in pieces(value) if p.startswith("/")]
+
+
+def named_fd(path: str) -> str | None:
+    """The descriptor PATH names, or None for an ordinary path. Ignore a trailing #asset suffix."""
+    if not path.startswith(("/dev/", "/proc/")):
+        return None
+    base = path.split("#", 1)[0]
+    if match := NAMED_FD.fullmatch(base):
+        return match[1]
+    return STD_FDS.get(base)
 
 
 def stat_fields(pid_dir: str) -> list[str] | None:
@@ -2116,7 +2128,8 @@ def stat_fd(scan: Scan, link: str, info: str) -> os.stat_result | None:
         raise
 
 
-def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling: bool) -> tuple[int, int] | None:
+def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling: bool, *,
+            named: bool = False) -> tuple[int, int] | None:
     """Give ADD the file open at the fd LINK, with its fdinfo INFO (link_name), and the device and
     inode of the object the fd was open on when it was looked at (a stat through LINK, taken before
     its name is read), or None when it holds nothing at this look. An fd gone when it is looked at
@@ -2125,7 +2138,8 @@ def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling
     is held by its inode; while its table, listed again, still has its number, it is looked at again,
     as what it is now, up to FD_LOOKS times, and past that the process did not settle (Scan.restless);
     one its table no longer has is skipped (fd_gone), and the check after the read (read_fds) reads
-    whatever moved. This process's own fds are never read again for that (own_fd)."""
+    whatever moved. This process's own fds are never read again for that (own_fd). A NAMED number,
+    unlike a listed fd, may already have been absent when the table was listed: skip it if absent."""
     last = f"{link} vanished while its thread lives"
     for _ in range(FD_LOOKS):
         try:
@@ -2138,10 +2152,10 @@ def read_fd(scan: Scan, add: Callable[..., None], link: str, info: str, settling
         except FileNotFoundError as e:
             if own_fd(link):
                 return None
+            if (named or settling) and fd_gone(scan, link, link, e):
+                return None
             if not settling:
                 raise Changed(f"{link} was gone at its look") from e
-            if fd_gone(scan, link, link, e):
-                return None
             continue
         ident = (st.st_dev, st.st_ino) if st is not None else None
         if name is None:
@@ -2403,14 +2417,32 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
                 continue  # the thread exited, or began to, while it was read: it holds nothing
             raise UnreadThread(task, e) from e
     read_fds(scan, add, os.path.join(src, "fd"), os.path.join(src, "fdinfo"), settling)
-    add_cmdline(scan, src, add)
-    named = set(walked_args(src))
+    named_fds: set[str] = set()
+
+    def ordinary_path(path: str) -> bool:
+        number = named_fd(path)
+        if number is None:
+            return True
+        named_fds.add(number)
+        return False
+
+    def add_arg(path: str, kind: str) -> None:
+        if ordinary_path(path):
+            add(path, kind)
+
+    add_cmdline(scan, src, add_arg)
+    named = {path for path in walked_args(src) if ordinary_path(path)}
     with open(os.path.join(src, "environ"), "rb") as f:
         for word in f.read().split(b"\0"):
             for path in text_paths(word.decode(errors="surrogateescape"), env=True):
-                if nameable(path):  # a longer one is only walked
-                    add(path, "named")
-                named.add(path)  # an absolute one, walked from each thread's root as an argument is
+                if ordinary_path(path):
+                    if nameable(path):  # a longer one is only walked
+                        add(path, "named")
+                    named.add(path)  # an absolute one, walked from each thread's root as an argument is
+    for number in sorted(named_fds):
+        if scan.late():
+            return
+        _ = read_fd(scan, add, os.path.join(src, "fd", number), os.path.join(src, "fdinfo", number), settling, named=True)
     walked: list[str] = []
     while live:  # each argument and absolute environment path, as each live thread's kernel resolves it
         for thread in live:
@@ -3060,8 +3092,8 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         try:
             st = stat_in_root(root_link, text)
         except OSError as e:
-            # EXDEV: a magic link on the way (/dev/stderr to /proc/self/fd/2, the host's procfs in another
-            # mount namespace), which openat2 will not follow in a root; the host text is held already.
+            # EXDEV: a magic link on the way that openat2 will not follow in a root. The host text
+            # is held already.
             if (names_nothing(e, text) or e.errno in (errno.ENOSYS, errno.EXDEV)
                     or (not ROOT and isinstance(e, PermissionError))):
                 return
