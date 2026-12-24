@@ -228,13 +228,13 @@ class AgentSessionBrokerRoute(RouteFixture):
 
 
 class BoxEnrolledAsItsSession(RouteFixture):
-    """A box enrolled under its omp session's id presents no broker credential.
+    """A box enrolled under its omp session's id keeps the machine route and its broker token.
 
     The broker holds the session's name for the person whose machine login enrolled the box, and
-    refuses the machine identity's trade under it ("The session name '<id>' belongs to another
-    identity"), so NATS_AUTH=broker left the session out of Envoy: 01a24c64 and 01a27705 on
-    2026-12-18, after their boxes restarted in place. agentbox writes the session's id to the key
-    dir's enrollment-session when it enrolls the box under that id.
+    admits the machine identity's trade under it when the trade proves the key that enrollment
+    holds, the key in AGENT_SECRETS_KEY_DIR, which the launcher enrolled (cybermonklabs/legion,
+    oauthstore ExchangeClaim.Key; the plugin's client proves that key). A box enrolled before this
+    change still has the enrollment-session file agentbox wrote into its key dir, which nothing reads now.
     """
 
     keydir: Path
@@ -259,41 +259,24 @@ class BoxEnrolledAsItsSession(RouteFixture):
             **env,
         )
 
-    def test_a_box_enrolled_as_its_session_trades_nothing_and_presents_no_token(self) -> None:
+    def test_a_box_enrolled_as_its_session_trades_the_machine_and_presents_its_token(self) -> None:
         given = self.box(f"{SID}\n")
-        self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "<unset>")
-        self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "<unset>")
-        self.assertEqual(given["NATS_AUTH"], "none")
-
-    def test_a_route_the_box_was_started_with_is_dropped_too(self) -> None:
-        """A box started after its launcher passed the route (session_env, box_broker_route)."""
-        given = self.box(SID, AGENT_SECRETS_MACHINE_IDENTITY="metadata", NATS_AUTH="broker")
-        self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "<unset>")
-        self.assertEqual(given["NATS_AUTH"], "none")
-
-    def test_a_box_enrolled_under_its_own_name_keeps_the_route(self) -> None:
-        """The control: a box whose session was not known when it enrolled (a fresh `-- omp`
-        box, as 01a28232's) holds no name for the person, and its trade is accepted."""
-        given = self.box(None)
         self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "metadata")
         self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "agent-secrets-vm")
         self.assertEqual(given["NATS_AUTH"], "broker")
 
-    def test_a_box_enrolled_as_another_session_keeps_the_route(self) -> None:
-        given = self.box("01a27705-325e-7510-9ec9-632176d63b37\n")
+    def test_a_route_the_box_was_started_with_is_kept(self) -> None:
+        """A box started after its launcher passed the route (session_env, box_broker_route)."""
+        given = self.box(SID, AGENT_SECRETS_MACHINE_IDENTITY="metadata", NATS_AUTH="broker")
         self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "metadata")
         self.assertEqual(given["NATS_AUTH"], "broker")
 
-    def test_a_link_at_the_marker_is_not_followed(self) -> None:
-        target = self.root / "elsewhere"
-        _ = target.write_text(f"{SID}\n", encoding="utf-8")
-        (self.keydir / "enrollment-session").symlink_to(target)
-        self.assertEqual(self.box(None)["NATS_AUTH"], "broker")
-
-    def test_a_host_session_keeps_the_route_whatever_its_key_dir_holds(self) -> None:
-        _ = (self.keydir / "enrollment-session").write_text(f"{SID}\n", encoding="utf-8")
-        given = self.launch(AGENT_SECRETS_KEY_DIR=str(self.keydir), DISPATCH_SESSION_ID=SID)
+    def test_a_box_enrolled_under_its_own_name_keeps_the_route(self) -> None:
+        """A box whose session was not known when it enrolled (a fresh `-- omp` box) holds no
+        name for the person, and its trade is accepted."""
+        given = self.box(None)
         self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "metadata")
+        self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "agent-secrets-vm")
         self.assertEqual(given["NATS_AUTH"], "broker")
 
 

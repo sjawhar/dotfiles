@@ -12,6 +12,7 @@ the private importer.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -316,6 +317,88 @@ COMMIT;
     assert result.returncode == status, result.stderr
     if reason:
         assert reason in result.stderr and str(transcript) in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("local_only", [False, True], ids=["rewrite", "local-only"])
+def test_record_audited_reads_sql_base_and_parts(runtime: Runtime, tmp_path: Path, local_only: bool) -> None:
+    _, work, env, dsn, transcript, sid, _ = runtime
+    before = transcript.read_text()
+    header, entry = before.splitlines(keepends=True)
+    rewritten = entry.replace("legacy user turn", "pruned user turn é")
+    assert rewritten != entry
+    base = header + rewritten[:9]
+    rest = rewritten[9:]
+    if local_only:
+        _ = transcript.write_text(before + '{"type":"message","id":"missing1"}\n')
+    _ = subprocess.run(
+        ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", f"path={transcript}",
+         "-v", f"base={base}", "-v", f"rest={rest}", "-d", dsn.read_text().strip(), "-f", "-"],
+        input="""BEGIN;
+INSERT INTO public.omp_session_files (path, content, mtime_ms, byte_len)
+VALUES (:'path', :'base', 0, octet_length(:'base'::text) + octet_length(:'rest'::text));
+INSERT INTO public.omp_session_files_parts (path, start_offset, content)
+VALUES (:'path', octet_length(:'base'::text), :'rest');
+COMMIT;
+""", text=True, timeout=15, check=True,
+    )
+    audit = tmp_path / "audit.json"
+    _ = audit.write_text(json.dumps({transcript.name: hashlib.sha256(transcript.read_bytes()).hexdigest()}))
+    adopter = ["/usr/bin/python3", str(DOTFILES / "scripts/omp-session-adopt.py")]
+    adopt_env = env | {"OMP_SESSION_SQL_DSN_FILE": str(dsn)}
+    checked = subprocess.run(adopter + ["stored", str(transcript)], cwd=work, env=adopt_env,
+                             capture_output=True, text=True, timeout=30, check=False)
+    assert checked.returncode == 3, checked.stderr
+    admitted = subprocess.run(adopter + ["record-audited", str(transcript), "--audited-digests", str(audit)],
+                              cwd=work, env=adopt_env, capture_output=True, text=True, timeout=30, check=False)
+    reopened = subprocess.run(adopter + ["stored", str(transcript)], cwd=work, env=adopt_env,
+                               capture_output=True, text=True, timeout=30, check=False)
+    if local_only:
+        assert admitted.returncode == reopened.returncode == 3 and "missing1" in admitted.stderr, admitted
+    else:
+        assert admitted.returncode == reopened.returncode == 0, admitted.stderr + reopened.stderr
+    assert sid in transcript.read_text()
+
+
+def test_stored_keeps_imported_and_reconciled_digests_across_rewrites(runtime: Runtime) -> None:
+    _, work, env, dsn, transcript, _, turn = runtime
+    original = transcript.read_text()
+    reconciled = original.replace(turn, "first stored rewrite é")
+    latest = original.replace(turn, "second stored rewrite ß")
+    assert len({original, reconciled, latest}) == 3
+    adopter = ["/usr/bin/python3", str(DOTFILES / "scripts/omp-session-adopt.py"), "stored", str(transcript)]
+    adopt_env = env | {"OMP_SESSION_SQL_DSN_FILE": str(dsn)}
+
+    def store(body: str) -> None:
+        _ = subprocess.run(
+            ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", f"path={transcript}", "-v", f"body={body}",
+             "-d", dsn.read_text().strip(), "-f", "-"],
+            input="""INSERT INTO public.omp_session_files (path, content, mtime_ms, byte_len)
+VALUES (:'path', :'body', 0, octet_length(:'body'::text))
+ON CONFLICT (path) DO UPDATE SET content = excluded.content, byte_len = excluded.byte_len;
+""", text=True, timeout=15, check=True,
+        )
+
+    def check() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(adopter, cwd=work, env=adopt_env, capture_output=True, text=True, timeout=30, check=False)
+
+    # Seed the state of an exact import without requiring the private importer in CI.
+    store(original)
+    first = check()
+    assert first.returncode == 0, first.stderr
+    store(reconciled)
+    rewritten = check()
+    assert rewritten.returncode == 0, rewritten.stderr
+    _ = transcript.write_text(original + '{"type":"message","id":"local-only"}\n')
+    refused = check()
+    assert refused.returncode == 3, refused.stderr
+    _ = transcript.write_text(reconciled)
+    recovered = check()
+    assert recovered.returncode == 0, recovered.stderr
+    store(latest)
+    for content in (reconciled, original):
+        _ = transcript.write_text(content)
+        checked = check()
+        assert checked.returncode == 0, checked.stderr
 
 
 @requires_importer

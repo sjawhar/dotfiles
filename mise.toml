@@ -638,11 +638,11 @@ platforms.linux-x64 = { asset_pattern = "secrets-x86_64-unknown-linux-gnu.tar.gz
 # shims/gh-app-token reads the last agent-secrets stderr line, and agentbox
 # treats ENROLL_FAILED, DRAINING and UNENROLL_FAILED as known outcomes.
 # Roll back to legion-envoy-v40.52.0 with its four checksums. That client cannot write a slack-login seed.
-version = "legion-envoy-v43.0.0"
-platforms.linux-x64   = { asset_pattern = "agent-secrets-amd64.tar.gz", checksum = "sha256:94b617e174a6da80015385516cd606f43fae09186311c47d9522c9605d8a7574" }
-platforms.linux-arm64 = { asset_pattern = "agent-secrets-arm64.tar.gz", checksum = "sha256:43ebbe5dde0509b310b15b9b3c5ba8a1e1995cbca2d27a91101a7da1b1b1e581" }
-platforms.macos-x64   = { asset_pattern = "agent-secrets-darwin-amd64.tar.gz", checksum = "sha256:ac69cf166eca69e1683c05b6b868d5f045e1ce52edef21adfd6391af4bf9a5a5" }
-platforms.macos-arm64 = { asset_pattern = "agent-secrets-darwin-arm64.tar.gz", checksum = "sha256:92a3b5ac9f21b1a1ce04a3fc67fb8e385d3abc858eb4706a77ecd27c3e784da8" }
+version = "legion-envoy-v44.1.0"
+platforms.linux-x64   = { asset_pattern = "agent-secrets-amd64.tar.gz", checksum = "sha256:57db8c3cd47dae9576558faa8e94eb61e245a99cac191d406de6372afba68101" }
+platforms.linux-arm64 = { asset_pattern = "agent-secrets-arm64.tar.gz", checksum = "sha256:a90d2120d65042ab0552e597d1d0bbd3cf84425fb8c332caad933ac9f7de5d22" }
+platforms.macos-x64   = { asset_pattern = "agent-secrets-darwin-amd64.tar.gz", checksum = "sha256:577c4448e749f40b07cf9706ef087e4da0aa1d03673ae13da290ca45f86c27b7" }
+platforms.macos-arm64 = { asset_pattern = "agent-secrets-darwin-arm64.tar.gz", checksum = "sha256:ad6fa633e780079e1ca82804a9b7d9ff2569b4435dad2d9eb4199a3ff8ab2607" }
 
 # Gmail triage CLI + TUI (agents use --json; humans get the bubbletea TUI).
 [tools."github:sjawhar/mailbox"]

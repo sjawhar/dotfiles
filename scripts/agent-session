@@ -417,34 +417,6 @@ else
 fi
 unset route_reader
 
-# A box enrolled as this session cannot trade the machine's identity under the session's name.
-# agentbox enrolls a box whose omp session it knows with that session's id (enroll_key, `enroll
-# --session-id`), and the broker then holds the name for the person whose machine login enrolled
-# the box ("a person's own box": namePrincipal in packages/envoy/internal/cipher/enroll/enroll.go,
-# cybermonklabs/legion). The route above trades the VM's own Google identity, a principal of the
-# machine, so the broker refuses every such trade under that name invalid_grant ("The session
-# name '<id>' belongs to another identity"); with NATS_AUTH=broker the session then opens no relay
-# subject and is gone from Envoy. Sessions 01a24c64 and 01a27705 dropped out that way on
-# 2026-12-18, when their boxes' in-place restarts first gave their omp this route (the machine's
-# agent-session/env added it on 2026-12-17). A box has no credential of the person, so such a
-# session presents no broker credential, as every box session did before the route reached boxes.
-# agentbox writes the session's id to the key dir's enrollment-session when it enrolls the box
-# under that id (enroll_attempts). A box can write that file itself, and doing so only takes its
-# own session's credential away.
-if [[ -n "${AGENTBOX_BOX:-}" && -n "${AGENT_SECRETS_KEY_DIR:-}" && -n "${DISPATCH_SESSION_ID:-}" ]]; then
-    enrolled_session_file="$AGENT_SECRETS_KEY_DIR/enrollment-session"
-    enrolled_session=""
-    if [[ -f "$enrolled_session_file" && ! -L "$enrolled_session_file" ]]; then
-        IFS= read -r enrolled_session <"$enrolled_session_file" 2>/dev/null || true
-    fi
-    if [[ -n "$enrolled_session" && "$enrolled_session" == "$DISPATCH_SESSION_ID" ]]; then
-        unset AGENT_SECRETS_MACHINE_IDENTITY AGENT_SECRETS_MACHINE_AUDIENCE \
-            AGENT_SECRETS_MACHINE_TOKEN_FILE AGENT_SECRETS_POOL_AUDIENCE AGENT_SECRETS_POOL_ACCOUNT
-        export NATS_AUTH=none
-    fi
-    unset enrolled_session_file enrolled_session
-fi
-
 # Scratch and language caches on the big disk, where this machine has one (dispatch://INFRA-613).
 # A caller's non-default value wins, and a machine without the directory keeps the home defaults (a
 # laptop). An agent box sets its own cache variables (session_env in scripts/agentbox), which win. It

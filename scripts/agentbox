@@ -1078,12 +1078,18 @@ copy_keyfile() {
 # the box's `agentbox doctor --here` reports, and in ENROLL_ERROR, which the host's `agentbox
 # doctor` reports without reading the box-writable file. Then key.pem and the enrollment.pending
 # marker are removed, so the box has no broker identity of its own, as when the
-# host could not enroll it.
+# host could not enroll it. The marker goes only once enrollment.error is written: a box's broker
+# client that saw the marker then finds one of the two and refuses to trade, where an empty key
+# dir would read as one no launcher touched, and it would trade with a key of its own
+# (cybermonklabs/legion#12502). A stale marker refuses the same way.
 enroll_failed() {
     local keydir; keydir="$(box_keydir "$1")"
     ENROLL_ERROR="$2"
-    put_keyfile "$1" enrollment.error "$2"$'\n'
-    rm -f "$keydir/key.pem" "$keydir/enrollment.pending"
+    if put_keyfile "$1" enrollment.error "$2"$'\n'; then
+        rm -f "$keydir/key.pem" "$keydir/enrollment.pending"
+    else
+        rm -f "$keydir/key.pem"
+    fi
     return 1
 }
 
@@ -1224,7 +1230,7 @@ enroll_attempts() {
         if eid="$(AGENT_SECRETS_URL="$AGENT_SECRETS_URL" AGENT_SECRETS_KEY_DIR="$keydir" \
             agent-secrets "${args[@]}" 2>"$errfile")"; then
             if [[ -z "$eid" || -L "$keydir/enrollment" || ! -s "$keydir/enrollment" ]]; then
-                ENROLL_ERROR="agent-secrets enroll gave no enrollment id, or left no plain, non-empty enrollment file in $keydir (it printed '$eid')"
+                ENROLL_ERROR="agent-secrets enroll gave no enrollment id, or left no plain, non-empty enrollment file in the box's key dir (it printed '$eid')"
                 enroll_open_add
                 return 1
             fi
@@ -1242,18 +1248,6 @@ enroll_attempts() {
                 # enrollment before a 409 fallback, must go, or unenroll_box would hand this
                 # enrollment to the session's waiter instead of revoking it at once.
                 rm -f "$RUN_BASE/$box/enrollment-session"
-            fi
-            # The session whose name this enrollment holds at the broker, for the box's own
-            # scripts/agent-session. Each call made with --session-id (the 409 fallback's too)
-            # binds that name to the person whose machine login enrolled the box (namePrincipal,
-            # packages/envoy/internal/cipher/enroll/enroll.go in cybermonklabs/legion), and the
-            # broker then refuses the machine's own identity a trade under it ("belongs to another
-            # identity"), so a box session that finds its id here presents no broker credential.
-            # A failed re-enrollment keeps the file: the name stays the person's past the lease.
-            if [[ -n "$ENROLLED_SID" ]]; then
-                put_keyfile "$box" enrollment-session "$ENROLLED_SID"$'\n' || true
-            else
-                rm -f "$keydir/enrollment-session"
             fi
             rm -f "$keydir/enrollment.pending" "$keydir/enrollment.error" "$errfile"
             enroll_open_settle
@@ -1284,8 +1278,7 @@ enroll_attempts() {
         # has traded the machine's own identity under its session name since, which holds the name
         # for the machine; the person whose machine login enrolls this box is another identity.
         # Enroll under the box's own runtime id and no session name, as that first box did: its
-        # session keeps its Envoy trade under the machine's identity (scripts/agent-session finds
-        # no enrollment-session marker), and the box gets its secrets.
+        # session keeps its Envoy trade under the machine's identity, and the box gets its secrets.
         if [[ -n "$fallback" && -n "$ENROLLED_SID" \
             && $'\n'"$err" == *$'\n''agent-secrets enroll: ENROLL_FAILED: broker 403 SESSION_HELD: '* ]]; then
             echo "agentbox: the broker holds the name of session $ENROLLED_SID for another identity; $box enrolls under its own name, with no session name, and its pending broker cards will not follow the session" >&2
@@ -2009,7 +2002,8 @@ image_tag() {
     local h
     h="$(cat "$DOTFILES_DIR/agentbox/Dockerfile" "$DOTFILES_DIR/agentbox/entrypoint.sh" \
         "$DOTFILES_DIR/agentbox/box-ssh-config" "$DOTFILES_DIR/agentbox/agentbox_sandbox_skips.py" \
-        "$DOTFILES_DIR/agentbox/pre-push-with-private-names" "$DOTFILES_DIR/scripts/private-names-pre-push" |
+        "$DOTFILES_DIR/agentbox/pre-push-with-private-names" "$DOTFILES_DIR/scripts/private-names-pre-push" \
+        "$DOTFILES_DIR/scripts/agent-secrets-session" |
         sha256sum | cut -c1-12)"
     echo "agentbox:$h"
 }
@@ -2760,7 +2754,9 @@ mount_args() {
 # it can find it through the external-account credential named by GOOGLE_APPLICATION_CREDENTIALS
 # (DetectMachineIdentity, packages/envoy/internal/cipherclient/detect.go, legion-envoy-v34.12.0).
 # A route of another kind could change or remove that identity.
-# The plugin signs a kubernetes trade with the key in AGENT_SECRETS_KEY_DIR, the box's own key.
+# The plugin signs a kubernetes trade with the key in AGENT_SECRETS_KEY_DIR, and, from the pi-envoy
+# release that carries cybermonklabs/legion#10711, the metadata trade too: the box's enrolled key,
+# which is what lets a box enrolled as its session trade under that session's name.
 # Only these two: the sign-in client is the host's machine login, which never goes into a box
 # (agent-secrets/AGENTS.md), and the other kinds' variables name files a box does not have.
 box_broker_route() {
