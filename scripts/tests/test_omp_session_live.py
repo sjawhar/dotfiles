@@ -264,6 +264,50 @@ class OmpSessionLive(unittest.TestCase):
         self.assertIn("sudo -n", result.stderr)
         self.assertIn("docker exec", result.stderr)
 
+    def test_root_reads_only_what_it_read_whole(self) -> None:
+        """Root's read counts only when it saw every box to the end in time; else the box is asked
+        (which fails here, as on sami-devbox since 06:56Z) and the census refuses or retries."""
+        self.omp(100, ["omp"])
+        self.omp(101, ["omp"], holds=self.other)
+        stubs = self.box(100, 12, root=True)
+        self.docker_exec_fails_as_into_sysbox(stubs)
+        sudo_log = self.root / "SUDO"
+        once = self.root / "ONCE"
+        # find fails part-way through the boxes, here losing the writer's link: refused, as it
+        # fails again on the retry...
+        executable(stubs / "find", '[[ "$*" == *root-proc* ]] || exec /usr/bin/find "$@"\n'
+                   + f'[[ -e "{once}" ]] && exec /usr/bin/find "$@"\n'
+                   + '/usr/bin/find "$@" | grep -v "/fd/32$"\nexit 1')
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(len(sudo_log.read_text().splitlines()), 2, "one retry")
+        # ...and read whole by the retry when the failure passed (a process that exited mid-read).
+        sudo_log.unlink()
+        executable(stubs / "find", '[[ "$*" == *root-proc* ]] || exec /usr/bin/find "$@"\n'
+                   + f'[[ -e "{once}" ]] && exec /usr/bin/find "$@"\ntouch "{once}"\n'
+                   + '/usr/bin/find "$@" | grep -v "/fd/32$"\nexit 1')
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(result.stdout.splitlines(), [SID, OTHER])
+        self.assertEqual(len(sudo_log.read_text().splitlines()), 2)
+        (stubs / "find").unlink()
+        # A read that ran out of time proves nothing even if its end arrived: retried.
+        sudo_log.unlink()
+        once.unlink()
+        executable(stubs / "timeout", f'if [[ "$2" == sudo && ! -e "{once}" ]]; then\n'
+                   + f'    touch "{once}"; shift; "$@" | grep -v "^W"; exit 124\nfi\nshift\nexec "$@"')
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(result.stdout.splitlines(), [SID, OTHER])
+        self.assertEqual(len(sudo_log.read_text().splitlines()), 2)
+        (stubs / "timeout").unlink()
+        # A descriptor held read-only is no writer, whatever its target: it makes nothing unsure.
+        os.symlink(f"/dir\twith-tab/z_{OTHER}.jsonl", self.root / "box-proc/12/fd/35")
+        _ = (self.root / "box-proc/12/fdinfo/35").write_text("pos:\t0\nflags:\t02100000\n")
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(result.stdout.splitlines(), [SID, OTHER])
+
     def test_adopt_refusal_includes_census_stderr(self) -> None:
         self.omp(100, ["omp"])
         stubs = self.box(100, 12)
@@ -526,6 +570,14 @@ class OmpSessionLive(unittest.TestCase):
         result = self.live(str(self.copy), stubs)
         self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
         self.assertFalse((self.root / "DOCKER").exists(), "no box was asked")
+        # It also writes a copy of the transcript, and root cannot stat the one asked about: the
+        # copy alone is no answer, so the box is asked, and as it fails, the command line counts.
+        os.symlink(self.copy, self.root / "box-proc/884/fd/33")
+        _ = (self.root / "box-proc/884/fdinfo/33").write_text("pos:\t0\nflags:\t02102001\n")
+        executable(stubs / "stat", '[[ "$*" == *root-proc/620/fd/32* ]] && exit 1\nexec /usr/bin/stat "$@"')
+        result = self.live(str(self.transcript), stubs)
+        self.assertEqual((result.returncode, result.stdout), (0, f"620\tits command line names {SID}\n"),
+                         result.stderr)
 
     def test_an_omp_resumed_by_id_whose_transcript_cannot_be_seen_may_run_any_file_of_it(self) -> None:
         """No transcript of it in sight: an omp just started has not opened one yet, and a box
