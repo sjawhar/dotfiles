@@ -400,8 +400,8 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # published by run 51488683785) adds one fork member on 20261222-071131: dispatch://INFRA-3570
 # (INFRA-3570/spawn-skips-roster-scan-sami, 1ed2fdbb): the first subagent after a restart no longer
 # waits for a scan of every earlier transcript in its root's session tree before its session exists
-# (on 20261222-071131, a root with 4,341 earlier transcripts in SQL storage logged createSessionMs
-# 1,120,515 ms for that subagent). Its prompt counts only the parked peers already known.
+# (on 20261222-071131, a root with 4,340 earlier transcripts in SQL storage logged createSessionMs
+# 1,120,515 ms for that subagent). The session root limits only its prompt's count of parked peers.
 # Linux x64 SHA-256: fd8fb0e09e20094d250adfbaf38b4c4027bf5994eb3997c6c43d4cb7056080c0 (equal to
 # the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0, and a
 # truncated copy was refused. It does not change packages/mnemopi, so the "npm:@oh-my-pi/pi-mnemopi"
@@ -409,7 +409,25 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # Installed bin/omp SHA-256 27aada22e2a16ec73ecfc926b8bb923ce752420ac76056062b42501d99914405 equals the
 # archive's; `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok.
 # Roll back the subagent startup change to 18.18.6-sami.20261222-071131.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261224-004522"
+# v18.18.6-sami.20261224-061508 (commit ba7ea2f5, sami-build run 51524493880 attempt 4 on
+# release-candidate, published by run 51539088249) adds on 20261224-004522, for dispatch://INFRA-3570:
+# - INFRA-3570/lookups-skip-roster-scan-sami (35d058b7): agent:// and history://<id> reads of an
+#   agent already known skip the cold roster scan, and repeat reads of another tree's agent check
+#   that the stored transcripts are unchanged instead of scanning again.
+# - INFRA-3570/restore-reads-last-turn-sami (25a514b4): `omp --restore` decides from each
+#   transcript's last turn without loading the whole tree, and a subagent another root owns
+#   (through any ancestor) is not relaunched.
+# - INFRA-3570/case-first-write-sami (94e9cce5): the changelog line of 20261224-004522, corrected.
+# - OSSV-1313's 283ceb06 (memory samples leave zombie processes out) and cfc08540 (the sami-checks
+#   "subagent memory" row, which passed at 3.35 GiB in run 51524493890).
+# Linux x64 SHA-256: 135426cc57502484f9c79e028af35510ed8a789f03c27a31ad86eb6ef7250fef (equal to
+# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0, and a
+# truncated copy was refused. Installed bin/omp SHA-256
+# a5ce34134a641dd46f07b4b8bf5bc873d4a1327662c34d2edf19fb7cb401bbf2 equals the archive's;
+# `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It does not change packages/mnemopi,
+# so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
+# Roll back the lookups and restore changes to 18.18.6-sami.20261224-004522.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261224-061508"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
