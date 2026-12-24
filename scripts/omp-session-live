@@ -216,7 +216,7 @@ box_pid() { awk '/^NSpid:/ {print $NF}' "$P/$1/status" 2>/dev/null; }
 # `W<TAB>pid<TAB>x` for each descriptor open for writing on a transcript of the session (x its
 # path with --list, else its device:inode), `U<TAB>pid` for a descriptor of that omp that may be
 # such a writer but that it cannot judge (its fdinfo, link or file unreadable while the link is
-# there, or a target with a tab or newline, which would break these lines), and `E` last, only
+# there, or with --list a target with a tab or newline, which would break these lines), and `E` last, only
 # when find read every listed directory to its end. find prints only the descriptor's own path,
 # which the kernel names; the box names the target, so it is read per match and never framed raw.
 # One `find` reads every box: one sudo for a census, not one per box.
@@ -246,13 +246,12 @@ while IFS= read -r fd; do
         ""|*[!0-7]*) if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi; continue ;;
     esac
     [ $(( 0$flags & 3 )) -ne 0 ] || continue
-    if ! target=$(readlink "$fd"); then
-        if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi
-        continue
-    fi
-    case $target in *"$tab"*|*"$nl"*) printf "U\t%s\n" "$pid"; continue ;; esac
     if [ "$list" = true ]; then
-        x=$target
+        if ! x=$(readlink "$fd"); then
+            if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi
+            continue
+        fi
+        case $x in *"$tab"*|*"$nl"*) printf "U\t%s\n" "$pid"; continue ;; esac
     elif ! x=$(stat -L -c %d:%i "$fd" 2>/dev/null); then
         if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi
         continue
