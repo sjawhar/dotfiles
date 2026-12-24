@@ -6612,8 +6612,11 @@ move_respawn() {
         local run_file
         run_file=""
         if [[ -n "$expected_pane_pid" ]]; then
+            # The pane is asked again after the wait: tmux can give it a new process while the old
+            # launchers unwind (up to 30 s), and respawn-pane -k would kill that one.
             if [[ "$("$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" display-message -p -t "$pane" '#{pane_id}:#{pane_pid}' 2>/dev/null)" != "$pane:$expected_pane_pid" ]] ||
-                ! /usr/bin/python3 "$DOTFILES_DIR/scripts/agentbox-relaunch.py" --check-vacated "$expected_chain"; then
+                ! /usr/bin/python3 "$DOTFILES_DIR/scripts/agentbox-relaunch.py" --check-vacated "$expected_chain" ||
+                [[ "$("$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" display-message -p -t "$pane" '#{pane_id}:#{pane_pid}' 2>/dev/null)" != "$pane:$expected_pane_pid" ]]; then
                 echo "agentbox: pane $pane changed after omp exited; not respawned" >&2
                 return 2
             fi
