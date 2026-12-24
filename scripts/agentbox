@@ -159,15 +159,9 @@ else
     BOXES="${AGENTBOX_BOXES:-$HOME/boxes}"
     CLONE_TEMPLATES="${AGENTBOX_CLONE_TEMPLATES:-${XDG_CACHE_HOME:-$HOME/.cache}/agentbox-clones}"
 fi
-# The machine's LOCAL SSD, where everything a box writes that dies with the box belongs: its
-# disk image and its build cache. On sami-devbox that is /mnt/scratch, 17.6 TiB of md raid0 that
-# came with the machine shape, 21% used on 2026-11-04, against 81% on the 16 TiB persistent disk
-# /mnt/nvme, which is paid for by the gigabyte-month and shared with every lane's work
-# (dispatch://INFRA-1192). WHAT IT COSTS: a local SSD is EMPTY after a machine stop, and a raid0
-# of them is gone if one member fails. Nothing durable may live here. A box's disk image holds
-# only the box's private $HOME, its /tmp and its clones, all three of which already die with the
-# box (agentbox/README.md), and the box cache holds only build caches; the box TREES and the clone
-# templates stay on /mnt/nvme. Nothing is lost that a stop did not already take.
+# The host's local SSD holds the disposable box disk images when present. The box
+# mountpoints and clone templates stay on the host's state disk. No durable work
+# belongs in a box image or on the local SSD.
 # Only a real mount counts: a /mnt/scratch that is a plain directory of the root disk would put
 # every box image on a 484 GiB filesystem, under the 500 GiB admission floor, and no box would
 # start at all. AGENTBOX_SCRATCH names another root and skips that test; a machine with no such
@@ -178,7 +172,7 @@ if [[ "${1:-}" != finish ]] && { [[ -n "${AGENTBOX_SCRATCH:-}" ]] || mountpoint 
         BOX_SCRATCH="${AGENTBOX_SCRATCH:-/mnt/scratch}/$(id -un)"
     fi
 fi
-# Build caches live outside the sparse home image, separately for each box.
+# Host-side cache root for collecting boxes that still have a separate cache bind.
 if [[ -n "$BOX_SCRATCH" ]]; then
     BOX_CACHE_ROOT="${AGENTBOX_CACHE_ROOT:-$BOX_SCRATCH/box-cache}"
 elif [[ -d "/mnt/nvme/$(id -un)" ]]; then
@@ -186,6 +180,10 @@ elif [[ -d "/mnt/nvme/$(id -un)" ]]; then
 else
     BOX_CACHE_ROOT="${AGENTBOX_CACHE_ROOT:-$HOME/.cache/box-cache}"
 fi
+# Inside the box, this path is private even though it has the host user's name.
+BOX_SCRATCH_DEST="/mnt/scratch/$(id -un)"
+# Keep the new bind sources out of the repository clone namespace.
+BOX_STORAGE_DIR=.agentbox-storage
 # Every repo is a git clone of the box's own (AGENTC-1420, Sami, 2026-10-02: "Let's just switch to
 # Git everywhere"). On the shared jj store of agent-c, 298 workspaces and 135,748 refs/jj/keep refs,
 # every jj command took about 11 s against 0.1 s for git. A repo listed here also gets a sparse
@@ -246,12 +244,10 @@ BOX_PIDS_CAP=262144
 # `quota` feature (tune2fs -l, 2026-11-01), and adding them means tune2fs plus a remount of a
 # 3.4 TiB filesystem holding every session's work.
 # So a box gets a FILESYSTEM of its own instead: a sparse ext4 image under BOX_DISKS,
-# loop-mounted at <boxes>/<box> before the clones are made (open_box_disk). Everything a session
-# writes without being told where - its clones, its $HOME overlay and /tmp, all three inside that
-# directory (mount_args) - is then bounded by one limit, a write past it is ENOSPC inside the box
-# alone, and the space returns to the host when the image is removed at close. The image is
-# sparse, so a limit reserves nothing: N boxes at 32 GiB do not claim 32N GiB, exactly as the
-# memory limit above does not bound the sum.
+# loop-mounted at <boxes>/<box> before the clones are made (open_box_disk). Its clones,
+# private home, /tmp, scratch, /work and build caches share one limit (mount_args).
+# A write past it gets ENOSPC in that box, and removing the image frees its space.
+# The image is sparse, so a limit reserves nothing: N boxes at 32 GiB do not claim 32N GiB.
 # sami-devbox has room for 128 GiB sparse homes. Other hosts keep the 32 GiB default.
 # An explicit --disk or AGENTBOX_DISK still wins. A sparse limit reserves no host space.
 case "${AGENTBOX_HOST:-$(hostname -s)}" in
@@ -271,6 +267,19 @@ if [[ -n "$BOX_SCRATCH" ]]; then
 else
     BOX_DISKS="${AGENTBOX_DISKS:-$(dirname "$BOXES")/disks}"
 fi
+BOXES_REAL="$(realpath -m -- "$BOXES")"
+BOX_DISKS_REAL="$(realpath -m -- "$BOX_DISKS")"
+HOST_SCRATCH_REAL="$(realpath -m -- /mnt/scratch)"
+IMAGE_SCRATCH_REAL="$(realpath -m -- "${AGENTBOX_SCRATCH:-/mnt/scratch}")"
+
+# No image means no quota, not a write to the state disk when images live on local SSD.
+box_private_storage() {
+    if (( BOX_DISK_BYTES )); then
+        printf '%s\n' "$BOXES/$1/$BOX_STORAGE_DIR"
+    else
+        printf '%s\n' "$BOX_DISKS/$1.storage"
+    fi
+}
 # EVERY BOX LEAVES A RECORD OF ITS OWN, so a sweep over what a crash left behind can say whose
 # an image is without asking anybody. At 20:05Z on 2026-11-04 this host held 103 box images from
 # before the 18:06Z reboot, 416.2 GiB, each belonging to a session that was alive in a NEW box
@@ -315,9 +324,8 @@ box_record_write() {
     local box="$1" sid="$2" rec start me=$BASHPID
     shift 2
     rec="$(box_record "$box")"
-    # Beside the image, so the record exists exactly where images do: the directory is NOT made
-    # here, because `open_box_disk` deliberately leaves it absent for a box with no disk limit
-    # (`--disk 0`), and such a box has no image to orphan.
+    # The record lives beside the image or the unlimited box's storage.
+    # open_box_disk prepares the default directory before the launcher records itself.
     [[ -d "${rec%/*}" ]] || return 0
     # $BASHPID read here, not inside the $(…), which is a process of its own.
     start="$(proc_start "/proc/$me")" || start=""
@@ -648,9 +656,10 @@ check_box_disk_space() {
 # (MISE_CARGO_HOME). Only its download stores move. Never share CARGO_TARGET_DIR: concurrent
 # builds would contend on its lock.
 box_cache_mounts() {
-    local cache="$BOX_CACHE_ROOT/$1"
+    local storage
+    storage="$(box_private_storage "$1")"
+    local cache="$storage/scratch/cache"
     mkdir -p "$cache"/{go-build,go-mod,npm,bun,uv,pip,cargo-registry,cargo-git} || return 1
-    box_dir_have "$cache" || printf '%s\n' -v "$cache:$cache"
     printf '%s\n' -v "$cache/cargo-registry:/opt/mise/cargo/registry" \
         -v "$cache/cargo-git:/opt/mise/cargo/git"
 }
@@ -731,14 +740,14 @@ remove_paths_command() {
 # that cannot go is a failed removal, said as one with the command that completes it, never as a
 # cache kept, and status 1 (dispatch://INFRA-1720).
 close_box_cache() {
-    local box="$1" cache="$BOX_CACHE_ROOT/$1" names
+    local box="$1" cache="${2:-$BOX_CACHE_ROOT/$1}" kind="${3:-cache}" names
     [[ -e "$cache" || -L "$cache" ]] || return 0
     if ! names="$(docker ps -a --filter "name=^${box}\$" --format '{{.Names}}' 2>/dev/null)"; then
-        echo "agentbox: removing $box's cache $cache failed: docker could not say whether its container is gone; once it is, remove the cache with: $(remove_paths_command "$cache")" >&2
+        echo "agentbox: removing $box's $kind $cache failed: docker could not say whether its container is gone; once it is, remove it with: $(remove_paths_command "$cache")" >&2
         return 1
     fi
     if [[ -n "$names" ]]; then
-        echo "agentbox: removing $box's cache $cache failed: its container still exists; remove both with: docker rm -fv $box; $(remove_paths_command "$cache")" >&2
+        echo "agentbox: removing $box's $kind $cache failed: its container still exists; remove both with: docker rm -fv $box; $(remove_paths_command "$cache")" >&2
         return 1
     fi
     # A Go module cache is mode 0444 by design, and `rm -rf` cannot delete a read-only file in
@@ -750,14 +759,13 @@ close_box_cache() {
     # (ORCH and TAIL, dispatch://INFRA-586). Its status is not this function's: under set -e a
     # failed rm ended the whole close, and every step after it did not run.
     remove_tree "$box" "${cache:?}" && return 0
-    echo "agentbox: removing $box's cache $cache failed; remove what is left with: $(remove_paths_command "$cache")" >&2
+    echo "agentbox: removing $box's $kind $cache failed; remove what is left with: $(remove_paths_command "$cache")" >&2
     return 1
 }
 
 # The box's own filesystem at $BOXES/<box>: a sparse ext4 image loop-mounted there, so every
-# path the box writes through that directory - its clones, its $HOME overlay and its /tmp
-# (mount_args) - shares one limit and nothing it writes can take the host's disk or another
-# box's. Called before the clones, since they land inside it.
+# bind from that directory (mount_args) uses the same disk limit. Called before the
+# clones and bind sources are created, so they land on the image.
 #
 # ROOT: the loop mount is the only step that needs it, as `sudo mount -o loop,discard <image>
 # <dir>` here and `sudo umount <dir>` in close_box_disk. Everything else (the sparse file, mkfs,
@@ -769,9 +777,8 @@ close_box_cache() {
 open_box_disk() {
     local box="$1" img="$BOX_DISKS/$1.img"
     check_box_disk_space
-    mkdir -p "$BOXES/$box"
+    mkdir -p "$BOXES/$box" "$BOX_DISKS" || return 1
     (( BOX_DISK_BYTES )) || return 0
-    mkdir -p "$BOX_DISKS"
     rm -f "$img"
     truncate -s "$BOX_DISK_BYTES" "$img" || die "could not make the box disk image $img"
     # mkfs.ext4 lives in /usr/sbin, which a session's PATH carries and a systemd unit's or a
@@ -816,17 +823,30 @@ BOX_MOUNTS=()
 # same-named directory with different contents, so a lane can WRITE into it
 # believing it is the host tree, and that work dies with the box (SRE, 2026-11-07,
 # box agentbox-b935af17a8e1). Name the subdirectories you actually work in.
+# Both a protected path and any ancestor of it would expose host or other box storage.
+box_host_bind_why() {
+    local path="$1" root
+    for root in /mnt/scratch "$HOST_SCRATCH_REAL" "$IMAGE_SCRATCH_REAL" "$BOXES_REAL" "$BOX_DISKS_REAL"; do
+        if [[ "$path" == / ]] || move_within "$path" "$root" || move_within "$root" "$path"; then
+            echo "a host bind of $path would expose host scratch or box storage"
+            return 0
+        fi
+    done
+    return 1
+}
+
 box_dir_private_why() {
     local state_root
     state_root="$(dirname "$(dirname "$BOXES")")"
     case "$1" in
         /tmp) echo "every box has a /tmp of its own, inside its disk limit" ;;
+        /work|/work/*) echo "every box has private /work on its own disk" ;;
         "$HOME/.omp/run") echo "every box has its own ~/.omp/run, or one box's omp broker deletes another's live scopes" ;;
         "/run/user/$UID_") echo "every box has a runtime dir of its own, holding the host's sockets at their usual paths" ;;
         "$state_root")
             echo "a box builds its own $state_root for its disks, caches and clones, so this bind is shadowed by the box's copy and your trees under it are NOT in the box, with no error at any point; name the subdirectories you work in instead, e.g. $(printf -- '--dir %s/<your-tree>' "$state_root")"
             ;;
-        *) return 1 ;;
+        *) box_host_bind_why "$1" ;;
     esac
 }
 
@@ -945,21 +965,18 @@ add_box_dir() {
     add_box_dir_storage "$path"
 }
 
-# The box's filesystem and its image, given back. Everything the box wrote goes with the image,
-# which is why close_box removes the image before it removes the (now empty) mountpoint. A box
-# started with --disk 0 has neither and this is a no-op, as it is for a box whose launcher never
-# got as far as the mount.
+# Return the box's disk or unlimited storage only when the container no longer uses it.
 close_box_disk() {
     local box="$1" img="$BOX_DISKS/$1.img" rec p left=()
     rec="$(box_record "$box")"
+    close_box_cache "$box" "$BOX_DISKS/$box.storage" storage || return 1
     if mountpoint -q "$BOXES/$box" 2>/dev/null; then
         sudo -n umount "$BOXES/$box" || {
             echo "agentbox: removing $box's disk image $img failed: $BOXES/$box would not unmount; remove it with: sudo umount $(printf '%q' "$BOXES/$box") && $(remove_paths_command "$img" "$rec" "$rec.exit")" >&2
             return 1
         }
     fi
-    # The record and its `.exit` marker (record_box_exit) go with the image they describe: a
-    # record left on disk means an image left on disk, which is what the collector reads.
+    # Remove the record and its exit marker only after the box's storage is removed.
     rm -f "$img" "$rec" "$rec.exit" || true
     for p in "$img" "$rec" "$rec.exit"; do [[ -e "$p" || -L "$p" ]] && left+=("$p"); done
     (( ${#left[@]} )) || return 0
@@ -2459,7 +2476,9 @@ ensure_forwarders() {
 # dotfiles' config files) are bound by target so the box sees content, not a
 # link into an unmounted path.
 mount_args() {
-    local box="$1" a=() p src
+    local box="$1" a=() p src dest
+    local box_disk="$BOXES/$box" storage
+    storage="$(box_private_storage "$box")"
     # --no-host-writes: this box may not write anything another lane can see. The two disks
     # every box gets are the ones to take away first -- ~/src and /mnt/durable/<user> are host
     # binds in EVERY box, so a sandboxed copy with its tools on writes real files there, which
@@ -2485,6 +2504,7 @@ mount_args() {
         [[ -L "$p" ]] || continue
         src="$(readlink -f "$p")"
         [[ -n "$DURABLE_DIR" ]] && move_within "$src" "$DURABLE_DIR" && continue
+        box_dir_private_why "$src" >/dev/null && continue
         a+=(-v "$src:$src")
     done
     # What the --dir flags come to (BOX_MOUNTS, add_box_dir): each named directory the box does
@@ -2514,6 +2534,7 @@ mount_args() {
             # The repository that holds the store, not its objects directory alone: a box that
             # reads the store also reads its config and packs through the same path.
             [[ "$alt_dir" == */objects ]] && alt_dir="${alt_dir%/objects}"
+            box_dir_private_why "$alt_dir" >/dev/null && continue
             [[ -z "${alt_seen[$alt_dir]:-}" ]] || continue
             alt_seen[$alt_dir]=1
             box_dir_have "$alt_dir" && continue
@@ -2542,15 +2563,13 @@ mount_args() {
     [[ -z "$FARM_ROOT" ]] || a+=(-v "$FARM_ROOT:$FARM_ROOT")
     [[ -z "$FARM_BOXID" ]] || a+=(-v "$FARM_BOXID:$FARM_BOXID")
     a+=(-v "$BOXES/$box:$BOXES/$box")
-    # $HOME and /tmp inside the box's own directory, so the box's disk limit covers the two
-    # places a session writes without being told where. Without them both land in the
-    # container's writable layer, which is docker's data root on the shared disk and has no
-    # limit of any kind here: a home path outside the allow-list is silently writable
-    # (agentbox/README.md) and /tmp is where every tool puts its scratch. Docker nests binds by
-    # destination, so every allow-listed path below still mounts on top of this $HOME, and the
-    # startup prunes exact host mountpoints before assigning private home directories. Both go
-    # with the box, and a new box starts with neither of an earlier box's (dispatch://INFRA-1720).
-    mkdir -p "$BOXES/$box/home" "$BOXES/$box/tmp"
+    # Make the private sources on the box disk as the same host user as its home.
+    # Sysbox maps the bind owners to the box user; Docker must not create them as root.
+    mkdir -p "$box_disk"/{home,tmp} "$storage"/{scratch,work} || return 1
+    if (( ! BOX_DISK_BYTES )); then
+        mkdir -p "$box_disk/$BOX_STORAGE_DIR" || return 1
+        a+=(-v "$storage:$box_disk/$BOX_STORAGE_DIR")
+    fi
     chmod 1777 "$BOXES/$box/tmp"
     local docker_source="${DOCKER_CONFIG:-$HOME/.docker}"
     local docker_snapshot="$BOXES/$box/docker-config" docker_links="$BOXES/$box/docker-binds"
@@ -2602,6 +2621,7 @@ mount_args() {
     done < <(jq -r '[(.credHelpers // {} | .[]), (.credsStore // empty)] | unique | .[]' "$docker_snapshot/config.json" 2>/dev/null)
     a+=(-v "$BOXES/$box/home:$HOME")
     a+=(-v "$BOXES/$box/tmp:/tmp")
+    a+=(-v "$storage/scratch:$BOX_SCRATCH_DEST" -v "$storage/work:/work")
     local cache_mounts
     cache_mounts="$(box_cache_mounts "$box")" || return 1
     while IFS= read -r p; do a+=("$p"); done <<<"$cache_mounts"
@@ -2746,6 +2766,41 @@ mount_args() {
     a+=(-v "$(box_tmux_dir "$box"):/run/user/$UID_/tmux")
     # The inner dockerd's image store: anonymous, dies with the box.
     a+=(-v /var/lib/docker)
+    # Check resolved sources even for binds that did not come from --dir (for example
+    # a home allow-list symlink). Only this box's own disk may supply its private paths.
+    local bind disk_root storage_root expected bind_sources=() binds=() resolved=() i
+    disk_root="$(realpath -m -- "$box_disk")" || return 1
+    if (( BOX_DISK_BYTES )); then
+        storage_root="$disk_root/$BOX_STORAGE_DIR"
+    else
+        storage_root="$BOX_DISKS_REAL/$box.storage"
+    fi
+    for bind in "${a[@]}"; do
+        [[ "$bind" == *:* ]] || continue
+        binds+=("$bind")
+        bind_sources+=("${bind%%:*}")
+    done
+    mapfile -t resolved < <(realpath -m -- "${bind_sources[@]}")
+    (( ${#resolved[@]} == ${#bind_sources[@]} )) || die "cannot resolve the box's bind sources"
+    for i in "${!binds[@]}"; do
+        p="${binds[i]}" src="${resolved[i]}" dest="${p#*:}"
+        dest="${dest%%:*}"
+        case "$dest" in
+            "$BOX_SCRATCH_DEST") expected="$storage_root/scratch" ;;
+            /work) expected="$storage_root/work" ;;
+            /mnt|/mnt/scratch|"$BOX_SCRATCH_DEST"/*|/work/*)
+                die "cannot mount ${p%%:*} at $dest: this path belongs to the box"
+                ;;
+            *) expected="" ;;
+        esac
+        if [[ -n "$expected" && "$src" != "$expected" ]]; then
+            die "cannot mount $src at $dest: its source must be $expected"
+        fi
+        if ! move_within "$src" "$disk_root" && ! move_within "$src" "$storage_root" \
+            && box_host_bind_why "$src" >/dev/null; then
+            die "cannot mount $src: this host path would expose scratch or box storage"
+        fi
+    done
     printf '%s\n' "${a[@]}"
 }
 
@@ -2805,7 +2860,8 @@ session_env() {
     # The installed checkout is bound at its own path, and the image's omp shim
     # delegates to it (mount_args).
     e+=(-e "HOME=$HOME" -e USER=ubuntu -e "TERM=${TERM:-xterm-256color}" -e "DOTFILES_DIR=$DOTFILES_DIR")
-    local cache="$BOX_CACHE_ROOT/$box"
+    local cache="$BOX_SCRATCH_DEST/cache"
+    e+=(-e TMPDIR=/tmp -e GOTMPDIR=/tmp)
     e+=(-e "AGENTBOX_CACHE=$cache" -e "XDG_CACHE_HOME=$cache")
     e+=(-e "GOCACHE=$cache/go-build" -e "GOMODCACHE=$cache/go-mod")
     e+=(-e "npm_config_cache=$cache/npm" -e "BUN_INSTALL_CACHE_DIR=$cache/bun")
@@ -2839,19 +2895,21 @@ session_env() {
     # personal context. Without it the box reads its machine's ~/.config/omp/context, which it mounts
     # (agentbox/mounts), and oryx's says `personal`.
     e+=(-e OMP_CONTEXT=theorem)
-    # Machine-local session environment (dispatch://BET-765), the same file scripts/agent-session
-    # sources for a host session. A box builds its variables from scratch and never runs
-    # agent-session, so without this the file is visible in the box (agentbox/mounts has
-    # `ro .config/agent-session`) and nothing reads it: measured 2026-11-09 in a fresh box as
-    # BOX_ENVFILE=PRESENT with the variable UNSET. Sourced in a subshell on the host so a bad
-    # file cannot disturb the launcher, and only what it exports is passed on. Skipped unless it
-    # is owned by this user and not group- or world-writable, as it runs as the session.
+    # Evaluate the machine's session environment on the host in an isolated shell.
+    # Only its exported values go into Docker. The box must not source the file again
+    # and replace its private storage paths with the host's paths.
     local session_env_file="${XDG_CONFIG_HOME:-$HOME/.config}/agent-session/env"
     if [[ -f "$session_env_file" && -O "$session_env_file" ]] \
         && [[ -z "$(find "$session_env_file" -perm /022 -print -quit 2> /dev/null)" ]]; then
         local kv
         # shellcheck disable=SC2016 # The isolated child shell expands these variables.
         while IFS= read -r kv; do
+            # Machine-local host defaults must not move box writes off its own disk.
+            # A caller can still override a value with an explicit `agentbox new -e`.
+            case "${kv%%=*}" in
+                AGENTBOX_CACHE|XDG_CACHE_HOME|GOCACHE|GOMODCACHE|GOTMPDIR|TMPDIR|AGENT_SESSION_SCRATCH|\
+                CARGO_HOME|npm_config_cache|BUN_INSTALL_CACHE_DIR|UV_CACHE_DIR|PIP_CACHE_DIR|TEST_TMPDIR) continue ;;
+            esac
             [[ -n "$kv" ]] && e+=(-e "$kv")
         done < <(env -i HOME="$HOME" DOTFILES_DIR="$DOTFILES_DIR" PATH="$PATH" bash -c '
             before="$(compgen -e | sort)"
@@ -2861,6 +2919,7 @@ session_env() {
                 printf "%s=%s\n" "$n" "${!n}"
             done' _ "$session_env_file")
     fi
+    e+=(-e AGENTBOX_SESSION_ENV_LOADED=1)
     if [[ -s "$SESSION_SQL_DSN" ]]; then
         e+=(-e OMP_SESSION_STORAGE=sql -e "OMP_SESSION_SQL_DSN_FILE=/run/user/$UID_/omp-session-sql/dsn" \
             -e OMP_SESSION_SQL_CREATE_TABLE=0 -e OMP_SESSION_EXCLUSIVE=1)
@@ -2915,6 +2974,9 @@ session_env() {
     # same path in the box: the entrypoint adds it to mise's trusted paths, as the host's mise
     # trusts ~/src (agentbox/entrypoint.sh).
     e+=(-e "AGENTBOX_WORKSPACE=$BOXES/$box")
+    if (( ! BOX_DISK_BYTES )); then
+        e+=(-e "AGENTBOX_PRIVATE_STORAGE=$BOXES/$box/$BOX_STORAGE_DIR")
+    fi
     # The machine the box runs on, since the box's own hostname is its name: what a marker of
     # `move --to` names as `from=`, which agentbox-run.ts and agent-session compare with it.
     e+=(-e "AGENTBOX_HOST=${AGENTBOX_HOST:-$(hostname -s)}")
@@ -3208,8 +3270,7 @@ close_box() {
     finish_knives_claims "$sid"
     stop_tmux_forwarder "$box"
     close_box_run_dir "$box" || true
-    # The box's own filesystem takes everything in it (close_box_disk), leaving the mountpoint
-    # for the rm below; a box with no disk limit has no image and the rm does all of it.
+    # Discard the image or the separate unlimited storage, then remove the box tree.
     close_box_dir "$box"
 }
 
@@ -3291,12 +3352,14 @@ collect_candidates() {
     local p n
     {
         for p in "$BOXES"/agentbox-* "$BOX_DISKS"/agentbox-*.img "$BOX_RECORDS"/agentbox-*.info \
+            "$BOX_DISKS"/agentbox-*.storage \
             "$BOX_RECORDS"/agentbox-*.info.exit "$BOX_CACHE_ROOT"/agentbox-* "$RUN_BASE"/agentbox-*; do
             [[ -e "$p" || -L "$p" ]] || continue
             n="${p##*/}"
             n="${n%.exit}"
             n="${n%.info}"
             n="${n%.img}"
+            n="${n%.storage}"
             printf '%s\n' "$n"
         done
         docker ps -a --filter name='^agentbox-' --filter status=exited --format '{{.Names}}' 2>/dev/null || true
@@ -3309,7 +3372,7 @@ collect_candidates() {
 collect_paths() {
     local p
     for p in "$BOXES/$1" "$BOX_DISKS/$1.img" "$(box_record "$1")" "$(box_record "$1").exit" \
-        "$BOX_CACHE_ROOT/$1" "$RUN_BASE/$1"; do
+        "$BOX_DISKS/$1.storage" "$BOX_CACHE_ROOT/$1" "$RUN_BASE/$1"; do
         [[ -e "$p" || -L "$p" ]] && printf '%s\n' "$p"
     done
     return 0
@@ -3457,7 +3520,8 @@ collect_holder() {
     for e in ${COLLECT_CWDS[@]+"${COLLECT_CWDS[@]}"}; do
         IFS=$'\t' read -r pid kind path <<<"$e"
         [[ -n "$path" ]] || continue
-        move_within "$path" "$BOXES/$1" || move_within "$path" "$RUN_BASE/$1" || continue
+        move_within "$path" "$BOXES/$1" || move_within "$path" "$RUN_BASE/$1" \
+            || move_within "$path" "$BOX_DISKS_REAL/$1.storage" || continue
         grep -qsF "agentbox-tmux-$1.service" "$PROC/$pid/cgroup" && continue
         case "$kind" in
             fd) printf '%s\tholds a file in it open\n' "$pid" ;;
@@ -4257,6 +4321,12 @@ cmd_new() {
         fi
     fi
     for repo in "${box_repos[@]}"; do
+        local clone_path
+        clone_path="$(realpath -ms -- "/clone/$repo")" || die "invalid repository name '$repo'"
+        [[ "$clone_path" == /clone/* ]] || die "invalid repository name '$repo'"
+        case "${clone_path#/clone/}" in
+            "$BOX_STORAGE_DIR"|"$BOX_STORAGE_DIR"/*) die "repository name '$repo' is reserved for the box's private storage" ;;
+        esac
         [[ -d "$SRC/$repo" ]] || die "no checkout $SRC/$repo (repos: $(repos | tr '\n' ' '))"
         git -C "$SRC/$repo" remote get-url origin >/dev/null 2>&1 || die "$SRC/$repo has no origin remote to clone from"
     done
@@ -4304,8 +4374,8 @@ cmd_new() {
     # shellcheck disable=SC2064
     trap "$BOX_STOP_TRAP" TERM INT
     # The box's record (box_record_write), beside its image and under the same trap: a launch
-    # that fails from here on takes it away with the image. After open_box_disk, since the
-    # record lives in the images directory that step makes, and a box with no image gets none.
+    # that fails from here on removes the record with the box. open_box_disk has
+    # prepared the directory for the record even if no image is needed.
     # The session is known already when this launch resumes one; otherwise box_record_session
     # fills it in once the box's omp says which session it is. The record names this launcher,
     # which the collector reads; the collector starts here, for every box, and deletes what any
@@ -4897,8 +4967,9 @@ move_within() { [[ "$1" == "$2" || "$1" == "$2"/* ]]; }
 # works, and a box without it is no move at all - but nothing inferred is.
 move_dir_too_broad() {
     local path="$1" root
+    box_host_bind_why "$path" >/dev/null && return 0
     case "$path" in
-        /|/proc/*|/proc|/sys/*|/sys|/dev/*|/dev|/run/*|/run|/tmp|/tmp/*|/var|/var/*|/usr|/usr/*) return 0 ;;
+        /|/proc/*|/proc|/sys/*|/sys|/dev/*|/dev|/run/*|/run|/tmp|/tmp/*|/var|/var/*|/usr|/usr/*|/work|/work/*) return 0 ;;
         /etc|/etc/*|/opt|/opt/*|/boot|/boot/*|/snap|/snap/*|/bin|/bin/*|/sbin|/sbin/*|/lib*) return 0 ;;
     esac
     move_shared_roots
@@ -5526,6 +5597,10 @@ move_dirs_why() {
         "$HOME") echo "it works in \$HOME, which would shadow the box's own home and its allow-list" >&2; return 1 ;;
         "$BOXES"|"$BOXES"/*) echo "it already works inside the box tree $BOXES" >&2; return 1 ;;
     esac
+    if ! $MOVE_EXACT && why="$(box_dir_private_why "$cwd")"; then
+        echo "it works in $cwd, which cannot become a host bind: $why; cd to a host directory first" >&2
+        return 1
+    fi
     MOVE_D=("$cwd")
     MOVE_W=("its own working directory")
     if move_git_root_var "$cwd"; then
@@ -6319,8 +6394,10 @@ move_census_read() {
         done
         case "${cwd[$pid]:-}" in
             /work|/work/*)
-                class=sandbox
-                detail="${detail:-a grading sandbox (/work)}"
+                if [[ "$class" == host ]]; then
+                    class=sandbox
+                    detail="${detail:-a grading sandbox (/work)}"
+                fi
                 ;;
         esac
         if [[ "$class" == host && "$found" == 0 ]]; then
@@ -6938,6 +7015,18 @@ move_relaunch() {
     shift 5
     move_split_flags "$@"
     local spec=(${MOVE_SPLIT_SPEC[@]+"${MOVE_SPLIT_SPEC[@]}"}) flags=(${MOVE_SPLIT_FLAGS[@]+"${MOVE_SPLIT_FLAGS[@]}"})
+    local why i
+    if why="$(box_dir_private_why "$cwd")"; then
+        die "cannot move from $cwd: $why; nothing was hung up"
+    fi
+    for ((i = 0; i + 1 < ${#spec[@]}; i++)); do
+        if [[ "${spec[i]}" == -e ]]; then (( i += 1 )); continue; fi
+        [[ "${spec[i]}" == --dir ]] || continue
+        if why="$(box_dir_private_why "$(realpath -m -- "${spec[i+1]}")")"; then
+            die "cannot move with --dir ${spec[i+1]}: $why; nothing was hung up"
+        fi
+        (( i += 1 ))
+    done
     omp_line="$(move_omp_line "$resume" ${flags[@]+"${flags[@]}"})"
     echo "$(date -u +%FT%TZ) move $sid: pid $pid, pane $pane, cwd $cwd, resume $resume, spec ${spec[*]}, omp line $omp_line"
     move_target_tmux "$pid"
@@ -6967,7 +7056,6 @@ move_relaunch() {
     # The launcher leaves out a --dir that is gone, or is not a directory, by the time it runs
     # (--drop-gone-dirs), since a respawn can come ten minutes after the spec was read. This log
     # says which, as the pane's own lines reach nobody.
-    local i
     for ((i = 0; i + 1 < ${#spec[@]}; i++)); do
         [[ "${spec[i]}" == --dir ]] || continue
         if [[ ! -e "${spec[i+1]}" ]]; then
@@ -7113,6 +7201,12 @@ move_self_in_box() {
     [[ -n "$sid" ]] || die "no OMP_SESSION_ID in this box, so a relaunch could not name the session to resume"
     pane="${TMUX_PANE:-}"
     cwd="$PWD"
+    local why path
+    for path in "$cwd" "${dirs[@]}"; do
+        if why="$(box_dir_private_why "$path")"; then
+            die "cannot move with $path: $why; use a host working directory; nothing was hung up"
+        fi
+    done
     local spec=() own resume="" flags=() flags_note=""
     # The session is resumed by its transcript's path and keeps its session environment and its
     # omp's launch flags, as a move from the host does (move_transcript, move_session_env,

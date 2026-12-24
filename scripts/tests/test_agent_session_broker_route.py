@@ -42,6 +42,9 @@ NAMES = (
     "AGENT_SECRETS_SIGNIN_CLIENT_SECRET_FILE",
     "AGENT_SECRETS_URL",
     "NATS_AUTH",
+    "TMPDIR",
+    "GOTMPDIR",
+    "GOMODCACHE",
 )
 # The machine's own agent-session/env on sami-devbox since 2026-12-17: every session, a box's
 # included, trades the VM's identity and presents the token to the Envoy hub.
@@ -270,6 +273,21 @@ class BoxEnrolledAsItsSession(RouteFixture):
         given = self.box(SID, AGENT_SECRETS_MACHINE_IDENTITY="metadata", NATS_AUTH="broker")
         self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "metadata")
         self.assertEqual(given["NATS_AUTH"], "broker")
+
+    def test_new_box_session_does_not_reapply_host_storage_paths(self) -> None:
+        cfg = self.root / "config" / "agent-session" / "env"
+        cfg.write_text(
+            "export TMPDIR=/mnt/nvme/host/session-tmp/outer GOTMPDIR=/mnt/nvme/host/gotmp\n"
+            "export GOMODCACHE=/mnt/nvme/host/gomodcache\n",
+            encoding="utf-8",
+        )
+        given = self.box(
+            SID, AGENTBOX_SESSION_ENV_LOADED="1", TMPDIR="/tmp", GOTMPDIR="/tmp",
+            GOMODCACHE="/mnt/scratch/host/cache/go-mod",
+        )
+        self.assertEqual(given["TMPDIR"], "/tmp")
+        self.assertEqual(given["GOTMPDIR"], "/tmp")
+        self.assertEqual(given["GOMODCACHE"], "/mnt/scratch/host/cache/go-mod")
 
     def test_a_box_enrolled_under_its_own_name_keeps_the_route(self) -> None:
         """A box whose session was not known when it enrolled (a fresh `-- omp` box) holds no

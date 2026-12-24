@@ -16,6 +16,8 @@ need a real host replaced by no-ops. The docker stub records `docker run`'s argu
 from __future__ import annotations
 
 import os
+import pwd
+import shlex
 import socket
 import stat
 import subprocess
@@ -53,8 +55,8 @@ NO_HOST = (
 
 
 class AgentboxDirs(unittest.TestCase):
-    def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
+    def setUp(self, fixture_parent: str = "/tmp") -> None:
+        self.temp_dir = tempfile.TemporaryDirectory(dir=fixture_parent)
         self.root = Path(self.temp_dir.name)
         self.home = self.root / "home"
         (self.home / ".config").mkdir(parents=True)
@@ -126,10 +128,11 @@ class AgentboxDirs(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def launch(self, *options: str, prelude: str = "", **extra_env: str) -> subprocess.CompletedProcess[str]:
-        """cmd_new with `options`, after `prelude`: shell lines run once the script is sourced."""
+    def launch(self, *options: str, prelude: str = "", command: tuple[str, ...] = ("omp",),
+               **extra_env: str) -> subprocess.CompletedProcess[str]:
+        """cmd_new with `options` and `command`, after `prelude`."""
         script = (f'source "{AGENTBOX}"\nSECRETSD_SOCK="{self.secretsd}"\n'
-                  f'{prelude}{NO_HOST}cmd_new {" ".join(options)} -- omp\n')
+                  f'{prelude}{NO_HOST}cmd_new {" ".join(options)} -- {shlex.join(command)}\n')
         return subprocess.run(
             ["bash", "-c", script],
             capture_output=True,
@@ -149,6 +152,127 @@ class AgentboxDirs(unittest.TestCase):
 
     def workdir_of(self, args: list[str]) -> str:
         return args[args.index("-w") + 1]
+
+    def launch_with_disk(self, command: tuple[str, ...] = ("omp",),
+                         repo: str = "repo1") -> tuple[list[str], Path]:
+        # The fixture represents the loop filesystem with a directory. Record the mount
+        # request, but never call sudo, mkfs or Docker on the host.
+        stubs = self.root / "bin"
+        write_stub(stubs, "truncate", 'touch "${@: -1}"')
+        write_stub(stubs, "mkfs.ext4", "exit 0")
+        write_stub(stubs, "sudo", '[[ "$2" != mount ]] || touch "$6/.mounted-by-test"')
+        write_stub(self.root / "dotfiles" / "scripts", "omp-session-live", "exit 1")
+        args = self.run_args_of(repo, command=command, AGENTBOX_DISK="1g",
+                                AGENTBOX_SCRATCH=str(self.scratch))
+        box_disk = self.boxes / args[args.index("--name") + 1]
+        self.assertTrue((box_disk / ".mounted-by-test").is_file(), box_disk)
+        return args, box_disk
+
+    def assert_private_work_binds(self, args: list[str], box_disk: Path) -> None:
+        scratch = f"/mnt/scratch/{pwd.getpwuid(os.getuid()).pw_name}"
+        binds = [bind.split(":") for bind in self.binds_of(args)]
+        storage = box_disk / ".agentbox-storage"
+        for source, destination in ((storage / "scratch", scratch), (storage / "work", "/work")):
+            self.assertEqual([bind for bind in binds if bind[1:2] == [destination]],
+                             [[str(source), destination]])
+        self.assertFalse(any(parts[0].startswith(f"{self.scratch}/")
+                             or parts[0] in ("/mnt/scratch", scratch, str(self.scratch))
+                             for parts in binds), binds)
+
+    def test_new_box_binds_only_its_own_scratch_and_work(self) -> None:
+        args, box_disk = self.launch_with_disk()
+        self.assert_private_work_binds(args, box_disk)
+
+    def test_resumed_box_binds_only_its_own_scratch_and_work(self) -> None:
+        _, old_disk = self.launch_with_disk()
+        args, box_disk = self.launch_with_disk(("omp", "--resume", "01234567-89ab-cdef-0123-456789abcdef"))
+        self.assertNotEqual(box_disk, old_disk)
+        self.assertIn("OMP_SESSION_EXCLUSIVE=1", args)
+        self.assert_private_work_binds(args, box_disk)
+        self.assertFalse(any(bind.split(":")[0].startswith(f"{old_disk}/")
+                             or bind.split(":")[0] == str(old_disk)
+                             for bind in self.binds_of(args)))
+
+    def test_an_unlimited_box_uses_private_work_and_scratch_beside_the_images(self) -> None:
+        args = self.run_args_of("--disk", "none", "repo1", AGENTBOX_SCRATCH=str(self.scratch))
+        box = args[args.index("--name") + 1]
+        storage = self.root / "disks" / f"{box}.storage"
+        scratch = f"/mnt/scratch/{pwd.getpwuid(os.getuid()).pw_name}"
+        self.assertIn(f"{storage / 'scratch'}:{scratch}", self.binds_of(args))
+        self.assertIn(f"{storage / 'work'}:/work", self.binds_of(args))
+        self.assertTrue((storage / "scratch").is_dir())
+        self.assertTrue((storage / "work").is_dir())
+        self.assertFalse((self.boxes / box / ".agentbox-storage" / "scratch").exists())
+
+    def test_box_creates_writable_scratch_and_work_on_its_disk(self) -> None:
+        _, box_disk = self.launch_with_disk()
+        for path in (box_disk / ".agentbox-storage" / "scratch", box_disk / ".agentbox-storage" / "work"):
+            self.assertTrue(path.is_dir(), path)
+            self.assertEqual(path.stat().st_uid, os.getuid())
+            self.assertTrue(path.stat().st_mode & stat.S_IWUSR, path)
+
+    def test_host_dirs_cannot_replace_the_boxs_scratch_or_work_mount(self) -> None:
+        scratch = f"/mnt/scratch/{pwd.getpwuid(os.getuid()).pw_name}"
+        for host_path in ("/mnt", "/mnt/scratch", scratch, f"{scratch}/session-tmp", "/work", "/work/project"):
+            with self.subTest(host_path=host_path):
+                self.run_args.unlink(missing_ok=True)
+                # Resolve an existing fixture directory to the protected destination
+                # without creating that directory on the host.
+                result = self.launch(
+                    "--dir", str(self.lane),
+                    prelude=f'readlink() {{ printf "%s\\n" {shlex.quote(host_path)}; }}\n',
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"--dir '{host_path}' cannot be given to a box", result.stderr)
+                self.assertFalse(self.run_args.exists())
+
+    def test_no_bind_reaches_another_box_through_a_named_directory(self) -> None:
+        neighbor = self.boxes / "agentbox-neighbor" / "home"
+        neighbor.mkdir(parents=True)
+        for path in (self.boxes, neighbor):
+            with self.subTest(path=path):
+                result = self.launch("--dir", str(path))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"--dir '{path}' cannot be given to a box", result.stderr)
+                self.assertFalse(self.run_args.exists())
+
+    def test_a_symlinked_boxes_root_still_protects_another_boxs_disk(self) -> None:
+        neighbor = self.boxes / "agentbox-neighbor" / "home"
+        neighbor.mkdir(parents=True)
+        alias = self.root / "boxes-alias"
+        alias.symlink_to(self.boxes, target_is_directory=True)
+        result = self.launch("--dir", str(neighbor), AGENTBOX_BOXES=str(alias))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"--dir '{neighbor}' cannot be given to a box", result.stderr)
+        self.assertFalse(self.run_args.exists())
+
+    def test_noncanonical_repository_name_cannot_write_into_private_storage(self) -> None:
+        (self.src / ".agentbox-storage").mkdir()
+        result = self.launch("./.agentbox-storage")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("reserved for the box's private storage", result.stderr)
+        self.assertFalse(self.run_args.exists())
+
+    def test_automatic_checkout_mounts_skip_other_boxes_disks(self) -> None:
+        neighbor = self.boxes / "agentbox-neighbor"
+        (neighbor / "borrowed" / "objects").mkdir(parents=True)
+        (self.src / "from-neighbor").symlink_to(neighbor)
+        alternate = self.src / "repo1" / ".git" / "objects" / "info" / "alternates"
+        alternate.parent.mkdir(parents=True)
+        alternate.write_text(f"{neighbor}/borrowed/objects\n")
+        args = self.run_args_of("--dir", str(self.lane))
+        self.assertFalse(any(bind.startswith((f"{neighbor}:", f"{neighbor}/")) for bind in self.binds_of(args)))
+
+    def test_repositories_named_scratch_or_work_do_not_become_private_bind_sources(self) -> None:
+        for repo, destination in (("scratch", f"/mnt/scratch/{pwd.getpwuid(os.getuid()).pw_name}"), ("work", "/work")):
+            with self.subTest(repo=repo):
+                (self.src / repo).mkdir()
+                args, box_disk = self.launch_with_disk(repo=repo)
+                self.assertEqual(self.workdir_of(args), str(box_disk / repo))
+                sources = [Path(bind.split(":")[0]) for bind in self.binds_of(args)
+                           if bind.split(":")[1:2] == [destination]]
+                self.assertEqual(len(sources), 1, sources)
+                self.assertNotEqual(sources[0], box_disk / repo)
 
     def test_a_named_directory_is_bound_read_write_and_is_the_working_directory(self) -> None:
         args = self.run_args_of("--dir", str(self.lane))
@@ -211,11 +335,13 @@ class AgentboxDirs(unittest.TestCase):
                 self.assertIn(naming, result.stderr)
                 self.assertFalse(self.run_args.exists(), "a box started despite the refusal")
 
-    def test_a_directory_inside_another_box_tree_is_available(self) -> None:
+    def test_a_directory_inside_another_box_tree_is_refused(self) -> None:
         inside = self.boxes / "agentbox-1" / "knives"
         inside.mkdir(parents=True)
-        args = self.run_args_of("--dir", str(inside))
-        self.assertIn(f"{inside}:{inside}", self.binds_of(args))
+        result = self.launch("--dir", str(inside))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"--dir '{inside}' cannot be given to a box", result.stderr)
+        self.assertFalse(self.run_args.exists())
 
     def tree_with_store(self, name: str) -> tuple[Path, Path]:
         """A checkout whose `.git/objects` is a SYMLINK to a store outside it, as

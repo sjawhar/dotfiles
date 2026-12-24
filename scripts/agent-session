@@ -247,8 +247,9 @@ export OMP_CONTEXT=theorem
 # if it exists. Sourced before the session starts, so every host session and every box gets it, and
 # a value already in the environment still wins when the file uses the ${VAR:-default} form. Owned
 # by this user and not group- or world-writable, or it is ignored: it runs as the session.
+# New agent boxes already loaded the file on the host, keeping box-owned storage defaults.
 session_env="${XDG_CONFIG_HOME:-$HOME/.config}/agent-session/env"
-if [[ -f "$session_env" && -O "$session_env" ]]; then
+if [[ "${AGENTBOX_SESSION_ENV_LOADED:-}" != 1 && -f "$session_env" && -O "$session_env" ]]; then
     if [[ -n "$(find "$session_env" -perm /022 -print -quit 2> /dev/null)" ]]; then
         printf 'agent-session: ignoring %s: group- or world-writable\n' "$session_env" >&2
     else

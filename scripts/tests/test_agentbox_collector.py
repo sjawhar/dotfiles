@@ -74,7 +74,7 @@ class AgentboxBoxEnd(unittest.TestCase):
     TIMEOUT = float(os.environ.get("AGENTBOX_TEST_TIMEOUT", "900"))
 
     def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
+        self.temp_dir = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(self.temp_dir.cleanup)
         self.root = Path(self.temp_dir.name)
         self.home = self.root / "home"
@@ -428,14 +428,12 @@ exit "$rc"''')
         self.assertIn(f"removing {box}'s cache {self.cache / box} failed", result.stderr)
         self.assertEqual(self.gone(box), [str(self.cache / box)], result.stdout + result.stderr)
 
-    def test_a_box_with_no_image_gets_no_record(self) -> None:
-        """`--disk 0`: `open_box_disk` deliberately leaves the images directory absent, and such
-        a box has no image to orphan, so the record is skipped rather than made — making that
-        directory is what `scripts/tests/test_agentbox_limits.py` fails on."""
+    def test_record_writer_does_not_create_a_missing_records_directory(self) -> None:
+        """Storage setup creates the default directory; the record writer does not."""
         shutil.rmtree(self.disks)
         result = self.run_bash('box_record_write agentbox-nodisk000001 "" omp')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.disks.exists(), "a box with no image makes no images directory")
+        self.assertFalse(self.disks.exists(), "record writer created a missing records directory")
 
     def test_an_exit_is_recorded_once_however_many_times_it_is_tried(self) -> None:
         """The launcher, close_box and the collector each try; the tally gets one row."""
