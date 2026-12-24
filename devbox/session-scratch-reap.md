@@ -148,11 +148,6 @@ read by the second root below — which, report-only, removes nothing at all, an
 live never takes an entry that has no `OWNER` file, so a path other sessions pass each other by
 absolute name stays where it is.
 
-One interaction to know: `omp/extensions/decision-review-gate.ts` reads reviews from
-`$TMPDIR/verified-linux/reviews`. Its reviewers are `reviewer`/`scout` **tasks**, which run in
-the session's own process and so share its `TMPDIR`; a review written by a *different session*
-would no longer be found, and must be written to an absolute path both sessions name.
-
 ## The tmp root
 
 `/mnt/nvme/<user>/tmp` is the other scratch area on the big disk: the working directories agents
