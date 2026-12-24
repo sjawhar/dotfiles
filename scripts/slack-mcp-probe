@@ -133,6 +133,20 @@ def initialize(mcp: Mapping[str, str]) -> tuple[Message, str]:
     return headers, version
 
 
+def profile_text(text: str) -> str:
+    """The profile text of a tool result's text block. Since 2026-12-24 20:12Z Slack MCP wraps it as a
+    JSON object, {"result": "User ID: …"}; before, the block was the profile text itself."""
+    try:
+        value = cast(object, json.loads(text))
+    except ValueError:
+        return text
+    if isinstance(value, dict):
+        result = cast(dict[str, object], value).get("result")
+        if isinstance(result, str):
+            return result
+    return text
+
+
 def identity(token: str) -> tuple[str, str]:
     auth = {"Authorization": f"Bearer {token}"}
     mcp = {**MCP_HEADERS, **auth}
@@ -172,7 +186,7 @@ def identity(token: str) -> tuple[str, str]:
             block = cast(dict[str, object], item)
             text = block.get("text")
             if block.get("type") == "text" and isinstance(text, str):
-                ids.update(re.findall(r"^User ID:[ \t]*([UW][A-Z0-9]+)[ \t]*$", text, re.MULTILINE))
+                ids.update(re.findall(r"^User ID:[ \t]*([UW][A-Z0-9]+)[ \t]*$", profile_text(text), re.MULTILINE))
     if ids != {user}:
         raise ProbeError("profile_user_mismatch")
     if user != EXPECTED_USER:

@@ -107,9 +107,12 @@ printf 'Bearer stub-broker'
                         result: dict[str, object] = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
                                                      "serverInfo": {"name": "slack", "version": "1"}}
                     else:
-                        user = "U0DIFFERENT" if scenario in ("mismatch", "wrong_user") else "U0C27K7UMRP"
-                        result = {"content": [{"type": "text", "text": f"Name: Test\nUser ID: {user}\nTeam: Test"}],
-                                  "isError": scenario == "tool_error"}
+                        user = "U0DIFFERENT" if scenario in ("mismatch", "wrong_user", "wrapped_mismatch") else "U0C27K7UMRP"
+                        text = f"Name: Test\nUser ID: {user}\nTeam: Test"
+                        if scenario.startswith("wrapped"):
+                            # Slack MCP's text block since 2026-12-24 20:12Z: the profile as a JSON object's result.
+                            text = json.dumps({"result": text})
+                        result = {"content": [{"type": "text", "text": text}], "isError": scenario == "tool_error"}
                     body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result})
                     if scenario != "json":
                         content_type = "text/event-stream"
@@ -192,7 +195,7 @@ def assert_line(result: subprocess.CompletedProcess[str], *, chain: str = "broke
         )
 
 
-@pytest.mark.parametrize("scenario", ["sse", "json", "unauthorized"])
+@pytest.mark.parametrize("scenario", ["sse", "json", "unauthorized", "wrapped"])
 def test_probe_broker_reads_user_and_team(slack: Slack, scenario: str) -> None:
     result = slack.run("broker", scenario=scenario)
     assert_line(result, error="http_401" if scenario == "unauthorized" else "-")
@@ -268,7 +271,7 @@ def test_probe_does_not_call_slack_when_header_fails(slack: Slack) -> None:
 
 
 @pytest.mark.parametrize(("scenario", "error", "call_count"), [
-    ("mismatch", "profile_user_mismatch", 4), ("auth_error", "invalid_auth", 4),
+    ("mismatch", "profile_user_mismatch", 4), ("wrapped_mismatch", "profile_user_mismatch", 4), ("auth_error", "invalid_auth", 4),
     ("wrong_user", "unexpected_user_id", 4), ("wrong_team", "unexpected_team_id", 4),
     ("tool_error", "profile_error", 3), ("notification_error", "http_400", 2),
 ])
