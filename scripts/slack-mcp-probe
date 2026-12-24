@@ -135,14 +135,17 @@ def initialize(mcp: Mapping[str, str]) -> tuple[Message, str]:
 
 def profile_text(text: str) -> str:
     """The profile text of a tool result's text block. Since 2026-12-24 20:12Z Slack MCP wraps it as a
-    JSON object, {"result": "User ID: …"}; before, the block was the profile text itself."""
+    JSON object, {"result": "User ID: …"}; before, the block was the profile text itself. Only an
+    object whose one key is "result" is that wrapper: one that also carries "error" or any other key
+    is not a profile, so its text is matched as it stands, which holds no "User ID:" line."""
     try:
         value = cast(object, json.loads(text))
     except ValueError:
         return text
     if isinstance(value, dict):
-        result = cast(dict[str, object], value).get("result")
-        if isinstance(result, str):
+        wrapper = cast(dict[str, object], value)
+        result = wrapper.get("result")
+        if set(wrapper) == {"result"} and isinstance(result, str):
             return result
     return text
 
