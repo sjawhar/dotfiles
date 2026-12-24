@@ -870,12 +870,16 @@ class WorkspaceRootTest(WorkspaceCase):
         self.nvme = self.base / "mnt-nvme"
         self.big_disk = self.nvme / USER
         self.big = self.big_disk / "worktrees"
-        old_home, old_nvme = os.environ.get("HOME"), AW.NVME
+        # A session pod's kept disk; absent unless a case makes it, as on a dev box.
+        self.work = self.base / "work"
+        old_home, old_nvme, old_work = os.environ.get("HOME"), AW.NVME, AW.WORK
         os.environ["HOME"] = str(self.home)
         AW.NVME = self.nvme
+        AW.WORK = self.work
 
         def restore() -> None:
             AW.NVME = old_nvme
+            AW.WORK = old_work
             if old_home is None:
                 os.environ.pop("HOME", None)
             else:
@@ -898,6 +902,19 @@ class WorkspaceRootTest(WorkspaceCase):
         tree = self.legacy / "proj" / "alpha"
         self.assertTrue((tree / "file.txt").is_file())
         self.assertEqual(out.strip().splitlines()[-1], str(tree))
+
+    def test_new_lands_on_the_kept_work_disk_in_a_session_pod(self) -> None:
+        """A session pod's HOME is on its container root, which a restart empties and whose
+        ephemeral-storage limit evicts the pod: on 2026-12-24 at 14:56:30Z about 8 trees under
+        ~/.worktrees took one past 9920Mi. Its /work survives a restart."""
+        self.work.mkdir()
+        code, out = self.run_aw("new", "proj", "alpha")
+        self.assertEqual(code, 0, out)
+        tree = self.work / "worktrees" / "proj" / "alpha"
+        self.assertTrue((tree / "file.txt").is_file(), "the tree was not made on /work")
+        self.assertEqual(out.strip().splitlines()[-1], str(tree))
+        self.assertFalse((self.legacy / "proj").exists(), "a pod wrote a tree to its container root")
+        self.assertIn(self.legacy, AW.ws_roots(), "a tree already under ~/.worktrees is no longer found")
 
     @unittest.skipIf(os.getuid() == 0, "root writes through a mode that denies everyone else")
     def test_a_big_disk_this_user_cannot_write_is_not_used(self) -> None:
@@ -974,14 +991,16 @@ class BoxWorkspaceRootTest(WorkspaceCase):
         self.bind = bind_root / "bound-lane"
         self.bind.mkdir()
         old = {k: os.environ.get(k) for k in ("HOME", "AGENTBOX_BOX", "AGENTBOX_DIRS")}
-        old_nvme = AW.NVME
+        old_nvme, old_work = AW.NVME, AW.WORK
         os.environ["HOME"] = str(self.home)
         os.environ["AGENTBOX_BOX"] = "agentbox-0123456789ab"
         os.environ["AGENTBOX_DIRS"] = str(self.bind)
         AW.NVME = self.nvme
+        AW.WORK = self.base / "work"  # no /work in this box unless a case gives one
 
         def restore() -> None:
             AW.NVME = old_nvme
+            AW.WORK = old_work
             for key, value in old.items():
                 if value is None:
                     os.environ.pop(key, None)
@@ -997,6 +1016,15 @@ class BoxWorkspaceRootTest(WorkspaceCase):
         tree = self.bind / "worktrees" / "proj" / "alpha"
         self.assertTrue((tree / "file.txt").is_file(), out)
         self.assertFalse((self.legacy / "proj").exists(), "a box wrote to its own private home")
+
+    def test_a_box_given_work_as_its_dir_walks_that_root_once(self) -> None:
+        AW.WORK = self.bind
+        roots = AW.ws_roots()
+        self.assertEqual(roots.count(self.bind / "worktrees"), 1, roots)
+        self.run_aw("new", "proj", "alpha")
+        code, listing = self.run_aw("list", "proj")
+        self.assertEqual(code, 0, listing)
+        self.assertEqual(listing.count("alpha"), 1, listing)
 
     def test_a_bound_dir_that_is_not_a_checkout_is_preferred(self) -> None:
         checkout = self.base / "bound-checkout"
