@@ -36,7 +36,7 @@ from scripts.tests.test_agent_secrets_launchers import DOTFILES, SESSION, write_
 # STUB_ENROLL_REFUSED is set, when it exits 1 with a progress line and the broker's refusal last, or
 # STUB_ENROLL_RATE_LIMITED is, when each of its first that many calls exits 1 with the broker's 429
 # (as `HTTP 429:` with no reason where STUB_ENROLL_REDACTED is set, as the client prints it for a
-# broker URL that holds user info).
+# broker URL that holds user info), or STUB_ENROLL_LINE is, when it exits 1 with that line last.
 POD_AGENT_SECRETS_STUB = r"""
 case "$1 ${2:-}" in
     "machine login-status")
@@ -63,6 +63,10 @@ case "$1 ${2:-}" in
     "enroll --pod")
         shift
         { printf 'ENROLL'; printf ' [%s]' "$@"; echo " KEYDIR=${AGENT_SECRETS_KEY_DIR:-unset}"; } >>"$STUB_ROOT/enrolls"
+        if [[ -n "${STUB_ENROLL_LINE:-}" ]]; then
+            printf '%s\n' "$STUB_ENROLL_LINE" >&2
+            exit 1
+        fi
         if [[ -n "${STUB_ENROLL_REFUSED:-}" ]]; then
             echo "mise agent-secrets@legion-envoy-v9.9.9 [1/3] download agent-secrets-amd64.tar.gz" >&2
             echo "agent-secrets enroll --pod: this pod (account system:serviceaccount:engineering:agent-session, pod uid 5a1d) could not log in: HTTP 403 PERSON_NOT_ENTITLED: the pod's owner is not a member of its namespace's roster group now: the roster group engineering@theorem.dev of the namespace \"engineering\" does not list nobody-x@theorem.dev (the owner of the pod engineering/agent-session-x); asked https://broker.example" >&2
@@ -615,6 +619,59 @@ class PodHelper(unittest.TestCase):
         self.assertEqual(self.lines("enrolls"), [])
         self.assertEqual(len(self.lines("serves")), 1)
         self.assertEqual(result.stdout.splitlines()[-1], f"AGENT pid={pid} KEYDIR=unset")
+
+    # enroll's last line for a role pod, as cybermonklabs/legion packages/envoy/cmd/cipher/pod.go's
+    # podRefusal writes it, with the given words after "could not log in: ".
+    @staticmethod
+    def enroll_line(words: str) -> str:
+        return (
+            "agent-secrets enroll --pod: this pod (account system:serviceaccount:engineering:agent-session, pod uid 5a1d) "
+            f"could not log in: {words}; asked the broker AGENT_SECRETS_URL names"
+        )
+
+    def test_a_refusal_that_mentions_a_5xx_is_still_a_refusal(self) -> None:
+        """The status is the one right after "could not log in:": a 403 whose message names an
+        earlier 503 keeps nothing of the start's enrollment, while an outage the client waited out
+        (`the broker could not serve the call (HTTP 503 …)`) keeps it."""
+        subject = "system:serviceaccount:engineering:agent-session"
+        self.write_token(pod_token(subject))
+        keys = self.key_dir_holding("refused-503", self.ENROLLED)
+        refused = self.enroll_line("HTTP 403 POD_UNOWNED: owner not found; upstream reported HTTP 503 earlier")
+        result, pid = self.session(STUB_ENROLL_LINE=refused, AGENT_SECRETS_KEY_DIR=str(keys))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.lines("serves")), 1)
+        self.assertEqual(result.stdout.splitlines()[-1], f"AGENT pid={pid} KEYDIR=unset")
+        (self.root / "serves").unlink()
+        outage = self.enroll_line(
+            "the broker could not serve the call (HTTP 503 UNAVAILABLE: database); tried for 2m0s, and the wait "
+            "of 30s the broker asked for runs past the 2m0s enroll --pod waits out an outage for"
+        )
+        result, pid = self.session(STUB_ENROLL_LINE=outage, AGENT_SECRETS_KEY_DIR=str(keys))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={keys}"], result.stderr)
+        self.assertEqual(self.lines("serves"), [])
+
+    def test_a_refused_key_dir_that_is_the_clients_default_gets_no_broker(self) -> None:
+        """With AGENT_SECRETS_KEY_DIR unset the client reads $XDG_RUNTIME_DIR/agent-secrets. A refused
+        pod whose key dir is that directory would still sign with the refused enrollment, so the
+        agent gets no broker (AGENT_SECRETS_URL unset, NATS_AUTH=broker) and no helper starts; one
+        line says why. The same refusal over another directory takes the helper
+        (test_a_refused_enroll_keeps_nothing_of_the_start_enrollment)."""
+        subject = "system:serviceaccount:engineering:agent-session"
+        self.write_token(pod_token(subject))
+        keys = self.run_dir / "agent-secrets"
+        keys.mkdir(parents=True)
+        for name, text in self.ENROLLED.items():
+            (keys / name).write_text(text)
+        result, pid = self.session(STUB_ENROLL_REFUSED="1", AGENT_SECRETS_KEY_DIR=str(keys))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR=unset"], result.stderr)
+        self.assertEqual(self.lines("serves"), [])
+        given = self.agent_env()
+        self.assertNotIn("AGENT_SECRETS_URL", given)
+        self.assertEqual(given.get("NATS_AUTH"), "broker")
+        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+        self.assertIn("is the one the agent-secrets client reads by default", result.stderr)
 
     def test_no_broker_is_no_pod(self) -> None:
         env = dict(self.env)
