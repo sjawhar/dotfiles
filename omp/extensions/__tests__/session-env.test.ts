@@ -290,6 +290,7 @@ describe("the Python eval kernel's environment", () => {
 			HOME: "omp's own fixed allowlist passes it, which droppedByKernel does not model",
 			AGENT_SECRETS_TRADE_ATTEMPT_MS: "for tests only (legion cipher-client token-client.ts); no launcher sets it",
 			AGENT_SECRETS_RENEW_TEST_SECOND: "for tests only (legion cipher-client settings-file.ts); not a client route",
+			AGENT_SECRETS_PANE_REGISTRAR: "the pane identity's bearer subject token",
 			CIPHER_TOKEN_FILE: "the runtime's token-file credential; the dotfiles launchers do not supply this route",
 		};
 		expect(await droppedByKernel(["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"])).toEqual([
@@ -298,6 +299,7 @@ describe("the Python eval kernel's environment", () => {
 		]);
 		expect(await droppedByKernel(["AGENT_SECRETS_RENEW_TEST_SECOND"])).toEqual(["AGENT_SECRETS_RENEW_TEST_SECOND"]);
 		expect(await droppedByKernel(["CIPHER_TOKEN_FILE"])).toEqual(["CIPHER_TOKEN_FILE"]);
+		expect(await droppedByKernel(["AGENT_SECRETS_PANE_REGISTRAR"])).toEqual(["AGENT_SECRETS_PANE_REGISTRAR"]);
 		expect((await droppedByKernel(names)).filter(name => !Object.hasOwn(staysOut, name))).toEqual([]);
 	});
 

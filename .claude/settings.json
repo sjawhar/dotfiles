@@ -96,8 +96,18 @@
     },
     "legion-plugins": {
       "source": {
-        "source": "github",
-        "repo": "sjawhar/legion"
+        "source": "settings",
+        "name": "legion-plugins",
+        "plugins": [
+          {
+            "name": "claude-envoy",
+            "source": {
+              "source": "npm",
+              "package": "@sjawhar/claude-envoy",
+              "version": "14.0.0"
+            }
+          }
+        ]
       }
     },
     "ctx-memory": {

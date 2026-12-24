@@ -14,8 +14,9 @@ when one of these holds:
     tag. Claude Code 2.1.316 then leaves it out of `claude plugin marketplace list` and answers
     `claude plugin marketplace update` with "Marketplace '<name>' not found" until
     `claude plugin marketplace add <repo>#<ref>` registers it again and fetches that tag, which this
-    script runs in the place of the update. It registers again only a github source of a repo and
-    an optional ref.
+    script runs in the place of the update.
+  - settings.json declares an inline marketplace. Reconcile it through Claude Code before installing
+    or updating an exact npm pin; do not update a plugin from the superseded catalog.
   - its record says it was last fetched more than STALE_AFTER ago, or does not say when: a catalog
     on a branch (claude-plugins-official, this repository's sjawhar) moves without a commit here,
     and a plugin update that failed after its catalog was fetched is tried again then.
@@ -110,10 +111,11 @@ class Claude:
         self.held: bytes | None = self.settings.read_bytes() if self.settings.exists() else None
         self.failures: list[str] = []
 
-    def run(self, args: list[str]) -> str | None:
+    def run(self, args: list[str], *, sync_plugins: bool = False) -> str | None:
         """Return stdout on success; on failure record the command, status and last output."""
+        env = {**self.env, "CLAUDE_CODE_SYNC_PLUGIN_INSTALL": "1"} if sync_plugins else self.env
         result = subprocess.run(
-            ["claude", *args], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
+            ["claude", *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
         )
         self.put_back()
         shown = "`claude " + " ".join(args) + "`"
@@ -163,6 +165,44 @@ class Claude:
 def same_source(declared: JsonObject, registered: JsonObject) -> bool:
     """True when the registration has every field of the declaration, and the same ref or none."""
     return all(registered.get(key) == declared.get(key) for key in {*declared, "ref"})
+
+
+def reconcile_inline_marketplace(claude: Claude, config: Path, name: str,
+                                 source: JsonObject, registered: JsonObject) -> bool:
+    moved = not same_source(source, as_object(registered.get("source")))
+    if moved:
+        if claude.run(["--setting-sources", "user", "-p", "/usage"], sync_plugins=True) is None:
+            return False
+        record = read_object(config / "plugins/known_marketplaces.json").get(name)
+        if not same_source(source, as_object(as_object(record).get("source"))):
+            reason = f"{name}: Claude Code did not register the declared settings source"
+            claude.failures.append(reason)
+            log(reason)
+            return False
+    entries = source.get("plugins")
+    if not isinstance(entries, list):
+        return moved
+    before = installed(config)
+    enabled = as_object(read_object(claude.settings).get("enabledPlugins"))
+    changed = moved
+    for entry in map(as_object, cast(list[object], entries)):
+        package = as_object(entry.get("source"))
+        plugin, version = entry.get("name"), package.get("version")
+        if package.get("source") != "npm" or not isinstance(plugin, str) or not isinstance(version, str):
+            continue
+        plugin_id = f"{plugin}@{name}"
+        if before.get(plugin_id, {}).get("version") == version:
+            continue
+        if plugin_id not in before and enabled.get(plugin_id) is not True:
+            continue
+        action = "update" if plugin_id in before else "install"
+        if claude.run(["plugin", action, plugin_id, *USER_SCOPE]) is not None:
+            if installed(config).get(plugin_id, {}).get("version") != version:
+                reason = f"{plugin_id}: Claude Code did not install {version}"
+                claude.failures.append(reason)
+                log(reason)
+            changed = True
+    return changed
 
 
 def fetched_long_ago(record: JsonObject, now: datetime) -> str | None:
@@ -344,10 +384,20 @@ def main() -> int:
 
     now = datetime.now(timezone.utc)
     done: set[str] = set()
-    for name, record in registered.items():
+    inline = {name for name, entry in declared.items()
+              if as_object(as_object(entry).get("source")).get("source") == "settings"}
+    for name in sorted(registered.keys() | inline):
+        record = registered.get(name)
         record = as_object(record)
         have = as_object(record.get("source"))
         want = as_object(as_object(declared.get(name)).get("source"))
+        if name in inline:
+            try:
+                if reconcile_inline_marketplace(claude, config, name, want, record):
+                    done.add(name)
+            except (OSError, ValueError) as error:
+                claude.failures.append(f"{name}: {error}")
+            continue
         plugins = {plugin: entry for plugin, entry in before.items() if plugin.rpartition("@")[2] == name}
         canonical_team = name == TEAM_MARKET and (
             is_github_source(record, TEAM_SOURCE) or is_github_source({"source": want}, TEAM_SOURCE)
@@ -418,7 +468,7 @@ def main() -> int:
     if claude.failures:
         log(f"{len(claude.failures)} failed")
         return 1
-    log(f"{len(done)} of {len(registered)} marketplaces fetched; the others needed nothing")
+    log(f"{len(done)} of {len(registered.keys() | inline)} marketplaces fetched; the others needed nothing")
     return 0
 
 

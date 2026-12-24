@@ -58,6 +58,8 @@ def save():
 
 
 def key(source):
+    if source["source"] == "settings":
+        return source["name"]
     return source["repo"] + ("#" + source["ref"] if source.get("ref") else "")
 
 
@@ -94,7 +96,13 @@ def fetch_catalog(name, source):
 
 if " ".join(args) in state.get("fail", []):
     refuse("simulated failure: " + " ".join(args))
-if args[:3] == ["plugin", "marketplace", "add"]:
+if args == ["--setting-sources", "user", "-p", "/usage"]:
+    if os.environ.get("CLAUDE_CODE_SYNC_PLUGIN_INSTALL") != "1":
+        refuse("inline marketplace sync was not requested")
+    for name, source in declared.items():
+        if source["source"] == "settings":
+            fetch_catalog(name, source)
+elif args[:3] == ["plugin", "marketplace", "add"]:
     repo, _, ref = args[3].partition("#")
     source = {"source": "github", "repo": repo, **({"ref": ref} if ref else {})}
     name = state["catalogs"][key(source)]["name"]
@@ -119,7 +127,7 @@ elif args[:2] == ["plugin", "list"] and args[2:] == ["--json"]:
     print(json.dumps([{"id": plugin, **record, "enabled": settings.get("enabledPlugins", {}).get(plugin, False)
                        and plugin not in state.get("inactive", [])}
                       for plugin, entries in installed["plugins"].items() for record in entries]))
-elif args[:2] == ["plugin", "update"]:
+elif args[:2] in (["plugin", "install"], ["plugin", "update"]):
     plugin, _, market = args[2].rpartition("@")
     fetched = state.get("fetched", {}).get(market)
     if fetched is None:
@@ -332,6 +340,27 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         # The add rewrote the tracked settings.json in another form; the run put its bytes back.
         self.assertIn("Claude Code wrote the same settings in its own form", r.stdout)
         self.assertEqual((self.checkout / ".claude" / "settings.json").read_bytes(), settings)
+
+    def test_an_inline_npm_pin_replaces_a_github_registration(self) -> None:
+        name = "legion-plugins"
+        plugin = "claude-envoy@legion-plugins"
+        source = {"source": "settings", "name": name, "plugins": [{
+            "name": "claude-envoy", "source": {
+                "source": "npm", "package": "@sjawhar/claude-envoy", "version": "14.0.0",
+            },
+        }]}
+        self.declare({name: {"source": source}})
+        self.register({name: ({"source": "github", "repo": "sjawhar/legion"}, FRESH)})
+        self.install({plugin: ("13.0.0", "6" * 40)})
+        self.set_state(catalogs={name: {"name": name, "sha": "7" * 40, "plugins": {"claude-envoy": "14.0.0"}}})
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["--setting-sources user -p /usage", f"plugin update {plugin} --scope user"])
+        self.assertEqual(self.known()[name]["source"], source)
+        self.assertEqual(self.installed()[plugin]["version"], "14.0.0")
+        self.log.unlink()
+        r = self.update()
+        self.assertEqual((r.returncode, self.calls()), (0, []), r.stdout + r.stderr)
 
     def test_a_change_of_what_settings_hold_during_the_run_is_left_and_reported(self) -> None:
         self.register({name: ({"source": "github", "repo": "sjawhar/knives"} if name == "knives" else source, FRESH)
