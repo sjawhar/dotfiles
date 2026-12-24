@@ -6,9 +6,10 @@ On 2026-12-24 needrestart, run by unattended-upgrades after a libc6 update, rest
 containerd under 43 running agent boxes on sami-devbox, and `docker exec` into every one of them
 failed from 06:56Z. installers/sysbox.sh calls this step for both.
 
-Technique: INSTALL_ROOT holds /etc/needrestart; a fake sudo runs its command as the test user. The
-check reads needrestart.conf the way needrestart does, so each test's needrestart.conf loads the
-conf.d of its INSTALL_ROOT, as the real one loads /etc/needrestart/conf.d.
+Technique: INSTALL_ROOT holds /etc/needrestart and the systemd unit directories; a fake sudo runs
+its command as the test user. The check reads needrestart.conf the way needrestart does, so each
+test's needrestart.conf loads the conf.d of its INSTALL_ROOT, as the real one loads
+/etc/needrestart/conf.d.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ WRITTEN = (
     + "$nrconf{override_rc}{qr(^sysbox)} = 0;\n"
     + "$nrconf{override_rc}{qr(^containerd)} = 0;\n"
 )
-KEPT = "sysbox.service: listed, not restarted; containerd.service: listed, not restarted"
+KEPT = "containerd.service: listed, not restarted; sysbox.service: listed, not restarted"
 # needrestart.conf's own defaults that matter here, and its loader, word for word but for the path.
 DEFAULTS = "$nrconf{override_rc} = {\n    qr(^dbus) => 0,\n    qr(^docker) => 0,\n};\n"
 LOADER = """
@@ -42,6 +43,7 @@ if(-d q(/etc/needrestart/conf.d)) {
       }
 }
 """
+SYSBOX_UNITS = ("sysbox.service", "sysbox-fs.service", "sysbox-mgr.service", "containerd.service")
 
 
 @final
@@ -67,6 +69,16 @@ class Machine:
     def needrestart_conf(self, text: str = DEFAULTS + LOADER) -> None:
         conf_d = str(self.etc / "conf.d")
         _ = (self.etc / "needrestart.conf").write_text(text.replace("/etc/needrestart/conf.d", conf_d))
+
+    def snippet(self, name: str, text: str) -> None:
+        self.conf.parent.mkdir(exist_ok=True)
+        _ = (self.conf.parent / name).write_text(text)
+
+    def units(self, *names: str) -> None:
+        units = self.root / "lib" / "systemd" / "system"
+        units.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            _ = (units / name).write_text("[Service]\n")
 
     def keeps(self, *units: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -99,32 +111,67 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         after = m.conf.stat()
         self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
 
+    def test_every_installed_unit_the_rule_covers_is_checked(self) -> None:
+        m = self.machine()
+        m.needrestart_conf()
+        m.units(*SYSBOX_UNITS)
+        result = m.keeps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for unit in SYSBOX_UNITS:
+            self.assertIn(f"{unit}: listed, not restarted", result.stdout)
+        # Another snippet, read after ours, turns sysbox-fs's restart back on: needrestart takes the
+        # first match in Perl's hash order, so this is a coin toss, and the step must fail.
+        m.snippet("99-later.conf", "$nrconf{override_rc}{qr(^sysbox-fs\\.service$)} = 1;\n")
+        result = m.keeps()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("sysbox-fs.service: would restart in plain ((?^:^sysbox-fs\\.service$))", result.stderr)
+
+    def test_every_mode_needrestart_runs_in_is_checked(self) -> None:
+        # apt's hook runs needrestart with -m u, and a snippet can read $opt_m.
+        m = self.machine()
+        m.needrestart_conf()
+        m.snippet("99-later.conf", "$nrconf{override_rc}{qr(^sysbox)} = 1 if defined $opt_m && $opt_m eq 'u';\n")
+        result = m.keeps()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("sysbox.service: would restart in -m u ((?^:^sysbox))", result.stderr)
+
+    def test_a_snippet_needrestart_cannot_parse_fails_the_step(self) -> None:
+        m = self.machine()
+        m.needrestart_conf()
+        m.snippet("99-later.conf", "$nrconf{override_rc}{\n")
+        result = m.keeps()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("99-later.conf", result.stderr)
+        # needrestart runs under `use strict`, and so does the check: an undeclared array fails it.
+        m.snippet("99-later.conf", "$nrconf{override_rc}{qr(^getty@tty3)} = 0;\n")
+        result = m.keeps()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('Global symbol "@tty3"', result.stderr)
+
+    def test_an_instance_unit_name_is_written_literally(self) -> None:
+        m = self.machine()
+        m.needrestart_conf()
+        result = m.keeps("getty@tty3.service")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("$nrconf{override_rc}{qr(^getty\\@tty3\\.service)} = 0;", m.conf.read_text())
+        self.assertIn("getty@tty3.service: listed, not restarted", result.stdout)
+
     def test_a_file_that_differs_is_replaced_and_its_old_text_said(self) -> None:
         m = self.machine()
         m.needrestart_conf()
-        m.conf.parent.mkdir()
-        _ = m.conf.write_text("$nrconf{override_rc}{qr(^sysbox)} = 1;\n")
+        m.snippet("50-sysbox.conf", "$nrconf{override_rc}{qr(^sysbox)} = 1;\n")
         result = m.keeps()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("which held: $nrconf{override_rc}{qr(^sysbox)} = 1;", result.stdout)
         self.assertEqual(m.conf.read_text(), WRITTEN)
 
-    def test_the_check_fails_when_needrestart_could_still_restart_one(self) -> None:
-        # Another snippet, read after ours, turns sysbox-fs's restart back on: needrestart takes the
-        # first match in Perl's hash order, so this is a coin toss, and the step must fail.
+    def test_a_directory_in_the_files_place_fails_the_step(self) -> None:
         m = self.machine()
-        m.needrestart_conf()
-        m.conf.parent.mkdir()
-        later = m.conf.parent / "99-later.conf"
-        _ = later.write_text("$nrconf{override_rc}{qr(^sysbox-fs)} = 1;\n")
-        result = m.keeps("sysbox-fs", "containerd")
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("sysbox-fs.service: would restart ((?^:^sysbox-fs))", result.stderr)
-        # A snippet needrestart cannot parse fails it too, naming the file.
-        _ = later.write_text("$nrconf{override_rc}{\n")
+        m.conf.mkdir(parents=True)
         result = m.keeps()
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("99-later.conf", result.stderr)
+        self.assertEqual(list(m.conf.iterdir()), [])
+        self.assertEqual([p.name for p in m.conf.parent.iterdir()], ["50-sysbox.conf"])
 
     def test_a_machine_without_needrestart_gets_the_file_for_later(self) -> None:
         m = self.machine()
@@ -143,6 +190,8 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
     def test_this_machines_needrestart_conf_restarts_neither(self) -> None:
         m = self.machine()
         m.needrestart_conf(SYSTEM_CONF.read_text())
+        m.units(*SYSBOX_UNITS)
         result = m.keeps()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(KEPT, result.stdout)
+        for unit in SYSBOX_UNITS:
+            self.assertIn(f"{unit}: listed, not restarted", result.stdout)
