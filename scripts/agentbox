@@ -2020,7 +2020,11 @@ build_image() {
 }
 
 ensure_network() {
-    docker network inspect "$NETWORK" >/dev/null 2>&1 || docker network create "$NETWORK" >/dev/null
+    # agent-infra's SSH monitor exempts box-to-host logins by this exact CIDR
+    # (monitoring/Pulumi.prod.yaml, sshTrustedCidrs); without --subnet a recreated
+    # network takes whatever range Docker picks next.
+    docker network inspect "$NETWORK" >/dev/null 2>&1 \
+        || docker network create --subnet 172.25.0.0/24 --gateway 172.25.0.1 "$NETWORK" >/dev/null
     # omp-embed (installers/omp-embed.sh) serves mnemopi embeddings for every
     # session on the machine; boxes reach it by name on this network.
     if docker inspect "$EMBED_NAME" >/dev/null 2>&1 \
