@@ -67,12 +67,12 @@ class Told:
     summary), each request the Envoy listener stand-in got, as (path, body), and the text of each
     report file the run wrote, which is where a run that only clears says it."""
 
-    def __init__(self, notifications: list[dict], envoy: list[tuple[str, dict]], reports: list[str] = ()) -> None:
+    def __init__(self, notifications: list[dict], envoy: list[tuple[str, dict]], reports: list[str]) -> None:
         self.notifications = notifications
         self.posts = [(notification["key"], notification["summary"]) for notification in notifications]
         self.texts = [summary for _, summary in self.posts]
         self.envoy = envoy
-        self.reports = list(reports)
+        self.reports = reports
 
     @property
     def said(self) -> list:
