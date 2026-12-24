@@ -679,6 +679,42 @@ class PodHelper(unittest.TestCase):
         self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
         self.assertIn("is the one the agent-secrets client reads by default", result.stderr)
 
+    def refused_in_the_default_dir(self) -> Path:
+        """A refused role pod whose key dir is the client's default and holds the start's files."""
+        self.write_token(pod_token("system:serviceaccount:engineering:agent-session"))
+        keys = self.run_dir / "agent-secrets"
+        keys.mkdir(parents=True)
+        for name, text in self.ENROLLED.items():
+            (keys / name).write_text(text)
+        return keys
+
+    def test_a_refused_default_key_dir_falls_back_to_a_private_tmp_dir(self) -> None:
+        """Where the pod's own directory cannot be made (a file where it goes), the refusal directory
+        is a private one under TMPDIR, again holding only enrollment.error."""
+        keys = self.refused_in_the_default_dir()
+        (self.root / "work").write_text("a file where the pod's directory goes\n")
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        result, pid = self.session(STUB_ENROLL_REFUSED="1", AGENT_SECRETS_KEY_DIR=str(keys), TMPDIR=str(tmp))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (made,) = tmp.iterdir()
+        self.assertTrue(made.name.startswith("agent-secrets-refused."), made)
+        self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={made}"], result.stderr)
+        self.assertEqual(sorted(p.name for p in made.iterdir()), ["enrollment.error"])
+
+    def test_a_refused_default_key_dir_with_nowhere_to_isolate_does_not_start_the_agent(self) -> None:
+        """Where neither the pod's directory nor one under TMPDIR can be made, the agent does not
+        start: with the variable unset it would sign with the refused enrollment."""
+        keys = self.refused_in_the_default_dir()
+        (self.root / "work").write_text("a file where the pod's directory goes\n")
+        blocked = self.root / "not-a-dir"
+        blocked.write_text("a file where TMPDIR goes\n")
+        result, _ = self.session(STUB_ENROLL_REFUSED="1", AGENT_SECRETS_KEY_DIR=str(keys), TMPDIR=str(blocked))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse((self.root / "agent-at").exists())
+        self.assertIn("the agent does not start, since it would sign with that refused enrollment", result.stderr)
+
     def test_no_broker_is_no_pod(self) -> None:
         env = dict(self.env)
         del env["AGENT_SECRETS_URL"]
