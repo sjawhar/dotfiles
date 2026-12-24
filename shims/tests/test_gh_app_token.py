@@ -75,6 +75,10 @@ if [ -n "${CLIENT_STUB_EXIT:-}" ]; then
   [ -z "${CLIENT_STUB_STDERR:-}" ] || printf '%s\\n' "$CLIENT_STUB_STDERR" >&2
   exit "$CLIENT_STUB_EXIT"
 fi
+if [ "$1" = GH_PUBLIC_REPO_PAT ]; then
+  printf '%s\\n' ghp_broker_upstream_token
+  exit 0
+fi
 printf '%s' "$CLIENT_STUB_RESPONSE"
 """
 # The repository root: broker-url.sh loads its broker.env through DOTFILES_DIR.
@@ -158,6 +162,10 @@ class GhAppTokenTests(unittest.TestCase):
             stub.chmod(0o700)
         self.secrets_log = Path(self.temp_dir.name) / "secrets.log"
         self.client_log = Path(self.temp_dir.name) / "agent-secrets.log"
+        # secretsd's config, which the fallback is read through when it exists: present unless a case removes it.
+        self.secretsd_config = Path(self.temp_dir.name) / "secretsd" / "config.toml"
+        self.secretsd_config.parent.mkdir()
+        self.secretsd_config.write_text('[source.dotfiles]\npath = "~/.dotfiles"\n')
         self.github = GitHubStandIn()
         self.enterContext(patch.object(gh_app_token, "CACHE_DIR", self.cache_dir))
         self.enterContext(patch.object(gh_app_token, "GITHUB_API", self.github.url))
@@ -170,6 +178,7 @@ class GhAppTokenTests(unittest.TestCase):
                 {
                     "PATH": f"{self.stub_dir}{os.pathsep}{os.environ['PATH']}",
                     "SECRETS_STUB_LOG": str(self.secrets_log),
+                    "SECRETSD_CONFIG": str(self.secretsd_config),
                     "CLIENT_STUB_LOG": str(self.client_log),
                     "CLIENT_STUB_RESPONSE": BROKER_RESPONSE,
                     "DOTFILES_DIR": str(DOTFILES),
@@ -385,6 +394,48 @@ class GhAppTokenTests(unittest.TestCase):
         )
         # The fallback is static: no token-cache entry is written for it.
         self.assertFalse(gh_app_token.token_cache_file("agent", "metr").exists())
+
+    def test_with_no_secretsd_config_the_fallback_comes_from_the_broker(self):
+        # A pod of Sami's image has no secretsd: `secrets get` failed "no secretsd config at
+        # /home/legion/.config/secretsd/config.toml", so every gh call on an upstream repository there was
+        # refused (INFRA-9191, 2026-12-24). The broker serves the same personal token under the same name.
+        self.secretsd_config.unlink()
+        with self.as_agent():
+            rc, stdout, stderr = self.run_main(
+                ["agent", "get"], stdin="host=github.com\npath=can1357/oh-my-pi.git\n\n"
+            )
+
+        self.assertEqual(rc, 0, stderr)
+        self.assertIn("password=ghp_broker_upstream_token", stdout)
+        self.assertIn("GH_PUBLIC_REPO_PAT", stderr)
+        self.assertEqual(self.secrets_calls(), [])
+        self.assertEqual(
+            self.client_calls(),
+            self.broker_command("can1357") + self.broker_command("can1357", secret="GH_PUBLIC_REPO_PAT"),
+        )
+        self.assertFalse(gh_app_token.token_cache_file("agent", "can1357").exists())
+
+    def test_with_no_secretsd_config_a_broker_refusal_of_the_fallback_quits_naming_it(self):
+        self.secretsd_config.unlink()
+        self.git_config["gh-app.agent.fallback-secret"] = "GH_MISSING_TOKEN"
+        cause = "agent-secrets: no agent secret has this name (UNKNOWN_SECRET)"
+        stub = self.stub_dir / "agent-secrets"
+        stub.write_text(
+            stub.read_text().replace(
+                'if [ "$1" = GH_PUBLIC_REPO_PAT ]; then',
+                f'if [ "$1" = GH_MISSING_TOKEN ]; then\n  printf \'%s\\n\' \'{cause}\' >&2\n  exit 1\nfi\nif false; then',
+                1,
+            )
+        )
+
+        rc, stdout, stderr = self.run_main(
+            ["agent", "get"], stdin="host=github.com\npath=can1357/oh-my-pi.git\n\n"
+        )
+
+        self.assertEqual((rc, stdout), (1, "quit=1\n"))
+        self.assertIn("GH_MISSING_TOKEN", stderr)
+        self.assertIn("UNKNOWN_SECRET", stderr)
+        self.assertEqual(self.secrets_calls(), [])
 
     def test_an_agents_write_to_a_covered_owner_is_untouched(self):
         with self.as_agent():
