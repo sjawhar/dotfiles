@@ -28,6 +28,12 @@
 // declared in the machine-local ~/.omp/live-experiment.json (OMP_LIVE_EXPERIMENT_FILE names another
 // path). Each run's assignment and the sha256 of its blocks go into the same `experiments` entry,
 // under `live`, whenever they differ from the last one the session recorded.
+//
+// The transform `vendor-base` puts the vendor's system prompt (Claude Code's on Anthropic models,
+// Codex's on OpenAI models) in place of omp's base sections. Its code and the vendors' texts are
+// installed from internal theorem-labs/agent-infra into <agent dir>/vendor-base/vendor-base.ts and
+// never enter this public repository; with no installed file the transform does not apply.
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
@@ -35,7 +41,7 @@ import bashGate from "./bash-gate";
 import gateFile from "./gates.json" with { type: "json" };
 import { ENTRY_TYPE, type ExperimentRecord, type Feature, resolve, resolveGates, rootIdFromPath, rootSessionId } from "./gates";
 import judgeLog from "./judge-log";
-import { type LiveRecord, type LiveRun, liveExperiments } from "./live";
+import { type LiveModel, type LiveRecord, type LiveRun, liveExperiments, type NamedTransform } from "./live";
 import proactiveMemory from "./proactive-memory";
 import rulesRefresh from "./rules-refresh";
 import selfcompact from "./selfcompact";
@@ -62,9 +68,46 @@ type Ctx = {
 	};
 };
 
+type VendorBase = {
+	vendorBase(blocks: readonly string[], model: LiveModel | undefined, opts: { subagent: boolean }): string[] | undefined;
+	vendorBasePayload(payload: unknown, model: LiveModel | undefined, opts: { subagent: boolean }): unknown;
+};
+
+// The agent directory of the running profile: omp's own resolver inside omp, else its override variable.
+async function agentDir(): Promise<string> {
+	try {
+		// A runtime module of omp, absent outside it (in the tests).
+		return (await import("@oh-my-pi/pi-utils")).getAgentDir();
+	} catch {
+		return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".omp", "agent");
+	}
+}
+
+function vendorBaseTransform(): NamedTransform {
+	let loaded: Promise<VendorBase | undefined> | undefined;
+	// A missing file is looked for again at the next run, so an install reaches running sessions.
+	const load = () => (loaded ??= (async () => {
+		const path = join(await agentDir(), "vendor-base", "vendor-base.ts");
+		if (!existsSync(path)) return undefined;
+		return (await import(path)) as VendorBase;
+	})().then(module => {
+		if (!module) loaded = undefined;
+		return module;
+	}, error => {
+		loaded = undefined;
+		throw error;
+	}));
+	return {
+		blocks: async (blocks, model, run) => (await load())?.vendorBase(blocks, model, { subagent: run.subagent }),
+		payload: async (payload, model, run) => (await load())?.vendorBasePayload(payload, model, { subagent: run.subagent }),
+	};
+}
+
 export default function experiments(pi: ExtensionAPI): void {
 	const gates = resolveGates(gateFile, process.env);
-	const live = liveExperiments(process.env.OMP_LIVE_EXPERIMENT_FILE || join(homedir(), ".omp", "live-experiment.json"));
+	const live = liveExperiments(process.env.OMP_LIVE_EXPERIMENT_FILE || join(homedir(), ".omp", "live-experiment.json"), {
+		"vendor-base": vendorBaseTransform(),
+	});
 	let current: ExperimentRecord | undefined;
 	const stopped = new Set<Feature>();
 	const records = (sm: Ctx["sessionManager"]) =>
