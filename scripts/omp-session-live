@@ -10,7 +10,9 @@
 # An omp runs a session when its own command line names it (`--resume <id>` or a path ending in
 # `_<id>.jsonl`), when it holds that transcript open FOR WRITING (a new session or one
 # resumed by a prefix), or when it is the omp that the session file of its agent box names (a box
-# started after dispatch://INFRA-1720; the end of this file). omp's helper processes
+# started after dispatch://INFRA-1720; the end of this file) and something binds that report to it:
+# a pid in a box is reused, so a report alone does not say the omp with that pid wrote it, and an
+# unbound report is an unknown answer (exit 3), not a running omp (report_bound). omp's helper processes
 # (`__omp_worker_*`) are not sessions. A process inside an agent box is seen by its command line
 # and its box's session file; its descriptors are the box's. OMP_SESSION_LIVE_PROC replaces /proc
 # and AGENTBOX_RUN_BASE the boxes' run directory for the tests.
@@ -86,10 +88,10 @@ set -uo pipefail
 P="${OMP_SESSION_LIVE_PROC:-/proc}"
 wait_for=0
 # --leases <id | transcript path>: print every fresh SQL lease of that session, whoever holds it,
-# as `id<TAB>host<TAB>pid<TAB>age ms`, and exit 0; exit 3 when they cannot be read (read_leases),
-# and 4 when this machine has no session-database route at all. The process answer below reads the
-# leases only when no process shows the session, so a caller that must know every holder
-# (agentbox exec-census) asks both, each on its own.
+# as `id<TAB>host<TAB>pid<TAB>age ms<TAB>acquired_at ms`, and exit 0; exit 3 when they cannot be
+# read (read_leases), and 4 when this machine has no session-database route at all. The process
+# answer below reads the leases only when no process shows the session, so a caller that must know
+# every holder (agentbox exec-census) asks both, each on its own.
 # OMP_SESSION_LIVE_NO_EXEC=1: never `docker exec` into a box; a box whose omp root cannot read is
 # read no further (agentbox exec-census runs nothing in any box).
 leases_only=false
@@ -337,7 +339,8 @@ pg_env_of() {
     done
 }
 # read_leases KEY: one read-only read of the leases of the sessions whose id starts with KEY, into
-# lease_rows as `id<TAB>host<TAB>pid<TAB>age in ms`, the live ones only: those whose heartbeat is
+# lease_rows as `id<TAB>host<TAB>pid<TAB>age in ms<TAB>acquired_at` (when its holder took it, in ms
+# since the epoch on the database's clock), the live ones only: those whose heartbeat is
 # at most 30 s behind or ahead of the database's clock, read in the same row (omp's `stale`,
 # negated). The server shapes each field, so no value can break a line: an id is a UUID, and a
 # host keeps the characters a hostname has and reads `?` for any other. psql's answer is lease
@@ -345,8 +348,8 @@ pg_env_of() {
 # database's file cannot be read, the read fails or runs out of time, or its answer has any other
 # shape: any of these could hide a lease.
 read_leases() {
-    local seconds dsn="" out="" err="" rc=0 line sid host pid beat now ended=false why="" bad=""
-    local row_re=$'^L\t('"$uuid"$')\t([A-Za-z0-9._?-]+)\t(-?[0-9]+)\t(-?[0-9]+)\t([0-9]{1,18})$'
+    local seconds dsn="" out="" err="" rc=0 line sid host pid beat acq now ended=false why="" bad=""
+    local row_re=$'^L\t('"$uuid"$')\t([A-Za-z0-9._?-]+)\t(-?[0-9]+)\t(-?[0-9]+)\t(-?[0-9]+)\t([0-9]{1,18})$'
     lease_rows=()
     seconds="$(retry_timeout)"
     if [[ -n "$sql_unknown" ]]; then
@@ -375,7 +378,7 @@ SET LOCAL search_path = pg_catalog, pg_temp;
 SET LOCAL restrict_nonsystem_relation_kind = 'view, foreign-table';
 SET LOCAL standard_conforming_strings = on;
 SET LOCAL row_security = off;
-SELECT 'L', session_id, regexp_replace(host, '[^A-Za-z0-9._-]', '?', 'g'), pid, heartbeat_at,
+SELECT 'L', session_id, regexp_replace(host, '[^A-Za-z0-9._-]', '?', 'g'), pid, heartbeat_at, acquired_at,
        (extract(epoch FROM clock_timestamp()) * 1000)::bigint
   FROM public.omp_session_leases
  WHERE starts_with(session_id, :'key')
@@ -405,11 +408,11 @@ SQL
                     break
                 fi
                 sid="${BASH_REMATCH[1]}" host="${BASH_REMATCH[2]}" pid="${BASH_REMATCH[3]}"
-                beat="${BASH_REMATCH[4]}" now="${BASH_REMATCH[5]}"
+                beat="${BASH_REMATCH[4]}" acq="${BASH_REMATCH[5]}" now="${BASH_REMATCH[6]}"
                 # A heartbeat of more than 18 digits is ages away from any clock: expired.
                 [[ "${beat#-}" =~ ^[0-9]{1,18}$ ]] || continue
                 (( beat >= now - 30000 && beat <= now + 30000 )) || continue
-                lease_rows+=("$sid"$'\t'"$host"$'\t'"$pid"$'\t'"$((now - beat))")
+                lease_rows+=("$sid"$'\t'"$host"$'\t'"$pid"$'\t'"$((now - beat))"$'\t'"$acq")
             done <<<"$out"
         fi
         line="${err%%$'\n'*}"
@@ -547,12 +550,16 @@ declare -A host_read=() host_seen=()
 # host_read each pid whose descriptors root listed and judged, and in host_seen what it holds open
 # for writing; a pid with a descriptor root could not judge is left to its box, as is every pid of
 # a read without its `E` or one that ran out of time, since either could have hidden a writer.
+# Each read replaces what an earlier one recorded for the pids it reads (a pid one read could not
+# judge keeps its rows from that read only until it is read again), and keeps no row of a read it
+# rejects.
 # Returns timeout's 124 when the read ran out of time, and 3 when find failed (a process can exit
 # while it reads), so a caller can retry it.
 host_descriptors() {
-    local seconds="$1" out rc=0 kind pid x
+    local seconds="$1" out rc=0 kind pid x d
     local -A unsure=()
     shift
+    for d in "$@"; do unset "host_read[${d##*/}]" "host_seen[${d##*/}]"; done
     out="$(timeout "$seconds" sudo -n sh -c "$host_reader" sh "$want" "$list" "$@" 2>/dev/null)" || rc=$?
     (( rc != 124 )) && [[ "$out" == E || "$out" == *$'\n'E ]] || return "$(( rc ? rc : 1 ))"
     while IFS=$'\t' read -r kind pid x; do
@@ -620,10 +627,16 @@ if ! "$list" && [[ "${OMP_SESSION_LIVE_NO_EXEC:-}" == 1 ]]; then
     unread=()
     for pid in ${pids[@]+"${pids[@]}"}; do
         [[ "$pid" == "$$" ]] && continue
-        cg=""
-        { cg="$(<"$P/$pid/cgroup")"; } 2>/dev/null
+        cg="" start="$(process_start "$pid")" || start=""
+        if ! { cg="$(<"$P/$pid/cgroup")"; } 2>/dev/null; then
+            # Skipped only once it is shown to have exited: a live omp whose cgroup cannot be read
+            # could be a box's, and is judged as one no read reached.
+            process_gone "$pid" "$start" && continue
+            noexec_cids[$pid]="(its cgroup cannot be read)" noexec_starts[$pid]="$start" noexec_why[$pid]="its cgroup cannot be read"
+            continue
+        fi
         [[ "$cg" =~ docker-([0-9a-f]{64})\.scope ]] || continue
-        noexec_cids[$pid]="${BASH_REMATCH[1]}" noexec_starts[$pid]="$(process_start "$pid")"
+        noexec_cids[$pid]="${BASH_REMATCH[1]}" noexec_starts[$pid]="$start"
         unread+=("$P/$pid")
     done
     if (( ${#unread[@]} )); then
@@ -650,7 +663,14 @@ if ! "$list" && [[ "${OMP_SESSION_LIVE_NO_EXEC:-}" == 1 ]]; then
 fi
 for pid in ${pids[@]+"${pids[@]}"}; do
     [[ "$pid" == "$$" ]] && continue
-    mapfile -d '' -t args 2>/dev/null <"$P/$pid/cmdline" || continue
+    pstart="$(process_start "$pid")" || pstart=""
+    if ! mapfile -d '' -t args 2>/dev/null <"$P/$pid/cmdline"; then
+        # Skipped only once it is shown to have exited (its /proc entry gone, or its start time
+        # changed): a live omp whose command line cannot be read could run the session.
+        process_gone "$pid" "$pstart" && continue
+        printf 'omp-session-live: cannot read the command line of omp PID %s, which still runs, so whether it runs %s is unknown.\n' "$pid" "$target" >&2
+        exit 3
+    fi
     case " ${args[*]} " in *__omp_worker*) continue ;; esac
     how="" byid=""
     if ! "$limited"; then
@@ -764,6 +784,65 @@ report_pid() {
     done
     return 1
 }
+# process_start_ms PID: when PID started, in ms since the epoch: the host's boot time (btime in
+# /proc/stat) plus its start in clock ticks since boot. Fails when either cannot be read.
+process_start_ms() {
+    local ticks key val btime="" hz
+    ticks="$(process_start "$1")" || return 1
+    while IFS=' ' read -r key val _; do
+        if [[ "$key" == btime ]]; then btime="$val"; break; fi
+    done 2>/dev/null <"$P/stat"
+    hz="$(getconf CLK_TCK 2>/dev/null)"
+    [[ "$btime" =~ ^[0-9]+$ && "$hz" =~ ^[1-9][0-9]*$ ]] || return 1
+    printf '%s\n' "$(( btime * 1000 + ticks * 1000 / hz ))"
+}
+# report_bound PID BOX INPID FILE CID: what binds the session report box BOX's omp wrote (it names
+# in-box pid INPID and transcript FILE) to PID, the omp that has that pid in the box now. A pid is
+# reused, so the report alone does not say PID wrote it. It is PID's when PID's own command line
+# names the session, or its descriptors hold the transcript for writing (both as reason_by_pid has
+# them for this target, or from a read of its descriptors made here: root's, else, unless
+# OMP_SESSION_LIVE_NO_EXEC, its box's), or the session's live SQL lease names box BOX and pid INPID
+# and was acquired (acquired_at, on the database's clock) no earlier than PID started. Prints how it
+# is bound and returns 0, or prints why nothing binds it and returns 1.
+report_bound() {
+    local pid="$1" box="$2" inpid="$3" rfile="$4" cid="$5" seen ino="" read=false why start_ms row lhost lpid lacq
+    if [[ -n "${reason_by_pid[$pid]:-}" ]]; then printf '%s\n' "${reason_by_pid[$pid]}"; return 0; fi
+    [[ -n "${host_read[$pid]:-}" ]] || host_descriptors 10 "$P/$pid" || :
+    if [[ -n "${host_read[$pid]:-}" ]]; then
+        seen="${host_seen[$pid]:-}" read=true
+    elif [[ "${OMP_SESSION_LIVE_NO_EXEC:-}" != 1 ]] && seen="$(box_descriptors "$cid" "$inpid" 10)"; then
+        read=true
+    fi
+    if "$read"; then
+        if [[ -n "$file" ]]; then ino="$inode"; else ino="$(stat -L -c %d:%i -- "$rfile" 2>/dev/null)"; fi
+        if [[ -n "$seen" ]] && { [[ -z "$file" ]] || [[ $'\n'"$seen" == *$'\n'"$ino"$'\n'* ]]; }; then
+            printf 'it holds %s open for writing in its box\n' "${file:-a transcript of $want}"
+            return 0
+        fi
+        why="its descriptors hold no transcript of it"
+    else
+        why="its descriptors could not be read"
+    fi
+    if [[ -z "$sql_dsn" ]]; then printf '%s, and this machine has no session-database route for a lease\n' "$why"; return 1; fi
+    if ! read_leases "$lease_key"; then printf '%s, and %s\n' "$why" "$lease_error"; return 1; fi
+    if ! start_ms="$(process_start_ms "$pid")"; then printf '%s, and its start time cannot be read\n' "$why"; return 1; fi
+    for row in ${lease_rows[@]+"${lease_rows[@]}"}; do
+        IFS=$'\t' read -r _ lhost lpid _ lacq <<<"$row"
+        [[ "$lhost" == "$box" && "$lpid" == "$inpid" ]] || continue
+        if (( start_ms <= lacq )); then
+            printf 'its SQL lease names box %s and pid %s, acquired at %s, after it started at %s\n' "$box" "$inpid" "$lacq" "$start_ms"
+            return 0
+        fi
+        why+=", and the SQL lease that names box $box and pid $inpid was acquired at $lacq, before it started at $start_ms (an earlier process with that pid)"
+        printf '%s\n' "$why"
+        return 1
+    done
+    printf '%s, and no live SQL lease names box %s and pid %s\n' "$why" "$box" "$inpid"
+    return 1
+}
+# A report bound to no omp says nothing either way: the session is then live only by other evidence
+# (an omp, or its lease), and with none the answer is unknown (exit 3), never "nothing runs it".
+unbound=()
 for f in "$run_base"/agentbox-*/run-user/agentbox-session; do
     [[ -f "$f" && ! -L "$f" ]] || continue
     version="" sid="" inpid="" sfile=""
@@ -824,7 +903,11 @@ for f in "$run_base"/agentbox-*/run-user/agentbox-session; do
         { cg="$(<"$P/$pid/cgroup")"; } 2>/dev/null
         [[ "$cg" == *"docker-$cid.scope"* ]] || continue
         [[ "$(box_pid "$pid")" == "$inpid" ]] || continue
-        printf '%s\t%s\n' "$pid" "the session file of box $box names $sid"
+        if ! bound="$(report_bound "$pid" "$box" "$inpid" "$sfile" "$cid")"; then
+            unbound+=("the session file of box $box names $sid and pid $inpid in the box, but that report is not bound to omp PID $pid, which has that pid now: $bound")
+            continue
+        fi
+        printf '%s\t%s\n' "$pid" "the session file of box $box names $sid, and $bound"
         found=0
         printed[$pid]=1
     done
@@ -846,11 +929,16 @@ done
 if (( found )) && [[ -n "$sql_dsn" ]]; then
     read_leases "$lease_key" || { printf 'omp-session-live: %s\n' "$lease_error" >&2; exit 3; }
     for row in ${lease_rows[@]+"${lease_rows[@]}"}; do
-        IFS=$'\t' read -r sid host pid age <<<"$row"
+        IFS=$'\t' read -r sid host pid age acq <<<"$row"
+        started=""
         (( age > 0 )) || age=0
         renewed="renewed $((age / 1000)).$((age % 1000 / 100)) s ago"
-        if holder="$(lease_holder "$host" "$pid")"; then
+        # A lease names a host and a pid, and a pid is reused: the omp with that pid now holds it
+        # only when it started no later than the lease was taken (acquired_at).
+        if holder="$(lease_holder "$host" "$pid")" && started="$(process_start_ms "$holder")" && (( started <= acq )); then
             printf '%s\t%s\n' "$holder" "it holds the SQL lease of $sid ($renewed)"
+        elif [[ -n "$holder" ]]; then
+            printf 'lease\t%s\n' "pid $pid ${host:+on $host }holds the SQL lease of $sid ($renewed), taken at $acq; omp PID $holder has that pid now, and it started ${started:+at $started, }after the lease was taken or at a time that cannot be read, so it is not named as its holder"
         elif [[ "$host" == "$host_name" ]]; then
             printf 'lease\t%s\n' "pid $pid on this machine holds the SQL lease of $sid ($renewed), and no omp session runs as that pid now"
         elif [[ "$host" =~ ^agentbox-[0-9a-f]+$ ]]; then
@@ -860,5 +948,12 @@ if (( found )) && [[ -n "$sql_dsn" ]]; then
         fi
         found=0
     done
+fi
+if (( ${#unbound[@]} )); then
+    printf 'omp-session-live: %s.\n' "${unbound[@]}" >&2
+    if (( found )); then
+        echo "omp-session-live: so whether that omp runs the session is unknown." >&2
+        exit 3
+    fi
 fi
 exit "$found"

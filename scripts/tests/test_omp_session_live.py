@@ -215,25 +215,37 @@ class OmpSessionLive(unittest.TestCase):
         (self.proc / "sys/kernel").mkdir(parents=True, exist_ok=True)
         _ = (self.proc / "sys/kernel/hostname").write_text(name + "\n", encoding="utf-8")
 
-    def lease_db(self, rows: list[tuple[str, str, int, int]], psql: str | None = None,
+    def boot(self, btime_s: int = NOW // 1000 - 3600) -> int:
+        """The host's boot time (btime in /proc/stat), so an omp's start (field 22 of its stat, 12345
+        ticks in every fixture omp) reads as a time; returns that start in ms since the epoch."""
+        _ = (self.proc / "stat").write_text(f"cpu  1 2 3 4\nbtime {btime_s}\nprocesses 1\n", encoding="utf-8")
+        return btime_s * 1000 + 12345 * 1000 // os.sysconf("SC_CLK_TCK")
+
+    def lease_db(self, rows: list[tuple[str, str, int, int] | tuple[str, str, int, int, int]], psql: str | None = None,
                  dsn: str = "postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable") -> Path:
         """The session database at the psql boundary: the DSN file, and a directory to put first on
         the PATH whose stub psql answers the lease read with ROWS, each (session id, host, pid,
-        how many ms before the database's clock NOW its heartbeat was). Like the server it keeps
+        how many ms before the database's clock NOW its heartbeat was, and when its holder acquired it,
+        in ms since the epoch: by default a minute before that heartbeat). Like the server it keeps
         the rows whose id starts with the `key` variable; the script judges each heartbeat. Each
         call's arguments go to PSQL, one line a call, its PG* environment to PSQL-ENV and its
         lease read to PSQL-IN; any other read (omp-session-adopt's own) gets no rows. PSQL
         replaces the stub's answer to a lease read; leases.tsv holds the rows as it reads them."""
         _ = self.dsn.write_text(dsn + "\n")
+        # A lease is attributed to an omp only when it started before the lease was taken, so the
+        # host's boot time must be there to read an omp's start.
+        if not (self.proc / "stat").exists():
+            _ = self.boot()
         pg = self.root / "pg"
         pg.mkdir(exist_ok=True)
         _ = (self.root / "leases.tsv").write_text(
-            "".join(f"{sid}\t{host}\t{pid}\t{NOW - age}\t{NOW}\n" for sid, host, pid, age in rows))
+            "".join(f"{r[0]}\t{r[1]}\t{r[2]}\t{NOW - r[3]}\t{r[4] if len(r) > 4 else NOW - r[3] - 60_000}\t{NOW}\n"
+                    for r in rows))
         answer = psql or (
             'key=""\n'
             'while (( $# )); do [[ "$1" == -v && "${2:-}" == key=* ]] && key="${2#key=}"; shift; done\n'
-            'while IFS=$\'\\t\' read -r sid host pid beat now; do\n'
-            '    [[ "$sid" == "$key"* ]] && printf "L\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$sid" "$host" "$pid" "$beat" "$now"\n'
+            'while IFS=$\'\\t\' read -r sid host pid beat acq now; do\n'
+            '    [[ "$sid" == "$key"* ]] && printf "L\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$sid" "$host" "$pid" "$beat" "$acq" "$now"\n'
             f'done <"{self.root}/leases.tsv"\n'
             'echo E')
         # PSQL-CHAIN: the command line of psql, of its parent and of that one's parent, read while
@@ -317,6 +329,56 @@ class OmpSessionLive(unittest.TestCase):
         result = self.ask(SID, path=stubs, env={"OMP_SESSION_LIVE_NO_EXEC": "1", "FIND_FAILS": "99"})
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertIn("(sudo -n: the read failed (status 3))", result.stderr)
+
+    def test_an_omp_whose_command_line_cannot_be_read_is_skipped_only_once_it_exited(self) -> None:
+        """The reviewer's fixture: the box's omp (100) holds the transcript and root reads it; an
+        opaque omp in a second box (101), whose descriptors root cannot read, makes the no-exec
+        answer unknown. Making only 101's command line unreadable must keep it unknown, not drop
+        101 and answer from 100 alone; and once 101 has exited (its /proc entry gone), it is
+        skipped."""
+        self.omp(100, ["omp"])
+        stubs = self.box(100, 12, root=True)
+        self.omp(101, ["omp"])
+        d = self.proc / "101"
+        (d / "cgroup").write_text(f"0::/user.slice/docker-{'d' * 64}.scope/init.scope\n", encoding="utf-8")
+        (d / "status").write_text("Name:\tomp\nNSpid:\t101\t13\n", encoding="utf-8")
+        env = {"OMP_SESSION_LIVE_NO_EXEC": "1"}
+        result = self.ask(SID, path=stubs, env=env)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("(host PID 101)", result.stderr)
+        (d / "cmdline").chmod(0)
+        result = self.ask(SID, path=stubs, env=env)
+        self.assertEqual((result.returncode, result.stdout), (3, ""), result.stderr)
+        self.assertIn("cannot read the command line of omp PID 101, which still runs", result.stderr)
+        # The same in default (exec-allowed) mode: no command line, no answer.
+        result = self.ask(SID, path=stubs)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        # A live omp whose cgroup cannot be read could be a box's: no answer either.
+        (d / "cmdline").chmod(0o600)
+        (d / "cgroup").chmod(0)
+        result = self.ask(SID, path=stubs, env=env)
+        self.assertEqual((result.returncode, result.stdout), (3, ""), result.stderr)
+        self.assertIn("its cgroup cannot be read", result.stderr)
+        (d / "cgroup").chmod(0o600)
+        # Once it has exited (its /proc entry gone), it is skipped.
+        shutil.rmtree(d)
+        result = self.ask(SID, path=stubs, env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, f"100\tit holds a transcript of {SID} open in its box\n")
+
+    def test_a_reread_replaces_what_an_earlier_read_recorded(self) -> None:
+        """The reviewer's fixture: a first root read that ends whole but cannot judge one descriptor
+        of omp 100 (a U row) also listed it holding a transcript (a W row); the retry reads it whole
+        and finds no writer. Nothing from the first read is kept: no omp runs the session."""
+        self.omp(100, ["omp"])
+        stubs = self.box(100, 12, root=True)
+        count = self.root / "SUDO-CALLS"
+        executable(stubs / "sudo", f'n=$(( $(cat "{count}" 2>/dev/null || echo 0) + 1 )); echo "$n" >"{count}"\n'
+                   + 'if (( n == 1 )); then printf "R\\t100\\nW\\t100\\t1:2\\nU\\t100\\nE\\n"; '
+                   + 'else printf "R\\t100\\nE\\n"; fi')
+        result = self.ask(SID, path=stubs, env={"OMP_SESSION_LIVE_NO_EXEC": "1"})
+        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+        self.assertEqual(count.read_text().strip(), "2")
 
     def test_a_psql_row_never_passes_for_an_error(self) -> None:
         """psql's rows and its errors come back tagged by the stream each came on: a row that reads
@@ -852,11 +914,29 @@ class OmpSessionLive(unittest.TestCase):
                                      f'[[ "$1" == inspect ]] || exit 1\n'
                                      f'[[ -e "{running}" ]] || {{ echo "Error: No such object: {box_name}" >&2; exit 1; }}\n'
                                      f'case "$*" in *.State.Running*) echo true ;; *.Id*) echo {BOX} ;; esac')
+        # Nothing binds the report to omp 900 (its command line names no session, neither root nor
+        # its box can read its descriptors, and there is no lease): a pid in a box is reused, so the
+        # answer is unknown, never "it runs" nor "nothing runs it".
         for target in (SID, SID[:13], str(self.transcript)):
             with self.subTest(target=target):
                 result = self.live(target, stubs)
+                self.assertEqual((result.returncode, result.stdout), (3, ""), result.stderr)
+                self.assertIn(f"the session file of box {box_name} names {SID} and pid 42 in the box, but that report "
+                              "is not bound to omp PID 900", result.stderr)
+        # The session's live SQL lease names the box and pid 42, acquired after omp 900 started: bound.
+        started = self.boot()
+        pg = self.lease_db([(SID, box_name, 42, 1_000, started + 5_000)])
+        shutil.copy(pg / "psql", stubs / "psql")
+        for target in (SID, SID[:13], str(self.transcript)):
+            with self.subTest(target=target, bound="lease"):
+                result = self.live(target, stubs)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(result.stdout, f"900\tthe session file of box {box_name} names {SID}\n")
+                self.assertEqual(result.stdout, f"900\tthe session file of box {box_name} names {SID}, and its SQL "
+                                 f"lease names box {box_name} and pid 42, acquired at {started + 5_000}, after it started "
+                                 f"at {started}\n")
+        # The lease goes: the rest is about the report alone.
+        (stubs / "psql").unlink()
+        self.dsn.unlink()
         # Another session, and a copy of the transcript, are not it.
         for target in (OTHER, str(self.copy)):
             with self.subTest(target=target):
@@ -889,21 +969,24 @@ class OmpSessionLive(unittest.TestCase):
         running.touch()
         self.omp(901, ["omp", "--resume", SID])
         result = self.live(SID, stubs)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"901\tits command line names {SID}", result.stdout)
-        self.assertIn(f"900\tthe session file of box {box_name} names {SID}", result.stdout)
-        # Prefer the verified box name even when this omp also names the ID in argv.
+        # 900's report is bound to nothing, so 900 is not named; the session is live by 901.
+        self.assertNotIn("900\t", result.stdout)
+        self.assertIn("that report is not bound to omp PID 900", result.stderr)
+        # 900's own command line names the session: that binds the report to it.
         (self.proc / "900/cmdline").write_bytes(f"omp\0--resume\0{SID}\0".encode())
         result = self.live(SID, stubs)
-        self.assertIn(f"900\tthe session file of box {box_name} names {SID}", result.stdout)
+        self.assertIn(f"900\tthe session file of box {box_name} names {SID}, and its command line names {SID}", result.stdout)
         self.assertNotIn("900\tits command line", result.stdout)
 
     def test_a_boxed_session_whose_transcript_was_deleted_is_still_live(self) -> None:
         """The descriptor of a transcript deleted under its omp reads `<path> (deleted)`, so no
         reading by open transcript sees that omp (devbox-offbox-act's two scans match
-        `-lname '*.jsonl'`). A boxed session is still live here by its box's session file, which
-        names the session whatever became of the transcript, and devbox-offbox-act's `live` asks
-        this script for every id: the watch does not restart a boxed session for a deleted
-        transcript."""
+        `-lname '*.jsonl'`). A boxed session is never called dead here by its box's session file,
+        which names the session whatever became of the transcript: with nothing that binds the
+        report to the omp the answer is unknown (exit 3), on which devbox-offbox-act's `live` says
+        `unknown` and the watch restarts nothing; with its lease it is live."""
         box_name = "agentbox-0123456789ab"
         self.omp(900, ["omp"])
         self.box(900, 42)
@@ -918,8 +1001,52 @@ class OmpSessionLive(unittest.TestCase):
                                      f'[[ "$1" == inspect ]] || exit 1\n'
                                      f'case "$*" in *.State.Running*) echo true ;; *.Id*) echo {BOX} ;; esac')
         result = self.live(SID, stubs)
+        self.assertEqual((result.returncode, result.stdout), (3, ""), result.stderr)
+        started = self.boot()
+        shutil.copy(self.lease_db([(SID, box_name, 42, 1_000, started + 1)]) / "psql", stubs / "psql")
+        result = self.live(SID, stubs)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout, f"900\tthe session file of box {box_name} names {SID}\n")
+        self.assertTrue(result.stdout.startswith(f"900\tthe session file of box {box_name} names {SID}, and its SQL lease"))
+
+    def test_a_report_is_bound_only_to_the_omp_that_wrote_it(self) -> None:
+        """The reviewer's fixture: the old report and a fresh lease are left in place, and the
+        report's in-box pid now belongs to an omp whose command line names another session, which
+        holds no transcript of this one. The lease was acquired before that omp started, so it is an
+        earlier process's: the report is not bound to it, and the answer is unknown, not "it runs".
+        The same lease acquired after it started binds it; and its own command line, or a transcript
+        root sees it hold, binds it whatever the lease says."""
+        box_name = "agentbox-0123456789ab"
+        self.omp(900, ["omp", "--resume", OTHER])
+        stubs = self.box(900, 42, root=True)
+        os.unlink(self.root / "box-proc/42/fd/32")
+        run_user = self.root / "run" / box_name / "run-user"
+        run_user.mkdir(parents=True)
+        (run_user / "agentbox-session").write_text(
+            f"version=1\npid=42\nsession={SID}\nfile={self.transcript}\n", encoding="utf-8")
+        executable(stubs / "docker", f'echo "$*" >>"{self.root}/DOCKER"\n[[ "$1" == inspect ]] || exit 1\n'
+                                     f'case "$*" in *.State.Running*) echo true ;; *.Id*) echo {BOX} ;; esac')
+        started = self.boot()
+        # The lease was taken before omp 900 started: the session is live by its fresh lease, but
+        # neither the report nor the lease is 900's, so 900 is not named.
+        shutil.copy(self.lease_db([(SID, box_name, 42, 1_000, started - 1_000)]) / "psql", stubs / "psql")
+        for target in (SID, str(self.transcript)):
+            result = self.live(target, stubs)
+            self.assertEqual(result.returncode, 0, f"{target}: {result.stdout}{result.stderr}")
+            self.assertNotIn("900\t", result.stdout)
+            self.assertIn(f"omp PID 900 has that pid now, and it started at {started}, after the lease was taken", result.stdout)
+            self.assertIn(f"acquired at {started - 1_000}, before it started at {started}", result.stderr)
+        # Taken after it started: the lease binds the report to it.
+        shutil.copy(self.lease_db([(SID, box_name, 42, 1_000, started + 1_000)]) / "psql", stubs / "psql")
+        for target in (SID, str(self.transcript)):
+            result = self.live(target, stubs)
+            self.assertEqual(result.returncode, 0, f"{target}: {result.stdout}{result.stderr}")
+            self.assertIn(f"900\tthe session file of box {box_name} names {SID}, and its SQL lease names box", result.stdout)
+        # Its transcript, held for writing and read by root, binds it with no lease at all.
+        self.dsn.unlink()
+        os.symlink(self.transcript, self.root / "box-proc/42/fd/32")
+        result = self.live(str(self.transcript), stubs)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"names {SID}, and it holds {self.transcript} open for writing in its box", result.stdout)
 
     def test_a_box_docker_cannot_say_about_is_no_answer(self) -> None:
         """A boxed omp its box's session file names is found through `docker inspect`. One that
@@ -1057,14 +1184,14 @@ class OmpSessionLive(unittest.TestCase):
         self.prompt_omp(800)
         refused = ('echo "psql: error: connection to server at \\"127.0.0.1\\", port 5432 failed: Connection refused"'
                    + ' >&2\nexit 2')
-        row = f'L\\t{SID}\\t{HOST}\\t800\\t{NOW}\\t{NOW}\\n'
+        row = f'L\\t{SID}\\t{HOST}\\t800\\t{NOW}\\t{NOW - 60_000}\\t{NOW}\\n'
         good = "postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable"
         unpassable = "its connection string cannot be passed outside psql's command line"
         cases: dict[str, tuple[str | None, str, str]] = {
             "refused": (refused, "psql exited 2: psql: error: connection to server at", good),
             "silent": ("exit 0", "psql printed no end line", good),
             "cut short": (f'printf "{row}"', "psql printed no end line", good),
-            "unreadable row": (f'printf "L\\tnot-an-id\\t{HOST}\\t800\\t{NOW}\\t{NOW}\\nE\\n"',
+            "unreadable row": (f'printf "L\\tnot-an-id\\t{HOST}\\t800\\t{NOW}\\t{NOW - 60_000}\\t{NOW}\\nE\\n"',
                                "psql printed a line this cannot read: L?not-an-id?", good),
             "a line of another kind": ('printf "X\\tsomething\\nE\\n"', "psql printed a line this cannot read: X?something", good),
             "an end line with more": ('printf "E\\textra\\n"', "psql printed a line this cannot read: E?extra", good),
@@ -1264,12 +1391,14 @@ class OmpSessionLive(unittest.TestCase):
                     " heartbeat_at bigint NOT NULL)", database)
         self.hostname(HOST)
         self.prompt_omp(800)
+        # omp 800 started before its lease was taken (acquired_at, the server's clock, a second ago).
+        _ = self.boot()
         third = "01a19336-0000-7000-8000-000000000003"
         fourth = "01a19336-9999-7000-8000-000000000004"
         now = "(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
         # Far from the 30 s edges (the stub tests hold those), so a slow run reads the same.
         sql(server, "INSERT INTO public.omp_session_leases VALUES "
-                    f"('{SID}', 'h1', '{HOST}', 800, 0, {now} - 100), "
+                    f"('{SID}', 'h1', '{HOST}', 800, {now} - 1000, {now} - 100), "
                     f"('{OTHER}', 'h2', '{HOST}', 801, 0, {now} - 3600000), "
                     f"('{third}', 'h3', '{HOST}', 802, 0, {now} + 3600000), "
                     f"('{fourth}', 'h4', 'agent-session-x', 1, 0, {now} - 200), "
@@ -1451,7 +1580,7 @@ class OmpSessionLive(unittest.TestCase):
         asked = self.root / "ASKED"
         _ = self.lease_db([(SID, HOST, 800, 1_000)], psql=(
             f'if [[ -e "{asked}" ]]; then echo E; exit 0; fi\ntouch "{asked}"\n'
-            + f'printf "L\\t%s\\t{HOST}\\t800\\t{NOW - 1_000}\\t{NOW}\\nE\\n" "{SID}"'))
+            + f'printf "L\\t%s\\t{HOST}\\t800\\t{NOW - 1_000}\\t{NOW - 61_000}\\t{NOW}\\nE\\n" "{SID}"'))
         start = time.monotonic()
         result = self.ask("--wait", "30", SID, path=pg)
         self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
