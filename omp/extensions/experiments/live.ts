@@ -35,7 +35,8 @@ import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 
 export type LiveStatus = "applied" | "control" | "not_applicable" | "failed" | "excluded" | "inactive";
-export type LiveExposure = { experiment: string; arm: string | null; status: LiveStatus; detail?: string };
+/** `version`: for a transform, the version of its installed code that the run or request used. */
+export type LiveExposure = { experiment: string; arm: string | null; status: LiveStatus; detail?: string; version?: string };
 export type LiveRecord = {
 	v: 2;
 	/** run: the blocks a run prepares, every experiment listed; request: a provider request whose text this module corrected, only the experiments it corrected listed. */
@@ -54,6 +55,8 @@ export type LiveRun = { rootId: string | undefined; agent: string | undefined; s
 export type NamedTransform = {
 	blocks(blocks: string[], model: LiveModel | undefined, run: LiveRun): string[] | undefined | Promise<string[] | undefined>;
 	payload?(payload: unknown, model: LiveModel | undefined, run: LiveRun): unknown;
+	/** The installed code's version, or undefined when none is installed. */
+	version?(): string | undefined | Promise<string | undefined>;
 };
 export type PreparedRun = { blocks?: string[]; record: LiveRecord };
 export type PreparedRequest = { payload?: unknown; record?: LiveRecord };
@@ -334,19 +337,23 @@ export function liveExperiments(path: string, transforms: Readonly<Record<string
 				continue;
 			}
 			// Called in every arm, so a control run records whether the transform would apply to it.
+			const named = transforms[experiment.change.name];
 			let changed: string[] | undefined;
+			let version: string | undefined;
 			try {
-				changed = await transforms[experiment.change.name].blocks([...blocks], run.model, run);
+				changed = await named.blocks([...blocks], run.model, run);
+				version = await named.version?.();
 			} catch (failure) {
 				exposures.push({ experiment: experiment.name, arm, status: "failed", detail: String(failure) });
 				continue;
 			}
+			const stamp = version === undefined ? {} : { version };
 			if (changed === undefined) {
-				exposures.push({ experiment: experiment.name, arm, status: "not_applicable", detail: "the transform does not apply" });
+				exposures.push({ experiment: experiment.name, arm, status: "not_applicable", detail: "the transform does not apply", ...stamp });
 				continue;
 			}
 			if (!control) blocks = changed;
-			exposures.push({ experiment: experiment.name, arm, status: control ? "control" : "applied" });
+			exposures.push({ experiment: experiment.name, arm, status: control ? "control" : "applied", ...stamp });
 		}
 		const record: LiveRecord = { ...header(run, "run", sha, error), experiments: exposures, promptSha256: sha256(JSON.stringify(blocks)) };
 		return blocks === base ? { record } : { blocks, record };
@@ -362,11 +369,13 @@ export function liveExperiments(path: string, transforms: Readonly<Record<string
 			try {
 				if (experiment.change.kind === "transform") {
 					// A transform's text cannot be recognized in a request, so only an assigned arm other than current acts.
-					const apply = transforms[experiment.change.name].payload;
-					if (status !== undefined || arm === experiment.current || !apply) continue;
-					const changed = await apply(structuredClone(current), run.model, run);
+					const named = transforms[experiment.change.name];
+					if (status !== undefined || arm === experiment.current || !named.payload) continue;
+					const changed = await named.payload(structuredClone(current), run.model, run);
 					if (changed === undefined || Bun.deepEquals(changed, current)) continue;
 					current = changed;
+					const version = await named.version?.();
+					if (version !== undefined) exposure.version = version;
 				} else {
 					const plan = planPassages(experiment.change, target, systemSurfaces(current).map(surface => surface.get()), run.agent);
 					if (plan.state !== "ok" || !plan.corrected) continue;

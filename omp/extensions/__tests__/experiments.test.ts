@@ -570,16 +570,28 @@ describe("the extension", () => {
 				"}",
 			].join("\n"));
 			expect((await root.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(["Vendor base for a main agent.", PROMPT[1]]);
-			expect(lastRun(root)!.experiments.map(exposure => exposure.status)).toEqual(["applied", "excluded"]);
+			expect(lastRun(root)!.experiments.map(({ status, version }) => [status, version])).toEqual([["applied", "v1"], ["excluded", undefined]]);
 			const worker = await bindLive(id(906), { file: childFile(vendorRoot, "Worker"), kind: "sub" });
 			await worker.start();
 			expect((await worker.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(["Vendor base for a subagent.", PROMPT[1]]);
 			expect(await worker.providerRequest({ system: "omp base" })).toEqual({ system: "Vendor base for a subagent." });
+			expect(liveRecords(worker, "request").at(-1)!.experiments).toEqual([{ experiment: "base-v1", arm: "rewrite", status: "applied", version: "v1" }]);
+
+			// A new install, written to a new file renamed over the old, reaches the running session at its next run.
+			const next = join(agentDir, "vendor-base", "vendor-base.ts.next");
+			writeFileSync(next, [
+				"export const VERSION = \"v2-test\";",
+				"export function vendorBase(blocks) { return [\"Vendor base, second version.\", ...blocks.slice(1)]; }",
+				"export function vendorBasePayload(payload) { return { ...payload, system: \"Vendor base, second version.\" }; }",
+			].join("\n"));
+			renameSync(next, join(agentDir, "vendor-base", "vendor-base.ts"));
+			expect((await root.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(["Vendor base, second version.", PROMPT[1]]);
+			expect(lastRun(root)!.experiments[0]).toEqual({ experiment: "base-v1", arm: "rewrite", status: "applied", version: "v2-test" });
 
 			const control = await bindLive(rootIn({ ...base, transform: "vendor" }, "current"));
 			await control.start();
 			expect(await control.beforeAgentStart([BASE_PROMPT])).toBeUndefined();
-			expect(lastRun(control)!.experiments[0]).toMatchObject({ experiment: "base-v1", arm: "current", status: "control" });
+			expect(lastRun(control)!.experiments[0]).toEqual({ experiment: "base-v1", arm: "current", status: "control", version: "v2-test" });
 			expect(await control.providerRequest({ system: "omp base" })).toBeUndefined();
 		});
 	});
