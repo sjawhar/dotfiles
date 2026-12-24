@@ -87,7 +87,6 @@ modelRoles:
     - openai/gpt-6.2-sol:xhigh
     - openai/gpt-6.1-sol-flex:xhigh
   advisor: anthropic/claude-sonnet-5-5:medium
-  proactiveMemory: anthropic/claude-sonnet-5-5
   judgeLog: anthropic/claude-sonnet-5-5
 # What Sami's pause on the OpenAI API means, in his words, 2026-10-30 ~01:30Z
 # (goals-md v43): "I keep saying, 'Let's pause using the OpenAI API,' and you

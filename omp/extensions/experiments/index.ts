@@ -1,19 +1,14 @@
-// The experiments extension: one extension holding the gates of six experimental session features
+// The experiments extension: one extension holding the gates of experimental session features
 // (gates.ts says how a gate is read and drawn), all run from here.
 //
-//   selfcompact       compacts early at a task boundary when the model says its history can be
-//                     summarized (selfcompact.ts)
-//   proactive_memory  a side agent keeps a knowledge bank and slips a reminder into the next
-//                     request when it judges one useful (proactive-memory-core.ts)
-//   skill_gate        refuses `gh pr create` until skill://opening-a-pr is read, and `jj git push`
-//                     until skill://using-jj is read (skill-gate.ts)
 //   judge_log         rates every subagent dispatch with the `@judgeLog` model role and appends the
 //                     rating to ~/.omp/judge/ratings.jsonl, routing on nothing (judge-log-core.ts)
-//   rules_refresh     before each prompt, quotes context-file paragraphs that changed on disk since
-//                     the session loaded its system prompt (rules-refresh.ts)
 //   bash_gate_leading omp's bash interceptor, run from here in both arms: on, a read, grep or glob
 //                     rule blocks only the command's leading segment; off, every segment, as omp
 //                     does (bash-gate-core.ts). Its handler is not gated: the arm is read per call
+//
+// selfcompact, proactive_memory, skill_gate and rules_refresh were gated off from October and
+// November 2026 and deleted on 2026-12-24.
 //
 // A bad gate throws here, so omp loads none of it and says why. Each feature registers its
 // handlers once, through a view of `pi` whose `on` runs a handler only while that feature is on
@@ -42,19 +37,8 @@ import gateFile from "./gates.json" with { type: "json" };
 import { ENTRY_TYPE, type ExperimentRecord, type Feature, resolve, resolveGates, rootIdFromPath, rootSessionId } from "./gates";
 import judgeLog from "./judge-log";
 import { type LiveModel, type LiveRecord, type LiveRun, liveExperiments, type NamedTransform } from "./live";
-import proactiveMemory from "./proactive-memory";
-import rulesRefresh from "./rules-refresh";
-import selfcompact from "./selfcompact";
-import skillGate from "./skill-gate";
 
-/** Registration order is handler order within an event: SelfCompact reads the request's tail before the memory agent appends its reminder, and the context line goes on whatever is last. */
-const REGISTRATIONS: ReadonlyArray<[Feature, (pi: ExtensionAPI) => void]> = [
-	["selfcompact", selfcompact],
-	["proactive_memory", proactiveMemory],
-	["skill_gate", skillGate],
-	["judge_log", judgeLog],
-	["rules_refresh", rulesRefresh],
-];
+const REGISTRATIONS: ReadonlyArray<[Feature, (pi: ExtensionAPI) => void]> = [["judge_log", judgeLog]];
 
 type SessionRecord = ExperimentRecord & { live?: LiveRecord };
 type Handler = (event: unknown, ctx: unknown) => unknown;

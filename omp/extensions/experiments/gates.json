@@ -1,8 +1,4 @@
 {
-	"selfcompact": "off",
-	"proactive_memory": "off",
-	"skill_gate": "off",
 	"judge_log": "on",
-	"rules_refresh": "off",
 	"bash_gate_leading": "off"
 }

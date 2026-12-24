@@ -8,14 +8,14 @@ import { draw, ENTRY_TYPE, type ExperimentRecord, FEATURES, resolve, resolveGate
 import { assign, type LiveRecord, liveExperiments, parseConfig } from "../experiments/live";
 import { DEFAULT_RULES, ompModules } from "./omp-interceptor";
 
-// The entry imports the memory agent's and the judge log's bindings, which import @oh-my-pi/pi-ai; that resolves only inside omp.
+// The entry imports the judge log's binding, which imports @oh-my-pi/pi-ai; that resolves only inside omp.
 mock.module("@oh-my-pi/pi-ai", () => ({ completeSimple: async () => undefined, retryTransientCompletion: (run: () => unknown) => run() }));
 // The bash gate's binding imports omp's interceptor modules, which resolve only inside omp: these are the same modules by path, and the rules omp would read.
 mock.module("@oh-my-pi/pi-coding-agent/exec/settings", () => ({ cfgBashInterceptorEnabled: { override() {} }, cfgBashInterceptorPatterns: { get: () => DEFAULT_RULES } }));
 mock.module("@oh-my-pi/pi-coding-agent/tools/bash-interceptor", () => ompModules.interceptor);
 mock.module("@oh-my-pi/pi-coding-agent/tools/shell-tokenize", () => ompModules.tokenize);
 
-const ALL_RANDOM = { selfcompact: "random", proactive_memory: "random", skill_gate: "random", judge_log: "random", rules_refresh: "random", bash_gate_leading: "random" };
+const ALL_RANDOM = { judge_log: "random", bash_gate_leading: "random" };
 const ids = Array.from({ length: 400 }, (_, i) => `01a0f000-0000-7000-8000-${String(i).padStart(12, "0")}`);
 const ROOT = "01a0f8aa-2f87-720f-8260-1d84b54c192b";
 const ROOT_FILE = `/home/u/.omp/agent/sessions/-tmp-x/2026-10-01T18-11-37-991Z_${ROOT}.jsonl`;
@@ -51,26 +51,26 @@ describe("the draw", () => {
 
 describe("resolveGates", () => {
 	test("on and off force a feature whatever the draw; random takes the draw", () => {
-		const on = ids.find(id => draw(id, "selfcompact")) as string;
-		const off = ids.find(id => !draw(id, "selfcompact")) as string;
-		const forced = (gate: string, id: string) => resolve(resolveGates({ ...ALL_RANDOM, selfcompact: gate }, {}), id).features.selfcompact;
+		const on = ids.find(id => draw(id, "judge_log")) as string;
+		const off = ids.find(id => !draw(id, "judge_log")) as string;
+		const forced = (gate: string, id: string) => resolve(resolveGates({ ...ALL_RANDOM, judge_log: gate }, {}), id).features.judge_log;
 		expect(forced("on", off)).toEqual({ gate: "on", draw: "off", on: true });
 		expect(forced("off", on)).toEqual({ gate: "off", draw: "on", on: false });
 		expect(forced("random", on)).toEqual({ gate: "random", draw: "on", on: true });
 		expect(forced("random", off)).toEqual({ gate: "random", draw: "off", on: false });
 	});
 	test("OMP_EXPERIMENT_<FEATURE> overrides the file for that feature only", () => {
-		const gates = resolveGates(ALL_RANDOM, { OMP_EXPERIMENT_SELFCOMPACT: "off", OMP_EXPERIMENT_SKILL_GATE: "on", OTHER: "x" });
-		expect(gates).toEqual({ selfcompact: "off", proactive_memory: "random", skill_gate: "on", judge_log: "random", rules_refresh: "random", bash_gate_leading: "random" });
+		const gates = resolveGates(ALL_RANDOM, { OMP_EXPERIMENT_JUDGE_LOG: "off", OTHER: "x" });
+		expect(gates).toEqual({ judge_log: "off", bash_gate_leading: "random" });
 	});
 	test.each([
-		["a variable whose value is not a gate", ALL_RANDOM, { OMP_EXPERIMENT_SELFCOMPACT: "maybe" }, /OMP_EXPERIMENT_SELFCOMPACT must be on, off or random, got "maybe"/],
-		["an empty variable", ALL_RANDOM, { OMP_EXPERIMENT_SKILL_GATE: "" }, /OMP_EXPERIMENT_SKILL_GATE must be on, off or random, got ""/],
-		["a variable naming no feature", ALL_RANDOM, { OMP_EXPERIMENT_SELFCOMPAKT: "on" }, /OMP_EXPERIMENT_SELFCOMPAKT names no feature/],
+		["a variable whose value is not a gate", ALL_RANDOM, { OMP_EXPERIMENT_JUDGE_LOG: "maybe" }, /OMP_EXPERIMENT_JUDGE_LOG must be on, off or random, got "maybe"/],
+		["an empty variable", ALL_RANDOM, { OMP_EXPERIMENT_BASH_GATE_LEADING: "" }, /OMP_EXPERIMENT_BASH_GATE_LEADING must be on, off or random, got ""/],
+		["a variable naming no feature", ALL_RANDOM, { OMP_EXPERIMENT_SELFCOMPACT: "on" }, /OMP_EXPERIMENT_SELFCOMPACT names no feature/],
 		["a gate file naming an unknown feature", { ...ALL_RANDOM, budget: "on" }, {}, /unknown feature "budget"/],
-		["a gate file missing a feature", { selfcompact: "on", proactive_memory: "on", skill_gate: "on", judge_log: "on" }, {}, /no gate for feature "rules_refresh"/],
-		["a gate file giving a feature a non-gate", { ...ALL_RANDOM, proactive_memory: true }, {}, /feature "proactive_memory" the gate true/],
-		["a gate file that is not an object", ["selfcompact"], {}, /must map each feature/],
+		["a gate file missing a feature", { judge_log: "on" }, {}, /no gate for feature "bash_gate_leading"/],
+		["a gate file giving a feature a non-gate", { ...ALL_RANDOM, judge_log: true }, {}, /feature "judge_log" the gate true/],
+		["a gate file that is not an object", ["judge_log"], {}, /must map each feature/],
 	] as const)("refuses %s, naming it", (_label, file, env, message) => {
 		expect(() => resolveGates(file, env as Record<string, string>)).toThrow(message);
 	});
@@ -103,12 +103,13 @@ describe("the extension", () => {
 		let session: Session = { id: sessionId, file: sessionFile, entries: [...seed], kind, agent };
 		const sent: { message: Message; deliverAs?: string }[] = [];
 		const errors: string[] = [];
+		const warnings: string[] = [];
 		const pi = {
 			on: (event: string, handler: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
 			appendEntry: (customType: string, data: unknown) => session.entries.push({ type: "custom", customType, data }),
 			sendMessage: (message: Message, options?: { deliverAs?: string }) => { sent.push({ message, deliverAs: options?.deliverAs }); },
 			exec: async () => ({ code: 1, stdout: "", stderr: "No command runs in these tests." }),
-			logger: { error: (message: string) => errors.push(message), warn: () => {}, debug: () => {} },
+			logger: { error: (message: string) => errors.push(message), warn: (message: string) => warnings.push(message), debug: () => {} },
 			typebox: { Type: {} },
 			pi: { settings: {} },
 			getActiveTools: () => ["bash", "read", "grep", "glob", "edit", "write"],
@@ -134,6 +135,7 @@ describe("the extension", () => {
 		return {
 			get entries() { return session.entries; },
 			errors,
+			warnings,
 			records: () => session.entries.filter(e => e.customType === ENTRY_TYPE).map(e => e.data as ExperimentRecord),
 			sent,
 			start: () => emit("session_start", { type: "session_start" }),
@@ -148,26 +150,25 @@ describe("the extension", () => {
 			providerRequest: (payload: unknown) => emit("before_provider_request", { type: "before_provider_request", payload }),
 			context: () => emit("context", { type: "context", messages: [{ role: "user", content: "hi", timestamp: 1 }] }),
 			gh: () => emit("tool_call", { toolName: "bash", toolCallId: "c1", input: { command: "gh pr create --fill" } }) as Promise<{ block?: boolean } | undefined>,
+			task: (args: unknown) => emit("tool_execution_start", { toolName: "task", toolCallId: "t1", args }),
 			bash: (command: string) => emit("tool_call", { toolName: "bash", toolCallId: "c2", input: { command } }) as Promise<{ block?: boolean; reason?: string } | undefined>,
 			setBranch: (fn: typeof branch) => (branch = fn),
 		};
 	}
-	const allOff = { OMP_EXPERIMENT_SELFCOMPACT: "off", OMP_EXPERIMENT_PROACTIVE_MEMORY: "off", OMP_EXPERIMENT_SKILL_GATE: "off", OMP_EXPERIMENT_JUDGE_LOG: "off" };
-
 	test("a bad variable stops the load, naming it", async () => {
-		await expect(bind({ OMP_EXPERIMENT_SELFCOMPACT: "maybe" })).rejects.toThrow(/OMP_EXPERIMENT_SELFCOMPACT/);
+		await expect(bind({ OMP_EXPERIMENT_JUDGE_LOG: "maybe" })).rejects.toThrow(/OMP_EXPERIMENT_JUDGE_LOG/);
 	});
 	test("session start records one entry naming every feature's gate and draw; a resume that resolves the same adds none", async () => {
-		const b = await bind({ OMP_EXPERIMENT_SELFCOMPACT: "on" });
+		const b = await bind({ OMP_EXPERIMENT_JUDGE_LOG: "on" });
 		await b.start();
-		const record = resolve(resolveGates(gateFile, { OMP_EXPERIMENT_SELFCOMPACT: "on" }), ROOT);
+		const record = resolve(resolveGates(gateFile, { OMP_EXPERIMENT_JUDGE_LOG: "on" }), ROOT);
 		expect(b.records()).toEqual([record]);
-		const resumed = await bind({ OMP_EXPERIMENT_SELFCOMPACT: "on" }, ROOT_FILE, b.entries);
+		const resumed = await bind({ OMP_EXPERIMENT_JUDGE_LOG: "on" }, ROOT_FILE, b.entries);
 		await resumed.start();
 		expect(resumed.records()).toEqual([record]);
-		const relaunched = await bind({ OMP_EXPERIMENT_SELFCOMPACT: "off" }, ROOT_FILE, b.entries);
+		const relaunched = await bind({ OMP_EXPERIMENT_JUDGE_LOG: "off" }, ROOT_FILE, b.entries);
 		await relaunched.start();
-		expect(relaunched.records().map(r => r.features.selfcompact.gate)).toEqual(["on", "off"]);
+		expect(relaunched.records().map(r => r.features.judge_log.gate)).toEqual(["on", "off"]);
 	});
 	test("a subagent records the same draws as its root", async () => {
 		const root = await bind({});
@@ -176,14 +177,17 @@ describe("the extension", () => {
 		await sub.start();
 		expect(sub.records()).toEqual(root.records());
 	});
+	// These sessions resolve no @judgeLog role, so a judge_log run ends in its one warning, which its
+	// rejected rating reaches before the start event's emit returns.
 	test("a feature runs only while its gate is on", async () => {
-		const off = await bind(allOff);
+		const off = await bind({ OMP_EXPERIMENT_JUDGE_LOG: "off" });
 		await off.start();
-		expect(await off.context()).toBeUndefined();
-		expect(await off.gh()).toBeUndefined();
-		const on = await bind({ ...allOff, OMP_EXPERIMENT_SKILL_GATE: "on" });
+		await off.task({ task: "x" });
+		expect(off.warnings).toEqual([]);
+		const on = await bind({ OMP_EXPERIMENT_JUDGE_LOG: "on" });
 		await on.start();
-		expect((await on.gh())?.block).toBe(true);
+		await on.task({ task: "x" });
+		expect(on.warnings).toEqual([expect.stringContaining("judge_log: no rating")]);
 	});
 	test("the bash gate runs in both arms: on lets a later read step through, off blocks it as omp does", async () => {
 		const on = await bind({ OMP_EXPERIMENT_BASH_GATE_LEADING: "on" });
@@ -196,15 +200,12 @@ describe("the extension", () => {
 		expect(await off.bash("ps | grep x")).toBeUndefined();
 	});
 	test("a feature whose handler throws is logged and stays off for the session; the others keep running", async () => {
-		const b = await bind({ ...allOff, OMP_EXPERIMENT_SKILL_GATE: "on", OMP_EXPERIMENT_BASH_GATE_LEADING: "on" });
+		const b = await bind({ OMP_EXPERIMENT_JUDGE_LOG: "on", OMP_EXPERIMENT_BASH_GATE_LEADING: "on" });
 		await b.start();
-		b.setBranch(() => {
-			throw new Error("branch unavailable");
-		});
-		expect(await b.gh()).toBeUndefined();
-		expect(b.errors).toEqual([expect.stringContaining("skill_gate failed in tool_call")]);
-		b.setBranch(() => []);
-		expect(await b.gh()).toBeUndefined();
+		await b.task({ tasks: [null] });
+		expect(b.errors).toEqual([expect.stringContaining("judge_log failed in tool_execution_start")]);
+		await b.task({ task: "x" });
+		expect(b.warnings).toEqual([]);
 		expect((await b.bash("cat f"))?.block).toBe(true);
 	});
 
@@ -241,7 +242,7 @@ describe("the extension", () => {
 			renameSync(`${file}.next`, file);
 		};
 		const bindLive = (sessionId: string, options: { file?: string; kind?: Session["kind"]; agent?: string; seed?: Entry[] } = {}) => bind(
-			{ ...allOff, OMP_EXPERIMENT_RULES_REFRESH: "off", OMP_EXPERIMENT_BASH_GATE_LEADING: "off", OMP_LIVE_EXPERIMENT_FILE: file },
+			{ OMP_EXPERIMENT_JUDGE_LOG: "off", OMP_EXPERIMENT_BASH_GATE_LEADING: "off", OMP_LIVE_EXPERIMENT_FILE: file },
 			options.file ?? rootFile(sessionId), options.seed, sessionId, options.kind ?? "main", options.agent,
 		);
 		const liveRecords = (binding: { entries: readonly Entry[] }, layer: LiveRecord["layer"]) => binding.entries.flatMap(entry => {
