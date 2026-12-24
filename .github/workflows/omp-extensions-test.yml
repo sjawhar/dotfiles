@@ -6,11 +6,10 @@ name: omp-extensions-test
 # release mise.toml's omp pin builds on (omp/extensions/__tests__/omp-interceptor.ts), so a change
 # to mise.toml runs them too. A file outside omp/extensions that a test reads or runs is listed
 # for the same reason: session-env.test.ts reads omp/config.yml's eval.envPassthrough, .bashrc and
-# scripts/agent-session; the session-env drivers run scripts/gh-agent-config; attention-queue and
-# running-script-guard run scripts/tmux-attention and scripts/running-script-guard-restore;
-# compaction-reminder and skill-gate read the sdd, opening-a-pr and using-jj skills; session-env
-# reads the broker client's variable list from the @sjawhar/pi-envoy release omp/plugins/package.json
-# pins, which the job fetches.
+# scripts/agent-session; the session-env drivers run scripts/gh-agent-config; attention-queue
+# runs scripts/tmux-attention; compaction-reminder and skill-gate read the sdd, opening-a-pr and
+# using-jj skills; session-env reads the broker client's variable list from the @sjawhar/pi-envoy
+# release omp/plugins/package.json pins, which the job fetches.
 on:
   push:
     branches: [main]
@@ -21,7 +20,6 @@ on:
       - ".bashrc"
       - "scripts/agent-session"
       - "scripts/tmux-attention"
-      - "scripts/running-script-guard-restore"
       - "scripts/gh-agent-config"
       - "plugins/sjawhar/skills/sdd/SKILL.md"
       - "plugins/sjawhar/skills/opening-a-pr/SKILL.md"
@@ -36,7 +34,6 @@ on:
       - ".bashrc"
       - "scripts/agent-session"
       - "scripts/tmux-attention"
-      - "scripts/running-script-guard-restore"
       - "scripts/gh-agent-config"
       - "plugins/sjawhar/skills/sdd/SKILL.md"
       - "plugins/sjawhar/skills/opening-a-pr/SKILL.md"

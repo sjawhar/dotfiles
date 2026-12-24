@@ -91,20 +91,9 @@ ensure_link "${DOTFILES_DIR}/omp/extensions/session-env.ts" "${OMP_AGENT_DIR}/ex
 ensure_link "${DOTFILES_DIR}/omp/extensions/session-project.ts" "${OMP_AGENT_DIR}/extensions/session-project.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/compaction-reminder.ts" "${OMP_AGENT_DIR}/extensions/compaction-reminder.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/viewport.ts" "${OMP_AGENT_DIR}/extensions/viewport.ts"
-# Machines set up before the rename hold a now-dangling link under the old name.
-rm -f "${OMP_AGENT_DIR}/extensions/fullscreen.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/attention-queue.ts" "${OMP_AGENT_DIR}/extensions/attention-queue.ts"
-# AskGate moved into @sjawhar/pi-envoy; machines set up before that hold a dangling link to it.
-rm -f "${OMP_AGENT_DIR}/extensions/askgate.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/refusal-cooldown.ts" "${OMP_AGENT_DIR}/extensions/refusal-cooldown.ts"
-# served-model-notice was removed on 2026-10-29 (Sami: "just delete this notice entirely");
-# machines set up before that hold a dangling link to it.
-rm -f "${OMP_AGENT_DIR}/extensions/served-model-notice.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/running-script-guard.ts" "${OMP_AGENT_DIR}/extensions/running-script-guard.ts"
-ensure_link "${DOTFILES_DIR}/omp/extensions/decision-review-gate.ts" "${OMP_AGENT_DIR}/extensions/decision-review-gate.ts"
-# zlib-reader-guard was removed; machines set up before that hold a dangling link to it.
-rm -f "${OMP_AGENT_DIR}/extensions/zlib-reader-guard.ts"
-ensure_link "${DOTFILES_DIR}/omp/extensions/path-guard.ts" "${OMP_AGENT_DIR}/extensions/path-guard.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/span-account.ts" "${OMP_AGENT_DIR}/extensions/span-account.ts"
 # The experiments extension: several session features, each behind its own gate (omp/extensions/experiments/index.ts).
 # Only the entry is linked; its sibling modules resolve from the link's real path.

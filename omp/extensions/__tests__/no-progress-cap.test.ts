@@ -15,9 +15,7 @@ mock.module("@oh-my-pi/pi-coding-agent/tools/shell-tokenize", () => ompModules.t
 // The bound on a wait for a /proc walk; this box's walks can take seconds under load.
 process.env.OMP_RUNNING_SCRIPT_GUARD_MS = "60000";
 // Imported after the mocks and the bound, which must be in place before these modules load.
-const { createRunningScriptGuard } = await import("../running-script-guard");
-const { createDecisionReviewGate, LEAD_SESSION_ID, METHOD_SESSIONS } = await import("../decision-review-gate");
-const { createPathGuard } = await import("../path-guard-core");
+const { default: runningScriptGuard } = await import("../running-script-guard");
 const { default: experiments } = await import("../experiments/index");
 const { NO_PROGRESS_LIMIT, NO_PROGRESS_MESSAGE } = await import("../no-progress-cap");
 
@@ -168,9 +166,10 @@ function experimentsWith(on: Record<string, string>): Extension {
 	};
 }
 
-const PATH_GUARD = createPathGuard({ HOME: "/home/u", SCHED_ALLOW_WRITE: "/work/out" }, (_tool, input) => (typeof input.path === "string" ? [input.path] : []), "/launch");
-const OUTSIDE: Call = { toolName: "write", input: { path: "/elsewhere/notes.md", content: "x" } };
-const INSIDE: Call = { toolName: "write", input: { path: "/work/out/notes.md", content: "x" } };
+/** The experiments entry's bash gate (its `off` arm, omp's rules): `cat` is refused, `echo` runs. */
+const bashGate = () => experimentsWith({});
+const REFUSED: Call = { toolName: "bash", input: { command: "cat notes.txt" } };
+const RUNS: Call = { toolName: "bash", input: { command: "echo ok" } };
 const GH: Call = { toolName: "bash", input: { command: "gh pr create --fill" } };
 
 type Case = { name: string; setup(): Promise<{ extensions: Extension[]; call: Call; shown: string; opts?: Parameters<typeof session>[1] }> };
@@ -180,23 +179,7 @@ const CASES: Case[] = [
 		async setup() {
 			const dir = scratch();
 			const script = await runningScript(dir);
-			const guard = createRunningScriptGuard({ stateDir: path.join(dir, "state"), passIntervalMs: 60_000, passWaitMs: 0 });
-			return { extensions: [guard], call: { toolName: "write", input: { path: script, content: "echo new\n" } }, shown: `write \`${script}\``, opts: { cwd: dir } };
-		},
-	},
-	{
-		name: "decision-review gate",
-		async setup() {
-			const gate = createDecisionReviewGate({ reviewDir: path.join(scratch(), "reviews"), append: () => undefined });
-			const message = "Owners write Lean in their own session from now on.";
-			const call = { toolName: "write", input: { path: "xd://envoy_send", content: JSON.stringify({ session_id: METHOD_SESSIONS[0], message }) } };
-			return { extensions: [gate], call, shown: "write `xd://envoy_send`", opts: { id: LEAD_SESSION_ID, file: `/s/-src-x/2026-10-21T17-57-29-198Z_${LEAD_SESSION_ID}.jsonl` } };
-		},
-	},
-	{
-		name: "path guard",
-		async setup() {
-			return { extensions: [PATH_GUARD], call: OUTSIDE, shown: "write `/elsewhere/notes.md`" };
+			return { extensions: [runningScriptGuard], call: { toolName: "write", input: { path: script, content: "echo new\n" } }, shown: `write \`${script}\``, opts: { cwd: dir } };
 		},
 	},
 	{
@@ -208,7 +191,7 @@ const CASES: Case[] = [
 	{
 		name: "bash gate",
 		async setup() {
-			return { extensions: [experimentsWith({})], call: { toolName: "bash", input: { command: "cat notes.txt" } }, shown: "bash `cat notes.txt`" };
+			return { extensions: [bashGate()], call: REFUSED, shown: "bash `cat notes.txt`" };
 		},
 	},
 ];
@@ -231,56 +214,59 @@ describe("30 replies in a row whose one call an extension refuses", () => {
 
 describe("what keeps the run going", () => {
 	test("a single refusal still lets the model try again: the corrected call runs", async () => {
-		const s = await session([PATH_GUARD]);
-		const run = await s.run([{ calls: [OUTSIDE] }, { calls: [INSIDE] }]);
+		const s = await session([bashGate()]);
+		const run = await s.run([{ calls: [REFUSED] }, { calls: [RUNS] }]);
 		expect(run).toEqual({ requests: 3, aborted: false, results: ["refused", "ran"] });
 	});
 
 	test("7 refusals in a row change nothing: the 8th reply is asked for, and its call runs", async () => {
-		const s = await session([PATH_GUARD]);
-		const run = await s.run([...repeat(NO_PROGRESS_LIMIT - 1, () => ({ calls: [OUTSIDE] })), { calls: [INSIDE] }]);
+		const s = await session([bashGate()]);
+		const run = await s.run([...repeat(NO_PROGRESS_LIMIT - 1, () => ({ calls: [REFUSED] })), { calls: [RUNS] }]);
 		expect(run).toEqual({ requests: NO_PROGRESS_LIMIT + 1, aborted: false, results: [...Array(NO_PROGRESS_LIMIT - 1).fill("refused"), "ran"] });
 		expect(s.notices).toEqual([]);
 	});
 
 	test("a tool that runs between refusals starts the count again: 30 replies, a call that runs after every 7 refused, never stop", async () => {
-		const s = await session([PATH_GUARD]);
-		const run = await s.run(repeat(30, place => ({ calls: [place % NO_PROGRESS_LIMIT === NO_PROGRESS_LIMIT - 1 ? INSIDE : OUTSIDE] })));
+		const s = await session([bashGate()]);
+		const run = await s.run(repeat(30, place => ({ calls: [place % NO_PROGRESS_LIMIT === NO_PROGRESS_LIMIT - 1 ? RUNS : REFUSED] })));
 		expect({ requests: run.requests, aborted: run.aborted }).toEqual({ requests: 31, aborted: false });
 	});
 
 	test("a call that runs beside a refused one in the same reply is progress", async () => {
-		const s = await session([PATH_GUARD]);
-		const run = await s.run(repeat(30, () => ({ calls: [OUTSIDE, INSIDE] })));
+		const s = await session([bashGate()]);
+		const run = await s.run(repeat(30, () => ({ calls: [REFUSED, RUNS] })));
 		expect({ requests: run.requests, aborted: run.aborted }).toEqual({ requests: 31, aborted: false });
 	});
 
 	test("visible text in each reply is progress; zero-width text is not", async () => {
-		const shown = await (await session([PATH_GUARD])).run(repeat(30, () => ({ text: "The write was refused; trying again.", calls: [OUTSIDE] })));
+		const shown = await (await session([bashGate()])).run(repeat(30, () => ({ text: "The read was refused; trying again.", calls: [REFUSED] })));
 		expect({ requests: shown.requests, aborted: shown.aborted }).toEqual({ requests: 31, aborted: false });
-		const hidden = await (await session([PATH_GUARD])).run(repeat(30, () => ({ text: "\u200b \n", calls: [OUTSIDE] })));
+		const hidden = await (await session([bashGate()])).run(repeat(30, () => ({ text: "\u200b \n", calls: [REFUSED] })));
 		expect({ requests: hidden.requests, aborted: hidden.aborted }).toEqual({ requests: NO_PROGRESS_LIMIT, aborted: true });
 	});
 
 	test("a message from outside after every 7 refused replies starts the count again", async () => {
-		const s = await session([PATH_GUARD]);
-		const run = await s.run(repeat(30, place => ({ calls: [OUTSIDE], steer: place % NO_PROGRESS_LIMIT === NO_PROGRESS_LIMIT - 2 })));
+		const s = await session([bashGate()]);
+		const run = await s.run(repeat(30, place => ({ calls: [REFUSED], steer: place % NO_PROGRESS_LIMIT === NO_PROGRESS_LIMIT - 2 })));
 		expect({ requests: run.requests, aborted: run.aborted }).toEqual({ requests: 31, aborted: false });
 	});
 });
 
 describe("one count per session", () => {
 	test("refusals by different extensions in turn are one run, and the warning names the last", async () => {
-		const s = await session([PATH_GUARD, experimentsWith({ OMP_EXPERIMENT_SKILL_GATE: "on" })]);
-		const run = await s.run(repeat(30, place => ({ calls: [place % 2 === 0 ? OUTSIDE : GH] })));
+		const dir = scratch();
+		const script = await runningScript(dir);
+		const write: Call = { toolName: "write", input: { path: script, content: "echo new\n" } };
+		const s = await session([runningScriptGuard, bashGate()], { cwd: dir });
+		const run = await s.run(repeat(30, place => ({ calls: [place % 2 === 0 ? write : REFUSED] })));
 		expect({ requests: run.requests, aborted: run.aborted }).toEqual({ requests: NO_PROGRESS_LIMIT, aborted: true });
-		expect(s.notices).toEqual([expect.stringContaining("the skill gate refused bash `gh pr create --fill`")]);
+		expect(s.notices).toEqual([expect.stringContaining("the bash gate refused bash `cat notes.txt`")]);
 	});
 
 	test("another session's refusals do not count toward this session's", async () => {
-		const first = await session([PATH_GUARD]);
-		expect(await first.run(repeat(NO_PROGRESS_LIMIT - 1, () => ({ calls: [OUTSIDE] })))).toMatchObject({ requests: NO_PROGRESS_LIMIT, aborted: false });
-		const second = await session([PATH_GUARD]);
-		expect(await second.run([{ calls: [OUTSIDE] }, { calls: [INSIDE] }])).toEqual({ requests: 3, aborted: false, results: ["refused", "ran"] });
+		const first = await session([bashGate()]);
+		expect(await first.run(repeat(NO_PROGRESS_LIMIT - 1, () => ({ calls: [REFUSED] })))).toMatchObject({ requests: NO_PROGRESS_LIMIT, aborted: false });
+		const second = await session([bashGate()]);
+		expect(await second.run([{ calls: [REFUSED] }, { calls: [RUNS] }])).toEqual({ requests: 3, aborted: false, results: ["refused", "ran"] });
 	});
 });
