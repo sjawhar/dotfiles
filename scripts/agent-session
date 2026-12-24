@@ -308,42 +308,92 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
     if ! "$file_launch" && [[ -f "$dsn" && -s "$dsn" ]]; then
         export OMP_SESSION_STORAGE=sql OMP_SESSION_SQL_DSN_FILE="$dsn" OMP_SESSION_SQL_CREATE_TABLE=0
         # Pass hints for on-demand import; leave omp's argv and resume decision alone.
-        session_dir="${PI_CODING_AGENT_SESSION_DIR:-}" profile="" session_cwd="$PWD" prev="" resuming=false
-        adopt_args=()
-        # A standalone full ID can name a session even after intervening options.
-        # Check every such token, including prompt arguments, without changing argv.
+        session_dir="${PI_CODING_AGENT_SESSION_DIR:-}" profile="" session_cwd="$PWD" resuming=false
+        session_id="" fork_target="" resume_target="" resume_seen=false
+        continuing=false continue_next="" continue_seen=false continue_pending=false
+        first_residual=true end_options=false unrecognized=false
+        adopt_args=() launch_args=("$@") messages=()
+        full_id='^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+        # With no explicit target, a standalone full ID can be an import/check hint.
         for arg in "$@"; do
-            if [[ "${arg,,}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
-                adopt_args+=("--include=$arg")
+            if [[ "${arg,,}" =~ $full_id ]]; then adopt_args+=("--include=$arg"); fi
+        done
+        # Mirror omp's token boundaries (cli/flag-tables.ts) and session
+        # selection (main.ts), without changing the original argv.
+        for (( i=0; i<${#launch_args[@]}; i++ )); do
+            arg="${launch_args[i]}" next="${launch_args[i+1]:-}"
+            if "$end_options"; then messages+=("$arg"); continue; fi
+            flag="$arg" value="" attached=false
+            if [[ "$arg" == --*=* ]]; then flag="${arg%%=*}"; value="${arg#*=}"; attached=true; fi
+            # Profile bootstrap removes these globals. The initial `launch`
+            # subcommand is also absent from omp's session selector arguments.
+            if [[ "$flag" != --profile && "$flag" != --alias ]]; then
+                if "$first_residual"; then
+                    first_residual=false
+                    if [[ "$arg" == launch ]]; then continue; fi
+                fi
+                if "$continue_pending"; then continue_next="$arg"; continue_pending=false; fi
             fi
-        done
-        for arg in "$@"; do
-            [[ "$arg" != -- ]] || break
-            case "$prev" in
-                --session-dir) session_dir="$arg" ;;
-                --profile) profile="$arg" ;;
-                --cwd) session_cwd="$arg" ;;
-                --resume|-r|--restore|--session|--session-id|--fork)
-                    if [[ "$arg" != -* ]]; then adopt_args+=("--include=$arg"); fi ;;
+            case "$flag" in
+                --) end_options=true ;;
+                --resume|-r|--restore|--session)
+                    resuming=true resume_seen=true resume_target=""
+                    if ! "$attached" && [[ -n "$next" && "$next" != -* ]]; then
+                        value="$next"; i=$((i + 1))
+                    fi
+                    if [[ "$value" != -* ]]; then resume_target="$value"; fi ;;
                 --continue|-c)
-                    # Continue takes no path; its next word can be prompt text.
-                    if [[ "$arg" != -* && "${arg,,}" =~ ^[0-9a-f-]+$ ]]; then adopt_args+=("--include=$arg"); fi ;;
-            esac
-            case "$arg" in
-                --session-dir=*) session_dir="${arg#*=}" ;;
-                --profile=*) profile="${arg#*=}" ;;
-                --cwd=*) session_cwd="${arg#*=}" ;;
-                # omp cli/args.ts:395–396 makes continue a boolean; :471–472 drops
-                # the attached value. Forward it only as an import/check hint.
-                --continue=*|-c=*) adopt_args+=("--include=${arg#*=}") ;;
-                --resume=*|-r=*|--restore=*|--session=*|--session-id=*|--fork=*)
-                    adopt_args+=("--include=${arg#*=}") ;;
-            esac
-            prev="$arg"
-            case "$arg" in
-                --continue|-c|--resume|-r|--restore|--session|--session-id|--fork) resuming=true ;;
+                    resuming=true continuing=true
+                    if "$attached"; then
+                        # omp drops the attached value. Keep it as a hint only.
+                        adopt_args+=("--include=$value")
+                    else
+                        if ! "$continue_seen"; then continue_pending=true; continue_seen=true; fi
+                        if [[ "${next,,}" =~ ^[0-9a-f-]+$ ]]; then adopt_args+=("--include=$next"); fi
+                    fi ;;
+                --session-dir|--profile|--alias|--cwd|--fork|--session-id|\
+                --config|--add-dir|--mode|--provider|--model|--smol|--slow|--goal|--plan|\
+                --prewalk-into|--plan-yolo-into|--max-time|--warn-cost|--max-cost|--service-tier|\
+                --reduce-motion|--spinner-interval|--max-fps|--motion|--api-key|--system-prompt|\
+                --system-prompt-template|--append-system-prompt|--provider-session-id|--prompt-cache-key|\
+                --models|--tools|--thinking|--export|--hook|--extension|-e|--trusted-extension|\
+                --plugin-dir|--skills|--approval-mode)
+                    if ! "$attached"; then
+                        if (( i + 1 >= ${#launch_args[@]} )); then continue; fi
+                        value="$next"; i=$((i + 1))
+                    fi
+                    case "$flag" in
+                        --session-dir) session_dir="$value" ;;
+                        --profile) profile="$value" ;;
+                        --cwd) session_cwd="$value" ;;
+                        --fork) fork_target="$value"; resuming=true ;;
+                        --session-id) session_id="$value"; resuming=true ;;
+                    esac ;;
+                --help|-h|--version|-v|--allow-home|--resume-in-cwd|--from-claude|--from-codex|\
+                --no-session|--no-tools|--no-lsp|--no-pty|--hide-thinking|--advisor|--wait-async|\
+                --external-thinking|--prewalk|--no-prewalk|--plan-yolo|--print|-p|--print-thoughts|\
+                --no-extensions|--no-skills|--no-rules|--no-context-files|--no-title|--no-ui|\
+                --auto-approve|--yolo|--omp-profile-boundary|@*) ;;
+                -) messages+=("$arg") ;;
+                -*) unrecognized=true ;;
+                *) messages+=("$arg") ;;
             esac
         done
+        named_target="${session_id:-${fork_target:-$resume_target}}"
+        if [[ -z "$named_target" ]] && ! "$resume_seen" && "$continuing"; then
+            # A full ID must be a positional message, not an option's value.
+            if ! "$unrecognized" && (( ${#messages[@]} == 1 )); then
+                candidate="${messages[0]}"
+            else
+                candidate="$continue_next"
+            fi
+            if [[ "${candidate,,}" =~ $full_id ]]; then
+                for arg in "${messages[@]}"; do
+                    if [[ "$arg" == "$candidate" ]]; then named_target="$arg"; break; fi
+                done
+            fi
+        fi
+        if [[ -n "$named_target" ]]; then adopt_args=("--include=$named_target" --named-only); fi
         boxed=false
         if [[ -n "${AGENTBOX_BOX:-}" || -e /.dockerenv ]]; then boxed=true; fi
         # A launch that names no session and asks for no resume starts a new one: it has nothing
