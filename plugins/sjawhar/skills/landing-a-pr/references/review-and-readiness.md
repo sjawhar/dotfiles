@@ -26,6 +26,7 @@ gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: "<node
 
 - Read the review workflow's triggers, path filters and concurrency: a manual comment can cancel a running review. When a trigger produced no run, or the paths are excluded from automatic review, request one by the repo's documented mechanism.
 - An older approval, or an automatic engineer approval, does not review the fixes.
+- Every review request, first or repeat, tells the reviewer that a test the change adds, changes, moves or restores is a blocking finding when its expected value copies what code declares, such as a hand-kept list of members, a grant, a mapping or prose. A literal expected value is independent only of a computed result. An edit of the declaration that makes the test fail is no control for it.
 - A re-review request names:
   1. The old verdict sha and the new full sha.
   2. Files and delta, one sentence per change. Cite only line ranges you read; otherwise name the diff.
