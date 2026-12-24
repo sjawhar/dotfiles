@@ -167,10 +167,17 @@ class Harness:
             then = '; sleep 45 & printf "%s\\n" "$!" >"$HOME/pane-child"; wait'
         elif mode == "pane-exec":
             then = '; printf "%s\\n" "$$" >"$HOME/pane-child"; exec sleep 45'
-        elif mode == "slow-shim":
-            # A launcher between the pane's shell and omp, as the omp shim is, that takes 3 s to
-            # unwind after omp exits.
-            command = shlex.join(["bash", "-c", command + "; sleep 3"])
+        elif mode in ("slow-shim", "held-pane"):
+            # A launcher between the pane's shell and omp, as the omp shim is, that runs commands
+            # of its own for 3 s after omp exits, as its scope_cleanup does.
+            command = shlex.join(["bash", "-c", command + "; for i in 1 2 3 4 5 6; do sleep 0.5; done"])
+            if mode == "held-pane":
+                # A shell that outlives a respawn-pane -k and then waits, with no child, in a builtin.
+                command = f'trap "" HUP; mkfifo "$HOME/pane-fifo"; {command}'
+                then = '; read -r -t 20 _ <>"$HOME/pane-fifo"'
+        elif mode == "exec-shim":
+            # A launcher that runs another program in its own place after omp exits.
+            command = shlex.join(["bash", "-c", command + "; exec sleep 3"])
         _ = self.tmux("new-session", "-d", "-s", sid, "-c", str(self.home), "bash", "-c", command + then)
         eventually(lambda: "╭──" in self.tmux("capture-pane", "-p", "-t", sid))
 
@@ -435,14 +442,46 @@ def test_refuses_to_replace_pane_running_a_new_command(h: Harness, mode: str) ->
 
 
 def test_respawns_a_pane_whose_shim_unwinds_slowly(h: Harness) -> None:
-    # 2026-12-24 08:32Z: the omp shim took more than check_vacated's 2 s to unwind after omp exited,
-    # the respawn was refused as "pane %112 changed after omp exited", and CLEAN 01a2a0d9 stayed
-    # down until it was resumed by hand.
+    # 2026-12-24 08:32Z: the omp shim, which runs commands of its own as it ends, was still
+    # unwinding when check_vacated looked, the respawn was refused as "pane %112 changed after omp
+    # exited", and CLEAN 01a2a0d9 stayed down until it was resumed by hand.
     h.start("slow-shim")
     _ = h.launch(SID)
     eventually(lambda: f"--restore {h.transcript()}" in h.record() or "changed after omp exited" in h.log())
     assert f"--restore {h.transcript()}" in h.record(), h.log()
     assert h.record().splitlines()[0] == "hup"
+
+
+def test_refuses_a_pane_whose_shim_runs_another_program(h: Harness) -> None:
+    # Same pid and start time, another executable: the launcher is no longer the one that ran omp.
+    h.start("exec-shim")
+    _ = h.launch(SID)
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert h.record().splitlines() == ["hup"]
+
+
+def test_refuses_a_pane_given_a_new_process_while_its_shim_unwinds(h: Harness) -> None:
+    # The old shell outlives respawn-pane -k and ends up childless: the wait ends well, but the
+    # pane now runs another process, which a respawn would kill.
+    h.start("held-pane")
+    pane = h.tmux("display-message", "-p", "-t", SID, "#{pane_pid}").strip()
+    _ = h.launch(SID)
+
+    def checking() -> bool:
+        for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                args = cmdline.read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if b"--check-vacated" in args and any(f",{pane}:".encode() in arg for arg in args):
+                return True
+        return False
+
+    eventually(checking)
+    _ = h.tmux("respawn-pane", "-k", "-t", SID, "exec sleep 12")
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert h.record().splitlines() == ["hup"]
+    assert h.tmux("display-message", "-p", "-t", SID, "#{pane_current_command}").strip() == "sleep"
 
 
 def test_dry_run_does_not_create_agentbox_scratch(h: Harness) -> None:

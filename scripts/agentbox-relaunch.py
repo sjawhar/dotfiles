@@ -350,19 +350,32 @@ def executable_identity(pid: int) -> tuple[int, int]:
     return st.st_dev, st.st_ino
 
 
+def encode_chain(chain: list[Process]) -> str:
+    """Each process of the pane chain, omp first: pid:start:dev:ino, its executable last."""
+    return ",".join(f"{node.pid}:{node.start}:{dev}:{ino}" for node in chain
+                    for dev, ino in [executable_identity(node.pid)])
+
+
+def parse_chain_node(item: str) -> tuple[int, int, tuple[int, int]]:
+    pid, start, dev, ino = item.split(":")
+    return int(pid), int(start), (int(dev), int(ino))
+
+
 def check_vacated(encoded: str) -> bool:
     exe, _, encoded_chain = encoded.partition(",")
     expected_exe = parse_process_identity(exe)
-    old, *launchers = [parse_process_identity(pair) for pair in encoded_chain.split(",")]
+    old, *launchers = [parse_chain_node(item) for item in encoded_chain.split(",")]
     if not launchers or (PROC / str(old[0])).exists():
         return False
-    pane, start = launchers[-1]
+    pane, start, _ = launchers[-1]
     # Let the original launchers (the omp shim) unwind after omp exits: the pane is vacated when
-    # its shell has no child left. The shim needs more than 2 s on a loaded host: on 2026-12-24 at
-    # 08:32Z the old 2 s limit refused the respawn of pane %112, and CLEAN 01a2a0d9 stayed down until
-    # it was resumed by hand. An unrelated child, or a shell that changed, is cause to refuse at
-    # once, not something to wait out and kill with respawn-pane.
-    known = dict(launchers[:-1])
+    # its shell has no child left. The shim needs more than 2 s on a loaded host, and it runs
+    # commands of its own as it ends (scope_cleanup in shims/omp): on 2026-12-24 at 08:32Z the
+    # check refused the respawn of pane %112, and CLEAN 01a2a0d9 stayed down until it was resumed
+    # by hand. So what runs under a launcher is its own and waited out. Cause to refuse at once,
+    # not something to wait out and kill with respawn-pane: a child of the pane's shell that is
+    # not a launcher, a launcher that now runs another program, or a shell that changed.
+    known = {pid: (pid_start, pid_exe) for pid, pid_start, pid_exe in launchers[:-1]}
     deadline = time.monotonic() + VACATE_WAIT
     while process(pane).start == start:
         running = child_pids(pane)
@@ -370,10 +383,12 @@ def check_vacated(encoded: str) -> bool:
             return process(pane).start == start and executable_identity(pane) == expected_exe
         if time.monotonic() >= deadline:
             return False
+        if running - known.keys():
+            return False
         while running:
             pid = running.pop()
             try:
-                if pid not in known or process(pid).start != known[pid]:
+                if pid in known and (process(pid).start, executable_identity(pid)) != known[pid]:
                     return False
                 running.update(child_pids(pid))
             except FileNotFoundError:
@@ -701,7 +716,9 @@ def perform_relaunch(s: Session, guard: Guard, tree: dict[Path, Snapshot], limit
         if owned_service(s):
             note(s.sid, "skip: jobs (owned service)")
             return False
-        chain = pane_chain(s, guard.pane)
+        # Each launcher's executable too, read while omp still runs: one that later runs another
+        # program is no longer the launcher that started omp.
+        chain = encode_chain(pane_chain(s, guard.pane))
         pane_dev, pane_inode = executable_identity(guard.pane)
         if reason := replace(s, guard, fd, tree):
             note(s.sid, f"skip: {reason}")
@@ -709,7 +726,7 @@ def perform_relaunch(s: Session, guard: Guard, tree: dict[Path, Snapshot], limit
         # The pidfd proves the exact omp whose ancestry we recorded has exited.
         # Consume this request even if respawn fails; the old omp cannot retry it.
         request.unlink(missing_ok=True)
-        encoded = f"{pane_dev}:{pane_inode}," + ",".join(f"{node.pid}:{node.start}" for node in chain)
+        encoded = f"{pane_dev}:{pane_inode},{chain}"
         try:
             _ = subprocess.run(["bash", str(SCRIPTS / "agentbox"), "relaunch", "--host-respawn", s.sid,
                                 s.socket, str(s.server), s.pane, str(guard.pane), s.cwd, s.context,
