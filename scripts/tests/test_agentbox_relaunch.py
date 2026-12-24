@@ -167,6 +167,10 @@ class Harness:
             then = '; sleep 45 & printf "%s\\n" "$!" >"$HOME/pane-child"; wait'
         elif mode == "pane-exec":
             then = '; printf "%s\\n" "$$" >"$HOME/pane-child"; exec sleep 45'
+        elif mode == "slow-shim":
+            # A launcher between the pane's shell and omp, as the omp shim is, that takes 3 s to
+            # unwind after omp exits.
+            command = shlex.join(["bash", "-c", command + "; sleep 3"])
         _ = self.tmux("new-session", "-d", "-s", sid, "-c", str(self.home), "bash", "-c", command + then)
         eventually(lambda: "╭──" in self.tmux("capture-pane", "-p", "-t", sid))
 
@@ -428,6 +432,17 @@ def test_refuses_to_replace_pane_running_a_new_command(h: Harness, mode: str) ->
     assert h.record().splitlines() == ["hup"]
     child = int((h.home / "pane-child").read_text())
     assert Path(f"/proc/{child}").exists()
+
+
+def test_respawns_a_pane_whose_shim_unwinds_slowly(h: Harness) -> None:
+    # 2026-12-24 08:32Z: the omp shim took more than check_vacated's 2 s to unwind after omp exited,
+    # the respawn was refused as "pane %112 changed after omp exited", and CLEAN 01a2a0d9 stayed
+    # down until it was resumed by hand.
+    h.start("slow-shim")
+    _ = h.launch(SID)
+    eventually(lambda: f"--restore {h.transcript()}" in h.record() or "changed after omp exited" in h.log())
+    assert f"--restore {h.transcript()}" in h.record(), h.log()
+    assert h.record().splitlines()[0] == "hup"
 
 
 def test_dry_run_does_not_create_agentbox_scratch(h: Harness) -> None:
