@@ -268,9 +268,11 @@ class SiblingShimsInATestPane(MovedHome):
         result = self.launch(argv, cwd=self.root, env=env)
         return result.returncode, (result.stdout.splitlines() or [""])[0], result.stderr
 
-    def assert_runs_the_real(self, shim: str, real: Path, *args: str, path: str | None = None) -> None:
-        env = self.pane(SHIMS / shim, shim, path=path)
-        want = self.first_line([str(real), *args], {"HOME": str(self.home), "PATH": SYSTEM_PATH})
+    def assert_runs_the_real(
+        self, shim: str, real: Path, *args: str, path: str | None = None, **extra: str
+    ) -> None:
+        env = self.pane(SHIMS / shim, shim, path=path, **extra)
+        want = self.first_line([str(real), *args], {"HOME": str(self.home), "PATH": SYSTEM_PATH, **extra})
         self.assertEqual(want[0], 0, f"{real} itself failed: {want[2]}")
         got = self.first_line([shim, *args], env)
         self.assertEqual(got[:2], want[:2], got[2])
@@ -282,7 +284,11 @@ class SiblingShimsInATestPane(MovedHome):
         self.assert_runs_the_real("knives", machine_install("github:sjawhar/knives", "knives"), "--version")
 
     def test_az(self) -> None:
-        self.assert_runs_the_real("az", mise_which("az"), "--version")
+        # az uploads its telemetry from a process it starts and does not wait for
+        # (azure/cli/telemetry/__init__.py, _start), which writes under HOME/.azure after az exits.
+        # The case's cleanup then removed that HOME while the process wrote into it: "Directory not
+        # empty: '.azure'" (shims-tests job 157495703070). Turning telemetry off starts no such process.
+        self.assert_runs_the_real("az", mise_which("az"), "--version", AZURE_CORE_COLLECT_TELEMETRY="false")
 
     def test_ctx(self) -> None:
         self.assert_runs_the_real("ctx", mise_which("ctx"), "--version")
