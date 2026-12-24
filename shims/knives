@@ -24,6 +24,45 @@ if (( _entry > 2 )); then
     exit 1
 fi
 
+shim_checkout_path() {
+    [[ -z "${_shim_checkout:-}" ]] || return 0
+    local self
+    self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")" || self=""
+    _shim_checkout="${self%/shims/*}"
+}
+
+# A box can inherit DOTFILES_DIR from the image. If the running shim comes
+# from a mounted checkout, use that checkout's pin, not the image's.
+pin_checkout_path() {
+    _pin_checkout="${DOTFILES_DIR:-}"
+    if [[ -z "$_pin_checkout" || ( ! -e "$_pin_checkout/.git" && ( -n "${AGENTBOX_BOX:-}" || -f /etc/agentbox-identity ) ) ]]; then
+        shim_checkout_path
+        if [[ -z "$_pin_checkout" || -e "$_shim_checkout/.git" ]]; then
+            _pin_checkout="$_shim_checkout"
+        fi
+    fi
+}
+
+# 0: exact string pin, 1: absent, 2: another form that mise must interpret.
+read_knives_pin() {
+    local config="$1" line
+    local pin_re='^[[:space:]]*"github:sjawhar/knives"[[:space:]]*=[[:space:]]*"([0-9][0-9A-Za-z.+-]*)"'
+    local key_re='["'\'']github:sjawhar/knives["'\'']'
+    local declaration_re="${key_re}[[:space:]]*[.=]|^[[:space:]]*\\[[[:space:]]*[\"']?tools[\"']?[[:space:]]*\\.[[:space:]]*${key_re}[[:space:]]*(\\.|\\])"
+    [[ -r "$config" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ $pin_re ]]; then
+            _pin="${BASH_REMATCH[1]}"
+            _pin_config="$config"
+            return 0
+        fi
+        if [[ "${line%%#*}" =~ $declaration_re ]]; then
+            return 2
+        fi
+    done < "$config"
+    return 1
+}
+
 # mise_paths: mise as this machine runs it, whatever HOME and PATH the caller set
 # (shims/tests/test_shim_moved_home.py). A Legion test pane runs a shim with a
 # temporary HOME and the PATH <bin>:/usr/local/bin:/usr/bin:/bin, where every
@@ -38,10 +77,9 @@ fi
 #                 default ~/.local/share/mise under HOME; with no MISE_DATA_DIR,
 #                 ~/.mise (.bashrc's) and that default, under HOME, then the passwd home's
 #   _mise_data    the one to give mise: MISE_DATA_DIR, else the first that exists
-# The checkout is DOTFILES_DIR, else the one this file's own path is in.
 mise_paths() {
     local IFS=$' \t\n'
-    local self dotfiles home dir data seen=""
+    local dotfiles home dir data seen=""
     local -a all=()
     [[ -z "${_mise_config:-}" ]] || return 0
     _mise_bin=""
@@ -57,8 +95,8 @@ mise_paths() {
     if [[ -z "$_mise_bin" || ( -z "${MISE_GLOBAL_CONFIG_FILE:-}" && ! -r "$_mise_config" ) ]]; then
         dotfiles="${DOTFILES_DIR:-}"
         if [[ -z "$dotfiles" ]]; then
-            self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")" || self=""
-            dotfiles="${self%/shims/*}"
+            shim_checkout_path
+            dotfiles="$_shim_checkout"
         fi
         [[ -n "$_mise_bin" ]] || _mise_bin="$dotfiles/bin/mise"
         [[ -n "${MISE_GLOBAL_CONFIG_FILE:-}" || -r "$_mise_config" ]] || _mise_config="$dotfiles/mise.toml"
@@ -120,18 +158,19 @@ if [[ -z "$_knives" ]]; then
     # The machine's pin, never a project's (`-C /`): the knives plugin every session loads is
     # pinned machine-wide beside it (omp/plugins/package.json). An absolute path, so nothing
     # past here looks knives up on PATH; stdin stays knives' (a hook's event payload).
-    # mise is asked last: under load, or while a `mise install` replaces the install dir, it
-    # hung or said "knives <pin> is not installed" for minutes (2026-11-03 ~00:3x-01:00Z), and
-    # every gh call (shims/gh execs `knives gh`) failed with it. So an exact version pinned in
-    # mise's global config is run straight from an install dir, in each of mise's data dirs
-    # (mise_paths); then from the path mise resolved for that version before.
+    # An exact pin in mise's global config wins; when it has none, read the dotfiles pin.
+    # Run that version from an install dir or its cached path before asking mise, so a
+    # slow mise or a concurrent install does not hold up every GitHub call.
     _config="$_mise_config"
-    _pin=""
-    if [[ -r "$_config" ]]; then
-        _pin_re='^[[:space:]]*"github:sjawhar/knives"[[:space:]]*=[[:space:]]*"([0-9][0-9A-Za-z.+-]*)"'
-        while IFS= read -r _line; do
-            [[ "$_line" =~ $_pin_re ]] && { _pin="${BASH_REMATCH[1]}"; break; }
-        done < "$_config"
+    _pin="" _pin_config="" _pin_status=0
+    _tool=github:sjawhar/knives
+    read_knives_pin "$_config" || _pin_status=$?
+    if (( _pin_status == 1 )); then
+        pin_checkout_path
+        if [[ ! "$_config" -ef "$_pin_checkout/mise.toml" ]] && read_knives_pin "$_pin_checkout/mise.toml"; then
+            # Ask mise for just this version; keep its global settings and trust policy.
+            _tool+="@$_pin"
+        fi
     fi
     _tried=()
     _cache=""
@@ -171,7 +210,7 @@ if [[ -z "$_knives" ]]; then
         # The clock as EPOCHREALTIME gives it (whole seconds where bash has none). Its decimal point
         # follows the locale, so the check below drops every non-digit.
         _start="${EPOCHREALTIME:-$(date +%s).000000}"
-        _knives="$(MISE_DATA_DIR="$_mise_root" MISE_GLOBAL_CONFIG_FILE="$_config" timeout "$_mise_timeout" "$_mise" which -C / knives --tool github:sjawhar/knives </dev/null)" || _rc=$?
+        _knives="$(MISE_DATA_DIR="$_mise_root" MISE_GLOBAL_CONFIG_FILE="$_config" timeout "$_mise_timeout" "$_mise" which -C / knives --tool "$_tool" </dev/null)" || _rc=$?
         _end="${EPOCHREALTIME:-$(date +%s).000000}"
         if (( _rc == 0 )) && [[ -n "$_knives" ]]; then
             break
@@ -271,7 +310,7 @@ if [[ -z "$_knives" ]]; then
             if failed_recently; then
                 rc=1
             else
-                echo "knives: knives $_pin (pinned in $_config) is not installed on this machine; installing it now (\`mise install github:sjawhar/knives@$_pin\`, log: $_install_log)" >&2
+                echo "knives: knives $_pin (pinned in $_pin_config) is not installed on this machine; installing it now (\`mise install github:sjawhar/knives@$_pin\`, log: $_install_log)" >&2
                 command -v setsid > /dev/null 2>&1 && detach=(setsid)
                 # The wrapper inherits the lock's fd and holds it until mise exits. mise runs
                 # without it, so nothing mise leaves running holds the lock. The wrapper holds
@@ -329,7 +368,7 @@ if [[ -z "$_knives" ]]; then
     fi
     if [[ -z "$_knives" ]]; then
         if [[ -n "$_pin" ]]; then
-            echo "knives: ${BASH_SOURCE[0]}: knives $_pin (pinned in $_config) is not at any of: ${_tried[*]}; \`mise which\` did not resolve it ($_why; mise's errors are above), and this shim could not install it (above${_install_log:+; log: $_install_log}). Run \`mise install github:sjawhar/knives@$_pin\`." >&2
+            echo "knives: ${BASH_SOURCE[0]}: knives $_pin (pinned in $_pin_config) is not at any of: ${_tried[*]}; \`mise which\` did not resolve it ($_why; mise's errors are above), and this shim could not install it (above${_install_log:+; log: $_install_log}). Run \`mise install github:sjawhar/knives@$_pin\`." >&2
         else
             echo "knives: ${BASH_SOURCE[0]}: no exact github:sjawhar/knives version pinned in $_config, and mise did not resolve the pinned github:sjawhar/knives ($_why; its errors are above)" >&2
         fi

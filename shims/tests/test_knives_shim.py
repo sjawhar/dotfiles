@@ -15,10 +15,13 @@ import fcntl
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+
+from bounded_launch import BoundedTestCase, write_executable
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SHIM = DOTFILES / "shims" / "knives"
@@ -117,6 +120,7 @@ class ShimFixture(unittest.TestCase):
         # DOTFILES_DIR names a checkout with no mise.toml: under this HOME, which holds no mise
         # configuration until a case writes one, the shim would otherwise read the pin of the
         # checkout it is in (shims/tests/test_shim_moved_home.py) and run this machine's knives.
+        (self.root / ".git").mkdir()
         self.env = {
             "HOME": str(self.root),
             "DOTFILES_DIR": str(self.root),
@@ -247,6 +251,118 @@ class KnivesShim(ShimFixture):
         self.assertEqual(result.stdout, "")
         self.assertIn("is not installed", result.stderr)
         self.assertIn("mise did not resolve the pinned github:sjawhar/knives", result.stderr)
+
+
+class KnivesShimPinPrecedence(BoundedTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.checkout = self.root / "checkout"
+        self.shim = self.checkout / "shims" / "knives"
+        self.shim.parent.mkdir(parents=True)
+        shutil.copy2(SHIM, self.shim)
+        (self.checkout / ".git").mkdir()
+        (self.checkout / "mise.toml").write_text(PIN_CONFIG.format(version="2.0.0"), encoding="utf-8")
+        self.global_config = self.root / "global.toml"
+        self.global_config.write_text('[settings]\nauto_install = false\n', encoding="utf-8")
+        system_config = self.root / "system.toml"
+        system_config.write_text(PIN_CONFIG.format(version="1.0.0"), encoding="utf-8")
+        data = self.root / "mise"
+        installs = data / "installs" / "github-sjawhar-knives"
+        write_stub(installs / "1.0.0" / "bin", "knives", 'echo "knives 1.0.0"')
+        self.pinned = write_stub(installs / "2.0.0" / "bin", "knives", 'echo "knives 2.0.0"')
+        self.stub_mise = self.root / "bin" / "mise"
+        write_executable(self.stub_mise, f"#!{sys.executable}\n" + """\
+import os
+import sys
+import tomllib
+from pathlib import Path
+
+tool = "github:sjawhar/knives"
+requested = sys.argv[-1]
+Path(os.environ["STUB_MISE_LOG"]).write_text(f"{os.environ['MISE_GLOBAL_CONFIG_FILE']}\\n{requested}\\n")
+assert sys.argv[1:-1] == ["which", "-C", "/", "knives", "--tool"]
+assert requested == tool or requested.startswith(f"{tool}@")
+pin = requested[len(tool) + 1:] if requested != tool else ""
+if not pin:
+    for config in ("MISE_GLOBAL_CONFIG_FILE", "MISE_SYSTEM_CONFIG_FILE"):
+        tools = tomllib.loads(Path(os.environ[config]).read_text()).get("tools", {})
+        value = tools.get(tool)
+        pin = value.get("version") if isinstance(value, dict) else value
+        if pin:
+            break
+if not pin:
+    sys.exit("mise found no Knives pin")
+if pin == "2.0.0" and (alternate := os.environ.get("STUB_ALTERNATE_INSTALL")):
+    print(alternate)
+else:
+    print(Path(os.environ["MISE_DATA_DIR"]) / "installs" / "github-sjawhar-knives" / pin / "bin" / "knives")
+""")
+        self.mise_log = self.root / "mise-called"
+        self.env = {
+            "HOME": str(self.root),
+            "PATH": f"{self.stub_mise.parent}:{self.shim.parent}:/usr/bin:/bin",
+            "MISE_DATA_DIR": str(data),
+            "MISE_GLOBAL_CONFIG_FILE": str(self.global_config),
+            "MISE_SYSTEM_CONFIG_FILE": str(system_config),
+            "STUB_MISE_LOG": str(self.mise_log),
+        }
+
+    def assert_version(self, version: str, *, uses_mise: bool = False, **env: str) -> None:
+        result = self.launch([str(self.shim), "--version"], env={**self.env, **env})
+        self.assertEqual((result.returncode, result.stdout), (0, f"knives {version}\n"), result.stderr)
+        self.assertEqual(self.mise_log.exists(), uses_mise)
+
+    def test_box_uses_dotfiles_dir_pin_before_system_pin(self) -> None:
+        other = self.root / "other-checkout"
+        other.mkdir()
+        (other / ".git").write_text("gitdir: ../checkout/.git/worktrees/other\n", encoding="utf-8")
+        shutil.copy2(self.checkout / "mise.toml", other / "mise.toml")
+        (self.checkout / "mise.toml").write_text(PIN_CONFIG.format(version="1.0.0"), encoding="utf-8")
+        self.assert_version("2.0.0", AGENTBOX_BOX="agentbox-test", DOTFILES_DIR=str(other))
+
+    def test_uses_shim_checkout_when_dotfiles_dir_is_unset(self) -> None:
+        self.assert_version("2.0.0")
+
+    def test_box_uses_shim_checkout_over_baked_snapshot(self) -> None:
+        image = self.root / "image-dotfiles"
+        image.mkdir()
+        (image / "mise.toml").write_text(PIN_CONFIG.format(version="1.0.0"), encoding="utf-8")
+        self.assert_version("2.0.0", AGENTBOX_BOX="agentbox-test", DOTFILES_DIR=str(image))
+
+    def test_host_keeps_global_pin_over_checkout_pin(self) -> None:
+        self.global_config.write_text(PIN_CONFIG.format(version="1.0.0"), encoding="utf-8")
+        self.assert_version("1.0.0", DOTFILES_DIR=str(self.checkout))
+
+    def test_box_keeps_global_pin_when_dotfiles_dir_names_the_image(self) -> None:
+        image = self.root / "image-dotfiles"
+        image.mkdir()
+        (image / "mise.toml").write_text(PIN_CONFIG.format(version="2.0.0"), encoding="utf-8")
+        self.global_config.write_text(PIN_CONFIG.format(version="1.0.0"), encoding="utf-8")
+        self.assert_version("1.0.0", AGENTBOX_BOX="agentbox-test", DOTFILES_DIR=str(image))
+
+    def test_box_without_checkout_pin_still_asks_mise(self) -> None:
+        (self.checkout / ".git").rmdir()
+        image = self.root / "image-dotfiles"
+        image.mkdir()
+        (image / "mise.toml").write_text("[tools]\n", encoding="utf-8")
+        self.assert_version("1.0.0", uses_mise=True, AGENTBOX_BOX="agentbox-test", DOTFILES_DIR=str(image))
+
+    def test_host_leaves_table_form_global_pin_to_mise(self) -> None:
+        self.global_config.write_text('[tools."github:sjawhar/knives"]\nversion = "1.0.0"\n', encoding="utf-8")
+        self.assert_version("1.0.0", uses_mise=True, DOTFILES_DIR=str(self.checkout))
+
+    def test_box_mise_lookup_keeps_global_settings_and_uses_checkout_version(self) -> None:
+        image_bin = self.root / "image-dotfiles" / "bin"
+        image_bin.mkdir(parents=True)
+        shutil.copy2(self.stub_mise, image_bin / "mise")
+        alternate = self.pinned.rename(self.root / "alternate-knives")
+        self.assert_version(
+            "2.0.0", uses_mise=True, AGENTBOX_BOX="agentbox-test", DOTFILES_DIR=str(image_bin.parent),
+            PATH=f"{self.shim.parent}:/usr/bin:/bin", STUB_ALTERNATE_INSTALL=str(alternate),
+        )
+        self.assertEqual(
+            self.mise_log.read_text(encoding="utf-8"), f"{self.global_config}\ngithub:sjawhar/knives@2.0.0\n"
+        )
 
 
 class KnivesShimWithoutMise(ShimFixture):
