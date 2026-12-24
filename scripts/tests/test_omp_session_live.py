@@ -75,10 +75,14 @@ class OmpSessionLive(unittest.TestCase):
         if cwd:
             os.symlink(cwd, d / "cwd")
 
-    def box(self, pid: int, nspid: int) -> Path:
+    def box(self, pid: int, nspid: int, root: bool = False) -> Path:
         """Put omp PID in an agent box: its cgroup names the container, its status its pid there.
         A stub `docker` answers `docker exec BOX ...` from BOX's own /proc, box-proc/ here, where
-        the omp writes the transcript on fd 32; it logs each call to DOCKER."""
+        the omp writes the transcript on fd 32; it logs each call to DOCKER. A stub `sudo` logs
+        each call to SUDO and refuses, as on a host where this user has no passwordless sudo;
+        with ROOT it runs the command as root on the host would see /proc: the boxed omp's
+        descriptors under its host pid, the same process's that box-proc holds under its pid in
+        the box (root-proc/PID is a link to box-proc/NSPID)."""
         d = self.proc / str(pid)
         (d / "cgroup").write_text(f"0::/user.slice/user-1000.slice/user-1000-agentbox.slice/docker-{BOX}.scope/init.scope\n",
                                   encoding="utf-8")
@@ -89,12 +93,31 @@ class OmpSessionLive(unittest.TestCase):
         os.symlink(self.transcript, box_proc / "fd" / "32")
         (box_proc / "fdinfo" / "32").write_text("pos:\t0\nflags:\t02102001\nmnt_id:\t30\nino:\t1\n",
                                                 encoding="utf-8")
+        (self.root / "root-proc").mkdir(exist_ok=True)
+        os.symlink(box_proc, self.root / "root-proc" / str(pid))
         stubs = self.root / "stubs"
         stubs.mkdir()
         executable(stubs / "docker", f'echo "$*" >>"{self.root}/DOCKER"\n'
                                      f'[[ "$1 $2" == "exec {BOX}" && ! -e "{self.root}/BOX_GONE" ]] || exit 1\n'
                                      f'shift 2\nexec "${{@//\\/proc\\//{self.root}/box-proc/}}"')
+        self.sudo(stubs, root)
         return stubs
+
+    def sudo(self, stubs: Path, root: bool) -> None:
+        log = f'{{ printf "%q " "$@"; echo; }} >>"{self.root}/SUDO"\n'  # one line a call
+        if root:
+            executable(stubs / "sudo", log + '[[ "$1" == -n ]] || exit 99\nshift\n'
+                                       + f'p="{self.proc}/"\nexec "${{@//"$p"/{self.root}/root-proc/}}"')
+        else:
+            executable(stubs / "sudo", log + 'echo "sudo: a password is required" >&2\nexit 1')
+
+    def docker_exec_fails_as_into_sysbox(self, stubs: Path) -> None:
+        """`docker exec` as it fails into every agent box on sami-devbox since 2026-12-24 06:56Z."""
+        refusal = ("OCI runtime exec failed: exec failed: container_linux.go:439: starting container process caused:"
+                   + " get handle to /proc/thread-self/fd: unsafe procfs detected: openat2"
+                   + " fsmount:fscontext:proc/thread-self/fd/: operation not permitted: unknown")
+        executable(stubs / "docker", f'echo "$*" >>"{self.root}/DOCKER"\n[[ "$1" == exec ]] || exit 1\n'
+                   + f'echo "{refusal}" >&2\nexit 128')
 
     def live(self, target: str, path: Path | None = None) -> subprocess.CompletedProcess[str]:
         # The run base is the fixture's, never the host's own boxes' session files.
@@ -176,6 +199,70 @@ class OmpSessionLive(unittest.TestCase):
         self.assertEqual(result.returncode, 3, result.stderr)
         self.assertIn(BOX, result.stderr)
         self.assertIn("PID 100", result.stderr)
+
+    def test_census_reads_boxes_as_root_on_the_host_when_docker_exec_fails(self) -> None:
+        """Since 2026-12-24 06:56Z `docker exec` into every agent box on sami-devbox fails (exit
+        128, `unsafe procfs detected`), and the census refused every resume: it asked each box.
+        Root on the host reads a boxed omp's descriptors by its host pid, for every box in one
+        sudo, and a box root cannot read either is still refused."""
+        self.omp(100, ["omp"])
+        self.omp(101, ["omp"], holds=self.other)
+        stubs = self.box(100, 12, root=True)
+        # A second box, another container whose omp has the same pid in its box, 12, and holds
+        # no transcript: root reads each omp by its host pid, never by its pid in a box.
+        self.omp(102, ["omp"])
+        _ = (self.proc / "102/cgroup").write_text(
+            f"0::/user.slice/user-1000.slice/user-1000-agentbox.slice/docker-{'b' * 64}.scope/init.scope\n")
+        _ = (self.proc / "102/status").write_text("Name:\tomp\nNSpid:\t102\t12\n")
+        (self.root / "box2-proc/12/fd").mkdir(parents=True)
+        (self.root / "box2-proc/12/fdinfo").mkdir()
+        os.symlink(self.root / "box2-proc/12", self.root / "root-proc/102")
+        self.docker_exec_fails_as_into_sysbox(stubs)
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(result.stdout.splitlines(), [SID, OTHER])
+        self.assertEqual(len((self.root / "SUDO").read_text().splitlines()), 1, "one sudo for every box")
+        self.assertFalse((self.root / "DOCKER").exists(), "no box was asked")
+        # Control: the boxed omp holds the transcript read-only, as a tool reading it does.
+        _ = (self.root / "box-proc/12/fdinfo/32").write_text("pos:\t0\nflags:\t02100000\nmnt_id:\t30\nino:\t1\n")
+        result = self.boxed_census(stubs)
+        self.assertEqual((result.returncode, result.stdout.splitlines()), (0, [OTHER]), result.stderr)
+        # A descriptor root cannot judge leaves its omp to the box, as the box's own rule does:
+        # here one whose fdinfo cannot be read while its link is there.
+        info = self.root / "box-proc/12/fdinfo/32"
+        held = info.read_text()
+        info.unlink()
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        _ = info.write_text(held)
+        # The box names a descriptor's target, and a target can hold a newline: it is never framed
+        # raw, so a box cannot pass off a line of its own, naming another box's descriptor, as a
+        # writer of this session.
+        forged = self.root / "box-proc/12/fd/33"
+        os.symlink(f"/x\n{self.root}/root-proc/102/fd/34\t/y_{SID}.jsonl", forged)
+        _ = (self.root / "box-proc/12/fdinfo/33").write_text("pos:\t0\nflags:\t02102001\n")
+        os.symlink(self.other, self.root / "box2-proc/12/fd/34")
+        _ = (self.root / "box2-proc/12/fdinfo/34").write_text("pos:\t0\nflags:\t02102001\n")
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertNotIn(SID, result.stdout)
+        forged.unlink()
+        result = self.boxed_census(stubs)
+        self.assertEqual((result.returncode, result.stdout.splitlines()), (0, [OTHER]), result.stderr)
+        # A read cut off before its end proves nothing, since it could have hidden a writer: the
+        # box is asked, and as it does not answer, the census refuses.
+        executable(stubs / "sudo", f'shift\np="{self.proc}/"\n"${{@//"$p"/{self.root}/root-proc/}}" | grep -vx E')
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("PID 100", result.stderr)
+        # Neither root nor the box can read it: refused, naming the box, the pid and both reads.
+        self.sudo(stubs, root=False)
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn(BOX, result.stderr)
+        self.assertIn("PID 100", result.stderr)
+        self.assertIn("sudo -n", result.stderr)
+        self.assertIn("docker exec", result.stderr)
 
     def test_adopt_refusal_includes_census_stderr(self) -> None:
         self.omp(100, ["omp"])
@@ -430,6 +517,15 @@ class OmpSessionLive(unittest.TestCase):
         self.assertIn(f"exec {BOX} sh -c", asked)
         self.assertIn('/proc/884/fd/', asked)
         self.assertIn("/proc/884/fdinfo/", asked)
+
+    def test_a_boxed_omp_resumed_by_id_is_read_as_root_on_the_host_when_docker_exec_fails(self) -> None:
+        self.omp(620, ["omp", "--resume", SID])
+        stubs = self.box(620, 884, root=True)
+        self.docker_exec_fails_as_into_sysbox(stubs)
+        self.assertIn(f"620\tit holds {self.real} open in its box", self.live(str(self.transcript), stubs).stdout)
+        result = self.live(str(self.copy), stubs)
+        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+        self.assertFalse((self.root / "DOCKER").exists(), "no box was asked")
 
     def test_an_omp_resumed_by_id_whose_transcript_cannot_be_seen_may_run_any_file_of_it(self) -> None:
         """No transcript of it in sight: an omp just started has not opened one yet, and a box
