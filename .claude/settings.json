@@ -104,7 +104,7 @@
             "source": {
               "source": "npm",
               "package": "@sjawhar/claude-envoy",
-              "version": "13.0.0"
+              "version": "15.0.0"
             }
           }
         ]
