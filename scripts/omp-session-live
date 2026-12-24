@@ -214,53 +214,64 @@ box_pid() { awk '/^NSpid:/ {print $NF}' "$P/$1/status" 2>/dev/null; }
 # a descriptor held read-only runs nothing. Arguments: the id prefix, true for --list, then each
 # omp's /proc directory. It prints `R<TAB>pid` for each directory whose descriptors it can list,
 # `W<TAB>pid<TAB>x` for each descriptor open for writing on a transcript of the session (x its
-# path with --list, else its device:inode), `U<TAB>pid` for a descriptor of that omp it cannot
-# judge (its link or fdinfo unreadable while the link is there, or a target with a tab or newline,
-# which would break these lines), and `E` last. find prints only the descriptor's own path, which
-# the kernel names; the box names the target, so it is read per match and never framed raw. One
-# `find` reads every box: one sudo for a census, not one per box.
+# path with --list, else its device:inode), `U<TAB>pid` for a descriptor of that omp that may be
+# such a writer but that it cannot judge (its fdinfo, link or file unreadable while the link is
+# there, or a target with a tab or newline, which would break these lines), and `E` last, only
+# when find read every listed directory to its end. find prints only the descriptor's own path,
+# which the kernel names; the box names the target, so it is read per match and never framed raw.
+# One `find` reads every box: one sudo for a census, not one per box.
 # shellcheck disable=SC2016 # The sh that root runs expands it.
 host_reader='
 want=$1 list=$2
 shift 2
-n=$#
+n=$# readable=0
 for base do
-    if [ -r "$base/fd" ] && [ -x "$base/fd" ]; then printf "R\t%s\n" "${base##*/}"; fi
-    set -- "$@" "$base/fd"
+    if [ -r "$base/fd" ] && [ -x "$base/fd" ]; then
+        printf "R\t%s\n" "${base##*/}"
+        set -- "$@" "$base/fd"
+        readable=$((readable + 1))
+    fi
 done
 shift "$n"
+if [ "$readable" -eq 0 ]; then echo E; exit 0; fi
 tab=$(printf "\t") nl=$(printf "\nx")
 nl=${nl%x}
-find "$@" -maxdepth 1 -type l -lname "*_${want}*.jsonl" -printf "%p\n" 2>/dev/null |
+{ find "$@" -maxdepth 1 -type l -lname "*_${want}*.jsonl" -printf "%p\n" 2>/dev/null; printf "!%s\n" "$?"; } |
 while IFS= read -r fd; do
+    case $fd in "!0") echo E; continue ;; "!"*) exit 3 ;; esac
     base=${fd%/fd/*}
     pid=${base##*/}
-    if ! target=$(readlink "$fd"); then
-        if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi
-        continue
-    fi
-    case $target in *"$tab"*|*"$nl"*) printf "U\t%s\n" "$pid"; continue ;; esac
     flags=$(awk "/^flags:/ { print \$2 }" "$base/fdinfo/${fd##*/}" 2>/dev/null)
     case $flags in
         ""|*[!0-7]*) if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi; continue ;;
     esac
     [ $(( 0$flags & 3 )) -ne 0 ] || continue
-    if [ "$list" = true ]; then x=$target; else x=$(stat -L -c %d:%i "$fd" 2>/dev/null) || continue; fi
+    if ! target=$(readlink "$fd"); then
+        if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi
+        continue
+    fi
+    case $target in *"$tab"*|*"$nl"*) printf "U\t%s\n" "$pid"; continue ;; esac
+    if [ "$list" = true ]; then
+        x=$target
+    elif ! x=$(stat -L -c %d:%i "$fd" 2>/dev/null); then
+        if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi
+        continue
+    fi
     printf "W\t%s\t%s\n" "$pid" "$x"
-done
-echo E'
+done'
 declare -A host_read=() host_seen=()
 # host_descriptors SECONDS DIR...: run host_reader as root over these /proc directories. Record in
 # host_read each pid whose descriptors root listed and judged, and in host_seen what it holds open
 # for writing; a pid with a descriptor root could not judge is left to its box, as is every pid of
-# a read cut off before its `E`, since that could have hidden a writer. Returns timeout's 124 when
-# the read ran out of time, so a caller can retry it.
+# a read without its `E` or one that ran out of time, since either could have hidden a writer.
+# Returns timeout's 124 when the read ran out of time, and 3 when find failed (a process can exit
+# while it reads), so a caller can retry it.
 host_descriptors() {
     local seconds="$1" out rc=0 kind pid x
     local -A unsure=()
     shift
     out="$(timeout "$seconds" sudo -n sh -c "$host_reader" sh "$want" "$list" "$@" 2>/dev/null)" || rc=$?
-    [[ "$out" == E || "$out" == *$'\n'E ]] || return "$(( rc ? rc : 1 ))"
+    (( rc != 124 )) && [[ "$out" == E || "$out" == *$'\n'E ]] || return "$(( rc ? rc : 1 ))"
     while IFS=$'\t' read -r kind pid x; do
         [[ "$pid" =~ ^[0-9]+$ ]] || continue
         case "$kind" in
@@ -305,7 +316,7 @@ if "$list"; then
     # Root reads every box at once, after each start time was read: a pid reused since then
     # is caught below by that start time. A box root cannot read is asked itself, one by one.
     if (( ${#unread[@]} )); then
-        host_descriptors 10 "${unread[@]}" || if (( $? == 124 )); then host_descriptors "$(retry_timeout)" "${unread[@]}" || :; fi
+        host_descriptors 10 "${unread[@]}" || if (( $? == 124 || $? == 3 )); then host_descriptors "$(retry_timeout)" "${unread[@]}" || :; fi
     fi
 fi
 for pid in ${pids[@]+"${pids[@]}"}; do
