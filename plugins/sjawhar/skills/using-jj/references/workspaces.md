@@ -23,21 +23,7 @@ An add that got `--ignore-working-copy` by mistake is in the same state; finish 
 
 - In an agent box, another box's bare `git worktree prune` deletes an unlocked worktree entry, because from inside a box every other box's worktree looks missing; git then fails with `fatal: not a git repository`. `shims/jj` locks the entry `jj workspace add` creates, and `shims/git` locks each `git worktree add` and refuses a bare prune. Check the lock: `git -C <store> worktree list --porcelain` prints `locked` under the entry. After the shims install, run `hash -r` in an older shell.
 - Where the lock is missing, run `git -C <store> worktree lock <path> --reason '<why>'`, a named exception to using jj.
-- If git says `fatal: not a git repository` in a workspace, read its `.git`. If there is no `.git` file, the workspace is not colocated. Run git and `gh` from a colocated checkout; the workspace's jj state is intact.
-
-### Rebuild a missing worktree entry
-
-If the workspace's `.git` has a `gitdir:` pointer to a missing directory, `git worktree repair` cannot restore it. Rebuild that entry:
-
-1. In your own workspace, run `jj status` to snapshot any edits. If `@` is non-empty, describe it if needed, then run `jj new` to keep that commit as the parent. In another session's workspace, ask that session to do this.
-2. With `@` empty, run `jj -R <ws> --ignore-working-copy log -r @- --no-graph -T 'commit_id ++ "\n"'`. Continue only if it prints one ID and `git -C <store> cat-file -t <id>` prints `commit`. Record the visible siblings with `jj -R <ws> --ignore-working-copy log -r 'children(@-) ~ @'`.
-3. Re-create the directory named by `gitdir:` (`<store>/.git/worktrees/<name>/`) with three files:
-   - `gitdir`: the absolute path to `<ws>/.git`.
-   - `commondir`: `../..`.
-   - `HEAD`: the parent commit ID from step 2.
-4. Run `git -C <ws> read-tree HEAD` to populate the index, then `git -C <store> worktree lock <ws> --reason '<why>'`.
-5. Check that `git -C <store> worktree list --porcelain` shows the workspace as `locked` and that `git -C <ws> diff --cached --exit-code HEAD --` exits 0.
-6. Run `jj -R <ws> log -r '@ | @- | (children(@-) ~ @)'`. Check that `@` is empty, `@-` is the commit recorded in `HEAD`, and the visible siblings match the pre-repair list. The first normal jj command can replace the empty `@` and leave its previous version hidden.
+- If git says `fatal: not a git repository` in a workspace, read its `.git`. No file: the workspace is not colocated; run git and `gh` from a colocated checkout (its jj state is intact).
 
 ## Save and retire
 
