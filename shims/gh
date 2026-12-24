@@ -639,8 +639,8 @@ footer = b"  - See `gh event listen --help` for other event types.\n"
 preview = b"  - Event subscriptions are in preview and may not be enabled for your account.\n"
 replacement = (
     b"hint: Use Envoy (skill://envoy): notifications.github.<owner>.<repo>.pr.<n>.> for pull requests "
-    b"(.pr.<n>.checks for CI), or notifications.github.<owner>.<repo>.workflow.<file>.completed "
-    b"for workflows without a pull request.\n"
+    b"(.pr.<n>.checks for CI), or notifications.github.<owner>.<repo>.workflow.<file>.completed with each dot "
+    b"in the file name written as _ (ci.yaml is workflow.ci_yaml.completed) for workflows without a pull request.\n"
 )
 out = sys.stdout.buffer
 pending = []

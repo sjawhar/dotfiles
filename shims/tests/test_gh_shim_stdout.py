@@ -124,7 +124,8 @@ class GhShimStdout(BoundedTestCase):
                 self.assertEqual(len(replacement), 1, result.stderr)
                 self.assertIn(b"notifications.github.<owner>.<repo>.pr.<n>.>", replacement[0])
                 self.assertIn(b".pr.<n>.checks", replacement[0])
-                self.assertIn(b"notifications.github.<owner>.<repo>.workflow.<file>.completed", replacement[0])
+                # Envoy writes a dot in a workflow file name as "_"; the dotted spelling never delivers.
+                self.assertIn(b"workflow.ci_yaml.completed", replacement[0])
                 self.assertIn(b"skill://envoy", replacement[0])
 
     def test_person_keeps_gh_event_hint_unchanged(self) -> None:
