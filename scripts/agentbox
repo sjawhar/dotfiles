@@ -5896,11 +5896,15 @@ move_uses_sql() {
 # move_live_pid SID: the host pid of the omp that runs SID here, from scripts/omp-session-live:
 # the first field of its first line that has a pid there. A session it sees only by an SQL lease it
 # cannot tie to a process here has `lease` in that field, which is no pid to read or hang up. The
-# census reads the same /proc as the move (AGENTBOX_PROC, the tests' own tree).
+# census reads the same /proc as the move (AGENTBOX_PROC, the tests' own tree). An answer that did
+# not end in 0 names no pid, even when it printed one before a later read failed: its exit status
+# is returned, and 3 means it could not tell.
 move_live_pid() {
-    local live_env=()
+    local live_env=() out rc=0
     [[ -z "${AGENTBOX_PROC:-}" ]] || live_env=(env OMP_SESSION_LIVE_PROC="$PROC")
-    "${live_env[@]}" "$DOTFILES_DIR/scripts/omp-session-live" "$1" 2>/dev/null | awk -F'\t' '$1 ~ /^[0-9]+$/ { print $1; exit }'
+    out="$("${live_env[@]}" "$DOTFILES_DIR/scripts/omp-session-live" "$1" 2>/dev/null)" || rc=$?
+    (( rc == 0 )) || return "$rc"
+    awk -F'\t' '$1 ~ /^[0-9]+$/ { print $1; exit }' <<<"$out"
 }
 
 move_sql_transcript() {
@@ -10559,17 +10563,25 @@ move_to_run() {
     # The job can wait across a relaunch, including the first resume of a file-backed
     # session in SQL. Validate the whole group before copying or hanging up any member.
     validate_go_members() {
-        local i live_pid box_env switched
+        local i live_pid live_rc box_env switched
         for ((i = 0; i < n; i++)); do
             switched=false
             if [[ -n "${boxes[i]}" ]]; then
                 box_env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${boxes[i]}" 2>/dev/null || true)"
                 if grep -qxF OMP_SESSION_STORAGE=sql <<<"$box_env"; then switched=true; fi
             else
-                live_pid="$(move_live_pid "${sids[i]}" || true)"
-                # Only an omp that omp-session-live names by its pid is hung up. The job's pid is the
-                # plan's record: with no such answer (no omp of the session seen, only an SQL lease
-                # it cannot tie to a process here, or no answer at all) nothing is signalled from it.
+                live_rc=0
+                live_pid="$(move_live_pid "${sids[i]}")" || live_rc=$?
+                # Only an omp that omp-session-live names by its pid, in an answer that ended in 0, is
+                # hung up. The job's pid is the plan's record: with no such answer (no omp of the session
+                # seen, only an SQL lease it cannot tie to a process here, or an answer that could not
+                # tell) nothing is signalled from it.
+                if (( live_rc > 1 )); then
+                    reason="failed: omp-session-live could not tell whether ${sids[i]} runs here (exit $live_rc); nothing was hung up"
+                    say "$reason"
+                    log_all "$reason" "${all[@]}"
+                    return 1
+                fi
                 if [[ -z "$live_pid" ]]; then
                     reason="failed: omp-session-live names no omp here by its pid that runs ${sids[i]} (the job named pid ${pids[i]}); nothing was hung up"
                     say "$reason"
