@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import fcntl
 import json
 import os
 import stat
@@ -273,7 +274,6 @@ def test_overlapping_calls_of_one_session_ask_once(tmp_path: Path) -> None:
     assert [r.returncode for r in results] == [1, 1]
     assert broker.calls() == [REQUEST]
     assert (broker.state / "unknown").exists()
-    assert not (broker.state / "lock").exists()
 
 
 def test_a_failure_without_an_answer_keeps_the_mark(tmp_path: Path) -> None:
@@ -285,11 +285,18 @@ def test_a_failure_without_an_answer_keeps_the_mark(tmp_path: Path) -> None:
     assert (broker.state / "unknown").exists()
 
 
-def test_a_stale_lock_does_not_block_the_session(tmp_path: Path) -> None:
+def test_a_lock_left_by_a_dead_call_does_not_block_the_session(tmp_path: Path) -> None:
     broker = Broker(tmp_path)
-    (broker.state / "lock").mkdir(parents=True)
-    old = (broker.state / "lock").stat().st_mtime - 180
-    os.utime(broker.state / "lock", (old, old))
+    broker.state.mkdir(parents=True)
+    (broker.state / "lock").write_text("")
     result = broker.run()
     assert (result.returncode, result.stdout) == (0, "Bearer stub-token")
-    assert not (broker.state / "lock").exists()
+
+
+def test_a_held_lock_makes_the_call_give_up_without_asking(tmp_path: Path) -> None:
+    broker = Broker(tmp_path)
+    broker.state.mkdir(parents=True)
+    with (broker.state / "lock").open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert broker.run(request="unknown").returncode == 1
+    assert not (broker.state / "calls").exists()
