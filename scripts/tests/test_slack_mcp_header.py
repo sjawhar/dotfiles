@@ -300,3 +300,22 @@ def test_a_held_lock_makes_the_call_give_up_without_asking(tmp_path: Path) -> No
         fcntl.flock(held, fcntl.LOCK_EX)
         assert broker.run(request="unknown").returncode == 1
     assert not (broker.root / "calls").exists()
+
+
+def test_the_theorem_profile_reads_slack_through_the_broker(tmp_path: Path) -> None:
+    # SLACK_MCP holds the one Slack sign-in, and Slack revokes a refresh token once it is redeemed, so
+    # an omp that also refreshed its own copy in agent.db would break the broker's chain.
+    slack = json.loads((DOTFILES / "omp/mcp.theorem.json").read_text(encoding="utf-8"))["mcpServers"]["slack"]
+    assert "oauth" not in slack and "auth" not in slack
+    command = slack.get("headers", {}).get("Authorization", "")
+    assert command.startswith("!")
+    broker = Broker(tmp_path)
+    result = subprocess.run(
+        ["sh", "-c", command[1:]], capture_output=True, text=True, timeout=15,
+        env={"HOME": str(tmp_path), "XDG_RUNTIME_DIR": str(tmp_path), "DOTFILES_DIR": str(DOTFILES),
+             "PATH": f"{tmp_path}:{DOTFILES / 'scripts'}:{os.defpath}", "STUB_LOG": str(tmp_path / "calls"),
+             "REQUEST_STATE": "granted", "STATUS_STATE": "pending", "OMP_SESSION_ID": SESSION_ID,
+             "REQUEST_ID": "", "CHECK_SESSION": "0", "STUB_SLEEP": "0"},
+    )
+    assert (result.returncode, result.stdout) == (0, "Bearer stub-token")
+    assert broker.calls() == [REQUEST, RELEASE]
