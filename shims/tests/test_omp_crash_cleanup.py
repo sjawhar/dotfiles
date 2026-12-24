@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """shims/omp stops what a session left in its scope when omp ends by a signal, records it, and gives the record to
-a resume of that session.
+a resume of that session. It leaves running omp's daemon broker and the services that broker runs in persist or
+detached mode or for another session.
 
 On 2026-12-14 and -15 one session's omp aborted at its memory ceiling, twice, and its children went on in its scope
 for 8.5 and 32 hours, holding 94 GiB, until another session stopped them by hand
-(dispatch://INFRA-3530/ask/a83043d2-afcf-43b8-8a2b-301325fe0eb5).
+(dispatch://INFRA-3530/ask/a83043d2-afcf-43b8-8a2b-301325fe0eb5). At 09:02:10Z on 2026-12-24 a planned restart of
+session 01a29a1d (dispatch://INFRA-9191) stopped its scope's broker and the detached service sb77-restored-resume-quota
+with it.
 
 Technique: run the shim's own child_scope, scope_cleanup and crash_note functions, taken from shims/omp, in a bash
 started with BoundedTestCase.launch. The cleanup cases use a real systemd user scope whose main process ends by
-SIGABRT, or exits 0, while two children it started (one carrying OMP_SESSION_ID) keep running.
+SIGABRT, or exits 0, while two children it started (one carrying OMP_SESSION_ID) keep running. The broker case puts a
+stand-in for omp's broker in the scope: a process with omp's broker argument, the runtime directory in its
+environment, and a record (meta.json) for each service it starts, as omp's broker writes them.
 """
 
 from __future__ import annotations
@@ -23,7 +28,9 @@ from pathlib import Path
 from bounded_launch import BoundedTestCase
 
 SHIM = Path(__file__).resolve().parents[1] / "omp"
+DOTFILES = SHIM.parents[1]
 SESSION = "01a00000-0000-7000-8000-00000000c0de"
+OTHER = "01a00000-0000-7000-8000-0000000041e5"
 # The scope's main process: two children that carry the session's id, as omp's tool processes do, and would run for
 # ten minutes; their pids written to $1, then its own end, $2. Their stdio is not the launch's pipes, which they would
 # otherwise hold open for those ten minutes.
@@ -35,6 +42,51 @@ jobs -p >"$1"
 sleep 1
 eval "$2"
 """ % SESSION
+# The scope's main process for the broker case: one ordinary tool process, then a broker (BROKER, $3) in a session of
+# its own, as omp starts it. Each pid goes to $1 as "<label> <pid>"; the broker writes "ready" when its services run.
+# Then it lives a second more, as MAIN does, so that child_scope sees it in its scope before it ends.
+BROKER_MAIN = """\
+export OMP_SESSION_ID=%s
+sleep 600 </dev/null >/dev/null 2>&1 &
+echo "tool $!" >>"$1"
+OMP_DAEMON_RUNTIME_DIR="$4" setsid bash "$3" "$1" __omp_worker_daemon_broker </dev/null >/dev/null 2>&1 &
+echo "broker $!" >>"$1"
+for _ in $(seq 100); do grep -qx ready "$1" && break; sleep 0.1; done
+sleep 1
+eval "$2"
+""" % SESSION
+# The broker's services, each in a session of its own and each with the record omp's broker writes:
+#   det     detached: its output goes to its record's output.log. It starts a daemon of its own the way `ssh -f` does
+#           (a second fork, a new session, its parent gone, its output elsewhere), which only shares its environment.
+#   keep    persist mode, started by the session that ends.
+#   mine    session mode, started by the session that ends: stopped with it.
+#   theirs  session mode, started by another session.
+# and orphan, a daemon another session's service left when it ended (as a build leaves its bazel server), and old, a
+# detached service an earlier broker started before it ended, so that it is no child of this one.
+BROKER = """\
+pids=$1 rt=$OMP_DAEMON_RUNTIME_DIR
+boot=$(cat /proc/sys/kernel/random/boot_id)
+record() { # NAME PID PERSIST DETACHED OWNER
+    printf '{"daemon":{"name":"%%s","pid":%%s,"processStart":"%%s:%%s","state":"running","persist":%%s,"detached":%%s,"owner":"%%s"}}' \\
+        "$1" "$2" "$boot" "$(awk '{print $22}' "/proc/$2/stat")" "$3" "$4" "$5" >"$rt/daemons/$1/meta.json"
+    echo "$1 $2" >>"$pids"
+}
+mkdir -p "$rt/daemons/det" "$rt/daemons/keep" "$rt/daemons/mine" "$rt/daemons/theirs" "$rt/daemons/old"
+PI_TOOL_CALL_ID=call-old setsid -f bash -c 'echo old $$ >>"$0"; exec sleep 600' "$pids" </dev/null >>"$rt/daemons/old/output.log" 2>&1
+PI_TOOL_CALL_ID=call-det setsid bash -c 'setsid -f bash -c "echo escape \\$\\$ >>$0; exec sleep 600" </dev/null >/dev/null 2>&1; sleep 600; :' "$pids" \\
+    </dev/null >>"$rt/daemons/det/output.log" 2>&1 &
+record det $! true true %s
+PI_TOOL_CALL_ID=call-keep setsid sleep 600 </dev/null >/dev/null 2>&1 &
+record keep $! true false %s
+PI_TOOL_CALL_ID=call-mine setsid sleep 600 </dev/null >/dev/null 2>&1 &
+record mine $! false false %s
+OMP_SESSION_ID=%s PI_TOOL_CALL_ID=call-theirs setsid sleep 600 </dev/null >/dev/null 2>&1 &
+record theirs $! false false %s
+OMP_SESSION_ID=%s PI_TOOL_CALL_ID=call-gone setsid -f bash -c 'echo orphan $$ >>"$0"; exec sleep 600' "$pids" </dev/null >/dev/null 2>&1
+for _ in $(seq 100); do grep -q '^escape ' "$pids" && grep -q '^orphan ' "$pids" && grep -q '^old ' "$pids" && break; sleep 0.1; done
+echo ready >>"$pids"
+wait
+""" % (SESSION, SESSION, SESSION, OTHER, OTHER, OTHER)
 
 
 def functions() -> str:
@@ -67,7 +119,7 @@ class CrashCleanup(BoundedTestCase):
         self.env = {**{k: v for k, v in os.environ.items() if k != "OMP_SESSION_ID"}, "XDG_STATE_HOME": str(self.state)}
 
     def bash(self, script: str, *args: str) -> subprocess.CompletedProcess:
-        prelude = f'set -euo pipefail; crash_dir="{self.crash_dir}"; source "{self.fns}"\n'
+        prelude = f'set -euo pipefail; DOTFILES_DIR="{DOTFILES}"; crash_dir="{self.crash_dir}"; source "{self.fns}"\n'
         return self.launch(["bash", "-c", prelude + script, "bash", *args], env=self.env, timeout=90)
 
     def alive(self, pids: list[int]) -> list[int]:
@@ -81,23 +133,44 @@ class CrashCleanup(BoundedTestCase):
                 out.append(pid)
         return out
 
+    def wrapped(self, *args: str) -> subprocess.CompletedProcess:
+        """A scope whose main process is `bash ARGS…`, then the wrapper's own steps: child_scope, wait, then
+        scope_cleanup when the status says a signal ended it."""
+        script = (
+            'systemd-run --user --scope -q -p OOMPolicy=continue -- bash "$@" &\n'
+            'pid=$!; sc=$(child_scope "$pid")\n'
+            'st=0; wait "$pid" 2>/dev/null || st=$?\n'
+            'echo "status=$st sc=$sc"\n'
+            'if ((st > 128)); then scope_cleanup "$sc" "$st"; fi\n'
+        )
+        return self.bash(script, *args)
+
     def run_scope(self, end: str) -> tuple[subprocess.CompletedProcess, list[int]]:
-        """A scope whose main process starts the two children, then ENDS ('kill -ABRT $$' or 'exit 0'); the
-        wrapper's own steps follow: child_scope, wait, then scope_cleanup when the status says a signal ended it."""
+        """A scope whose main process starts the two children, then ENDS ('kill -ABRT $$' or 'exit 0')."""
         children = self.root / "children"
         main = self.root / "main.sh"
         main.write_text(MAIN, encoding="utf-8")
-        script = (
-            'systemd-run --user --scope -q -p OOMPolicy=continue -- bash "$1" "$2" "$3" &\n'
-            'pid=$!; sc=$(child_scope "$pid")\n'
-            'st=0; wait "$pid" 2>/dev/null || st=$?\n'
-            'echo "status=$st"\n'
-            'if ((st > 128)); then scope_cleanup "$sc" "$st"; fi\n'
-        )
-        run = self.bash(script, str(main), str(children), end)
+        run = self.wrapped(str(main), str(children), end)
         pids = [int(x) for x in children.read_text(encoding="ascii").split()] if children.exists() else []
         self.addCleanup(lambda: [os.kill(pid, 9) for pid in self.alive(pids)])
         return run, sorted(set(pids))
+
+    def run_broker_scope(self) -> tuple[subprocess.CompletedProcess, dict[str, int]]:
+        """A scope whose main process starts a tool process and a broker with its services, then ends by SIGABRT."""
+        labels = self.root / "pids"
+        main, broker = self.root / "main.sh", self.root / "broker.sh"
+        main.write_text(BROKER_MAIN, encoding="utf-8")
+        broker.write_text(BROKER, encoding="utf-8")
+        runtime = self.root / "run" / "daemons" / "c0de"
+        runtime.mkdir(parents=True)
+        run = self.wrapped(str(main), str(labels), "kill -ABRT $$", str(broker), str(runtime))
+        pids: dict[str, int] = {}
+        for line in labels.read_text(encoding="ascii").splitlines() if labels.exists() else []:
+            label, _, pid = line.partition(" ")
+            if pid:
+                pids[label] = int(pid)
+        self.addCleanup(lambda: [os.kill(pid, 9) for pid in self.alive(list(pids.values()))])
+        return run, pids
 
     @unittest.skipUnless(user_scopes_work(), "needs systemd user scopes")
     def test_a_signal_end_stops_and_records_what_the_session_left(self) -> None:
@@ -121,6 +194,25 @@ class CrashCleanup(BoundedTestCase):
         self.assertIn("status=0", run.stdout, run.stdout + run.stderr)
         self.assertEqual(len(self.alive(pids)), 2, "a normal end stopped the session's children")
         self.assertFalse(self.crash_dir.exists())
+
+    @unittest.skipUnless(user_scopes_work(), "needs systemd user scopes")
+    def test_a_signal_end_leaves_the_broker_and_the_services_that_outlive_the_session(self) -> None:
+        run, pids = self.run_broker_scope()
+        said = run.stdout + run.stderr
+        self.assertIn("status=134", run.stdout, said)
+        kept = ("broker", "det", "escape", "keep", "old", "orphan", "theirs")
+        stopped = ("tool", "mine")
+        self.assertEqual(sorted(pids), sorted(kept + stopped), said)
+        self.assertEqual(self.alive([pids[label] for label in stopped]), [], f"a process the session left runs: {said}")
+        for label in kept:
+            self.assertEqual(self.alive([pids[label]]), [pids[label]], f"the shim stopped {label}: {said}")
+        log = self.crash_dir / f"{SESSION}.log"
+        self.assertTrue(log.exists(), said)
+        text = log.read_text(encoding="utf-8")
+        for label in stopped:
+            self.assertRegex(text, rf"(?m)^pid={pids[label]} ", label)
+        for label in kept:
+            self.assertRegex(text, rf"(?m)^kept pid={pids[label]} ", label)
 
     def test_a_resume_gets_the_record_once(self) -> None:
         self.crash_dir.mkdir(parents=True)

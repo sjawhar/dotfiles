@@ -525,12 +525,14 @@ if [[ -z "$profile" || ! -e "$root/profiles/$profile/.no-shared-setup" ]]; then
     [[ -n "$missing_context" ]] || mirror_copy "$context_mcp" "$agent_dir" mcp.json
 fi
 
-# When omp ends by a signal, the wrapper below stops every process it left in its scope (scope_cleanup)
+# When omp ends by a signal, the wrapper below stops the processes it left in its scope (scope_cleanup)
 # and records each one in crash_dir/<session id>.log. A resume of that session then gets the record
 # as a note on its system prompt, so it can start again the servers and watchers it still needs:
 # dispatch://INFRA-3530/ask/a83043d2-afcf-43b8-8a2b-301325fe0eb5, Sami's choice on 2026-12-15. On
 # 2026-12-14 and -15 one session crashed twice at its memory ceiling, and its children went on in its
-# scope for 8.5 and 32 hours, holding 94 GiB, until another session stopped them by hand.
+# scope for 8.5 and 32 hours, holding 94 GiB, until another session stopped them by hand. omp's daemon
+# broker and the services it runs in persist or detached mode or for other sessions are not the
+# session's, and stay (scripts/omp-scope-leftovers says why).
 crash_dir="${XDG_STATE_HOME:-$HOME/.local/state}/omp/crash-cleanup"
 
 # crash_note ARGS...: when ARGS resume one named session (-r, --resume, --restore or --session-id with
@@ -573,7 +575,7 @@ crash_note() {
     {
         echo "# Processes the omp launcher stopped after this session crashed"
         echo
-        echo "This session's previous omp process ended by a signal. The launcher (shims/omp) then stopped every process it had left in its memory scope, so their memory is free again. Each stopped process is below, with its pid, working directory and command line. Start again the servers and watchers you still need. Test runs and other finished work need nothing."
+        echo "This session's previous omp process ended by a signal. The launcher (shims/omp) then stopped the processes it had left in its memory scope, so their memory is free again. Each stopped process is below, with its pid, working directory and command line. Start again the servers and watchers you still need. Test runs and other finished work need nothing. Each \`kept\` line is a process the launcher left running: omp's daemon broker, or a service it runs in persist or detached mode or for another session."
         echo
         cat "${records[0]}"
     } >"$note"
@@ -690,10 +692,13 @@ elif [[ -n "${OMP_MEMORY_MAX:-}" ]] && command -v systemd-run >/dev/null 2>&1; t
             -p OOMPolicy=continue -- true >/dev/null 2>&1
     }
     # The scope a background child runs in, once systemd-run has moved it out of this shell's cgroup.
+    # Up to 60 s: at load 580 on 2026-12-24 systemd-run took 1.0-3.7 s to move its process (14 tries),
+    # close to the 5 s this waited until then, past which a session got no scope here and so no crash
+    # cleanup.
     child_scope() {
         local pid=$1 self cg i
         self=$(sed -n 's/^0:://p' "/proc/$$/cgroup" 2>/dev/null)
-        for ((i = 0; i < 25; i++)); do
+        for ((i = 0; i < 300; i++)); do
             cg=$(sed -n 's/^0:://p' "/proc/$pid/cgroup" 2>/dev/null)
             [[ -z $cg ]] && return 0
             [[ $cg != "$self" ]] && { echo "$cg"; return 0; }
@@ -720,42 +725,67 @@ elif [[ -n "${OMP_MEMORY_MAX:-}" ]] && command -v systemd-run >/dev/null 2>&1; t
         done
         if [[ -n $lines ]]; then echo none; else echo unknown; fi
     }
-    # scope_cleanup SCOPE STATUS: omp ended by a signal (STATUS is 128 plus its number), so stop every
-    # process it left in SCOPE, as systemd does for a unit whose main process ends. Each is recorded first
-    # in crash_dir/<id>.log, keyed by the session id its children carry (omp sets OMP_SESSION_ID for each
-    # tool process); crash_note above hands that record to a resume. SIGTERM, then cgroup.kill for what
-    # is left after 10 s. A scope another session already emptied with cgroup.kill records nothing.
+    # scope_cleanup SCOPE STATUS: omp ended by a signal (STATUS is 128 plus its number), so stop the
+    # processes it left in SCOPE, as systemd does for a unit whose main process ends, but leave running
+    # omp's daemon broker and the services it runs in persist or detached mode or for other sessions,
+    # which share the scope only because this omp started the broker (scripts/omp-scope-leftovers sorts
+    # them and names the session). Each process is recorded first in crash_dir/<session id>.log, a kept
+    # one on a `kept` line; crash_note above hands that record to a resume. SIGTERM, then SIGKILL for
+    # what is left after 10 s that is not kept: cgroup.kill when nothing is. A scope another session
+    # already emptied with cgroup.kill, or that holds only what is kept, records nothing.
     scope_cleanup() {
-        local cg="/sys/fs/cgroup$1" status=$2 sid log pid cmd i n=0
-        local -a pids=()
+        local cg="/sys/fs/cgroup$1" status=$2 sorted sid="" log kind pid reason cmd i left n=0
+        local -a stop=() keep=() why=()
+        local -A live=()
         [[ -n $1 && -d $cg ]] || return 0
-        mapfile -t pids < <(find "$cg" -name cgroup.procs -exec cat {} + 2>/dev/null || true)
-        ((${#pids[@]} > 0)) || return 0
-        sid=$(for pid in "${pids[@]}"; do
-            tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^OMP_SESSION_ID=//p' || true
-        done | sort | uniq -c | sort -rn | awk 'NR == 1 {print $2}' || true)
+        if ! sorted=$("$DOTFILES_DIR/scripts/omp-scope-leftovers" "$cg" 2>&1); then
+            echo "omp: the session ended by signal $((status - 128)), and the shim could not sort what its scope ${1##*/} still holds, so it stopped nothing: $sorted" >&2 || true
+            return 0
+        fi
+        while IFS=$'\t' read -r kind pid reason; do
+            case $kind in
+                session) sid=$pid ;;
+                stop) stop+=("$pid") ;;
+                keep) keep+=("$pid") why+=("$reason") ;;
+            esac
+        done <<<"$sorted"
+        ((${#stop[@]} > 0)) || return 0
         [[ $sid =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || sid="unknown-${1##*/}"
         mkdir -p "$crash_dir"
         log="$crash_dir/$sid.log"
         {
             printf '## %s: omp ended by signal %d; its scope %s held these processes\n' \
                 "$(date -u +%FT%TZ)" $((status - 128)) "${1##*/}"
-            for pid in "${pids[@]}"; do
+            for pid in "${stop[@]}"; do
                 cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || continue
                 [[ -n $cmd ]] || continue
                 printf 'pid=%s cwd=%s cmd=%s\n' "$pid" "$(readlink "/proc/$pid/cwd" 2>/dev/null || true)" "${cmd:0:400}"
                 n=$((n + 1))
             done
+            for i in "${!keep[@]}"; do
+                cmd=$(tr '\0' ' ' <"/proc/${keep[i]}/cmdline" 2>/dev/null) || continue
+                printf 'kept pid=%s (%s) cmd=%s\n' "${keep[i]}" "${why[i]}" "${cmd:0:400}"
+            done
         } >>"$log"
-        kill -TERM "${pids[@]}" 2>/dev/null || true
+        kill -TERM "${stop[@]}" 2>/dev/null || true
         for ((i = 0; i < 20; i++)); do
-            [[ -z $(find "$cg" -name cgroup.procs -exec cat {} + 2>/dev/null || true) ]] && break
+            live=() left=0
+            while read -r pid; do live[$pid]=1; done < <(find "$cg" -name cgroup.procs -exec cat {} + 2>/dev/null || true)
+            for pid in "${stop[@]}"; do [[ -z ${live[$pid]:-} ]] || { left=1; break; }; done
+            ((left)) || break
             sleep 0.5
         done
-        if [[ -n $(find "$cg" -name cgroup.procs -exec cat {} + 2>/dev/null || true) ]]; then
-            echo 1 >"$cg/cgroup.kill" 2>/dev/null || true
+        # What is still there and not kept, a process a stopped one started since included.
+        if ((${#keep[@]} == 0)); then
+            [[ -z $(find "$cg" -name cgroup.procs -exec cat {} + 2>/dev/null || true) ]] \
+                || echo 1 >"$cg/cgroup.kill" 2>/dev/null || true
+        elif sorted=$("$DOTFILES_DIR/scripts/omp-scope-leftovers" "$cg" 2>/dev/null); then
+            while IFS=$'\t' read -r kind pid _; do
+                [[ $kind != stop ]] || kill -KILL "$pid" 2>/dev/null || true
+            done <<<"$sorted"
         fi
         echo "omp: the session ended by signal $((status - 128)), and its scope ${1##*/} still held $n processes; the shim stopped them. They are listed in $log, and 'omp --resume $sid' gives the list to the session." >&2 || true
+        ((${#keep[@]} == 0)) || echo "omp: it left ${#keep[@]} running there, omp's daemon broker and the services it runs in persist or detached mode or for other sessions; $log names each on a 'kept' line." >&2 || true
     }
     if scope_probe || { sleep 10 && scope_probe; }; then
         # The child writes this before exec. A scope-manager failure and an
