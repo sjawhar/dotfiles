@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import gateFile from "../experiments/gates.json" with { type: "json" };
 import { draw, ENTRY_TYPE, type ExperimentRecord, FEATURES, resolve, resolveGates, rootSessionId } from "../experiments/gates";
-import { configureLiveExperiment, type LiveRequestIntent } from "../experiments/live";
+import { assign, type LiveRecord, liveExperiments, parseConfig } from "../experiments/live";
 import { DEFAULT_RULES, ompModules } from "./omp-interceptor";
 
 // The entry imports the memory agent's and the judge log's bindings, which import @oh-my-pi/pi-ai; that resolves only inside omp.
@@ -79,11 +79,11 @@ describe("resolveGates", () => {
 describe("the extension", () => {
 	type Handler = (event: unknown, ctx: unknown) => unknown;
 	type Entry = { type: string; customType?: string; data?: unknown };
-	type Session = { id: string; file: string; entries: Entry[]; kind: "main" | "sub" };
+	type Session = { id: string; file: string; entries: Entry[]; kind: "main" | "sub"; agent?: string };
 	type Message = { customType: string; content: string; display?: boolean };
-	type PromptResult = { systemPrompt?: string[]; message?: Message };
+	type PromptResult = { systemPrompt?: string[]; replaceSystemPromptPrefix?: boolean; message?: Message };
 	type ContextMessage = { role: string; content: string };
-	const LIVE_ENV = ["OMP_LIVE_EXPERIMENT", "DISPATCH_STATE_DIR", "DISPATCH_SESSION_ID", "XDG_STATE_HOME", "LEGION_ISSUE"];
+	const LIVE_ENV = ["OMP_LIVE_EXPERIMENT_FILE"];
 	const BASE_PROMPT = "Keep the base instructions.";
 	const startsAt = "2026-10-01T00:00:00Z";
 	const saved = { ...process.env };
@@ -96,28 +96,18 @@ describe("the extension", () => {
 		Object.assign(process.env, saved);
 	});
 
-	async function bind(env: Record<string, string>, sessionFile = ROOT_FILE, seed: Entry[] = [], sessionId = ROOT, kind: Session["kind"] = "main", holders = new Map<string, string | null>(), createdAtByIssue = new Map<string, string>()) {
+	async function bind(env: Record<string, string>, sessionFile = ROOT_FILE, seed: Entry[] = [], sessionId = ROOT, kind: Session["kind"] = "main", agent?: string) {
 		Object.assign(process.env, env);
 		const { default: experiments } = await import("../experiments/index");
 		const handlers = new Map<string, Handler[]>();
-		let session: Session = { id: sessionId, file: sessionFile, entries: [...seed], kind };
+		let session: Session = { id: sessionId, file: sessionFile, entries: [...seed], kind, agent };
 		const sent: { message: Message; deliverAs?: string }[] = [];
 		const errors: string[] = [];
-		const issueReads: string[] = [];
 		const pi = {
 			on: (event: string, handler: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
 			appendEntry: (customType: string, data: unknown) => session.entries.push({ type: "custom", customType, data }),
 			sendMessage: (message: Message, options?: { deliverAs?: string }) => { sent.push({ message, deliverAs: options?.deliverAs }); },
-			exec: async (command: string, args: string[]) => {
-				expect(command).toBe("dispatch");
-				expect(args.slice(0, 2)).toEqual(["api", "--path"]);
-				const issue = /^\/api\/v1\/issues\/([A-Z0-9-]+)\?exclude=artifacts$/.exec(args[2])?.[1];
-				if (issue) issueReads.push(issue);
-				if (!issue || !holders.has(issue)) return { code: 1, stdout: "", stderr: "No fixture for that issue." };
-				const holder = holders.get(issue);
-				const created_at = createdAtByIssue.get(issue) ?? startsAt;
-				return { code: 0, stdout: JSON.stringify({ key: issue, created_at, claim: holder === null ? null : { actor: { kind: "session", id: holder } } }), stderr: "" };
-			},
+			exec: async () => ({ code: 1, stdout: "", stderr: "No command runs in these tests." }),
 			logger: { error: (message: string) => errors.push(message), warn: () => {}, debug: () => {} },
 			typebox: { Type: {} },
 			pi: { settings: {} },
@@ -126,7 +116,8 @@ describe("the extension", () => {
 		experiments(pi as never);
 		let branch: () => unknown[] = () => [];
 		const ctx = {
-			get agent() { return { kind: session.kind }; },
+			get agent() { return { kind: session.kind, name: session.agent ?? (session.kind === "main" ? "main" : "task") }; },
+			model: { provider: "anthropic", id: "claude-opus-5-5", api: "anthropic-messages" },
 			sessionManager: {
 				getSessionFile: () => session.file,
 				getSessionId: () => session.id,
@@ -143,7 +134,6 @@ describe("the extension", () => {
 		return {
 			get entries() { return session.entries; },
 			errors,
-			issueReads,
 			records: () => session.entries.filter(e => e.customType === ENTRY_TYPE).map(e => e.data as ExperimentRecord),
 			sent,
 			start: () => emit("session_start", { type: "session_start" }),
@@ -152,20 +142,9 @@ describe("the extension", () => {
 				session = next;
 				return emit("session_switch", { type: "session_switch", reason: "resume", previousSessionFile });
 			},
-			beforeAgentStart: (systemPrompt = [BASE_PROMPT]) => emit("before_agent_start", {
-				type: "before_agent_start", reason: "prompt", prompt: "Continue work.", systemPrompt,
+			beforeAgentStart: (systemPrompt = [BASE_PROMPT], reason = "prompt") => emit("before_agent_start", {
+				type: "before_agent_start", reason, prompt: "Continue work.", systemPrompt,
 			}) as Promise<PromptResult | undefined>,
-			toolResult: (command = "./start-work") => emit("tool_result", {
-				type: "tool_result", toolName: "bash", toolCallId: "start-work",
-				input: { command }, content: [{ type: "text", text: "Work started." }],
-				details: {}, isError: false,
-			}),
-			nextContext: (stale?: Message) => emit("context", {
-				type: "context", messages: [
-					{ role: "user", content: "Continue work.", timestamp: 1 },
-					...(stale ? [{ ...stale, role: "custom", timestamp: 2 }] : []),
-				],
-			}) as Promise<{ messages?: ContextMessage[] } | undefined>,
 			providerRequest: (payload: unknown) => emit("before_provider_request", { type: "before_provider_request", payload }),
 			context: () => emit("context", { type: "context", messages: [{ role: "user", content: "hi", timestamp: 1 }] }),
 			gh: () => emit("tool_call", { toolName: "bash", toolCallId: "c1", input: { command: "gh pr create --fill" } }) as Promise<{ block?: boolean } | undefined>,
@@ -229,490 +208,343 @@ describe("the extension", () => {
 		expect((await b.bash("cat f"))?.block).toBe(true);
 	});
 
-	describe("live Dispatch experiment", () => {
-		const claimMarker = "Live instruction trial claim is active.";
-		const experiment = "live-v1";
-		const armText = { current: "[Live test] Use the written checklist.", rewrite: "[Live test] Report the next decision first." };
-		type Arm = keyof typeof armText;
-		type SessionArms = [Arm, Arm, Arm];
-		type PromptBinding = {
-			entries: readonly Entry[];
-			beforeAgentStart(systemPrompt?: string[]): Promise<PromptResult | undefined>;
-			nextContext(stale?: Message): Promise<{ messages?: ContextMessage[] } | undefined>;
-			providerRequest(payload: unknown): Promise<unknown>;
+	describe("live experiments", () => {
+		const RULE = {
+			current: "- Report what changed, the evidence, and what I must do.",
+			rewrite: "- Say whether you met my goal. Write for a reader who did not see the work.",
 		};
-		const arms = ["current", "rewrite"] as const;
-		const holdback = "live-holdback";
-		const holdbackStartsAt = "2026-10-08T00:00:00Z";
-		const holdbackEndsAt = "2026-10-15T00:00:00Z";
-		const primaryPhase = {
-			name: experiment, current: "current", startsAt, endsAt: holdbackStartsAt,
-			arms: arms.map(name => ({ name, weight: 1, text: armText[name] })),
-		};
-		const holdbackPhase = {
-			name: holdback, current: "rewrite", startsAt: holdbackStartsAt, endsAt: holdbackEndsAt,
-			arms: [...arms].reverse().map(name => ({ name, weight: 1, text: armText[name] })),
-		};
-		const expectedOrder = "BABBAABBBAABBABBBBBBBABBBAAAABABBBAABBBAABBAABBBBA";
-		const expectedArms = Array.from(expectedOrder, letter => letter === "A" ? "current" as const : "rewrite" as const);
-		const assignmentCases = Array.from({ length: 50 }, (_, i) => `DEMO-${i + 1}`);
-		const rewriteIssue = "DEMO-1";
-		const currentIssue = "DEMO-2";
+		const PROMPT = [BASE_PROMPT, `# Working for Sami\n${RULE.current}\n- Keep the other rules.`];
+		const REWRITTEN = [BASE_PROMPT, `# Working for Sami\n${RULE.rewrite}\n- Keep the other rules.`];
+		const arms = [{ name: "current", weight: 1 }, { name: "rewrite", weight: 1 }];
+		const report = (over: Record<string, unknown> = {}) => ({ name: "e3-report-v1", startsAt, current: "current", arms, passages: [{ texts: RULE }], ...over });
 		const id = (i: number) => `01a0f000-0000-7000-8000-${String(i).padStart(12, "0")}`;
-		const rootFile = (id: string) => ROOT_FILE.replace(ROOT, id);
+		const rootFile = (rootId: string) => ROOT_FILE.replace(ROOT, rootId);
+		const childFile = (rootId: string, name: string) => rootFile(rootId).replace(/\.jsonl$/, `/${name}.jsonl`);
+		const sha = (blocks: string[]) => createHash("sha256").update(JSON.stringify(blocks)).digest("hex");
+		const armOf = (experiment: Record<string, unknown>, rootId: string) => assign(parseConfig(JSON.stringify({ experiments: [experiment] }), new Set(["vendor"]))[0], rootId);
+		function rootIn(experiment: Record<string, unknown>, arm: string, from = 1): string {
+			for (let i = from; i < from + 200; i++) if (armOf(experiment, id(i)) === arm) return id(i);
+			throw new Error(`no root in ${arm} among 200 ids`);
+		}
+		const anthropic = (system: string[], user = "Continue.") => ({ model: "claude-opus-5-5", system: system.map(text => ({ type: "text", text })), messages: [{ role: "user", content: user }] });
+		type AnthropicPayload = ReturnType<typeof anthropic>;
 		let directory: string;
-		let dispatchState: string;
-		const holders = new Map<string, string | null>();
-
+		let file: string;
 		beforeEach(() => {
-			holders.clear();
 			directory = mkdtempSync(join(tmpdir(), "live-experiment-"));
-			dispatchState = join(directory, "dispatch-state");
+			file = join(directory, "live-experiment.json");
 		});
 		afterEach(() => rmSync(directory, { recursive: true, force: true }));
+		// Written to a new file and renamed over the old, as an editor's save is, so each write is seen.
+		const declare = (...experiments: unknown[]) => {
+			writeFileSync(`${file}.next`, JSON.stringify({ experiments }));
+			renameSync(`${file}.next`, file);
+		};
+		const bindLive = (sessionId: string, options: { file?: string; kind?: Session["kind"]; agent?: string; seed?: Entry[] } = {}) => bind(
+			{ ...allOff, OMP_EXPERIMENT_RULES_REFRESH: "off", OMP_EXPERIMENT_BASH_GATE_LEADING: "off", OMP_LIVE_EXPERIMENT_FILE: file },
+			options.file ?? rootFile(sessionId), options.seed, sessionId, options.kind ?? "main", options.agent,
+		);
+		const liveRecords = (binding: { entries: readonly Entry[] }, layer: LiveRecord["layer"]) => binding.entries.flatMap(entry => {
+			const live = entry.customType === ENTRY_TYPE ? (entry.data as { live?: LiveRecord } | undefined)?.live : undefined;
+			return live?.layer === layer ? [live] : [];
+		});
+		const lastRun = (binding: { entries: readonly Entry[] }) => liveRecords(binding, "run").at(-1);
 
-		function appendOutcome(sessionId: string, outcome: { tool: string; details?: unknown; error?: string }) {
-			const path = join(dispatchState, "sessions", sessionId);
-			mkdirSync(path, { recursive: true, mode: 0o700 });
-			appendFileSync(join(path, "results.jsonl"), `${JSON.stringify({ at: new Date().toISOString(), ...outcome })}\n`, { mode: 0o600 });
-		}
-
-		// The ledger is written from the server's confirmation, not the shell input.
-		function appendClaim(sessionId: string, issue: string, holder: string | null = sessionId) {
-			holders.set(issue, holder);
-			appendOutcome(sessionId, {
-				tool: "dispatch_claim",
-				details: {
-					issue, status: "in_progress",
-					claim: holder === null ? null : { actor: { kind: "session", id: holder }, at: new Date().toISOString() },
-				},
-			});
-		}
-
-		async function bindLive(sessionId: string, options: {
-			file?: string;
-			kind?: Session["kind"];
-			seed?: Entry[];
-			weights?: [number, number];
-			defaultState?: boolean;
-			dispatchId?: string;
-			createdAtByIssue?: Map<string, string>;
-			setting?: string;
-			stateDir?: string;
-		} = {}) {
-			const { file = rootFile(sessionId), kind = "main", seed, weights = [1, 1] } = options;
-			return bind({
-				...allOff,
-				OMP_EXPERIMENT_RULES_REFRESH: "off",
-				OMP_EXPERIMENT_BASH_GATE_LEADING: "off",
-				OMP_LIVE_EXPERIMENT: options.setting ?? JSON.stringify({
-					name: experiment,
-					current: "current",
-					startsAt,
-					arms: arms.map((name, i) => ({ name, weight: weights[i], text: armText[name] })),
-				}),
-				...(options.defaultState ? { XDG_STATE_HOME: directory } : { DISPATCH_STATE_DIR: options.stateDir ?? dispatchState }),
-				DISPATCH_SESSION_ID: options.dispatchId ?? sessionId,
-			}, file, seed, sessionId, kind, holders, options.createdAtByIssue);
-		}
-
-		function liveExposures(binding: { entries: readonly Entry[] }) {
-			return binding.entries.flatMap(entry => {
-				if (entry.type !== "custom" || entry.customType !== "experiments") return [];
-				const live = (entry.data as { live?: LiveRequestIntent } | undefined)?.live;
-				return live === undefined ? [] : [live];
-			});
-		}
-
-		function expectExposure(binding: { entries: readonly Entry[] }, issueKey: string | null, arm: Arm, expectedExperiment = experiment, intendedArm = arm) {
-			expect(liveExposures(binding).at(-1)).toMatchObject({
-				experiment: expectedExperiment, issueKey, arm, intendedArm, intendedText: armText[intendedArm], surface: "system_prompt",
-			});
-		}
-
-		async function observePrompt(binding: PromptBinding, issueKey: string | null, expectedExperiment = experiment): Promise<Arm> {
-			const result = await binding.beforeAgentStart();
-			const contextual = await binding.nextContext(result?.message);
-			const payload = { system: result?.systemPrompt ?? [BASE_PROMPT], messages: contextual?.messages ?? [] };
-			expect(payload.system).toContain(BASE_PROMPT);
-			expect(payload.system.filter(block => block === claimMarker)).toHaveLength(issueKey === null ? 0 : 1);
-			expect(payload.messages.some(message => message.role === "developer")).toBe(false);
-			const text = JSON.stringify(payload);
-			await binding.providerRequest(payload);
-			expect(text).toContain(BASE_PROMPT);
-			const shown = arms.filter(arm => text.includes(armText[arm]));
-			if (shown.length !== 1) throw new Error(`${issueKey ?? "No issue"}: expected exactly one arm's instruction text in the provider input, got ${JSON.stringify(shown)}`);
-			const [arm] = shown;
-			expectExposure(binding, issueKey, arm, expectedExperiment);
-			return arm;
-		}
-
-		function assertAssignment(groups: readonly SessionArms[]) {
+		function assertAssignment(groups: readonly (readonly string[])[]) {
 			expect(groups).toHaveLength(50);
-			const counts = { current: 0, rewrite: 0 };
-			for (const [i, [root, first, second]] of groups.entries()) {
-				if (root !== first || root !== second) throw new Error(`${assignmentCases[i]}: root and children got different arms`);
-				counts[root]++;
+			const counts: Record<string, number> = { current: 0, rewrite: 0 };
+			for (const [i, group] of groups.entries()) {
+				if (new Set(group).size !== 1) throw new Error(`tree ${i + 1}: root and subagents got different arms`);
+				counts[group[0]]++;
 			}
-			for (const arm of arms) {
-				if (counts[arm] < 15 || counts[arm] > 35) throw new Error(`${arm}: ${counts[arm]} issues, expected 15 to 35`);
-			}
+			for (const arm of ["current", "rewrite"]) if (counts[arm] < 15 || counts[arm] > 35) throw new Error(`${arm}: ${counts[arm]} trees, expected 15 to 35`);
 		}
 
-		test("negative control: session hashing splits a root from its child", () => {
-			const groups = expectedArms.map((arm): SessionArms => [arm, arm, arm]);
-			// Hashing session UUIDs ending in 003, 004, and 005 gives buckets 6703, 7064, and 2990.
-			groups[0] = ["rewrite", "rewrite", "current"];
-			expect(() => assertAssignment(groups)).toThrow("DEMO-1: root and children got different arms");
+		test("with no file the prompt, the request and the journal are omp's own", async () => {
+			const root = await bindLive(id(1));
+			await root.start();
+			expect(await root.beforeAgentStart(PROMPT)).toBeUndefined();
+			expect(await root.providerRequest(anthropic(PROMPT))).toBeUndefined();
+			expect(liveRecords(root, "run")).toEqual([]);
 		});
 
-		test("negative control: assigning all issues to one arm fails the 15–35 count", () => {
-			const groups = assignmentCases.map((): SessionArms => ["current", "current", "current"]);
-			expect(() => assertAssignment(groups)).toThrow("current: 50 issues, expected 15 to 35");
+		test("negative control: hashing each session's own id splits a root from its subagents", () => {
+			const groups = Array.from({ length: 50 }, (_, i) => [id(3 * i + 3), id(3 * i + 4), id(3 * i + 5)].map(session => armOf(report(), session)));
+			expect(() => assertAssignment(groups)).toThrow(/root and subagents got different arms/);
 		});
 
-		test("50 issue families get one issue-key arm and its text in all 150 real hooks", async () => {
-			const groups: SessionArms[] = [];
-			for (const [i, issueKey] of assignmentCases.entries()) {
-				const rootNumber = 3 * (i + 1);
-				const rootId = id(rootNumber);
-				const childDirectory = rootFile(rootId).replace(/\.jsonl$/, "");
-				appendClaim(rootId, issueKey);
-				const root = await bindLive(rootId);
-				const first = await bindLive(id(rootNumber + 1), { file: `${childDirectory}/First.jsonl`, kind: "sub" });
-				const second = await bindLive(id(rootNumber + 2), { file: `${childDirectory}/Second.jsonl`, kind: "sub" });
-				const observe = async (binding: PromptBinding & { start(): Promise<unknown> }) => {
-					await binding.start();
-					return observePrompt(binding, issueKey);
-				};
-				groups.push([await observe(root), await observe(first), await observe(second)]);
+		test("negative control: one arm for every tree fails the 15–35 count", () => {
+			expect(() => assertAssignment(Array.from({ length: 50 }, () => ["current", "current", "current"]))).toThrow("current: 50 trees, expected 15 to 35");
+		});
+
+		test("50 root trees: a root and two subagents get the root's arm on a first and a later run; a control run is omp's own prompt", async () => {
+			declare(report());
+			const groups: string[][] = [];
+			const roots: string[] = [];
+			for (let i = 0; i < 50; i++) {
+				const rootId = id(3 * i + 3);
+				roots.push(rootId);
+				const sessions = [
+					await bindLive(rootId),
+					await bindLive(id(3 * i + 4), { file: childFile(rootId, "First"), kind: "sub" }),
+					await bindLive(id(3 * i + 5), { file: childFile(rootId, "First/Second"), kind: "sub" }),
+				];
+				const group: string[] = [];
+				for (const session of sessions) {
+					await session.start();
+					for (let run = 0; run < 2; run++) {
+						const result = await session.beforeAgentStart(PROMPT);
+						const [exposure] = lastRun(session)!.experiments;
+						if (exposure.arm === "current") {
+							expect(result).toBeUndefined();
+							expect(exposure.status).toBe("control");
+							expect(lastRun(session)!.promptSha256).toBe(sha(PROMPT));
+						} else {
+							expect(result).toEqual({ systemPrompt: REWRITTEN, replaceSystemPromptPrefix: true });
+							expect(exposure.status).toBe("applied");
+							expect(lastRun(session)!.promptSha256).toBe(sha(REWRITTEN));
+						}
+						if (run === 1) group.push(exposure.arm!);
+					}
+					// The later run matched the first, so it added no record.
+					expect(liveRecords(session, "run")).toHaveLength(1);
+				}
+				groups.push(group);
 			}
 			assertAssignment(groups);
-			expect(groups.map(([root]) => root)).toEqual(expectedArms);
+			expect(groups.map(([root]) => root)).toEqual(roots.map(rootId => armOf(report(), rootId)));
 		});
 
-		test("GrowthBook v2 weighted assignments match Legion's ordered 1,000-issue fixture", async () => {
+		test("GrowthBook v2 weighted bucketing matches Legion's ordered 1,000-key fixture", () => {
+			const [experiment] = parseConfig(JSON.stringify({ experiments: [report({ name: "live-v1", arms: [{ name: "current", weight: 3 }, { name: "rewrite", weight: 7 }] })] }));
 			const digest = createHash("sha256");
-			for (let i = 1; i <= 1_000; i++) {
-				const issueKey = `DEMO-${i}`;
-				const rootId = id(i);
-				appendClaim(rootId, issueKey);
-				const root = await bindLive(rootId, { weights: [3, 7] });
-				await root.start();
-				digest.update((await observePrompt(root, issueKey)) === "current" ? "A" : "B", "ascii");
-			}
+			for (let i = 1; i <= 1_000; i++) digest.update(assign(experiment, `DEMO-${i}`) === "current" ? "A" : "B", "ascii");
 			expect(digest.digest("hex")).toBe("ab32d35c94e9850f0511b8e2de19e38eb0fcc7253dc19395e97610594f78ecb8");
-		}, 30_000);
-
-		test("exact bucket boundaries belong to the next arm", async () => {
-			const rootId = id(1);
-			appendClaim(rootId, "DEMO-659");
-			process.env.DISPATCH_STATE_DIR = dispatchState;
-			const draw = configureLiveExperiment(JSON.stringify({
-				name: experiment,
-				current: "a",
-				startsAt,
-				arms: [{name:"a", weight:1, text:"one"}, {name:"b", weight:2, text:"two"}, {name:"c", weight:7, text:"three"}],
-			}), () => {}, async () => ({ holder: rootId, createdAt: Date.parse(startsAt) }));
-			expect(await draw?.resolve(rootId)).toMatchObject({ issueKey: "DEMO-659", arm: "c", text: "three" });
 		});
 
-		test("weights outside the shared JavaScript integer range are refused", () => {
-			expect(() => configureLiveExperiment(JSON.stringify({
-				name: experiment,
-				current: "current",
-				startsAt,
-				arms: arms.map(name => ({ name, weight: 2 ** 52, text: armText[name] })),
-			}), () => {}, async () => undefined)).toThrow(/weights totaling at most/);
+		test("an exact bucket boundary belongs to the next arm", () => {
+			const three = [{ name: "a", weight: 1 }, { name: "b", weight: 2 }, { name: "c", weight: 7 }];
+			const [experiment] = parseConfig(JSON.stringify({ experiments: [report({ name: "live-v1", current: "a", arms: three, passages: [{ texts: { a: "one", b: "two", c: "three" } }] })] }));
+			expect(assign(experiment, "DEMO-659")).toBe("c");
 		});
 
-		test.each([
-			["pre-activation issue", "DEMO-1", "2026-09-30T23:59:59.999999Z", experiment, null, "current"],
-			["primary current at activation", "DEMO-2", startsAt, experiment, "DEMO-2", "current"],
-			["primary rewrite just before holdback", "DEMO-1", "2026-10-07T23:59:59.999999Z", experiment, "DEMO-1", "rewrite"],
-			["holdback at the primary cutoff", "DEMO-1", holdbackStartsAt, holdback, "DEMO-1", "current"],
-			["holdback rewrite before its end", "DEMO-4", "2026-10-14T23:59:59.999999Z", holdback, "DEMO-4", "rewrite"],
-			["shipped rewrite at the holdback cutoff", "DEMO-1", holdbackEndsAt, holdback, null, "rewrite"],
-			["shipped rewrite after the holdback", "DEMO-1", "2026-10-15T00:00:01Z", holdback, null, "rewrite"],
-		] as const)("%s receives only the text of its creation-time phase", async (_label, issue, createdAt, name, enrolled, arm) => {
-			const rootId = id(1);
-			appendClaim(rootId, issue);
-			const root = await bindLive(rootId, {
-				setting: JSON.stringify([primaryPhase, holdbackPhase]),
-				createdAtByIssue: new Map([[issue, createdAt]]),
-			});
+		test("experiments with different names split independently", () => {
+			const [scope, approval] = parseConfig(JSON.stringify({ experiments: [report({ name: "e1-scope-v1" }), report({ name: "e2-approval-v1" })] }));
+			const cells = new Map<string, number>();
+			for (let i = 0; i < 400; i++) {
+				const cell = `${assign(scope, id(i))}/${assign(approval, id(i))}`;
+				cells.set(cell, (cells.get(cell) ?? 0) + 1);
+			}
+			expect(cells.size).toBe(4);
+			for (const count of cells.values()) {
+				expect(count).toBeGreaterThan(70);
+				expect(count).toBeLessThan(130);
+			}
+		});
+
+		test("a passage must occur exactly once: twice is a delivery failure that changes nothing, absent does not apply", async () => {
+			declare(report());
+			const root = await bindLive(rootIn(report(), "rewrite"));
 			await root.start();
-			expect(await observePrompt(root, enrolled, name)).toBe(arm);
-			expect(root.issueReads).toEqual([issue, issue]);
+			expect(await root.beforeAgentStart([...PROMPT, RULE.current])).toBeUndefined();
+			expect(lastRun(root)!.experiments[0]).toMatchObject({ arm: "rewrite", status: "failed" });
+			expect(await root.beforeAgentStart([BASE_PROMPT])).toBeUndefined();
+			expect(lastRun(root)!.experiments[0]).toMatchObject({ arm: "rewrite", status: "not_applicable" });
 		});
 
-		test("an issue in a gap receives the last started phase's baseline without enrolling", async () => {
-			const rootId = id(1);
-			appendClaim(rootId, rewriteIssue);
-			const root = await bindLive(rootId, {
-				setting: JSON.stringify([primaryPhase, { ...holdbackPhase, startsAt: "2026-10-09T00:00:00Z" }]),
-				createdAtByIssue: new Map([[rewriteIssue, holdbackStartsAt], [currentIssue, holdbackEndsAt]]),
-			});
-			await root.start();
-			expect(await observePrompt(root, null)).toBe("current");
-			appendClaim(rootId, rewriteIssue, null);
-			appendClaim(rootId, currentIssue);
-			expect(await observePrompt(root, null, holdback)).toBe("rewrite");
-		});
-
-		test("a resumed root recovers its candidate from the journal under a new declaration", async () => {
-			const rootId = id(1);
-			appendClaim(rootId, rewriteIssue);
-			const createdAtByIssue = new Map([[rewriteIssue, holdbackStartsAt]]);
-			const original = await bindLive(rootId, { createdAtByIssue });
-			await original.start();
-			expect(await observePrompt(original, rewriteIssue)).toBe("rewrite");
-			const { v, rootSessionId, features } = original.records().at(-1)!;
-
-			const resumed = await bindLive(rootId, {
-				setting: JSON.stringify([primaryPhase, holdbackPhase]),
-				createdAtByIssue,
-				seed: [...original.entries, { type: "custom", customType: ENTRY_TYPE, data: { v, rootSessionId, features } }],
-				stateDir: join(directory, "empty-dispatch-state"),
-			});
-			await resumed.start();
-			expect(await observePrompt(resumed, rewriteIssue, holdback)).toBe("current");
-			expect(resumed.issueReads).toEqual([rewriteIssue, rewriteIssue]);
-		});
-
-		test.each([
-			["empty list", [], /requires at least one phase/],
-			["end at start", { ...primaryPhase, endsAt: startsAt }, /endsAt must be after startsAt/],
-			["end before start", { ...primaryPhase, endsAt: "2026-09-30T23:59:59Z" }, /endsAt must be after startsAt/],
-			["end with fractions", { ...primaryPhase, endsAt: "2026-10-08T00:00:00.000Z" }, /endsAt.*whole seconds/],
-			["end with an offset", { ...primaryPhase, endsAt: "2026-10-08T00:00:00+00:00" }, /endsAt.*whole seconds/],
-			["null end", { ...primaryPhase, endsAt: null }, /endsAt.*whole seconds/],
-			["overlap", [primaryPhase, { ...holdbackPhase, startsAt: "2026-10-07T00:00:00Z" }], /chronological.*overlap/],
-			["reversed phases", [holdbackPhase, primaryPhase], /chronological.*overlap/],
-			["open-ended first phase", [{ ...primaryPhase, endsAt: undefined }, holdbackPhase], /chronological.*overlap/],
-		] as const)("refuses invalid phase dates: %s", (_label, config, error) => {
-			expect(() => configureLiveExperiment(JSON.stringify(config), () => {}, async () => undefined)).toThrow(error);
-		});
-
-		const unconfirmed: readonly [string, ((rootId: string) => void) | null][] = [
-			["no ledger", null],
-			["a refused claim", rootId => appendOutcome(rootId, { tool: "dispatch_claim", error: "ISSUE_CLAIMED" })],
-			["a write with no confirmed holder", rootId => appendOutcome(rootId, { tool: "dispatch_claim", details: { landed_without_answer: "DISPATCH_ANSWER_LOST" } })],
-			["a claim addressed to another session", rootId => appendClaim(rootId, rewriteIssue, id(2))],
-			["a title instead of an issue key", rootId => appendClaim(rootId, "Working on DEMO-1")],
-		];
-		test.each(unconfirmed)("issue hints cannot enroll a session: %s", async (_label, plant) => {
-			const rootId = id(1);
-			plant?.(rootId);
-			process.env.LEGION_ISSUE = rewriteIssue;
-			const root = await bindLive(rootId);
-			await root.start();
-			await root.toolResult("dispatch claim --issue DEMO-1");
-			expect(await observePrompt(root, null)).toBe("current");
-			expect(liveExposures(root)).not.toContainEqual(expect.objectContaining({ issueKey: expect.any(String) }));
-			expect(root.sent.map(({ message }) => message.content).join("\n")).not.toContain(armText.rewrite);
-		});
-
-		test("same-run claim and release expose stale system text until a new run corrects it", async () => {
-			const rootId = id(1);
-			const root = await bindLive(rootId);
-			await root.start();
-			const deliver = async (system: string[] | undefined) => {
-				await root.nextContext();
-				await root.providerRequest({ system });
+		test("agents limits a change to those agent definitions, where a missing passage is a failure", async () => {
+			const COMMIT = {
+				current: "Use the version control the repository's own `AGENTS.md` names. Commit only if the task asks for it.",
+				rewrite: "Use the version control the repository's own `AGENTS.md` names. Keep read-only tasks read-only.",
 			};
-			const first = await root.beforeAgentStart();
-			expect(liveExposures(root)).toEqual([]);
-			await deliver(first?.systemPrompt);
-			expectExposure(root, null, "current");
-
-			appendClaim(rootId, rewriteIssue);
-			await deliver(first?.systemPrompt);
-			expectExposure(root, rewriteIssue, "rewrite", experiment, "current");
-			const opened = liveExposures(root).at(-1)?.stale;
-			expect(opened).toEqual({ startedAt: expect.any(String), endedAt: null, requests: 1 });
-			await deliver(first?.systemPrompt);
-			expect(liveExposures(root).at(-1)?.stale).toEqual({ startedAt: opened?.startedAt, endedAt: null, requests: 2 });
-
-			const rewrite = await root.beforeAgentStart();
-			expect(rewrite?.systemPrompt).toEqual([BASE_PROMPT, armText.rewrite, claimMarker]);
-			await deliver(rewrite?.systemPrompt);
-			expectExposure(root, rewriteIssue, "rewrite");
-			expect(liveExposures(root).at(-1)?.stale).toEqual({ startedAt: opened?.startedAt, endedAt: expect.any(String), requests: 2 });
-
-			appendClaim(rootId, rewriteIssue, null);
-			await deliver(rewrite?.systemPrompt);
-			expectExposure(root, null, "current", experiment, "rewrite");
-			expect(liveExposures(root).at(-1)?.stale).toEqual({ startedAt: expect.any(String), endedAt: null, requests: 1 });
-			const released = await root.beforeAgentStart();
-			expect(released?.systemPrompt).toEqual([BASE_PROMPT, armText.current]);
-			await deliver(released?.systemPrompt);
-			expectExposure(root, null, "current");
+			const commit = report({ name: "e4a-commit-v1", agents: ["deep", "sol"], passages: [{ texts: COMMIT }] });
+			declare(commit);
+			const rootId = rootIn(commit, "rewrite");
+			const prompt = [BASE_PROMPT, `# Role\n${COMMIT.current}`];
+			const deep = await bindLive(id(901), { file: childFile(rootId, "Deep"), kind: "sub", agent: "deep" });
+			await deep.start();
+			expect((await deep.beforeAgentStart(prompt))?.systemPrompt).toEqual([BASE_PROMPT, `# Role\n${COMMIT.rewrite}`]);
+			const reviewer = await bindLive(id(902), { file: childFile(rootId, "Reviewer"), kind: "sub", agent: "code-reviewer" });
+			await reviewer.start();
+			expect(await reviewer.beforeAgentStart(prompt)).toBeUndefined();
+			expect(lastRun(reviewer)!.experiments[0]).toMatchObject({ arm: "rewrite", status: "not_applicable" });
+			expect(await deep.beforeAgentStart([BASE_PROMPT])).toBeUndefined();
+			expect(lastRun(deep)!.experiments[0]).toMatchObject({ arm: "rewrite", status: "failed" });
 		});
 
-		test("a late control claim changes the next prepared system prompt and release removes the marker", async () => {
-			const rootId = id(1);
+		test("a pair of passages changes together or not at all, in either arm", async () => {
+			const HANDOFF = {
+				current: "Main agent verifies once after all subagents land.\n- NEVER verify your changes unless your assignment explicitly instructs it.\n- Changes complete → yield; name the checks main agent should run.",
+				rewrite: "- Run the checks your assignment or role gives you.\n- In your handoff, report the results and name the checks left to the main agent.",
+			};
+			const DUPLICATE = { current: "\n- Changes complete → yield; verification is main agent's job.", rewrite: "" };
+			const checks = report({ name: "e4b-checks-v1", passages: [{ texts: HANDOFF }, { texts: DUPLICATE }] });
+			declare(checks);
+			const prompt = [`# Hand-off\n${HANDOFF.current}`, `<critical>\n- Keep going.${DUPLICATE.current}\n</critical>`];
+			const applied = [`# Hand-off\n${HANDOFF.rewrite}`, "<critical>\n- Keep going.\n</critical>"];
+			const rewriteRoot = rootIn(checks, "rewrite");
+			const worker = await bindLive(id(903), { file: childFile(rewriteRoot, "Worker"), kind: "sub" });
+			await worker.start();
+			expect((await worker.beforeAgentStart(prompt))?.systemPrompt).toEqual(applied);
+			// The request already carries the pair's new text, the deletion included: nothing to correct.
+			expect(await worker.providerRequest(anthropic(applied))).toBeUndefined();
+			expect(await worker.beforeAgentStart([prompt[0], "<critical>\n- Keep going.\n</critical>"])).toBeUndefined();
+			expect(lastRun(worker)!.experiments[0]).toMatchObject({ arm: "rewrite", status: "failed" });
+			expect(await worker.providerRequest(anthropic([prompt[0], "<critical>\n- Keep going.\n</critical>"]))).toBeUndefined();
+
+			const controlWorker = await bindLive(id(904), { file: childFile(rootIn(checks, "current"), "Worker"), kind: "sub" });
+			await controlWorker.start();
+			expect(await controlWorker.beforeAgentStart(prompt)).toBeUndefined();
+			expect(lastRun(controlWorker)!.experiments[0]).toMatchObject({ arm: "current", status: "control" });
+			expect(await controlWorker.beforeAgentStart([prompt[0]])).toBeUndefined();
+			expect(lastRun(controlWorker)!.experiments[0]).toMatchObject({ arm: "current", status: "failed" });
+
+			const main = await bindLive(rewriteRoot);
+			await main.start();
+			expect(await main.beforeAgentStart(PROMPT)).toBeUndefined();
+			expect(lastRun(main)!.experiments[0]).toMatchObject({ arm: "rewrite", status: "not_applicable" });
+		});
+
+		test("when nests an experiment in one arm of an earlier one; while that one is not active every tree counts as current", async () => {
+			const VENDOR = { current: BASE_PROMPT, rewrite: "Vendor base instructions." };
+			const base = report({ name: "base-v1", passages: [{ texts: VENDOR }] });
+			const nested = report({ name: "e4b-checks-v1", when: { experiment: "base-v1", arm: "current" } });
+			declare(base, nested);
+			const find = (baseArm: string) => {
+				// The arm depends only on the name and the id, so the nested experiment is hashed on its own.
+				for (let i = 1; i < 400; i++) if (armOf(base, id(i)) === baseArm && armOf({ ...nested, when: undefined }, id(i)) === "rewrite") return id(i);
+				throw new Error("no root found");
+			};
+			const vendorTree = await bindLive(find("rewrite"));
+			await vendorTree.start();
+			expect((await vendorTree.beforeAgentStart(PROMPT))?.systemPrompt).toEqual([VENDOR.rewrite, PROMPT[1]]);
+			expect(lastRun(vendorTree)!.experiments).toEqual([
+				{ experiment: "base-v1", arm: "rewrite", status: "applied" },
+				{ experiment: "e4b-checks-v1", arm: "rewrite", status: "excluded", detail: "base-v1 arm rewrite" },
+			]);
+			const currentTree = await bindLive(find("current"));
+			await currentTree.start();
+			expect((await currentTree.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(REWRITTEN);
+
+			declare(report({ name: "base-v1", endsAt: "2026-10-02T00:00:00Z", passages: [{ texts: VENDOR }] }), nested);
+			expect((await vendorTree.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(REWRITTEN);
+			expect(lastRun(vendorTree)!.experiments.map(exposure => exposure.status)).toEqual(["inactive", "applied"]);
+		});
+
+		test("an experiment acts only in its window; a request that carries the wrong arm's text is corrected in its system field only, and an earlier endsAt puts today's text back", async () => {
+			declare(report({ startsAt: "2099-01-01T00:00:00Z" }));
+			const root = await bindLive(rootIn(report(), "rewrite"));
+			await root.start();
+			expect(await root.beforeAgentStart(PROMPT)).toBeUndefined();
+			expect(lastRun(root)!.experiments).toEqual([{ experiment: "e3-report-v1", arm: null, status: "inactive" }]);
+
+			declare(report());
+			expect((await root.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(REWRITTEN);
+			// A turn omp starts without a preparation, after a prompt rebuild, carries today's text.
+			const woken = await root.providerRequest(anthropic(PROMPT, RULE.current)) as AnthropicPayload;
+			expect(woken.system.map(block => block.text)).toEqual(REWRITTEN);
+			expect(woken.messages[0].content).toBe(RULE.current);
+			expect(liveRecords(root, "request")).toEqual([expect.objectContaining({ experiments: [{ experiment: "e3-report-v1", arm: "rewrite", status: "applied" }] })]);
+			expect(await root.providerRequest(anthropic(REWRITTEN))).toBeUndefined();
+
+			declare(report({ endsAt: "2026-10-02T00:00:00Z" }));
+			const stopped = await root.providerRequest(anthropic(REWRITTEN)) as AnthropicPayload;
+			expect(stopped.system.map(block => block.text)).toEqual(PROMPT);
+			expect(await root.beforeAgentStart(PROMPT)).toBeUndefined();
+			expect(lastRun(root)!.experiments).toEqual([{ experiment: "e3-report-v1", arm: null, status: "inactive" }]);
+		});
+
+		test("the request check reads instructions and system or developer input, never other messages, and leaves a control tree's request alone", async () => {
+			declare(report());
+			const root = await bindLive(rootIn(report(), "rewrite"));
+			await root.start();
+			const user = { role: "user", content: [{ type: "input_text", text: RULE.current }] };
+			const instructions = await root.providerRequest({ model: "gpt", instructions: PROMPT.join("\n\n"), input: [user] }) as { instructions: string; input: unknown[] };
+			expect(instructions.instructions).toBe(REWRITTEN.join("\n\n"));
+			expect(instructions.input).toEqual([user]);
+			const developer = await root.providerRequest({ model: "gpt", input: [{ role: "developer", content: PROMPT.join("\n\n") }, user] }) as { input: unknown[] };
+			expect(developer.input).toEqual([{ role: "developer", content: REWRITTEN.join("\n\n") }, user]);
+
+			const control = await bindLive(rootIn(report(), "current"));
+			await control.start();
+			expect(await control.providerRequest(anthropic(PROMPT, RULE.rewrite))).toBeUndefined();
+			expect(liveRecords(control, "request")).toEqual([]);
+		});
+
+		test("a resumed root keeps its arm and adds no record while nothing changed", async () => {
+			declare(report());
+			const rootId = rootIn(report(), "rewrite");
 			const root = await bindLive(rootId);
 			await root.start();
-			const base = [`${BASE_PROMPT}\n\n${armText.current}`];
-			const initial = await root.beforeAgentStart(base);
-			expect(initial?.systemPrompt).toEqual(base);
-			await root.nextContext();
-			await root.providerRequest({ instructions: base[0] });
-			expectExposure(root, null, "current");
-
-			appendClaim(rootId, currentIssue);
-			await root.nextContext();
-			await root.providerRequest({ instructions: base[0] });
-			expect(liveExposures(root).at(-1)).toMatchObject({
-				issueKey: currentIssue, arm: "current", intendedText: armText.current, intendedClaimActive: false,
-				stale: { endedAt: null, requests: 1 },
-			});
-			const enrolled = await root.beforeAgentStart(base);
-			expect(enrolled?.systemPrompt).toEqual([...base, claimMarker]);
-			await root.nextContext();
-			await root.providerRequest({ instructions: enrolled!.systemPrompt!.join("\n\n") });
-			expect(liveExposures(root).at(-1)).toMatchObject({
-				issueKey: currentIssue, arm: "current", intendedText: armText.current, intendedClaimActive: true,
-				stale: { endedAt: expect.any(String), requests: 1 },
-			});
-
-			appendClaim(rootId, currentIssue, null);
-			const released = await root.beforeAgentStart(enrolled?.systemPrompt);
-			expect(released?.systemPrompt).toEqual(base);
-			await root.nextContext();
-			await root.providerRequest({ instructions: released!.systemPrompt!.join("\n\n") });
-			expect(liveExposures(root).at(-1)).toMatchObject({
-				issueKey: null, arm: "current", intendedText: armText.current, intendedClaimActive: false,
-			});
-		});
-
-		test("arm text in a request cannot create an intention without an agent-start preparation", async () => {
-			const rootId = id(1);
-			appendClaim(rootId, rewriteIssue);
-			const root = await bindLive(rootId);
-			await root.start();
-			await root.nextContext();
-			await root.providerRequest({ instructions: armText.rewrite });
-			expect(liveExposures(root)).toEqual([]);
-		});
-
-		test("request journal records intended system text independently of the wire payload", async () => {
-			const rootId = id(1);
-			appendClaim(rootId, rewriteIssue);
-			const root = await bindLive(rootId);
-			await root.start();
-			expect((await root.beforeAgentStart())?.systemPrompt).toEqual([BASE_PROMPT, armText.rewrite, claimMarker]);
-			await root.nextContext();
-			expect(liveExposures(root)).toEqual([]);
-			await root.providerRequest({ previous_response_id: "resp_old", input: [{ role: "user", content: "Continue." }] });
-			expect(liveExposures(root)).toEqual([{
-				experiment, issueKey: rewriteIssue, arm: "rewrite", surface: "system_prompt",
-				intendedArm: "rewrite", intendedText: armText.rewrite, intendedClaimActive: true,
-			}]);
-		});
-
-		test("replacing the baseline keeps its position and surrounding bytes, even with overlapping arm text", async () => {
-			const rootId = id(1);
-			appendClaim(rootId, rewriteIssue);
-			const root = await bindLive(rootId, { setting: JSON.stringify({
-				...primaryPhase, arms: [{ name: "current", weight: 1, text: "Keep notes." }, { name: "rewrite", weight: 1, text: "Keep notes. Use a checklist." }],
-			}) });
-			await root.start();
-			const prompt = ["Before\nKeep notes.\nAfter", "Unrelated block", "Keep notes."];
-			const prepared = await root.beforeAgentStart(prompt);
-			expect(prepared?.systemPrompt).toEqual(["Before\nKeep notes. Use a checklist.\nAfter", "Unrelated block", claimMarker]);
-			expect(prompt).toEqual(["Before\nKeep notes.\nAfter", "Unrelated block", "Keep notes."]);
-		});
-
-		test("an empty assigned passage removes baseline text instead of adding a message", async () => {
-			const rootId = id(1);
-			appendClaim(rootId, rewriteIssue);
-			const root = await bindLive(rootId, { setting: JSON.stringify({
-				...primaryPhase, arms: [{ name: "current", weight: 1, text: armText.current }, { name: "rewrite", weight: 1, text: "" }],
-			}) });
-			await root.start();
-			const prepared = await root.beforeAgentStart([BASE_PROMPT, armText.current]);
-			expect(prepared?.systemPrompt).toEqual([BASE_PROMPT, claimMarker]);
-			expect(await root.nextContext()).toBeUndefined();
-			await root.providerRequest({ system: prepared?.systemPrompt });
-			expect(liveExposures(root).at(-1)).toMatchObject({ arm: "rewrite", intendedArm: "rewrite", intendedText: "", intendedClaimActive: true, surface: "system_prompt" });
-		});
-
-		test("without a live declaration the system prompt and exposure journal are unchanged", async () => {
-			const root = await bind(allOff);
-			await root.start();
-			expect(await root.beforeAgentStart([BASE_PROMPT, armText.current])).toBeUndefined();
-			expect(await root.nextContext()).toBeUndefined();
-			await root.providerRequest({ system: [BASE_PROMPT, armText.current] });
-			expect(liveExposures(root)).toEqual([]);
-		});
-
-		test("a child uses its root's claim even when its own session has a different one", async () => {
-			const rootId = id(1);
-			const childId = id(2);
-			appendClaim(rootId, rewriteIssue);
-			appendClaim(childId, currentIssue);
-			const child = await bindLive(childId, { file: rootFile(rootId).replace(/\.jsonl$/, "/Worker.jsonl"), kind: "sub" });
-			await child.start();
-			expect(await observePrompt(child, rewriteIssue)).toBe("rewrite");
-		});
-
-		test("a resumed root reads its own persisted claim at Dispatch's default state path", async () => {
-			dispatchState = join(directory, "dispatch");
-			const rootId = id(1);
-			appendClaim(rootId, rewriteIssue);
-			const root = await bindLive(rootId, { defaultState: true });
-			await root.start();
-			expect(await observePrompt(root, rewriteIssue)).toBe("rewrite");
-			const resumed = await bindLive(rootId, { defaultState: true, seed: root.entries, dispatchId: id(2) });
+			await root.beforeAgentStart(PROMPT);
+			const resumed = await bindLive(rootId, { seed: root.entries });
 			await resumed.start();
-			expect(await observePrompt(resumed, rewriteIssue)).toBe("rewrite");
+			expect((await resumed.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(REWRITTEN);
+			expect(liveRecords(resumed, "run")).toHaveLength(1);
 		});
 
-		test("switching sessions reads the new root's claim, and releasing it restores unenrolled current text", async () => {
-			const firstId = id(1);
-			const secondId = id(2);
-			appendClaim(firstId, rewriteIssue);
-			appendClaim(secondId, currentIssue);
-			const root = await bindLive(firstId);
-			await root.start();
-			expect(await observePrompt(root, rewriteIssue)).toBe("rewrite");
-			await root.switchTo({ id: secondId, file: rootFile(secondId), entries: [], kind: "main" });
-			expect(await observePrompt(root, currentIssue)).toBe("current");
-			appendClaim(secondId, currentIssue, null);
-			expect(await observePrompt(root, null)).toBe("current");
+		test("a subagent whose file names no root is excluded; a root with no file uses its own id", async () => {
+			declare(report());
+			const orphan = await bindLive(id(905), { file: "/tmp/no-root-here.jsonl", kind: "sub" });
+			await orphan.start();
+			expect(await orphan.beforeAgentStart(PROMPT)).toBeUndefined();
+			expect(lastRun(orphan)!.experiments[0]).toMatchObject({ arm: null, status: "excluded" });
+			const unsaved = await bindLive(rootIn(report(), "rewrite"), { file: "" });
+			await unsaved.start();
+			expect((await unsaved.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(REWRITTEN);
 		});
 
-		test("a takeover recorded only in Dispatch changes the next prompt", async () => {
-			const rootId = id(1);
-			appendClaim(rootId, rewriteIssue);
-			const root = await bindLive(rootId);
+		test("a file that does not parse or validate changes no prompt and records why", async () => {
+			writeFileSync(file, "{not json");
+			const root = await bindLive(rootIn(report(), "rewrite"));
 			await root.start();
-			expect(await observePrompt(root, rewriteIssue)).toBe("rewrite");
-			holders.set(rewriteIssue, id(2));
-			expect(await observePrompt(root, null)).toBe("current");
+			expect(await root.beforeAgentStart(PROMPT)).toBeUndefined();
+			expect(lastRun(root)).toMatchObject({ configError: expect.stringContaining("not JSON"), experiments: [] });
+			expect(await root.providerRequest(anthropic(PROMPT))).toBeUndefined();
 		});
 
-		test("a rewrite-bucket issue created before activation stays on current text", async () => {
-			const rootId = id(1);
-			appendClaim(rootId, rewriteIssue);
-			const root = await bindLive(rootId, { createdAtByIssue: new Map([[rewriteIssue, "2026-09-30T23:59:59.999999Z"]]) });
-			await root.start();
-			expect(await observePrompt(root, null)).toBe("current");
+		test.each([
+			["one arm", [report({ arms: [{ name: "current", weight: 1 }] })], /at least two arms/],
+			["weights beyond the safe integer range", [report({ arms: arms.map(arm => ({ ...arm, weight: 2 ** 52 })) })], /weights must total at most/],
+			["a name used twice", [report(), report()], /used twice/],
+			["current naming no arm", [report({ current: "today" })], /current must name/],
+			["a passage without an arm's text", [report({ passages: [{ texts: { current: RULE.current } }] })], /no text for arm rewrite/],
+			["an empty current text", [report({ passages: [{ texts: { current: "", rewrite: "x" } }] })], /must not be empty/],
+			["a text inside another", [report({ passages: [{ texts: { current: "Keep notes.", rewrite: "Keep notes. Use a list." } }] })], /contains another/],
+			["when naming a later experiment", [report({ when: { experiment: "base-v1", arm: "current" } }), report({ name: "base-v1" })], /declared before it/],
+			["both passages and transform", [report({ transform: "vendor" })], /exactly one of passages and transform/],
+			["an unregistered transform", [{ ...report(), passages: undefined, transform: "vendor" }], /transform must be one of/],
+			["endsAt at startsAt", [report({ endsAt: startsAt })], /endsAt must be after startsAt/],
+			["a time with fractions", [report({ startsAt: "2026-10-01T00:00:00.000Z" })], /whole seconds/],
+		] as const)("refuses a file with %s, naming the fault", (_label, experiments, message) => {
+			expect(() => parseConfig(JSON.stringify({ experiments }))).toThrow(message);
 		});
 
-		test("two held claims are ambiguous; releasing the latest leaves the earlier claim held", async () => {
-			const rootId = id(1);
-			appendClaim(rootId, rewriteIssue);
-			appendClaim(rootId, currentIssue);
-			const root = await bindLive(rootId);
-			await root.start();
-			expect(await observePrompt(root, null)).toBe("current");
-			appendClaim(rootId, currentIssue, null);
-			expect(await observePrompt(root, rewriteIssue)).toBe("rewrite");
-			appendClaim(rootId, rewriteIssue, null);
-			expect(await observePrompt(root, null)).toBe("current");
+		test("a named transform, sync or async, acts in its arm, and every arm records whether it applies", async () => {
+			const transforms = {
+				vendor: {
+					blocks: async (blocks: string[], model?: { provider: string }) => (model?.provider === "anthropic" ? ["Vendor base instructions.", ...blocks.slice(1)] : undefined),
+					payload: (payload: unknown) => ({ ...(payload as object), system: "Vendor base instructions." }),
+				},
+				broken: { blocks: () => { throw new Error("no section markers"); } },
+			};
+			const live = liveExperiments(file, transforms);
+			const base = { name: "base-v1", startsAt, current: "current", arms, transform: "vendor" };
+			declare(base, { ...base, name: "base-broken", transform: "broken" });
+			const run = (rootId: string, provider = "anthropic") => ({ rootId, agent: "main", subagent: false, model: { provider, id: "m" }, now: Date.now() });
+			const vendorRoot = rootIn(base, "rewrite");
+			const prepared = await live.prepare(PROMPT, run(vendorRoot));
+			expect(prepared.blocks).toEqual(["Vendor base instructions.", PROMPT[1]]);
+			expect(prepared.record.experiments[0]).toEqual({ experiment: "base-v1", arm: "rewrite", status: "applied" });
+			expect(prepared.record.experiments[1]).toMatchObject({ experiment: "base-broken", status: "failed", detail: expect.stringContaining("no section markers") });
+			expect((await live.prepare(PROMPT, run(vendorRoot, "google"))).record.experiments[0]).toMatchObject({ status: "not_applicable" });
+			expect((await live.request({ system: "omp base" }, run(vendorRoot))).payload).toEqual({ system: "Vendor base instructions." });
+
+			const controlRoot = rootIn(base, "current");
+			const control = await live.prepare(PROMPT, run(controlRoot));
+			expect(control.blocks).toBeUndefined();
+			expect(control.record.experiments[0]).toEqual({ experiment: "base-v1", arm: "current", status: "control" });
+			expect(await live.request({ system: "omp base" }, run(controlRoot))).toEqual({});
 		});
 	});
 });
