@@ -77,9 +77,10 @@ read_knives_pin() {
 #                 default ~/.local/share/mise under HOME; with no MISE_DATA_DIR,
 #                 ~/.mise (.bashrc's) and that default, under HOME, then the passwd home's
 #   _mise_data    the one to give mise: MISE_DATA_DIR, else the first that exists
+# The checkout is DOTFILES_DIR, else the one this file's own path is in.
 mise_paths() {
     local IFS=$' \t\n'
-    local dotfiles home dir data seen=""
+    local self dotfiles home dir data seen=""
     local -a all=()
     [[ -z "${_mise_config:-}" ]] || return 0
     _mise_bin=""
@@ -95,8 +96,8 @@ mise_paths() {
     if [[ -z "$_mise_bin" || ( -z "${MISE_GLOBAL_CONFIG_FILE:-}" && ! -r "$_mise_config" ) ]]; then
         dotfiles="${DOTFILES_DIR:-}"
         if [[ -z "$dotfiles" ]]; then
-            shim_checkout_path
-            dotfiles="$_shim_checkout"
+            self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")" || self=""
+            dotfiles="${self%/shims/*}"
         fi
         [[ -n "$_mise_bin" ]] || _mise_bin="$dotfiles/bin/mise"
         [[ -n "${MISE_GLOBAL_CONFIG_FILE:-}" || -r "$_mise_config" ]] || _mise_config="$dotfiles/mise.toml"
