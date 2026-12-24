@@ -100,11 +100,12 @@ stage_root_file() {
     printf '%s\n' "$staged"
 }
 
-# Replace $1 with $3 and a newline, mode $2, as root, in one rename.
+# Replace $1 with $3 and a newline, mode $2, as root, in one rename. mv -T: a directory at $1 fails
+# the rename instead of taking the file inside it.
 write_root_file() {
     local staged
     staged="$(stage_root_file "$@")" || return 1
-    if ! sudo mv -f -- "$staged" "$1"; then
+    if ! sudo mv -fT -- "$staged" "$1"; then
         sudo rm -f -- "$staged"
         return 1
     fi
@@ -112,20 +113,24 @@ write_root_file() {
 
 # ensure_needrestart_keeps NAME UNIT...: needrestart, which apt runs after each upgrade
 # (unattended-upgrades' too), restarts every service that still maps a library the upgrade
-# replaced. Make it list each UNIT (a systemd unit name, or its start: `sysbox` also covers
-# sysbox-fs.service) and restart none, by setting its override_rc to 0 in
-# /etc/needrestart/conf.d/NAME.conf. That file is replaced unless it holds this text already, and
-# its old text is printed first. Then needrestart's own configuration is read as needrestart reads
-# it (Perl, conf.d included), one line per UNIT, and the step fails unless every override that
-# matches each UNIT is 0: needrestart takes the first match in Perl's hash order, so any other
-# match would make the result a coin toss. A machine with no needrestart.conf gets the file and is
-# told so. Paths are under INSTALL_ROOT, empty unless a test sets it.
+# replaced. Make it list each UNIT and restart none, by setting its override_rc to 0 in
+# /etc/needrestart/conf.d/NAME.conf. A UNIT is a unit name or its start, and the rule matches by
+# its start: `sysbox` covers sysbox.service, sysbox-fs.service and sysbox-mgr.service. That file is
+# replaced unless it holds this text already, and its old text is printed first. Then
+# needrestart's configuration is read as needrestart reads it (Perl under `use strict`, conf.d
+# included, once per mode it runs in: plain, -m a, -m e, and -m u, the one apt's hook passes), for
+# UNIT.service, or UNIT itself when it has a suffix, and every installed .service unit whose name
+# starts with UNIT. The step fails unless every override matching each of them is 0 in every
+# mode: needrestart takes the first match in Perl's hash order, so any other match makes the
+# result a coin toss. A machine with no needrestart.conf gets the file and is told so. Paths are
+# under INSTALL_ROOT, empty unless a test sets it.
 ensure_needrestart_keeps() {
     if (($# < 2)); then
         echo "usage: ensure_needrestart_keeps <conf.d name> <unit>..." >&2
         return 2
     fi
-    local name="$1" root="${INSTALL_ROOT:-}" unit conf main text said
+    local name="$1" root="${INSTALL_ROOT:-}" unit rule conf main text said dir file
+    local -A checked=()
     shift
     conf="$root/etc/needrestart/conf.d/$name.conf"
     main="$root/etc/needrestart/needrestart.conf"
@@ -135,7 +140,15 @@ ensure_needrestart_keeps() {
             echo "ensure_needrestart_keeps: $unit is not a systemd unit name" >&2
             return 2
         fi
-        text+=$'\n'"\$nrconf{override_rc}{qr(^${unit//./\\.})} = 0;"
+        # Perl reads `@name` in a pattern as an array and `.` as any character: both are escaped.
+        rule="${unit//./\\.}"
+        text+=$'\n'"\$nrconf{override_rc}{qr(^${rule//@/\\@})} = 0;"
+        if [[ "$unit" == *.* ]]; then checked[$unit]=1; else checked[$unit.service]=1; fi
+        for dir in /etc/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
+            for file in "$root$dir/$unit"*.service; do
+                if [[ -e "$file" ]]; then checked[${file##*/}]=1; fi
+            done
+        done
     done
     if [[ -f "$conf" && "$(<"$conf")" == "$text" ]]; then
         echo "ensure_needrestart_keeps: $conf is in place already"
@@ -152,21 +165,32 @@ ensure_needrestart_keeps() {
     fi
     # shellcheck disable=SC2016 # Perl expands these, as needrestart does.
     if ! said="$(perl -e '
-        our %nrconf = (override_rc => {});
-        our $LOGPREF = "ensure_needrestart_keeps:";
-        my $main = shift;
-        eval do { local $/; open my $fh, "<", $main or die "cannot read $main: $!\n"; <$fh> };
-        die "cannot parse $main: $@" if $@;
-        my $bad = 0;
-        for my $unit (@ARGV) {
-            my $rc = $unit =~ /\.[a-z]+$/ ? $unit : "$unit.service";
-            my @hits = grep { $rc =~ /$_/ } keys %{$nrconf{override_rc}};
-            my @on = grep { $nrconf{override_rc}{$_} } @hits;
-            $bad = 1 if !@hits || @on;
-            print "$rc: ", (!@hits ? "would restart (no override)"
-                : @on ? "would restart (" . join(", ", @on) . ")" : "listed, not restarted"), "\n";
+        use strict;
+        use warnings;
+        our (%nrconf, $LOGPREF, $opt_c, $opt_v, $opt_r, $opt_n, $opt_m, $opt_b, $opt_f, $opt_k, $opt_l,
+             $opt_p, $opt_q, $opt_t, $opt_u, $opt_w);
+        $LOGPREF = "ensure_needrestart_keeps:";
+        $opt_c = shift;
+        my $cfg = do { local $/; open my $fh, "<", $opt_c or die "cannot read $opt_c: $!\n"; <$fh> };
+        my ($bad, %restarts) = (0);
+        for my $mode (undef, "a", "e", "u") {
+            %nrconf = (verbosity => 1, override_rc => {});
+            $opt_m = $mode;
+            eval $cfg;
+            die "cannot parse $opt_c: $@" if $@;
+            for my $rc (@ARGV) {
+                my @hits = grep { $rc =~ /$_/ } keys %{$nrconf{override_rc}};
+                my @on = grep { $nrconf{override_rc}{$_} } @hits;
+                next if @hits && !@on;
+                $bad = 1;
+                push @{$restarts{$rc}}, (defined $mode ? "-m $mode" : "plain")
+                    . " (" . (@on ? join(", ", @on) : "no override") . ")";
+            }
         }
-        exit $bad;' "$main" "$@" 2>&1)"; then
+        for my $rc (sort @ARGV) {
+            print "$rc: ", ($restarts{$rc} ? "would restart in " . join(", ", @{$restarts{$rc}}) : "listed, not restarted"), "\n";
+        }
+        exit $bad;' "$main" "${!checked[@]}" 2>&1)"; then
         echo "ensure_needrestart_keeps: needrestart could still restart a unit $conf names: ${said//$'\n'/; }" >&2
         return 1
     fi
