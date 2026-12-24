@@ -2,6 +2,7 @@
 """Check or adopt file-backed omp session trees before SQL launches; never replace a row."""
 
 import argparse
+import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -16,10 +17,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Collection, Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Protocol, TextIO, cast
+from typing import Callable, Protocol, TextIO, TypedDict, cast
 from urllib.parse import urlsplit
 
 
@@ -28,6 +30,13 @@ class Refusal(Exception):
 
 Part = tuple[int, int, str]
 PrefixParts = dict[Path, list[Part] | None]
+
+
+class AdoptedFile(TypedDict):
+    size: int
+    mtime_ns: int
+
+AdoptionRecords = dict[str, dict[str, AdoptedFile]]
 
 
 
@@ -128,7 +137,7 @@ def transient_read_failure(stderr: str) -> bool:
     ))
 
 
-def sql(dsn: str, query: str, *, prefix_bytes: int = 0) -> list[str]:
+def sql(dsn: str, query: str, *, prefix_bytes: int = 0, output: TextIO | None = None) -> list[str]:
     script = ("BEGIN READ ONLY;\nSET LOCAL search_path = pg_catalog, pg_temp;\n"
               + "SET LOCAL restrict_nonsystem_relation_kind = 'view, foreign-table';\n"
               + "SET LOCAL standard_conforming_strings = on;\nSET LOCAL row_security = off;\n"
@@ -137,15 +146,22 @@ def sql(dsn: str, query: str, *, prefix_bytes: int = 0) -> list[str]:
     for delay in (0.0, 0.5, 1.0):
         if delay:
             time.sleep(delay)
+        if output is not None:
+            _ = output.seek(0)
+            _ = output.truncate()
         try:
             result = subprocess.run(
                 ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate", "-d", dsn, "-f", "-"],
                 input=script, env={**os.environ, "PGCONNECT_TIMEOUT": str(int(budget)), "LC_ALL": "C"},
-                capture_output=True, text=True, timeout=budget + prefix_bytes / (1 << 20), check=False,
+                stdout=output if output is not None else subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=budget + prefix_bytes / (1 << 20), check=False,
             )
         except subprocess.TimeoutExpired:
             continue  # These transactions are read-only; a lost response can be retried.
         if result.returncode == 0:
+            if output is not None:
+                _ = output.seek(0)
+                return []
             return [line for line in result.stdout.splitlines() if line]
         if not transient_read_failure(result.stderr):
             break
@@ -236,13 +252,19 @@ def store_prefix_parts(dsn: str, lengths: dict[Path, tuple[int, int]]) -> Prefix
             (cast(tuple[str, list[Part] | None], json.loads(line)) for line in lines)}
 
 
-def ensure_local_prefix(path: Path, st: os.stat_result, stored: tuple[int, int], parts: list[Part] | None) -> None:
-    if st.st_size > stored[1]:
+def ensure_local_prefix(path: Path, st: os.stat_result, stored: tuple[int, int], parts: list[Part] | None, *,
+                        unchanged: bool = False, remember: bool = False) -> str | None:
+    if not unchanged and st.st_size > stored[1]:
         raise Refusal(f"{path} is larger than its SQL row; reconcile the transcripts before running omp --resume")
     if parts is None:
         raise Refusal(f"{path} has noncontiguous SQL transcript parts or an unverified row; reconcile it before running omp --resume")
+    if unchanged:
+        if snapshot(path.stat()) != snapshot(st):
+            raise Refusal(f"{path} changed during the content check; retry after its writer exits")
+        return None
     with path.open("rb") as local:
         before = os.fstat(local.fileno())
+        whole = hashlib.sha256() if remember else None
         at = 0
         matches = True
         for offset, size, expected in parts:
@@ -256,6 +278,8 @@ def ensure_local_prefix(path: Path, st: os.stat_result, stored: tuple[int, int],
                 if not block:
                     break
                 digest.update(block)
+                if whole is not None:
+                    whole.update(block)
                 left -= len(block)
             if left or digest.hexdigest() != expected:
                 matches = False
@@ -267,6 +291,7 @@ def ensure_local_prefix(path: Path, st: os.stat_result, stored: tuple[int, int],
         raise Refusal(f"{path} changed during the content check; retry after its writer exits")
     if not matches or at != st.st_size:
         raise Refusal(f"{path} content differs from its SQL row; reconcile the transcripts before running omp --resume")
+    return whole.hexdigest() if whole is not None else None
 
 
 def project_dirs(cwd: Path, root: Path) -> list[Path]:
@@ -387,28 +412,109 @@ def require_root_bytes(root: Path, info: os.stat_result) -> None:
         raise Refusal(f"{root} is empty; check the local transcript before resuming")
 
 
-def require_matching_tree(dsn: str, local: Path, remote: Path, rows: dict[Path, tuple[int, int]]) -> None:
+def adopted_path(root: Path) -> Path:
+    # The host and its boxes share ~/.omp even when a launch overrides the agent or session directory.
+    key = hashlib.sha256(os.fsencode(root)).hexdigest()
+    return Path.home() / ".omp" / "session-adoptions-v1" / f"{key}.json"
+
+
+def valid_adoption_versions(versions: object) -> bool:
+    if not isinstance(versions, dict):
+        return False
+    for identity in cast(dict[str, object], versions).values():
+        if not isinstance(identity, dict):
+            return False
+        fields = cast(dict[str, object], identity)
+        if not isinstance(fields.get("size"), int) or not isinstance(fields.get("mtime_ns"), int):
+            return False
+    return True
+
+
+def read_adopted(root: Path) -> tuple[AdoptionRecords, str]:
+    target = adopted_path(root)
     try:
-        stats = tree_stats(local)
-        require_root_bytes(local, stats[local])
-        local_to_remote = {
-            path: remote if path == local else remote.with_suffix("") / path.relative_to(local.with_suffix(""))
-            for path in stats
-        }
-        if any(stored not in rows for stored in local_to_remote.values()):
-            raise Refusal("a local transcript is missing from the stored session tree")
-        prefixes = store_prefix_parts(dsn, {
-            stored: (stats[path].st_size, rows[stored][1]) for path, stored in local_to_remote.items()
-            if stats[path].st_size <= rows[stored][1]
-        })
-        for path, stored in local_to_remote.items():
-            ensure_local_prefix(path, stats[path], rows[stored], prefixes.get(stored))
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(target, flags), encoding="utf-8") as source:
+            st = os.fstat(source.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+                return {}, f"ignored adoption record {target}: wrong owner, mode, or file type"
+            value = cast(object, json.load(source))
+            if isinstance(value, dict) and all(valid_adoption_versions(versions)
+                                               for versions in cast(dict[str, object], value).values()):
+                return cast(AdoptionRecords, value), ""
+            return {}, f"ignored adoption record {target}: expected sets of verified file digests"
+    except FileNotFoundError:
+        return {}, ""
+    except (OSError, ValueError) as error:
+        return {}, f"ignored adoption record {target}: {error}"
+
+
+def local_digest(path: Path, st: os.stat_result) -> str:
+    if not stat.S_ISREG(st.st_mode):
+        raise Refusal(f"{path} is not a regular transcript")
+    with path.open("rb") as source:
+        if snapshot(os.fstat(source.fileno())) == snapshot(st):
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+            if snapshot(os.fstat(source.fileno())) == snapshot(st):
+                return digest
+    raise Refusal(f"{path} changed during the content check; retry after its writer exits")
+
+
+def matches_adopted(path: Path, st: os.stat_result, versions: dict[str, AdoptedFile]) -> bool:
+    if not any(identity["size"] == st.st_size for identity in versions.values()):
+        return False
+    identity = versions.get(local_digest(path, st))
+    return identity is not None and identity["size"] == st.st_size
+
+
+def check_stored_tree(dsn: str, local: Path, remote: Path, rows: dict[Path, tuple[int, int]],
+                      stats: dict[Path, os.stat_result], unchanged: Collection[Path], *,
+                      remember: bool = False) -> AdoptionRecords:
+    require_root_bytes(local, stats[local])
+    local_to_remote = {
+        path: remote if path == local else remote.with_suffix("") / path.relative_to(local.with_suffix(""))
+        for path in stats
+    }
+    for path, stored in local_to_remote.items():
+        if stored not in rows:
+            raise Refusal(f"{path} is missing from the stored session tree")
+    # A matching record replaces the byte comparison, not the SQL layout check.
+    prefixes = store_prefix_parts(dsn, {
+        stored: (0 if path in unchanged else stats[path].st_size, rows[stored][1])
+        for path, stored in local_to_remote.items()
+        if path in unchanged or stats[path].st_size <= rows[stored][1]
+    })
+    additions: AdoptionRecords = {}
+    for path, stored in local_to_remote.items():
+        digest = ensure_local_prefix(path, stats[path], rows[stored], prefixes.get(stored),
+                                     unchanged=path in unchanged, remember=remember)
+        if digest is not None:
+            additions[str(path)] = adopted_file(stats[path], digest)
+    return additions
+
+
+def require_matching_tree(dsn: str, local: Path, remote: Path, rows: dict[Path, tuple[int, int]],
+                          *, stats: dict[Path, os.stat_result] | None = None, backfill: bool = True) -> None:
+    ignored = ""
+    try:
+        if stats is None:
+            stats = tree_stats(local)
+        records, ignored = read_adopted(local) if local == remote else ({}, "")
+        unchanged = {path for path, st in stats.items() if matches_adopted(path, st, records.get(str(path), {}))}
+        additions = check_stored_tree(dsn, local, remote, rows, stats, unchanged,
+                                      remember=local == remote and backfill and not ignored)
+        if additions:
+            try:
+                write_adopted(local, additions)
+            except (OSError, Refusal) as error:
+                print(f"omp-session-adopt: skipped adoption backfill for {local}: {error}", file=sys.stderr)
     except (Refusal, OSError) as error:
-        raise Refusal(f"{local}: the stored copy is older or different ({error}); "
+        detail = f"; {ignored}" if ignored else ""
+        raise Refusal(f"{local}: the stored copy is older or different ({error}{detail}); "
                       + "reconcile the transcripts before resuming; nothing was overwritten") from error
 
 
-def check_named_trees(dsn: str, named: dict[Path, str]) -> None:
+def check_named_trees(dsn: str, named: dict[Path, str], *, backfill: bool = True) -> None:
     for local, sid in named.items():
         exact = store_rows(dsn, [local], descendants=local.with_suffix(""))
         alternatives = (
@@ -424,7 +530,7 @@ def check_named_trees(dsn: str, named: dict[Path, str]) -> None:
             rows = exact if remote == local else store_rows(
                 dsn, [remote], descendants=remote.with_suffix(""),
             )
-            require_matching_tree(dsn, local, remote, rows)
+            require_matching_tree(dsn, local, remote, rows, backfill=backfill)
 
 
 def host_check_timeout() -> float:
@@ -645,8 +751,171 @@ def remaining_time(deadline: float) -> float:
     return remaining
 
 
-def snapshot(info: os.stat_result) -> tuple[int, int, int, int]:
-    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+def snapshot(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
+def adopted_file(st: os.stat_result, digest: str) -> dict[str, AdoptedFile]:
+    return {digest: {"size": st.st_size, "mtime_ns": st.st_mtime_ns}}
+
+
+def lock_adoptions(fd: int, directory: Path) -> None:
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError as error:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Refusal(f"timed out locking adoption record directory {directory}") from error
+            time.sleep(min(0.05, remaining))
+
+
+def write_adopted(root: Path, records: AdoptionRecords, *, replace: bool = False) -> None:
+    target = adopted_path(root)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        directory = os.fstat(fd)
+        if directory.st_uid != os.geteuid() or directory.st_mode & 0o077:
+            raise Refusal(f"{target.parent} is not a private adoption-record directory")
+        lock_adoptions(fd, target.parent)
+        if not replace:
+            saved, ignored = read_adopted(root)
+            if ignored:
+                raise Refusal(ignored)
+            for path, versions in records.items():
+                prior = saved.setdefault(path, {})
+                for digest, identity in versions.items():
+                    if digest not in prior:
+                        prior[digest] = identity
+            records = saved
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as output:
+            temporary = Path(output.name)
+            try:
+                json.dump(records, output)
+                output.flush()
+                os.fsync(output.fileno())
+                os.replace(temporary, target)
+                os.fsync(fd)
+            finally:
+                temporary.unlink(missing_ok=True)
+    finally:
+        os.close(fd)
+
+
+def transcript_key(line: str, path: Path) -> tuple[str, str]:
+    try:
+        value = cast(object, json.loads(line))
+    except ValueError as error:
+        raise Refusal(f"{path} contains an invalid JSONL entry; reconcile it before recording adoption") from error
+    if isinstance(value, dict):
+        entry = cast(dict[str, object], value)
+        kind, sid = entry.get("type"), entry.get("id")
+        if kind == "title":
+            return "title", ""
+        if isinstance(kind, str) and isinstance(sid, str) and sid:
+            return kind, sid
+    raise Refusal(f"{path} contains an entry without a type and ID; reconcile it before recording adoption")
+
+
+def audit_stored_entries(dsn: str, stats: dict[Path, os.stat_result], rows: dict[Path, tuple[int, int]]) -> None:
+    names = ",".join(quote(str(path)) for path in stats)
+    query = f"""WITH pieces AS (
+SELECT f.path, 0 AS kind, 0::bigint AS start_offset,
+       coalesce(f.byte_len, octet_length(f.content)) AS total_bytes, coalesce(f.content, '') AS content
+FROM public.omp_session_files f WHERE f.path IN ({names})
+UNION ALL
+SELECT f.path, 1, p.start_offset, coalesce(f.byte_len, octet_length(f.content)), p.content
+FROM public.omp_session_files f JOIN public.omp_session_files_parts p USING (path) WHERE f.path IN ({names})
+)
+SELECT json_build_array(path, start_offset, total_bytes, content)
+FROM pieces ORDER BY path COLLATE "C", kind, start_offset;"""
+    # Spool the read-only snapshot so a large history never becomes one transcript-sized string.
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as output:
+        _ = sql(dsn, query, prefix_bytes=sum(row[1] for row in rows.values()), output=output)
+        current: Path | None = None
+        seen: Counter[tuple[str, str]] = Counter()
+        tail = ""
+        offset = 0
+        total = 0
+        visited: set[Path] = set()
+
+        def finish() -> None:
+            if current is None:
+                return
+            if offset != total:
+                raise Refusal(f"{current} has incomplete SQL transcript parts")
+            if tail.strip():
+                seen[transcript_key(tail, current)] += 1
+            if total == 0 and stats[current].st_size == 0:
+                return
+            sql_headers = [sid for (kind, sid), count in seen.items() if kind == "session" for _ in range(count)]
+            if len(sql_headers) != 1:
+                raise Refusal(f"{current} has no unique SQL header session ID")
+            local_headers = 0
+            with current.open(encoding="utf-8") as local:
+                for line in local:
+                    if not line.strip():
+                        continue
+                    key = transcript_key(line, current)
+                    if key[0] == "session":
+                        local_headers += 1
+                        if key[1] != sql_headers[0]:
+                            raise Refusal(f"{current} header session ID {key[1]!r} is absent from SQL")
+                    if seen[key] <= 0:
+                        raise Refusal(f"{current} has local-only entry ID {key[1] or key[0]!r}; SQL has no corresponding entry")
+                    seen[key] -= 1
+            if stats[current].st_size and local_headers != 1:
+                raise Refusal(f"{current} has no unique local header session ID")
+
+        for row in output:
+            name, start, length, text = cast(tuple[str, int, int, str], json.loads(row))
+            path = Path(name)
+            if path not in stats:
+                raise Refusal(f"SQL entry audit returned an unexpected transcript: {path}")
+            if path != current:
+                finish()
+                if path in visited:
+                    raise Refusal(f"{path} SQL transcript parts are out of order")
+                visited.add(path)
+                seen.clear()
+                current, tail, offset, total = path, "", 0, length
+            if start != offset or length != total or total != rows[path][1]:
+                raise Refusal(f"{path} SQL transcript parts changed or are noncontiguous")
+            offset += len(text.encode("utf-8"))
+            lines = (tail + text).split("\n")
+            tail = lines.pop()
+            for line in lines:
+                if line.strip():
+                    seen[transcript_key(line, path)] += 1
+        finish()
+        if visited != stats.keys():
+            raise Refusal("a local transcript is missing from the SQL entry audit")
+
+
+def record_audited(dsn: str, root: Path, audit: Path) -> None:
+    """Audit entry identities in SQL, then record the exact local bytes checked."""
+    stats = tree_stats(root)
+    expected = cast(object, json.loads(audit.read_text(encoding="utf-8")))
+    names = {str(path.relative_to(root.parent)): path for path in stats}
+    if not isinstance(expected, dict) or expected.keys() != names.keys():
+        raise Refusal("audited digests must list exactly the local transcripts in this session tree")
+    digests = cast(dict[str, object], expected)
+    records: AdoptionRecords = {}
+    for name, path in names.items():
+        digest = local_digest(path, stats[path])
+        if digest != digests[name]:
+            raise Refusal(f"{path} does not match the audited digest; reconcile the transcripts again")
+        records[str(path)] = adopted_file(stats[path], digest)
+    rows = store_rows(dsn, list(stats), root)
+    _ = check_stored_tree(dsn, root, root, rows, stats, stats.keys())
+    audit_stored_entries(dsn, stats, rows)
+    for path, st in stats.items():
+        if local_digest(path, st) not in records[str(path)]:
+            raise Refusal(f"{path} changed during the SQL entry audit")
+    write_adopted(root, records)
 
 
 def nullable(value: str | None) -> str:
@@ -658,27 +927,27 @@ def check_tree(root: Path, stats: dict[Path, os.stat_result], stored: dict[Path,
     require_root_bytes(root, stats[root])
     for path in stats:
         if path in stored:
-            ensure_local_prefix(path, stats[path], stored[path], prefixes.get(path))
-        elif root in stored:
-            raise Refusal(f"{path} is missing from the stored session tree; reconcile it with SQL before running omp --resume again")
+            _ = ensure_local_prefix(path, stats[path], stored[path], prefixes.get(path))
 
 
 def adopt(dsn: str, root: Path) -> None:
     stats = tree_stats(root)
     stored = store_rows(dsn, list(stats), root)
+    if root in stored:
+        require_matching_tree(dsn, root, root, stored, stats=stats)
+        return
     prefixes = store_prefix_parts(dsn, {
         path: (st.st_size, stored[path][1]) for path, st in stats.items()
         if path in stored and st.st_size <= stored[path][1]
     })
     check_tree(root, stats, stored, prefixes)
-    if root not in stored:
-        if in_box():
-            raise host_resume(root)
-        importer = load_importer()
-        sid = importer.header_session_id(str(root))
-        if sid and sid in live_ids({sid}, Census()):
-            raise Refusal(f"{root} is live; after it exits, run omp --resume {shlex.quote(str(root))}")
-        import_tree(dsn, root, stats, stored, prefixes, importer)
+    if in_box():
+        raise host_resume(root)
+    importer = load_importer()
+    sid = importer.header_session_id(str(root))
+    if sid and sid in live_ids({sid}, Census()):
+        raise Refusal(f"{root} is live; after it exits, run omp --resume {shlex.quote(str(root))}")
+    import_tree(dsn, root, stats, stored, prefixes, importer)
 
 
 def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
@@ -694,6 +963,7 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
     timeout = import_timeout(sum(st.st_size for path, st in stats.items() if path not in stored))
     deadline = time.monotonic() + timeout
     key = quote(sid)
+    adopted: AdoptionRecords = {}
     with import_signals(timeout):
         # TemporaryFile uses an unnamed inode (or unlinks it on open). No path
         # can retain transcript data even if this process cannot run cleanup.
@@ -710,6 +980,7 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
                 if path in stored:
                     manifest.append(f"({quoted}, true, 0, NULL, NULL, {stored[path][1]}, "
                                     + f"{quote(json.dumps(prefixes[path]))}, {before.st_size})")
+                    adopted[str(path)] = adopted_file(before, local_digest(path, before))
                     continue
                 if not stat.S_ISREG(before.st_mode):
                     raise Refusal(f"{path} is not a regular transcript; check it before running omp --resume again")
@@ -719,8 +990,10 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
                     _, size, _, parts = importer.write_import_script_with_parts(
                         stream, str(path), before.st_size, before.st_mtime_ns // 1_000_000,
                     )
+                    digest = local_digest(path, before)
                 except (OSError, ValueError) as error:
                     raise Refusal(f"cannot import {path}: {error}") from error
+                adopted[str(path)] = adopted_file(before, digest)
                 manifest.append(f"({quoted}, false, {before.st_mtime_ns // 1_000_000}, "
                                 + f"{nullable(title)}, {nullable(updated)}, {size}, {quote(json.dumps(parts))}, NULL)")
             _ = payload.write("\\.\n")
@@ -795,6 +1068,13 @@ COMMIT;
         if "57014" in codes or "25P03" in codes:
             raise Refusal(f"SQL session store deadline exceeded while importing {root}; check the store before retrying")
         raise Refusal(f"could not import and verify the session tree at {root}; check the SQL store and close any other writer, then run omp --resume again")
+    try:
+        write_adopted(root, adopted, replace=True)
+    except (Refusal, OSError) as error:
+        raise Refusal(f"imported {root} but could not save its adoption record: {error}") from error
+    for path, before in stats.items():
+        if snapshot(path.stat()) != snapshot(before):
+            raise Refusal(f"{path} changed during adoption; close its writer and run omp --resume again")
 
 
 class Arguments(argparse.Namespace):
@@ -807,6 +1087,7 @@ class Arguments(argparse.Namespace):
     dry_run: bool = False
     include: list[str] | None = None
     verify_only: bool = False
+    audited_digests: Path | None = None
 
 
 def try_import_scope() -> int | None:
@@ -844,7 +1125,7 @@ def try_import_scope() -> int | None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.add_argument("mode", choices=("adopt", "stored", "stored-id", "locate", "prepare", "all"))
+    _ = parser.add_argument("mode", choices=("adopt", "stored", "stored-id", "locate", "prepare", "all", "record-audited"))
     _ = parser.add_argument("target", nargs="?", default=".")
     _ = parser.add_argument("--session-dir", type=Path)
     _ = parser.add_argument("--profile")
@@ -853,6 +1134,8 @@ def main() -> int:
     _ = parser.add_argument("--dry-run", action="store_true")
     _ = parser.add_argument("--include", action="append")
     _ = parser.add_argument("--verify-only", action="store_true")
+    _ = parser.add_argument("--audited-digests", type=Path,
+                            help="for record-audited: map transcript paths relative to the root's directory to SHA-256 digests")
     args = parser.parse_intermixed_args(namespace=Arguments())
     try:
         if (ready_fd := os.environ.pop("OMP_SESSION_SCOPE_READY_FD", None)) is not None:
@@ -895,7 +1178,7 @@ def main() -> int:
             named = resolve_imports(dsn, dsn_file, root, dirs, Path(args.target).resolve(), args.include or [])
             if args.mode == "prepare" and not (args.dry_run or args.verify_only or in_box()):
                 refuse_live_named_resume(args.include or [], named, census)
-            check_named_trees(dsn, named)
+            check_named_trees(dsn, named, backfill=not args.dry_run)
             if args.verify_only:
                 return 0
             local_roots = collect_roots(dirs)
@@ -921,6 +1204,12 @@ def main() -> int:
                 return 1
             if path.is_file():
                 require_matching_tree(dsn, path, path, rows)
+            return 0
+        if args.mode == "record-audited":
+            if args.audited_digests is None or args.dry_run or args.verify_only:
+                raise Refusal("record-audited requires --audited-digests and writes an adoption record")
+            root = Path(os.path.abspath(args.target))
+            record_audited(dsn, root, args.audited_digests)
             return 0
         path = find_local(args.target, args.session_dir, args.profile)
         if path:
