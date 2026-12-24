@@ -396,7 +396,20 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # Roll back to 18.18.6-sami.20261221-171620 after setting
 # session.captureProviderRequests: false in omp/config.yml.
 # Roll back Slack MCP startup retries to 18.18.6-sami.20261221-184018.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261222-071131"
+# v18.18.6-sami.20261224-004522 (commit 5e218a3a, sami-build run 51475130736 on release-candidate,
+# published by run 51488683785) adds one fork member on 20261222-071131: dispatch://INFRA-3570
+# (INFRA-3570/spawn-skips-roster-scan-sami, 1ed2fdbb): the first subagent after a restart no longer
+# waits for a scan of every earlier transcript in its root's session tree before its session exists
+# (on 20261222-071131, a root with 4,341 earlier transcripts in SQL storage logged createSessionMs
+# 1,120,515 ms for that subagent). Its prompt counts only the parked peers already known.
+# Linux x64 SHA-256: fd8fb0e09e20094d250adfbaf38b4c4027bf5994eb3997c6c43d4cb7056080c0 (equal to
+# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0, and a
+# truncated copy was refused. It does not change packages/mnemopi, so the "npm:@oh-my-pi/pi-mnemopi"
+# pin below stays.
+# Installed bin/omp SHA-256 27aada22e2a16ec73ecfc926b8bb923ce752420ac76056062b42501d99914405 equals the
+# archive's; `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok.
+# Roll back the subagent startup change to 18.18.6-sami.20261222-071131.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261224-004522"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
