@@ -401,7 +401,11 @@ until it exits, so a run killed during an `rm` leaves the lock held while that `
 (`test_every_rm_a_run_starts_keeps_the_runs_lock`). The `rm` of the git record of a worktree the run
 removed does not get the lock. It runs as the repository's owner, from a `PATH` that user controls,
 and a program holding the run's open lock file could release the run's flock (`LOCK_UN`) while the
-run still held it (`test_a_command_run_as_a_repositorys_owner_gets_no_fd_of_the_runs_lock`). A dry
+run still held it (`test_a_command_run_as_a_repositorys_owner_gets_no_fd_of_the_runs_lock`). As
+root, every command a run starts (`rm`, the Bazel workers and their `ionice`, `docker`, `runuser`)
+finds its program in `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, the `PATH` the
+unit sets, never on a `PATH` the run inherited: a run by hand can inherit one with a directory a user
+writes (`test_a_run_as_root_finds_its_commands_in_the_system_directories_alone`). A dry
 run removes nothing and takes no lock. Before each directory it removes, and every 500 entries `stale-tmp` walks, a run reads `full
 avg10` from `/proc/pressure/memory`; while it is over 10, or cannot be read as a finite share from 0
 to 100, the run sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step

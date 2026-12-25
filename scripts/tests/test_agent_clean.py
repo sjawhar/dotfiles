@@ -151,7 +151,9 @@ class AgentClean(BoundedTestCase):
         _ = docker.write_text(DOCKER_STUB, encoding="utf-8")
         docker.chmod(0o755)
         self.log = self.root / "docker.log"
-        self.env = {"PATH": f"{stubs}:{os.environ['PATH']}", "HOME": str(self.home), "USER": ME,
+        # As root, the script finds its commands on AGENT_CLEAN_PATH (command_env): the stubs first, as on PATH.
+        self.env = {"PATH": f"{stubs}:{os.environ['PATH']}", "AGENT_CLEAN_PATH": f"{stubs}:{os.environ['PATH']}",
+                    "HOME": str(self.home), "USER": ME,
                     "STUB_LOG": str(self.log), "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C",
                     **{name: "" for name in ROOT_SETTINGS}, "AGENT_CLEAN_DISKS": "",
                     # The run's lock in the test's tree, and a calm pressure file: no test waits on this box's memory.
@@ -2230,7 +2232,9 @@ class DockerVolumes(unittest.TestCase):
         self.log = self.root / "docker.log"
         _ = (self.root / "pressure").write_text(CALM, encoding="utf-8")
         self.now = time.time() + 30 * DAY
-        env = mock.patch.dict(os.environ, {"PATH": f"{stubs}:{os.environ['PATH']}", "STUB_LOG": str(self.log),
+        # ROOT is set: the script's commands are found on AGENT_CLEAN_PATH, here the stubs first (command_env).
+        path = f"{stubs}:{os.environ['PATH']}"
+        env = mock.patch.dict(os.environ, {"PATH": path, "AGENT_CLEAN_PATH": path, "STUB_LOG": str(self.log),
                                            "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "pressure"),
                                            "AGENT_CLEAN_VOLUME_NOW": str(self.now)})
         _ = env.start()
@@ -2583,7 +2587,8 @@ class DockerVolumes(unittest.TestCase):
         for pid, step in enumerate(steps, 100):
             step.fail(f"could not read process map for {pid}")
         volume_step = self.m.Step("docker-volumes", False)
-        with mock.patch.dict(os.environ, {"PATH": str(self.root / "missing")}), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.dict(os.environ, {"PATH": str(self.root / "missing"), "AGENT_CLEAN_PATH": str(self.root / "missing")}), \
+                contextlib.redirect_stdout(io.StringIO()):
             self.m.step_docker_volumes(volume_step)
         with mock.patch.object(self.m, "alerted", return_value="") as post, \
                 mock.patch.object(socket, "gethostname", return_value="test-devbox"), contextlib.redirect_stdout(io.StringIO()):
@@ -8878,7 +8883,29 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                                                 'case "$*" in */.git/worktrees/*) kind=record ;; *) kind=staged ;; esac',
                                                 'echo "$held $kind" >>"$TEST_SEEN"', 'exec /bin/rm "$@"', "")), encoding="utf-8")
         (stub / "rm").chmod(0o755)
-        return seen, {"PATH": f"{stub}:{os.environ['PATH']}", "TEST_LOCK": lock, "TEST_SEEN": str(seen)}
+        path = f"{stub}:{os.environ['PATH']}"
+        return seen, {"PATH": path, "AGENT_CLEAN_PATH": path, "TEST_LOCK": lock, "TEST_SEEN": str(seen)}
+
+    def test_a_run_as_root_finds_its_commands_in_the_system_directories_alone(self) -> None:
+        # Review of cef2d5cd: rm, which gets the run's lock, and every other command a run starts were found on
+        # the PATH the run inherited, in the Bazel workers too (their ionice). A root run by hand can inherit a
+        # PATH with a directory another user writes. A run as root finds its programs in SYSTEM_PATH alone.
+        fakes, ran = self.root / "user-bin", self.root / "ran"
+        fakes.mkdir()
+        for name in ("rm", "ionice"):
+            _ = (fakes / name).write_text(f'#!/bin/sh\necho {name} >>"{ran}"\n', encoding="utf-8")
+            (fakes / name).chmod(0o755)
+        bazel = self.root / "bazel"
+        base = bazel / "output"
+        (base / "execroot").mkdir(parents=True)
+        _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(self.root / "missing"))
+        sessions, (folder,) = self.session_folders("x")
+        env = {"PATH": f"{fakes}:{os.environ['PATH']}", "AGENT_CLEAN_PATH": "",
+               "AGENT_CLEAN_BAZEL_ROOTS": str(bazel), "AGENT_CLEAN_SESSION_ROOTS": str(sessions)}
+        code, said = self.run_main(["bazel-orphans", "session-tmp", "--apply", "--bazel-workers=2"], mock.patch.dict(os.environ, env))
+        self.assertFalse(ran.exists(), f"{ran.read_text(encoding='utf-8') if ran.exists() else ''}\n{said}")
+        self.assertFalse(base.exists() or folder.exists(), said)
+        self.assertEqual(code, 0, said)
 
     def test_every_rm_a_run_starts_keeps_the_runs_lock(self) -> None:
         # RecProof of d6f88d3b: the rm that bazel-orphans, and every other step, runs itself had no fd of the
@@ -9022,35 +9049,54 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         end = re.escape(f"{str(folder)[-20:]}, pid {later.pid}, still runs: Permission denied)")
         self.assertRegex(summary, f"{start}[^,]*…[^,]*{end}")
 
+    EIGHT_STEPS = ("go-caches", "bazel", "buck2", "worktrees", "session-tmp", "scratch-mktemp", "stale-tmp", "docker")
+    TEN_STEPS = (*EIGHT_STEPS, "docker-volumes", "bazel-orphans")
+
+    def failing_steps(self, names: tuple[str, ...], times: int) -> dict[str, Callable[[Any], None]]:
+        """Steps NAMES, each failing TIMES times with a cause of its own."""
+        def failing(name: str) -> Callable[[Any], None]:
+            def step(s: Any) -> None:
+                for _ in range(times - 1):
+                    s.fail(f"{name} could not read what it needed to decide its folders")
+                raise OSError(f"{name} could not read what it needed to decide its folders")
+            return step
+        return {name: failing(name) for name in names}
+
+    def crowded(self, host: str, disks: str) -> tuple[Any, Any]:
+        """The patches for a notice crowded by HOST, a host name, and DISKS, the disks under their floor."""
+        return (mock.patch.object(self.m.socket, "gethostname", return_value=host),
+                mock.patch.dict(os.environ, {"AGENT_CLEAN_DISKS": disks, "AGENT_CLEAN_FREE_GIB": "1000000000"}))
+
     def test_a_notice_cut_short_for_many_failed_steps_keeps_the_pid_and_error_of_a_failed_recovery(self) -> None:
         # Review of 722da0b8: with many failed steps the notice shortens its framing, and the recovery fact
         # lost its cause. Review of 9b48be9a: with ten failed steps and a long host name, half the room left
         # still cut its error ("Permiss…"). The fact takes what its pid and error need; the path gives way.
         sessions = self.root / "session-tmp"
         later, unreadable = self.unreadable_owner(sessions / ("p" * (159 - len(str(sessions)) - 1)))
-
-        def failing(name: str, times: int) -> Callable[[Any], None]:
-            def step(s: Any) -> None:
-                for _ in range(times - 1):
-                    s.fail(f"{name} could not read what it needed to decide its folders")
-                raise OSError(f"{name} could not read what it needed to decide its folders")
-            return step
-
-        eight = ("go-caches", "bazel", "buck2", "worktrees", "session-tmp", "scratch-mktemp", "stale-tmp", "docker")
         # The reviewer's case: every step failing, each 1,000 times or more, a 63-character host name and two
         # disks under their floor, which all take room from the notice.
-        for names, times, host, disks in ((eight, 1, HOST, ""), ((*eight, "docker-volumes", "bazel-orphans"), 1234, "h" * 63,
-                                                                 f"{self.root} /")):
+        for names, times, host, disks in ((self.EIGHT_STEPS, 1, HOST, ""), (self.TEN_STEPS, 1234, "h" * 63, f"{self.root} /")):
             with self.subTest(steps=len(names), host=len(host)):
-                summary = self.notice_of({name: failing(name, times) for name in names}, unreadable,
-                                         mock.patch.object(self.m.socket, "gethostname", return_value=host),
-                                         mock.patch.dict(os.environ, {"AGENT_CLEAN_DISKS": disks, "AGENT_CLEAN_FREE_GIB": "1000000000"}))
+                summary = self.notice_of(self.failing_steps(names, times), unreadable, *self.crowded(host, disks))
                 self.assertTrue(summary.startswith(f"FAILED on {host}: "), summary)  # the short framing
                 self.assertIn(f", pid {later.pid}, still runs: Permission denied)", summary)
                 for name in names:
                     self.assertIn(f"{name} (", summary)
                 if disks:
                     self.assertIn("2 disks under 1000000000 GiB", summary)
+
+    def test_a_crowded_notice_cuts_the_end_of_a_long_recovery_cause_with_no_path_to_shorten(self) -> None:
+        # Review of cef2d5cd: a recovery cause with no path to shorten took all it needed, every failed step's
+        # cause became "…", and the notice passed 600 characters, so its end (the journal) was cut off. The
+        # recovery fact takes no more than leaves each step some of its cause; its own end gives way.
+        refused = PermissionError(errno.EACCES, "Permission denied", "/" + "q" * 200)
+        summary = self.notice_of(self.failing_steps(self.TEN_STEPS, 1234), mock.patch.object(self.m, "stagings", side_effect=refused),
+                                 *self.crowded("h" * 63, f"{self.root} /"))
+        self.assertTrue(summary.endswith(" `journalctl -u agent-clean`."), summary)
+        self.assertIn("moving back what earlier runs left staged failed (cannot find it: [Errno 13] Permission denied: '/qq", summary)
+        self.assertIn("…)", summary)
+        for name in self.TEN_STEPS:
+            self.assertIn(f"{name} ({name[:7]}", summary)  # each step keeps the start of its cause (it begins with its name)
 
     def test_a_cut_path_keeps_both_its_ends_while_two_characters_fit(self) -> None:
         # Review of 9b48be9a: with two of the path's characters left beside its "…", fit_cause kept the end
@@ -9568,11 +9614,12 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         _ = marker.write_bytes(os.fsencode(self.root / "gone"))
         popen = subprocess.Popen
 
-        def launch(args: list[str], *, stdin: int, stdout: int, stderr: int) -> subprocess.Popen[bytes]:
+        def launch(args: list[str], *, stdin: int, stdout: int, stderr: int,
+                   env: dict[str, str] | None = None) -> subprocess.Popen[bytes]:
             if args[-1] == str(marker):
                 # Answer "gone" only after the cleaner should already have refused the lookup.
                 args = [sys.executable, "-c", "import time; time.sleep(4)"]
-            return popen(args, stdin=stdin, stdout=stdout, stderr=stderr)
+            return popen(args, stdin=stdin, stdout=stdout, stderr=stderr, env=env)
 
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}), \
@@ -10923,8 +10970,10 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         ROOT/gcloud (gcloud_stub), as this user: a removing run has ROOT set, which would run the helper
         through runuser, as only root can (AlertCommand pins that command)."""
         stack = contextlib.ExitStack()
-        _ = stack.enter_context(mock.patch.dict(os.environ, {"AGENT_CLEAN_ALERT": str(FLEET_ALERT),
-                                                             **gcloud_env(self.root / "gcloud")}))
+        stand_in = gcloud_env(self.root / "gcloud")
+        # A removing run has ROOT set, and runs the helper on AGENT_CLEAN_PATH (command_env): the stand-in's.
+        _ = stack.enter_context(mock.patch.dict(os.environ, {"AGENT_CLEAN_ALERT": str(FLEET_ALERT), **stand_in,
+                                                             "AGENT_CLEAN_PATH": stand_in["PATH"]}))
         real = self.m.alert_command
 
         def as_this_user(args: list[str]) -> list[str] | str:

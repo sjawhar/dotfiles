@@ -288,7 +288,10 @@ entries. Each rm the run starts as root, of a staged tree, and each Bazel remova
 run's lock until it exits, so a run killed during an rm leaves its lock held while that rm runs on.
 The rm of the git record of a worktree it removed does not: it runs as the repository's owner, from a
 PATH that user controls, and a program holding the run's open lock file could release the run's flock
-(LOCK_UN) while the run still held it. A dry run takes no lock.
+(LOCK_UN) while the run still held it. As root, every command a run starts (rm, the Bazel workers and
+their ionice, docker, runuser) finds its program in /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
+/sbin:/bin, the PATH agent-clean.service sets, never on the PATH the run inherited, which a run by hand
+can take from a user, with a directory that user writes. A dry run takes no lock.
 Walking and removing trees fills the slab with dentries and inodes, so before each directory it
 removes, and every AGENT_CLEAN_PRESSURE_EVERY entries (500) stale-tmp walks, a run reads `full
 avg10` from AGENT_CLEAN_PRESSURE_FILE (/proc/pressure/memory). While it is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing,
@@ -354,7 +357,8 @@ the user it runs as could not post: it counts each in that
 user's refusal log (~/.local/state/fleet-alert/refusals.log). The helper never prints a token. No
 notice fails the run or keeps its log line from being written.
 
-Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PROC (a /proc), and the
+Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PATH (the PATH of every command a
+run as root starts, in place of the system one), AGENT_CLEAN_PROC (a /proc), and the
 whitespace-separated, glob-expanded roots AGENT_CLEAN_GO_ROOTS, AGENT_CLEAN_BAZEL_ROOTS,
 AGENT_CLEAN_BUCK_ROOTS, AGENT_CLEAN_WORKTREE_ROOTS, AGENT_CLEAN_SESSION_ROOTS,
 AGENT_CLEAN_SCRATCH_ROOTS, AGENT_CLEAN_STALE_ROOTS; AGENT_CLEAN_PROC_LINKS=1 (a scratch /proc whose
@@ -435,6 +439,8 @@ NOT_POSTED = "COULD NOT POST: "
 MESSAGE_LIMIT = 600
 # The most of a notice the cause of a failed recovery takes (notice), so the steps' own causes keep room.
 LEFTOVERS_CAUSE = 240
+# What each failed step's cause keeps of a short notice, whatever a failed recovery's cause needs.
+STEP_CAUSE_FLOOR = 8
 
 
 def setting(name: str, default: int) -> int:
@@ -869,14 +875,31 @@ def outside(path: str, root: str) -> str | None:
     return None
 
 
+# Where a run as root finds the programs of every command it starts (rm, which gets the run's lock,
+# docker, runuser, ionice in a Bazel worker): the directories agent-clean.service sets, never a PATH the
+# run inherited, which a hand run (a root shell, sudo -E) can take from a user, with a directory that
+# user writes. AGENT_CLEAN_PATH, when set, in their place, for a test.
+SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def command_env() -> dict[str, str] | None:
+    """The environment of a command this run starts: as root, this process's, with PATH SYSTEM_PATH
+    (AGENT_CLEAN_PATH, when set); otherwise None, this process's own. A child of this script, given it,
+    passes it on to what it starts."""
+    if not ROOT:
+        return None
+    return {**os.environ, "PATH": os.environ.get("AGENT_CLEAN_PATH") or SYSTEM_PATH}
+
+
 def run(args: list[str], cwd: str | None = None, timeout: float = 600,
         stdin: str | None = None, pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess[str] | str:
-    """ARGS' result, with STDIN as its input, or why it could not start or timed out."""
+    """ARGS' result, with STDIN as its input, or why it could not start or timed out. Its program is
+    found on command_env's PATH."""
     try:
         # SIGTERM unblocked (take_sigterm): a command stops with the run when systemd stops it.
         return subprocess.run(args, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout,
                               check=False, stdin=None if stdin is not None else subprocess.DEVNULL,
-                              pass_fds=pass_fds,
+                              pass_fds=pass_fds, env=command_env(),
                               preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}))
     except subprocess.TimeoutExpired:
         return f"timed out after {timeout:g} s"
@@ -1661,7 +1684,7 @@ def netns_table(fd: int, seconds: float = 60.0) -> bytes:
     OSError when the child cannot run, runs past SECONDS, or says why it could not read the table."""
     try:
         r = subprocess.run([sys.executable, "-I", "-c", NETNS_READ, str(fd)], pass_fds=(fd,), capture_output=True,
-                           timeout=seconds, check=False, stdin=subprocess.DEVNULL,
+                           timeout=seconds, check=False, stdin=subprocess.DEVNULL, env=command_env(),
                            preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}))
     except subprocess.TimeoutExpired as e:
         raise OSError(errno.ETIMEDOUT, f"the child that reads it ran past {seconds:.0f} s") from e
@@ -3585,7 +3608,7 @@ def read_in_child(scan: Scan) -> None:
         mode = ("staging-recovery" if scan.recovery_stagings else "bazel" if scan.bazel else scan.cleanup_root)
         child = subprocess.Popen([*READER, repr(scan.ends), *([mode] if mode else []), *scan.recovery_stagings],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 start_new_session=True)
+                                 start_new_session=True, env=command_env())
     except OSError as e:
         _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         scan.problems.append(f"the read of /proc could not start: {e}")
@@ -4966,7 +4989,7 @@ class BazelRemovals:
                         [sys.executable, "-I", "-c", BAZEL_WORKER_START, os.path.abspath(__file__),
                          repr(BUDGET.ends), repr(expires), staged, item.path, "1" if item.writable else "0",
                          str(self.lock_fd), str(writer), "1" if step.name == "bazel-orphans" else "0"],
-                        stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(self.lock_fd, writer))
+                        stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(self.lock_fd, writer), env=command_env())
                 except BaseException:
                     os.close(reader)
                     raise
@@ -5817,7 +5840,7 @@ def bazel_workspace_hold(base: str) -> Keep | None:
     marker = os.path.join(base, "DO_NOT_BUILD_HERE")
     try:
         child = subprocess.Popen([sys.executable, "-I", "-c", BAZEL_WORKSPACE_PROBE, marker],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=command_env())
     except OSError as e:
         return ("unknown", f"cannot start the workspace check: {e}")
     try:
@@ -6855,8 +6878,10 @@ def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, st
                 room = MESSAGE_LIMIT - len(head) - names_size - len(totals) - len(where) - sum(map(len, counts))
                 room -= sum(len(fact) + 2 for fact in disk)
                 # A failed recovery keeps its cause: what its pid and error need, the path shortened
-                # (fit_cause), or half of what is left when that is more; the steps' causes have the rest.
-                facts = recovered(min(LEFTOVERS_CAUSE, max(need, room // 2 - len(staged) - 5)))
+                # (fit_cause), or half of what is left when that is more; never so much that a step's
+                # cause keeps under STEP_CAUSE_FLOOR characters: then the cause's end gives way too.
+                most = room - len(staged) - 5 - len(labels) * STEP_CAUSE_FLOOR
+                facts = recovered(min(LEFTOVERS_CAUSE, max(need, room // 2 - len(staged) - 5), most))
                 room -= sum(len(fact) + 2 for fact in facts)
                 facts += disk
             limit = max(1, room // len(labels))
