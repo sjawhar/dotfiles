@@ -10,21 +10,22 @@ A path may not leave this machine when:
     for both);
   - it holds a marked directory anywhere below it: the tree may not leave AS A WHOLE;
   - it, a directory above it, or a path below it matches a line of a patterns file:
-    ~/.config/no-offbox/patterns, and, run as root (sudo, a system unit), that file in every
-    /home user's home too.
+    ~/.config/no-offbox/patterns and ~/.config/local-only/patterns (theorem-session's guard
+    reads the second), and, run as root (sudo, a system unit), those files in every /home
+    user's home too.
     One pattern per line; `#` starts a comment line. A line with `*`, `?` or `[` is a shell
     glob matched against the whole absolute path (`*` matches `/` too); any other line is a
     substring. Both match without regard to case.
   - a directory below it cannot be read (EACCES, or any error but the gone ones below), so no
     one can tell that it holds no marker.
 
-A marker inside a subtree listed in an allow file does not refuse: ~/.config/no-offbox/allow
-(and, run as root, that file in every /home user's home), one absolute directory per line, `#`
-starts a comment line. It is for marker files that are test fixtures, not data (the 47
-zero-byte fixtures under review-evidence/sendgate-review12-717ae825/replays). It lifts only the
-markers in or below the listed directory: a marker above it, and every pattern, still refuse.
-A line that ends in `/.local-only` or `/.no-offbox` names one marker file and lifts that marker
-only.
+A marker inside a subtree listed in an allow file does not refuse: ~/.config/no-offbox/allow and
+~/.config/local-only/allow (and, run as root, those files in every /home user's home), one
+absolute directory per line, `#` starts a comment line. It is for marker files that are test
+fixtures, not data (the 47 zero-byte fixtures under
+review-evidence/sendgate-review12-717ae825/replays). It lifts only the markers in or below the
+listed directory: a marker above it, and every pattern, still refuse. A line that ends in
+`/.local-only` or `/.no-offbox` names one marker file and lifts that marker only.
 
 A path gone when read holds no marker, so it is skipped and counted, not refused as unreadable:
 a directory removed while the walk runs (another session's `git worktree remove` in a shared
@@ -73,9 +74,10 @@ def config_files(name):
         homes += [u.pw_dir for u in pwd.getpwall() if u.pw_uid >= 1000 and u.pw_dir.startswith("/home/")]
     seen = []
     for home in homes:
-        f = os.path.join(home, ".config", "no-offbox", name)
-        if f not in seen:
-            seen.append(f)
+        for config_dir in ("no-offbox", "local-only"):
+            f = os.path.join(home, ".config", config_dir, name)
+            if f not in seen:
+                seen.append(f)
     return seen
 
 

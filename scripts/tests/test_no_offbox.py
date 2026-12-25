@@ -4,9 +4,10 @@
 LANE-C's embargoed BET-357 evidence may not leave sami-rocqperf (session
 01a170c2-69ef-7141-8dc8-1e824a25ad38); on 2026-11-02 the sami-devbox bulk copy shipped part of
 /mnt/durable/sami off the box because no mover could read that rule. A tree may not leave when
-it, a directory above it or a directory below it holds `.no-offbox`, or when a path matches a
-line of ~/.config/no-offbox/patterns. LANE-C's frozen sets are read-only with a complete
-manifest, so no marker can go inside them: they live under a marked parent.
+it, a directory above it or a directory below it holds `.no-offbox` or `.local-only`, or when a
+path matches a line of ~/.config/no-offbox/patterns or ~/.config/local-only/patterns. LANE-C's
+frozen sets are read-only with a complete manifest, so no marker can go inside them: they live
+under a marked parent.
 """
 
 import os
@@ -290,6 +291,32 @@ class NoOffbox(unittest.TestCase):
         r = self.run_check(str(runs))
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"REFUSED {runs}: marker {old}", r.stdout)
+
+    def test_the_rules_in_the_local_only_config_directory_apply_too(self) -> None:
+        """theorem-session's guard reads its rules from ~/.config/local-only and moves the old
+        ones there; this guard reads both directories, so a rule in either refuses and an allow
+        line in either lifts its marker."""
+        local_only = self.home / ".config/local-only"
+        local_only.mkdir(parents=True)
+        _ = (local_only / "patterns").write_text("bet357\n", encoding="utf-8")
+        t = self.tree("lanes/BET357-reruns/x")
+        r = self.run_check(str(t))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"pattern 'bet357' (from {local_only}/patterns) matches {self.data}/lanes/BET357-reruns", r.stdout)
+        self.patterns("embargo")
+        r = self.run_check(str(self.tree("embargoed")), str(t))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"(from {self.home}/.config/no-offbox/patterns)", r.stdout)
+        self.assertIn(f"(from {local_only}/patterns)", r.stdout)
+        fixtures = self.tree("review/replays")
+        m = self.mark(fixtures)
+        _ = (local_only / "allow").write_text(f"{m}\n", encoding="utf-8")
+        self.assertEqual(self.run_check(str(fixtures)).returncode, 0)
+        (local_only / "patterns").chmod(0)
+        if os.geteuid() != 0:
+            r = self.run_check(str(self.tree("fine")))
+            self.assertEqual(r.returncode, 2)
+            self.assertIn(f"cannot read the patterns file {local_only}/patterns", r.stderr)
 
     def test_a_tar_list_is_checked_entry_by_entry_without_a_walk(self) -> None:
         """The bulk copy's form: tar --no-recursion lists of paths relative to the root."""
