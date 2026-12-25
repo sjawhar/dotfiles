@@ -191,6 +191,8 @@ class OldGitUnguardedPush(OldGitPushOff):
     the hook guards. Its refusal keeps that scope; the off line must not, or a push the check never
     looked at would be reported as one it skipped (sol-6-2 review of #920)."""
 
+    remote: Path  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+
     @override
     def setUp(self) -> None:
         super().setUp()
@@ -208,6 +210,33 @@ class OldGitUnguardedPush(OldGitPushOff):
                 pushed = self.run_command("git", "push", "origin", "main", **setting)
                 self.assertEqual(pushed.returncode, 0, pushed.stderr)
                 self.assertEqual(notes(pushed.stderr), [], pushed.stderr)
+                self.assertEqual(self.remote_tip(), self.tip)
+
+
+class OldGitHookStillRuns(OldGitPushOff):
+    """shims/git passes on the line the hook gave it for a push the older-git path no longer
+    refuses. A git that does run the configured hook after that, as the wrapper an image bakes
+    does, must not say it again: the shim marks the environment for what it execs (sol-6-2
+    container review of #920)."""
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        # The same simulated 2.53.0, except that it leaves the hook registration alone, so the
+        # configured hook runs after the shim has spoken.
+        _ = write_executable(
+            self.root / "old-git" / "git",
+            '#!/bin/sh\n'
+            + 'if [ "$1" = --version ]; then echo "git version 2.53.0"; exit 0; fi\n'
+            + f'exec {shlex.quote(str(real_binary("git")))} "$@"\n')
+
+    def test_the_line_is_said_once_for_the_push(self) -> None:
+        for setting in SETTINGS:
+            with self.subTest(setting=setting or "the committed default"):
+                _ = self.ok("git", f"--git-dir={self.remote}", "update-ref", "-d", "refs/heads/main")
+                pushed = self.run_command("git", "push", "origin", "main", **setting)
+                self.assertEqual(pushed.returncode, 0, pushed.stderr)
+                self.assertEqual(notes(pushed.stderr), [NOTE], pushed.stderr)
                 self.assertEqual(self.remote_tip(), self.tip)
 
 
@@ -232,15 +261,16 @@ class ImageWrapperOff(BoundedTestCase):
         # The image installs the hook and the switch beside it (agentbox/Dockerfile).
         _ = write_executable(self.hooks / "private-names",
                              (ROOT / "scripts" / "private-names-pre-push").read_text(encoding="utf-8"))
-        (self.hooks / "leak-check.sh").write_text((ROOT / "scripts" / "leak-check.sh").read_text(encoding="utf-8"),
-                                                  encoding="utf-8")
+        _ = (self.hooks / "leak-check.sh").write_text(
+            (ROOT / "scripts" / "leak-check.sh").read_text(encoding="utf-8"), encoding="utf-8")
         _ = write_executable(self.hooks / "pre-push.base",
                              '#!/bin/sh\ncat > "$INHERITED_INPUT"\n')
 
-    def run_hook(self, **env: str) -> subprocess.CompletedProcess[str]:
+    def run_hook(self, url: str = "https://github.com/cybermonklabs/legion.git", **env: str
+                 ) -> subprocess.CompletedProcess[str]:
         updates = f"refs/heads/main {'0' * 40} refs/heads/main {'0' * 40}\n"
         return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
-            [str(self.hooks / "pre-push"), "origin", "https://github.com/cybermonklabs/legion.git"],
+            [str(self.hooks / "pre-push"), "origin", url],
             cwd=self.root, text=True, input=updates,
             env={"PATH": os.defpath, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg),
                  "INHERITED_INPUT": str(self.inherited), **env})
@@ -250,6 +280,20 @@ class ImageWrapperOff(BoundedTestCase):
             with self.subTest(setting=setting or "the committed default"):
                 self.inherited.unlink(missing_ok=True)
                 ran = self.run_hook(TMPDIR=str(self.root / "no-such-directory"), **setting)
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                self.assertEqual(notes(ran.stderr), [NOTE], ran.stderr)
+                self.assertEqual(self.inherited.read_text(encoding="utf-8").split()[0], "refs/heads/main")
+
+    def test_a_push_the_hook_does_not_guard_is_not_silent(self) -> None:
+        # In a box the inherited hook ran the shared check for every destination, and the image
+        # clears its input (agentbox/Dockerfile). A destination this repository's hook never
+        # guarded must still say the check is off, rather than pass with no word at all (sol-6-2
+        # container review of #920).
+        for setting in SETTINGS:
+            with self.subTest(setting=setting or "the committed default"):
+                self.inherited.unlink(missing_ok=True)
+                ran = self.run_hook(url="https://github.com/theorem-labs/agent-infra.git",
+                                    TMPDIR=str(self.tmpdir), **setting)
                 self.assertEqual(ran.returncode, 0, ran.stderr)
                 self.assertEqual(notes(ran.stderr), [NOTE], ran.stderr)
                 self.assertEqual(self.inherited.read_text(encoding="utf-8").split()[0], "refs/heads/main")
