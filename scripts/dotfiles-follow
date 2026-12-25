@@ -64,7 +64,12 @@ What one run does:
      second fetch. A manifest-only engineering or dev-infra release is an exception to the lock
      threshold: the step installs or updates and enables agent-infra first, then upgrades the
      installed team plugin in place to that release. If agent-infra is not ready, the step
-     leaves the team's installed copies alone. dotfiles-sync and installers/omp.sh run this
+     leaves the team's installed copies alone. Oh My Pi reads agent-infra as a local catalog, a
+     clone of theorem-labs/agent-infra at ~/.local/share/agent-infra-catalog that checks out only
+     .claude-plugin and plugins/agent-infra: the step clones it, or fetches main there and checks it
+     out, before `plugin marketplace update agent-infra`. A registration of the repository itself
+     (a 464 MB clone) moves to that clone: `plugin marketplace remove`, which keeps the installed
+     plugin, then `plugin marketplace add <clone>`. dotfiles-sync and installers/omp.sh run this
      same step through --team-catalog.
      Every other lock entry with one installed marketplace record gets, below its entry, a refresh
      of its catalog (`plugin marketplace update`) and `plugin upgrade`; a plugin of the team
@@ -410,9 +415,18 @@ RETIRED_TEAM_PLUGINS = ("engineering", "dev-infra")
 REPLACEMENT_SOURCE = "theorem-labs/agent-infra"
 REPLACEMENT_NAME = "agent-infra"
 REPLACEMENT_ID = f"{REPLACEMENT_NAME}@{REPLACEMENT_NAME}"
+# Oh My Pi has no sparse clone, and its clone of the whole of REPLACEMENT_SOURCE is 464 MB, so it
+# reads the replacement as a local catalog: a kept clone that checks out REPLACEMENT_PATHS alone
+# and fetches each blob when it needs it (replacement_clone). Oh My Pi never fetches a local
+# catalog, so the step moves the clone to REPLACEMENT_REF before `marketplace update`. The commands
+# are the ones the README of TEAM_CATALOG_SOURCE gives a person, under "Install and enable Agent
+# Infra" and "Updating".
+REPLACEMENT_REMOTE = f"https://github.com/{REPLACEMENT_SOURCE}.git"
+REPLACEMENT_REF = "main"
+REPLACEMENT_PATHS = (".claude-plugin", "plugins/agent-infra")
 # The limit on one fetch of the team catalog (`marketplace update` or `marketplace add`, each a
 # clone or fetch of its repository), as theorem-labs/agent-infra's verification-skills-setup.sh
-# gives its own.
+# gives its own, and on each Git command of the replacement's clone.
 TEAM_CATALOG_FETCH_TIMEOUT = 120.0
 # The GitHub spellings a registration's source can have before owner/repository.
 GITHUB_SOURCE_PREFIXES = ("https://github.com/", "git@github.com:", "ssh://git@github.com/")
@@ -682,6 +696,20 @@ def omp_marketplace_registry() -> Path:
     return (Path(root) if root else Path.home() / os.environ.get("PI_CONFIG_DIR", ".omp")) / "marketplaces.json"
 
 
+def replacement_clone() -> Path:
+    """The kept clone of REPLACEMENT_SOURCE that Oh My Pi reads as the replacement's catalog:
+    agent-infra-catalog in $XDG_DATA_HOME, or in ~/.local/share when that is unset or not absolute,
+    the directory the README of TEAM_CATALOG_SOURCE names."""
+    data = os.environ.get("XDG_DATA_HOME", "")
+    return (Path(data) if os.path.isabs(data) else Path.home() / ".local/share") / "agent-infra-catalog"
+
+
+def is_replacement_clone(source: str) -> bool:
+    """True when SOURCE, a registration's source, is the path of replacement_clone(): Oh My Pi
+    registers a local catalog under its resolved absolute path."""
+    return os.path.isabs(source) and Path(source).resolve() == replacement_clone().resolve()
+
+
 def marketplace_skip_file() -> Path:
     return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "omp/skip-marketplaces"
 
@@ -889,7 +917,7 @@ def team_catalog_step(
 
     def save_team_cache(
         names: list[str], registered: list[str],
-    ) -> tuple[Callable[[str], None], Callable[[], None], set[str]]:
+    ) -> tuple[Callable[..., None], Callable[[], None], set[str]]:
         """Keep the native downloads and registration until the caller certifies success."""
         cache = installed_path.parent / "cache"
         cache.mkdir(exist_ok=True)
@@ -902,7 +930,10 @@ def team_catalog_step(
         candidates: set[str] = set()
         previous_inodes: dict[str, int] | None = None
 
-        def save(name: str) -> None:
+        def save(name: str, move: bool = False) -> None:
+            """Keep NAME's download in the backup: a copy, or with MOVE the download itself, for a
+            download the step removes anyway (a copy of agent-infra's 464 MB clone outlasts the step's
+            time budget on a loaded machine)."""
             candidates.discard(name)
             if name in saved_names:
                 return
@@ -911,7 +942,9 @@ def team_catalog_step(
             path = root / name
             if path.is_symlink():
                 raise ValueError(f"unexpected symlink at {path}")
-            if path.exists():
+            if path.exists() and move:
+                _ = path.rename(copies / name)
+            elif path.exists():
                 shutil.copytree(path, copies / name, symlinks=True)
             saved_names.add(name)
 
@@ -1058,32 +1091,98 @@ def team_catalog_step(
         if code:
             raise TeamCatalogStopped(f"`omp {' '.join(args)}` exited {code}:\n{tail(out + err)}")
 
-    def enable_replacement(listed: list[tuple[str, str]], save_cache: Callable[[str], None] | None) -> None:
-        registrations = [github_source(source) for name, source in listed if name == REPLACEMENT_NAME]
-        if registrations and registrations != [REPLACEMENT_SOURCE]:
+    def git_in(args: list[str], cwd: Path, check: bool = True) -> str:
+        """The output of `git ARGS` in CWD, under the step's deadline. A failure stops the step, or
+        with CHECK false gives "" (`git config` of a key that is not set exits 1)."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TeamCatalogStopped(
+                f"the marketplace step's time budget was spent before `git {' '.join(args)}`;"
+                " it starts no more commands, and the next run tries again."
+            )
+        limit = min(TEAM_CATALOG_FETCH_TIMEOUT, remaining)
+        if timeout is not None:
+            limit = min(timeout, limit)
+        code, out, err = run_command(
+            ["git", *args], cwd, limit, environment={**(environment or {}), "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"},
+        )
+        if code and check:
+            raise TeamCatalogStopped(f"`git {' '.join(args)}` in {display_path(cwd)} exited {code}:\n{tail(out + err)}")
+        return "" if code else out
+
+    def require_sparse_clone(clone: Path) -> None:
+        """Stop unless CLONE is a clone of REPLACEMENT_REMOTE that checks out REPLACEMENT_PATHS alone
+        and fetches blobs on demand."""
+        held = (
+            git_in(["config", "remote.origin.url"], clone, check=False).strip(),
+            git_in(["config", "--bool", "core.sparseCheckout"], clone, check=False).strip(),
+            tuple(git_in(["sparse-checkout", "list"], clone, check=False).split()),
+            git_in(["config", "remote.origin.partialclonefilter"], clone, check=False).strip(),
+        )
+        if held != (REPLACEMENT_REMOTE, "true", REPLACEMENT_PATHS, "blob:none"):
+            raise TeamCatalogStopped(
+                f"{display_path(replacement_clone())} is not a clone of {REPLACEMENT_REMOTE} that checks out"
+                f" {' and '.join(REPLACEMENT_PATHS)} alone and fetches blobs on demand (origin, core.sparseCheckout,"
+                f" cone, filter: {held}); move it away, and the next run clones it again"
+            )
+
+    def fetch_replacement_clone() -> Path:
+        """Make replacement_clone() hold REPLACEMENT_REF as published: clone it the first time, else
+        fetch the ref and check it out. A failure stops the step before any registration changes."""
+        clone = replacement_clone()
+        if os.path.lexists(clone / ".git"):
+            require_sparse_clone(clone)
+            _ = git_in(["fetch", "--depth", "1", "origin", REPLACEMENT_REF], clone)
+            _ = git_in(["checkout", "--detach", "FETCH_HEAD"], clone)
+        elif os.path.lexists(clone):
+            raise TeamCatalogStopped(f"{display_path(clone)} is not a Git clone; move it away, and the next run clones {REPLACEMENT_SOURCE} there")
+        else:
+            clone.parent.mkdir(parents=True, exist_ok=True)
+            # A clone that stops half way stays out of the path the next run reads.
+            staging = Path(tempfile.mkdtemp(prefix=".agent-infra-catalog-", dir=clone.parent))
+            try:
+                _ = git_in(["clone", "--depth", "1", "--filter=blob:none", "--sparse", REPLACEMENT_REMOTE, str(staging)], clone.parent)
+                _ = git_in(["sparse-checkout", "set", *REPLACEMENT_PATHS], staging)
+                require_sparse_clone(staging)
+                _ = staging.rename(clone)
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+        return clone
+
+    def enable_replacement(listed: list[tuple[str, str]], save_cache: Callable[..., None] | None) -> None:
+        registrations = [source for name, source in listed if name == REPLACEMENT_NAME]
+        local = [source for source in registrations if is_replacement_clone(source)]
+        github = [source for source in registrations if github_source(source) == REPLACEMENT_SOURCE]
+        if len(registrations) > 1 or len(local) + len(github) != len(registrations):
             raise TeamCatalogStopped(f"{REPLACEMENT_NAME} is registered to a different marketplace")
         if REPLACEMENT_SOURCE in skipped:
             raise TeamCatalogStopped(f"{skip} skips {REPLACEMENT_SOURCE}; legacy plugins were not changed")
         if save_cache is not None:
-            save_cache(REPLACEMENT_NAME)
-        if registrations:
-            fetch = ["update", REPLACEMENT_NAME]
+            # The download of a registration of the repository is the 464 MB clone the switch
+            # removes: it moves to the backup rather than being copied there.
+            save_cache(REPLACEMENT_NAME, move=bool(github))
+        clone = fetch_replacement_clone()
+        if local:
+            require(["plugin", "marketplace", "update", REPLACEMENT_NAME], MARKETPLACE_COMMAND_TIMEOUT)
         else:
-            fetch = ["add", REPLACEMENT_SOURCE]
-        require(["plugin", "marketplace", *fetch], TEAM_CATALOG_FETCH_TIMEOUT)
-        if not registrations:
+            if github:
+                # A registration of the repository moves to the clone. Oh My Pi's remove deletes the
+                # registration and its download, and keeps the installed plugin and its skills; the
+                # add refuses a name that is registered. A failure from here on puts back the
+                # registration and its download (save_team_cache).
+                require(["plugin", "marketplace", "remove", REPLACEMENT_NAME], MARKETPLACE_COMMAND_TIMEOUT)
+            require(["plugin", "marketplace", "add", str(clone.resolve())], MARKETPLACE_COMMAND_TIMEOUT)
             after, why = read_registrations()
             if after is None or not any(
-                name == REPLACEMENT_NAME and github_source(source) == REPLACEMENT_SOURCE
-                for name, source in after
+                name == REPLACEMENT_NAME and is_replacement_clone(source) for name, source in after
             ):
                 raise TeamCatalogStopped(f"the replacement marketplace could not be confirmed after add: {why}")
-        root, entries = cached_catalog(installed_path.parent, REPLACEMENT_NAME)
+        _root, entries = cached_catalog(installed_path.parent, REPLACEMENT_NAME)
         entry = entries[REPLACEMENT_NAME]
         version = entry.get("version")
         if not isinstance(version, str) or not version:
             raise TeamCatalogStopped(f"{REPLACEMENT_ID} has no catalog version")
-        source = catalog_package(root, entry)
+        source = catalog_package(clone.resolve(), entry)
         plugin_manifest(source, REPLACEMENT_NAME)
         skills = skill_files(source)
         if not skills:

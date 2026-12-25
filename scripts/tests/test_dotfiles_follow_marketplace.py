@@ -1058,7 +1058,12 @@ class TeamCatalogStep(unittest.TestCase):
         })
         log = root / "omp-calls.jsonl"
         env = {**self.env, "FAKE_OMP_STATE": str(state_path), "FAKE_OMP_LOG": str(log)}
-        return SimpleNamespace(repo=repo, lock=lock, state=state_path, log=log, env=env)
+        # theorem-labs/agent-infra's main, which with_replacement publishes, and the data directory
+        # that holds the replacement's local catalog, agent-infra-catalog.
+        remote, data = root / "agent-infra", root / "data"
+        env.update(fake_omp.agent_infra_env(remote, data, env))
+        return SimpleNamespace(repo=repo, lock=lock, state=state_path, log=log, env=env, remote=remote,
+                               clone=(data / "agent-infra-catalog").resolve())
 
     @staticmethod
     def calls(machine: SimpleNamespace) -> list[list[str]]:
@@ -1122,10 +1127,12 @@ class TeamCatalogStep(unittest.TestCase):
         team["versions"].update(engineering="2.0.0", **{"dev-infra": "2.0.0"})
         if retired:
             team["manifest_only"] = ["engineering", "dev-infra"]
+        # The catalog of a registration of the repository itself; the local catalog is the clone.
         state["catalogs"]["theorem-labs/agent-infra"] = {
             "name": "agent-infra", "versions": {"agent-infra": "2.0.0"},
         }
         fake_omp.write_state(machine.state, state)
+        fake_omp.publish_agent_infra(machine.remote, "2.0.0")
 
     def test_replacement_failure_leaves_legacy_records_untouched(self) -> None:
         ident = "agent-infra@agent-infra"
@@ -1188,10 +1195,10 @@ class TeamCatalogStep(unittest.TestCase):
         ]
         records_path.write_text(json.dumps(records))
         wanted = {**existing, producer: "2.0.0", f"engineering@{B}": "3.0.0", f"dev-infra@{B}": "2.0.0"}
-        registered = [*registrations, ("agent-infra", "theorem-labs/agent-infra")]
+        registered = [*registrations, ("agent-infra", str(machine.clone))]
 
         self.assert_run(machine, self.mode(machine), [
-            LIST, update(B), ["plugin", "marketplace", "add", "theorem-labs/agent-infra"],
+            LIST, update(B), ["plugin", "marketplace", "add", str(machine.clone)],
             LIST, [*install(producer), "--scope=user"], ["plugin", "enable", producer, "--scope=user"],
             [*upgrade(f"engineering@{B}"), "--scope=user"],
             [*upgrade(f"dev-infra@{B}"), "--scope=user"],
@@ -1247,6 +1254,103 @@ class TeamCatalogStep(unittest.TestCase):
         self.assertEqual(self.calls(machine)[-1], ["plugin", "upgrade", producer, "--scope=user"])
         self.assertEqual(self.installed(machine), {**installed, producer: "partial"})
         self.assert_lock_at_head(machine)
+
+    def replacement_machine(self, registration: str | None) -> SimpleNamespace:
+        """A machine in the move to agent-infra: the four at 0.2.0 under B, engineering and
+        dev-infra manifest-only at 2.0.0 in the catalog, agent-infra 2.0.0 on theorem-labs/agent-infra's
+        main, agent-infra@agent-infra installed at 2.0.0, and agent-infra registered from
+        REGISTRATION (none when None)."""
+        registrations = [(B, S)] + ([("agent-infra", registration)] if registration else [])
+        machine = self.machine({**at(B), "agent-infra@agent-infra": "2.0.0"}, registrations, B)
+        self.with_replacement(machine)
+        return machine
+
+    def assert_sparse_clone(self, machine: SimpleNamespace, commit: str) -> None:
+        """The clone is at COMMIT, checks out .claude-plugin and plugins/agent-infra alone, and
+        fetches blobs on demand."""
+        clone = machine.clone
+        self.assertEqual(self.git(clone, "rev-parse", "HEAD").decode().strip(), commit)
+        self.assertEqual(self.git(clone, "config", "--bool", "core.sparseCheckout").decode().strip(), "true")
+        self.assertEqual(self.git(clone, "sparse-checkout", "list").decode().split(), [".claude-plugin", "plugins/agent-infra"])
+        self.assertEqual(self.git(clone, "config", "remote.origin.partialclonefilter").decode().strip(), "blob:none")
+        self.assertTrue((clone / "plugins/agent-infra/skills/sample/SKILL.md").is_file())
+        self.assertFalse((clone / fake_omp.OUTSIDE_PATHS).exists())
+
+    def installed_skill(self, machine: SimpleNamespace) -> str:
+        row, = json.loads((machine.lock.parent / "installed_plugins.json").read_text())["plugins"]["agent-infra@agent-infra"]
+        return (Path(row["installPath"]) / "skills/sample/SKILL.md").read_text()
+
+    def test_a_registration_of_the_repository_moves_to_the_sparse_clone(self) -> None:
+        producer = "agent-infra@agent-infra"
+        machine = self.replacement_machine("theorem-labs/agent-infra")
+        main = fake_omp.publish_agent_infra(machine.remote, "2.0.0", "Skill at 2.0.0\n")
+
+        self.assert_run(machine, self.mode(machine), [
+            LIST, update(B), remove("agent-infra"), ["plugin", "marketplace", "add", str(machine.clone)], LIST,
+            [*upgrade(producer), "--scope=user"], ["plugin", "enable", producer, "--scope=user"],
+            [*upgrade(f"engineering@{B}"), "--scope=user"], [*upgrade(f"dev-infra@{B}"), "--scope=user"],
+        ], {**at(B), f"engineering@{B}": "2.0.0", f"dev-infra@{B}": "2.0.0", producer: "2.0.0"},
+            [(B, S), ("agent-infra", str(machine.clone))])
+        self.assert_sparse_clone(machine, main)
+        self.assertEqual(self.installed_skill(machine), "Skill at 2.0.0\n")
+
+    def test_a_new_main_of_agent_infra_reaches_the_installed_plugin(self) -> None:
+        producer = "agent-infra@agent-infra"
+        machine = self.replacement_machine(None)
+        self.assertEqual(self.mode(machine).code, 0)
+        main = fake_omp.publish_agent_infra(machine.remote, "2.1.0", "Skill at 2.1.0\n")
+        machine.log.unlink()
+
+        self.assert_run(machine, self.mode(machine), [
+            LIST, update(B), update("agent-infra"), [*upgrade(producer), "--scope=user"],
+        ], {**at(B), f"engineering@{B}": "2.0.0", f"dev-infra@{B}": "2.0.0", producer: "2.1.0"},
+            [(B, S), ("agent-infra", str(machine.clone))])
+        self.assert_sparse_clone(machine, main)
+        self.assertEqual(self.installed_skill(machine), "Skill at 2.1.0\n")
+
+    def test_an_unreachable_remote_leaves_the_installed_plugin_and_registration(self) -> None:
+        producer = "agent-infra@agent-infra"
+        machine = self.replacement_machine(None)
+        self.assertEqual(self.mode(machine).code, 0)
+        first = self.git(machine.clone, "rev-parse", "HEAD").decode().strip()
+        installed = self.installed(machine)
+        fake_omp.publish_agent_infra(machine.remote, "2.1.0", "Skill at 2.1.0\n")
+        machine.log.unlink()
+        key = next(key for key, value in machine.env.items() if value == f"url.file://{machine.remote}.insteadOf")
+        machine.env[key] = f"url.file://{machine.remote}-unreachable.insteadOf"
+
+        self.assert_run(machine, self.mode(machine), [LIST, update(B)], installed,
+                        [(B, S), ("agent-infra", str(machine.clone))], (("git fetch --depth 1 origin main", "exited"),))
+        self.assert_sparse_clone(machine, first)
+        self.assertEqual(installed[producer], "2.0.0")
+        self.assertEqual(self.installed_skill(machine), "Synthetic skill\n")
+
+    def test_a_failed_switch_puts_back_the_registration_and_its_download(self) -> None:
+        producer = "agent-infra@agent-infra"
+        machine = self.replacement_machine("theorem-labs/agent-infra")
+        state = fake_omp.read_state(machine.state)
+        state["fail"] = {"add": True}
+        fake_omp.write_state(machine.state, state)
+        registry = Path(machine.env["HOME"]) / ".omp/marketplaces.json"
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        registry.write_text('{"version": 1, "marketplaces": [{"name": "agent-infra", "sourceUri": "theorem-labs/agent-infra"}]}\n')
+        saved_registry = registry.read_bytes()
+        download = machine.lock.parent / "cache/marketplaces/agent-infra"
+        download.mkdir(parents=True)
+        (download / "marketplace.json").write_text('{"name": "agent-infra", "plugins": []}\n')
+        installed = self.installed(machine)
+        # The switch moves the download of the repository's registration aside, and the failure
+        # moves that same directory back: a 464 MB copy outlasts the step's budget.
+        inode = download.stat().st_ino
+
+        self.assert_run(machine, self.mode(machine), [
+            LIST, update(B), remove("agent-infra"), ["plugin", "marketplace", "add", str(machine.clone)],
+        ], installed, [(B, S)], ((f"plugin marketplace add {machine.clone}", "exited 1"),))
+        self.assertEqual(registry.read_bytes(), saved_registry)
+        self.assertEqual((download / "marketplace.json").read_text(), '{"name": "agent-infra", "plugins": []}\n')
+        self.assertEqual(download.stat().st_ino, inode)
+        self.assertFalse(list(download.parent.parent.glob(".team-before-*")))
+        self.assertEqual(installed[producer], "2.0.0")
 
     def test_replacement_preserves_uncommitted_lock_bytes(self) -> None:
         machine = self.machine(at(B), [(B, S)], B)
@@ -1583,6 +1687,11 @@ class TeamCatalogFollow(MarketplaceFixture):
         if fail_install:
             state["fail"] = {"install": ["agent-infra@agent-infra"]}
         fake_omp.write_state(self.fake_state, state)
+        # theorem-labs/agent-infra's main, from which the step clones the replacement's local catalog.
+        remote = self.home.parent / "agent-infra"
+        fake_omp.publish_agent_infra(remote, "1.0.0")
+        os.environ.update(fake_omp.agent_infra_env(remote, self.home.parent / "data", os.environ))
+        self.replacement_clone = (self.home.parent / "data/agent-infra-catalog").resolve()
 
     def test_full_follow_refusal_keeps_working_lock_and_catalog_cache(self) -> None:
         self.team_machine(at(B), [(B, S)], B)
@@ -1624,7 +1733,9 @@ class TeamCatalogFollow(MarketplaceFixture):
         output = "\n".join(self.run_follow())
 
         self.assertIn("plugin install agent-infra@agent-infra", output)
-        self.assertIn(update("agent-infra"), self.calls())
+        calls = self.calls()
+        self.assertLess(calls.index(remove("agent-infra")),
+                        calls.index(["plugin", "marketplace", "add", str(self.replacement_clone)]))
         self.assertEqual((producer_cache / "marketplace.json").read_bytes(), original)
 
     def test_full_follow_legacy_upgrade_failure_restores_downloads_after_producer_enable(self) -> None:
