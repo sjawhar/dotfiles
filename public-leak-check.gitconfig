@@ -1,0 +1,17 @@
+# The public leak check on every push: .gitconfig includes this file, and git 2.54.0 and later run a
+# hook that git configuration defines (installers/git.sh installs such a git). jj pushes run it too:
+# shims/git takes off the --no-verify jj passes. scripts/leak-check-pre-push decides; a missing
+# script must not block a push, so the push then goes with the warning line and the miss recorded,
+# as that script does when the check cannot finish.
+[hook "public-leak-check"]
+	event = pre-push
+	command = "/bin/sh -c ' \
+		hook=\"$HOME/.dotfiles/scripts/leak-check-pre-push\"; \
+		[ -x \"$hook\" ] && exec \"$hook\" \"$@\"; \
+		why=\"cannot execute $hook\"; \
+		echo \"LEAK CHECK DID NOT FINISH: $why. This push went out unchecked.\" >&2; \
+		dir=\"${XDG_STATE_HOME:-$HOME/.local/state}/public-leak-check\"; \
+		mkdir -p \"$dir\" 2> /dev/null && \
+			printf \"{\\\"time\\\":\\\"%s\\\",\\\"mode\\\":\\\"pre-push\\\",\\\"destination\\\":\\\"\\\",\\\"why\\\":\\\"%s\\\"}\\n\" \
+				\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$why\" >> \"$dir/misses.jsonl\" 2> /dev/null; \
+		exit 0' public-leak-check"

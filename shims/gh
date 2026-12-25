@@ -242,23 +242,18 @@ gh_shim_buffer_fds() {
     done
 }
 
-gh_shim_private_helper() {
-    local src="${BASH_SOURCE[0]}"
-    [[ ! -L "$src" ]] || src="$(command -p readlink -f -- "$src")"
-    _private_helper="${src%/*}/../scripts/gh-private-names"
-}
+# The dotfiles checkout this file is in, through a link to it, not the one under HOME: a caller may
+# give gh a HOME of its own (shims/tests/test_shim_moved_home.py).
+_gh_src="${BASH_SOURCE[0]}"
+[[ ! -L "$_gh_src" ]] || _gh_src="$(command -p readlink -f -- "$_gh_src")"
+case "$_gh_src" in
+    */shims/*) _dotfiles="${_gh_src%/shims/*}" ;;
+    *) _dotfiles="${_gh_src%/*}/.." ;;
+esac
+_dotfiles="${DOTFILES_DIR:-$_dotfiles}"
 
 _gh_agent=0
 if agent_context; then
-    # The dotfiles checkout this file is in, through a link to it, not the one under HOME: a
-    # caller may give gh a HOME of its own (shims/tests/test_shim_moved_home.py).
-    _gh_src="${BASH_SOURCE[0]}"
-    [[ ! -L "$_gh_src" ]] || _gh_src="$(command -p readlink -f -- "$_gh_src")"
-    case "$_gh_src" in
-        */shims/*) _dotfiles="${_gh_src%/shims/*}" ;;
-        *) _dotfiles="${_gh_src%/*}/.." ;;
-    esac
-    _dotfiles="${DOTFILES_DIR:-$_dotfiles}"
     _routed=0
     for ((_i = 0; _i < ${GIT_CONFIG_COUNT:-0}; _i++)); do
         _v="GIT_CONFIG_VALUE_$_i"
@@ -272,17 +267,6 @@ if agent_context; then
     [[ -f "$_agent_cfg/hosts.yml" && -e "$_agent_cfg/config.yml" ]] || _agent_cfg="$("$_dotfiles/scripts/gh-agent-config")"
     export GH_CONFIG_DIR="$_agent_cfg"
     _gh_agent=1
-fi
-
-# Freeze configured aliases before selecting credentials or checking text.
-if [[ -s "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/gh}/config.yml" ]]; then
-    gh_shim_private_helper
-    exec {_alias_fd}< <("$_private_helper" --expand-aliases "$@")
-    _alias_pid=$!
-    mapfile -d '' -t _expanded <&"$_alias_fd"
-    exec {_alias_fd}<&-
-    wait "$_alias_pid" || exit 1
-    set -- "${_expanded[@]}"
 fi
 
 if ((_gh_agent)); then
@@ -324,37 +308,6 @@ if ((_gh_agent)); then
         } >&2
         exit 1
     fi
-    # Refuse a credential in any gh call, and the customer's name or private code in a write to a repository that is
-    # not private or internal, before gh sends it, where the shared leak check is installed. It is found as
-    # scripts/public-text-gate finds it: $PUBLIC_LEAK_CHECK, then public-leak-check.sh on PATH, then the machine
-    # pointer. Where none of them names an executable file, nothing below runs, and the call reaches gh unchanged: no
-    # descriptor or stdin is buffered, so no size limit applies.
-    # A call that reads text from stdin (`--input -`, `--body-file -`, `-F name=@-`, …) makes the check exit 4: it
-    # cannot read those bytes without taking them from gh. The shim then buffers stdin (gh_shim_buffer_stdin) and runs
-    # the check again on the buffer; which forms read stdin is the check's decision (gh-guard), not a list kept here.
-    # PUBLIC_LEAK_CHECK_STDIN_BUFFERS tells it this caller buffers, so its exit 4 prints nothing.
-    # PUBLIC_LEAK_CHECK_STDIN is this block's alone: a value the caller set made gh send stdin the check never read
-    # (re-check, 2026-11-02), so it is cleared first. The call's descriptors are read first (gh_shim_buffer_fds).
-    _leak_check="${PUBLIC_LEAK_CHECK:-}"
-    [[ -n "$_leak_check" ]] || _leak_check="$(command -v public-leak-check.sh 2> /dev/null || true)"
-    _leak_pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
-    # A pointer the shim cannot read names no check, as the gate reads it (and the shim runs under set -e).
-    if [[ -z "$_leak_check" && -s "$_leak_pointer" ]]; then
-        _leak_check="$(cat -- "$_leak_pointer" 2> /dev/null)" || _leak_check=""
-    fi
-    if [[ -x "$_leak_check" ]]; then
-        gh_shim_buffer_fds "$@"
-        unset PUBLIC_LEAK_CHECK_STDIN
-        _gate_rc=0
-        PUBLIC_LEAK_CHECK_STDIN_BUFFERS=1 "$_dotfiles/scripts/public-text-gate" "$@" || _gate_rc=$?
-        if ((_gate_rc == 4)); then
-            gh_shim_buffer_stdin
-            PUBLIC_LEAK_CHECK_STDIN="/dev/fd/$_stdin_g" "$_dotfiles/scripts/public-text-gate" "$@" || exit 1
-        elif ((_gate_rc != 0)); then
-            exit 1
-        fi
-    fi
-    unset _leak_check _leak_pointer
 fi
 
 # Outside an agent session, git's `gh auth git-credential` (the user's helper in ~/.gitconfig)
@@ -370,6 +323,44 @@ if [[ "${1:-}" == auth && "${2:-}" == git-credential ]] &&
     [[ -n "$_host_profile" ]]; then
     [[ "${3:-}" == get ]] && exec gh-app-token "$_host_profile" get
     exit 0
+fi
+
+# Refuse a credential in any gh call, and the customer's name or private code in a write to a repository that is not
+# private or internal, before gh sends it: an agent's call and a person's alike. git's own credential requests are left
+# out; they carry no text to post. scripts/public-text-gate hands the call to the shared leak check, found as the gate
+# finds it ($PUBLIC_LEAK_CHECK, then public-leak-check.sh on PATH, then the machine pointer), and lets the call run with
+# a warning and a record of the miss when the check cannot finish; only a finding refuses it. Where none of them names
+# a check, nothing below runs, and the call reaches gh unchanged: no descriptor or stdin is buffered, so no size limit
+# applies. Where one names a file that cannot run, the gate says so and lets the call go.
+# A call that reads text from stdin (`--input -`, `--body-file -`, `-F name=@-`, …) makes the check exit 4: it cannot
+# read those bytes without taking them from gh. The shim then buffers stdin (gh_shim_buffer_stdin) and runs the check
+# again on the buffer; which forms read stdin is the check's decision (gh-guard), not a list kept here.
+# PUBLIC_LEAK_CHECK_STDIN_BUFFERS tells it this caller buffers, so its exit 4 prints nothing. PUBLIC_LEAK_CHECK_STDIN
+# is this block's alone: a value the caller set made gh send stdin the check never read (re-check, 2026-11-02), so it
+# is cleared first. The call's descriptors are read first (gh_shim_buffer_fds).
+if [[ "${1:-} ${2:-}" != "auth git-credential" ]]; then
+    _leak_check="${PUBLIC_LEAK_CHECK:-}"
+    [[ -n "$_leak_check" ]] || _leak_check="$(command -v public-leak-check.sh 2> /dev/null || true)"
+    _leak_pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
+    # A pointer the shim cannot read names no check, as the gate reads it (and the shim runs under set -e).
+    if [[ -z "$_leak_check" && -s "$_leak_pointer" ]]; then
+        _leak_check="$(cat -- "$_leak_pointer" 2> /dev/null)" || _leak_check=""
+    fi
+    unset PUBLIC_LEAK_CHECK_STDIN
+    if [[ -f "$_leak_check" && -x "$_leak_check" ]]; then
+        gh_shim_buffer_fds "$@"
+        _gate_rc=0
+        PUBLIC_LEAK_CHECK_STDIN_BUFFERS=1 "$_dotfiles/scripts/public-text-gate" "$@" || _gate_rc=$?
+        if ((_gate_rc == 4)); then
+            gh_shim_buffer_stdin
+            PUBLIC_LEAK_CHECK_STDIN="/dev/fd/$_stdin_g" "$_dotfiles/scripts/public-text-gate" "$@" || exit 1
+        elif ((_gate_rc != 0)); then
+            exit 1
+        fi
+    elif [[ -n "$_leak_check" ]]; then
+        "$_dotfiles/scripts/public-text-gate" "$@" || exit 1
+    fi
+    unset _leak_check _leak_pointer
 fi
 
 # The same machine's other gh calls from a host shell (an ssh command, a user unit, a git hook)
@@ -718,12 +709,4 @@ if ((_gh_agent)); then
     esac
 fi
 
-# The helper decides which writes to scan and hands checked file bytes to
-# the chosen launcher. Let it see leading flags as well as command groups.
-case "${1:-}" in
-    api | pr | issue | -*)
-        gh_shim_private_helper
-        exec "$_private_helper" "${#_launch[@]}" "${_launch[@]}" "$@"
-        ;;
-esac
 exec "${_launch[@]}" "$@"

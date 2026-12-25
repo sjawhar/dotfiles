@@ -81,6 +81,8 @@ rw .config/secretsd
 rw .config/sops
 rw .config/ctx
 rw .config/mailbox
+# the Gitleaks rules the pod image's own dotfiles copy reads on a gh write to Legion, until POD_IMAGE
+# moves past its gh-private-names (agentbox/Dockerfile)
 ro .config/gitleaks
 # the model-spend endpoint, tags and session files (scripts/agent-spend-env.sh), so box sessions export too
 rw .config/agent-spend

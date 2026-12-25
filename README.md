@@ -10,59 +10,25 @@ repository. Use the endpoint from the private build service's client config.
 Both `scripts/agent-session` and `scripts/agentbox` read this file for new
 sessions. Keep it owned by the launcher user and not writable by other users.
 
-## Publishing to Legion
+## Leak check
 
-Git 2.54 or later checks pushes to `cybermonklabs/legion`, including its
-former URL, `sjawhar/legion`. It also checks local mirrors whose paths end in
-`github.com/cybermonklabs/legion` or `github.com/sjawhar/legion`, with or without
-`.git`. The hook does not scan pushes to other destinations.
-The `gh` shim checks pull request and issue titles, bodies, comments, and
-reviews before sending them to either name of that repository. This includes
-comments from close and reopen commands, messages from `gh pr merge`, and
-titles and bodies from `gh pr revert`. The REST API check also covers commit
-comments, merges, file writes and deletions, and creation of Git blobs,
-trees, commits, refs, and tags. Moving an existing ref with `PATCH` does
-not add text and is not scanned.
-REST checks match the percent-decoded route, including issue and pull
-request numbers with suffixes. For API endpoints and typed fields (`-F`),
-the shim resolves `{branch}` from the full checked-out branch ref. A tag
-with the same name does not change it. The shim refuses a write when it
-cannot determine the branch. Raw fields (`-f`) and file contents are
-literal, as they are in `gh`.
-For API writes, `gh` receives the resolved endpoint and typed values even
-if the destination does not need a scan. The shim resolves numeric
-repository IDs with a metadata read. It scans nonnumeric IDs locally and
-does not send them in a lookup.
+Every `git push`, and every push jj runs, goes through the shared public leak
+check as a pre-push hook (`public-leak-check.gitconfig`, which `.gitconfig`
+includes; Git 2.54 or later runs it), and every `gh` call but Git's credential
+requests goes through it first (`scripts/public-text-gate`, from `shims/gh`).
+The check refuses a credential, a customer's name or private code in what a
+push adds or a `gh` call posts to a repository that is not private or internal,
+and a credential in any `gh` call.
+When the check cannot finish, the push or call goes ahead with one line on
+stderr, `LEAK CHECK DID NOT FINISH: …`, and a record in
+`${XDG_STATE_HOME:-$HOME/.local/state}/public-leak-check/misses.jsonl`: only a
+finding refuses. A push says so too when no check is installed; a `gh` call on
+such a machine runs with nothing printed.
 
-If Gitleaks finds a private name in a GraphQL mutation, every selected
-write needs repository evidence. The shim checks all repository names
-and node IDs in its arguments, including supplied variables and their
-defaults. It resolves the IDs in one read. A missing variable or any
-Legion or unresolved target causes a refusal, even if another ID in the
-same write points outside Legion.
-Only the request body selects a GraphQL operation or binds its variables.
-The shim scans URL values as text but does not use them to select targets.
-If the operation name is unknown, it checks every mutation in the body.
-The check reads file paths and decodes base64 file content from both REST
-and GraphQL writes before scanning it.
-
-For a guarded write, supply the text before running `gh`. Use
-`--body-file -` to read a body from standard input. The shim refuses editor,
-browser, and autofill modes that could supply unchecked text. It expands
-GitHub CLI aliases before checking the command and does not run shell aliases.
-The shim sends a sealed copy of each body file, so changing the original
-file during the check does not change the text sent. When using `--attach`
-with `--body-file`, run from the body file's directory so `gh` can resolve
-relative Markdown links.
-
-The check does not scan API field names or resolve SSH host aliases from
-`~/.ssh/config`. Use a GitHub repository URL or `--repo` for those checkouts.
-
-Git, Jujutsu, and `gh` refuse a guarded write when Gitleaks finds a private
-name or cannot run the check. Install the deployment's rules at
-`${XDG_CONFIG_HOME:-$HOME/.config}/gitleaks/private-names.toml`, or set
-`PRIVATE_NAMES_GITLEAKS_CONFIG` to the path of that file. The dotfiles do not
-supply the rules.
+The check is `$PUBLIC_LEAK_CHECK`, else `public-leak-check.sh` on PATH, else
+the path written in `${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path`.
+`devbox/leak-check-install` (step `leakcheck` of `devbox/sami-devbox-provision`)
+installs the tag `devbox/leak-check-tag.env` pins and writes that path.
 
 ## omp session store
 

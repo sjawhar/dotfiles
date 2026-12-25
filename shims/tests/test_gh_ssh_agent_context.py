@@ -17,7 +17,6 @@ DOTFILES = SHIMS.parent
 GH = SHIMS / "gh"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stdin_cases import SSH_CONNECTION, SSH_TTY, run_with_tty, run_without_tty  # noqa: E402
-from test_jj_lock_shim import real_binary  # noqa: E402
 
 KNIVES = """#!/bin/bash
 # stub knives: `knives gh -- ARGV`; routes (a token in GH_TOKEN) when GH_REPO names a repository, as knives does
@@ -130,12 +129,7 @@ class SshAgentContext(unittest.TestCase):
 
     def test_a_targetless_call_over_ssh_takes_the_agent_route_on_a_host_profile_machine(self):
         # The host route would leave GH_CONFIG_DIR alone and ask gh-app-token for an owner-wide token.
-        # Let this clean mutation reach the credential route after the private-names check.
-        config = Path(self.base["XDG_CONFIG_HOME"]) / "gitleaks"
-        config.mkdir()
-        (config / "private-names.toml").write_text('[[rules]]\nid = "fixture"\nregex = "ssh-fixture-private-name"\n')
         env = self.host_profile()
-        env["PATH"] = os.pathsep.join([str(real_binary("gitleaks").parent), env["PATH"]])
         result = run_without_tty([str(GH), *self.MUTATION], env=env, cwd=self.work, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(NOTICE, result.stderr)
@@ -143,7 +137,7 @@ class SshAgentContext(unittest.TestCase):
 
     def test_the_leak_check_still_runs_over_ssh_on_a_host_profile_machine(self):
         check = self.bin / "leak-check"
-        check.write_text('#!/bin/sh\necho LEAK-CHECK-CALLED >&2\nexit 1\n')
+        check.write_text('#!/bin/sh\necho LEAK-CHECK-CALLED >&2\nexit 3\n')
         check.chmod(0o755)
         env = {**self.host_profile(), "GH_REPO": "o/r"}
         result = run_without_tty([str(GH), "issue", "comment", "1", "--body", "x"], env=env,

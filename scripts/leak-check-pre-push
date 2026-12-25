@@ -1,0 +1,30 @@
+#!/bin/bash
+# leak-check-pre-push REMOTE URL: the pre-push hook of every git push, and of every jj push (shims/git
+# turns hooks back on for those), that public-leak-check.gitconfig registers. git gives it the update
+# lines on stdin; it hands them, with REMOTE and URL, to the shared public leak check in that check's
+# pre-push form. The check reads the destination's visibility and skips a private or internal one,
+# and scans only the commits the push adds.
+#
+# Exit 3, a finding, refuses the push. Anything else lets the push go: with no check installed, an
+# exit other than 0 or 3, or no answer within the deadline, the hook prints one warning line and
+# records the miss (scripts/leak-check-gate.sh), because a check that cannot finish must never block
+# a push.
+set -uo pipefail
+
+# OWNER/REPO of a github.com URL in any form git takes (https, ssh, scp-like), else empty.
+slug=""
+if [[ "${2:-}" =~ github\.com[:/]+([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?$ ]]; then
+    slug="${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}"
+fi
+
+self="$(readlink -f -- "${BASH_SOURCE[0]}")"
+# shellcheck source=SCRIPTDIR/leak-check-gate.sh
+if ! source "${self%/*}/leak-check-gate.sh"; then
+    echo "LEAK CHECK DID NOT FINISH: cannot read ${self%/*}/leak-check-gate.sh. This push${slug:+ to $slug} went out unchecked." >&2
+    exit 0
+fi
+if ! leak_check_find; then
+    leak_check_unchecked pre-push "$slug" "$leak_check_why"
+    exit 0
+fi
+leak_check_run pre-push "$slug" "$@"

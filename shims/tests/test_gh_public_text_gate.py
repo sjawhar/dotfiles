@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """scripts/public-text-gate gives a gh command line to the shared public text check, and shims/gh
-refuses the call when the check refuses it. A stub check records the argv it was given and returns
-the code the test asks for, so these tests need no network and no real check on the machine. The
-last Gate test covers a machine with no check at all: every call runs, a write included. The
-Stdin tests cover the check's exit 4 (the call reads text from stdin): the shim reads stdin into an
-unlinked private file, hands it to the check again as PUBLIC_LEAK_CHECK_STDIN=/dev/fd/N, and gives gh
-the same bytes only when that second check passes."""
+refuses the call when the check finds something (exit 3), for an agent's call and a person's alike. A
+stub check records the argv it was given and returns the code the test asks for, so these tests need
+no network and no real check on the machine. A check that cannot finish (no check at all, another
+exit, no answer within the deadline) lets every call run, a write included, with one warning line and
+one record of the miss. The Stdin tests cover the check's exit 4 (the call reads text from stdin):
+the shim reads stdin into an unlinked private file, hands it to the check again as
+PUBLIC_LEAK_CHECK_STDIN=/dev/fd/N, and gives gh the same bytes only when that second check passes."""
 
+import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import cast
+
+from bounded_launch import AGENT_MARKERS
 
 SHIMS = Path(__file__).parents[1]
 DOTFILES = SHIMS.parent
@@ -21,8 +27,10 @@ GH = SHIMS / "gh"
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
 STUB = """#!/bin/bash
 printf '%s\\n' "$*" >> "$STUB_LOG"
+sleep "${STUB_SLEEP:-0}"
 exit ${STUB_RC:-0}
 """
+WARNING = re.compile(r"^LEAK CHECK DID NOT FINISH: (.+)\. This gh call went out unchecked\.$", re.MULTILINE)
 # A check that asks for stdin (exit 4) when no buffer is handed over, as the shared check does for `--input -`; with
 # a buffer it records how the buffer was handed over and the bytes it read, then exits STUB_RC2.
 STDIN_STUB = """#!/bin/bash
@@ -65,6 +73,7 @@ class Base(unittest.TestCase):
             "HOME": str(self.tmp / "home"),
             "XDG_CONFIG_HOME": str(self.tmp / "config"),
             "XDG_CACHE_HOME": str(self.tmp / "cache"),
+            "XDG_STATE_HOME": str(self.tmp / "state"),
             "DOTFILES_DIR": str(DOTFILES),
             "STUB_LOG": str(self.stub_log),
             "GH_LOG": str(self.gh_log),
@@ -76,6 +85,27 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
+
+    def misses(self) -> list[dict[str, str]]:
+        path = self.tmp / "state" / "public-leak-check" / "misses.jsonl"
+        if not path.exists():
+            return []
+        return [cast(dict[str, str], json.loads(line)) for line in path.read_text().splitlines()]
+
+    def assert_misses(self, stderrs: list[str], why: str) -> None:
+        """One warning line in each of STDERRS, and one record of each, whose reason matches WHY."""
+        records = self.misses()
+        self.assertEqual(len(records), len(stderrs), records)
+        for stderr, record in zip(stderrs, records):
+            warnings = cast(list[str], WARNING.findall(stderr))
+            self.assertEqual(len(warnings), 1, stderr)
+            self.assertRegex(warnings[0], why)
+            self.assertEqual(record, {"time": record["time"], "mode": "gh-guard", "destination": "", "why": warnings[0]})
+            self.assertRegex(record["time"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+    def as_person(self) -> dict[str, str]:
+        """The environment of a person's own call: no agent marker at all."""
+        return {k: v for k, v in self.env.items() if k not in AGENT_MARKERS and not k.startswith(("PI_", "LEGION_"))}
 
     def pin_no_check(self):
         """No check anywhere the gate and the shim look: a check this machine has on PATH would change the case."""
@@ -110,7 +140,28 @@ class Gate(Base):
 
     def test_gate_refuses_when_the_check_refuses(self):
         result = self.run_gate("pr", "comment", "9", "-R", "o/r", "--body", "x", rc="3", check_path=str(self.stub))
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(self.misses(), [], "a finding is not a miss")
+
+    def test_gate_lets_the_call_run_when_the_check_cannot_finish(self):
+        results = [self.run_gate("pr", "comment", "9", "-R", "o/r", "--body", "x", rc=rc, check_path=str(self.stub))
+                   for rc in ("1", "2", "5")]
+        for result in results:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_misses([result.stderr for result in results],
+                           rf"^the leak check {re.escape(str(self.stub))} exited [125]$")
+
+    def test_gate_passes_the_checks_request_for_stdin_on(self):
+        result = self.run_gate("api", "--input", "-", "repos/o/r/issues", rc="4", check_path=str(self.stub))
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertEqual(self.misses(), [])
+
+    def test_gate_stops_a_check_past_the_deadline(self):
+        env = {**self.env, "STUB_SLEEP": "300", "PUBLIC_LEAK_CHECK_DEADLINE": "1", "PUBLIC_LEAK_CHECK": str(self.stub)}
+        result = subprocess.run([str(GATE), "pr", "comment", "9", "--body", "x"], env=env, capture_output=True,
+                                text=True, check=False, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_misses([result.stderr], r"did not finish within 11 s$")
 
     def test_gate_finds_the_check_on_path(self):
         on_path = self.bin / "public-leak-check.sh"
@@ -136,6 +187,26 @@ class Gate(Base):
         api = self.run_gate("api", "-X", "POST", "repos/o/r/issues/1/comments", "-f", "body=x")
         self.assertEqual(api.returncode, 0, api.stderr)
         self.assertEqual(self.stub_log.read_text(), "")
+        self.assertEqual([read.stderr, write.stderr, api.stderr], ["", "", ""])
+        self.assertEqual(self.misses(), [])
+
+    def test_a_check_named_but_not_executable_lets_the_call_run_with_a_warning(self):
+        missing = self.tmp / "no-such-check"
+        for name in ("pointer", "PUBLIC_LEAK_CHECK"):
+            with self.subTest(named_by=name):
+                if name == "pointer":
+                    self.pin_no_check()
+                    pointer = Path(self.env["XDG_CONFIG_HOME"]) / "public-leak-check" / "path"
+                    pointer.parent.mkdir(parents=True, exist_ok=True)
+                    pointer.write_text(f"{missing}\n")
+                    gate, shim = self.run_gate("pr", "comment", "9", "--body", "x"), self.run_shim("pr", "comment", "9", "--body", "x")
+                else:
+                    gate = self.run_gate("pr", "comment", "9", "--body", "x", check_path=str(missing))
+                    shim = self.run_shim("pr", "comment", "9", "--body", "x", check_path=str(missing))
+                self.assertEqual((gate.returncode, shim.returncode), (0, 0), gate.stderr + shim.stderr)
+                self.assertIn("pr comment 9 --body x", self.gh_log.read_text())
+                self.assert_misses([gate.stderr, shim.stderr], rf"^the leak check {re.escape(str(missing))} is not an executable file$")
+                (self.tmp / "state" / "public-leak-check" / "misses.jsonl").unlink()
 
 
 class Shim(Base):
@@ -154,6 +225,36 @@ class Shim(Base):
                                rc="3", check_path=str(self.stub))
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.gh_log.read_text(), "")
+
+    def test_a_persons_call_goes_through_the_check_too(self):
+        self.env = self.as_person()
+        refused = self.run_shim("pr", "comment", "9", "-R", "o/r", "--body", "x", rc="3", check_path=str(self.stub))
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertEqual(self.gh_log.read_text(), "", "gh ran although the check refused the text")
+        result = self.run_shim("pr", "comment", "9", "-R", "o/r", "--body", "x", check_path=str(self.stub))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pr comment 9 -R o/r --body x", self.gh_log.read_text())
+        self.assertEqual(self.stub_log.read_text().splitlines(), ["gh-guard pr comment 9 -R o/r --body x"] * 2)
+
+    def test_shim_runs_gh_when_the_check_cannot_finish(self):
+        for env in (self.env, self.as_person()):
+            with self.subTest(agent="OMP_SESSION_ID" in env):
+                self.env = env
+                (self.tmp / "state").mkdir(exist_ok=True)
+                for path in (self.tmp / "state").rglob("misses.jsonl"):
+                    path.unlink()
+                result = self.run_shim("pr", "comment", "9", "-R", "o/r", "--body", "x", rc="2",
+                                       check_path=str(self.stub))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("pr comment 9 -R o/r --body x", self.gh_log.read_text())
+                self.assert_misses([result.stderr], r"exited 2$")
+
+    def test_a_persons_git_credential_request_skips_the_check(self):
+        self.env = self.as_person()
+        result = self.run_shim("auth", "git-credential", "get", rc="3", check_path=str(self.stub))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("auth git-credential get", self.gh_log.read_text())
+        self.assertEqual(self.stub_log.read_text(), "")
 
     def test_shim_lets_a_read_through(self):
         result = self.run_shim("pr", "view", "9", "-R", "o/r", check_path=str(self.stub))
@@ -176,6 +277,7 @@ class Shim(Base):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("pr comment 9 -R o/r --body x", self.gh_log.read_text())
         self.assertEqual(self.stub_log.read_text(), "")
+        self.assertEqual(self.misses(), [])
 
 
 class Stdin(Base):

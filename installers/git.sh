@@ -36,9 +36,9 @@
 #     checkout's bin/, which .bashrc puts on PATH right after shims/, gets the link bin/git to it, the
 #     git shims/git then runs. /usr/bin/git stays as it is. Measured on the laptop on 2026-12-21: mise
 #     2026.10.8 installs it in 2.5 s, git run through such a link finds its own exec-path, reaches
-#     https remotes, and runs the private-names hook that private-names.gitconfig configures. A run
-#     that finds the package at GIT_LINE (the PPA path) removes that link, so the shell runs the
-#     package's git. Back to the system's git: rm the link.
+#     https remotes, and runs a pre-push hook that git configuration defines, as
+#     public-leak-check.gitconfig does. A run that finds the package at GIT_LINE (the PPA path)
+#     removes that link, so the shell runs the package's git. Back to the system's git: rm the link.
 #   - The last line it prints names the git the machine has.
 #
 # Back to Ubuntu's git: sudo rm /etc/apt/preferences.d/git-core-ppa.pref

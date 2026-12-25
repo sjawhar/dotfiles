@@ -22,7 +22,7 @@ exit 0
 """
 REFUSE = r"""#!/bin/bash
 printf 'synthetic check: refusing %s\n' "$*" >&2
-exit 1
+exit 3
 """
 ANSWER = (
     b'{"body":"The review quotes a LEAK CHECK refusal."}\n'
