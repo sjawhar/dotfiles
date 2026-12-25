@@ -17,7 +17,8 @@
 # the pinned tag's home manifest and the pointer names its launcher (devbox/sami-devbox-check runs
 # that). A machine with no agent-infra clone gets one; one with no install record starts one, under
 # the lock; one with no home copy gets its first install from the tag's install.sh (the contract tag
-# installs over no files there). LEAK_CHECK_PARENT moves /mnt/durable/<user> (tests).
+# installs over no files there). LEAK_CHECK_PARENT moves /mnt/durable/<user>; a run whose HOME is not
+# the user's home (a test) must set it, and may not set it to the real one.
 set -euo pipefail
 
 # shellcheck source=SCRIPTDIR/leak-check-tag.env
@@ -74,11 +75,26 @@ if home_holds_tag; then
     exit 0
 fi
 
-# The record is the install lock (INSTALL.md). flock on it, held from here to the end, keeps two runs of
-# this script from both reading a free slot; a machine with no record starts one under that lock.
-mkdir -p -- "${RECORD%/*}" || die "cannot make ${RECORD%/*}"
-exec {lock}>> "$RECORD" || die "cannot open the install record $RECORD"
-flock -n "$lock" || die "another run of devbox/leak-check-install holds $RECORD"
+# A run whose HOME is not this user's home is a test or a scratch install: it must name a shared root
+# of its own (LEAK_CHECK_PARENT), and it refuses the real one, /mnt/durable/<user>, before it opens anything
+# there.
+real_home="$(getent passwd "$(id -un)" 2> /dev/null | cut -d: -f6)" || real_home=""
+if [[ ! "$HOME" -ef "${real_home:-/nonexistent}" &&
+    "$(realpath -m -- "$PARENT")" == "$(realpath -m -- "/mnt/durable/$(id -un)")" ]]; then
+    die "HOME ($HOME) is not the home of $(id -un), so this is a test or scratch run, and it refuses the real shared root $PARENT: set LEAK_CHECK_PARENT to a scratch directory"
+fi
+
+# The record is the install lock (INSTALL.md). flock(1) holds a lock on it from here to the end of the
+# run, and with -o this script and its children (git can leave a background maintenance run) hold no
+# descriptor of it, so only a running install keeps the lock. That keeps two runs of this script from
+# both reading a free slot; a machine with no record starts one under the lock.
+if [[ "${LEAK_CHECK_INSTALL_LOCKED:-}" != "$RECORD" ]]; then
+    mkdir -p -- "${RECORD%/*}" || die "cannot make ${RECORD%/*}"
+    rc=0
+    flock -n -o -E 75 "$RECORD" env LEAK_CHECK_INSTALL_LOCKED="$RECORD" "$(readlink -f "${BASH_SOURCE[0]}")" "$@" || rc=$?
+    ((rc != 75)) || die "another run of devbox/leak-check-install holds $RECORD"
+    exit "$rc"
+fi
 if [[ ! -s "$RECORD" ]]; then
     echo "STARTED $(stamp) by $WHO: a new install record; slot FREE" >> "$RECORD" || die "cannot start the install record $RECORD"
 fi
@@ -108,7 +124,12 @@ held() { die "$*; the slot stays held (the TAKEN line in $RECORD): find why, the
 cd "$work/tree"
 src="$(bash leak-check/install.sh prepare "$LEAK_CHECK_TAG" "$LEAK_CHECK_PREV" "$work/sent.sha256" "$PARENT")" ||
     held "install.sh prepare failed"
-bash leak-check/install.sh shared "$src" "$LEAK_CHECK_TAG" "$LEAK_CHECK_PREV" "$SHARED" || held "install.sh shared failed"
+# A shared copy that holds the tag already (an earlier run stopped after it) is left as it is.
+if (cd "$SHARED" && sha256sum --check --quiet --status - <<< "$LEAK_CHECK_SHA256") 2> /dev/null; then
+    echo "$SHARED holds $LEAK_CHECK_TAG already"
+else
+    bash leak-check/install.sh shared "$src" "$LEAK_CHECK_TAG" "$LEAK_CHECK_PREV" "$SHARED" || held "install.sh shared failed"
+fi
 bash leak-check/install.sh home "$src/home" "$LEAK_CHECK_TAG" "$LEAK_CHECK_PREV" || held "install.sh home failed"
 bash leak-check/install.sh check-home "$src/home" "$LEAK_CHECK_TAG" || held "install.sh check-home failed"
 set_pointer || held "cannot write $POINTER"

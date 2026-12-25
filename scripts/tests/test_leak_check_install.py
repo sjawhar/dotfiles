@@ -78,6 +78,40 @@ class LeakCheckInstallCheck(unittest.TestCase):
         self.assertEqual(len(lines), 1, lines)
         self.assertRegex(lines[0], r"^STARTED .* a new install record; slot FREE$")
 
+    def test_a_child_left_running_does_not_keep_the_lock(self) -> None:
+        """git can leave a background process (maintenance) that inherits the run's descriptors."""
+        (self.copy / "gitleaks.toml").unlink()
+        fake = self.root / "bin" / "git"
+        fake.parent.mkdir()
+        _ = fake.write_text('#!/bin/bash\n(sleep 30 < /dev/null > /dev/null 2>&1 &)\nexec /usr/bin/git "$@"\n', encoding="utf-8")
+        fake.chmod(0o755)
+        clone = self.root / "agent-infra"
+        _ = subprocess.run(["git", "init", "-q", str(clone)], check=True)
+        env = {"HOME": str(self.home), "PATH": f"{fake.parent}:/usr/bin:/bin", "AGENT_INFRA": str(clone),
+               "LEAK_CHECK_PARENT": str(self.root / "durable"), "GIT_CONFIG_NOSYSTEM": "1"}
+        runs = [subprocess.run([str(self.script)], capture_output=True, text=True, check=False, timeout=60, env=env)
+                for _ in range(2)]
+        for result in runs:
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("cannot fetch", result.stderr)
+            self.assertNotIn("another run", result.stderr)
+
+    def test_a_run_without_its_own_shared_root_refuses_the_real_one(self) -> None:
+        (self.copy / "gitleaks.toml").unlink()  # the home copy does not hold the tag, so the run would install
+        # Whatever the script does, an `id` that names no user puts its default root where this user cannot write.
+        fake = self.root / "bin" / "id"
+        fake.parent.mkdir()
+        _ = fake.write_text('#!/bin/bash\n[[ "$*" == -un ]] && { echo leak-check-test-nobody; exit 0; }\nexec /usr/bin/id "$@"\n',
+                            encoding="utf-8")
+        fake.chmod(0o755)
+        real = Path("/mnt/durable/leak-check-test-nobody")
+        result = subprocess.run([str(self.script)], capture_output=True, text=True, check=False, timeout=60,
+                                env={"HOME": str(self.home), "PATH": f"{fake.parent}:/usr/bin:/bin",
+                                     "AGENT_INFRA": str(self.root / "no-clone")})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"refuses the real shared root {real}: set LEAK_CHECK_PARENT", result.stderr)
+        self.assertFalse(real.exists())
+
     def check(self) -> subprocess.CompletedProcess[str]:
         return subprocess.run([str(self.script), "--check"], capture_output=True, text=True, check=False, timeout=60,
                               env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
