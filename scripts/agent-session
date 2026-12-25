@@ -76,6 +76,16 @@ if [[ "${agent##*/}" == omp && -v OMP_CONTEXT ]]; then
     omp_retry_context=("OMP_CONTEXT=$OMP_CONTEXT")
 fi
 
+recover_box_resume() {
+    [[ "${AGENT_SESSION_PREPARE_ONLY:-}" != 1 && -z "${AGENTBOX_BOX:-}" ]] || return 0
+    [[ -n "${OMP_SESSION_LIVE_PROC:-}" || ! -e /.dockerenv ]] || return 0
+    [[ -d "${AGENTBOX_RUN_BASE:-/run/user/$UID/agentbox}" ]] || return 0
+    [[ -x "$DOTFILES_DIR/scripts/agentbox" ]] || return 0
+    local rc=0
+    "$DOTFILES_DIR/scripts/agentbox" recover-exec --resume-target "$1" || rc=$?
+    case "$rc" in 0) exit 0 ;; 1) return 0 ;; *) exit 3 ;; esac
+}
+
 # A session `agentbox move --to <machine>` moved to another machine runs THERE now, and one
 # session id must never run on two machines at once (dispatch://INFRA-993, R4). The move writes
 # a marker, `agentbox-moved`, in the session's own directory (its transcript path without
@@ -86,6 +96,7 @@ fi
 # that session - by path or by id (or a prefix of one) - stops here. The marker counts only on the
 # machine it names as `from=`: a copy that reaches the target with a later bulk copy is inert
 # there. The move removes it again when the resume on the target fails.
+
 guard_file_resume() {
     local moved_index="$HOME/.omp/agentbox-moved" this_machine
     this_machine="${AGENTBOX_HOST:-$(hostname -s)}"
@@ -99,7 +110,7 @@ guard_file_resume() {
         echo "agent-session: this session moved to $to at $at (marker $marker); it runs there now, and one session must not run on two machines. Resume it on $to. If that move failed, the move removes this marker itself; remove it by hand only after checking that the session is not running on $to." >&2
         exit 3
     }
-    local target="" prev="" arg marker
+    local target="" continue_target="" prev="" arg marker
     for arg in "$@"; do
         case "$arg" in --) break ;; --no-session|--goal|--goal=*|--fresh) return 0 ;; esac
         case "$prev" in
@@ -107,6 +118,9 @@ guard_file_resume() {
                 if [[ "$arg" != -* ]]; then target="$arg"; fi ;;
         esac
         case "$arg" in --resume=*|-r=*|--session=*|--restore=*|--session-id=*) target="${arg#*=}" ;; esac
+        if [[ "$prev" == @(--continue|-c) && "$arg" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
+            continue_target="$arg"
+        fi
         prev="$arg"
     done
     if [[ -n "$target" ]]; then
@@ -118,6 +132,9 @@ guard_file_resume() {
         fi
     fi
     unset -f moved_refuse
+    if [[ -n "${target:-$continue_target}" ]]; then
+        recover_box_resume "${target:-$continue_target}"
+    fi
     # Nor is a session resumed while an omp on this machine runs it (scripts/omp-session-live):
     # every resume path comes through here - tmux-resurrect-omp, a pane restarter, a move's
     # relauncher, a person - and on 2026-11-03 two of them started 51 live sessions a second time.
@@ -312,7 +329,7 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
         session_dir="${PI_CODING_AGENT_SESSION_DIR:-}" profile="" session_cwd="$PWD" resuming=false
         session_id="" fork_target="" resume_target="" resume_seen=false
         continuing=false continue_next="" continue_seen=false continue_pending=false
-        first_residual=true end_options=false unrecognized=false
+        first_residual=true end_options=false unrecognized=false recovery_resume=true
         adopt_args=() launch_args=("$@") messages=()
         full_id='^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
         # With no explicit target, a standalone full ID can be an import/check hint.
@@ -335,6 +352,9 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
                 fi
                 if "$continue_pending"; then continue_next="$arg"; continue_pending=false; fi
             fi
+            case "$flag" in
+                --no-session|--fresh|--goal|--help|-h|--version|-v|--fork) recovery_resume=false ;;
+            esac
             case "$flag" in
                 --) end_options=true ;;
                 --resume|-r|--restore|--session)
@@ -397,6 +417,9 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
         if [[ -n "$named_target" ]]; then adopt_args=("--include=$named_target" --named-only); fi
         boxed=false
         if [[ -n "${AGENTBOX_BOX:-}" || -e /.dockerenv ]]; then boxed=true; fi
+        if ! "$boxed" && "$recovery_resume" && [[ -n "$named_target" ]]; then
+            recover_box_resume "$named_target"
+        fi
         # A launch that names no session and asks for no resume starts a new one: it has nothing
         # to adopt, so it runs no adoption and no live-session check (Sami, INFRA-3905, 16:49Z).
         if (( ${#adopt_args[@]} )) || { ! "$boxed" && "$resuming"; }; then

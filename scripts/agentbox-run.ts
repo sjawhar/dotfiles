@@ -362,6 +362,37 @@ async function reportedSession(ompPid: number): Promise<{ sid: string; file: str
 	return { sid: m[2], file: m[3] };
 }
 
+type ExecRecovery = { session: string; file: string };
+
+function consumeExecRecovery(): ExecRecovery | undefined {
+	const filename = path.join(runtimeDir, "agentbox-exec-recovery");
+	let fd: number;
+	try {
+		fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw error;
+	}
+	try {
+		const stat = fs.fstatSync(fd);
+		if (!stat.isFile() || stat.size > 8192) throw new Error("invalid recovery record size or type");
+		const record = JSON.parse(fs.readFileSync(fd, "utf8"));
+		const storage = process.env.OMP_SESSION_STORAGE === "sql" ? "sql" : "file";
+		if (record?.version !== 1 || record.storage !== storage || typeof record.session !== "string" ||
+			!SESSION_UUID.test(record.session) || typeof record.file !== "string" || !path.isAbsolute(record.file) ||
+			!record.file.endsWith(`_${record.session}.jsonl`) || /[\0\n\r]/.test(record.file)) {
+			throw new Error("invalid recovery session, transcript path or storage");
+		}
+		if (storage === "file" && !fs.statSync(record.file).isFile()) {
+			throw new Error("the recovery transcript is not a regular file");
+		}
+		fs.unlinkSync(filename);
+		return { session: record.session, file: record.file };
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
 // One line per restart request, for `agentbox restart` on the host or in the box to read back.
 // Appended in the signal handler, before omp is signalled, so the line is there by the time
 // anything can see the restart happen. A request a caller left in requestDir (below) is answered
@@ -602,10 +633,20 @@ export function oomBiasPass(runnerPid: number, ompPid: number, adj = OOM_BIAS_AD
 }
 
 if (import.meta.main) {
-	const launchArgv = process.argv.slice(2);
+	let launchArgv = process.argv.slice(2);
 	if (launchArgv[0] !== "omp") {
 		process.stderr.write("agentbox-run: usage: agentbox-run.ts omp [args…]\n");
 		process.exit(2);
+	}
+	let recovery: ExecRecovery | undefined;
+	try {
+		recovery = consumeExecRecovery();
+		if (recovery) launchArgv = relaunchArgv(launchArgv, recovery.file);
+		// The previous container can have assigned the same namespace PID to its omp.
+		if (recovery) fs.rmSync(sessionReportPath, { force: true });
+	} catch (error) {
+		note(`could not resume after restoring Docker exec: ${error}`, true);
+		process.exit(3);
 	}
 	const home = process.env.HOME ?? "";
 	const refusedAtStart = movedRefusal(launchArgv, home, machine);
@@ -694,6 +735,7 @@ if (import.meta.main) {
 	child = running;
 	startedAt = Date.now();
 	note(`omp started (pid ${running.pid}): ${launchArgv.join(" ")}`);
+	if (recovery) wakeOverEnvoy(recovery.session);
 	const oomBias = setInterval(() => {
 		try {
 			oomBiasPass(process.pid, running.pid);
