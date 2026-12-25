@@ -389,8 +389,30 @@ keep it from running at all.
 
 **One walker at a time, and never at others' expense.** A run's steps go one after another, and an
 `--apply` run takes an flock on `/run/agent-clean/run.lock`, in a directory only root may write: a
-second one, the timer's or one by hand, says so and exits 0. A dry run removes nothing and takes no
-lock. Before each directory it removes, and every 500 entries `stale-tmp` walks, a run reads `full
+second one, the timer's or one by hand, says so and exits 0. A run with a lock file of its own
+(`AGENT_CLEAN_LOCK`, another file by device and inode, whatever its path spells) takes
+`/run/agent-clean/run.lock` too, unless it also has a staging directory of its own
+(`AGENT_CLEAN_STAGING`): the staging directories hold every run's entries. On 2026-12-25 a
+fixture run with only its own lock moved back four Bazel output bases that the timer's live run had
+staged (`test_a_run_with_a_lock_of_its_own_takes_the_shared_lock_too_while_it_uses_the_shared_staging`,
+`test_a_lock_spelled_like_the_shared_one_that_opens_another_file_still_takes_the_shared_one`). Each
+`rm` the run starts as root, of a staged tree, and each Bazel removal worker keeps the run's lock
+until it exits, so a run killed during an `rm` leaves the lock held while that `rm` runs on
+(`test_every_rm_a_run_starts_keeps_the_runs_lock`). The `rm` of the git record of a worktree the run
+removed does not get the lock. It runs as the repository's owner, from a `PATH` that user controls,
+and a program holding the run's open lock file could release the run's flock (`LOCK_UN`) while the
+run still held it (`test_a_command_run_as_a_repositorys_owner_gets_no_fd_of_the_runs_lock`). As
+root, every command a run starts (`rm`, the Bazel workers and their `ionice`, `docker`, `runuser`)
+finds its program in `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, the `PATH` the
+unit sets, never on a `PATH` the run inherited: a run by hand can inherit one with a directory a user
+writes (`test_a_run_as_root_finds_its_commands_in_the_system_directories_alone`). A process of uid 0
+reads no setting for that `PATH`: `AGENT_CLEAN_PATH` counts only in a test process that is not root
+(`test_a_process_of_uid_0_never_takes_its_commands_path_from_agent_clean_path`). The script runs on
+`/usr/bin/python3`, never on a `python3` the caller's `PATH` finds
+(`test_the_script_runs_on_the_system_python_whatever_python3_a_path_names`), and that interpreter runs
+isolated (`-I`), so a module of the caller's `PYTHONPATH` or user site directory, a `sitecustomize.py`
+of theirs included, is not loaded (`test_a_direct_run_loads_no_module_from_the_callers_python_path`). A dry
+run removes nothing and takes no lock. Before each directory it removes, and every 500 entries `stale-tmp` walks, a run reads `full
 avg10` from `/proc/pressure/memory`; while it is over 10, or cannot be read as a finite share from 0
 to 100, the run sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step
 stops, logs "paused out on memory pressure", and keeps everything it had not yet decided, and the
@@ -420,7 +442,10 @@ descriptors through a socket. A descriptor queued on a Unix socket (`SCM_RIGHTS`
 after their last scan. Host root processes can still enter staging by path between the scan and
 removal and lose their working directory. `scratch-mktemp` stages up to 200 directories per batch;
 `session-tmp` and the other directory steps stage up to 20.
-`AGENT_CLEAN_QUARANTINE_BATCH` overrides these limits. Each name carries its whole old path.
+`AGENT_CLEAN_QUARANTINE_BATCH` overrides these limits. Each name carries its whole old path, and the
+run that staged it: its pid and that process's start time, in base 36. The start time takes its room
+from the name's random part, so the name is no longer than one without it, and every path that fit
+before still fits (`test_a_staged_name_carries_its_run_and_takes_every_path_a_name_without_it_took`).
 One `/proc` read begins after the last move and decides the whole batch: which directories to
 remove and which to move back. The read per batch limits `scratch-mktemp` throughput, so the larger
 batch shares that cost across more directories without increasing the run's time budget or the
@@ -439,10 +464,21 @@ A run stopped in between (systemd's SIGTERM, an error) tries to restore each und
 A collision leaves the copy in staging for recovery. Before removal the cleaner adds `removing-` to
 the staged name, or `discard-` if a replacement already exists. A later run checks these entries
 again before resuming removal and never restores a possibly partial tree. For unmarked entries it
-tries a restore and checks any collision as described above. The step logs the age limit on its
-process scan. The floors and limits are settings (`devbox/agent-clean`'s header).
+tries a restore and checks any collision as described above. Recovery touches no entry of a run
+still going, marked or not, whatever lock that run holds: a live process other than the recovering
+run, with the pid and start time in the name, keeps the entry staged. One that has exited does not,
+whether or not its parent has reaped it. A process whose state cannot be read keeps the entry too,
+and fails the run; the run's notice gives the pid and the error whole, also in its short form when
+many steps fail too, and shortens a long path in its middle to fit
+(`test_a_notice_shortens_the_path_of_a_long_recovery_cause_and_keeps_its_pid_and_error_whole`,
+`test_a_notice_cut_short_for_many_failed_steps_keeps_the_pid_and_error_of_a_failed_recovery`). An older name with the pid alone
+has only the lock (`test_recovery_leaves_what_a_live_run_staged_whatever_lock_it_holds`,
+`test_recovery_tells_a_gone_run_from_a_later_process_with_its_pid`,
+`test_recovery_moves_back_what_a_run_staged_once_it_has_exited_though_nothing_reaped_it`). The step
+logs the age limit on its process scan. The floors and limits are settings (`devbox/agent-clean`'s header).
 
-Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes,
+Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`, but one that finds the lock held,
+or cannot take it, writes none and says so in the journal. The line has each step's removals, bytes,
 keeps by reason (`held`, `recent`, `unknown`, `mount`, ...) and first failure (`error`, or `null` if
 there was none). For `bazel` and `bazel-orphans`, `passed_over` lists the unreadable paths the scan proved were on
 other filesystems; the run prints them too. The line also records which directories `stale-tmp`
