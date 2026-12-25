@@ -2,7 +2,7 @@
 
 An agent cleans this box by hand, with `devbox/agent-clean`. This file says what it removes, what it
 keeps, and how to run it, biggest first. Two timers run on their own: `agent-clean.timer`, which
-runs five of its steps as root every 6 hours, and the daily temporary-file sweeps, both at the end
+runs six of its steps as root every 6 hours, and the daily temporary-file sweeps, both at the end
 of this file. Nothing else cleans the disks.
 
 ## How to run it
@@ -20,10 +20,11 @@ not finish in minutes, and `df` answers at once. It exits 0 when every
 check it ran had an answer and every removal worked, 1 otherwise, and 2 on a step it does not know.
 
 It needs root: `--apply` refuses to run without it, and every step that removes reads `/proc` as
-root first. Without root, `session-tmp`, `scratch-mktemp`, `stale-tmp` and `docker-volumes` refuse to
-run, and exit 1. A dry run of the other steps reads only this user's processes, and stops, exiting 1,
-while a container runs or `docker ps` fails: an agent box's processes run as other users, so only
-root reads them and what is bound into the box.
+root first, but for `gocache-trim` and the Docker steps (below). Without root, `session-tmp`,
+`scratch-mktemp`, `stale-tmp` and `docker-volumes` refuse to run, and exit 1. A dry run of
+`gocache-trim` needs no root. A dry run of the other steps reads only this user's processes, and
+stops, exiting 1, while a container runs or `docker ps` fails: an agent box's processes run as
+other users, so only root reads them and what is bound into the box.
 
 ## What it keeps
 
@@ -237,6 +238,7 @@ the scan incomplete. Failures reading whole processes or file descriptor tables 
 | step | what goes | and only when |
 | --- | --- | --- |
 | `go-caches` | each Go build cache marked by `trim.txt` and Go's `README`, at most four levels below `/mnt/scratch/<user>`, `/mnt/nvme/<user>` and `~/.cache`. The shared top-level `gocache` directory is excluded. The box launcher removes private AgentBox caches with the box. | no `go`, `compile`, `link`, `asm`, `cgo` or `vet` process runs on the box, for any user (read again before each cache), and nothing holds the cache |
+| `gocache-trim` | in the shared top-level `gocache` only (the `GOCACHE` every session builds in, at the top of `/mnt/scratch/<user>`, `/mnt/nvme/<user>` or `~/.cache`), each entry Go's own trim would pick, removed in place: a file, or a cached executable's directory, whose name ends in `-a` or `-d`, in a subdirectory `00` to `ff`. First each entry unused for 25 hours (`AGENT_CLEAN_GOCACHE_HOURS`); then, while the entries left take over 400 GiB on disk (`AGENT_CLEAN_GOCACHE_CAP_GIB`), the oldest. Never the cache, a subdirectory, `README`, `trim.txt`, `testexpire.txt` or `fuzz` (below) | Go has not marked the entry used for 3 hours (`AGENT_CLEAN_GOCACHE_FLOOR_HOURS`), so nothing used in the last 2 hours goes: Go refreshes an entry's mtime only once it is an hour old. No process check: Go takes a missing entry for a miss and builds it again |
 | `bazel` | each Bazel output base under `~/.cache/bazel/_bazel_<user>`; the repository cache (`cache`) and the unpacked releases (`install`) there | its server is not running: its `server/server.pid.txt` is absent or names a process that is gone, and a pid file it cannot read keeps it. For `cache` and `install`, no Bazel server (`A-server.jar`) runs at all. Write access is given back first, since Bazel makes parts read-only |
 | `bazel-orphans` | Bazel output bases only; never `cache` or `install` | the `bazel` guards pass and the absolute workspace path in `DO_NOT_BUILD_HERE` is confirmed missing. An absent, empty or unreadable marker, or a workspace lookup that fails for any reason other than a missing path or non-directory path component, keeps the base (`test_bazel_orphans_keeps_a_base_with_a_missing_or_empty_marker`, `test_bazel_orphans_keeps_a_base_when_workspace_lookup_is_denied`) |
 | `buck2` | each `buck-out` directory, at most four levels below `~/src`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt` | nothing holds it: a running daemon keeps files in it open |
@@ -254,15 +256,15 @@ own mtime and ctime: an entry made, renamed or removed directly in it changes th
 mounted `noatime`). What it holds does not count. A dead directory goes whole, root's and other
 users' files included, with `rm -rf --one-file-system`, one directory at a time.
 
-Every step removes a directory the same way, in this order with nothing slow between: it waits out
-memory pressure; it checks again that nothing holds the directory and nothing is mounted in it,
-against a read of `/proc` at most 60 s old, or the step's first read's time and half again plus
-10 s when that is longer (read again when older; the step says the age it uses), and its own
-last check (no Go build, no Bazel server); it checks that the directory is still under its root,
-with no symlink at the root or between, and resolves under the root; then it runs `rm`. A read that
-fails its floors or freshness stops the step; a root setting that is not an absolute path, or a
-directory that no longer resolves under its root, fails it. `--one-file-system` stops `rm` at another filesystem;
-a bind mount of the same filesystem is caught before, by the mount check, which keeps the directory.
+Before staging a directory, the cleaner waits out memory pressure. It checks for process holds
+and mounts, runs the step's own check (such as checking for a Go build or Bazel server), and verifies
+that the directory resolves under its configured root without following symlinks. After staging,
+it checks the original and staged paths for holds and mounts again, then checks memory pressure
+before removal. If it had to wait or the process scan is older than its guard age (60 s, or one and
+a half times the first scan's duration plus 10 s when that is longer), it scans and checks again.
+A read that fails its floors or freshness stops the step. A relative root or a directory that no
+longer resolves under its root fails the step. `--one-file-system` stops `rm` at another filesystem.
+The mount check also keeps a directory that contains a bind mount on the same filesystem.
 
 A directory marked as possibly partially removed stays quarantined. Before resuming removal,
 the cleaner checks for mounts and uses a recent process scan that covers staging to check for
@@ -278,7 +280,10 @@ The staged name records which step owns the directory and, for a Bazel output ba
 of its server PID file within the directory. Recovery uses that record even if the configured roots
 change. For an older name without that record, recovery checks only the directory's own
 `server/server.pid.txt`, if present. An unreadable or invalid PID file keeps the directory
-quarantined without blocking recovery of other directories.
+quarantined without blocking recovery of other directories. Only steps that stage what they remove
+can appear in a name the cleaner writes. Recovery leaves a marked entry in staging if its name says
+`gocache-trim`, `stale-tmp`, `docker` or `docker-volumes`
+(`test_recovery_validates_the_step_in_marked_staging_names`).
 When a tree needs write access before removal, the cleaner changes only directories. It does not
 change file permissions, because a file in the tree can also be linked from another output base
 (`test_bazel_removal_does_not_chmod_files_linked_outside_the_staged_copy`).
@@ -336,6 +341,64 @@ hours. A named volume is never removed: give a volume worth keeping a name (`doc
 `-v NAME:/path`). Neither is a volume of another driver, or one made with driver options (`--mount
 ...,volume-opt=...`), whose data is not in its mountpoint.
 
+**The shared Go build cache** (`gocache-trim`). Go trims its cache itself only of entries unused
+for 5 days, at most once a day. Without `-trimpath`, Go keys each package's compile by its absolute
+directory, so every worktree adds its own copy of each package: on 2026-12-25 the shared cache on
+`/mnt/scratch` held 1,193 GiB in 2,607,647 entries, every one used in the last 24 hours. The step
+opens each configured root, and each cache, a part at a time from `/` with no symlink on the way
+(a root with one on its path is refused, and said; roots are not resolved), checks Go's `README`
+and `trim.txt` through the cache's handle (regular files, opened without blocking, so a FIFO in
+place of one holds nothing up), refuses a cache with a filesystem mounted at or under it when it
+starts (`/proc/self/mountinfo`; a mount made after needs root in the host's mount namespace, which
+no session or agent box has), and after that works only through the handle. Each directory it opens after that (each subdirectory, and each
+inside a cached executable) is opened by `openat2` with `RESOLVE_NO_XDEV`, so the kernel refuses a
+mount crossed at the open, and checked by its handle to be on the cache's own mount (`mnt_id` in
+`/proc/self/fdinfo`): a bind mount of the same filesystem is caught with no path to compare, and a
+directory on another mount is kept, counted (`mount`) and fails the step. `gocache` itself is opened from its
+root's handle the same way and must be on the root's mount, so a cache bound there from elsewhere
+is refused, and said. Every entry of a cached executable, files too, is opened and checked, removing
+nothing, before any of it goes, so a mount anywhere in one, a bound file too, keeps it whole. A
+directory that becomes another mount after that walk (a bind moved in by a rename) stops the
+removal: the entry is kept, counted as a mount, and said "kept whole" when nothing had gone yet,
+or "partly removed" with how many entries went before it; a bound file moved in shows as an unlink
+that fails with EBUSY, and counts the same. Go makes the entry again, and nothing outside the
+cache is touched. The line names what it met, a file or a directory. A first pass reads every
+entry. Then passes remove entries, oldest first: each entry unused for 25 hours, picked as Go's
+`trimSubdir` (`cmd/go/internal/cache`) picks one (its mtime before the cutoff, so one at the cutoff
+stays), a day past the limit at a time; then, judged from what those passes left, while the
+entries would take more than the cap on disk (`st_blocks`), an hour of the oldest at a time, up to
+the minute of mtimes that brings the cache under the cap. So a run
+stopped at its budget has removed no entry while an older one stays, but within a day for the age rule's
+passes, which are a day wide, and within an hour for the cap's. Neither
+rule removes an entry Go marked used within the 3-hour floor; when the rest is inside it, the cache
+stays over its cap, and the step says so (`floor` in the log's keeps) without failing. It also says
+so when entries were used again, or removed by another, after its first pass, and the next run goes
+on. A dry run's figures for the cap are an estimate: it cannot see an entry used later. And when
+the oldest cap candidates vanish before their pass, a run can remove less than it could; it says
+the cache is still over its cap, and the next run takes the rest. Unlike Go's `trimSubdir`, which judges an `-a` or `-d` symlink by its target's age and unlinks
+it, the step keeps a symlink: Go makes none there, and a cleaner run as root follows no link a
+session could plant.
+
+Right before it removes an entry, the step reads its mtime again through its directory and keeps
+one a go command has used since (`refreshed` in the log's keeps). That leaves the window Go's own
+trim has: a go command that looks an entry up in the moment between that read and the removal
+loses it and fails once, and run again it builds the entry anew. Each pass works with 16 processes
+at once, one subdirectory each (`AGENT_CLEAN_GOCACHE_WORKERS`): on 2026-12-25 an unlink there waited
+on XFS's deferred inode inactivation, and one at a time ran at about 23 files a second, 16
+processes at about 3,000. Once the budget is spent no worker starts another entry, and one still in
+a removal 5 seconds later is killed and reaped; each worker also dies with the run
+(`PR_SET_PDEATHSIG`). A file entry goes in one `unlink`; a cached
+executable's directory goes by a walk of handles that removes its files and then it, refuses a
+directory on another device, and keeps one that is not the directory its listing read (`moved`),
+so a run killed in that walk can leave that one entry part removed,
+which Go reads as a miss. It never removes a subdirectory: `go clean -cache` does, and Go makes
+them only when it opens the cache, so the builds that wrote entries during that 33-minute delete
+on 2026-12-17 failed. A subdirectory it cannot open (a symlink in its place) is kept and fails the
+step, and so does a worker that fails or exits with a status other than 0. A floor under 3 hours,
+an age limit under the floor, a negative cap or no workers is refused, and the step removes
+nothing. For each cache it says what the age rule removed, what the cap removed and how long ago
+the newest of those was used, and what the entries take after.
+
 For `session-tmp`, `devbox/session-scratch-reap` removes a session's directory sooner: by whether
 the session is still alive, not by age. Run it with `--dry-run` first.
 
@@ -365,8 +428,8 @@ it can discard reusable outputs of workspaces that still exist, and it can remov
 
 ## Every 6 hours, as root (`agent-clean.timer`)
 
-`agent-clean.timer`, a system timer, runs `agent-clean docker-volumes session-tmp scratch-mktemp
-stale-tmp bazel-orphans --apply` as root at 00:00, 06:00, 12:00 and 18:00 in the box's time zone, plus up to 10
+`agent-clean.timer`, a system timer, runs `agent-clean docker-volumes gocache-trim session-tmp
+scratch-mktemp stale-tmp bazel-orphans --apply` as root at 00:00, 06:00, 12:00 and 18:00 in the box's time zone, plus up to 10
 minutes, and catches up a run missed while the box was down. Each run may take 5 hours
 (`TimeoutStartSec`), and stops itself at 4 (`AGENT_CLEAN_BUDGET_SECONDS=14400`, set in the unit): past
 its budget it starts nothing new (no step, folder, volume, file, walk, read of `/proc`, `chmod`, `rm`
@@ -384,8 +447,8 @@ On 2026-12-19 a run with no budget walked one session-tmp folder of about 217,00
 3.5 hours, saying nothing, and systemd stopped it at 5 hours. While a run says nothing for 60 s
 (`AGENT_CLEAN_PROGRESS_SECONDS`), it says what it is doing and how far it has got ("still session-tmp:
 walking ..., staged, for the inodes processes hold: 600 s, 81234 entries"). `docker-volumes` runs
-first: a later step that pauses out on memory pressure, or runs out of the budget, would otherwise
-keep it from running at all.
+first, and `gocache-trim` second: a later step that pauses out on memory pressure, or runs out of
+the budget, would otherwise keep them from running at all.
 
 **One walker at a time, and never at others' expense.** A run's steps go one after another, and an
 `--apply` run takes an flock on `/run/agent-clean/run.lock`, in a directory only root may write: a
@@ -411,10 +474,18 @@ reads no setting for that `PATH`: `AGENT_CLEAN_PATH` counts only in a test proce
 `/usr/bin/python3`, never on a `python3` the caller's `PATH` finds
 (`test_the_script_runs_on_the_system_python_whatever_python3_a_path_names`), and that interpreter runs
 isolated (`-I`), so a module of the caller's `PYTHONPATH` or user site directory, a `sitecustomize.py`
-of theirs included, is not loaded (`test_a_direct_run_loads_no_module_from_the_callers_python_path`). A dry
-run removes nothing and takes no lock. Before each directory it removes, and every 500 entries `stale-tmp` walks, a run reads `full
-avg10` from `/proc/pressure/memory`; while it is over 10, or cannot be read as a finite share from 0
-to 100, the run sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step
+of theirs included, is not loaded (`test_a_direct_run_loads_no_module_from_the_callers_python_path`).
+`gocache-trim` starts no commands. It removes cache entries in place in forked workers. In a root
+run, `command_env()` supplies that `PATH` to commands started through `run()`, including in a worker
+(`test_gocache_trim_starts_no_command_so_none_can_take_a_path_the_run_inherited`,
+`test_gocache_trim_worker_command_env_uses_the_runs_fixed_path`). Each worker runs in a fork of the
+isolated interpreter, using the standard library alone
+(`test_gocache_trim_runs_isolated_and_the_script_imports_only_the_standard_library`). A dry
+run removes nothing and takes no lock. A run reads `full avg10` from `/proc/pressure/memory` before
+removing each staged directory, before walking each Docker volume it considers for removal, every 500
+entries that `stale-tmp` and `docker-volumes` walk, and before each subdirectory `gocache-trim` starts
+in a pass. While pressure is over 10, or the run cannot read it as a finite share from 0 to 100,
+the run sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step
 stops, logs "paused out on memory pressure", and keeps everything it had not yet decided, and the
 run ends: no later step runs, and the run fails and posts in `#fleet-alerts`. The unit runs at
 `Nice=19`, `IOSchedulingClass=idle` and `CPUSchedulingPolicy=idle`, with `MemoryHigh=8G`, so the
@@ -432,7 +503,8 @@ did, mid-step. A run reads everything again when it starts, so it takes a new li
 start.
 
 Each step but `docker-volumes`, which goes by Docker's record of which container uses which volume,
-reads `/proc` once as root before it removes anything, and stops, removing nothing more,
+and `gocache-trim`, which removes single cache entries Go builds again when they are missing, reads
+`/proc` once as root before it removes anything, and stops, removing nothing more,
 when that read did not finish, read fewer than 1,000 processes or 10,000 open files (blind), or took
 longer than 10 minutes (stale). Before its `rm`, a directory is staged: moved, never over anything,
 into `.agent-clean-staging` at its filesystem's root mount. Root owns this directory and sets mode
