@@ -195,6 +195,10 @@ gh_shim_stdin_to_gh() {
 # file: the argument stays as written, and the gate, then gh, opens /dev/fd/N anew and reads every byte from the start.
 # Only a descriptor open for reading is read (`gh release download -O >(…)` names one gh writes), never 1 or 2; a FIFO
 # named by a path of its own (mkfifo) is left to the gate. A read or write error, or more than 64 MiB, refuses the call.
+# A private file that cannot be made, opened or unlinked, before a byte of that stream is read, leaves the stream as it
+# was: the function returns 2 with _fds_why saying so, and the caller sends the call on without the gate, which would
+# read the stream, with the warning. Descriptors already buffered keep pointing at their files.
+_fds_why=""
 gh_shim_buffer_fds() {
     local max=$((64 * 1024 * 1024)) option fd_path stdin_path a name fd key value flags buffer w size
     # The path is the whole argument, or follows a short option (`-F/dev/fd/63`), a long one's `=`, or a field's `=@`.
@@ -216,19 +220,17 @@ gh_shim_buffer_fds() {
         done 2> /dev/null < "/proc/$$/fdinfo/$fd" || continue
         [[ "$flags" =~ ^[0-7]+$ ]] || continue
         (((8#$flags & 3) != 1)) || continue
-        buffer="$(mktemp "${TMPDIR:-/tmp}/gh-shim-fd.XXXXXX")" || {
-            echo "gh shim: refusing: cannot make a private file to hold $name for the leak check" >&2
-            exit 1
-        }
+        _fds_why="cannot make the private file that holds $name for the leak check"
+        buffer="$(mktemp "${TMPDIR:-/tmp}/gh-shim-fd.XXXXXX" 2> /dev/null)" || return 2
         if ! exec {w}> "$buffer"; then
             rm -f "$buffer"
-            echo "gh shim: refusing: cannot open the private file that holds $name for the leak check" >&2
-            exit 1
+            return 2
         fi
         rm -f "$buffer" || {
-            echo "gh shim: refusing: cannot unlink the private file that holds $name for the leak check" >&2
-            exit 1
+            exec {w}>&-
+            return 2
         }
+        _fds_why=""
         head -c "$((max + 1))" <&"$fd" >&"$w" || {
             echo "gh shim: refusing: cannot read $name into a file for the leak check" >&2
             exit 1
@@ -372,8 +374,12 @@ if [[ "${1:-} ${2:-}" != "auth git-credential" ]]; then
     # $PUBLIC_LEAK_CHECK, then public-leak-check.sh on PATH. A pointer the shim cannot read names no check (the shim
     # runs under set -e); the gate then says so.
     _leak_pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
-    if [[ -e "$_leak_pointer" ]]; then
-        _leak_check="$(cat -- "$_leak_pointer" 2> /dev/null)" || _leak_check=""
+    if [[ -e "$_leak_pointer" || -L "$_leak_pointer" ]]; then
+        # Only a readable regular file is read: a FIFO there would block before any deadline starts.
+        _leak_check=""
+        if [[ -f "$_leak_pointer" && -r "$_leak_pointer" ]]; then
+            _leak_check="$(cat -- "$_leak_pointer" 2> /dev/null)" || _leak_check=""
+        fi
     else
         _leak_check="${PUBLIC_LEAK_CHECK:-}"
         [[ -n "$_leak_check" ]] || _leak_check="$(command -v public-leak-check.sh 2> /dev/null || true)"
@@ -381,8 +387,9 @@ if [[ "${1:-} ${2:-}" != "auth git-credential" ]]; then
     unset PUBLIC_LEAK_CHECK_STDIN
     _gate="$_dotfiles/scripts/public-text-gate"
     _gate_rc=0
-    if [[ -f "$_leak_check" && -x "$_leak_check" ]]; then
-        gh_shim_buffer_fds "$@"
+    if [[ -f "$_leak_check" && -x "$_leak_check" ]] && ! gh_shim_buffer_fds "$@"; then
+        gh_shim_unchecked "$_fds_why"
+    elif [[ -f "$_leak_check" && -x "$_leak_check" ]]; then
         PUBLIC_LEAK_CHECK_STDIN_BUFFERS=1 "$_gate" "$@" || _gate_rc=$?
         if ((_gate_rc == 4)); then
             _gate_rc=0

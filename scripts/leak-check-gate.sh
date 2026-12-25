@@ -16,7 +16,12 @@
 leak_check_find() {
     local pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path" read=1
     leak_check=""
-    if [[ -e "$pointer" ]]; then
+    if [[ -e "$pointer" || -L "$pointer" ]]; then
+        # Only a readable regular file is read: a FIFO there would block before the deadline starts.
+        if [[ ! -f "$pointer" || ! -r "$pointer" ]]; then
+            leak_check_why="the pointer $pointer is not a readable regular file"
+            return 1
+        fi
         { leak_check="$(< "$pointer")"; } 2> /dev/null || read=0
         if ((!read)) || [[ -z "$leak_check" ]]; then
             leak_check_why="the pointer $pointer cannot be read or names nothing"

@@ -366,6 +366,16 @@ class LeakCheckHookTest(BoundedTestCase):
         record = cast(dict[str, str], json.loads(self.misses.read_text(encoding="utf-8")))
         self.assertEqual((record["mode"], record["why"]), ("pre-push", f"cannot read {alone.parent}/leak-check-gate.sh"))
 
+    def test_a_pointer_that_is_no_regular_file_is_a_miss_and_does_not_block(self) -> None:
+        pointer = self.root / "config" / "public-leak-check" / "path"
+        pointer.parent.mkdir(parents=True)
+        os.mkfifo(pointer)
+        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+            [str(HOOK), "origin", "https://github.com/o/r.git"], env=self.env, input="", text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"LEAK CHECK DID NOT FINISH: the pointer {pointer} is not a readable regular file. This push to o/r went out unchecked.",
+                      result.stderr)
+
     def test_an_unwritable_record_still_lets_the_push_go(self) -> None:
         state = self.root / "state"
         _ = state.write_text("not a directory", encoding="utf-8")

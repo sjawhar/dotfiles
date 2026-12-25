@@ -184,6 +184,19 @@ class Gate(Base):
         self.assertEqual(self.gh_log.read_text(), "")
         self.assertEqual(self.stub_log.read_text().splitlines(), ["gh-guard pr comment 9 --body x"] * 2)
 
+    def test_a_pointer_that_is_no_regular_file_is_a_miss_and_does_not_block(self):
+        self.pin_no_check()
+        pointer = Path(self.env["XDG_CONFIG_HOME"]) / "public-leak-check" / "path"
+        pointer.parent.mkdir(parents=True)
+        os.mkfifo(pointer)
+        gate = subprocess.run([str(GATE), "pr", "comment", "9", "--body", "x"], env={**self.env, "STUB_RC": "3"},
+                              capture_output=True, text=True, check=False, timeout=30)
+        shim = subprocess.run([str(GH), "pr", "comment", "9", "--body", "x"], env={**self.env, "STUB_RC": "3"},
+                              capture_output=True, text=True, check=False, timeout=30)
+        self.assertEqual((gate.returncode, shim.returncode), (0, 0), gate.stderr + shim.stderr)
+        self.assertIn("pr comment 9 --body x", self.gh_log.read_text())
+        self.assert_misses([gate.stderr, shim.stderr], r"^the pointer \S+ is not a readable regular file$")
+
     def test_gate_finds_the_check_through_the_machine_pointer(self):
         pointer = Path(self.env["XDG_CONFIG_HOME"]) / "public-leak-check" / "path"
         pointer.parent.mkdir(parents=True)
@@ -290,7 +303,7 @@ class Shim(Base):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("pr comment 9 -R o/r --body x", self.gh_log.read_text())
         self.assertEqual(self.stub_log.read_text(), "")
-        self.assert_misses([result.stderr], r"^the pointer \S+/public-leak-check/path cannot be read or names nothing$")
+        self.assert_misses([result.stderr], r"^the pointer \S+/public-leak-check/path is not a readable regular file$")
 
     def test_a_gate_that_cannot_run_lets_the_call_go_with_a_warning(self):
         self.env = {**self.as_person(), "DOTFILES_DIR": str(self.tmp / "no-dotfiles")}
@@ -376,6 +389,19 @@ class Stdin(Base):
         self.assertEqual(runs, ["run pointer=none"])
         self.assertEqual((self.tmp / "gh-stdin").read_bytes(), self.BODY)
         self.assertRegex(result.stderr.decode(), r"(?m)^LEAK CHECK DID NOT FINISH: cannot make the private file that holds stdin for the leak check\. This gh call went out unchecked\.$")
+        self.assertEqual(len(self.misses()), 1)
+
+    def test_a_descriptor_buffer_that_cannot_be_made_lets_the_untouched_stream_through(self):
+        fake = self.bin / "mktemp"
+        fake.write_text('#!/bin/bash\ncase "$*" in *gh-shim-fd*) exit 1 ;; esac\nexec /usr/bin/mktemp "$@"\n')
+        fake.chmod(0o755)
+        env = {**self.env, "PUBLIC_LEAK_CHECK": str(self.stub), "GH_STDIN": str(self.tmp / "gh-stdin")}
+        result = subprocess.run([str(GH), "pr", "edit", "11", "-R", "o/r", "--body-file", "/dev/stdin"],
+                                env=env, input=self.BODY, capture_output=True, check=False, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.tmp / "gh-stdin").read_bytes(), self.BODY)
+        self.assertEqual(self.stub_log.read_text(), "", "the gate would have read the stream gh needs")
+        self.assertRegex(result.stderr.decode(), r"(?m)^LEAK CHECK DID NOT FINISH: cannot make the private file that holds /dev/stdin for the leak check\. This gh call went out unchecked\.$")
         self.assertEqual(len(self.misses()), 1)
 
     def test_shim_refuses_stdin_over_64_mib(self):
