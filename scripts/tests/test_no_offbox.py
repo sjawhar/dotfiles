@@ -265,6 +265,31 @@ class NoOffbox(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"holds marker {later / '.no-offbox'}", r.stdout)
 
+    def test_a_local_only_marker_refuses_as_the_no_offbox_marker_does(self) -> None:
+        """theorem-session's guard reads `.local-only`, so one marker keeps a tree on this machine
+        for both guards. An allow line naming one marker file lifts that file only."""
+        lanec = self.tree("tmp/lanec")
+        m = lanec / ".local-only"
+        m.write_text("", encoding="utf-8")
+        runs = self.tree("tmp/lanec/runs")
+        r = self.run_check(str(runs))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"REFUSED {runs}: marker {m}", r.stdout)
+        ex = self.run_check("--excludes", str(self.data / "tmp"))
+        self.assertEqual((ex.returncode, ex.stdout), (1, f"{lanec}\n"))
+        self.assertIn(f"holds marker {m}", ex.stderr)
+        lst = self.root / "runs.list"
+        lst.write_text("tmp/lanec/runs/result.json\n", encoding="utf-8")
+        r = self.run_check("--root", str(self.data), "--from", str(lst))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"marker {m}", r.stdout)
+        self.allow(str(m))
+        self.assertEqual(self.run_check(str(runs)).returncode, 0)
+        old = self.mark(lanec)
+        r = self.run_check(str(runs))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"REFUSED {runs}: marker {old}", r.stdout)
+
     def test_a_tar_list_is_checked_entry_by_entry_without_a_walk(self) -> None:
         """The bulk copy's form: tar --no-recursion lists of paths relative to the root."""
         self.patterns("embargo")

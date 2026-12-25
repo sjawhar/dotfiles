@@ -5,7 +5,9 @@
     no-offbox --root ROOT --from LIST [-0]
 
 A path may not leave this machine when:
-  - it, or any directory above it up to /, holds an entry named `.no-offbox` (the marker);
+  - it, or any directory above it up to /, holds an entry named `.local-only` or `.no-offbox`
+    (a marker; theorem-session's own guard reads `.local-only`, so that one keeps data here
+    for both);
   - it holds a marked directory anywhere below it: the tree may not leave AS A WHOLE;
   - it, a directory above it, or a path below it matches a line of a patterns file:
     ~/.config/no-offbox/patterns, and, run as root (sudo, a system unit), that file in every
@@ -18,10 +20,11 @@ A path may not leave this machine when:
 
 A marker inside a subtree listed in an allow file does not refuse: ~/.config/no-offbox/allow
 (and, run as root, that file in every /home user's home), one absolute directory per line, `#`
-starts a comment line. It is for `.no-offbox` files that are test fixtures, not data (the 47
+starts a comment line. It is for marker files that are test fixtures, not data (the 47
 zero-byte fixtures under review-evidence/sendgate-review12-717ae825/replays). It lifts only the
 markers in or below the listed directory: a marker above it, and every pattern, still refuse.
-A line that ends in `/.no-offbox` names one marker file and lifts that marker only.
+A line that ends in `/.local-only` or `/.no-offbox` names one marker file and lifts that marker
+only.
 
 A path gone when read holds no marker, so it is skipped and counted, not refused as unreadable:
 a directory removed while the walk runs (another session's `git worktree remove` in a shared
@@ -56,7 +59,7 @@ import pwd
 import re
 import sys
 
-MARKER = ".no-offbox"
+MARKERS = (".local-only", ".no-offbox")
 ME = "no-offbox"
 # The errors of a path gone when read: removed while the check runs, or a symlink that leads
 # nowhere. Such a path holds no marker. Every other error (EACCES) leaves its answer unknown.
@@ -130,27 +133,32 @@ class Checker:
                 return f"pattern '{raw}' (from {src})"
         return None
 
-    def allowed(self, d):
-        """Whether the marker of directory d is lifted: d is a listed allow directory or below one,
-        or the allow file names d's marker file itself (a line ending in /.no-offbox)."""
-        if os.path.join(d, MARKER) in self.allow:
+    def allowed(self, d, marker):
+        """Whether the marker file `marker` of directory d is lifted: d is a listed allow directory
+        or below one, or the allow file names that marker file itself."""
+        if os.path.join(d, marker) in self.allow:
             return True
-        return any(d == a or d.startswith(a.rstrip("/") + "/") for a in self.allow if os.path.basename(a) != MARKER)
+        return any(d == a or d.startswith(a.rstrip("/") + "/") for a in self.allow if os.path.basename(a) not in MARKERS)
 
     def marker_in(self, d):
-        """The marker file of directory d, '' when it has none, is gone or is allowed, None when d
-        cannot be searched."""
+        """The first marker file of directory d that is not lifted, '' when it has none (gone or
+        lifted), None when d cannot be searched."""
         if d in self.marker_cache:
             return self.marker_cache[d]
-        if self.allowed(d):
-            self.marker_cache[d] = ""
-            return ""
-        m = os.path.join(d, MARKER)
-        try:
-            os.lstat(m)
+        found = ""
+        for name in MARKERS:
+            if self.allowed(d, name):
+                continue
+            m = os.path.join(d, name)
+            try:
+                os.lstat(m)
+            except OSError as e:
+                if e.errno in GONE:
+                    continue
+                found = None
+                break
             found = m
-        except OSError as e:
-            found = "" if e.errno in GONE else None
+            break
         self.marker_cache[d] = found
         return found
 
@@ -195,8 +203,10 @@ class Checker:
             except OSError as err:
                 unread(sd, err)
                 continue
-            if any(e.name == MARKER for e in entries) and not (self.allowed(d) or self.allowed(sd)):
-                out.append((sd, f"holds marker {os.path.join(sd, MARKER)}"))
+            names = {e.name for e in entries}
+            held = [n for n in MARKERS if n in names and not (self.allowed(d, n) or self.allowed(sd, n))]
+            if held:
+                out.append((sd, f"holds marker {os.path.join(sd, held[0])}"))
                 continue
             for e in entries:
                 sp = shown + e.path[len(real):]
