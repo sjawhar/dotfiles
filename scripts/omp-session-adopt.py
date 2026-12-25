@@ -585,17 +585,20 @@ def refuse_live_named_resume(selectors: list[str], named: dict[Path, str], censu
     # lease by the outermost `<stamp>_<id>` part of a transcript's path (lease_key), so a
     # subagent's transcript, under its parent's directory, is under its parent's lease, which its
     # own id does not name: such a path is asked about as a path too, which omp-session-live reads
-    # by the same rule. A path whose lease is its own id's costs no second census.
+    # by the same rule. A renamed transcript also needs a path probe for its inode and resume argument.
     targets = set(named.values())
-    paths = {str(path) for path, sid in named.items() if lease_key(str(path)) not in (None, sid)}
+    paths = {str(path) for path, sid in named.items()
+             if not NAME.fullmatch(path.name) or lease_key(str(path)) not in (None, sid)}
     for selector in selectors:
         if is_id_prefix(selector.lower()):
             if not any(sid.startswith(selector.lower()) for sid in targets):
                 targets.add(selector.lower())
-        elif selector.endswith(".jsonl") and (match := NAME.fullmatch(Path(selector).name)):
-            targets.add(match[1])
+        elif selector.endswith(".jsonl"):
             path = os.path.abspath(cwd / selector)
-            if lease_key(path) not in (None, match[1]):
+            match = NAME.fullmatch(Path(selector).name)
+            if match:
+                targets.add(match[1])
+            if not match or lease_key(path) not in (None, match[1]):
                 paths.add(path)
     for target in [*sorted(targets), *sorted(paths)]:
         result = census.run(target)
@@ -702,15 +705,20 @@ def prepare(dsn: str, roots: dict[Path, str], marker_index: Path, dry_run: bool,
         if path in stored and st.st_size <= stored[path][1]
     })
     importer = None
+    attempted_import = False
     for root, stats in trees.items():
         try:
-            check_tree(root, stats, stored, prefixes)
+            refresh_snapshot = attempted_import
+            if not refresh_snapshot:
+                check_tree(root, stats, stored, prefixes)
             counts["ready"] += 1
             if not dry_run:
+                attempted_import = True
                 if importer is None:
                     importer = load_importer()
-                import_tree(dsn, root, stats, stored, prefixes, importer)
-                counts["adopted"] += 1
+                imported = import_tree(dsn, root, stats, stored, prefixes, importer,
+                                       refresh_snapshot=refresh_snapshot)
+                counts["adopted" if imported else "stored"] += 1
         except (Refusal, OSError, ValueError) as error:
             refused(root, error)
     return counts
@@ -725,22 +733,60 @@ def host_resume(path: Path) -> Refusal:
                    + f"agentbox new --dir {shlex.quote(os.getcwd())} -- omp --resume {shlex.quote(str(path))}")
 
 
-class CopyRows:
-    """Extract the installed importer's COPY text, not its per-file SQL."""
+COPY_BATCH_BYTES = 16 << 20
+COPY_PAUSE = 1.5
+COPY_PARTS = "COPY public.omp_session_files_parts (path, start_offset, content) FROM STDIN;\n"
 
+
+class CopyRows:
     def __init__(self, output: TextIO):
         self.output: TextIO = output
         self.copying: bool = False
+        self.batch_bytes: int = 0
+        self.batches: int = 1
+        _ = output.write(COPY_PARTS)
 
     def write(self, text: str) -> int:
-        if self.copying:
-            if text == "\\.\n":
-                self.copying = False
-            else:
-                _ = self.output.write(text)
-        elif text.startswith("COPY "):
-            self.copying = True
+        if not self.copying:
+            self.copying = text.startswith("COPY ")
+        elif text == "\\.\n":
+            self.copying = False
+        else:
+            content = text.split("\t", 2)[-1].removesuffix("\n")
+            # The importer escapes backslashes, tabs and line breaks as two-character pairs.
+            size = len(content.encode("utf-8")) - content.count("\\") + content.count("\\\\")
+            if size > COPY_BATCH_BYTES:
+                raise ValueError("a transcript part exceeds the COPY batch limit")
+            if self.batch_bytes + size > COPY_BATCH_BYTES:
+                _ = self.output.write(f"\\.\nSELECT pg_catalog.pg_sleep({COPY_PAUSE});\n{COPY_PARTS}")
+                self.batch_bytes = 0
+                self.batches += 1
+            _ = self.output.write(text)
+            self.batch_bytes += size
         return len(text)
+
+    def finish(self) -> None:
+        _ = self.output.write("\\.\n")
+
+
+@contextmanager
+def lock_copy() -> Generator[tuple[int, bool]]:
+    # Profiles and custom session directories must share the host's COPY rate.
+    directory = Path.home() / ".omp"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            queued = True
+        else:
+            queued = False
+        yield fd, queued
+    finally:
+        # Closing this fd lets a surviving psql keep the lock after Python exits.
+        os.close(fd)
 
 
 def import_timeout(size: int) -> float:
@@ -749,7 +795,7 @@ def import_timeout(size: int) -> float:
 
 
 @contextmanager
-def import_signals(timeout: float) -> Generator[None]:
+def import_signals() -> Generator[None]:
     def interrupt(signum: int, _frame: object) -> None:
         if signum == signal.SIGALRM:
             raise Refusal("session import exceeded its size-scaled deadline")
@@ -758,7 +804,7 @@ def import_signals(timeout: float) -> Generator[None]:
 
     signals = (signal.SIGALRM, signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
     previous = {signum: signal.signal(signum, interrupt) for signum in signals}
-    timer = signal.setitimer(signal.ITIMER_REAL, timeout)
+    timer = signal.setitimer(signal.ITIMER_REAL, 0)
     try:
         yield
     finally:
@@ -954,28 +1000,41 @@ def check_tree(root: Path, stats: dict[Path, os.stat_result], stored: dict[Path,
             _ = ensure_local_prefix(path, stats[path], stored[path], prefixes.get(path))
 
 
-def adopt(dsn: str, root: Path) -> None:
-    stats = tree_stats(root)
+def check_adoption_snapshot(
+    dsn: str, root: Path, stats: dict[Path, os.stat_result],
+) -> tuple[dict[Path, tuple[int, int]], PrefixParts] | None:
     stored = store_rows(dsn, list(stats), root)
     if root in stored:
         require_matching_tree(dsn, root, root, stored, stats=stats)
-        return
+        return None
     prefixes = store_prefix_parts(dsn, {
         path: (st.st_size, stored[path][1]) for path, st in stats.items()
         if path in stored and st.st_size <= stored[path][1]
     })
     check_tree(root, stats, stored, prefixes)
+    return stored, prefixes
+
+
+def adopt(dsn: str, root: Path) -> None:
+    stats = tree_stats(root)
+    checked = check_adoption_snapshot(dsn, root, stats)
+    if checked is None:
+        return
+    stored, prefixes = checked
     if in_box():
         raise host_resume(root)
     importer = load_importer()
     sid = importer.header_session_id(str(root))
-    if sid and sid in live_ids({sid}, Census()):
+    if sid and not NAME.fullmatch(root.name):
+        refuse_live_named_resume([], {root: sid}, Census(), root.parent)
+    elif sid and sid in live_ids({sid}, Census()):
         raise Refusal(f"{root} is live; after it exits, run omp --resume {shlex.quote(str(root))}")
-    import_tree(dsn, root, stats, stored, prefixes, importer)
+    _ = import_tree(dsn, root, stats, stored, prefixes, importer)
 
 
 def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
-                stored: dict[Path, tuple[int, int]], prefixes: PrefixParts, importer: Importer) -> None:
+                stored: dict[Path, tuple[int, int]], prefixes: PrefixParts, importer: Importer, *,
+                refresh_snapshot: bool = False) -> bool:
     if not hasattr(importer, "write_import_script_with_parts"):
         raise Refusal("the session importer is too old; reinstall the sweep from agent-infra's omp-session-sql/install.sh")
     sid = importer.header_session_id(str(root))
@@ -984,11 +1043,23 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
     match = NAME.fullmatch(root.name)
     if match and match[1] != sid:
         raise Refusal(f"{root} has session ID {sid} in its header, not {match[1]}; check the original transcript before resuming")
-    timeout = import_timeout(sum(st.st_size for path, st in stats.items() if path not in stored))
-    deadline = time.monotonic() + timeout
     key = quote(sid)
     adopted: AdoptionRecords = {}
-    with import_signals(timeout):
+    with import_signals(), lock_copy() as (copy_fd, queued):
+        copy_after = time.monotonic() + COPY_PAUSE
+        if queued or refresh_snapshot:
+            refuse_live_named_resume([], {root: sid}, Census(), root.parent)
+            # A previous import can outlast the local and SQL snapshots used to select this tree.
+            stats = tree_stats(root)
+            if importer.header_session_id(str(root)) != sid:
+                raise Refusal(f"{root} changed its session ID during adoption; check the original transcript before resuming")
+            checked = check_adoption_snapshot(dsn, root, stats)
+            if checked is None:
+                return False
+            stored, prefixes = checked
+        timeout = import_timeout(sum(st.st_size for path, st in stats.items() if path not in stored))
+        deadline = time.monotonic() + timeout
+        _ = signal.setitimer(signal.ITIMER_REAL, timeout)
         # TemporaryFile uses an unnamed inode (or unlinks it on open). No path
         # can retain transcript data even if this process cannot run cleanup.
         with (tempfile.TemporaryFile(mode="w+", encoding="utf-8", buffering=1 << 20) as payload,
@@ -996,7 +1067,6 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
               tempfile.TemporaryFile(mode="w+", encoding="utf-8") as verify):
             # A regular file feeds psql directly. The transaction cannot begin while
             # Python reads, hashes or escapes a transcript.
-            _ = payload.write("COPY public.omp_session_files_parts (path, start_offset, content) FROM STDIN;\n")
             stream = CopyRows(payload)
             manifest: list[str] = []
             for path, before in stats.items():
@@ -1020,8 +1090,14 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
                 adopted[str(path)] = adopted_file(before, digest)
                 manifest.append(f"({quoted}, false, {before.st_mtime_ns // 1_000_000}, "
                                 + f"{nullable(title)}, {nullable(updated)}, {size}, {quote(json.dumps(parts))}, NULL)")
-            _ = payload.write("\\.\n")
+            stream.finish()
             _ = payload.seek(0)
+            # Waiting on entry also covers a prior COPY failure or abrupt client exit.
+            cooldown = max(0, copy_after - time.monotonic())
+            deadline += (stream.batches - 1) * COPY_PAUSE + cooldown
+            _ = signal.setitimer(signal.ITIMER_REAL, remaining_time(deadline))
+            if cooldown:
+                time.sleep(cooldown)
             for path, before in stats.items():
                 if snapshot(path.stat()) != snapshot(before):
                     raise Refusal(f"{path} changed during adoption; close its writer and run omp --resume again")
@@ -1079,7 +1155,7 @@ COMMIT;
             result = subprocess.run(
                 ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate", dsn,
                  "-f", f"/dev/fd/{before_fd}", "-f", "-", "-f", f"/dev/fd/{after_fd}"],
-                pass_fds=(before_fd, after_fd), stdin=payload, stdout=subprocess.DEVNULL,
+                pass_fds=(before_fd, after_fd, copy_fd), stdin=payload, stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE, text=True, errors="replace",
                 timeout=remaining_time(deadline),
                 env={**os.environ, "PGCONNECT_TIMEOUT": str(int(host_check_timeout()))}, check=False,
@@ -1099,6 +1175,7 @@ COMMIT;
     for path, before in stats.items():
         if snapshot(path.stat()) != snapshot(before):
             raise Refusal(f"{path} changed during adoption; close its writer and run omp --resume again")
+    return True
 
 
 class Arguments(argparse.Namespace):

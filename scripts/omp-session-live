@@ -7,8 +7,8 @@
 # restore resumed 50 live sessions again (00:30Z), and a pane restarter resumed one whose omp was
 # alive because a CHILD of it had been killed (00:37Z).
 #
-# An omp runs a session when its own command line names it (`--resume <id>` or a path ending in
-# `_<id>.jsonl`), when it holds that transcript open FOR WRITING (a new session or one
+# An omp runs a session when its command line names the ID or the requested resume path, or it
+# holds that transcript open FOR WRITING (a new session or one
 # resumed by a prefix), or when it is the omp that the session file of its agent box names (a box
 # started after dispatch://INFRA-1720; the end of this file). omp's helper processes
 # (`__omp_worker_*`) are not sessions. A process inside an agent box is seen by its command line
@@ -44,7 +44,7 @@
 # tearing down, and must not be refused for it.
 # --list [--stdin]: print IDs once each. --stdin takes candidate IDs and checks actual writers,
 # not UUID-shaped arguments: the adoption check does not predict a process's session selection.
-# Exit 3 if a box could still hold a session but the census cannot read it after a retry.
+# Exit 3 if a box could still hold a session but a census or renamed-path check cannot read it after a retry.
 #
 # An omp on SQL session storage (OMP_SESSION_STORAGE=sql, the launchers' choice wherever the DSN
 # file below exists) writes no local transcript, so one started from a prompt names its session
@@ -134,9 +134,13 @@ if [[ "$target" == --list ]]; then
         done
         (( count )) || exit 0
     fi
-elif [[ "$target" =~ _(${uuid})\.jsonl$ ]]; then
-    want="${BASH_REMATCH[1]}"
-    file="$(realpath -m -- "$target")"
+elif [[ "$target" == *.jsonl ]]; then
+    want=""
+    if [[ "$target" =~ _(${uuid})\.jsonl$ ]]; then want="${BASH_REMATCH[1]}"; fi
+    if ! file="$(realpath -m -- "$target")"; then
+        printf 'omp-session-live: cannot resolve transcript path %s\n' "$target" >&2
+        exit 3
+    fi
     inode="$(stat -L -c %d:%i -- "$target" 2>/dev/null)"
 elif [[ "${target,,}" =~ ^[0-9a-f][0-9a-f-]{0,35}$ ]]; then
     want="${target,,}"
@@ -177,7 +181,17 @@ writer() {
 # path, which file each holds, by device and inode (one `stat`): the file itself, or another
 # transcript of the session (`other`).
 declare -A holds=() other=()
-if (( ${#pids[@]} )); then
+if (( ${#pids[@]} )) && [[ -n "$file" && -z "$want" ]]; then
+    # A renamed path has no ID to filter by, and an open alias may have a different suffix.
+    if [[ -n "$inode" ]]; then
+        fds=(); for pid in "${pids[@]}"; do fds+=("$P/$pid/fd"); done
+        while IFS= read -r -d '' l; do
+            writer "$l" || continue
+            l="${l#"$P"/}"
+            holds[${l%%/*}]="$file"
+        done < <(find -L "${fds[@]}" -mindepth 1 -maxdepth 1 -samefile "$file" -print0 2>/dev/null || true)
+    fi
+elif (( ${#pids[@]} )); then
     fds=(); for pid in "${pids[@]}"; do fds+=("$P/$pid/fd"); done
     pattern="*_${want}*.jsonl"; [[ -n "$file" ]] && pattern="*_${want}.jsonl"
     links=()
@@ -448,20 +462,29 @@ box_descriptors() {
     # shellcheck disable=SC2016 # The quoted script expands in the box, not on the host.
     timeout "$seconds" docker exec "$cid" sh -c '
         base=/proc/'"$ns"'
-        if '"$list"'; then [ -r "$base/fd" ] && [ -x "$base/fd" ] || exit 1; fi
+        want="'"$want"'" list='"$list"' strict=false
+        if "$list" || [ -z "$want" ]; then
+            strict=true
+            [ -r "$base/fd" ] && [ -x "$base/fd" ] || exit 1
+        fi
         for fd in /proc/'"$ns"'/fd/*; do
             if ! target=$(readlink "$fd"); then
-                if '"$list"' && [ -L "$fd" ]; then exit 1; fi
+                if "$strict" && [ -L "$fd" ]; then exit 1; fi
                 continue
             fi
-            case "$target" in (*_'"$want"'*.jsonl) ;; (*) continue;; esac
+            if "$list" || [ -n "$want" ]; then
+                case "$target" in (*_"$want"*.jsonl) ;; (*) continue;; esac
+            fi
             flags=$(awk "/^flags:/ { print \$2 }" "/proc/'"$ns"'/fdinfo/${fd##*/}" 2>/dev/null)
-            if [ -z "$flags" ]; then
-                if '"$list"' && [ -L "$fd" ]; then exit 1; fi
-                continue
-            fi
+            case "$flags" in
+                ""|*[!0-7]*) if "$strict" && [ -L "$fd" ]; then exit 1; fi; continue ;;
+            esac
             [ $(( 0$flags & 3 )) -ne 0 ] || continue
-            if '"$list"'; then printf "%s\n" "$target"; else stat -L -c %d:%i "$fd"; fi
+            if "$list"; then
+                printf "%s\n" "$target"
+            elif ! stat -L -c %d:%i "$fd" && [ -z "$want" ] && [ -L "$fd" ]; then
+                exit 1
+            fi
         done' 2>/dev/null
 }
 box_pid() { awk '/^NSpid:/ {print $NF}' "$P/$1/status" 2>/dev/null; }
@@ -497,7 +520,9 @@ shift "$n"
 if [ "$readable" -eq 0 ]; then echo E; exit 0; fi
 tab=$(printf "\t") nl=$(printf "\nx")
 nl=${nl%x}
-{ find "$@" -maxdepth 1 -type l -lname "*_${want}*.jsonl" -printf "%p\n" 2>/dev/null; printf "!%s\n" "$?"; } |
+pattern="*_${want}*.jsonl"
+if [ -z "$want" ] && [ "$list" = false ]; then pattern="*"; fi
+{ find "$@" -maxdepth 1 -type l -lname "$pattern" -printf "%p\n" 2>/dev/null; printf "!%s\n" "$?"; } |
 while IFS= read -r fd; do
     case $fd in "!0") echo E; continue ;; "!"*) exit 3 ;; esac
     base=${fd%/fd/*}
@@ -557,6 +582,47 @@ box_holds() {
     [[ "$ns" =~ ^[0-9]+$ ]] || return 0
     box_descriptors "$cid" "$ns" 10
 }
+
+# Exit 1 if the original process is gone, and 3 if neither reader could judge it.
+# The census also needs the recovered namespace PID to match a later box session report.
+read_box_descriptors() {
+    local pid="$1" cid="${boxed_cids[$1]}" start="${starts[$1]}" ns="${boxed_pids[$1]}" rc name
+    box_descriptor_values="" box_read_error=""
+    process_gone "$pid" "$start" && return 1
+    if [[ -n "${host_read[$pid]:-}" ]]; then
+        box_descriptor_values="${host_seen[$pid]:-}"
+        return 0
+    fi
+    if [[ ! "$ns" =~ ^[0-9]+$ ]]; then
+        ns="$(box_pid "$pid")"
+        process_gone "$pid" "$start" && return 1
+        if [[ ! "$ns" =~ ^[0-9]+$ ]]; then
+            printf -v box_read_error 'omp-session-live: cannot read the namespace PID for box %s (host PID %s)' "$cid" "$pid"
+            return 3
+        fi
+        boxed_pids[$pid]="$ns"
+    fi
+    if box_descriptor_values="$(box_descriptors "$cid" "$ns" 10)"; then
+        :
+    else
+        process_gone "$pid" "$start" && return 1
+        if box_descriptor_values="$(box_descriptors "$cid" "$ns" "$(retry_timeout)")"; then
+            :
+        else
+            rc=$?
+            process_gone "$pid" "$start" && return 1
+            name="$(timeout 2 docker inspect --format '{{.Name}}' "$cid" 2>/dev/null)" || name=""
+            process_gone "$pid" "$start" && return 1
+            name="${name#/}"
+            [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || name=""
+            printf -v box_read_error 'omp-session-live: cannot read box %s (host PID %s). Root on this host could not read its descriptors (sudo -n), and docker exec failed twice (last exit %s).' \
+                "${name:+$name / }$cid" "$pid" "$rc"
+            return 3
+        fi
+    fi
+    process_gone "$pid" "$start" && return 1
+    return 0
+}
 # A census lists every session whose lease is live, before it reads any box: when they cover every
 # candidate there is nothing left to prove. A read that fails is held against the census only at
 # its end, and only if some candidate is still unproven then.
@@ -566,8 +632,8 @@ if "$list" && [[ -n "$sql_dsn" ]]; then
         if "$limited" && (( ${#listed[@]} == ${#wanted[@]} )); then exit 0; fi
     fi
 fi
-declare -A boxed_cids=() boxed_pids=() starts=()
-if "$list"; then
+declare -A boxed_cids=() boxed_pids=() starts=() unread_boxes=()
+if "$list" || [[ -n "$file" && -z "$want" && -n "$inode" ]]; then
     # Record boxed processes even if their command line cannot identify a writer.
     # The box's session report can independently prove that one holds a session.
     unread=()
@@ -579,7 +645,7 @@ if "$list"; then
         if [[ "$cg" =~ docker-([0-9a-f]{64})\.scope ]]; then
             boxed_cids[$pid]="${BASH_REMATCH[1]}" starts[$pid]="$start"
             boxed_pids[$pid]="$(box_pid "$pid")"
-            [[ -n "${held_ids[$pid]:-}" ]] || unread+=("$P/$pid")
+            [[ -n "${held_ids[$pid]:-}${holds[$pid]:-}" ]] || unread+=("$P/$pid")
         fi
     done
     # Root reads every box at once, after each start time was read: a pid reused since then
@@ -588,14 +654,40 @@ if "$list"; then
         host_descriptors 10 "${unread[@]}" || if (( $? == 124 || $? == 3 )); then host_descriptors "$(retry_timeout)" "${unread[@]}" || :; fi
     fi
 fi
+
+matches_renamed_resume_arg() {
+    local pid="$1" prev="$2" arg="$3" cwd
+    case "$arg" in
+        --resume=*|-r=*|--session=*|--restore=*|--session-id=*) arg="${arg#*=}" ;;
+        *) case "$prev" in --resume|-r|--session|--restore|--session-id) ;; (*) return 1 ;; esac ;;
+    esac
+    [[ "$arg" == *.jsonl ]] || return 1
+    if [[ "$arg" != /* ]]; then
+        cwd="$(readlink "$P/$pid/cwd" 2>/dev/null)" || return 1
+        arg="$cwd/$arg"
+    fi
+    [[ "$(realpath -m -- "$arg")" == "$file" ]]
+}
+
 for pid in ${pids[@]+"${pids[@]}"}; do
     [[ "$pid" == "$$" ]] && continue
-    mapfile -d '' -t args 2>/dev/null <"$P/$pid/cmdline" || continue
+    if ! mapfile -d '' -t args 2>/dev/null <"$P/$pid/cmdline"; then
+        [[ -n "$file" && -z "$want" && -v "boxed_cids[$pid]" ]] || continue
+        args=()
+    fi
     case " ${args[*]} " in *__omp_worker*) continue ;; esac
     how="" byid=""
     if ! "$limited"; then
     for ((i = 1; i < ${#args[@]}; i++)); do
         a="${args[i]}"
+        if [[ -n "$file" && -z "$want" ]]; then
+            [[ "$a" != -- ]] || break
+            if matches_renamed_resume_arg "$pid" "${args[i-1]}" "$a"; then
+                how="its command line names $file"
+                break
+            fi
+            continue
+        fi
         if [[ "$a" =~ _(${uuid})\.jsonl$ ]]; then id="${BASH_REMATCH[1]}"
         elif [[ "$a" =~ ^${uuid}$ ]]; then id="$a"
         else continue; fi
@@ -622,48 +714,35 @@ for pid in ${pids[@]+"${pids[@]}"}; do
         # or else ask its box, if the host's scan found no writer for a candidate.
         cid="${boxed_cids[$pid]:-}"
         if [[ -n "$cid" && -z "${held_ids[$pid]:-}" ]]; then
-            start="${starts[$pid]}" ns="${boxed_pids[$pid]}"
-            process_gone "$pid" "$start" && continue
-            if [[ -n "${host_read[$pid]:-}" ]]; then
-                seen="${host_seen[$pid]:-}"
+            if read_box_descriptors "$pid"; then
+                :
+            elif (( $? == 3 )); then
+                printf '%s\n' "$box_read_error" >&2
+                exit 3
             else
-                if [[ ! "$ns" =~ ^[0-9]+$ ]]; then
-                    ns="$(box_pid "$pid")"
-                    process_gone "$pid" "$start" && continue
-                    if [[ ! "$ns" =~ ^[0-9]+$ ]]; then
-                        printf 'omp-session-live: cannot read the namespace PID for box %s (host PID %s)\n' "$cid" "$pid" >&2
-                        exit 3
-                    fi
-                    boxed_pids[$pid]="$ns"
-                fi
-                if ! seen="$(box_descriptors "$cid" "$ns" 10)"; then
-                    process_gone "$pid" "$start" && continue
-                    if seen="$(box_descriptors "$cid" "$ns" "$(retry_timeout)")"; then
-                        :
-                    else
-                        rc=$?
-                        process_gone "$pid" "$start" && continue
-                        name="$(timeout 2 docker inspect --format '{{.Name}}' "$cid" 2>/dev/null)" || name=""
-                        process_gone "$pid" "$start" && continue
-                        name="${name#/}"
-                        [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || name=""
-                        printf 'omp-session-live: cannot read box %s (host PID %s). Root on this host could not read its descriptors (sudo -n), and docker exec failed twice (last exit %s).\n' \
-                            "${name:+$name / }$cid" "$pid" "$rc" >&2
-                        exit 3
-                    fi
-                fi
+                continue
             fi
             while IFS= read -r held; do
                 if [[ "$held" =~ _(${uuid})\.jsonl$ ]]; then list_id "${BASH_REMATCH[1]}"; fi
-            done <<<"$seen"
+            done <<<"$box_descriptor_values"
         fi
         continue
     fi
     [[ -z "$how" && -n "${holds[$pid]:-}" ]] && how="it holds ${holds[$pid]} open"
-    if [[ -z "$how" && -n "$byid" && -z "${other[$pid]:-}" ]]; then
-        seen="$(box_holds "$pid")"
-        if [[ -z "$seen" ]]; then how="its command line names $want"
-        elif [[ -n "$inode" && $'\n'"$seen"$'\n' == *$'\n'"$inode"$'\n'* ]]; then how="it holds $file open in its box"; fi
+    if [[ -z "$how" && -n "$file" ]]; then
+        if [[ -z "$want" && -n "$inode" && -v "boxed_cids[$pid]" ]]; then
+            if read_box_descriptors "$pid"; then
+                if [[ $'\n'"$box_descriptor_values"$'\n' == *$'\n'"$inode"$'\n'* ]]; then
+                    how="it holds $file open in its box"
+                fi
+            elif (( $? == 3 )); then
+                unread_boxes[$pid]="$box_read_error"
+            fi
+        elif [[ -n "$byid" && -z "${other[$pid]:-}" ]]; then
+            seen="$(box_holds "$pid")"
+            if [[ -z "$seen" ]]; then how="its command line names $want"
+            elif [[ -n "$inode" && $'\n'"$seen"$'\n' == *$'\n'"$inode"$'\n'* ]]; then how="it holds $file open in its box"; fi
+        fi
     fi
     if [[ -n "$how" ]]; then reason_by_pid[$pid]="$how"; fi
 done
@@ -766,7 +845,7 @@ for pid in "${pids[@]}"; do
     fi
 done
 # No process shows the session live, so its SQL lease decides (the header says when it counts).
-if (( found )) && [[ -n "$sql_dsn" ]]; then
+if (( found )) && [[ -n "$sql_dsn" && -n "$lease_key" ]]; then
     read_leases "$lease_key" || { printf 'omp-session-live: %s\n' "$lease_error" >&2; exit 3; }
     for row in ${lease_rows[@]+"${lease_rows[@]}"}; do
         IFS=$'\t' read -r sid host pid age <<<"$row"
@@ -782,6 +861,13 @@ if (( found )) && [[ -n "$sql_dsn" ]]; then
             printf 'lease\t%s\n' "pid $pid on $host holds the SQL lease of $sid ($renewed)"
         fi
         found=0
+    done
+fi
+if (( found )); then
+    for pid in "${!unread_boxes[@]}"; do
+        process_gone "$pid" "${starts[$pid]}" && continue
+        printf '%s\n' "${unread_boxes[$pid]}" >&2
+        exit 3
     done
 fi
 exit "$found"
