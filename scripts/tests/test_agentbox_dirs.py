@@ -75,6 +75,7 @@ class AgentboxDirs(unittest.TestCase):
         write_stub(stubs, "agent-secrets", "echo none; exit 1")
         write_stub(self.root / "dotfiles" / "scripts", "envoy-nats-seed", "exit 1")
         (self.root / "dotfiles/scripts/agentbox-docker-snapshot").symlink_to(DOTFILES / "scripts/agentbox-docker-snapshot")
+        (self.root / "dotfiles/scripts/agentbox-exec-recovery.py").symlink_to(DOTFILES / "scripts/agentbox-exec-recovery.py")
         (self.root / "dotfiles" / "agentbox").mkdir(parents=True, exist_ok=True)
         (self.root / "dotfiles" / "agentbox" / "mounts").symlink_to(DOTFILES / "agentbox" / "mounts")
         (self.root / "dotfiles" / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
