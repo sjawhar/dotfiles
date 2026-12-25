@@ -227,6 +227,17 @@ def docker_json(target: str, *, deadline: float | None = None) -> DockerContaine
     return entries[0]
 
 
+def inspect_until_deadline(cid: str, deadline: float) -> DockerContainer | None:
+    while True:
+        try:
+            return docker_json(cid, deadline=deadline)
+        except subprocess.TimeoutExpired:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(0.25, remaining))
+
+
 def docker_probe(cid: str, *, deadline: float | None = None) -> Literal["healthy", "broken", "unknown"]:
     # Sysbox can still start the unprivileged variant while root exec is broken.
     result = command("docker", "exec", cid, "/bin/true", timeout=docker_timeout(deadline))
@@ -688,14 +699,11 @@ def observe_shutdown(
     pid, start = original["main"]
     no_outcome = f"omp PID {pid}, start {start}: no container exit or verified replacement before timeout"
 
-    def inspect() -> DockerContainer | None:
+    while time.monotonic() < deadline:
         try:
-            return docker_json(cid, deadline=deadline)
+            container = inspect_until_deadline(cid, deadline)
         except subprocess.TimeoutExpired as error:
             raise Refusal(no_outcome) from error
-
-    while time.monotonic() < deadline:
-        container = inspect()
         if container is None or original_exited(container, saved):
             return container
         require(original_running(container, saved), "the container generation changed while observing shutdown")
@@ -705,13 +713,18 @@ def observe_shutdown(
             current = None
         # The runner can have a relaunch queued before its main receives the hang-up.
         if current is not None and same_runner(current, original) and current["main"] != original["main"]:
-            container = inspect()
-            if container is None or original_exited(container, saved):
-                return container
-            require(original_running(container, saved), "the container generation changed before releasing the launcher")
-            release_launcher(args.proc, saved["client"])
-            pending.unlink()
-            raise Refusal("the original runner started a replacement omp in the same box")
+            try:
+                rechecked = docker_json(cid, deadline=deadline)
+            except subprocess.TimeoutExpired:
+                # A later inspect must confirm a fresh process census before release.
+                pass
+            else:
+                if rechecked is None or original_exited(rechecked, saved):
+                    return rechecked
+                require(original_running(rechecked, saved), "the container generation changed before releasing the launcher")
+                release_launcher(args.proc, saved["client"])
+                pending.unlink()
+                raise Refusal("the original runner started a replacement omp in the same box")
         time.sleep(min(0.25, max(0, deadline - time.monotonic())))
     raise Refusal(no_outcome)
 
@@ -827,7 +840,7 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
         # and a new Docker generation before the original launcher can attach again.
         deadline = time.monotonic() + REPORT_TIMEOUT
         while time.monotonic() < deadline:
-            container = docker_json(cid, deadline=deadline)
+            container = inspect_until_deadline(cid, deadline)
             if container is None:
                 return retire_missing_container(args, pending, saved, boot)
             if (container["Id"] != cid or container["State"]["Status"] != "running" or
@@ -846,7 +859,7 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
                               box, cid, timeout=docker_timeout(deadline, 60))
             require(renewal.returncode == 0 and renewal.stdout.strip() == "renewal-checked",
                     renewal.stderr.strip() or "could not confirm the box's broker renewal")
-            current = docker_json(cid, deadline=deadline)
+            current = inspect_until_deadline(cid, deadline)
             if current is None:
                 return retire_missing_container(args, pending, saved, boot)
             require(current["Id"] == cid and current["State"]["Status"] == "running" and

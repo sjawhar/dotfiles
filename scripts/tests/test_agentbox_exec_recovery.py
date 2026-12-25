@@ -133,10 +133,39 @@ def docker_double(root: Path, argv: list[str]) -> int:
             print("[]")
             print(reply.read_text(), file=sys.stderr)
             return 1
+        if argv[-1] == CID and pending.exists():
+            delayed = root / "inspect-interruption"
+            if delayed.exists():
+                interruption = json.loads(delayed.read_text())
+                phase = interruption["phase"]
+                saved = json.loads(pending.read_text())
+                if (
+                    (phase == "shutdown" and saved.get("shutdown") and not saved.get("drained"))
+                    or (phase == "shutdown-recheck" and (root / "replacement-censuses").exists()
+                        and not (root / "delayed-replacement-report").exists())
+                    or (phase == "startup" and state["StartedAt"] == "new")
+                    or (phase == "renewal-recheck" and (root / "renewed").exists())
+                ):
+                    with (root / "interrupted-inspects").open("a") as stream:
+                        print(phase, file=stream)
+                    if not interruption.get("repeat"):
+                        delayed.unlink()
+                    if interruption.get("generation") == "foreign":
+                        container["Id"] = "ba" * 32
+                        state_file.write_text(json.dumps(container))
+                    elif interruption.get("generation") == "new":
+                        state["StartedAt"] = "replacement"
+                        state_file.write_text(json.dumps(container))
+                    if interruption.get("error"):
+                        print("test Docker inspect failure", file=sys.stderr)
+                        return 125
+                    return 124
         if argv[-1] == BOX and (root / "name-lookup-fails").exists():
             if pending.is_file():
                 (root / "name-read-before-retirement").touch()
             return 125
+        if argv[-1] == CID and (container["Id"] != CID or state["StartedAt"] == "replacement"):
+            (root / "changed-inspect-response").write_text(json.dumps([container["Id"], state["StartedAt"]]))
         print(json.dumps([container]))
     elif argv[0] == "inspect" and "{{.Id}}" in argv:
         print(CID)
@@ -222,7 +251,10 @@ def docker_double(root: Path, argv: list[str]) -> int:
             time.sleep(0.02)
         return 1
     elif argv == ["run", "--name", BOX]:
-        (root / "attached-client").write_text(f"{os.getpid()} {os.getppid()}")
+        attached = root / "attached-client"
+        receipt = attached.with_suffix(".tmp")
+        receipt.write_text(f"{os.getpid()} {os.getppid()}")
+        receipt.replace(attached)
         for _ in range(300):
             if json.loads(state_file.read_text())["State"]["Status"] == "exited":
                 return 129
@@ -339,6 +371,14 @@ class RecoveryFixture:
         return subprocess.run(args, cwd=self.root, env=self.env, capture_output=True, text=True,
                               input=stdin, timeout=timeout, check=False)
 
+    def recover_with_inspect_interruption(self) -> subprocess.CompletedProcess[str]:
+        return self.run(
+            sys.executable, Path(__file__), "--inject-inspect-timeout", "--resume",
+            "--dotfiles", DOTFILES, "--run-base", self.root / "run",
+            "--records", self.root / "records", "--proc", self.proc,
+            "--collector", self.root / "collector", SID, timeout=75,
+        )
+
     def calls(self, command: str) -> list[list[str]]:
         path = self.root / "docker.log"
         if not path.exists():
@@ -404,9 +444,7 @@ def recovery(tmp_path: Path, bun_path: str):
 def test_exact_exec_failure_recovers_through_resume(recovery: RecoveryFixture, surface: str) -> None:
     transcript = recovery.transcript.read_bytes()
     if surface == "new":
-        work = recovery.root / "work"
-        work.mkdir()
-        result = recovery.run(AGENTBOX, "new", "-e", "OMP_SESSION_STORAGE=file", "--dir", work,
+        result = recovery.run(AGENTBOX, "new", "-e", "OMP_SESSION_STORAGE=file", "--dir", DOTFILES,
                               "--", "omp", "--resume", SID)
     elif surface in {"omp", "transcript"}:
         result = recovery.run(AGENT_SESSION, "omp", "--resume", SID if surface == "omp" else recovery.transcript)
@@ -655,6 +693,89 @@ def test_acknowledged_hangup_can_finish_a_slow_graceful_shutdown(recovery: Recov
     assert recovery.calls("wait") == []
     assert recovery.calls("start") == [["start", CID]]
     assert not recovery.pending.exists()
+
+
+@pytest.mark.parametrize("phase", ["shutdown", "startup", "renewal-recheck"])
+def test_resume_survives_a_bounded_inspect_timeout(recovery: RecoveryFixture, phase: str) -> None:
+    if phase == "renewal-recheck":
+        add_enrollment(recovery)
+    (recovery.root / "inspect-interruption").write_text(json.dumps({"phase": phase}))
+    with attached_launcher(recovery):
+        resumed = recovery.recover_with_inspect_interruption()
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        assert recovery.main.wait(timeout=5) == 129
+        assert (recovery.root / "interrupted-inspects").read_text().splitlines() == [phase]
+        assert recovery.calls("start") == [["start", CID]]
+        assert not recovery.pending.exists()
+        wait_for(recovery.root / "reattached")
+
+
+def test_shutdown_inspect_timeouts_keep_the_record_and_waiter(recovery: RecoveryFixture) -> None:
+    (recovery.root / "inspect-interruption").write_text(json.dumps({"phase": "shutdown", "repeat": True}))
+    with attached_launcher(recovery) as (host, waiter):
+        refused = recovery.recover_with_inspect_interruption()
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+        assert len((recovery.root / "interrupted-inspects").read_text().splitlines()) > 1
+        assert recovery.main.wait(timeout=5) == 129
+        assert json.loads(recovery.pending.read_text())["shutdown"]
+        assert host.poll() is None and waiter_state(waiter) == "T"
+        assert recovery.calls("start") == recovery.calls("attach") == recovery.calls("rm") == []
+
+
+def test_shutdown_inspect_error_keeps_the_record_and_waiter(recovery: RecoveryFixture) -> None:
+    (recovery.root / "inspect-interruption").write_text(json.dumps({"phase": "shutdown", "error": True}))
+    with attached_launcher(recovery) as (host, waiter):
+        refused = recovery.recover_with_inspect_interruption()
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+        assert "test Docker inspect failure" in refused.stderr
+        assert (recovery.root / "interrupted-inspects").read_text().splitlines() == ["shutdown"]
+        assert recovery.main.wait(timeout=5) == 129
+        assert json.loads(recovery.pending.read_text())["shutdown"]
+        assert host.poll() is None and waiter_state(waiter) == "T"
+        assert recovery.calls("start") == recovery.calls("attach") == recovery.calls("rm") == []
+
+
+@pytest.mark.parametrize("generation", ["foreign", "new"])
+def test_shutdown_recheck_timeout_keeps_the_waiter_for_a_changed_container(
+    recovery: RecoveryFixture, generation: str,
+) -> None:
+    (recovery.root / "inspect-interruption").write_text(
+        json.dumps({"phase": "shutdown-recheck", "generation": generation})
+    )
+    replacement_hup = recovery.root / "replacement-hup"
+    with attached_launcher(recovery) as (host, waiter), observing_hup(replacement_hup) as replacement:
+        fields = Path(f"/proc/{replacement.pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        fake_process(recovery.proc, replacement.pid, RUNNER, 4, ["omp"], int(fields[19]))
+        (recovery.root / "replacement-on-hup").write_text(str(replacement.pid))
+        (recovery.root / "delayed-replacement-report").write_text(
+            json.dumps([replacement.pid, 4, SID, str(recovery.transcript)])
+        )
+        refused = recovery.recover_with_inspect_interruption()
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+        expected = ["ba" * 32, "old"] if generation == "foreign" else [CID, "replacement"]
+        assert json.loads((recovery.root / "changed-inspect-response").read_text()) == expected
+        assert (recovery.root / "interrupted-inspects").read_text().splitlines() == ["shutdown-recheck"]
+        assert recovery.main.wait(timeout=5) == 129
+        assert replacement.poll() is None and not replacement_hup.exists()
+        assert json.loads(recovery.pending.read_text())["shutdown"]
+        assert host.poll() is None and waiter_state(waiter) == "T"
+        assert recovery.calls("start") == recovery.calls("attach") == recovery.calls("rm") == []
+
+
+def test_renewal_recheck_timeout_keeps_the_waiter_for_a_new_generation(recovery: RecoveryFixture) -> None:
+    add_enrollment(recovery)
+    (recovery.root / "inspect-interruption").write_text(
+        json.dumps({"phase": "renewal-recheck", "generation": "new"})
+    )
+    with attached_launcher(recovery) as (host, waiter):
+        refused = recovery.recover_with_inspect_interruption()
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+        assert json.loads((recovery.root / "changed-inspect-response").read_text()) == [CID, "replacement"]
+        assert (recovery.root / "interrupted-inspects").read_text().splitlines() == ["renewal-recheck"]
+        assert json.loads(recovery.pending.read_text())["drained"]
+        assert host.poll() is None and waiter_state(waiter) == "T"
+        assert recovery.calls("start") == [["start", CID]]
+        assert recovery.calls("attach") == recovery.calls("rm") == []
 
 
 def leave_original_stopped_after_lost_reply(recovery: RecoveryFixture) -> dict[str, object]:
@@ -1007,7 +1128,28 @@ def test_incompatible_handoff_is_refused_by_the_real_replacement_runner(recovery
     assert recovery.calls("rm") == []
 
 
+def recovery_with_inspect_interruption() -> int:
+    main = run_path(str(DOTFILES / "scripts/agentbox-exec-recovery.py"))["main"]
+    settings = main.__globals__
+    command = settings["command"]
+
+    def inject_timeout(*argv: str, timeout: float = 20, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        result = command(*argv, timeout=timeout, **kwargs)
+        if argv == ("docker", "inspect", "--type", "container", CID) and result.returncode == 124:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return result
+
+    settings["command"] = inject_timeout
+    interruption = Path(os.environ["FIXTURE_ROOT"]) / "inspect-interruption"
+    if json.loads(interruption.read_text()).get("repeat"):
+        settings["STOP_TIMEOUT"] = 8
+    sys.argv.pop(1)
+    return main()
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--box-omp"]:
         sys.exit(box_omp(Path(os.environ["FIXTURE_ROOT"]), sys.argv[2:]))
+    if sys.argv[1:2] == ["--inject-inspect-timeout"]:
+        sys.exit(recovery_with_inspect_interruption())
     sys.exit(docker_double(Path(os.environ["FIXTURE_ROOT"]), sys.argv[1:]))
