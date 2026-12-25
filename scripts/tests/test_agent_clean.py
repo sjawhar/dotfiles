@@ -8783,7 +8783,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.addCleanup(later.stdin.close)
         self.staging.mkdir(mode=0o700)
         encoded = base64.urlsafe_b64encode(str(sessions / "folder").encode()).decode().rstrip("=")
-        q = self.staging / f"{later.pid}-1.0123456789ab~session-tmp~.{encoded}"
+        q = self.staging / f"{later.pid}-1.0123456789~session-tmp~.{encoded}"
         (q / "work").mkdir(parents=True)
         roots = {"AGENT_CLEAN_SESSION_ROOTS": str(sessions)}
         real_start_time = self.m.start_time
@@ -8802,6 +8802,164 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
             self.assertTrue(self.m.restore_leftovers(), out.getvalue())
         self.assertTrue((sessions / "folder" / "work").is_dir(), out.getvalue())
         self.assertFalse(q.exists(), out.getvalue())
+
+    def shared_staging(self) -> tuple[Path, Path, Any]:
+        """A filesystem root in this test's tree, as the mount table recovery reads (stagings) shows it:
+        its staging directory, a session root on it, and the patch that makes the table."""
+        point = self.root / "mnt"
+        (point / "sessions").mkdir(parents=True)
+        table = self.root / "mountinfo"
+        _ = table.write_text(f"3 1 0:1 / {point} rw - ext4 /dev/a rw\n", encoding="utf-8")
+        return point / ".agent-clean-staging", point / "sessions", mock.patch.object(self.m, "mountinfo",
+                                                                                      return_value=self.m.mountinfo(str(table)))
+
+    def leftover(self, staging: Path, path: Path, owner: str, token: str = "0123456789ab") -> Path:
+        """A session-tmp entry for PATH that the process OWNER (the first part of a staged name) left in
+        STAGING, with TOKEN for its random part; one with a pid alone is a version's before names
+        carried a start time."""
+        staging.mkdir(mode=0o700, exist_ok=True)
+        encoded = base64.urlsafe_b64encode(str(path).encode()).decode().rstrip("=")
+        q = staging / f"{owner}.{token}~session-tmp~.{encoded}"
+        (q / "work").mkdir(parents=True)
+        return q
+
+    def test_a_lock_spelled_like_the_shared_one_that_opens_another_file_still_takes_the_shared_one(self) -> None:
+        # Review of d6f88d3b: run_lock compared the two lock paths as normalised text. nominal/middle/../run.lock,
+        # with middle a symlink to another directory, reads as nominal/run.lock and opens actual/run.lock: the run
+        # skipped the shared lock while an older run still going held it, and moved back what that run staged.
+        staging, sessions, mounts = self.shared_staging()
+        shared = self.root / "nominal" / "run.lock"
+        (self.root / "actual" / "inner").mkdir(parents=True)
+        shared.parent.mkdir()
+        for d in (shared.parent, self.root / "actual"):
+            d.chmod(0o755)
+        (shared.parent / "middle").symlink_to(self.root / "actual" / "inner", target_is_directory=True)
+        spelled = f"{shared.parent}/middle/../run.lock"
+        self.assertEqual(os.path.normpath(spelled), str(shared))
+        live, _ = self.live_run(shared, staging)
+        q = self.leftover(staging, sessions / "payload", str(live.pid))
+        code, said = self.run_main(["go-caches", "--apply"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": "", "AGENT_CLEAN_SESSION_ROOTS": str(sessions)}),
+                                   mounts, SHARED_LOCK=str(shared), LOCK=spelled)
+        self.assertTrue((q / "work").is_dir(), said)
+        self.assertFalse((sessions / "payload").exists(), said)
+        self.assertIn(f"another agent-clean run holds {shared}, so this one walks nothing", said)
+        self.assertEqual(code, 0, said)
+
+    def test_a_lock_that_is_the_shared_one_by_another_spelling_is_taken_once(self) -> None:
+        # Review of d6f88d3b: var/run/agent-clean/run.lock, with var/run a symlink to run, is the shared lock
+        # file by another spelling; compared as text it was taken twice, and the second flock, on another
+        # open file of the same file, said another run held it. With no other run, this one goes on.
+        staging, sessions, mounts = self.shared_staging()
+        shared = self.root / "run" / "agent-clean" / "run.lock"
+        shared.parent.mkdir(parents=True)
+        shared.parent.chmod(0o755)
+        (self.root / "var").mkdir()
+        (self.root / "var" / "run").symlink_to("../run", target_is_directory=True)
+        spelled = self.root / "var" / "run" / "agent-clean" / "run.lock"
+        q = self.leftover(staging, sessions / "payload", str(os.getpid()))
+        code, said = self.run_main(["go-caches", "--apply"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": "", "AGENT_CLEAN_SESSION_ROOTS": str(sessions)}),
+                                   mounts, SHARED_LOCK=str(shared), LOCK=str(spelled))
+        self.assertNotIn("another agent-clean run holds", said)
+        self.assertTrue((sessions / "payload" / "work").is_dir(), said)
+        self.assertFalse(q.exists(), said)
+        self.assertEqual(code, 0, said)
+
+    def test_every_rm_a_run_starts_keeps_the_runs_lock(self) -> None:
+        # RecProof of d6f88d3b: the rm that bazel-orphans, and every other step, runs itself had no fd of the
+        # run's lock, unlike a removal worker's or recovery's. A run killed during that rm left it running in
+        # staging with the lock free for the next run. Each rm now holds the run's lock until it exits.
+        stub = self.root / "stub"
+        stub.mkdir()
+        seen = self.root / "seen"
+        _ = (stub / "rm").write_text("\n".join(("#!/bin/sh", "held=free", "for fd in /proc/$$/fd/*; do",
+                                                '  [ "$(readlink "$fd")" = "$TEST_LOCK" ] && held=held', "done",
+                                                'echo "$held" >>"$TEST_SEEN"', 'exec /bin/rm "$@"', "")), encoding="utf-8")
+        (stub / "rm").chmod(0o755)
+        bazel = self.root / "bazel"
+        base = bazel / "output"
+        (base / "execroot").mkdir(parents=True)
+        _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(self.root / "missing"))
+        sessions, (folder,) = self.session_folders("x")
+        env = {"PATH": f"{stub}:{os.environ['PATH']}", "TEST_LOCK": self.m.LOCK, "TEST_SEEN": str(seen),
+               "AGENT_CLEAN_BAZEL_ROOTS": str(bazel), "AGENT_CLEAN_SESSION_ROOTS": str(sessions)}
+        code, said = self.run_main(["bazel-orphans", "session-tmp", "--apply"], mock.patch.dict(os.environ, env))
+        self.assertFalse(base.exists() or folder.exists(), said)
+        self.assertEqual(seen.read_text(encoding="utf-8").split(), ["held", "held"], said)
+        self.assertEqual(code, 0, said)
+
+    def test_recovery_moves_back_what_a_run_staged_once_it_has_exited_though_nothing_reaped_it(self) -> None:
+        # Review of d6f88d3b: an exited run whose parent has not reaped it (a zombie, state Z) has its pid
+        # and start time still, and recovery took it for a run still going.
+        sessions = self.root / "session-tmp"
+        (sessions / "folder" / "work").mkdir(parents=True)
+        live, (q,) = self.live_run(self.root / "live" / "run.lock", self.staging, ("session-tmp", sessions / "folder", False))
+        assert live.stdin is not None
+        live.stdin.close()
+        _ = os.waitid(os.P_PID, live.pid, os.WEXITED | os.WNOWAIT)
+        self.assertEqual(Path(f"/proc/{live.pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0], "Z")
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(sessions)}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+        self.assertTrue((sessions / "folder" / "work").is_dir(), out.getvalue())
+        self.assertFalse(q.exists(), out.getvalue())
+
+    def test_a_staged_name_carries_its_run_and_takes_every_path_a_name_without_it_took(self) -> None:
+        # Review of d6f88d3b: the run's start time, in decimal, made each name up to 11 bytes longer, so
+        # paths that fit the 255-byte name before were kept and failed their step. A name is no longer now
+        # than it was without the start time, for every path, and still says which process staged it.
+        self.staging.mkdir(mode=0o700)
+        start = self.m.start_time(f"/proc/{os.getpid()}")
+        for step, tag in (("session-tmp", ""), ("bazel-orphans", self.m.BAZEL_PID_TAG)):
+            taken: list[bool] = []
+            for length in range(100, 201):
+                path = "/" + "p" * (length - 1)
+                encoded = base64.urlsafe_b64encode(path.encode()).decode().rstrip("=")
+                before = len(f"{os.getpid()}.{'0' * 12}~{step}~{tag}.{encoded}") + len(self.m.REMOVING) <= 255
+                name = self.m.quarantine_name(path, str(self.staging), step, tag)
+                self.assertEqual(name is not None, before, (step, length))
+                if name is not None:
+                    self.assertEqual(self.m.staging_owner(name), (os.getpid(), start), name)
+                    self.assertTrue(self.m.known_staging_entry(name), name)
+                taken.append(before)
+            self.assertEqual(set(taken), {True, False}, step)
+
+    def test_a_run_whose_recovery_could_not_read_an_owner_posts_its_pid_and_the_error(self) -> None:
+        # Review of d6f88d3b: the notice said only "moving back what earlier runs left staged failed", and
+        # nothing of it when a step failed too. It names the process and the error now.
+        sessions = self.root / "session-tmp"
+        sessions.mkdir()
+        later = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        assert later.stdin is not None
+        self.addCleanup(later.wait, CHILD_SECONDS)
+        self.addCleanup(later.stdin.close)
+        _ = self.leftover(self.staging, sessions / "folder", f"{later.pid}-1", "0123456789")
+        real_start_time = self.m.start_time
+
+        def unreadable(task_dir: str) -> str:
+            if task_dir == f"/proc/{later.pid}":
+                raise PermissionError(errno.EACCES, "Permission denied", task_dir)
+            return real_start_time(task_dir)
+
+        def quiet(_step: object) -> None:
+            return None
+
+        def crashing(_step: object) -> None:
+            raise OSError("a live process's stat failed")
+
+        for case, step in (("recovery alone", quiet), ("a step too", crashing)):
+            with self.subTest(case=case):
+                with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(sessions), "AGENT_CLEAN_NOTIFY": "1"}), \
+                        mock.patch.dict(self.m.STEPS, {"session-tmp": step}), self.posting(), \
+                        mock.patch.object(self.m, "ROOT", True), mock.patch.object(self.m, "start_time", side_effect=unreadable), \
+                        mock.patch.object(self.m, "LOCK", str(self.root / f"{case}.lock")), \
+                        contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+                    code = self.m.main(["session-tmp", "--apply"])
+                self.assertEqual(code, 1, out.getvalue())
+                summary = published(self.root / "gcloud")[-1]["notification"]["summary"]
+                self.assertIn("moving back what earlier runs left staged failed (cannot tell whether the run that staged "
+                              + f"{sessions / 'folder'}, pid {later.pid}, still runs: Permission denied)", summary)
 
     def test_leftovers_are_found_at_every_filesystem_root_but_pseudo_ones(self) -> None:
         # Without AGENT_CLEAN_STAGING, the staging directories are those at the point of every mount of

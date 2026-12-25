@@ -165,7 +165,8 @@ parent is still under its root (the root's device and inode on the parent's way)
 directory under a bind of part of a filesystem, through that filesystem's root mount, and kept when
 that is not mounted), a directory of the run's user (root) with mode 0700 (made when missing; one
 of another owner or mode is not used), under a name that carries the run that staged it (its pid and
-that process's start time), its old path in URL-safe base64, the cleanup step and any relative
+that process's start time, in base 36, which takes its room from the name's random part, so a name is
+no longer than one without it), its old path in URL-safe base64, the cleanup step and any relative
 server PID file. After the move, non-root processes cannot open
 staged entries by path through that directory. A file descriptor queued on a Unix socket
 (SCM_RIGHTS) is not visible in /proc until a process receives it. Ordinary removal and recovery can
@@ -197,8 +198,9 @@ next removing run never restores marked directories, since they may no longer be
 checks for holders before resuming removal. Once the checks pass, scan age does not limit removal.
 No run touches an entry of a run still going, marked or not, whatever lock that run holds: a live
 process other than itself with the pid and start time the entry's name begins with keeps it staged,
-said (one whose state cannot be read keeps it too, and fails the run; a name with the pid alone, made
-before names carried the start time, has only the lock to keep it from a run still going).
+said (one that has exited, reaped or not, does not; one whose state cannot be read keeps it too, and
+fails the run; a name with the pid alone, made before names carried the start time, has only the lock
+to keep it from a run still going).
 It moves back anything else a run left staged, found
 in .agent-clean-staging at every filesystem's root mount but a pseudo filesystem's (proc, sysfs,
 bpf, cgroup and the like), whatever the roots are now (one not of the run's user with mode 0700,
@@ -280,8 +282,11 @@ its uids), so only root reads them and what is bound into the box.
 One removing run walks at a time, and its steps run one after another: an --apply run takes an
 flock on AGENT_CLEAN_LOCK (/run/agent-clean/run.lock, in a directory it makes and only root may
 write), and a second one, by hand or by the timer, says so and exits 0. A run whose AGENT_CLEAN_LOCK
-is another file takes /run/agent-clean/run.lock too unless AGENT_CLEAN_STAGING is set: the staging
-directories at the filesystems' roots hold every run's entries. A dry run takes no lock.
+is another file (its device and inode, whatever its path spells) takes /run/agent-clean/run.lock too
+unless AGENT_CLEAN_STAGING is set: the staging directories at the filesystems' roots hold every run's
+entries. Each command that removes what a run staged (its rm, a Bazel removal worker) keeps the run's
+lock until it exits, so a run killed during an rm leaves its lock held while that rm runs on. A dry
+run takes no lock.
 Walking and removing trees fills the slab with dentries and inodes, so before each directory it
 removes, and every AGENT_CLEAN_PRESSURE_EVERY entries (500) stale-tmp walks, a run reads `full
 avg10` from AGENT_CLEAN_PRESSURE_FILE (/proc/pressure/memory). While it is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing,
@@ -310,12 +315,15 @@ how far it has got ("still ...: 600 s, 81234 entries"). This includes the Docker
 and removal. A command failure distinguishes a timeout (`timed out after N s`) from a launch error
 (`could not start: <error>`).
 
-With AGENT_CLEAN_LOG set, a run appends one JSON line to that file: each step's removals, bytes,
+With AGENT_CLEAN_LOG set, a run appends one JSON line to that file (one that finds the lock held, or
+cannot take it, writes none; it says so in the journal): each step's removals, bytes,
 keeps by reason and first failure, the free space of each disk in AGENT_CLEAN_DISKS
 (/mnt/scratch /mnt/nvme) before and after, what came of its notice (`told`), and whether it reached
 its time budget (`budget_reached`). With AGENT_CLEAN_NOTIFY=1 it posts a notice in Slack's
 #fleet-alerts when the run fails or a disk has under AGENT_CLEAN_FREE_GIB (300) GiB free after it.
-For each failed step the notice gives the first cause and the number of failures.
+For each failed step the notice gives the first cause and the number of failures, and for a failed
+recovery of what earlier runs left staged, its first cause (the pid and the error, for a process it
+could not read).
 It posts through the box user's copy of
 scripts/fleet-alert, AGENT_CLEAN_ALERT (~/.dotfiles/scripts/fleet-alert in that user's home), with
 the message on its stdin, as program agent-clean, under agent-clean/<host>/failed/<run> for a failed
@@ -422,6 +430,8 @@ ALERT_PROGRAM = "agent-clean"
 # How the log's `told` starts for a notice that was not posted.
 NOT_POSTED = "COULD NOT POST: "
 MESSAGE_LIMIT = 600
+# The most of a notice the cause of a failed recovery takes (notice), so the steps' own causes keep room.
+LEFTOVERS_CAUSE = 240
 
 
 def setting(name: str, default: int) -> int:
@@ -664,11 +674,10 @@ class Pacer:
 PACER = Pacer()
 
 
-def take_lock(path: str) -> int | None:
-    """An flock on PATH, held until this process exits; None, said, when another run holds it. PATH's
-    directory is made if missing (mode 0755) and must be this run's (root's) and writable by nobody
-    else, so no other user can make or hold the file first. OSError when it is not, or PATH cannot be
-    opened."""
+def open_lock(path: str) -> int:
+    """PATH, opened for its flock. PATH's directory is made if missing (mode 0755) and must be this
+    run's (root's) and writable by nobody else, so no other user can make or hold the file first.
+    OSError when it is not, or PATH cannot be opened."""
     directory = os.path.dirname(path)
     try:
         os.mkdir(directory, 0o755)
@@ -677,36 +686,53 @@ def take_lock(path: str) -> int | None:
     st = os.lstat(directory)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
         raise PermissionError(f"{directory} is not a directory of this run's user that only it may write")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+
+
+def hold(fd: int, path: str) -> bool:
+    """An flock on FD, PATH as opened (open_lock), held until FD is closed; False, said, when another
+    run holds it."""
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        os.close(fd)
         say(f"another agent-clean run holds {path}, so this one walks nothing and exits 0")
-        return None
-    return fd
+        return False
+    return True
 
 
 def run_lock() -> int | None:
-    """The run's flock on LOCK (take_lock), held until it exits, so one removing run walks at a time;
-    None, said, when another run holds it. A run with a LOCK of its own that stages in the shared
-    staging directories (no AGENT_CLEAN_STAGING) holds SHARED_LOCK as well, or walks nothing while
-    another run holds that: those directories hold every run's staged entries, and a run's removal
-    workers keep its lock while they finish. Then the fd it gives, which the run's children keep, is
-    SHARED_LOCK's. OSError (take_lock)."""
-    fd = take_lock(LOCK)
-    if fd is None or os.path.normpath(LOCK) == os.path.normpath(SHARED_LOCK) or os.environ.get("AGENT_CLEAN_STAGING"):
-        return fd
+    """The run's flock on LOCK, held until it exits, so one removing run walks at a time; None, said,
+    when another run holds it. A run with a LOCK of its own that stages in the shared staging
+    directories (no AGENT_CLEAN_STAGING) holds SHARED_LOCK as well, or walks nothing while another run
+    holds that: those directories hold every run's staged entries, and a run's removals keep its lock
+    while they finish. Whether LOCK is SHARED_LOCK is told by the file each opens (device and inode),
+    never by its spelling: a symlink then `..` can spell another file as SHARED_LOCK, and /var/run
+    spells /run's. Then the fd it gives, which the run's children keep, is SHARED_LOCK's. OSError
+    (open_lock)."""
+    fd = open_lock(LOCK)
+    held = False
     try:
-        shared = take_lock(SHARED_LOCK)
-    except BaseException:
-        os.close(fd)
-        raise
-    if shared is None:
-        os.close(fd)
-        say(f"this run's own lock is {LOCK}, but it uses the shared staging directories, so it needs {SHARED_LOCK} too; "
-            + "AGENT_CLEAN_STAGING gives a run a staging directory of its own")
-    return shared  # LOCK's fd stays open, and held, until the run exits
+        if not hold(fd, LOCK):
+            return None
+        if os.environ.get("AGENT_CLEAN_STAGING"):
+            held = True
+            return fd
+        shared = open_lock(SHARED_LOCK)
+        own, other = os.fstat(fd), os.fstat(shared)
+        if (own.st_dev, own.st_ino) == (other.st_dev, other.st_ino):
+            os.close(shared)  # the same file: its flock is LOCK's, and closing this other open file keeps it
+            held = True
+            return fd
+        if not hold(shared, SHARED_LOCK):
+            os.close(shared)
+            say(f"this run's own lock is {LOCK}, but it uses the shared staging directories, so it needs {SHARED_LOCK} too; "
+                + "AGENT_CLEAN_STAGING gives a run a staging directory of its own")
+            return None
+        held = True  # LOCK's fd stays open, and held, until the run exits
+        return shared
+    finally:
+        if not held:
+            os.close(fd)
 
 
 # Each step's roots: its setting and what it names when unset.
@@ -4068,43 +4094,71 @@ BAZEL_STEPS = ("bazel", "bazel-orphans")
 
 
 # A staged name begins with the run that staged it: its pid and the start time of that process (stat
-# field 22, start_time) joined by "-", so recovery tells a run still going from a gone one whose pid
-# the kernel has given a later process (owner_running). A name made before names carried the start
-# time begins with the pid alone.
-OWNER = re.compile(r"([0-9]+)(?:-([0-9]+))?")
+# field 22, start_time) in base 36, joined by "-", so recovery tells a run still going from a gone one
+# whose pid the kernel has given a later process (owner_running). A name made before names carried the
+# start time begins with the pid alone. The start time takes its room from the name's random part
+# (token_width), so a name is never longer than one without it, and takes every path one without it took.
+OWNER = re.compile(r"([0-9]+)(?:-([0-9a-z]+))?")
+TOKEN_WIDTH = 12  # the hex digits of a name's random part, before a start time takes its room
+BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def owner_part(pid: int, start: str) -> str:
+    """The process PID that started at START (start_time, in decimal) as the first part of a staged
+    name: the pid, then the start time in base 36, joined by "-"; the pid alone without START."""
+    if not start:
+        return str(pid)
+    n, digits = int(start), ""
+    while True:
+        n, digit = divmod(n, 36)
+        digits = BASE36[digit] + digits
+        if not n:
+            return f"{pid}-{digits}"
+
+
+def token_width(owner: str) -> int:
+    """The hex digits of the random part of a name whose first part is OWNER: TOKEN_WIDTH, less the
+    room its start time and "-" take, and at least 1."""
+    match = OWNER.fullmatch(owner)
+    return TOKEN_WIDTH if match is None or match[2] is None else max(1, TOKEN_WIDTH - 1 - len(match[2]))
 
 
 def run_owner() -> str:
-    """This process as the first part of a staged name: its pid and start time, joined by "-"; the pid
-    alone when its own state cannot be read. Read in /proc, not PROC: the run is a process of this
-    machine whatever /proc a test gives its reads."""
+    """This process as the first part of a staged name (owner_part); the pid alone when its own state
+    cannot be read. Read in /proc, not PROC: the run is a process of this machine whatever /proc a test
+    gives its reads."""
     pid = os.getpid()
     try:
-        start = start_time(f"/proc/{pid}")
-    except OSError:
-        start = ""
-    return f"{pid}-{start}" if start else str(pid)
+        return owner_part(pid, start_time(f"/proc/{pid}"))
+    except (OSError, ValueError):
+        return str(pid)
 
 
 def staging_owner(q: str) -> tuple[int, str] | None:
-    """The pid and start time of the run that staged Q, from its name (run_owner); None for a name
-    without a start time, which cannot tell its run from a later process with its pid."""
+    """The pid and start time (in decimal, as start_time gives it) of the run that staged Q, from its
+    name (owner_part); None for a name without a start time, which cannot tell its run from a later
+    process with its pid."""
     match = OWNER.fullmatch(os.path.basename(q).split(".", 1)[0])
-    return (int(match[1]), match[2]) if match is not None and match[2] is not None else None
+    return (int(match[1]), str(int(match[2], 36))) if match is not None and match[2] is not None else None
 
 
 def owner_running(pid: int, start: str) -> bool:
     """Whether the process PID that started at START (start_time), a run that staged directories, still
-    runs: read in /proc (run_owner). Not this process: a run recovers before it stages anything
+    runs: read in /proc (run_owner). One that has exited and that nothing has reaped yet (a zombie: every
+    thread leaving, live_dir) runs no more. Not this process: a run recovers before it stages anything
     (main), so its own pid and start time name an earlier run in this process (a test's). OSError when
     its state cannot be read."""
-    return pid != os.getpid() and start_time(f"/proc/{pid}") == start
+    if pid == os.getpid():
+        return False
+    task = f"/proc/{pid}"
+    return start_time(task) == start and live_dir(task) is not None
 
 
 def quarantine_name(path: str, staging: str, step: str, pid_tag: str) -> str | None:
     """Carry the run (run_owner), the original path, step and relative server PID file in the rename itself."""
     encoded = base64.urlsafe_b64encode(os.fsencode(os.path.abspath(path))).decode().rstrip("=")
-    name = f"{run_owner()}.{secrets.token_hex(6)}~{step}~{pid_tag}.{encoded}"
+    owner = run_owner()
+    name = f"{owner}.{secrets.token_hex(6)[:token_width(owner)]}~{step}~{pid_tag}.{encoded}"
     return os.path.join(staging, name) if len(os.fsencode(name)) + len(REMOVING) <= 255 else None
 
 
@@ -4149,7 +4203,7 @@ def known_staging_entry(q: str) -> bool:
     if OWNER.fullmatch(owner) is None or len(fields) != 3:
         return False
     token, step, pid_tag = fields
-    if not re.fullmatch(r"[0-9a-f]{12}", token):
+    if not re.fullmatch(f"[0-9a-f]{{{token_width(owner)}}}", token):
         return False
     if step == "bazel":
         return pid_tag in ("", BAZEL_PID_TAG)
@@ -4400,72 +4454,78 @@ def under_a_root(path: str) -> bool:
 def restore_leftovers(lock_fd: int | None = None, *, recovery: Step | None = None) -> bool:
     """Restore earlier runs' staged directories, or check marked removals and collisions for discard.
     An entry of a run still going (owner_running) is that run's to decide: it stays, said, marked or
-    not, whatever lock that run holds. False when recovery fails; a held duplicate, or a live run's
-    entry, stays staged without failing recovery."""
+    not, whatever lock that run holds. False when recovery fails, its first cause RECOVERY's error (for
+    the run's notice); a held duplicate, or a live run's entry, stays staged without failing recovery."""
     ok = True
+    if recovery is None:
+        recovery = Step("staging recovery", True)
+
+    def failed(said: str, cause: str) -> None:
+        nonlocal ok
+        if said:
+            say(f"FAILED: {said}")
+        ok = False
+        recovery.fail(cause)
+
     try:
         found_stagings, unreadable = stagings()
     except OSError as e:
-        say(f"FAILED: cannot find what earlier runs left staged: {e}")
+        failed(f"cannot find what earlier runs left staged: {e}", f"cannot find it: {e}")
         return False
-    if recovery is None:
-        recovery = Step("staging recovery", True)
     recovery.recovery_stagings = tuple(os.path.normpath(staging) for staging in found_stagings)
     for mount in unreadable:
         say(f"not looking for what earlier runs left staged on {mount}")
     for staging in found_stagings:  # there, and the run's user's (stagings)
         why = staging_trusted(staging)
         if why:  # at the wrong mode: not as a run left it
-            say(f"FAILED: {why}; what is staged there is not restored")
-            ok = False
+            failed(f"{why}; what is staged there is not restored", why)
             continue
         try:
             found = [os.path.join(staging, e) for e in sorted(os.listdir(staging))]
         except OSError as e:
-            say(f"FAILED: cannot list {staging}: {e}")
-            ok = False
+            failed(f"cannot list {staging}: {e}", f"cannot list {staging}: {e}")
             continue
         for q in found:
+            path = quarantined_from(q)
+            if path is None:
+                failed(f"{q} is staged but does not say its path; left as it is", f"{q} does not say its path")
+                continue
             owner = staging_owner(q)
             if owner is not None:
                 try:
                     running = owner_running(*owner)
                 except OSError as e:
-                    say(f"FAILED: cannot tell whether the run that staged {q}, pid {owner[0]}, still runs ({e}); left as it is")
-                    ok = False
+                    failed(f"cannot tell whether the run that staged {q}, pid {owner[0]}, still runs ({e}); left as it is",
+                           f"cannot tell whether the run that staged {path}, pid {owner[0]}, still runs: {e.strerror or e}")
                     continue
                 if running:
                     say(f"keep {q} staged: the run that staged it, pid {owner[0]}, is still running")
                     continue
-            path = quarantined_from(q)
-            if path is None:
-                say(f"FAILED: {q} is staged but does not say its path; left as it is")
-                ok = False
-                continue
             discarding = os.path.basename(q).split(".", 2)[1].startswith(DISCARDING)
             if removal_began(q) and not discarding:
-                ok = recover_removal(recovery, q, path, lock_fd) and ok
+                if not recover_removal(recovery, q, path, lock_fd):
+                    failed("", f"{path}: the rest of what an earlier run began to remove, staged at {q}, is not removed")
                 continue
             try:
                 placed = under_a_root(path)
             except OSError as e:
-                say(f"FAILED: {q} is staged for {path}, whose way cannot be read ({e}); left as it is")
-                ok = False
+                failed(f"{q} is staged for {path}, whose way cannot be read ({e}); left as it is",
+                       f"the way to {path} cannot be read: {e}")
                 continue
             if not placed:
-                say(f"FAILED: {q} is staged for {path}, which is under no root a step stages from; left as it is")
-                ok = False
+                failed(f"{q} is staged for {path}, which is under no root a step stages from; left as it is",
+                       f"{path} is under no root a step stages from")
                 continue
             discard = partial(recover_removal, recovery, q, path, lock_fd, duplicate=True)
             if discarding:
-                ok = discard() and ok
+                if not discard():
+                    failed("", f"{path}: the staged copy an earlier run left at {q} is not removed")
             else:
                 try:
                     if rename_back(q, path, discard):
                         say(f"restored {path}, left staged by an earlier run")
                 except OSError as e:
-                    _ = restore_failure(q, path, e)
-                    ok = False
+                    failed("", restore_failure(q, path, e))
     return ok
 
 
@@ -5025,6 +5085,9 @@ class Step:
         self.apply = apply
         self.quarantine_batch = SCRATCH_QUARANTINE_BATCH if name == "scratch-mktemp" else QUARANTINE_BATCH
         self.bazel_removals: BazelRemovals | None = None
+        # The run's lock (run_lock), which each command that removes what this step staged keeps open
+        # until it exits (remove), so no later run starts while it works: None for a dry run, or a test.
+        self.lock_fd: int | None = None
         self.recovery_stagings: tuple[str, ...] = ()
         self.bazel_progress = False
         self.ok = True
@@ -5258,8 +5321,7 @@ class Step:
             recovery = Step("staging recovery", True)
             recovery.recheck = self.recheck
             recovery.recovery_stagings = (os.path.normpath(item.staging),)
-            lock_fd = self.bazel_removals.lock_fd if self.bazel_removals is not None else None
-            ok = recover_removal(recovery, item.q, item.source, lock_fd, duplicate=True,
+            ok = recover_removal(recovery, item.q, item.source, self.lock_fd, duplicate=True,
                                  earlier_holds=(self.batch_inodes, item.inodes))
             removed = recovery.removed != 0
             if removed:
@@ -5508,7 +5570,7 @@ class Step:
 
     def remove_judged(self, item: Staged, staged: str, expires: float) -> str | None:
         if self.name != "bazel-orphans":
-            return remove(staged, True, item.writable, name=item.path)
+            return remove(staged, True, item.writable, name=item.path, lock_fd=self.lock_fd)
         assert item.also is not None
         guard = partial(item.also, staged)
         check_removal_guard(expires, guard)
@@ -5523,7 +5585,7 @@ class Step:
             marked = True
             return path
 
-        cause = remove(staged, True, item.writable, name=item.path, before_rm=before_rm)
+        cause = remove(staged, True, item.writable, name=item.path, lock_fd=self.lock_fd, before_rm=before_rm)
         if BUDGET.reached and not marked:
             raise RemovalRefused(BUDGET_KEEP)
         return cause
@@ -6695,8 +6757,9 @@ def tell(message: str, key: str) -> str:
 
 
 def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[int, int]], *,
-           recovery_passed_over_count: int = 0) -> None:
-    """The run's notice, when AGENT_CLEAN_NOTIFY=1 and it failed or left a disk low, and its line in
+           recovery_passed_over_count: int = 0, leftovers: str | None = None) -> None:
+    """The run's notice, when AGENT_CLEAN_NOTIFY=1 and it failed or left a disk low (LEFTOVERS, why
+    moving back what earlier runs left staged failed, as notice takes it), and its line in
     AGENT_CLEAN_LOG, when that is set."""
     after = free_space()
     floor = setting("AGENT_CLEAN_FREE_GIB", 300)
@@ -6704,15 +6767,17 @@ def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[
     log = os.environ.get("AGENT_CLEAN_LOG", "")
     told: str | None = None
     if os.environ.get("AGENT_CLEAN_NOTIFY") == "1" and (not ok or low):
-        told = notice(steps, ok, low, floor, log, started)
+        told = notice(steps, ok, low, floor, log, started, leftovers=leftovers)
     if not log:
         return
     record_line(steps, ok, started, before, after, told, log, recovery_passed_over_count=recovery_passed_over_count)
 
 
-def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, started: float) -> str:
-    """Post the run's notice under its host and condition, with a run ID for failures. Posting it
-    never fails the run."""
+def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, started: float, *,
+           leftovers: str | None = None) -> str:
+    """Post the run's notice under its host and condition, with a run ID for failures. LEFTOVERS is why
+    moving back what earlier runs left staged failed (its first cause, "" when not known), or None when
+    it did not; a failed run whose steps all worked failed there. Posting it never fails the run."""
     try:
         failed: dict[tuple[str, int], list[str]] = {}
         kept = Counter[str]()
@@ -6720,7 +6785,14 @@ def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, st
             if not s.ok:
                 failed.setdefault((s.error, s.failures), []).append(s.name)
             kept.update(s.kept)
-        facts = [f"{'; '.join(low)}, under {floor} GiB"] if low else []
+        if leftovers is None and not ok and not failed:
+            leftovers = ""
+        staged = "moving back what earlier runs left staged failed"
+        why = " ".join((leftovers or "").split()).encode("utf-8", "backslashreplace").decode("utf-8")
+        if len(why) > LEFTOVERS_CAUSE:
+            why = why[:LEFTOVERS_CAUSE - 1] + "…"
+        recovered = [] if leftovers is None else [f"{staged} ({why})" if why else staged]
+        facts = recovered + ([f"{'; '.join(low)}, under {floor} GiB"] if low else [])
         head = "AGENT-CLEAN FAILED" if not ok else f"DISK UNDER {floor} GiB FREE AFTER AGENT-CLEAN"
         host = socket.gethostname().split(".")[0]
         files = sum(s.bytes for s in steps)  # stale-tmp counts its files' bytes; a directory goes uncounted
@@ -6743,7 +6815,8 @@ def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, st
                 suffix = ""
                 totals = "."
                 where = f" {journal}"
-                facts = [f"{len(low)} {'disk' if len(low) == 1 else 'disks'} under {floor} GiB"] if low else []
+                facts = (([staged] if recovered else [])
+                         + ([f"{len(low)} {'disk' if len(low) == 1 else 'disks'} under {floor} GiB"] if low else []))
                 counts = [f"; {count}×{' each' if len(names) > 1 else ''})" for (_, count), names in failed.items()]
                 room = MESSAGE_LIMIT - len(head) - names_size - len(totals) - len(where) - sum(map(len, counts))
                 room -= sum(len(fact) + 2 for fact in facts)
@@ -6755,8 +6828,6 @@ def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, st
                     cause = cause[:limit - 1] + "…"
                 details.append(f"{label}{cause}{count}")
             facts.insert(0, f"{', '.join(details)}{suffix}")
-        elif not ok:  # every step worked: what an earlier run left staged did not go back
-            facts.insert(0, "moving back what earlier runs left staged failed")
         message = f"{head}{'; '.join(facts)}{totals}{where}"
         key = f"{ALERT_PROGRAM}/{host}/disk-low"
         if not ok:
@@ -6866,7 +6937,8 @@ def main(argv: list[str]) -> int:
         try:
             return run_steps(names, apply, steps, leftovers_ok, started, before, bazel_workers=bazel_workers,
                              bazel_batch=bazel_batch, lock_fd=lock_fd,
-                             recovery_passed_over_count=len(recovery.passed_over) if recovery is not None else 0)
+                             recovery_passed_over_count=len(recovery.passed_over) if recovery is not None else 0,
+                             leftovers_cause=recovery.error if recovery is not None else "")
         finally:
             put_back()
     finally:
@@ -6875,8 +6947,9 @@ def main(argv: list[str]) -> int:
 
 def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bool, started: float,
               before: dict[str, tuple[int, int]], *, bazel_workers: int = 1, bazel_batch: int | None = None,
-              lock_fd: int | None = None, recovery_passed_over_count: int = 0) -> int:
-    """main's steps, one at a time, into STEPS; then the run's record. The exit code."""
+              lock_fd: int | None = None, recovery_passed_over_count: int = 0, leftovers_cause: str = "") -> int:
+    """main's steps, one at a time, into STEPS; then the run's record, with LEFTOVERS_CAUSE, the first
+    cause of a recovery that failed (restore_leftovers). The exit code."""
     workers = BazelRemovals(bazel_workers, lock_fd) if bazel_workers > 1 and lock_fd is not None else None
     for n, name in enumerate(names):  # one step at a time
         if BUDGET.spent():  # the budget is spent: no later step runs, and none fails for it
@@ -6884,6 +6957,7 @@ def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bo
             break
         say(f"{name}{'' if apply else ' (dry run: nothing is removed)'}")
         step = Step(name, apply)
+        step.lock_fd = lock_fd
         if name in BAZEL_STEPS and apply:
             step.bazel_progress = bazel_batch is not None or bazel_workers > 1
             if bazel_batch is not None:
@@ -6930,7 +7004,8 @@ def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bo
         f"(second attempt: {retries['second']}, third attempt: {retries['third']})")
     disks("after")
     ok = leftovers_ok and all(s.ok for s in steps)
-    record(steps, ok, started, before, recovery_passed_over_count=recovery_passed_over_count)
+    record(steps, ok, started, before, recovery_passed_over_count=recovery_passed_over_count,
+           leftovers=None if leftovers_ok else leftovers_cause)
     return 0 if ok else 1
 
 
