@@ -125,7 +125,7 @@ The steps, biggest first:
                   unlinks one by its target's age; root follows no link). A pass reads every
                   entry, then passes remove them oldest first, each with AGENT_CLEAN_GOCACHE_WORKERS
                   processes (16). It reads no process's holds (only /proc/pressure/memory and
-                  /proc/self/mountinfo): Go takes a missing entry for a miss and builds it again
+                  /proc/self/mountinfo and fdinfo): Go takes a missing entry for a miss and builds it again
   bazel           each Bazel output base whose server is not running; the repository cache and the
                   unpacked releases only while no Bazel server runs at all
   bazel-orphans   only output bases whose workspace is confirmed gone by DO_NOT_BUILD_HERE;
@@ -5945,6 +5945,44 @@ def gocache_roots(step: Step) -> list[str]:
     return found
 
 
+RESOLVE_NO_XDEV = 0x01  # openat2(2): the lookup may not cross a mount, bind mounts of the same filesystem too
+
+
+def fd_mount_id(fd: int) -> int:
+    """The mount the open file FD is on: mnt_id in /proc/self/fdinfo/FD (proc_pid_fdinfo(5)). OSError
+    when it cannot be read, or names none."""
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as f:
+        for line in f:
+            if line.startswith("mnt_id:"):
+                return int(line.split()[1])
+    raise OSError(errno.EIO, f"no mnt_id in /proc/self/fdinfo/{fd}")
+
+
+def gocache_open_dir(dir_fd: int, name: str, mnt: int) -> int:
+    """The directory NAME in DIR_FD, opened by openat2(2) with RESOLVE_NO_XDEV and RESOLVE_NO_SYMLINKS,
+    so the kernel refuses a symlink or a mount crossed at the open, a bind mount of the same
+    filesystem too (O_NOFOLLOW where the kernel has no openat2), and checked by its handle to be on
+    the mount MNT (fd_mount_id), whatever its path. OSError with EXDEV for one on another mount."""
+    how = OpenHow(os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, 0, RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS)
+    fd = cast(int, LIBC.syscall(ctypes.c_long(OPENAT2), ctypes.c_int(dir_fd), ctypes.c_char_p(os.fsencode(name)),
+                                ctypes.byref(how), ctypes.c_size_t(ctypes.sizeof(how))))
+    if fd < 0:
+        err = ctypes.get_errno()
+        if err == errno.EXDEV:
+            raise OSError(errno.EXDEV, "on another mount (the kernel refused to cross it)", name)
+        if err != errno.ENOSYS:
+            raise OSError(err, os.strerror(err), name)
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        on = fd_mount_id(fd)
+        if on != mnt:
+            raise OSError(errno.EXDEV, f"on another mount (mnt_id {on}, the cache's {mnt})", name)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def shared_gocaches(step: Step) -> list[tuple[str, int]]:
     """The shared GOCACHE at the top of each root of AGENT_CLEAN_GO_ROOTS (SHARED_GOCACHE), where
     go-caches finds and keeps it: each opened once, a part at a time from / with no symlink on the
@@ -6042,16 +6080,18 @@ class GocacheMoved(OSError):
     """A directory a walk opened is not the one its listing read: moved or swapped meanwhile."""
 
 
-def gocache_tree(name: str, dir_fd: int, dev: int, remove: bool, expect: tuple[int, int] | None = None,
+def gocache_tree(name: str, dir_fd: int, dev: int, mnt: int, remove: bool, expect: tuple[int, int] | None = None,
                  notes: Counter[str] | None = None) -> int:
     """The bytes the directory NAME in DIR_FD (a cached executable) takes on disk, walked by handles
     without following a symlink; with REMOVE, each file goes as the walk passes it, and NAME last.
-    Before it removes anything in a directory: OSError for one on another device than DEV, and
+    Each directory is opened by gocache_open_dir, so one on another mount than MNT is refused with
+    OSError (EXDEV). Before it removes anything in a directory: OSError for one on another device than
+    DEV, and
     GocacheMoved for one that is not the directory its listing read (EXPECT, its device and inode),
     as shutil.rmtree checks. What another removed meanwhile is counted in NOTES (vanished). The last
     rmdir can take an empty directory swapped in at NAME after the walk: an empty directory holds
     nothing, and Go makes the entry again."""
-    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    fd = gocache_open_dir(dir_fd, name, mnt)
     try:
         st = os.fstat(fd)
         if expect is not None and (st.st_dev, st.st_ino) != expect:
@@ -6063,7 +6103,7 @@ def gocache_tree(name: str, dir_fd: int, dev: int, remove: bool, expect: tuple[i
             try:
                 est = os.stat(entry, dir_fd=fd, follow_symlinks=False)
                 if stat.S_ISDIR(est.st_mode):
-                    total += gocache_tree(entry, fd, dev, remove, (est.st_dev, est.st_ino), notes)
+                    total += gocache_tree(entry, fd, dev, mnt, remove, (est.st_dev, est.st_ino), notes)
                     continue
                 total += est.st_blocks * 512
                 if remove:
@@ -6078,10 +6118,10 @@ def gocache_tree(name: str, dir_fd: int, dev: int, remove: bool, expect: tuple[i
     return total
 
 
-def gocache_subdir(cache: str, top: int, n: int, age: int, floor: int, band: tuple[int, int, str] | None,
+def gocache_subdir(cache: str, top: int, mnt: int, n: int, age: int, floor: int, band: tuple[int, int, str] | None,
                    apply: bool, stopping: Callable[[], bool]) -> GocacheSubdir:
     """Subdirectory N (00 to ff) of the Go build cache CACHE, open as TOP, opened without following a
-    symlink and only on TOP's device: each name in it ending in -a or -d, as Go's own trim
+    symlink, and only on TOP's device and its mount MNT (gocache_open_dir): each name in it ending in -a or -d, as Go's own trim
     (trimSubdir) looks at no other, read with lstat relative to it, every name read before the first
     is looked at, as trimSubdir reads them before it removes any. With BAND None it only counts: an
     entry Go last marked used before AGE is aged (an mtime before the cutoff, as trimSubdir takes it,
@@ -6097,11 +6137,15 @@ def gocache_subdir(cache: str, top: int, n: int, age: int, floor: int, band: tup
     sub = GOCACHE_SUBDIRS[n]
     here = os.path.join(cache, sub)
     try:
-        fd = os.open(sub, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=top)
+        fd = gocache_open_dir(top, sub, mnt)
     except FileNotFoundError:
         r.done = True  # Go passes over a missing one too, and makes it again when it next opens the cache
         return r
     except OSError as e:
+        if e.errno == errno.EXDEV:  # a bind mount at it, of this filesystem or another
+            r.problems.append((here, "mount", f"it is {e.strerror}"))
+            r.done = True
+            return r
         r.problems.append((here, "unknown", f"cannot open it: {e}"))
         r.done = True
         return r
@@ -6131,7 +6175,7 @@ def gocache_subdir(cache: str, top: int, n: int, age: int, floor: int, band: tup
                     if not entry:
                         r.counts["not-an-entry"] += 1
                         continue
-                    size = st.st_blocks * 512 if stat.S_ISREG(st.st_mode) else gocache_tree(name, fd, dev, False)
+                    size = st.st_blocks * 512 if stat.S_ISREG(st.st_mode) else gocache_tree(name, fd, dev, mnt, False)
                     kind = "aged" if st.st_mtime_ns < age else "recent" if st.st_mtime_ns < floor else "held"
                     r.counts[kind] += 1
                     if kind == "recent":
@@ -6145,16 +6189,16 @@ def gocache_subdir(cache: str, top: int, n: int, age: int, floor: int, band: tup
                 if not entry or not lo <= st.st_mtime_ns < hi or (kind == "capped" and st.st_mtime_ns < age):
                     if entry:  # what the pass leaves, measured
                         r.counts["left_bytes"] += (st.st_blocks * 512 if stat.S_ISREG(st.st_mode)
-                                                   else gocache_tree(name, fd, dev, False))
+                                                   else gocache_tree(name, fd, dev, mnt, False))
                     continue
                 fresh = os.stat(name, dir_fd=fd, follow_symlinks=False)  # a go command may have used it since
                 if fresh.st_mtime_ns >= hi or fresh.st_ino != st.st_ino:
                     r.counts["refreshed"] += 1
                     r.counts["left_bytes"] += (fresh.st_blocks * 512 if stat.S_ISREG(fresh.st_mode)
-                                               else gocache_tree(name, fd, dev, False))
+                                               else gocache_tree(name, fd, dev, mnt, False))
                     continue
                 if stat.S_ISDIR(fresh.st_mode):
-                    size = gocache_tree(name, fd, dev, apply, (fresh.st_dev, fresh.st_ino), r.counts)
+                    size = gocache_tree(name, fd, dev, mnt, apply, (fresh.st_dev, fresh.st_ino), r.counts)
                 else:
                     size = fresh.st_blocks * 512
                     if apply:
@@ -6405,8 +6449,10 @@ def trim_gocache(step: Step, cache: str, top: int) -> bool:
     mtime is read again right before its removal. The window that leaves is the one Go's own trim
     has: a go command that looks an entry up between that read and the removal loses it and fails
     once; run again, it builds the entry anew. Never CACHE, a subdirectory, README, trim.txt,
-    testexpire.txt, fuzz or any other name outside 00 to ff, and no process's holds are read. Said,
-    with the counts and bytes. False when the step stops: the run's time budget is spent or it
+    testexpire.txt, fuzz or any other name outside 00 to ff, and no process's holds are read. A dry run's
+    figures for the cap are an estimate: it cannot see an entry used later. An oldest candidate that
+    vanishes before its pass can leave a run removing less than it could: it says the cache is still
+    over its cap, and the next run takes the rest. Said, with the counts and bytes. False when the step stops: the run's time budget is spent or it
     paused out on memory pressure."""
     verb = "removed" if step.apply else "would remove"
     age, floor = gocache_cutoff(GOCACHE_HOURS), gocache_cutoff(GOCACHE_FLOOR_HOURS)
@@ -6416,6 +6462,13 @@ def trim_gocache(step: Step, cache: str, top: int) -> bool:
     minutes: Counter[int] = Counter()
     removed: Counter[str] = Counter()
     newest = 0
+    try:
+        mnt = fd_mount_id(top)  # the cache's own mount: every directory opened after must be on it
+    except OSError as e:
+        step.kept["unknown"] += 1
+        say(f"keep {cache}: cannot read its mount: {e}")
+        step.fail(f"{cache}: cannot read its mount: {e}")
+        return True
 
     def take_in(results: list[GocacheSubdir], failures: list[str]) -> None:
         for r in results:
@@ -6440,10 +6493,10 @@ def trim_gocache(step: Step, cache: str, top: int) -> bool:
         return f"; {left} subdirectories not finished"
 
     def band(lo: int, hi: int, kind: str) -> Callable[[int, Callable[[], bool]], GocacheSubdir]:
-        return lambda n, stopping: gocache_subdir(cache, top, n, age, floor, (lo, hi, kind), step.apply, stopping)
+        return lambda n, stopping: gocache_subdir(cache, top, mnt, n, age, floor, (lo, hi, kind), step.apply, stopping)
 
     DOING.now(f"gocache-trim: reading {cache}", "entries")
-    results, left, failures = gocache_pass(lambda n, stopping: gocache_subdir(cache, top, n, age, floor, None, False, stopping))
+    results, left, failures = gocache_pass(lambda n, stopping: gocache_subdir(cache, top, mnt, n, age, floor, None, False, stopping))
     take_in(results, failures)
     aged_minutes: Counter[int] = Counter()
     for r in results:

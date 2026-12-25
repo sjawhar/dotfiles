@@ -7565,13 +7565,13 @@ class InProcess(unittest.TestCase):
         _ = (tool / "sub" / "f").write_bytes(b"x" * 8192)
         fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, fd)
-        dev = os.stat(tool).st_dev
+        dev, mnt = os.stat(tool).st_dev, self.m.fd_mount_id(fd)
         with self.assertRaises(OSError):  # what a filesystem mounted in it would show
-            _ = self.m.gocache_tree("1206-d", fd, dev + 1, True)
+            _ = self.m.gocache_tree("1206-d", fd, dev + 1, mnt, True)
         self.assertTrue((tool / "sub" / "f").exists() and (tool / "stringer").exists())
-        self.assertGreaterEqual(self.m.gocache_tree("1206-d", fd, dev, False), 2 * 8192)
+        self.assertGreaterEqual(self.m.gocache_tree("1206-d", fd, dev, mnt, False), 2 * 8192)
         self.assertTrue((tool / "sub" / "f").exists())
-        self.assertGreaterEqual(self.m.gocache_tree("1206-d", fd, dev, True), 2 * 8192)
+        self.assertGreaterEqual(self.m.gocache_tree("1206-d", fd, dev, mnt, True), 2 * 8192)
         self.assertFalse(tool.exists())
 
     def test_gocache_trim_kills_a_worker_stuck_in_a_removal_at_the_budget(self) -> None:
@@ -7695,8 +7695,9 @@ class InProcess(unittest.TestCase):
                 return os.stat_result((st.st_mode, st.st_ino + 1, *tuple(st)[2:]))
             return st
 
+        mnt = self.m.fd_mount_id(fd)
         with mock.patch.object(os, "stat", side_effect=listing), self.assertRaises(OSError):
-            _ = self.m.gocache_tree("1206-d", fd, dev, True)
+            _ = self.m.gocache_tree("1206-d", fd, dev, mnt, True)
         self.assertTrue((tool / "sub" / "f").exists())
 
     def test_gocache_trim_finishes_a_cached_executable_whose_files_another_removed_meanwhile(self) -> None:
@@ -7960,6 +7961,56 @@ class InProcess(unittest.TestCase):
         self.assertEqual(len(spans), 400)
         self.assertTrue(all(lo < hi <= until for lo, hi in spans) and spans == sorted(spans))
         self.assertTrue(all(any(lo <= m * minute < hi for lo, hi in spans) for m in histogram))
+
+    def mounts(self, other: str) -> Any:
+        """fd_mount_id patched: a directory whose kernel name ends in OTHER is on mount 99, all else on 7."""
+        def mount_id(fd: int) -> int:
+            return 99 if os.readlink(f"/proc/self/fd/{fd}").endswith(other) else 7
+        return mock.patch.object(self.m, "fd_mount_id", side_effect=mount_id, create=True)
+
+    def test_gocache_trim_keeps_a_subdirectory_on_another_mount_found_by_its_handle(self) -> None:
+        # The review of a58da8c7: a mount found by its path in the mount table can be missed by a
+        # rename around the table's read. Each directory the trim opens is now checked by its
+        # handle (mnt_id in /proc/self/fdinfo) to be on the cache's own mount, which a bind mount
+        # of the same filesystem is not, whatever its path.
+        for case in ("plain", "renamed-around-the-read"):
+            with self.subTest(case):
+                cache = self.shared_gocache(f"scratch-{case}")
+                held, free = self.entry(cache, "0001-a", 26), self.entry(cache, "ab01-a", 26)
+                moved = self.root / f"moved-{case}"
+                mountinfo = self.root / f"mountinfo-{case}"
+                _ = mountinfo.write_text(f"36 1 8:1 /x {moved}/gocache/00 rw - xfs /dev/md127 rw\n", encoding="utf-8")
+                real = self.m.mounts_at_or_under
+
+                def around(path: str, cache: Path = cache, moved: Path = moved) -> Any:
+                    cache.parent.rename(moved)  # away, as the table is read
+                    try:
+                        return real(path)
+                    finally:
+                        moved.rename(cache.parent)  # and back
+
+                patches = [self.mounts("/gocache/00")]
+                if case == "renamed-around-the-read":
+                    patches.append(mock.patch.object(self.m, "mounts_at_or_under", side_effect=around))
+                code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(cache.parent), *patches,
+                                           MOUNTINFO=str(mountinfo), LOCK=str(self.root / f"lock-{case}" / "run.lock"))
+                self.assertEqual(code, 1, said)
+                self.assertTrue(held.exists(), said)
+                self.assertFalse(free.exists(), said)
+                self.assertIn(f"keep {cache}/00: it is on another mount", said)
+
+    def test_gocache_trim_keeps_a_cached_executable_with_a_mount_inside(self) -> None:
+        cache = self.shared_gocache()
+        tool = cache / "12" / "1206-d"
+        (tool / "sub").mkdir(parents=True)
+        _ = (tool / "sub" / "f").write_bytes(b"x" * 8192)
+        _ = self.used(tool, 26)
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch"),
+                                   self.mounts("/1206-d/sub"))
+        self.assertEqual(code, 1, said)
+        self.assertTrue((tool / "sub" / "f").exists(), said)
+        self.assertIn(f"keep {tool}: ", said)
+        self.assertIn("on another mount", said)
 
     def test_all_runs_gocache_trim_after_go_caches(self) -> None:
         ran: list[str] = []

@@ -347,7 +347,11 @@ opens each configured root, and each cache, a part at a time from `/` with no sy
 and `trim.txt` through the cache's handle (regular files, opened without blocking, so a FIFO in
 place of one holds nothing up), refuses a cache with a filesystem mounted at or under it when it
 starts (`/proc/self/mountinfo`; a mount made after needs root in the host's mount namespace, which
-no session or agent box has), and after that works only through the handle. A first pass reads every
+no session or agent box has), and after that works only through the handle. Each directory it opens after that (each subdirectory, and each
+inside a cached executable) is opened by `openat2` with `RESOLVE_NO_XDEV`, so the kernel refuses a
+mount crossed at the open, and checked by its handle to be on the cache's own mount (`mnt_id` in
+`/proc/self/fdinfo`): a bind mount of the same filesystem is caught with no path to compare, and a
+directory on another mount is kept, counted (`mount`) and fails the step. A first pass reads every
 entry. Then passes remove entries, oldest first: each entry unused for 25 hours, picked as Go's
 `trimSubdir` (`cmd/go/internal/cache`) picks one (its mtime before the cutoff, so one at the cutoff
 stays), a day past the limit at a time; then, judged from what those passes left, while the
@@ -358,7 +362,9 @@ passes, which are a day wide, and within an hour for the cap's. Neither
 rule removes an entry Go marked used within the 3-hour floor; when the rest is inside it, the cache
 stays over its cap, and the step says so (`floor` in the log's keeps) without failing. It also says
 so when entries were used again, or removed by another, after its first pass, and the next run goes
-on. Unlike Go's `trimSubdir`, which judges an `-a` or `-d` symlink by its target's age and unlinks
+on. A dry run's figures for the cap are an estimate: it cannot see an entry used later. And when
+the oldest cap candidates vanish before their pass, a run can remove less than it could; it says
+the cache is still over its cap, and the next run takes the rest. Unlike Go's `trimSubdir`, which judges an `-a` or `-d` symlink by its target's age and unlinks
 it, the step keeps a symlink: Go makes none there, and a cleaner run as root follows no link a
 session could plant.
 
