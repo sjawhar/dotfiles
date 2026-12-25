@@ -1,0 +1,11 @@
+[Unit]
+Description=Compress voxtype recordings older than 30 days to Opus
+
+[Service]
+Type=oneshot
+# ffmpeg comes from mise (voxtype/mise-ffmpeg.toml); its shim reads the conf.d pin from $HOME.
+WorkingDirectory=%h
+Environment=PATH=%h/.mise/shims:/usr/local/bin:/usr/bin:/bin
+Nice=19
+IOSchedulingClass=idle
+ExecStart=%h/.dotfiles/voxtype/voxtype-recordings-compress

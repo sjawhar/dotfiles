@@ -114,6 +114,10 @@ if ! user_unit_stopped_on_purpose voxtype-vocabulary-reload.path "$HOME/.dotfile
     systemctl --user enable --now voxtype-vocabulary-reload.path 2>/dev/null \
         || echo "NOTE: could not enable voxtype-vocabulary-reload.path (no user systemd session here?)"
 fi
+# Recordings older than 30 days go from WAV to Opus, about a tenth of the size
+# (voxtype/voxtype-recordings-compress).
+arm_user_timer voxtype voxtype-recordings-compress \
+    || echo "NOTE: could not arm voxtype-recordings-compress.timer"
 if [ ! -f ~/.config/sops/age/keys.txt ]; then
     echo "WARNING: ~/.config/sops/age/keys.txt not found."
     echo "  The voxtype daemon needs this to decrypt the Groq API key."

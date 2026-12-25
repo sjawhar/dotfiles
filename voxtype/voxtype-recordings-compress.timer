@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily compression of voxtype recordings older than 30 days
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
