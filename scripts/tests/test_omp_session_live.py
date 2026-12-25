@@ -449,6 +449,22 @@ class OmpSessionLive(unittest.TestCase):
             f"version=1\npid=12\nsession={SID}\nfile={self.transcript}\n", encoding="utf-8")
         return name
 
+    def test_box_session_report_survives_a_namespace_pid_read_retry(self) -> None:
+        self.omp(100, ["omp"])
+        stubs = self.box(100, 12)
+        name = self.box_session_report()
+        (self.root / "box-proc/12/fd/32").unlink()
+        attempted = self.root / "ns-read"
+        executable(stubs / "awk",
+                   f'if [[ "$1" == *NSpid* && ! -e "{attempted}" ]]; then\n'
+                   f'    touch "{attempted}"; exit 1\nfi\nexec /usr/bin/awk "$@"')
+        executable(stubs / "timeout", 'if [[ "$2 $3" == "docker ps" ]]; then\n'
+                   + f'    printf "%s\\t%s\\n" "{name}" "{BOX}"\n    exit 0\nfi\nshift\nexec "$@"')
+
+        result = self.boxed_census(stubs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [SID])
+
     def test_docker_list_timeout_retries_to_verify_the_box_session_report(self) -> None:
         # The argv filter must not mask a report from a real omp with this path.
         self.omp(100, ["omp", "--session-dir", "/work/__omp_worker-notes"])
@@ -659,6 +675,31 @@ class OmpSessionLive(unittest.TestCase):
         copied = self.resume("-p", "--session-dir", str(self.copy.parent), "--resume", str(self.copy))
         self.assertEqual(copied.returncode, 0, copied.stderr)
         self.assertIn("LAUNCHED -p", copied.stdout)
+
+    def test_a_renamed_transcript_is_unknown_when_neither_box_reader_can_see_its_writer(self) -> None:
+        self.omp(620, ["omp"])
+        stubs = self.box(620, 884)
+        renamed = self.transcript.with_name("renamed note.jsonl")
+        self.transcript.rename(renamed)
+        fd = self.root / "box-proc/884/fd/32"
+        fd.unlink()
+        fd.symlink_to(renamed)
+        descriptor = self.root / "box-proc/884/fdinfo/32"
+        executable(stubs / "docker", f'echo "$1" >>"{self.root}/DOCKER"\nexit 128')
+
+        result = self.live(str(renamed), stubs)
+        self.assertEqual((result.returncode, result.stdout), (3, ""), result.stderr)
+        self.assertIn("620", result.stderr)
+        self.assertEqual((self.root / "DOCKER").read_text().splitlines().count("exec"), 2)
+
+        self.sudo(stubs, root=True)
+        visible = self.live(str(renamed), stubs)
+        self.assertEqual(visible.returncode, 0, visible.stderr)
+        self.assertTrue(visible.stdout.startswith("620\t"), visible.stdout)
+
+        _ = descriptor.write_text("pos:\t0\nflags:\t02100000\n")
+        idle = self.live(str(renamed), stubs)
+        self.assertEqual((idle.returncode, idle.stdout), (1, ""), idle.stderr)
 
     def test_a_boxed_omp_resumed_by_id_is_asked_in_its_box_which_file_it_holds(self) -> None:
         """A boxed omp runs under the box's uid: the host cannot read its fd links, so the box
