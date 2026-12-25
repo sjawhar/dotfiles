@@ -91,7 +91,7 @@
       "source": {
         "source": "github",
         "repo": "sjawhar/gws-accounts",
-        "ref": "v0.1.12"
+        "ref": "v0.2.0"
       }
     },
     "legion-plugins": {
