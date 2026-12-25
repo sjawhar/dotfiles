@@ -25,12 +25,24 @@ fi
 kept_dir="${HOME}/.local/share/gwscli/${VERSION}"
 kept="${kept_dir}/gwscli"
 
+# check_version FILE OUTCOME: unless `FILE version` exits 0 and prints the pinned version, say so with OUTCOME, what
+# this run did, and exit 1.
+check_version() {
+    local file="$1" outcome="$2" printed status=0
+    printed="$(GWSCLI_TELEMETRY_ENABLED=0 "$file" version)" || status=$?
+    if (( status != 0 )) || [[ "$printed" != "gwscli version $VERSION" ]]; then
+        echo "gwscli: \`$file version\` exited $status and printed '$printed', not 'gwscli version $VERSION'; $outcome. VERSION and SHA256_LINUX_X86_64 in installers/gwscli.sh must name the same binary: change them together" >&2
+        exit 1
+    fi
+}
+
 if [[ -e "$kept" ]]; then
     actual="$(sha256sum "$kept" | cut -d' ' -f1)"
     if [[ "$actual" != "$SHA256_LINUX_X86_64" ]]; then
         echo "gwscli: SHA-256 of $kept is $actual, expected $SHA256_LINUX_X86_64; changed nothing. Delete it and run this again while Google still serves version $VERSION, else change VERSION and SHA256_LINUX_X86_64 in installers/gwscli.sh to the binary Google serves now" >&2
         exit 1
     fi
+    check_version "$kept" "changed nothing"
 else
     mkdir -p "$kept_dir"
     # In the kept file's directory, so the mv below is one rename.
@@ -43,14 +55,9 @@ else
         exit 1
     fi
     chmod 755 "$tmp"
+    # Before the rename, so a download refused for its version is not kept either.
+    check_version "$tmp" "kept nothing of the download from $URL_LINUX_X86_64"
     mv -f -T -- "$tmp" "$kept"
-fi
-
-status=0
-printed="$(GWSCLI_TELEMETRY_ENABLED=0 "$kept" version)" || status=$?
-if (( status != 0 )) || [[ "$printed" != "gwscli version $VERSION" ]]; then
-    echo "gwscli: \`$kept version\` exited $status and printed '$printed', not 'gwscli version $VERSION'" >&2
-    exit 1
 fi
 
 mkdir -p "${DOTFILES_DIR}/bin"

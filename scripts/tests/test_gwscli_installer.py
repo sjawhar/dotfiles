@@ -5,14 +5,14 @@ and links it as bin/gwscli.
 Google's download URL names no version, so a download can be another binary than the pinned one. The installer keeps a
 binary only when its SHA-256 is the pinned one and its `version` prints the pinned version, links bin/gwscli to the kept
 file, and never downloads over it again. The rows hold each part: a refusal of other bytes, kept or downloaded; a
-refusal of a binary that prints another version; an install that keeps the download and links it; and a second run
-that changes nothing (installers/AGENTS.md).
+refusal of a binary that prints another version, kept or downloaded; an install that keeps the download and links it;
+and a second run that changes nothing (installers/AGENTS.md).
 
 Each test runs a copy of the installer and lib.sh in a miniature dotfiles directory, with a HOME of the test's own and a
-stand-in curl first on PATH, so no test reaches the network. Each binary offered is a script that prints a version. The
-refusals of other bytes offer one that prints the pinned version, so only the SHA-256 check stands between it and
-bin/gwscli. The other rows pin the copy's SHA256_LINUX_X86_64 to the offered script's own SHA-256, so the checks after
-the SHA-256 one decide what happens to it.
+stand-in curl first on PATH, so no test reaches the network. Each binary offered, downloaded or kept, is a script that
+prints a version. The refusals of other bytes offer one that prints the pinned version, so only the SHA-256 check stands
+between it and bin/gwscli. The other rows pin the copy's SHA256_LINUX_X86_64 to the offered script's own SHA-256, so the
+checks after the SHA-256 one decide what happens to it.
 """
 
 from __future__ import annotations
@@ -189,15 +189,41 @@ class GwscliInstaller(BoundedTestCase):
         self.assertEqual(self.curl_calls_made(), [], "the installer downloaded again over a kept file")
         self.assertEqual(self.installed(), before, said)
 
-    def test_a_binary_that_prints_another_version_is_refused_and_not_linked(self) -> None:
+    def test_a_download_that_prints_another_version_is_refused_and_nothing_is_kept(self) -> None:
         self.serve(version_script(ANOTHER_VERSION))
 
         result = self.run_installer()
 
         said = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0, said)
+        self.assertEqual(len(self.curl_calls_made()), 1, said)
+        self.assertFalse(os.path.lexists(self.kept), f"a download refused for its version was kept: {said}")
+        # The version's directory stays, empty: the installer made it for the download, which it removed.
+        self.assertTrue(self.kept.parent.is_dir(), said)
+        self.assertEqual(sorted(path.name for path in self.kept.parent.iterdir()), [], "a temporary file stayed")
         self.assertIn(f"printed 'gwscli version {ANOTHER_VERSION}'", result.stderr)
         self.assertIn(f"'gwscli version {self.version}'", result.stderr)
+        self.assertIn("kept nothing", result.stderr)
+        self.assertFalse(os.path.lexists(self.link), said)
+
+    def test_a_kept_file_that_prints_another_version_is_refused_and_left_as_it_is(self) -> None:
+        binary = version_script(ANOTHER_VERSION)
+        self.serve(binary)
+        self.kept.parent.mkdir(parents=True)
+        _ = write_executable(self.kept, binary)
+        kept = os.lstat(self.kept)
+        before = (self.kept.read_bytes(), stat.S_IMODE(kept.st_mode), kept.st_mtime_ns, kept.st_ino)
+
+        result = self.run_installer()
+
+        said = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, said)
+        self.assertIn(f"`{self.kept} version` exited 0 and printed 'gwscli version {ANOTHER_VERSION}'", result.stderr)
+        self.assertIn(f"'gwscli version {self.version}'", result.stderr)
+        self.assertIn("changed nothing", result.stderr)
+        kept = os.lstat(self.kept)
+        self.assertEqual((self.kept.read_bytes(), stat.S_IMODE(kept.st_mode), kept.st_mtime_ns, kept.st_ino), before)
+        self.assertEqual(self.curl_calls_made(), [], "the installer downloaded again over a kept file")
         self.assertFalse(os.path.lexists(self.link), said)
 
 
