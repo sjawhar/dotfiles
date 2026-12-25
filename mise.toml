@@ -444,7 +444,23 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It does not change packages/mnemopi,
 # so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
 # Roll back the restore and credential-file changes to 18.18.6-sami.20261224-061508.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261224-212242"
+# v18.18.6-sami.20261225-051717 (commit edd82844, sami-build run 51730437742 on release-candidate,
+# published by run 51741571163) adds on 20261224-212242, for dispatch://INFRA-3570:
+# - INFRA-3570/keep-session-on-lease-lock-timeout-sami (459a5a28): a PostgreSQL ownership check
+#   that times out no longer forks the session: the write waits for a confirmed holder, and a
+#   check that finds the holder gone still refuses the writer. Known limit: if another storage
+#   failure replaces the timeout, an edit to an already stored entry stays pending until the next
+#   full rewrite.
+# - INFRA-3570/restore-cycle-guard-sami (4cd8c53f): `omp --restore` no longer hangs at full CPU on
+#   a transcript whose entry ids form a parent cycle; it warns once for that transcript and goes on.
+# Linux x64 SHA-256: 0f819e10e54453fe515e656a6fd2403a2017d6c2436dec60d937768c601ef5a5 (equal to
+# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0, and a
+# truncated copy was refused. Installed bin/omp SHA-256
+# 8a939a7265bdd233ec2a87998f65cd4b3033dc6da126197eac084bcb88627640 equals the archive's;
+# `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It does not change packages/mnemopi,
+# so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
+# Roll back the lease-check and restore-cycle changes to 18.18.6-sami.20261224-212242.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261225-051717"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
