@@ -8,11 +8,16 @@ default_account = "personal"
 # for its grant (`--wait 4m`; a read waits for none), so the credential timeout is longer than that.
 # The wren account is Wren's own mailbox: its read, write and send keys are agent tier in secretsd,
 # so none of its calls needs an approval.
+# The personal and wren accounts call Google's Gmail MCP server (`backend = "mcp"`, from mailbox
+# v2.4.0). That server has no profile read, so `addresses` names each account's own address; the
+# theorem account stays on Gmail's REST API.
 credential_timeout_secs = 300
 scrub_env = ["SECRETSD_SESSION_TOKEN_FILE"]
 scrub_env_patterns = ["GWS_*_OAUTH"]
 
 [accounts.personal]
+backend              = "mcp"
+addresses            = ["sami@thecybermonk.com"]
 read_credential_cmd  = ["sh", "-c", '. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh" && exec agent-secrets "$@"', "agent-secrets", "GWS_PERSONAL_READ_OAUTH", "--reason", "mailbox personal read", "--", "mailbox", "__mint", "--env", "GWS_PERSONAL_READ_OAUTH"]
 write_credential_cmd = ["sh", "-c", '. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh" && exec agent-secrets "$@"', "agent-secrets", "GWS_PERSONAL_MODIFY_OAUTH", "--reason", "mailbox personal write", "--wait", "4m", "--", "mailbox", "__mint", "--env", "GWS_PERSONAL_MODIFY_OAUTH"]
 write_label          = "broker grant on Dispatch"
@@ -29,6 +34,8 @@ send_label           = "broker grant on Dispatch"
 credential_env_passthrough = ["SECRETSD_SESSION_TOKEN_FILE"]
 
 [accounts.wren]
+backend              = "mcp"
+addresses            = ["wren@thecybermonk.com"]
 read_credential_cmd  = ["secrets", "GWS_WREN_READ_OAUTH", "--", "mailbox", "__mint", "--env", "GWS_WREN_READ_OAUTH"]
 write_credential_cmd = ["secrets", "GWS_WREN_MODIFY_OAUTH", "--", "mailbox", "__mint", "--env", "GWS_WREN_MODIFY_OAUTH"]
 write_interactive    = false
