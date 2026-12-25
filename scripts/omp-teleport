@@ -104,7 +104,7 @@ fi
 file="$(realpath -s -- "$file")"
 src_root="$(realpath -m -- "${file%/*/*}")"
 # A session to another machine is data leaving this one: no-offbox (beside this script) refuses a
-# transcript or artifacts directory under a `.no-offbox` marker or a pattern of
+# transcript or artifacts directory under a `.local-only` or `.no-offbox` marker or a pattern of
 # ~/.config/no-offbox/patterns, and the refusal names which. 5fa06c70 (INFRA-702) dropped this
 # check without a word; a copy to another machine is not a box's reach.
 if [[ -n "$host" ]]; then
