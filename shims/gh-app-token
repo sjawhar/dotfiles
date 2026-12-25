@@ -597,7 +597,17 @@ def mise_environment() -> dict[str, str]:
     then under the uid's passwd home; and, where neither MISE_GLOBAL_CONFIG_FILE nor mise's
     global config file under HOME names one, the mise.toml of the checkout this file is in,
     which installers link mise's global config to. Without them, mise's shims under a moved
-    HOME have no version of anything."""
+    HOME have no version of anything.
+
+    A pod of Sami's image keeps no global config under HOME; its MISE_GLOBAL_CONFIG_FILE names the
+    image's own, /opt/mise/config.toml. With this mise.toml as the global config, mise run in this
+    checkout (/opt/sami/dotfiles, OWN_CHECKOUT) reads the image's file as the project config
+    mise/config.toml of /opt and refuses it under paranoid ("error parsing config file:
+    /opt/mise/config.toml"); with no global config at all it refuses this checkout's mise.toml,
+    which the image's system config, a copy of it, does not trust. So a caller there has to pass
+    MISE_GLOBAL_CONFIG_FILE on, as omp/config.yml does for the eval kernel (2026-12-25). This
+    function does not infer the image's file for a caller that dropped the variable: that it sits
+    in MISE_DATA_DIR is the image's layout, which mise does not define."""
     import pwd
 
     environment: dict[str, str] = {}

@@ -650,6 +650,25 @@ codexResets:
 # GCE_METADATA_ROOT and google-auth all three; without them a client in an eval
 # cell asks metadata.google.internal directly, for the VM's attached account,
 # where the bash tool gets the relay's.
+# MISE_GLOBAL_CONFIG_FILE, MISE_CARGO_HOME, MISE_RUSTUP_HOME and RUSTUP_HOME
+# (same issue) are the rest of mise's setup that a pod of Sami's image sets
+# beside MISE_DATA_DIR and MISE_CACHE_DIR (devpods/Dockerfile in
+# theorem-labs/sami; agentbox/entrypoint.sh names a box image's global config
+# too). MISE_GLOBAL_CONFIG_FILE names the image's paranoid global config, the
+# one that trusts /work and /opt/sami/dotfiles. Without it, mise in an eval
+# cell trusts by path only what the image's system config, a copy of
+# mise.toml, names, and that is neither: a mise shim run from a cell in a /work
+# checkout with a mise config stops with "Config files in ... are not
+# trusted", and shims/gh-app-token, which then names mise.toml as the global
+# config, runs the agent-secrets client in /opt/sami/dotfiles, where mise
+# reads the image's /opt/mise/config.toml as the project config
+# mise/config.toml of /opt and refuses it too ("error parsing config file:
+# /opt/mise/config.toml"): 131 refused App token mints in one pod's
+# decisions.log on 2026-12-25. MISE_CARGO_HOME, MISE_RUSTUP_HOME and
+# RUSTUP_HOME name the image's cargo and rustup homes, which mise and rustup
+# otherwise take to be ~/.cargo and ~/.rustup. Names, not a MISE_ prefix:
+# under that prefix mise also reads credentials, such as MISE_GITHUB_TOKEN and
+# MISE_SOPS_AGE_KEY.
 eval:
   envPassthrough:
     names:
@@ -669,6 +688,10 @@ eval:
       - GOTMPDIR
       - MISE_DATA_DIR
       - MISE_CACHE_DIR
+      - MISE_GLOBAL_CONFIG_FILE
+      - MISE_CARGO_HOME
+      - MISE_RUSTUP_HOME
+      - RUSTUP_HOME
       - PLAYWRIGHT_BROWSERS_PATH
       - PLAYWRIGHT_SKIP_BROWSER_GC
       - PUPPETEER_CACHE_DIR
