@@ -342,24 +342,39 @@ hours. A named volume is never removed: give a volume worth keeping a name (`doc
 for 5 days, at most once a day. Without `-trimpath`, Go keys each package's compile by its absolute
 directory, so every worktree adds its own copy of each package: on 2026-12-25 the shared cache on
 `/mnt/scratch` held 1,193 GiB in 2,607,647 entries, every one used in the last 24 hours. The step
-goes over the cache twice. The first pass reads every entry; the second removes each entry unused
-for 25 hours, picked as Go's `trimSubdir` (`cmd/go/internal/cache`) picks one (its mtime before the
-cutoff, so one at the cutoff stays), and, while the entries left take more than the cap on disk
-(`st_blocks`), the oldest too: every entry before the minute of mtimes that brings the cache under
-the cap. Neither rule removes an entry Go marked used within the 3-hour floor; when the rest is
-inside it, the cache stays over its cap, and the step says so (`floor` in the log's keeps) without
-failing. It also says so when entries were used again, or removed by another, between its two
-passes, and the next run goes on. Each pass works with 16 processes at once, one subdirectory each
-(`AGENT_CLEAN_GOCACHE_WORKERS`): on 2026-12-25 an unlink there waited on XFS's deferred inode
-inactivation, and one at a time ran at about 23 files a second, 16 processes at about 3,000.
-It never removes a subdirectory: `go clean -cache` does, and Go makes them only when it opens the
-cache, so the builds that wrote entries during that 33-minute delete on 2026-12-17 failed. Each
-directory is opened without following a symlink, on the cache's own filesystem, and each entry read
-and removed relative to it; a subdirectory it cannot open (a symlink in its place) is kept and
-fails the step. A floor under 3 hours, an age limit under the floor, a negative cap or no workers is
-refused, and the step removes nothing. For each cache it says what the age rule removed, what the
-cap removed and how long ago the newest of those was used, and what the entries take after. Each
-entry goes in one call, so a run stopped at its budget leaves a cache Go can use.
+opens each cache once, a part at a time from `/` with no symlink on the way, checks Go's `README`
+and `trim.txt` through that handle (regular files, opened without blocking, so a FIFO in place of
+one holds nothing up), refuses a cache with a filesystem mounted at or under it
+(`/proc/self/mountinfo`), and after that works only through the handle. A first pass reads every
+entry. Then passes remove entries, oldest first: each entry unused for 25 hours, picked as Go's
+`trimSubdir` (`cmd/go/internal/cache`) picks one (its mtime before the cutoff, so one at the cutoff
+stays); then, while the entries left would take more than the cap on disk (`st_blocks`), an hour
+of the oldest at a time, up to the minute of mtimes that brings the cache under the cap. So a run
+stopped at its budget has removed no entry while an older one stays, but within an hour. Neither
+rule removes an entry Go marked used within the 3-hour floor; when the rest is inside it, the cache
+stays over its cap, and the step says so (`floor` in the log's keeps) without failing. It also says
+so when entries were used again, or removed by another, after its first pass, and the next run goes
+on. Unlike Go's `trimSubdir`, which judges an `-a` or `-d` symlink by its target's age and unlinks
+it, the step keeps a symlink: Go makes none there, and a cleaner run as root follows no link a
+session could plant.
+
+Right before it removes an entry, the step reads its mtime again through its directory and keeps
+one a go command has used since (`refreshed` in the log's keeps). That leaves the window Go's own
+trim has: a go command that looks an entry up in the moment between that read and the removal
+loses it and fails once, and run again it builds the entry anew. Each pass works with 16 processes
+at once, one subdirectory each (`AGENT_CLEAN_GOCACHE_WORKERS`): on 2026-12-25 an unlink there waited
+on XFS's deferred inode inactivation, and one at a time ran at about 23 files a second, 16
+processes at about 3,000. Once the budget is spent no worker starts another entry, and one still in
+a removal 5 seconds later is killed and reaped. A file entry goes in one `unlink`; a cached
+executable's directory goes by a walk of handles that removes its files and then it, and refuses a
+directory on another device, so a run killed in that walk can leave that one entry part removed,
+which Go reads as a miss. It never removes a subdirectory: `go clean -cache` does, and Go makes
+them only when it opens the cache, so the builds that wrote entries during that 33-minute delete
+on 2026-12-17 failed. A subdirectory it cannot open (a symlink in its place) is kept and fails the
+step, and so does a worker that fails or exits with a status other than 0. A floor under 3 hours,
+an age limit under the floor, a negative cap or no workers is refused, and the step removes
+nothing. For each cache it says what the age rule removed, what the cap removed and how long ago
+the newest of those was used, and what the entries take after.
 
 For `session-tmp`, `devbox/session-scratch-reap` removes a session's directory sooner: by whether
 the session is still alive, not by age. Run it with `--dry-run` first.

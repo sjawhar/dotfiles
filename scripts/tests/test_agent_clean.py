@@ -1228,6 +1228,18 @@ class AgentClean(BoundedTestCase):
         self.assertIn(f"gocache-trim: {shared}: would remove 1 entries last used over 25 h ago, 0.0 GiB, of 2 looked at",
                       r.stdout)
 
+    def test_a_fifo_in_place_of_a_go_readme_holds_up_no_go_step(self) -> None:
+        # The review of dbb3cc9b: README was opened to read its first line, and a FIFO in its place
+        # blocked the run there. Go's markers are opened without blocking and must be regular files.
+        shared = self.go_cache("gocache")
+        (shared / "README").unlink()
+        os.mkfifo(shared / "README")
+        r = subprocess.run([sys.executable, str(SCRIPT), "gocache-trim", "go-caches"], env=self.env,
+                           capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"gocache-trim: {shared} is not a Go build cache", r.stdout)
+        self.assertIn("go-caches: no Go build cache found", r.stdout)
+
     # --- bazel ---------------------------------------------------------------------------------
 
     def bazel_base(self, name: str, pid: str | None) -> Path:
@@ -7233,7 +7245,8 @@ class InProcess(unittest.TestCase):
 
     def test_gocache_trim_keeps_an_entry_used_exactly_at_the_limit_as_go_does(self) -> None:
         # Go's trimSubdir removes an entry when info.ModTime().Before(cutoff): one whose mtime is the
-        # cutoff itself stays. Whole seconds, so a filesystem with coarse times keeps the test's times.
+        # cutoff itself stays. The cutoff is a whole second, so a filesystem that keeps only seconds
+        # stores it as it is, and one nanosecond before it is still before it there.
         cache = self.shared_gocache()
         cutoff = (time.time_ns() // 10**9 - 30 * 3600) * 10**9
         at, before = cache / "ab" / "ab01-a", cache / "ab" / "ab02-a"
@@ -7506,6 +7519,150 @@ class InProcess(unittest.TestCase):
                               + "AGENT_CLEAN_GOCACHE_HOURS no less than it, AGENT_CLEAN_GOCACHE_CAP_GIB 0 or more and "
                               + "AGENT_CLEAN_GOCACHE_WORKERS 1 or more", said)
                 self.assertIn("; removing nothing", said)
+
+    def test_gocache_trim_removes_only_in_the_tree_it_checked_when_a_parent_is_swapped(self) -> None:
+        # The review of dbb3cc9b: the cache was checked by its path and opened again by it, with
+        # O_NOFOLLOW on the last part only, so a parent swapped for a symlink in between led the trim
+        # into another tree. It is opened once now, a part at a time from /, and used by that handle.
+        cache = self.shared_gocache()
+        checked = self.entry(cache, "ab01-a", 26)
+        other = self.shared_gocache("elsewhere")
+        bait = self.entry(other, "ab02-a", 26)
+        real = self.m.trim_gocache
+
+        def swapped(*args: Any) -> Any:
+            (self.root / "scratch").rename(self.root / "scratch.checked")
+            (self.root / "scratch").symlink_to(self.root / "elsewhere")
+            return real(*args)
+
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch"),
+                                   mock.patch.object(self.m, "trim_gocache", side_effect=swapped))
+        self.assertEqual(code, 0, said)
+        self.assertTrue(bait.exists(), said)
+        self.assertFalse((self.root / "scratch.checked" / checked.relative_to(self.root / "scratch")).exists(), said)
+
+    def test_gocache_trim_refuses_a_cache_with_a_filesystem_mounted_in_it(self) -> None:
+        # A bind mount of the same filesystem at a subdirectory, or a mount in a cached executable's
+        # directory, has the cache's device: the mount table says what is mounted there.
+        cache = self.shared_gocache()
+        old = self.entry(cache, "ab01-a", 26)
+        mountinfo = self.root / "mountinfo"
+        _ = mountinfo.write_text("1 0 8:1 / / rw - xfs /dev/md127 rw\n"
+                                 + f"36 1 8:1 /x {cache}/00 rw - xfs /dev/md127 rw\n", encoding="utf-8")
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch"),
+                                   MOUNTINFO=str(mountinfo))
+        self.assertEqual(code, 1, said)
+        self.assertTrue(old.exists(), said)
+        self.assertIn(f"gocache-trim: {cache}: a filesystem is mounted at or under it ({cache}/00)", said)
+
+    def test_gocache_trim_removes_a_cached_executable_by_a_walk_that_stays_on_its_device(self) -> None:
+        # A cached executable is a directory: it goes by a walk of handles that refuses another device.
+        top = self.root / "t"
+        tool = top / "1206-d"
+        (tool / "sub").mkdir(parents=True)
+        _ = (tool / "stringer").write_bytes(b"x" * 8192)
+        _ = (tool / "sub" / "f").write_bytes(b"x" * 8192)
+        fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        dev = os.stat(tool).st_dev
+        with self.assertRaises(OSError):  # what a filesystem mounted in it would show
+            _ = self.m.gocache_tree("1206-d", fd, dev + 1, True)
+        self.assertTrue((tool / "sub" / "f").exists() and (tool / "stringer").exists())
+        self.assertGreaterEqual(self.m.gocache_tree("1206-d", fd, dev, False), 2 * 8192)
+        self.assertTrue((tool / "sub" / "f").exists())
+        self.assertGreaterEqual(self.m.gocache_tree("1206-d", fd, dev, True), 2 * 8192)
+        self.assertFalse(tool.exists())
+
+    def test_gocache_trim_kills_a_worker_stuck_in_a_removal_at_the_budget(self) -> None:
+        # The review of dbb3cc9b: the run waited on its workers with no deadline. Past the budget,
+        # a worker still in a removal after GOCACHE_GRACE_SECONDS is killed and reaped.
+        cache = self.shared_gocache()
+        entries = [self.entry(cache, f"{i:02x}01-a", 26) for i in range(4)]
+
+        def stuck(*_: Any, **__: Any) -> None:
+            time.sleep(40)
+
+        log = self.root / "log.jsonl"
+        began = time.monotonic()
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch", AGENT_CLEAN_LOG=str(log)),
+                                   mock.patch.object(os, "unlink", side_effect=stuck), BUDGET_SECONDS=1,
+                                   GOCACHE_GRACE_SECONDS=1)
+        self.assertLess(time.monotonic() - began, 20, said)
+        self.assertEqual(code, 0, said)
+        self.assertEqual([p for p in entries if not p.exists()], [], said)
+        self.assertIn("; stopped at the time budget", said)
+        self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["budget_reached"], said)
+
+    def test_gocache_trim_says_the_budget_stopped_it_in_its_last_subdirectory(self) -> None:
+        # The review of dbb3cc9b: a deadline in the last subdirectory, with nothing left to hand out,
+        # read as a pause on memory pressure, and the log's budget_reached stayed false.
+        cache = self.shared_gocache()
+        entries = [self.entry(cache, f"ff{i:02x}-a", 26) for i in range(6)]
+        real_unlink = os.unlink
+
+        def slow(path: Any, *args: Any, **kwargs: Any) -> None:
+            real_unlink(path, *args, **kwargs)
+            time.sleep(0.6)
+
+        log = self.root / "log.jsonl"
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch", AGENT_CLEAN_LOG=str(log)),
+                                   mock.patch.object(os, "unlink", side_effect=slow), BUDGET_SECONDS=1)
+        self.assertEqual(code, 0, said)
+        self.assertTrue(any(p.exists() for p in entries), said)
+        self.assertIn("; stopped at the time budget", said)
+        self.assertNotIn("paused out", said)
+        self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["budget_reached"], said)
+
+    def test_gocache_trim_under_a_deadline_leaves_no_older_entry_while_a_newer_one_went(self) -> None:
+        # The cap removes an hour of the oldest at a time, each hour a pass of its own, so a deadline
+        # never leaves an entry while a newer one has gone (but within an hour).
+        cache = self.shared_gocache()
+        older, newer = self.entry(cache, "ff01-a", 20), self.entry(cache, "0001-a", 5)
+        real_unlink = os.unlink
+
+        def slow(path: Any, *args: Any, **kwargs: Any) -> None:
+            real_unlink(path, *args, **kwargs)
+            time.sleep(1.5)
+
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch"),
+                                   mock.patch.object(os, "unlink", side_effect=slow), BUDGET_SECONDS=1, GOCACHE_CAP_BYTES=0)
+        self.assertEqual(code, 0, said)
+        self.assertFalse(older.exists(), said)
+        self.assertTrue(newer.exists(), said)
+
+    def test_gocache_trim_skips_an_entry_used_between_its_first_look_and_its_removal(self) -> None:
+        # Go's own trimSubdir looks, then removes. Right before a removal the step reads the entry's
+        # mtime again, and keeps one a go command used since. What it read counts against the cap,
+        # aged entries too, so a cache the kept entry leaves over its cap says so.
+        cache = self.shared_gocache()
+        target, fresh = self.entry(cache, "ab01-a", 26), self.entry(cache, "cd01-a", 5)
+        removing, touched = self.root / "removing", self.root / "touched"
+        real_pass, real_stat = self.m.gocache_pass, os.stat
+        calls: list[int] = []
+
+        def passes(*args: Any) -> Any:
+            calls.append(1)
+            if len(calls) == 2:  # the first removing pass begins
+                removing.touch()
+            return real_pass(*args)
+
+        def look(path: Any, *args: Any, **kwargs: Any) -> Any:
+            st = real_stat(path, *args, **kwargs)
+            if path == "ab01-a" and removing.exists() and not touched.exists():
+                touched.touch()
+                os.utime(path, dir_fd=kwargs.get("dir_fd"), follow_symlinks=False)  # a go command uses it now
+            return st
+
+        log = self.root / "log.jsonl"
+        cap = self.blocks(fresh)[0]
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch", AGENT_CLEAN_LOG=str(log)),
+                                   mock.patch.object(self.m, "gocache_pass", side_effect=passes, create=True),
+                                   mock.patch.object(os, "stat", side_effect=look), GOCACHE_CAP_BYTES=cap)
+        self.assertEqual(code, 0, said)
+        self.assertTrue(target.exists() and fresh.exists(), said)
+        self.assertIn("; still over its cap of 0.0 GiB: entries were used or removed since it read them", said)
+        step = json.loads(log.read_text(encoding="utf-8"))["steps"][0]
+        self.assertEqual((step["removed"], step["kept"].get("refreshed")), (0, 1), step)
 
     def test_all_runs_gocache_trim_after_go_caches(self) -> None:
         ran: list[str] = []
