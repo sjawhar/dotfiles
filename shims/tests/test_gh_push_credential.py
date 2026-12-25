@@ -24,7 +24,7 @@ REQUEST = "protocol=https\nhost=github.com\npath=METR/hawk.git\n\n"
 GITCONFIG = """[gh-app "agent"]
     app-id = 123
     broker-secret = GITHUB_APP_SJAWHAR
-    fallback-secret = GH_PUBLIC_REPO_PAT
+    fallback-secret = SAMI_GH_PUBLIC_REPO_PAT
 """
 
 
@@ -81,9 +81,9 @@ class GhPushCredential(BoundedTestCase):
             result.stdout.splitlines(),
             ["protocol=https", "host=github.com", "username=x-access-token", "password=ghp_stub_upstream_token"],
         )
-        self.assertIn("using the personal token GH_PUBLIC_REPO_PAT", result.stderr)
+        self.assertIn("using the personal token SAMI_GH_PUBLIC_REPO_PAT", result.stderr)
         self.assertNotIn("refusing", result.stderr)
-        self.assertEqual(self.calls(self.secrets_log), ["get GH_PUBLIC_REPO_PAT --value"])
+        self.assertEqual(self.calls(self.secrets_log), ["get SAMI_GH_PUBLIC_REPO_PAT --value"])
         self.assertEqual(
             self.calls(self.client_log),
             ["GITHUB_APP_SJAWHAR", "--reason", "gh-app-token metr", "--", "printenv", "GITHUB_APP_SJAWHAR"],

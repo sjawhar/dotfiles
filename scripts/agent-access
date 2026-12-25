@@ -124,7 +124,7 @@ check_github_app() {
         row github_app unknown - - "cat $dir/covered-*.json" "unreadable covered-owner cache: $f"
         return
     fi
-    row github_app live "App covers: ${owners:-unknown}; other owners -> GH_PUBLIC_REPO_PAT fallback" \
+    row github_app live "App covers: ${owners:-unknown}; other owners -> SAMI_GH_PUBLIC_REPO_PAT fallback" \
         "n/a (installation tokens auto-mint, ~1h)" "cat $dir/covered-*.json" \
         "personal gh login is refused by design (shims/gh)"
 }
