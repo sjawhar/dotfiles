@@ -2,12 +2,12 @@
 """mailbox.toml puts the personal and wren accounts on Google's Gmail MCP server and keeps theorem on
 Gmail's REST API, and mise.toml pins a mailbox that can read that file.
 
-personal and wren move to Google's Gmail MCP servers before 2027-02-01. That server has no profile or
-send-as read, so an account with `backend = "mcp"` lists its own addresses, and a reply takes them out
-of its recipients. On REST, mailbox takes out the profile address and the default send-as address,
-which for each of these accounts is its own address. mailbox allows `addresses` only on an MCP account
-(internal/auth/config.go, compileBackend), and a mailbox before 2.4.0 refuses `backend` as an unknown
-key, so the pin must be 2.4.0 or later.
+Google's Gmail MCP server has no profile or send-as read, so an account with `backend = "mcp"` lists
+its own addresses, and a reply takes them out of its recipients. On REST, mailbox takes out the
+profile address and the default send-as address, which for each of these accounts is its own
+address. mailbox allows `addresses` only on an MCP account (internal/auth/config.go,
+compileBackend), and a mailbox before 2.4.0 refuses `backend` as an unknown key, so the pin must be
+2.4.0 or later.
 """
 
 from __future__ import annotations

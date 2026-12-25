@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Regression tests for installers/gwscli.sh, which keeps gwscli's Linux x86_64 binary at its pinned version and SHA-256
+and links it as bin/gwscli.
+
+Google's download URL names no version, so a download can be another binary than the pinned one. The installer keeps a
+binary only when its SHA-256 is the pinned one and its `version` prints the pinned version, links bin/gwscli to the kept
+file, and never downloads over it again. The rows hold each part: a refusal of other bytes, kept or downloaded; a
+refusal of a binary that prints another version; an install that keeps the download and links it; and a second run
+that changes nothing (installers/AGENTS.md).
+
+Each test runs a copy of the installer and lib.sh in a miniature dotfiles directory, with a HOME of the test's own and a
+stand-in curl first on PATH, so no test reaches the network. Each binary offered is a script that prints a version. The
+refusals of other bytes offer one that prints the pinned version, so only the SHA-256 check stands between it and
+bin/gwscli. The other rows pin the copy's SHA256_LINUX_X86_64 to the offered script's own SHA-256, so the checks after
+the SHA-256 one decide what happens to it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import unittest
+from pathlib import Path
+from typing import override
+
+from shims.tests.bounded_launch import ROOT, BoundedTestCase, write_executable
+
+INSTALLER = ROOT / "installers" / "gwscli.sh"
+LIB = ROOT / "installers" / "lib.sh"
+# Only Linux x86_64 has a pinned gwscli; elsewhere the installer installs nothing.
+PINNED_PLATFORM = platform.system() == "Linux" and platform.machine() == "x86_64"
+# A version no pin will name, for a binary that passes the SHA-256 check and prints the wrong version.
+ANOTHER_VERSION = "0.0.0"
+# A curl that records its arguments and writes $DOWNLOAD to its -o file.
+CURL_STUB = r"""#!/bin/bash
+printf '%s\n' "$*" >> "$CURL_CALLS"
+while (( $# )); do
+  if [[ "$1" == -o ]]; then printf '%s' "$DOWNLOAD" > "$2"; shift; fi
+  shift
+done
+"""
+
+
+def installer_value(name: str, pattern: str) -> str:
+    """The value installers/gwscli.sh gives NAME, so these tests do not pin it a second time."""
+    found = re.search(rf"^{name}=({pattern})$", INSTALLER.read_text(encoding="utf-8"), re.MULTILINE)
+    if found is None:
+        raise AssertionError(f"{INSTALLER} sets no {name}")
+    return found.group(1)
+
+
+def version_script(version: str) -> str:
+    """A stand-in gwscli binary: a script that prints `gwscli version VERSION`, as the real one's `version` does."""
+    return f"#!/bin/sh\necho 'gwscli version {version}'\n"
+
+
+@unittest.skipUnless(PINNED_PLATFORM, "installers/gwscli.sh pins a binary for Linux x86_64 alone")
+class GwscliInstaller(BoundedTestCase):
+    version: str = ""
+    sha256: str = ""
+    dotfiles: Path = Path()
+    installer: Path = Path()
+    kept: Path = Path()
+    link: Path = Path()
+    curl_calls: Path = Path()
+    binary: str = ""
+    env: dict[str, str] = {}
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.private_home()
+        self.version = installer_value("VERSION", r"[0-9.]+")
+        self.sha256 = installer_value("SHA256_LINUX_X86_64", r"[0-9a-f]{64}")
+        self.dotfiles = self.root / "dotfiles"
+        (self.dotfiles / "installers").mkdir(parents=True)
+        for source in (INSTALLER, LIB):
+            _ = shutil.copy2(source, self.dotfiles / "installers" / source.name)
+        self.installer = self.dotfiles / "installers" / INSTALLER.name
+        self.kept = self.home / ".local/share/gwscli" / self.version / "gwscli"
+        self.link = self.dotfiles / "bin" / "gwscli"
+        # It prints the pinned version, so it passes every check but the SHA-256 one until a test pins its SHA-256.
+        self.binary = version_script(self.version)
+        self.curl_calls = self.root / "curl-calls"
+        stubs = self.root / "stubs"
+        _ = write_executable(stubs / "curl", CURL_STUB)
+        self.env = {
+            "HOME": str(self.home),
+            "PATH": f"{stubs}:/usr/bin:/bin",
+            "DOTFILES_DIR": str(self.dotfiles),
+            "TMPDIR": str(self.tmpdir),
+            "CURL_CALLS": str(self.curl_calls),
+            "DOWNLOAD": self.binary,
+        }
+
+    def serve(self, binary: str) -> None:
+        """The stand-in curl serves BINARY, and the installer's copy pins BINARY's SHA-256, so BINARY passes the SHA-256
+        check."""
+        self.env["DOWNLOAD"] = binary
+        digest = hashlib.sha256(binary.encode()).hexdigest()
+        text, count = re.subn(
+            rf"^SHA256_LINUX_X86_64={self.sha256}$",
+            f"SHA256_LINUX_X86_64={digest}",
+            self.installer.read_text(encoding="utf-8"),
+            flags=re.MULTILINE,
+        )
+        self.assertEqual(count, 1, f"{self.installer} sets SHA256_LINUX_X86_64={self.sha256} not exactly once")
+        _ = self.installer.write_text(text, encoding="utf-8")
+
+    def run_installer(self) -> subprocess.CompletedProcess[str]:
+        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+            ["bash", "installers/gwscli.sh"], cwd=self.dotfiles, env=self.env
+        )
+        return result
+
+    def curl_calls_made(self) -> list[str]:
+        return self.curl_calls.read_text(encoding="utf-8").splitlines() if self.curl_calls.exists() else []
+
+    def installed(self) -> tuple[bytes, int, int, int, str, int]:
+        """What an install leaves: the kept file's bytes, mode, mtime and inode, and the link's target and inode."""
+        kept, link = os.lstat(self.kept), os.lstat(self.link)
+        return (
+            self.kept.read_bytes(),
+            stat.S_IMODE(kept.st_mode),
+            kept.st_mtime_ns,
+            kept.st_ino,
+            os.readlink(self.link),
+            link.st_ino,
+        )
+
+    def test_a_kept_file_of_other_bytes_is_refused_and_left_as_it_is(self) -> None:
+        self.kept.parent.mkdir(parents=True)
+        _ = write_executable(self.kept, self.binary)
+
+        result = self.run_installer()
+
+        said = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, said)
+        self.assertIn(f"SHA-256 of {self.kept} is ", result.stderr)
+        self.assertIn(f"expected {self.sha256}", result.stderr)
+        self.assertEqual(self.kept.read_text(encoding="utf-8"), self.binary)
+        self.assertEqual(self.kept.stat().st_mode & 0o777, 0o755)
+        self.assertFalse(os.path.lexists(self.link), said)
+        self.assertEqual(self.curl_calls_made(), [], "the installer downloaded again over a kept file")
+
+    def test_a_download_of_other_bytes_is_refused_and_nothing_is_kept(self) -> None:
+        result = self.run_installer()
+
+        said = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, said)
+        self.assertEqual(len(self.curl_calls_made()), 1, said)
+        self.assertIn(f"expected {self.sha256}", result.stderr)
+        self.assertFalse(os.path.lexists(self.kept), said)
+        if self.kept.parent.exists():
+            self.assertEqual(sorted(path.name for path in self.kept.parent.iterdir()), [], "a temporary file stayed")
+        self.assertFalse(os.path.lexists(self.link), said)
+
+    def test_a_download_that_prints_the_pinned_version_is_kept_and_linked(self) -> None:
+        self.serve(self.binary)
+
+        result = self.run_installer()
+
+        said = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, said)
+        self.assertEqual(len(self.curl_calls_made()), 1, said)
+        self.assertTrue(self.kept.is_file() and not self.kept.is_symlink(), f"{self.kept} is not a file: {said}")
+        self.assertEqual(stat.S_IMODE(self.kept.stat().st_mode), 0o755)
+        self.assertEqual(self.kept.read_bytes(), self.binary.encode())
+        self.assertEqual(sorted(path.name for path in self.kept.parent.iterdir()), ["gwscli"], "a temporary file stayed")
+        self.assertTrue(self.link.is_symlink(), f"{self.link} is not a link: {said}")
+        self.assertEqual(os.readlink(self.link), str(self.kept))
+
+    def test_a_second_run_downloads_nothing_and_changes_nothing(self) -> None:
+        self.serve(self.binary)
+        first = self.run_installer()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        before = self.installed()
+        self.curl_calls.unlink()
+
+        result = self.run_installer()
+
+        said = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, said)
+        self.assertEqual(self.curl_calls_made(), [], "the installer downloaded again over a kept file")
+        self.assertEqual(self.installed(), before, said)
+
+    def test_a_binary_that_prints_another_version_is_refused_and_not_linked(self) -> None:
+        self.serve(version_script(ANOTHER_VERSION))
+
+        result = self.run_installer()
+
+        said = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, said)
+        self.assertIn(f"printed 'gwscli version {ANOTHER_VERSION}'", result.stderr)
+        self.assertIn(f"'gwscli version {self.version}'", result.stderr)
+        self.assertFalse(os.path.lexists(self.link), said)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()
