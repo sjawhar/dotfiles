@@ -6093,35 +6093,45 @@ class GocacheMoved(OSError):
 
 
 class GocachePartly(OSError):
-    """A removal that stopped part way: a directory in the entry became another mount after the walk
-    before it."""
+    """A removal that stopped part way: a file or a directory in the entry became another mount after
+    the walk before it."""
+
+
+class GocacheMount(OSError):
+    """A file or a directory in a cached executable on another mount, or a mount point (busy)."""
+
+    def __init__(self, err: int, what: str, detail: str, name: str) -> None:
+        super().__init__(err, f"a {what} in it is {detail}", name)
+        self.what: str = what
 
 
 def gocache_tree(name: str, dir_fd: int, dev: int, mnt: int, remove: bool, expect: tuple[int, int] | None = None,
-                 notes: Counter[str] | None = None, checked: bool = False) -> int:
+                 notes: Counter[str] | None = None, checked: bool = False, gone: list[int] | None = None) -> int:
     """The bytes the directory NAME in DIR_FD (a cached executable) takes on disk, walked by handles
     without following a symlink; with REMOVE, each file goes as the walk passes it, and NAME last.
     Each directory is opened by gocache_open_dir, so one on another mount than MNT is refused with
-    OSError (EXDEV). Before it removes anything in a directory: OSError for one on another device than
-    DEV, and
-    GocacheMoved for one that is not the directory its listing read (EXPECT, its device and inode),
-    as shutil.rmtree checks. What another removed meanwhile is counted in NOTES (vanished). The last
-    rmdir can take an empty directory swapped in at NAME after the walk: an empty directory holds
-    nothing, and Go makes the entry again. With REMOVE, every directory in it is walked first,
-    removing nothing (unless CHECKED, as the walk's own descent is), so a mount anywhere in it keeps
-    it whole, never half stripped; that walk opens every entry, files too (an O_PATH handle each, so
-    a file bound from another mount counts). A directory that becomes another mount between the two
-    walks (a bind moved in by a rename) stops the removal part way: GocachePartly. That is accepted:
-    Go makes the entry again, and nothing outside the cache is touched."""
+    OSError (EXDEV), GocacheMount for one in it. Before it removes anything in a directory: OSError
+    for one on another device than DEV, and GocacheMoved for one that is not the directory its
+    listing read (EXPECT, its device and inode), as shutil.rmtree checks. What another removed
+    meanwhile is counted in NOTES (vanished). The last rmdir can take an empty directory swapped in
+    at NAME after the walk: an empty directory holds nothing, and Go makes the entry again.
+    With REMOVE, every entry in it is walked first, removing nothing (unless CHECKED, as the walk's
+    own descent is), files too (an O_PATH handle each, so a file bound from another mount counts),
+    so a mount anywhere in it keeps it whole (GocacheMount, naming a file or a directory). A file or
+    a directory that becomes another mount between the two walks (a bind moved in by a rename; an
+    unlink of a bound file fails with EBUSY) stops the removal: kept whole when nothing had gone yet
+    (GONE counts what the removal took), else GocachePartly. That is accepted: Go makes the entry
+    again, and nothing outside the cache is touched."""
     if remove and not checked:
         _ = gocache_tree(name, dir_fd, dev, mnt, False, expect)  # a mount anywhere in it: kept whole
+        gone = [0]
         try:
-            return gocache_tree(name, dir_fd, dev, mnt, True, expect, notes, True)
-        except OSError as e:
-            if e.errno != errno.EXDEV:
-                raise
-            raise GocachePartly(errno.EXDEV, "partly removed: a directory in it became another mount during the run",
-                                name) from e
+            return gocache_tree(name, dir_fd, dev, mnt, True, expect, notes, True, gone)
+        except GocacheMount as e:
+            if not gone[0]:
+                raise  # met before anything went: kept whole
+            raise GocachePartly(e.errno, f"partly removed ({gone[0]} went before it): a {e.what} in it became another "
+                                + "mount during the run", name) from e
     fd = gocache_open_dir(dir_fd, name, mnt)
     try:
         st = os.fstat(fd)
@@ -6134,13 +6144,30 @@ def gocache_tree(name: str, dir_fd: int, dev: int, mnt: int, remove: bool, expec
             try:
                 est = os.stat(entry, dir_fd=fd, follow_symlinks=False)
                 if stat.S_ISDIR(est.st_mode):
-                    total += gocache_tree(entry, fd, dev, mnt, remove, (est.st_dev, est.st_ino), notes, True)
+                    try:
+                        total += gocache_tree(entry, fd, dev, mnt, remove, (est.st_dev, est.st_ino), notes, True, gone)
+                    except OSError as e:
+                        if e.errno != errno.EXDEV or isinstance(e, GocacheMount):
+                            raise
+                        raise GocacheMount(errno.EXDEV, "directory", e.strerror or "on another mount", entry) from e
                     continue
                 total += est.st_blocks * 512
                 if remove:
-                    os.unlink(entry, dir_fd=fd)
+                    try:
+                        os.unlink(entry, dir_fd=fd)
+                    except OSError as e:
+                        if e.errno != errno.EBUSY:
+                            raise
+                        raise GocacheMount(errno.EBUSY, "file", "a mount point (busy)", entry) from e
+                    if gone is not None:
+                        gone[0] += 1
                 else:  # a file bound from another mount is a mount too: the walk before a removal sees it
-                    os.close(gocache_open_dir(fd, entry, mnt, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC))
+                    try:
+                        os.close(gocache_open_dir(fd, entry, mnt, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC))
+                    except OSError as e:
+                        if e.errno != errno.EXDEV:
+                            raise
+                        raise GocacheMount(errno.EXDEV, "file", e.strerror or "on another mount", entry) from e
             except FileNotFoundError:
                 if notes is not None:
                     notes["vanished"] += 1
@@ -6148,6 +6175,8 @@ def gocache_tree(name: str, dir_fd: int, dev: int, mnt: int, remove: bool, expec
         os.close(fd)
     if remove:
         os.rmdir(name, dir_fd=dir_fd)
+        if gone is not None:
+            gone[0] += 1
     return total
 
 
@@ -6246,9 +6275,12 @@ def gocache_subdir(cache: str, top: int, mnt: int, n: int, age: int, floor: int,
             except GocachePartly as e:  # said as it is: part of it went
                 r.problems.append((path, "mount", e.strerror or "partly removed"))
                 continue
+            except GocacheMount as e:  # a file or a directory in it on another mount: kept whole
+                r.problems.append((path, "mount", f"{e.strerror}; kept whole"))
+                continue
             except OSError as e:
-                if e.errno == errno.EXDEV:  # a directory in a cached executable on another mount: kept whole
-                    r.problems.append((path, "mount", f"a directory in it is {e.strerror}; kept whole"))
+                if e.errno == errno.EXDEV:  # the entry itself on another mount: kept whole
+                    r.problems.append((path, "mount", f"it is {e.strerror}; kept whole"))
                     continue
                 r.problems.append((path, "unknown" if band is None else "failed",
                                    f"cannot {'read' if band is None else 'remove'} it: {e}"))

@@ -356,8 +356,10 @@ root's handle the same way and must be on the root's mount, so a cache bound the
 is refused, and said. Every entry of a cached executable, files too, is opened and checked, removing
 nothing, before any of it goes, so a mount anywhere in one, a bound file too, keeps it whole. A
 directory that becomes another mount after that walk (a bind moved in by a rename) stops the
-removal part way: the entry is kept, said as "partly removed", and counted as a mount; Go makes it
-again, and nothing outside the cache is touched. A first pass reads every
+removal: the entry is kept, counted as a mount, and said "kept whole" when nothing had gone yet,
+or "partly removed" with how many entries went before it; a bound file moved in shows as an unlink
+that fails with EBUSY, and counts the same. Go makes the entry again, and nothing outside the
+cache is touched. The line names what it met, a file or a directory. A first pass reads every
 entry. Then passes remove entries, oldest first: each entry unused for 25 hours, picked as Go's
 `trimSubdir` (`cmd/go/internal/cache`) picks one (its mtime before the cutoff, so one at the cutoff
 stays), a day past the limit at a time; then, judged from what those passes left, while the
