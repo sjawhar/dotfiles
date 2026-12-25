@@ -91,9 +91,12 @@ class GhShimStdout(BoundedTestCase):
             "STUB_LOG": str(self.stub_log),
             "GH_ANSWER": str(answer),
             # The gate is off by default (scripts/leak-check.sh, dispatch://INFRA-3905). These
-            # cases read what the shim prints with the check running, so each names it on; its off
-            # cases are in test_leak_check_off.py.
+            # cases read what the shim prints with the check running, so each names it on AND
+            # names a checker for it to run: on with no checker is a third state, and the shim
+            # says one line about it, which these cases are not about. Its cases are in
+            # test_leak_check_off.py.
             "DOTFILES_LEAK_CHECK": "on",
+            "PUBLIC_LEAK_CHECK": str(self.stub),
         }
         self.sessions = {
             "marker": {**base, "OMP_SESSION_ID": SESSION},
