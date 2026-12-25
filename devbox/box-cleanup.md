@@ -389,7 +389,12 @@ keep it from running at all.
 
 **One walker at a time, and never at others' expense.** A run's steps go one after another, and an
 `--apply` run takes an flock on `/run/agent-clean/run.lock`, in a directory only root may write: a
-second one, the timer's or one by hand, says so and exits 0. A dry run removes nothing and takes no
+second one, the timer's or one by hand, says so and exits 0. A run with a lock file of its own
+(`AGENT_CLEAN_LOCK`) takes `/run/agent-clean/run.lock` too, unless it also has a staging directory of
+its own (`AGENT_CLEAN_STAGING`): the staging directories hold every run's entries. On 2026-12-25 a
+fixture run with only its own lock moved back four Bazel output bases that the timer's live run had
+staged (`test_a_run_with_a_lock_of_its_own_takes_the_shared_lock_too_while_it_uses_the_shared_staging`).
+A dry run removes nothing and takes no
 lock. Before each directory it removes, and every 500 entries `stale-tmp` walks, a run reads `full
 avg10` from `/proc/pressure/memory`; while it is over 10, or cannot be read as a finite share from 0
 to 100, the run sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step
@@ -420,7 +425,8 @@ descriptors through a socket. A descriptor queued on a Unix socket (`SCM_RIGHTS`
 after their last scan. Host root processes can still enter staging by path between the scan and
 removal and lose their working directory. `scratch-mktemp` stages up to 200 directories per batch;
 `session-tmp` and the other directory steps stage up to 20.
-`AGENT_CLEAN_QUARANTINE_BATCH` overrides these limits. Each name carries its whole old path.
+`AGENT_CLEAN_QUARANTINE_BATCH` overrides these limits. Each name carries its whole old path, and the
+run that staged it: its pid and that process's start time.
 One `/proc` read begins after the last move and decides the whole batch: which directories to
 remove and which to move back. The read per batch limits `scratch-mktemp` throughput, so the larger
 batch shares that cost across more directories without increasing the run's time budget or the
@@ -439,7 +445,12 @@ A run stopped in between (systemd's SIGTERM, an error) tries to restore each und
 A collision leaves the copy in staging for recovery. Before removal the cleaner adds `removing-` to
 the staged name, or `discard-` if a replacement already exists. A later run checks these entries
 again before resuming removal and never restores a possibly partial tree. For unmarked entries it
-tries a restore and checks any collision as described above. The step logs the age limit on its
+tries a restore and checks any collision as described above. Recovery touches no entry of a run
+still going, marked or not, whatever lock that run holds: a live process other than the recovering
+run, with the pid and start time in the name, keeps the entry staged. A process whose state cannot
+be read keeps it too, and fails the run. An older name with the pid alone has only the lock
+(`test_recovery_leaves_what_a_live_run_staged_whatever_lock_it_holds`,
+`test_recovery_tells_a_gone_run_from_a_later_process_with_its_pid`). The step logs the age limit on its
 process scan. The floors and limits are settings (`devbox/agent-clean`'s header).
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`: each step's removals, bytes,

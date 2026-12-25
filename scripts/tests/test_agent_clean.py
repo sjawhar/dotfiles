@@ -1923,6 +1923,27 @@ WAITS = "import threading; print('in', flush=True); threading.Event().wait()"
 # How long a test waits for a child it has ended to be reaped: a wait that outlasts it fails the test
 # (TimeoutExpired) instead of hanging the run, as one on a child still alive would.
 CHILD_SECONDS = 60
+# A removing run still going (InProcess.live_run): the script loaded as a module in a process of its
+# own, which takes an flock on its lock, stages each directory it is given with the script's own names
+# (quarantine_name, stage; mark_removal for one marked), prints those names as one JSON line, and holds
+# all of it until its stdin closes.
+LIVE_RUN = """
+import fcntl, importlib.machinery, json, os, sys, types
+script, lock, staging, items = sys.argv[1:]
+loader = importlib.machinery.SourceFileLoader("agent_clean", script)
+m = types.ModuleType(loader.name)
+m.__file__ = script
+loader.exec_module(m)
+fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+names = []
+for step, path, marked in json.loads(items):
+    q = m.quarantine_name(path, staging, step, m.BAZEL_PID_TAG if step in m.BAZEL_STEPS else "")
+    m.stage(path, os.path.dirname(path), staging, q)
+    names.append(m.mark_removal(q) if marked else q)
+print(json.dumps(names), flush=True)
+sys.stdin.read()
+"""
 
 
 def child_ready(test: unittest.TestCase, child: subprocess.Popen[Any]) -> str:
@@ -8684,6 +8705,103 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertTrue(through_link.exists())
         self.assertFalse((self.root / "elsewhere" / "c").exists())
         self.assertIn(f"{through_link} is staged for {self.root / 'link' / 'c'}, which is under no root", out.getvalue())
+
+    def live_run(self, lock: Path, staging: Path, *items: tuple[str, Path, bool]) -> tuple[subprocess.Popen[str], list[Path]]:
+        """A removing run still going, in a process of its own (LIVE_RUN): it holds an flock on LOCK and
+        has staged each (STEP, PATH, MARKED) of ITEMS into STAGING with the script's own names, marked
+        for removal when MARKED, until its stdin closes. The process and the staged names."""
+        staging.mkdir(mode=0o700, exist_ok=True)
+        lock.parent.mkdir(mode=0o755, exist_ok=True)
+        p = subprocess.Popen([sys.executable, "-I", "-c", LIVE_RUN, str(SCRIPT), str(lock), str(staging),
+                              json.dumps([[step, str(path), marked] for step, path, marked in items])],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert p.stdin is not None
+        self.addCleanup(p.wait, CHILD_SECONDS)
+        self.addCleanup(p.stdin.close)
+        return p, [Path(q) for q in json.loads(child_ready(self, p))]
+
+    def test_recovery_leaves_what_a_live_run_staged_whatever_lock_it_holds(self) -> None:
+        # 2026-12-25 on sami-devbox: a fixture run with a lock of its own (AGENT_CLEAN_LOCK) moved back
+        # four Bazel output bases that a live `bazel-orphans --apply` run, under /run/agent-clean/run.lock,
+        # had staged and was deciding. Recovery passes over every entry of a run still going, one marked
+        # for removal too, whatever lock that run holds; once the run is gone, the next one moves back
+        # what it left and finishes the removal it began.
+        bazel, sessions = self.root / "bazel", self.root / "session-tmp"
+        base, folder = bazel / "base", sessions / "folder"
+        for d in (base / "execroot", folder / "work"):
+            d.mkdir(parents=True)
+        live, (q_base, q_folder) = self.live_run(self.root / "live" / "run.lock", self.staging,
+                                                 ("bazel-orphans", base, False), ("session-tmp", folder, True))
+        roots = {"AGENT_CLEAN_BAZEL_ROOTS": str(bazel)}
+        code, said = self.run_main(["go-caches", "--apply"], mock.patch.dict(os.environ, roots))
+        self.assertFalse(base.exists(), said)
+        self.assertTrue((q_base / "execroot").is_dir() and (q_folder / "work").is_dir(), said)
+        for q in (q_base, q_folder):
+            self.assertIn(f"keep {q} staged: the run that staged it, pid {live.pid}, is still running", said)
+        self.assertEqual(code, 0, said)
+        assert live.stdin is not None
+        live.stdin.close()
+        _ = live.wait(CHILD_SECONDS)
+        code, said = self.run_main(["go-caches", "--apply"], mock.patch.dict(os.environ, roots),
+                                   LOCK=str(self.root / "next.lock"))
+        self.assertTrue((base / "execroot").is_dir(), said)
+        self.assertFalse(q_base.exists() or q_folder.exists() or folder.exists(), said)
+        self.assertEqual(code, 0, said)
+
+    def test_a_run_with_a_lock_of_its_own_takes_the_shared_lock_too_while_it_uses_the_shared_staging(self) -> None:
+        # The run of 2026-12-25 above had its own AGENT_CLEAN_LOCK and the shared staging directories (no
+        # AGENT_CLEAN_STAGING), so no lock kept it from the live run's work there, its children's
+        # included. Such a run takes the shared lock as well: while another run holds that, it walks
+        # nothing, moves nothing back, and exits 0.
+        point = self.root / "mnt"
+        bazel = point / "bazel"
+        base = bazel / "base"
+        (base / "execroot").mkdir(parents=True)
+        shared = self.root / "shared" / "run.lock"
+        _, (q,) = self.live_run(shared, point / ".agent-clean-staging", ("bazel-orphans", base, False))
+        table = self.root / "mountinfo"
+        _ = table.write_text(f"3 1 0:1 / {point} rw - ext4 /dev/a rw\n", encoding="utf-8")
+        code, said = self.run_main(["go-caches", "--apply"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": "", "AGENT_CLEAN_BAZEL_ROOTS": str(bazel)}),
+                                   mock.patch.object(self.m, "mountinfo", return_value=self.m.mountinfo(str(table))),
+                                   SHARED_LOCK=str(shared))
+        self.assertFalse(base.exists(), said)
+        self.assertTrue((q / "execroot").is_dir(), said)
+        self.assertIn(f"another agent-clean run holds {shared}, so this one walks nothing", said)
+        self.assertIn("AGENT_CLEAN_STAGING gives a run a staging directory of its own", said)
+        self.assertEqual(code, 0, said)
+
+    def test_recovery_tells_a_gone_run_from_a_later_process_with_its_pid(self) -> None:
+        # The kernel gives a gone run's pid to later processes: the start time its staged name carries
+        # tells them apart, so what it left goes back. A process whose state cannot be read might be
+        # the run: what it staged stays, said, and recovery fails.
+        sessions = self.root / "session-tmp"
+        sessions.mkdir()
+        later = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        assert later.stdin is not None
+        self.addCleanup(later.wait, CHILD_SECONDS)
+        self.addCleanup(later.stdin.close)
+        self.staging.mkdir(mode=0o700)
+        encoded = base64.urlsafe_b64encode(str(sessions / "folder").encode()).decode().rstrip("=")
+        q = self.staging / f"{later.pid}-1.0123456789ab~session-tmp~.{encoded}"
+        (q / "work").mkdir(parents=True)
+        roots = {"AGENT_CLEAN_SESSION_ROOTS": str(sessions)}
+        real_start_time = self.m.start_time
+
+        def unreadable(task_dir: str) -> str:
+            if task_dir == f"/proc/{later.pid}":
+                raise PermissionError(errno.EACCES, "Permission denied", task_dir)
+            return real_start_time(task_dir)
+
+        with mock.patch.dict(os.environ, roots), mock.patch.object(self.m, "start_time", side_effect=unreadable), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertFalse(self.m.restore_leftovers(), out.getvalue())
+        self.assertTrue((q / "work").is_dir(), out.getvalue())
+        self.assertIn(f"FAILED: cannot tell whether the run that staged {q}, pid {later.pid}, still runs", out.getvalue())
+        with mock.patch.dict(os.environ, roots), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(self.m.restore_leftovers(), out.getvalue())
+        self.assertTrue((sessions / "folder" / "work").is_dir(), out.getvalue())
+        self.assertFalse(q.exists(), out.getvalue())
 
     def test_leftovers_are_found_at_every_filesystem_root_but_pseudo_ones(self) -> None:
         # Without AGENT_CLEAN_STAGING, the staging directories are those at the point of every mount of
