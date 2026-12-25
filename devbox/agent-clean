@@ -208,6 +208,8 @@ out first. Before removal the cleaner prefixes its suffix with "removing-". A ru
 between (a SIGTERM, an error) moves back each directory it has not decided before it ends. The
 next removing run never restores marked directories, since they may no longer be whole. It
 checks for holders before resuming removal. Once the checks pass, scan age does not limit removal.
+A name that says a step which stages nothing (stale-tmp, docker, docker-volumes, and gocache-trim,
+which removes each cache entry in place) is no name a run left: the entry stays, said (STAGING_STEPS).
 No run touches an entry of a run still going, marked or not, whatever lock that run holds: a live
 process other than itself with the pid and start time the entry's name begins with keeps it staged,
 said (one that has exited, reaped or not, does not; one whose state cannot be read keeps it too, and
@@ -305,6 +307,8 @@ PATH that user controls, and a program holding the run's open lock file could re
 their ionice, docker, runuser) finds its program in /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
 /sbin:/bin, the PATH agent-clean.service sets, never on the PATH the run inherited, which a run by hand
 can take from a user, with a directory that user writes; a process of uid 0 reads no setting for it.
+gocache-trim starts no command at all: it unlinks each cache entry itself, in workers it forks, which
+keep that PATH for any command a later version of it may start.
 The script itself names /usr/bin/python3, never a python3 the caller's PATH finds, and runs it isolated
 (-I): a module of the caller's PYTHONPATH or user site directory, a sitecustomize.py of theirs included,
 is not loaded. It imports the standard library alone. A dry run takes no lock.
@@ -4196,6 +4200,12 @@ BAZEL_PID_FILE = "server/server.pid.txt"
 BAZEL_PID_TAG = base64.urlsafe_b64encode(BAZEL_PID_FILE.encode("ascii")).decode().rstrip("=")
 BAZEL_SHARED_DIRS = ("cache", "install")
 BAZEL_STEPS = ("bazel", "bazel-orphans")
+# The steps that stage what they remove, and so the only ones a staged name can say: the Bazel steps,
+# and the steps with roots but stale-tmp, which unlinks each file where it is. A step that stages
+# nothing names no entry: stale-tmp, docker, docker-volumes, and gocache-trim, which removes each
+# cache entry in place. A name that says one of those is no name a run left (known_staging_entry,
+# recovery_removal_hold).
+STAGING_STEPS = frozenset(BAZEL_STEPS) | {name for name in STEP_ROOTS if name != "stale-tmp"}
 
 
 # A staged name begins with the run that staged it: its pid and the start time of that process (stat
@@ -4314,7 +4324,7 @@ def known_staging_entry(q: str) -> bool:
         return pid_tag in ("", BAZEL_PID_TAG)
     if step == "bazel-orphans":
         return pid_tag == BAZEL_PID_TAG
-    return step in STEP_ROOTS and step != "stale-tmp" and not pid_tag
+    return step in STAGING_STEPS and not pid_tag
 
 
 def recovery_removal_hold(staged: str) -> Keep | None:
@@ -4323,7 +4333,7 @@ def recovery_removal_hold(staged: str) -> Keep | None:
     fields = staging_fields(suffix)
     if len(fields) == 1:
         return bazel_pid_holds(os.path.join(staged, BAZEL_PID_FILE), unreadable="server")
-    if len(fields) != 3 or fields[1] not in STEPS:
+    if len(fields) != 3 or fields[1] not in STAGING_STEPS:
         return ("unknown", "the staged name has invalid cleanup provenance")
     _, step, pid_tag = fields
     if step in BAZEL_STEPS:

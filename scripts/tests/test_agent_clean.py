@@ -23,6 +23,7 @@ scripts/fleet-alert to a stand-in gcloud (gcloud_stub) that records each call.
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import ctypes
@@ -1240,6 +1241,30 @@ class AgentClean(BoundedTestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"gocache-trim: {shared} is not a Go build cache", r.stdout)
         self.assertIn("go-caches: no Go build cache found", r.stdout)
+
+    def test_gocache_trim_runs_isolated_and_the_script_imports_only_the_standard_library(self) -> None:
+        # dotfiles#915 made the shebang `/usr/bin/python3 -I`, so no module of a caller's PYTHONPATH or
+        # user site directory is loaded. The step keeps that true: the script imports the standard library
+        # alone, and each worker it starts is a fork of this interpreter, so it runs isolated too.
+        imported: set[str] = set()
+        for node in ast.walk(ast.parse(SCRIPT.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                imported.add(node.module.split(".")[0])
+        self.assertEqual(sorted(imported - sys.stdlib_module_names), [], "the script imports what is not in the standard library")
+        shared = self.go_cache("gocache")
+        t = time.time_ns() - 26 * 3600 * 10**9
+        os.utime(shared / "ab" / "entry-d", ns=(t, t))
+        lib, ran = self.root / "user-lib", self.root / "ran"
+        lib.mkdir()
+        for name in ("sitecustomize", *sorted(imported)):  # each module the script imports, shadowed
+            _ = (lib / f"{name}.py").write_text(f"open({str(ran)!r}, 'a').write({name!r} + '\\n')\n", encoding="utf-8")
+        r = subprocess.run([str(SCRIPT), "gocache-trim"], env={**self.env, "PYTHONPATH": str(lib)},
+                           capture_output=True, text=True, timeout=300, check=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(ran.exists(), r.stdout + r.stderr)
+        self.assertIn(f"gocache-trim: {shared}: would remove 1 entries last used over 25 h ago", r.stdout)
 
     # --- bazel ---------------------------------------------------------------------------------
 
@@ -8169,6 +8194,48 @@ class InProcess(unittest.TestCase):
         step = json.loads(log.read_text(encoding="utf-8"))["steps"][0]
         self.assertEqual((step["kept"].get("mount"), step["kept"].get("failed")), (1, None), step)
 
+    def test_gocache_trim_starts_no_command_so_none_can_take_a_path_the_run_inherited(self) -> None:
+        # dotfiles#915: as root, every command a run starts finds its program on the fixed system PATH
+        # (command_env), never on a PATH a run by hand inherited. gocache-trim starts none at all: it
+        # unlinks each entry itself, in workers it forks. A command a later version starts must go
+        # through run(), which gives it that PATH, and this test is what says so.
+        cache = self.shared_gocache()
+        old, fresh = self.entry(cache, "ab01-a", 26), self.entry(cache, "cd02-a", 1)
+        started: list[str] = []
+
+        def refuse(args: Any = (), *rest: Any, **kwargs: Any) -> Any:
+            started.append(str(args) if isinstance(args, (str, bytes)) else " ".join(str(a) for a in args))
+            raise AssertionError(f"gocache-trim started a command: {started[-1]}")
+
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch"),
+                                   mock.patch.object(subprocess, "Popen", side_effect=refuse),
+                                   mock.patch.object(os, "posix_spawn", side_effect=refuse))
+        self.assertEqual((code, started), (0, []), said)
+        self.assertFalse(old.exists(), said)
+        self.assertTrue(fresh.exists(), said)
+
+    def test_a_gocache_trim_worker_takes_the_runs_fixed_path_for_any_command(self) -> None:
+        # A worker is forked, not started as a command, so it keeps its run's ROOT_PATH: command_env in a
+        # worker gives the system PATH, never the one the run inherited. A worker started as a command
+        # without its run's environment would pass on that one instead.
+        cache = self.shared_gocache()
+        old = self.entry(cache, "ab01-a", 26)
+        seen = self.root / "worker-path"
+        real = self.m.gocache_subdir
+
+        def subdir(*args: Any, **kwargs: Any) -> Any:
+            with open(seen, "a", encoding="utf-8") as f:
+                _ = f.write(f"{(self.m.command_env() or {})['PATH']}\n")
+            return real(*args, **kwargs)
+
+        code, said = self.run_main(["gocache-trim", "--apply"],
+                                   self.go_roots(self.root / "scratch", PATH=str(self.root / "user-bin"),
+                                                 AGENT_CLEAN_PATH=""),
+                                   mock.patch.object(self.m, "gocache_subdir", side_effect=subdir))
+        self.assertEqual(code, 0, said)
+        self.assertFalse(old.exists(), said)
+        self.assertEqual(set(seen.read_text(encoding="utf-8").split()), {self.m.SYSTEM_PATH}, said)
+
     def test_all_runs_gocache_trim_after_go_caches(self) -> None:
         ran: list[str] = []
 
@@ -9898,6 +9965,20 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         q = staging / f"{owner}.{token}~session-tmp~.{encoded}"
         (q / "work").mkdir(parents=True)
         return q
+
+    def test_a_staged_name_that_says_a_step_which_stages_nothing_has_no_provenance(self) -> None:
+        # gocache-trim removes each cache entry in place and stages nothing, so no name a run left can
+        # say it. Listing the step among the script's steps let recovery_removal_hold read such a name as
+        # complete provenance and resume its rm; the check names the steps that stage (STAGING_STEPS), the
+        # set known_staging_entry already took.
+        encoded = base64.urlsafe_b64encode(str(self.root / "folder").encode()).decode().rstrip("=")
+        invalid = ("unknown", "the staged name has invalid cleanup provenance")
+        for step, stages in (("gocache-trim", False), ("stale-tmp", False), ("docker", False),
+                             ("docker-volumes", False), ("session-tmp", True), ("go-caches", True)):
+            with self.subTest(step=step):
+                q = str(self.staging / f"1.{self.m.REMOVING}0123456789ab~{step}~.{encoded}")
+                self.assertEqual(self.m.recovery_removal_hold(q), None if stages else invalid, step)
+                self.assertEqual(self.m.known_staging_entry(q), stages, step)
 
     def test_a_lock_spelled_like_the_shared_one_that_opens_another_file_still_takes_the_shared_one(self) -> None:
         # Review of d6f88d3b: run_lock compared the two lock paths as normalised text. nominal/middle/../run.lock,

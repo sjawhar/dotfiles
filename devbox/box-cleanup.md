@@ -280,7 +280,11 @@ The staged name records which step owns the directory and, for a Bazel output ba
 of its server PID file within the directory. Recovery uses that record even if the configured roots
 change. For an older name without that record, recovery checks only the directory's own
 `server/server.pid.txt`, if present. An unreadable or invalid PID file keeps the directory
-quarantined without blocking recovery of other directories.
+quarantined without blocking recovery of other directories. A name can only say a step that stages
+what it removes: `gocache-trim`, which unlinks each cache entry in place, and `stale-tmp`, `docker`
+and `docker-volumes`, which stage nothing either, are no step a run's own name says, so an entry
+that says one of them stays where it is and its removal is not resumed
+(`test_a_staged_name_that_says_a_step_which_stages_nothing_has_no_provenance`).
 When a tree needs write access before removal, the cleaner changes only directories. It does not
 change file permissions, because a file in the tree can also be linked from another output base
 (`test_bazel_removal_does_not_chmod_files_linked_outside_the_staged_copy`).
@@ -472,7 +476,12 @@ reads no setting for that `PATH`: `AGENT_CLEAN_PATH` counts only in a test proce
 (`test_the_script_runs_on_the_system_python_whatever_python3_a_path_names`), and that interpreter runs
 isolated (`-I`), so a module of the caller's `PYTHONPATH` or user site directory, a `sitecustomize.py`
 of theirs included, is not loaded (`test_a_direct_run_loads_no_module_from_the_callers_python_path`).
-`gocache-trim` starts no command at all: it removes each entry itself, in its own forked workers. A dry
+`gocache-trim` starts no command at all: it unlinks each entry itself, in workers it forks, which keep
+that `PATH` for any command a later version of it starts
+(`test_gocache_trim_starts_no_command_so_none_can_take_a_path_the_run_inherited`,
+`test_a_gocache_trim_worker_takes_the_runs_fixed_path_for_any_command`), and a fork of this
+interpreter runs isolated as it does, from the standard library alone
+(`test_gocache_trim_runs_isolated_and_the_script_imports_only_the_standard_library`). A dry
 run removes nothing and takes no lock. Before each directory it removes, every 500 entries `stale-tmp`
 walks and each subdirectory `gocache-trim` starts on, a run reads `full
 avg10` from `/proc/pressure/memory`; while it is over 10, or cannot be read as a finite share from 0
