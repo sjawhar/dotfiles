@@ -84,17 +84,31 @@ ensure_json() {
     jq "$transform" "$file" > "$tmp" && mv "$tmp" "$real"
 }
 
+# root_sudo CMD...: run CMD through sudo, as the root writers below do. An installer that promises
+# never to ask for a password (agent-clean-timer.sh) sets SUDO_NONINTERACTIVE=yes after it sources
+# this file, and then each call is `sudo -n`, which fails instead of asking; every other installer's
+# sudo is plain sudo. Sourcing this file clears the variable, so a value inherited from the
+# environment reaches no installer.
+unset SUDO_NONINTERACTIVE
+root_sudo() {
+    if [[ "${SUDO_NONINTERACTIVE:-}" == yes ]]; then
+        sudo -n "$@"
+    else
+        sudo "$@"
+    fi
+}
+
 # Write $3 and a newline, as root, with mode $2, to a new file in $1's directory, and print its
 # path. The caller moves it over $1 (one rename, so no reader sees half a file) or removes it.
 stage_root_file() {
     local path="$1" mode="$2" content="$3" dir staged
     dir="${path%/*}"
     if [[ ! -d "$dir" ]]; then
-        sudo install -d -m 0755 "$dir" || return 1
+        root_sudo install -d -m 0755 "$dir" || return 1
     fi
-    staged="$(sudo mktemp "$dir/.${path##*/}.XXXXXX")" || return 1
-    if ! printf '%s\n' "$content" | sudo tee "$staged" >/dev/null || ! sudo chmod "$mode" "$staged"; then
-        sudo rm -f -- "$staged"
+    staged="$(root_sudo mktemp "$dir/.${path##*/}.XXXXXX")" || return 1
+    if ! printf '%s\n' "$content" | root_sudo tee "$staged" >/dev/null || ! root_sudo chmod "$mode" "$staged"; then
+        root_sudo rm -f -- "$staged"
         return 1
     fi
     printf '%s\n' "$staged"
@@ -105,35 +119,66 @@ stage_root_file() {
 write_root_file() {
     local staged
     staged="$(stage_root_file "$@")" || return 1
-    if ! sudo mv -fT -- "$staged" "$1"; then
-        sudo rm -f -- "$staged"
+    if ! root_sudo mv -fT -- "$staged" "$1"; then
+        root_sudo rm -f -- "$staged"
         return 1
     fi
 }
 
-# ensure_needrestart_keeps NAME UNIT...: needrestart, which apt runs after each upgrade
+# ensure_needrestart_keeps [--check] NAME UNIT...: needrestart, which apt runs after each upgrade
 # (unattended-upgrades' too), restarts every service that still maps a library the upgrade
 # replaced. Make it list each UNIT and restart none, by setting its override_rc to 0 in
-# /etc/needrestart/conf.d/NAME.conf. A UNIT is a unit name or its start, and the rule matches by
-# its start: `sysbox` covers sysbox.service, sysbox-fs.service and sysbox-mgr.service. That file is
-# replaced unless it holds this text already, and its old text is printed first. Then
-# needrestart's configuration is read as needrestart reads it (Perl under `use strict`, conf.d
-# included, once per mode it runs in: plain, -m a, -m e, and -m u, the one apt's hook passes), for
-# UNIT.service, or UNIT itself when it has a suffix, and every installed .service unit whose name
-# starts with UNIT. The step fails unless every override matching each of them is 0 in every
-# mode: needrestart takes the first match in Perl's hash order, so any other match makes the
-# result a coin toss. A machine with no needrestart.conf gets the file and is told so. Paths are
-# under INSTALL_ROOT, empty unless a test sets it.
+# /etc/needrestart/conf.d/NAME.conf. A UNIT with a suffix names one unit, and its rule matches that
+# name alone; a UNIT without one is a name's start: `sysbox` covers sysbox.service, sysbox-fs.service
+# and sysbox-mgr.service. That file stays only when it is a regular file, not a link, owned by
+# INSTALL_OWNER (uid:gid, 0:0 unless a test sets it: the owner the root writers above give it), with
+# mode 0644 and this text byte for byte. Any other entry there is replaced, and a regular file's old
+# text is printed first; another entry (a link, a FIFO) is never opened, since a FIFO blocks its
+# reader. Then needrestart's configuration is evaluated as needrestart evaluates it, by the
+# installed needrestart's own code (usr/sbin/needrestart, from its start through its evaluation of
+# needrestart.conf and conf.d: its defaults, its options, the change it makes for -m u), once for
+# each way it runs: plain, -m a and -m e by hand, -m u from apt's hook, and -m u under
+# unattended-upgrade, which sets DEBIAN_FRONTEND=noninteractive. Every conf.d snippet runs, as the
+# installing user: the same code apt runs as root after every upgrade. Each run has 60 s
+# (ENSURE_NEEDRESTART_KEEPS_SECONDS, when a test sets it), since an entry in conf.d that blocks its
+# reader, such as a FIFO, blocks the loader; a run that takes longer fails the step. needrestart's
+# own modules (NeedRestart::) load as needrestart loads them, so a snippet that reads them sees what
+# it sees in needrestart, and a module that cannot load fails the step. Only Proc::ProcessTable is
+# a stub with no process in its table: NeedRestart::Utils reads the whole process table when it
+# loads, which takes minutes on a busy machine, and nothing before the configuration reads it. So
+# the process table is modelled empty, and a snippet that branches on needrestart's own process
+# cache (NeedRestart::Utils::nr_ptable_pid) is not modelled: review it by hand. needrestart runs
+# as root and its loader skips a conf.d file it cannot open; this check runs as the installing
+# user, so needrestart.conf or a conf.d/*.conf file this user cannot read fails the step (run it as
+# root, or review that file by hand). For UNIT, or UNIT.service when it has no suffix, and every
+# installed .service unit whose name starts with a UNIT without a suffix, it then decides as
+# needrestart does: a unit blacklist_rc matches is not listed and not restarted; otherwise every
+# override_rc entry that matches it must be 0, since needrestart takes the first match in Perl's
+# hash order and any other match makes the result a coin toss. The step fails when a unit would
+# restart in any run; needrestart -m e only lists, so a conflict there alone fails it too, erring
+# safe. A machine with no needrestart.conf, or one that keeps it with no usr/sbin/needrestart (a
+# package removed but not purged), gets the file and is told it waits. With --check the step
+# leaves installed files untouched and invokes no sudo itself, but it still runs needrestart's own
+# configuration, every conf.d snippet included, as apt does; a file that is missing or not in place
+# fails at once, before any configuration runs. Paths are under INSTALL_ROOT, empty unless a test
+# sets it.
 ensure_needrestart_keeps() {
+    local check=no
+    if [[ "${1:-}" == --check ]]; then
+        check=yes
+        shift
+    fi
     if (($# < 2)); then
-        echo "usage: ensure_needrestart_keeps <conf.d name> <unit>..." >&2
+        echo "usage: ensure_needrestart_keeps [--check] <conf.d name> <unit>..." >&2
         return 2
     fi
-    local name="$1" root="${INSTALL_ROOT:-}" unit rule conf main text said dir file
+    local name="$1" root="${INSTALL_ROOT:-}" owner="${INSTALL_OWNER:-0:0}" unit rule conf main program text said dir file
+    local entry="" was="" old=""
     local -A checked=()
     shift
     conf="$root/etc/needrestart/conf.d/$name.conf"
     main="$root/etc/needrestart/needrestart.conf"
+    program="$root/usr/sbin/needrestart"
     text="# Written by installers/lib.sh (ensure_needrestart_keeps): needrestart lists these services after an upgrade and restarts none."
     for unit; do
         if [[ ! "$unit" =~ ^[A-Za-z0-9_@-][A-Za-z0-9_@.-]*$ ]]; then
@@ -142,20 +187,62 @@ ensure_needrestart_keeps() {
         fi
         # Perl reads `@name` in a pattern as an array and `.` as any character: both are escaped.
         rule="${unit//./\\.}"
-        text+=$'\n'"\$nrconf{override_rc}{qr(^${rule//@/\\@})} = 0;"
-        if [[ "$unit" == *.* ]]; then checked[$unit]=1; else checked[$unit.service]=1; fi
-        for dir in /etc/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
-            for file in "$root$dir/$unit"*.service; do
-                if [[ -e "$file" ]]; then checked[${file##*/}]=1; fi
+        rule="${rule//@/\\@}"
+        if [[ "$unit" == *.* ]]; then
+            text+=$'\n'"\$nrconf{override_rc}{qr(^${rule}\$)} = 0;"
+            checked[$unit]=1
+        else
+            text+=$'\n'"\$nrconf{override_rc}{qr(^${rule})} = 0;"
+            checked[$unit.service]=1
+            for dir in /etc/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
+                for file in "$root$dir/$unit"*.service; do
+                    if [[ -e "$file" ]]; then checked[${file##*/}]=1; fi
+                done
             done
-        done
-    done
-    if [[ -f "$conf" && "$(<"$conf")" == "$text" ]]; then
-        echo "ensure_needrestart_keeps: $conf is in place already"
-    else
-        if [[ -e "$conf" ]]; then
-            echo "ensure_needrestart_keeps: replacing $conf, which held: $(paste -sd ' ' -- "$conf" 2>&1)"
         fi
+    done
+    # needrestart runs the file as root: only root's own regular file, mode 0644, with this text, stays.
+    if [[ -f "$conf" && ! -L "$conf" ]]; then
+        if [[ "$(stat -c '%u:%g %a' -- "$conf")" == "$owner 644" ]] && printf '%s\n' "$text" | cmp -s -- - "$conf"; then
+            entry=ok
+        else
+            entry=regular
+            was="$(stat -c '%F, %u:%g %a' -- "$conf" 2>&1)" || true
+            old="$(paste -sd ' ' -- "$conf" 2>&1)" || old="(it could not be read: $old)"
+        fi
+    elif [[ -e "$conf" || -L "$conf" ]]; then
+        entry=other
+        was="$(stat -c '%F, %u:%g %a' -- "$conf" 2>&1)" || true
+        if [[ -L "$conf" ]]; then
+            was+=", to $(readlink -- "$conf" 2>&1)" || true
+        fi
+    fi
+    case "$entry" in
+        ok)
+            echo "ensure_needrestart_keeps: $conf is in place already"
+            ;;
+        "")
+            if [[ "$check" == yes ]]; then
+                echo "ensure_needrestart_keeps: $conf is missing; needrestart's configuration was not read"
+                return 1
+            fi
+            ;;
+        regular)
+            if [[ "$check" == yes ]]; then
+                echo "ensure_needrestart_keeps: $conf is not in place ($was; it must be a regular file, $owner 644, with this step's text), and it holds: $old; needrestart's configuration was not read"
+                return 1
+            fi
+            echo "ensure_needrestart_keeps: replacing $conf ($was), which held: $old"
+            ;;
+        other)
+            if [[ "$check" == yes ]]; then
+                echo "ensure_needrestart_keeps: $conf is not a regular file ($was); it was not opened, and needrestart's configuration was not read"
+                return 1
+            fi
+            echo "ensure_needrestart_keeps: replacing $conf ($was), which is not a regular file and was not opened"
+            ;;
+    esac
+    if [[ "$entry" != ok ]]; then
         write_root_file "$conf" 0644 "$text" || return 1
         echo "ensure_needrestart_keeps: wrote $conf"
     fi
@@ -163,35 +250,128 @@ ensure_needrestart_keeps() {
         echo "ensure_needrestart_keeps: $main is missing (needrestart is not installed); $conf waits for it"
         return 0
     fi
+    if [[ ! -f "$program" ]]; then
+        echo "ensure_needrestart_keeps: $program is missing (needrestart is not installed; its configuration was kept); $conf waits for it"
+        return 0
+    fi
     # shellcheck disable=SC2016 # Perl expands these, as needrestart does.
     if ! said="$(perl -e '
         use strict;
         use warnings;
-        our (%nrconf, $LOGPREF, $opt_c, $opt_v, $opt_r, $opt_n, $opt_m, $opt_b, $opt_f, $opt_k, $opt_l,
-             $opt_p, $opt_q, $opt_t, $opt_u, $opt_w);
-        $LOGPREF = "ensure_needrestart_keeps:";
-        $opt_c = shift;
-        my $cfg = do { local $/; open my $fh, "<", $opt_c or die "cannot read $opt_c: $!\n"; <$fh> };
-        my ($bad, %restarts) = (0);
-        for my $mode (undef, "a", "e", "u") {
-            %nrconf = (verbosity => 1, override_rc => {});
-            $opt_m = $mode;
-            eval $cfg;
-            die "cannot parse $opt_c: $@" if $@;
-            for my $rc (@ARGV) {
-                my @hits = grep { $rc =~ /$_/ } keys %{$nrconf{override_rc}};
-                my @on = grep { $nrconf{override_rc}{$_} } @hits;
-                next if @hits && !@on;
+        use File::Glob qw(bsd_glob);
+        use File::Temp qw(tempfile);
+        my ($program, $main, @units) = @ARGV;
+        # needrestart runs as root, and its loader skips, with a warning, a conf.d file it cannot
+        # open; this check runs as the installing user. A file it cannot read fails the step.
+        (my $confd = $main) =~ s{/[^/]*\z}{/conf.d};
+        for my $file ($main, bsd_glob("$confd/*.conf")) {
+            -r $file or die "$file cannot be read by this user; run this check as root, or review it by hand\n";
+        }
+        my $source = do { local $/; open my $fh, "<", $program or die "cannot read $program: $!\n"; <$fh> };
+        # needrestart from its start through the line where it evaluates its configuration: its
+        # defaults, its options (it puts its arguments back in @ARGV), the change it makes for -m u,
+        # and the evaluation itself, of the configuration this step checks.
+        my ($head) = $source =~ /\A(.*?^die "Error parsing \$opt_c: \$\@" if\(\$\@\);\n)/ms
+            or die "cannot find in $program the line where needrestart evaluates its configuration\n";
+        $head =~ s/^our \$opt_c = .*;$/our \$opt_c = \$ENV{ENSURE_NEEDRESTART_KEEPS_CONF};/mg == 1
+            or die "cannot find in $program the one line that sets the path of its configuration\n";
+        # Then what needrestart does for each service: a unit blacklist_rc matches is dropped, and
+        # otherwise the first override_rc entry that matches it, in hash order, decides.
+        my $tail = q{
+{
+    # A line of its own, whatever the configuration printed before it.
+    print "\n";
+    for my $nrk_rc (split /\n/, $ENV{ENSURE_NEEDRESTART_KEEPS_UNITS}) {
+        if (grep { $nrk_rc =~ /$_/ } @{$nrconf{blacklist_rc}}) {
+            print "ENSURE_NEEDRESTART_KEEPS\t$nrk_rc\tblacklisted\n";
+            next;
+        }
+        my @nrk_hits = grep { $nrk_rc =~ /$_/ } keys %{$nrconf{override_rc}};
+        my @nrk_on = grep { $nrconf{override_rc}{$_} } @nrk_hits;
+        print "ENSURE_NEEDRESTART_KEEPS\t$nrk_rc\t",
+            (@nrk_hits && !@nrk_on ? "kept" : "restarts\t" . (@nrk_on ? join(", ", @nrk_on) : "no override")), "\n";
+    }
+    exit 0;
+}
+};
+        # The modules of needrestart load as needrestart loads them, but for Proc::ProcessTable: when
+        # NeedRestart::Utils loads, it reads the whole process table, which takes minutes on a busy
+        # machine and is not read before the configuration. It gets a table with no process.
+        my $process_table_stub = q{
+BEGIN {
+    unshift @INC, sub {
+        my (undef, $file) = @_;
+        return unless $file eq "Proc/ProcessTable.pm";
+        my $stub = "package Proc::ProcessTable; sub new { bless {}, shift } sub table { [] } 1;\n";
+        open my $fh, "<", \$stub or die "cannot serve $file: $!\n";
+        return $fh;
+    };
+}
+};
+        $ENV{ENSURE_NEEDRESTART_KEEPS_CONF} = $main;
+        $ENV{ENSURE_NEEDRESTART_KEEPS_UNITS} = join "\n", @units;
+        # Each way needrestart runs: by hand, plain or with -m a or -m e; from the hook apt runs, with
+        # -m u; and from that hook under unattended-upgrade, which sets DEBIAN_FRONTEND=noninteractive
+        # (/usr/bin/unattended-upgrade). No run sees the DEBIAN_FRONTEND this step was run with.
+        my @runs = (["plain", []], ["-m a", ["-m", "a"]], ["-m e", ["-m", "e"]], ["-m u", ["-m", "u"]],
+                    ["-m u under unattended-upgrade", ["-m", "u"], "noninteractive"]);
+        my %seen;
+        for my $run (@runs) {
+            my ($label, $args, $frontend) = @$run;
+            delete $ENV{DEBIAN_FRONTEND};
+            $ENV{DEBIAN_FRONTEND} = $frontend if defined $frontend;
+            # The run says on stderr what failed it; Perl also warns there for configurations that
+            # still evaluate (a snippet reading a variable of needrestart), and those warnings are
+            # dropped.
+            my ($err, $errfile) = tempfile(UNLINK => 1);
+            my $pid = open(my $out, "-|") // die "cannot fork: $!\n";
+            if (!$pid) {
+                open(STDERR, ">&", $err) or die "cannot send stderr to $errfile: $!\n";
+                exec($^X, "-e", $process_table_stub . $head . $tail, "--", @$args) or die "cannot run $^X: $!\n";
+            }
+            # A conf.d entry that blocks its reader, such as a FIFO, blocks the run: it gets a limit.
+            my $limit = $ENV{ENSURE_NEEDRESTART_KEEPS_SECONDS} || 60;
+            my %said;
+            {
+                local $SIG{ALRM} = sub {
+                    kill "KILL", $pid;
+                    die "needrestart did not finish evaluating its configuration in the $label run within $limit s;"
+                        . " an entry in conf.d that blocks its reader, such as a FIFO, does that\n";
+                };
+                alarm $limit;
+                while (my $line = <$out>) {
+                    chomp $line;
+                    my ($mark, $rc, $what, $why) = split /\t/, $line, 4;
+                    next unless defined $what && $mark eq "ENSURE_NEEDRESTART_KEEPS";
+                    $said{$rc} = 1;
+                    push @{$seen{$rc}{$what}}, $what eq "restarts" ? "$label ($why)" : $label;
+                }
+                alarm 0;
+            }
+            if (!close $out) {
+                seek($err, 0, 0);
+                my $why = do { local $/; <$err> } // "";
+                die "needrestart could not evaluate its configuration in the $label run: $why";
+            }
+            $said{$_} or die "the $label run said nothing of $_\n" for @units;
+        }
+        my $bad = 0;
+        for my $rc (sort @units) {
+            my $s = $seen{$rc};
+            if ($s->{restarts}) {
                 $bad = 1;
-                push @{$restarts{$rc}}, (defined $mode ? "-m $mode" : "plain")
-                    . " (" . (@on ? join(", ", @on) : "no override") . ")";
+                print "$rc: would restart in ", join(", ", @{$s->{restarts}}), "\n";
+            } elsif (!$s->{blacklisted}) {
+                print "$rc: listed, not restarted\n";
+            } elsif (!$s->{kept}) {
+                print "$rc: not listed (blacklist_rc), not restarted\n";
+            } else {
+                print "$rc: not restarted: listed in ", join(", ", @{$s->{kept}}),
+                    " and not listed (blacklist_rc) in ", join(", ", @{$s->{blacklisted}}), "\n";
             }
         }
-        for my $rc (sort @ARGV) {
-            print "$rc: ", ($restarts{$rc} ? "would restart in " . join(", ", @{$restarts{$rc}}) : "listed, not restarted"), "\n";
-        }
-        exit $bad;' "$main" "${!checked[@]}" 2>&1)"; then
-        echo "ensure_needrestart_keeps: needrestart could still restart a unit $conf names: ${said//$'\n'/; }" >&2
+        exit $bad;' "$program" "$main" "${!checked[@]}" 2>&1)"; then
+        echo "ensure_needrestart_keeps: cannot show that needrestart never restarts a unit $conf names: ${said//$'\n'/; }" >&2
         return 1
     fi
     printf 'ensure_needrestart_keeps: %s\n' "${said//$'\n'/; }"

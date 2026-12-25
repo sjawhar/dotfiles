@@ -403,7 +403,11 @@ Root runs a root-owned copy: `installers/agent-clean-timer.sh` copies `devbox/ag
 `/usr/local/sbin/agent-clean` and the units to `/etc/systemd/system`, with a drop-in naming the box
 user, through `sudo -n`, on a box with `/mnt/scratch/<user>` only. `devbox/install.sh` runs it, and
 so does every update (below). To stop the timer, mask it (`sudo systemctl mask --now
-agent-clean.timer`); the installer leaves a masked timer alone.
+agent-clean.timer`); the installer leaves a masked timer alone, and arms a disabled one again. It
+also writes `/etc/needrestart/conf.d/60-agent-clean.conf`, so needrestart, which unattended-upgrades
+runs after each upgrade, lists `agent-clean.service` and never restarts a run: on 2026-12-25 one
+did, mid-step. A run reads everything again when it starts, so it takes a new library at its next
+start.
 
 Each step but `docker-volumes`, which goes by Docker's record of which container uses which volume,
 reads `/proc` once as root before it removes anything, and stops, removing nothing more,
