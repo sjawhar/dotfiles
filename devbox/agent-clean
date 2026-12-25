@@ -3,8 +3,8 @@
 agent-clean.timer runs the steps in agent-clean.service as root every 6 hours.
 
     agent-clean [--apply] [--bazel-workers=N] [--bazel-batch=N] STEP...
-    STEP: go-caches bazel bazel-orphans buck2 worktrees session-tmp scratch-mktemp stale-tmp
-          docker docker-volumes, or all (which uses bazel, not both Bazel steps)
+    STEP: go-caches gocache-trim bazel bazel-orphans buck2 worktrees session-tmp scratch-mktemp
+          stale-tmp docker docker-volumes, or all (which uses bazel, not both Bazel steps)
 
 Without --apply it removes nothing: it prints each candidate with what it would do, and why it keeps
 the rest. A run prints `df -h` of /mnt/nvme and /mnt/scratch before and after it, and one line,
@@ -114,6 +114,15 @@ The steps, biggest first:
   go-caches       each Go build cache (a directory holding trim.txt and Go's README) goes whole,
                   but only while no go, compile or link process runs on the box for any user;
                   never the shared GOCACHE, gocache at the top of a root (SHARED_GOCACHE)
+  gocache-trim    in the shared GOCACHE only, each entry Go's own trim would pick (a file, or a
+                  cached executable's directory, named *-a or *-d in a subdirectory 00 to ff),
+                  removed in place: each unused for AGENT_CLEAN_GOCACHE_HOURS hours (25); and,
+                  while the entries left take over AGENT_CLEAN_GOCACHE_CAP_GIB GiB on disk (400),
+                  the oldest, a minute of mtimes at a time; never one used within
+                  AGENT_CLEAN_GOCACHE_FLOOR_HOURS hours (3, at least 3), nor the cache, a
+                  subdirectory, README, trim.txt, testexpire.txt or fuzz. Two passes (read, then
+                  remove), each on AGENT_CLEAN_GOCACHE_WORKERS subdirectories at once (16). It
+                  reads no /proc: Go takes a missing entry for a miss and builds it again
   bazel           each Bazel output base whose server is not running; the repository cache and the
                   unpacked releases only while no Bazel server runs at all
   bazel-orphans   only output bases whose workspace is confirmed gone by DO_NOT_BUILD_HERE;
@@ -277,7 +286,8 @@ AGENT_CLEAN_MIN_PROCESSES processes, 1000, or AGENT_CLEAN_MIN_FDS open files, 10
 SUDO_USER, else USER. Without root, session-tmp, scratch-mktemp, stale-tmp and docker-volumes refuse
 to run; a dry run of go-caches, either Bazel step, buck2 or worktrees reads what this user's processes hold, and
 stops while a container runs or `docker ps` fails: a box's processes run as other users (Sysbox maps
-its uids), so only root reads them and what is bound into the box.
+its uids), so only root reads them and what is bound into the box. gocache-trim reads no /proc, and
+its dry run needs no root.
 
 One removing run walks at a time, and its steps run one after another: an --apply run takes an
 flock on AGENT_CLEAN_LOCK (/run/agent-clean/run.lock, in a directory it makes and only root may
@@ -296,7 +306,7 @@ The script itself names /usr/bin/python3, never a python3 the caller's PATH find
 (-I): a module of the caller's PYTHONPATH or user site directory, a sitecustomize.py of theirs included,
 is not loaded. It imports the standard library alone. A dry run takes no lock.
 Walking and removing trees fills the slab with dentries and inodes, so before each directory it
-removes, and every AGENT_CLEAN_PRESSURE_EVERY entries (500) stale-tmp walks, a run reads `full
+removes, every AGENT_CLEAN_PRESSURE_EVERY entries (500) stale-tmp walks and each subdirectory gocache-trim starts on, a run reads `full
 avg10` from AGENT_CLEAN_PRESSURE_FILE (/proc/pressure/memory). While it is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing,
 unreadable, malformed, or not a finite share from 0 to 100, which counts as over), the run sleeps
 AGENT_CLEAN_PRESSURE_SLEEP seconds (15) and reads again, up to AGENT_CLEAN_PRESSURE_WAIT seconds (1200)
@@ -385,12 +395,14 @@ import fnmatch
 import glob
 import json
 import math
+import mmap
 import os
 import pwd
 import re
 import resource
 import secrets
 import select
+import shutil
 import signal
 import socket
 import stat
@@ -399,6 +411,7 @@ import sys
 import threading
 import time
 import traceback
+import warnings
 from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Callable, Iterable, Iterator
@@ -430,9 +443,12 @@ MKTEMP_NAME = re.compile(r"[^./][^/]*\.(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z]
 # The shared Go build cache, <scratch>/gocache: the GOCACHE .bashrc, scripts/agent-session and
 # installers/go-env.sh give every session, where <scratch> is /mnt/scratch/<user> when
 # devbox/gce-disks made it and /mnt/nvme/<user> otherwise. No step removes it: scratch-mktemp keeps
-# it whatever its name, and go-caches keeps the one at the top of a root even while no Go build runs.
-# On 2026-12-17 a delete of its 1.5 TB (a `go clean -cache`) ran 33 minutes, and 268 builds failed
-# on missing cache entries meanwhile (dispatch://INFRA-3905/ask/2d16d2bd-f683-433b-8173-090aa173a3c1).
+# it whatever its name, go-caches keeps the one at the top of a root even while no Go build runs, and
+# gocache-trim removes only entries in it. On 2026-12-17 a delete of its 1.5 TB (a `go clean
+# -cache`) ran 33 minutes, and 268 builds failed on missing cache entries meanwhile
+# (dispatch://INFRA-3905/ask/2d16d2bd-f683-433b-8173-090aa173a3c1): `go clean -cache` removes the
+# subdirectories 00 to ff, which Go makes only when it opens the cache, so a build that writes an
+# entry meanwhile fails (cmd/go/internal/clean/clean.go, cmd/go/internal/cache/cache.go).
 SHARED_GOCACHE = "gocache"
 
 # The program a notice is posted in #fleet-alerts as (tell); superfans/alert-areas.yaml in
@@ -506,6 +522,37 @@ VOLUME_DAYS = setting("AGENT_CLEAN_VOLUME_DAYS", 2)
 # The label Docker gives a volume it makes for a container; a named one (docker volume create,
 # -v NAME:/path, compose) has none, and docker-volumes never removes it.
 ANONYMOUS_VOLUME = "com.docker.volume.anonymous"
+# gocache-trim keeps the shared GOCACHE in bounds between Go's own trims, which remove only entries
+# unused for 5 days, at most once a day (Trim in cmd/go/internal/cache/cache.go). Without -trimpath
+# Go keys each package's compile by its absolute directory (buildActionID in
+# cmd/go/internal/work/exec.go), so every worktree adds its own copy of each package: on 2026-12-25
+# at 09:39-10:01Z the one on /mnt/scratch held 1,193 GiB in 2,607,647 entries, every one used in the
+# last 24 hours (dispatch://INFRA-586). So the step removes each entry unused for GOCACHE_HOURS hours
+# (a day, and the hour Go's mark of a use may lag it by), and then, while the entries left take more
+# than GOCACHE_CAP_BYTES, the oldest of them.
+GOCACHE_HOURS = setting("AGENT_CLEAN_GOCACHE_HOURS", 25)
+# The cap's default, from an hourly histogram of the cache's entries read at 2026-12-25 10:00Z: it
+# had grown to 1,228 GiB since its oldest entry (2026-12-24 17:55Z), about 77 GiB an hour; entries
+# used within the last 3 hours took 307 GiB, and within 4 hours 384 GiB. Between the timer's runs, 6
+# hours apart, the cache can grow about 460 GiB past the cap at that rate, which at that day's other
+# use still left /mnt/scratch about 1 TB free; the on-call asked for at least 600 GiB. A dry run at
+# 11:00Z, with builds busier, found 400 GiB inside the floor alone: then the floor, not the cap,
+# bounds what a run leaves, and the step's line says so.
+GOCACHE_CAP_GIB_DEFAULT = 400
+GOCACHE_CAP_BYTES = setting("AGENT_CLEAN_GOCACHE_CAP_GIB", GOCACHE_CAP_GIB_DEFAULT) * 2**30
+# No rule removes an entry Go marked used within GOCACHE_FLOOR_HOURS. The on-call's rule is never
+# anything used in the last 2 hours, and Go marks an entry used only once its mtime is over an hour
+# old (markUsed's mtimeInterval), so an entry used 2 hours ago can show an mtime up to 3 hours old:
+# 2 hours and Go's hour of slack. A floor under GOCACHE_MIN_HOURS, or an age limit under the floor,
+# is refused.
+GOCACHE_FLOOR_HOURS = setting("AGENT_CLEAN_GOCACHE_FLOOR_HOURS", 3)
+GOCACHE_MIN_HOURS = 3
+# How many processes gocache-trim works with, each on one subdirectory at a time (gocache_pass): on
+# sami-devbox on 2026-12-25 an unlink of a cache entry waited on XFS's deferred inode inactivation.
+# One at a time, the gocache ran at about 23 entries a second, and 16 processes at about 3,000.
+GOCACHE_WORKERS = setting("AGENT_CLEAN_GOCACHE_WORKERS", 16)
+# The subdirectories Go keeps its entries in, as its trim names them (fmt.Sprintf("%02x", i)).
+GOCACHE_SUBDIRS = tuple(f"{i:02x}" for i in range(256))
 # A run's time budget, in seconds from its start (AGENT_CLEAN_BUDGET_SECONDS; 0, the default, gives none).
 # agent-clean.service sets 4 h, inside its TimeoutStartSec of 5 h: on sami-devbox on 2026-12-19 one
 # session-tmp folder with about 217,000 directories at its top level took 3.5 h to walk, and systemd
@@ -943,6 +990,10 @@ def disks(when: str) -> None:
 
 def gb(size: int) -> str:
     return f"{size / 1e9:.1f}"
+
+
+def gib(size: int) -> str:
+    return f"{size / 2**30:.1f} GiB"
 
 
 def box_home() -> str:
@@ -5793,6 +5844,402 @@ def step_go_caches(step: Step) -> None:
     step.flush()
 
 
+def gocache_cutoff(hours: int) -> int:
+    """The moment HOURS hours ago, in nanoseconds since the epoch: an entry Go last marked used before
+    it has gone unused that long."""
+    return time.time_ns() - hours * 3600 * 10**9
+
+
+def tree_bytes(name: str, dir_fd: int) -> int:
+    """The bytes the tree NAME, in the directory open as DIR_FD, takes on disk (st_blocks), its
+    symlinks not followed; what is gone since its listing counts nothing."""
+    total = 0
+    for _, dirs, files, fd in os.fwalk(name, dir_fd=dir_fd):
+        for entry in (*dirs, *files):
+            try:
+                total += os.stat(entry, dir_fd=fd, follow_symlinks=False).st_blocks * 512
+            except OSError:
+                continue
+    return total
+
+
+def shared_gocaches(step: Step) -> list[str]:
+    """The shared GOCACHE at the top of each root of AGENT_CLEAN_GO_ROOTS (SHARED_GOCACHE), as
+    go-caches finds and keeps it: a directory, never a symlink, holding Go's README and trim.txt.
+    Anything else of that name is left alone, and said."""
+    found: list[str] = []
+    for root in roots("AGENT_CLEAN_GO_ROOTS"):
+        cache = os.path.join(root, SHARED_GOCACHE)
+        try:
+            st = os.lstat(cache)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            cause = f"cannot read {cache}: {e}"
+            say(f"gocache-trim: {cause}")
+            step.fail(cause)
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            say(f"gocache-trim: {cache} is not a directory (a symlink is never followed); left alone")
+        elif not is_go_cache(cache):
+            say(f"gocache-trim: {cache} is not a Go build cache (no Go README and trim.txt); left alone")
+        elif cache not in found:
+            found.append(cache)
+    return found
+
+
+class GocacheSubdir:
+    """What a worker found, or removed, in one subdirectory of a Go build cache (gocache_subdir)."""
+
+    def __init__(self) -> None:
+        # looked, aged (unused past the age limit), recent (outside the floor), held and held_bytes
+        # (within it), not-an-entry; removing: aged and aged_bytes, capped and capped_bytes
+        self.counts: Counter[str] = Counter()
+        self.minutes: Counter[int] = Counter()  # the bytes of the recent entries, by the minute of their mtime
+        self.newest: int = 0  # the newest mtime of an entry the cap removed
+        self.problems: list[tuple[str, str, str]] = []  # each (path, kind, why) it could not read or remove
+        self.done: bool = False  # it came to the end of the subdirectory
+
+    def state(self) -> dict[str, object]:
+        """It as JSON can carry it, from a worker to the run (gocache_worker)."""
+        return {"counts": dict(self.counts), "minutes": list(self.minutes.items()), "newest": self.newest,
+                "problems": self.problems, "done": self.done}
+
+    @classmethod
+    def from_state(cls, state: dict[str, object]) -> GocacheSubdir:
+        r = cls()
+        r.counts.update({str(k): int(v) for k, v in cast(dict[str, int], state["counts"]).items()})
+        r.minutes.update({int(k): int(v) for k, v in cast(list[list[int]], state["minutes"])})
+        r.newest = int(cast(int, state["newest"]))
+        r.problems = [(str(p), str(k), str(w)) for p, k, w in cast(list[list[str]], state["problems"])]
+        r.done = bool(state["done"])
+        return r
+
+
+def gocache_bytes(name: str, fd: int, st: os.stat_result) -> int:
+    """The bytes the entry NAME, in the directory open as FD, takes on disk."""
+    return st.st_blocks * 512 if stat.S_ISREG(st.st_mode) else tree_bytes(name, fd)
+
+
+def gocache_subdir(cache: str, top: int, n: int, age: int, floor: int, until: int | None, apply: bool,
+                   stopping: Callable[[], bool]) -> GocacheSubdir:
+    """Subdirectory N (00 to ff) of the Go build cache CACHE, open as TOP, opened without following a
+    symlink and only on TOP's filesystem: each name in it ending in -a or -d, as Go's own trim
+    (trimSubdir) looks at no other, read with lstat relative to it, every name read before the first
+    is looked at, as trimSubdir reads them before it removes any. With UNTIL None it only counts: an
+    entry Go last marked used before AGE is aged (an mtime before the cutoff, as trimSubdir takes it,
+    so one at the cutoff stays), else one before FLOOR is recent, by the minute of its mtime, else
+    held. Else it removes (in a dry run, counts) each entry before UNTIL: aged before AGE, else
+    capped. A file is unlinked and a directory (a cached executable) removed whole; a symlink or
+    other special file, which Go never makes there, stays. It stops at its next entry once STOP is
+    set or the run's time budget is spent; each entry goes in one call, so the cache stays valid."""
+    r = GocacheSubdir()
+    sub = GOCACHE_SUBDIRS[n]
+    here = os.path.join(cache, sub)
+    try:
+        fd = os.open(sub, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=top)
+    except FileNotFoundError:
+        r.done = True  # Go passes over a missing one too, and makes it again when it next opens the cache
+        return r
+    except OSError as e:
+        r.problems.append((here, "unknown", f"cannot open it: {e}"))
+        r.done = True
+        return r
+    try:
+        if os.fstat(fd).st_dev != os.fstat(top).st_dev:
+            r.problems.append((here, "mount", "another filesystem is mounted on it"))
+            r.done = True
+            return r
+        try:
+            names = os.listdir(fd)
+        except OSError as e:
+            r.problems.append((here, "unknown", f"cannot list it: {e}"))
+            r.done = True
+            return r
+        for name in names:
+            if stopping():
+                return r
+            if not name.endswith(("-a", "-d")):
+                continue  # not an entry's name: Go's trim passes over it too
+            try:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # gone since the listing: a go command replaced or removed it
+            except OSError as e:
+                r.problems.append((os.path.join(here, name), "unknown", f"cannot read it: {e}"))
+                continue
+            entry = stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)
+            if until is None:
+                r.counts["looked"] += 1
+                if not entry:
+                    r.counts["not-an-entry"] += 1
+                elif st.st_mtime_ns < age:
+                    r.counts["aged"] += 1
+                elif st.st_mtime_ns < floor:
+                    r.counts["recent"] += 1
+                    r.minutes[st.st_mtime_ns // (60 * 10**9)] += gocache_bytes(name, fd, st)
+                else:
+                    r.counts["held"] += 1
+                    r.counts["held_bytes"] += gocache_bytes(name, fd, st)
+                continue
+            if not entry or st.st_mtime_ns >= until:
+                continue
+            size = gocache_bytes(name, fd, st)
+            if apply:
+                try:
+                    if stat.S_ISDIR(st.st_mode):
+                        shutil.rmtree(name, dir_fd=fd)
+                    else:
+                        os.unlink(name, dir_fd=fd)
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    r.problems.append((os.path.join(here, name), "failed", f"cannot remove it: {e}"))
+                    continue
+            kind = "aged" if st.st_mtime_ns < age else "capped"
+            r.counts[kind] += 1
+            r.counts[f"{kind}_bytes"] += size
+            if kind == "capped":
+                r.newest = max(r.newest, st.st_mtime_ns)
+        r.done = True
+        return r
+    finally:
+        os.close(fd)
+
+
+def gocache_pass(work: Callable[[int, Callable[[], bool]], GocacheSubdir]) -> tuple[list[GocacheSubdir], int]:
+    """WORK on each subdirectory 00 to ff of a Go build cache, by its index, in GOCACHE_WORKERS
+    processes forked for the pass, each handed the next subdirectory when it finishes one. There an
+    unlink waits on XFS's deferred inode inactivation: on sami-devbox on 2026-12-25, files of a cache
+    entry's mean size (460 KiB) went at 96 a second one at a time; 16 processes ran at 403 to 1,722
+    a second, and 16 threads of one process at 24 to 2,324, twice in five under the one-at-a-time
+    rate. Before each subdirectory it waits out the memory pressure (PACER); once the run's time
+    budget is spent, or the run paused out, it hands out none, and the workers stop at their next
+    entry. Its results, and how many subdirectories it did not finish. RuntimeError when a worker
+    fails or ends without its result."""
+    results: list[GocacheSubdir] = []
+    stop = mmap.mmap(-1, 1)  # shared with the workers: nonzero tells them to stop at their next entry
+    workers: dict[int, list[int]] = {}  # each worker's result fd: its pid and its task fd (-1 once closed)
+    received: dict[int, bytes] = {}
+    busy: set[int] = set()
+    n = 0
+
+    def stopping() -> bool:
+        return stop[0] != 0 or BUDGET.left() <= 0
+
+    def hand_out(fd: int) -> None:
+        """The next subdirectory to the worker of result fd FD, or the end of its tasks."""
+        nonlocal n
+        if n < len(GOCACHE_SUBDIRS) and not stop[0] and not BUDGET.spent() and PACER.check():
+            _ = os.write(workers[fd][1], b"%d\n" % n)
+            n += 1
+            busy.add(fd)
+            return
+        if n < len(GOCACHE_SUBDIRS):
+            stop[0] = 1  # the budget or the memory pressure: the other workers stop at their next entry
+        os.close(workers[fd][1])
+        workers[fd][1] = -1
+
+    try:
+        for _ in range(min(GOCACHE_WORKERS, len(GOCACHE_SUBDIRS))):
+            task_r, task_w = os.pipe()
+            result_r, result_w = os.pipe()
+            # The run's other threads (the heartbeat's, SIGTERM's) do not go to the child, nor does any
+            # lock they hold; the worker takes none (no output, no import, no thread) and ends with
+            # os._exit, so the warning Python gives for a fork beside threads does not apply to it.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                pid = os.fork()
+            if pid == 0:
+                code = 1
+                try:
+                    for fd, (_, task) in workers.items():  # the other workers' pipes, so each sees its own end
+                        os.close(fd)
+                        if task >= 0:
+                            os.close(task)
+                    os.close(task_w)
+                    os.close(result_r)
+                    code = gocache_worker(task_r, result_w, work, stopping)
+                finally:
+                    os._exit(code)
+            os.close(task_r)
+            os.close(result_w)
+            workers[result_r] = [pid, task_w]
+            received[result_r] = b""
+        for fd in list(workers):
+            hand_out(fd)
+        while busy:
+            ready, _, _ = select.select(sorted(busy), [], [])
+            for fd in ready:
+                chunk = os.read(fd, 1 << 16)
+                if not chunk:
+                    raise RuntimeError(f"gocache-trim's worker {workers[fd][0]} ended without its result")
+                received[fd] += chunk
+                if not received[fd].endswith(b"\n"):
+                    continue
+                state = cast(dict[str, object], json.loads(received[fd]))
+                received[fd] = b""
+                if "error" in state:
+                    raise RuntimeError(f"gocache-trim's worker {workers[fd][0]} failed: {state['error']}")
+                r = GocacheSubdir.from_state(state)
+                results.append(r)
+                DOING.count += r.counts["looked"] + r.counts["aged"] + r.counts["capped"]
+                busy.discard(fd)
+                hand_out(fd)
+    finally:
+        stop[0] = 1  # a SIGTERM or an error: the workers stop at their next entry
+        for fd, worker in workers.items():
+            if worker[1] >= 0:
+                os.close(worker[1])
+            os.close(fd)  # a worker still writing gets EPIPE, and ends
+        for pid, _ in workers.values():
+            _ = os.waitpid(pid, 0)
+        stop.close()
+    return results, len(GOCACHE_SUBDIRS) - sum(r.done for r in results)
+
+
+def gocache_worker(tasks: int, results: int, work: Callable[[int, Callable[[], bool]], GocacheSubdir],
+                   stopping: Callable[[], bool]) -> int:
+    """A worker of gocache_pass, in its forked child: WORK on each subdirectory index read from TASKS,
+    and each result written to RESULTS as a line of JSON, until TASKS ends. Its exit status."""
+    pending = b""
+    try:
+        while True:
+            while b"\n" not in pending:
+                chunk = os.read(tasks, 64)
+                if not chunk:
+                    return 0
+                pending += chunk
+            line, _, pending = pending.partition(b"\n")
+            data = json.dumps(work(int(line), stopping).state()).encode() + b"\n"
+            while data:
+                data = data[os.write(results, data):]
+    except BaseException as e:  # noqa: BLE001 - told to the run, which fails the step
+        try:
+            _ = os.write(results, json.dumps({"error": f"{type(e).__name__}: {e}"}).encode() + b"\n")
+        except OSError:
+            pass
+        return 1
+
+
+def trim_gocache(step: Step, cache: str) -> bool:
+    """Trim the Go build cache CACHE in two passes over its subdirectories (gocache_pass,
+    gocache_subdir). The first reads every entry. The second removes each entry Go last marked used
+    over GOCACHE_HOURS hours ago, as Go's own trim does with its 5 days; and, while the entries left
+    take more than GOCACHE_CAP_BYTES on disk, the oldest of them too: every entry before the minute
+    of mtimes that brings the cache under its cap, so oldest first a minute at a time. Neither rule
+    removes an entry marked used within GOCACHE_FLOOR_HOURS. Never CACHE, a subdirectory, README,
+    trim.txt, testexpire.txt, fuzz or any other name outside 00 to ff: Go takes a missing entry for
+    a miss and builds it again, as its own trim, run while other builds run, relies on, so no
+    process's holds are read. Said, with the counts and bytes. False when the step stops: the run's
+    time budget is spent or it paused out on memory pressure."""
+    verb = "removed" if step.apply else "would remove"
+    age, floor = gocache_cutoff(GOCACHE_HOURS), gocache_cutoff(GOCACHE_FLOOR_HOURS)
+    kept: Counter[str] = Counter()
+    reported: set[str] = set()
+    found: Counter[str] = Counter()
+    minutes: Counter[int] = Counter()
+    removed: Counter[str] = Counter()
+    newest = 0
+
+    def take_in(results: list[GocacheSubdir]) -> None:
+        for r in results:
+            for path, kind, why in r.problems:
+                if path not in reported:  # once, though the second pass reads it again
+                    reported.add(path)
+                    kept[kind] += 1
+                    say(f"keep {path}: {why}")
+                    step.fail(f"{path}: {why}")
+
+    def stopped_by(left: int) -> str:
+        if not left:
+            return ""
+        if BUDGET.reached:
+            say(f"gocache-trim: time budget reached; {cache}: {left} subdirectories left for the next run")
+            return "; stopped at the time budget"
+        return "; paused out on memory pressure"
+
+    try:
+        top = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as e:
+        step.kept["unknown"] += 1
+        say(f"keep {cache}: cannot open it: {e}")
+        step.fail(f"{cache}: cannot open it: {e}")
+        return True
+    try:
+        DOING.now(f"gocache-trim: reading {cache}", "entries")
+        results, left = gocache_pass(lambda n, stop: gocache_subdir(cache, top, n, age, floor, None, False, stop))
+        take_in(results)
+        for r in results:
+            found.update(r.counts)
+            minutes.update(r.minutes)
+        stopped = stopped_by(left)
+        total = sum(minutes.values()) + found["held_bytes"]  # what the entries the age rule leaves take
+        until, floor_bound = age, False
+        if not stopped and total > GOCACHE_CAP_BYTES:
+            # Every entry before the minute that brings the cache under its cap goes, oldest first;
+            # never one within the floor, so the cache may stay over its cap.
+            need, until, floor_bound = total - GOCACHE_CAP_BYTES, floor, True
+            for minute in sorted(minutes):
+                need -= minutes[minute]
+                if need <= 0:
+                    until, floor_bound = min((minute + 1) * 60 * 10**9, floor), False
+                    break
+        if not stopped and (found["aged"] or until > age):
+            DOING.now(f"gocache-trim: removing from {cache}", "entries")
+            results, left = gocache_pass(lambda n, stop: gocache_subdir(cache, top, n, age, floor, until, step.apply, stop))
+            take_in(results)
+            for r in results:
+                removed.update(r.counts)
+                newest = max(newest, r.newest)
+            stopped = stopped_by(left)
+    finally:
+        os.close(top)
+    after = total - removed["capped_bytes"]
+    over = not stopped and after > GOCACHE_CAP_BYTES
+    kept["recent"] += max(0, found["recent"] - removed["capped"]) + (0 if over and floor_bound else found["held"])
+    if over and floor_bound:
+        kept["floor"] += found["held"]
+    if found["not-an-entry"]:
+        kept["not-an-entry"] += found["not-an-entry"]
+    line = (f"gocache-trim: {cache}: {verb} {removed['aged']} entries last used over {GOCACHE_HOURS} h ago, "
+            f"{gib(removed['aged_bytes'])}, of {found['looked']} looked at")
+    if removed["capped"]:
+        line += (f"; then {removed['capped']} more, oldest first, {gib(removed['capped_bytes'])}, the newest last used "
+                 f"{(time.time_ns() - newest) / (3600 * 10**9):.1f} h ago, for its cap of {gib(GOCACHE_CAP_BYTES)}")
+    if not stopped:
+        line += f"; its entries {'take' if step.apply else 'would take'} {gib(after)}"
+    if over and floor_bound:
+        line += (f"; still over its cap of {gib(GOCACHE_CAP_BYTES)}: {gib(found['held_bytes'])} of it in {found['held']} "
+                 f"entries last used within the floor of {GOCACHE_FLOOR_HOURS} h, which it never removes")
+    elif over:  # what it read changed before its second pass came to it: used again, or removed by another
+        line += f"; still over its cap of {gib(GOCACHE_CAP_BYTES)}: entries were used or removed since it read them; the next run goes on"
+    say(f"{line}; kept {dict(sorted(kept.items()))}{stopped}")
+    step.removed += removed["aged"] + removed["capped"]
+    step.bytes += removed["aged_bytes"] + removed["capped_bytes"]
+    step.kept.update(kept)
+    return not stopped
+
+
+def step_gocache_trim(step: Step) -> None:
+    """Trim each shared GOCACHE (trim_gocache), one after another, until the run's time budget is
+    spent; refused, removing nothing, when a setting would let it take an entry a build may use."""
+    if (GOCACHE_FLOOR_HOURS < GOCACHE_MIN_HOURS or GOCACHE_HOURS < GOCACHE_FLOOR_HOURS or GOCACHE_CAP_BYTES < 0
+            or GOCACHE_WORKERS < 1):
+        cause = (f"refused: AGENT_CLEAN_GOCACHE_FLOOR_HOURS must be {GOCACHE_MIN_HOURS} or more, AGENT_CLEAN_GOCACHE_HOURS "
+                 f"no less than it, AGENT_CLEAN_GOCACHE_CAP_GIB 0 or more and AGENT_CLEAN_GOCACHE_WORKERS 1 or more (they "
+                 f"are {GOCACHE_FLOOR_HOURS}, {GOCACHE_HOURS}, {GOCACHE_CAP_BYTES / 2**30:g} and {GOCACHE_WORKERS})")
+        say(f"gocache-trim: {cause}; removing nothing")
+        step.fail(cause)
+        return
+    caches = shared_gocaches(step)
+    if not caches:
+        say("gocache-trim: no shared GOCACHE found")
+    for cache in caches:
+        if not trim_gocache(step, cache):
+            break
+
+
 def bazel_running(base: str, at: str | None = None) -> Keep | None:
     """Check the shared caches against all servers, and an output base against only its own."""
     if os.path.basename(base) in BAZEL_SHARED_DIRS:
@@ -6723,9 +7170,10 @@ def step_docker_volumes(step: Step) -> None:
         f"volumes no container uses, {gb(step.bytes)} GB; kept {dict(sorted(step.kept.items()))}{stopped}")
 
 
-STEPS = {"go-caches": step_go_caches, "bazel": step_bazel, "buck2": step_buck2, "worktrees": step_worktrees,
-         "session-tmp": step_session_tmp, "scratch-mktemp": step_scratch_mktemp, "stale-tmp": step_stale_tmp,
-         "docker": step_docker, "docker-volumes": step_docker_volumes, "bazel-orphans": step_bazel}
+STEPS = {"go-caches": step_go_caches, "gocache-trim": step_gocache_trim, "bazel": step_bazel, "buck2": step_buck2,
+         "worktrees": step_worktrees, "session-tmp": step_session_tmp, "scratch-mktemp": step_scratch_mktemp,
+         "stale-tmp": step_stale_tmp, "docker": step_docker, "docker-volumes": step_docker_volumes,
+         "bazel-orphans": step_bazel}
 
 
 # --- the run's record and its notice -----------------------------------------------------------
