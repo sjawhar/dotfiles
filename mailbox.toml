@@ -10,7 +10,7 @@ default_account = "personal"
 # so none of its calls needs an approval.
 credential_timeout_secs = 300
 scrub_env = ["SECRETSD_SESSION_TOKEN_FILE"]
-scrub_env_patterns = ["GWS_*_OAUTH"]
+scrub_env_patterns = ["GWS_*_OAUTH", "SAMI_GWS_*_OAUTH"]
 
 [accounts.personal]
 read_credential_cmd  = ["sh", "-c", '. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh" && exec agent-secrets "$@"', "agent-secrets", "SAMI_GWS_PERSONAL_READ_OAUTH=GWS_PERSONAL_READ_OAUTH", "--reason", "mailbox personal read", "--", "mailbox", "__mint", "--env", "GWS_PERSONAL_READ_OAUTH"]

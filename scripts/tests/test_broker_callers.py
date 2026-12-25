@@ -13,13 +13,16 @@ that a deleted wrapper wrote in a caller's place. Two planted commands, one with
 one with the placeholder, show that each check fails on the defect it is for.
 
 Each command must also hand its program the variable that program reads, and each key of the
-personal account must be one this repository's store holds (secrets.env, or secrets.human.d for
-the human tier), because that store is the source of the broker's copy. Planted commands show
-that these checks fail too.
+personal account must be one this repository's store holds, because that store is the source of the
+broker's copy: secrets.env for a key given at once (agent tier, no --wait), secrets.human.d for a
+key a person approves (human tier, --wait). Mailbox's scrub_env_patterns must cover each name and
+variable its credential commands use, so no credential reaches another command's child. Planted
+commands show that these checks fail too.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 import subprocess
@@ -39,10 +42,11 @@ printf '%s\n' "${AGENT_SECRETS_URL:-}" > "$CLIENT_LOG.url"
 """
 
 
-def stored_keys() -> set[str]:
-    """The key names of secrets.env and of each secrets.human.d file, never their values."""
-    files = [DOTFILES / "secrets.env", *sorted((DOTFILES / "secrets.human.d").glob("*.env"))]
-    return {m.group(1) for f in files for line in f.read_text().splitlines() if (m := re.match(r"([A-Z][A-Z0-9_]*)=", line))}
+def stored_keys() -> dict[str, set[str]]:
+    """The key names of each tier of the store, never their values: agent (secrets.env), human (secrets.human.d)."""
+    tiers = {"agent": [DOTFILES / "secrets.env"], "human": sorted((DOTFILES / "secrets.human.d").glob("*.env"))}
+    key = re.compile(r"([A-Z][A-Z0-9_]*)=")
+    return {tier: {m.group(1) for f in files for line in f.read_text().splitlines() if (m := key.match(line))} for tier, files in tiers.items()}
 
 
 def requested(command: list[str]) -> list[tuple[str, str]]:
@@ -51,8 +55,8 @@ def requested(command: list[str]) -> list[tuple[str, str]]:
     for arg in command[command.index("agent-secrets") + 1 :]:
         if arg.startswith("-"):
             break
-        name, _, variable = arg.partition("=")
-        found.append((name, variable or name))
+        name, eq, variable = arg.partition("=")
+        found.append((name, variable if eq else name))
     return found
 
 
@@ -75,11 +79,18 @@ def variable_problems(label: str, command: list[str]) -> list[str]:
     return [] if filled == [wanted] else [f"{label} fills {filled}, but its program reads {wanted}"]
 
 
-def store_problems(label: str, command: list[str], stored: set[str]) -> list[str]:
-    """Where a command of the personal account asks for a key the store does not hold."""
+def store_problems(label: str, command: list[str], stored: dict[str, set[str]]) -> list[str]:
+    """Where a command of the personal account asks for a key its tier's store does not hold."""
     if label.split(" ", 2)[1] != "personal":
         return []
-    return [f"{label} asks for {name}, which the store lacks" for name, _ in requested(command) if name not in stored]
+    tier, store = ("human", "secrets.human.d") if "--wait" in command else ("agent", "secrets.env")
+    return [f"{label} asks for {name}, which {store} lacks" for name, _ in requested(command) if name not in stored[tier]]
+
+
+def scrub_problems(patterns: list[str], commands: dict[str, list[str]]) -> list[str]:
+    """Each name and variable a mailbox credential command uses that no scrub pattern matches."""
+    used = {word for label, command in commands.items() if label.startswith("mailbox ") for pair in requested(command) for word in pair}
+    return [f"no scrub_env_patterns entry matches {word}" for word in sorted(used) if not any(fnmatch.fnmatchcase(word, p) for p in patterns)]
 
 
 def broker_commands() -> dict[str, list[str]]:
@@ -201,7 +212,29 @@ class BrokerCallersTest(unittest.TestCase):
         command = broker_commands()["mailbox personal read_credential_cmd"]
         name, variable = requested(command)[0]
         planted = [f"EXAMPLE_{name}={variable}" if arg.split("=", 1)[0] == name else arg for arg in command]
-        self.assertTrue(any("the store lacks" in problem for problem in store_problems("mailbox personal read_credential_cmd", planted, stored_keys())))
+        self.assertTrue(any("secrets.env lacks" in problem for problem in store_problems("mailbox personal read_credential_cmd", planted, stored_keys())))
+
+    def test_a_human_key_asked_for_at_once_is_caught(self) -> None:
+        # The modify key is in secrets.human.d; a command with no --wait asks for it at the agent tier.
+        command = broker_commands()["gws personal modify"]
+        wait = command.index("--wait")
+        planted = command[:wait] + command[wait + 2 :]
+        self.assertTrue(any("secrets.env lacks" in problem for problem in store_problems("gws personal modify", planted, stored_keys())))
+
+    def test_a_variable_left_empty_is_caught(self) -> None:
+        command = broker_commands()["gws personal read"]
+        name = requested(command)[0][0]
+        planted = [f"{name}=" if arg.split("=", 1)[0] == name else arg for arg in command]
+        self.assertTrue(any("but its program reads" in problem for problem in variable_problems("gws personal read", planted)))
+
+    def test_mailbox_scrubs_each_name_and_variable_its_commands_use(self) -> None:
+        patterns = tomllib.loads((DOTFILES / "mailbox.toml").read_text())["scrub_env_patterns"]
+        self.assertEqual(scrub_problems(patterns, broker_commands()), [])
+
+    def test_a_name_no_scrub_pattern_matches_is_caught(self) -> None:
+        command = broker_commands()["mailbox personal read_credential_cmd"]
+        planted = {"mailbox personal planted": ["EXAMPLE_KEY=GWS_PERSONAL_READ_OAUTH" if arg.split("=", 1)[0] == requested(command)[0][0] else arg for arg in command]}
+        self.assertEqual(scrub_problems(["GWS_*_OAUTH"], planted), ["no scrub_env_patterns entry matches EXAMPLE_KEY"])
 
 
 if __name__ == "__main__":
