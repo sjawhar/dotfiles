@@ -4,10 +4,9 @@
 # throwaway repository, lock every `git worktree add`, let `git worktree remove` past a
 # lock of ours and no further, give every commit an omp session makes its Omp-Session trailer
 # where it does now, refuse every `git push`, the one jj runs included, that would create on the
-# remote a branch whose name starts with a person token (scripts/person-branch-guard), refuse a
-# push that may go to Legion when the real git is older than 2.54.0 and so would skip the
-# private-names check, and keep a pruning `git fetch` from deleting the destination of a
-# short-named refspec.
+# remote a branch whose name starts with a person token (scripts/person-branch-guard), give every
+# push jj runs the public leak check's pre-push hook (public-leak-check.gitconfig), and keep a
+# pruning `git fetch` from deleting the destination of a short-named refspec.
 # From inside an agent box every other box's worktree path looks missing, so a
 # prune there deletes live sessions' registrations in the shared store
 # (AGENTC-431: 17 bare prunes on 2026-09-26, from five boxes). A locked
@@ -543,74 +542,8 @@ from_jj() { # true when the process that ran this git is jj, also a jj binary re
     [[ "${exe##*/}" == jj ]]
 }
 
-# rewritten_url URL [push]: URL as git rewrites it (alias_url in git's remote.c), by the
-# url.<base>.pushInsteadOf (with `push`) or url.<base>.insteadOf whose value is the longest prefix of
-# URL: an empty value is a prefix of every URL, and of two as long the first configured wins. It prints
-# nothing and fails when no rule matches.
-rewritten_url() {
-    local entry value kind=insteadof base="" length=-1
-    [[ "${2:-}" != push ]] || kind=pushinsteadof
-    while IFS= read -r -d '' entry; do
-        [[ "$entry" == *$'\n'* ]] || continue
-        value="${entry#*$'\n'}"
-        if [[ "$1" == "$value"* ]] && ((${#value} > length)); then
-            length=${#value} base="${entry%%$'\n'*}" base="${base#url.}" base="${base%."$kind"}"
-        fi
-    done < <("$_real" "${args[@]:0:i}" config --null --get-regexp "^url\\..*\\.$kind\$" 2> /dev/null)
-    ((length >= 0)) || return 1
-    printf '%s\n' "$base${1:length}"
-}
-
-# Every URL the scanner guards contains "legion". Where the hook runs, this prefilter only chooses
-# the pushes jj turns hooks back on for, and the hook makes the exact decision; other URLs containing
-# "legion" can then still run configured pre-push hooks, even though the private-names hook itself
-# skips their push. Where the hook cannot run (a git older than 2.54.0, below), the prefilter alone
-# decides what is refused, as private-names.gitconfig does when its scanner cannot execute: a fork or
-# a local clone named legion is refused too. $1 is the repository a push names, and its push URLs
-# count as git finds them (alias_all_urls and add_url_alias in git's remote.c). git remote get-url
-# finds them for a remote of the repository's own configuration only. For any other remote (one of the
-# global configuration, or of `-c`), they are its remote.<name>.pushurl values after insteadOf; else,
-# when pushInsteadOf rewrites any of its remote.<name>.url values, those rewritten URLs only; else every
-# url after insteadOf. A name that no configuration makes a remote is a URL or path, read as one url.
-push_urls_name_legion() {
-    local urls url rewritten configured
-    if ! urls="$("$_real" "${args[@]:0:i}" remote get-url --push --all -- "$1" 2> /dev/null)"; then
-        urls=""
-        if configured="$("$_real" "${args[@]:0:i}" config --get-all "remote.$1.pushurl" 2> /dev/null)"; then
-            while IFS= read -r url; do
-                urls+="$(rewritten_url "$url" || printf '%s\n' "$url")"$'\n'
-            done <<< "$configured"
-        else
-            # The urls that pushInsteadOf rewrites are the push URLs; only when it rewrites none, git
-            # pushes to every url after insteadOf.
-            configured="$("$_real" "${args[@]:0:i}" config --get-all "remote.$1.url" 2> /dev/null)" || configured="$1"
-            while IFS= read -r url; do
-                if rewritten="$(rewritten_url "$url" push)"; then urls+="$rewritten"$'\n'; fi
-            done <<< "$configured"
-            if [[ -z "$urls" ]]; then
-                while IFS= read -r url; do
-                    urls+="$(rewritten_url "$url" || printf '%s\n' "$url")"$'\n'
-                done <<< "$configured"
-            fi
-        fi
-    fi
-    [[ "${urls,,}" == *legion* ]]
-}
-
-# jj puts the destination after a literal `--`. Look at Git's push URLs, not
-# its fetch URL or the remotes jj did not select.
-jj_push_may_need_private_names() {
-    local k
-    for ((k = i + 3; k < ${#args[@]}; k++)); do
-        [[ "${args[k]}" == -- ]] || continue
-        [[ -n "${args[k+1]:-}" ]] && push_urls_name_legion "${args[k+1]}"
-        return
-    done
-    return 1
-}
-
-# push_scan reads a `git push`'s arguments as git does, for the checks below. It sets push_help to 1
-# for a request for help, which pushes nothing (git prints its usage or opens the push help): `-h`,
+# push_scan reads a `git push`'s arguments as git does, for the checks below. It sets push_help
+# to 1 for a request for help, which pushes nothing (git prints its usage or opens the push help): `-h`,
 # alone or in a short-option cluster before any `o` (`-uh`, `-hv`, not `-oh`, whose `h` is the value
 # of `-o`), or `--help`. push_dry is 1 for a dry run: `-n` and `--dry-run` set it, `--no-dry-run`
 # clears it, and the last one wins; a short-option cluster (`-un`) sets it when it holds `n` before
@@ -618,38 +551,30 @@ jj_push_may_need_private_names() {
 # is 0 after `--no-verify`, which skips the pre-push hook, and 1 again after a later `--verify` or
 # `--no-no-verify`, git's negation of it, which git before 2.45 (parse_long_opt) also takes from
 # `--no-n` and `--no-no`.
-# push_repo is the value of the last --repo, emptied by --no-repo, and push_repository the first
-# argument that is not an option. git reads options after that argument too, and none after the
-# first `--` or `--end-of-options`. git takes a long option from each prefix it finds unambiguous
-# (`--dr`, `--no-dr`, `--no-veri`, `--veri`, `--no-n`, `--rep`, `--no-rep`). The argument after --repo,
-# --receive-pack, --recurse-submodules, --exec and --push-option, each also from its shortest
-# prefix git takes (`--rep`, `--rece`, `--recu`, `--e`, `--pu`), and after a lone `-o` is a value.
+# git reads options after the repository argument too, and none after the first `--` or
+# `--end-of-options`. git takes a long option from each prefix it finds unambiguous (`--dr`,
+# `--no-dr`, `--no-veri`, `--veri`, `--no-n`). The argument after --repo, --receive-pack, --recurse-submodules, --exec and
+# --push-option, each also from its shortest prefix git takes (`--rep`, `--rece`, `--recu`, `--e`,
+# `--pu`), and after a lone `-o` is a value.
 push_scan() {
     local k a c options=1
-    push_help=0 push_dry=0 push_verify=1 push_repo="" push_repository=""
+    push_help=0 push_dry=0 push_verify=1
     for ((k = i + 1; k < ${#args[@]}; k++)); do
         a="${args[k]}"
         if ((options)); then
             case "$a" in
                 -- | --end-of-options) options=0; continue ;;
                 -h | --help) push_help=1; return 0 ;;
-                --*=*)
-                    if [[ "${a%%=*}" == --rep* && --repo == "${a%%=*}"* ]]; then push_repo="${a#*=}"; fi
-                    continue
-                    ;;
+                --*=*) continue ;;
                 -n) push_dry=1; continue ;;
                 --dr*) if [[ --dry-run == "$a"* ]]; then push_dry=1; fi; continue ;;
                 --no-dr*) if [[ --no-dry-run == "$a"* ]]; then push_dry=0; fi; continue ;;
                 --no-veri*) if [[ --no-verify == "$a"* ]]; then push_verify=0; fi; continue ;;
                 --veri*) if [[ --verify == "$a"* ]]; then push_verify=1; fi; continue ;;
                 --no-n*) if [[ --no-no-verify == "$a"* ]]; then push_verify=1; fi; continue ;;
-                --no-rep*) if [[ --no-repo == "$a"* ]]; then push_repo=""; fi; continue ;;
                 --rep* | --rece* | --recu* | --e* | --pu*)
-                    if [[ --repo == "$a"* ]]; then
-                        push_repo="${args[k+1]:-}"
-                        k=$((k + 1))
-                    elif [[ --receive-pack == "$a"* || --recurse-submodules == "$a"* || --exec == "$a"* ||
-                        --push-option == "$a"* ]]; then
+                    if [[ --repo == "$a"* || --receive-pack == "$a"* || --recurse-submodules == "$a"* ||
+                        --exec == "$a"* || --push-option == "$a"* ]]; then
                         k=$((k + 1))
                     fi
                     continue
@@ -664,60 +589,39 @@ push_scan() {
                     ;;
             esac
         fi
-        [[ -n "$push_repository" ]] || push_repository="$a"
         ((options)) || return 0
     done
 }
 
-# A plain `git push` that runs the pre-push hook and asks for no help, to the repository git picks:
-# push_repository, else push_repo, else the current branch's branch.<name>.pushRemote,
-# remote.pushDefault, the branch's branch.<name>.remote, the one remote when there is only one, then
-# origin (remotes_pushremote_for_branch and remotes_remote_for_branch in git 2.43.0's remote.c). The
-# branch is HEAD's ref past refs/heads/, never `symbolic-ref --short`, which says heads/<name> when a
-# tag of the same name exists.
-git_push_may_need_private_names() {
-    local target branch key remotes
-    push_scan
-    ((push_verify && !push_help)) || return 1
-    target="${push_repository:-$push_repo}"
-    if [[ -z "$target" ]]; then
-        branch="$("$_real" "${args[@]:0:i}" symbolic-ref -q HEAD 2> /dev/null)" || branch=""
-        [[ "$branch" == refs/heads/* ]] && branch="${branch#refs/heads/}" || branch=""
-        for key in ${branch:+"branch.$branch.pushRemote"} remote.pushDefault ${branch:+"branch.$branch.remote"}; do
-            target="$("$_real" "${args[@]:0:i}" config --get "$key" 2> /dev/null)" && [[ -n "$target" ]] && break
-            target=""
-        done
-    fi
-    if [[ -z "$target" ]]; then
-        remotes="$("$_real" "${args[@]:0:i}" remote 2> /dev/null)" || remotes=""
-        target=origin
-        [[ -z "$remotes" || "$remotes" == *$'\n'* ]] || target="$remotes"
-    fi
-    push_urls_name_legion "$target"
-}
-
-# hook.private-names.event may name several events, and an empty value drops the ones before it.
+# hook.public-leak-check.event may name several events, and an empty value drops the ones before it.
 # --null keeps a last empty value, which a command substitution would strip.
-private_names_registered() {
+leak_check_registered() {
     local event registered=0
     while IFS= read -r -d '' event; do
         case "$event" in
             pre-push) registered=1 ;;
             "") registered=0 ;;
         esac
-    done < <("$_real" "${args[@]:0:i}" config --null --get-all hook.private-names.event 2> /dev/null)
+    done < <("$_real" "${args[@]:0:i}" config --null --get-all hook.public-leak-check.event 2> /dev/null)
     ((registered))
 }
 
-# private-names.gitconfig registers the check as hook.private-names.event = pre-push. Git runs such a
-# hook's command from release 2.54.0 on: its Documentation/RelNotes/2.54.0.adoc says "Hook commands
-# are now allowed to be defined (possibly centrally) in the configuration files", and from v2.54.0
-# transport.c runs pre-push through run_hooks_opt, where v2.53.0 ran only the hooks directory's
-# script (find_hook). An older git, such as Ubuntu 24.04's 2.43.0, pushes past the check without a
-# word, so a push that may go to Legion is refused there before git starts it. git_release is the
-# release the real git's `--version` names, empty when that line names none in git's form
-# (2.43.0, 2.47.1.windows.1, 2.54.0.rc0, 2.39.3 (Apple Git-146)); such a git counts as too old, and
-# so does a release candidate of 2.54.0, which comes before the release.
+# The hooks git configuration names for pre-push (hook.<name>.event), one name a line.
+config_push_hooks() {
+    local key event
+    while IFS= read -r -d '' key; do
+        event="${key#*$'\n'}" key="${key%%$'\n'*}"
+        [[ "$event" == pre-push ]] || continue
+        key="${key#hook.}"
+        printf '%s\n' "${key%.event}"
+    done < <("$_real" "${args[@]:0:i}" config --null --get-regexp '^hook\..*\.event$' 2> /dev/null)
+}
+
+# git_runs_config_hooks: whether the real git runs a hook that git configuration defines, which git does
+# from release 2.54.0 on (its Documentation/RelNotes/2.54.0.adoc: "Hook commands are now allowed to be
+# defined (possibly centrally) in the configuration files"). git_release is the release `--version`
+# names, empty when that line names none in git's form; such a git, and a 2.54.0 release candidate,
+# count as older.
 git_runs_config_hooks() {
     local re='^git version (([0-9]+)\.([0-9]+)(\.[0-9]+)*([-.][^[:space:]]*)?)([[:space:]]|$)' line
     local major minor candidate=0
@@ -730,33 +634,36 @@ git_runs_config_hooks() {
     fi
     ((major > 2 || (major == 2 && (minor > 54 || (minor == 54 && !candidate)))))
 }
-# Where the git package is older than 2.56 or missing and `sudo -n true` fails, installers/git.sh links
-# a user build of git instead of asking for a password.
-refuse_unscanned_push() {
-    local why="the git at $_real does not say its release, so it may be older than 2.54.0"
-    [[ -z "$git_release" ]] || why="git $git_release at $_real is older than 2.54.0"
-    printf 'git shim: refusing this push, which may go to Legion: %s, the first release that runs the private-names check. Nothing was sent. To fix it, run: bash %q\n' \
-        "$why" "$(cd -- "$_shim_dir/.." && pwd)/installers/git.sh" >&2
-    exit 1
-}
 
-# jj's transport skips pre-push hooks. Enable the private-names config hook without
-# opting back into hooks installed in the repository's hook directory. Every other push, one jj
-# starts that is not its own (`jj util exec -- git push`) included, asks the real git's release
-# first, one call, and reads its arguments and remotes only when that git is too old. Both run
-# before the agent-session notice below, so a refusal is the one line this shim prints.
+# jj pushes with --no-verify, so its transport skips pre-push hooks. Where public-leak-check.gitconfig
+# registers the public leak check's hook, every push jj runs gets that hook back and no other: --no-verify
+# goes, core.hooksPath=/dev/null keeps the hooks of the repository's hook directory off, and every other
+# pre-push hook of git configuration is turned off (hook.<name>.enabled=false), as jj asked. A push jj
+# starts that is not its own (`jj util exec -- git push`) is a plain git push.
+# A git older than 2.54.0 runs no hook from git configuration, so a push that would run its hooks says
+# that it goes out unchecked, and records it. In a Legion image (/opt/legion/githooks), Legion's git
+# wrapper runs Legion's own leak check on every push, so nothing is said there.
 is_jj_push=0
 if [[ "${args[i]:-}" == push ]]; then
     if from_jj; then is_jj_push=1; fi
-    if ((is_jj_push)) && [[ "${args[i+1]:-}" == --porcelain && "${args[i+2]:-}" == --no-verify ]]; then
-        if jj_push_may_need_private_names && private_names_registered; then
-            git_runs_config_hooks || refuse_unscanned_push
-            args=("${args[@]:0:i}" -c core.hooksPath=/dev/null "${args[@]:i:2}" "${args[@]:i+3}")
-            i=$((i + 2))
-            set -- "${args[@]}"
+    if ((is_jj_push)) && [[ "${args[i+1]:-}" == --porcelain && "${args[i+2]:-}" == --no-verify ]] && leak_check_registered; then
+        off=()
+        while IFS= read -r name; do
+            [[ -z "$name" || "$name" == public-leak-check ]] || off+=(-c "hook.$name.enabled=false")
+        done < <(config_push_hooks)
+        args=("${args[@]:0:i}" -c core.hooksPath=/dev/null "${off[@]}" "${args[@]:i:2}" "${args[@]:i+3}")
+        i=$((i + 2 + ${#off[@]}))
+        set -- "${args[@]}"
+    fi
+    if [[ ! -x /opt/legion/githooks/pre-push ]] && ! git_runs_config_hooks && leak_check_registered; then
+        push_scan
+        if ((push_verify && !push_help)); then
+            (
+                # shellcheck source=SCRIPTDIR/../scripts/leak-check-gate.sh
+                source "$_shim_dir/../scripts/leak-check-gate.sh" &&
+                    leak_check_unchecked pre-push "" "git ${git_release:-of no known release} at $_real runs no hook from git configuration (2.54.0 and later do)"
+            ) || true
         fi
-    elif ! git_runs_config_hooks && git_push_may_need_private_names && private_names_registered; then
-        refuse_unscanned_push
     fi
 fi
 

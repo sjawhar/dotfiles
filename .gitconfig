@@ -33,7 +33,7 @@
 # ~/.gitconfig, the symlink, rather than this file.
 [include]
 	path = ~/.dotfiles/identities.gitconfig
-	path = ~/.dotfiles/private-names.gitconfig
+	path = ~/.dotfiles/public-leak-check.gitconfig
 
 [filter "lfs"]
 	smudge = git-lfs smudge -- %f

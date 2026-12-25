@@ -2,46 +2,43 @@
 # public-text-gate <gh argv…>: refuse a gh call that carries a credential, or that would publish
 # the customer's name or private code.
 #
-# shims/gh calls this in an agent session, before it hands the call on. The decision is not here:
-# this finds the shared leak check and gives it the whole command line in its `gh-guard` mode.
-# That mode refuses a credential in every gh call, reads and private repositories included, and
-# the customer's name or private code in a call that posts or changes text unless every target is
-# private or internal. One implementation of the patterns serves the pre-push hook of every public
-# fork and this gate.
+# shims/gh calls this for every gh call but git's credential requests, an agent's and a person's,
+# before it hands the call on. The decision is not here: this finds the shared leak check and gives
+# it the whole command line in its `gh-guard` mode. That mode refuses a credential in every gh call,
+# reads and private repositories included, and the customer's name or private code in a call that
+# posts or changes text unless every target is private or internal. One implementation of the
+# patterns serves the pre-push hook (scripts/leak-check-pre-push) and this gate.
 #
-# Finding the check, in order: $PUBLIC_LEAK_CHECK, then public-leak-check.sh on PATH, then the
-# path written in ~/.config/public-leak-check/path. That file is per machine and is never
-# committed, because no committed file here may hold an absolute path.
-#
-# With no check on the machine, every call runs: the gate is a no-op there, so these dotfiles work
-# on a machine that has no check installed.
-#
-# Exit 0 lets the gh call run. Any other exit refuses it.
+# Exit 0 lets the gh call run, and 3 refuses it. Exit 4 is the check asking for the call's stdin
+# (shims/gh buffers it and runs the gate again). With no check installed, a check that cannot run,
+# an exit of any other status, or no answer within the deadline, the gate prints one warning line,
+# records the miss and exits 0 (scripts/leak-check-gate.sh): a check that cannot finish never blocks
+# a gh call.
 set -uo pipefail
 
 [[ $# -gt 0 ]] || exit 0
 
-_check="${PUBLIC_LEAK_CHECK:-}"
-[[ -n "$_check" ]] || _check="$(command -v public-leak-check.sh 2>/dev/null || true)"
-if [[ -z "$_check" ]]; then
-    _pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
-    [[ -s "$_pointer" ]] && _check="$(< "$_pointer")"
+# Through a link to it (an image links this file into a bin directory), the library is beside the file itself.
+self="$(readlink -f -- "${BASH_SOURCE[0]}")"
+# no_library MODE WHAT: the warning line and the record when scripts/leak-check-gate.sh cannot be read.
+no_library() {
+    local why="cannot read ${self%/*}/leak-check-gate.sh" dir="${XDG_STATE_HOME:-$HOME/.local/state}/public-leak-check"
+    printf 'LEAK CHECK DID NOT FINISH: %s. %s went out unchecked.\n' "$why" "$2" >&2
+    why="${why//\\/\\\\}" why="${why//\"/\\\"}"
+    { mkdir -p -- "$dir" && printf '{"time":"%s","mode":"%s","destination":"","why":"%s"}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$why" >> "$dir/misses.jsonl"; } 2> /dev/null
+    exit 0
+}
+# shellcheck source=SCRIPTDIR/leak-check-gate.sh
+source "${self%/*}/leak-check-gate.sh" 2> /dev/null || no_library gh-guard "This gh call"
+if ! leak_check_find; then
+    leak_check_unchecked gh-guard "" "$leak_check_why"
+    exit 0
 fi
-if [[ -x "$_check" ]]; then
-    # A call of exactly two arguments whose first is a mode word is how a pre-push hook calls the
-    # check, and leak-check-v33 and later refuse it (leak-check/README.md, "Modes"), so a gh call
-    # of one word goes as `gh-guard -- WORD`. On leak-check-v32 and before, `gh-guard -- WORD`
-    # passes only the words that tag reads as reads (`status`, `version` and the like), and refuses
-    # a command group or an extension named alone (`pr`, `repo`, `stack`: exit 3, "its options come
-    # before the command"), so on a machine whose check is older than v33 such a call, which only
-    # prints gh's help, is refused until the machine installs v33. A call of more words is never a
-    # hook's shape and keeps `gh-guard ARGS`, which v32 and v33 read the same, except a call whose
-    # first word is `--`, which v33 reads past and v32 refuses (gh itself refuses it). Do not make
-    # it `--` always: v32 reads `gh-guard -- pr comment …` as options before the command and
-    # refuses it, so a machine still on v32 would refuse every gh write until its check moved.
-    (( $# == 1 )) && exec "$_check" gh-guard -- "$@"
-    exec "$_check" gh-guard "$@"
-fi
-
-# No check on this machine: let the call run.
-exit 0
+# A call of exactly two arguments whose first is a mode word is how a pre-push hook calls the
+# check, and leak-check-v33 and later refuse it (leak-check/README.md, "Modes"), so a gh call of
+# one word goes as `gh-guard -- WORD`. A call of more words keeps `gh-guard ARGS`: v32 reads
+# `gh-guard -- pr comment …` as options before the command and refuses it, so do not make it `--`
+# always.
+(($# == 1)) && set -- -- "$@"
+leak_check_run gh-guard "" gh-guard "$@"

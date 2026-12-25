@@ -27,21 +27,13 @@ RUN usermod -l ubuntu legion && groupmod -n ubuntu legion \
     && echo agentbox > /etc/agentbox-identity \
     && install -D -m 0644 /home/legion/.bashrc /opt/agentbox/bashrc
 
-# Use the image's mise pin so the Git hook can scan without installing a tool during a push.
+# Until POD_IMAGE moves to a pod image whose own dotfiles copy (/opt/sami/dotfiles, which the image's
+# gh, session-gh, hands every call to) no longer has scripts/gh-private-names, that copy scans a gh
+# write to Legion with Gitleaks and refuses it when it cannot. So the image keeps the mise pin of
+# Gitleaks installed, and boxes keep reading the host's mounted rules (the ENV at the end).
 USER ubuntu
 RUN mise install gitleaks && /opt/mise/shims/gitleaks version
 USER root
-
-# Older bases use Git that does not run config-based hooks. Preserve their
-# pre-push wrapper, including the inherited checks and any Git LFS upload.
-RUN --mount=type=bind,from=dotfiles-scripts,source=private-names-pre-push,target=/tmp/private-names-pre-push \
-    --mount=type=bind,source=pre-push-with-private-names,target=/tmp/pre-push-with-private-names \
-    set -eu; hooks=/opt/legion/githooks; \
-    if [ ! -e "$hooks/private-names" ]; then \
-        mv "$hooks/pre-push" "$hooks/pre-push.base"; \
-        install -m 0755 /tmp/private-names-pre-push "$hooks/private-names"; \
-        install -m 0755 /tmp/pre-push-with-private-names "$hooks/pre-push"; \
-    fi
 
 # The second wrapper a box's omp runs: the pod image's omp-real execs
 # /opt/sami/dotfiles/scripts/agent-secrets-session, which the pod image baked from its own dotfiles
@@ -78,5 +70,6 @@ COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/box-ssh-config
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 
-# Boxes read the host's mounted rules, not a rules file inherited from the pod image.
+# Boxes read the host's mounted rules (agentbox/mounts), not a rules file inherited from the pod
+# image, until POD_IMAGE moves past gh-private-names (above).
 ENV PRIVATE_NAMES_GITLEAKS_CONFIG=

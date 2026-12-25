@@ -31,8 +31,6 @@ IMAGE_INPUTS = (
     "agentbox/entrypoint.sh",
     "agentbox/box-ssh-config",
     "agentbox/agentbox_sandbox_skips.py",
-    "agentbox/pre-push-with-private-names",
-    "scripts/private-names-pre-push",
     "scripts/agent-secrets-session",
 )
 

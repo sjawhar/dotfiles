@@ -208,11 +208,10 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
   The launcher preserves home symlinks that point into `~/.dotfiles` instead of binding their
   target files. The session image can replace `~/.gitconfig` with its own configuration on startup.
   Own-host GitHub and Azure configuration is visible. App/machine defaults and existing login approvals stay unchanged.
-  The host's `~/.config/gitleaks` is mounted read-only if it exists when a box starts.
-  Install the Legion push rules there before launching the box.
-  The box image runs the private-names check through Legion's Git wrapper even on Git older than
-  2.54. If the base image does not carry the scanner, the box image adds it ahead of the inherited
-  pre-push checks.
+  The host's `~/.config/gitleaks` is mounted read-only if it exists when a box starts: until the box
+  image moves past it, the pod image's own dotfiles copy reads those rules on a gh write to Legion
+  (`agentbox/Dockerfile`).
+  A box's push runs Legion's leak guard through Legion's Git wrapper; the dotfiles add no pre-push hook there.
 - **Container writable layer.** Files not covered by a bind or a runtime mount, such as `/mnt/nvme/<host-user>/session-tmp`
   when it has not been named with `--dir`, land in the container's writable layer. On the dev box this uses the
   host's `/mnt/nvme`, outside the box disk limit. The inner Docker store is a separate disposable volume.
