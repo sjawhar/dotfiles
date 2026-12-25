@@ -460,7 +460,25 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It does not change packages/mnemopi,
 # so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
 # Roll back the lease-check and restore-cycle changes to 18.18.6-sami.20261224-212242.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261225-051717"
+# v18.18.6-sami.20261225-092239 (commit b4eda5df, sami-build run 51761992392 attempt 2 on
+# release-candidate, published by run 51766070143) adds on 20261225-051717, for dispatch://INFRA-3570:
+# - INFRA-3570/switch-reads-needed-history-sami (aa6cfd32): a switch to a session whose newest
+#   compaction the new model cannot replay reads the history that context needs instead of failing
+#   and rolling back.
+# - INFRA-3570/moveto-foreign-append-sami (257e38d5): a /move keeps records another process appended
+#   to the journal: a rolled-back move no longer erases them, and a restored state keeps the user's leaf.
+# - INFRA-3570/stable-from-cut-sami (05711b2a): getBranchFromCut() returns one stable array while the
+#   branch and its cut hold, so the prompt caches hit on a session resumed from its newest compaction.
+# - Tests only: INFRA-3570/disposed-refusal-test-sami (561a295c) and
+#   INFRA-3570/sqlite-lease-writes-take-turns (a434b4be).
+# Linux x64 SHA-256: 6a32e255777ba637d13d6f184088fb716b2bad7ae70186a78ad1cd42770bea33 (equal to
+# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0, and a
+# truncated copy was refused. Installed bin/omp SHA-256
+# b2fec4efbe06a6f94a5ce7bf7b8345d6d6257361f06f7ad285064a35f2f67244 equals the archive's;
+# `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It does not change packages/mnemopi,
+# so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
+# Roll back the switch, /move and getBranchFromCut changes to 18.18.6-sami.20261225-051717.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261225-092239"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
