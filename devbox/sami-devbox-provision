@@ -36,6 +36,9 @@
 #              /credentials/machine page; the step waits for the approval.
 #   install    install.sh again, now to the end; devbox/install.sh; then the standalone installers
 #              sami-rocqperf runs (EXTRA_INSTALLERS below).
+#   leakcheck  the public leak check every push and gh call on the machine runs
+#              (public-leak-check.gitconfig, scripts/public-text-gate): devbox/leak-check-install
+#              installs the agent-infra tag devbox/leak-check-tag.env pins and writes its pointer.
 #   image      the agent-box image, built on the machine (`agentbox rebuild`).
 #   responder  the outside responder exists: the CronJob box-monitor in the dispatch cluster.
 #   speed      Tailscale SSH throughput from sami-rocqperf to sami-devbox, the path step 3's bulk
@@ -113,7 +116,7 @@ EXTRA_INSTALLERS=(
 # agentAzureClientId). Not a secret: shims/az reads it from ~/.config/agent-azure/client-id.
 AGENT_AZURE_CLIENT_ID=6133297b-4afa-4f36-ab55-67413835961e
 
-STEPS=(vm host dotfiles secrets tools broker install image responder speed check)
+STEPS=(vm host dotfiles secrets tools broker install leakcheck image responder speed check)
 
 stamp() { date -u +%FT%TZ; }
 say() { echo "$(stamp) == $*"; }
@@ -277,6 +280,10 @@ step_install() {
         done
         [ -d .jj ] || jj git init --colocate
         [ -z \"\$failed\" ] || { echo \"installers that failed:\$failed\"; exit 1; }"
+}
+
+step_leakcheck() {
+    remote '"$HOME/.dotfiles/devbox/leak-check-install"'
 }
 
 step_image() {

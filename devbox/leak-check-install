@@ -1,0 +1,100 @@
+#!/bin/bash
+# leak-check-install [--check]: install on this machine the public leak check that
+# devbox/leak-check-tag.env pins, as the tag's own leak-check/INSTALL.md says. From a detached
+# worktree of the signed tag in the agent-infra clone ($AGENT_INFRA, else ~/src/agent-infra), the
+# tag's leak-check/install.sh checks the tag's files against the checksum lines of its message,
+# installs the shared copy in /mnt/durable/<user>/leak-check, then the home copy in
+# ~/.local/share/public-leak-check, and checks that copy. Then the pointer
+# ~/.config/public-leak-check/path names the home copy's launcher, which scripts/leak-check-pre-push
+# and scripts/public-text-gate run. Run it from a host shell, not from an agent box.
+#
+# The install record, the shared copy's .editor-slot/holder, is also the install lock: an install
+# starts only when its last line ends with "slot FREE", and appends a TAKEN line, then INSTALLED and
+# RELEASED lines once every check has passed. A failed install leaves the slot held and says so.
+#
+# A machine that already holds the pinned tag is left as it is, its pointer written if it names
+# another file. With --check it changes nothing, and exits 1 unless the home copy holds the pinned
+# tag's files and the pointer names its launcher (devbox/sami-devbox-check runs that).
+set -euo pipefail
+
+# shellcheck source=SCRIPTDIR/leak-check-tag.env
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/leak-check-tag.env"
+AGENT_INFRA="${AGENT_INFRA:-$HOME/src/agent-infra}"
+PARENT="/mnt/durable/$(id -un)"
+SHARED="$PARENT/leak-check"
+RECORD="$SHARED/.editor-slot/holder"
+HOME_COPY="$HOME/.local/share/public-leak-check"
+LAUNCHER="$HOME_COPY/public-leak-check.sh"
+POINTER="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
+WHO="devbox/leak-check-install ($(id -un)@$(hostname -s))"
+
+stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+die() {
+    echo "leak-check-install: $*" >&2
+    exit 1
+}
+
+# home_holds_tag: each file of the pinned tag's checksum lines that the home copy has matches its line,
+# the launcher and the module among them, and the launcher passes its own bytecode check.
+home_holds_tag() {
+    local sum name lines="" have=0
+    while read -r sum name; do
+        [[ -e "$HOME_COPY/$name" ]] || continue
+        lines+="$sum  $name"$'\n'
+        [[ "$name" != public-leak-check.sh && "$name" != public_leak_check.py ]] || have=$((have + 1))
+    done <<< "$LEAK_CHECK_SHA256"
+    ((have == 2)) || return 1
+    (cd "$HOME_COPY" && sha256sum --check --quiet --status - <<< "$lines") || return 1
+    ! grep -q -- --check-bytecode "$LAUNCHER" || bash "$LAUNCHER" --check-bytecode > /dev/null 2>&1
+}
+
+pointer_is_set() { [[ -s "$POINTER" && "$(< "$POINTER")" == "$LAUNCHER" ]]; }
+
+set_pointer() {
+    mkdir -p "${POINTER%/*}" && printf '%s\n' "$LAUNCHER" > "$POINTER.new" && mv -f "$POINTER.new" "$POINTER"
+}
+
+if [[ "${1:-}" == --check ]]; then
+    home_holds_tag || die "$HOME_COPY does not hold $LEAK_CHECK_TAG ($LEAK_CHECK_COMMIT); devbox/leak-check-install installs it"
+    pointer_is_set || die "$POINTER does not name $LAUNCHER; devbox/leak-check-install writes it"
+    echo "$LEAK_CHECK_TAG ($LEAK_CHECK_COMMIT) in $HOME_COPY, and $POINTER names its launcher"
+    exit 0
+fi
+[[ $# -eq 0 ]] || die "usage: leak-check-install [--check]"
+
+if home_holds_tag; then
+    pointer_is_set || set_pointer || die "cannot write $POINTER"
+    echo "$LEAK_CHECK_TAG is installed in $HOME_COPY, and $POINTER names its launcher"
+    exit 0
+fi
+
+git -C "$AGENT_INFRA" rev-parse --git-dir > /dev/null 2>&1 || die "no agent-infra clone at $AGENT_INFRA (set AGENT_INFRA)"
+git -C "$AGENT_INFRA" fetch -q origin tag "$LEAK_CHECK_TAG" tag "$LEAK_CHECK_PREV" ||
+    die "cannot fetch $LEAK_CHECK_TAG and $LEAK_CHECK_PREV into $AGENT_INFRA"
+git -C "$AGENT_INFRA" verify-tag "$LEAK_CHECK_TAG" > /dev/null 2>&1 ||
+    die "$LEAK_CHECK_TAG has no signature that git verify-tag accepts"
+commit="$(git -C "$AGENT_INFRA" rev-parse "$LEAK_CHECK_TAG^{commit}")"
+[[ "$commit" == "$LEAK_CHECK_COMMIT" ]] ||
+    die "$LEAK_CHECK_TAG is commit $commit, not $LEAK_CHECK_COMMIT (devbox/leak-check-tag.env)"
+last="$(tail -n 1 "$RECORD")" || die "cannot read the install record $RECORD"
+[[ "$last" == *"slot FREE" ]] || die "the install slot is held; $RECORD ends: ${last:0:300}"
+
+work="$(mktemp -d "$PARENT/leak-check-installer-XXXXXX")"
+printf '%s\n' "$LEAK_CHECK_SHA256" > "$work/sent.sha256"
+git -C "$AGENT_INFRA" worktree add -q --detach "$work/tree" "$LEAK_CHECK_TAG"
+echo "TAKEN $(stamp) by $WHO to install $LEAK_CHECK_TAG ($LEAK_CHECK_COMMIT)" >> "$RECORD"
+held() { die "$*; the slot stays held (the TAKEN line in $RECORD): find why, then append a RELEASED line"; }
+cd "$work/tree"
+src="$(bash leak-check/install.sh prepare "$LEAK_CHECK_TAG" "$LEAK_CHECK_PREV" "$work/sent.sha256" "$PARENT")" ||
+    held "install.sh prepare failed"
+bash leak-check/install.sh shared "$src" "$LEAK_CHECK_TAG" "$LEAK_CHECK_PREV" "$SHARED" || held "install.sh shared failed"
+bash leak-check/install.sh home "$src/home" "$LEAK_CHECK_TAG" "$LEAK_CHECK_PREV" || held "install.sh home failed"
+bash leak-check/install.sh check-home "$src/home" "$LEAK_CHECK_TAG" || held "install.sh check-home failed"
+set_pointer || held "cannot write $POINTER"
+home_holds_tag || held "$HOME_COPY does not match $LEAK_CHECK_TAG's checksum lines after the install"
+echo "INSTALLED $(stamp) by $WHO: $LEAK_CHECK_TAG in $SHARED and $HOME_COPY (install.sh shared, home and check-home passed); $POINTER names $LAUNCHER" >> "$RECORD"
+echo "RELEASED $(stamp) by $WHO: $LEAK_CHECK_TAG, signed tag verified and its files matched its message; rollback: pin $LEAK_CHECK_PREV in devbox/leak-check-tag.env, $LEAK_CHECK_TAG as its LEAK_CHECK_PREV, and run devbox/leak-check-install; slot FREE" >> "$RECORD"
+cd /
+git -C "$AGENT_INFRA" worktree remove --force "$work/tree"
+rm -f -- "$work/sent.sha256" && rmdir -- "$work"
+echo "installed $LEAK_CHECK_TAG ($LEAK_CHECK_COMMIT); install.sh's export is in $src"
