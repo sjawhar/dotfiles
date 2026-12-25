@@ -12,14 +12,18 @@ set -euo pipefail
 #   sudo kernelstub --verbose --preserve-live-mode
 # where <release> is the output of laptop/build-kernel --release.
 #
-# Once Pop ships 7.3.5 or later: remove the local kernel as above, then delete
-# laptop/build-kernel, this file and its line in laptop/install.sh.
+# Once the laptop runs Pop's 7.3.5 or later: remove the local kernel as above, then
+# delete laptop/build-kernel, this file and its line in laptop/install.sh. Not
+# before: removing the running kernel's package removes its modules, so a device
+# that needs a module not yet loaded gets no driver until the next boot.
 
 local_kernel=$("${LAPTOP_DIR}/build-kernel" --release)
 pop_kernel=$(dpkg-query -W -f='${Version}' linux-system76 2>/dev/null || true)
 
 if [[ -n $pop_kernel ]] && dpkg --compare-versions "$pop_kernel" ge 7.3.5; then
-    if dpkg -s "linux-image-$local_kernel" &>/dev/null; then
+    if [[ $(uname -r) == "$local_kernel" ]]; then
+        echo "NOTE: Pop's kernel $pop_kernel has AMD's DDC fix and starts at the next boot; then remove the local kernel $local_kernel (see laptop/local-kernel.sh)."
+    elif dpkg -s "linux-image-$local_kernel" &>/dev/null; then
         echo "NOTE: Pop's kernel $pop_kernel has AMD's DDC fix; remove the local kernel $local_kernel (see laptop/local-kernel.sh)."
     fi
 elif ! dpkg -s "linux-image-$local_kernel" &>/dev/null; then
