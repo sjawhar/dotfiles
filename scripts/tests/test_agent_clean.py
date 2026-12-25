@@ -8040,11 +8040,63 @@ class InProcess(unittest.TestCase):
         for f in [*siblings, tool / "sub" / "g"]:
             _ = f.write_bytes(b"x" * 8192)
         _ = self.used(tool, 26)
+        aged = self.entry(cache, "ab01-a", 26)  # so a removing pass runs, and comes to the entry too
         log = self.root / "log.jsonl"
         code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch", AGENT_CLEAN_LOG=str(log)),
                                    self.mounts("/1206-d/sub"))
         self.assertEqual(code, 1, said)
+        self.assertFalse(aged.exists(), said)
         self.assertEqual([f for f in siblings if not f.exists()], [], said)
+        step = json.loads(log.read_text(encoding="utf-8"))["steps"][0]
+        self.assertEqual(step["kept"].get("mount"), 1, step)
+
+    def test_gocache_trim_keeps_a_cached_executable_whole_when_a_file_in_it_is_bound(self) -> None:
+        # The review of 78b05c5a: the walk before a removal looked at directories only, so a file
+        # bound from another mount went unseen: the removal unlinked its siblings, then failed on it.
+        # Every entry of the tree, files too, is now opened as an O_PATH handle and checked first.
+        cache = self.shared_gocache()
+        tool = cache / "12" / "1206-d"
+        tool.mkdir()
+        siblings = [tool / f"f{i:02d}" for i in range(20)]
+        for f in [*siblings, tool / "bound"]:
+            _ = f.write_bytes(b"x" * 8192)
+        _ = self.used(tool, 26)
+        aged = self.entry(cache, "ab01-a", 26)  # so a removing pass runs, and comes to the entry too
+        log = self.root / "log.jsonl"
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch", AGENT_CLEAN_LOG=str(log)),
+                                   self.mounts("/1206-d/bound"))
+        self.assertEqual(code, 1, said)
+        self.assertFalse(aged.exists(), said)
+        self.assertEqual([f for f in siblings if not f.exists()], [], said)
+        step = json.loads(log.read_text(encoding="utf-8"))["steps"][0]
+        self.assertEqual(step["kept"].get("mount"), 1, step)
+
+    def test_gocache_trim_says_a_cached_executable_was_partly_removed_when_a_mount_appears_mid_walk(self) -> None:
+        # A directory that becomes another mount after the walk before the removal (a bind moved in
+        # by a rename) stops the removal part way. That is accepted: Go makes the entry again, and
+        # nothing outside the cache is touched. It is said as it is, and counted as a mount.
+        cache = self.shared_gocache()
+        tool = cache / "12" / "1206-d"
+        (tool / "sub").mkdir(parents=True)
+        for f in [*(tool / f"f{i:02d}" for i in range(5)), tool / "sub" / "g"]:
+            _ = f.write_bytes(b"x" * 8192)
+        _ = self.used(tool, 26)
+        reads = self.root / "sub-reads"
+
+        def mount_id(fd: int) -> int:
+            if os.readlink(f"/proc/self/fd/{fd}").endswith("/1206-d/sub"):
+                with open(reads, "a", encoding="utf-8") as f:
+                    _ = f.write("read\n")
+                if len(reads.read_text(encoding="utf-8").splitlines()) >= 3:  # the first pass, the walk, then this
+                    return 99
+            return 7
+
+        log = self.root / "log.jsonl"
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch", AGENT_CLEAN_LOG=str(log)),
+                                   mock.patch.object(self.m, "fd_mount_id", side_effect=mount_id, create=True))
+        self.assertEqual(code, 1, said)
+        self.assertIn(f"keep {tool}: partly removed: a directory in it became another mount during the run", said)
+        self.assertNotIn("kept whole", said)
         step = json.loads(log.read_text(encoding="utf-8"))["steps"][0]
         self.assertEqual(step["kept"].get("mount"), 1, step)
 

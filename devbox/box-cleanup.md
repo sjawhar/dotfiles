@@ -353,8 +353,11 @@ mount crossed at the open, and checked by its handle to be on the cache's own mo
 `/proc/self/fdinfo`): a bind mount of the same filesystem is caught with no path to compare, and a
 directory on another mount is kept, counted (`mount`) and fails the step. `gocache` itself is opened from its
 root's handle the same way and must be on the root's mount, so a cache bound there from elsewhere
-is refused, and said. A cached executable's directories are all walked, removing nothing, before
-any of it goes, so a mount anywhere in one keeps it whole. A first pass reads every
+is refused, and said. Every entry of a cached executable, files too, is opened and checked, removing
+nothing, before any of it goes, so a mount anywhere in one, a bound file too, keeps it whole. A
+directory that becomes another mount after that walk (a bind moved in by a rename) stops the
+removal part way: the entry is kept, said as "partly removed", and counted as a mount; Go makes it
+again, and nothing outside the cache is touched. A first pass reads every
 entry. Then passes remove entries, oldest first: each entry unused for 25 hours, picked as Go's
 `trimSubdir` (`cmd/go/internal/cache`) picks one (its mtime before the cutoff, so one at the cutoff
 stays), a day past the limit at a time; then, judged from what those passes left, while the
