@@ -113,23 +113,22 @@ guarded "$url" || exit 0
 
 # The switch in scripts/leak-check.sh (dispatch://INFRA-3905), read after the URL, so only a push
 # this hook would have scanned says anything. A copy of this file outside the checkout, the hook an
-# image bakes into /opt/legion/githooks/private-names, may have no helper beside it: there the
-# environment that scripts/agent-session and session_env() in scripts/agentbox export decides, and a
-# copy that has neither keeps the check.
+# image bakes into /opt/legion/githooks/private-names, may have no helper beside it: such a copy
+# keeps the check and says nothing, which is the safe side, since it can neither claim a check is
+# off nor skip one.
 leak_check_helper=${BASH_SOURCE[0]%/*}/leak-check.sh
 if [[ -r $leak_check_helper ]]; then
   # shellcheck source=SCRIPTDIR/leak-check.sh
   . "$leak_check_helper"
 else
-  dotfiles_leak_check_off() { [[ ${DOTFILES_LEAK_CHECK:-} == off ]]; }
-  dotfiles_leak_check_note() {
-    [[ -z ${DOTFILES_LEAK_CHECK_NOTED:-} ]] || return 0
-    export DOTFILES_LEAK_CHECK_NOTED=1
-    printf 'leak check off (INFRA-3905)\n' >&2
-  }
+  dotfiles_leak_check_off() { false; }
+  dotfiles_leak_check_say() { :; }
 fi
 if dotfiles_leak_check_off; then
-  dotfiles_leak_check_note
+  # What the person is told is the switch file's to decide. `own` is this hook's word for it:
+  # nothing it hands the push to looks the machine's own checker up, so off is the whole truth
+  # here. On, this hook runs the scan below and no line is due, so it asks only here.
+  dotfiles_leak_check_say own
   exit 0
 fi
 # Ignore replacements from the source clone. The scan view uses only the ones this hook creates.

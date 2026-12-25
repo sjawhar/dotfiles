@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 from typing import override
@@ -28,8 +29,18 @@ NOTE = "leak check off (INFRA-3905)"
 # that state after step 1 of the rollback alone, since agentbox/Dockerfile clears the image's
 # checker input until the image is rebuilt.
 ABSENT = "leak check on, but none is installed here (INFRA-3905)"
+# The correction: the switch is off, and the program that said so is handing the command to one
+# that finds a checker this machine holds, which is not ours to call off.
+STILL = "leak check on here: this machine's own checker still runs (INFRA-3905)"
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
 SETTINGS: tuple[dict[str, str], dict[str, str]] = ({}, {"DOTFILES_LEAK_CHECK": "off"})
+# `dotfiles_leak_check_say MODE`, run by /bin/sh as the hook wrapper an image bakes runs it. The
+# standard output is the three markers as a CHILD process sees them, so a marker this sets and
+# does not export fails the case.
+SAY = """. "$1"
+dotfiles_leak_check_say "$2"
+sh -c 'printf "%s %s %s" "${DOTFILES_LEAK_CHECK_NOTED:-no}" "${DOTFILES_LEAK_CHECK_STILL_NOTED:-no}" "${DOTFILES_LEAK_CHECK_ABSENT_NOTED:-no}"'
+"""
 
 
 def committed_default() -> str:
@@ -47,6 +58,29 @@ def notes(said: str) -> list[str]:
 
 def absent_notes(said: str) -> list[str]:
     return [line for line in said.splitlines() if line == ABSENT]
+
+
+def mirror_without_the_switch(destination: Path) -> Path:
+    """A checkout holding every file of this one by name, except scripts/leak-check.sh. That is
+    the state the deleted copies of the notice existed for: a program run from a tree older than
+    the switch, or from outside any checkout. shims/git and shims/gh are copies, since each
+    resolves a symbolic link of its own path back to the checkout it was copied from."""
+    destination.mkdir(parents=True)
+    for entry in ROOT.iterdir():
+        if entry.name not in ("scripts", "shims"):
+            (destination / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+            continue
+        (destination / entry.name).mkdir()
+        for member in (ROOT / entry.name).iterdir():
+            if member.name == "leak-check.sh":
+                continue
+            target = destination / entry.name / member.name
+            if entry.name == "shims" and member.name in ("git", "gh"):
+                _ = shutil.copyfile(member, target)
+                target.chmod(0o755)
+            else:
+                target.symlink_to(member, target_is_directory=member.is_dir())
+    return destination
 
 
 class LeakCheckSwitch(BoundedTestCase):
@@ -119,6 +153,41 @@ class LeakCheckSwitch(BoundedTestCase):
                     self.assertNotEqual(gate.returncode, 0, gate.stderr)
                     self.assertEqual(notes(gate.stderr), [], gate.stderr)
                     self.assertIn("gh-guard pr comment", checked.read_text(encoding="utf-8"))
+
+    def test_the_same_two_programs_with_no_checker_on_this_machine(self) -> None:
+        # The other two of each program's four combinations: the case above names a checker for
+        # the gate. With none on this machine the gate says so rather than pass a call nothing
+        # read, and the Python helper, which runs a scan of its own kind and never looks that
+        # checker up, says and does exactly what it did above.
+        calls = self.root / "calls"
+        gh = write_executable(self.root / "bin" / "gh",
+                              '#!/bin/bash\nprintf "%s\\0" "$@" >> "$CALLS"\nexit 0\n')
+        self.private_home()
+        environment = {"PATH": os.defpath, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg),
+                       "TMPDIR": str(self.tmpdir), "CALLS": str(calls), "PUBLIC_LEAK_CHECK": "",
+                       "GH_REPO": "cybermonklabs/legion"}
+        self.assertIsNone(shutil.which("public-leak-check.sh", path=os.defpath),
+                          "this machine holds a checker where the fixture wants none")
+        for value, said in (("off", [NOTE]), ("on", [ABSENT])):
+            with self.subTest(committed=value):
+                calls.unlink(missing_ok=True)
+                tree = self.tree_with(value)
+                write = ["pr", "comment", "17", "--body", FAKE_TOKEN]
+                gate = self.ran([str(tree / "public-text-gate"), *write], environment)
+                self.assertEqual(gate.returncode, 0, gate.stderr)
+                self.assertEqual(gate.stderr.splitlines(), said, gate.stderr)
+                python = self.ran([str(tree / "gh-private-names"), "1", str(gh), *write], environment)
+                if value == "off":
+                    self.assertEqual(python.returncode, 0, python.stderr)
+                    self.assertEqual(notes(python.stderr), [NOTE], python.stderr)
+                    self.assertEqual(calls.read_bytes().split(b"\0")[:-1],
+                                     [word.encode() for word in write])
+                else:
+                    # Its own scan runs, so the absent line is not its to say.
+                    self.assertNotEqual(python.returncode, 0, python.stderr)
+                    self.assertEqual(absent_notes(python.stderr), [], python.stderr)
+                    self.assertIn("Nothing was sent.", python.stderr)
+                    self.assertFalse(calls.exists(), "gh ran although the check refused the call")
 
 
 class PushOff(BoundedTestCase):
@@ -199,6 +268,36 @@ class PushOff(BoundedTestCase):
         self.assertEqual(absent.returncode, 2, (absent.stdout, absent.stderr))
 
 
+class PushOffWithTheMachinesOwnChecker(PushOff):
+    """The hook's other two combinations: the same pushes with a checker this machine holds, on
+    PATH where every reader of the shared check looks. It is not a checker this hook ever runs,
+    and no program it hands the push to looks it up either, so it changes neither the line nor
+    the scan: `own` is this hook's word to scripts/leak-check.sh for exactly that. The inherited
+    cases are the assertions; this class only changes the machine."""
+
+    checked: Path  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.checked = self.root / "machine-checker-ran"
+        held = write_executable(self.root / "machine-bin" / "public-leak-check.sh",
+                                '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CHECKED"\n'
+                                + 'echo "machine check: refusing $*" >&2\nexit 1\n')
+        self.assertTrue(held.is_file(), "the fixture installed no checker on PATH")
+        self.env["CHECKED"] = str(self.checked)
+        self.env["PATH"] = os.pathsep.join([*self.env["PATH"].split(os.pathsep)[:1], str(held.parent),
+                                            *self.env["PATH"].split(os.pathsep)[1:]])
+
+    def test_the_machines_own_checker_is_never_run_from_this_push(self) -> None:
+        for setting in (*SETTINGS, {"DOTFILES_LEAK_CHECK": "on"}):
+            with self.subTest(setting=setting or "the committed default"):
+                _ = self.run_command("git", f"--git-dir={self.remote}", "update-ref", "-d", "refs/heads/main")
+                _ = self.run_command("git", "push", "origin", "main", **setting)
+                self.assertFalse(self.checked.exists(),
+                                 "a checker this push never hands the command to ran anyway")
+
+
 class OldGitPushOff(PushOff):
     """shims/git refuses a push that may go to Legion when the real git is older than 2.54.0,
     because such a git runs no configured hook and would skip the check. Off, there is no check to
@@ -245,12 +344,39 @@ class OldGitPushOff(PushOff):
         self.assertEqual(absent.returncode, 2, (absent.stdout, absent.stderr))
 
 
+class OldGitPushOffWithTheMachinesOwnChecker(OldGitPushOff):
+    """shims/git's other two combinations: the same old-git pushes with a checker this machine
+    holds. On this git no hook runs at all, so nothing looks that checker up and it never scans;
+    shims/git says the off line, not the correction, because `own` is its word for a git that
+    hands the push to no checker. The off line stays one line and the on control still refuses."""
+
+    checked: Path  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.checked = self.root / "machine-checker-ran"
+        held = write_executable(self.root / "machine-bin" / "public-leak-check.sh",
+                                '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CHECKED"\n'
+                                + 'echo "machine check: refusing $*" >&2\nexit 1\n')
+        self.assertTrue(held.is_file(), "the fixture installed no checker on PATH")
+        self.env["CHECKED"] = str(self.checked)
+        parts = self.env["PATH"].split(os.pathsep)
+        self.env["PATH"] = os.pathsep.join([*parts[:2], str(held.parent), *parts[2:]])
+
+    @override
+    def test_a_push_carrying_a_secret_goes_through_with_one_line(self) -> None:
+        super().test_a_push_carrying_a_secret_goes_through_with_one_line()
+        self.assertFalse(self.checked.exists(),
+                         "a checker this old-git push never runs scanned anyway")
+
+
 class OldGitUnguardedPush(OldGitPushOff):
     """The older-git refusal matches every push URL holding "legion", wider than the destinations
     the hook guards. Its refusal keeps that scope; the off line must not, or a push the check never
     looked at would be reported as one it skipped (sol-6-2 review of #920)."""
 
-    remote: Path  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+    remote: Path  # setUp owns this fixture.
 
     @override
     def setUp(self) -> None:
@@ -578,6 +704,20 @@ class GhOff(BoundedTestCase):
                 self.assertEqual(self.calls.read_bytes().split(b"\0")[:-1],
                                  [b"pr", b"comment", b"17", b"--body", FAKE_TOKEN.encode()])
 
+    def test_off_with_no_checker_on_this_machine_says_the_same_one_line(self) -> None:
+        # The fourth of this shim's combinations: the cases above name a checker, and the two
+        # restored-gate cases below cover the switch on. Off, the machine's own checker changes
+        # nothing here, because a call this shim hands to gh is looked at by no checker at all.
+        for setting in SETTINGS:
+            with self.subTest(setting=setting or "the committed default"):
+                sent = self.gh("pr", "comment", "17", "--body", FAKE_TOKEN, OMP_SESSION_ID=SESSION,
+                               PUBLIC_LEAK_CHECK="", **setting)
+                self.assertEqual(sent.returncode, 0, sent.stderr)
+                self.assertEqual(notes(sent.stderr), [NOTE], sent.stderr)
+                self.assertEqual(absent_notes(sent.stderr), [], sent.stderr)
+                self.assertEqual(self.calls.read_bytes().split(b"\0")[:-1],
+                                 [b"pr", b"comment", b"17", b"--body", FAKE_TOKEN.encode()])
+
     def test_a_persons_write_goes_through_with_one_line(self) -> None:
         # No session marker: the gate is an agent session's, and the private-names helper alone
         # would have refused this write, for the rules file this fixture has none of.
@@ -667,6 +807,209 @@ class GhOff(BoundedTestCase):
         self.assertEqual(absent_notes(refused.stderr), [], refused.stderr)
         self.assertIn("gh-guard pr view", self.checked.read_text())
         self.assertFalse(self.calls.exists(), "gh ran although the gate refused the call")
+
+
+class OnePlaceHoldsTheWords(BoundedTestCase):
+    """Each of four review rounds found another program that kept a copy of a line, or of a marker
+    name, and then disagreed with the rest about when to say it. Every copy outside
+    scripts/leak-check.sh is that bug waiting to happen again, so this counts them in the committed
+    tree: the one file that decides holds each line and each marker, and no other program does."""
+
+    def test_no_program_keeps_a_copy_of_a_line_or_of_a_marker(self) -> None:
+        listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"],
+                                capture_output=True, text=True, check=True, timeout=60)
+        tracked = [name for name in listed.stdout.split("\0") if name and "tests/" not in name]
+        # An empty walk would pass every case below in silence, so say what was read.
+        self.assertGreater(len(tracked), 100, "git listed no committed tree to read")
+        self.assertIn("scripts/leak-check.sh", tracked)
+        for needle in (NOTE, ABSENT, STILL, "DOTFILES_LEAK_CHECK_NOTED",
+                       "DOTFILES_LEAK_CHECK_STILL_NOTED", "DOTFILES_LEAK_CHECK_ABSENT_NOTED"):
+            with self.subTest(holds=needle):
+                holders: list[str] = []
+                for name in tracked:
+                    try:
+                        text = (ROOT / name).read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        continue
+                    if needle in text:
+                        holders.append(name)
+                self.assertEqual(holders, ["scripts/leak-check.sh"])
+
+
+class NoSwitchFileKeepsTheCheck(PushOff):
+    """A program that finds no scripts/leak-check.sh keeps the check and says nothing, which is the
+    safe side: it can neither claim a check is off nor skip one. The copies of the notice that
+    stood in for the file, in shims/gh and scripts/private-names-pre-push, are gone with it, and
+    nothing reads DOTFILES_LEAK_CHECK without the file that gives that value its meaning. This
+    fixture pushes through a mirror of the checkout that holds every file but the switch."""
+
+    tree: Path  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.tree = mirror_without_the_switch(self.root / "no-switch")
+        self.assertTrue((self.tree / "scripts" / "private-names-pre-push").exists(),
+                        "the mirror holds no hook to run")
+        self.assertFalse((self.tree / "scripts" / "leak-check.sh").exists(),
+                         "the mirror holds the switch these cases are about")
+        # Both the shim on PATH and the hook ~/.gitconfig registers come from the mirror.
+        (self.home / ".dotfiles").unlink()
+        (self.home / ".dotfiles").symlink_to(self.tree, target_is_directory=True)
+        self.env["PATH"] = os.pathsep.join([str(self.tree / "shims"),
+                                            *self.env["PATH"].split(os.pathsep)[1:]])
+
+    @override
+    def test_a_push_carrying_a_secret_goes_through_with_one_line(self) -> None:
+        # The push the parent class lets through with one line. Here the hook reads no switch, so
+        # it scans, finds the planted secret and refuses, and says nothing of a switch it never
+        # read.
+        for setting in SETTINGS:
+            with self.subTest(setting=setting or "the committed default"):
+                refused = self.run_command("git", "push", "origin", "main", **setting)
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertEqual(notes(refused.stderr), [], refused.stderr)
+                self.assertEqual(absent_notes(refused.stderr), [], refused.stderr)
+                self.assertIn("private-names:", refused.stderr)
+                absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists",
+                                          "refs/heads/main")
+                self.assertEqual(absent.returncode, 2, (absent.stdout, absent.stderr))
+
+
+class NoSwitchFileKeepsTheOldGitRefusal(NoSwitchFileKeepsTheCheck):
+    """shims/git's own reading of the switch, through the same mirror: an older git runs no
+    configured hook, so off lets such a push by with a line. With no switch file the shim keeps
+    its refusal instead."""
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        old = write_executable(
+            self.root / "old-git" / "git",
+            '#!/bin/sh\n'
+            + 'if [ "$1" = --version ]; then echo "git version 2.53.0"; exit 0; fi\n'
+            + f'exec {shlex.quote(str(real_binary("git")))} "$@"\n')
+        self.env["PATH"] = os.pathsep.join([str(self.tree / "shims"), str(old.parent),
+                                            *self.env["PATH"].split(os.pathsep)[1:]])
+
+    @override
+    def test_a_push_carrying_a_secret_goes_through_with_one_line(self) -> None:
+        for setting in SETTINGS:
+            with self.subTest(setting=setting or "the committed default"):
+                refused = self.run_command("git", "push", "origin", "main", **setting)
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertEqual(notes(refused.stderr), [], refused.stderr)
+                self.assertIn("git shim: refusing this push, which may go to Legion", refused.stderr)
+
+    @override
+    def test_the_same_push_is_refused_with_the_check_on(self) -> None:
+        refused = self.run_command("git", "push", "origin", "main", DOTFILES_LEAK_CHECK="on")
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertNotIn(NOTE, refused.stderr)
+        self.assertIn("git shim: refusing this push, which may go to Legion", refused.stderr)
+
+
+class TheOnePlaceThatDecides(BoundedTestCase):
+    """scripts/leak-check.sh answers "will a check run here, and what is the person told" for every
+    program in this repository that can print a notice or run a checker, and is the only one of
+    them that prints a line. A caller passes only what it alone knows: whether it HANDS THE COMMAND
+    ON to a program that finds the machine's own checker (`handoff`), or not (`own`). Four rounds
+    of review each caught two or three programs that decided for themselves and disagreed, so these
+    cases run the function itself over the four combinations, switch on or off by checker present
+    or absent, in both modes."""
+
+    bin: Path  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns these fixtures.
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.private_home()
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+
+    def switch(self, committed: str) -> Path:
+        """A copy of scripts/leak-check.sh whose committed value is COMMITTED."""
+        text = (ROOT / "scripts" / "leak-check.sh").read_text(encoding="utf-8")
+        old = f"DOTFILES_LEAK_CHECK_DEFAULT={committed_default()}"
+        self.assertIn(old, text)
+        path = self.root / f"switch-{committed}.sh"
+        _ = path.write_text(text.replace(old, f"DOTFILES_LEAK_CHECK_DEFAULT={committed}"), encoding="utf-8")
+        return path
+
+    def say(self, mode: str, committed: str, **env: str) -> subprocess.CompletedProcess[str]:
+        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+            ["sh", "-c", SAY, "_", str(self.switch(committed)), mode], cwd=self.root, text=True,
+            env={"PATH": f"{self.bin}{os.pathsep}{os.defpath}", "HOME": str(self.home),
+                 "XDG_CONFIG_HOME": str(self.xdg), **env})
+
+    def assert_said(self, result: subprocess.CompletedProcess[str], lines: list[str], markers: str) -> None:
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.splitlines(), lines, result.stderr)
+        self.assertEqual(result.stdout, markers, result.stdout)
+
+    def a_checker(self) -> Path:
+        return write_executable(self.root / "machine-checker", "#!/bin/sh\nexit 0\n")
+
+    def test_mode_own_over_the_four_combinations(self) -> None:
+        # Nothing after this program looks the machine's checker up, so what happens here is all
+        # that happens: off is the truth whatever the machine holds, and on with no checker is a
+        # call nothing read.
+        checker = self.a_checker()
+        self.assert_said(self.say("own", "off", PUBLIC_LEAK_CHECK=""), [NOTE], "1 no no")
+        self.assert_said(self.say("own", "off", PUBLIC_LEAK_CHECK=str(checker)), [NOTE], "1 no no")
+        self.assert_said(self.say("own", "on", PUBLIC_LEAK_CHECK=""), [ABSENT], "no no 1")
+        self.assert_said(self.say("own", "on", PUBLIC_LEAK_CHECK=str(checker)), [], "no no no")
+
+    def test_mode_handoff_over_the_four_combinations(self) -> None:
+        # The program hands the command to one that finds the machine's checker itself. Then off
+        # with a checker on the machine is a lie, and the correction is said instead.
+        checker = self.a_checker()
+        self.assert_said(self.say("handoff", "off", PUBLIC_LEAK_CHECK=""), [NOTE], "1 no no")
+        self.assert_said(self.say("handoff", "off", PUBLIC_LEAK_CHECK=str(checker)), [STILL], "no 1 no")
+        self.assert_said(self.say("handoff", "on", PUBLIC_LEAK_CHECK=""), [ABSENT], "no no 1")
+        self.assert_said(self.say("handoff", "on", PUBLIC_LEAK_CHECK=str(checker)), [], "no no no")
+
+    def test_every_way_a_machine_names_its_checker_counts(self) -> None:
+        # The three inputs every reader of the shared checker uses, and the one state that looks
+        # like a checker and is none.
+        checker = self.a_checker()
+        on_path = write_executable(self.bin / "public-leak-check.sh", "#!/bin/sh\nexit 0\n")
+        self.assertTrue(on_path.is_file(), "the fixture installed no checker on PATH")
+        pointer = self.xdg / "public-leak-check" / "path"
+        pointer.parent.mkdir(parents=True, exist_ok=True)
+        unusable = self.root / "not-executable"
+        _ = unusable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.assert_said(self.say("handoff", "off", PUBLIC_LEAK_CHECK=str(checker)), [STILL], "no 1 no")
+        self.assert_said(self.say("handoff", "off"), [STILL], "no 1 no")
+        on_path.unlink()
+        _ = pointer.write_text(f"{checker}\n", encoding="utf-8")
+        self.assert_said(self.say("handoff", "off"), [STILL], "no 1 no")
+        pointer.unlink()
+        self.assert_said(self.say("handoff", "off", PUBLIC_LEAK_CHECK=str(unusable)), [NOTE], "1 no no")
+
+    def test_one_line_of_each_kind_for_the_command_a_person_ran(self) -> None:
+        # A marker the environment already carries is a line a program earlier in this command
+        # said; only the correction is said again, since the program that said the off line could
+        # not know that this machine's own checker would scan anyway.
+        checker = self.a_checker()
+        self.assert_said(self.say("own", "off", PUBLIC_LEAK_CHECK="", DOTFILES_LEAK_CHECK_NOTED="1"), [], "1 no no")
+        self.assert_said(self.say("own", "on", PUBLIC_LEAK_CHECK="", DOTFILES_LEAK_CHECK_ABSENT_NOTED="1"),
+                         [], "no no 1")
+        self.assert_said(self.say("handoff", "off", PUBLIC_LEAK_CHECK=str(checker), DOTFILES_LEAK_CHECK_NOTED="1"),
+                         [STILL], "1 1 no")
+        self.assert_said(
+            self.say("handoff", "off", PUBLIC_LEAK_CHECK=str(checker), DOTFILES_LEAK_CHECK_STILL_NOTED="1"),
+            [], "no 1 no")
+
+    def test_a_caller_who_names_no_mode_is_a_mistake_this_file_refuses(self) -> None:
+        # The mode is the one thing the caller knows and this file cannot work out. A program that
+        # forgets it must fail loudly rather than pick a line.
+        broken: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+            ["sh", "-c", '. "$1"; dotfiles_leak_check_say', "_", str(self.switch("off"))],
+            cwd=self.root, text=True,
+            env={"PATH": os.defpath, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg)})
+        self.assertNotEqual(broken.returncode, 0, broken.stderr)
+        self.assertEqual(notes(broken.stderr), [], broken.stderr)
 
 
 if __name__ == "__main__":

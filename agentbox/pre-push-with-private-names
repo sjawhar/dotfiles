@@ -5,19 +5,20 @@ set -eu
 
 hooks=${0%/*}
 # The switch beside this wrapper, which agentbox/Dockerfile installs with the hook
-# (dispatch://INFRA-3905), else the environment that scripts/agent-session and session_env() in
-# scripts/agentbox export. Off, this does no work of the private-names check, not even the
-# temporary file that feeds it: the inherited hook reads the caller's own standard input, and
-# nothing here can fail for a temporary directory that is gone.
+# (dispatch://INFRA-3905). A copy with no switch file beside it keeps the check and says nothing,
+# which is the safe side: it can neither claim a check is off nor skip one. Off, this does no work
+# of the private-names check, not even the temporary file that feeds it: the inherited hook reads
+# the caller's own standard input, and nothing here can fail for a temporary directory that is
+# gone.
 if [ -r "$hooks/leak-check.sh" ]; then
     # shellcheck source=SCRIPTDIR/../scripts/leak-check.sh
     . "$hooks/leak-check.sh"
-elif [ "${DOTFILES_LEAK_CHECK:-}" = off ]; then
-    DOTFILES_LEAK_CHECK_DEFAULT=off
 else
-    DOTFILES_LEAK_CHECK_DEFAULT=on
+    dotfiles_leak_check_off() { false; }
+    dotfiles_leak_check_say() { :; }
 fi
-if [ "${DOTFILES_LEAK_CHECK:-$DOTFILES_LEAK_CHECK_DEFAULT}" = off ]; then
+
+if dotfiles_leak_check_off; then
     # Off means no check runs on this push, not only that this repository's own does not. The hook
     # Legion installed below finds the shared checker through PUBLIC_LEAK_CHECK first, so a value
     # left here would make it scan and refuse a push a person turned the check off for, while the
@@ -25,61 +26,26 @@ if [ "${DOTFILES_LEAK_CHECK:-$DOTFILES_LEAK_CHECK_DEFAULT}" = off ]; then
     # (sol-6-2 review of #920 at b50bd015, which named the checker that way). Clear it.
     PUBLIC_LEAK_CHECK=
     export PUBLIC_LEAK_CHECK
-    # A checker the machine itself holds is not ours to take away from another program: this image
-    # installs neither of the two remaining ways to name one, and a box mounts no pointer file, but
-    # a machine that holds one will still scan this push. Then the push is not off, and this wrapper
-    # does not say it is: it says which it is, once, and lets the hook run.
-    _shared=$(command -v public-leak-check.sh 2> /dev/null || true)
-    _pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
-    if [ -z "$_shared" ] && [ -s "$_pointer" ]; then
-        _shared=$(cat -- "$_pointer" 2> /dev/null || true)
-    fi
-    # The correction has a marker of its own, and is said even where a program that ran earlier in
-    # this command already said the push was off: shims/git says that line before git runs any
-    # hook, and it cannot know that a checker on this machine will scan the push anyway. One line
-    # per command of each kind, and the one that corrects the other is never the one suppressed
-    # (sol-6-2 review of #920 at 91ce8923, which saw `leak check off` alone on that path).
-    if [ -x "$_shared" ]; then
-        if [ -z "${DOTFILES_LEAK_CHECK_STILL_NOTED:-}" ]; then
-            DOTFILES_LEAK_CHECK_STILL_NOTED=1
-            export DOTFILES_LEAK_CHECK_STILL_NOTED
-            echo "leak check on here: this machine's own checker still runs (INFRA-3905)" >&2
-        fi
-    elif [ -z "${DOTFILES_LEAK_CHECK_NOTED:-}" ]; then
-        DOTFILES_LEAK_CHECK_NOTED=1
-        export DOTFILES_LEAK_CHECK_NOTED
-        echo "leak check off (INFRA-3905)" >&2
-    fi
+fi
+# What the person is told is scripts/leak-check.sh's to decide, and this wrapper's one word for it
+# is `handoff`: it runs the hook Legion's base image installed, which looks the machine's own
+# checker up for itself. A checker the machine holds is not ours to take away from another
+# program, so where one will scan this push the push is not off and the person is told so. The
+# word is said after the clearing above, which changes what that hook will find.
+dotfiles_leak_check_say handoff
+
+if dotfiles_leak_check_off; then
     # The inherited hook makes a temporary file of its own. A TMPDIR that names no directory this
     # push can make a file in would end it, and no check is running to be worth that: leave it
     # behind, so mktemp there falls back to the system default. Writable is not enough: a directory
     # of mode 0200 passes a write test and still fails every mktemp in it, for want of search
     # permission. With the check on, such a TMPDIR still ends the push, since a check that cannot
-    # write cannot run.
-    if [ -z "$_shared" ] && [ -n "${TMPDIR:-}" ] &&
+    # write cannot run, and so it does where the machine's own checker is about to run.
+    if [ -z "$(dotfiles_leak_check_machine_checker)" ] && [ -n "${TMPDIR:-}" ] &&
         { [ ! -d "$TMPDIR" ] || [ ! -w "$TMPDIR" ] || [ ! -x "$TMPDIR" ]; }; then
         unset TMPDIR
     fi
     exec "$hooks/pre-push.base" "$@"
-fi
-
-# The check is on. In a box the image clears the shared checker's input until the image is rebuilt
-# (agentbox/Dockerfile), so the hook Legion installed below may read nothing, and a destination
-# this repository's own hook never guarded would then pass with no word at all. Say it once, the
-# way the off path says its line, so a check a person believes they restored is never silent
-# (sol-6-2 review of #920). The three inputs are the ones every reader of the shared check uses.
-if [ -z "${DOTFILES_LEAK_CHECK_ABSENT_NOTED:-}" ]; then
-    checker=${PUBLIC_LEAK_CHECK:-}
-    [ -n "$checker" ] || checker=$(command -v public-leak-check.sh 2> /dev/null || true)
-    pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
-    if [ -z "$checker" ] && [ -s "$pointer" ]; then
-        checker=$(cat -- "$pointer" 2> /dev/null || true)
-    fi
-    if [ ! -x "$checker" ]; then
-        DOTFILES_LEAK_CHECK_ABSENT_NOTED=1
-        export DOTFILES_LEAK_CHECK_ABSENT_NOTED
-        echo "leak check on, but none is installed here (INFRA-3905)" >&2
-    fi
 fi
 
 updates=$(mktemp)

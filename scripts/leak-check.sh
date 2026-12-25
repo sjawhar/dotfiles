@@ -1,11 +1,15 @@
 # shellcheck shell=sh
-# The one switch for the leak checks this repository runs. Sourced by every program that runs one:
+# The one switch for the leak checks this repository runs, and the one place that decides what a
+# person is told about them. Sourced by every program that runs a check or speaks for one:
 # scripts/private-names-pre-push, scripts/public-text-gate, shims/gh, shims/git and the wrapper an
 # image bakes beside its hooks, agentbox/pre-push-with-private-names; scripts/gh-private-names
-# reads DOTFILES_LEAK_CHECK_DEFAULT out of this file, since it is Python. scripts/agent-session and
-# session_env() in scripts/agentbox export the value as DOTFILES_LEAK_CHECK, so a check that a box
-# or a pod runs from a copy baked into its image, which may have no checkout to read, decides as
-# this checkout does. The file is POSIX shell, since a hook wrapper that sources it is /bin/sh.
+# reads DOTFILES_LEAK_CHECK_DEFAULT out of this file to decide, since it is Python, and asks this
+# file in a shell for the line. scripts/agent-session and session_env() in scripts/agentbox export
+# the value as DOTFILES_LEAK_CHECK, so a check that a box or a pod runs from a copy baked into its
+# image, which may have no checkout to read, decides as this checkout does. A program that finds
+# no copy of this file keeps the check and says nothing, which is the safe side: it can neither
+# claim a check is off nor skip one. The file is POSIX shell, since a hook wrapper that sources it
+# is /bin/sh.
 #
 # Sami turned the installed checks off on 2026-12-25 at 15:34Z ("Turn it off",
 # dispatch://INFRA-3905/ask/5d01a464-d068-484f-8e12-cbd091bc51c6), under the rule he gave at 15:02Z
@@ -25,25 +29,76 @@ dotfiles_leak_check_off() {
     [ "${DOTFILES_LEAK_CHECK:-$DOTFILES_LEAK_CHECK_DEFAULT}" = off ]
 }
 
-# One line for the command a person ran, not one per program in it: the first program to skip its
-# check says so and marks the environment, so a program it runs or execs after that (the pre-push
-# hook's scanner, the gh shim's private-names helper, the hook an image's wrapper runs) does not
-# repeat the line.
-dotfiles_leak_check_note() {
-    [ -z "${DOTFILES_LEAK_CHECK_NOTED:-}" ] || return 0
-    DOTFILES_LEAK_CHECK_NOTED=1
-    export DOTFILES_LEAK_CHECK_NOTED
-    printf 'leak check off (INFRA-3905)\n' >&2
+# The checker this MACHINE holds, found as every reader of it looks: PUBLIC_LEAK_CHECK, then
+# public-leak-check.sh on PATH, then the path written in the pointer file. It prints the
+# executable it found, and nothing where it found none; a name that is not an executable file is
+# no checker. Such a checker is not ours to call off, so every program that can run one or hand a
+# command to one asks here, and none of them looks it up its own way.
+dotfiles_leak_check_machine_checker() {
+    _dlc_checker="${PUBLIC_LEAK_CHECK:-}"
+    [ -n "$_dlc_checker" ] || _dlc_checker=$(command -v public-leak-check.sh 2> /dev/null || true)
+    _dlc_pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
+    if [ -z "$_dlc_checker" ] && [ -s "$_dlc_pointer" ]; then
+        _dlc_checker=$(cat -- "$_dlc_pointer" 2> /dev/null || true)
+    fi
+    [ -x "$_dlc_checker" ] || _dlc_checker=
+    printf '%s' "$_dlc_checker"
 }
 
-# The other way a check does not run: the value above says on, and this machine holds no checker
-# for the program to run. A box is in that state after the first rollback step alone, since
-# agentbox/Dockerfile clears the image's checker input until the image is rebuilt. Every program
-# that looks for the shared checker says this line once for the command a person ran, with a
-# marker of its own, so a check a person believes they restored never scans nothing in silence.
-dotfiles_leak_check_absent_note() {
-    [ -z "${DOTFILES_LEAK_CHECK_ABSENT_NOTED:-}" ] || return 0
-    DOTFILES_LEAK_CHECK_ABSENT_NOTED=1
-    export DOTFILES_LEAK_CHECK_ABSENT_NOTED
-    printf 'leak check on, but none is installed here (INFRA-3905)\n' >&2
+# ONE PLACE DECIDES, EVERY PROGRAM ASKS. This answers "is a check going to run here, and what is
+# the person told", for every program in this repository that can print a notice or run a checker:
+# scripts/public-text-gate, scripts/private-names-pre-push, scripts/gh-private-names, shims/gh,
+# shims/git and agentbox/pre-push-with-private-names. It reads the switch above and the machine's
+# own checker, and it is the only thing here that prints either line. No program keeps a copy of
+# the text, of a marker name, or of the rule.
+#
+# MODE is the one thing the caller knows and this cannot work out: whether the caller HANDS THE
+# COMMAND ON to a program that finds the machine's own checker for itself.
+#   own      nothing after this program looks that checker up, so what happens here is all that
+#            happens. With the check off, `gh` runs no checker whatever this machine holds.
+#   handoff  this program runs or execs one that finds it (the wrapper an image bakes runs the
+#            hook Legion's base image installed). Ask AFTER changing what that program will find,
+#            since clearing PUBLIC_LEAK_CHECK changes the answer.
+# Ask where a check of the program's OWN is not going to run: that is the point at which what the
+# person should be told depends only on the switch and on the machine. The private-names hook asks
+# on its off path alone, since on it runs its own scan and no line is due.
+#
+# One line of each kind for the command a person ran, not one per program in it: the first program
+# to say a line marks the environment, and a program it runs or execs after that does not repeat
+# it. The correction below has a marker of its own and is said even where the off line was said,
+# since the program that said the push was off could not know that this machine's own checker
+# would scan it anyway (sol-6-2 review of #920 at 91ce8923, which saw `leak check off` alone on
+# that path).
+dotfiles_leak_check_say() {
+    _dlc_mode=${1:?dotfiles_leak_check_say: name the mode, own or handoff}
+    case $_dlc_mode in
+        own | handoff) ;;
+        *)
+            printf 'leak-check.sh: unknown mode %s\n' "$_dlc_mode" >&2
+            return 2
+            ;;
+    esac
+    if ! dotfiles_leak_check_off; then
+        # On, and this machine holds no checker for the program to run: a box is in that state
+        # after the first rollback step alone, since agentbox/Dockerfile clears the image's checker
+        # input until the image is rebuilt. A check a person believes they restored never scans
+        # nothing in silence.
+        if [ -z "$(dotfiles_leak_check_machine_checker)" ] && [ -z "${DOTFILES_LEAK_CHECK_ABSENT_NOTED:-}" ]; then
+            DOTFILES_LEAK_CHECK_ABSENT_NOTED=1
+            export DOTFILES_LEAK_CHECK_ABSENT_NOTED
+            printf 'leak check on, but none is installed here (INFRA-3905)\n' >&2
+        fi
+    elif [ "$_dlc_mode" = handoff ] && [ -n "$(dotfiles_leak_check_machine_checker)" ]; then
+        if [ -z "${DOTFILES_LEAK_CHECK_STILL_NOTED:-}" ]; then
+            DOTFILES_LEAK_CHECK_STILL_NOTED=1
+            export DOTFILES_LEAK_CHECK_STILL_NOTED
+            printf "leak check on here: this machine's own checker still runs (INFRA-3905)\n" >&2
+        fi
+    elif [ -z "${DOTFILES_LEAK_CHECK_NOTED:-}" ]; then
+        DOTFILES_LEAK_CHECK_NOTED=1
+        export DOTFILES_LEAK_CHECK_NOTED
+        printf 'leak check off (INFRA-3905)\n' >&2
+    fi
+    unset _dlc_mode
+    return 0
 }

@@ -740,17 +740,17 @@ refuse_unscanned_push() {
     # that a new one would not run either, so the push is not refused for it. On such a git no hook
     # runs, so the check cannot say so itself and a push would go quietly unchecked. The hook, not
     # this broad prefilter, owns which destinations the check guards: run it once per push URL with
-    # no updates on its standard input, which off makes it answer with its one line for a push it
-    # would have scanned and with nothing for any other, and pass on the first line it gives. The
-    # refusal below keeps the prefilter's wider scope, as it had.
+    # no updates on its standard input, which makes it answer with a line for a push it would have
+    # scanned and with nothing for any other, and take that only as the answer to which
+    # destination this is. The refusal below keeps the prefilter's wider scope, as it had, and a
+    # tree with no switch file keeps it too: a shim that cannot read the switch never reports a
+    # check as off.
     local switch="$_shim_dir/../scripts/leak-check.sh" hook="$_shim_dir/../scripts/private-names-pre-push"
     local off=0 url said=""
     if [[ -r "$switch" ]]; then
         # shellcheck source=SCRIPTDIR/../scripts/leak-check.sh
         . "$switch"
         if dotfiles_leak_check_off; then off=1; fi
-    elif [[ "${DOTFILES_LEAK_CHECK:-}" == off ]]; then
-        off=1
     fi
     if ((off)); then
         if [[ -x "$hook" ]]; then
@@ -761,10 +761,13 @@ refuse_unscanned_push() {
             done <<< "${push_urls:-}"
         fi
         if [[ -n "$said" ]]; then
-            # The line was said for this command. The hooks the real git runs below inherit the
-            # mark, so a baked wrapper or hook does not say it a second time.
-            export DOTFILES_LEAK_CHECK_NOTED=1
-            printf '%s\n' "$said" >&2
+            # The hook answered for a destination it guards. What the person is told, and the mark
+            # that keeps the hooks the real git runs below from saying it twice, belong to
+            # scripts/leak-check.sh, so this shim holds neither the text nor the marker's name.
+            # `own` is its word for what it does: on this git no hook runs at all, so nothing
+            # after this looks the machine's own checker up. A wrapper baked into an image that
+            # does run one says so itself, and that correction is never suppressed.
+            dotfiles_leak_check_say own
         fi
         return 0
     fi

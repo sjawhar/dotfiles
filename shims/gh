@@ -337,42 +337,35 @@ if ((_gh_agent)); then
     # (re-check, 2026-11-02), so it is cleared first. The call's descriptors are read first (gh_shim_buffer_fds).
     # The switch in scripts/leak-check.sh (dispatch://INFRA-3905) is read before any of that: off, and this call gets
     # no check lookup, no descriptor buffering and no gate, so a session whose temporary directory is gone still
-    # reaches gh. The one line is said here, and scripts/gh-private-names, exec'd below with this environment, does
-    # not repeat it.
+    # reaches gh. What the person is told is that file's to decide, and `own` is this shim's word for what it does
+    # with the call: it hands it to gh, which looks no checker up, so off is the whole truth here whatever this
+    # machine holds. scripts/gh-private-names, exec'd below with this environment, asks the same file and finds the
+    # mark, so the line is said once.
     # The switch comes from the checkout this shim is in, as the private-names helper below does,
     # then from the one DOTFILES_DIR names: a caller may point DOTFILES_DIR at a tree that holds
-    # no switch, and a copy of this shim outside any checkout has none beside it. Either way the
-    # environment alone decides there, and a call that has neither keeps the check.
+    # no switch, and a copy of this shim outside any checkout has none beside it. Such a call is
+    # never told a check is off, and it is never ended either (sol-6-2 review of #920): the gate
+    # this shim would run sits in the same directory as the switch, so a shim that cannot read
+    # the one cannot reach the other, and the call goes to gh as the caller wrote it.
     _leak_switch="${_gh_src%/*}/../scripts/leak-check.sh"
     [[ -r "$_leak_switch" ]] || _leak_switch="$_dotfiles/scripts/leak-check.sh"
     if [[ -r "$_leak_switch" ]]; then
         # shellcheck source=SCRIPTDIR/../scripts/leak-check.sh
         . "$_leak_switch"
     else
-        dotfiles_leak_check_off() { [[ "${DOTFILES_LEAK_CHECK:-}" == off ]]; }
-        dotfiles_leak_check_note() {
-            [[ -z "${DOTFILES_LEAK_CHECK_NOTED:-}" ]] || return 0
-            export DOTFILES_LEAK_CHECK_NOTED=1
-            printf 'leak check off (INFRA-3905)\n' >&2
-        }
-        dotfiles_leak_check_absent_note() {
-            [[ -z "${DOTFILES_LEAK_CHECK_ABSENT_NOTED:-}" ]] || return 0
-            export DOTFILES_LEAK_CHECK_ABSENT_NOTED=1
-            printf 'leak check on, but none is installed here (INFRA-3905)\n' >&2
-        }
+        dotfiles_leak_check_off() { false; }
+        dotfiles_leak_check_say() { :; }
+        dotfiles_leak_check_machine_checker() { :; }
     fi
     unset _leak_switch
-    if dotfiles_leak_check_off; then
-        dotfiles_leak_check_note
-    else
-        _leak_check="${PUBLIC_LEAK_CHECK:-}"
-        [[ -n "$_leak_check" ]] || _leak_check="$(command -v public-leak-check.sh 2> /dev/null || true)"
-        _leak_pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
-        # A pointer the shim cannot read names no check, as the gate reads it (and the shim runs under set -e).
-        if [[ -z "$_leak_check" && -s "$_leak_pointer" ]]; then
-            _leak_check="$(cat -- "$_leak_pointer" 2> /dev/null)" || _leak_check=""
-        fi
-        if [[ -x "$_leak_check" ]]; then
+    dotfiles_leak_check_say own
+    if ! dotfiles_leak_check_off; then
+        # The switch says a check is on. Where this machine holds none to run, the line above has
+        # already said so, rather than let the call pass as though a check had read it (sol-6-2
+        # review of #920); the gate says the same line for a call that reaches it, and the marker
+        # keeps it to one.
+        _leak_check="$(dotfiles_leak_check_machine_checker)"
+        if [[ -n "$_leak_check" ]]; then
             gh_shim_buffer_fds "$@"
             unset PUBLIC_LEAK_CHECK_STDIN
             _gate_rc=0
@@ -383,13 +376,8 @@ if ((_gh_agent)); then
             elif ((_gate_rc != 0)); then
                 exit 1
             fi
-        else
-            # The switch says a check is on, and this machine holds none to run: say so, rather
-            # than let the call pass as though a check had read it (sol-6-2 review of #920). The
-            # gate says the same line for a call that reaches it, and the marker keeps it to one.
-            dotfiles_leak_check_absent_note
         fi
-        unset _leak_check _leak_pointer
+        unset _leak_check
     fi
 fi
 

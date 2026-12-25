@@ -54,8 +54,9 @@ FD_PATH = re.compile(r"(?:/dev/fd/|/proc/self/fd/)(\d+)\Z")
 API_PLACEHOLDER = re.compile(r":(?:owner|repo|branch)\b|\{(?:owner|repo|branch)\}", re.ASCII)
 GITLEAKS_VERSION = "8.30.1"  # mise.toml
 # The one switch for every leak check this repository runs, scripts/leak-check.sh, whose header
-# says why it is off (dispatch://INFRA-3905). That file is shell, which the three other programs
-# source; this reads the committed default out of it, so one value decides for all four.
+# says why it is off (dispatch://INFRA-3905). That file is shell, which the other programs source;
+# this reads the committed default out of it to decide, and asks it, in a shell, for what the
+# person is told, so one file holds the value and both lines.
 LEAK_CHECK_SWITCH = Path(__file__).resolve().parent / "leak-check.sh"
 LEAK_CHECK_DEFAULT = re.compile(r"^DOTFILES_LEAK_CHECK_DEFAULT=(\S+)$", re.MULTILINE)
 
@@ -1127,6 +1128,16 @@ def leak_check_off() -> bool:
     return (os.getenv("DOTFILES_LEAK_CHECK") or committed_leak_check_default()) == "off"
 
 
+def say_the_switch_decided() -> None:
+    """What the person is told belongs to scripts/leak-check.sh, which is shell, so this asks it
+    rather than keep a copy of the line: four review rounds of #920 each found another program
+    whose copy had drifted. `own` is this program's word for what it does with the call: it hands
+    it to gh, which looks no checker up, so off is the whole truth here. One subprocess runs where
+    a scan used to, on the off path alone, and a tree with no switch file never reaches it."""
+    _ = subprocess.run(["sh", "-c", '. "$1"; dotfiles_leak_check_say own', "_", str(LEAK_CHECK_SWITCH)],
+                       check=False)
+
+
 def main(command_size: str, *tokens: str) -> int:
     try:
         if command_size == "--expand-aliases":
@@ -1136,12 +1147,10 @@ def main(command_size: str, *tokens: str) -> int:
         command, original = list(tokens[:split]), list(tokens[split:])
         argv = original.copy()
         # Nothing is read, scanned or looked up while the switch is off: the call goes to gh as the
-        # caller wrote it. shims/gh marks the environment when its gate has already said so for this
-        # call, so a person sees the one line once.
+        # caller wrote it. shims/gh marks the environment when it has already said so for this
+        # call, and scripts/leak-check.sh reads that mark, so a person sees the one line once.
         if leak_check_off():
-            if not os.getenv("DOTFILES_LEAK_CHECK_NOTED"):
-                os.environ["DOTFILES_LEAK_CHECK_NOTED"] = "1"
-                print("leak check off (INFRA-3905)", file=sys.stderr)
+            say_the_switch_decided()
             launch(command, argv, original)
         first = original[0] if original else ""
         payload = None if first == "api" else typed_payload(original)
