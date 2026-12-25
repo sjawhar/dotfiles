@@ -10,34 +10,27 @@ set -euo pipefail
 #
 # Upstream:  fixed in nmrs 2e4e5328, in no nmrs release yet; cosmic-applets
 #            needs only the nmrs bump once one has it.
-# Build:     laptop/build-cosmic-applet-network, then pkill -fx cosmic-applet-network
-#            (cosmic-panel starts the applet again, from the new build). Not
-#            pkill -x: the kernel cuts process names to 15 characters, and
-#            cosmic-applet-notifications has the same first 15.
-# Rollback:  rm ~/.local/bin/cosmic-applet-network; pkill -fx cosmic-applet-network
+# Build:     laptop/build-cosmic-applet-network builds it and writes the
+#            desktop entry that makes cosmic-panel run it (from the next login).
+#            cosmic-applet-network-rebuild.path runs the build again after
+#            each apt upgrade of cosmic-applets.
+# Rollback:  systemctl --user disable --now cosmic-applet-network-rebuild.path
+#            rm ~/.local/share/applications/com.system76.CosmicAppletNetwork.desktop
+#            then log out and in.
 #
 # Once Pop's cosmic-applets locks an nmrs release with the fix (the build
-# script refuses any nmrs but 3.5.13): delete this installer,
-# laptop/build-cosmic-applet-network, their line in laptop/install.sh, and
-# ~/.local/bin/cosmic-applet-network.
+# fails with a desktop notification on any nmrs but 3.5.13): do the rollback,
+# then delete this installer, laptop/build-cosmic-applet-network, the two
+# cosmic-applet-network-rebuild units and their lines in laptop/install.sh.
 
-applet_bin=~/.local/libexec/cosmic-applets
-applet_link=~/.local/bin/cosmic-applet-network
-
-# cosmic-panel starts each applet by name from its PATH, where ~/.local/bin
-# comes before /usr/bin, and the multicall binary picks the applet from that
-# name. Only the network applet is linked; the others keep Pop's binary. The
-# link is made only once the build exists: a link to a missing binary would
-# leave the panel without a network applet.
-if [[ -x $applet_bin ]]; then
-    mkdir -p ~/.local/bin
-    ensure_link "$applet_bin" "$applet_link"
-    if [[ "$(cat "$applet_bin.pkgver" 2>/dev/null)" != "$(dpkg-query -W -f='${Version}' cosmic-applets)" ]]; then
-        echo "NOTE: cosmic-applets was updated, but the network applet runs the patched build of an older version."
-        echo "  ${LAPTOP_DIR}/build-cosmic-applet-network"
-        echo "  pkill -fx cosmic-applet-network"
-    fi
+mkdir -p ~/.config/systemd/user
+ensure_link "${LAPTOP_DIR}/cosmic-applet-network-rebuild.service" ~/.config/systemd/user/cosmic-applet-network-rebuild.service
+ensure_link "${LAPTOP_DIR}/cosmic-applet-network-rebuild.path" ~/.config/systemd/user/cosmic-applet-network-rebuild.path
+systemctl --user daemon-reload 2>/dev/null || true
+if systemctl --user enable --now cosmic-applet-network-rebuild.path 2>/dev/null; then
+    # Builds in the background when the build is missing or older than the package.
+    systemctl --user start --no-block cosmic-applet-network-rebuild.service
 else
-    echo "NOTE: the patched cosmic-applet-network is not built; the network applet leaks system-bus match rules."
-    echo "  ${LAPTOP_DIR}/build-cosmic-applet-network, then re-run laptop/install.sh"
+    echo "NOTE: could not enable cosmic-applet-network-rebuild.path (no user systemd session here?); the network applet leaks system-bus match rules."
+    echo "  ${LAPTOP_DIR}/build-cosmic-applet-network, then log out and in"
 fi

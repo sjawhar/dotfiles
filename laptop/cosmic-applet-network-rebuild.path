@@ -1,0 +1,17 @@
+# Starts cosmic-applet-network-rebuild.service on every write to dpkg's status
+# file, so an apt upgrade of cosmic-applets is followed by a patched build of
+# the new version. dpkg writes the file through a rename, which systemd's watch
+# of the parent directory sees.
+#
+# Companion symlink:
+#   ~/.config/systemd/user/cosmic-applet-network-rebuild.path -> this file
+
+[Unit]
+Description=Watch dpkg's status for cosmic-applets upgrades
+
+[Path]
+PathChanged=/var/lib/dpkg/status
+Unit=cosmic-applet-network-rebuild.service
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,23 @@
+# Rebuilds the patched cosmic-applet-network (laptop/build-cosmic-applet-network)
+# when the installed cosmic-applets package changes, so the panel does not keep
+# a patched build older than Pop's applets. cosmic-applet-network-rebuild.path
+# starts it on every write to dpkg's status file, and laptop/install.sh starts
+# it once. The script returns at once unless dpkg has configured a
+# cosmic-applets version that the build does not match.
+#
+# Companion symlink:
+#   ~/.config/systemd/user/cosmic-applet-network-rebuild.service -> this file
+
+[Unit]
+Description=Rebuild the patched cosmic-applet-network for the installed cosmic-applets
+# One apt run writes dpkg's status many times; each write must start a check.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# The user manager's PATH holds no rustup before a login imports one.
+Environment=PATH=%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+Environment=CARGO_BUILD_JOBS=8
+Nice=19
+IOSchedulingClass=idle
+ExecStart=%h/.dotfiles/laptop/build-cosmic-applet-network

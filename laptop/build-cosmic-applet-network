@@ -1,8 +1,7 @@
 #!/bin/bash
-# build-cosmic-applet-network — rebuild the installed cosmic-applets with nmrs's
-# fix for leaked NetworkManager signal subscriptions, and install it to
-# ~/.local/libexec, where laptop/cosmic-applet-network-fork.sh links
-# ~/.local/bin/cosmic-applet-network to it.
+# build-cosmic-applet-network — build the installed cosmic-applets with nmrs's
+# fix for leaked NetworkManager signal subscriptions, and make cosmic-panel run
+# that build for the network applet.
 #
 # cosmic-applet-network, through nmrs 3.5.13, adds a system-bus match rule for
 # every access point and device NetworkManager announces and never drops it
@@ -11,29 +10,92 @@
 # 2026-12-21 one applet held 96.5% of the quota, and the bus disconnected
 # WirePlumber, which left Bluetooth headphones without A2DP. nmrs fixed it in
 # freedesktop-rs/nmrs#635 (merge commit 2e4e5328); no nmrs release has it yet.
+# That commit is 13 commits after nmrs 3.5.13: besides the leak fix, they add
+# network-bridge support and correct the device-type code of bonded devices.
 #
 # Builds the exact revision the installed package was built from, with nmrs
 # patched to that commit. The checkout lives in ~/Code/cosmic-applets (cloned
-# when missing) and is moved to that revision. Records the package version
-# beside the binary, so the fork installer can tell when Pop has shipped newer
-# applets than the build.
+# when missing) and is moved to that revision. Installs the binary as
+# ~/.local/libexec/cosmic-applets with the link cosmic-applet-network beside it:
+# the multicall binary picks the applet from the name it runs as. Writes
+# ~/.local/share/applications/com.system76.CosmicAppletNetwork.desktop, Pop's
+# desktop entry with Exec set to that link. cosmic-panel takes an applet's Exec
+# from the first desktop entry of its name in the XDG data directories, and the
+# user's own directory comes first, so the panel runs this build whatever its
+# PATH holds. The panel reads desktop entries when it starts: a new entry takes
+# effect at the next login.
 #
-# Does not restart the applet; the panel starts the new build when the running
-# one exits: pkill -fx cosmic-applet-network
+# Returns at once when the build already matches the installed package, or
+# while dpkg has not finished configuring cosmic-applets, so
+# cosmic-applet-network-rebuild.service runs it after every dpkg operation.
+# --force builds anyway. After a build it stops the running network applets by
+# PID, and cosmic-panel starts them again from the new build. A failed build is
+# not retried for the same package version without --force, and it sends a
+# desktop notification.
 set -euo pipefail
 
 NMRS_REMOTE=https://github.com/freedesktop-rs/nmrs
 NMRS_REV=2e4e53282d8ad915175bfa4c16880d81a8bff88b
 APPLETS=$HOME/Code/cosmic-applets
 BIN=$HOME/.local/libexec/cosmic-applets
+CMD=$HOME/.local/libexec/cosmic-applet-network
+DESKTOP_ID=com.system76.CosmicAppletNetwork.desktop
+DESKTOP_DIR=$HOME/.local/share/applications
 
 error() {
     printf 'build-cosmic-applet-network: %s\n' "$*" >&2
     exit 1
 }
 
-pkgver=$(dpkg-query -W -f='${Version}' cosmic-applets)
+# Pop's desktop entry with Exec pointing at the patched build, rewritten only
+# when it changed, so a Pop update to the entry reaches the copy.
+write_desktop_entry() {
+    local src=/usr/share/applications/$DESKTOP_ID dst=$DESKTOP_DIR/$DESKTOP_ID tmp
+    grep -q '^Exec=' "$src" || error "$src has no Exec line"
+    mkdir -p "$DESKTOP_DIR"
+    tmp=$(mktemp "$dst.XXXXXX")
+    {
+        printf '# Written by build-cosmic-applet-network from %s: Exec runs the patched build.\n' "$src"
+        sed "s|^Exec=.*|Exec=$CMD|" "$src"
+    } >"$tmp"
+    if cmp -s "$tmp" "$dst"; then
+        rm -f "$tmp"
+    else
+        mv "$tmp" "$dst"
+        echo "Wrote $dst"
+    fi
+}
+
+force=false
+[[ ${1:-} == --force ]] && force=true
+
+status=$(dpkg-query -W -f='${db:Status-Status} ${Version}' cosmic-applets)
+if [[ $status != "installed "* ]]; then
+    echo "cosmic-applets is ${status%% *}; building once dpkg has configured it"
+    exit 0
+fi
+pkgver=${status#installed }
 rev=${pkgver##*~}
+
+if ! $force && [[ -x $BIN && "$(cat "$BIN.pkgver" 2>/dev/null)" == "$pkgver" ]]; then
+    ln -sfn cosmic-applets "$CMD"
+    write_desktop_entry
+    echo "The patched build matches cosmic-applets $pkgver"
+    exit 0
+fi
+if ! $force && [[ "$(cat "$BIN.failed" 2>/dev/null)" == "$pkgver" ]]; then
+    error "the build for cosmic-applets $pkgver failed before; run with --force to try again"
+fi
+
+on_exit() {
+    local status=$1
+    ((status == 0)) && return
+    printf '%s\n' "$pkgver" >"$BIN.failed"
+    notify-send -u critical "cosmic-applet-network build failed" \
+        "No patched build for cosmic-applets $pkgver; the panel keeps the older one. See: journalctl --user -u cosmic-applet-network-rebuild" \
+        2>/dev/null || true
+}
+trap 'on_exit $?' EXIT
 
 # --- applets at the packaged revision ---
 [[ -d $APPLETS ]] || git clone -q https://github.com/pop-os/cosmic-applets "$APPLETS"
@@ -61,4 +123,12 @@ grep -qF "source = \"git+$NMRS_REMOTE?rev=$NMRS_REV#$NMRS_REV\"" "$APPLETS/Cargo
     || error "the build's Cargo.lock does not take nmrs from $NMRS_REV"
 install -D -m 755 "$APPLETS/target/release/cosmic-applets" "$BIN"
 printf '%s\n' "$pkgver" >"$BIN.pkgver"
+rm -f "$BIN.failed"
+ln -sfn cosmic-applets "$CMD"
+write_desktop_entry
 echo "Installed $BIN for cosmic-applets $pkgver"
+
+# The panel starts a stopped applet again with the command it started it with.
+for pid in $(pgrep -u "$(id -u)" -fx "($CMD|cosmic-applet-network)" || true); do
+    kill "$pid"
+done
