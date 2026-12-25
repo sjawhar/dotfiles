@@ -90,6 +90,8 @@ class GhShimStdout(BoundedTestCase):
             "GH_LOG": str(self.gh_log),
             "STUB_LOG": str(self.stub_log),
             "GH_ANSWER": str(answer),
+            # A passing check: with none, every call would also print the gate's warning that it went out unchecked.
+            "PUBLIC_LEAK_CHECK": str(self.stub),
         }
         self.sessions = {
             "marker": {**base, "OMP_SESSION_ID": SESSION},

@@ -53,25 +53,39 @@ leak_check_unchecked() {
     return 0
 }
 
-# leak_check_run MODE DESTINATION ARGS…: runs "$leak_check" ARGS…, with the caller's stdin and stderr,
-# and returns 0 for a pass, 3 for a finding, and 4 when gh-guard asks for the call's stdin. Every
-# other end, an exit of any other status or no exit within the deadline, goes to leak_check_unchecked
-# and returns 0. The check stops itself after PUBLIC_LEAK_CHECK_DEADLINE seconds (60 when unset); the
-# bound here, 10 s later, covers a check too old to do that, or one that hangs. `timeout` runs the
-# check in a process group of its own and signals that whole group.
+# leak_check_run MODE DESTINATION ARGS…: runs "$leak_check" ARGS…, with the caller's stdin, and
+# returns 0 for a pass, 3 for a finding, and 4 when gh-guard asks for the call's stdin. Every other
+# end, an exit of any other status or no exit within the deadline, goes to leak_check_unchecked and
+# returns 0.
+# The check's stderr is held in a private file and printed only for those three ends, which are the
+# check's own verdicts; for any other end it is dropped, because a check that failed may have echoed
+# what it was reading.
+# The whole run takes at most PUBLIC_LEAK_CHECK_DEADLINE seconds (60 when unset). The check is told a
+# second less, so one that stops itself says so in its own words first. `timeout` runs the check in a
+# process group of its own and kills that whole group; without `timeout` the check does not run.
 leak_check_run() {
-    local mode="$1" destination="$2" deadline="${PUBLIC_LEAK_CHECK_DEADLINE:-60}" rc=0
+    local mode="$1" destination="$2" deadline="${PUBLIC_LEAK_CHECK_DEADLINE:-60}" rc=0 err
     shift 2
     [[ "$deadline" =~ ^[0-9]{1,5}$ ]] && ((10#$deadline > 0)) || deadline=60
-    deadline=$((10#$deadline + 10))
-    if command -v timeout > /dev/null 2>&1; then
-        timeout --kill-after=5 "$deadline" "$leak_check" "$@" || rc=$?
-    else
-        "$leak_check" "$@" || rc=$?
+    deadline=$((10#$deadline))
+    if ! command -v timeout > /dev/null 2>&1; then
+        leak_check_unchecked "$mode" "$destination" "timeout is not installed, so the leak check cannot be bounded"
+        return 0
     fi
+    if ! err="$(mktemp 2> /dev/null)"; then
+        leak_check_unchecked "$mode" "$destination" "cannot make a private file for the leak check's diagnostics"
+        return 0
+    fi
+    PUBLIC_LEAK_CHECK_DEADLINE=$((deadline > 1 ? deadline - 1 : 1)) \
+        timeout --kill-after=1 "$deadline" "$leak_check" "$@" 2> "$err" || rc=$?
     case "$mode:$rc" in
-        *:0 | *:3 | gh-guard:4) return "$rc" ;;
+        *:0 | *:3 | gh-guard:4)
+            cat -- "$err" >&2
+            rm -f -- "$err"
+            return "$rc"
+            ;;
         *:124 | *:137) leak_check_unchecked "$mode" "$destination" "the leak check $leak_check did not finish within $deadline s" ;;
         *) leak_check_unchecked "$mode" "$destination" "the leak check $leak_check exited $rc" ;;
     esac
+    rm -f -- "$err"
 }

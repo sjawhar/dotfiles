@@ -18,11 +18,17 @@ if [[ "${2:-}" =~ github\.com[:/]+([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?$ ]]; the
 fi
 
 self="$(readlink -f -- "${BASH_SOURCE[0]}")"
-# shellcheck source=SCRIPTDIR/leak-check-gate.sh
-if ! source "${self%/*}/leak-check-gate.sh"; then
-    echo "LEAK CHECK DID NOT FINISH: cannot read ${self%/*}/leak-check-gate.sh. This push${slug:+ to $slug} went out unchecked." >&2
+# no_library MODE WHAT: the warning line and the record when scripts/leak-check-gate.sh cannot be read.
+no_library() {
+    local why="cannot read ${self%/*}/leak-check-gate.sh" dir="${XDG_STATE_HOME:-$HOME/.local/state}/public-leak-check"
+    printf 'LEAK CHECK DID NOT FINISH: %s. %s went out unchecked.\n' "$why" "$2" >&2
+    why="${why//\\/\\\\}" why="${why//\"/\\\"}"
+    { mkdir -p -- "$dir" && printf '{"time":"%s","mode":"%s","destination":"","why":"%s"}\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$why" >> "$dir/misses.jsonl"; } 2> /dev/null
     exit 0
-fi
+}
+# shellcheck source=SCRIPTDIR/leak-check-gate.sh
+source "${self%/*}/leak-check-gate.sh" 2> /dev/null || no_library pre-push "This push${slug:+ to $slug}"
 if ! leak_check_find; then
     leak_check_unchecked pre-push "$slug" "$leak_check_why"
     exit 0

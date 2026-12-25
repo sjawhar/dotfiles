@@ -1,0 +1,118 @@
+#!/usr/bin/python3 -I
+"""gh-expand-aliases ARGV…: print gh's argv with configured gh aliases expanded, each argument ended by a NUL.
+
+shims/gh runs this before its auth policy, its target selection and the public leak check, so all three see the
+command an alias runs. The aliases are those of gh's config.yml (GH_CONFIG_DIR, else
+${XDG_CONFIG_HOME:-$HOME/.config}/gh). A shell alias (`!…`), an alias gh could not expand, or one that expands
+more than 16 times is refused with exit 1 and one line on stderr: the shim then sends nothing.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from collections.abc import Callable
+from importlib import import_module
+from pathlib import Path
+from typing import cast
+
+WRITES = {"pr": {"create", "new", "edit", "comment", "review", "close", "reopen", "merge", "revert"},
+          "issue": {"create", "new", "edit", "comment", "close", "reopen"}}
+BUILTINS = set("""accessibility actions agent-task alias api attestation auth browse cache codespace completion
+    config copilot credits discussion event extension gist gpg-key help issue label licenses org pr preview project
+    reference release repo ruleset run search secret send-telemetry skills ssh-key status variable version workflow""".split())
+PR_ISSUE_BUILTINS = {
+    "pr": WRITES["pr"] | {"checkout", "checks", "diff", "list", "ls", "lock", "ready", "revert", "status", "unlock", "update-branch", "view"},
+    "issue": WRITES["issue"] | {"artifact", "delete", "develop", "list", "ls", "lock", "pin", "status", "transfer", "unlock", "unpin", "view"},
+}
+
+
+class Refusal(Exception):
+    pass
+
+
+def mapping(data: object) -> dict[str, object]:
+    return cast("dict[str, object]", data) if isinstance(data, dict) else {}
+
+
+def alias_config() -> dict[str, object]:
+    xdg = os.getenv("XDG_CONFIG_HOME") or os.path.join(os.environ["HOME"], ".config")
+    path = Path(os.getenv("GH_CONFIG_DIR") or os.path.join(xdg, "gh")) / "config.yml"
+    if not path.is_file():
+        return {}
+    data = path.read_bytes()
+    if not data.strip():
+        return {}
+    try:
+        yaml = import_module("yaml")
+    except ImportError:
+        result = subprocess.run(["yq", "-o=json", ".aliases // {}", "-"], input=data,
+                                capture_output=True, check=False)
+        if result.returncode:
+            raise Refusal("Could not read the GitHub CLI alias configuration.") from None
+        return mapping(cast(object, json.loads(result.stdout)))
+    try:
+        load = cast("Callable[..., object]", getattr(yaml, "load"))
+        return mapping(mapping(load(data, Loader=getattr(yaml, "BaseLoader"))).get("aliases"))
+    except Exception:
+        raise Refusal("Could not read the GitHub CLI alias configuration.") from None
+
+
+def expand_alias(args: list[str]) -> list[str]:
+    aliases = alias_config()
+    names = sorted(aliases, key=lambda name: len(name.split()), reverse=True)
+    for _ in range(16):
+        # Keep leading repository flags, which gh accepts before command words.
+        positions: list[int] = []
+        it = iter(enumerate(args))
+        for i, arg in it:
+            if arg in {"--repo", "-R"}:
+                _ = next(it, None)
+            elif not arg.startswith(("--repo=", "-R")):
+                positions.append(i)
+        for name in names:
+            parts = name.split()
+            if not parts or (len(parts) == 1 and parts[0] in BUILTINS):
+                continue
+            if len(parts) > 1 and parts[1] in PR_ISSUE_BUILTINS.get(parts[0], set()):
+                continue  # gh does not let a configured alias shadow a built-in.
+            indices = positions[:len(parts)]
+            if [args[i] for i in indices] != parts:
+                continue
+            expansion = aliases[name]
+            if not isinstance(expansion, str) or not expansion:
+                raise Refusal("Could not expand the GitHub CLI alias.")
+            if expansion.startswith("!"):
+                raise Refusal("A shell alias can write without a text check. Run the gh command directly.")
+            extra: list[str] = []
+            alias_args = [arg for i, arg in enumerate(args) if i not in indices]
+            for i, arg in enumerate(alias_args, 1):
+                if "$" in expansion:
+                    expansion = expansion.replace(f"${i}", arg)
+                else:
+                    extra.append(arg)
+            if re.search(r"\$\d", expansion):
+                raise Refusal("The GitHub CLI alias requires more arguments.")
+            args = shlex.split(expansion, comments=True) + extra
+            break
+        else:
+            return args
+    raise Refusal("The GitHub CLI alias expands too many times.")
+
+
+def main(*tokens: str) -> int:
+    try:
+        _ = sys.stdout.buffer.write(b"".join(os.fsencode(arg) + b"\0" for arg in expand_alias(list(tokens))))
+        return 0
+    except Refusal as error:
+        print(f"gh shim: {error} Nothing was sent.", file=sys.stderr)
+    except (KeyError, OSError, ValueError):
+        print("gh shim: could not read the GitHub CLI aliases. Nothing was sent.", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(*sys.argv[1:]))

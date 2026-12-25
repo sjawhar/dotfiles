@@ -542,20 +542,23 @@ from_jj() { # true when the process that ran this git is jj, also a jj binary re
     [[ "${exe##*/}" == jj ]]
 }
 
-# push_scan reads a `git push`'s arguments as git does, for the branch-name check below. It sets push_help
+# push_scan reads a `git push`'s arguments as git does, for the checks below. It sets push_help
 # to 1 for a request for help, which pushes nothing (git prints its usage or opens the push help): `-h`,
 # alone or in a short-option cluster before any `o` (`-uh`, `-hv`, not `-oh`, whose `h` is the value
 # of `-o`), or `--help`. push_dry is 1 for a dry run: `-n` and `--dry-run` set it, `--no-dry-run`
 # clears it, and the last one wins; a short-option cluster (`-un`) sets it when it holds `n` before
-# any `o`, whose value is the rest of the cluster, or the next argument when `o` ends it.
+# any `o`, whose value is the rest of the cluster, or the next argument when `o` ends it. push_verify
+# is 0 after `--no-verify`, which skips the pre-push hook, and 1 again after a later `--verify` or
+# `--no-no-verify`, git's negation of it, which git before 2.45 (parse_long_opt) also takes from
+# `--no-n` and `--no-no`.
 # git reads options after the repository argument too, and none after the first `--` or
 # `--end-of-options`. git takes a long option from each prefix it finds unambiguous (`--dr`,
-# `--no-dr`). The argument after --repo, --receive-pack, --recurse-submodules, --exec and
+# `--no-dr`, `--no-veri`, `--veri`, `--no-n`). The argument after --repo, --receive-pack, --recurse-submodules, --exec and
 # --push-option, each also from its shortest prefix git takes (`--rep`, `--rece`, `--recu`, `--e`,
 # `--pu`), and after a lone `-o` is a value.
 push_scan() {
     local k a c options=1
-    push_help=0 push_dry=0
+    push_help=0 push_dry=0 push_verify=1
     for ((k = i + 1; k < ${#args[@]}; k++)); do
         a="${args[k]}"
         if ((options)); then
@@ -566,6 +569,9 @@ push_scan() {
                 -n) push_dry=1; continue ;;
                 --dr*) if [[ --dry-run == "$a"* ]]; then push_dry=1; fi; continue ;;
                 --no-dr*) if [[ --no-dry-run == "$a"* ]]; then push_dry=0; fi; continue ;;
+                --no-veri*) if [[ --no-verify == "$a"* ]]; then push_verify=0; fi; continue ;;
+                --veri*) if [[ --verify == "$a"* ]]; then push_verify=1; fi; continue ;;
+                --no-n*) if [[ --no-no-verify == "$a"* ]]; then push_verify=1; fi; continue ;;
                 --rep* | --rece* | --recu* | --e* | --pu*)
                     if [[ --repo == "$a"* || --receive-pack == "$a"* || --recurse-submodules == "$a"* ||
                         --exec == "$a"* || --push-option == "$a"* ]]; then
@@ -600,18 +606,64 @@ leak_check_registered() {
     ((registered))
 }
 
+# The hooks git configuration names for pre-push (hook.<name>.event), one name a line.
+config_push_hooks() {
+    local key event
+    while IFS= read -r -d '' key; do
+        event="${key#*$'\n'}" key="${key%%$'\n'*}"
+        [[ "$event" == pre-push ]] || continue
+        key="${key#hook.}"
+        printf '%s\n' "${key%.event}"
+    done < <("$_real" "${args[@]:0:i}" config --null --get-regexp '^hook\..*\.event$' 2> /dev/null)
+}
+
+# git_runs_config_hooks: whether the real git runs a hook that git configuration defines, which git does
+# from release 2.54.0 on (its Documentation/RelNotes/2.54.0.adoc: "Hook commands are now allowed to be
+# defined (possibly centrally) in the configuration files"). git_release is the release `--version`
+# names, empty when that line names none in git's form; such a git, and a 2.54.0 release candidate,
+# count as older.
+git_runs_config_hooks() {
+    local re='^git version (([0-9]+)\.([0-9]+)(\.[0-9]+)*([-.][^[:space:]]*)?)([[:space:]]|$)' line
+    local major minor candidate=0
+    git_release=""
+    line="$("$_real" --version 2> /dev/null)" || return 1
+    [[ "$line" =~ $re ]] || return 1
+    git_release="${BASH_REMATCH[1]}" major=$((10#${BASH_REMATCH[2]})) minor=$((10#${BASH_REMATCH[3]}))
+    if [[ "$git_release" == "$major.$minor"[-.]rc[0-9]* || "$git_release" == "$major.$minor.0"[-.]rc[0-9]* ]]; then
+        candidate=1
+    fi
+    ((major > 2 || (major == 2 && (minor > 54 || (minor == 54 && !candidate)))))
+}
+
 # jj pushes with --no-verify, so its transport skips pre-push hooks. Where public-leak-check.gitconfig
-# registers the public leak check's hook, every push jj runs gets it back: --no-verify goes, and
-# core.hooksPath=/dev/null keeps the hooks of the repository's hook directory off, as jj asked. A push
-# jj starts that is not its own (`jj util exec -- git push`) is a plain git push. Git runs a hook that
-# git configuration defines from release 2.54.0 on (installers/git.sh installs 2.56).
+# registers the public leak check's hook, every push jj runs gets that hook back and no other: --no-verify
+# goes, core.hooksPath=/dev/null keeps the hooks of the repository's hook directory off, and every other
+# pre-push hook of git configuration is turned off (hook.<name>.enabled=false), as jj asked. A push jj
+# starts that is not its own (`jj util exec -- git push`) is a plain git push.
+# A git older than 2.54.0 runs no hook from git configuration, so a push that would run its hooks says
+# that it goes out unchecked, and records it. In a Legion image (/opt/legion/githooks), Legion's git
+# wrapper runs Legion's own leak check on every push, so nothing is said there.
 is_jj_push=0
-if [[ "${args[i]:-}" == push ]] && from_jj; then
-    is_jj_push=1
-    if [[ "${args[i+1]:-}" == --porcelain && "${args[i+2]:-}" == --no-verify ]] && leak_check_registered; then
-        args=("${args[@]:0:i}" -c core.hooksPath=/dev/null "${args[@]:i:2}" "${args[@]:i+3}")
-        i=$((i + 2))
+if [[ "${args[i]:-}" == push ]]; then
+    if from_jj; then is_jj_push=1; fi
+    if ((is_jj_push)) && [[ "${args[i+1]:-}" == --porcelain && "${args[i+2]:-}" == --no-verify ]] && leak_check_registered; then
+        off=()
+        while IFS= read -r name; do
+            [[ -z "$name" || "$name" == public-leak-check ]] || off+=(-c "hook.$name.enabled=false")
+        done < <(config_push_hooks)
+        args=("${args[@]:0:i}" -c core.hooksPath=/dev/null "${off[@]}" "${args[@]:i:2}" "${args[@]:i+3}")
+        i=$((i + 2 + ${#off[@]}))
         set -- "${args[@]}"
+    fi
+    if [[ ! -x /opt/legion/githooks/pre-push ]] && ! git_runs_config_hooks && leak_check_registered; then
+        push_scan
+        if ((push_verify && !push_help)); then
+            (
+                # shellcheck source=SCRIPTDIR/../scripts/leak-check-gate.sh
+                source "$_shim_dir/../scripts/leak-check-gate.sh" &&
+                    leak_check_unchecked pre-push "" "git ${git_release:-of no known release} at $_real runs no hook from git configuration (2.54.0 and later do)"
+            ) || true
+        fi
     fi
 fi
 

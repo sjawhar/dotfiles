@@ -64,7 +64,7 @@ class Base(unittest.TestCase):
         self.gh_log.touch()
         self.env = {
             **{k: v for k, v in os.environ.items()
-               if not k.startswith(("GIT_CONFIG_", "PUBLIC_LEAK_CHECK"))},
+               if not k.startswith(("GIT_CONFIG_", "PUBLIC_LEAK_CHECK")) and k != "GH_CONFIG_DIR"},
             # The shim takes no gh above its own PATH entry (real_gh in shims/gh), so this checkout's
             # shims/, which a run inside the checkout has on PATH, is left out: the shim runs from outside PATH and
             # takes the fake gh first.
@@ -161,7 +161,7 @@ class Gate(Base):
         result = subprocess.run([str(GATE), "pr", "comment", "9", "--body", "x"], env=env, capture_output=True,
                                 text=True, check=False, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_misses([result.stderr], r"did not finish within 11 s$")
+        self.assert_misses([result.stderr], r"did not finish within 1 s$")
 
     def test_gate_finds_the_check_on_path(self):
         on_path = self.bin / "public-leak-check.sh"
@@ -187,8 +187,7 @@ class Gate(Base):
         api = self.run_gate("api", "-X", "POST", "repos/o/r/issues/1/comments", "-f", "body=x")
         self.assertEqual(api.returncode, 0, api.stderr)
         self.assertEqual(self.stub_log.read_text(), "")
-        self.assertEqual([read.stderr, write.stderr, api.stderr], ["", "", ""])
-        self.assertEqual(self.misses(), [])
+        self.assert_misses([read.stderr, write.stderr, api.stderr], r"^no leak check is installed \(")
 
     def test_a_check_named_but_not_executable_lets_the_call_run_with_a_warning(self):
         missing = self.tmp / "no-such-check"
@@ -277,7 +276,41 @@ class Shim(Base):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("pr comment 9 -R o/r --body x", self.gh_log.read_text())
         self.assertEqual(self.stub_log.read_text(), "")
-        self.assertEqual(self.misses(), [])
+        self.assert_misses([result.stderr], r"^no leak check is installed \(")
+
+    def test_a_gate_that_cannot_run_lets_the_call_go_with_a_warning(self):
+        self.env = {**self.as_person(), "DOTFILES_DIR": str(self.tmp / "no-dotfiles")}
+        result = self.run_shim("pr", "comment", "9", "-R", "o/r", "--body", "x", rc="3", check_path=str(self.stub))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pr comment 9 -R o/r --body x", self.gh_log.read_text())
+        self.assert_misses([result.stderr], r"/scripts/public-text-gate exited 127$")
+
+    def test_a_checks_output_is_shown_for_a_verdict_and_left_out_otherwise(self):
+        stub = self.bin / "loud-check"
+        stub.write_text('#!/bin/bash\necho "INPUT-MARKER $*" >&2\nexit ${STUB_RC:-0}\n')
+        stub.chmod(0o755)
+        refused = self.run_gate("pr", "comment", "9", "--body", "x", rc="3", check_path=str(stub))
+        self.assertEqual(refused.returncode, 3)
+        self.assertIn("INPUT-MARKER", refused.stderr)
+        failed = self.run_gate("pr", "comment", "9", "--body", "x", rc="2", check_path=str(stub))
+        self.assertEqual(failed.returncode, 0, failed.stderr)
+        self.assertNotIn("INPUT-MARKER", failed.stderr)
+        self.assert_misses([failed.stderr], r"exited 2$")
+        self.assertNotIn("INPUT-MARKER", json.dumps(self.misses()))
+
+    def test_aliases_are_expanded_before_the_check_and_a_shell_alias_is_refused(self):
+        self.env = self.as_person()
+        config = Path(self.env["XDG_CONFIG_HOME"]) / "gh" / "config.yml"
+        config.parent.mkdir(parents=True)
+        config.write_text("aliases:\n    prv: pr view\n    bad: '!gh pr comment 9 --body x'\n")
+        result = self.run_shim("prv", "9", "-R", "o/r", check_path=str(self.stub))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.stub_log.read_text().splitlines(), ["gh-guard pr view 9 -R o/r"])
+        self.assertIn("pr view 9 -R o/r", self.gh_log.read_text())
+        refused = self.run_shim("bad", check_path=str(self.stub))
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("A shell alias can write without a text check", refused.stderr)
+        self.assertNotIn("comment", self.gh_log.read_text())
 
 
 class Stdin(Base):

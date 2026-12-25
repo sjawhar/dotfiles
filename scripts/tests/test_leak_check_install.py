@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""devbox/leak-check-install --check passes only when the home copy holds every file of the pinned tag's home
+manifest, each matching its checksum line, and the pointer names the copy's launcher. The script runs from a
+scratch copy beside a pin of fixture files, with a HOME of its own."""
+from __future__ import annotations
+
+import hashlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from typing import override
+
+DOTFILES = Path(__file__).resolve().parents[2]
+HOME_FILES = ("public-leak-check.sh", "public_leak_check.py", "README.md", "must-pass-lines.txt", "gitleaks.toml")
+
+
+class LeakCheckInstallCheck(unittest.TestCase):
+    root: Path  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns these fixtures.
+    home: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+    copy: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+    script: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+    pointer: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+
+    @override
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.home = self.root / "home"
+        self.copy = self.home / ".local" / "share" / "public-leak-check"
+        self.copy.mkdir(parents=True)
+        lines: list[str] = []
+        for name in (*HOME_FILES, "leak-check-tests.py"):
+            data = f"fixture {name}\n".encode()
+            if name != "leak-check-tests.py":
+                _ = (self.copy / name).write_bytes(data)
+            lines.append(f"{hashlib.sha256(data).hexdigest()}  {name}")
+        devbox = self.root / "devbox"
+        devbox.mkdir()
+        _ = shutil.copy2(DOTFILES / "devbox" / "leak-check-install", devbox / "leak-check-install")
+        sums = "\n".join(lines)
+        pin = (f"LEAK_CHECK_TAG=leak-check-v1\nLEAK_CHECK_PREV=leak-check-v0\nLEAK_CHECK_COMMIT={'0' * 40}\n"
+               + f"LEAK_CHECK_HOME_FILES='{' '.join(HOME_FILES)}'\nLEAK_CHECK_SHA256='{sums}'\n")
+        _ = (devbox / "leak-check-tag.env").write_text(pin, encoding="utf-8")
+        self.script = devbox / "leak-check-install"
+        pointer = self.home / ".config" / "public-leak-check" / "path"
+        pointer.parent.mkdir(parents=True)
+        _ = pointer.write_text(f"{self.copy / 'public-leak-check.sh'}\n", encoding="utf-8")
+        self.pointer = pointer
+
+    def check(self) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([str(self.script), "--check"], capture_output=True, text=True, check=False, timeout=60,
+                              env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
+
+    def test_the_whole_manifest_passes(self) -> None:
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("leak-check-v1", result.stdout)
+
+    def test_a_missing_or_changed_home_file_fails(self) -> None:
+        for name in HOME_FILES:
+            with self.subTest(file=name):
+                path = self.copy / name
+                data = path.read_bytes()
+                path.unlink()
+                missing = self.check()
+                _ = path.write_bytes(data + b"changed\n")
+                changed = self.check()
+                _ = path.write_bytes(data)
+                self.assertEqual((missing.returncode, changed.returncode), (1, 1), missing.stderr + changed.stderr)
+                self.assertIn("does not hold leak-check-v1", missing.stderr)
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_a_pointer_that_names_another_file_fails(self) -> None:
+        _ = self.pointer.write_text("/somewhere/else/public-leak-check.sh\n", encoding="utf-8")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("does not name", result.stderr)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

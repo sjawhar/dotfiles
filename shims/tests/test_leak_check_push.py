@@ -175,8 +175,8 @@ class LeakCheckPushTest(BoundedTestCase):
         took = time.monotonic() - started
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.remote_tip(), tip)
-        self.assertLess(took, 60, "the bound is the deadline and 10 s")
-        self.assert_one_miss(result.stderr, rf"^the leak check {re.escape(str(self.stub))} did not finish within 11 s$")
+        self.assertLess(took, 30, "the bound is the deadline, and a second more for a check that ignores TERM")
+        self.assert_one_miss(result.stderr, rf"^the leak check {re.escape(str(self.stub))} did not finish within 1 s$")
         pid = int(child.read_text(encoding="utf-8"))
         deadline = time.monotonic() + 10
         while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
@@ -218,6 +218,34 @@ class LeakCheckPushTest(BoundedTestCase):
         self.assertNotIn("repository hook ran", result.stderr)
         self.assertEqual(self.remote_tip(), tip)
         self.assertIn("ARGS: origin", self.stub_log.read_text(encoding="utf-8"))
+
+    def test_jj_turns_off_every_other_pre_push_hook_of_git_configuration(self) -> None:
+        tip = self.commit("text")
+        _ = self.ok("git", "config", "hook.reject.event", "pre-push")
+        _ = self.ok("git", "config", "hook.reject.command", "echo 'repository config hook ran' >&2; exit 1")
+        refused = self.run_command("git", "push", "--dry-run", "origin", "main")
+        self.assertIn("repository config hook ran", refused.stderr, "control: the hook runs on a git push")
+        _ = self.ok("jj", "git", "init", "--colocate")
+        result = self.run_command("jj", "git", "push", "--remote", "origin", "--bookmark", "main")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("repository config hook ran", result.stderr)
+        self.assertEqual(self.remote_tip(), tip)
+        self.assertIn("ARGS: origin", self.stub_log.read_text(encoding="utf-8"))
+
+    def test_a_git_older_than_2_54_says_the_push_went_out_unchecked(self) -> None:
+        old = write_executable(self.root / "old-git" / "git",
+                               f'#!/bin/bash\n[[ "$1" == --version ]] && {{ echo "git version 2.43.0"; exit 0; }}\nexec {real_binary("git")} "$@"\n')
+        self.env["PATH"] = os.pathsep.join([str(ROOT / "shims"), str(old.parent), self.env["PATH"]])
+        tip = self.commit("text")
+        result = self.run_command("git", "push", "origin", "main")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.remote_tip(), tip)
+        self.assert_one_miss(result.stderr, rf"^git 2\.43\.0 at {re.escape(str(old))} runs no hook from git configuration")
+        self.misses.unlink()
+        _ = self.commit("more text")
+        quiet = self.run_command("git", "push", "--no-verify", "origin", "main")
+        self.assertEqual(quiet.returncode, 0, quiet.stderr)
+        self.assertEqual(self.records(), [], "--no-verify asks for no hook, so nothing went out unchecked")
 
     def test_a_missing_hook_script_lets_the_push_go_and_records_the_miss(self) -> None:
         # A HOME whose .dotfiles holds the hook's configuration and not the script it runs.
@@ -278,6 +306,31 @@ class LeakCheckHookTest(BoundedTestCase):
         result = self.hook("https://github.com/o/r.git", PUBLIC_LEAK_CHECK=str(self.stub), STUB_RC="3")
         self.assertEqual(result.returncode, 3, result.stderr)
         self.assertFalse(self.misses.exists())
+
+    def test_a_failed_checks_output_is_left_out_and_a_findings_is_shown(self) -> None:
+        stub = write_executable(self.root / "loud-check", '#!/bin/bash\ncat > /dev/null\necho "INPUT-MARKER $*" >&2\nexit "$STUB_RC"\n')
+        refused = self.hook("https://github.com/o/r.git", PUBLIC_LEAK_CHECK=str(stub), STUB_RC="3")
+        self.assertEqual(refused.returncode, 3)
+        self.assertIn("INPUT-MARKER", refused.stderr)
+        failed = self.hook("https://x:secret@github.com/o/r.git", PUBLIC_LEAK_CHECK=str(stub), STUB_RC="2")
+        self.assertEqual(failed.returncode, 0, failed.stderr)
+        self.assertNotIn("INPUT-MARKER", failed.stderr)
+        self.assertNotIn("secret", failed.stderr + self.misses.read_text(encoding="utf-8"))
+        self.assertIn("LEAK CHECK DID NOT FINISH: the leak check", failed.stderr)
+
+    def test_a_hook_without_its_library_lets_the_push_go_and_records_the_miss(self) -> None:
+        alone = self.root / "alone" / "leak-check-pre-push"
+        alone.parent.mkdir()
+        _ = alone.write_bytes(HOOK.read_bytes())
+        alone.chmod(0o755)
+        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+            [str(alone), "origin", "https://github.com/o/r.git"], env={**self.env, "PUBLIC_LEAK_CHECK": str(self.stub), "STUB_RC": "3"},
+            input="", text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"LEAK CHECK DID NOT FINISH: cannot read {alone.parent}/leak-check-gate.sh. This push to o/r went out unchecked.",
+                      result.stderr)
+        record = cast(dict[str, str], json.loads(self.misses.read_text(encoding="utf-8")))
+        self.assertEqual((record["mode"], record["why"]), ("pre-push", f"cannot read {alone.parent}/leak-check-gate.sh"))
 
     def test_an_unwritable_record_still_lets_the_push_go(self) -> None:
         state = self.root / "state"

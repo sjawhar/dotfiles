@@ -197,12 +197,12 @@ class WithACheck(PipeBodyBase):
     def test_a_fifo_named_by_its_own_path_is_left_to_the_gate(self) -> None:
         # mkfifo's pipe has a path of its own, which the shim cannot point at a file: the gate gets that path, and the
         # stub cannot read it as a regular file (exit 2). A check that cannot finish lets the call go, with the
-        # warning, so gh reads the pipe from its writer.
+        # warning and without the check's own output, so gh reads the pipe from its writer.
         os.mkfifo(self.work / "pipe")
         line = 'printf "fifo body" > pipe & "$GH" pr edit 11 -R "$REPO" --body-file pipe; status=$?; wait $!; exit $status'
         result = self.run_line(line)
         stderr = result.stderr.decode("utf-8", "replace")
-        self.assertIn("gate stub: pipe is not a regular file", stderr)
+        self.assertNotIn("gate stub", stderr)
         self.assertRegex(stderr, r"(?m)^LEAK CHECK DID NOT FINISH: the leak check \S+ exited 2\. This gh call went out unchecked\.$")
         _ = self.assert_sent(result, b"fifo body")
 
