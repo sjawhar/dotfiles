@@ -7,20 +7,20 @@ Read before you brief `ce-babysit-pr`, start a watcher, diagnose a silent one, o
 Give `ce-babysit-pr` these instructions before its first tick:
 
 1. No automatic base update: no `update-branch` and no base merge of your own. Where "When to integrate the base" in `landing-a-pr`'s `references/history-and-pushes.md` gives a reason, message the person who owns the work and integrate only when they decide to.
-2. Wake on the PR's Envoy topic (`skill://envoy`, "Wait for CI or a merge"). Do not block on `gh pr checks --watch`, `gh run watch` or a sleep loop: the turn misses review events. On a repo our GitHub App is not installed on, the subscription is accepted but never fires (`skill://envoy`, "Subscribe to a topic"). There, run one `gh pr checks` without `--watch` every 120 seconds or more. On a rate-limit error, back off; do not retry sooner.
-3. When one check completes, wait without a full tick until every expected check is present and done: each check the branch rules require (`gh pr checks <N> -R <owner>/<repo> --required`) and each check the previous head ran. Tick then, on a review event, or on a push. Zero checks is not "all passed".
+2. Set one deadline for the head and wake on the PR's Envoy `checks` event for that head SHA (`skill://envoy`, "Wait for CI or a merge"). If no matching event has arrived at the deadline, read the event store once for that head. If the store is unavailable, has no relevant rows or still shows unfinished checks, run `gh pr checks` once without `--watch`. Do not use `gh run watch` or sleep, and do not repeat the read on a repository the GitHub App covers. On a repository without the App, such as an upstream, no event fires and the store has no rows: read `gh pr checks` for the head at most once per the workflow's settle time (120 seconds or more), at most 10 reads per head, and stop at settlement, a push or the tenth read. If GitHub refuses the read, or the reads run out first, report the status as unknown.
+3. Wait without a full tick until every expected check is present and done: each required check and each check the previous head ran. Read the list of required checks once if you do not have it. Tick on settlement, a review event or a push. Zero checks is not "all passed".
 4. Skip your checkout step; edit the PR title, body and `## Verification` directly. Your sub-skills do not approve gated runs or merge.
 5. `MERGEABLE`, `CLEAN`, no open review items and settled checks do not make the PR ready. Proof and a review decide.
-6. Keep your dedup, stale-sha cancellation, trajectory triggers, settle window and backstop, so one event does not start two fix rounds. The trajectory triggers are your own `references/tick.md` thresholds over `pr-snapshot`'s `trajectory` facts.
+6. Keep your dedup, stale-sha cancellation, trajectory triggers and settle window, so one event does not start two fix rounds. Use the single deadline read in step 2 as the CI backstop. The trajectory triggers are your own `references/tick.md` thresholds over `pr-snapshot`'s `trajectory` facts.
 
 ## The watcher
 
-- Read its first poll. Silence fits a missing command, a broken parser, an expired token and no event alike. Before you act on its exit, read the run's own status.
+- Confirm the subscription and read its warnings. Silence fits a missing command, an expired token and no event alike. When a watcher exits without a matching terminal event, use the one deadline read above.
 - List the real job names before you write a filter. Match the full nested name, not a substring such as "deploy", and record the exact job and conclusion you wait for.
 - A review someone acknowledged but has not posted keeps the PR not ready, green CI included. Events wake you; a fresh snapshot says what is true.
-- Call `gh` fresh for each observation so the token refreshes; do not capture one token for a long loop. Check run-list limits and event filters before you conclude every run for a sha finished.
+- Check run-list limits and event filters before you conclude every run for a SHA finished.
 - A long watch stream can stop cleanly. When it underpins proof, reconcile its object IDs with independent reads or driver actions, and resume from the last resource version where supported.
-- Count and kill a watcher by its parent. A wrapped watch (`knives gh -- pr checks … --watch`) is a wrapper and a `gh` child. Kill the wrapper by pid, then confirm the child is gone.
+- If you must stop an old watcher, kill its wrapper by PID, then confirm the child is gone.
 - After a two-call `gh` operation (`pr ready --undo` then `pr ready`, a label added then removed, auto-merge disabled then enabled), one half can land while the other fails. Read the field you meant to change (`gh pr view <N> --json isDraft,labels,reviewDecision,autoMergeRequest`), not the last error.
 
 ## The deploy run
