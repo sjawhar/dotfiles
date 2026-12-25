@@ -28,7 +28,7 @@ SPEC.loader.exec_module(gh_app_token)
 GIT_CONFIG = {
     "gh-app.agent.app-id": "3202636",
     "gh-app.agent.broker-secret": "GITHUB_APP_SJAWHAR",
-    "gh-app.agent.fallback-secret": "GH_PUBLIC_REPO_PAT",
+    "gh-app.agent.fallback-secret": "SAMI_GH_PUBLIC_REPO_PAT",
 }
 
 
@@ -55,7 +55,7 @@ NARROWED_RESPONSE = release(sjawhar=(111, "broker-token-sjawhar-narrowed"))
 SECRETS_STUB = """#!/bin/sh
 printf '%s\\n' "$*" >> "$SECRETS_STUB_LOG"
 case "$2" in
-  GH_PUBLIC_REPO_PAT) printf '%s\\n' ghp_stub_upstream_token ;;
+  SAMI_GH_PUBLIC_REPO_PAT) printf '%s\\n' ghp_stub_upstream_token ;;
   *) printf '%s\\n' "secrets: secret '$2' not found" >&2; exit 1 ;;
 esac
 """
@@ -75,7 +75,7 @@ if [ -n "${CLIENT_STUB_EXIT:-}" ]; then
   [ -z "${CLIENT_STUB_STDERR:-}" ] || printf '%s\\n' "$CLIENT_STUB_STDERR" >&2
   exit "$CLIENT_STUB_EXIT"
 fi
-if [ "$1" = GH_PUBLIC_REPO_PAT ]; then
+if [ "$1" = SAMI_GH_PUBLIC_REPO_PAT ]; then
   printf '%s\\n' ghp_broker_upstream_token
   exit 0
 fi
@@ -263,7 +263,7 @@ class GhAppTokenTests(unittest.TestCase):
         (mise_data / "shims" / "secrets").chmod(0o700)
         with patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "MISE_DATA_DIR": str(mise_data)}):
             self.assertEqual(
-                gh_app_token.resolve_secret("GH_PUBLIC_REPO_PAT"), "ghp_stub_upstream_token"
+                gh_app_token.resolve_secret("SAMI_GH_PUBLIC_REPO_PAT"), "ghp_stub_upstream_token"
             )
 
     def test_the_broker_is_asked_through_mise_shims_when_the_caller_removed_them_from_path(self):
@@ -380,9 +380,9 @@ class GhAppTokenTests(unittest.TestCase):
         # An uncovered owner gets the personal token, but never silently: the caller must
         # see that the identity about to act is the human's and not the App's.
         self.assertIn("METR", stderr)
-        self.assertIn("GH_PUBLIC_REPO_PAT", stderr)
+        self.assertIn("SAMI_GH_PUBLIC_REPO_PAT", stderr)
         self.assertIn("personal", stderr)
-        self.assertEqual(self.secrets_calls(), ["get GH_PUBLIC_REPO_PAT --value"])
+        self.assertEqual(self.secrets_calls(), ["get SAMI_GH_PUBLIC_REPO_PAT --value"])
         self.assertEqual(self.client_calls(), self.broker_command("metr"))
         self.assertEqual(
             gh_app_token.get_cached_token("agent", "trajectory-labs-pbc"),
@@ -407,11 +407,11 @@ class GhAppTokenTests(unittest.TestCase):
 
         self.assertEqual(rc, 0, stderr)
         self.assertIn("password=ghp_broker_upstream_token", stdout)
-        self.assertIn("GH_PUBLIC_REPO_PAT", stderr)
+        self.assertIn("SAMI_GH_PUBLIC_REPO_PAT", stderr)
         self.assertEqual(self.secrets_calls(), [])
         self.assertEqual(
             self.client_calls(),
-            self.broker_command("can1357") + self.broker_command("can1357", secret="GH_PUBLIC_REPO_PAT"),
+            self.broker_command("can1357") + self.broker_command("can1357", secret="SAMI_GH_PUBLIC_REPO_PAT"),
         )
         self.assertFalse(gh_app_token.token_cache_file("agent", "can1357").exists())
 
@@ -422,7 +422,7 @@ class GhAppTokenTests(unittest.TestCase):
         stub = self.stub_dir / "agent-secrets"
         stub.write_text(
             stub.read_text().replace(
-                'if [ "$1" = GH_PUBLIC_REPO_PAT ]; then',
+                'if [ "$1" = SAMI_GH_PUBLIC_REPO_PAT ]; then',
                 f'if [ "$1" = GH_MISSING_TOKEN ]; then\n  printf \'%s\\n\' \'{cause}\' >&2\n  exit 1\nfi\nif false; then',
                 1,
             )
@@ -457,7 +457,7 @@ class GhAppTokenTests(unittest.TestCase):
             os.chdir(previous)
         self.assertEqual(rc, 0, stderr)
         self.assertIn("password=ghp_stub_upstream_token", stdout)
-        self.assertEqual(self.secrets_calls(), ["get GH_PUBLIC_REPO_PAT --value"])
+        self.assertEqual(self.secrets_calls(), ["get SAMI_GH_PUBLIC_REPO_PAT --value"])
         self.assertEqual(self.client_calls(), self.broker_command("can1357"))
 
     def test_an_agents_write_to_a_covered_owner_is_untouched(self):
@@ -1695,7 +1695,7 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
             '[gh-app "agent"]\n'
             "\tapp-id = 123\n"
             "\tbroker-secret = GITHUB_APP_SJAWHAR\n"
-            "\tfallback-secret = GH_PUBLIC_REPO_PAT\n"
+            "\tfallback-secret = SAMI_GH_PUBLIC_REPO_PAT\n"
         )
         # A Legion pane's XDG_CONFIG_HOME: a directory with no git/config in it.
         self.legion_xdg_config_home = self.root / "legion-xdg-config"
@@ -1977,6 +1977,21 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
                     )
         self.assertEqual(self.calls(self.secrets_log), [])
         self.assertEqual(self.calls(self.client_log), [])
+
+
+class RepositoryFallbackSecretIsStored(unittest.TestCase):
+    def test_the_agent_profiles_fallback_secret_is_a_key_of_secrets_env(self):
+        repo = Path(__file__).resolve().parents[2]
+        name = subprocess.run(
+            ["git", "config", "--file", str(repo / ".gitconfig"), "gh-app.agent.fallback-secret"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        keys = {
+            line.split("=", 1)[0]
+            for line in (repo / "secrets.env").read_text(encoding="utf-8").splitlines()
+            if "=" in line and not line.startswith("#")
+        }
+        self.assertIn(name, keys)
 
 
 if __name__ == "__main__":

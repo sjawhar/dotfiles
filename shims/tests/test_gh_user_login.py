@@ -30,7 +30,7 @@ AGENT_CONFIG = DOTFILES / "scripts" / "gh-agent-config"
 AGENT_SESSION = DOTFILES / "scripts" / "agent-session"
 USER_TOKEN = "gho_FAKEUSERTOKEN0000000000000000000000"
 APP_TOKEN = "ghs_FAKEAPPTOKEN00000000000000000000000"
-# The upstream token gh-app-token answers for an owner with no App installation (GH_PUBLIC_REPO_PAT).
+# The upstream token gh-app-token answers for an owner with no App installation (SAMI_GH_PUBLIC_REPO_PAT).
 PAT_TOKEN = "ghp_FAKEPUBLICREPOPAT000000000000000000"
 HEAD = "556750abe84e20ed2e431d7dcf4b029df4d7bd9a"
 REVIEW = ["pr", "review", "1178", "-R", "o/r", "--approve", "--body", "VERDICT: APPROVE"]
