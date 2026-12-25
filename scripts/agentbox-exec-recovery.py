@@ -138,6 +138,20 @@ class Refusal(Exception):
     pass
 
 
+class StoppedSessionRefusal(Refusal):
+    def __init__(self, saved: RecoveryRecord, detail: str) -> None:
+        report = saved["exact"]["report"]
+        message = (
+            f"Docker container {saved['cid']} is stopped and preserved. {detail} " +
+            f"The pending session is {report['session']} at {report['file']}. " +
+            "No automatic recovery command can resume another reported session from this stopped box."
+        )
+        if saved["client"] is not None:
+            pid, start = saved["client"]
+            message += f" The saved Docker waiter is PID {pid}, start {start}."
+        super().__init__(message)
+
+
 class SignalRejected(Refusal):
     def __init__(self, reason: SignalRefusalReason, message: str) -> None:
         super().__init__(message)
@@ -186,13 +200,13 @@ def command(
                           env=env, input=input_text)
 
 
-def docker_timeout(deadline: float | None) -> float:
+def docker_timeout(deadline: float | None, limit: float = DOCKER_TIMEOUT) -> float:
     if deadline is None:
-        return DOCKER_TIMEOUT
+        return limit
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise subprocess.TimeoutExpired("Docker shutdown observation", 0)
-    return min(DOCKER_TIMEOUT, remaining)
+        raise subprocess.TimeoutExpired("Docker observation", 0)
+    return min(limit, remaining)
 
 
 def docker_json(target: str, *, deadline: float | None = None) -> DockerContainer | None:
@@ -209,9 +223,9 @@ def docker_json(target: str, *, deadline: float | None = None) -> DockerContaine
     return entries[0]
 
 
-def docker_probe(cid: str) -> Literal["healthy", "broken", "unknown"]:
+def docker_probe(cid: str, *, deadline: float | None = None) -> Literal["healthy", "broken", "unknown"]:
     # Sysbox can still start the unprivileged variant while root exec is broken.
-    result = command("docker", "exec", cid, "/bin/true")
+    result = command("docker", "exec", cid, "/bin/true", timeout=docker_timeout(deadline))
     if result.returncode == 0:
         return "healthy"
     return "broken" if any(INCIDENT.search(stream) for stream in (result.stdout, result.stderr)) else "unknown"
@@ -685,7 +699,7 @@ def observe_shutdown(
             current = process_probe(args, container, box, run_user, saved["storage"], deadline=deadline)
         except (Refusal, OSError, ValueError, subprocess.TimeoutExpired):
             current = None
-        # The runner may already have scheduled a relaunch when it receives the hang-up.
+        # The runner can have a relaunch queued before its main receives the hang-up.
         if current is not None and same_runner(current, original) and current["main"] != original["main"]:
             container = inspect()
             if container is None or original_exited(container, saved):
@@ -783,15 +797,14 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
             require(state["Pid"] == 0, "the box still has an init process")
             if not saved.get("drained"):
                 require(original_exited(container, saved), "Docker did not confirm the original generation exited")
-                saved_session = f"session {report['session']} at {report['file']}"
                 try:
                     stopped_report = parse_report(run_user / "agentbox-session")
                 except (Refusal, OSError, ValueError) as error:
-                    raise Refusal(f"Docker container {cid} exited without a verifiable final session report ({error}). " +
-                                  f"Named recovery can only resume the saved {saved_session}.") from error
+                    raise StoppedSessionRefusal(saved, f"There is no verifiable final session report ({error}).") from error
                 if not same_session(stopped_report, report):
-                    raise Refusal(f"Docker container {cid} last reported session {stopped_report['session']} at " +
-                                  f"{stopped_report['file']}. Named recovery can only resume the saved {saved_session}.")
+                    raise StoppedSessionRefusal(
+                        saved, f"The box last reported session {stopped_report['session']} at {stopped_report['file']}."
+                    )
             check_dead(args, dsn, report)
             check_store(args, dsn, report)
             saved["drained"] = True
@@ -808,39 +821,36 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
         # and a new Docker generation before the original launcher can attach again.
         deadline = time.monotonic() + REPORT_TIMEOUT
         while time.monotonic() < deadline:
-            container = docker_json(cid)
+            container = docker_json(cid, deadline=deadline)
             if container is None:
                 return retire_missing_container(args, pending, saved, boot)
-            if container["State"]["Status"] != "running" or container["State"]["StartedAt"] == saved["started"]:
+            if (container["Id"] != cid or container["State"]["Status"] != "running" or
+                    container["State"]["StartedAt"] == saved["started"]):
                 raise Refusal("the replacement box did not stay running")
             try:
-                new_report = parse_report(run_user / "agentbox-session")
-            except FileNotFoundError:
-                time.sleep(0.25)
+                verified = process_probe(args, container, box, run_user, storage, deadline=deadline)
+            except (Refusal, OSError, ValueError, subprocess.TimeoutExpired):
+                # The entrypoint starts services before the runner replaces the previous report.
+                time.sleep(min(0.25, max(0, deadline - time.monotonic())))
                 continue
-            if new_report["inode"] != report["inode"]:
-                require(new_report["session"] == report["session"] and new_report["file"] == report["file"],
-                        "the replacement box reported a different session")
-                require(docker_probe(cid) == "healthy", "Docker exec did not recover")
-                verified = process_probe(args, container, box, run_user, storage)
-                require(verified["report"] == new_report, "the session changed before recovery was confirmed")
-                require(not (run_user / HANDOFF).exists(), "the current runner did not consume the session handoff")
-                renewal = command(str(args.dotfiles / "scripts/agentbox"), "recover-exec", "--restore-renewal",
-                                  box, cid, timeout=60)
-                require(renewal.returncode == 0 and renewal.stdout.strip() == "renewal-checked",
-                        renewal.stderr.strip() or "could not confirm the box's broker renewal")
-                current = docker_json(cid)
-                if current is None:
-                    return retire_missing_container(args, pending, saved, boot)
-                require(current["Id"] == cid and current["State"]["Status"] == "running" and
-                        current["State"]["StartedAt"] == container["State"]["StartedAt"] and
-                        current["State"]["Pid"] == container["State"]["Pid"],
-                        "the box changed while confirming broker renewal")
-                release_launcher(args.proc, client)
-                pending.unlink()
-                print(f"agentbox: {box}: restored Docker exec and resumed session {report['session']}")
-                return 0
-            time.sleep(0.25)
+            require(same_session(verified["report"], report), "the replacement box reported a different session")
+            require(docker_probe(cid, deadline=deadline) == "healthy", "Docker exec did not recover")
+            require(not (run_user / HANDOFF).exists(), "the current runner did not consume the session handoff")
+            renewal = command(str(args.dotfiles / "scripts/agentbox"), "recover-exec", "--restore-renewal",
+                              box, cid, timeout=docker_timeout(deadline, 60))
+            require(renewal.returncode == 0 and renewal.stdout.strip() == "renewal-checked",
+                    renewal.stderr.strip() or "could not confirm the box's broker renewal")
+            current = docker_json(cid, deadline=deadline)
+            if current is None:
+                return retire_missing_container(args, pending, saved, boot)
+            require(current["Id"] == cid and current["State"]["Status"] == "running" and
+                    current["State"]["StartedAt"] == container["State"]["StartedAt"] and
+                    current["State"]["Pid"] == container["State"]["Pid"],
+                    "the box changed while confirming broker renewal")
+            release_launcher(args.proc, client)
+            pending.unlink()
+            print(f"agentbox: {box}: restored Docker exec and resumed session {report['session']}")
+            return 0
         raise Refusal("the replacement runner did not report the resumed session")
     finally:
         os.close(lock)
@@ -907,7 +917,7 @@ def main() -> int:
         return recover(args, box, match)
     except (Refusal, OSError, ValueError, IndexError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
         print(f"agentbox: {box}: recovery stopped: {error}", file=sys.stderr)
-        if (args.run_base / box / PENDING).is_file():
+        if not isinstance(error, StoppedSessionRefusal) and (args.run_base / box / PENDING).is_file():
             print(f"agentbox: the recovery record is preserved. Retry with `agentbox recover-exec {box}`.",
                   file=sys.stderr)
         return 2

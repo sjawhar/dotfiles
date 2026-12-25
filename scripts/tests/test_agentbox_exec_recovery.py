@@ -91,6 +91,28 @@ def observe_container(root: Path, container: dict[str, object]) -> None:
     tmp.replace(root / "container.json")
 
 
+def start_box_runner(root: Path, runtime: Path, container: dict[str, object]) -> int:
+    config = container["Config"]
+    assert isinstance(config, dict)
+    env = dict(item.split("=", 1) for item in config["Env"])
+    env.update(HOME=str(root / "home"), XDG_RUNTIME_DIR=str(runtime), AGENTBOX_BOX=BOX,
+               PATH=f"{root}/box-bin:/usr/bin:/bin", FIXTURE_ROOT=str(root), PYTHONPATH=str(DOTFILES))
+    run = config["Cmd"]
+    result = subprocess.run([os.environ["FIXTURE_BUN"], *run[1:]], cwd=config["WorkingDir"],
+                            env=env, capture_output=True, text=True, check=False, timeout=10)
+    if result.returncode:
+        print(result.stderr, file=sys.stderr)
+        return result.returncode
+    runner_pid = int((runtime / "agentbox-runner").read_text().splitlines()[-1].split("=", 1)[1])
+    omp_pid = int((runtime / "agentbox-session").read_text().splitlines()[1].split("=", 1)[1])
+    omp_argv = json.loads((root / "box-omp-argv").read_text())
+    container["pids"] = [NEW_INIT, NEW_RUNNER, NEW_MAIN]
+    fake_process(root / "proc", NEW_RUNNER, NEW_INIT, runner_pid, run)
+    fake_process(root / "proc", NEW_MAIN, NEW_RUNNER, omp_pid, ["omp", *omp_argv])
+    (root / "container.json").write_text(json.dumps(container))
+    return 0
+
+
 def docker_double(root: Path, argv: list[str]) -> int:
     state_file = root / "container.json"
     container = json.loads(state_file.read_text())
@@ -162,6 +184,15 @@ def docker_double(root: Path, argv: list[str]) -> int:
             if (root / "fail-final-census").exists():
                 (root / "final-census-failed").touch()
                 return 125
+        if state["StartedAt"] == "new" and (root / "defer-runner").is_file():
+            observed = root / "report-before-runner"
+            if not observed.exists():
+                observed.write_bytes((runtime / "agentbox-session").read_bytes())
+            else:
+                rc = start_box_runner(root, runtime, container)
+                if rc:
+                    return rc
+                (root / "defer-runner").unlink()
         print("PID")
         for pid in container["pids"]:
             print(pid)
@@ -214,25 +245,15 @@ def docker_double(root: Path, argv: list[str]) -> int:
                 return 1
         if (root / "mutate-handoff").exists():
             (runtime / "agentbox-exec-recovery").write_text("unfinished write")
-        config = container["Config"]
-        env = dict(item.split("=", 1) for item in config["Env"])
-        env.update(HOME=str(root / "home"), XDG_RUNTIME_DIR=str(runtime), AGENTBOX_BOX=BOX,
-                   PATH=f"{root}/box-bin:/usr/bin:/bin", FIXTURE_ROOT=str(root), PYTHONPATH=str(DOTFILES))
-        run = config["Cmd"]
-        result = subprocess.run([os.environ["FIXTURE_BUN"], *run[1:]], cwd=config["WorkingDir"],
-                                env=env, capture_output=True, text=True, check=False, timeout=10)
-        if result.returncode:
-            print(result.stderr, file=sys.stderr)
-            return result.returncode
-        runner_pid = int((runtime / "agentbox-runner").read_text().splitlines()[-1].split("=", 1)[1])
-        omp_pid = int((runtime / "agentbox-session").read_text().splitlines()[1].split("=", 1)[1])
-        omp_argv = json.loads((root / "box-omp-argv").read_text())
         state.update(Status="running", Pid=NEW_INIT, StartedAt="new")
-        container.update(pids=[NEW_INIT, NEW_RUNNER, NEW_MAIN])
+        container["pids"] = [NEW_INIT]
         fake_process(root / "proc", NEW_INIT, 1, 1, ["/sbin/docker-init"])
-        fake_process(root / "proc", NEW_RUNNER, NEW_INIT, runner_pid, run)
-        fake_process(root / "proc", NEW_MAIN, NEW_RUNNER, omp_pid, ["omp", *omp_argv])
-        state_file.write_text(json.dumps(container))
+        if (root / "defer-runner").is_file():
+            state_file.write_text(json.dumps(container))
+        else:
+            rc = start_box_runner(root, runtime, container)
+            if rc:
+                return rc
         print(CID)
     elif argv[0] == "ps":
         if "{{.Names}}\t{{.ID}}" in argv:
@@ -620,23 +641,19 @@ def test_replacement_main_is_never_signalled(
 
 
 def test_acknowledged_hangup_can_finish_a_slow_graceful_shutdown(recovery: RecoveryFixture) -> None:
-    (recovery.root / "shutdown.delay").write_text("3")
+    (recovery.root / "shutdown.delay").write_text("6")
     result = recovery.run(AGENTBOX, "recover-exec", BOX)
     assert result.returncode == 0, result.stdout + result.stderr
     assert recovery.main.wait(timeout=5) == 129
     begun = (recovery.root / "shutdown").stat().st_mtime_ns
     saved = (recovery.root / "shutdown.complete").stat().st_mtime_ns
-    assert saved - begun >= 2_900_000_000
+    assert saved - begun > 5_000_000_000
     assert recovery.calls("wait") == []
     assert recovery.calls("start") == [["start", CID]]
     assert not recovery.pending.exists()
 
 
-@pytest.mark.parametrize("evidence", ["valid", "changed-report", "missing-report", "missing-store", "live-lease"])
-def test_retry_after_nonstandard_exit_depends_on_session_evidence(
-    recovery: RecoveryFixture, evidence: str,
-) -> None:
-    configure_sql_store(recovery)
+def leave_original_stopped_after_lost_reply(recovery: RecoveryFixture) -> dict[str, object]:
     (recovery.root / "lose-signal-response").touch()
     first = recovery.run(AGENTBOX, "recover-exec", BOX)
     assert first.returncode == 2 and recovery.pending.exists()
@@ -647,6 +664,39 @@ def test_retry_after_nonstandard_exit_depends_on_session_evidence(
     container["State"].update(Status="exited", Pid=0, ExitCode=128 + signal.SIGTERM)
     container["pids"] = []
     recovery.container.write_text(json.dumps(container))
+    return container
+
+
+@pytest.mark.parametrize("reported", [True, False])
+def test_stopped_box_with_unusable_report_preserves_the_box_and_paused_waiter(
+    recovery: RecoveryFixture, reported: bool,
+) -> None:
+    with attached_launcher(recovery) as (host, waiter):
+        container = leave_original_stopped_after_lost_reply(recovery)
+        start = Path(f"/proc/{waiter}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+        report = recovery.run_user / "agentbox-session"
+        other_file = recovery.transcript.with_name(f"relocated_{OTHER}.jsonl")
+        if reported:
+            write_report(report, 3, OTHER, str(other_file))
+        else:
+            report.unlink()
+        refused = recovery.run(AGENTBOX, "recover-exec", BOX)
+        assert refused.returncode == 2
+        assert recovery.pending.exists() and json.loads(recovery.container.read_text()) == container
+        assert host.poll() is None and waiter_state(waiter) == "T"
+        assert recovery.calls("start") == recovery.calls("rm") == []
+        assert all(value in refused.stderr for value in (CID, SID, str(recovery.transcript), str(waiter), start))
+        if reported:
+            assert OTHER in refused.stderr and str(other_file) in refused.stderr
+        assert f"{AGENTBOX.name} recover-exec {BOX}" not in refused.stderr
+
+
+@pytest.mark.parametrize("evidence", ["valid", "changed-report", "missing-report", "missing-store", "live-lease"])
+def test_retry_after_nonstandard_exit_depends_on_session_evidence(
+    recovery: RecoveryFixture, evidence: str,
+) -> None:
+    configure_sql_store(recovery)
+    container = leave_original_stopped_after_lost_reply(recovery)
     other_file = recovery.transcript.with_name(f"relocated_{SID}.jsonl")
     if evidence == "changed-report":
         write_report(recovery.run_user / "agentbox-session", 3, SID, str(other_file))
@@ -681,7 +731,10 @@ def test_retry_after_nonstandard_exit_depends_on_session_evidence(
             assert str(other_file) in retried.stderr
 
 
-def test_retry_accepts_a_rewritten_report_of_the_same_session(recovery: RecoveryFixture) -> None:
+@pytest.mark.parametrize("defer_runner", [False, True])
+def test_retry_accepts_a_rewritten_report_of_the_same_session(
+    recovery: RecoveryFixture, defer_runner: bool,
+) -> None:
     (recovery.root / "lose-signal-response").touch()
     first = recovery.run(AGENTBOX, "recover-exec", BOX)
     assert first.returncode == 2 and recovery.pending.exists()
@@ -689,11 +742,17 @@ def test_retry_accepts_a_rewritten_report_of_the_same_session(recovery: Recovery
     old_inode = report.stat().st_ino
     write_report(report, 3, SID, str(recovery.transcript))
     assert report.stat().st_ino != old_inode
+    rewritten = report.read_bytes()
+    if defer_runner:
+        (recovery.root / "defer-runner").touch()
     resumed = recovery.run(AGENTBOX, "recover-exec", BOX)
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
     assert (recovery.root / "shutdown").is_file()
     assert recovery.calls("wait") == []
     assert recovery.calls("start") == [["start", CID]]
+    if defer_runner:
+        assert (recovery.root / "report-before-runner").read_bytes() == rewritten
+        assert not (recovery.root / "defer-runner").exists()
     assert not recovery.pending.exists()
 
 
