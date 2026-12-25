@@ -351,7 +351,10 @@ no session or agent box has), and after that works only through the handle. Each
 inside a cached executable) is opened by `openat2` with `RESOLVE_NO_XDEV`, so the kernel refuses a
 mount crossed at the open, and checked by its handle to be on the cache's own mount (`mnt_id` in
 `/proc/self/fdinfo`): a bind mount of the same filesystem is caught with no path to compare, and a
-directory on another mount is kept, counted (`mount`) and fails the step. A first pass reads every
+directory on another mount is kept, counted (`mount`) and fails the step. `gocache` itself is opened from its
+root's handle the same way and must be on the root's mount, so a cache bound there from elsewhere
+is refused, and said. A cached executable's directories are all walked, removing nothing, before
+any of it goes, so a mount anywhere in one keeps it whole. A first pass reads every
 entry. Then passes remove entries, oldest first: each entry unused for 25 hours, picked as Go's
 `trimSubdir` (`cmd/go/internal/cache`) picks one (its mtime before the cutoff, so one at the cutoff
 stays), a day past the limit at a time; then, judged from what those passes left, while the

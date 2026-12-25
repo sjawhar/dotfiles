@@ -8012,6 +8012,42 @@ class InProcess(unittest.TestCase):
         self.assertIn(f"keep {tool}: ", said)
         self.assertIn("on another mount", said)
 
+    def test_gocache_trim_refuses_a_cache_bound_at_gocache_from_another_mount(self) -> None:
+        # The review of a6ab6389: the cache was opened with plain opens and its own mnt_id taken as
+        # the baseline, so an outside cache bound at gocache passed, and root removed its entries.
+        # gocache is opened from its root's handle by openat2 (RESOLVE_NO_XDEV), and must be on the
+        # root's mount. Here everything at or under gocache reads as mount 99, the root as 7.
+        cache = self.shared_gocache()
+        old = self.entry(cache, "ab01-a", 26)
+
+        def mount_id(fd: int) -> int:
+            return 99 if "/gocache" in os.readlink(f"/proc/self/fd/{fd}") else 7
+
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch"),
+                                   mock.patch.object(self.m, "fd_mount_id", side_effect=mount_id, create=True))
+        self.assertEqual(code, 1, said)
+        self.assertTrue(old.exists(), said)
+        self.assertIn(f"gocache-trim: {cache}: it is not on its root's mount", said)
+
+    def test_gocache_trim_keeps_a_cached_executable_whole_when_a_directory_in_it_is_another_mount(self) -> None:
+        # The review of a6ab6389: the walk unlinked the files it met before it came to the mount,
+        # leaving the entry half stripped, and counted it as unknown. Every directory in it is now
+        # walked first, removing nothing, and a mount anywhere keeps it whole, counted as a mount.
+        cache = self.shared_gocache()
+        tool = cache / "12" / "1206-d"
+        (tool / "sub").mkdir(parents=True)
+        siblings = [tool / f"f{i:02d}" for i in range(20)]
+        for f in [*siblings, tool / "sub" / "g"]:
+            _ = f.write_bytes(b"x" * 8192)
+        _ = self.used(tool, 26)
+        log = self.root / "log.jsonl"
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch", AGENT_CLEAN_LOG=str(log)),
+                                   self.mounts("/1206-d/sub"))
+        self.assertEqual(code, 1, said)
+        self.assertEqual([f for f in siblings if not f.exists()], [], said)
+        step = json.loads(log.read_text(encoding="utf-8"))["steps"][0]
+        self.assertEqual(step["kept"].get("mount"), 1, step)
+
     def test_all_runs_gocache_trim_after_go_caches(self) -> None:
         ran: list[str] = []
 

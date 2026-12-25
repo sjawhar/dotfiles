@@ -5976,7 +5976,7 @@ def gocache_open_dir(dir_fd: int, name: str, mnt: int) -> int:
     try:
         on = fd_mount_id(fd)
         if on != mnt:
-            raise OSError(errno.EXDEV, f"on another mount (mnt_id {on}, the cache's {mnt})", name)
+            raise OSError(errno.EXDEV, f"on another mount (mnt_id {on}, not {mnt})", name)
     except BaseException:
         os.close(fd)
         raise
@@ -5997,11 +5997,22 @@ def shared_gocaches(step: Step) -> list[tuple[str, int]]:
     for root in gocache_roots(step):
         cache = os.path.join(root, SHARED_GOCACHE)
         try:
-            fd = open_dir_from_root(cache)
+            # gocache from its root's handle, by openat2 with RESOLVE_NO_XDEV, and on the root's own
+            # mount (gocache_open_dir): a cache bound at gocache from elsewhere is no shared GOCACHE.
+            root_fd = open_dir_from_root(root)
+            try:
+                fd = gocache_open_dir(root_fd, SHARED_GOCACHE, fd_mount_id(root_fd))
+            finally:
+                os.close(root_fd)
         except FileNotFoundError:
             continue
         except OSError as e:
-            if e.errno in (errno.ELOOP, errno.ENOTDIR):
+            if e.errno == errno.EXDEV:
+                cause = f"{cache}: it is not on its root's mount ({e.strerror}); left alone"
+                say(f"gocache-trim: {cause}")
+                step.kept["mount"] += 1
+                step.fail(cause)
+            elif e.errno in (errno.ELOOP, errno.ENOTDIR):
                 say(f"gocache-trim: {cache} is not a directory reached without a symlink; left alone")
             else:
                 say(f"gocache-trim: cannot open {cache}: {e}")
@@ -6081,7 +6092,7 @@ class GocacheMoved(OSError):
 
 
 def gocache_tree(name: str, dir_fd: int, dev: int, mnt: int, remove: bool, expect: tuple[int, int] | None = None,
-                 notes: Counter[str] | None = None) -> int:
+                 notes: Counter[str] | None = None, checked: bool = False) -> int:
     """The bytes the directory NAME in DIR_FD (a cached executable) takes on disk, walked by handles
     without following a symlink; with REMOVE, each file goes as the walk passes it, and NAME last.
     Each directory is opened by gocache_open_dir, so one on another mount than MNT is refused with
@@ -6090,20 +6101,24 @@ def gocache_tree(name: str, dir_fd: int, dev: int, mnt: int, remove: bool, expec
     GocacheMoved for one that is not the directory its listing read (EXPECT, its device and inode),
     as shutil.rmtree checks. What another removed meanwhile is counted in NOTES (vanished). The last
     rmdir can take an empty directory swapped in at NAME after the walk: an empty directory holds
-    nothing, and Go makes the entry again."""
+    nothing, and Go makes the entry again. With REMOVE, every directory in it is walked first,
+    removing nothing (unless CHECKED, as the walk's own descent is), so a mount anywhere in it keeps
+    it whole, never half stripped."""
+    if remove and not checked:
+        _ = gocache_tree(name, dir_fd, dev, mnt, False, expect)
     fd = gocache_open_dir(dir_fd, name, mnt)
     try:
         st = os.fstat(fd)
         if expect is not None and (st.st_dev, st.st_ino) != expect:
             raise GocacheMoved(errno.ESTALE, "it is not the directory its listing read", name)
         if st.st_dev != dev:
-            raise OSError(errno.EXDEV, "another filesystem is mounted in it", name)
+            raise OSError(errno.EXDEV, "on another filesystem", name)
         total = st.st_blocks * 512
         for entry in os.listdir(fd):
             try:
                 est = os.stat(entry, dir_fd=fd, follow_symlinks=False)
                 if stat.S_ISDIR(est.st_mode):
-                    total += gocache_tree(entry, fd, dev, mnt, remove, (est.st_dev, est.st_ino), notes)
+                    total += gocache_tree(entry, fd, dev, mnt, remove, (est.st_dev, est.st_ino), notes, True)
                     continue
                 total += est.st_blocks * 512
                 if remove:
@@ -6211,6 +6226,9 @@ def gocache_subdir(cache: str, top: int, mnt: int, n: int, age: int, floor: int,
                 r.counts["moved"] += 1
                 continue
             except OSError as e:
+                if e.errno == errno.EXDEV:  # a directory in a cached executable on another mount: kept whole
+                    r.problems.append((path, "mount", f"a directory in it is {e.strerror}; kept whole"))
+                    continue
                 r.problems.append((path, "unknown" if band is None else "failed",
                                    f"cannot {'read' if band is None else 'remove'} it: {e}"))
                 continue
