@@ -1,0 +1,128 @@
+#!/usr/bin/python3
+"""Compress voxtype recordings older than N days from 16 kHz WAV to Opus, and delete each WAV.
+
+A recording's words are already in history.jsonl; its audio is kept only for re-transcription,
+which needs nothing like 32 kB/s. Opus at 24 kbit/s is about a tenth of the size and still
+transcribes. Recent recordings stay WAV, because voxtype-retranscribe-last reads the newest *.wav.
+
+Each file is converted from its raw PCM (the 44-byte header voxtype-record's pw-record writes),
+not through the WAV header: a recording whose header was never finalised says it holds 0 bytes
+but holds all its audio. A WAV is deleted only after its Opus copy decodes to the same length
+(within 0.25 s) and carries its mtime, which is how history.jsonl entries are joined to audio.
+Anything that fails a check stays WAV and makes the run exit 1.
+
+  voxtype-recordings-compress [--older-than-days 30] [--dir DIR] [--limit N] [--dry-run]
+"""
+import argparse
+import fcntl
+import os
+import pathlib
+import struct
+import subprocess
+import sys
+import time
+
+RATE = 16000
+HEADER = 44
+FMT = (1, 1, RATE, RATE * 2, 2, 16)  # PCM, mono, 16 kHz, byte rate, block align, 16-bit
+TOLERANCE_S = 0.25
+
+
+def raw_pcm_bytes(wav: pathlib.Path) -> int | None:
+    """Bytes of 16 kHz mono s16 PCM after a standard 44-byte header, or None if not that layout."""
+    with wav.open("rb") as f:
+        head = f.read(HEADER)
+    if len(head) < HEADER or head[:4] != b"RIFF" or head[8:12] != b"WAVE" or head[36:40] != b"data":
+        return None
+    if struct.unpack("<HHIIHH", head[20:36]) != FMT:
+        return None
+    return wav.stat().st_size - HEADER
+
+
+def opus_seconds(path: pathlib.Path) -> float:
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, check=True).stdout.strip()
+    return float(out)
+
+
+def compress(wav: pathlib.Path, pcm_bytes: int) -> str | None:
+    """Convert one file; return None on success or the reason it stayed WAV."""
+    expected = pcm_bytes / (2 * RATE)
+    dest = wav.with_suffix(".opus")
+    tmp = wav.with_suffix(".opus.tmp")
+    st = wav.stat()
+    try:
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+             "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-skip_initial_bytes", str(HEADER),
+             "-i", str(wav), "-c:a", "libopus", "-b:a", "24k", "-application", "voip",
+             "-f", "ogg", str(tmp)],
+            check=True, capture_output=True, text=True)
+        got = opus_seconds(tmp)
+        if abs(got - expected) > TOLERANCE_S:
+            tmp.unlink(missing_ok=True)
+            return f"length mismatch: wav {expected:.2f} s, opus {got:.2f} s"
+        os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        tmp.replace(dest)
+        wav.unlink()
+        return None
+    except (subprocess.CalledProcessError, ValueError) as exc:
+        tmp.unlink(missing_ok=True)
+        detail = getattr(exc, "stderr", "") or str(exc)
+        return f"conversion failed: {detail.strip()[:200]}"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    ap.add_argument("--older-than-days", type=float, default=30)
+    ap.add_argument("--dir", type=pathlib.Path,
+                    default=pathlib.Path(os.environ.get("XDG_DATA_HOME", pathlib.Path.home() / ".local/share"))
+                    / "voxtype" / "recordings")
+    ap.add_argument("--limit", type=int, default=0, help="convert at most N files (0: all)")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    lock = open(args.dir / ".compress.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("another compression run holds the lock; nothing to do")
+        return 0
+
+    cutoff = time.time() - args.older_than_days * 86400
+    done = skipped = before = after = 0
+    failures: list[str] = []
+    for wav in sorted(args.dir.glob("*.wav")):
+        st = wav.stat()
+        if st.st_mtime > cutoff:
+            continue
+        pcm = raw_pcm_bytes(wav)
+        if pcm is None or pcm <= 0:
+            skipped += 1  # not voxtype-record's layout, or no audio at all: leave it as it is
+            continue
+        if args.limit and done + len(failures) >= args.limit:
+            break
+        if args.dry_run:
+            done += 1
+            before += st.st_size
+            continue
+        reason = compress(wav, pcm)
+        if reason:
+            failures.append(f"{wav.name}: {reason}")
+            continue
+        done += 1
+        before += st.st_size
+        after += wav.with_suffix(".opus").stat().st_size
+
+    verb = "would compress" if args.dry_run else "compressed"
+    print(f"{verb} {done} recordings older than {args.older_than_days:g} days: "
+          f"{before / 1e9:.2f} GB" + ("" if args.dry_run else f" -> {after / 1e9:.2f} GB")
+          + f"; left {skipped} empty or non-standard files as they are")
+    for line in failures:
+        print("kept as WAV:", line, file=sys.stderr)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
