@@ -142,24 +142,32 @@ gh_shim_call_digest() {
 # (/dev/fd/N, so all three are the same file whatever its pathname names by then), and unlinked BEFORE any byte is
 # written: no pathname holds the bytes, so no kill (SIGKILL included) leaves them on disk, and nothing can swap the
 # file after the gate. The gate reads that open file as /dev/fd/$_stdin_g, and gh_shim_stdin_to_gh gives gh the same
-# file as its stdin once the gate passed. A read or write error, or more than 64 MiB, refuses the call. Measured
-# 2026-11-01 21-23Z: 122 agent calls piped their text.
+# file as its stdin once the gate passed. A read or write error, or more than 64 MiB, refuses the call: stdin is
+# taken by then. A failure before any byte is read (the private file cannot be made, opened or unlinked) leaves stdin
+# as it was and returns 2, and the call goes on unchecked with the warning. Measured 2026-11-01 21-23Z: 122 agent
+# calls piped their text.
 _stdin_g=""
 _stdin_h=""
+_stdin_w=""
+gh_shim_buffer_unopened() {
+    local fd
+    for fd in "$_stdin_w" "$_stdin_g" "$_stdin_h"; do
+        [[ ! "$fd" =~ ^[0-9]+$ ]] || exec {fd}<&-
+    done
+    _stdin_w="" _stdin_g="" _stdin_h=""
+    return 2
+}
 gh_shim_buffer_stdin() {
     local max=$((64 * 1024 * 1024)) buffer size
-    buffer="$(mktemp "${TMPDIR:-/tmp}/gh-shim-stdin.XXXXXX")" || {
-        echo "gh shim: refusing: cannot make a private file to hold stdin for the leak check" >&2
-        exit 1
-    }
+    buffer="$(mktemp "${TMPDIR:-/tmp}/gh-shim-stdin.XXXXXX" 2> /dev/null)" || return 2
     if ! exec {_stdin_w}> "$buffer" || ! exec {_stdin_g}< "/dev/fd/$_stdin_w" {_stdin_h}< "/dev/fd/$_stdin_w"; then
         rm -f "$buffer"
-        echo "gh shim: refusing: cannot open the private file that holds stdin for the leak check" >&2
-        exit 1
+        gh_shim_buffer_unopened
+        return 2
     fi
     rm -f "$buffer" || {
-        echo "gh shim: refusing: cannot unlink the private file that holds stdin for the leak check" >&2
-        exit 1
+        gh_shim_buffer_unopened
+        return 2
     }
     head -c "$((max + 1))" >&"$_stdin_w" || {
         echo "gh shim: refusing: cannot read stdin into a file for the leak check" >&2
@@ -341,7 +349,7 @@ fi
 # Refuse a credential in any gh call, and the customer's name or private code in a write to a repository that is not
 # private or internal, before gh sends it: an agent's call and a person's alike. git's own credential requests are left
 # out; they carry no text to post. scripts/public-text-gate hands the call to the shared leak check, found as the gate
-# finds it ($PUBLIC_LEAK_CHECK, then public-leak-check.sh on PATH, then the machine pointer). Only a finding (exit 3)
+# finds it (the installed pointer, else an image's $PUBLIC_LEAK_CHECK or public-leak-check.sh on PATH). Only a finding (exit 3)
 # refuses the call. With no check, a check that cannot finish, or a gate that cannot run, the call goes on with one
 # warning line and a record of the miss (gh_shim_unchecked). Where no check is found, nothing is buffered, so no size
 # limit applies.
@@ -360,12 +368,15 @@ gh_shim_unchecked() {
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$why" >> "$dir/misses.jsonl"; } 2> /dev/null || true
 }
 if [[ "${1:-} ${2:-}" != "auth git-credential" ]]; then
-    _leak_check="${PUBLIC_LEAK_CHECK:-}"
-    [[ -n "$_leak_check" ]] || _leak_check="$(command -v public-leak-check.sh 2> /dev/null || true)"
+    # As the gate finds it (scripts/leak-check-gate.sh): the installed pointer where it exists, else an image's
+    # $PUBLIC_LEAK_CHECK, then public-leak-check.sh on PATH. A pointer the shim cannot read names no check (the shim
+    # runs under set -e); the gate then says so.
     _leak_pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
-    # A pointer the shim cannot read names no check, as the gate reads it (and the shim runs under set -e).
-    if [[ -z "$_leak_check" && -s "$_leak_pointer" ]]; then
+    if [[ -e "$_leak_pointer" ]]; then
         _leak_check="$(cat -- "$_leak_pointer" 2> /dev/null)" || _leak_check=""
+    else
+        _leak_check="${PUBLIC_LEAK_CHECK:-}"
+        [[ -n "$_leak_check" ]] || _leak_check="$(command -v public-leak-check.sh 2> /dev/null || true)"
     fi
     unset PUBLIC_LEAK_CHECK_STDIN
     _gate="$_dotfiles/scripts/public-text-gate"
@@ -374,9 +385,12 @@ if [[ "${1:-} ${2:-}" != "auth git-credential" ]]; then
         gh_shim_buffer_fds "$@"
         PUBLIC_LEAK_CHECK_STDIN_BUFFERS=1 "$_gate" "$@" || _gate_rc=$?
         if ((_gate_rc == 4)); then
-            gh_shim_buffer_stdin
             _gate_rc=0
-            PUBLIC_LEAK_CHECK_STDIN="/dev/fd/$_stdin_g" "$_gate" "$@" || _gate_rc=$?
+            if gh_shim_buffer_stdin; then
+                PUBLIC_LEAK_CHECK_STDIN="/dev/fd/$_stdin_g" "$_gate" "$@" || _gate_rc=$?
+            else
+                gh_shim_unchecked "cannot make the private file that holds stdin for the leak check"
+            fi
         fi
     else
         "$_gate" "$@" || _gate_rc=$?

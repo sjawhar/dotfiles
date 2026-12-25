@@ -45,6 +45,7 @@ class LeakCheckPushTest(BoundedTestCase):
     stub: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     stub_log: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     misses: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+    pointer: Path  # pyright: ignore[reportUninitializedInstanceVariable]
 
     @override
     def setUp(self) -> None:
@@ -70,9 +71,11 @@ class LeakCheckPushTest(BoundedTestCase):
             "GIT_COMMITTER_NAME": "Fixture",
             "GIT_COMMITTER_EMAIL": "fixture@example.com",
             "JJ_CONFIG": str(jj_config),
-            "PUBLIC_LEAK_CHECK": str(self.stub),
             "STUB_LOG": str(self.stub_log),
         }
+        self.pointer = self.xdg / "public-leak-check" / "path"
+        self.pointer.parent.mkdir(parents=True)
+        _ = self.pointer.write_text(f"{self.stub}\n", encoding="utf-8")
         self.remote = self.root / "remote.git"
         self.repo = self.root / "work"
         _ = self.ok("git", "init", "-q", "--bare", str(self.remote))
@@ -148,7 +151,7 @@ class LeakCheckPushTest(BoundedTestCase):
                 self.assert_one_miss(result.stderr, rf"^the leak check {re.escape(str(self.stub))} exited {rc}$")
 
     def test_no_check_lets_the_push_go_and_records_the_miss(self) -> None:
-        del self.env["PUBLIC_LEAK_CHECK"]
+        self.pointer.unlink()
         self.assertFalse(any((Path(d) / "public-leak-check.sh").exists() for d in self.env["PATH"].split(os.pathsep)))
         tip = self.commit("text")
         result = self.run_command("git", "push", "origin", "main")
@@ -156,15 +159,20 @@ class LeakCheckPushTest(BoundedTestCase):
         self.assertEqual(self.remote_tip(), tip)
         self.assert_one_miss(result.stderr, r"^no leak check is installed \(")
 
-    def test_the_pointer_names_the_check(self) -> None:
-        del self.env["PUBLIC_LEAK_CHECK"]
-        pointer = self.xdg / "public-leak-check" / "path"
-        pointer.parent.mkdir(parents=True)
-        _ = pointer.write_text(f"{self.stub}\n", encoding="utf-8")
+    def test_only_the_installed_pointer_names_the_check_of_a_push(self) -> None:
+        passing = write_executable(self.root / "elsewhere" / "public-leak-check.sh", "#!/bin/sh\ncat > /dev/null\nexit 0\n")
         _ = self.commit("text")
-        refused = self.run_command("git", "push", "origin", "main", env={"STUB_RC": "3"})
+        refused = self.run_command("git", "push", "origin", "main", env={
+            "STUB_RC": "3", "PUBLIC_LEAK_CHECK": str(passing),
+            "PATH": os.pathsep.join([str(passing.parent), self.env["PATH"]])})
         self.assertNotEqual(refused.returncode, 0, refused.stderr)
         self.assertIsNone(self.remote_tip())
+        self.assertIn("ARGS: origin", self.stub_log.read_text(encoding="utf-8"))
+        self.pointer.unlink()
+        pushed = self.run_command("git", "push", "origin", "main", env={
+            "PUBLIC_LEAK_CHECK": str(passing), "PATH": os.pathsep.join([str(passing.parent), self.env["PATH"]])})
+        self.assertEqual(pushed.returncode, 0, pushed.stderr)
+        self.assert_one_miss(pushed.stderr, r"^no leak check is installed \(.*public-leak-check/path does not exist\)$")
 
     def test_a_check_past_the_deadline_is_stopped_with_its_children_and_the_push_goes(self) -> None:
         tip = self.commit("text")
@@ -260,6 +268,14 @@ class LeakCheckPushTest(BoundedTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.remote_tip(), tip)
         self.assert_one_miss(result.stderr, rf"^cannot execute {re.escape(str(dotfiles))}/scripts/leak-check-pre-push$")
+        # One that cannot start (its interpreter is missing) does the same.
+        self.misses.unlink()
+        _ = write_executable(dotfiles / "scripts" / "leak-check-pre-push", "#!/nonexistent/bash\nexit 3\n")
+        tip = self.commit("more text")
+        result = self.run_command("git", "push", "origin", "main", env={"STUB_RC": "3"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.remote_tip(), tip)
+        self.assert_one_miss(result.stderr, rf"^{re.escape(str(dotfiles))}/scripts/leak-check-pre-push exited 12[67]$")
 
 
 class LeakCheckHookTest(BoundedTestCase):
@@ -280,6 +296,10 @@ class LeakCheckHookTest(BoundedTestCase):
                     "XDG_CONFIG_HOME": str(self.root / "config"), "STUB_LOG": str(self.stub_log)}
 
     def hook(self, url: str, **env: str) -> subprocess.CompletedProcess[str]:
+        """The hook, with the check named PUBLIC_LEAK_CHECK in ENV as the installed pointer names it."""
+        pointer = self.root / "config" / "public-leak-check" / "path"
+        pointer.parent.mkdir(parents=True, exist_ok=True)
+        _ = pointer.write_text(env.pop("PUBLIC_LEAK_CHECK", str(self.stub)) + "\n", encoding="utf-8")
         result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
             [str(HOOK), "origin", url], env={**self.env, **env}, input=f"refs/heads/main {'1' * 40} refs/heads/main {'0' * 40}\n",
             text=True)
@@ -309,15 +329,28 @@ class LeakCheckHookTest(BoundedTestCase):
         self.assertFalse(self.misses.exists())
 
     def test_a_failed_checks_output_is_left_out_and_a_findings_is_shown(self) -> None:
-        stub = write_executable(self.root / "loud-check", '#!/bin/bash\ncat > /dev/null\necho "INPUT-MARKER $*" >&2\nexit "$STUB_RC"\n')
+        stub = write_executable(self.root / "loud-check",
+                                '#!/bin/bash\ncat > /dev/null\necho "INPUT-MARKER $*" >&2\necho "INPUT-MARKER-OUT $*"\nexit "$STUB_RC"\n')
         refused = self.hook("https://github.com/o/r.git", PUBLIC_LEAK_CHECK=str(stub), STUB_RC="3")
         self.assertEqual(refused.returncode, 3)
         self.assertIn("INPUT-MARKER", refused.stderr)
         failed = self.hook("https://x:secret@github.com/o/r.git", PUBLIC_LEAK_CHECK=str(stub), STUB_RC="2")
         self.assertEqual(failed.returncode, 0, failed.stderr)
-        self.assertNotIn("INPUT-MARKER", failed.stderr)
+        self.assertNotIn("INPUT-MARKER", failed.stderr + failed.stdout)
         self.assertNotIn("secret", failed.stderr + self.misses.read_text(encoding="utf-8"))
         self.assertIn("LEAK CHECK DID NOT FINISH: the leak check", failed.stderr)
+
+    def test_what_a_check_left_running_is_killed_and_its_verdict_kept(self) -> None:
+        pidfile = self.root / "child.pid"
+        stub = write_executable(self.root / "leaving-check",
+                                f'#!/bin/bash\ncat > /dev/null\nsetsid sleep 300 > /dev/null 2>&1 < /dev/null &\necho $! > {pidfile}\nexit 3\n')
+        result = self.hook("https://github.com/o/r.git", PUBLIC_LEAK_CHECK=str(stub))
+        self.assertEqual(result.returncode, 3, result.stderr)
+        pid = int(pidfile.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 10
+        while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(Path(f"/proc/{pid}").exists(), "the check's setsid child outlived the check")
 
     def test_a_hook_without_its_library_lets_the_push_go_and_records_the_miss(self) -> None:
         alone = self.root / "alone" / "leak-check-pre-push"
@@ -325,7 +358,7 @@ class LeakCheckHookTest(BoundedTestCase):
         _ = alone.write_bytes(HOOK.read_bytes())
         alone.chmod(0o755)
         result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
-            [str(alone), "origin", "https://github.com/o/r.git"], env={**self.env, "PUBLIC_LEAK_CHECK": str(self.stub), "STUB_RC": "3"},
+            [str(alone), "origin", "https://github.com/o/r.git"], env={**self.env, "STUB_RC": "3"},
             input="", text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"LEAK CHECK DID NOT FINISH: cannot read {alone.parent}/leak-check-gate.sh. This push to o/r went out unchecked.",

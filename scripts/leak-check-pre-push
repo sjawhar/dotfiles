@@ -5,6 +5,7 @@
 # pre-push form. The check reads the destination's visibility and skips a private or internal one,
 # and scans only the commits the push adds.
 #
+# The check is the installed one, the path ~/.config/public-leak-check/path names (scripts/leak-check-gate.sh).
 # Exit 3, a finding, refuses the push. Anything else lets the push go: with no check installed, an
 # exit other than 0 or 3, or no answer within the deadline, the hook prints one warning line and
 # records the miss (scripts/leak-check-gate.sh), because a check that cannot finish must never block
@@ -29,7 +30,7 @@ no_library() {
 }
 # shellcheck source=SCRIPTDIR/leak-check-gate.sh
 source "${self%/*}/leak-check-gate.sh" 2> /dev/null || no_library pre-push "This push${slug:+ to $slug}"
-if ! leak_check_find; then
+if ! leak_check_find installed; then
     leak_check_unchecked pre-push "$slug" "$leak_check_why"
     exit 0
 fi

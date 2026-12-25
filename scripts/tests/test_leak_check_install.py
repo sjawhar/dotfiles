@@ -4,6 +4,7 @@ manifest, each matching its checksum line, and the pointer names the copy's laun
 scratch copy beside a pin of fixture files, with a HOME of its own."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import shutil
 import subprocess
@@ -49,6 +50,33 @@ class LeakCheckInstallCheck(unittest.TestCase):
         pointer.parent.mkdir(parents=True)
         _ = pointer.write_text(f"{self.copy / 'public-leak-check.sh'}\n", encoding="utf-8")
         self.pointer = pointer
+
+    def install(self, parent: Path) -> subprocess.CompletedProcess[str]:
+        """A run of the installer whose agent-infra clone has no remote: it stops at the fetch."""
+        clone = self.root / "agent-infra"
+        _ = subprocess.run(["git", "init", "-q", str(clone)], check=True)
+        return subprocess.run([str(self.script)], capture_output=True, text=True, check=False, timeout=60,
+                              env={"HOME": str(self.home), "PATH": "/usr/bin:/bin", "AGENT_INFRA": str(clone),
+                                   "LEAK_CHECK_PARENT": str(parent), "GIT_CONFIG_NOSYSTEM": "1"})
+
+    def test_a_new_record_is_started_under_the_lock(self) -> None:
+        (self.copy / "gitleaks.toml").unlink()  # the home copy does not hold the tag, so the run installs
+        record = self.root / "durable" / "leak-check" / ".editor-slot" / "holder"
+        record.parent.mkdir(parents=True)
+        record.touch()
+        with record.open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            blocked = self.install(self.root / "durable")
+            fcntl.flock(held, fcntl.LOCK_UN)
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn("another run of devbox/leak-check-install holds", blocked.stderr)
+        self.assertEqual(record.read_text(encoding="utf-8"), "", "a run that did not hold the lock wrote the record")
+        result = self.install(self.root / "durable")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot fetch", result.stderr)
+        lines = record.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r"^STARTED .* a new install record; slot FREE$")
 
     def check(self) -> subprocess.CompletedProcess[str]:
         return subprocess.run([str(self.script), "--check"], capture_output=True, text=True, check=False, timeout=60,

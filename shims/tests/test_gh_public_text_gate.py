@@ -170,6 +170,20 @@ class Gate(Base):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("gh-guard pr comment", self.stub_log.read_text())
 
+    def test_the_installed_pointer_wins_over_path_and_the_variable(self):
+        pointer = Path(self.env["XDG_CONFIG_HOME"]) / "public-leak-check" / "path"
+        pointer.parent.mkdir(parents=True)
+        pointer.write_text(str(self.stub))
+        passing = self.bin / "public-leak-check.sh"
+        passing.write_text("#!/bin/sh\nexit 0\n")
+        passing.chmod(0o755)
+        gate = self.run_gate("pr", "comment", "9", "--body", "x", rc="3", check_path=str(passing))
+        self.assertEqual(gate.returncode, 3, gate.stderr)
+        shim = self.run_shim("pr", "comment", "9", "--body", "x", rc="3", check_path=str(passing))
+        self.assertEqual(shim.returncode, 1, shim.stderr)
+        self.assertEqual(self.gh_log.read_text(), "")
+        self.assertEqual(self.stub_log.read_text().splitlines(), ["gh-guard pr comment 9 --body x"] * 2)
+
     def test_gate_finds_the_check_through_the_machine_pointer(self):
         pointer = Path(self.env["XDG_CONFIG_HOME"]) / "public-leak-check" / "path"
         pointer.parent.mkdir(parents=True)
@@ -276,7 +290,7 @@ class Shim(Base):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("pr comment 9 -R o/r --body x", self.gh_log.read_text())
         self.assertEqual(self.stub_log.read_text(), "")
-        self.assert_misses([result.stderr], r"^no leak check is installed \(")
+        self.assert_misses([result.stderr], r"^the pointer \S+/public-leak-check/path cannot be read or names nothing$")
 
     def test_a_gate_that_cannot_run_lets_the_call_go_with_a_warning(self):
         self.env = {**self.as_person(), "DOTFILES_DIR": str(self.tmp / "no-dotfiles")}
@@ -287,14 +301,14 @@ class Shim(Base):
 
     def test_a_checks_output_is_shown_for_a_verdict_and_left_out_otherwise(self):
         stub = self.bin / "loud-check"
-        stub.write_text('#!/bin/bash\necho "INPUT-MARKER $*" >&2\nexit ${STUB_RC:-0}\n')
+        stub.write_text('#!/bin/bash\necho "INPUT-MARKER $*" >&2\necho "INPUT-MARKER-OUT $*"\nexit ${STUB_RC:-0}\n')
         stub.chmod(0o755)
         refused = self.run_gate("pr", "comment", "9", "--body", "x", rc="3", check_path=str(stub))
         self.assertEqual(refused.returncode, 3)
         self.assertIn("INPUT-MARKER", refused.stderr)
         failed = self.run_gate("pr", "comment", "9", "--body", "x", rc="2", check_path=str(stub))
         self.assertEqual(failed.returncode, 0, failed.stderr)
-        self.assertNotIn("INPUT-MARKER", failed.stderr)
+        self.assertNotIn("INPUT-MARKER", failed.stderr + failed.stdout)
         self.assert_misses([failed.stderr], r"exited 2$")
         self.assertNotIn("INPUT-MARKER", json.dumps(self.misses()))
 
@@ -351,6 +365,18 @@ class Stdin(Base):
         self.assertEqual(runs[0], "run pointer=none")
         self.assertNotIn(str(decoy), "\n".join(runs))
         self.assertEqual((self.tmp / "read").read_bytes(), self.BODY)
+
+    def test_a_stdin_buffer_that_cannot_be_made_lets_the_untouched_stream_through(self):
+        # A mktemp that fails for the shim's stdin buffer alone (the gate makes a file of its own too).
+        fake = self.bin / "mktemp"
+        fake.write_text('#!/bin/bash\ncase "$*" in *gh-shim-stdin*) exit 1 ;; esac\nexec /usr/bin/mktemp "$@"\n')
+        fake.chmod(0o755)
+        result, runs, _ = self.run_stdin()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(runs, ["run pointer=none"])
+        self.assertEqual((self.tmp / "gh-stdin").read_bytes(), self.BODY)
+        self.assertRegex(result.stderr.decode(), r"(?m)^LEAK CHECK DID NOT FINISH: cannot make the private file that holds stdin for the leak check\. This gh call went out unchecked\.$")
+        self.assertEqual(len(self.misses()), 1)
 
     def test_shim_refuses_stdin_over_64_mib(self):
         result, runs, left = self.run_stdin(data=b"a" * (64 * 1024 * 1024 + 1))

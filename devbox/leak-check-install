@@ -15,15 +15,15 @@
 # A machine that already holds the pinned tag is left as it is, its pointer written if it names
 # another file. With --check it changes nothing, and exits 1 unless the home copy holds every file of
 # the pinned tag's home manifest and the pointer names its launcher (devbox/sami-devbox-check runs
-# that). A machine with no agent-infra clone gets one; one with no install record starts one. The
-# tag's install.sh installs only over the previous tag's files, so the first install on a machine is
-# made by hand, as the tag's INSTALL.md says.
+# that). A machine with no agent-infra clone gets one; one with no install record starts one, under
+# the lock; one with no home copy gets its first install from the tag's install.sh (the contract tag
+# installs over no files there). LEAK_CHECK_PARENT moves /mnt/durable/<user> (tests).
 set -euo pipefail
 
 # shellcheck source=SCRIPTDIR/leak-check-tag.env
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/leak-check-tag.env"
 AGENT_INFRA="${AGENT_INFRA:-$HOME/src/agent-infra}"
-PARENT="/mnt/durable/$(id -un)"
+PARENT="${LEAK_CHECK_PARENT:-/mnt/durable/$(id -un)}"
 SHARED="$PARENT/leak-check"
 RECORD="$SHARED/.editor-slot/holder"
 HOME_COPY="$HOME/.local/share/public-leak-check"
@@ -74,13 +74,24 @@ if home_holds_tag; then
     exit 0
 fi
 
-# A machine with no agent-infra clone gets one (blobless: the install reads two tags' files).
+# The record is the install lock (INSTALL.md). flock on it, held from here to the end, keeps two runs of
+# this script from both reading a free slot; a machine with no record starts one under that lock.
+mkdir -p -- "${RECORD%/*}" || die "cannot make ${RECORD%/*}"
+exec {lock}>> "$RECORD" || die "cannot open the install record $RECORD"
+flock -n "$lock" || die "another run of devbox/leak-check-install holds $RECORD"
+if [[ ! -s "$RECORD" ]]; then
+    echo "STARTED $(stamp) by $WHO: a new install record; slot FREE" >> "$RECORD" || die "cannot start the install record $RECORD"
+fi
+last="$(tail -n 1 "$RECORD")" || die "cannot read the install record $RECORD"
+[[ "$last" == *"slot FREE" ]] || die "the install slot is held; $RECORD ends: ${last:0:300}"
+
+# A machine with no agent-infra clone gets one (blobless: the install reads two tags' files). A machine
+# with no home copy gets its first install from the tag's install.sh, which installs over no files then.
 if ! git -C "$AGENT_INFRA" rev-parse --git-dir > /dev/null 2>&1; then
     [[ ! -e "$AGENT_INFRA" ]] || die "$AGENT_INFRA exists and is no git clone (set AGENT_INFRA)"
     git clone -q --filter=blob:none --no-checkout https://github.com/theorem-labs/agent-infra "$AGENT_INFRA" ||
         die "cannot clone theorem-labs/agent-infra into $AGENT_INFRA"
 fi
-[[ -f "$LAUNCHER" ]] || die "$HOME_COPY holds no install: the tag's install.sh installs only over the files of LEAK_CHECK_PREV ($LEAK_CHECK_PREV), so a first install is made by hand as the tag's leak-check/INSTALL.md says"
 git -C "$AGENT_INFRA" fetch -q origin tag "$LEAK_CHECK_TAG" tag "$LEAK_CHECK_PREV" ||
     die "cannot fetch $LEAK_CHECK_TAG and $LEAK_CHECK_PREV into $AGENT_INFRA"
 git -C "$AGENT_INFRA" verify-tag "$LEAK_CHECK_TAG" > /dev/null 2>&1 ||
@@ -88,17 +99,6 @@ git -C "$AGENT_INFRA" verify-tag "$LEAK_CHECK_TAG" > /dev/null 2>&1 ||
 commit="$(git -C "$AGENT_INFRA" rev-parse "$LEAK_CHECK_TAG^{commit}")"
 [[ "$commit" == "$LEAK_CHECK_COMMIT" ]] ||
     die "$LEAK_CHECK_TAG is commit $commit, not $LEAK_CHECK_COMMIT (devbox/leak-check-tag.env)"
-# The record is the install lock (INSTALL.md); flock keeps two runs of this script from both reading
-# a free slot before either takes it. A machine with no record starts one.
-if [[ ! -e "$RECORD" ]]; then
-    if ! { mkdir -p -- "${RECORD%/*}" && echo "STARTED $(stamp) by $WHO: a new install record; slot FREE" >> "$RECORD"; }; then
-        die "cannot start the install record $RECORD"
-    fi
-fi
-exec {lock}>> "$RECORD"
-flock -n "$lock" || die "another run of devbox/leak-check-install holds $RECORD"
-last="$(tail -n 1 "$RECORD")" || die "cannot read the install record $RECORD"
-[[ "$last" == *"slot FREE" ]] || die "the install slot is held; $RECORD ends: ${last:0:300}"
 
 work="$(mktemp -d "$PARENT/leak-check-installer-XXXXXX")"
 printf '%s\n' "$LEAK_CHECK_SHA256" > "$work/sent.sha256"
