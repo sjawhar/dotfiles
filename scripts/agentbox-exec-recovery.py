@@ -36,6 +36,7 @@ SIGNAL_REFUSED = 4
 
 
 Storage = Literal["sql", "file"]
+SignalRefusalReason = Literal["not-signalled", "session-changed", "main-gone"]
 ProcessIdentity = list[int]
 
 
@@ -137,7 +138,9 @@ class Refusal(Exception):
 
 
 class SignalRejected(Refusal):
-    pass
+    def __init__(self, reason: SignalRefusalReason, message: str) -> None:
+        super().__init__(message)
+        self.reason: SignalRefusalReason = reason
 
 
 def require(condition: object, message: str) -> None:
@@ -332,22 +335,37 @@ def process_probe(
     args: RecoveryArgs, container: DockerContainer, box: str, run_user: Path, storage: Storage,
     expected: Snapshot | None = None,
 ) -> Snapshot:
-    cid, init = container["Id"], container["State"]["Pid"]
-    top = command("docker", "top", cid, "-eo", "pid")
-    lines = top.stdout.splitlines()
-    require(top.returncode == 0 and lines and lines[0].strip() == "PID" and
-            all(line.strip().isdecimal() for line in lines[1:]), f"Docker could not list processes in {box}")
-    request: ProcessRequest = {
-        "box": box, "pids": list(map(int, lines[1:])), "init": init, "cid": cid,
-        "runner_path": str(args.dotfiles / "scripts/agentbox-run.ts"), "run_user": str(run_user),
-        "storage": storage, "proc": str(args.proc), "expected": expected,
-    }
-    reply = command("sudo", "-n", "/usr/bin/python3", str(Path(__file__)), "--processes",
-                    input_text=json.dumps(request))
-    if expected is not None and reply.returncode == SIGNAL_REFUSED and reply.stdout.strip() == "not-signalled":
-        raise SignalRejected(reply.stderr.strip())
+    try:
+        cid, init = container["Id"], container["State"]["Pid"]
+        top = command("docker", "top", cid, "-eo", "pid")
+        lines = top.stdout.splitlines()
+        require(top.returncode == 0 and lines and lines[0].strip() == "PID" and
+                all(line.strip().isdecimal() for line in lines[1:]), f"Docker could not list processes in {box}")
+        request: ProcessRequest = {
+            "box": box, "pids": list(map(int, lines[1:])), "init": init, "cid": cid,
+            "runner_path": str(args.dotfiles / "scripts/agentbox-run.ts"), "run_user": str(run_user),
+            "storage": storage, "proc": str(args.proc), "expected": expected,
+        }
+        payload = json.dumps(request)
+    except (Refusal, OSError, ValueError, KeyError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+        if expected is not None:
+            raise SignalRejected("not-signalled", str(error)) from error
+        raise
+    reply = command("sudo", "-n", "/usr/bin/python3", str(Path(__file__)), "--processes", input_text=payload)
+    if expected is not None and reply.returncode == SIGNAL_REFUSED:
+        match reply.stdout.strip():
+            case "not-signalled" | "session-changed" | "main-gone" as reason:
+                raise SignalRejected(reason, reply.stderr.strip())
+            case _:
+                pass
     require(reply.returncode == 0, reply.stderr.strip() or "the box's processes could not be verified")
     return cast(Snapshot, json.loads(reply.stdout))
+
+
+def refuse_signal(reason: SignalRefusalReason, message: str) -> int:
+    print(message, file=sys.stderr)
+    print(reason)
+    return SIGNAL_REFUSED
 
 
 def root_process_probe() -> int:
@@ -361,19 +379,37 @@ def root_process_probe() -> int:
     if expected is None:
         print(json.dumps(snapshot()))
         return 0
-    fd = None
+    pid, start = expected["main"]
     try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return refuse_signal("main-gone", "the original omp has exited")
+    try:
+        if vanished(fd):
+            return refuse_signal("main-gone", "the original omp has exited")
         try:
-            fd = pidfd(proc, *expected["main"])
-            require(not vanished(fd) and snapshot() == expected, "the box's session changed before shutdown")
+            if proc_stat(proc, pid)[2] != start:
+                return refuse_signal("main-gone", "the original omp PID has been reused")
+            current = snapshot()
         except (Refusal, FileNotFoundError, ProcessLookupError) as error:
-            print(error, file=sys.stderr)
-            print("not-signalled")
-            return SIGNAL_REFUSED
-        signal.pidfd_send_signal(fd, signal.SIGHUP)
+            if vanished(fd):
+                return refuse_signal("main-gone", "the original omp has exited")
+            return refuse_signal("not-signalled", str(error))
+        if vanished(fd):
+            return refuse_signal("main-gone", "the original omp has exited")
+        if current != expected:
+            old_report, new_report = expected["report"], current["report"]
+            if (current["main"] == expected["main"] and current["runner"] == expected["runner"] and
+                    current["init"] == expected["init"] and
+                    (old_report["session"], old_report["file"]) != (new_report["session"], new_report["file"])):
+                return refuse_signal("session-changed", "the original omp now reports a different session or transcript")
+            return refuse_signal("not-signalled", "the box's session changed before shutdown")
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGHUP)
+        except ProcessLookupError:
+            return refuse_signal("main-gone", "the original omp has exited")
     finally:
-        if fd is not None:
-            os.close(fd)
+        os.close(fd)
     print(json.dumps(expected))
     return 0
 
@@ -558,29 +594,32 @@ def clear_retired_handoff(run_user: Path, saved: RecoveryRecord) -> None:
         os.close(directory)
 
 
-def retire_missing_container(args: RecoveryArgs, pending: Path, saved: RecoveryRecord, boot: str) -> int:
-    clear_retired_handoff(pending.parent / "run-user", saved)
-    pending.unlink(missing_ok=True)
-    box = pending.parent.name
+def settle_missing_container_waiter(args: RecoveryArgs, box: str, saved: RecoveryRecord, boot: str) -> None:
     client = saved["client"]
     if client is None or saved["boot"] != boot:
-        return 1
+        return
     pid, start = client
-    try:
-        state, _, waiter_start = proc_stat(args.proc, pid)
-    except FileNotFoundError:
-        return 1
-    if state != "T" or waiter_start != start:
-        return 1
     # The old launcher still attaches and cleans up by name.
     try:
+        try:
+            state, _, waiter_start = proc_stat(args.proc, pid)
+        except FileNotFoundError:
+            return
+        if state != "T" or waiter_start != start:
+            return
         if docker_json(box) is None:
             release_launcher(args.proc, client)
-            return 1
+            return
         reason = "the name now identifies another container"
-    except (Refusal, OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except (Refusal, OSError, ValueError, IndexError, subprocess.TimeoutExpired) as error:
         reason = str(error)
     print(f"agentbox: kept {box}'s old Docker waiter paused (PID {pid}, start {start}): {reason}", file=sys.stderr)
+
+
+def retire_missing_container(args: RecoveryArgs, pending: Path, saved: RecoveryRecord, boot: str) -> int:
+    clear_retired_handoff(pending.parent / "run-user", saved)
+    settle_missing_container_waiter(args, pending.parent.name, saved, boot)
+    pending.unlink(missing_ok=True)
     return 1
 
 
@@ -655,12 +694,22 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
             print(f"agentbox: {box}: Docker exec is broken, hanging up session {report['session']}", flush=True)
             try:
                 _ = process_probe(args, container, box, run_user, storage, expected=saved["exact"])
-            except SignalRejected:
-                # An earlier interrupted signal request could already have hung up omp.
-                if not previous_shutdown and original_running(docker_json(cid), saved):
-                    release_launcher(args.proc, client)
-                    pending.unlink()
-                raise
+            except SignalRejected as error:
+                current = docker_json(cid)
+                if current is None:
+                    return retire_missing_container(args, pending, saved, boot)
+                same_running = original_running(current, saved)
+                if error.reason == "main-gone":
+                    state_now = current["State"]
+                    already_exited = (current["Id"] == cid and state_now["StartedAt"] == saved["started"] and
+                                      state_now["Status"] == "exited" and state_now["Pid"] == 0)
+                    require(same_running or already_exited, "the container generation changed after omp exited")
+                else:
+                    # A retry can only clear earlier intent with proof that the original omp is live on another session.
+                    if same_running and (not previous_shutdown or error.reason == "session-changed"):
+                        release_launcher(args.proc, client)
+                        pending.unlink()
+                    raise
             wait = command("docker", "wait", cid, timeout=STOP_TIMEOUT)
             container = docker_json(cid)
             if container is None:
@@ -709,7 +758,7 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
                 require(not (run_user / HANDOFF).exists(), "the current runner did not consume the session handoff")
                 renewal = command(str(args.dotfiles / "scripts/agentbox"), "recover-exec", "--restore-renewal",
                                   box, cid, timeout=60)
-                require(renewal.returncode == 0,
+                require(renewal.returncode == 0 and renewal.stdout.strip() == "renewal-checked",
                         renewal.stderr.strip() or "could not confirm the box's broker renewal")
                 current = docker_json(cid)
                 if current is None:

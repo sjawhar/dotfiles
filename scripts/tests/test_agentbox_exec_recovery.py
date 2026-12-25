@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import signal
@@ -74,23 +75,41 @@ def docker_double(root: Path, argv: list[str]) -> int:
     renew_env = {**os.environ, "AGENT_SECRETS_KEY_DIR": str(keydir)}
     with (root / "docker.log").open("a") as stream:
         print(json.dumps(argv), file=stream)
+    pending = runtime.parent / "exec-recovery.json"
     if argv[0] == "inspect" and "--type" in argv:
         reply = root / "saved-id-error"
         if argv[-1] == CID and reply.exists():
             print("[]")
             print(reply.read_text(), file=sys.stderr)
             return 1
+        if argv[-1] == BOX and (root / "name-lookup-fails").exists():
+            if pending.is_file():
+                (root / "name-read-before-retirement").touch()
+            return 125
         print(json.dumps([container]))
     elif argv[0] == "inspect" and "{{.Id}}" in argv:
         print(CID)
     elif argv[:5] == ["exec", "-d", "--user", "ubuntu", CID]:
         if (root / "fail-renew-launch").exists():
             return 1
-        proc = subprocess.Popen(argv[5:], env=renew_env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        fields = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(") ", 1)[1].split()
-        with (root / "renew-shells").open("a") as stream:
-            print(proc.pid, fields[19], file=stream)
+        lock = None
+        if (root / "probe-holds-renew-lock").exists():
+            lock = os.open(keydir, os.O_DIRECTORY)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            proc = subprocess.Popen(argv[5:], env=renew_env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            fields = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(") ", 1)[1].split()
+            with (root / "renew-shells").open("a") as stream:
+                print(proc.pid, fields[19], file=stream)
+            if lock is not None:
+                try:
+                    _ = proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            if lock is not None:
+                os.close(lock)
     elif argv[:4] == ["exec", "--user", "ubuntu", CID]:
         result = subprocess.run(argv[4:], env=renew_env, check=False, timeout=5)
         lost_reply = root / "lose-renew-confirmation"
@@ -106,6 +125,10 @@ def docker_double(root: Path, argv: list[str]) -> int:
                 return 128
         return 0
     elif argv == ["top", CID, "-eo", "pid"]:
+        if pending.is_file() and json.loads(pending.read_text()).get("shutdown"):
+            if (root / "fail-final-census").exists():
+                (root / "final-census-failed").touch()
+                return 125
         print("PID")
         for pid in container["pids"]:
             print(pid)
@@ -117,7 +140,7 @@ def docker_double(root: Path, argv: list[str]) -> int:
             (root / "fail-next-sudo").touch()
     elif argv == ["wait", CID]:
         for _ in range(100):
-            if (root / "shutdown").is_file():
+            if (root / "shutdown").is_file() or (root / "main-exited").is_file():
                 break
             time.sleep(0.02)
         else:
@@ -190,6 +213,7 @@ def docker_double(root: Path, argv: list[str]) -> int:
 class RecoveryFixture:
     def __init__(self, root: Path, runner: subprocess.Popen[str], bun_path: str) -> None:
         self.root = root
+        self.main = runner
         self.run_user = root / "run" / BOX / "run-user"
         self.run_user.mkdir(parents=True)
         self.proc = root / "proc"
@@ -410,13 +434,11 @@ def test_pending_recovery_distinguishes_missing_container_from_docker_failure(
     assert recovery.calls("rm") == []
 
 
-def test_pending_recovery_collector_offers_retry_without_removing_the_box(recovery: RecoveryFixture) -> None:
+def test_pending_recovery_collector_preserves_the_box(recovery: RecoveryFixture) -> None:
     (recovery.root / "fail-start").touch()
     assert recovery.run(AGENTBOX, "recover-exec", BOX).returncode == 2
     result = recovery.run("bash", "-c", f'source "{AGENTBOX}"; collect_box "{BOX}"')
     assert result.returncode == 1 and recovery.pending.exists()
-    assert result.stdout.strip().endswith(f"agentbox recover-exec {BOX}")
-    assert "docker rm" not in result.stdout
     assert recovery.calls("rm") == []
 
 
@@ -432,10 +454,59 @@ def test_pre_signal_identity_change_unwinds_pending_recovery(recovery: RecoveryF
         assert recovery.calls("start") == recovery.calls("wait") == []
 
 
+def test_final_census_failure_releases_the_waiter_without_signalling(recovery: RecoveryFixture) -> None:
+    with attached_launcher(recovery) as (host, waiter):
+        (recovery.root / "fail-final-census").touch()
+        failed = recovery.run(AGENTBOX, "recover-exec", BOX)
+        assert failed.returncode == 2
+        assert (recovery.root / "final-census-failed").is_file()
+        assert not (recovery.root / "shutdown").exists()
+        assert recovery.calls("start") == recovery.calls("wait") == []
+        assert not recovery.pending.exists()
+        assert host.poll() is None and waiter_state(waiter) != "T"
+
+
+def test_retry_after_unknown_signal_releases_waiter_when_same_main_changed_session(
+    recovery: RecoveryFixture,
+) -> None:
+    with attached_launcher(recovery) as (host, waiter):
+        (recovery.root / "lose-signal-response").touch()
+        first = recovery.run(AGENTBOX, "recover-exec", BOX)
+        assert first.returncode == 2 and recovery.pending.exists()
+        assert waiter_state(waiter) == "T"
+        other_file = recovery.transcript.with_name(recovery.transcript.name.replace(SID, OTHER))
+        other_file.write_text(json.dumps({"type": "session", "id": OTHER}) + "\n")
+        write_report(recovery.run_user / "agentbox-session", 3, OTHER, str(other_file))
+        second = recovery.run(AGENTBOX, "recover-exec", BOX)
+        assert second.returncode == 2
+        assert not (recovery.root / "shutdown").exists()
+        assert recovery.calls("start") == recovery.calls("wait") == []
+        assert not recovery.pending.exists()
+        assert host.poll() is None and waiter_state(waiter) != "T"
+
+
+def test_retry_waits_when_the_exact_original_main_already_exited(recovery: RecoveryFixture) -> None:
+    (recovery.root / "lose-signal-response").touch()
+    first = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert first.returncode == 2 and recovery.pending.exists()
+    recovery.main.terminate()
+    recovery.main.wait(timeout=5)
+    (recovery.root / "main-exited").touch()
+    resumed = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert not (recovery.root / "shutdown").exists()
+    assert recovery.calls("wait") == [["wait", CID]]
+    assert recovery.calls("start") == [["start", CID]]
+    assert not recovery.pending.exists()
+
+
 def test_unknown_signal_result_keeps_the_recovery_record(recovery: RecoveryFixture) -> None:
     (recovery.root / "lose-signal-response").touch()
     result = recovery.run(AGENTBOX, "recover-exec", BOX)
     assert result.returncode == 2 and recovery.pending.exists()
+    (recovery.run_user / "agentbox-session").unlink()
+    retried = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert retried.returncode == 2 and recovery.pending.exists()
     assert not (recovery.root / "shutdown").exists()
     assert recovery.calls("start") == recovery.calls("wait") == []
 
@@ -474,6 +545,38 @@ def test_lost_renewal_confirmation_reuses_the_running_loop(recovery: RecoveryFix
     assert (recovery.root / "renewed").read_text().splitlines() == ["test-enrollment"]
     assert recovery.calls("start") == [["start", CID]]
     assert not recovery.pending.exists()
+
+
+def test_renewal_survives_a_probe_holding_the_lock_during_start(recovery: RecoveryFixture) -> None:
+    add_enrollment(recovery)
+    (recovery.root / "probe-holds-renew-lock").touch()
+    result = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert result.returncode == 0, result.stdout + result.stderr
+    wait_for(recovery.root / "renewed")
+    assert (recovery.root / "renewed").read_text().splitlines() == ["test-enrollment"]
+    assert len([call for call in recovery.calls("exec") if call[1:2] == ["-d"]]) == 1
+    assert not recovery.pending.exists()
+
+
+def test_renewal_command_needs_to_confirm_a_running_loop(recovery: RecoveryFixture) -> None:
+    add_enrollment(recovery)
+    dotfiles = recovery.root / "callback-dotfiles"
+    scripts = dotfiles / "scripts"
+    scripts.mkdir(parents=True)
+    (dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
+    for script in ("agentbox-exec-recovery.py", "agentbox-run.ts", "omp-session-live"):
+        (scripts / script).symlink_to(DOTFILES / "scripts" / script)
+    write_stub(scripts, "agentbox", f'touch "$FIXTURE_ROOT/renewal-shell-ended"\nexit 0')
+    container = json.loads(recovery.container.read_text())
+    argv = container["Config"]["Cmd"]
+    argv[1] = str(scripts / "agentbox-run.ts")
+    recovery.container.write_text(json.dumps(container))
+    (recovery.proc / str(RUNNER) / "cmdline").write_text("\0".join(argv) + "\0")
+    recovery.env["DOTFILES_DIR"] = str(dotfiles)
+    result = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert (recovery.root / "renewal-shell-ended").is_file(), result.stdout + result.stderr
+    assert result.returncode == 2 and recovery.pending.exists()
+    assert not (recovery.root / "renewed").exists()
 
 
 
@@ -566,6 +669,21 @@ def test_retiring_missing_id_leaves_a_same_name_replacement_untouched(
             assert handoff.read_text() == replacement_data
         else:
             assert not handoff.exists()
+
+
+def test_unavailable_old_name_is_checked_before_retiring_missing_id(recovery: RecoveryFixture) -> None:
+    with attached_launcher(recovery) as (host, waiter):
+        (recovery.root / "fail-start").touch()
+        failed = recovery.run(AGENTBOX, "recover-exec", BOX)
+        assert failed.returncode == 2 and recovery.pending.exists()
+        (recovery.root / "saved-id-error").write_text(f"Error response from daemon: No such container: {CID}")
+        (recovery.root / "name-lookup-fails").touch()
+        resumed = recovery.run(AGENT_SESSION, "omp", "--resume", SID)
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        assert (recovery.root / "name-read-before-retirement").is_file()
+        assert host.poll() is None and waiter_state(waiter) == "T"
+        assert not recovery.pending.exists()
+        assert recovery.calls("rm") == []
 
 
 def test_failed_start_preserves_and_retries_the_already_stopped_box(recovery: RecoveryFixture) -> None:

@@ -1386,14 +1386,15 @@ reenroll_box() {
 # one call per 10 min. Each exit, each wait and the next delay go to renew.log beside renew's own
 # output. The loop survives an omp relaunch (`agentbox restart`, same container) and dies with
 # the box.
+# Give the loop time to acquire the lock if a recovery probe is holding it.
 # shellcheck disable=SC2016  # expands in the box's sh
 RENEW_LOOP='exec 9<"$AGENT_SECRETS_KEY_DIR" || exit
-flock -n 9 || exit
+flock -w 2 9 || exit
 d=10
 while :; do
     id=$(cat "$AGENT_SECRETS_KEY_DIR/enrollment" 2>/dev/null)
     s=$(date +%s)
-    agent-secrets renew
+    agent-secrets renew 9<&-
     rc=$?
     [ $(($(date +%s) - s)) -gt 60 ] && d=10
     if [ "$rc" -eq 76 ] && [ -n "$id" ]; then
@@ -4506,8 +4507,9 @@ box_exec_recovery() {
 cmd_recover_exec() {
     local rc=0
     if [[ "${1:-}" == --restore-renewal && $# == 3 ]]; then
-        restore_box_renewal "$2" "$3"
-        return $?
+        restore_box_renewal "$2" "$3" || return $?
+        printf 'renewal-checked\n'
+        return 0
     fi
     if [[ "${1:-}" == --resume-target && $# == 2 ]]; then
         box_exec_recovery --resume "$2"
