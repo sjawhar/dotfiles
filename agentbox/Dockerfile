@@ -34,12 +34,18 @@ USER root
 
 # Older bases use Git that does not run config-based hooks. Preserve their
 # pre-push wrapper, including the inherited checks and any Git LFS upload.
+# leak-check.sh goes beside the baked hook, which reads it as the checkout's copy reads its own
+# sibling: the switch of the commit this image was built from (dispatch://INFRA-3905). The box
+# session's DOTFILES_LEAK_CHECK (session_env in scripts/agentbox) outranks it, so a box started
+# from an older image honours the switch too.
 RUN --mount=type=bind,from=dotfiles-scripts,source=private-names-pre-push,target=/tmp/private-names-pre-push \
+    --mount=type=bind,from=dotfiles-scripts,source=leak-check.sh,target=/tmp/leak-check.sh \
     --mount=type=bind,source=pre-push-with-private-names,target=/tmp/pre-push-with-private-names \
     set -eu; hooks=/opt/legion/githooks; \
     if [ ! -e "$hooks/private-names" ]; then \
         mv "$hooks/pre-push" "$hooks/pre-push.base"; \
         install -m 0755 /tmp/private-names-pre-push "$hooks/private-names"; \
+        install -m 0644 /tmp/leak-check.sh "$hooks/leak-check.sh"; \
         install -m 0755 /tmp/pre-push-with-private-names "$hooks/pre-push"; \
     fi
 
@@ -80,3 +86,15 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 
 # Boxes read the host's mounted rules, not a rules file inherited from the pod image.
 ENV PRIVATE_NAMES_GITLEAKS_CONFIG=
+
+# The shared public-text check the pod image names, which scripts/public-text-gate, shims/gh and
+# Legion's own leakguard each find through this variable: unset, as theorem-labs/agent-infra#22050
+# unsets it for Legion's workers, since Sami turned the installed checks off until one runs in
+# under a second (dispatch://INFRA-3905). An empty value is no value to each of those readers, and
+# each then looks for public-leak-check.sh on PATH and for the path in
+# ${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path: this image installs neither, and the
+# host's pointer file is not mounted into a box. A non-executable public-leak-check.sh on PATH
+# would be a hard error to Legion's leakguard, not an absence, so a box that grows one is broken
+# rather than off; the switch in scripts/leak-check.sh is what turns the dotfiles' own checks off,
+# before any of this is read.
+ENV PUBLIC_LEAK_CHECK=

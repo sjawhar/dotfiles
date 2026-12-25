@@ -1,6 +1,10 @@
 #!/bin/bash
 # The Legion image's wrapper sets core.hooksPath for pushes. Let its pre-push
 # hook do the scan when it carries the scanner, instead of running it twice.
+# The switch that turns the check off (scripts/leak-check.sh, dispatch://INFRA-3905) is read by
+# private-names-pre-push, below, and by the copy of it the image bakes: whichever of the two scans a
+# push is the one that says the check is off, so the line is printed once and only for a push to the
+# guarded repository, which this file cannot tell apart.
 set -euo pipefail
 
 worker_hooks=/opt/legion/githooks

@@ -110,6 +110,28 @@ guarded() {
 : "${1:?usage: private-names-pre-push <remote> <url>}"
 url=${2:?usage: private-names-pre-push <remote> <url>}
 guarded "$url" || exit 0
+
+# The switch in scripts/leak-check.sh (dispatch://INFRA-3905), read after the URL, so only a push
+# this hook would have scanned says anything. A copy of this file outside the checkout, the hook an
+# image bakes into /opt/legion/githooks/private-names, may have no helper beside it: there the
+# environment that scripts/agent-session and session_env() in scripts/agentbox export decides, and a
+# copy that has neither keeps the check.
+leak_check_helper=${BASH_SOURCE[0]%/*}/leak-check.sh
+if [[ -r $leak_check_helper ]]; then
+  # shellcheck source=SCRIPTDIR/leak-check.sh
+  . "$leak_check_helper"
+else
+  dotfiles_leak_check_off() { [[ ${DOTFILES_LEAK_CHECK:-} == off ]]; }
+  dotfiles_leak_check_note() {
+    [[ -z ${DOTFILES_LEAK_CHECK_NOTED:-} ]] || return 0
+    export DOTFILES_LEAK_CHECK_NOTED=1
+    printf 'leak check off (INFRA-3905)\n' >&2
+  }
+fi
+if dotfiles_leak_check_off; then
+  dotfiles_leak_check_note
+  exit 0
+fi
 # Ignore replacements from the source clone. The scan view uses only the ones this hook creates.
 export GIT_NO_REPLACE_OBJECTS=1
 # The URL as messages show it: an https or ssh URL can carry a credential before its host.

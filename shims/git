@@ -733,6 +733,19 @@ git_runs_config_hooks() {
 # Where the git package is older than 2.56 or missing and `sudo -n true` fails, installers/git.sh links
 # a user build of git instead of asking for a password.
 refuse_unscanned_push() {
+    # With the check off (scripts/leak-check.sh, dispatch://INFRA-3905) an old git skips a check
+    # that a new one would not run either, so the push is not refused for it. The line a skipped
+    # check prints belongs to the check, and only for a push it guards, so nothing is said here.
+    # A copy of this shim that has no checkout beside it reads the environment alone, which
+    # scripts/agent-session and session_env() in scripts/agentbox set.
+    local switch="$_shim_dir/../scripts/leak-check.sh"
+    if [[ -r "$switch" ]]; then
+        # shellcheck source=SCRIPTDIR/../scripts/leak-check.sh
+        . "$switch"
+        if dotfiles_leak_check_off; then return 0; fi
+    elif [[ "${DOTFILES_LEAK_CHECK:-}" == off ]]; then
+        return 0
+    fi
     local why="the git at $_real does not say its release, so it may be older than 2.54.0"
     [[ -z "$git_release" ]] || why="git $git_release at $_real is older than 2.54.0"
     printf 'git shim: refusing this push, which may go to Legion: %s, the first release that runs the private-names check. Nothing was sent. To fix it, run: bash %q\n' \

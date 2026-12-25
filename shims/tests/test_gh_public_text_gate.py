@@ -70,6 +70,10 @@ class Base(unittest.TestCase):
             "GH_LOG": str(self.gh_log),
             "KNIVES_GH_BYPASS": "1",
             "OMP_SESSION_ID": SESSION,
+            # The gate is off by default (scripts/leak-check.sh, dispatch://INFRA-3905). These
+            # cases are about what it does when it runs, so each names it on; its off cases are in
+            # test_leak_check_off.py.
+            "DOTFILES_LEAK_CHECK": "on",
         }
         (self.tmp / "home").mkdir()
         (self.tmp / "config").mkdir()

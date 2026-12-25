@@ -91,6 +91,10 @@ done
             "CALLS": str(self.calls),
             "GIT_CONFIG_NOSYSTEM": "1",
             "KNIVES_GH_BYPASS": "1",
+            # The check is off by default (scripts/leak-check.sh, dispatch://INFRA-3905). These
+            # cases are about what it does when it runs, so each names it on; its off cases are in
+            # test_leak_check_off.py.
+            "DOTFILES_LEAK_CHECK": "on",
         }
 
     def gh(self, *args: str, stdin: str | None = None, **env: str) -> subprocess.CompletedProcess[str]:

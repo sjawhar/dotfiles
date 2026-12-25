@@ -21,6 +21,14 @@ set -uo pipefail
 
 [[ $# -gt 0 ]] || exit 0
 
+# The switch in scripts/leak-check.sh (dispatch://INFRA-3905): off, and no check is found or run.
+# shellcheck source=SCRIPTDIR/leak-check.sh
+. "${BASH_SOURCE[0]%/*}/leak-check.sh"
+if dotfiles_leak_check_off; then
+    dotfiles_leak_check_note
+    exit 0
+fi
+
 _check="${PUBLIC_LEAK_CHECK:-}"
 [[ -n "$_check" ]] || _check="$(command -v public-leak-check.sh 2>/dev/null || true)"
 if [[ -z "$_check" ]]; then

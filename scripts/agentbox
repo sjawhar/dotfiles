@@ -2050,7 +2050,7 @@ image_tag() {
     h="$(cat "$DOTFILES_DIR/agentbox/Dockerfile" "$DOTFILES_DIR/agentbox/entrypoint.sh" \
         "$DOTFILES_DIR/agentbox/box-ssh-config" "$DOTFILES_DIR/agentbox/agentbox_sandbox_skips.py" \
         "$DOTFILES_DIR/agentbox/pre-push-with-private-names" "$DOTFILES_DIR/scripts/private-names-pre-push" \
-        "$DOTFILES_DIR/scripts/agent-secrets-session" |
+        "$DOTFILES_DIR/scripts/leak-check.sh" "$DOTFILES_DIR/scripts/agent-secrets-session" |
         sha256sum | cut -c1-12)"
     echo "agentbox:$h"
 }
@@ -2925,6 +2925,13 @@ session_env() {
     # personal context. Without it the box reads its machine's ~/.config/omp/context, which it mounts
     # (agentbox/mounts), and oryx's says `personal`.
     e+=(-e OMP_CONTEXT=theorem)
+    # The leak checks' switch (scripts/leak-check.sh, dispatch://INFRA-3905), as scripts/agent-session
+    # exports it for a host session. A box runs its pre-push check from a copy baked into its image
+    # (/opt/legion/githooks/private-names), which has no checkout to read the committed default
+    # from, so the value travels in the environment. The launcher's own value wins.
+    # shellcheck source=SCRIPTDIR/leak-check.sh
+    . "$DOTFILES_DIR/scripts/leak-check.sh"
+    e+=(-e "DOTFILES_LEAK_CHECK=${DOTFILES_LEAK_CHECK:-$DOTFILES_LEAK_CHECK_DEFAULT}")
     # Evaluate the machine's session environment on the host in an isolated shell.
     # Only its exported values go into Docker. The box must not source the file again
     # and replace its private storage paths with the host's paths.

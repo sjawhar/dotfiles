@@ -353,6 +353,10 @@ if ((_gh_agent)); then
         elif ((_gate_rc != 0)); then
             exit 1
         fi
+        # The gate has spoken for this call: it ran the check, or said the check is off
+        # (scripts/leak-check.sh, dispatch://INFRA-3905). scripts/gh-private-names, exec'd below
+        # with this environment, then says nothing about the switch, so the line is printed once.
+        export DOTFILES_LEAK_CHECK_NOTED=1
     fi
     unset _leak_check _leak_pointer
 fi

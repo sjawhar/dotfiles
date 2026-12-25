@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""The switch in scripts/leak-check.sh (dispatch://INFRA-3905) turns every leak check this
+repository runs off, and one value turns them all back on.
+
+Each case runs the real program: the pre-push hook for a push to the guarded repository, and
+shims/gh with its two checks, the public-text gate and the private-names helper. The planted
+secret is built here at run time, so no file of this repository holds a token-shaped string.
+
+Three environments per check: the committed default (no DOTFILES_LEAK_CHECK at all), the value
+`off`, and the value `on`. The `on` case is the control: it must refuse the same call, so a pass of
+the other two means the switch decided and not a broken fixture."""
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+from typing import override
+
+from bounded_launch import ROOT, BoundedTestCase, write_executable
+from test_jj_lock_shim import real_binary
+
+# A token-shaped string, built here, and a rules file that matches it: what a check would find.
+FAKE_TOKEN = "gh" + "p_" + "A" * 36
+RULES = '[[rules]]\nid = "fixture-token"\nregex = "gh[ps]_[A-Za-z0-9]{36}"\n'
+NOTE = "leak check off (INFRA-3905)"
+SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
+SETTINGS: tuple[dict[str, str], dict[str, str]] = ({}, {"DOTFILES_LEAK_CHECK": "off"})
+
+
+def committed_default() -> str:
+    """The value scripts/leak-check.sh ships, read as a shell reads it."""
+    shell = subprocess.run(
+        ["bash", "-c", '. "$1"; printf "%s" "$DOTFILES_LEAK_CHECK_DEFAULT"', "_",
+         str(ROOT / "scripts" / "leak-check.sh")],
+        capture_output=True, text=True, check=True, timeout=60)
+    return shell.stdout
+
+
+def notes(said: str) -> list[str]:
+    return [line for line in said.splitlines() if line == NOTE]
+
+
+class LeakCheckSwitch(BoundedTestCase):
+    def test_the_committed_default_is_a_word_the_switch_knows(self) -> None:
+        self.assertIn(committed_default(), ("on", "off"))
+
+    def test_the_python_check_reads_the_same_default_as_the_shell(self) -> None:
+        # scripts/gh-private-names is Python and reads DOTFILES_LEAK_CHECK_DEFAULT out of the shell
+        # file. A value the two read differently would turn the gh check off or on on its own.
+        read = subprocess.run(
+            ["/usr/bin/python3", "-I", "-c",
+             'import importlib.machinery, importlib.util, sys\n'
+             + 'spec = importlib.util.spec_from_loader("ghpn", importlib.machinery.SourceFileLoader("ghpn", sys.argv[1]))\n'
+             + 'module = importlib.util.module_from_spec(spec)\n'
+             + 'sys.modules["ghpn"] = module\n'
+             + 'spec.loader.exec_module(module)\n'
+             + 'print(module.committed_leak_check_default())\n',
+             str(ROOT / "scripts" / "gh-private-names")],
+            capture_output=True, text=True, check=False, timeout=60)
+        self.assertEqual(read.returncode, 0, read.stderr)
+        self.assertEqual(read.stdout.strip(), committed_default())
+
+
+class PushOff(BoundedTestCase):
+    """A push to the guarded repository, through the hook private-names.gitconfig registers."""
+
+    env: dict[str, str]  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns these fixtures.
+    remote: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+    repo: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+    tip: str  # pyright: ignore[reportUninitializedInstanceVariable]
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.private_home()
+        (self.home / ".dotfiles").symlink_to(ROOT, target_is_directory=True)
+        (self.home / ".gitconfig").symlink_to(ROOT / ".gitconfig")
+        self.env = {
+            "PATH": os.pathsep.join([str(ROOT / "shims"), str(real_binary("git").parent),
+                                     str(real_binary("gitleaks").parent), os.defpath]),
+            "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.xdg),
+            "TMPDIR": str(self.tmpdir),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_ALLOW_PROTOCOL": "file",
+            "GIT_AUTHOR_NAME": "Fixture",
+            "GIT_AUTHOR_EMAIL": "fixture@example.com",
+            "GIT_COMMITTER_NAME": "Fixture",
+            "GIT_COMMITTER_EMAIL": "fixture@example.com",
+        }
+        rules = self.xdg / "gitleaks" / "private-names.toml"
+        rules.parent.mkdir()
+        _ = rules.write_text(RULES, encoding="utf-8")
+        self.remote = self.root / "github.com" / "cybermonklabs" / "legion.git"
+        self.repo = self.root / "work"
+        _ = self.ok(
+            "bash", "-ec",
+            'git init -q --bare "$1"\n'
+            + 'git clone -q "$1" "$2"\n'
+            + 'git -C "$2" remote set-url origin https://github.com/cybermonklabs/legion.git\n'
+            + 'git -C "$2" remote set-url --push origin "$1"',
+            "init-push-fixture", str(self.remote), str(self.repo))
+        self.tip = self.ok(
+            "bash", "-ec",
+            'printf "%s\\n" "$3" > "$1/secret"\n'
+            + 'git -C "$1" add secret\n'
+            + 'git -C "$1" -c commit.gpgSign=false commit -qm "Add the fixture secret"\n'
+            + 'git -C "$1" rev-parse HEAD',
+            "commit-push-fixture", str(self.repo), "", FAKE_TOKEN)
+
+    def run_command(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+            list(args), cwd=self.repo if self.repo.exists() else self.root, env={**self.env, **env}, text=True)
+
+    def ok(self, *args: str, **env: str) -> str:
+        result = self.run_command(*args, **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def remote_tip(self) -> str:
+        return self.ok("git", f"--git-dir={self.remote}", "rev-parse", "--verify", "--quiet", "refs/heads/main")
+
+    def test_a_push_carrying_a_secret_goes_through_with_one_line(self) -> None:
+        for setting in SETTINGS:
+            with self.subTest(setting=setting or "the committed default"):
+                _ = self.ok("git", f"--git-dir={self.remote}", "update-ref", "-d", "refs/heads/main")
+                pushed = self.run_command("git", "push", "origin", "main", **setting)
+                self.assertEqual(pushed.returncode, 0, pushed.stderr)
+                self.assertEqual(notes(pushed.stderr), [NOTE], pushed.stderr)
+                self.assertNotIn("private-names:", pushed.stderr)
+                self.assertEqual(self.remote_tip(), self.tip)
+
+    def test_the_same_push_is_refused_with_the_check_on(self) -> None:
+        refused = self.run_command("git", "push", "origin", "main", DOTFILES_LEAK_CHECK="on")
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertNotIn(NOTE, refused.stderr)
+        self.assertIn("private-names:", refused.stderr)
+        absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists", "refs/heads/main")
+        self.assertEqual(absent.returncode, 2, (absent.stdout, absent.stderr))
+
+
+class GhOff(BoundedTestCase):
+    """shims/gh with both of its checks: the public-text gate an agent's call runs, and the
+    private-names helper every call to the guarded repository runs."""
+
+    env: dict[str, str]  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns these fixtures.
+    calls: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+    checked: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.private_home()
+        self.calls = self.root / "calls"
+        self.checked = self.root / "checked"
+        fake_gh = write_executable(self.root / "bin" / "gh",
+                                   '#!/bin/bash\nprintf "%s\\0" "$@" >> "$CALLS"\nexit 0\n')
+        # A check that refuses every call it is given, so a call that reaches gh proves it never ran.
+        check = write_executable(self.root / "bin" / "stub-check",
+                                 '#!/bin/bash\nprintf "%s\\n" "$*" >> "$CHECKED"\n'
+                                 + 'echo "stub check: refusing $*" >&2\nexit 3\n')
+        self.env = {
+            "PATH": os.pathsep.join([str(fake_gh.parent), os.defpath]),
+            "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.xdg),
+            "TMPDIR": str(self.tmpdir),
+            "CALLS": str(self.calls),
+            "CHECKED": str(self.checked),
+            "DOTFILES_DIR": str(ROOT),
+            "PUBLIC_LEAK_CHECK": str(check),
+            "GH_REPO": "cybermonklabs/legion",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "KNIVES_GH_BYPASS": "1",
+        }
+        # No private-names rules file: with the check on, the helper refuses every write for it.
+
+    def gh(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        self.calls.unlink(missing_ok=True)
+        self.checked.unlink(missing_ok=True)
+        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+            [str(ROOT / "shims" / "gh"), *args], cwd=self.root, env={**self.env, **env}, text=True)
+
+    def test_an_agents_write_goes_through_with_one_line(self) -> None:
+        for setting in SETTINGS:
+            with self.subTest(setting=setting or "the committed default"):
+                sent = self.gh("pr", "comment", "17", "--body", FAKE_TOKEN, OMP_SESSION_ID=SESSION, **setting)
+                self.assertEqual(sent.returncode, 0, sent.stderr)
+                self.assertEqual(notes(sent.stderr), [NOTE], sent.stderr)
+                self.assertFalse(self.checked.exists(), "the shared check ran")
+                self.assertEqual(self.calls.read_bytes().split(b"\0")[:-1],
+                                 [b"pr", b"comment", b"17", b"--body", FAKE_TOKEN.encode()])
+
+    def test_a_persons_write_goes_through_with_one_line(self) -> None:
+        # No session marker: the gate is an agent session's, and the private-names helper alone
+        # would have refused this write, for the rules file this fixture has none of.
+        for setting in SETTINGS:
+            with self.subTest(setting=setting or "the committed default"):
+                sent = self.gh("pr", "comment", "17", "--body", FAKE_TOKEN, **setting)
+                self.assertEqual(sent.returncode, 0, sent.stderr)
+                self.assertEqual(notes(sent.stderr), [NOTE], sent.stderr)
+                self.assertFalse(self.checked.exists(), "the shared check ran")
+
+    def test_both_checks_refuse_the_same_writes_with_the_check_on(self) -> None:
+        agent = self.gh("pr", "comment", "17", "--body", FAKE_TOKEN, OMP_SESSION_ID=SESSION,
+                        DOTFILES_LEAK_CHECK="on")
+        self.assertNotEqual(agent.returncode, 0, agent.stderr)
+        self.assertNotIn(NOTE, agent.stderr)
+        self.assertIn("gh-guard pr comment", self.checked.read_text())
+        self.assertFalse(self.calls.exists(), "gh ran although the gate refused the call")
+        person = self.gh("pr", "comment", "17", "--body", FAKE_TOKEN, DOTFILES_LEAK_CHECK="on")
+        self.assertNotEqual(person.returncode, 0, person.stderr)
+        self.assertNotIn(NOTE, person.stderr)
+        self.assertIn("private-names: no rules file", person.stderr)
+        self.assertFalse(self.calls.exists(), "gh ran although the private-names helper refused the call")
+
+
+if __name__ == "__main__":
+    import unittest
+
+    _ = unittest.main()

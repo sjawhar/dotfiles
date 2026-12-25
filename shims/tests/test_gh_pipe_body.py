@@ -121,6 +121,10 @@ class PipeBodyBase(BoundedTestCase):
             "REPO": REPO,
             "OMP_SESSION_ID": SESSION,
             "GATE_READ": str(self.gate_read),
+            # The checks are off by default (scripts/leak-check.sh, dispatch://INFRA-3905). These
+            # cases are about what they do when they run, so each names them on; their off cases
+            # are in test_leak_check_off.py.
+            "DOTFILES_LEAK_CHECK": "on",
         }
         if self.WITH_CHECK:
             self.agent["PUBLIC_LEAK_CHECK"] = str(self.gate)

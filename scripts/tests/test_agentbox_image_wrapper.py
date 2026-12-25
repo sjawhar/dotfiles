@@ -33,6 +33,7 @@ IMAGE_INPUTS = (
     "agentbox/agentbox_sandbox_skips.py",
     "agentbox/pre-push-with-private-names",
     "scripts/private-names-pre-push",
+    "scripts/leak-check.sh",
     "scripts/agent-secrets-session",
 )
 

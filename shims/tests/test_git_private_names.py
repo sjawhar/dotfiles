@@ -82,6 +82,10 @@ class PrivateNamesPushTest(BoundedTestCase):
             "GIT_COMMITTER_NAME": "Fixture",
             "GIT_COMMITTER_EMAIL": "fixture@example.com",
             "JJ_CONFIG": str(jj_config),
+            # The check is off by default (scripts/leak-check.sh, dispatch://INFRA-3905). These
+            # cases are about what it does when it runs, so each names it on; its off cases are in
+            # test_leak_check_off.py.
+            "DOTFILES_LEAK_CHECK": "on",
         }
         self.remote = self.root / "github.com" / "cybermonklabs" / "legion.git"
         self.repo = self.root / "work"
