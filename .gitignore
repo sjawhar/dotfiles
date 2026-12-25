@@ -6,6 +6,8 @@ uv.lock
 bin/
 completions.d/
 .node/
+# ClaudeForge's clone, made by an installer script since deleted: ignored so a copy left on a machine is never
+# snapshotted or committed.
 .claudeforge/
 /ignore/
 vendor/
