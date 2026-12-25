@@ -1,6 +1,6 @@
 [Unit]
 Description=sami-devbox: Cloud SQL Auth Proxy to agents-postgres on 127.0.0.1:5432 (dispatch://INFRA-1192)
-Documentation=https://dispatch.tail12ec1c.ts.net/issues/INFRA-1192
+Documentation=https://dispatch.theorem.dev/issues/INFRA-1192
 After=network-online.target
 
 [Service]
