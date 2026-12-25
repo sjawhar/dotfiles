@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """agent-clean: the disk cleanup of a dev box (devbox/box-cleanup.md). An agent runs it by hand, and
 agent-clean.timer runs the steps in agent-clean.service as root every 6 hours.
 
@@ -291,7 +291,9 @@ PATH that user controls, and a program holding the run's open lock file could re
 (LOCK_UN) while the run still held it. As root, every command a run starts (rm, the Bazel workers and
 their ionice, docker, runuser) finds its program in /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
 /sbin:/bin, the PATH agent-clean.service sets, never on the PATH the run inherited, which a run by hand
-can take from a user, with a directory that user writes. A dry run takes no lock.
+can take from a user, with a directory that user writes; a process of uid 0 reads no setting for it.
+The script itself names /usr/bin/python3, never a python3 the caller's PATH finds. A dry run takes no
+lock.
 Walking and removing trees fills the slab with dentries and inodes, so before each directory it
 removes, and every AGENT_CLEAN_PRESSURE_EVERY entries (500) stale-tmp walks, a run reads `full
 avg10` from AGENT_CLEAN_PRESSURE_FILE (/proc/pressure/memory). While it is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing,
@@ -357,8 +359,9 @@ the user it runs as could not post: it counts each in that
 user's refusal log (~/.local/state/fleet-alert/refusals.log). The helper never prints a token. No
 notice fails the run or keeps its log line from being written.
 
-Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PATH (the PATH of every command a
-run as root starts, in place of the system one), AGENT_CLEAN_PROC (a /proc), and the
+Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PATH (in a test that sets ROOT in a
+process that is not root, the PATH of the commands it starts, in place of the system one; a process of
+uid 0 never reads it), AGENT_CLEAN_PROC (a /proc), and the
 whitespace-separated, glob-expanded roots AGENT_CLEAN_GO_ROOTS, AGENT_CLEAN_BAZEL_ROOTS,
 AGENT_CLEAN_BUCK_ROOTS, AGENT_CLEAN_WORKTREE_ROOTS, AGENT_CLEAN_SESSION_ROOTS,
 AGENT_CLEAN_SCRATCH_ROOTS, AGENT_CLEAN_STALE_ROOTS; AGENT_CLEAN_PROC_LINKS=1 (a scratch /proc whose
@@ -878,17 +881,30 @@ def outside(path: str, root: str) -> str | None:
 # Where a run as root finds the programs of every command it starts (rm, which gets the run's lock,
 # docker, runuser, ionice in a Bazel worker): the directories agent-clean.service sets, never a PATH the
 # run inherited, which a hand run (a root shell, sudo -E) can take from a user, with a directory that
-# user writes. AGENT_CLEAN_PATH, when set, in their place, for a test.
+# user writes. A process of uid 0 reads no setting for it: AGENT_CLEAN_PATH takes its place only in a
+# process that is not root, a test that sets ROOT.
 SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
+class RootPath:
+    """The PATH of the commands a run as root starts (command_env): SYSTEM_PATH, and in a Bazel worker
+    the one its run gave it (remove_guarded_bazel)."""
+
+    def __init__(self) -> None:
+        self.value: str = SYSTEM_PATH
+
+
+ROOT_PATH = RootPath()
+
+
 def command_env() -> dict[str, str] | None:
-    """The environment of a command this run starts: as root, this process's, with PATH SYSTEM_PATH
-    (AGENT_CLEAN_PATH, when set); otherwise None, this process's own. A child of this script, given it,
-    passes it on to what it starts."""
+    """The environment of a command this run starts: as root, this process's, with PATH ROOT_PATH's
+    (AGENT_CLEAN_PATH, when set, in a process whose uid is not 0); otherwise None, this process's own.
+    A child of this script, given it, passes it on to what it starts."""
     if not ROOT:
         return None
-    return {**os.environ, "PATH": os.environ.get("AGENT_CLEAN_PATH") or SYSTEM_PATH}
+    chosen = os.environ.get("AGENT_CLEAN_PATH") if os.geteuid() != 0 else None
+    return {**os.environ, "PATH": chosen or ROOT_PATH.value}
 
 
 def run(args: list[str], cwd: str | None = None, timeout: float = 600,
@@ -4935,7 +4951,9 @@ sys.exit(runpy.run_path(sys.argv[1])["remove_guarded_bazel"](*sys.argv[2:]))
 
 def remove_guarded_bazel(ends: str, expires: str, staged: str, name: str, writable: str, lock_fd: str,
                          priority_fd: str, orphans_only: str = "0") -> int:
-    """Child of the guarded parent only; not a mode of the public CLI."""
+    """Child of the guarded parent only; not a mode of the public CLI. Its run started it with the PATH
+    the run's commands use (command_env, ROOT_PATH's as root), which this worker's commands use too."""
+    ROOT_PATH.value = os.environ.get("PATH") or ROOT_PATH.value
     BUDGET.ends = float(ends)
     fd = int(priority_fd)
     unlink_started = False

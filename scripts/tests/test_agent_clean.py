@@ -61,6 +61,26 @@ from scripts.tests.gcloud_stub import calls as gcloud_calls
 from shims.tests.bounded_launch import BoundedTestCase
 
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "agent-clean"
+# The script's CLI as root, for a test: a process of uid 0 reads no setting for the PATH of its commands
+# (command_env), so this loads it and sets that PATH (ROOT_PATH) to AGENT_CLEAN_PATH, the stubs first, as
+# only code already run as root can. Its Bazel workers take their run's PATH (remove_guarded_bazel).
+AS_ROOT = """
+import importlib.machinery, os, sys, types
+script = sys.argv[1]
+loader = importlib.machinery.SourceFileLoader("agent_clean", script)
+m = types.ModuleType(loader.name)
+m.__file__ = script
+loader.exec_module(m)
+m.ROOT_PATH.value = os.environ.get("AGENT_CLEAN_PATH") or m.ROOT_PATH.value
+sys.exit(m.main(sys.argv[2:]))
+"""
+
+
+def script_argv() -> list[str]:
+    """How a test starts the script's CLI: through AS_ROOT when it runs as root."""
+    return [sys.executable, "-I", "-c", AS_ROOT, str(SCRIPT)] if IS_ROOT else [sys.executable, str(SCRIPT)]
+
+
 # Every root setting of the script (its ROOT_SETTINGS): a test sets each, empty unless it names its own,
 # so no step it runs reaches a default root (/tmp, ~/.cache) of this machine.
 ROOT_SETTINGS = ("AGENT_CLEAN_GO_ROOTS", "AGENT_CLEAN_BAZEL_ROOTS", "AGENT_CLEAN_BUCK_ROOTS", "AGENT_CLEAN_WORKTREE_ROOTS",
@@ -179,7 +199,7 @@ class AgentClean(BoundedTestCase):
         needs root), skipping the test where sudo does not work."""
         if "--apply" in args and not IS_ROOT:
             return self.as_root(*args, **extra)
-        return subprocess.run([sys.executable, str(SCRIPT), *args], env={**self.env, **extra}, capture_output=True,
+        return subprocess.run([*script_argv(), *args], env={**self.env, **extra}, capture_output=True,
                               text=True, timeout=300, check=False)
 
     def clean_fixture(self, *args: str, proc: Path | str | None = None, **extra: str) -> subprocess.CompletedProcess[str]:
@@ -188,11 +208,16 @@ class AgentClean(BoundedTestCase):
             extra["AGENT_CLEAN_PROC"] = str(proc)
         return self.clean(*args, AGENT_CLEAN_GUARD_SECONDS=str(CAPABILITY_TIMEOUT), **extra)
 
-    def root_command(self, *args: str, **extra: str) -> list[str]:
-        """The script as root, with this user as the box user and floors a small machine passes."""
+    def root_prefix(self, **extra: str) -> list[str]:
+        """`sudo -n env` with this test's settings, this user as the box user and floors a small machine
+        passes: what runs the script, or a test's own code that loads it, as root."""
         self.require_sudo()
         env = {**self.env, "AGENT_CLEAN_USER": ME, "AGENT_CLEAN_MIN_PROCESSES": "1", "AGENT_CLEAN_MIN_FDS": "1", **extra}
-        return ["sudo", "-n", "env", *(f"{k}={v}" for k, v in env.items()), sys.executable, str(SCRIPT), *args]
+        return ["sudo", "-n", "env", *(f"{k}={v}" for k, v in env.items())]
+
+    def root_command(self, *args: str, **extra: str) -> list[str]:
+        """The script as root (AS_ROOT), with root_prefix's settings."""
+        return [*self.root_prefix(**extra), sys.executable, "-I", "-c", AS_ROOT, str(SCRIPT), *args]
 
     def as_root(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(self.root_command(*args, **extra), capture_output=True, text=True, timeout=600, check=False)
@@ -684,6 +709,20 @@ class AgentClean(BoundedTestCase):
         r = self.clean_fixture("--apply", "buck2")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(out.exists(), r.stdout)
+
+    def test_the_script_runs_on_the_system_python_whatever_python3_a_path_names(self) -> None:
+        # Review of 02762557: `#!/usr/bin/env python3` took the interpreter from the PATH the caller had,
+        # before the run fixed its own (command_env), so a root shell with a user's directory first on PATH
+        # ran that user's python3 as root. The script names /usr/bin/python3, as agent-clean.service assumes.
+        fakes, ran = self.root / "user-bin", self.root / "ran"
+        fakes.mkdir()
+        _ = (fakes / "python3").write_text(f'#!/bin/sh\necho python3 >>"{ran}"\n', encoding="utf-8")
+        (fakes / "python3").chmod(0o755)
+        r = subprocess.run([str(SCRIPT)], env={**self.env, "PATH": f"{fakes}:/usr/bin:/bin"}, capture_output=True, text=True,
+                           timeout=120, check=False)
+        self.assertFalse(ran.exists(), r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("usage: agent-clean", r.stderr)
 
     def test_a_dry_run_takes_no_lock(self) -> None:
         # Sol's check of 8d297b71: a user's dry run made /run/lock's lock file first, and then the
@@ -1538,8 +1577,7 @@ pathlib.Path({str(continued)!r}).touch()
                 link.parent.mkdir()
                 link.symlink_to(held)
         log = self.root / "run.jsonl"
-        cmd = self.root_command("--apply", step, AGENT_CLEAN_PROC=str(proc), AGENT_CLEAN_PROC_LINKS="1",
-                                AGENT_CLEAN_LOG=str(log))
+        prefix = self.root_prefix(AGENT_CLEAN_PROC=str(proc), AGENT_CLEAN_PROC_LINKS="1", AGENT_CLEAN_LOG=str(log))
         # The fault must survive both the initial and post-staging scans; only replace spawning
         # the child, then use its real scan and the same round trip through the scan record.
         code = """
@@ -1550,6 +1588,7 @@ script, link, path, kind, mount, base, *args = sys.argv[1:]
 m = runpy.run_path(script)
 main = m["main"]
 m = main.__globals__
+m["ROOT_PATH"].value = os.environ.get("AGENT_CLEAN_PATH") or m["ROOT_PATH"].value  # as AS_ROOT does
 real_stat, real_open = os.stat, os.open
 real_stat_in_root = m["stat_in_root"]
 
@@ -1588,9 +1627,7 @@ with mock.patch.dict(m, read_in_child=reader, stat_in_root=stat_in_root):
             sys.exit(0 if m["restore_leftovers"]() and not os.path.exists(staged) else 1)
         sys.exit(main(args))
 """
-        pos = cmd.index(sys.executable)
-        cmd[pos + 1:pos + 1] = ["-c", code]
-        cmd[pos + 4:pos + 4] = [str(link), str(held), kind, mount, str(base)]
+        cmd = [*prefix, sys.executable, "-c", code, str(SCRIPT), str(link), str(held), kind, mount, str(base), "--apply", step]
         return base, str(held), subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
 
     def check_staged_recovery_with_unreadable_fd(self, blocker: str = "") -> None:
@@ -1858,7 +1895,7 @@ with mock.patch.dict(m, ROOT=True, READER=[*sys.orig_argv[:3], script, fd, block
             self.assertIn(f"would remove {trees}/{name}", r.stdout)
         self.assertIn(f"keep {trees}/held: a process holds {trees}/held", r.stdout)
         if IS_ROOT:
-            r = self.launch([sys.executable, str(SCRIPT), "--apply", "worktrees"], env={**self.env, **fixture})
+            r = self.launch([*script_argv(), "--apply", "worktrees"], env={**self.env, **fixture})
         else:
             r = self.launch(self.root_command("--apply", "worktrees", **fixture), env={"PATH": os.defpath, "LC_ALL": "C"})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -8885,6 +8922,26 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         (stub / "rm").chmod(0o755)
         path = f"{stub}:{os.environ['PATH']}"
         return seen, {"PATH": path, "AGENT_CLEAN_PATH": path, "TEST_LOCK": lock, "TEST_SEEN": str(seen)}
+
+    def test_a_process_of_uid_0_never_takes_its_commands_path_from_agent_clean_path(self) -> None:
+        # Review of 02762557: AGENT_CLEAN_PATH named root's PATH whoever set it, so `sudo
+        # --preserve-env=AGENT_CLEAN_PATH` ran a user's rm as uid 0, with the run's lock. Only a process that
+        # is not root (a test that sets ROOT) reads it; one of uid 0 finds its commands in SYSTEM_PATH alone.
+        fakes, ran = self.root / "user-bin", self.root / "ran"
+        fakes.mkdir()
+        _ = (fakes / "rm").write_text(f'#!/bin/sh\necho rm >>"{ran}"\n', encoding="utf-8")
+        (fakes / "rm").chmod(0o755)
+        target = self.root / "target"
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_PATH": f"{fakes}:/usr/bin:/bin"}), mock.patch.object(self.m, "ROOT", True):
+            for uid in (os.geteuid(), 0):
+                with self.subTest(uid=uid):
+                    target.mkdir(exist_ok=True)
+                    ran.unlink(missing_ok=True)
+                    with mock.patch.object(self.m.os, "geteuid", return_value=uid):
+                        r = self.m.run(["rm", "-rf", "--", str(target)])
+                    self.assertFalse(isinstance(r, str), r)
+                    # The control: a process that is not root still takes it, as the tests that set ROOT need.
+                    self.assertEqual((ran.exists(), target.exists()), (True, True) if uid else (False, False))
 
     def test_a_run_as_root_finds_its_commands_in_the_system_directories_alone(self) -> None:
         # Review of cef2d5cd: rm, which gets the run's lock, and every other command a run starts were found on
