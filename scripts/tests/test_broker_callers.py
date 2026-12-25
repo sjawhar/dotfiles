@@ -11,6 +11,11 @@ AGENT_SECRETS_* variable, a fresh HOME and a recording client first on PATH, and
 broker.env's URL, the secret name first, and the command's own reason, never the placeholder "no reason given"
 that a deleted wrapper wrote in a caller's place. Two planted commands, one without the loader and
 one with the placeholder, show that each check fails on the defect it is for.
+
+Each command must also hand its program the variable that program reads, and each key of the
+personal account must be one this repository's store holds (secrets.env, or secrets.human.d for
+the human tier), because that store is the source of the broker's copy. Planted commands show
+that these checks fail too.
 """
 
 from __future__ import annotations
@@ -32,6 +37,49 @@ CLIENT = r"""#!/bin/sh
 for arg do printf '%s\n' "$arg"; done > "$CLIENT_LOG"
 printf '%s\n' "${AGENT_SECRETS_URL:-}" > "$CLIENT_LOG.url"
 """
+
+
+def stored_keys() -> set[str]:
+    """The key names of secrets.env and of each secrets.human.d file, never their values."""
+    files = [DOTFILES / "secrets.env", *sorted((DOTFILES / "secrets.human.d").glob("*.env"))]
+    return {m.group(1) for f in files for line in f.read_text().splitlines() if (m := re.match(r"([A-Z][A-Z0-9_]*)=", line))}
+
+
+def requested(command: list[str]) -> list[tuple[str, str]]:
+    """(name, variable) for each secret the client is asked for, NAME or NAME=VARIABLE before its flags."""
+    found = []
+    for arg in command[command.index("agent-secrets") + 1 :]:
+        if arg.startswith("-"):
+            break
+        name, _, variable = arg.partition("=")
+        found.append((name, variable or name))
+    return found
+
+
+def gws_variable(account: str, tier: str) -> str:
+    """The variable gws-accounts reads a tier's credential from: GWS_<ACCOUNT>_<TIER>_OAUTH, each name
+    upper-cased with every character outside A-Z0-9 turned into _ (gws-accounts README)."""
+    return "GWS_" + "_".join(re.sub(r"[^A-Z0-9]", "_", part.upper()) for part in (account, tier)) + "_OAUTH"
+
+
+def variable_problems(label: str, command: list[str]) -> list[str]:
+    """Where the variable the client fills is not the one gws or mailbox reads."""
+    kind, account, what = label.split(" ", 2)
+    if kind == "gws":
+        wanted = gws_variable(account, what)
+    elif kind == "mailbox":
+        wanted = command[command.index("--env") + 1]
+    else:
+        return []
+    filled = [variable for _, variable in requested(command)]
+    return [] if filled == [wanted] else [f"{label} fills {filled}, but its program reads {wanted}"]
+
+
+def store_problems(label: str, command: list[str], stored: set[str]) -> list[str]:
+    """Where a command of the personal account asks for a key the store does not hold."""
+    if label.split(" ", 2)[1] != "personal":
+        return []
+    return [f"{label} asks for {name}, which the store lacks" for name, _ in requested(command) if name not in stored]
 
 
 def broker_commands() -> dict[str, list[str]]:
@@ -129,6 +177,31 @@ class BrokerCallersTest(unittest.TestCase):
         command = next(iter(broker_commands().values()))
         planted = [PLACEHOLDER + " | session: x" if arg == command[command.index("--reason") + 1] else arg for arg in command]
         self.assertTrue(any("the reason is" in problem for problem in problems(planted)))
+
+    def test_each_command_fills_the_variable_its_program_reads(self) -> None:
+        for name, command in broker_commands().items():
+            with self.subTest(command=name):
+                self.assertEqual(variable_problems(name, command), [])
+
+    def test_each_personal_command_asks_for_a_key_the_store_holds(self) -> None:
+        stored = stored_keys()
+        personal = {name: command for name, command in broker_commands().items() if name.split(" ", 2)[1] == "personal"}
+        self.assertEqual(len(personal), 7, sorted(personal))
+        for name, command in personal.items():
+            with self.subTest(command=name):
+                self.assertEqual(store_problems(name, command, stored), [])
+
+    def test_a_renamed_key_without_its_variable_is_caught(self) -> None:
+        command = broker_commands()["gws personal read"]
+        name = requested(command)[0][0]
+        planted = ["EXAMPLE_" + name if arg.split("=", 1)[0] == name else arg for arg in command]
+        self.assertTrue(any("but its program reads" in problem for problem in variable_problems("gws personal read", planted)))
+
+    def test_a_key_the_store_lacks_is_caught(self) -> None:
+        command = broker_commands()["mailbox personal read_credential_cmd"]
+        name, variable = requested(command)[0]
+        planted = [f"EXAMPLE_{name}={variable}" if arg.split("=", 1)[0] == name else arg for arg in command]
+        self.assertTrue(any("the store lacks" in problem for problem in store_problems("mailbox personal read_credential_cmd", planted, stored_keys())))
 
 
 if __name__ == "__main__":
