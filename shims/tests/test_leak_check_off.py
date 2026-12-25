@@ -403,6 +403,24 @@ class ImageWrapperOff(BoundedTestCase):
                               ran.stderr)
                 self.assertIn("pre-push", checked.read_text(encoding="utf-8"))
 
+    def test_an_earlier_off_line_does_not_mask_the_machine_checker_line(self) -> None:
+        # shims/git says the off line before git runs any hook, and exports the marker; it cannot
+        # know that a checker on this machine will scan the push anyway. The wrapper's correction
+        # must still be said (sol-6-2 review of #920 at 91ce8923, which saw `leak check off` alone
+        # on exactly that path).
+        _ = self.leakguard_base()
+        checked = self.root / "checked"
+        held = write_executable(
+            self.root / "machine-bin" / "public-leak-check.sh",
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CHECKED"\n'
+            + 'echo "machine check: refusing $*" >&2\nexit 1\n')
+        ran = self.run_hook(TMPDIR=str(self.tmpdir), CHECKED=str(checked),
+                            PATH=f"{held.parent}{os.pathsep}{os.defpath}",
+                            DOTFILES_LEAK_CHECK_NOTED="1")
+        self.assertNotEqual(ran.returncode, 0, ran.stderr)
+        self.assertIn("leak check on here: this machine's own checker still runs (INFRA-3905)", ran.stderr)
+        self.assertIn("pre-push", checked.read_text(encoding="utf-8"))
+
     def test_the_committed_value_alone_restores_the_inherited_checker(self) -> None:
         # The documented way back is one value in scripts/leak-check.sh. With it on, the same hook
         # must run the shared checker the environment names and take its refusal, with no image

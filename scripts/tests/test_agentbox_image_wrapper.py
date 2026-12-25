@@ -179,12 +179,17 @@ class BoxImageWrapper(unittest.TestCase):
                                       check=False, timeout=60, cwd=root, env={**base, **extra})
 
             # The committed value decides for the staged copy, through the switch staged beside it.
+            # The case reads that value rather than assuming it, so a later commit that puts the
+            # checks back on does not fail a case about where the staged copy reads its setting.
+            committed = "off" if "DOTFILES_LEAK_CHECK_DEFAULT=off" in \
+                (DOTFILES / "scripts" / "leak-check.sh").read_text(encoding="utf-8") else "on"
             default = run()
             self.assertEqual(default.returncode, 0, default.stderr)
-            self.assertEqual([line for line in default.stderr.splitlines() if line == NOTE], [NOTE],
+            said = NOTE if committed == "off" else ABSENT
+            self.assertEqual([line for line in default.stderr.splitlines() if line == said], [said],
                              default.stderr)
             self.assertEqual(calls.read_bytes().split(b"\0")[:-1], [b"pr", b"view", b"17"])
-            self.assertFalse(checked.exists(), "the staged shim ran a check while the switch was off")
+            self.assertFalse(checked.exists(), "the staged shim ran a check with none installed")
             # On, with no checker in the box: the staged gate says so instead of passing in silence.
             restored = run(DOTFILES_LEAK_CHECK="on")
             self.assertEqual(restored.returncode, 0, restored.stderr)

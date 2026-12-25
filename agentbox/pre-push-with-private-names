@@ -34,14 +34,21 @@ if [ "${DOTFILES_LEAK_CHECK:-$DOTFILES_LEAK_CHECK_DEFAULT}" = off ]; then
     if [ -z "$_shared" ] && [ -s "$_pointer" ]; then
         _shared=$(cat -- "$_pointer" 2> /dev/null || true)
     fi
-    if [ -z "${DOTFILES_LEAK_CHECK_NOTED:-}" ]; then
+    # The correction has a marker of its own, and is said even where a program that ran earlier in
+    # this command already said the push was off: shims/git says that line before git runs any
+    # hook, and it cannot know that a checker on this machine will scan the push anyway. One line
+    # per command of each kind, and the one that corrects the other is never the one suppressed
+    # (sol-6-2 review of #920 at 91ce8923, which saw `leak check off` alone on that path).
+    if [ -x "$_shared" ]; then
+        if [ -z "${DOTFILES_LEAK_CHECK_STILL_NOTED:-}" ]; then
+            DOTFILES_LEAK_CHECK_STILL_NOTED=1
+            export DOTFILES_LEAK_CHECK_STILL_NOTED
+            echo "leak check on here: this machine's own checker still runs (INFRA-3905)" >&2
+        fi
+    elif [ -z "${DOTFILES_LEAK_CHECK_NOTED:-}" ]; then
         DOTFILES_LEAK_CHECK_NOTED=1
         export DOTFILES_LEAK_CHECK_NOTED
-        if [ -x "$_shared" ]; then
-            echo "leak check on here: this machine's own checker still runs (INFRA-3905)" >&2
-        else
-            echo "leak check off (INFRA-3905)" >&2
-        fi
+        echo "leak check off (INFRA-3905)" >&2
     fi
     # The inherited hook makes a temporary file of its own. A TMPDIR that names no directory this
     # push can make a file in would end it, and no check is running to be worth that: leave it
