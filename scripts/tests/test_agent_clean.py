@@ -7843,6 +7843,124 @@ class InProcess(unittest.TestCase):
         self.assertFalse(older.exists(), said)
         self.assertTrue(newer.exists(), said)
 
+    def test_gocache_trim_checks_mounts_under_the_name_the_kernel_gives_the_cache_now(self) -> None:
+        # The third review of 31896cbb: the cache's parent renamed after the cache was opened, and
+        # before the mount table was read, left the check comparing the old path while the table
+        # named the new one, and a bind mount in it passed. The name compared is the kernel's for
+        # the open cache, checked to still be that directory; a name that is not is refused.
+        for case in ("renamed", "elsewhere"):
+            with self.subTest(case):
+                cache = self.shared_gocache(f"scratch-{case}")
+                old = self.entry(cache, "ab01-a", 26)
+                moved = self.root / f"moved-{case}"
+                (self.root / "elsewhere").mkdir(exist_ok=True)
+                mountinfo = self.root / f"mountinfo-{case}"
+                _ = mountinfo.write_text(f"36 1 8:1 /x {moved}/gocache/00 rw - xfs /dev/md127 rw\n", encoding="utf-8")
+                real_markers, real_readlink = self.m.go_cache_markers, os.readlink
+
+                def markers(fd: int, cache: Path = cache, moved: Path = moved) -> bool:
+                    if not moved.exists():
+                        cache.parent.rename(moved)  # between the open and the mount table
+                    return real_markers(fd)
+
+                def readlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+                    frame = sys._getframe(1)
+                    while frame is not None and frame.f_code.co_name != "shared_gocaches":
+                        frame = frame.f_back
+                    if str(path).startswith("/proc/self/fd/") and frame is not None:
+                        return str(self.root / "elsewhere")  # a name that is not the open cache
+                    return real_readlink(path, *args, **kwargs)
+
+                patches = [mock.patch.object(self.m, "go_cache_markers", side_effect=markers)] if case == "renamed" else \
+                    [mock.patch.object(os, "readlink", side_effect=readlink)]
+                code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(cache.parent), *patches,
+                                           MOUNTINFO=str(mountinfo), LOCK=str(self.root / f"lock-{case}" / "run.lock"))
+                self.assertEqual(code, 1, said)
+                where = moved / "gocache" if case == "renamed" else cache
+                self.assertTrue((where / old.relative_to(cache)).exists(), said)
+                self.assertIn("a filesystem is mounted at or under it" if case == "renamed" else "its name changed", said)
+
+    def test_gocache_trim_warns_over_its_cap_when_refreshed_entries_stay(self) -> None:
+        # The third review of 31896cbb: an aged file refreshed before the removing pass looked at it,
+        # or a cached executable refreshed between its two looks, stayed uncounted, and 16,384 bytes
+        # on an 8,192-byte cap drew no warning. What is left is now measured by the removing pass.
+        for case in ("file-before", "directory-between"):
+            with self.subTest(case):
+                cache = self.shared_gocache(f"scratch-{case}")
+                held = self.entry(cache, "ef01-a", 1)  # inside the floor: no cap removes it
+                if case == "file-before":
+                    target = self.entry(cache, "ab01-a", 26)
+                else:
+                    target = cache / "ab" / "ab01-d"
+                    target.mkdir()
+                    _ = (target / "tool").write_bytes(b"x" * 8192)
+                    _ = self.used(target, 26)
+                removing, touched = self.root / f"removing-{case}", self.root / f"touched-{case}"
+                real_pass, real_stat = self.m.gocache_pass, os.stat
+                calls: list[int] = []
+
+                def passes(*args: Any, case: str = case, target: Path = target, removing: Path = removing,
+                           calls: list[int] = calls) -> Any:
+                    calls.append(1)
+                    if len(calls) == 2:
+                        if case == "file-before":
+                            _ = self.used(target, 0)  # used before the removing pass looks at it
+                        removing.touch()
+                    return real_pass(*args)
+
+                def look(path: Any, *args: Any, case: str = case, removing: Path = removing, touched: Path = touched,
+                         **kwargs: Any) -> Any:
+                    st = real_stat(path, *args, **kwargs)
+                    if case == "directory-between" and path == "ab01-d" and removing.exists() and not touched.exists():
+                        touched.touch()
+                        os.utime(path, dir_fd=kwargs.get("dir_fd"), follow_symlinks=False)  # used between the looks
+                    return st
+
+                code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(cache.parent),
+                                           mock.patch.object(self.m, "gocache_pass", side_effect=passes),
+                                           mock.patch.object(os, "stat", side_effect=look),
+                                           GOCACHE_CAP_BYTES=self.blocks(held)[0],
+                                           LOCK=str(self.root / f"lock-{case}" / "run.lock"))
+                self.assertEqual(code, 0, said)
+                self.assertTrue(target.exists() and held.exists(), said)
+                self.assertIn("; still over its cap of 0.0 GiB", said)
+
+    def test_gocache_trim_worker_whose_death_signal_cannot_be_set_does_nothing(self) -> None:
+        # The third review of 31896cbb: with prctl failing, the worker went on, outlived its run and
+        # removed. It exits at once now, non-zero, and the run reports it.
+        cache = self.shared_gocache()
+        entries = [self.entry(cache, f"{i:02x}01-a", 26) for i in range(4)]
+        real_libc = self.m.LIBC
+
+        class Failing:
+            @staticmethod
+            def prctl(*_: Any) -> int:
+                return -1
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(real_libc, name)
+
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch"),
+                                   LIBC=Failing(), GOCACHE_WORKERS=2)
+        self.assertEqual(code, 1, said)
+        self.assertEqual([p for p in entries if not p.exists()], [], said)
+        self.assertIn("gocache-trim's worker ", said)
+
+    def test_gocache_bands_plans_from_the_occupied_minutes_not_every_day(self) -> None:
+        # The third review of 31896cbb: the planner walked every day of the span and every occupied
+        # minute in each, so 400 minutes spread over 120 years took 1.2 s before any budget check.
+        minute = 60 * 10**9
+        day = 86400 * 10**9
+        start = (time.time_ns() // minute - 120 * 365 * 1440) * minute
+        histogram = Counter({(start + k * (120 * 365 * day // 400)) // minute: 8192 for k in range(400)})
+        until = max(histogram) * minute + minute
+        began = time.monotonic()
+        spans = self.m.gocache_bands(histogram, until, day)
+        self.assertLess(time.monotonic() - began, 0.3)
+        self.assertEqual(len(spans), 400)
+        self.assertTrue(all(lo < hi <= until for lo, hi in spans) and spans == sorted(spans))
+        self.assertTrue(all(any(lo <= m * minute < hi for lo, hi in spans) for m in histogram))
+
     def test_all_runs_gocache_trim_after_go_caches(self) -> None:
         ran: list[str] = []
 

@@ -561,6 +561,7 @@ MOUNTINFO = os.environ.get("AGENT_CLEAN_MOUNTINFO", "/proc/self/mountinfo")
 # entry before they are killed (gocache_pass).
 GOCACHE_GRACE_SECONDS = 5
 PR_SET_PDEATHSIG = 1  # prctl(2): the signal a worker gets when the thread that forked it ends
+PDEATHSIG_FAILED = 3  # a worker's exit status when it could not set that signal
 # A run's time budget, in seconds from its start (AGENT_CLEAN_BUDGET_SECONDS; 0, the default, gives none).
 # agent-clean.service sets 4 h, inside its TimeoutStartSec of 5 h: on sami-devbox on 2026-12-19 one
 # session-tmp folder with about 217,000 directories at its top level took 3.5 h to walk, and systemd
@@ -5974,7 +5975,20 @@ def shared_gocaches(step: Step) -> list[tuple[str, int]]:
             if not go_cache_markers(fd):
                 say(f"gocache-trim: {cache} is not a Go build cache (no Go README and trim.txt); left alone")
             elif (st.st_dev, st.st_ino) not in seen:
-                if mounts := mounts_at_or_under(cache):
+                # The mount table names a directory as the kernel names it now, so the name compared
+                # is the kernel's for the open cache (a parent renamed since the open would leave the
+                # configured path naming nothing there), checked to still be that very directory.
+                named = os.readlink(f"/proc/self/fd/{fd}")
+                try:
+                    now = os.stat(named, follow_symlinks=False)
+                except OSError:
+                    now = None
+                if now is None or (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                    cause = f"{cache}: its name changed while it was checked (the kernel names it {named}); left alone"
+                    say(f"gocache-trim: {cause}")
+                    step.kept["unknown"] += 1
+                    step.fail(cause)
+                elif mounts := mounts_at_or_under(named):
                     cause = f"{cache}: a filesystem is mounted at or under it ({mounts[0]}); left alone"
                     say(f"gocache-trim: {cause}")
                     step.kept["mount"] += 1
@@ -6034,7 +6048,9 @@ def gocache_tree(name: str, dir_fd: int, dev: int, remove: bool, expect: tuple[i
     without following a symlink; with REMOVE, each file goes as the walk passes it, and NAME last.
     Before it removes anything in a directory: OSError for one on another device than DEV, and
     GocacheMoved for one that is not the directory its listing read (EXPECT, its device and inode),
-    as shutil.rmtree checks. What another removed meanwhile is counted in NOTES (vanished)."""
+    as shutil.rmtree checks. What another removed meanwhile is counted in NOTES (vanished). The last
+    rmdir can take an empty directory swapped in at NAME after the walk: an empty directory holds
+    nothing, and Go makes the entry again."""
     fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
@@ -6127,12 +6143,15 @@ def gocache_subdir(cache: str, top: int, n: int, age: int, floor: int, band: tup
                     continue
                 lo, hi, kind = band
                 if not entry or not lo <= st.st_mtime_ns < hi or (kind == "capped" and st.st_mtime_ns < age):
+                    if entry:  # what the pass leaves, measured
+                        r.counts["left_bytes"] += (st.st_blocks * 512 if stat.S_ISREG(st.st_mode)
+                                                   else gocache_tree(name, fd, dev, False))
                     continue
                 fresh = os.stat(name, dir_fd=fd, follow_symlinks=False)  # a go command may have used it since
                 if fresh.st_mtime_ns >= hi or fresh.st_ino != st.st_ino:
                     r.counts["refreshed"] += 1
-                    if stat.S_ISREG(fresh.st_mode):
-                        r.counts["refreshed_bytes"] += fresh.st_blocks * 512
+                    r.counts["left_bytes"] += (fresh.st_blocks * 512 if stat.S_ISREG(fresh.st_mode)
+                                               else gocache_tree(name, fd, dev, False))
                     continue
                 if stat.S_ISDIR(fresh.st_mode):
                     size = gocache_tree(name, fd, dev, apply, (fresh.st_dev, fresh.st_ino), r.counts)
@@ -6159,6 +6178,25 @@ def gocache_subdir(cache: str, top: int, n: int, age: int, floor: int, band: tup
         return r
     finally:
         os.close(fd)
+
+
+def gocache_bands(histogram: Counter[int], until: int, width: int) -> list[tuple[int, int]]:
+    """The spans WIDTH wide, from the oldest minute in HISTOGRAM and none past UNTIL, that hold an
+    entry (a minute of HISTOGRAM), oldest first: found from the occupied minutes, never by walking the
+    empty spans between them, and no further once the run's time budget is spent."""
+    minute = 60 * 10**9
+    spans: list[tuple[int, int]] = []
+    if not histogram:
+        return spans
+    start = min(histogram) * minute
+    for m in sorted(histogram):
+        if BUDGET.spent() or m * minute >= until:
+            break
+        k = (m * minute - start) // width
+        span = (start + k * width, min(start + (k + 1) * width, until))
+        if not spans or spans[-1] != span:
+            spans.append(span)
+    return spans
 
 
 def gocache_reap(pid: int, until: float) -> int | None:
@@ -6204,7 +6242,11 @@ def gocache_pass(work: Callable[[int, Callable[[], bool]], GocacheSubdir]
     def hand_out(fd: int) -> None:
         nonlocal n
         if n < len(GOCACHE_SUBDIRS) and not stop[0] and not BUDGET.spent() and PACER.check():
-            _ = os.write(workers[fd][1], b"%d\n" % n)
+            try:
+                _ = os.write(workers[fd][1], b"%d\n" % n)
+            except BrokenPipeError:  # the worker has ended; its exit status, read when it is reaped, says why
+                end_tasks(fd)
+                return
             n += 1
             busy.add(fd)
             return
@@ -6240,8 +6282,9 @@ def gocache_pass(work: Callable[[int, Callable[[], bool]], GocacheSubdir]
             code = 1
             try:
                 # Killed when the run ends, however it ends; a run that ended before this is no parent.
-                prctl = cast(Callable[[int, int], int], ctypes.CDLL(None, use_errno=True).prctl)
-                _ = prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+                prctl = cast(Callable[[int, int], int], LIBC.prctl)
+                if prctl(PR_SET_PDEATHSIG, signal.SIGKILL) != 0:
+                    os._exit(PDEATHSIG_FAILED)  # it could outlive the run: it does nothing
                 if os.getppid() != parent:
                     os._exit(1)
                 for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1):
@@ -6320,7 +6363,9 @@ def gocache_pass(work: Callable[[int, Callable[[], bool]], GocacheSubdir]
             if status is None:
                 failures.append(f"gocache-trim's worker {pid} did not end, even killed")
             elif pid not in killed and (code := os.waitstatus_to_exitcode(status)) != 0:
-                failures.append(f"gocache-trim's worker {pid} exited {code}")
+                failures.append(f"gocache-trim's worker {pid} exited {code}" + (
+                    " (prctl PR_SET_PDEATHSIG failed: it could have outlived the run, so it did nothing)"
+                    if code == PDEATHSIG_FAILED else ""))
         stop.close()
     return results, len(GOCACHE_SUBDIRS) - sum(r.done for r in results), failures
 
@@ -6355,8 +6400,8 @@ def trim_gocache(step: Step, cache: str, top: int) -> bool:
     each a pass of its own: every entry Go last marked used over GOCACHE_HOURS hours ago, as Go's own
     trim does with its 5 days; and, while the entries left would take more than GOCACHE_CAP_BYTES on
     disk, an hour of the oldest at a time, up to the minute of mtimes that brings the cache under its
-    cap. So a run the budget stops has removed no entry while an older one stays, but within an
-    hour. Neither rule removes an entry marked used within GOCACHE_FLOOR_HOURS, and each entry's
+    cap. So a run the budget stops has removed no entry while an older one stays, but within a
+    day for the age rule's passes, which are a day wide, and an hour for the cap's. Neither rule removes an entry marked used within GOCACHE_FLOOR_HOURS, and each entry's
     mtime is read again right before its removal. The window that leaves is the one Go's own trim
     has: a go command that looks an entry up between that read and the removal loses it and fails
     once; run again, it builds the entry anew. Never CACHE, a subdirectory, README, trim.txt,
@@ -6407,19 +6452,10 @@ def trim_gocache(step: Step, cache: str, top: int) -> bool:
         aged_minutes.update(r.aged_minutes)
     stopped = stopped_by(left)
 
-    def bands(histogram: Counter[int], until: int, width: int) -> list[tuple[int, int]]:
-        """From the oldest minute in HISTOGRAM up to UNTIL, WIDTH at a time: each span with an entry."""
-        spans: list[tuple[int, int]] = []
-        lo = min(histogram) * 60 * 10**9 if histogram else until
-        while lo < until:
-            hi = min(lo + width, until)
-            if any(lo <= m * 60 * 10**9 < hi for m in histogram):
-                spans.append((lo, hi))
-            lo = hi
-        return spans
+    measured: int | None = None  # what the entries left take, as the last whole removing pass found them
 
     def remove(lo: int, hi: int, kind: str) -> None:
-        nonlocal stopped, newest
+        nonlocal stopped, newest, measured
         DOING.now(f"gocache-trim: removing from {cache}", "entries")
         results, left, failures = gocache_pass(band(lo, hi, kind))
         take_in(results, failures)
@@ -6427,15 +6463,17 @@ def trim_gocache(step: Step, cache: str, top: int) -> bool:
             removed.update(r.counts)
             newest = max(newest, r.newest)
         stopped = stopped_by(left)
+        if not stopped and step.apply:  # a dry run removes nothing, so its passes measure what it would not
+            measured = sum(r.counts["left_bytes"] for r in results)
 
     # The age rule, a day past the limit at a time, oldest first, each day a pass of its own.
-    for lo, hi in bands(aged_minutes, age, 86400 * 10**9):
+    for lo, hi in gocache_bands(aged_minutes, age, 86400 * 10**9):
         if stopped:
             break
         remove(lo, hi, "aged")
     # The cap, judged from what the age rule left: an entry of its a go command used since counts,
     # and one another removed does not.
-    left_now = sum(minutes.values()) + found["held_bytes"] + removed["refreshed_bytes"]
+    left_now = measured if measured is not None else sum(minutes.values()) + found["held_bytes"]
     until, floor_bound = age, False
     if not stopped and left_now > GOCACHE_CAP_BYTES:
         # Every entry before the minute that brings the cache under its cap goes; never one within
@@ -6446,11 +6484,11 @@ def trim_gocache(step: Step, cache: str, top: int) -> bool:
             if need <= 0:
                 until, floor_bound = min((minute + 1) * 60 * 10**9, floor), False
                 break
-    for lo, hi in bands(minutes, until, 3600 * 10**9) if until > age else []:  # an hour of the oldest at a time
+    for lo, hi in gocache_bands(minutes, until, 3600 * 10**9) if until > age else []:  # an hour of the oldest at a time
         if stopped:
             break
         remove(lo, hi, "capped")
-    after = left_now - removed["capped_bytes"]  # what the entries left take
+    after = measured if measured is not None else left_now - removed["capped_bytes"]  # what the entries left take
     over = not stopped and after > GOCACHE_CAP_BYTES
     kept["recent"] += max(0, found["recent"] - removed["capped"]) + (0 if over and floor_bound else found["held"])
     if over and floor_bound:

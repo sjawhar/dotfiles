@@ -353,7 +353,8 @@ entry. Then passes remove entries, oldest first: each entry unused for 25 hours,
 stays), a day past the limit at a time; then, judged from what those passes left, while the
 entries would take more than the cap on disk (`st_blocks`), an hour of the oldest at a time, up to
 the minute of mtimes that brings the cache under the cap. So a run
-stopped at its budget has removed no entry while an older one stays, but within an hour. Neither
+stopped at its budget has removed no entry while an older one stays, but within a day for the age rule's
+passes, which are a day wide, and within an hour for the cap's. Neither
 rule removes an entry Go marked used within the 3-hour floor; when the rest is inside it, the cache
 stays over its cap, and the step says so (`floor` in the log's keeps) without failing. It also says
 so when entries were used again, or removed by another, after its first pass, and the next run goes
