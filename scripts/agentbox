@@ -29,6 +29,8 @@
 #                                       pin/plugins: asks the agent over Envoy to run
 #                                       `agentbox restart` (in-box form: this session,
 #                                       now) when safe; --now hangs it up at once
+#   agentbox recover-exec <box|session-id>
+#                                       recover an agent box with the Sysbox Docker exec failure
 #   agentbox move --plan [--json]       the live host sessions this machine runs outside a box,
 #                                       with the box each one would get, every path that box
 #                                       gets and why it gets it, and its disk cost
@@ -1384,12 +1386,15 @@ reenroll_box() {
 # one call per 10 min. Each exit, each wait and the next delay go to renew.log beside renew's own
 # output. The loop survives an omp relaunch (`agentbox restart`, same container) and dies with
 # the box.
+# Give the loop time to acquire the lock if a recovery probe is holding it.
 # shellcheck disable=SC2016  # expands in the box's sh
-RENEW_LOOP='d=10
+RENEW_LOOP='exec 9<"$AGENT_SECRETS_KEY_DIR" || exit
+flock -w 2 9 || exit
+d=10
 while :; do
     id=$(cat "$AGENT_SECRETS_KEY_DIR/enrollment" 2>/dev/null)
     s=$(date +%s)
-    agent-secrets renew
+    agent-secrets renew 9<&-
     rc=$?
     [ $(($(date +%s) - s)) -gt 60 ] && d=10
     if [ "$rc" -eq 76 ] && [ -n "$id" ]; then
@@ -1417,6 +1422,31 @@ while :; do
 done >>"$AGENT_SECRETS_KEY_DIR/renew.log" 2>&1'
 start_renew() {
     docker exec -d --user ubuntu "$1" sh -c "$RENEW_LOOP"
+}
+
+restore_box_renewal() {
+    local box="$1" cid="$2" enrollment rc deadline=0 started=false
+    [[ "$box" =~ ^agentbox-[0-9a-f]{12}$ && "$cid" =~ ^[0-9a-f]{64}$ ]] || return 2
+    enrollment="$(box_keydir "$box")/enrollment"
+    [[ -f "$enrollment" && ! -L "$enrollment" && -s "$enrollment" ]] || return 0
+    # The detached exec can start the loop even if Docker loses the caller's reply.
+    while :; do
+        rc=0
+        # shellcheck disable=SC2016 # The key directory is the box's bind, read inside it.
+        timeout "$BOX_DOCKER_READ_TIMEOUT" docker exec --user ubuntu "$cid" sh -c \
+            'flock -n -E 75 "$AGENT_SECRETS_KEY_DIR" true' || rc=$?
+        case "$rc" in 75) return 0 ;; 0) ;; *) break ;; esac
+        if "$started"; then
+            (( SECONDS < deadline )) || break
+            sleep 0.2
+        else
+            start_renew "$cid" || break
+            started=true
+            deadline=$(( SECONDS + 5 ))
+        fi
+    done
+    printf 'agentbox: could not confirm broker renewal for %s\n' "$box" >&2
+    return 1
 }
 
 # box_renew_log BOX LINE: LINE, after the UTC time and a space, at the end of the box's renew.log,
@@ -3574,6 +3604,10 @@ collect_not_removed() {
 collect_box() {
     local box="$1" names state pid out rc young paths=() failed=0 left=() line owner unread shut hidden=() opened="" now
     local denied="find: '(.+)': Permission denied$"
+    if [[ -f "$RUN_BASE/$box/exec-recovery.json" ]]; then
+        collect_say "$box kept for Docker exec recovery. Recovery record at $RUN_BASE/$box/exec-recovery.json"
+        return 1
+    fi
     if ! names="$(docker ps -a --filter "name=^${box}\$" --format '{{.Names}}' 2>/dev/null)"; then
         collect_not_removed "$box" "unknown" "docker could not be asked whether it has a container"
         return 1
@@ -4278,7 +4312,7 @@ cmd_new() {
         fi
     fi
     if [[ "$1" == omp ]]; then
-        local a prev="" resume_target="" continue_target="" live
+        local a prev="" resume_target="" continue_target="" live recovery_resume=true
         for a in "$@"; do
             [[ "$a" == -- ]] && break
             case "$prev" in
@@ -4290,6 +4324,7 @@ cmd_new() {
             case "$a" in
                 --resume=*|-r=*|--session=*|--restore=*|--session-id=*) resume_target="${a#*=}"; is_resume=1 ;;
                 --resume|-r|--session|--restore|--continue|-c|--session-id) is_resume=1 ;;
+                --no-session|--fresh|--goal|--goal=*|--help|-h|--version|-v|--fork|--fork=*) recovery_resume=false ;;
             esac
             prev="$a"
         done
@@ -4303,6 +4338,11 @@ cmd_new() {
         fi
         BOX_RESUME_SID="$resume_sid"
         if [[ -n "$resume_target" ]]; then
+            if "$recovery_resume"; then
+                local recovery_rc=0
+                box_exec_recovery --resume "$resume_target" || recovery_rc=$?
+                case "$recovery_rc" in 0) return 0 ;; 1) ;; *) return "$recovery_rc" ;; esac
+            fi
             # Its id, and for a transcript path the path too: omp keys an SQL lease by the outermost
             # `<stamp>_<id>` part of the path (scripts/omp-session-live), so a subagent's transcript,
             # under its parent's directory, is under its parent's lease, which its own id does not name.
@@ -4450,6 +4490,39 @@ cmd_new() {
         "${mounts[@]}" "${env[@]}" "${user_env[@]}" "$tag" "${cmd[@]}"
 }
 
+box_exec_recovery() {
+    local recovery_flags=()
+    if [[ "${1:-}" == --resume ]]; then
+        recovery_flags=(--resume)
+        shift
+    fi
+    [[ -z "${AGENTBOX_BOX:-}" && ! -e "$AGENTBOX_IDENTITY_FILE" ]] || return 1
+    [[ -d "$RUN_BASE" ]] || return 1
+    /usr/bin/python3 "$DOTFILES_DIR/scripts/agentbox-exec-recovery.py" \
+        --dotfiles "$DOTFILES_DIR" --run-base "$RUN_BASE" --records "$BOX_RECORDS" \
+        --proc "${AGENTBOX_PROC:-${OMP_SESSION_LIVE_PROC:-/proc}}" --collector "$COLLECT_LOG_DIR" \
+        "${recovery_flags[@]}" -- "$1"
+}
+
+cmd_recover_exec() {
+    local rc=0
+    if [[ "${1:-}" == --restore-renewal && $# == 3 ]]; then
+        restore_box_renewal "$2" "$3" || return $?
+        printf 'renewal-checked\n'
+        return 0
+    fi
+    if [[ "${1:-}" == --resume-target && $# == 2 ]]; then
+        box_exec_recovery --resume "$2"
+        return $?
+    fi
+    (( $# == 1 )) || die "usage: agentbox recover-exec <box|session-id>"
+    box_exec_recovery "$1" || rc=$?
+    if (( rc == 1 )); then
+        printf 'agentbox: no box matching %s has the Sysbox Docker exec failure or a pending recovery\n' "$1" >&2
+    fi
+    return "$rc"
+}
+
 # The box a target names: a running box (exact name or unique prefix), or the session id (or
 # prefix) that a running box's session file names (box_session_id).
 resolve_box() {
@@ -4578,7 +4651,7 @@ cmd_ls() {
 # The runner's pid in a box (agentbox-run.ts is pid 1's only child), empty for
 # a box running something else - a bare omp would take SIGUSR1 itself.
 box_runner_pid() {
-    docker exec "$1" sh -c 'p=$(pgrep -P 1 | head -1); [ -n "$p" ] && tr "\0" " " </proc/$p/cmdline | grep -q agentbox-run && echo "$p"' 2>/dev/null || true
+    docker exec "$1" sh -c 'p=$(pgrep -P 1 | head -1); [ -n "$p" ] && tr "\0" " " </proc/$p/cmdline | grep -q agentbox-run && echo "$p"'
 }
 
 # shellcheck disable=SC2016 # Backticks in this notice are instructions for its reader, not shell commands.
@@ -4677,7 +4750,17 @@ restart_box() {
         fi
         if (( store == 0 )); then sql_box=true; fi
     fi
-    if [[ -z "$(box_runner_pid "$box")" ]]; then
+    local runner_read
+    runner_read="$(box_runner_pid "$box" 2>&1)" || true
+    if [[ ! "$runner_read" =~ ^[1-9][0-9]*$ ]]; then
+        if [[ "$runner_read" == *"OCI runtime exec failed:"*"unsafe procfs detected:"* ]]; then
+            if [[ "$now" != true ]]; then
+                printf 'agentbox: cannot reach %s through Docker exec. Use agentbox recover-exec %s to recover it now.\n' "$box" "$box" >&2
+                return 1
+            fi
+            box_exec_recovery "$box"
+            return $?
+        fi
         echo "agentbox: $box does not run omp under the runner (scripts/agentbox-run.ts), so nothing can restart it in place; quit its session and resume it with \`omp --resume\`" >&2
         return 1
     fi
@@ -11905,6 +11988,7 @@ case "${1:-}" in
     doctor)  shift; case "${1:-}" in --here|--box) cmd_doctor_here ;; "") cmd_doctor ;; *) die "doctor takes --here (this box) or no argument (host)" ;; esac ;;
     rebuild) cmd_rebuild ;;
     restart) shift; cmd_restart "$@" ;;
+    recover-exec) shift; cmd_recover_exec "$@" ;;
     relaunch) shift; cmd_relaunch "$@" ;;
     finish)  shift; cmd_finish "$@" ;;
     # Started by `new` itself, detached, for every box (collect_start).
@@ -11913,5 +11997,5 @@ case "${1:-}" in
     adopt)   shift; cmd_adopt "$@" ;;
     # The usage block at the top of this file, which every command above is listed in: a
     # command missing from this case would otherwise print its own documentation as the usage.
-    *) sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    *) sed -n '2,53p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac

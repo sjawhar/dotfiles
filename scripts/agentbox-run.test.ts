@@ -357,6 +357,23 @@ async function expectOmpUntouched(box: Box): Promise<void> {
 	]);
 }
 
+test("starting a recovered box resumes its saved session through the original launch flags", async () => {
+	const oldSession = "01a1e000-0000-7000-8000-0000000000e2";
+	const box = await startBox(["omp", "--profile", "lane", "--resume", oldSession, "old prompt"], (home) => {
+		const file = transcript(home);
+		fs.writeFileSync(path.join(home, "run", "agentbox-exec-recovery"), JSON.stringify({
+			version: 1,
+			session: SID,
+			file,
+			storage: "file",
+		}));
+		return { OMP_SESSION_STORAGE: "file" };
+	});
+	const [pid] = ompPids(box);
+	expect(words(recorded(box, `argv.${pid}`))).toEqual(["--profile", "lane", "--resume", transcript(box.home)]);
+	expect(fs.existsSync(path.join(box.runtime, "agentbox-exec-recovery"))).toBe(false);
+}, TEST_LIMIT_MS);
+
 describe("the runner's restart", () => {
 	test("restartResumesTheReportedSession: launch flags and --resume <file>, the id to the marker and the waker, one started line", async () => {
 		const box = await startBox(["omp", "--model", "x", "--append-system-prompt", "be brief", "start on the bug"]);

@@ -499,6 +499,7 @@ exit "$rc"''')
         # refuses a box with none: this test reads mount_args' real work, and neither the host's
         # ~/.docker nor its secretsd may decide it (a Legion pod has neither).
         (dot / "scripts" / "agentbox-docker-snapshot").symlink_to(DOTFILES / "scripts" / "agentbox-docker-snapshot")
+        (dot / "scripts" / "agentbox-exec-recovery.py").symlink_to(DOTFILES / "scripts" / "agentbox-exec-recovery.py")
         write_stub(dot / "scripts", "on-google-vm", "exit 1")
         write_stub(dot / "scripts", "omp-session-live", "exit 1")
         (dot / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
