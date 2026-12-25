@@ -215,6 +215,10 @@ base = "releases/v4.36.0"
 ledger = "sjawhar/.knives-ledger"
 workspaces = "/theorem/knives-ws/lean4"
 
+[repos.lean4.series."route-lake-r24"]
+base = "route-lake-r24-base"
+base_remote = "origin"
+
 [repos.lean4.series."route-lake-r25"]
 base = "route-lake-r25-base"
 base_remote = "origin"
