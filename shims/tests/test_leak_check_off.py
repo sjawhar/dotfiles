@@ -334,6 +334,101 @@ class ImageWrapperOff(BoundedTestCase):
             env={"PATH": os.defpath, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg),
                  "INHERITED_INPUT": str(self.inherited), **env})
 
+    def leakguard_base(self) -> Path:
+        """The inherited hook as Legion's own behaves: it finds the shared checker the way every
+        reader of it does, through PUBLIC_LEAK_CHECK, then public-leak-check.sh on PATH, then the
+        pointer file, runs it, and refuses the push when it refuses."""
+        return write_executable(
+            self.hooks / "pre-push.base",
+            '#!/bin/sh\ncat > "$INHERITED_INPUT"\n'
+            + 'check=${PUBLIC_LEAK_CHECK:-}\n'
+            + '[ -n "$check" ] || check=$(command -v public-leak-check.sh 2> /dev/null || true)\n'
+            + 'pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"\n'
+            + 'if [ -z "$check" ] && [ -s "$pointer" ]; then check=$(cat -- "$pointer"); fi\n'
+            + 'if [ -n "$check" ] && [ -x "$check" ]; then\n'
+            + '    "$check" pre-push || exit 1\n'
+            + 'fi\n')
+
+    def test_the_off_path_runs_no_inherited_checker(self) -> None:
+        # The switch's only job. Off, the hook Legion installed must not run the shared checker
+        # either: a push refused by a check a person turned off is the outcome the switch exists to
+        # stop, and until this the push path and the gh path read the same setting and disagreed
+        # (sol-6-2 review of #920 at b50bd015, which named the checker in PUBLIC_LEAK_CHECK).
+        _ = self.leakguard_base()
+        checker = write_executable(
+            self.root / "shared-check",
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CHECKED"\n'
+            + 'echo "shared check: refusing $*" >&2\nexit 1\n')
+        checked = self.root / "checked"
+        for setting in SETTINGS:
+            with self.subTest(setting=setting or "the committed default"):
+                checked.unlink(missing_ok=True)
+                self.inherited.unlink(missing_ok=True)
+                pushed = self.run_hook(TMPDIR=str(self.tmpdir), CHECKED=str(checked),
+                                       PUBLIC_LEAK_CHECK=str(checker), **setting)
+                self.assertEqual(pushed.returncode, 0, pushed.stderr)
+                self.assertEqual(notes(pushed.stderr), [NOTE], pushed.stderr)
+                self.assertFalse(checked.exists(), "the inherited hook ran the shared check while off")
+                self.assertEqual(self.inherited.read_text(encoding="utf-8").split()[0], "refs/heads/main")
+
+    def test_a_machine_that_holds_its_own_checker_is_not_called_off(self) -> None:
+        # A checker on PATH, or named by the pointer file, belongs to the machine: this wrapper
+        # hands the inherited hook its environment and cannot take that checker away. Then the push
+        # IS checked, so the wrapper must not say it is off. It says which it is, once, and the
+        # hook runs (the rule the devpods lane and this one agreed on: the off line is said only
+        # where no checker will run).
+        _ = self.leakguard_base()
+        checked = self.root / "checked"
+        held = write_executable(
+            self.root / "machine-bin" / "public-leak-check.sh",
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CHECKED"\n'
+            + 'echo "machine check: refusing $*" >&2\nexit 1\n')
+        self.assertTrue(held.is_file(), "the fixture installed no checker on PATH")
+        for name, extra in (("on PATH", {"PATH": f"{held.parent}{os.pathsep}{os.defpath}"}),
+                            ("named by the pointer file", {})):
+            with self.subTest(named=name):
+                checked.unlink(missing_ok=True)
+                self.inherited.unlink(missing_ok=True)
+                pointer = self.xdg / "public-leak-check" / "path"
+                if name == "on PATH":
+                    pointer.unlink(missing_ok=True)
+                else:
+                    pointer.parent.mkdir(parents=True, exist_ok=True)
+                    _ = pointer.write_text(f"{held}\n", encoding="utf-8")
+                    self.assertTrue(pointer.is_file(), "the fixture wrote no pointer file")
+                ran = self.run_hook(TMPDIR=str(self.tmpdir), CHECKED=str(checked), **extra)
+                self.assertNotEqual(ran.returncode, 0, ran.stderr)
+                self.assertEqual(notes(ran.stderr), [], ran.stderr)
+                self.assertIn("leak check on here: this machine's own checker still runs (INFRA-3905)",
+                              ran.stderr)
+                self.assertIn("pre-push", checked.read_text(encoding="utf-8"))
+
+    def test_the_committed_value_alone_restores_the_inherited_checker(self) -> None:
+        # The documented way back is one value in scripts/leak-check.sh. With it on, the same hook
+        # must run the shared checker the environment names and take its refusal, with no image
+        # change and no second step (sol-6-2 review of #920 at b50bd015).
+        _ = self.leakguard_base()
+        checker = write_executable(
+            self.root / "shared-check",
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CHECKED"\n'
+            + 'echo "shared check: refusing $*" >&2\nexit 1\n')
+        checked = self.root / "checked"
+        switch = (self.hooks / "leak-check.sh").read_text(encoding="utf-8")
+        _ = (self.hooks / "leak-check.sh").write_text(
+            switch.replace(f"DOTFILES_LEAK_CHECK_DEFAULT={committed_default()}",
+                           "DOTFILES_LEAK_CHECK_DEFAULT=on"), encoding="utf-8")
+        # A rules file, so the private-names check itself passes and the inherited hook is reached.
+        rules = self.xdg / "gitleaks" / "private-names.toml"
+        rules.parent.mkdir(parents=True, exist_ok=True)
+        _ = rules.write_text(RULES, encoding="utf-8")
+        refused = self.run_hook(url="https://github.com/theorem-labs/agent-infra.git",
+                                TMPDIR=str(self.tmpdir), CHECKED=str(checked),
+                                PUBLIC_LEAK_CHECK=str(checker))
+        self.assertNotEqual(refused.returncode, 0, refused.stderr)
+        self.assertEqual(notes(refused.stderr), [], refused.stderr)
+        self.assertIn("shared check: refusing", refused.stderr)
+        self.assertIn("pre-push", checked.read_text(encoding="utf-8"))
+
     def test_a_push_needs_no_temporary_directory_while_off(self) -> None:
         for setting in SETTINGS:
             with self.subTest(setting=setting or "the committed default"):

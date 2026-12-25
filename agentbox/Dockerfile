@@ -99,14 +99,15 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 # Boxes read the host's mounted rules, not a rules file inherited from the pod image.
 ENV PRIVATE_NAMES_GITLEAKS_CONFIG=
 
-# The shared public-text check the pod image names, which scripts/public-text-gate, shims/gh and
-# Legion's own leakguard each find through this variable: unset, as theorem-labs/agent-infra#22050
-# unsets it for Legion's workers, since Sami turned the installed checks off until one runs in
-# under a second (dispatch://INFRA-3905). An empty value is no value to each of those readers, and
-# each then looks for public-leak-check.sh on PATH and for the path in
-# ${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path: this image installs neither, and the
-# host's pointer file is not mounted into a box. A non-executable public-leak-check.sh on PATH
-# would be a hard error to Legion's leakguard, not an absence, so a box that grows one is broken
-# rather than off; the switch in scripts/leak-check.sh is what turns the dotfiles' own checks off,
-# before any of this is read.
-ENV PUBLIC_LEAK_CHECK=
+# The shared public-text check the pod image names is NOT cleared here any more, and that is the
+# point: one value is the whole switch (dispatch://INFRA-3905). An earlier version of this file
+# carried `ENV PUBLIC_LEAK_CHECK=`, which turned the inherited check off for good: restoring it
+# then took the committed value AND an edit here AND a rebuild AND a restart, so the documented
+# way back did not work by itself (sol-6-2 review of #920). Now the programs decide as they run:
+# scripts/public-text-gate, shims/gh and agentbox/pre-push-with-private-names read the switch
+# first, and with it off the wrapper clears PUBLIC_LEAK_CHECK before it runs the hook Legion's
+# base image installed, so no shared check runs on a push either. Put the committed value back to
+# `on` and the same programs find this image's checker again, with no change to this file. A
+# checker the machine itself holds (public-leak-check.sh on PATH, or the path in
+# ${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path) belongs to whichever program looks it
+# up; this image installs neither, and the host's pointer file is not mounted into a box.

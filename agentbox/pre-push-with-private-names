@@ -18,10 +18,30 @@ else
     DOTFILES_LEAK_CHECK_DEFAULT=on
 fi
 if [ "${DOTFILES_LEAK_CHECK:-$DOTFILES_LEAK_CHECK_DEFAULT}" = off ]; then
+    # Off means no check runs on this push, not only that this repository's own does not. The hook
+    # Legion installed below finds the shared checker through PUBLIC_LEAK_CHECK first, so a value
+    # left here would make it scan and refuse a push a person turned the check off for, while the
+    # gh path, reading the same setting, let the same text through: one setting, two answers
+    # (sol-6-2 review of #920 at b50bd015, which named the checker that way). Clear it.
+    PUBLIC_LEAK_CHECK=
+    export PUBLIC_LEAK_CHECK
+    # A checker the machine itself holds is not ours to take away from another program: this image
+    # installs neither of the two remaining ways to name one, and a box mounts no pointer file, but
+    # a machine that holds one will still scan this push. Then the push is not off, and this wrapper
+    # does not say it is: it says which it is, once, and lets the hook run.
+    _shared=$(command -v public-leak-check.sh 2> /dev/null || true)
+    _pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
+    if [ -z "$_shared" ] && [ -s "$_pointer" ]; then
+        _shared=$(cat -- "$_pointer" 2> /dev/null || true)
+    fi
     if [ -z "${DOTFILES_LEAK_CHECK_NOTED:-}" ]; then
         DOTFILES_LEAK_CHECK_NOTED=1
         export DOTFILES_LEAK_CHECK_NOTED
-        echo "leak check off (INFRA-3905)" >&2
+        if [ -x "$_shared" ]; then
+            echo "leak check on here: this machine's own checker still runs (INFRA-3905)" >&2
+        else
+            echo "leak check off (INFRA-3905)" >&2
+        fi
     fi
     # The inherited hook makes a temporary file of its own. A TMPDIR that names no directory this
     # push can make a file in would end it, and no check is running to be worth that: leave it
@@ -29,7 +49,8 @@ if [ "${DOTFILES_LEAK_CHECK:-$DOTFILES_LEAK_CHECK_DEFAULT}" = off ]; then
     # of mode 0200 passes a write test and still fails every mktemp in it, for want of search
     # permission. With the check on, such a TMPDIR still ends the push, since a check that cannot
     # write cannot run.
-    if [ -n "${TMPDIR:-}" ] && { [ ! -d "$TMPDIR" ] || [ ! -w "$TMPDIR" ] || [ ! -x "$TMPDIR" ]; }; then
+    if [ -z "$_shared" ] && [ -n "${TMPDIR:-}" ] &&
+        { [ ! -d "$TMPDIR" ] || [ ! -w "$TMPDIR" ] || [ ! -x "$TMPDIR" ]; }; then
         unset TMPDIR
     fi
     exec "$hooks/pre-push.base" "$@"

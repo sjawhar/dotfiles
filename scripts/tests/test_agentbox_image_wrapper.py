@@ -67,6 +67,29 @@ def copy_instructions(dockerfile: Path) -> list[list[str]]:
     return [shlex.split(text) for text in joined if text.split()[0].upper() == "COPY"]
 
 
+def image_environment(dockerfile: Path, inherited: dict[str, str]) -> dict[str, str]:
+    """The environment a container of this image starts with: what the base image gave
+    (INHERITED), changed by each ENV instruction of dockerfile, in order. Only the `KEY=VALUE`
+    form is read, which is the only form this file uses."""
+    environment = dict(inherited)
+    pending = ""
+    for line in dockerfile.read_text(encoding="utf-8").splitlines():
+        if not pending and (not line.strip() or line.lstrip().startswith("#")):
+            continue
+        if line.endswith("\\"):
+            pending += line[:-1] + " "
+            continue
+        text = pending + line
+        pending = ""
+        words = shlex.split(text)
+        if not words or words[0].upper() != "ENV":
+            continue
+        for word in words[1:]:
+            name, _, value = word.partition("=")
+            environment[name] = value
+    return environment
+
+
 def stage_copies(tree: Path, root: Path) -> None:
     """The Dockerfile's COPY instructions carried out under root, as docker carries them out with
     the build contexts scripts/agentbox passes it (`dotfiles-scripts=$DOTFILES_DIR/scripts`,
@@ -173,6 +196,61 @@ class BoxImageWrapper(unittest.TestCase):
             self.assertNotEqual(scanned.returncode, 0, scanned.stderr)
             self.assertIn("gh-guard pr view", checked.read_text(encoding="utf-8"))
             self.assertFalse(calls.exists(), "the staged gh ran although the check refused the call")
+
+    def test_the_image_environment_lets_the_committed_value_restore_the_inherited_check(self) -> None:
+        """The way back must be the documented one: the value in scripts/leak-check.sh, with no
+        edit to this Dockerfile and no second step. The image used to clear PUBLIC_LEAK_CHECK, so
+        the inherited check stayed off whatever that value said (sol-6-2 review of #920). This case
+        starts a container's environment as docker would, from the base image's value through every
+        ENV instruction of the Dockerfile, and runs the real hook wrapper in it at each value."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            home = root / "home"
+            (home / ".config").mkdir(parents=True)
+            checker = root / "shared-check"
+            _ = checker.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CHECKED"\n'
+                                   + 'echo "shared check: refusing $*" >&2\nexit 1\n', encoding="utf-8")
+            checker.chmod(0o755)
+            # What the pod image gives a container, before this Dockerfile's own instructions.
+            inherited = image_environment(DOCKERFILE, {"PUBLIC_LEAK_CHECK": str(checker)})
+            self.assertEqual(inherited.get("PUBLIC_LEAK_CHECK"), str(checker),
+                             "this image erases the shared checker the base image names")
+            hooks = root / "githooks"
+            hooks.mkdir()
+            for name, source in (("pre-push", DOTFILES / "agentbox" / "pre-push-with-private-names"),
+                                 ("private-names", DOTFILES / "scripts" / "private-names-pre-push")):
+                target = hooks / name
+                _ = shutil.copyfile(source, target)
+                target.chmod(0o755)
+            switch = (DOTFILES / "scripts" / "leak-check.sh").read_text(encoding="utf-8")
+            base_hook = hooks / "pre-push.base"
+            _ = base_hook.write_text(
+                '#!/bin/sh\ncat > /dev/null\n'
+                + 'check=${PUBLIC_LEAK_CHECK:-}\n'
+                + 'if [ -n "$check" ] && [ -x "$check" ]; then "$check" pre-push || exit 1; fi\n',
+                encoding="utf-8")
+            base_hook.chmod(0o755)
+            checked = root / "checked"
+            for value, refused in (("off", False), ("on", True)):
+                with self.subTest(committed=value):
+                    checked.unlink(missing_ok=True)
+                    _ = (hooks / "leak-check.sh").write_text(
+                        switch.replace("DOTFILES_LEAK_CHECK_DEFAULT=off", f"DOTFILES_LEAK_CHECK_DEFAULT={value}")
+                              .replace("DOTFILES_LEAK_CHECK_DEFAULT=on", f"DOTFILES_LEAK_CHECK_DEFAULT={value}"),
+                        encoding="utf-8")
+                    ran = subprocess.run(
+                        [str(hooks / "pre-push"), "origin", "https://github.com/theorem-labs/agent-infra.git"],
+                        input=f"refs/heads/main {'0' * 40} refs/heads/main {'0' * 40}\n",
+                        capture_output=True, text=True, check=False, timeout=60, cwd=root,
+                        env={**inherited, "PATH": "/usr/bin:/bin", "HOME": str(home),
+                             "XDG_CONFIG_HOME": str(home / ".config"), "TMPDIR": str(root),
+                             "CHECKED": str(checked)})
+                    if refused:
+                        self.assertNotEqual(ran.returncode, 0, ran.stderr)
+                        self.assertIn("pre-push", checked.read_text(encoding="utf-8"))
+                    else:
+                        self.assertEqual(ran.returncode, 0, ran.stderr)
+                        self.assertFalse(checked.exists(), "the inherited check ran while the switch was off")
 
     def test_an_edit_to_the_wrapper_names_a_new_image(self) -> None:
         """Control: an edit to a file image_tag does not read keeps the tag."""

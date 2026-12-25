@@ -153,6 +153,22 @@ class GhShimStdout(BoundedTestCase):
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertEqual(result.stderr, diagnostic)
 
+    def test_agent_with_no_checker_installed_keeps_the_notice_and_the_diagnostic(self) -> None:
+        # The cases above name a checker, so none of them reads the third state: the check on with
+        # none installed, where the shim says one line of its own. That line must still appear, and
+        # must not disturb gh's own output. Without this case the fixture change above would have
+        # moved the coverage out of the suite (sol-6-2 review of #920 at b50bd015).
+        diagnostic = b"\n".join(EVENT_HINT.splitlines()[:3]) + b"\nactual error\n"
+        self.gh_hint_fixture(diagnostic)
+        notice = b"leak check on, but none is installed here (INFRA-3905)\n"
+        result: subprocess.CompletedProcess[bytes] = self.launch(
+            [str(GH), "pr", "view", "9", "-R", "o/r"], cwd=self.root,
+            env={**self.sessions["marker"], "PUBLIC_LEAK_CHECK": ""}, text=False, timeout=60)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(result.stdout, ANSWER)
+        self.assertEqual(result.stderr, notice + diagnostic)
+        self.assertFalse(self.stub_log.exists(), "a checker ran although none was named")
+
     def test_agent_run_watch_is_refused_before_gh_runs(self) -> None:
         # gh 2.106's `run watch` reads the run and its jobs every 3 seconds, and --interval only spaces the reads out:
         # in the hour ending 05:32Z on 24 Dec 2026, 15 agent watches made about 6,100 of the agents' 12,400 calls to
