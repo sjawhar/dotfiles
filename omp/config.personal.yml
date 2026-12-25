@@ -39,7 +39,6 @@ skills:
     - sentry-workflow
     - ctx-memory-ingest
     # Theorem skills
-    - disk-hygiene
     - making-explainer-videos
     - outside-message
     - skill-librarian

@@ -80,7 +80,7 @@ Everything else in `/tmp` — 17,428 entries of this user — is held by nothing
 
 ## The decision: liveness first, age only as a backstop
 
-`skill://disk-hygiene`: age may keep a path longer, never mark one dead. An entry is removed only
+Age may keep a path longer, never mark one dead. An entry is removed only
 when **all** of these hold, and survives whenever any one of them is merely unsure:
 
 1. **This user owns it.** Never another user's, so never root's and never a daemon's.

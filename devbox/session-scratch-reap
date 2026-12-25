@@ -21,7 +21,7 @@
 # directory, inside a box that mounts no /mnt/nvme at all. So this reaper is the second half of
 # that lifecycle; devbox/session-scratch-reap.md says how it decides.
 #
-# Liveness, never age (skill://disk-hygiene). A directory is live while:
+# Liveness, never age. A directory is live while:
 #   - the process it is named for still names it in AGENT_SESSION_SCRATCH or TMPDIR (the cheap
 #     test, one read per directory, and the answer for a session that is simply still running);
 #   - or, for a directory that fails that test, any process of this user stands in it, holds a
@@ -122,7 +122,7 @@ done
 # CANDIDATE holds, by absolute path, what a root's first pass would remove; find_holders fills
 # HELD for the ones a process still holds. One walk of /proc for the whole set, never one per
 # candidate, and a hash lookup per path rather than a loop over the candidates: /mnt/nvme/<user>
-# carries tens of thousands of entries (skill://disk-hygiene).
+# carries tens of thousands of entries.
 declare -A CANDIDATE=() HELD=()
 # The session-tmp root's deadline, in epoch seconds; empty is none (the tmp root, a hand run).
 deadline=""
@@ -187,7 +187,7 @@ remove_tree() {
 }
 
 # io_pressure_over MAX: deleting under IO pressure hangs every shell on the box
-# (skill://disk-hygiene), and the next run costs nothing to wait for.
+# and the next run costs nothing to wait for.
 io_pressure_over() {
     local pressure=0
     [[ -r /proc/pressure/io ]] || return 1

@@ -52,7 +52,7 @@ sessions at once can take many minutes, which `SESSION_SCRATCH_RUN_SECONDS` boun
 
 ## The liveness test — never age
 
-`skill://disk-hygiene`: age never decides that a path may be deleted; it may only keep one
+Age never decides that a path may be deleted; it may only keep one
 longer. The reaper walks `/proc` once per root with candidates and calls a scratch directory **live** when:
 
 - any process names it (or a path inside it) in `AGENT_SESSION_SCRATCH` or `TMPDIR` — that is the
