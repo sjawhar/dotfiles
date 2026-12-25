@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from runpy import run_path
@@ -35,6 +35,20 @@ OCI_FAILURE = (
     "error during container init: get handle to /proc/thread-self/fd: unsafe procfs detected: "
     "openat2 fsmount:fscontext:proc/thread-self/fd/: operation not permitted"
 )
+
+# The first `docker inspect` of the kill regression hangs this long, past every budget below, so
+# that only a kill ends it. The test gives one inspect call INSPECT_LIMIT, through docker_timeout's
+# own `limit`, and the whole observation INSPECT_DEADLINE.
+INSPECT_HANG = 120
+INSPECT_LIMIT = 2.0
+INSPECT_DEADLINE = 30.0
+# That `docker inspect`: a disposable process that sleeps while the test keeps the `hang-inspect`
+# marker, and answers from `inspect-answer` after the test takes it away. Bash with no import and
+# no fork, so an answer costs about 4 ms, and `exec` leaves one process for the kill to end.
+HANGING_INSPECT = """\
+[[ ! -e "$FIXTURE_ROOT/hang-inspect" ]] || exec sleep "$FIXTURE_HANG"
+exec cat "$FIXTURE_ROOT/inspect-answer"
+"""
 
 
 def fake_process(proc: Path, pid: int, parent: int, namespace: int, argv: list[str], start: int = 1) -> None:
@@ -776,6 +790,64 @@ def test_renewal_recheck_timeout_keeps_the_waiter_for_a_new_generation(recovery:
         assert host.poll() is None and waiter_state(waiter) == "T"
         assert recovery.calls("start") == [["start", CID]]
         assert recovery.calls("attach") == recovery.calls("rm") == []
+
+
+# The cases above raise TimeoutExpired from a wrapper around `command`, so the Docker double has
+# always exited on its own and no test since has run a real `docker inspect` to its timeout. That
+# the timed-out process is dead before the retry goes out was left unproven. Here the shipped
+# `command` (subprocess.run with a timeout) starts a real process that hangs, and this process
+# keeps every Popen the run started: `states[1]` is the exit status of the timed-out one at the
+# moment the retry is about to start, so -SIGKILL there is the kill, and None is the regression.
+# Reading it in the retry's own process instead would leave the kill a process start late.
+def test_a_timed_out_inspect_kills_its_docker_before_the_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hang = tmp_path / "hang-inspect"
+    hang.touch()
+    (tmp_path / "inspect-answer").write_text(json.dumps([{"Id": CID, "State": {"Status": "running"}}]))
+    write_stub(tmp_path / "bin", "docker", HANGING_INSPECT)
+    monkeypatch.setenv("FIXTURE_ROOT", str(tmp_path))
+    monkeypatch.setenv("FIXTURE_HANG", str(INSPECT_HANG))
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+    settings = run_path(str(DOTFILES / "scripts/agentbox-exec-recovery.py"))["main"].__globals__
+    budget = cast("Callable[..., float]", settings["docker_timeout"])
+    start_process = cast("Callable[..., subprocess.Popen[str]]", subprocess.Popen)
+    started: list[subprocess.Popen[str]] = []
+    states: list[list[int | None]] = []
+
+    # Only the clock shrinks, through docker_timeout's own `limit`, as the renewal check passes 60.
+    def one_inspect(deadline: float | None, limit: float = INSPECT_LIMIT) -> float:
+        return budget(deadline, limit)
+
+    # Reads the inspections started so far, then starts the real one: every kill, wait and timeout
+    # here is the shipped code's. Only the first of them finds the marker and hangs.
+    def watched(*args: object, **kwargs: object) -> subprocess.Popen[str]:
+        if args[:1] != (("docker", "inspect", "--type", "container", CID),):
+            return start_process(*args, **kwargs)
+        states.append([process.poll() for process in started])
+        if started:
+            hang.unlink(missing_ok=True)
+        process = start_process(*args, **kwargs)
+        started.append(process)
+        return process
+
+    settings["docker_timeout"] = one_inspect
+    monkeypatch.setattr(subprocess, "Popen", watched)
+    retry_inspect = cast("Callable[[str, float], object]", settings["inspect_until_deadline"])
+    try:
+        container = retry_inspect(CID, time.monotonic() + INSPECT_DEADLINE)
+    finally:
+        for process in started:
+            if process.poll() is None:
+                process.kill()
+            try:
+                _ = process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+    assert container == {"Id": CID, "State": {"Status": "running"}}
+    assert len(started) >= 2 and states[0] == [], states
+    assert states[1] == [-signal.SIGKILL], states
+    assert [codes for codes in states if None in codes] == [], states
 
 
 def leave_original_stopped_after_lost_reply(recovery: RecoveryFixture) -> dict[str, object]:
