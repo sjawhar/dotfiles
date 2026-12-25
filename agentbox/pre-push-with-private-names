@@ -4,6 +4,28 @@
 set -eu
 
 hooks=${0%/*}
+# The switch beside this wrapper, which agentbox/Dockerfile installs with the hook
+# (dispatch://INFRA-3905), else the environment that scripts/agent-session and session_env() in
+# scripts/agentbox export. Off, this does no work of the private-names check, not even the
+# temporary file that feeds it: the inherited hook reads the caller's own standard input, and
+# nothing here can fail for a temporary directory that is gone.
+if [ -r "$hooks/leak-check.sh" ]; then
+    # shellcheck source=SCRIPTDIR/../scripts/leak-check.sh
+    . "$hooks/leak-check.sh"
+elif [ "${DOTFILES_LEAK_CHECK:-}" = off ]; then
+    DOTFILES_LEAK_CHECK_DEFAULT=off
+else
+    DOTFILES_LEAK_CHECK_DEFAULT=on
+fi
+if [ "${DOTFILES_LEAK_CHECK:-$DOTFILES_LEAK_CHECK_DEFAULT}" = off ]; then
+    if [ -z "${DOTFILES_LEAK_CHECK_NOTED:-}" ]; then
+        DOTFILES_LEAK_CHECK_NOTED=1
+        export DOTFILES_LEAK_CHECK_NOTED
+        echo "leak check off (INFRA-3905)" >&2
+    fi
+    exec "$hooks/pre-push.base" "$@"
+fi
+
 updates=$(mktemp)
 trap 'rm -f -- "$updates"' EXIT
 cat > "$updates"

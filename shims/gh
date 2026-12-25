@@ -339,8 +339,24 @@ if ((_gh_agent)); then
     # no check lookup, no descriptor buffering and no gate, so a session whose temporary directory is gone still
     # reaches gh. The one line is said here, and scripts/gh-private-names, exec'd below with this environment, does
     # not repeat it.
-    # shellcheck source=SCRIPTDIR/../scripts/leak-check.sh
-    . "$_dotfiles/scripts/leak-check.sh"
+    # The switch comes from the checkout this shim is in, as the private-names helper below does,
+    # then from the one DOTFILES_DIR names: a caller may point DOTFILES_DIR at a tree that holds
+    # no switch, and a copy of this shim outside any checkout has none beside it. Either way the
+    # environment alone decides there, and a call that has neither keeps the check.
+    _leak_switch="${_gh_src%/*}/../scripts/leak-check.sh"
+    [[ -r "$_leak_switch" ]] || _leak_switch="$_dotfiles/scripts/leak-check.sh"
+    if [[ -r "$_leak_switch" ]]; then
+        # shellcheck source=SCRIPTDIR/../scripts/leak-check.sh
+        . "$_leak_switch"
+    else
+        dotfiles_leak_check_off() { [[ "${DOTFILES_LEAK_CHECK:-}" == off ]]; }
+        dotfiles_leak_check_note() {
+            [[ -z "${DOTFILES_LEAK_CHECK_NOTED:-}" ]] || return 0
+            export DOTFILES_LEAK_CHECK_NOTED=1
+            printf 'leak check off (INFRA-3905)\n' >&2
+        }
+    fi
+    unset _leak_switch
     if dotfiles_leak_check_off; then
         dotfiles_leak_check_note
     else

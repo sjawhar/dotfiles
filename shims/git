@@ -572,8 +572,10 @@ rewritten_url() {
 # global configuration, or of `-c`), they are its remote.<name>.pushurl values after insteadOf; else,
 # when pushInsteadOf rewrites any of its remote.<name>.url values, those rewritten URLs only; else every
 # url after insteadOf. A name that no configuration makes a remote is a URL or path, read as one url.
+# It keeps those URLs in push_urls, newline by newline, for the notice in refuse_unscanned_push.
 push_urls_name_legion() {
     local urls url rewritten configured
+    push_target="$1"
     if ! urls="$("$_real" "${args[@]:0:i}" remote get-url --push --all -- "$1" 2> /dev/null)"; then
         urls=""
         if configured="$("$_real" "${args[@]:0:i}" config --get-all "remote.$1.pushurl" 2> /dev/null)"; then
@@ -594,6 +596,7 @@ push_urls_name_legion() {
             fi
         fi
     fi
+    push_urls="$urls"
     [[ "${urls,,}" == *legion* ]]
 }
 
@@ -734,20 +737,30 @@ git_runs_config_hooks() {
 # a user build of git instead of asking for a password.
 refuse_unscanned_push() {
     # With the check off (scripts/leak-check.sh, dispatch://INFRA-3905) an old git skips a check
-    # that a new one would not run either, so the push is not refused for it. It is said once, here:
-    # on such a git no hook runs, so the check itself cannot say it, and a push must never go
-    # quietly unchecked. A copy of this shim that has no checkout beside it reads the environment
-    # alone, which scripts/agent-session and session_env() in scripts/agentbox set.
-    local switch="$_shim_dir/../scripts/leak-check.sh"
+    # that a new one would not run either, so the push is not refused for it. On such a git no hook
+    # runs, so the check cannot say so itself and a push would go quietly unchecked. The hook, not
+    # this broad prefilter, owns which destinations the check guards: run it once per push URL with
+    # no updates on its standard input, which off makes it answer with its one line for a push it
+    # would have scanned and with nothing for any other, and pass on the first line it gives. The
+    # refusal below keeps the prefilter's wider scope, as it had.
+    local switch="$_shim_dir/../scripts/leak-check.sh" hook="$_shim_dir/../scripts/private-names-pre-push"
+    local off=0 url said=""
     if [[ -r "$switch" ]]; then
         # shellcheck source=SCRIPTDIR/../scripts/leak-check.sh
         . "$switch"
-        if dotfiles_leak_check_off; then
-            dotfiles_leak_check_note
-            return 0
-        fi
+        if dotfiles_leak_check_off; then off=1; fi
     elif [[ "${DOTFILES_LEAK_CHECK:-}" == off ]]; then
-        echo "leak check off (INFRA-3905)" >&2
+        off=1
+    fi
+    if ((off)); then
+        if [[ -x "$hook" ]]; then
+            while IFS= read -r url; do
+                [[ -n "$url" ]] || continue
+                said="$("$hook" "${push_target:-origin}" "$url" < /dev/null 2>&1)" || said=""
+                [[ -z "$said" ]] || break
+            done <<< "${push_urls:-}"
+        fi
+        [[ -z "$said" ]] || printf '%s\n' "$said" >&2
         return 0
     fi
     local why="the git at $_real does not say its release, so it may be older than 2.54.0"

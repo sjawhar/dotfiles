@@ -186,6 +186,83 @@ class OldGitPushOff(PushOff):
         self.assertEqual(absent.returncode, 2, (absent.stdout, absent.stderr))
 
 
+class OldGitUnguardedPush(OldGitPushOff):
+    """The older-git refusal matches every push URL holding "legion", wider than the destinations
+    the hook guards. Its refusal keeps that scope; the off line must not, or a push the check never
+    looked at would be reported as one it skipped (sol-6-2 review of #920)."""
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        # A bare repository whose path names another host: "legion" is in it, so the shim's
+        # prefilter matches, and the hook's own matcher does not.
+        self.remote = self.root / "git.example.invalid" / "someone" / "legion.git"
+        _ = self.ok("git", "init", "-q", "--bare", str(self.remote))
+        _ = self.ok("git", "remote", "set-url", "--push", "origin", str(self.remote))
+
+    @override
+    def test_a_push_carrying_a_secret_goes_through_with_one_line(self) -> None:
+        for setting in SETTINGS:
+            with self.subTest(setting=setting or "the committed default"):
+                _ = self.run_command("git", f"--git-dir={self.remote}", "update-ref", "-d", "refs/heads/main")
+                pushed = self.run_command("git", "push", "origin", "main", **setting)
+                self.assertEqual(pushed.returncode, 0, pushed.stderr)
+                self.assertEqual(notes(pushed.stderr), [], pushed.stderr)
+                self.assertEqual(self.remote_tip(), self.tip)
+
+
+class ImageWrapperOff(BoundedTestCase):
+    """agentbox/pre-push-with-private-names, the wrapper an image puts at
+    /opt/legion/githooks/pre-push: it feeds the same proposed updates to the private-names hook and
+    then to the hook Legion's base image installed. Off, it must do no work of the private-names
+    check, not even the temporary file that feeds it, and hand the inherited hook the caller's own
+    standard input (sol-6-2 container review of #920)."""
+
+    hooks: Path  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns these fixtures.
+    inherited: Path  # pyright: ignore[reportUninitializedInstanceVariable]
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.private_home()
+        self.hooks = self.root / "githooks"
+        self.inherited = self.root / "inherited-input"
+        _ = write_executable(self.hooks / "pre-push",
+                             (ROOT / "agentbox" / "pre-push-with-private-names").read_text(encoding="utf-8"))
+        # The image installs the hook and the switch beside it (agentbox/Dockerfile).
+        _ = write_executable(self.hooks / "private-names",
+                             (ROOT / "scripts" / "private-names-pre-push").read_text(encoding="utf-8"))
+        (self.hooks / "leak-check.sh").write_text((ROOT / "scripts" / "leak-check.sh").read_text(encoding="utf-8"),
+                                                  encoding="utf-8")
+        _ = write_executable(self.hooks / "pre-push.base",
+                             '#!/bin/sh\ncat > "$INHERITED_INPUT"\n')
+
+    def run_hook(self, **env: str) -> subprocess.CompletedProcess[str]:
+        updates = f"refs/heads/main {'0' * 40} refs/heads/main {'0' * 40}\n"
+        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+            [str(self.hooks / "pre-push"), "origin", "https://github.com/cybermonklabs/legion.git"],
+            cwd=self.root, text=True, input=updates,
+            env={"PATH": os.defpath, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg),
+                 "INHERITED_INPUT": str(self.inherited), **env})
+
+    def test_a_push_needs_no_temporary_directory_while_off(self) -> None:
+        for setting in SETTINGS:
+            with self.subTest(setting=setting or "the committed default"):
+                self.inherited.unlink(missing_ok=True)
+                ran = self.run_hook(TMPDIR=str(self.root / "no-such-directory"), **setting)
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                self.assertEqual(notes(ran.stderr), [NOTE], ran.stderr)
+                self.assertEqual(self.inherited.read_text(encoding="utf-8").split()[0], "refs/heads/main")
+
+    def test_the_same_push_is_refused_with_the_check_on(self) -> None:
+        # No rules file, so the private-names hook refuses, and the inherited hook never runs.
+        refused = self.run_hook(TMPDIR=str(self.tmpdir), DOTFILES_LEAK_CHECK="on")
+        self.assertNotEqual(refused.returncode, 0, refused.stderr)
+        self.assertNotIn(NOTE, refused.stderr)
+        self.assertIn("private-names: no rules file", refused.stderr)
+        self.assertFalse(self.inherited.exists(), "the inherited hook ran although the check refused the push")
+
+
 class GhOff(BoundedTestCase):
     """shims/gh with both of its checks: the public-text gate an agent's call runs, and the
     private-names helper every call to the guarded repository runs."""
@@ -264,6 +341,29 @@ class GhOff(BoundedTestCase):
                 self.assertEqual(notes(sent.stderr), [NOTE], sent.stderr)
                 self.assertFalse(self.checked.exists(), "the shared check ran")
                 self.assertEqual(self.calls.read_bytes().split(b"\0")[:3], [b"pr", b"comment", b"17"])
+
+    def test_a_tree_without_the_switch_leaves_the_call_as_it_was(self) -> None:
+        # A caller may point DOTFILES_DIR at a tree that holds no switch file, as an installed
+        # checkout older than this change is. The shim reads the switch of the checkout it is in,
+        # and a copy outside any checkout reads the environment alone; neither may end the call
+        # (sol-6-2 review of #920).
+        stale = self.root / "stale-tree"
+        stale.mkdir()
+        # The agent configuration directory already exists, so the shim needs nothing else of that
+        # tree: without it the shim runs scripts/gh-agent-config from there, which is a separate
+        # dependency on DOTFILES_DIR and not this one.
+        agent_config = self.xdg / "gh-agent"
+        agent_config.mkdir()
+        _ = (agent_config / "hosts.yml").write_text("github.com:\n    oauth_token: placeholder\n", encoding="utf-8")
+        _ = (agent_config / "config.yml").write_text("", encoding="utf-8")
+        for setting in ({"DOTFILES_LEAK_CHECK": "off"}, {"DOTFILES_LEAK_CHECK": "on"}):
+            with self.subTest(setting=setting):
+                # No check on this machine either: with one, the shim and the gate run from that
+                # tree as well, which is a dependency this change did not add.
+                sent = self.gh("version", DOTFILES_DIR=str(stale), PUBLIC_LEAK_CHECK="",
+                               OMP_SESSION_ID=SESSION, **setting)
+                self.assertEqual(sent.returncode, 0, sent.stderr)
+                self.assertEqual(self.calls.read_bytes().split(b"\0")[:-1], [b"version"])
 
     def test_both_checks_refuse_the_same_writes_with_the_check_on(self) -> None:
         agent = self.gh("pr", "comment", "17", "--body", FAKE_TOKEN, OMP_SESSION_ID=SESSION,
