@@ -189,6 +189,31 @@ class LeakCheckSwitch(BoundedTestCase):
                     self.assertIn("Nothing was sent.", python.stderr)
                     self.assertFalse(calls.exists(), "gh ran although the check refused the call")
 
+    def test_a_python_copy_with_no_switch_beside_it_keeps_the_check(self) -> None:
+        # The Python reader's own no-switch state. The five shell programs keep the check where
+        # they find no scripts/leak-check.sh, and a caller's DOTFILES_LEAK_CHECK does not stand in
+        # for one: a copy that trusted the environment alone would skip its scan on a machine
+        # where nothing could tell it the switch had moved, and would print the shell's complaint
+        # about the file it could not source.
+        alone = self.root / "alone"
+        alone.mkdir()
+        _ = write_executable(alone / "gh-private-names",
+                             (ROOT / "scripts" / "gh-private-names").read_text(encoding="utf-8"))
+        self.assertFalse((alone / "leak-check.sh").exists(), "the fixture put a switch beside it")
+        calls = self.root / "calls"
+        gh = write_executable(self.root / "bin" / "gh",
+                              '#!/bin/bash\nprintf "%s\\0" "$@" >> "$CALLS"\nexit 0\n')
+        self.private_home()
+        write = ["pr", "comment", "17", "--body", FAKE_TOKEN]
+        ran = self.ran([str(alone / "gh-private-names"), "1", str(gh), *write],
+                       {"PATH": os.defpath, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg),
+                        "TMPDIR": str(self.tmpdir), "CALLS": str(calls),
+                        "GH_REPO": "cybermonklabs/legion", "DOTFILES_LEAK_CHECK": "off"})
+        self.assertNotEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(notes(ran.stderr), [], ran.stderr)
+        self.assertIn("Nothing was sent.", ran.stderr)
+        self.assertFalse(calls.exists(), "gh ran although no switch file said the check was off")
+
 
 class PushOff(BoundedTestCase):
     """A push to the guarded repository, through the hook private-names.gitconfig registers."""

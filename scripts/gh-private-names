@@ -1112,20 +1112,27 @@ def launch(command: list[str], argv: list[str], original: list[str]) -> None:
     os.execvp(command[0], command + argv)
 
 
-def committed_leak_check_default() -> str:
-    """The value scripts/leak-check.sh ships. A file this cannot read or parse keeps the check."""
+def committed_leak_check_default() -> str | None:
+    """The value scripts/leak-check.sh ships, or None where this copy has no such file beside it
+    or cannot parse the one it has."""
     try:
         text = LEAK_CHECK_SWITCH.read_text(encoding="utf-8")
     except OSError:
-        return "on"
+        return None
     found = LEAK_CHECK_DEFAULT.search(text)
-    return found[1] if found else "on"
+    return found[1] if found else None
 
 
 def leak_check_off() -> bool:
     """A caller's DOTFILES_LEAK_CHECK, which scripts/agent-session and session_env() in
-    scripts/agentbox export, else the committed default. Only `off` turns the check off."""
-    return (os.getenv("DOTFILES_LEAK_CHECK") or committed_leak_check_default()) == "off"
+    scripts/agentbox export, else the committed default. Only `off` turns the check off. A copy
+    with no switch file beside it keeps the check and says nothing, as the five programs that
+    source that file do: the environment does not stand in for the file, since a copy that
+    believed it would skip its scan where nothing could tell it the switch had moved."""
+    committed = committed_leak_check_default()
+    if committed is None:
+        return False
+    return (os.getenv("DOTFILES_LEAK_CHECK") or committed) == "off"
 
 
 def say_the_switch_decided() -> None:
