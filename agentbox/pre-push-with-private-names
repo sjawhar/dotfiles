@@ -35,6 +35,25 @@ if [ "${DOTFILES_LEAK_CHECK:-$DOTFILES_LEAK_CHECK_DEFAULT}" = off ]; then
     exec "$hooks/pre-push.base" "$@"
 fi
 
+# The check is on. In a box the image clears the shared checker's input until the image is rebuilt
+# (agentbox/Dockerfile), so the hook Legion installed below may read nothing, and a destination
+# this repository's own hook never guarded would then pass with no word at all. Say it once, the
+# way the off path says its line, so a check a person believes they restored is never silent
+# (sol-6-2 review of #920). The three inputs are the ones every reader of the shared check uses.
+if [ -z "${DOTFILES_LEAK_CHECK_ABSENT_NOTED:-}" ]; then
+    checker=${PUBLIC_LEAK_CHECK:-}
+    [ -n "$checker" ] || checker=$(command -v public-leak-check.sh 2> /dev/null || true)
+    pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
+    if [ -z "$checker" ] && [ -s "$pointer" ]; then
+        checker=$(cat -- "$pointer" 2> /dev/null || true)
+    fi
+    if [ ! -x "$checker" ]; then
+        DOTFILES_LEAK_CHECK_ABSENT_NOTED=1
+        export DOTFILES_LEAK_CHECK_ABSENT_NOTED
+        echo "leak check on, but none is installed here (INFRA-3905)" >&2
+    fi
+fi
+
 updates=$(mktemp)
 trap 'rm -f -- "$updates"' EXIT
 cat > "$updates"

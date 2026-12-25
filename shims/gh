@@ -355,6 +355,11 @@ if ((_gh_agent)); then
             export DOTFILES_LEAK_CHECK_NOTED=1
             printf 'leak check off (INFRA-3905)\n' >&2
         }
+        dotfiles_leak_check_absent_note() {
+            [[ -z "${DOTFILES_LEAK_CHECK_ABSENT_NOTED:-}" ]] || return 0
+            export DOTFILES_LEAK_CHECK_ABSENT_NOTED=1
+            printf 'leak check on, but none is installed here (INFRA-3905)\n' >&2
+        }
     fi
     unset _leak_switch
     if dotfiles_leak_check_off; then
@@ -378,6 +383,11 @@ if ((_gh_agent)); then
             elif ((_gate_rc != 0)); then
                 exit 1
             fi
+        else
+            # The switch says a check is on, and this machine holds none to run: say so, rather
+            # than let the call pass as though a check had read it (sol-6-2 review of #920). The
+            # gate says the same line for a call that reaches it, and the marker keeps it to one.
+            dotfiles_leak_check_absent_note
         fi
         unset _leak_check _leak_pointer
     fi

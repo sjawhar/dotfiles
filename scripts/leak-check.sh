@@ -35,3 +35,15 @@ dotfiles_leak_check_note() {
     export DOTFILES_LEAK_CHECK_NOTED
     printf 'leak check off (INFRA-3905)\n' >&2
 }
+
+# The other way a check does not run: the value above says on, and this machine holds no checker
+# for the program to run. A box is in that state after the first rollback step alone, since
+# agentbox/Dockerfile clears the image's checker input until the image is rebuilt. Every program
+# that looks for the shared checker says this line once for the command a person ran, with a
+# marker of its own, so a check a person believes they restored never scans nothing in silence.
+dotfiles_leak_check_absent_note() {
+    [ -z "${DOTFILES_LEAK_CHECK_ABSENT_NOTED:-}" ] || return 0
+    DOTFILES_LEAK_CHECK_ABSENT_NOTED=1
+    export DOTFILES_LEAK_CHECK_ABSENT_NOTED
+    printf 'leak check on, but none is installed here (INFRA-3905)\n' >&2
+}

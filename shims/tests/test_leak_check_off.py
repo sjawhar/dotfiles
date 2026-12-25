@@ -24,6 +24,10 @@ from test_jj_lock_shim import real_binary
 FAKE_TOKEN = "gh" + "p_" + "A" * 36
 RULES = '[[rules]]\nid = "fixture-token"\nregex = "gh[ps]_[A-Za-z0-9]{36}"\n'
 NOTE = "leak check off (INFRA-3905)"
+# The other way a check does not run: it is on, and this machine has none installed. A box is in
+# that state after step 1 of the rollback alone, since agentbox/Dockerfile clears the image's
+# checker input until the image is rebuilt.
+ABSENT = "leak check on, but none is installed here (INFRA-3905)"
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
 SETTINGS: tuple[dict[str, str], dict[str, str]] = ({}, {"DOTFILES_LEAK_CHECK": "off"})
 
@@ -41,25 +45,80 @@ def notes(said: str) -> list[str]:
     return [line for line in said.splitlines() if line == NOTE]
 
 
+def absent_notes(said: str) -> list[str]:
+    return [line for line in said.splitlines() if line == ABSENT]
+
+
 class LeakCheckSwitch(BoundedTestCase):
     def test_the_committed_default_is_a_word_the_switch_knows(self) -> None:
         self.assertIn(committed_default(), ("on", "off"))
 
-    def test_the_python_check_reads_the_same_default_as_the_shell(self) -> None:
-        # scripts/gh-private-names is Python and reads DOTFILES_LEAK_CHECK_DEFAULT out of the shell
-        # file. A value the two read differently would turn the gh check off or on on its own.
-        read = subprocess.run(
-            ["/usr/bin/python3", "-I", "-c",
-             'import importlib.machinery, importlib.util, sys\n'
-             + 'spec = importlib.util.spec_from_loader("ghpn", importlib.machinery.SourceFileLoader("ghpn", sys.argv[1]))\n'
-             + 'module = importlib.util.module_from_spec(spec)\n'
-             + 'sys.modules["ghpn"] = module\n'
-             + 'spec.loader.exec_module(module)\n'
-             + 'print(module.committed_leak_check_default())\n',
-             str(ROOT / "scripts" / "gh-private-names")],
-            capture_output=True, text=True, check=False, timeout=60)
-        self.assertEqual(read.returncode, 0, read.stderr)
-        self.assertEqual(read.stdout.strip(), committed_default())
+    def tree_with(self, value: str) -> Path:
+        """A copy of the two programs that read the switch, beside a switch file whose committed
+        value is VALUE."""
+        tree = self.root / f"tree-{value}" / "scripts"
+        tree.mkdir(parents=True)
+        for name in ("gh-private-names", "public-text-gate"):
+            _ = write_executable(tree / name, (ROOT / "scripts" / name).read_text(encoding="utf-8"))
+        switch = (ROOT / "scripts" / "leak-check.sh").read_text(encoding="utf-8")
+        old = f"DOTFILES_LEAK_CHECK_DEFAULT={committed_default()}"
+        self.assertIn(old, switch)
+        _ = (tree / "leak-check.sh").write_text(
+            switch.replace(old, f"DOTFILES_LEAK_CHECK_DEFAULT={value}"), encoding="utf-8")
+        return tree
+
+    def ran(self, command: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        """COMMAND run with ENVIRONMENT and nothing else, as a person's shell would run it."""
+        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+            command, cwd=self.root, env=environment, text=True)
+
+    def test_both_readers_of_the_switch_act_on_the_same_committed_value(self) -> None:
+        # scripts/gh-private-names is Python and parses the value out of the shell file the other
+        # programs source. Comparing the two READINGS compares two copies of one declaration and
+        # would pass with both programs ignoring the value, so each case here runs both programs at
+        # each value and compares what they DO (proxy question of the sol-6-2 review of #920).
+        calls = self.root / "calls"
+        checked = self.root / "checked"
+        gh = write_executable(self.root / "bin" / "gh",
+                              '#!/bin/bash\nprintf "%s\\0" "$@" >> "$CALLS"\nexit 0\n')
+        check = write_executable(self.root / "bin" / "stub-check",
+                                 '#!/bin/bash\nprintf "%s\\n" "$*" >> "$CHECKED"\n'
+                                 + 'echo "stub check: refusing $*" >&2\nexit 3\n')
+        self.private_home()
+        environment = {"PATH": os.defpath, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg),
+                       "TMPDIR": str(self.tmpdir), "CALLS": str(calls), "CHECKED": str(checked),
+                       # The destination both programs read: the write the Python check scans is
+                       # one to the repository it guards.
+                       "GH_REPO": "cybermonklabs/legion"}
+        for value in ("off", "on"):
+            with self.subTest(committed=value):
+                calls.unlink(missing_ok=True)
+                checked.unlink(missing_ok=True)
+                tree = self.tree_with(value)
+                write = ["pr", "comment", "17", "--body", FAKE_TOKEN]
+                python = self.ran([str(tree / "gh-private-names"), "1", str(gh), *write], environment)
+                gate = self.ran([str(tree / "public-text-gate"), *write],
+                                {**environment, "PUBLIC_LEAK_CHECK": str(check)})
+                if value == "off":
+                    # Both let the call through, each says the one line, and neither scans.
+                    self.assertEqual(python.returncode, 0, python.stderr)
+                    self.assertEqual(notes(python.stderr), [NOTE], python.stderr)
+                    self.assertEqual(calls.read_bytes().split(b"\0")[:-1],
+                                     [word.encode() for word in write])
+                    self.assertEqual(gate.returncode, 0, gate.stderr)
+                    self.assertEqual(notes(gate.stderr), [NOTE], gate.stderr)
+                    self.assertFalse(checked.exists(), "the shared check ran while the switch was off")
+                else:
+                    # Both run their check again: the Python one stops the write before gh, and
+                    # the gate hands the call to the checker. Its reason depends on what this
+                    # fixture's PATH holds, so the case tests that it refused and sent nothing.
+                    self.assertNotEqual(python.returncode, 0, python.stderr)
+                    self.assertEqual(notes(python.stderr), [], python.stderr)
+                    self.assertIn("Nothing was sent.", python.stderr)
+                    self.assertFalse(calls.exists(), "gh ran although the check refused the call")
+                    self.assertNotEqual(gate.returncode, 0, gate.stderr)
+                    self.assertEqual(notes(gate.stderr), [], gate.stderr)
+                    self.assertIn("gh-guard pr comment", checked.read_text(encoding="utf-8"))
 
 
 class PushOff(BoundedTestCase):
@@ -327,6 +386,33 @@ class ImageWrapperOff(BoundedTestCase):
         self.assertIn("private-names: no rules file", refused.stderr)
         self.assertFalse(self.inherited.exists(), "the inherited hook ran although the check refused the push")
 
+    def test_a_restored_check_that_scans_nothing_is_not_silent(self) -> None:
+        # Step 1 of the rollback, DOTFILES_LEAK_CHECK=on, restores this repository's checks. In a
+        # box the shared checker stays absent until the image is rebuilt (agentbox/Dockerfile
+        # clears PUBLIC_LEAK_CHECK), so a push outside the private-names scope is scanned by
+        # nothing. It must say so rather than pass with no word at all (sol-6-2 review of #920 at
+        # ea23f92b: "a push and a gh write can go silently unchecked").
+        self.inherited.unlink(missing_ok=True)
+        ran = self.run_hook(url="https://github.com/theorem-labs/agent-infra.git",
+                            TMPDIR=str(self.tmpdir), DOTFILES_LEAK_CHECK="on")
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(notes(ran.stderr), [], ran.stderr)
+        self.assertEqual(absent_notes(ran.stderr), [ABSENT], ran.stderr)
+        self.assertEqual(self.inherited.read_text(encoding="utf-8").split()[0], "refs/heads/main")
+
+    def test_a_restored_check_with_a_checker_installed_says_nothing(self) -> None:
+        # The control for the case above: with a checker where the box's readers look, the push is
+        # scanned and nothing is announced.
+        checker = write_executable(self.root / "bin" / "public-leak-check.sh", "#!/bin/sh\nexit 0\n")
+        self.inherited.unlink(missing_ok=True)
+        ran = self.run_hook(url="https://github.com/theorem-labs/agent-infra.git",
+                            TMPDIR=str(self.tmpdir), DOTFILES_LEAK_CHECK="on",
+                            PUBLIC_LEAK_CHECK=str(checker))
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(notes(ran.stderr), [], ran.stderr)
+        self.assertEqual(absent_notes(ran.stderr), [], ran.stderr)
+        self.assertEqual(self.inherited.read_text(encoding="utf-8").split()[0], "refs/heads/main")
+
 
 class GhOff(BoundedTestCase):
     """shims/gh with both of its checks: the public-text gate an agent's call runs, and the
@@ -442,6 +528,32 @@ class GhOff(BoundedTestCase):
         self.assertNotIn(NOTE, person.stderr)
         self.assertIn("private-names: no rules file", person.stderr)
         self.assertFalse(self.calls.exists(), "gh ran although the private-names helper refused the call")
+
+    def test_a_restored_gate_that_finds_no_checker_is_not_silent(self) -> None:
+        # Step 1 of the rollback alone: the switch is on, and this machine has no shared checker
+        # (a box, whose image clears PUBLIC_LEAK_CHECK until it is rebuilt). An agent's call is
+        # then read by nothing, and must say so rather than pass with no word at all (sol-6-2
+        # review of #920 at ea23f92b). A checker named but not executable is no checker. The call
+        # is a read, so the private-names helper, which this fixture gives no rules file, cannot
+        # decide the case.
+        unusable = self.root / "bin" / "not-executable-check"
+        _ = unusable.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
+        for name, checker in (("none named", ""), ("named, not executable", str(unusable))):
+            with self.subTest(checker=name):
+                sent = self.gh("pr", "view", "17", OMP_SESSION_ID=SESSION,
+                               PUBLIC_LEAK_CHECK=checker, DOTFILES_LEAK_CHECK="on")
+                self.assertEqual(sent.returncode, 0, sent.stderr)
+                self.assertEqual(notes(sent.stderr), [], sent.stderr)
+                self.assertEqual(absent_notes(sent.stderr), [ABSENT], sent.stderr)
+                self.assertEqual(self.calls.read_bytes().split(b"\0")[:-1], [b"pr", b"view", b"17"])
+
+    def test_a_restored_gate_with_a_checker_runs_it_and_says_nothing(self) -> None:
+        # The control for the case above: the same call, with the fixture's refusing checker.
+        refused = self.gh("pr", "view", "17", OMP_SESSION_ID=SESSION, DOTFILES_LEAK_CHECK="on")
+        self.assertNotEqual(refused.returncode, 0, refused.stderr)
+        self.assertEqual(absent_notes(refused.stderr), [], refused.stderr)
+        self.assertIn("gh-guard pr view", self.checked.read_text())
+        self.assertFalse(self.calls.exists(), "gh ran although the gate refused the call")
 
 
 if __name__ == "__main__":

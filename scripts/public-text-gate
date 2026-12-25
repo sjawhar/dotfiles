@@ -51,5 +51,7 @@ if [[ -x "$_check" ]]; then
     exec "$_check" gh-guard "$@"
 fi
 
-# No check on this machine: let the call run.
+# No check on this machine: let the call run, and say so. The switch says a check is on, so silence
+# here would read as a call that passed a check, where nothing read it (sol-6-2 review of #920).
+dotfiles_leak_check_absent_note
 exit 0

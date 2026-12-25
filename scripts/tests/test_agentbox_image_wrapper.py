@@ -12,6 +12,7 @@ hashes the file, so an edit to it builds a new image at the next launch.
 
 from __future__ import annotations
 
+import os
 import shlex
 import shutil
 import subprocess
@@ -43,6 +44,11 @@ IMAGE_INPUTS = (
 )
 # Where the pod image keeps its own copy of these dotfiles, which /opt/sami/session-gh execs.
 IMAGE_DOTFILES = "/opt/sami/dotfiles"
+# What a program of this tree says when it skips its check, and when it is on with no checker on
+# the machine (scripts/leak-check.sh).
+NOTE = "leak check off (INFRA-3905)"
+ABSENT = "leak check on, but none is installed here (INFRA-3905)"
+SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
 
 
 def copy_instructions(dockerfile: Path) -> list[list[str]]:
@@ -59,6 +65,36 @@ def copy_instructions(dockerfile: Path) -> list[list[str]]:
         joined.append(pending + line)
         pending = ""
     return [shlex.split(text) for text in joined if text.split()[0].upper() == "COPY"]
+
+
+def stage_copies(tree: Path, root: Path) -> None:
+    """The Dockerfile's COPY instructions carried out under root, as docker carries them out with
+    the build contexts scripts/agentbox passes it (`dotfiles-scripts=$DOTFILES_DIR/scripts`,
+    `dotfiles-shims=$DOTFILES_DIR/shims`, and agentbox/ as the build's own context). A COPY from a
+    stage this helper does not model is left out."""
+    contexts = {"": tree / "agentbox",
+                "dotfiles-scripts": tree / "scripts",
+                "dotfiles-shims": tree / "shims"}
+    for words in copy_instructions(DOCKERFILE):
+        context = ""
+        mode = 0o755
+        for word in words:
+            if word.startswith("--from="):
+                context = word.split("=", 1)[1]
+            elif word.startswith("--chmod="):
+                mode = int(word.split("=", 1)[1], 8)
+        source_root = contexts.get(context)
+        if source_root is None:
+            continue
+        paths = [word for word in words[1:] if not word.startswith("--")]
+        destination = paths[-1]
+        for source in paths[:-1]:
+            target = root / destination.lstrip("/")
+            if destination.endswith("/"):
+                target = target / Path(source).name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _ = shutil.copyfile(source_root / source, target)
+            target.chmod(mode)
 
 
 def image_tag(tree: Path) -> str:
@@ -80,23 +116,63 @@ class BoxImageWrapper(unittest.TestCase):
         sources = [[word for word in words[1:] if not word.startswith("--")] for words in copies]
         self.assertIn(["agent-secrets-session", IMAGE_WRAPPER], sources, copies)
 
-    def test_the_box_image_replaces_the_baked_gh_path(self) -> None:
+    def test_the_image_copy_of_gh_decides_as_this_tree_does(self) -> None:
         """A call that reaches the image's own gh, not the mounted checkout's shim, must read the
-        same switch: the image replaces that shim and the two programs it runs, and puts the switch
-        beside them (dispatch://INFRA-3905)."""
-        copied: dict[str, str] = {}
-        for words in copy_instructions(DOCKERFILE):
-            paths = [word for word in words[1:] if not word.startswith("--")]
-            if not any(word.startswith("--from=dotfiles-") for word in words):
-                continue
-            destination = paths[-1]
-            for source in paths[:-1]:
-                copied[source] = destination if destination.endswith("/") else destination.rsplit("/", 1)[0] + "/"
-        for name, destination in (("gh", f"{IMAGE_DOTFILES}/shims/"),
-                                  ("public-text-gate", f"{IMAGE_DOTFILES}/scripts/"),
-                                  ("gh-private-names", f"{IMAGE_DOTFILES}/scripts/"),
-                                  ("leak-check.sh", f"{IMAGE_DOTFILES}/scripts/")):
-            self.assertEqual(copied.get(name), destination, copied)
+        same switch (dispatch://INFRA-3905). Reading the Dockerfile's COPY lines back proves only
+        that they were written, so this case stages them the way docker does, from the build
+        contexts scripts/agentbox passes, and then RUNS the staged shim (proxy question of the
+        sol-6-2 review of #920)."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            stage_copies(DOTFILES, root)
+            staged = root / IMAGE_DOTFILES.lstrip("/") / "shims" / "gh"
+            self.assertTrue(staged.is_file(), f"the image stages no gh at {IMAGE_DOTFILES}/shims/gh")
+            home = root / "home"
+            agent_config = home / ".config" / "gh-agent"
+            agent_config.mkdir(parents=True)
+            _ = (agent_config / "hosts.yml").write_text(
+                "github.com:\n    oauth_token: placeholder\n", encoding="utf-8")
+            _ = (agent_config / "config.yml").write_text("", encoding="utf-8")
+            calls = root / "calls"
+            checked = root / "checked"
+            binaries = root / "bin"
+            binaries.mkdir()
+            gh = binaries / "gh"
+            _ = gh.write_text('#!/bin/bash\nprintf "%s\\0" "$@" >> "$CALLS"\nexit 0\n', encoding="utf-8")
+            gh.chmod(0o755)
+            check = binaries / "stub-check"
+            _ = check.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$CHECKED"\n'
+                                 + 'echo "stub check: refusing $*" >&2\nexit 3\n', encoding="utf-8")
+            check.chmod(0o755)
+            base = {"PATH": os.pathsep.join([str(binaries), "/usr/bin", "/bin"]), "HOME": str(home),
+                    "XDG_CONFIG_HOME": str(home / ".config"), "TMPDIR": str(root),
+                    "CALLS": str(calls), "CHECKED": str(checked), "OMP_SESSION_ID": SESSION,
+                    "GIT_CONFIG_NOSYSTEM": "1", "KNIVES_GH_BYPASS": "1"}
+
+            def run(**extra: str) -> subprocess.CompletedProcess[str]:
+                calls.unlink(missing_ok=True)
+                checked.unlink(missing_ok=True)
+                return subprocess.run([str(staged), "pr", "view", "17"], capture_output=True, text=True,
+                                      check=False, timeout=60, cwd=root, env={**base, **extra})
+
+            # The committed value decides for the staged copy, through the switch staged beside it.
+            default = run()
+            self.assertEqual(default.returncode, 0, default.stderr)
+            self.assertEqual([line for line in default.stderr.splitlines() if line == NOTE], [NOTE],
+                             default.stderr)
+            self.assertEqual(calls.read_bytes().split(b"\0")[:-1], [b"pr", b"view", b"17"])
+            self.assertFalse(checked.exists(), "the staged shim ran a check while the switch was off")
+            # On, with no checker in the box: the staged gate says so instead of passing in silence.
+            restored = run(DOTFILES_LEAK_CHECK="on")
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+            self.assertEqual([line for line in restored.stderr.splitlines() if line == ABSENT], [ABSENT],
+                             restored.stderr)
+            self.assertEqual(calls.read_bytes().split(b"\0")[:-1], [b"pr", b"view", b"17"])
+            # On, with a checker: the staged shim runs the staged gate, which hands it the call.
+            scanned = run(DOTFILES_LEAK_CHECK="on", PUBLIC_LEAK_CHECK=str(check))
+            self.assertNotEqual(scanned.returncode, 0, scanned.stderr)
+            self.assertIn("gh-guard pr view", checked.read_text(encoding="utf-8"))
+            self.assertFalse(calls.exists(), "the staged gh ran although the check refused the call")
 
     def test_an_edit_to_the_wrapper_names_a_new_image(self) -> None:
         """Control: an edit to a file image_tag does not read keeps the tag."""
