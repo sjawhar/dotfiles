@@ -35,9 +35,12 @@ USER root
 # Older bases use Git that does not run config-based hooks. Preserve their
 # pre-push wrapper, including the inherited checks and any Git LFS upload.
 # leak-check.sh goes beside the baked hook, which reads it as the checkout's copy reads its own
-# sibling: the switch of the commit this image was built from (dispatch://INFRA-3905). The box
-# session's DOTFILES_LEAK_CHECK (session_env in scripts/agentbox) outranks it, so a box started
-# from an older image honours the switch too.
+# sibling: the switch of the commit this image was built from (dispatch://INFRA-3905). An image
+# built before that commit holds a hook that predates the switch and reads neither the file nor
+# DOTFILES_LEAK_CHECK, so it still scans; scripts/agentbox's image_tag covers both files, so the
+# next launch builds a new image, and a running box takes it when its session restarts
+# (`agentbox rebuild` lists the boxes still on the old tag). The hook refuses a push when it has
+# neither its sibling file nor the setting, which is what a copy with no switch at all must do.
 RUN --mount=type=bind,from=dotfiles-scripts,source=private-names-pre-push,target=/tmp/private-names-pre-push \
     --mount=type=bind,from=dotfiles-scripts,source=leak-check.sh,target=/tmp/leak-check.sh \
     --mount=type=bind,source=pre-push-with-private-names,target=/tmp/pre-push-with-private-names \

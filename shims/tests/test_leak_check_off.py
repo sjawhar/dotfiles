@@ -12,6 +12,7 @@ the other two means the switch decided and not a broken fixture."""
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 from pathlib import Path
 from typing import override
@@ -139,6 +140,52 @@ class PushOff(BoundedTestCase):
         self.assertEqual(absent.returncode, 2, (absent.stdout, absent.stderr))
 
 
+class OldGitPushOff(PushOff):
+    """shims/git refuses a push that may go to Legion when the real git is older than 2.54.0,
+    because such a git runs no configured hook and would skip the check. Off, there is no check to
+    skip, so the push runs; it must still say so, rather than go quietly unchecked (sol-6-2 review
+    of #920)."""
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        # A git that calls itself 2.53.0 and, like that release, runs no hook a configuration
+        # file registers: a push gets a last empty hook.private-names.event, which drops the
+        # registration. Every other call, the shim's own reads of that key included, reaches the
+        # real git unchanged. It is first past shims/ on PATH, as the shim's release probe finds it.
+        real = shlex.quote(str(real_binary("git")))
+        old = write_executable(
+            self.root / "old-git" / "git",
+            '#!/bin/sh\n'
+            + 'if [ "$1" = --version ]; then echo "git version 2.53.0"; exit 0; fi\n'
+            + 'for argument in "$@"; do\n'
+            + f'    [ "$argument" = push ] && exec {real} -c hook.private-names.event= "$@"\n'
+            + 'done\n'
+            + f'exec {real} "$@"\n')
+        self.env["PATH"] = os.pathsep.join([str(ROOT / "shims"), str(old.parent),
+                                            *self.env["PATH"].split(os.pathsep)[1:]])
+
+    @override
+    def test_a_push_carrying_a_secret_goes_through_with_one_line(self) -> None:
+        for setting in SETTINGS:
+            with self.subTest(setting=setting or "the committed default"):
+                _ = self.ok("git", f"--git-dir={self.remote}", "update-ref", "-d", "refs/heads/main")
+                pushed = self.run_command("git", "push", "origin", "main", **setting)
+                self.assertEqual(pushed.returncode, 0, pushed.stderr)
+                self.assertEqual(notes(pushed.stderr), [NOTE], pushed.stderr)
+                self.assertNotIn("git shim: refusing this push", pushed.stderr)
+                self.assertEqual(self.remote_tip(), self.tip)
+
+    @override
+    def test_the_same_push_is_refused_with_the_check_on(self) -> None:
+        refused = self.run_command("git", "push", "origin", "main", DOTFILES_LEAK_CHECK="on")
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertNotIn(NOTE, refused.stderr)
+        self.assertIn("git shim: refusing this push, which may go to Legion", refused.stderr)
+        absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists", "refs/heads/main")
+        self.assertEqual(absent.returncode, 2, (absent.stdout, absent.stderr))
+
+
 class GhOff(BoundedTestCase):
     """shims/gh with both of its checks: the public-text gate an agent's call runs, and the
     private-names helper every call to the guarded repository runs."""
@@ -199,6 +246,24 @@ class GhOff(BoundedTestCase):
                 self.assertEqual(sent.returncode, 0, sent.stderr)
                 self.assertEqual(notes(sent.stderr), [NOTE], sent.stderr)
                 self.assertFalse(self.checked.exists(), "the shared check ran")
+
+    def test_a_descriptor_body_needs_no_temporary_directory_while_off(self) -> None:
+        # With a checker installed, the shim buffers each /dev/fd argument into a private file
+        # under TMPDIR before it hands the call to the gate. Off, it must do none of that work: a
+        # session whose TMPDIR is gone still gets its write through (sol-6-2 review of #920).
+        line = 'exec "$GH" pr comment 17 --body-file <(printf "%s\\n" "$BODY")'
+        for setting in SETTINGS:
+            with self.subTest(setting=setting or "the committed default"):
+                self.calls.unlink(missing_ok=True)
+                self.checked.unlink(missing_ok=True)
+                sent: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+                    ["bash", "-c", line], cwd=self.root, text=True,
+                    env={**self.env, "GH": str(ROOT / "shims" / "gh"), "BODY": FAKE_TOKEN,
+                         "TMPDIR": str(self.root / "no-such-directory"), "OMP_SESSION_ID": SESSION, **setting})
+                self.assertEqual(sent.returncode, 0, sent.stderr)
+                self.assertEqual(notes(sent.stderr), [NOTE], sent.stderr)
+                self.assertFalse(self.checked.exists(), "the shared check ran")
+                self.assertEqual(self.calls.read_bytes().split(b"\0")[:3], [b"pr", b"comment", b"17"])
 
     def test_both_checks_refuse_the_same_writes_with_the_check_on(self) -> None:
         agent = self.gh("pr", "comment", "17", "--body", FAKE_TOKEN, OMP_SESSION_ID=SESSION,

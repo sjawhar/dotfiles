@@ -335,30 +335,36 @@ if ((_gh_agent)); then
     # PUBLIC_LEAK_CHECK_STDIN_BUFFERS tells it this caller buffers, so its exit 4 prints nothing.
     # PUBLIC_LEAK_CHECK_STDIN is this block's alone: a value the caller set made gh send stdin the check never read
     # (re-check, 2026-11-02), so it is cleared first. The call's descriptors are read first (gh_shim_buffer_fds).
-    _leak_check="${PUBLIC_LEAK_CHECK:-}"
-    [[ -n "$_leak_check" ]] || _leak_check="$(command -v public-leak-check.sh 2> /dev/null || true)"
-    _leak_pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
-    # A pointer the shim cannot read names no check, as the gate reads it (and the shim runs under set -e).
-    if [[ -z "$_leak_check" && -s "$_leak_pointer" ]]; then
-        _leak_check="$(cat -- "$_leak_pointer" 2> /dev/null)" || _leak_check=""
-    fi
-    if [[ -x "$_leak_check" ]]; then
-        gh_shim_buffer_fds "$@"
-        unset PUBLIC_LEAK_CHECK_STDIN
-        _gate_rc=0
-        PUBLIC_LEAK_CHECK_STDIN_BUFFERS=1 "$_dotfiles/scripts/public-text-gate" "$@" || _gate_rc=$?
-        if ((_gate_rc == 4)); then
-            gh_shim_buffer_stdin
-            PUBLIC_LEAK_CHECK_STDIN="/dev/fd/$_stdin_g" "$_dotfiles/scripts/public-text-gate" "$@" || exit 1
-        elif ((_gate_rc != 0)); then
-            exit 1
+    # The switch in scripts/leak-check.sh (dispatch://INFRA-3905) is read before any of that: off, and this call gets
+    # no check lookup, no descriptor buffering and no gate, so a session whose temporary directory is gone still
+    # reaches gh. The one line is said here, and scripts/gh-private-names, exec'd below with this environment, does
+    # not repeat it.
+    # shellcheck source=SCRIPTDIR/../scripts/leak-check.sh
+    . "$_dotfiles/scripts/leak-check.sh"
+    if dotfiles_leak_check_off; then
+        dotfiles_leak_check_note
+    else
+        _leak_check="${PUBLIC_LEAK_CHECK:-}"
+        [[ -n "$_leak_check" ]] || _leak_check="$(command -v public-leak-check.sh 2> /dev/null || true)"
+        _leak_pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
+        # A pointer the shim cannot read names no check, as the gate reads it (and the shim runs under set -e).
+        if [[ -z "$_leak_check" && -s "$_leak_pointer" ]]; then
+            _leak_check="$(cat -- "$_leak_pointer" 2> /dev/null)" || _leak_check=""
         fi
-        # The gate has spoken for this call: it ran the check, or said the check is off
-        # (scripts/leak-check.sh, dispatch://INFRA-3905). scripts/gh-private-names, exec'd below
-        # with this environment, then says nothing about the switch, so the line is printed once.
-        export DOTFILES_LEAK_CHECK_NOTED=1
+        if [[ -x "$_leak_check" ]]; then
+            gh_shim_buffer_fds "$@"
+            unset PUBLIC_LEAK_CHECK_STDIN
+            _gate_rc=0
+            PUBLIC_LEAK_CHECK_STDIN_BUFFERS=1 "$_dotfiles/scripts/public-text-gate" "$@" || _gate_rc=$?
+            if ((_gate_rc == 4)); then
+                gh_shim_buffer_stdin
+                PUBLIC_LEAK_CHECK_STDIN="/dev/fd/$_stdin_g" "$_dotfiles/scripts/public-text-gate" "$@" || exit 1
+            elif ((_gate_rc != 0)); then
+                exit 1
+            fi
+        fi
+        unset _leak_check _leak_pointer
     fi
-    unset _leak_check _leak_pointer
 fi
 
 # Outside an agent session, git's `gh auth git-credential` (the user's helper in ~/.gitconfig)
