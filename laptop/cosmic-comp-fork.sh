@@ -18,15 +18,13 @@ set -euo pipefail
 #                         ends after its output was removed or its workspace pruned).
 # Pop does not accept AI-written PRs, so these live in the fork; drop a branch once
 # Pop ships an equivalent.
-# Stock binary backed up at /usr/bin/cosmic-comp.stock; rollback from a TTY:
-#   sudo install -m 755 /usr/bin/cosmic-comp.stock /usr/bin/cosmic-comp
 # Start a newly installed binary without logging out: kill -TERM <cosmic-comp pid>.
 # cosmic-session restarts the session when cosmic-comp dies by a signal; windows close,
 # tmux and ssh stay. A clean exit (code 0) would end the session instead.
 #
 # Moving the fork to a newer Pop revision: install that package version first so
-# its shipped defaults (shortcuts, window rules) match, refresh the .stock backup,
-# then reinstall the fork binary and hold the package again.
+# its shipped defaults (shortcuts, window rules) match, then reinstall the fork
+# binary and hold the package again.
 
 # Package held so Pop updates don't clobber the patched binary.
 if ! apt-mark showhold 2>/dev/null | grep -qx cosmic-comp; then
@@ -40,6 +38,5 @@ if ! dpkg -V cosmic-comp 2>/dev/null | grep -q "/usr/bin/cosmic-comp$"; then
     echo "NOTE: /usr/bin/cosmic-comp is the stock build, not the patched fork."
     echo "  git clone -b sami https://github.com/sjawhar/cosmic-comp"
     echo "  cd cosmic-comp && mise x rust@1.95.0 -- cargo build --release --locked"
-    echo "  sudo test -e /usr/bin/cosmic-comp.stock || sudo install -m 755 /usr/bin/cosmic-comp /usr/bin/cosmic-comp.stock"
     echo "  sudo install -m 755 target/release/cosmic-comp /usr/bin/cosmic-comp"
 fi

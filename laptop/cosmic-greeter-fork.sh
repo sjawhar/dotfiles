@@ -13,12 +13,10 @@ set -euo pipefail
 #            https://github.com/pop-os/cosmic-greeter/pull/493, an earlier version of
 #            the lock-screen fix, closed unmerged on 2026-12-15. Pop does not accept
 #            AI-written PRs, so the fork carries the fix until Pop ships an equivalent.
-# Stock binary backed up at /usr/bin/cosmic-greeter.stock; rollback from a TTY:
-#   sudo install -m 755 /usr/bin/cosmic-greeter.stock /usr/bin/cosmic-greeter
 #
 # Moving the fork to a newer Pop revision: install that package version first,
-# refresh the .stock backup, rebase the branch onto the revision the package was
-# built from (the last field of its version), then reinstall the fork binary.
+# rebase the branch onto the revision the package was built from (the last field
+# of its version), then reinstall the fork binary.
 #
 # Once Pop ships an equivalent:
 #   sudo apt-mark unhold cosmic-greeter && sudo apt-get upgrade cosmic-greeter
@@ -36,6 +34,5 @@ if ! dpkg -V cosmic-greeter 2>/dev/null | grep -q "/usr/bin/cosmic-greeter$"; th
     echo "NOTE: /usr/bin/cosmic-greeter is the stock build, not the patched fork."
     echo "  git clone -b restart-auth-conversation https://github.com/sjawhar/cosmic-greeter"
     echo "  cd cosmic-greeter && mise x rust@1.95.0 -- cargo build --release --locked"
-    echo "  sudo test -e /usr/bin/cosmic-greeter.stock || sudo install -m 755 /usr/bin/cosmic-greeter /usr/bin/cosmic-greeter.stock"
     echo "  sudo install -m 755 target/release/cosmic-greeter /usr/bin/cosmic-greeter"
 fi
