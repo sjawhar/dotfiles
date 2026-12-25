@@ -54,11 +54,9 @@ FD_PATH = re.compile(r"(?:/dev/fd/|/proc/self/fd/)(\d+)\Z")
 API_PLACEHOLDER = re.compile(r":(?:owner|repo|branch)\b|\{(?:owner|repo|branch)\}", re.ASCII)
 GITLEAKS_VERSION = "8.30.1"  # mise.toml
 # The one switch for every leak check this repository runs, scripts/leak-check.sh, whose header
-# says why it is off (dispatch://INFRA-3905). That file is shell, which the other programs source;
-# this reads the committed default out of it to decide, and asks it, in a shell, for what the
-# person is told, so one file holds the value and both lines.
+# says why it is off (dispatch://INFRA-3905). That file is shell, which the five other programs
+# source; this one asks it, below, since it is the only reader that cannot.
 LEAK_CHECK_SWITCH = Path(__file__).resolve().parent / "leak-check.sh"
-LEAK_CHECK_DEFAULT = re.compile(r"^DOTFILES_LEAK_CHECK_DEFAULT=(\S+)$", re.MULTILINE)
 
 
 class Refusal(Exception):
@@ -1112,37 +1110,32 @@ def launch(command: list[str], argv: list[str], original: list[str]) -> None:
     os.execvp(command[0], command + argv)
 
 
-def committed_leak_check_default() -> str | None:
-    """The value scripts/leak-check.sh ships, or None where this copy has no such file beside it
-    or cannot parse the one it has."""
-    try:
-        text = LEAK_CHECK_SWITCH.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    found = LEAK_CHECK_DEFAULT.search(text)
-    return found[1] if found else None
+# The one reader of the switch is the shell file itself. This program is Python, so it ASKS that
+# file rather than parse it: a regex that read `DOTFILES_LEAK_CHECK_DEFAULT="off"` as the word
+# `"off"` made the two readers of one declaration disagree, the gate letting a write through and
+# this program refusing it (sol-6-2 review of #920 at a87699f9). The same ask says the line where
+# one is due, so no copy of the text lives here either. `own` is this program's word for what it
+# does with the call: it hands it to gh, which looks no checker up, so off is the whole truth.
+LEAK_CHECK_ASK = """[ -r "$1" ] || exit 1
+. "$1" || exit 1
+dotfiles_leak_check_off || exit 1
+dotfiles_leak_check_say own
+"""
 
 
 def leak_check_off() -> bool:
-    """A caller's DOTFILES_LEAK_CHECK, which scripts/agent-session and session_env() in
-    scripts/agentbox export, else the committed default. Only `off` turns the check off. A copy
-    with no switch file beside it keeps the check and says nothing, as the five programs that
-    source that file do: the environment does not stand in for the file, since a copy that
-    believed it would skip its scan where nothing could tell it the switch had moved."""
-    committed = committed_leak_check_default()
-    if committed is None:
+    """Whether the switch is off, as scripts/leak-check.sh itself reads it, with the line said
+    where one is due. /bin/sh by absolute path, never a shell found on PATH: a caller may strip
+    PATH to directories that hold none, and an ask that raised there turned a notice into a
+    refusal of the call (CI shims-tests at 0f2a40f3,
+    test_gh_wrapper_loop.py::test_with_no_sha256sum_the_hop_count_stops_the_loop, 1 != 127).
+    Anything that stops the ask keeps the check and says nothing, which is the safe side and what
+    a copy with no switch file beside it does."""
+    try:
+        asked = subprocess.run(["/bin/sh", "-c", LEAK_CHECK_ASK, "_", str(LEAK_CHECK_SWITCH)], check=False)
+    except OSError:
         return False
-    return (os.getenv("DOTFILES_LEAK_CHECK") or committed) == "off"
-
-
-def say_the_switch_decided() -> None:
-    """What the person is told belongs to scripts/leak-check.sh, which is shell, so this asks it
-    rather than keep a copy of the line: four review rounds of #920 each found another program
-    whose copy had drifted. `own` is this program's word for what it does with the call: it hands
-    it to gh, which looks no checker up, so off is the whole truth here. One subprocess runs where
-    a scan used to, on the off path alone, and a tree with no switch file never reaches it."""
-    _ = subprocess.run(["sh", "-c", '. "$1"; dotfiles_leak_check_say own', "_", str(LEAK_CHECK_SWITCH)],
-                       check=False)
+    return asked.returncode == 0
 
 
 def main(command_size: str, *tokens: str) -> int:
@@ -1157,7 +1150,6 @@ def main(command_size: str, *tokens: str) -> int:
         # caller wrote it. shims/gh marks the environment when it has already said so for this
         # call, and scripts/leak-check.sh reads that mark, so a person sees the one line once.
         if leak_check_off():
-            say_the_switch_decided()
             launch(command, argv, original)
         first = original[0] if original else ""
         payload = None if first == "api" else typed_payload(original)

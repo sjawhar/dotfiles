@@ -11,15 +11,83 @@ Three environments per check: the committed default (no DOTFILES_LEAK_CHECK at a
 the other two means the switch decided and not a broken fixture."""
 from __future__ import annotations
 
+import itertools
 import os
 import shlex
 import shutil
 import subprocess
 from pathlib import Path
-from typing import override
+from typing import ClassVar, override
 
 from bounded_launch import ROOT, BoundedTestCase, write_executable
 from test_jj_lock_shim import real_binary
+
+# The leak-check SURFACE, and the four searches that derive it. Six review rounds each found a
+# program the round before had not listed, so the list below is not remembered: the case in
+# TheSurfaceIsDerived re-runs these searches over the committed tree and fails when what they
+# find differs from what is declared, by either a file nobody declared or a declaration for a
+# file that left. Regenerate it with:
+#   git grep -l -E '<PRINTS>|<NAMES>|<EXECS>|<CARRIES>' -- . ':!*/tests/*' ':!tests/*'
+PRINTS = r"leak check (off|on)[^\"']*INFRA-3905"      # can print either notice line
+NAMES = r"public-leak-check|PUBLIC_LEAK_CHECK|gitleaks|pre-push\.base"   # names a checker
+EXECS = r"private-names-pre-push|private-names-hook"  # execs a leak-check entrypoint
+CARRIES = r"DOTFILES_LEAK_CHECK|dotfiles_leak_check"  # reads or exports the switch
+# Why EXECS stops where it does, and what this cannot see: the entrypoints it names ARE the
+# push-time checker, so a file that runs one can run a check, and that is the one transitive step
+# worth taking. Following every member's basename instead reaches 615 of the 1,102 committed
+# files in six rounds (measured 2026-12-25), because names like `gh` and `git` are everywhere,
+# and a list that size says nothing. Outside its reach: a program invoked under a name built at
+# run time, and every file outside this repository, of which /opt/legion/githooks/pre-push.base,
+# the hook Legion's base image installs, is the one that runs a checker.
+# Each file below carries the rule it must follow and the cases that hold it to it. "no test"
+# names a gap rather than leaving it silent.
+SURFACE: dict[str, str] = {
+    "scripts/leak-check.sh":
+        "decides and says, runs no checker: TheOnePlaceThatDecides",
+    "scripts/public-text-gate":
+        "asks `own`, runs the machine's checker, and refuses rather than exit 0 on an error: "
+        + "LeakCheckSwitch, GateRefusesRatherThanPassOnError",
+    "shims/gh":
+        "asks `own`, runs the gate, and runs it too where it finds no switch file: GhOff",
+    "scripts/gh-private-names":
+        "asks the switch file for both the decision and the line, runs gitleaks: "
+        + "LeakCheckSwitch, ThePythonReaderAsksTheOnePlace",
+    "scripts/private-names-pre-push":
+        "asks `own` on the off path, runs gitleaks: PushOff, PushOffWithTheMachinesOwnChecker, "
+        + "NoSwitchFileKeepsTheCheck",
+    "shims/git":
+        "asks the hook which destinations are guarded, then asks `own`: OldGitPushOff, "
+        + "OldGitPushOffWithTheMachinesOwnChecker, OldGitUnguardedPush, OldGitHookStillRuns, "
+        + "NoSwitchFileKeepsTheOldGitRefusal",
+    "agentbox/pre-push-with-private-names":
+        "clears the image's checker input, asks `handoff`, runs the baked hooks: ImageWrapperOff, "
+        + "scripts/tests/test_agentbox_image_wrapper.py",
+    "scripts/private-names-hook":
+        "dispatches to whichever pre-push copy scans; says nothing and decides nothing: covered "
+        + "through PushOff, which reaches the hook the way ~/.gitconfig registers it",
+    "private-names.gitconfig":
+        "registers that dispatcher as git's pre-push hook; runs no checker itself: covered "
+        + "through PushOff, whose fixture includes this file",
+    "agentbox/Dockerfile":
+        "installs the switch beside the baked hook and clears no checker input: "
+        + "scripts/tests/test_agentbox_image_wrapper.py",
+    "scripts/agentbox":
+        "exports the setting into a box and hashes the files into the image tag; never prints, "
+        + "never checks: test_agentbox_image_wrapper.py for the tag, no case of its own for the "
+        + "export",
+    "scripts/agent-session":
+        "exports the setting into a session; never prints, never checks: no test",
+    "agentbox/mounts":
+        "mounts no checker and no pointer file into a box: no test",
+    "mise.toml":
+        "pins the gitleaks the hook requires; runs nothing: no test",
+    ".github/workflows/shims-tests.yml":
+        "installs that gitleaks for CI; runs nothing of its own: no test",
+    "README.md":
+        "documentation: no test",
+    "agentbox/README.md":
+        "documentation: no test",
+}
 
 # A token-shaped string, built here, and a rules file that matches it: what a check would find.
 FAKE_TOKEN = "gh" + "p_" + "A" * 36
@@ -213,6 +281,121 @@ class LeakCheckSwitch(BoundedTestCase):
         self.assertEqual(notes(ran.stderr), [], ran.stderr)
         self.assertIn("Nothing was sent.", ran.stderr)
         self.assertFalse(calls.exists(), "gh ran although no switch file said the check was off")
+
+
+class GateRefusesRatherThanPassOnError(BoundedTestCase):
+    """scripts/public-text-gate reaches `exit 0` only when it has run its decision to a clean end.
+    An exit 0 taken AFTER a shell error is a silent pass: the gate reporting that a call was
+    checked because something broke, which is the exact failure this change exists to remove,
+    inside the thing meant to prevent it (sol-6-2 review of #920 at a87699f9). Every path that can
+    reach an exit returns non-zero on an error it did not expect."""
+
+    counter: ClassVar[itertools.count[int]] = itertools.count()
+
+    def gate_with(self, switch_text: str | None) -> Path:
+        """A copy of the gate, with a leak-check.sh of the given text beside it, or none."""
+        tree = self.root / f"gate-{next(self.counter)}"
+        tree.mkdir()
+        gate = write_executable(tree / "public-text-gate",
+                                (ROOT / "scripts" / "public-text-gate").read_text(encoding="utf-8"))
+        if switch_text is not None:
+            _ = (tree / "leak-check.sh").write_text(switch_text, encoding="utf-8")
+        return gate
+
+    def run_gate(self, gate: Path, **env: str) -> subprocess.CompletedProcess[str]:
+        self.private_home()
+        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+            [str(gate), "pr", "comment", "9", "-R", "o/r", "--body", "x"], cwd=self.root, text=True,
+            env={"PATH": os.defpath, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg), **env})
+
+    def test_a_missing_switch_file_is_a_refusal_not_a_silent_pass(self) -> None:
+        # The reviewer invoked the gate with its leak-check.sh gone and saw shell errors and exit
+        # 0. A gate that cannot even load its decider cannot assure the call was read, so it
+        # refuses.
+        gate = self.gate_with(None)
+        self.assertFalse((gate.parent / "leak-check.sh").exists(), "the fixture left a switch file")
+        ran = self.run_gate(gate, PUBLIC_LEAK_CHECK="")
+        self.assertNotEqual(ran.returncode, 0, ran.stderr)
+
+    def test_an_error_inside_the_decision_is_a_refusal_not_a_silent_pass(self) -> None:
+        # The switch loads, the check is on, and resolving the machine's checker hits a command
+        # that fails. The gate must not fall through that to exit 0.
+        broken = ("DOTFILES_LEAK_CHECK_DEFAULT=on\n"
+                  "dotfiles_leak_check_off() { [ \"${DOTFILES_LEAK_CHECK:-$DOTFILES_LEAK_CHECK_DEFAULT}\" = off ]; }\n"
+                  "dotfiles_leak_check_say() { :; }\n"
+                  "dotfiles_leak_check_machine_checker() { a_command_that_is_not_installed_xyz; }\n")
+        ran = self.run_gate(self.gate_with(broken), PUBLIC_LEAK_CHECK="")
+        self.assertNotEqual(ran.returncode, 0, ran.stderr)
+
+    def test_the_clean_off_path_still_exits_zero(self) -> None:
+        # The control the two cases above need: the hardening must not refuse a call the gate was
+        # always meant to pass. A committed-off switch loads cleanly and lets the call run.
+        switch = (ROOT / "scripts" / "leak-check.sh").read_text(encoding="utf-8")
+        ran = self.run_gate(self.gate_with(switch), PUBLIC_LEAK_CHECK="")
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(ran.stderr.splitlines(), [NOTE], ran.stderr)
+
+
+class ThePythonReaderAsksTheOnePlace(BoundedTestCase):
+    """scripts/gh-private-names does not decide for itself and holds no copy of the line: it asks
+    scripts/leak-check.sh, in a shell, both whether the check is off and what to say. Two defects
+    this closes (sol-6-2 review of #920 at a87699f9): a value the shell reads as off and a regex
+    in the Python did not (a quoted committed default), and a shell found by name on a PATH that a
+    caller had stripped, which turned a notice into a refused call."""
+
+    def helper_with(self, switch_text: str | None) -> tuple[Path, Path]:
+        tree = self.root / f"py-{id(switch_text)}-{len(list(self.root.iterdir()))}"
+        tree.mkdir()
+        helper = write_executable(tree / "gh-private-names",
+                                  (ROOT / "scripts" / "gh-private-names").read_text(encoding="utf-8"))
+        if switch_text is not None:
+            _ = (tree / "leak-check.sh").write_text(switch_text, encoding="utf-8")
+        gh = write_executable(self.root / "bin" / "gh",
+                              '#!/bin/bash\nprintf "%s\\0" "$@" >> "$CALLS"\nexit 0\n')
+        return helper, gh
+
+    def run_helper(self, helper: Path, gh: Path, path: str, **env: str) -> subprocess.CompletedProcess[str]:
+        self.private_home()
+        calls = self.root / "calls"
+        calls.unlink(missing_ok=True)
+        ran: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+            [str(helper), "1", str(gh), "pr", "comment", "17", "--body", FAKE_TOKEN], cwd=self.root,
+            text=True, env={"PATH": path, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg),
+                            "TMPDIR": str(self.tmpdir), "CALLS": str(calls),
+                            "GH_REPO": "cybermonklabs/legion", **env})
+        return ran
+
+    def test_a_quoted_committed_default_is_read_as_the_shell_reads_it(self) -> None:
+        # DOTFILES_LEAK_CHECK_DEFAULT="off": the shell sources it and sees off, so the check is
+        # off and gh is reached. A Python regex that captured `"off"` with the quotes would
+        # compare it to `off`, decide the check was on, and refuse the write: the two readers must
+        # not disagree.
+        switch = (ROOT / "scripts" / "leak-check.sh").read_text(encoding="utf-8")
+        quoted = switch.replace(f"DOTFILES_LEAK_CHECK_DEFAULT={committed_default()}",
+                                'DOTFILES_LEAK_CHECK_DEFAULT="off"')
+        self.assertIn('DOTFILES_LEAK_CHECK_DEFAULT="off"', quoted)
+        helper, gh = self.helper_with(quoted)
+        calls = self.root / "calls"
+        ran = self.run_helper(helper, gh, os.defpath)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(notes(ran.stderr), [NOTE], ran.stderr)
+        self.assertEqual(calls.read_bytes().split(b"\0")[:-1],
+                         [b"pr", b"comment", b"17", b"--body", FAKE_TOKEN.encode()])
+
+    def test_the_off_path_needs_no_shell_on_the_callers_path(self) -> None:
+        # A caller may strip PATH to directories that hold no `sh` (the gh wrapper-loop tests do).
+        # The ask runs /bin/sh by absolute path, so the off path still hands the call to gh rather
+        # than raising and turning a notice into a refusal.
+        switch = (ROOT / "scripts" / "leak-check.sh").read_text(encoding="utf-8")
+        helper, gh = self.helper_with(switch)
+        bare = str(gh.parent)
+        self.assertIsNone(shutil.which("sh", path=bare), "the fixture's PATH holds an sh")
+        calls = self.root / "calls"
+        ran = self.run_helper(helper, gh, bare)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(notes(ran.stderr), [NOTE], ran.stderr)
+        self.assertEqual(calls.read_bytes().split(b"\0")[:-1],
+                         [b"pr", b"comment", b"17", b"--body", FAKE_TOKEN.encode()])
 
 
 class PushOff(BoundedTestCase):
@@ -488,14 +671,17 @@ class ImageWrapperOff(BoundedTestCase):
     def leakguard_base(self) -> Path:
         """The inherited hook as Legion's own behaves: it finds the shared checker the way every
         reader of it does, through PUBLIC_LEAK_CHECK, then public-leak-check.sh on PATH, then the
-        pointer file, runs it, and refuses the push when it refuses."""
+        pointer file, runs it, and refuses the push when it refuses. It reads a pointer with
+        blanks around the path as that path, which the real hook in a pinned image does and this
+        stand-in did not, so a padded pointer made the wrapper say the push was off and the hook
+        refuse it (sol-6-2 pinned-image review of #920 at a87699f9)."""
         return write_executable(
             self.hooks / "pre-push.base",
             '#!/bin/sh\ncat > "$INHERITED_INPUT"\n'
             + 'check=${PUBLIC_LEAK_CHECK:-}\n'
             + '[ -n "$check" ] || check=$(command -v public-leak-check.sh 2> /dev/null || true)\n'
             + 'pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"\n'
-            + 'if [ -z "$check" ] && [ -s "$pointer" ]; then check=$(cat -- "$pointer"); fi\n'
+            + 'if [ -z "$check" ] && [ -s "$pointer" ]; then read -r check < "$pointer"; fi\n'
             + 'if [ -n "$check" ] && [ -x "$check" ]; then\n'
             + '    "$check" pre-push || exit 1\n'
             + 'fi\n')
@@ -536,7 +722,8 @@ class ImageWrapperOff(BoundedTestCase):
             + 'echo "machine check: refusing $*" >&2\nexit 1\n')
         self.assertTrue(held.is_file(), "the fixture installed no checker on PATH")
         for name, extra in (("on PATH", {"PATH": f"{held.parent}{os.pathsep}{os.defpath}"}),
-                            ("named by the pointer file", {})):
+                            ("named by the pointer file", {}),
+                            ("named by a pointer file with blanks around the path", {})):
             with self.subTest(named=name):
                 checked.unlink(missing_ok=True)
                 self.inherited.unlink(missing_ok=True)
@@ -545,7 +732,8 @@ class ImageWrapperOff(BoundedTestCase):
                     pointer.unlink(missing_ok=True)
                 else:
                     pointer.parent.mkdir(parents=True, exist_ok=True)
-                    _ = pointer.write_text(f"{held}\n", encoding="utf-8")
+                    padded = "blanks" in name
+                    _ = pointer.write_text(f"  {held}  \n" if padded else f"{held}\n", encoding="utf-8")
                     self.assertTrue(pointer.is_file(), "the fixture wrote no pointer file")
                 ran = self.run_hook(TMPDIR=str(self.tmpdir), CHECKED=str(checked), **extra)
                 self.assertNotEqual(ran.returncode, 0, ran.stderr)
@@ -794,6 +982,27 @@ class GhOff(BoundedTestCase):
                 self.assertEqual(sent.returncode, 0, sent.stderr)
                 self.assertEqual(self.calls.read_bytes().split(b"\0")[:-1], [b"version"])
 
+    def test_a_tree_whose_switch_is_gone_still_runs_the_gate(self) -> None:
+        # The blocker a sol-6-2 reviewer measured at a87699f9: with scripts/leak-check.sh removed
+        # and both the gate and a checker still installed, this shim reached the writer with exit
+        # 0 and an empty stderr, where the same call with the switch present was refused. A shim
+        # that cannot read the switch is never told a check is off, so it keeps the check: it
+        # runs the gate the tree holds, which decides what scans the call. Its control is the
+        # case above, where the tree holds no gate and the call must still reach gh.
+        tree = mirror_without_the_switch(self.root / "no-switch")
+        self.assertTrue((tree / "scripts" / "public-text-gate").exists(), "the mirror holds no gate")
+        self.assertFalse((tree / "scripts" / "leak-check.sh").exists(), "the mirror holds the switch")
+        for setting in (*SETTINGS, {"DOTFILES_LEAK_CHECK": "on"}):
+            with self.subTest(setting=setting or "the committed default"):
+                self.calls.unlink(missing_ok=True)
+                sent: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+                    [str(tree / "shims" / "gh"), "pr", "comment", "17", "--body", FAKE_TOKEN],
+                    cwd=self.root, text=True,
+                    env={**self.env, "DOTFILES_DIR": str(tree), "OMP_SESSION_ID": SESSION, **setting})
+                self.assertNotEqual(sent.returncode, 0, sent.stderr)
+                self.assertEqual(notes(sent.stderr), [], sent.stderr)
+                self.assertFalse(self.calls.exists(), "gh ran although nothing had read the write")
+
     def test_both_checks_refuse_the_same_writes_with_the_check_on(self) -> None:
         agent = self.gh("pr", "comment", "17", "--body", FAKE_TOKEN, OMP_SESSION_ID=SESSION,
                         DOTFILES_LEAK_CHECK="on")
@@ -832,6 +1041,42 @@ class GhOff(BoundedTestCase):
         self.assertEqual(absent_notes(refused.stderr), [], refused.stderr)
         self.assertIn("gh-guard pr view", self.checked.read_text())
         self.assertFalse(self.calls.exists(), "gh ran although the gate refused the call")
+
+
+class TheSurfaceIsDerived(BoundedTestCase):
+    """Six review rounds each found a program the round before had not listed. The list is not the
+    fix; the way it is made is. SURFACE above is re-derived here by the four searches declared
+    beside it, so a file that enters the surface fails this case until somebody gives it a rule
+    and says whether it has a test, and a seventh round re-runs the search instead of re-reasoning
+    the list. The words guard below is the same instinct applied to the text of the lines."""
+
+    def found_by(self, pattern: str) -> set[str]:
+        """The committed, non-test files PATTERN matches, as `git grep -l -E` finds them, with
+        files not yet committed included so a program added this minute is in the surface too."""
+        done = subprocess.run(
+            ["git", "-C", str(ROOT), "grep", "-l", "--untracked", "-E", pattern,
+             "--", ".", ":!*/tests/*", ":!tests/*"],
+            capture_output=True, text=True, check=False, timeout=120)
+        self.assertIn(done.returncode, (0, 1), done.stderr)
+        return {name for name in done.stdout.split("\n") if name}
+
+    def test_the_declared_surface_is_what_the_searches_find(self) -> None:
+        found: set[str] = set()
+        for name, pattern in (("prints", PRINTS), ("names", NAMES), ("execs", EXECS),
+                              ("carries", CARRIES)):
+            hits = self.found_by(pattern)
+            # A search that matched nothing has not agreed with anything; it has read nothing.
+            self.assertNotEqual(hits, set(), f"the {name} search matched no file at all")
+            found |= hits
+        undeclared = sorted(found - set(SURFACE))
+        self.assertEqual(undeclared, [],
+                         "these files are in the leak-check surface and no rule names them; "
+                         + "add each to SURFACE with the rule it follows and its test, or 'no test'")
+        gone = sorted(set(SURFACE) - found)
+        self.assertEqual(gone, [], "SURFACE declares these files and no search finds them any more")
+
+    def test_only_the_one_place_can_say_a_line(self) -> None:
+        self.assertEqual(sorted(self.found_by(PRINTS)), ["scripts/leak-check.sh"])
 
 
 class OnePlaceHoldsTheWords(BoundedTestCase):
@@ -1008,6 +1253,12 @@ class TheOnePlaceThatDecides(BoundedTestCase):
         self.assert_said(self.say("handoff", "off"), [STILL], "no 1 no")
         on_path.unlink()
         _ = pointer.write_text(f"{checker}\n", encoding="utf-8")
+        self.assert_said(self.say("handoff", "off"), [STILL], "no 1 no")
+        # A pointer with blanks around the path. The hook Legion's base image installs reads it
+        # as a path and scans the push: a pinned image built from this branch printed the off
+        # line and then refused the push, because this lookup saw no checker where that hook saw
+        # one (sol-6-2 pinned-image review of #920 at a87699f9).
+        _ = pointer.write_text(f"  {checker}  \n", encoding="utf-8")
         self.assert_said(self.say("handoff", "off"), [STILL], "no 1 no")
         pointer.unlink()
         self.assert_said(self.say("handoff", "off", PUBLIC_LEAK_CHECK=str(unusable)), [NOTE], "1 no no")

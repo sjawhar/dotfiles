@@ -39,7 +39,13 @@ dotfiles_leak_check_machine_checker() {
     [ -n "$_dlc_checker" ] || _dlc_checker=$(command -v public-leak-check.sh 2> /dev/null || true)
     _dlc_pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
     if [ -z "$_dlc_checker" ] && [ -s "$_dlc_pointer" ]; then
-        _dlc_checker=$(cat -- "$_dlc_pointer" 2> /dev/null || true)
+        # The first line of the pointer, without the blanks around it. The hook Legion's base
+        # image installs reads a padded pointer as a path and scans the push, so a checker missed
+        # here for a leading or trailing space would be called off while it still ran: a
+        # whitespace-padded pointer made a pinned image print the off line and then refuse the
+        # push (sol-6-2 pinned-image review of #920 at a87699f9).
+        _dlc_checker=$( { read -r _dlc_line || true; } < "$_dlc_pointer" 2> /dev/null
+            printf '%s' "${_dlc_line:-}" )
     fi
     [ -x "$_dlc_checker" ] || _dlc_checker=
     printf '%s' "$_dlc_checker"
