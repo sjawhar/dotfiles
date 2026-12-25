@@ -495,7 +495,22 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It does not change packages/mnemopi,
 # so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
 # Roll back these five changes to 18.18.6-sami.20261225-092239.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261225-131641"
+# v18.18.6-sami.20261225-171833 (commit 9279ae39, sami-build run 51820531073 on release-candidate,
+# published by run 51822112155) adds on 20261225-131641, for dispatch://INFRA-9126:
+# - INFRA-9126/first-write-survives-sami (9279ae39): a PostgreSQL session store write the server kills
+#   with "terminating connection due to idle-in-transaction timeout" runs again on a new connection
+#   when the transaction provably did not commit, and a failed first transcript write no longer ends a
+#   subagent's run: the session keeps going, the failure is reported once, and the write is retried at
+#   the next write. That first write, inside the session's open, is where subagents across several pods
+#   were dying today, about 42 of them on this box, with only that one line and no transcript.
+# Linux x64 SHA-256: 5d66e478c379abbb3b6d4c253988c2fe1eb0d4cc79a595763584331184c26ac5 (equal to
+# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0, and a
+# truncated copy was refused. Installed bin/omp SHA-256
+# fede2a7a7a4bed7533f904387261e9fdd2616a65340fe85d358552c37ee41c7e equals the archive's;
+# `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It does not change packages/mnemopi,
+# so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
+# Roll back that change to 18.18.6-sami.20261225-131641.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261225-171833"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
