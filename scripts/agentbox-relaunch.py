@@ -311,7 +311,8 @@ def child_pids(pid: int) -> set[int]:
     for task in (PROC / str(pid) / "task").iterdir():
         try:
             result.update(map(int, (task / "children").read_text().split()))
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # A thread that ended while it was read (ENOENT, or ESRCH from a task that is exiting).
             if task.exists():
                 raise
     return result
@@ -367,43 +368,247 @@ def parse_chain_node(item: str) -> tuple[int, int, tuple[int, int] | None]:
     return pid, start, None
 
 
-def check_vacated(encoded: str) -> bool:
+# --check-vacated's exit status for each answer of check_vacated, and for a check that failed.
+VACANCY_STATUS = {"vacated": 0, "refused": 1, "changed": 3, "error": 4, "final": 5}
+
+
+def check_vacated(encoded: str, wait: float = VACATE_WAIT) -> str:
+    """Whether the host relaunch may respawn the pane of the omp it hung up.
+    - "vacated": an empty read of the pane shell's children file, with its recorded start time and
+      executable, and no job seen holding the terminal;
+    - "refused", which scripts/agentbox looks at again for ~2.5 s: every child of the shell seen is a
+      recorded launcher or runs in the shell's own process group, as a new interactive shell's
+      startup children do (Ubuntu's /etc/bash.bashrc runs `$(groups)`: 5 of 32 relaunches under load
+      were refused for it on 2026-12-24), or ended before it could be read; and the shell is an
+      interactive bash with no command string, on the pane's terminal (interactive_shell);
+    - "final", refused and not to be looked at again: a child in a process group of its own (as a
+      command a person types under job control is), a job seen holding the terminal, a launcher
+      that now runs another program, or a shell that is not such a bash;
+    - "changed": the pane's shell is gone, exited, or another process.
+    WAIT 0 is one look. A look observes processes at instants: a command that starts and ends
+    between two observations is not seen, and a typed command seen in the shell's group before
+    bash moves it to its own (at both reads, or at the first with none left at the second) is taken
+    for a startup child."""
     exe, _, encoded_chain = encoded.partition(",")
     expected_exe = parse_process_identity(exe)
     old, *launchers = [parse_chain_node(item) for item in encoded_chain.split(",")]
-    if not launchers or (PROC / str(old[0])).exists():
-        return False
+    if not launchers:
+        raise ValueError("the pane chain has no record of the pane")
+    if (PROC / str(old[0])).exists():
+        return "final"
     pane, start, _ = launchers[-1]
+    try:
+        return wait_vacated(pane, start, expected_exe, old, launchers, wait)
+    except PaneChanged:
+        return "changed"
+    except (FileNotFoundError, ProcessLookupError):
+        # A read of the pane's own process failed: gone, or its pid already reused.
+        fields = stat_fields(pane)
+        if fields is not None and fields[0] != "Z" and int(fields[19]) == start:
+            raise
+        return "changed"
+
+
+class PaneChanged(Exception):
+    pass
+
+
+ENDED = (errno.ENOENT, errno.ESRCH)
+
+
+def stat_fields(pid: int) -> list[str] | None:
+    """The fields of /proc/PID/stat after the command name (state, ppid, process group, session,
+    controlling terminal, the terminal's foreground process group, ..., start time at index 19), or
+    None when the process has ended (ENOENT, ESRCH, or state X, whose process group reads as -1).
+    Any other failure to read it fails the check."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as stream:
+            raw = stream.read()
+    except OSError as exc:
+        if exc.errno in ENDED:
+            return None
+        raise
+    fields = os.fsdecode(raw[raw.rfind(b") ") + 2:]).split()
+    return None if fields[0] == "X" else fields
+
+
+def shell_fields(pane: int, start: int) -> list[str]:
+    """The pane's shell's stat fields, or PaneChanged when it is gone, exited, or another process."""
+    fields = stat_fields(pane)
+    if fields is None or fields[0] == "Z" or int(fields[19]) != start:
+        raise PaneChanged
+    return fields
+
+
+def launcher_executable(pid: int, start: int, exe: tuple[int, int] | None) -> bool | None:
+    """Whether the recorded launcher PID still runs its recorded executable; None when it has ended,
+    or is ending: the kernel drops a process's executable (exit_mm) before it becomes a zombie
+    (exit_notify), so /proc/PID/exe gives ENOENT while its stat still shows it running. Its stat is
+    read after the executable, and another start time there means the pid now belongs to another
+    process: ended, never "another program". EACCES, EPERM or any other error fails the check."""
+    if exe is None:
+        return True
+    try:
+        same: bool | None = executable_identity(pid) == exe
+    except OSError as exc:
+        if exc.errno not in ENDED:
+            raise
+        same = None
+    fields = stat_fields(pid)
+    if fields is None or fields[0] == "Z" or int(fields[19]) != start:
+        return None
+    return same
+
+
+def interactive_shell(pane: int, fields: list[str]) -> bool:
+    """Whether the pane's shell is an interactive bash with no command string, on the pane's terminal:
+    bash with options only (no cluster containing c or s, no script operand; --rcfile and
+    --init-file take a value), whose standard input and standard error are its controlling terminal.
+    agent-new's `bash -ic '...; exec bash'`, the host respawn's `bash -i -c '...; exec bash -i'` and
+    devbox-offbox-act's `bash -lc '...; exec bash -l'` each exec one when omp's launcher returns, and
+    none runs anything between. Only such a shell gives a command a person types a process group of
+    its own; any other pane shell gets no second look. FIELDS: the shell's stat fields."""
+    argv = os.fsdecode((PROC / str(pane) / "cmdline").read_bytes()).split("\0")[:-1]
+    if not argv or argv[0] not in ("bash", "-bash"):
+        return False
+    rest = iter(argv[1:])
+    for arg in rest:
+        if arg in ("--rcfile", "--init-file"):
+            _ = next(rest, None)
+        elif not arg.startswith("-") or arg in ("-", "--") or not arg.startswith("--") and ("c" in arg[1:] or "s" in arg[1:]):
+            return False
+    terminal = int(fields[4])
+    if terminal == 0:
+        return False
+    try:
+        return all(os.stat(PROC / str(pane) / "fd" / fd).st_rdev == terminal for fd in ("0", "2"))
+    except OSError:
+        return False
+
+
+def wait_vacated(pane: int, start: int, expected_exe: tuple[int, int], old: tuple[int, int, tuple[int, int] | None],
+                 launchers: list[tuple[int, int, tuple[int, int] | None]], wait: float) -> str:
     # Let the original launchers (the omp shim) unwind after omp exits: the pane is vacated when
     # its shell has no child left. The shim needs more than 2 s on a loaded host, and it runs
     # commands of its own as it ends (scope_cleanup in shims/omp): on 2026-12-24 at 08:32Z the
     # check refused the respawn of pane %112, and CLEAN 01a2a0d9 stayed down until it was resumed
-    # by hand. So what runs under a launcher is its own and waited out. Cause to refuse at once,
-    # not something to wait out and kill with respawn-pane: a child of the pane's shell that is
-    # not a launcher, a launcher that now runs another program, or a shell that changed.
+    # by hand. So what runs under a launcher is its own and waited out, and so is a launcher that
+    # has ended until its shell reaps it. This look refuses, rather than wait out and kill with
+    # respawn-pane, any other child of the pane's shell, and whether a later look may accept is
+    # decided here.
     known = {pid: (pid_start, pid_exe) for pid, pid_start, pid_exe in launchers[:-1]}
-    deadline = time.monotonic() + VACATE_WAIT
-    while process(pane).start == start:
-        running = child_pids(pane)
-        if not running:
-            return process(pane).start == start and executable_identity(pane) == expected_exe
-        if time.monotonic() >= deadline:
+    recorded = {old[0]: old[1], **{pid: pid_start for pid, (pid_start, _) in known.items()}}
+    # Process groups that are omp's chain's own: every group seen on a recorded launcher, in any
+    # state, and every recorded pid's (under job control a job's group is its leader's pid, so this
+    # covers a launcher reaped before any look saw it), each with its leader's start time; not when
+    # that pid now belongs to another process.
+    ours: dict[str, str | None] = {}
+    held = False
+    deadline = time.monotonic() + wait
+
+    def taken(tty: str, group: str) -> bool:
+        """Whether the terminal's foreground group TTY is a job's: not the shell's, not omp's chain's, and
+        not -1 (no terminal, or no foreground group on it: nothing holds it). One of omp's chain's
+        groups counts as ours only while its leader is the process remembered for it, or while the
+        group is empty: its number is given out again once its last member is gone, and a reused
+        group can outlive its own leader."""
+        if tty == group or not tty.isdecimal():
             return False
-        if running - known.keys():
-            return False
-        while running:
-            pid = running.pop()
-            try:
-                if pid in known:
-                    launcher_start, launcher_exe = known[pid]
-                    if process(pid).start != launcher_start or (
-                            launcher_exe is not None and executable_identity(pid) != launcher_exe):
-                        return False
-                running.update(child_pids(pid))
-            except FileNotFoundError:
+        starts: list[str | None] = [str(recorded[int(tty)])] if int(tty) in recorded else []
+        if tty in ours:
+            starts.append(ours[tty])
+        if not starts:
+            return True
+        leader = stat_fields(int(tty))
+        if leader is not None:
+            return leader[19] not in starts
+        try:
+            os.killpg(int(tty), 0)
+        except ProcessLookupError:
+            return False  # no process in the group
+        except PermissionError:
+            pass  # a member another user's
+        return True
+
+    def refuse(group: str) -> str:
+        """A refusal, looked at again only for an interactive bash on its terminal. The shell's stat,
+        read for that, is one more foreground sample."""
+        fields = shell_fields(pane, start)
+        if taken(fields[5], group):
+            return "final"
+        return "refused" if interactive_shell(pane, fields) else "final"
+
+    while True:
+        first = shell_fields(pane, start)
+        group = first[2]
+        listed = child_pids(pane)
+        foreign = final = False
+        alive: list[int] = []
+        shared: dict[int, str] = {}
+        for pid in listed:
+            fields = stat_fields(pid)
+            if pid in known and (fields is None or fields[1] != str(pane)):
+                continue  # the launcher ended between the listing and this read; the next poll decides
+            if fields is None or fields[1] != str(pane):
+                foreign = True  # seen, and ended or gone elsewhere before it could be read
                 continue
+            if pid in known and int(fields[19]) == known[pid][0]:
+                if fields[2] not in ours:
+                    leader = fields if fields[2] == str(pid) else stat_fields(int(fields[2]))
+                    ours[fields[2]] = leader[19] if leader is not None else None
+                if fields[0] == "Z":
+                    continue  # the launcher has ended; wait for its shell to reap it
+                same = launcher_executable(pid, *known[pid])
+                if same is None:
+                    continue
+                if same:
+                    alive.append(pid)
+                    continue
+                # A launcher that now runs another program is judged as any child.
+            foreign = True
+            if fields[2] != group:
+                final = True
+            else:
+                shared[pid] = fields[19]
+        samples = [first[5], shell_fields(pane, start)[5]]
+        if shared and not final:
+            # A command typed under job control is in the shell's group only from its fork until bash
+            # moves it to its own; a startup child stays. A second read 50 ms on tells them apart (on
+            # a host at load 1500 a forked child can wait more than 10 ms to run). A child seen once
+            # keeps this look a refusal, gone by the second read or not.
+            time.sleep(0.05)
+            samples.append(shell_fields(pane, start)[5])
+            for pid, pid_start in shared.items():
+                fields = stat_fields(pid)
+                if fields is not None and fields[19] == pid_start and fields[1] == str(pane) and fields[2] != group:
+                    final = True
+            samples.append(shell_fields(pane, start)[5])
+        # Sticky within this check, and before any answer, vacated included: a job seen holding the
+        # terminal.
+        held = held or any(taken(tty, group) for tty in samples)
+        if final or held:
+            return "final"
+        if foreign:
+            return refuse(group)
+        if not listed:
+            return "vacated" if executable_identity(pane) == expected_exe else refuse(group)
+        # Only launchers, live or not yet reaped. Below the live ones, as before: a recorded launcher
+        # that now runs another program.
+        pending = set(alive)
+        while pending:
+            pid = pending.pop()
+            if pid in known and pid not in alive:
+                fields = stat_fields(pid)
+                if fields is not None and fields[0] != "Z" and int(fields[19]) == known[pid][0]:
+                    if launcher_executable(pid, *known[pid]) is False:
+                        return "final"
+            try:
+                pending.update(child_pids(pid))
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+        if time.monotonic() >= deadline:
+            return refuse(group)
         time.sleep(0.02)
-    return False
 
 
 def eligible(s: Session, limit: int) -> str:
@@ -835,6 +1040,18 @@ def command(sid: str | None, *, all_sessions: bool, dry_run: bool) -> int:
     return 0
 
 
+def vacancy(args: list[str]) -> str:
+    """--check-vacated CHAIN [WAIT]: any failure is "error", which scripts/agentbox refuses at once:
+    a check that failed is never looked at again (a one-time /proc read error, a malformed chain)."""
+    try:
+        if len(args) not in (1, 2) or len(args) == 2 and not re.fullmatch(r"\d{1,3}(\.\d{1,3})?", args[1]):
+            raise ValueError(f"usage: --check-vacated CHAIN [WAIT], WAIT in seconds: {args!r}")
+        return check_vacated(args[0], *(float(wait) for wait in args[1:]))
+    except Exception as exc:  # noqa: BLE001 -- every failure refuses
+        print(f"agentbox relaunch: vacancy check failed: {exc!r}", file=sys.stderr)
+        return "error"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="agentbox relaunch",
@@ -853,8 +1070,8 @@ def main() -> int:
     _ = targets.add_argument("--all", action="store_true", help="consider every local omp session")
     _ = parser.add_argument("--dry-run", action="store_true", help="report eligibility without writing or signaling")
     try:
-        if len(sys.argv) == 3 and sys.argv[1] == "--check-vacated":
-            return 0 if check_vacated(sys.argv[2]) else 1
+        if sys.argv[1:2] == ["--check-vacated"]:
+            return VACANCY_STATUS[vacancy(sys.argv[2:])]
         if len(sys.argv) == 3 and sys.argv[1] == "--attention":
             try:
                 attention(sys.argv[2])

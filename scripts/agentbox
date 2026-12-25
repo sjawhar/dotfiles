@@ -6780,6 +6780,64 @@ move_one_omp() {
     return 1
 }
 
+# move_recheck_times: the window and the pause of move_relaunch_vacated's looks again, in
+# milliseconds: AGENTBOX_RECHECK_MS (2500, at most 10000) and AGENTBOX_RECHECK_PAUSE_MS (200, 10 to
+# 1000), digits only: whoever runs `agentbox relaunch` sets them.
+move_recheck_times() {
+    local window=2500 pause=200
+    if [[ ${AGENTBOX_RECHECK_MS:-} =~ ^[0-9]{1,5}$ ]] && (( 10#$AGENTBOX_RECHECK_MS <= 10000 )); then
+        window=$((10#$AGENTBOX_RECHECK_MS))
+    fi
+    if [[ ${AGENTBOX_RECHECK_PAUSE_MS:-} =~ ^[0-9]{1,4}$ ]] && (( 10#$AGENTBOX_RECHECK_PAUSE_MS >= 10 && 10#$AGENTBOX_RECHECK_PAUSE_MS <= 1000 )); then
+        pause=$((10#$AGENTBOX_RECHECK_PAUSE_MS))
+    fi
+    echo "$window $pause"
+}
+
+# move_relaunch_vacated PANE PANE_PID CHAIN: whether the host relaunch may respawn PANE, whose omp it
+# hung up. tmux must still give PANE the process PANE_PID before every look and after the last, and
+# agentbox-relaunch.py --check-vacated must accept (exit 0). A refusal (exit 1) is looked at again,
+# one look at a time (--check-vacated CHAIN 0), AGENTBOX_RECHECK_PAUSE_MS apart (200) for
+# AGENTBOX_RECHECK_MS (2500) from it, by the monotonic clock (/proc/uptime): a look again starts, and
+# is taken, only before that deadline. Exit 1 means every child of the pane's shell seen runs in the
+# shell's own process group, as a new interactive shell's startup children do (Ubuntu's
+# /etc/bash.bashrc runs `$(groups)`, and the check refused 5 of 32 respawns under load for one on
+# 2026-12-24), or ended before it could be read, and the shell is an interactive bash on its
+# terminal. Every other answer refuses at once: 5, a child in a process group of its own (a command
+# a person typed), a job seen holding the terminal, a launcher that now runs another program, or a
+# pane shell that is not such a bash; 3, a pane whose process is gone or another one (or another pid
+# in tmux); 4, a check that failed (or any other status). The check accepts only by its own rule.
+# Left as before the looks again: a person who turned job control off (`set +m`) or typed a command
+# substitution runs it in the shell's own process group, a typed command can be seen there before
+# bash moves it to its own, and a respawn can follow one that ends within the looks again.
+move_relaunch_vacated() {
+    local pane="$1" pane_pid="$2" chain="$3" rc now up deadline="" window pause
+    local look=()
+    read -r window pause <<<"$(move_recheck_times)"
+    while :; do
+        [[ "$("$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" display-message -p -t "$pane" '#{pane_id}:#{pane_pid}' 2>/dev/null)" == "$pane:$pane_pid" ]] || return 1
+        if [[ -n "$deadline" ]]; then
+            read -r up _ </proc/uptime || return 1
+            now=$(( 10#${up//./} * 10 ))
+            (( now < deadline )) || return 1
+        fi
+        rc=0
+        /usr/bin/python3 "$DOTFILES_DIR/scripts/agentbox-relaunch.py" --check-vacated "$chain" ${look[@]+"${look[@]}"} || rc=$?
+        read -r up _ </proc/uptime || return 1
+        now=$(( 10#${up//./} * 10 ))
+        if (( rc == 0 )); then
+            [[ -z "$deadline" ]] || (( now <= deadline )) || return 1
+            break
+        fi
+        (( rc == 1 )) || return 1
+        [[ -n "$deadline" ]] || deadline=$((now + window))
+        (( now + pause < deadline )) || return 1
+        look=(0)
+        sleep "$(printf '%d.%03d' $((pause / 1000)) $((pause % 1000)))" || return 1
+    done
+    [[ "$("$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" display-message -p -t "$pane" '#{pane_id}:#{pane_pid}' 2>/dev/null)" == "$pane:$pane_pid" ]]
+}
+
 move_respawn() {
     local sid="$1" pane="$2" cwd="$3" inner="$4" what="$5" attempt=0 err run two
     local expected_pane_pid="${6:-}" completed="agentbox new $what"
@@ -6799,9 +6857,7 @@ move_respawn() {
         if [[ -n "$expected_pane_pid" ]]; then
             # The pane is asked again after the wait: tmux can give it a new process while the old
             # launchers unwind (up to 30 s), and respawn-pane -k would kill that one.
-            if [[ "$("$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" display-message -p -t "$pane" '#{pane_id}:#{pane_pid}' 2>/dev/null)" != "$pane:$expected_pane_pid" ]] ||
-                ! /usr/bin/python3 "$DOTFILES_DIR/scripts/agentbox-relaunch.py" --check-vacated "$expected_chain" ||
-                [[ "$("$MOVE_TMUX_BIN" "${MOVE_TMUX[@]}" display-message -p -t "$pane" '#{pane_id}:#{pane_pid}' 2>/dev/null)" != "$pane:$expected_pane_pid" ]]; then
+            if ! move_relaunch_vacated "$pane" "$expected_pane_pid" "$expected_chain"; then
                 echo "agentbox: pane $pane changed after omp exited; not respawned" >&2
                 return 2
             fi

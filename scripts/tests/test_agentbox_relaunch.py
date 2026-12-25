@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -12,7 +13,7 @@ import subprocess
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import final
+from typing import cast, final
 
 import pytest
 
@@ -114,6 +115,171 @@ if [[ "$(cat "$HOME/$sid.pid" 2>/dev/null)" == "$pid" ]]; then echo 1; fi
 '''
 
 
+# In the vacancy check's processes, through PYTHONPATH (Harness.hooks), each behaviour turned on by a
+# flag file in $HOME:
+# - every look again (`--check-vacated CHAIN 0`, as scripts/agentbox runs for ~2.5 s after a refusal)
+#   adds a line to $HOME/rechecked and waits for $HOME/released;
+# - the first check: gate-transient waits for $HOME/transient (written by TRANSIENT); gate-child waits
+#   until the pane's shell has a child; gate-launcher-gone until every recorded launcher is gone;
+#   gate-pane-child until $HOME/pane-child names a `sleep`; its first sleep marks $HOME/observed;
+# - inject-stat-error: the next /proc/PID/stat read fails with EACCES (once); inject-vanish: every
+#   read of TRANSIENT's stat fails as if it had ended; inject-launcher-vanish: the first check's first
+#   read of a recorded launcher's stat fails as if it had been reaped (once);
+#   inject-exe-eacces / inject-exe-enoent: the next read of a recorded launcher's /proc/PID/exe
+#   fails so (once);
+# - a look again: release-before-list ends the job in $HOME/typed-pid (through $HOME/typed-fifo) and
+#   waits for it to be reaped before the first read of the shell's children; type-after-empty runs
+#   the tmux commands in $HOME/type-argv after the first empty read of them, and waits until the job
+#   they start holds the terminal;
+# - the 50 ms second read: setpgid-armed touches $HOME/setpgid-go (releasing PRELOAD's setpgid) and
+#   waits until a child of the shell is in a group of its own; release-at-reread ends TRANSIENT.
+CHECK_HOOKS = r'''import builtins, json, os, pathlib, re, subprocess, time
+home = pathlib.Path(os.environ["HOME"])
+_open, _sleep, _stat, _read_text = builtins.open, time.sleep, pathlib.Path.stat, pathlib.Path.read_text
+def _flag(name):
+    return (home / name).exists()
+def _wait(test, seconds=15):
+    end = time.monotonic() + seconds
+    while not test() and time.monotonic() < end:
+        _sleep(0.01)
+def _fields(pid):
+    with _open(f"/proc/{pid}/stat", "rb") as stream:
+        raw = stream.read()
+    return raw[raw.rfind(b") ") + 2:].decode().split()
+def _children(pid):
+    found = []
+    for task in os.listdir(f"/proc/{pid}/task"):
+        try:
+            found += _read_text(pathlib.Path(f"/proc/{pid}/task/{task}/children")).split()
+        except OSError:
+            pass
+    return found
+def _gone(pid):
+    _wait(lambda: not os.path.exists(f"/proc/{pid}"))
+def _release(fifo, pidfile):
+    pid = (home / pidfile).read_text().strip()
+    with _open(home / fifo, "w") as stream:
+        stream.write("done\n")
+    _gone(pid)
+_argv = _open("/proc/self/cmdline", "rb").read().split(b"\0")
+if b"--check-vacated" in _argv:
+    _chain = _argv[_argv.index(b"--check-vacated") + 1].decode().split(",")
+    _pane = int(_chain[-1].split(":")[0])
+    _launchers = {int(node.split(":")[0]) for node in _chain[2:-1]}
+    _again = _argv[-2:] == [b"0", b""]
+    if _again:
+        with _open(home / "rechecked", "a") as mark:
+            mark.write("look\n")
+        _wait(lambda: _flag("released"))
+    else:
+        if _flag("gate-transient"):
+            _wait(lambda: _flag("transient"))
+        if _flag("gate-child"):
+            _wait(lambda: bool(_children(_pane)))
+        if _flag("gate-launcher-gone"):
+            for _pid in _launchers:
+                _gone(_pid)
+        if _flag("gate-pane-child"):
+            _wait(lambda: _flag("pane-child"))
+            _child = (home / "pane-child").read_text().strip()
+            def _sleeping():
+                try:
+                    return _open(f"/proc/{_child}/comm").read() == "sleep\n"
+                except OSError:
+                    return True
+            _wait(_sleeping)
+    def _patched_open(file, *args, **kwargs):
+        path = file if isinstance(file, str) else None
+        if path is not None and re.fullmatch(r"/proc/\d+/stat", path):
+            if _flag("inject-stat-error"):
+                (home / "inject-stat-error").unlink()
+                raise PermissionError(13, "injected", path)
+            if _flag("inject-vanish") and _flag("transient") and path == f"/proc/{(home / 'transient').read_text().strip()}/stat":
+                raise FileNotFoundError(2, "injected", path)
+            if not _again and _flag("inject-launcher-vanish") and path in {f"/proc/{pid}/stat" for pid in _launchers}:
+                (home / "inject-launcher-vanish").unlink()
+                raise FileNotFoundError(2, "injected", path)
+        return _open(file, *args, **kwargs)
+    builtins.open = _patched_open
+    def _patched_stat(self, *args, **kwargs):
+        match = re.fullmatch(r"/proc/(\d+)/exe", str(self))
+        if match and int(match.group(1)) in _launchers:
+            if _flag("inject-exe-eacces"):
+                (home / "inject-exe-eacces").unlink()
+                raise PermissionError(13, "injected", str(self))
+            if _flag("inject-exe-enoent"):
+                (home / "inject-exe-enoent").unlink()
+                (home / "exe-enoent-done").touch()
+                raise FileNotFoundError(2, "injected", str(self))
+        return _stat(self, *args, **kwargs)
+    pathlib.Path.stat = _patched_stat
+    _listed = []
+    def _patched_read_text(self, *args, **kwargs):
+        path = str(self)
+        if not (_again and not _listed and path.startswith(f"/proc/{_pane}/task/") and path.endswith("/children")):
+            return _read_text(self, *args, **kwargs)
+        _listed.append(path)
+        if _flag("release-before-list"):
+            _release("typed-fifo", "typed-pid")
+        text = _read_text(self, *args, **kwargs)
+        if _flag("type-after-empty") and not text.split():
+            for command in json.loads((home / "type-argv").read_text()):
+                subprocess.run(command, check=False, timeout=10)
+            _wait(lambda: _flag("typed-pid") and (home / "typed-pid").read_text().strip() != "")
+            _job = (home / "typed-pid").read_text().strip()
+            _wait(lambda: _fields(_pane)[5] == _job)
+        return text
+    pathlib.Path.read_text = _patched_read_text
+    def _patched_sleep(seconds):
+        if not _again:
+            (home / "observed").touch()
+        if seconds == 0.05 and _flag("setpgid-armed"):
+            (home / "setpgid-go").touch()
+            _group = _fields(_pane)[2]
+            _wait(lambda: any(_fields(int(pid))[2] != _group for pid in _children(_pane)))
+        if seconds == 0.05 and _flag("release-at-reread"):
+            _release("transient-fifo", "transient")
+        _sleep(seconds)
+    time.sleep = _patched_sleep
+'''
+
+# Built per test (Harness.preload) where a C compiler is found: holds bash's setpgid while
+# $HOME/setpgid-armed exists, and its tcsetpgrp while $HOME/tcsetpgrp-armed exists, until the
+# matching $HOME/*-go file exists (30 s at most).
+PRELOAD = r'''
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+static void gate(const char *name) {
+    const char *home = getenv("HOME");
+    char armed[4096], go[4096];
+    if (!home) return;
+    snprintf(armed, sizeof armed, "%s/%s-armed", home, name);
+    snprintf(go, sizeof go, "%s/%s-go", home, name);
+    if (access(armed, F_OK) != 0) return;
+    for (int i = 0; i < 3000 && access(go, F_OK) != 0; i++) usleep(10000);
+}
+int setpgid(pid_t pid, pid_t pgid) {
+    static int (*real)(pid_t, pid_t);
+    if (!real) real = (int (*)(pid_t, pid_t))dlsym(RTLD_NEXT, "setpgid");
+    gate("setpgid");
+    return real(pid, pgid);
+}
+int tcsetpgrp(int fd, pid_t pgrp) {
+    static int (*real)(int, pid_t);
+    if (!real) real = (int (*)(int, pid_t))dlsym(RTLD_NEXT, "tcsetpgrp");
+    gate("tcsetpgrp");
+    return real(fd, pgrp);
+}
+'''
+
+
+# A child that writes its pid to $HOME/transient and lives until the test writes $HOME/transient-fifo.
+TRANSIENT = shlex.join(["bash", "-c", 'printf "%s" "$$" >"$HOME/transient"; exec cat "$HOME/transient-fifo"'])
+
+
 def eventually(check: Callable[[], bool]) -> None:
     deadline = time.monotonic() + 12
     while not check():
@@ -160,28 +326,107 @@ class Harness:
         return subprocess.run([self.tmux_bin, "-L", self.socket, "-f", "/dev/null", *args], env=self.env,
                               text=True, capture_output=True, check=check, timeout=10).stdout
 
-    def start(self, mode: str, sid: str = SID, *env: str) -> None:
+    def start(self, mode: str, sid: str = SID, *env: str, preload: Path | None = None) -> None:
         command = shlex.join(["env", "OMP_CONTEXT=theorem", *env, "/usr/bin/python3", str(self.fake), sid, mode, "--resume", sid])
         then = '; exec bash -i'
+        flag = "-c"
         if mode == "pane-reused":
             then = '; sleep 45 & printf "%s\\n" "$!" >"$HOME/pane-child"; wait'
         elif mode == "pane-exec":
             then = '; printf "%s\\n" "$$" >"$HOME/pane-child"; exec sleep 45'
-        elif mode in ("slow-shim", "held-pane"):
-            # A launcher between the pane's shell and omp, as the omp shim is, that runs commands
-            # of its own for 3 s after omp exits, as its scope_cleanup does.
+        elif mode == "slow-shim":
+            # A launcher between the pane's shell and omp, as the omp shim is, that runs a command
+            # of its own after omp exits, as its scope_cleanup does, until the test ends it.
+            os.mkfifo(self.home / "unwind")
+            command = shlex.join(["bash", "-c", command + '; : >"$HOME/unwinding"; cat "$HOME/unwind" >/dev/null'])
+        elif mode == "transient":
+            # After omp's launcher ends, the pane's shell becomes an interactive shell whose startup
+            # runs a command substitution (as Ubuntu's /etc/bash.bashrc runs `$(groups)`), in the
+            # shell's own process group, until the test ends it.
+            os.mkfifo(self.home / "transient-fifo")
+            _ = (self.home / "subst-rc").write_text(f"x=$({TRANSIENT})\n")
+            then = '; exec bash --rcfile "$HOME/subst-rc" -i'
+        elif mode == "interactive":
+            # After omp's launcher ends, the pane's shell becomes a person's interactive shell, with
+            # job control and no startup files.
+            os.mkfifo(self.home / "transient-fifo")
+            then = '; exec bash --norc --noprofile -i'
+        elif mode == "dies":
+            # The pane's shell exits after omp.
+            then = '; exit 0'
+        elif mode == "exec-shim-interactive":
+            # agent-new's pane (an interactive shell with job control, so omp's launcher runs in a
+            # process group of its own), whose launcher runs another program in its own place after
+            # omp exits, until the test ends it.
+            os.mkfifo(self.home / "transient-fifo")
+            launcher = 'printf "%s" "$$" >"$HOME/transient"; exec cat "$HOME/transient-fifo"'
+            command = shlex.join(["bash", "-c", f"{command}; {launcher}"])
+            flag, then = "-ic", "; exec bash"
+        elif mode in ("jobctl-slow-shim", "jobctl-reaped"):
+            # agent-new's pane: an interactive shell with job control, so omp's launcher is a job in a
+            # process group of its own that holds the terminal. jobctl-slow-shim: the launcher runs a
+            # command of its own after omp exits, until the test ends it; jobctl-reaped: it ends.
+            if mode == "jobctl-slow-shim":
+                os.mkfifo(self.home / "unwind")
+                command = shlex.join(["bash", "-c", command + '; : >"$HOME/unwinding"; cat "$HOME/unwind" >/dev/null'])
+            else:
+                command = shlex.join(["bash", "-c", command + "; true"])
+            flag, then = "-ic", "; exec bash"
+        elif mode == "interactive-preload":
+            os.mkfifo(self.home / "transient-fifo")
+            then = '; exec bash --norc --noprofile -i'
+        elif mode == "lc-person":
+            # devbox-offbox-act's shape, `bash -lc '...; exec bash -l'`, whose command goes on after omp
+            # with a child in the shell's own process group, then `read`.
+            os.mkfifo(self.home / "transient-fifo")
+            flag = "-lc"
+            then = f'; {TRANSIENT} >/dev/null; read -r answer; printf "%s\\n" "$answer" >"$HOME/answer"; exec bash -l'
+        elif mode in ("stdin-script", "stdin-script-s"):
+            # After omp, the pane's shell is a bash that reads a script on its standard input (no
+            # options, or -s), on the pane's terminal otherwise: a child in its group, then `read`.
+            os.mkfifo(self.home / "transient-fifo")
+            _ = (self.home / "script").write_text(
+                f'{TRANSIENT} >/dev/null\nread -r answer </dev/tty\nprintf "%s\\n" "$answer" >"$HOME/answer"\n')
+            then = '; exec bash <"$HOME/script"' if mode == "stdin-script" else '; exec bash -s <"$HOME/script"'
+        elif mode == "non-interactive-person":
+            # A pane command that goes on after omp with a child in the shell's own process group,
+            # then `read`: a non-interactive shell gives no child a group of its own.
+            os.mkfifo(self.home / "transient-fifo")
+            then = f'; {TRANSIENT} >/dev/null; read -r answer; printf "%s\\n" "$answer" >"$HOME/answer"'
+        elif mode == "held-pane":
+            # A launcher between the pane's shell and omp that runs commands of its own for 3 s, in
+            # a shell that outlives a respawn-pane -k and then waits, with no child, in a builtin.
             command = shlex.join(["bash", "-c", command + "; for i in 1 2 3 4 5 6; do sleep 0.5; done"])
-            if mode == "held-pane":
-                # A shell that outlives a respawn-pane -k and then waits, with no child, in a builtin.
-                command = f'trap "" HUP; mkfifo "$HOME/pane-fifo"; {command}'
-                then = '; read -r -t 20 _ <>"$HOME/pane-fifo"'
+            command = f'trap "" HUP; mkfifo "$HOME/pane-fifo"; {command}'
+            then = '; read -r -t 20 _ <>"$HOME/pane-fifo"'
         elif mode == "exec-shim":
             # A launcher that runs another program in its own place after omp exits, for longer
             # than a loaded host takes to reach the check (a program that already ended left the
             # pane vacant, and respawning it then is right).
             command = shlex.join(["bash", "-c", command + "; exec sleep 20"])
-        _ = self.tmux("new-session", "-d", "-s", sid, "-c", str(self.home), "bash", "-c", command + then)
+        prefix = ["env", f"LD_PRELOAD={preload}"] if preload is not None else []
+        _ = self.tmux("new-session", "-d", "-s", sid, "-c", str(self.home), *prefix, "bash", flag, command + then)
         eventually(lambda: "╭──" in self.tmux("capture-pane", "-p", "-t", sid))
+        if mode == "jobs":
+            # The fake draws its jobs status bar just after its first one.
+            eventually(lambda: "⚙ 1" in self.tmux("capture-pane", "-p", "-t", sid))
+
+    def hooks(self, *flags: str) -> None:
+        """CHECK_HOOKS in the vacancy check's processes, with these flag files."""
+        _ = (self.home / "sitecustomize.py").write_text(CHECK_HOOKS)
+        self.env["PYTHONPATH"] = str(self.home)
+        for flag in flags:
+            (self.home / flag).touch()
+
+    def preload(self) -> Path:
+        """PRELOAD, built into $HOME/gate.so; the test is skipped where no C compiler is found."""
+        compiler = shutil.which("cc", path="/usr/bin:/bin:/usr/local/bin") or ""
+        if not compiler:
+            pytest.skip("no C compiler for the setpgid/tcsetpgrp preload")
+        source, built = self.home / "gate.c", self.home / "gate.so"
+        _ = source.write_text(PRELOAD)
+        _ = subprocess.run([compiler, "-shared", "-fPIC", "-o", str(built), str(source), "-ldl"], check=True, timeout=60)
+        return built
 
     def send(self, key: str, sid: str = SID) -> None:
         _ = self.tmux("send-keys", "-t", sid, key)
@@ -435,6 +680,9 @@ time.monotonic = monotonic
 
 @pytest.mark.parametrize("mode", ["pane-reused", "pane-exec"])
 def test_refuses_to_replace_pane_running_a_new_command(h: Harness, mode: str) -> None:
+    # The check looks once the pane runs its new command; a look in the instant between omp's exit
+    # and that command finds a childless shell, which the rule takes for vacated.
+    h.hooks("released", "gate-pane-child")
     h.start(mode)
     _ = h.launch(SID)
     eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
@@ -446,12 +694,606 @@ def test_refuses_to_replace_pane_running_a_new_command(h: Harness, mode: str) ->
 def test_respawns_a_pane_whose_shim_unwinds_slowly(h: Harness) -> None:
     # 2026-12-24 08:32Z: the omp shim, which runs commands of its own as it ends, was still
     # unwinding when check_vacated looked, the respawn was refused as "pane %112 changed after omp
-    # exited", and CLEAN 01a2a0d9 stayed down until it was resumed by hand.
+    # exited", and CLEAN 01a2a0d9 stayed down until it was resumed by hand. The launcher here runs
+    # its own command after omp exits until the test ends it, once the check is looking; the check
+    # waits it out. Then the pane's shell runs `exec bash -i`, whose start runs Ubuntu's
+    # `$(groups)`: refused at once, that failed 5 of 32 runs under load on 2026-12-24, until a
+    # refusal was looked at again.
+    h.hooks("released")
     h.start("slow-shim")
     _ = h.launch(SID)
+    eventually(lambda: (h.home / "observed").exists())
+    assert h.record().splitlines() == ["hup"]
+    with (h.home / "unwind").open("w") as unwind:
+        _ = unwind.write("done\n")
     eventually(lambda: f"--restore {h.transcript()}" in h.record() or "changed after omp exited" in h.log())
     assert f"--restore {h.transcript()}" in h.record(), h.log()
     assert h.record().splitlines()[0] == "hup"
+
+
+def pane_children(h: Harness) -> list[int]:
+    pane = int(h.tmux("display-message", "-p", "-t", SID, "#{pane_pid}"))
+    return [int(pid) for pid in Path(f"/proc/{pane}/task/{pane}/children").read_text().split()]
+
+
+def end_transient(h: Harness) -> None:
+    child = pane_children(h)
+    with (h.home / "transient-fifo").open("w") as fifo:
+        _ = fifo.write("done\n")
+    eventually(lambda: not any(Path(f"/proc/{pid}").exists() for pid in child))
+
+
+def test_respawns_a_pane_whose_shell_runs_a_short_child_of_its_own(h: Harness) -> None:
+    # The pane's shell runs a child that is not a launcher: the first check sees it and refuses,
+    # and the child ends before the refusal is looked at again, which then accepts. Before the
+    # looks again, the first refusal was final.
+    h.hooks("gate-transient")
+    h.start("transient")
+    _ = h.launch(SID)
+    eventually(lambda: (h.home / "rechecked").exists() or "changed after omp exited" in h.log())
+    assert (h.home / "rechecked").exists(), h.log()
+    end_transient(h)
+    (h.home / "released").touch()
+    eventually(lambda: f"--restore {h.transcript()}" in h.record() or "changed after omp exited" in h.log())
+    assert f"--restore {h.transcript()}" in h.record(), h.log()
+
+
+def test_refuses_a_pane_whose_shell_child_outlasts_the_second_looks(h: Harness) -> None:
+    # The same child, still running when the looks again are over: refused, and the child runs on.
+    h.hooks("gate-transient", "released")
+    h.start("transient")
+    _ = h.launch(SID)
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert h.record().splitlines() == ["hup"]
+    assert pane_children(h)
+    end_transient(h)
+
+
+def test_looks_again_end_at_once_when_the_pane_is_given_another_process(h: Harness) -> None:
+    # tmux gives the pane a new process while a refusal is being looked at again: refused at once,
+    # and the new process runs on.
+    h.hooks("gate-transient")
+    # Each wait between looks, by its length, through a sleep first on PATH.
+    h.env["AGENTBOX_RECHECK_PAUSE_MS"] = "210"
+    delay = h.home / "bin/sleep"
+    _ = delay.write_text('#!/bin/bash\n[[ "$*" != 0.210 ]] || echo wait >>"$HOME/delays"\nexec /usr/bin/sleep "$@"\n')
+    delay.chmod(0o700)
+    h.start("transient")
+    _ = h.launch(SID)
+    eventually(lambda: (h.home / "rechecked").exists() or "changed after omp exited" in h.log())
+    assert (h.home / "rechecked").exists(), h.log()
+    _ = h.tmux("respawn-pane", "-k", "-t", SID, "exec sleep 30")
+    (h.home / "released").touch()
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert h.record().splitlines() == ["hup"]
+    assert h.tmux("display-message", "-p", "-t", SID, "#{pane_current_command}").strip() == "sleep"
+    # The held look was the last: no wait and no look after the pane changed.
+    assert (h.home / "rechecked").read_text().splitlines() == ["look"]
+    assert (h.home / "delays").read_text().splitlines() == ["wait"]
+
+
+def test_check_vacated_reports_a_pane_whose_process_is_another_one() -> None:
+    # The pane's pid with another start time (a reused pid), or no process at all: exit 3, which
+    # ends the looks again at once.
+    gone = subprocess.Popen(["true"])
+    _ = gone.wait()
+    with subprocess.Popen(["sleep", "30"]) as pane:
+        try:
+            start = int(Path(f"/proc/{pane.pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+            exe = Path(f"/proc/{pane.pid}/exe").stat()
+            shell = f"{exe.st_dev}:{exe.st_ino}"
+            only_omp = subprocess.run(["/usr/bin/python3", str(DOTFILES / "scripts/agentbox-relaunch.py"),
+                                       "--check-vacated", f"{shell},{gone.pid}:1:0:0"], capture_output=True, text=True, timeout=60, check=False)
+            assert only_omp.returncode == 4, only_omp.stderr
+            for chain, wait in ((f"{gone.pid}:1:0:0,{pane.pid}:{start + 1}:{shell}", "0"),
+                                (f"{gone.pid}:1:0:0,{pane.pid}:{start + 1}:{shell}", "30"),
+                                (f"{gone.pid}:1:0:0,{gone.pid}:{start}:{shell}", "0")):
+                checked = subprocess.run(["/usr/bin/python3", str(DOTFILES / "scripts/agentbox-relaunch.py"),
+                                          "--check-vacated", f"{shell},{chain}", wait],
+                                         capture_output=True, text=True, timeout=60, check=False)
+                assert checked.returncode == 3, (chain, checked.stderr)
+        finally:
+            pane.kill()
+
+
+def typed(h: Harness, line: str, *, enter: bool = True) -> None:
+    if line:
+        _ = h.tmux("send-keys", "-t", SID, "-l", line)
+    if enter:
+        _ = h.tmux("send-keys", "-t", SID, "Enter")
+
+
+def person_takes_the_pane(h: Harness, command: str) -> None:
+    """Once omp is hung up, a person runs COMMAND in the pane's interactive shell, whose first part
+    is TRANSIENT. The first check looks while TRANSIENT runs; TRANSIENT then ends, and looks again
+    (if any) go on only after that."""
+    h.hooks("gate-transient")
+    h.start("interactive")
+    pane = h.tmux("display-message", "-p", "-t", SID, "#{pane_pid}").strip()
+    _ = h.launch(SID)
+    # omp has exited, and the pane's shell reads what the person types.
+    eventually(lambda: Path(f"/proc/{pane}/cmdline").read_bytes() == b"bash\0--norc\0--noprofile\0-i\0")
+    typed(h, command)
+    eventually(lambda: (h.home / "rechecked").exists() or "changed after omp exited" in h.log())
+    end_transient(h)
+
+
+def test_refuses_at_once_a_pane_where_a_person_ran_a_command_and_types_a_line(h: Harness) -> None:
+    # The OpenAI review's demonstration (2026-12-25): a person runs a short command in the pane's
+    # shell (`sleep 0.5` there), then types a line without Enter. A command typed under job control
+    # runs in a process group of its own: refused at once, so no look after it ends can respawn over
+    # the line. Looks again that accepted once it ended discarded the line.
+    person_takes_the_pane(h, TRANSIENT + " >/dev/null")
+    typed(h, 'printf operator-input >"$HOME/typed-marker"', enter=False)
+    (h.home / "released").touch()
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert "--restore" not in h.record(), h.log()
+    assert not (h.home / "rechecked").exists()
+    typed(h, "")
+    eventually(lambda: (h.home / "typed-marker").exists())
+
+
+def test_refuses_at_once_a_pane_where_a_person_ran_a_command_and_waits_in_read(h: Harness) -> None:
+    # The Anthropic review's demonstration (2026-12-25): a short command (`sleep 0.6` there), then
+    # `read`. Refused at once; the person's `read` gets its answer.
+    person_takes_the_pane(h, TRANSIENT + ' >/dev/null; read -r answer; printf "%s\\n" "$answer" >"$HOME/answer"')
+    (h.home / "released").touch()
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert "--restore" not in h.record(), h.log()
+    assert not (h.home / "rechecked").exists()
+    typed(h, "yes")
+    eventually(lambda: (h.home / "answer").exists())
+    assert (h.home / "answer").read_text() == "yes\n"
+
+
+def test_refuses_at_once_a_typed_command_that_ends_as_the_check_reads_it(h: Harness) -> None:
+    # The OpenAI review of option 2 (2026-12-25): a typed command in a process group of its own is
+    # listed, then ends before its stat is read, so its group is never seen. It held the terminal
+    # when the shell's stat was read: refused at once through the foreground rule, so no look after
+    # it ends respawns over the line typed next.
+    h.hooks("inject-vanish")
+    person_takes_the_pane(h, TRANSIENT + " >/dev/null")
+    typed(h, 'printf operator-input >"$HOME/typed-marker"', enter=False)
+    (h.home / "released").touch()
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert "--restore" not in h.record(), h.log()
+    assert not (h.home / "rechecked").exists()
+    assert "vacancy check failed" not in h.log(), h.log()  # refused for the child, not for an error
+    typed(h, "")
+    eventually(lambda: (h.home / "typed-marker").exists())
+
+
+def test_refuses_at_once_a_launcher_that_runs_another_program_in_a_group_of_its_own(h: Harness) -> None:
+    # A recorded launcher, in a process group of its own as agent-new's interactive shell gives it,
+    # that now runs another program: no longer the launcher, so judged as any child, and refused at
+    # once rather than looked at again until it ends.
+    h.hooks("gate-transient")
+    h.start("exec-shim-interactive")
+    _ = h.launch(SID)
+    eventually(lambda: (h.home / "rechecked").exists() or "changed after omp exited" in h.log())
+    end_transient(h)
+    (h.home / "released").touch()
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert "--restore" not in h.record(), h.log()
+    assert not (h.home / "rechecked").exists()
+
+
+def test_refuses_at_once_a_pane_whose_shell_is_not_interactive(h: Harness) -> None:
+    # The OpenAI review of option 2: a pane command that goes on after omp with a child in the
+    # shell's own process group, then `read`. Only an interactive bash as the standard launchers
+    # leave it gets a second look; here the person's `read` gets its answer.
+    h.hooks("gate-transient")
+    h.start("non-interactive-person")
+    _ = h.launch(SID)
+    eventually(lambda: (h.home / "rechecked").exists() or "changed after omp exited" in h.log())
+    end_transient(h)
+    (h.home / "released").touch()
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert "--restore" not in h.record(), h.log()
+    assert not (h.home / "rechecked").exists()
+    typed(h, "yes")
+    eventually(lambda: (h.home / "answer").exists())
+
+
+def test_refuses_at_once_a_launcher_whose_executable_cannot_be_read(h: Harness) -> None:
+    # EACCES reading a recorded launcher's /proc/PID/exe: the check failed (exit 4), not "another
+    # program" (option 2b took it for that, and looked again).
+    h.hooks("released", "inject-exe-eacces")
+    h.start("slow-shim")
+    _ = h.launch(SID)
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert h.record().splitlines() == ["hup"], h.log()
+    assert not (h.home / "inject-exe-eacces").exists()
+    assert not (h.home / "rechecked").exists()
+    assert "vacancy check failed: PermissionError" in h.log(), h.log()
+    with (h.home / "unwind").open("w") as unwind:
+        _ = unwind.write("done\n")
+
+
+@pytest.mark.parametrize("mode", ["slow-shim", "jobctl-slow-shim"])
+def test_waits_out_a_launcher_reaped_between_the_listing_and_its_read(h: Harness, mode: str) -> None:
+    # The Anthropic review of v4.1 (2 of ~50 runs of the test below failed so): the shell reaps omp's
+    # launcher after the check lists it and before its stat is read. That is the launcher ending,
+    # waited out, not an unclassified child, which a pane shell that has not exec'd its interactive
+    # bash yet (`bash -ic '...; exec bash'`, the harness's `bash -c`) would refuse at once.
+    h.hooks("released", "inject-launcher-vanish")
+    h.start(mode)
+    _ = h.launch(SID)
+    eventually(lambda: not (h.home / "inject-launcher-vanish").exists() and (h.home / "observed").exists()
+               or "--restore" in h.record() or "changed after omp exited" in h.log())
+    assert h.record().splitlines() == ["hup"], h.log()
+    with (h.home / "unwind").open("w") as unwind:
+        _ = unwind.write("done\n")
+    eventually(lambda: f"--restore {h.transcript()}" in h.record() or "changed after omp exited" in h.log())
+    assert f"--restore {h.transcript()}" in h.record(), h.log()
+
+
+def launcher_holds_the_terminal(h: Harness) -> int:
+    """The pane's only child, omp's launcher, a job holding the terminal in a group of its own."""
+    pane = int(h.tmux("display-message", "-p", "-t", SID, "#{pane_pid}"))
+    launchers = Path(f"/proc/{pane}/task/{pane}/children").read_text().split()
+    assert len(launchers) == 1, launchers
+    fields = Path(f"/proc/{pane}/stat").read_text().rsplit(") ", 1)[1].split()
+    assert fields[5] == launchers[0] != fields[2], fields
+    return int(launchers[0])
+
+
+def test_waits_out_a_launcher_whose_executable_is_gone_as_it_ends(h: Harness) -> None:
+    # The kernel drops a process's executable before it becomes a zombie, so /proc/PID/exe gives
+    # ENOENT while the launcher's stat still shows it running: the launcher ending, waited out, with
+    # the terminal still in its group (agent-new's job-control pane).
+    h.hooks("released", "inject-exe-enoent")
+    h.start("jobctl-slow-shim")
+    _ = launcher_holds_the_terminal(h)
+    _ = h.launch(SID)
+    eventually(lambda: (h.home / "exe-enoent-done").exists() and (h.home / "observed").exists() or "--restore" in h.record()
+               or "changed after omp exited" in h.log())
+    assert h.record().splitlines() == ["hup"], h.log()
+    with (h.home / "unwind").open("w") as unwind:
+        _ = unwind.write("done\n")
+    eventually(lambda: f"--restore {h.transcript()}" in h.record() or "changed after omp exited" in h.log())
+    assert f"--restore {h.transcript()}" in h.record(), h.log()
+
+
+def test_relaunches_a_job_control_pane_whose_launcher_was_reaped_before_the_check(h: Harness) -> None:
+    # agent-new's pane: the launcher held the terminal in its own group, and was reaped before the
+    # check first looked, while bash had not taken the terminal back (PRELOAD holds its tcsetpgrp).
+    # The terminal's group is the launcher's pid, a recorded one: omp's chain's own, not a job's.
+    preload = h.preload()
+    h.hooks("released", "gate-launcher-gone")
+    h.start("jobctl-reaped", preload=preload)
+    _ = launcher_holds_the_terminal(h)
+    (h.home / "tcsetpgrp-armed").touch()
+    try:
+        _ = h.launch(SID)
+        eventually(lambda: f"--restore {h.transcript()}" in h.record() or "changed after omp exited" in h.log())
+        assert f"--restore {h.transcript()}" in h.record(), h.log()
+    finally:
+        (h.home / "tcsetpgrp-go").touch()
+
+
+def test_the_second_read_refuses_a_typed_command_first_seen_in_the_shells_group(h: Harness) -> None:
+    # A typed command is in the shell's group from its fork until bash moves it to its own. PRELOAD
+    # holds bash's setpgid until the check has made its first read and sleeps for the second; the
+    # second read then sees the command's own group: refused at once (option 2b's second read; with
+    # it removed, the first read alone takes the command for a startup child and looks again).
+    preload = h.preload()
+    h.hooks("gate-child", "released")
+    h.start("interactive-preload", preload=preload)
+    pane = h.tmux("display-message", "-p", "-t", SID, "#{pane_pid}").strip()
+    _ = h.launch(SID)
+    eventually(lambda: Path(f"/proc/{pane}/cmdline").read_bytes() == b"bash\0--norc\0--noprofile\0-i\0")
+    (h.home / "setpgid-armed").touch()
+    try:
+        typed(h, TRANSIENT + " >/dev/null")
+        eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+        assert "--restore" not in h.record(), h.log()
+        assert not (h.home / "rechecked").exists()
+    finally:
+        (h.home / "setpgid-go").touch()
+    eventually(lambda: (h.home / "transient").exists())
+    end_transient(h)
+
+
+TYPED_JOB = shlex.join(["bash", "-c", 'printf "%s" "$$" >"$HOME/typed-pid"; exec cat "$HOME/typed-fifo"'])
+
+
+def test_refuses_a_job_seen_holding_the_terminal_that_is_gone_before_the_children_are_read(h: Harness) -> None:
+    # The OpenAI review of plan v4: a look again reads the shell's stat while a typed job holds the
+    # terminal; the job ends and is reaped before the shell's children are read, which are then
+    # none. The look saw the job: refused at once, never vacated.
+    h.hooks("gate-transient", "release-before-list")
+    os.mkfifo(h.home / "typed-fifo")
+    h.start("transient")
+    pane = h.tmux("display-message", "-p", "-t", SID, "#{pane_pid}").strip()
+    _ = h.launch(SID)
+    eventually(lambda: (h.home / "rechecked").exists() or "changed after omp exited" in h.log())
+    end_transient(h)
+    typed(h, TYPED_JOB)
+    eventually(lambda: (h.home / "typed-pid").exists() and (h.home / "typed-pid").read_text() != ""
+               and Path(f"/proc/{pane}/stat").read_text().rsplit(") ", 1)[1].split()[5] == (h.home / "typed-pid").read_text())
+    (h.home / "released").touch()
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert "--restore" not in h.record(), h.log()
+
+
+def test_refuses_a_job_that_takes_the_terminal_after_an_empty_read(h: Harness) -> None:
+    # The plan review of v4: a look again finds no child; a typed job then takes the terminal before
+    # the shell's stat is read again. Refused at once, never vacated.
+    h.hooks("gate-transient", "type-after-empty")
+    os.mkfifo(h.home / "typed-fifo")
+    tmux = [h.tmux_bin, "-L", h.socket, "-f", "/dev/null", "send-keys", "-t", SID]
+    _ = (h.home / "type-argv").write_text(json.dumps([[*tmux, "-l", TYPED_JOB], [*tmux, "Enter"]]))
+    h.start("transient")
+    _ = h.launch(SID)
+    eventually(lambda: (h.home / "rechecked").exists() or "changed after omp exited" in h.log())
+    end_transient(h)
+    (h.home / "released").touch()
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert "--restore" not in h.record(), h.log()
+    assert (h.home / "typed-pid").exists()
+    with (h.home / "typed-fifo").open("w") as fifo:
+        _ = fifo.write("done\n")
+
+
+def test_refuses_at_once_a_login_pane_command_that_goes_on_to_read(h: Harness) -> None:
+    # The OpenAI review of option 2b: `bash -lc '<omp>; <child>; read; exec bash -l'`. Its child is
+    # seen in the shell's group and gone at the second read; the look refuses and, the shell having a
+    # command string, refuses at once. The `read` gets its answer.
+    h.hooks("gate-transient", "release-at-reread", "released")
+    h.start("lc-person")
+    _ = h.launch(SID)
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert "--restore" not in h.record(), h.log()
+    assert not (h.home / "rechecked").exists()
+    typed(h, "yes")
+    eventually(lambda: (h.home / "answer").exists())
+    assert (h.home / "answer").read_text() == "yes\n"
+
+
+@pytest.mark.parametrize("mode", ["stdin-script", "stdin-script-s"])
+def test_refuses_at_once_a_pane_shell_that_reads_a_script_on_its_input(h: Harness, mode: str) -> None:
+    # A bash that reads commands from a file on its standard input is not interactive, whatever its
+    # arguments: no look again (`bash` alone passes the argument check, so its input decides).
+    h.hooks("gate-transient", "released")
+    h.start(mode)
+    _ = h.launch(SID)
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert "--restore" not in h.record(), h.log()
+    assert not (h.home / "rechecked").exists()
+    end_transient(h)
+    typed(h, "yes")
+    eventually(lambda: (h.home / "answer").exists())
+
+
+def test_never_respawns_a_pane_whose_shell_is_gone_while_tmux_reports_its_pid(h: Harness) -> None:
+    # remain-on-exit keeps the dead pane with its last pid, so tmux's identity checks pass: only the
+    # check's "changed" (exit 3) refuses, and it must never be taken for vacated.
+    h.start("dies")
+    _ = h.tmux("set-option", "-p", "-t", SID, "remain-on-exit", "on")
+    pane = h.tmux("display-message", "-p", "-t", SID, "#{pane_pid}").strip()
+    _ = h.launch(SID)
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert h.record().splitlines() == ["hup"], h.log()
+    assert h.tmux("display-message", "-p", "-t", SID, "#{pane_dead} #{pane_pid}").split() == ["1", pane]
+
+
+def test_refuses_at_once_a_check_that_failed(h: Harness) -> None:
+    # A one-time error reading the pane's /proc entry: a check that failed is refused at once, never
+    # looked at again until a look that succeeds respawns.
+    h.hooks("released", "inject-stat-error")
+    h.start("idle")
+    _ = h.launch(SID)
+    eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
+    assert h.record().splitlines() == ["hup"], h.log()
+    assert not (h.home / "inject-stat-error").exists()
+    assert not (h.home / "rechecked").exists()
+
+
+CHECK_STUB = r"""import os, subprocess, sys
+stub = os.environ["STUB"]
+with open(f"{stub}/looks", "a") as looks:
+    looks.write(" ".join(sys.argv[1:]) + "\n")
+statuses = open(f"{stub}/statuses").read().split()
+status = statuses[min(len(open(f"{stub}/looks").read().splitlines()), len(statuses)) - 1]
+status, _, delay = status.partition("@")
+if delay:
+    import time
+    time.sleep(float(delay))
+if status == "real":
+    sys.exit(subprocess.call([sys.executable, os.environ["REAL"], *sys.argv[1:]]))
+sys.exit(int(status))
+"""
+
+
+def relaunch_vacated(tmp_path: Path, identities: list[str], statuses: list[str], chain: str = "CHAIN",
+                     **env: str) -> tuple[str, int, int, float]:
+    """scripts/agentbox's move_relaunch_vacated alone, for pane %5 with pid 100: tmux answers
+    IDENTITIES, one per query, and the check STATUSES, one per look ("real": the real check). The
+    answer, the looks, the tmux queries and the seconds it took."""
+    source = (DOTFILES / "scripts/agentbox").read_text()
+    body = re.search(r"(?ms)^move_relaunch_vacated\(\) \{\n.*?^\}\n", source)
+    times = re.search(r"(?ms)^move_recheck_times\(\) \{\n.*?^\}\n", source)
+    assert body is not None
+    stub = tmp_path / "stub"
+    (stub / "scripts").mkdir(parents=True)
+    _ = (stub / "identities").write_text("".join(f"{line}\n" for line in identities))
+    _ = (stub / "statuses").write_text(" ".join(statuses))
+    _ = (stub / "scripts/agentbox-relaunch.py").write_text(CHECK_STUB)
+    tmux = stub / "tmux"
+    _ = tmux.write_text('#!/bin/bash\necho "$*" >>"$STUB/queries"\nline=$(head -n 1 "$STUB/identities")\n'
+                        + 'sed -i 1d "$STUB/identities"\nprintf "%s\\n" "$line"\n')
+    tmux.chmod(0o700)
+    script = ('set -euo pipefail\nMOVE_TMUX_BIN="$STUB/tmux"\nMOVE_TMUX=()\nDOTFILES_DIR="$STUB"\n'
+              + (times[0] if times else "") + body[0]
+              + 'if move_relaunch_vacated %5 100 "$1"; then echo accepted; else echo refused; fi\n')
+    began = time.monotonic()
+    result = subprocess.run(["bash", "-c", script, "vacated", chain], capture_output=True, text=True, timeout=60, check=False,
+                            env={"PATH": "/usr/bin:/bin", "STUB": str(stub), "REAL": str(DOTFILES / "scripts/agentbox-relaunch.py"), **env})
+    seconds = time.monotonic() - began
+    assert result.returncode == 0, result.stderr
+    def count(name: str) -> int:
+        path = stub / name
+        return len(path.read_text().splitlines()) if path.exists() else 0
+
+    return result.stdout.strip(), count("looks"), count("queries"), seconds
+
+
+def test_move_relaunch_vacated_asks_tmux_before_every_look(tmp_path: Path) -> None:
+    # The pane's pid changes between a refusal and the next look: no look, refused, though a later
+    # look would accept and tmux would report the old pid again by the final check.
+    assert relaunch_vacated(tmp_path, ["%5:100", "%5:999", "%5:100"], ["1", "0"])[:3] == ("refused", 1, 2)
+
+
+@pytest.mark.parametrize("status", ["3", "4", "5", "2", "7"])
+def test_move_relaunch_vacated_refuses_every_answer_but_a_refusal_at_once(tmp_path: Path, status: str) -> None:
+    # Only exit 1 is looked at again: a changed pane (3), a check that failed (4, or any status it
+    # does not name), a child in a process group of its own (5) refuse with no further look.
+    assert relaunch_vacated(tmp_path, ["%5:100"] * 3, [status, "0"])[:3] == ("refused", 1, 1)
+
+
+def test_move_relaunch_vacated_checks_a_malformed_chain_once(tmp_path: Path) -> None:
+    assert relaunch_vacated(tmp_path, ["%5:100"] * 20, ["real"], chain="garbage")[:2] == ("refused", 1)
+
+
+@pytest.mark.parametrize(("window", "pause", "times"), [
+    ("1000", "10", "1000 10"), ("10000", "1000", "10000 1000"), ("", "", "2500 200"), ("abc", "-1", "2500 200"),
+    ("99999999", "08", "2500 200"), ("10001", "1001", "2500 200"), ("0x10", "1e2", "2500 200"), ("0100", "0050", "100 50"),
+])
+def test_move_recheck_times_takes_digits_within_their_caps(window: str, pause: str, times: str) -> None:
+    # The window and the pause of the looks again come from the environment of whoever runs
+    # `agentbox relaunch`: digits only, within their caps, else the defaults.
+    found = re.search(r"(?ms)^move_recheck_times\(\) \{\n.*?^\}\n", (DOTFILES / "scripts/agentbox").read_text())
+    assert found is not None
+    result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + found[0] + "move_recheck_times\n"], capture_output=True, text=True,
+                            timeout=30, check=False, env={"PATH": "/usr/bin:/bin", "AGENTBOX_RECHECK_MS": window, "AGENTBOX_RECHECK_PAUSE_MS": pause})
+    assert (result.returncode, result.stdout.strip()) == (0, times), result.stderr
+
+
+def test_move_relaunch_vacated_takes_no_look_that_ends_after_its_deadline(tmp_path: Path) -> None:
+    # A look again that started within the 3 s but answers 5 s later is not taken.
+    assert relaunch_vacated(tmp_path, ["%5:100"] * 5, ["1", "0@5"],
+                            AGENTBOX_RECHECK_MS="3000", AGENTBOX_RECHECK_PAUSE_MS="10")[:2] == ("refused", 2)
+
+
+def test_move_relaunch_vacated_starts_no_look_after_its_deadline(tmp_path: Path) -> None:
+    # The pause before a look again overruns the 3 s (a sleep that takes 5 s): no look starts.
+    slow = tmp_path / "bin"
+    slow.mkdir()
+    _ = (slow / "sleep").write_text("#!/bin/bash\nexec /usr/bin/sleep 5\n")
+    (slow / "sleep").chmod(0o700)
+    assert relaunch_vacated(tmp_path, ["%5:100"] * 5, ["1", "0"], PATH=f"{slow}:/usr/bin:/bin",
+                            AGENTBOX_RECHECK_MS="3000", AGENTBOX_RECHECK_PAUSE_MS="10")[:2] == ("refused", 1)
+
+
+ZOMBIE_LAUNCHER = r"""import os, sys, time
+child = os.fork()
+if child == 0:
+    os.execv("/usr/bin/sleep", ["sleep", "1"])
+while not os.readlink(f"/proc/{child}/exe").endswith("/sleep"):  # its recorded executable is sleep's
+    time.sleep(0.01)
+print(child, flush=True)
+os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)  # ended, not reaped: a zombie
+print("ended", flush=True)
+time.sleep(2)
+os.waitpid(child, 0)
+time.sleep(30)
+"""
+
+
+def test_check_vacated_waits_out_a_launcher_that_has_ended_but_is_not_reaped() -> None:
+    # A recorded launcher that has exited and that its shell has not reaped yet (state Z: no
+    # executable to read) is the launcher ending, waited out as before, not a child the check
+    # did not start (the flake test failed 1 of 32 runs that way).
+    gone = subprocess.Popen(["true"])
+    _ = gone.wait()
+    with subprocess.Popen(["/usr/bin/python3", "-c", ZOMBIE_LAUNCHER], stdout=subprocess.PIPE, text=True) as pane:
+        try:
+            assert pane.stdout is not None
+            child = int(cast(str, pane.stdout.readline()))
+
+            def node(pid: int) -> str:
+                exe = Path(f"/proc/{pid}/exe").stat()
+                return f"{pid}:{Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19]}:{exe.st_dev}:{exe.st_ino}"
+
+            launcher, shell = node(child), node(pane.pid)
+            assert cast(str, pane.stdout.readline()).strip() == "ended"
+            identity = shell.split(":", 2)[2]
+            began = time.monotonic()
+            checked = subprocess.run(["/usr/bin/python3", str(DOTFILES / "scripts/agentbox-relaunch.py"), "--check-vacated",
+                                      f"{identity},{gone.pid}:1:0:0,{launcher},{shell}", "30"],
+                                     capture_output=True, text=True, timeout=60, check=False)
+            assert checked.returncode == 0, checked.stderr
+            # Accepted only once the zombie was reaped: a zombie is still a child of the shell.
+            assert time.monotonic() - began > 1.5
+        finally:
+            pane.kill()
+
+
+REUSED_GROUP = r"""
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("relaunch", sys.argv[1])
+r = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = r
+spec.loader.exec_module(r)
+case = sys.argv[2]
+# A pane shell 100 (group 100) whose recorded launcher 200 (start 5) is a job in group 200 holding
+# the terminal. First poll: the launcher runs. Then it is reaped, and the shell's children read
+# empty while the terminal still names group 200: a typed job given pid 200 again (start 9, case
+# leader); a group 200 whose leader is gone and whose other member runs (members); or nothing (empty).
+polls = []
+def stat_fields(pid):
+    late = len(polls) > 1
+    if pid == 100:
+        return ["S", "1", "100", "100", "34816", "200"] + ["0"] * 13 + ["1"]
+    if pid == 200 and not (late and case != "leader"):
+        return ["S", "999" if late else "100", "200", "100", "34816", "200"] + ["0"] * 13 + ["9" if late else "5"]
+    return None
+def killpg(pgid, signal):
+    if pgid != 200 or case == "empty":
+        raise ProcessLookupError(3, "no such process group")
+r.os.killpg = killpg
+def child_pids(pid):
+    polls.append(pid)
+    return set() if len(polls) > 1 else {200}
+r.stat_fields, r.child_pids = stat_fields, child_pids
+r.executable_identity = lambda pid: (1, 1)
+r.time.sleep = lambda seconds: None
+print(r.wait_vacated(100, 1, (1, 1), (300, 3, None), [(200, 5, (1, 1)), (100, 1, None)], 30))
+"""
+
+
+@pytest.mark.parametrize(("case", "answer"), [("leader", "final"), ("members", "final"), ("empty", "vacated")])
+def test_a_launcher_group_whose_pid_was_reused_is_a_job(case: str, answer: str) -> None:
+    # The plan review of v4.1: the check remembers a launcher's group; the launcher is reaped, and the
+    # terminal's group number is given to a typed job: its leader runs with another start time
+    # (leader), or its leader is gone while another member runs (members). Either is refused at
+    # once, never vacated. The launcher's own group, gone and empty, is not a job's (empty).
+    result = subprocess.run(["/usr/bin/python3", "-B", "-c", REUSED_GROUP, str(DOTFILES / "scripts/agentbox-relaunch.py"), case],
+                            capture_output=True, text=True, timeout=60, check=False)
+    assert (result.returncode, result.stdout.strip()) == (0, answer), result.stderr
+
+
+def test_check_vacated_reports_an_exited_pane_shell_as_changed() -> None:
+    # A pane's shell that exited and is not yet reaped (state Z): exit 3, never a refusal to look at again.
+    gone = subprocess.Popen(["true"])
+    _ = gone.wait()
+    with subprocess.Popen(["bash", "-c", 'sleep 0 & printf "%s\\n" "$!"; exec sleep 30'], stdout=subprocess.PIPE, text=True) as parent:
+        try:
+            assert parent.stdout is not None
+            child = int(cast(str, parent.stdout.readline()))
+            stat = Path(f"/proc/{child}/stat")
+            eventually(lambda: stat.read_text().rsplit(") ", 1)[1].split()[0] == "Z")
+            start = stat.read_text().rsplit(")", 1)[1].split()[19]
+            exe = Path("/usr/bin/bash").stat()
+            shell = f"{exe.st_dev}:{exe.st_ino}"
+            for wait in ("0", "30"):
+                checked = subprocess.run(["/usr/bin/python3", str(DOTFILES / "scripts/agentbox-relaunch.py"),
+                                          "--check-vacated", f"{shell},{gone.pid}:1:0:0,{child}:{start}:{shell}", wait],
+                                         capture_output=True, text=True, timeout=60, check=False)
+                assert checked.returncode == 3, (wait, checked.stderr)
+        finally:
+            parent.kill()
 
 
 def test_refuses_a_pane_whose_shim_runs_another_program(h: Harness) -> None:
@@ -464,22 +1306,13 @@ def test_refuses_a_pane_whose_shim_runs_another_program(h: Harness) -> None:
 
 def test_refuses_a_pane_given_a_new_process_while_its_shim_unwinds(h: Harness) -> None:
     # The old shell outlives respawn-pane -k and ends up childless: the wait ends well, but the
-    # pane now runs another process, which a respawn would kill.
+    # pane now runs another process, which a respawn would kill. The pane is given it once the check
+    # is waiting out the launcher ($HOME/observed: a scan of /proc for the check's process took
+    # longer than the launcher's 3 s under load).
+    h.hooks("released")
     h.start("held-pane")
-    pane = h.tmux("display-message", "-p", "-t", SID, "#{pane_pid}").strip()
     _ = h.launch(SID)
-
-    def checking() -> bool:
-        for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
-            try:
-                args = cmdline.read_bytes().split(b"\0")
-            except OSError:
-                continue
-            if b"--check-vacated" in args and any(f",{pane}:".encode() in arg for arg in args):
-                return True
-        return False
-
-    eventually(checking)
+    eventually(lambda: (h.home / "observed").exists())
     _ = h.tmux("respawn-pane", "-k", "-t", SID, "exec sleep 12")
     eventually(lambda: "changed after omp exited" in h.log() or "--restore" in h.record())
     assert h.record().splitlines() == ["hup"]
@@ -499,7 +1332,7 @@ def test_check_vacated_reads_a_chain_from_a_worker_started_before_executables_we
             shell = f"{exe.st_dev}:{exe.st_ino}"
             for chain, vacated in ((f"{gone.pid}:1,{pane.pid}:{start}", 0),
                                    (f"{gone.pid}:1:0:0,{pane.pid}:{start}:{shell}", 0),
-                                   (f"{gone.pid}:1:0,{pane.pid}:{start}", 1)):
+                                   (f"{gone.pid}:1:0,{pane.pid}:{start}", 4)):
                 checked = subprocess.run(["/usr/bin/python3", str(DOTFILES / "scripts/agentbox-relaunch.py"),
                                           "--check-vacated", f"{shell},{chain}"],
                                          capture_output=True, text=True, timeout=60, check=False)
