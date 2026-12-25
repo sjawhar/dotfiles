@@ -1,0 +1,841 @@
+#!/usr/bin/python3
+"""user-recover: bring one user's systemd user manager, agentbox relays, workspace tmux server and
+omp sessions back after an outage, with no person in the loop. Root runs it as
+user-recover@<uid>.service (devbox/user-recover@.service), a system unit, so nothing that user does
+can stop it: on 2026-12-24 at 23:55:55Z, and again at 2026-12-25 01:11:52Z, a test ran
+`kill -KILL -<pgid>` without `--`, which procps reads as kill(-1), and killed every process of
+uid 1000 on sami-devbox, systemd --user among them. Nothing started user@1000 again until Sami logged
+in 50 minutes later, and he resumed the sessions by hand.
+
+This is a recovery actor, not a watch: it acts, and it posts one line in #fleet-alerts (through the
+user's scripts/fleet-alert, program user-recover) for each outage it acted on.
+
+What it keeps, every TICK seconds (USER_RECOVER_TICK, 10):
+
+- /run/user/<uid>. Its unit Wants= user-runtime-dir@<uid>.service, whose StopWhenUnneeded=yes
+  unmounted that tmpfs 28 s after the 23:55:55Z kill. Every agent box binds directories of it, so
+  ten boxes were left on a deleted tmpfs. Held, the tmpfs and every box's view of it survive.
+- The user manager. When user@<uid>.service is failed or inactive and the user lingers
+  (/var/lib/systemd/linger/<user>), it starts it again (`systemctl start`).
+- The agentbox relays. Every RECORD seconds (60), while all is well, it records each active
+  agentbox-* user service (exact argv, environment, Restart) through the user manager's bus. After
+  the manager restarts, it starts each recorded one that is not active again with systemd-run, as
+  scripts/agentbox's start_unit made it. The manager wipes its transient units when it starts,
+  so the record is the only copy. A tmux guard relay of a box gets an empty AGENTBOX_GUARD_PANE
+  when the workspace server is new: tmux numbers panes again from %0, so the old pane id would
+  name someone else's pane.
+- The workspace tmux server ($HOME/.tmux/sockets/tmux-<uid>/default). When it has gone, the unit
+  starts it again as the user, as Sami does (`tmux new-session -d -s agents -x 240 -y 60`, from a
+  login shell), in a scope of its own in user-<uid>.slice. .tmux.conf then restores the last
+  tmux-resurrect save, which holds an `omp --resume <id>` line for each omp pane. The unit waits
+  LEASE_WAIT seconds (45) after the outage first: a killed omp's SQL lease counts as live for 30 s
+  (scripts/omp-session-live), and agent-session refuses a resume while it does.
+  Before that start, the unit drops from the save each omp pane whose session was not live at the
+  last census before the outage, so a session that ended before the save went stale is not
+  resumed again.
+- The omp sessions. Every RECORD seconds it takes the census of live sessions
+  (scripts/omp-session-live --list), and for each host omp the id, working directory, OMP_CONTEXT
+  and OMP_PROFILE. After an outage, once the restore has had REVIVE_DELAY seconds (180), each
+  session that was live at the census and is not live now is resumed: in its pane of the save when
+  that pane is at its prompt; in a new window of the `agents` session when the save has no pane for
+  it; and not at all when its pane runs something, which is taken to be that session. omp-session-live is asked
+  first, and a session it calls live is left alone. A host omp counts only when it runs in a pane of
+  the workspace server (its TMUX names that socket), so an omp a script runs is never resumed.
+  When the server lives but at least VANISH_MIN (5) host sessions, and at least half of them, stop
+  being live between two censuses (a broad `pkill omp`), that is an outage too, and those sessions
+  are resumed the same way after LEASE_WAIT.
+  A relay of a box (agentbox-tmux-<box>) is started again only while that box's container runs.
+  A box binds /run/user/<uid>/secretsd.sock as a file, and the new manager makes a new socket, so a
+  box started before a manager outage loses secretsd; the notice names each such box, and making the
+  box again is a person's or its session's call.
+  A relay that stayed active keeps its environment, so after a workspace server that died alone, a
+  box's tmux guard still names an old pane id until that box is started again.
+
+Box sessions are not resumed here: their omp runs as a box user, which a kill(-1) of the host user
+does not reach.
+
+  user-recover --uid UID                run until stopped (the unit)
+  user-recover --uid UID --once         one tick
+  user-recover --uid UID --status       print the state of each part and the decision a tick would
+                                        take, and change nothing
+
+Settings, for the tests: USER_RECOVER_STATE (the state directory, /var/lib/user-recover),
+USER_RECOVER_TICK, USER_RECOVER_RECORD, USER_RECOVER_LEASE_WAIT, USER_RECOVER_REVIVE_DELAY.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import pwd
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+# One agentbox relay unit as recorded: name, argv, environment, restart, restart_sec.
+Relay = dict[str, Any]
+
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+UUID_RE = re.compile(UUID)
+# The resume part of a save's command field: `omp --resume <id>` as scripts/tmux-resurrect-omp
+# writes it, or the omp of a path (`/…/bin/omp --resume <id>`) as tmux-resurrect saves an unrewritten one.
+RESUME_RE = re.compile(r"(?:^|[\s/])omp\s+(?:.*\s)?--resume[=\s]+(?P<target>\S+)")
+RELAY_PREFIX = "agentbox-"
+GUARD_PANE = "AGENTBOX_GUARD_PANE="
+WORKSPACE_SESSION = "agents"
+SERVER_COMMAND = "exec tmux new-session -d -s agents -x 240 -y 60"
+MANAGER_RETRY = 30.0
+SERVER_RETRY = 90.0
+SERVER_TRIES = 3
+
+
+def setting(name: str, default: float) -> float:
+    value = os.environ.get(name)
+    return float(value) if value else default
+
+
+TICK = setting("USER_RECOVER_TICK", 10)
+RECORD = setting("USER_RECOVER_RECORD", 60)
+LEASE_WAIT = setting("USER_RECOVER_LEASE_WAIT", 45)
+REVIVE_DELAY = setting("USER_RECOVER_REVIVE_DELAY", 180)
+VANISH_MIN = 5
+
+
+def wall() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def say(message: str) -> None:
+    print(f"user-recover: {message}", flush=True)
+
+
+@dataclasses.dataclass
+class Manager:
+    state: str  # ActiveState of user@<uid>.service
+    invocation: str  # its InvocationID: a new one is a new manager
+
+
+@dataclasses.dataclass
+class Session:
+    """A host omp the census found: enough to resume it where the save has no pane for it."""
+
+    sid: str
+    cwd: str
+    context: str = ""
+    profile: str = ""
+
+    def command(self) -> str:
+        words = []
+        if self.context:
+            words.append(f"OMP_CONTEXT={shlex.quote(self.context)}")
+        words += ["omp", "--resume", self.sid]
+        if self.profile:
+            words += ["--profile", shlex.quote(self.profile)]
+        return " ".join(words)
+
+
+@dataclasses.dataclass
+class Pane:
+    address: str  # session:window.pane
+    idle: bool  # its shell is the terminal's foreground process group: it sits at a prompt
+
+
+@dataclasses.dataclass
+class SavedPane:
+    address: str
+    sid: str
+    command: str  # the command field without its leading ':'
+
+
+def saved_panes(text: str) -> list[SavedPane]:
+    """Each omp pane of a tmux-resurrect save (tab-separated `pane` lines; field 2 the session, 3 the
+    window index, 6 the pane index, 11 `:` and the command), with the session its command resumes."""
+    panes = []
+    for line in text.splitlines():
+        fields = line.split("\t")
+        if len(fields) < 11 or fields[0] != "pane":
+            continue
+        command = fields[10][1:] if fields[10].startswith(":") else fields[10]
+        match = RESUME_RE.search(command)
+        if not match:
+            continue
+        found = UUID_RE.search(match["target"])
+        if not found:
+            continue
+        panes.append(SavedPane(f"{fields[1]}:{fields[2]}.{fields[5]}", found[0], command))
+    return panes
+
+
+def filter_save(text: str, live: set[str]) -> tuple[str, list[str]]:
+    """TEXT with the command of each omp pane whose session is not in LIVE emptied, so the restore
+    leaves that pane at a shell; and the sessions dropped."""
+    out, dropped = [], []
+    for line in text.splitlines(keepends=True):
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) >= 11 and fields[0] == "pane":
+            command = fields[10][1:] if fields[10].startswith(":") else fields[10]
+            match = RESUME_RE.search(command)
+            found = UUID_RE.search(match["target"]) if match else None
+            if found and found[0] not in live:
+                dropped.append(found[0])
+                fields[10] = ":"
+                line = "\t".join(fields) + ("\n" if line.endswith("\n") else "")
+        out.append(line)
+    return "".join(out), dropped
+
+
+def session_of_argv(argv: list[str]) -> str:
+    """The session an omp command line names: the value of --resume, -r, --session-id or --session,
+    or a transcript path `…_<id>.jsonl`; empty when it names none."""
+    for i, word in enumerate(argv):
+        flag, eq, value = word.partition("=")
+        if flag in ("--resume", "-r", "--session-id", "--session", "--restore"):
+            if not eq:
+                value = argv[i + 1] if i + 1 < len(argv) else ""
+            found = UUID_RE.search(value)
+            if found:
+                return found[0]
+    for word in argv:
+        found = re.search(rf"_({UUID})\.jsonl$", word)
+        if found:
+            return found[1]
+    return ""
+
+
+class Host:
+    """Every read and action on the machine. The tests replace it."""
+
+    def __init__(self, uid: int, state_dir: Path):
+        self.uid = uid
+        user = pwd.getpwuid(uid)
+        self.user = user.pw_name
+        self.gid = user.pw_gid
+        self.home = user.pw_dir
+        self.state_dir = state_dir
+        self.socket = Path(self.home, ".tmux", "sockets", f"tmux-{uid}", "default")
+        self.resurrect = Path(self.home, ".local", "share", "tmux", "resurrect")
+        # relays(): each recorded relay's properties, by unit name, with the InvocationID they were read under.
+        self.relay_cache: dict[str, tuple[str, Relay]] = {}
+
+    # --- running things -------------------------------------------------------------------
+    def run(self, argv: list[str], timeout: float = 60, stdin: str | None = None) -> tuple[int, str]:
+        try:
+            done = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 124, f"{type(e).__name__}: {e}"
+        return done.returncode, (done.stdout + done.stderr).strip()
+
+    def user_env(self) -> list[str]:
+        return ["env", "-i", f"HOME={self.home}", f"USER={self.user}", f"LOGNAME={self.user}",
+                "SHELL=/bin/bash", f"XDG_RUNTIME_DIR=/run/user/{self.uid}",
+                f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{self.uid}/bus",
+                f"PATH={self.home}/.local/bin:{self.home}/.dotfiles/shims:{self.home}/.mise/shims:/usr/local/bin:/usr/bin:/bin",
+                "LANG=C.UTF-8", f"TMUX_TMPDIR={self.home}/.tmux/sockets"]
+
+    def as_user(self, argv: list[str], timeout: float = 60, stdin: str | None = None) -> tuple[int, str]:
+        """ARGV as the user, from a login shell (so PATH finds the user's tmux and omp), in a clean
+        environment of the user's."""
+        return self.run([*self.drop(), *self.user_env(), "/bin/bash", "-lc", 'exec "$@"', "user-recover", *argv],
+                        timeout, stdin)
+
+    def drop(self) -> list[str]:
+        """The prefix that runs a command as the user, with the user's groups (docker among them, which
+        omp-session-live reads boxes with). setpriv, not runuser: runuser opens a PAM session, which
+        writes two journal lines for every call of every census."""
+        return ["setpriv", f"--reuid={self.uid}", f"--regid={self.gid}", "--init-groups", "--"]
+
+    def user_systemctl(self, *args: str, timeout: float = 30) -> tuple[int, str]:
+        return self.run(["systemctl", "--user", f"--machine={self.user}@", *args], timeout)
+
+    def busctl(self, *args: str) -> object | None:
+        code, out = self.run(["busctl", f"--machine={self.user}@", "--user", "--json=short", *args], 20)
+        if code != 0:
+            return None
+        try:
+            return json.loads(out).get("data")
+        except (ValueError, AttributeError):
+            return None
+
+    # --- the user manager --------------------------------------------------------------------
+    def manager(self) -> Manager:
+        code, out = self.run(["systemctl", "show", f"user@{self.uid}.service", "-p", "ActiveState",
+                              "-p", "InvocationID"], 20)
+        values = dict(line.split("=", 1) for line in out.splitlines() if "=" in line) if code == 0 else {}
+        return Manager(values.get("ActiveState", "unknown"), values.get("InvocationID", ""))
+
+    def lingers(self) -> bool:
+        return Path("/var/lib/systemd/linger", self.user).exists()
+
+    def start_manager(self) -> str:
+        self.run(["systemctl", "reset-failed", f"user@{self.uid}.service"], 20)
+        code, out = self.run(["systemctl", "start", f"user@{self.uid}.service"], 120)
+        return "" if code == 0 else f"exit {code}: {out[-300:]}"
+
+    def manager_ready(self) -> bool:
+        code, out = self.user_systemctl("is-active", "default.target")
+        return code == 0 and out.strip() == "active"
+
+    # --- relays ------------------------------------------------------------------------------------
+    def relays(self) -> list[Relay] | None:
+        """Each active agentbox-* user service, with the properties systemd-run needs to make it
+        again; None when the manager cannot be read. A unit's properties are read from the bus once
+        per run of it (its InvocationID), so a census of unchanged relays costs two processes."""
+        code, out = self.user_systemctl("list-units", "--type=service", "--state=active", "--plain",
+                                        "--no-legend", f"{RELAY_PREFIX}*")
+        if code != 0:
+            return None
+        names = [w[0] for w in (line.split() for line in out.splitlines()) if w
+                 and w[0].startswith(RELAY_PREFIX) and w[0].endswith(".service")]
+        if not names:
+            return []
+        code, out = self.user_systemctl("show", "-p", "Id", "-p", "InvocationID", *names)
+        if code != 0:
+            return None
+        invocations: dict[str, str] = {}
+        for block in out.split("\n\n"):
+            values = {k: v for k, _, v in (line.partition("=") for line in block.splitlines())}
+            if values.get("Id"):
+                invocations[values["Id"]] = values.get("InvocationID", "")
+        records = []
+        for name in names:
+            invocation = invocations.get(name, "")
+            cached = self.relay_cache.get(name)
+            if cached is not None and invocation and cached[0] == invocation:
+                records.append(cached[1])
+                continue
+            record = self.read_relay(name)
+            if record is None:
+                continue
+            self.relay_cache[name] = (invocation, record)
+            records.append(record)
+        return records
+
+    def read_relay(self, name: str) -> Relay | None:
+        path = self.busctl("call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                           "org.freedesktop.systemd1.Manager", "GetUnit", "s", name)
+        if not isinstance(path, list) or not path:
+            return None
+        unit = str(path[0])
+        exec_start = self.busctl("get-property", "org.freedesktop.systemd1", unit,
+                                 "org.freedesktop.systemd1.Service", "ExecStart")
+        if not isinstance(exec_start, list) or len(exec_start) != 1:
+            return None
+        env = self.busctl("get-property", "org.freedesktop.systemd1", unit,
+                          "org.freedesktop.systemd1.Service", "Environment")
+        restart = self.busctl("get-property", "org.freedesktop.systemd1", unit,
+                              "org.freedesktop.systemd1.Service", "Restart")
+        restart_usec = self.busctl("get-property", "org.freedesktop.systemd1", unit,
+                                   "org.freedesktop.systemd1.Service", "RestartUSec")
+        return {"name": name, "argv": list(exec_start[0][1]),
+                "environment": list(env) if isinstance(env, list) else [],
+                "restart": restart if isinstance(restart, str) else "always",
+                "restart_sec": (restart_usec if isinstance(restart_usec, int) else 1_000_000) / 1e6}
+
+    def box_running(self, box: str) -> bool | None:
+        code, out = self.run(["docker", "ps", "--filter", f"name=^{box}$", "--format", "{{.Names}}"], 30)
+        return None if code != 0 else box in out.split()
+
+    def stale_boxes(self) -> list[str] | None:
+        """Each running agent box whose /run/user/<uid>/secretsd.sock is not the host's socket. A box binds
+        that socket as a FILE (scripts/agentbox mount_args), and a new user manager makes a new socket
+        there, so a box started before the outage keeps the dead one until it is made again; every
+        other path it binds from /run/user/<uid> is a directory and sees the new sockets."""
+        host_sock = f"/run/user/{self.uid}/secretsd.sock"
+        try:
+            st = os.stat(host_sock)
+        except OSError:
+            return None
+        code, out = self.run(["docker", "ps", "--filter", "name=^agentbox-", "--format", "{{.Names}}"], 30)
+        if code != 0:
+            return None
+        stale = []
+        for box in out.split():
+            code, pid = self.run(["docker", "inspect", "-f", "{{.State.Pid}}", box], 30)
+            if code != 0 or not pid.strip().isdigit():
+                continue
+            try:
+                inner = os.stat(f"/proc/{pid.strip()}/root{host_sock}")
+            except OSError:
+                stale.append(box)
+                continue
+            if (inner.st_dev, inner.st_ino) != (st.st_dev, st.st_ino):
+                stale.append(box)
+        return stale
+
+    def relay_active(self, name: str) -> bool:
+        code, out = self.user_systemctl("is-active", name)
+        return code == 0 and out.strip() == "active"
+
+    def start_relay(self, record: Relay) -> str:
+        self.user_systemctl("reset-failed", record["name"])
+        argv = ["systemd-run", "--user", f"--machine={self.user}@", "--unit", record["name"], "--quiet",
+                "--collect", f"--property=Restart={record['restart']}",
+                f"--property=RestartSec={record['restart_sec']:g}"]
+        argv += [f"--setenv={value}" for value in record["environment"]]
+        argv += ["--", *record["argv"]]
+        code, out = self.run(argv, 60)
+        return "" if code == 0 else f"exit {code}: {out[-300:]}"
+
+    # --- the workspace tmux server ---------------------------------------------------------------
+    def pause(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+    def server_alive(self) -> bool:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(5)
+                s.connect(str(self.socket))
+            return True
+        except OSError:
+            return False
+
+    def start_server(self) -> str:
+        """The workspace server, started as Sami starts it, in a scope of its own in the user's slice:
+        the scope lives as long as the server does, and stopping this unit does not touch it."""
+        argv = ["systemd-run", "--scope", "--quiet", f"--uid={self.uid}", f"--gid={self.gid}",
+                f"--slice=user-{self.uid}.slice", f"--unit=user-recover-tmux-{int(time.time())}",
+                *self.user_env(), "/bin/bash", "-lc", SERVER_COMMAND]
+        code, out = self.run(argv, 60)
+        return "" if code == 0 else f"exit {code}: {out[-300:]}"
+
+    def tmux(self, *args: str) -> tuple[int, str]:
+        return self.as_user(["tmux", "-S", str(self.socket), *args], 30)
+
+    def panes(self) -> list[Pane] | None:
+        """Each pane, and whether its shell sits at a prompt. pane_current_command cannot say: the omp
+        shim is a bash script that waits for omp, so a pane running a session reads `bash` there too.
+        A shell at its prompt is its terminal's foreground process group (/proc/<pid>/stat: tpgid,
+        field 8, equals pgrp, field 5); while it runs a command, that command's group is."""
+        code, out = self.tmux("list-panes", "-a", "-F", "#{session_name}:#{window_index}.#{pane_index}\t#{pane_pid}")
+        if code != 0:
+            return None
+        panes = []
+        for line in out.splitlines():
+            address, _, pid = line.partition("\t")
+            try:
+                with open(f"/proc/{pid.strip()}/stat", encoding="utf-8") as f:
+                    fields = f.read().rsplit(")", 1)[1].split()
+                idle = fields[2] == fields[5]
+            except (OSError, IndexError):
+                idle = False
+            panes.append(Pane(address, idle))
+        return panes
+
+    def type_into(self, address: str, command: str) -> str:
+        code, out = self.tmux("send-keys", "-t", address, "-l", command)
+        if code == 0:
+            code, out = self.tmux("send-keys", "-t", address, "Enter")
+        return "" if code == 0 else f"exit {code}: {out[-200:]}"
+
+    def new_window(self, session: Session) -> str:
+        cwd = session.cwd if os.path.isdir(session.cwd) else self.home
+        code, out = self.tmux("new-window", "-d", "-P", "-F", "#{session_name}:#{window_index}.#{pane_index}",
+                              "-t", f"{WORKSPACE_SESSION}:", "-n", session.sid[:8], "-c", cwd)
+        if code != 0:
+            return f"exit {code}: {out[-200:]}"
+        return self.type_into(out.strip().splitlines()[-1], session.command())
+
+    # --- the tmux-resurrect save -------------------------------------------------------------------
+    def read_save(self) -> str | None:
+        try:
+            return (self.resurrect / "last").read_text(encoding="utf-8")
+        except OSError:
+            return None
+
+    def write_save(self, text: str) -> str:
+        """TEXT as a new save, which `last` then names, owned by the user as tmux-resurrect's are."""
+        name = f"tmux_resurrect_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}.txt"
+        path, link = self.resurrect / name, self.resurrect / "last"
+        try:
+            path.write_text(text, encoding="utf-8")
+            os.chown(path, self.uid, self.gid)
+            tmp = self.resurrect / f".last.user-recover.{os.getpid()}"
+            if tmp.is_symlink() or tmp.exists():
+                tmp.unlink()
+            tmp.symlink_to(name)
+            os.lchown(tmp, self.uid, self.gid)
+            os.replace(tmp, link)
+        except OSError as e:
+            return f"{type(e).__name__}: {e}"
+        return ""
+
+    # --- omp sessions --------------------------------------------------------------------------------
+    def census(self) -> set[str] | None:
+        """Every session live on this machine or holding a live SQL lease (omp-session-live --list);
+        None when the census could not be read whole."""
+        code, out = self.as_user([f"{self.home}/.dotfiles/scripts/omp-session-live", "--list"], 120)
+        if code != 0:
+            return None
+        return {line.strip() for line in out.splitlines() if UUID_RE.fullmatch(line.strip())}
+
+    def session_live(self, sid: str) -> bool | None:
+        code, _ = self.as_user([f"{self.home}/.dotfiles/scripts/omp-session-live", sid], 120)
+        return True if code == 0 else False if code == 1 else None
+
+    def host_sessions(self) -> dict[str, Session]:
+        """Each top-level omp of the user on the host (one whose parent is not an omp) that runs in a
+        pane of the workspace server: its TMUX names that server's socket."""
+        found: dict[str, Session] = {}
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            try:
+                if entry.stat().st_uid != self.uid:
+                    continue
+                with open(f"/proc/{entry.name}/comm", encoding="utf-8") as f:
+                    if f.read().strip() != "omp":
+                        continue
+                with open(f"/proc/{entry.name}/stat", encoding="utf-8") as f:
+                    ppid = f.read().rsplit(")", 1)[1].split()[1]
+                with open(f"/proc/{ppid}/comm", encoding="utf-8") as f:
+                    if f.read().strip() == "omp":
+                        continue
+                with open(f"/proc/{entry.name}/cmdline", "rb") as f:
+                    argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+                sid = session_of_argv(argv)
+                if not sid:
+                    continue
+                env: dict[str, str] = {}
+                with open(f"/proc/{entry.name}/environ", "rb") as f:
+                    for item in f.read().split(b"\0"):
+                        key, eq, value = item.decode(errors="replace").partition("=")
+                        if eq:
+                            env[key] = value
+                if env.get("TMUX", "").split(",", 1)[0] != str(self.socket):
+                    continue
+                found[sid] = Session(sid, os.readlink(f"/proc/{entry.name}/cwd"),
+                                     env.get("OMP_CONTEXT", ""), env.get("OMP_PROFILE", ""))
+            except (OSError, IndexError):
+                continue
+        return found
+
+    # --- telling ---------------------------------------------------------------------------------------
+    def alert(self, key: str, message: str) -> str:
+        helper = f"{self.home}/.dotfiles/scripts/fleet-alert"
+        code, out = self.run([*self.drop(), "timeout", "120", *self.user_env(), helper,
+                              "--program", "user-recover", "--key", key, "--message-file", "-"],
+                             150, stdin=message[:600])
+        return "" if code == 0 else f"exit {code}: {out.splitlines()[-1] if out else ''}"
+
+
+@dataclasses.dataclass
+class Outage:
+    kind: str  # manager | server | sessions
+    at: float  # monotonic time it was found
+    wall: str
+    relays: list[Relay]
+    live: set[str]
+    sessions: dict[str, Session]
+    manager_tried: float = -1e18
+    relays_done: bool = False
+    server_tries: int = 0
+    server_started: float | None = None
+    new_server: bool = False
+    revived: bool = False
+    notes: list[str] = dataclasses.field(default_factory=list)
+
+
+class Recoverer:
+    def __init__(self, host: Host, clock: Callable[[], float] = time.monotonic):
+        self.host = host
+        self.clock = clock
+        self.invocation = ""
+        self.server_seen = False
+        self.relays: list[Relay] = []
+        self.live: set[str] = set()
+        self.sessions: dict[str, Session] = {}
+        self.recorded = -1e18
+        self.outage: Outage | None = None
+        self.load()
+
+    # --- the state file: the record survives a restart of this unit -------------------------------
+    def state_path(self) -> Path:
+        return self.host.state_dir / f"{self.host.uid}.json"
+
+    def load(self) -> None:
+        try:
+            data = json.loads(self.state_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        self.invocation = data.get("invocation", "")
+        self.server_seen = bool(data.get("server_seen"))
+        self.relays = data.get("relays", [])
+        self.live = set(data.get("live", []))
+        self.sessions = {s["sid"]: Session(**s) for s in data.get("sessions", [])}
+
+    def save(self) -> None:
+        data = {"invocation": self.invocation, "server_seen": self.server_seen, "relays": self.relays,
+                "live": sorted(self.live), "sessions": [dataclasses.asdict(s) for s in self.sessions.values()],
+                "recorded_at": wall()}
+        try:
+            self.host.state_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_path().with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+            os.replace(tmp, self.state_path())
+        except OSError as e:
+            say(f"could not write {self.state_path()}: {e}")
+
+    # --- one tick -----------------------------------------------------------------------------------
+    def begin(self, kind: str, why: str) -> None:
+        self.outage = Outage(kind, self.clock(), wall(), list(self.relays), set(self.live), dict(self.sessions))
+        say(f"outage ({kind}): {why}; recorded {len(self.relays)} relays and {len(self.live)} live sessions"
+            + " at the last census")
+
+    def tick(self) -> None:
+        manager = self.host.manager()
+        if self.outage is None:
+            if manager.state in ("failed", "inactive"):
+                if self.host.lingers():
+                    self.begin("manager", f"user@{self.host.uid}.service is {manager.state}")
+            elif manager.state == "active" and self.invocation and manager.invocation != self.invocation:
+                self.begin("manager", f"user@{self.host.uid}.service runs a new manager ({manager.invocation})")
+            elif manager.state == "active" and self.server_seen and self.server_gone():
+                self.begin("server", f"the workspace tmux server at {self.host.socket} is gone")
+            elif manager.state == "active" and self.clock() - self.recorded >= RECORD:
+                self.record(manager)
+        if self.outage is not None:
+            self.advance(manager)
+
+    def server_gone(self) -> bool:
+        """True when the workspace server refuses two connections 2 s apart: one refused connect under
+        load is not an outage, and a false one would resume every session that ended in the last
+        minute."""
+        if self.host.server_alive():
+            return False
+        self.host.pause(2)
+        return not self.host.server_alive()
+
+    def record(self, manager: Manager) -> None:
+        """The relays and sessions as they are now, while all is well; a sessions outage when many
+        sessions stopped being live since the last census."""
+        self.recorded = self.clock()
+        if not self.host.server_alive():
+            self.invocation = manager.invocation
+            self.save()
+            return
+        relays = self.host.relays()
+        census = self.host.census()
+        sessions = self.host.host_sessions()
+        if relays is None or census is None:
+            return
+        # A census that an outage overlapped reads the wreck as the normal state: on the first live test,
+        # a kill(-1) landed while omp-session-live ran, and the empty census it returned replaced the
+        # record of the three live sessions. So the census counts only when the manager it began
+        # under, and the tmux server, are still there after it.
+        after = self.host.manager()
+        if after.state != "active" or after.invocation != manager.invocation or not self.host.server_alive():
+            say("discarded a census that an outage overlapped")
+            return
+        before = set(self.sessions) & self.live
+        gone = {sid for sid in before if sid not in census}
+        if self.invocation == manager.invocation and before and len(gone) >= VANISH_MIN \
+                and len(gone) * 2 >= len(before):
+            self.begin("sessions", f"{len(gone)} of {len(before)} host sessions stopped being live since"
+                       + " the last census, while the manager and the tmux server stayed up")
+            return
+        self.invocation = manager.invocation
+        self.server_seen = True
+        self.relays, self.live, self.sessions = relays, census, sessions
+        self.save()
+
+    def advance(self, manager: Manager) -> None:
+        o = self.outage
+        assert o is not None
+        now = self.clock()
+        if manager.state != "active":
+            if manager.state in ("failed", "inactive") and now - o.manager_tried >= MANAGER_RETRY:
+                o.manager_tried = now
+                failure = self.host.start_manager()
+                say(f"started user@{self.host.uid}.service" if not failure
+                    else f"could not start user@{self.host.uid}.service: {failure}")
+                if failure:
+                    o.notes.append(f"start of the manager failed: {failure}")
+            return
+        if not self.host.manager_ready():
+            return
+        if not o.relays_done:
+            self.restart_relays(o)
+        if o.kind == "server" and o.server_started is None and self.host.server_alive():
+            say("the workspace tmux server answers again; no outage")
+            self.outage = None
+            return
+        if o.kind in ("manager", "server") and not self.host.server_alive():
+            if o.server_started is None or (now - o.server_started >= SERVER_RETRY and o.server_tries < SERVER_TRIES):
+                if now - o.at < LEASE_WAIT:
+                    return
+                if o.server_started is None:
+                    self.trim_save(o)
+                o.server_tries += 1
+                o.server_started = now
+                o.new_server = True
+                failure = self.host.start_server()
+                say("started the workspace tmux server" if not failure
+                    else f"could not start the workspace tmux server: {failure}")
+                if failure:
+                    o.notes.append(f"start of the tmux server failed: {failure}")
+            elif o.server_tries >= SERVER_TRIES and now - o.server_started >= SERVER_RETRY:
+                o.notes.append(f"the workspace tmux server did not start in {SERVER_TRIES} tries")
+                self.finish(manager)
+            return
+        wait = REVIVE_DELAY if o.new_server else LEASE_WAIT
+        since = o.server_started if o.new_server and o.server_started is not None else o.at
+        if now - since < wait:
+            return
+        if not o.revived:
+            self.revive(o)
+        self.finish(manager)
+
+    def trim_save(self, o: Outage) -> None:
+        text = self.host.read_save()
+        if text is None:
+            o.notes.append("no tmux-resurrect save to restore")
+            return
+        if not o.live:
+            return
+        trimmed, dropped = filter_save(text, o.live)
+        if not dropped:
+            return
+        failure = self.host.write_save(trimmed)
+        if failure:
+            o.notes.append(f"could not write the trimmed save: {failure}")
+            return
+        say(f"left out of the restore {len(dropped)} sessions not live at the last census: {' '.join(dropped)}")
+        o.notes.append(f"{len(dropped)} sessions of the save were not live at the outage and stay closed")
+
+    def restart_relays(self, o: Outage) -> None:
+        o.relays_done = True
+        started, failed = [], []
+        for record in o.relays:
+            if self.host.relay_active(record["name"]):
+                continue
+            box = record["name"].removeprefix(f"{RELAY_PREFIX}tmux-").removesuffix(".service")
+            if record["name"].startswith(f"{RELAY_PREFIX}tmux-") and self.host.box_running(box) is not True:
+                continue
+            if (o.new_server or not self.host.server_alive()) and any(v.startswith(GUARD_PANE) for v in record["environment"]):
+                record = dict(record, environment=[GUARD_PANE if v.startswith(GUARD_PANE) else v
+                                                   for v in record["environment"]])
+            failure = self.host.start_relay(record)
+            (failed if failure else started).append(record["name"] + (f" ({failure})" if failure else ""))
+        if started:
+            say(f"started {len(started)} relays again: {' '.join(started)}")
+            o.notes.append(f"{len(started)} relays started again")
+        if failed:
+            say(f"could not start {len(failed)} relays: {'; '.join(failed)}")
+            o.notes.append(f"{len(failed)} relays did not start: {'; '.join(failed)}"[:200])
+
+    def revive(self, o: Outage) -> None:
+        o.revived = True
+        census = self.host.census()
+        if census is None:
+            o.notes.append("the census could not be read after the restore, so no session was resumed")
+            return
+        panes = self.host.panes() or []
+        by_address = {p.address: p for p in panes}
+        saved = {p.sid: p for p in saved_panes(self.host.read_save() or "")}
+        wanted = (o.live & (set(saved) | set(o.sessions))) - census
+        typed, windows, failed, skipped = [], [], [], []
+        for sid in sorted(wanted):
+            live = self.host.session_live(sid)
+            if live is not False:
+                skipped.append(sid)
+                continue
+            pane = saved.get(sid)
+            if pane is not None and pane.address in by_address:
+                # A pane of the save that runs something is taken to run this session, whatever the
+                # census says: on the first live test a census blind to the restored omps opened a
+                # second copy of each in a new window. Only a pane at its prompt is typed into.
+                if not by_address[pane.address].idle:
+                    skipped.append(sid)
+                    continue
+                failure = self.host.type_into(pane.address, pane.command)
+                (failed if failure else typed).append(sid)
+            elif sid in o.sessions:
+                failure = self.host.new_window(o.sessions[sid])
+                (failed if failure else windows).append(sid)
+            else:
+                skipped.append(sid)
+        if typed or windows:
+            say(f"resumed {len(typed)} sessions in their panes and {len(windows)} in new windows of"
+                + f" '{WORKSPACE_SESSION}': {' '.join(typed + windows)}")
+        if failed or skipped:
+            say(f"did not resume {len(failed) + len(skipped)}: {' '.join(failed + skipped)}")
+        o.notes.append(f"{len(typed) + len(windows)} sessions resumed after the restore"
+                       + (f", {len(failed) + len(skipped)} not: {' '.join(s[:8] for s in failed + skipped)}"
+                          if failed or skipped else ""))
+
+    def finish(self, manager: Manager) -> None:
+        o = self.outage
+        assert o is not None
+        self.outage = None
+        if o.kind == "manager":
+            stale = self.host.stale_boxes()
+            if stale:
+                say(f"{len(stale)} agent boxes still hold the old secretsd socket: {' '.join(stale)}")
+                o.notes.append(f"{len(stale)} agent boxes hold the old secretsd socket and need making again"
+                               + f" (agentbox move, or a new box): {' '.join(stale)}")
+        self.invocation = manager.invocation
+        self.server_seen = self.host.server_alive()
+        self.recorded = -1e18
+        # The next census starts a new baseline: a session this pass could not bring back is named in
+        # the notice, and is not counted again as one that vanished.
+        self.live, self.sessions = set(), {}
+        message = (f"{os.uname().nodename}: user-recover acted on a {o.kind} outage of user {self.host.user}"
+                   + f" found at {o.wall}: " + "; ".join(o.notes or ["nothing needed starting"])
+                   + f". journalctl -u user-recover@{self.host.uid}")
+        say(message)
+        failure = self.host.alert(f"user-recover/{os.uname().nodename}/{o.wall}", message)
+        if failure:
+            say(f"COULD NOT POST to #fleet-alerts: {failure}")
+        self.save()
+
+    def status(self) -> str:
+        manager = self.host.manager()
+        relays = self.host.relays()
+        lines = [f"manager: user@{self.host.uid}.service {manager.state} ({manager.invocation or 'no invocation'}),"
+                 + f" lingers: {self.host.lingers()}",
+                 f"workspace tmux server: {'alive' if self.host.server_alive() else 'GONE'} ({self.host.socket})",
+                 f"active agentbox relays: {'unreadable' if relays is None else len(relays)}"
+                 + (f" ({' '.join(r['name'] for r in relays)})" if relays else ""),
+                 f"recorded: {len(self.relays)} relays, {len(self.live)} live sessions, {len(self.sessions)} host omps",
+                 f"save: {len(saved_panes(self.host.read_save() or ''))} omp panes in {self.host.resurrect / 'last'}"]
+        if manager.state in ("failed", "inactive"):
+            lines.append("decision: start the manager" if self.host.lingers() else "decision: none (no linger)")
+        elif self.server_seen and not self.host.server_alive():
+            lines.append("decision: start the workspace tmux server")
+        else:
+            lines.append("decision: none")
+        return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
+    parser.add_argument("--uid", type=int, required=True)
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--status", action="store_true")
+    args = parser.parse_args()
+    state_dir = Path(os.environ.get("USER_RECOVER_STATE", "/var/lib/user-recover"))
+    recoverer = Recoverer(Host(args.uid, state_dir))
+    if args.status:
+        print(recoverer.status())
+        return 0
+    say(f"watching user {recoverer.host.user} (uid {args.uid}) every {TICK:g} s")
+    while True:
+        try:
+            recoverer.tick()
+        except Exception as e:  # noqa: BLE001 - one bad tick must not end the recovery loop
+            say(f"tick failed: {type(e).__name__}: {e}")
+        if args.once:
+            return 0
+        time.sleep(TICK)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

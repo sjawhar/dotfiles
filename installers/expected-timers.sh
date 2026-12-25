@@ -23,7 +23,9 @@
 # ~/.dotfiles is not this repository's and stays. A service still running keeps its links and the
 # run fails, naming it: stopping it is a person's call.
 #
-# The root timer is listed for the watch; its own installer, run last, installs and arms it.
+# The root timer is listed for the watch; its own installer, run last, installs and arms it. The
+# root unit user-recover@<uid>.service (devbox/user-recover) is not a timer; its installer runs after
+# that one and installs and starts it.
 #
 # Standalone installer, not sourced by install.sh. Run it on the host (never inside an
 # agentbox, which has its own ~/.config/systemd that the host manager never reads) after a
@@ -199,14 +201,15 @@ while read -r line; do
     fi
 done < "$list"
 
-root_timer="$(dirname "${BASH_SOURCE[0]}")/agent-clean-timer.sh"
-if [[ -f "$root_timer" ]]; then
+for root_installer in agent-clean-timer.sh user-recover.sh; do
+    root_installer="$(dirname "${BASH_SOURCE[0]}")/$root_installer"
+    [[ -f "$root_installer" ]] || continue
     if [[ "$check" == yes ]]; then
-        bash "$root_timer" --check || failed=$((failed + 1))
+        bash "$root_installer" --check || failed=$((failed + 1))
     else
-        bash "$root_timer" || failed=$((failed + 1))
+        bash "$root_installer" || failed=$((failed + 1))
     fi
-fi
+done
 
 echo "expected-timers: $already already armed, $armed armed now, $left left alone, $failed could not be armed, $retired retired timers disarmed, $services retired service links removed"
 [[ "$failed" -eq 0 ]]

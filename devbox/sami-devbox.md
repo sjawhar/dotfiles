@@ -218,6 +218,21 @@ tmux kill-window -t agents:<N>; agent-workspace rm ~/src/<repo>-<N>   # stop: th
 
 The worktree is a host directory, so it keeps its work after the box closes.
 
+## After an outage
+
+When every process of uid 1000 dies (a kill(-1): 2026-12-24 at 23:55:55Z and 2026-12-25 at
+01:11:52Z), the root unit `user-recover@1000.service` (devbox/user-recover) starts user@1000 again,
+keeps /run/user/1000 mounted for the agent boxes, starts the agentbox relays again, starts the
+workspace tmux server again (whose .tmux.conf restores the omp panes) and resumes each session that
+was live before the outage. It needs no person. Its journal says what it did, and #fleet-alerts gets
+one line per outage:
+
+```sh
+journalctl -u user-recover@1000 -o cat | tail      # what it did
+sudo /usr/local/sbin/user-recover --uid 1000 --status   # what it reads now, and what it would do
+sudo systemctl stop user-recover@1000              # turn it off (installers/user-recover.sh then leaves it alone only if also disabled)
+```
+
 ## The grading farm (retired)
 
 theorem-labs/grading-tools#1926 (2026-11-14, BET-983) removed `grade-farm/` with the grading boxes:

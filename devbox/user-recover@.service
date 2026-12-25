@@ -1,0 +1,31 @@
+[Unit]
+Description=Bring user %i's manager, agentbox relays, workspace tmux and omp sessions back after an outage (devbox/user-recover)
+# A system unit run by root, outside user@%i, so a kill(-1) by that user cannot stop it (two did, on
+# 2026-12-24 at 23:55:55Z and 2026-12-25 at 01:11:52Z). Copied, not linked, by
+# installers/user-recover.sh to /etc/systemd/system, with the script at /usr/local/sbin/user-recover,
+# so root runs a root-owned copy and never a file in a user's checkout.
+#
+# Wants= keeps user-runtime-dir@%i needed while this unit runs. That unit has StopWhenUnneeded=yes, and
+# with the manager and every login session of the user dead it unmounted /run/user/%i 28 s after the
+# 23:55:55Z kill; every agent box binds directories of that tmpfs, and ten were left on a deleted one.
+Wants=user-runtime-dir@%i.service
+After=user-runtime-dir@%i.service systemd-logind.service docker.service
+ConditionPathExists=/usr/local/sbin/user-recover
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/user-recover --uid %i
+Restart=always
+RestartSec=5
+StateDirectory=user-recover
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# The last thing the kernel's OOM killer picks, and a ceiling far above what the loop holds.
+OOMScoreAdjust=-900
+MemoryMax=1G
+# Stopping this unit stops the loop alone. The tmux server it starts runs in a scope of its own
+# (systemd-run --scope in user-%i.slice), not in this unit's cgroup, so a restart of this unit never
+# touches the sessions; KillMode=mixed still ends a command the loop was waiting on.
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target
