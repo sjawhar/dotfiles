@@ -26,7 +26,7 @@ HOOK = ROOT / "scripts" / "leak-check-pre-push"
 STUB = """#!/bin/bash
 printf 'ARGS: %s\\n' "$*" >> "$STUB_LOG"
 cat >> "$STUB_LOG"
-if [[ -n "${STUB_CHILD:-}" ]]; then sleep 300 & echo $! > "$STUB_CHILD"; fi
+if [[ -n "${STUB_CHILD:-}" ]]; then sleep 300 & echo $! > "$STUB_CHILD"; setsid sleep 301 & echo $! > "$STUB_CHILD.setsid"; fi
 sleep "${STUB_SLEEP:-0}"
 exit "${STUB_RC:-0}"
 """
@@ -177,11 +177,12 @@ class LeakCheckPushTest(BoundedTestCase):
         self.assertEqual(self.remote_tip(), tip)
         self.assertLess(took, 30, "the bound is the deadline, and a second more for a check that ignores TERM")
         self.assert_one_miss(result.stderr, rf"^the leak check {re.escape(str(self.stub))} did not finish within 1 s$")
-        pid = int(child.read_text(encoding="utf-8"))
-        deadline = time.monotonic() + 10
-        while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
-            time.sleep(0.1)
-        self.assertFalse(Path(f"/proc/{pid}").exists(), "the check's child outlived the deadline")
+        for name in (child.name, f"{child.name}.setsid"):
+            pid = int((child.parent / name).read_text(encoding="utf-8"))
+            deadline = time.monotonic() + 10
+            while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertFalse(Path(f"/proc/{pid}").exists(), f"the check's child {name} outlived the deadline")
 
     def test_no_verify_skips_the_hook(self) -> None:
         tip = self.commit("text")

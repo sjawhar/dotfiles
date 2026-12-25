@@ -53,6 +53,18 @@ leak_check_unchecked() {
     return 0
 }
 
+# leak_check_reap RUN: kills, by exact pid, each process of this user whose environment holds
+# PUBLIC_LEAK_CHECK_RUN=RUN: what is left of a check stopped at its deadline. One grep reads every
+# /proc/<pid>/environ this user may read.
+leak_check_reap() {
+    local file pid
+    while IFS= read -r file; do
+        pid="${file#/proc/}" pid="${pid%/environ}"
+        [[ "$pid" =~ ^[0-9]+$ && "$pid" != "$$" ]] && kill -KILL "$pid" 2> /dev/null
+    done < <(grep -lzxF -- "PUBLIC_LEAK_CHECK_RUN=$1" /proc/[0-9]*/environ 2> /dev/null)
+    return 0
+}
+
 # leak_check_run MODE DESTINATION ARGS…: runs "$leak_check" ARGS…, with the caller's stdin, and
 # returns 0 for a pass, 3 for a finding, and 4 when gh-guard asks for the call's stdin. Every other
 # end, an exit of any other status or no exit within the deadline, goes to leak_check_unchecked and
@@ -62,9 +74,11 @@ leak_check_unchecked() {
 # what it was reading.
 # The whole run takes at most PUBLIC_LEAK_CHECK_DEADLINE seconds (60 when unset). The check is told a
 # second less, so one that stops itself says so in its own words first. `timeout` runs the check in a
-# process group of its own and kills that whole group; without `timeout` the check does not run.
+# process group of its own and kills that whole group; without `timeout` the check does not run. Every
+# process the check starts carries PUBLIC_LEAK_CHECK_RUN, a token of this run, in its environment, so a
+# child that left the group (setsid) is found by it and killed too (leak_check_reap).
 leak_check_run() {
-    local mode="$1" destination="$2" deadline="${PUBLIC_LEAK_CHECK_DEADLINE:-60}" rc=0 err
+    local mode="$1" destination="$2" deadline="${PUBLIC_LEAK_CHECK_DEADLINE:-60}" rc=0 err run
     shift 2
     [[ "$deadline" =~ ^[0-9]{1,5}$ ]] && ((10#$deadline > 0)) || deadline=60
     deadline=$((10#$deadline))
@@ -76,8 +90,10 @@ leak_check_run() {
         leak_check_unchecked "$mode" "$destination" "cannot make a private file for the leak check's diagnostics"
         return 0
     fi
-    PUBLIC_LEAK_CHECK_DEADLINE=$((deadline > 1 ? deadline - 1 : 1)) \
+    run="$$.$RANDOM$RANDOM.$(date +%s%N)"
+    PUBLIC_LEAK_CHECK_RUN="$run" PUBLIC_LEAK_CHECK_DEADLINE=$((deadline > 1 ? deadline - 1 : 1)) \
         timeout --kill-after=1 "$deadline" "$leak_check" "$@" 2> "$err" || rc=$?
+    ((rc != 124 && rc != 137)) || leak_check_reap "$run"
     case "$mode:$rc" in
         *:0 | *:3 | gh-guard:4)
             cat -- "$err" >&2
