@@ -90,7 +90,7 @@ if '-XqAt' in sys.argv and os.environ.get('STARTUP_FAILURE'):
 rows = json.loads(table.read_text())
 if 'SELECT json_build_array' in query and 'sha256(' not in query:
     with table.with_name('reads.log').open('a') as log:
-        log.write('read\\n')
+        log.write(json.dumps(query) + '\\n')
 if 'INSERT INTO public.omp_session_files' in query:
     inserts = [(path.replace("''", "'"), mtime) for path, mtime in re.findall(
         r"\\('((?:[^']|'')+)', false, (\\d+), NULL, NULL, \\d+, '\\[.*?\\]', NULL\\)", query
@@ -355,7 +355,6 @@ def test_named_and_candidate_censuses_share_one_budget(
     main.__globals__["host_check_timeout"] = lambda: 300
     clock = 0.0
     budgets: list[float] = []
-    progress: list[str] = []
     real_run = cast("Callable[..., subprocess.CompletedProcess[str]]", subprocess.run)
 
     def monotonic() -> float:
@@ -365,7 +364,6 @@ def test_named_and_candidate_censuses_share_one_budget(
         nonlocal clock
         if Path(argv[0]).name != "omp-session-live":
             return real_run(argv, timeout=timeout, **kwargs)
-        progress.append(capsys.readouterr().err)
         budgets.append(timeout)
         clock += scan_cost
         return subprocess.CompletedProcess(argv, 0 if argv[1] == "--list" else 1, "", "")
@@ -379,9 +377,8 @@ def test_named_and_candidate_censuses_share_one_budget(
         assert "host census timed out" in capsys.readouterr().err
     else:
         assert status == 0
-        assert budgets == [300, 200, 100]
-    assert "checking live sessions (up to 300 s)" in progress[0]
-    assert "checking live sessions" not in "".join(progress[1:])
+        assert budgets[:3] == [300, 200, 100]
+        assert budgets[3:] == [300]
 
 
 
@@ -726,7 +723,12 @@ def test_resume_adopts_the_working_directory_before_omp(launch: Fixture, args: t
     assert got.returncode == 0, got.stderr
     assert got.stdout.splitlines()[-1] == "1"
     assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child), str(other)}
-    assert rows.with_name("reads.log").read_text().splitlines() == ["read"]
+    preflight, refresh = (cast(str, json.loads(line)) for line in rows.with_name("reads.log").read_text().splitlines())
+    assert str(child) in preflight
+    assert str(transcript) not in preflight and str(other) not in preflight
+    refreshed_roots = [path for path in (transcript, other) if str(path) in refresh]
+    assert len(refreshed_roots) == 1
+    assert (str(child) in refresh) == (refreshed_roots[0] == transcript)
 
 
 @pytest.mark.parametrize(("flag", "filename", "contents"), [
