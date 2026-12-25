@@ -25,7 +25,9 @@ absolute directory per line, `#` starts a comment line. It is for marker files t
 fixtures, not data (the 47 zero-byte fixtures under
 review-evidence/sendgate-review12-717ae825/replays). It lifts only the markers in or below the
 listed directory: a marker above it, and every pattern, still refuse. A line that ends in
-`/.local-only` or `/.no-offbox` names one marker file and lifts that marker only.
+`/.local-only` or `/.no-offbox` names one marker file and lifts that marker only. A `.no-offbox`
+is lifted only by ~/.config/no-offbox/allow, where a line naming a directory called `.local-only`
+is a directory, so that a line written for the new marker lifts nothing this guard refused before.
 
 A path gone when read holds no marker, so it is skipped and counted, not refused as unreadable:
 a directory removed while the walk runs (another session's `git worktree remove` in a shared
@@ -88,8 +90,9 @@ def read_lines(f):
             lines = fh.read().splitlines()
     except FileNotFoundError:
         return []
-    except OSError as e:
-        print(f"{ME}: cannot read the {os.path.basename(f)} file {f}: {e.strerror}; refusing everything", file=sys.stderr)
+    except (OSError, UnicodeDecodeError) as e:
+        why = e.strerror if isinstance(e, OSError) else "it is not UTF-8"
+        print(f"{ME}: cannot read the {os.path.basename(f)} file {f}: {why}; refusing everything", file=sys.stderr)
         sys.exit(2)
     return [line.strip() for line in lines if line.strip() and not line.strip().startswith("#")]
 
@@ -103,23 +106,25 @@ def load_patterns():
     return pats
 
 
-def load_allow():
-    """The allowed directories, each as written and resolved: their markers do not refuse."""
-    allow = []
+def load_allow() -> tuple[list[str], list[str]]:
+    """The allowed directories, each as written and resolved, from ~/.config/no-offbox/allow and
+    from ~/.config/local-only/allow, as two lists."""
+    allow: dict[str, list[str]] = {"no-offbox": [], "local-only": []}
     for f in config_files("allow"):
         for line in read_lines(f):
             if not os.path.isabs(line):
                 print(f"{ME}: {f}: '{line}' is not an absolute path; refusing everything", file=sys.stderr)
                 sys.exit(2)
             for p in dict.fromkeys((os.path.normpath(line), os.path.realpath(line))):
-                allow.append(p)
-    return allow
+                allow[os.path.basename(os.path.dirname(f))].append(p)
+    return allow["no-offbox"], allow["local-only"]
 
 
 class Checker:
-    def __init__(self, patterns, allow=()):
+    def __init__(self, patterns, old_allow: list[str] | None = None, new_allow: list[str] | None = None):
         self.patterns = patterns
-        self.allow = list(allow)
+        self.old_allow: list[str] = old_allow or []
+        self.new_allow: list[str] = new_allow or []
         self.marker_cache = {}
         # One regex over every pattern, so a walk of millions of paths tests each path once; the
         # pattern it matched is found only for a path that matches.
@@ -137,10 +142,17 @@ class Checker:
 
     def allowed(self, d, marker):
         """Whether the marker file `marker` of directory d is lifted: d is a listed allow directory
-        or below one, or the allow file names that marker file itself."""
-        if os.path.join(d, marker) in self.allow:
+        or below one, or the allow file names that marker file itself. A `.no-offbox` is lifted
+        only by ~/.config/no-offbox/allow, read as it was before `.local-only` existed (where a
+        line naming a `.local-only` directory is a directory), so that no line written for the new
+        marker lets go what this guard refused before."""
+        if marker == ".no-offbox":
+            entries, single = self.old_allow, (".no-offbox",)
+        else:
+            entries, single = self.old_allow + self.new_allow, MARKERS
+        if os.path.join(d, marker) in entries:
             return True
-        return any(d == a or d.startswith(a.rstrip("/") + "/") for a in self.allow if os.path.basename(a) not in MARKERS)
+        return any(d == a or d.startswith(a.rstrip("/") + "/") for a in entries if os.path.basename(a) not in single)
 
     def marker_in(self, d):
         """The first marker file of directory d that is not lifted, '' when it has none (gone or
@@ -280,7 +292,7 @@ def main(argv):
         else:
             paths.append(a)
         i += 1
-    chk = Checker(load_patterns(), load_allow())
+    chk = Checker(load_patterns(), *load_allow())
     refused = False
     if listfile is not None or root is not None:
         if listfile is None or root is None or paths or excludes:
