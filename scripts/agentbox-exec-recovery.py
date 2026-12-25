@@ -32,6 +32,7 @@ HANDOFF = "agentbox-exec-recovery"
 DOCKER_TIMEOUT = 20
 STOP_TIMEOUT = 120
 REPORT_TIMEOUT = 120
+SIGNAL_REFUSED = 4
 
 
 Storage = Literal["sql", "file"]
@@ -135,13 +136,17 @@ class Refusal(Exception):
     pass
 
 
+class SignalRejected(Refusal):
+    pass
+
+
 def require(condition: object, message: str) -> None:
     if not condition:
         raise Refusal(message)
 
 
-def read_regular(path: Path) -> tuple[str, os.stat_result]:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def read_regular(path: Path, *, dir_fd: int | None = None) -> tuple[str, os.stat_result]:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_size <= 8192, f"invalid file at {path}")
@@ -181,7 +186,9 @@ def docker_json(target: str) -> DockerContainer | None:
     result = command("docker", "inspect", "--type", "container", target)
     if result.returncode != 0:
         error = result.stderr.strip()
-        if error in {f"Error: No such container: {target}", f"Error: No such object: {target}"}:
+        missing = {f"Error: No such container: {target}", f"Error: No such object: {target}",
+                   f"Error response from daemon: No such container: {target}"}
+        if result.returncode == 1 and result.stdout.strip() in {"", "[]"} and error in missing:
             return None
         raise Refusal(f"Docker inspect failed for {target}: {error}")
     entries = cast(list[DockerContainer], json.loads(result.stdout))
@@ -337,11 +344,13 @@ def process_probe(
     }
     reply = command("sudo", "-n", "/usr/bin/python3", str(Path(__file__)), "--processes",
                     input_text=json.dumps(request))
+    if expected is not None and reply.returncode == SIGNAL_REFUSED and reply.stdout.strip() == "not-signalled":
+        raise SignalRejected(reply.stderr.strip())
     require(reply.returncode == 0, reply.stderr.strip() or "the box's processes could not be verified")
     return cast(Snapshot, json.loads(reply.stdout))
 
 
-def root_process_probe() -> None:
+def root_process_probe() -> int:
     request = cast(ProcessRequest, json.load(sys.stdin))
     proc = Path(request["proc"])
     expected = request["expected"]
@@ -351,14 +360,22 @@ def root_process_probe() -> None:
                                 request["runner_path"], run_user, request["storage"])
     if expected is None:
         print(json.dumps(snapshot()))
-        return
-    fd = pidfd(proc, *expected["main"])
+        return 0
+    fd = None
     try:
-        require(not vanished(fd) and snapshot() == expected, "the box's session changed before shutdown")
+        try:
+            fd = pidfd(proc, *expected["main"])
+            require(not vanished(fd) and snapshot() == expected, "the box's session changed before shutdown")
+        except (Refusal, FileNotFoundError, ProcessLookupError) as error:
+            print(error, file=sys.stderr)
+            print("not-signalled")
+            return SIGNAL_REFUSED
         signal.pidfd_send_signal(fd, signal.SIGHUP)
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
     print(json.dumps(expected))
+    return 0
 
 
 def launcher_client(args: RecoveryArgs, box: str) -> ProcessIdentity | None:
@@ -507,15 +524,73 @@ def has_incident(box: str) -> bool:
                 docker_probe(container["Id"]) == "broken")
 
 
+def original_running(container: DockerContainer | None, saved: RecoveryRecord) -> bool:
+    return (container is not None and container["Id"] == saved["cid"] and
+            container["State"]["Status"] == "running" and
+            container["State"]["Pid"] == saved["exact"]["init"][0] and
+            container["State"]["StartedAt"] == saved["started"])
+
+
+def handoff_record(saved: RecoveryRecord) -> dict[str, str | int]:
+    report = saved["exact"]["report"]
+    return {"version": 1, "session": report["session"], "file": report["file"], "storage": saved["storage"]}
+
+
+def clear_retired_handoff(run_user: Path, saved: RecoveryRecord) -> None:
+    if not saved.get("drained"):
+        return
+    try:
+        directory = os.open(run_user, os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        try:
+            text, _ = read_regular(Path(HANDOFF), dir_fd=directory)
+            contents = cast(object, json.loads(text))
+        except (Refusal, OSError, ValueError):
+            return
+        if contents == handoff_record(saved):
+            try:
+                os.unlink(HANDOFF, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+    finally:
+        os.close(directory)
+
+
+def retire_missing_container(args: RecoveryArgs, pending: Path, saved: RecoveryRecord, boot: str) -> int:
+    clear_retired_handoff(pending.parent / "run-user", saved)
+    pending.unlink(missing_ok=True)
+    box = pending.parent.name
+    client = saved["client"]
+    if client is None or saved["boot"] != boot:
+        return 1
+    pid, start = client
+    try:
+        state, _, waiter_start = proc_stat(args.proc, pid)
+    except FileNotFoundError:
+        return 1
+    if state != "T" or waiter_start != start:
+        return 1
+    # The old launcher still attaches and cleans up by name.
+    try:
+        if docker_json(box) is None:
+            release_launcher(args.proc, client)
+            return 1
+        reason = "the name now identifies another container"
+    except (Refusal, OSError, ValueError, subprocess.TimeoutExpired) as error:
+        reason = str(error)
+    print(f"agentbox: kept {box}'s old Docker waiter paused (PID {pid}, start {start}): {reason}", file=sys.stderr)
+    return 1
+
+
 def preserve_for_recovery(args: RecoveryArgs, pending: Path, saved: RecoveryRecord) -> None:
     # The collector has no reason to keep a stopped container until this receipt is visible.
     args.collector.mkdir(parents=True, exist_ok=True)
     with (args.collector / "collect.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         fresh = docker_json(saved["cid"])
-        require(fresh and fresh["State"]["Status"] == "running" and
-                fresh["State"]["Pid"] == saved["exact"]["init"][0] and
-                fresh["State"]["StartedAt"] == saved["started"], "the box changed before recovery was recorded")
+        require(original_running(fresh, saved), "the box changed before recovery was recorded")
         write_record(pending, saved)
 
 
@@ -527,17 +602,19 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         saved: RecoveryRecord | None = read_pending(pending)
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         container = docker_json(saved["cid"] if saved else box)
-        if not container:
-            require(saved is None, "Docker no longer has the container recorded for recovery")
+        if container is None:
+            if saved is not None:
+                return retire_missing_container(args, pending, saved, boot)
             return 1
+        require(saved is None or container["Id"] == saved["cid"], "Docker returned a different container for recovery")
         cid = container["Id"]
         state = container["State"]
         if saved is None:
             if state["Status"] != "running" or docker_probe(cid) != "broken":
                 return 1
         run_user, storage, dsn = launch_parameters(args, box, container)
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         if saved is None:
             exact = process_probe(args, container, box, run_user, storage)
             report = exact["report"]
@@ -559,30 +636,36 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
                     pending.unlink()
                     return 1
                 raise Refusal("the pending recovery's original container no longer has the incident error")
-            if not saved.get("shutdown"):
+            previous_shutdown = saved.get("shutdown", False)
+            if not previous_shutdown:
                 try:
                     hold_launcher(args.proc, client)
                     fresh = docker_json(cid)
-                    if fresh is None or fresh["State"]["Pid"] != saved["exact"]["init"][0] or \
-                            fresh["State"]["StartedAt"] != saved["started"]:
+                    if fresh is None or not original_running(fresh, saved):
                         raise Refusal("the box changed before shutdown")
                     require(process_probe(args, fresh, box, run_user, storage) == saved["exact"],
                             "the box's session changed before shutdown")
                 except BaseException:
-                    if fresh := docker_json(cid):
-                        if fresh["State"]["Status"] == "running":
-                            release_launcher(args.proc, client)
-                            pending.unlink()
+                    if original_running(docker_json(cid), saved):
+                        release_launcher(args.proc, client)
+                        pending.unlink()
                     raise
                 saved["shutdown"] = True
                 write_record(pending, saved)
             print(f"agentbox: {box}: Docker exec is broken, hanging up session {report['session']}", flush=True)
-            _ = process_probe(args, container, box, run_user, storage, expected=saved["exact"])
+            try:
+                _ = process_probe(args, container, box, run_user, storage, expected=saved["exact"])
+            except SignalRejected:
+                # An earlier interrupted signal request could already have hung up omp.
+                if not previous_shutdown and original_running(docker_json(cid), saved):
+                    release_launcher(args.proc, client)
+                    pending.unlink()
+                raise
             wait = command("docker", "wait", cid, timeout=STOP_TIMEOUT)
-            require(wait.returncode == 0, "the box did not finish shutting down")
             container = docker_json(cid)
             if container is None:
-                raise Refusal("the box disappeared while shutting down")
+                return retire_missing_container(args, pending, saved, boot)
+            require(wait.returncode == 0, "the box did not finish shutting down")
             state = container["State"]
         if state["Status"] == "exited":
             require(state["Pid"] == 0, "the box still has an init process")
@@ -595,9 +678,10 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
             check_store(args, dsn, report)
             saved["drained"] = True
             write_record(pending, saved)
-            write_record(run_user / HANDOFF, {"version": 1, "session": report["session"],
-                                              "file": report["file"], "storage": storage}, mode=0o644)
+            write_record(run_user / HANDOFF, handoff_record(saved), mode=0o644)
             start = command("docker", "start", cid, timeout=STOP_TIMEOUT)
+            if start.returncode != 0 and docker_json(cid) is None:
+                return retire_missing_container(args, pending, saved, boot)
             require(start.returncode == 0, f"Docker could not start the preserved container: {start.stderr.strip()}")
         else:
             require(state["Status"] == "running" and state["StartedAt"] != saved["started"],
@@ -607,8 +691,9 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
         deadline = time.monotonic() + REPORT_TIMEOUT
         while time.monotonic() < deadline:
             container = docker_json(cid)
-            if container is None or container["State"]["Status"] != "running" or \
-                    container["State"]["StartedAt"] == saved["started"]:
+            if container is None:
+                return retire_missing_container(args, pending, saved, boot)
+            if container["State"]["Status"] != "running" or container["State"]["StartedAt"] == saved["started"]:
                 raise Refusal("the replacement box did not stay running")
             try:
                 new_report = parse_report(run_user / "agentbox-session")
@@ -622,6 +707,17 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
                 verified = process_probe(args, container, box, run_user, storage)
                 require(verified["report"] == new_report, "the session changed before recovery was confirmed")
                 require(not (run_user / HANDOFF).exists(), "the current runner did not consume the session handoff")
+                renewal = command(str(args.dotfiles / "scripts/agentbox"), "recover-exec", "--restore-renewal",
+                                  box, cid, timeout=60)
+                require(renewal.returncode == 0,
+                        renewal.stderr.strip() or "could not confirm the box's broker renewal")
+                current = docker_json(cid)
+                if current is None:
+                    return retire_missing_container(args, pending, saved, boot)
+                require(current["Id"] == cid and current["State"]["Status"] == "running" and
+                        current["State"]["StartedAt"] == container["State"]["StartedAt"] and
+                        current["State"]["Pid"] == container["State"]["Pid"],
+                        "the box changed while confirming broker renewal")
                 release_launcher(args.proc, client)
                 pending.unlink()
                 print(f"agentbox: {box}: restored Docker exec and resumed session {report['session']}")
@@ -645,6 +741,8 @@ def matching_box(args: RecoveryArgs) -> tuple[str | None, Matcher | None]:
         path = os.path.realpath(target)
         target = found[1]
     if not re.fullmatch(r"[0-9a-f-]+", target):
+        return None, None
+    if args.resume and not re.fullmatch(SID, target):
         return None, None
     def match(report: Report) -> bool:
         return report["session"].startswith(target) and (path is None or report["file"] == path)
@@ -672,8 +770,7 @@ def matching_box(args: RecoveryArgs) -> tuple[str | None, Matcher | None]:
 
 def main() -> int:
     if sys.argv[1:] == ["--processes"]:
-        root_process_probe()
-        return 0
+        return root_process_probe()
     parser = argparse.ArgumentParser()
     _ = parser.add_argument("--resume", action="store_true")
     for flag in ("dotfiles", "run-base", "records", "proc", "collector"):

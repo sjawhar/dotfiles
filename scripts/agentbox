@@ -1387,7 +1387,9 @@ reenroll_box() {
 # output. The loop survives an omp relaunch (`agentbox restart`, same container) and dies with
 # the box.
 # shellcheck disable=SC2016  # expands in the box's sh
-RENEW_LOOP='d=10
+RENEW_LOOP='exec 9<"$AGENT_SECRETS_KEY_DIR" || exit
+flock -n 9 || exit
+d=10
 while :; do
     id=$(cat "$AGENT_SECRETS_KEY_DIR/enrollment" 2>/dev/null)
     s=$(date +%s)
@@ -1419,6 +1421,31 @@ while :; do
 done >>"$AGENT_SECRETS_KEY_DIR/renew.log" 2>&1'
 start_renew() {
     docker exec -d --user ubuntu "$1" sh -c "$RENEW_LOOP"
+}
+
+restore_box_renewal() {
+    local box="$1" cid="$2" enrollment rc deadline=0 started=false
+    [[ "$box" =~ ^agentbox-[0-9a-f]{12}$ && "$cid" =~ ^[0-9a-f]{64}$ ]] || return 2
+    enrollment="$(box_keydir "$box")/enrollment"
+    [[ -f "$enrollment" && ! -L "$enrollment" && -s "$enrollment" ]] || return 0
+    # The detached exec can start the loop even if Docker loses the caller's reply.
+    while :; do
+        rc=0
+        # shellcheck disable=SC2016 # The key directory is the box's bind, read inside it.
+        timeout "$BOX_DOCKER_READ_TIMEOUT" docker exec --user ubuntu "$cid" sh -c \
+            'flock -n -E 75 "$AGENT_SECRETS_KEY_DIR" true' || rc=$?
+        case "$rc" in 75) return 0 ;; 0) ;; *) break ;; esac
+        if "$started"; then
+            (( SECONDS < deadline )) || break
+            sleep 0.2
+        else
+            start_renew "$cid" || break
+            started=true
+            deadline=$(( SECONDS + 5 ))
+        fi
+    done
+    printf 'agentbox: could not confirm broker renewal for %s\n' "$box" >&2
+    return 1
 }
 
 # box_renew_log BOX LINE: LINE, after the UTC time and a space, at the end of the box's renew.log,
@@ -3577,7 +3604,7 @@ collect_box() {
     local box="$1" names state pid out rc young paths=() failed=0 left=() line owner unread shut hidden=() opened="" now
     local denied="find: '(.+)': Permission denied$"
     if [[ -f "$RUN_BASE/$box/exec-recovery.json" ]]; then
-        collect_not_removed "$box" "unknown" "its Docker exec recovery is pending"
+        collect_say "$box kept for Docker exec recovery. Retry with: agentbox recover-exec $box"
         return 1
     fi
     if ! names="$(docker ps -a --filter "name=^${box}\$" --format '{{.Names}}' 2>/dev/null)"; then
@@ -4478,6 +4505,10 @@ box_exec_recovery() {
 
 cmd_recover_exec() {
     local rc=0
+    if [[ "${1:-}" == --restore-renewal && $# == 3 ]]; then
+        restore_box_renewal "$2" "$3"
+        return $?
+    fi
     if [[ "${1:-}" == --resume-target && $# == 2 ]]; then
         box_exec_recovery --resume "$2"
         return $?

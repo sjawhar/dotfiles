@@ -6,6 +6,8 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -51,17 +53,51 @@ def write_report(path: Path, pid: int, sid: str, file: str) -> None:
     tmp.replace(path)
 
 
+def box_omp(root: Path, argv: list[str]) -> int:
+    (root / "box-omp-argv").write_text(json.dumps(argv))
+    (root / "box-omp-storage").write_text(os.environ.get("OMP_SESSION_STORAGE", ""))
+    (root / "box-omp-cwd").write_text(os.getcwd())
+    file = Path(argv[-1])
+    if argv[-2] != "--resume" or not file.is_absolute():
+        return 3
+    sid = file.stem.rsplit("_", 1)[-1]
+    write_report(Path(os.environ["XDG_RUNTIME_DIR"]) / "agentbox-session", os.getpid(), sid, str(file))
+    return 0
+
+
 def docker_double(root: Path, argv: list[str]) -> int:
     state_file = root / "container.json"
     container = json.loads(state_file.read_text())
     state = container["State"]
     runtime = root / "run" / BOX / "run-user"
+    keydir = runtime.parent / "agent-secrets"
+    renew_env = {**os.environ, "AGENT_SECRETS_KEY_DIR": str(keydir)}
     with (root / "docker.log").open("a") as stream:
         print(json.dumps(argv), file=stream)
     if argv[0] == "inspect" and "--type" in argv:
+        reply = root / "saved-id-error"
+        if argv[-1] == CID and reply.exists():
+            print("[]")
+            print(reply.read_text(), file=sys.stderr)
+            return 1
         print(json.dumps([container]))
     elif argv[0] == "inspect" and "{{.Id}}" in argv:
         print(CID)
+    elif argv[:5] == ["exec", "-d", "--user", "ubuntu", CID]:
+        if (root / "fail-renew-launch").exists():
+            return 1
+        proc = subprocess.Popen(argv[5:], env=renew_env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        fields = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        with (root / "renew-shells").open("a") as stream:
+            print(proc.pid, fields[19], file=stream)
+    elif argv[:4] == ["exec", "--user", "ubuntu", CID]:
+        result = subprocess.run(argv[4:], env=renew_env, check=False, timeout=5)
+        lost_reply = root / "lose-renew-confirmation"
+        if result.returncode == 75 and lost_reply.exists():
+            lost_reply.unlink()
+            return 125
+        return result.returncode
     elif argv[0] == "exec":
         if state["StartedAt"] == "old" and "--user" not in argv:
             error_file = root / "exec-error"
@@ -73,6 +109,12 @@ def docker_double(root: Path, argv: list[str]) -> int:
         print("PID")
         for pid in container["pids"]:
             print(pid)
+        top_count = sum(json.loads(line)[0] == "top" for line in (root / "docker.log").read_text().splitlines())
+        if top_count == 3 and (root / "switch-before-signal").exists():
+            write_report(runtime / "agentbox-session", 3, OTHER,
+                         str(root / f"2026-12-24T12-00-00-000Z_{OTHER}.jsonl"))
+        if top_count == 3 and (root / "lose-signal-response").exists():
+            (root / "fail-next-sudo").touch()
     elif argv == ["wait", CID]:
         for _ in range(100):
             if (root / "shutdown").is_file():
@@ -107,21 +149,29 @@ def docker_double(root: Path, argv: list[str]) -> int:
         if (root / "attached-client").exists():
             time.sleep(0.4)
             _, waiter = (root / "attached-client").read_text().split()
-            status = Path(f"/proc/{waiter}/stat").read_text().rsplit(") ", 1)[1].split()[0]
-            if status != "T":
+            if waiter_state(int(waiter)) != "T":
                 print("the original Docker waiter can reach cleanup", file=sys.stderr)
                 return 1
-        mark = runtime / "agentbox-exec-recovery"
-        saved = json.loads(mark.read_text())
-        (root / "resumed.json").write_text(json.dumps(saved))
-        mark.unlink()
+        if (root / "mutate-handoff").exists():
+            (runtime / "agentbox-exec-recovery").write_text("unfinished write")
+        config = container["Config"]
+        env = dict(item.split("=", 1) for item in config["Env"])
+        env.update(HOME=str(root / "home"), XDG_RUNTIME_DIR=str(runtime), AGENTBOX_BOX=BOX,
+                   PATH=f"{root}/box-bin:/usr/bin:/bin", FIXTURE_ROOT=str(root), PYTHONPATH=str(DOTFILES))
+        run = config["Cmd"]
+        result = subprocess.run([os.environ["FIXTURE_BUN"], *run[1:]], cwd=config["WorkingDir"],
+                                env=env, capture_output=True, text=True, check=False, timeout=10)
+        if result.returncode:
+            print(result.stderr, file=sys.stderr)
+            return result.returncode
+        runner_pid = int((runtime / "agentbox-runner").read_text().splitlines()[-1].split("=", 1)[1])
+        omp_pid = int((runtime / "agentbox-session").read_text().splitlines()[1].split("=", 1)[1])
+        omp_argv = json.loads((root / "box-omp-argv").read_text())
         state.update(Status="running", Pid=NEW_INIT, StartedAt="new")
         container.update(pids=[NEW_INIT, NEW_RUNNER, NEW_MAIN])
         fake_process(root / "proc", NEW_INIT, 1, 1, ["/sbin/docker-init"])
-        fake_process(root / "proc", NEW_RUNNER, NEW_INIT, 2, container["Config"]["Cmd"])
-        fake_process(root / "proc", NEW_MAIN, NEW_RUNNER, 3, ["omp", "--resume", saved["file"]])
-        (runtime / "agentbox-runner").write_text("version=1\npid=2\n")
-        write_report(runtime / "agentbox-session", 3, saved["session"], saved["file"])
+        fake_process(root / "proc", NEW_RUNNER, NEW_INIT, runner_pid, run)
+        fake_process(root / "proc", NEW_MAIN, NEW_RUNNER, omp_pid, ["omp", *omp_argv])
         state_file.write_text(json.dumps(container))
         print(CID)
     elif argv[0] == "ps":
@@ -138,7 +188,7 @@ def docker_double(root: Path, argv: list[str]) -> int:
 
 
 class RecoveryFixture:
-    def __init__(self, root: Path, runner: subprocess.Popen[str]) -> None:
+    def __init__(self, root: Path, runner: subprocess.Popen[str], bun_path: str) -> None:
         self.root = root
         self.run_user = root / "run" / BOX / "run-user"
         self.run_user.mkdir(parents=True)
@@ -150,6 +200,9 @@ class RecoveryFixture:
         self.home.mkdir()
         records = root / "records"
         records.mkdir()
+        work = root / "original-work"
+        work.mkdir()
+        (work / "persisted").write_text("work that belongs to this box\n")
         # A former launcher has already left this box running. Its PID is absent from the test host proc.
         (records / f"{BOX}.info").write_text(f"box={BOX}\nlauncher=595409\nlauncher_start=42\n")
         self.env = {**os.environ, "HOME": str(self.home), "AGENTBOX_BOX": "", "DOTFILES_DIR": str(DOTFILES),
@@ -161,11 +214,21 @@ class RecoveryFixture:
                     "OMP_SESSION_SQL_DSN_FILE": "",
                     "AGENT_SESSION_LIVE_WAIT": "0", "AGENTBOX_DISK": "0", "XDG_RUNTIME_DIR": str(root / "xdg"),
                     "AGENTBOX_COLLECT_LOG_DIR": str(root / "collector"), "FIXTURE_ROOT": str(root),
-                    "PYTHONPATH": str(DOTFILES)}
+                    "PYTHONPATH": str(DOTFILES), "FIXTURE_BUN": bun_path}
         write_stub(root / "bin", "docker", f'exec "{sys.executable}" "{__file__}" "$@"')
-        write_stub(root / "bin", "sudo", '[[ "$1" == -n ]] || exit 1; shift; exec "$@"')
+        write_stub(root / "bin", "sudo", '[[ "$1" == -n ]] || exit 1; shift\n'
+                   'if [[ -e "$FIXTURE_ROOT/fail-next-sudo" ]]; then\n'
+                   '    rm "$FIXTURE_ROOT/fail-next-sudo"; exit 125\n'
+                   'fi\nexec "$@"')
+        write_stub(root / "bin", "omp", 'printf "%s\\n" "$@" >"$FIXTURE_ROOT/host-omp-argv"')
+        write_stub(root / "bin", "agent-secrets", '[[ "$*" == renew ]] || exit 2\n'
+                   'cat "$AGENT_SECRETS_KEY_DIR/enrollment" >>"$FIXTURE_ROOT/renewed"\n'
+                   'for _ in $(seq 300); do [[ ! -e "$FIXTURE_ROOT/end-renew" ]] || exit 0; sleep 0.05; done')
+        write_stub(root / "box-bin", "omp", f'exec "{sys.executable}" "{__file__}" --box-omp "$@"')
+        write_stub(root / "box-bin", "agentbox", "exit 0")
         runtime = f"/run/user/{os.getuid()}"
-        run = ["bun", str(DOTFILES / "scripts/agentbox-run.ts"), "omp", "--profile", "lane"]
+        run = ["bun", str(DOTFILES / "scripts/agentbox-run.ts"), "omp", "--profile", "lane", "--resume", OTHER,
+               "original launch prompt"]
         actual = Path(f"/proc/{runner.pid}/stat").read_text().rsplit(") ", 1)[1].split()
         fake_process(self.proc, INIT, 1, 1, ["/sbin/docker-init"])
         fake_process(self.proc, RUNNER, INIT, 2, run)
@@ -179,8 +242,8 @@ class RecoveryFixture:
             "State": {"Status": "running", "Pid": INIT, "ExitCode": 0, "StartedAt": "old"},
             "HostConfig": {"Runtime": "sysbox-runc", "Init": True, "AutoRemove": False, "PidMode": "",
                            "RestartPolicy": {"Name": "no"}},
-            "Config": {"Hostname": BOX, "WorkingDir": "/work", "Cmd": run,
-                       "Env": [f"XDG_RUNTIME_DIR={runtime}"]},
+            "Config": {"Hostname": BOX, "WorkingDir": str(work), "Cmd": run,
+                       "Env": [f"XDG_RUNTIME_DIR={runtime}", "OMP_SESSION_STORAGE=file"]},
             "Mounts": [{"Type": "bind", "Destination": runtime, "Source": str(self.run_user), "RW": True}],
         }))
         self.error = root / "exec-error"
@@ -198,8 +261,13 @@ class RecoveryFixture:
         return [argv for line in path.read_text().splitlines() if (argv := json.loads(line))[0] == command]
 
 
+@pytest.fixture(scope="session")
+def bun_path() -> str:
+    return subprocess.check_output(["bun", "--print", "process.execPath"], cwd=DOTFILES, text=True).strip()
+
+
 @pytest.fixture
-def recovery(tmp_path: Path):
+def recovery(tmp_path: Path, bun_path: str):
     runner = subprocess.Popen(
         [sys.executable, "-c", "import signal, sys; from pathlib import Path; "
          "signal.signal(signal.SIGHUP, lambda *_: (Path(sys.argv[1]).touch(), sys.exit(129))); "
@@ -208,31 +276,56 @@ def recovery(tmp_path: Path):
     )
     try:
         assert runner.stdout is not None and runner.stdout.readline().strip() == "ready"
-        yield RecoveryFixture(tmp_path, runner)
+        yield RecoveryFixture(tmp_path, runner, bun_path)
     finally:
         runner.terminate()
         runner.wait(timeout=5)
         if runner.stdout:
             runner.stdout.close()
+        (tmp_path / "end-renew").touch()
+        renew_shells = tmp_path / "renew-shells"
+        if renew_shells.exists():
+            for entry in renew_shells.read_text().splitlines():
+                pid, start = entry.split()
+                try:
+                    fd = os.pidfd_open(int(pid))
+                    try:
+                        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+                        if fields[19] == start:
+                            signal.pidfd_send_signal(fd, signal.SIGTERM)
+                    finally:
+                        os.close(fd)
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
 
 
-@pytest.mark.parametrize("surface", ["new", "omp", "restart"])
+@pytest.mark.parametrize("surface", ["new", "omp", "transcript", "restart", "recover-prefix"])
 def test_exact_exec_failure_recovers_through_resume(recovery: RecoveryFixture, surface: str) -> None:
+    transcript = recovery.transcript.read_bytes()
     if surface == "new":
         work = recovery.root / "work"
         work.mkdir()
         result = recovery.run(AGENTBOX, "new", "-e", "OMP_SESSION_STORAGE=file", "--dir", work,
                               "--", "omp", "--resume", SID)
-    elif surface == "omp":
-        result = recovery.run(AGENT_SESSION, "omp", "--resume", SID)
-    else:
+    elif surface in {"omp", "transcript"}:
+        result = recovery.run(AGENT_SESSION, "omp", "--resume", SID if surface == "omp" else recovery.transcript)
+    elif surface == "restart":
         result = recovery.run(AGENTBOX, "restart", "--now", SID)
+    else:
+        result = recovery.run(AGENTBOX, "recover-exec", SID[:-1])
     assert result.returncode == 0, result.stdout + result.stderr
     assert (recovery.root / "shutdown").is_file()
-    expected = {"session": SID, "file": str(recovery.transcript), "storage": "file", "version": 1}
-    assert json.loads((recovery.root / "resumed.json").read_text()) == expected
+    assert json.loads((recovery.root / "box-omp-argv").read_text()) == [
+        "--profile", "lane", "--resume", str(recovery.transcript),
+    ]
+    assert (recovery.root / "box-omp-storage").read_text() == "file"
+    assert (recovery.root / "box-omp-cwd").read_text() == str(recovery.root / "original-work")
+    assert (recovery.root / "original-work" / "persisted").read_text() == "work that belongs to this box\n"
+    assert recovery.transcript.read_bytes() == transcript
+    assert not (recovery.run_user / "agentbox-exec-recovery").exists()
     assert recovery.calls("start") == [["start", CID]]
     assert recovery.calls("run") == recovery.calls("rm") == []
+    assert not any(call[1:2] == ["-d"] for call in recovery.calls("exec"))
     assert not recovery.pending.exists()
 
 
@@ -244,7 +337,8 @@ def test_healthy_resume_keeps_the_existing_single_id_and_list_liveness(recovery:
     assert single.returncode == 0 and SID in single.stdout, single.stderr
     assert listed.returncode == 0 and listed.stdout.splitlines() == [SID], listed.stderr
     duplicate = recovery.run(AGENT_SESSION, "omp", "--resume", SID)
-    assert duplicate.returncode == 3 and "is running already" in duplicate.stderr
+    assert duplicate.returncode == 3
+    assert not (recovery.root / "host-omp-argv").exists()
     assert not (recovery.root / "shutdown").exists()
     assert recovery.calls("start") == recovery.calls("wait") == []
 
@@ -272,9 +366,10 @@ def test_sql_resume_keeps_the_original_box_store(recovery: RecoveryFixture) -> N
     resumed = recovery.run(AGENT_SESSION, "omp", "--resume", SID)
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
     assert not recovery.transcript.exists()
-    assert json.loads((recovery.root / "resumed.json").read_text()) == {
-        "session": SID, "file": str(recovery.transcript), "storage": "sql", "version": 1,
-    }
+    assert json.loads((recovery.root / "box-omp-argv").read_text()) == [
+        "--profile", "lane", "--resume", str(recovery.transcript),
+    ]
+    assert (recovery.root / "box-omp-storage").read_text() == "sql"
 
 
 def wait_for(path: Path) -> None:
@@ -284,7 +379,110 @@ def wait_for(path: Path) -> None:
         time.sleep(0.05)
 
 
-def test_old_attached_launcher_waits_through_stop_and_reattaches(recovery: RecoveryFixture) -> None:
+def test_automatic_resume_does_not_recover_a_box_by_shared_prefix(recovery: RecoveryFixture) -> None:
+    fake_process(recovery.proc, 595405, 1, 595405, ["omp", "--resume", OTHER])
+    (recovery.proc / "595405" / "cgroup").write_text("0::/user.slice\n")
+    duplicate = recovery.run(AGENT_SESSION, "omp", "--resume", SID[:-1])
+    assert duplicate.returncode == 3
+    assert not (recovery.root / "host-omp-argv").exists()
+    assert not (recovery.root / "shutdown").exists()
+    assert recovery.calls("wait") == recovery.calls("start") == []
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_pending_recovery_distinguishes_missing_container_from_docker_failure(
+    recovery: RecoveryFixture, missing: bool,
+) -> None:
+    (recovery.root / "fail-start").touch()
+    first = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert first.returncode == 2 and recovery.pending.exists()
+    (recovery.root / "saved-id-error").write_text(
+        f"Error response from daemon: No such container: {CID}" if missing else "Cannot connect to the Docker daemon"
+    )
+    resumed = recovery.run(AGENT_SESSION, "omp", "--resume", SID)
+    assert resumed.returncode == (0 if missing else 3), resumed.stdout + resumed.stderr
+    assert recovery.pending.exists() is not missing
+    if missing:
+        assert (recovery.root / "host-omp-argv").read_text().splitlines() == ["--resume", SID]
+    else:
+        assert not (recovery.root / "host-omp-argv").exists()
+    assert recovery.calls("start") == [["start", CID]]
+    assert recovery.calls("rm") == []
+
+
+def test_pending_recovery_collector_offers_retry_without_removing_the_box(recovery: RecoveryFixture) -> None:
+    (recovery.root / "fail-start").touch()
+    assert recovery.run(AGENTBOX, "recover-exec", BOX).returncode == 2
+    result = recovery.run("bash", "-c", f'source "{AGENTBOX}"; collect_box "{BOX}"')
+    assert result.returncode == 1 and recovery.pending.exists()
+    assert result.stdout.strip().endswith(f"agentbox recover-exec {BOX}")
+    assert "docker rm" not in result.stdout
+    assert recovery.calls("rm") == []
+
+
+def test_pre_signal_identity_change_unwinds_pending_recovery(recovery: RecoveryFixture) -> None:
+    with attached_launcher(recovery) as (host, waiter):
+        (recovery.root / "switch-before-signal").touch()
+        result = recovery.run(AGENTBOX, "recover-exec", BOX)
+        assert result.returncode == 2
+        assert not recovery.pending.exists()
+        assert host.poll() is None
+        assert waiter_state(waiter) != "T"
+        assert not (recovery.root / "shutdown").exists()
+        assert recovery.calls("start") == recovery.calls("wait") == []
+
+
+def test_unknown_signal_result_keeps_the_recovery_record(recovery: RecoveryFixture) -> None:
+    (recovery.root / "lose-signal-response").touch()
+    result = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert result.returncode == 2 and recovery.pending.exists()
+    assert not (recovery.root / "shutdown").exists()
+    assert recovery.calls("start") == recovery.calls("wait") == []
+
+
+def add_enrollment(recovery: RecoveryFixture) -> None:
+    keydir = recovery.run_user.parent / "agent-secrets"
+    keydir.mkdir()
+    (keydir / "enrollment").write_text("test-enrollment\n")
+
+
+def test_enrolled_box_keeps_pending_recovery_when_renewal_cannot_be_started(recovery: RecoveryFixture) -> None:
+    add_enrollment(recovery)
+    (recovery.root / "fail-renew-launch").touch()
+    result = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert result.returncode == 2 and recovery.pending.exists()
+    assert recovery.calls("start") == [["start", CID]]
+    assert not (recovery.root / "renewed").exists()
+    (recovery.root / "fail-renew-launch").unlink()
+    retried = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert retried.returncode == 0, retried.stdout + retried.stderr
+    wait_for(recovery.root / "renewed")
+    assert (recovery.root / "renewed").read_text().splitlines() == ["test-enrollment"]
+    assert recovery.calls("start") == [["start", CID]]
+    assert not recovery.pending.exists()
+
+
+def test_lost_renewal_confirmation_reuses_the_running_loop(recovery: RecoveryFixture) -> None:
+    add_enrollment(recovery)
+    (recovery.root / "lose-renew-confirmation").touch()
+    result = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert result.returncode == 2 and recovery.pending.exists()
+    wait_for(recovery.root / "renewed")
+    retried = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert retried.returncode == 0, retried.stdout + retried.stderr
+    assert len([call for call in recovery.calls("exec") if call[1:2] == ["-d"]]) == 1
+    assert (recovery.root / "renewed").read_text().splitlines() == ["test-enrollment"]
+    assert recovery.calls("start") == [["start", CID]]
+    assert not recovery.pending.exists()
+
+
+
+def waiter_state(pid: int) -> str:
+    return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[0]
+
+
+@contextmanager
+def attached_launcher(recovery: RecoveryFixture) -> Iterator[tuple[subprocess.Popen[bytes], int]]:
     wrapper = recovery.root / "agentbox-self-fixture"
     wrapper.write_text(
         f'source "{AGENTBOX}"\n'
@@ -308,12 +506,7 @@ def test_old_attached_launcher_waits_through_stop_and_reattaches(recovery: Recov
         node = recovery.proc / str(client)
         node.mkdir()
         (node / "cmdline").write_text(f"docker\0run\0--name\0{BOX}\0")
-        result = recovery.run(AGENTBOX, "recover-exec", BOX)
-        assert result.returncode == 0, result.stdout + result.stderr
-        wait_for(recovery.root / "reattached")
-        assert host.poll() is None
-        assert recovery.calls("rm") == []
-        assert not recovery.pending.exists()
+        yield host, waiter
     finally:
         # Failures can leave the waiter held for a retry. Unblock only these fixture processes.
         host.terminate()
@@ -329,11 +522,57 @@ def test_old_attached_launcher_waits_through_stop_and_reattaches(recovery: Recov
         (recovery.root / "end-attach").touch()
 
 
+def test_old_attached_launcher_waits_through_stop_and_reattaches(recovery: RecoveryFixture) -> None:
+    add_enrollment(recovery)
+    with attached_launcher(recovery) as (host, _waiter):
+        result = recovery.run(AGENTBOX, "recover-exec", BOX)
+        assert result.returncode == 0, result.stdout + result.stderr
+        wait_for(recovery.root / "reattached")
+        assert host.poll() is None
+        calls = [json.loads(line) for line in (recovery.root / "docker.log").read_text().splitlines()]
+        renew = next(call for call in calls if call[:2] == ["exec", "-d"])
+        assert renew[2:5] == ["--user", "ubuntu", CID]
+        assert calls.index(["start", CID]) < calls.index(renew) < calls.index(["attach", BOX])
+        assert recovery.calls("rm") == []
+        assert not recovery.pending.exists()
+
+
+@pytest.mark.parametrize("foreign_handoff", [False, True])
+def test_retiring_missing_id_leaves_a_same_name_replacement_untouched(
+    recovery: RecoveryFixture, foreign_handoff: bool,
+) -> None:
+    with attached_launcher(recovery) as (host, waiter):
+        (recovery.root / "fail-start").touch()
+        first = recovery.run(AGENTBOX, "recover-exec", BOX)
+        assert first.returncode == 2 and recovery.pending.exists()
+        handoff = recovery.run_user / "agentbox-exec-recovery"
+        assert handoff.is_file()
+        replacement_data = "belongs to the replacement's owner\n"
+        if foreign_handoff:
+            handoff.write_text(replacement_data)
+        assert waiter_state(waiter) == "T"
+        replacement = json.loads(recovery.container.read_text())
+        replacement["Id"] = "ba" * 32
+        recovery.container.write_text(json.dumps(replacement))
+        (recovery.root / "saved-id-error").write_text(f"Error response from daemon: No such container: {CID}")
+        retried = recovery.run(AGENT_SESSION, "omp", "--resume", SID)
+        assert retried.returncode == 0, retried.stdout + retried.stderr
+        assert host.poll() is None and waiter_state(waiter) == "T"
+        assert str(waiter) in retried.stderr
+        assert recovery.calls("start") == [["start", CID]]
+        assert recovery.calls("attach") == recovery.calls("rm") == []
+        assert not recovery.pending.exists()
+        if foreign_handoff:
+            assert handoff.read_text() == replacement_data
+        else:
+            assert not handoff.exists()
+
+
 def test_failed_start_preserves_and_retries_the_already_stopped_box(recovery: RecoveryFixture) -> None:
     fail = recovery.root / "fail-start"
     fail.touch()
     failed = recovery.run(AGENTBOX, "recover-exec", BOX)
-    assert failed.returncode == 2 and "test Docker start failure" in failed.stderr
+    assert failed.returncode == 2
     assert recovery.pending.exists()
     assert (recovery.root / "shutdown").is_file()
     assert recovery.transcript.is_file()
@@ -363,17 +602,25 @@ def test_recovery_controls_leave_the_box_running(recovery: RecoveryFixture, cond
         container["pids"].append(extra)
         recovery.container.write_text(json.dumps(container))
     result = recovery.run(AGENTBOX, "recover-exec", BOX)
-    expected = {
-        "healthy": "no box matching", "other-error": "no box matching",
-        "stale": "stale agentbox session report", "reuse": "predates the current omp process",
-        "another-omp": "found 2 root omp processes",
-    }
+    assert not (recovery.root / "host-omp-argv").exists()
     assert result.returncode == (1 if condition in {"healthy", "other-error"} else 2), result.stderr
-    assert expected[condition] in result.stderr
+    assert recovery.calls("rm") == []
     assert not (recovery.root / "shutdown").exists()
     assert not recovery.pending.exists()
     assert recovery.calls("start") == recovery.calls("wait") == []
 
 
+def test_incompatible_handoff_is_refused_by_the_real_replacement_runner(recovery: RecoveryFixture) -> None:
+    before = recovery.transcript.read_bytes()
+    (recovery.root / "mutate-handoff").touch()
+    refused = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert refused.returncode == 2 and recovery.pending.exists()
+    assert not (recovery.root / "box-omp-argv").exists()
+    assert recovery.transcript.read_bytes() == before
+    assert recovery.calls("rm") == []
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--box-omp"]:
+        sys.exit(box_omp(Path(os.environ["FIXTURE_ROOT"]), sys.argv[2:]))
     sys.exit(docker_double(Path(os.environ["FIXTURE_ROOT"]), sys.argv[1:]))

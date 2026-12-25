@@ -41,8 +41,9 @@ agentbox runs each agent session in its own disposable [Sysbox](https://github.c
   `agentbox adopt <box>` can put a running box under the current launcher in its own pane.
 - A named resume checks whether the session's box lost `docker exec` after a Sysbox restart.
   For that failure, recovery checks the saved session and shuts it down gracefully. It starts the
-  same container again with its files and mounts, then resumes the saved session ID. If recovery
-  stops partway through, retry it on the host with `agentbox recover-exec <box|session-id>`.
+  same container again with its files and mounts, then resumes the saved session ID. The container
+  stop ends background processes and nested containers. If recovery stops partway through, retry
+  it on the host with `agentbox recover-exec <box|session-id>`.
 - When the host has the session database route, a new box uses the host's Cloud SQL Auth Proxy and
   writes omp transcripts directly to `omp_sessions`, including with `--no-host-writes`. Otherwise
   it uses file storage. An in-place restart or same-host re-box keeps the stored path and session
