@@ -478,7 +478,24 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It does not change packages/mnemopi,
 # so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
 # Roll back the switch, /move and getBranchFromCut changes to 18.18.6-sami.20261225-051717.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261225-092239"
+# v18.18.6-sami.20261225-131641 (commit c849ea34, sami-build run 51790720550 on release-candidate,
+# published by run 51791857065) adds on 20261225-092239:
+# - INFRA-3570/model-switch-no-resend-sami (df35c35a): a request after a model switch or a refit sends
+#   each message once.
+# - fix/rpc-worker-teardown-sami (46736b62): worker RPC replies survive teardown.
+# - feat/tool-background-sami (5b9ea40e): peer writes return after admission (delivered in the
+#   foreground without a job manager); extensions can hand a shell or Python call to its background job.
+# - INFRA-3570/snapcompact-reader-sami (33d69e72): the snapcompact archive reader decides once per branch
+#   and keeps no replaced history in memory.
+# - INFRA-3570/bare-index-linear-e5-sami (30892d26): a bare history:// render does work linear in the tree.
+# Linux x64 SHA-256: 9a52cedc08e3ef7107e688e6f9c46e678f30d9de0e3bac233346f1eb1f2516bb (equal to
+# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0, and a
+# truncated copy was refused. Installed bin/omp SHA-256
+# f0d7a6f52a4801deeaed79c378bf4aaefa96c5705411b713806c6525373813c5 equals the archive's;
+# `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It does not change packages/mnemopi,
+# so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
+# Roll back these five changes to 18.18.6-sami.20261225-092239.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261225-131641"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
