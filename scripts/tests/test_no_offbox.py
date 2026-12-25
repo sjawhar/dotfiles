@@ -19,6 +19,7 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parents[1] / "no-offbox"
 TELEPORT = SCRIPT.parent / "omp-teleport"
 BACKUP = SCRIPT.parent / "backup-shared-state"
+GATE = SCRIPT.parents[1] / "devbox/bulk-copy/offbox-gate.py"
 
 
 def stub(directory: Path, name: str, body: str) -> None:
@@ -310,6 +311,46 @@ class NoOffbox(unittest.TestCase):
         ok = self.root / "ok.list"
         ok.write_text("sami/ok/result.json\nsami/ok\n", encoding="utf-8")
         self.assertEqual(self.run_check("--root", str(self.data), "--from", str(ok)).returncode, 0)
+
+    def test_the_bulk_copy_gate_passes_only_empty_marker_files_of_either_name_under_an_exception(self) -> None:
+        """offbox-gate.py lets a shard go when each refusal is an empty marker file under an
+        exception path. A `.local-only` sits beside each `.no-offbox` once markers carry both
+        names, so either name can be such a fixture; any other marker in its directory, or one of
+        another type, still refuses."""
+        except_file = self.root / "except"
+        except_file.write_text(f"path {self.data / 'fixtures'}\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k != "SUDO_USER"}
+        env["HOME"] = str(self.home)
+        for name, markers, want in [
+            ("old", {".no-offbox": ""}, 0),
+            ("new", {".local-only": ""}, 0),
+            ("both", {".local-only": "", ".no-offbox": ""}, 0),
+            ("new-beside-a-real-old", {".local-only": "", ".no-offbox": "LANE-C, BET-357 evidence\n"}, 1),
+            ("new-with-text", {".local-only": "LANE-C, BET-357 evidence\n"}, 1),
+            ("new-directory", {".local-only/": ""}, 1),
+            ("new-dangling-link", {".local-only@": "missing"}, 1),
+        ]:
+            with self.subTest(name):
+                d = self.tree(f"fixtures/{name}")
+                for marker, content in markers.items():
+                    if marker.endswith("/"):
+                        (d / marker[:-1]).mkdir()
+                    elif marker.endswith("@"):
+                        (d / marker[:-1]).symlink_to(content)
+                    else:
+                        (d / marker).write_text(content, encoding="utf-8")
+                lst = self.root / f"{name}.list"
+                lst.write_bytes(f"fixtures/{name}/result.json".encode() + b"\0")
+                r = subprocess.run([sys.executable, str(GATE), str(SCRIPT), str(self.data), str(lst), str(except_file)],
+                                   capture_output=True, text=True, env=env, check=False, timeout=60)
+                self.assertEqual(r.returncode, want, r.stdout + r.stderr)
+        outside = self.tree("elsewhere")
+        (outside / ".local-only").write_text("", encoding="utf-8")
+        lst = self.root / "elsewhere.list"
+        lst.write_bytes(b"elsewhere/result.json\0")
+        r = subprocess.run([sys.executable, str(GATE), str(SCRIPT), str(self.data), str(lst), str(except_file)],
+                           capture_output=True, text=True, env=env, check=False, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
     def test_a_directory_removed_during_the_walk_is_skipped_and_counted(self) -> None:
         """S3's move at 03:06Z on 2026-11-03: `no-offbox -- <repo>/.git` refused because another

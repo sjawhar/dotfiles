@@ -19,10 +19,10 @@ TMPDIR="${TMPDIR:-/mnt/nvme/sami/tmp}"
 rc=0
 
 # The bucket is off this machine: no-offbox (beside this script) refuses a source under a
-# `.no-offbox` marker (in it, below it or above it) or a pattern of ~/.config/no-offbox/patterns,
-# and that source is skipped with the reason and counted as a failure. 5fa06c70 (INFRA-702)
-# dropped this check without a word, and an upload to a bucket is data leaving the machine, not
-# a box's reach.
+# `.local-only` or `.no-offbox` marker (in it, below it or above it) or a pattern of
+# ~/.config/no-offbox/patterns, and that source is skipped with the reason and counted as a
+# failure. 5fa06c70 (INFRA-702) dropped this check without a word, and an upload to a bucket is
+# data leaving the machine, not a box's reach.
 NO_OFFBOX="$(dirname "$(readlink -f "$0")")/no-offbox"
 may_leave() {
   local why
