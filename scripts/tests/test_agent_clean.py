@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import ctypes
 import errno
 import gc
 import glob
@@ -7632,8 +7633,8 @@ class InProcess(unittest.TestCase):
 
     def test_gocache_trim_skips_an_entry_used_between_its_first_look_and_its_removal(self) -> None:
         # Go's own trimSubdir looks, then removes. Right before a removal the step reads the entry's
-        # mtime again, and keeps one a go command used since. What it read counts against the cap,
-        # aged entries too, so a cache the kept entry leaves over its cap says so.
+        # mtime again, and keeps one a go command used since. The cap is judged after the age rule,
+        # from what it left: the kept entry counts, and the next oldest goes in its place.
         cache = self.shared_gocache()
         target, fresh = self.entry(cache, "ab01-a", 26), self.entry(cache, "cd01-a", 5)
         removing, touched = self.root / "removing", self.root / "touched"
@@ -7659,10 +7660,188 @@ class InProcess(unittest.TestCase):
                                    mock.patch.object(self.m, "gocache_pass", side_effect=passes, create=True),
                                    mock.patch.object(os, "stat", side_effect=look), GOCACHE_CAP_BYTES=cap)
         self.assertEqual(code, 0, said)
-        self.assertTrue(target.exists() and fresh.exists(), said)
-        self.assertIn("; still over its cap of 0.0 GiB: entries were used or removed since it read them", said)
+        self.assertTrue(target.exists(), said)
+        self.assertFalse(fresh.exists(), said)
+        self.assertNotIn("still over its cap", said)
         step = json.loads(log.read_text(encoding="utf-8"))["steps"][0]
-        self.assertEqual((step["removed"], step["kept"].get("refreshed")), (0, 1), step)
+        self.assertEqual((step["removed"], step["kept"].get("refreshed")), (1, 1), step)
+
+    def test_gocache_trim_refuses_a_root_with_a_symlink_on_its_path(self) -> None:
+        # The re-review of ccf17b8a: roots() resolved a root with realpath, and a part swapped for a
+        # symlink in the meantime sent the trim to another tree's gocache. Its roots are not resolved
+        # now, and one with a symlink anywhere on its path is refused.
+        other = self.shared_gocache("elsewhere")
+        bait = self.entry(other, "ab01-a", 26)
+        (self.root / "link").symlink_to(self.root / "elsewhere")
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "link"))
+        self.assertEqual(code, 0, said)
+        self.assertTrue(bait.exists(), said)
+        self.assertIn(f"gocache-trim: refused root {self.root / 'link'}: ", said)
+
+    def test_gocache_tree_keeps_a_directory_swapped_between_its_listing_and_its_open(self) -> None:
+        # As shutil.rmtree does: a directory the walk opens must be the one its listing read.
+        top = self.root / "t"
+        tool = top / "1206-d"
+        (tool / "sub").mkdir(parents=True)
+        _ = (tool / "sub" / "f").write_bytes(b"x")
+        fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        dev = os.stat(tool).st_dev
+        real_stat = os.stat
+
+        def listing(path: Any, *args: Any, **kwargs: Any) -> Any:
+            st = real_stat(path, *args, **kwargs)
+            if path == "sub":  # the listing saw another directory than the one now there
+                return os.stat_result((st.st_mode, st.st_ino + 1, *tuple(st)[2:]))
+            return st
+
+        with mock.patch.object(os, "stat", side_effect=listing), self.assertRaises(OSError):
+            _ = self.m.gocache_tree("1206-d", fd, dev, True)
+        self.assertTrue((tool / "sub" / "f").exists())
+
+    def test_gocache_trim_finishes_a_cached_executable_whose_files_another_removed_meanwhile(self) -> None:
+        # The re-review of ccf17b8a: a file of a cached executable gone before its unlink left the
+        # directory half removed, counted as nothing and said nowhere.
+        cache = self.shared_gocache()
+        tool = cache / "12" / "1206-d"
+        tool.mkdir()
+        for name in ("a", "b"):
+            _ = (tool / name).write_bytes(b"x" * 8192)
+        _ = self.used(tool, 26)
+        real_unlink = os.unlink
+
+        def raced(path: Any, *args: Any, **kwargs: Any) -> None:  # another process takes it first
+            real_unlink(path, *args, **kwargs)
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", path)
+
+        log = self.root / "log.jsonl"
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch", AGENT_CLEAN_LOG=str(log)),
+                                   mock.patch.object(os, "unlink", side_effect=raced))
+        self.assertEqual(code, 0, said)
+        self.assertFalse(tool.exists(), said)
+        step = json.loads(log.read_text(encoding="utf-8"))["steps"][0]
+        self.assertEqual((step["removed"], step["kept"].get("vanished")), (1, 2), step)
+
+    def test_gocache_trim_workers_die_with_the_run(self) -> None:
+        # Each worker asks the kernel for SIGKILL when the run that forked it ends (PR_SET_PDEATHSIG).
+        cache = self.shared_gocache()
+        _ = [self.entry(cache, f"{i:02x}01-a", 26) for i in range(4)]
+        record = self.root / "workers"
+        real_unlink = os.unlink
+
+        def unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+            sig = ctypes.c_int(0)
+            _ = ctypes.CDLL(None, use_errno=True).prctl(2, ctypes.byref(sig))  # PR_GET_PDEATHSIG
+            with open(record, "a", encoding="utf-8") as f:
+                _ = f.write(f"{os.getppid()} {sig.value}\n")
+            real_unlink(path, *args, **kwargs)
+
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch"),
+                                   mock.patch.object(os, "unlink", side_effect=unlink), GOCACHE_WORKERS=2)
+        self.assertEqual(code, 0, said)
+        rows = [line.split() for line in record.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual({(int(ppid), int(sig)) for ppid, sig in rows}, {(os.getpid(), int(signal.SIGKILL))}, rows)
+
+    def test_gocache_trim_leaks_no_pipe_when_a_signal_comes_as_a_fork_returns(self) -> None:
+        # The re-review of ccf17b8a: the run unblocked signals before it closed the worker's ends of
+        # the two pipes, so a signal then left both open. A signal at that unblocking is raised here.
+        cache = self.shared_gocache()
+        _ = self.entry(cache, "ab01-a", 26)
+        me = os.getpid()
+        pipes: list[tuple[int, int]] = []
+        armed = [False]
+        real_pipe, real_mask = os.pipe, signal.pthread_sigmask
+
+        def pipe() -> tuple[int, int]:
+            ends = real_pipe()
+            if os.getpid() == me:
+                pipes.extend((fd, os.fstat(fd).st_ino) for fd in ends)
+            return ends
+
+        def mask(how: Any, signals: Any) -> Any:
+            old = real_mask(how, signals)
+            if os.getpid() == me:
+                if how == signal.SIG_BLOCK and set(signals) == set(signal.valid_signals()):
+                    armed[0] = True
+                elif how == signal.SIG_SETMASK and armed[0]:
+                    armed[0] = False
+                    raise RuntimeError("a signal as the fork returns")
+            return old
+
+        def still_open(fd: int, ino: int) -> bool:
+            try:
+                st = os.fstat(fd)
+            except OSError:
+                return False
+            return stat.S_ISFIFO(st.st_mode) and st.st_ino == ino
+
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch"),
+                                   mock.patch.object(os, "pipe", side_effect=pipe),
+                                   mock.patch.object(signal, "pthread_sigmask", side_effect=mask), GOCACHE_WORKERS=1)
+        self.assertEqual(code, 1, said)
+        self.assertEqual(len(pipes), 4, pipes)
+        self.assertEqual([fd for fd, ino in pipes if still_open(fd, ino)], [], said)
+
+    def test_gocache_trim_waits_out_its_grace_without_spinning(self) -> None:
+        # The re-review of ccf17b8a: past the budget the wait for the workers had no floor, and spun.
+        cache = self.shared_gocache()
+        _ = [self.entry(cache, f"{i:02x}01-a", 26) for i in range(2)]
+        me = os.getpid()
+        calls = [0]
+        real_select = self.m.select.select
+
+        def counting(*args: Any) -> Any:
+            if os.getpid() == me and self.m.BUDGET.left() <= 0:  # the waits in the grace, past the budget
+                calls[0] += 1
+            return real_select(*args)
+
+        def stuck(*_: Any, **__: Any) -> None:
+            time.sleep(40)
+
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch"),
+                                   mock.patch.object(os, "unlink", side_effect=stuck),
+                                   mock.patch.object(self.m.select, "select", side_effect=counting),
+                                   BUDGET_SECONDS=1, GOCACHE_GRACE_SECONDS=1)
+        self.assertEqual(code, 0, said)
+        self.assertLess(calls[0], 30, said)  # 0.1 s at least each, in a grace of 1 s
+
+    def test_gocache_trim_counts_no_entry_another_removed_against_its_cap(self) -> None:
+        # An entry past the age limit that another removes first is gone: the cap, judged after the
+        # age rule from what it left, does not count it, and reports no cache over its cap.
+        cache = self.shared_gocache()
+        gone, fresh = self.entry(cache, "ab01-a", 26), self.entry(cache, "cd01-a", 5)
+        real_pass = self.m.gocache_pass
+        calls: list[int] = []
+
+        def passes(*args: Any) -> Any:
+            calls.append(1)
+            if len(calls) == 2:  # another removes it before the age rule comes to it
+                gone.unlink()
+            return real_pass(*args)
+
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch"),
+                                   mock.patch.object(self.m, "gocache_pass", side_effect=passes),
+                                   GOCACHE_CAP_BYTES=self.blocks(fresh)[0])
+        self.assertEqual(code, 0, said)
+        self.assertTrue(fresh.exists(), said)
+        self.assertNotIn("still over its cap", said)
+
+    def test_gocache_trim_takes_the_oldest_day_of_the_age_rule_first(self) -> None:
+        # The age rule goes a day past the limit at a time, oldest first, each day a pass of its own,
+        # so a deadline never leaves a 72 h entry while a 26 h one went.
+        cache = self.shared_gocache()
+        older, newer = self.entry(cache, "ff01-a", 72), self.entry(cache, "0001-a", 26)
+        real_unlink = os.unlink
+
+        def slow(path: Any, *args: Any, **kwargs: Any) -> None:
+            real_unlink(path, *args, **kwargs)
+            time.sleep(1.5)
+
+        code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch"),
+                                   mock.patch.object(os, "unlink", side_effect=slow), BUDGET_SECONDS=1)
+        self.assertEqual(code, 0, said)
+        self.assertFalse(older.exists(), said)
+        self.assertTrue(newer.exists(), said)
 
     def test_all_runs_gocache_trim_after_go_caches(self) -> None:
         ran: list[str] = []
