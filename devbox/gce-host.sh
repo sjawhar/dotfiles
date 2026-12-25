@@ -21,7 +21,8 @@
 #      with Docker;
 #   4. Tailscale, joined as Sami's own node by his interactive login (installers/tailscale.sh
 #      prints the login URL and waits until he signs in);
-#   5. systemd lingering for the user, so user services outlive the last login;
+#   5. systemd lingering for the user, so user services outlive the last login, and a restart of the
+#      user manager when it is killed (devbox/user-manager-restart.conf);
 #   6. sysstat, whose `sar` history is how the spec's acceptance A4 is measured.
 #
 # Usage: sudo devbox/gce-host.sh
@@ -254,6 +255,14 @@ source "${DOTFILES_DIR}/installers/tailscale.sh"
 # The user's services (the forward server, the secrets helper, every devbox timer) die with the
 # last login session without it (AGENTS.md, "Environment Facts").
 loginctl enable-linger "$devbox_user"
+# Lingering does not start a killed user manager again; this drop-in does (the file says why). It
+# applies to the running manager at the reload, and restarts nothing now.
+manager_restart_conf="/etc/systemd/system/user@${DEVBOX_UID}.service.d/60-restart.conf"
+if ! cmp -s "$DEVBOX_DIR/user-manager-restart.conf" "$manager_restart_conf"; then
+    install -D -m 644 "$DEVBOX_DIR/user-manager-restart.conf" "$manager_restart_conf"
+    systemctl daemon-reload
+    echo "gce-host.sh: installed $manager_restart_conf"
+fi
 
 # The operator's root, independent of google-guest-agent: the agent puts a user in its
 # google-sudoers group while that user has an ssh key in the instance metadata and takes them out
