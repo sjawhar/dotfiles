@@ -31,6 +31,7 @@ PENDING = "exec-recovery.json"
 HANDOFF = "agentbox-exec-recovery"
 DOCKER_TIMEOUT = 20
 STOP_TIMEOUT = 120
+MAIN_GONE_TIMEOUT = 5
 REPORT_TIMEOUT = 120
 SIGNAL_REFUSED = 4
 
@@ -179,14 +180,23 @@ def write_record(path: Path, record: Mapping[str, object], mode: int = 0o600) ->
 
 
 def command(
-    *argv: str, timeout: int = DOCKER_TIMEOUT, env: Mapping[str, str] | None = None, input_text: str | None = None,
+    *argv: str, timeout: float = DOCKER_TIMEOUT, env: Mapping[str, str] | None = None, input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False,
                           env=env, input=input_text)
 
 
-def docker_json(target: str) -> DockerContainer | None:
-    result = command("docker", "inspect", "--type", "container", target)
+def docker_timeout(deadline: float | None) -> float:
+    if deadline is None:
+        return DOCKER_TIMEOUT
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("Docker shutdown observation", 0)
+    return min(DOCKER_TIMEOUT, remaining)
+
+
+def docker_json(target: str, *, deadline: float | None = None) -> DockerContainer | None:
+    result = command("docker", "inspect", "--type", "container", target, timeout=docker_timeout(deadline))
     if result.returncode != 0:
         error = result.stderr.strip()
         missing = {f"Error: No such container: {target}", f"Error: No such object: {target}",
@@ -331,13 +341,25 @@ def verified_session(
             "report": report}
 
 
+def same_session(current: Report, original: Report) -> bool:
+    return (current["session"], current["file"]) == (original["session"], original["file"])
+
+
+def same_runner(current: Snapshot, original: Snapshot) -> bool:
+    return current["init"] == original["init"] and current["runner"] == original["runner"]
+
+
+def same_main(current: Snapshot, original: Snapshot) -> bool:
+    return same_runner(current, original) and current["main"] == original["main"]
+
+
 def process_probe(
     args: RecoveryArgs, container: DockerContainer, box: str, run_user: Path, storage: Storage,
-    expected: Snapshot | None = None,
+    expected: Snapshot | None = None, *, deadline: float | None = None,
 ) -> Snapshot:
     try:
         cid, init = container["Id"], container["State"]["Pid"]
-        top = command("docker", "top", cid, "-eo", "pid")
+        top = command("docker", "top", cid, "-eo", "pid", timeout=docker_timeout(deadline))
         lines = top.stdout.splitlines()
         require(top.returncode == 0 and lines and lines[0].strip() == "PID" and
                 all(line.strip().isdecimal() for line in lines[1:]), f"Docker could not list processes in {box}")
@@ -351,7 +373,8 @@ def process_probe(
         if expected is not None:
             raise SignalRejected("not-signalled", str(error)) from error
         raise
-    reply = command("sudo", "-n", "/usr/bin/python3", str(Path(__file__)), "--processes", input_text=payload)
+    reply = command("sudo", "-n", "/usr/bin/python3", str(Path(__file__)), "--processes",
+                    input_text=payload, timeout=docker_timeout(deadline))
     if expected is not None and reply.returncode == SIGNAL_REFUSED:
         match reply.stdout.strip():
             case "not-signalled" | "session-changed" | "main-gone" as reason:
@@ -397,20 +420,17 @@ def root_process_probe() -> int:
             return refuse_signal("not-signalled", str(error))
         if vanished(fd):
             return refuse_signal("main-gone", "the original omp has exited")
-        if current != expected:
-            old_report, new_report = expected["report"], current["report"]
-            if (current["main"] == expected["main"] and current["runner"] == expected["runner"] and
-                    current["init"] == expected["init"] and
-                    (old_report["session"], old_report["file"]) != (new_report["session"], new_report["file"])):
-                return refuse_signal("session-changed", "the original omp now reports a different session or transcript")
-            return refuse_signal("not-signalled", "the box's session changed before shutdown")
+        if not same_main(current, expected):
+            return refuse_signal("not-signalled", "the box's processes changed before shutdown")
+        if not same_session(current["report"], expected["report"]):
+            return refuse_signal("session-changed", "the original omp now reports a different session or transcript")
         try:
             signal.pidfd_send_signal(fd, signal.SIGHUP)
         except ProcessLookupError:
             return refuse_signal("main-gone", "the original omp has exited")
     finally:
         os.close(fd)
-    print(json.dumps(expected))
+    print(json.dumps(current))
     return 0
 
 
@@ -601,19 +621,20 @@ def settle_missing_container_waiter(args: RecoveryArgs, box: str, saved: Recover
     pid, start = client
     # The old launcher still attaches and cleans up by name.
     try:
-        try:
-            state, _, waiter_start = proc_stat(args.proc, pid)
-        except FileNotFoundError:
-            return
-        if state != "T" or waiter_start != start:
-            return
-        if docker_json(box) is None:
-            release_launcher(args.proc, client)
-            return
-        reason = "the name now identifies another container"
-    except (Refusal, OSError, ValueError, IndexError, subprocess.TimeoutExpired) as error:
-        reason = str(error)
-    print(f"agentbox: kept {box}'s old Docker waiter paused (PID {pid}, start {start}): {reason}", file=sys.stderr)
+        state, _, waiter_start = proc_stat(args.proc, pid)
+    except FileNotFoundError:
+        return
+    if state != "T" or waiter_start != start:
+        return
+    identity = f"{box}'s paused Docker waiter (PID {pid}, start {start})"
+    try:
+        named = docker_json(box)
+    except (Refusal, OSError, ValueError, subprocess.TimeoutExpired) as error:
+        raise Refusal(f"could not check the name for {identity}: {error}") from error
+    if named is None:
+        release_launcher(args.proc, client)
+    else:
+        print(f"agentbox: kept {identity} paused because the name identifies another container", file=sys.stderr)
 
 
 def retire_missing_container(args: RecoveryArgs, pending: Path, saved: RecoveryRecord, boot: str) -> int:
@@ -631,6 +652,50 @@ def preserve_for_recovery(args: RecoveryArgs, pending: Path, saved: RecoveryReco
         fresh = docker_json(saved["cid"])
         require(original_running(fresh, saved), "the box changed before recovery was recorded")
         write_record(pending, saved)
+
+
+def original_exited(container: DockerContainer, saved: RecoveryRecord) -> bool:
+    state = container["State"]
+    return (container["Id"] == saved["cid"] and state["StartedAt"] == saved["started"] and
+            state["Status"] == "exited" and state["Pid"] == 0)
+
+
+def observe_shutdown(
+    args: RecoveryArgs, pending: Path, saved: RecoveryRecord, run_user: Path, timeout: int,
+) -> DockerContainer | None:
+    deadline = time.monotonic() + timeout
+    cid = saved["cid"]
+    box = pending.parent.name
+    original = saved["exact"]
+    pid, start = original["main"]
+    no_outcome = f"omp PID {pid}, start {start}: no container exit or verified replacement before timeout"
+
+    def inspect() -> DockerContainer | None:
+        try:
+            return docker_json(cid, deadline=deadline)
+        except subprocess.TimeoutExpired as error:
+            raise Refusal(no_outcome) from error
+
+    while time.monotonic() < deadline:
+        container = inspect()
+        if container is None or original_exited(container, saved):
+            return container
+        require(original_running(container, saved), "the container generation changed while observing shutdown")
+        try:
+            current = process_probe(args, container, box, run_user, saved["storage"], deadline=deadline)
+        except (Refusal, OSError, ValueError, subprocess.TimeoutExpired):
+            current = None
+        # The runner may already have scheduled a relaunch when it receives the hang-up.
+        if current is not None and same_runner(current, original) and current["main"] != original["main"]:
+            container = inspect()
+            if container is None or original_exited(container, saved):
+                return container
+            require(original_running(container, saved), "the container generation changed before releasing the launcher")
+            release_launcher(args.proc, saved["client"])
+            pending.unlink()
+            raise Refusal("the original runner started a replacement omp in the same box")
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    raise Refusal(no_outcome)
 
 
 def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
@@ -682,7 +747,8 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
                     fresh = docker_json(cid)
                     if fresh is None or not original_running(fresh, saved):
                         raise Refusal("the box changed before shutdown")
-                    require(process_probe(args, fresh, box, run_user, storage) == saved["exact"],
+                    current = process_probe(args, fresh, box, run_user, storage)
+                    require(same_main(current, saved["exact"]) and same_session(current["report"], report),
                             "the box's session changed before shutdown")
                 except BaseException:
                     if original_running(docker_json(cid), saved):
@@ -692,37 +758,40 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
                 saved["shutdown"] = True
                 write_record(pending, saved)
             print(f"agentbox: {box}: Docker exec is broken, hanging up session {report['session']}", flush=True)
+            shutdown_timeout = STOP_TIMEOUT
             try:
                 _ = process_probe(args, container, box, run_user, storage, expected=saved["exact"])
             except SignalRejected as error:
-                current = docker_json(cid)
-                if current is None:
-                    return retire_missing_container(args, pending, saved, boot)
-                same_running = original_running(current, saved)
                 if error.reason == "main-gone":
-                    state_now = current["State"]
-                    already_exited = (current["Id"] == cid and state_now["StartedAt"] == saved["started"] and
-                                      state_now["Status"] == "exited" and state_now["Pid"] == 0)
-                    require(same_running or already_exited, "the container generation changed after omp exited")
+                    shutdown_timeout = MAIN_GONE_TIMEOUT
                 else:
-                    # A retry can only clear earlier intent with proof that the original omp is live on another session.
-                    if same_running and (not previous_shutdown or error.reason == "session-changed"):
+                    current_container = docker_json(cid)
+                    if current_container is None:
+                        return retire_missing_container(args, pending, saved, boot)
+                    # A retry can only clear earlier intent with proof the original omp has switched sessions.
+                    if original_running(current_container, saved) and (
+                        not previous_shutdown or error.reason == "session-changed"
+                    ):
                         release_launcher(args.proc, client)
                         pending.unlink()
                     raise
-            wait = command("docker", "wait", cid, timeout=STOP_TIMEOUT)
-            container = docker_json(cid)
+            container = observe_shutdown(args, pending, saved, run_user, shutdown_timeout)
             if container is None:
                 return retire_missing_container(args, pending, saved, boot)
-            require(wait.returncode == 0, "the box did not finish shutting down")
             state = container["State"]
         if state["Status"] == "exited":
             require(state["Pid"] == 0, "the box still has an init process")
             if not saved.get("drained"):
-                require(state["StartedAt"] == saved["started"] and state["ExitCode"] in {0, 129},
-                        "the old box did not shut down cleanly")
-                stopped_report = parse_report(run_user / "agentbox-session")
-                require(stopped_report == report, "the box switched sessions while shutting down")
+                require(original_exited(container, saved), "Docker did not confirm the original generation exited")
+                saved_session = f"session {report['session']} at {report['file']}"
+                try:
+                    stopped_report = parse_report(run_user / "agentbox-session")
+                except (Refusal, OSError, ValueError) as error:
+                    raise Refusal(f"Docker container {cid} exited without a verifiable final session report ({error}). " +
+                                  f"Named recovery can only resume the saved {saved_session}.") from error
+                if not same_session(stopped_report, report):
+                    raise Refusal(f"Docker container {cid} last reported session {stopped_report['session']} at " +
+                                  f"{stopped_report['file']}. Named recovery can only resume the saved {saved_session}.")
             check_dead(args, dsn, report)
             check_store(args, dsn, report)
             saved["drained"] = True

@@ -66,6 +66,31 @@ def box_omp(root: Path, argv: list[str]) -> int:
     return 0
 
 
+def observe_container(root: Path, container: dict[str, object]) -> None:
+    state = container["State"]
+    assert isinstance(state, dict)
+    if state["StartedAt"] != "old" or state["Status"] != "running":
+        return
+    if not ((root / "shutdown.complete").is_file() or (root / "main-exited").is_file()):
+        return
+    scheduled = root / "replacement-on-hup"
+    if scheduled.is_file():
+        pids = [INIT, RUNNER, int(scheduled.read_text())]
+        if container["pids"] == pids:
+            return
+        container["pids"] = pids
+    else:
+        pids = container["pids"]
+        assert isinstance(pids, list)
+        for pid in pids:
+            (root / "proc" / str(pid) / "comm").write_text("gone\n")
+        state.update(Status="exited", Pid=0, ExitCode=129)
+        container["pids"] = []
+    tmp = root / f"container.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(container))
+    tmp.replace(root / "container.json")
+
+
 def docker_double(root: Path, argv: list[str]) -> int:
     state_file = root / "container.json"
     container = json.loads(state_file.read_text())
@@ -76,6 +101,8 @@ def docker_double(root: Path, argv: list[str]) -> int:
     with (root / "docker.log").open("a") as stream:
         print(json.dumps(argv), file=stream)
     pending = runtime.parent / "exec-recovery.json"
+    if argv[0] == "inspect":
+        observe_container(root, container)
     if argv[0] == "inspect" and "--type" in argv:
         reply = root / "saved-id-error"
         if argv[-1] == CID and reply.exists():
@@ -89,6 +116,12 @@ def docker_double(root: Path, argv: list[str]) -> int:
         print(json.dumps([container]))
     elif argv[0] == "inspect" and "{{.Id}}" in argv:
         print(CID)
+    elif argv[0] == "inspect" and "{{.State.Status}}" in argv:
+        print(state["Status"])
+    elif argv[0] == "inspect" and "{{.State.ExitCode}}" in argv:
+        print(state["ExitCode"])
+    elif argv == ["rm", "-v", BOX]:
+        (root / "container-removed").touch()
     elif argv[:5] == ["exec", "-d", "--user", "ubuntu", CID]:
         if (root / "fail-renew-launch").exists():
             return 1
@@ -138,19 +171,23 @@ def docker_double(root: Path, argv: list[str]) -> int:
                          str(root / f"2026-12-24T12-00-00-000Z_{OTHER}.jsonl"))
         if top_count == 3 and (root / "lose-signal-response").exists():
             (root / "fail-next-sudo").touch()
+        delayed_report = root / "delayed-replacement-report"
+        if delayed_report.exists() and json.loads(delayed_report.read_text())[0] in container["pids"]:
+            observations = root / "replacement-censuses"
+            with observations.open("a") as stream:
+                print("census", file=stream)
+            if len(observations.read_text().splitlines()) == 3:
+                _, namespace_pid, sid, file = json.loads(delayed_report.read_text())
+                write_report(runtime / "agentbox-session", namespace_pid, sid, file)
+                delayed_report.unlink()
     elif argv == ["wait", CID]:
         for _ in range(100):
-            if (root / "shutdown").is_file() or (root / "main-exited").is_file():
-                break
+            observe_container(root, container)
+            if state["Status"] == "exited":
+                print(state["ExitCode"])
+                return 0
             time.sleep(0.02)
-        else:
-            return 1
-        for pid in container["pids"]:
-            node = root / "proc" / str(pid)
-            (node / "comm").write_text("gone\n")
-        state.update(Status="exited", Pid=0, ExitCode=129)
-        state_file.write_text(json.dumps(container))
-        print(129)
+        return 1
     elif argv == ["run", "--name", BOX]:
         (root / "attached-client").write_text(f"{os.getpid()} {os.getppid()}")
         for _ in range(300):
@@ -233,6 +270,7 @@ class RecoveryFixture:
                     "PATH": f"{root}/bin:/usr/bin:/bin", "AGENTBOX_SELF_COPY": "",
                     "AGENTBOX_RUN_BASE": str(root / "run"), "AGENTBOX_RECORDS": str(records),
                     "AGENTBOX_DISKS": str(records), "AGENTBOX_BOXES": str(root / "boxes"),
+                    "AGENTBOX_EXITS": str(root / "exits.tsv"), "AGENTBOX_CACHE_ROOT": str(root / "box-cache"),
                     "AGENTBOX_PROC": str(self.proc), "OMP_SESSION_LIVE_PROC": str(self.proc),
                     "AGENTBOX_IDENTITY_FILE": str(root / "never-box"), "OMP_SESSION_FILE_STORAGE": "1",
                     "OMP_SESSION_SQL_DSN_FILE": "",
@@ -274,9 +312,9 @@ class RecoveryFixture:
         self.error.write_text(OCI_FAILURE)
         self.pending = self.run_user.parent / "exec-recovery.json"
 
-    def run(self, *args: str | Path, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+    def run(self, *args: str | Path, stdin: str | None = None, timeout: int = 30) -> subprocess.CompletedProcess[str]:
         return subprocess.run(args, cwd=self.root, env=self.env, capture_output=True, text=True,
-                              input=stdin, timeout=30, check=False)
+                              input=stdin, timeout=timeout, check=False)
 
     def calls(self, command: str) -> list[list[str]]:
         path = self.root / "docker.log"
@@ -290,22 +328,38 @@ def bun_path() -> str:
     return subprocess.check_output(["bun", "--print", "process.execPath"], cwd=DOTFILES, text=True).strip()
 
 
-@pytest.fixture
-def recovery(tmp_path: Path, bun_path: str):
+@contextmanager
+def observing_hup(marker: Path) -> Iterator[subprocess.Popen[str]]:
     runner = subprocess.Popen(
-        [sys.executable, "-c", "import signal, sys; from pathlib import Path; "
-         "signal.signal(signal.SIGHUP, lambda *_: (Path(sys.argv[1]).touch(), sys.exit(129))); "
-         "print('ready', flush=True); signal.pause()", str(tmp_path / "shutdown")],
+        [sys.executable, "-c", "import signal, sys, time; from pathlib import Path\n"
+         "marker = Path(sys.argv[1])\n"
+         "def shutdown(*_):\n"
+         "    marker.touch()\n"
+         "    delay = marker.with_suffix('.delay')\n"
+         "    if delay.is_file():\n"
+         "        time.sleep(float(delay.read_text()))\n"
+         "    marker.with_suffix('.complete').touch()\n"
+         "    sys.exit(129)\n"
+         "signal.signal(signal.SIGHUP, shutdown)\n"
+         "print('ready', flush=True); signal.pause()", str(marker)],
         stdout=subprocess.PIPE, text=True,
     )
     try:
         assert runner.stdout is not None and runner.stdout.readline().strip() == "ready"
-        yield RecoveryFixture(tmp_path, runner, bun_path)
+        yield runner
     finally:
         runner.terminate()
         runner.wait(timeout=5)
         if runner.stdout:
             runner.stdout.close()
+
+
+@pytest.fixture
+def recovery(tmp_path: Path, bun_path: str):
+    try:
+        with observing_hup(tmp_path / "shutdown") as runner:
+            yield RecoveryFixture(tmp_path, runner, bun_path)
+    finally:
         (tmp_path / "end-renew").touch()
         renew_shells = tmp_path / "renew-shells"
         if renew_shells.exists():
@@ -367,7 +421,7 @@ def test_healthy_resume_keeps_the_existing_single_id_and_list_liveness(recovery:
     assert recovery.calls("start") == recovery.calls("wait") == []
 
 
-def test_sql_resume_keeps_the_original_box_store(recovery: RecoveryFixture) -> None:
+def configure_sql_store(recovery: RecoveryFixture) -> None:
     container = json.loads(recovery.container.read_text())
     runtime = f"/run/user/{os.getuid()}"
     sql = recovery.root / "xdg" / "omp-session-sql"
@@ -382,11 +436,21 @@ def test_sql_resume_keeps_the_original_box_store(recovery: RecoveryFixture) -> N
     row = json.dumps([str(recovery.transcript), 100, 12])
     write_stub(recovery.root / "bin", "psql", 'sql="$(cat)"\n'
                'case "$sql" in\n'
-               '  *omp_session_leases*) printf "E\\n" ;;\n'
-               f'  *omp_session_files*) printf \'%s\\n\' \'{row}\' ;;\n'
+               '  *omp_session_leases*)\n'
+               '    if [[ -e "$FIXTURE_ROOT/live-lease" ]]; then\n'
+               '        now="$(date +%s%3N)"\n'
+               f'        printf "L\\t%s\\tlease-holder\\t34\\t%s\\t%s\\n" "{SID}" "$now" "$now"\n'
+               '        touch "$FIXTURE_ROOT/lease-read"\n'
+               '    fi\n'
+               '    printf "E\\n" ;;\n'
+               f'  *omp_session_files*) [[ -e "$FIXTURE_ROOT/no-stored-row" ]] || printf \'%s\\n\' \'{row}\' ;;\n'
                '  *) exit 1 ;;\n'
                'esac')
     recovery.env.pop("OMP_SESSION_FILE_STORAGE")
+
+
+def test_sql_resume_keeps_the_original_box_store(recovery: RecoveryFixture) -> None:
+    configure_sql_store(recovery)
     resumed = recovery.run(AGENT_SESSION, "omp", "--resume", SID)
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
     assert not recovery.transcript.exists()
@@ -437,9 +501,23 @@ def test_pending_recovery_distinguishes_missing_container_from_docker_failure(
 def test_pending_recovery_collector_preserves_the_box(recovery: RecoveryFixture) -> None:
     (recovery.root / "fail-start").touch()
     assert recovery.run(AGENTBOX, "recover-exec", BOX).returncode == 2
-    result = recovery.run("bash", "-c", f'source "{AGENTBOX}"; collect_box "{BOX}"')
+    write_stub(recovery.root / "bin", "systemctl", "exit 0")
+    old = time.time() - 7200
+    runtime = recovery.run_user.parent
+    records = recovery.root / "records"
+    for path in (runtime, *runtime.rglob("*"), *records.iterdir()):
+        os.utime(path, (old, old))
+    collector = f'source "{AGENTBOX}"; collect_box "{BOX}"'
+    result = recovery.run("bash", "-c", collector)
     assert result.returncode == 1 and recovery.pending.exists()
     assert recovery.calls("rm") == []
+    assert not (recovery.root / "container-removed").exists()
+    recovery.pending.unlink()
+    os.utime(runtime, (old, old))
+    removed = recovery.run("bash", "-c", collector)
+    assert removed.returncode == 0, removed.stdout + removed.stderr
+    assert recovery.calls("rm") == [["rm", "-v", BOX]]
+    assert (recovery.root / "container-removed").is_file()
 
 
 def test_pre_signal_identity_change_unwinds_pending_recovery(recovery: RecoveryFixture) -> None:
@@ -495,7 +573,126 @@ def test_retry_waits_when_the_exact_original_main_already_exited(recovery: Recov
     resumed = recovery.run(AGENTBOX, "recover-exec", BOX)
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
     assert not (recovery.root / "shutdown").exists()
-    assert recovery.calls("wait") == [["wait", CID]]
+    assert recovery.calls("wait") == []
+    assert recovery.calls("start") == [["start", CID]]
+    assert not recovery.pending.exists()
+
+
+@pytest.mark.parametrize(("acknowledged", "report_arrives"), [(False, True), (True, True), (False, False)])
+def test_replacement_main_is_never_signalled(
+    recovery: RecoveryFixture, acknowledged: bool, report_arrives: bool,
+) -> None:
+    with attached_launcher(recovery) as (host, waiter):
+        if not acknowledged:
+            (recovery.root / "lose-signal-response").touch()
+            first = recovery.run(AGENTBOX, "recover-exec", BOX)
+            assert first.returncode == 2 and recovery.pending.exists()
+            assert waiter_state(waiter) == "T"
+            recovery.main.terminate()
+            recovery.main.wait(timeout=5)
+        old_report = (recovery.run_user / "agentbox-session").read_bytes()
+        replacement_hup = recovery.root / "replacement-hup"
+        with observing_hup(replacement_hup) as replacement:
+            fields = Path(f"/proc/{replacement.pid}/stat").read_text().rsplit(") ", 1)[1].split()
+            fake_process(recovery.proc, replacement.pid, RUNNER, 4, ["omp"], int(fields[19]))
+            if acknowledged:
+                (recovery.root / "replacement-on-hup").write_text(str(replacement.pid))
+            else:
+                container = json.loads(recovery.container.read_text())
+                container["pids"] = [INIT, RUNNER, replacement.pid]
+                recovery.container.write_text(json.dumps(container))
+            if report_arrives:
+                (recovery.root / "delayed-replacement-report").write_text(
+                    json.dumps([replacement.pid, 4, SID, str(recovery.transcript)])
+                )
+            refused = recovery.run(AGENTBOX, "recover-exec", BOX)
+            assert refused.returncode == 2, refused.stdout + refused.stderr
+            assert replacement.poll() is None and not replacement_hup.exists()
+            assert (recovery.root / "shutdown").is_file() is acknowledged
+            assert recovery.calls("wait") == recovery.calls("start") == []
+            refreshed = (recovery.run_user / "agentbox-session").read_bytes() != old_report
+            assert refreshed is report_arrives
+            assert recovery.pending.exists() is not report_arrives
+            assert host.poll() is None
+            if not report_arrives:
+                assert str(recovery.main.pid) in refused.stderr
+            assert (waiter_state(waiter) == "T") is not report_arrives
+
+
+def test_acknowledged_hangup_can_finish_a_slow_graceful_shutdown(recovery: RecoveryFixture) -> None:
+    (recovery.root / "shutdown.delay").write_text("3")
+    result = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert recovery.main.wait(timeout=5) == 129
+    begun = (recovery.root / "shutdown").stat().st_mtime_ns
+    saved = (recovery.root / "shutdown.complete").stat().st_mtime_ns
+    assert saved - begun >= 2_900_000_000
+    assert recovery.calls("wait") == []
+    assert recovery.calls("start") == [["start", CID]]
+    assert not recovery.pending.exists()
+
+
+@pytest.mark.parametrize("evidence", ["valid", "changed-report", "missing-report", "missing-store", "live-lease"])
+def test_retry_after_nonstandard_exit_depends_on_session_evidence(
+    recovery: RecoveryFixture, evidence: str,
+) -> None:
+    configure_sql_store(recovery)
+    (recovery.root / "lose-signal-response").touch()
+    first = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert first.returncode == 2 and recovery.pending.exists()
+    recovery.main.terminate()
+    assert recovery.main.wait(timeout=5) == -signal.SIGTERM
+    (recovery.proc / str(recovery.main.pid) / "comm").write_text("gone\n")
+    container = json.loads(recovery.container.read_text())
+    container["State"].update(Status="exited", Pid=0, ExitCode=128 + signal.SIGTERM)
+    container["pids"] = []
+    recovery.container.write_text(json.dumps(container))
+    other_file = recovery.transcript.with_name(f"relocated_{SID}.jsonl")
+    if evidence == "changed-report":
+        write_report(recovery.run_user / "agentbox-session", 3, SID, str(other_file))
+    elif evidence == "missing-report":
+        (recovery.run_user / "agentbox-session").unlink()
+    elif evidence == "missing-store":
+        (recovery.root / "no-stored-row").touch()
+    elif evidence == "live-lease":
+        (recovery.root / "live-lease").touch()
+    retried = recovery.run(AGENTBOX, "recover-exec", BOX, timeout=75 if evidence == "live-lease" else 30)
+    if evidence == "live-lease":
+        assert (recovery.root / "lease-read").is_file()
+    assert not (recovery.root / "shutdown").exists()
+    assert recovery.calls("wait") == []
+    if evidence == "valid":
+        assert retried.returncode == 0, retried.stdout + retried.stderr
+        assert recovery.calls("start") == [["start", CID]]
+        assert json.loads((recovery.root / "box-omp-argv").read_text())[-2:] == [
+            "--resume", str(recovery.transcript),
+        ]
+        assert not recovery.transcript.exists()
+        assert not recovery.pending.exists()
+    else:
+        assert retried.returncode == 2, retried.stdout + retried.stderr
+        assert recovery.calls("start") == []
+        assert not (recovery.root / "box-omp-argv").exists()
+        if evidence in {"changed-report", "missing-report"}:
+            assert recovery.pending.exists()
+            assert json.loads(recovery.container.read_text()) == container
+            assert CID in retried.stderr and SID in retried.stderr and str(recovery.transcript) in retried.stderr
+        if evidence == "changed-report":
+            assert str(other_file) in retried.stderr
+
+
+def test_retry_accepts_a_rewritten_report_of_the_same_session(recovery: RecoveryFixture) -> None:
+    (recovery.root / "lose-signal-response").touch()
+    first = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert first.returncode == 2 and recovery.pending.exists()
+    report = recovery.run_user / "agentbox-session"
+    old_inode = report.stat().st_ino
+    write_report(report, 3, SID, str(recovery.transcript))
+    assert report.stat().st_ino != old_inode
+    resumed = recovery.run(AGENTBOX, "recover-exec", BOX)
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert (recovery.root / "shutdown").is_file()
+    assert recovery.calls("wait") == []
     assert recovery.calls("start") == [["start", CID]]
     assert not recovery.pending.exists()
 
@@ -671,18 +868,27 @@ def test_retiring_missing_id_leaves_a_same_name_replacement_untouched(
             assert not handoff.exists()
 
 
-def test_unavailable_old_name_is_checked_before_retiring_missing_id(recovery: RecoveryFixture) -> None:
+def test_unavailable_old_name_keeps_receipt_until_waiter_can_be_decided(recovery: RecoveryFixture) -> None:
     with attached_launcher(recovery) as (host, waiter):
         (recovery.root / "fail-start").touch()
         failed = recovery.run(AGENTBOX, "recover-exec", BOX)
         assert failed.returncode == 2 and recovery.pending.exists()
         (recovery.root / "saved-id-error").write_text(f"Error response from daemon: No such container: {CID}")
         (recovery.root / "name-lookup-fails").touch()
-        resumed = recovery.run(AGENT_SESSION, "omp", "--resume", SID)
-        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        refused = recovery.run(AGENT_SESSION, "omp", "--resume", SID)
+        assert refused.returncode == 3, refused.stdout + refused.stderr
         assert (recovery.root / "name-read-before-retirement").is_file()
         assert host.poll() is None and waiter_state(waiter) == "T"
+        assert recovery.pending.exists()
+        assert not (recovery.root / "host-omp-argv").exists()
+        (recovery.root / "name-lookup-fails").unlink()
+        replacement = json.loads(recovery.container.read_text())
+        replacement["Id"] = "ba" * 32
+        recovery.container.write_text(json.dumps(replacement))
+        resumed = recovery.run(AGENT_SESSION, "omp", "--resume", SID)
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
         assert not recovery.pending.exists()
+        assert waiter_state(waiter) == "T" and recovery.calls("attach") == []
         assert recovery.calls("rm") == []
 
 
@@ -697,7 +903,7 @@ def test_failed_start_preserves_and_retries_the_already_stopped_box(recovery: Re
     fail.unlink()
     resumed = recovery.run(AGENTBOX, "recover-exec", BOX)
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
-    assert len(recovery.calls("wait")) == 1
+    assert recovery.calls("wait") == []
     assert recovery.calls("start") == [["start", CID], ["start", CID]]
     assert not recovery.pending.exists()
 
