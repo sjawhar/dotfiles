@@ -24,7 +24,8 @@
 # (dispatch://INFRA-993).
 #
 # Idempotent: installs only when the pinned version is not there, and writes a kubeconfig or a
-# context only when it lacks the cluster's context.
+# context only when it lacks the cluster's context, or holds that context at an address
+# KUBE_DNS_CLUSTERS has moved off.
 set -euo pipefail
 # shellcheck source=installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -55,6 +56,12 @@ KUBE_CLUSTERS=(
 # context uses it, and on the manager a read of a Job's pods finds none, because the manager runs no
 # pod: such a read would then print nothing and not fail. A Job create names the manager's context.
 KUBE_DEFAULT_CONTEXT="gke_${KUBE_PROJECT}_us-west1_dispatch"
+# The clusters whose context names the cluster's GKE DNS endpoint instead of its public IP
+# address; `get-credentials --dns-endpoint` writes it. GKE checks container.clusters.connect
+# before Kubernetes RBAC on a call to that endpoint, and serves a certificate a public root
+# signs, so the context carries no cluster CA. The public IP endpoints of these two clusters are
+# being closed (dispatch://INFRA-9449); dispatch and grade-us-west1 keep theirs.
+KUBE_DNS_CLUSTERS=(theorem-us-central1 theorem-multikueue)
 
 # The Artifact Registry hosts docker authenticates to through docker-credential-gcloud, which
 # trades gcloud's identity for a token; docker asks a helper only for a host its config names
@@ -154,17 +161,43 @@ if "$(dirname "${BASH_SOURCE[0]}")/../scripts/on-google-vm"; then
     fi
 fi
 
-# Writes the cluster's context alone into $1, unless $1 already holds it. A path that does not
-# exist yet: given an empty file, gcloud warns and leaves a backup of it.
+# True where KUBE_DNS_CLUSTERS names cluster $1.
+dns_cluster() {
+    local named
+    for named in "${KUBE_DNS_CLUSTERS[@]}"; do
+        [[ "$named" != "$1" ]] || return 0
+    done
+    return 1
+}
+
+# The server of the cluster entry $2 of kubeconfig $1, empty where the file holds none. gcloud
+# gives the cluster entry, the context and the user one name.
+context_server() {
+    KUBECONFIG="$1" kubectl config view -o "jsonpath={.clusters[?(@.name=='$2')].cluster.server}" 2>/dev/null
+}
+
+# True where kubeconfig $1 holds the context this installer writes for cluster $3 today: the
+# context is there, and a DNS cluster's entry names the DNS endpoint rather than the IP address
+# an earlier run wrote.
+holds_context() {
+    local file="$1" context="$2" cluster="$3"
+    KUBECONFIG="$file" kubectl config get-contexts -o name 2>/dev/null | grep -qxF "$context" || return 1
+    dns_cluster "$cluster" || return 0
+    [[ "$(context_server "$file" "$context")" == https://*.gke.goog ]]
+}
+
+# Writes the cluster's context alone into $1, unless $1 already holds it as it is written today.
+# A path that does not exist yet: given an empty file, gcloud warns and leaves a backup of it.
 write_kubeconfig() {
-    local file="$1" cluster="$2" location="$3" context="$4" one
-    if KUBECONFIG="$file" kubectl config get-contexts -o name 2>/dev/null | grep -qxF "$context"; then
+    local file="$1" cluster="$2" location="$3" context="$4" one endpoint=()
+    if holds_context "$file" "$context" "$cluster"; then
         echo "gcloud-sdk: $file already holds $context"
         return
     fi
+    ! dns_cluster "$cluster" || endpoint=(--dns-endpoint)
     one="$(mktemp -d)"
     KUBECONFIG="$one/config" PATH="$GCLOUD_SDK_ROOT/google-cloud-sdk/bin:$PATH" \
-        "$GCLOUD_SDK_BIN" container clusters get-credentials "$cluster" --location "$location" --project "$KUBE_PROJECT"
+        "$GCLOUD_SDK_BIN" container clusters get-credentials "$cluster" --location "$location" --project "$KUBE_PROJECT" "${endpoint[@]}"
     mkdir -p "$(dirname "$file")"
     install -m 600 "$one/config" "$file"
     rm -rf "$one"
@@ -172,7 +205,6 @@ write_kubeconfig() {
 }
 
 kubeconfig="${KUBECONFIG:-$HOME/.kube/config}"
-contexts="$(kubectl config get-contexts -o name 2>/dev/null || true)"
 # 0700, as shims/gcloud makes it.
 mkdir -p "$HOME/.kube"
 [[ -d "$HOME/.kube/config.d" ]] || mkdir -m 700 "$HOME/.kube/config.d"
@@ -184,11 +216,27 @@ for entry in "${KUBE_CLUSTERS[@]}"; do
     if [[ -n "$named" ]]; then
         write_kubeconfig "$HOME/.kube/$named" "$cluster" "$location" "$context"
     fi
-    if grep -qxF "$context" <<<"$contexts"; then
+    if holds_context "$kubeconfig" "$context" "$cluster"; then
         echo "gcloud-sdk: kubectl context $context already present"
         continue
     fi
     mkdir -p "$(dirname "$kubeconfig")"
+    if KUBECONFIG="$kubeconfig" kubectl config get-contexts -o name 2>/dev/null | grep -qxF "$context"; then
+        # The shared file holds the context at the address it had before the move, and a merge
+        # behind that file would keep the address: give the entry the server of the file this
+        # run just wrote, and drop the cluster CA, which the DNS endpoint's certificate is not
+        # signed by.
+        server="$(context_server "$own" "$context")"
+        if [[ -z "$server" ]]; then
+            echo "gcloud-sdk: $own names no server for $context" >&2
+            exit 1
+        fi
+        KUBECONFIG="$kubeconfig" kubectl config set-cluster "$context" --server="$server" > /dev/null
+        KUBECONFIG="$kubeconfig" kubectl config unset "clusters.$context.certificate-authority-data" > /dev/null
+        KUBECONFIG="$kubeconfig" kubectl config unset "clusters.$context.certificate-authority" > /dev/null
+        echo "gcloud-sdk: kubectl context $context now reaches $server"
+        continue
+    fi
     (umask 077 && KUBECONFIG="$kubeconfig:$own" kubectl config view --flatten >"$kubeconfig.gcloud-sdk.new")
     mv -f "$kubeconfig.gcloud-sdk.new" "$kubeconfig"
     echo "gcloud-sdk: kubectl context $context added to $kubeconfig"

@@ -34,16 +34,47 @@ GCLOUD = r"""#!/bin/bash
 printf '%s\n' "$*" >> "$LOG/gcloud.argv"
 case "$1" in
   version) echo "$STUB_VERSION" ;;
-  container) : > "$KUBECONFIG" ;;
+  container)
+    server=https://203.0.113.10 ca=stub-ca
+    [[ "$*" != *--dns-endpoint* ]] || { server="https://$4-fixture.gke.goog"; ca=; }
+    printf '%s\t%s\t%s\n' "gke_${8}_${6}_$4" "$server" "$ca" > "$KUBECONFIG" ;;
   --configuration)
     [[ "${*:3}" == "config set core/disable_file_logging true" ]] &&
       printf 'disable_file_logging = true\n' >> "${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/configurations/config_$2" ;;
 esac
 """
-# STUB_CONTEXT is the current context it answers; unset, a context is current already.
+# STUB_CONTEXT is the current context it answers; unset, a context is current already. A
+# kubeconfig of this stand-in is one line per context: its name, its server and its CA, tab
+# separated, which is what the installer reads and writes through kubectl.
 KUBECTL = r"""#!/bin/bash
 printf '%s\n' "$*" >> "$LOG/kubectl.argv"
-[[ "$*" != "config current-context" ]] || echo "${STUB_CONTEXT-stub-context}"
+entries() {
+  local file IFS=:
+  for file in ${KUBECONFIG-}; do
+    [ ! -s "$file" ] || cat -- "$file"
+  done
+  return 0
+}
+first_of_each() { awk -F'\t' '!seen[$1]++'; }
+rewrite() {
+  local result
+  result=$(mktemp)
+  awk -F'\t' -v OFS='\t' -v name="$1" -v field="$2" -v value="$3" \
+    '$1 == name {$field = value} {print}' "$KUBECONFIG" > "$result"
+  mv -f -- "$result" "$KUBECONFIG"
+}
+case "$*" in
+  "config current-context") echo "${STUB_CONTEXT-stub-context}" ;;
+  "config get-contexts -o name") entries | first_of_each | cut -f1 ;;
+  "config view --flatten") entries | first_of_each ;;
+  "config view -o jsonpath="*)
+    [[ "$*" =~ @\.name==\'([^\']+)\' ]] &&
+      entries | first_of_each | awk -F'\t' -v name="${BASH_REMATCH[1]}" '$1 == name {printf "%s", $2}' ;;
+  "config set-cluster "*) rewrite "$3" 2 "${4#--server=}" ;;
+  "config unset clusters."*)
+    name=${3#clusters.}
+    rewrite "${name%.certificate-authority*}" 3 '' ;;
+esac
 """
 
 
@@ -131,10 +162,51 @@ class GcloudSdkInstallerTest(unittest.TestCase):
         self.env["STUB_CONTEXT"] = ""
         calls = self.run_installer()
         self.assertIn("container clusters get-credentials theorem-multikueue --location us-central1"
-                      " --project theorem-agent-infra", calls)
+                      " --project theorem-agent-infra --dns-endpoint", calls)
         self.assertTrue((self.home / ".kube" / "config.d" / "theorem-multikueue").is_file())
         kubectl = (self.log / "kubectl.argv").read_text().splitlines()
         self.assertIn("config use-context gke_theorem-agent-infra_us-west1_dispatch", kubectl)
+
+    def entry(self, cluster: str) -> list[str]:
+        line = (self.home / ".kube" / "config.d" / cluster).read_text().rstrip("\n")
+        return line.split("\t")
+
+    def test_the_manager_and_central_contexts_name_their_dns_endpoints(self) -> None:
+        """theorem-multikueue's and theorem-us-central1's public IP endpoints are being closed
+        (dispatch://INFRA-9449), so their contexts name the DNS endpoint, which serves a
+        certificate a public root signs and so carries no cluster CA. dispatch and
+        grade-us-west1 keep the address and the CA they have."""
+        calls = self.run_installer()
+        for cluster, location in (("theorem-multikueue", "us-central1"), ("theorem-us-central1", "us-central1")):
+            with self.subTest(cluster=cluster):
+                self.assertIn(f"container clusters get-credentials {cluster} --location {location}"
+                              " --project theorem-agent-infra --dns-endpoint", calls)
+                self.assertEqual(self.entry(cluster), [f"gke_theorem-agent-infra_{location}_{cluster}",
+                                                       f"https://{cluster}-fixture.gke.goog", ""])
+        for cluster, location in (("dispatch", "us-west1"), ("grade-us-west1", "us-west1-b")):
+            with self.subTest(cluster=cluster):
+                self.assertIn(f"container clusters get-credentials {cluster} --location {location}"
+                              " --project theorem-agent-infra", calls)
+                self.assertEqual(self.entry(cluster), [f"gke_theorem-agent-infra_{location}_{cluster}",
+                                                       "https://203.0.113.10", "stub-ca"])
+
+    def test_a_context_at_the_old_address_moves_to_the_dns_endpoint_once(self) -> None:
+        """A box installed before the move holds the manager at its public IP address in both
+        its own file and the shared kubeconfig, and a merge behind the shared file would keep
+        that address. The run after the move replaces both, and the run after that writes
+        nothing for the cluster."""
+        context = "gke_theorem-agent-infra_us-central1_theorem-multikueue"
+        old = f"{context}\thttps://136.80.128.93\told-ca\n"
+        (self.home / ".kube" / "config.d").mkdir(parents=True)
+        (self.home / ".kube" / "config.d" / "theorem-multikueue").write_text(old)
+        (self.home / ".kube" / "config").write_text(old)
+        self.run_installer()
+        moved = f"{context}\thttps://theorem-multikueue-fixture.gke.goog\t"
+        self.assertEqual(self.entry("theorem-multikueue"), moved.split("\t"))
+        self.assertIn(moved, (self.home / ".kube" / "config").read_text().splitlines())
+        (self.log / "gcloud.argv").unlink()
+        again = self.run_installer()
+        self.assertEqual([call for call in again if "get-credentials theorem-multikueue" in call], [])
 
 
 if __name__ == "__main__":
