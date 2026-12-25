@@ -23,6 +23,15 @@ if [ "${DOTFILES_LEAK_CHECK:-$DOTFILES_LEAK_CHECK_DEFAULT}" = off ]; then
         export DOTFILES_LEAK_CHECK_NOTED
         echo "leak check off (INFRA-3905)" >&2
     fi
+    # The inherited hook makes a temporary file of its own. A TMPDIR that names no directory this
+    # push can make a file in would end it, and no check is running to be worth that: leave it
+    # behind, so mktemp there falls back to the system default. Writable is not enough: a directory
+    # of mode 0200 passes a write test and still fails every mktemp in it, for want of search
+    # permission. With the check on, such a TMPDIR still ends the push, since a check that cannot
+    # write cannot run.
+    if [ -n "${TMPDIR:-}" ] && { [ ! -d "$TMPDIR" ] || [ ! -w "$TMPDIR" ] || [ ! -x "$TMPDIR" ]; }; then
+        unset TMPDIR
+    fi
     exec "$hooks/pre-push.base" "$@"
 fi
 

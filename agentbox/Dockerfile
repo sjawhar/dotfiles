@@ -59,6 +59,15 @@ RUN --mount=type=bind,from=dotfiles-scripts,source=private-names-pre-push,target
 # scripts/agentbox's image_tag hashes the file, so an edit to it builds a new image.
 COPY --from=dotfiles-scripts --chmod=0755 agent-secrets-session /opt/sami/dotfiles/scripts/agent-secrets-session
 
+# The gh a session finds first in the pod image, /opt/sami/session-gh, execs that image's own copy
+# of these dotfiles, /opt/sami/dotfiles/shims/gh, baked at the commit it was built from. A box
+# session's PATH takes the mounted checkout's shims before it (session_env in scripts/agentbox),
+# but a call that reaches the image's copy must read the same switch (dispatch://INFRA-3905), so
+# this checkout's gh shim, the two programs it runs and the switch replace the baked ones.
+COPY --from=dotfiles-shims --chmod=0755 gh /opt/sami/dotfiles/shims/
+COPY --from=dotfiles-scripts --chmod=0755 public-text-gate gh-private-names /opt/sami/dotfiles/scripts/
+COPY --from=dotfiles-scripts --chmod=0644 leak-check.sh /opt/sami/dotfiles/scripts/
+
 # bubblewrap, setuid root (sandboxed tests run their commands inside
 # `bwrap --unshare-net`). Unprivileged, bwrap cannot run in a box: Sysbox refuses its loopback
 # setup in a new network namespace ("loopback: Failed RTM_NEWADDR: Operation not permitted") and

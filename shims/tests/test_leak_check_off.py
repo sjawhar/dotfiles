@@ -284,6 +284,27 @@ class ImageWrapperOff(BoundedTestCase):
                 self.assertEqual(notes(ran.stderr), [NOTE], ran.stderr)
                 self.assertEqual(self.inherited.read_text(encoding="utf-8").split()[0], "refs/heads/main")
 
+    def test_an_inherited_hook_that_makes_its_own_file_still_runs(self) -> None:
+        # Legion's inherited hook reads the updates into a temporary file of its own. Off, a
+        # temporary directory that is gone must not turn the push into a refusal (sol-6-2 container
+        # review of #920), so the wrapper leaves a TMPDIR that names no usable directory behind.
+        _ = write_executable(self.hooks / "pre-push.base",
+                             '#!/bin/sh\nset -eu\nupdates=$(mktemp)\ncat > "$updates"\n'
+                             + 'cp "$updates" "$INHERITED_INPUT"\nrm -f -- "$updates"\n')
+        # A directory a push cannot write, and one it can write but not enter: mode 0200 passes a
+        # write test and still fails every mktemp in it (sol-6-2 container review of #920).
+        unusable = self.root / "unusable-tmpdir"
+        unusable.mkdir(mode=0o200)
+        self.addCleanup(unusable.chmod, 0o700)
+        for directory in (self.root / "no-such-directory", unusable):
+            for setting in SETTINGS:
+                with self.subTest(tmpdir=directory.name, setting=setting or "the committed default"):
+                    self.inherited.unlink(missing_ok=True)
+                    ran = self.run_hook(TMPDIR=str(directory), **setting)
+                    self.assertEqual(ran.returncode, 0, ran.stderr)
+                    self.assertEqual(notes(ran.stderr), [NOTE], ran.stderr)
+                    self.assertEqual(self.inherited.read_text(encoding="utf-8").split()[0], "refs/heads/main")
+
     def test_a_push_the_hook_does_not_guard_is_not_silent(self) -> None:
         # In a box the inherited hook ran the shared check for every destination, and the image
         # clears its input (agentbox/Dockerfile). A destination this repository's hook never

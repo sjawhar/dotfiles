@@ -35,7 +35,14 @@ IMAGE_INPUTS = (
     "scripts/private-names-pre-push",
     "scripts/leak-check.sh",
     "scripts/agent-secrets-session",
+    # The baked gh path this image replaces, so a call that reaches it reads the same switch
+    # (dispatch://INFRA-3905).
+    "shims/gh",
+    "scripts/public-text-gate",
+    "scripts/gh-private-names",
 )
+# Where the pod image keeps its own copy of these dotfiles, which /opt/sami/session-gh execs.
+IMAGE_DOTFILES = "/opt/sami/dotfiles"
 
 
 def copy_instructions(dockerfile: Path) -> list[list[str]]:
@@ -72,6 +79,24 @@ class BoxImageWrapper(unittest.TestCase):
         copies = [words for words in copy_instructions(DOCKERFILE) if "--from=dotfiles-scripts" in words]
         sources = [[word for word in words[1:] if not word.startswith("--")] for words in copies]
         self.assertIn(["agent-secrets-session", IMAGE_WRAPPER], sources, copies)
+
+    def test_the_box_image_replaces_the_baked_gh_path(self) -> None:
+        """A call that reaches the image's own gh, not the mounted checkout's shim, must read the
+        same switch: the image replaces that shim and the two programs it runs, and puts the switch
+        beside them (dispatch://INFRA-3905)."""
+        copied: dict[str, str] = {}
+        for words in copy_instructions(DOCKERFILE):
+            paths = [word for word in words[1:] if not word.startswith("--")]
+            if not any(word.startswith("--from=dotfiles-") for word in words):
+                continue
+            destination = paths[-1]
+            for source in paths[:-1]:
+                copied[source] = destination if destination.endswith("/") else destination.rsplit("/", 1)[0] + "/"
+        for name, destination in (("gh", f"{IMAGE_DOTFILES}/shims/"),
+                                  ("public-text-gate", f"{IMAGE_DOTFILES}/scripts/"),
+                                  ("gh-private-names", f"{IMAGE_DOTFILES}/scripts/"),
+                                  ("leak-check.sh", f"{IMAGE_DOTFILES}/scripts/")):
+            self.assertEqual(copied.get(name), destination, copied)
 
     def test_an_edit_to_the_wrapper_names_a_new_image(self) -> None:
         """Control: an edit to a file image_tag does not read keeps the tag."""
