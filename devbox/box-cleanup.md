@@ -256,15 +256,15 @@ own mtime and ctime: an entry made, renamed or removed directly in it changes th
 mounted `noatime`). What it holds does not count. A dead directory goes whole, root's and other
 users' files included, with `rm -rf --one-file-system`, one directory at a time.
 
-Every step removes a directory the same way, in this order with nothing slow between: it waits out
-memory pressure; it checks again that nothing holds the directory and nothing is mounted in it,
-against a read of `/proc` at most 60 s old, or the step's first read's time and half again plus
-10 s when that is longer (read again when older; the step says the age it uses), and its own
-last check (no Go build, no Bazel server); it checks that the directory is still under its root,
-with no symlink at the root or between, and resolves under the root; then it runs `rm`. A read that
-fails its floors or freshness stops the step; a root setting that is not an absolute path, or a
-directory that no longer resolves under its root, fails it. `--one-file-system` stops `rm` at another filesystem;
-a bind mount of the same filesystem is caught before, by the mount check, which keeps the directory.
+Before staging a directory, the cleaner waits out memory pressure. It checks for process holds
+and mounts, runs the step's own check (such as checking for a Go build or Bazel server), and verifies
+that the directory resolves under its configured root without following symlinks. After staging,
+it checks the original and staged paths for holds and mounts again, then checks memory pressure
+before removal. If it had to wait or the process scan is older than its guard age (60 s, or one and
+a half times the first scan's duration plus 10 s when that is longer), it scans and checks again.
+A read that fails its floors or freshness stops the step. A relative root or a directory that no
+longer resolves under its root fails the step. `--one-file-system` stops `rm` at another filesystem.
+The mount check also keeps a directory that contains a bind mount on the same filesystem.
 
 A directory marked as possibly partially removed stays quarantined. Before resuming removal,
 the cleaner checks for mounts and uses a recent process scan that covers staging to check for
@@ -280,11 +280,10 @@ The staged name records which step owns the directory and, for a Bazel output ba
 of its server PID file within the directory. Recovery uses that record even if the configured roots
 change. For an older name without that record, recovery checks only the directory's own
 `server/server.pid.txt`, if present. An unreadable or invalid PID file keeps the directory
-quarantined without blocking recovery of other directories. A name can only say a step that stages
-what it removes: `gocache-trim`, which unlinks each cache entry in place, and `stale-tmp`, `docker`
-and `docker-volumes`, which stage nothing either, are no step a run's own name says, so an entry
-that says one of them stays where it is and its removal is not resumed
-(`test_a_staged_name_that_says_a_step_which_stages_nothing_has_no_provenance`).
+quarantined without blocking recovery of other directories. Only steps that stage what they remove
+can appear in a name the cleaner writes. Recovery leaves a marked entry in staging if its name says
+`gocache-trim`, `stale-tmp`, `docker` or `docker-volumes`
+(`test_recovery_validates_the_step_in_marked_staging_names`).
 When a tree needs write access before removal, the cleaner changes only directories. It does not
 change file permissions, because a file in the tree can also be linked from another output base
 (`test_bazel_removal_does_not_chmod_files_linked_outside_the_staged_copy`).
@@ -476,16 +475,17 @@ reads no setting for that `PATH`: `AGENT_CLEAN_PATH` counts only in a test proce
 (`test_the_script_runs_on_the_system_python_whatever_python3_a_path_names`), and that interpreter runs
 isolated (`-I`), so a module of the caller's `PYTHONPATH` or user site directory, a `sitecustomize.py`
 of theirs included, is not loaded (`test_a_direct_run_loads_no_module_from_the_callers_python_path`).
-`gocache-trim` starts no command at all: it unlinks each entry itself, in workers it forks, which keep
-that `PATH` for any command a later version of it starts
+`gocache-trim` starts no commands. It removes cache entries in place in forked workers. In a root
+run, `command_env()` supplies that `PATH` to commands started through `run()`, including in a worker
 (`test_gocache_trim_starts_no_command_so_none_can_take_a_path_the_run_inherited`,
-`test_a_gocache_trim_worker_takes_the_runs_fixed_path_for_any_command`), and a fork of this
-interpreter runs isolated as it does, from the standard library alone
+`test_gocache_trim_worker_command_env_uses_the_runs_fixed_path`). Each worker runs in a fork of the
+isolated interpreter, using the standard library alone
 (`test_gocache_trim_runs_isolated_and_the_script_imports_only_the_standard_library`). A dry
-run removes nothing and takes no lock. Before each directory it removes, every 500 entries `stale-tmp`
-walks and each subdirectory `gocache-trim` starts on, a run reads `full
-avg10` from `/proc/pressure/memory`; while it is over 10, or cannot be read as a finite share from 0
-to 100, the run sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step
+run removes nothing and takes no lock. A run reads `full avg10` from `/proc/pressure/memory` before
+removing each staged directory, before walking each Docker volume it considers for removal, every 500
+entries that `stale-tmp` and `docker-volumes` walk, and before each subdirectory `gocache-trim` starts
+in a pass. While pressure is over 10, or the run cannot read it as a finite share from 0 to 100,
+the run sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step
 stops, logs "paused out on memory pressure", and keeps everything it had not yet decided, and the
 run ends: no later step runs, and the run fails and posts in `#fleet-alerts`. The unit runs at
 `Nice=19`, `IOSchedulingClass=idle` and `CPUSchedulingPolicy=idle`, with `MemoryHigh=8G`, so the

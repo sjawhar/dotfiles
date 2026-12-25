@@ -208,8 +208,8 @@ out first. Before removal the cleaner prefixes its suffix with "removing-". A ru
 between (a SIGTERM, an error) moves back each directory it has not decided before it ends. The
 next removing run never restores marked directories, since they may no longer be whole. It
 checks for holders before resuming removal. Once the checks pass, scan age does not limit removal.
-A name that says a step which stages nothing (stale-tmp, docker, docker-volumes, and gocache-trim,
-which removes each cache entry in place) is no name a run left: the entry stays, said (STAGING_STEPS).
+A marked entry that names a step which stages nothing (stale-tmp, docker, docker-volumes, and
+gocache-trim) stays in staging, and recovery logs why (STAGING_STEPS).
 No run touches an entry of a run still going, marked or not, whatever lock that run holds: a live
 process other than itself with the pid and start time the entry's name begins with keeps it staged,
 said (one that has exited, reaped or not, does not; one whose state cannot be read keeps it too, and
@@ -307,17 +307,19 @@ PATH that user controls, and a program holding the run's open lock file could re
 their ionice, docker, runuser) finds its program in /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
 /sbin:/bin, the PATH agent-clean.service sets, never on the PATH the run inherited, which a run by hand
 can take from a user, with a directory that user writes; a process of uid 0 reads no setting for it.
-gocache-trim starts no command at all: it unlinks each cache entry itself, in workers it forks, which
-keep that PATH for any command a later version of it may start.
+gocache-trim starts no commands. It removes cache entries in place in forked workers. In a root run,
+command_env() supplies the fixed PATH to commands started through run(), including in a worker.
 The script itself names /usr/bin/python3, never a python3 the caller's PATH finds, and runs it isolated
 (-I): a module of the caller's PYTHONPATH or user site directory, a sitecustomize.py of theirs included,
 is not loaded. It imports the standard library alone. A dry run takes no lock.
-Walking and removing trees fills the slab with dentries and inodes, so before each directory it
-removes, every AGENT_CLEAN_PRESSURE_EVERY entries (500) stale-tmp walks and each subdirectory gocache-trim starts on, a run reads `full
-avg10` from AGENT_CLEAN_PRESSURE_FILE (/proc/pressure/memory). While it is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing,
-unreadable, malformed, or not a finite share from 0 to 100, which counts as over), the run sleeps
+Walking and removing trees fills the slab with dentries and inodes. A run reads `full avg10` from
+AGENT_CLEAN_PRESSURE_FILE (/proc/pressure/memory) before removing each staged directory, before
+walking each Docker volume it considers for removal, every AGENT_CLEAN_PRESSURE_EVERY entries (500)
+that stale-tmp and docker-volumes walk, and before each subdirectory gocache-trim starts in a pass.
+While pressure is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing, unreadable,
+malformed, or not a finite share from 0 to 100, which counts as over), the run sleeps
 AGENT_CLEAN_PRESSURE_SLEEP seconds (15) and reads again, up to AGENT_CLEAN_PRESSURE_WAIT seconds (1200)
-in all for the run; past that the step stops, "paused out on memory pressure", keeps everything it
+in all for the run. Past that the step stops, logs "paused out on memory pressure", keeps everything it
 had not yet decided, and the run ends there: no later step runs, and the run fails.
 
 A run has a time budget, AGENT_CLEAN_BUDGET_SECONDS from its start (0, the default: none;

@@ -54,7 +54,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from functools import cache
 from pathlib import Path
-from typing import Any, final, override
+from typing import Any, cast, final, override
 from unittest import mock
 
 from scripts.tests.envoy_cli_stub import ENVOY_CLI, Listener, envoy_cli_env
@@ -8214,10 +8214,8 @@ class InProcess(unittest.TestCase):
         self.assertFalse(old.exists(), said)
         self.assertTrue(fresh.exists(), said)
 
-    def test_a_gocache_trim_worker_takes_the_runs_fixed_path_for_any_command(self) -> None:
-        # A worker is forked, not started as a command, so it keeps its run's ROOT_PATH: command_env in a
-        # worker gives the system PATH, never the one the run inherited. A worker started as a command
-        # without its run's environment would pass on that one instead.
+    def test_gocache_trim_worker_command_env_uses_the_runs_fixed_path(self) -> None:
+        # A forked worker inherits ROOT_PATH, which command_env uses to set PATH for run().
         cache = self.shared_gocache()
         old = self.entry(cache, "ab01-a", 26)
         seen = self.root / "worker-path"
@@ -9966,19 +9964,21 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         (q / "work").mkdir(parents=True)
         return q
 
-    def test_a_staged_name_that_says_a_step_which_stages_nothing_has_no_provenance(self) -> None:
-        # gocache-trim removes each cache entry in place and stages nothing, so no name a run left can
-        # say it. Listing the step among the script's steps let recovery_removal_hold read such a name as
-        # complete provenance and resume its rm; the check names the steps that stage (STAGING_STEPS), the
-        # set known_staging_entry already took.
+    def test_recovery_validates_the_step_in_marked_staging_names(self) -> None:
+        # Recovery used to accept any name in STEPS as provenance, even for steps that never stage.
+        staging_steps = {"go-caches", "bazel", "bazel-orphans", "buck2", "worktrees", "session-tmp", "scratch-mktemp"}
         encoded = base64.urlsafe_b64encode(str(self.root / "folder").encode()).decode().rstrip("=")
         invalid = ("unknown", "the staged name has invalid cleanup provenance")
-        for step, stages in (("gocache-trim", False), ("stale-tmp", False), ("docker", False),
-                             ("docker-volumes", False), ("session-tmp", True), ("go-caches", True)):
-            with self.subTest(step=step):
-                q = str(self.staging / f"1.{self.m.REMOVING}0123456789ab~{step}~.{encoded}")
-                self.assertEqual(self.m.recovery_removal_hold(q), None if stages else invalid, step)
-                self.assertEqual(self.m.known_staging_entry(q), stages, step)
+        # A Bazel output base records its server PID file, which is absent in this fixture.
+        bazel_pid_tag = base64.urlsafe_b64encode(b"server/server.pid.txt").decode().rstrip("=")
+        for step in cast(dict[str, object], self.m.STEPS):
+            stages = step in staging_steps
+            pid_tag = bazel_pid_tag if step in ("bazel", "bazel-orphans") else ""
+            for owner, token in (("1", "0123456789ab"), ("1-a", "0123456789")):
+                with self.subTest(step=step, owner=owner):
+                    q = str(self.staging / f"{owner}.removing-{token}~{step}~{pid_tag}.{encoded}")
+                    self.assertEqual(self.m.known_staging_entry(q), stages)
+                    self.assertEqual(self.m.recovery_removal_hold(q), None if stages else invalid)
 
     def test_a_lock_spelled_like_the_shared_one_that_opens_another_file_still_takes_the_shared_one(self) -> None:
         # Review of d6f88d3b: run_lock compared the two lock paths as normalised text. nominal/middle/../run.lock,
