@@ -284,9 +284,9 @@ flock on AGENT_CLEAN_LOCK (/run/agent-clean/run.lock, in a directory it makes an
 write), and a second one, by hand or by the timer, says so and exits 0. A run whose AGENT_CLEAN_LOCK
 is another file (its device and inode, whatever its path spells) takes /run/agent-clean/run.lock too
 unless AGENT_CLEAN_STAGING is set: the staging directories at the filesystems' roots hold every run's
-entries. Each command that removes what a run staged (its rm, a Bazel removal worker) keeps the run's
-lock until it exits, so a run killed during an rm leaves its lock held while that rm runs on. A dry
-run takes no lock.
+entries. Each rm a run starts (of a staged tree, or of the git record of a worktree it removed) and
+each Bazel removal worker keeps the run's lock until it exits, so a run killed during an rm leaves its
+lock held while that rm runs on. A dry run takes no lock.
 Walking and removing trees fills the slab with dentries and inodes, so before each directory it
 removes, and every AGENT_CLEAN_PRESSURE_EVERY entries (500) stale-tmp walks, a run reads `full
 avg10` from AGENT_CLEAN_PRESSURE_FILE (/proc/pressure/memory). While it is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing,
@@ -323,7 +323,8 @@ its time budget (`budget_reached`). With AGENT_CLEAN_NOTIFY=1 it posts a notice 
 #fleet-alerts when the run fails or a disk has under AGENT_CLEAN_FREE_GIB (300) GiB free after it.
 For each failed step the notice gives the first cause and the number of failures, and for a failed
 recovery of what earlier runs left staged, its first cause (the pid and the error, for a process it
-could not read).
+could not read), in the short form a notice takes when many steps fail too; a cause too long for its
+room has the path it names shortened in its middle, so the rest stays whole.
 It posts through the box user's copy of
 scripts/fleet-alert, AGENT_CLEAN_ALERT (~/.dotfiles/scripts/fleet-alert in that user's home), with
 the message on its stdin, as program agent-clean, under agent-clean/<host>/failed/<run> for a failed
@@ -3783,12 +3784,14 @@ def owner_prefix(repo: str, seconds: int = GIT_SECONDS) -> list[str] | str:
             "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes"]
 
 
-def as_owner(repo: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str] | str:
-    """ARGS run on REPO's behalf (owner_prefix), or why it could not start or timed out."""
+def as_owner(repo: str, args: list[str], timeout: int = 300, *,
+             pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess[str] | str:
+    """ARGS run on REPO's behalf (owner_prefix), with PASS_FDS open in it (runuser, timeout and env
+    keep them), or why it could not start or timed out."""
     prefix = owner_prefix(repo, timeout)
     if isinstance(prefix, str):
         return f"cannot run `{args[0]}` in {repo}: {prefix}"
-    return run([*prefix, *args], timeout=timeout + 30 if ROOT else timeout)
+    return run([*prefix, *args], timeout=timeout + 30 if ROOT else timeout, pass_fds=pass_fds)
 
 
 # --- removal -----------------------------------------------------------------------------------
@@ -4454,18 +4457,19 @@ def under_a_root(path: str) -> bool:
 def restore_leftovers(lock_fd: int | None = None, *, recovery: Step | None = None) -> bool:
     """Restore earlier runs' staged directories, or check marked removals and collisions for discard.
     An entry of a run still going (owner_running) is that run's to decide: it stays, said, marked or
-    not, whatever lock that run holds. False when recovery fails, its first cause RECOVERY's error (for
-    the run's notice); a held duplicate, or a live run's entry, stays staged without failing recovery."""
+    not, whatever lock that run holds. False when recovery fails, its first cause RECOVERY's error, with
+    the path it names (for the run's notice); a held duplicate, or a live run's entry, stays staged
+    without failing recovery."""
     ok = True
     if recovery is None:
         recovery = Step("staging recovery", True)
 
-    def failed(said: str, cause: str) -> None:
+    def failed(said: str, cause: str, path: str = "") -> None:
         nonlocal ok
         if said:
             say(f"FAILED: {said}")
         ok = False
-        recovery.fail(cause)
+        recovery.fail(cause, path)
 
     try:
         found_stagings, unreadable = stagings()
@@ -4483,12 +4487,12 @@ def restore_leftovers(lock_fd: int | None = None, *, recovery: Step | None = Non
         try:
             found = [os.path.join(staging, e) for e in sorted(os.listdir(staging))]
         except OSError as e:
-            failed(f"cannot list {staging}: {e}", f"cannot list {staging}: {e}")
+            failed(f"cannot list {staging}: {e}", f"cannot list {staging}: {e}", staging)
             continue
         for q in found:
             path = quarantined_from(q)
             if path is None:
-                failed(f"{q} is staged but does not say its path; left as it is", f"{q} does not say its path")
+                failed(f"{q} is staged but does not say its path; left as it is", f"{q} does not say its path", q)
                 continue
             owner = staging_owner(q)
             if owner is not None:
@@ -4496,7 +4500,7 @@ def restore_leftovers(lock_fd: int | None = None, *, recovery: Step | None = Non
                     running = owner_running(*owner)
                 except OSError as e:
                     failed(f"cannot tell whether the run that staged {q}, pid {owner[0]}, still runs ({e}); left as it is",
-                           f"cannot tell whether the run that staged {path}, pid {owner[0]}, still runs: {e.strerror or e}")
+                           f"cannot tell whether the run that staged {path}, pid {owner[0]}, still runs: {e.strerror or e}", path)
                     continue
                 if running:
                     say(f"keep {q} staged: the run that staged it, pid {owner[0]}, is still running")
@@ -4504,28 +4508,28 @@ def restore_leftovers(lock_fd: int | None = None, *, recovery: Step | None = Non
             discarding = os.path.basename(q).split(".", 2)[1].startswith(DISCARDING)
             if removal_began(q) and not discarding:
                 if not recover_removal(recovery, q, path, lock_fd):
-                    failed("", f"{path}: the rest of what an earlier run began to remove, staged at {q}, is not removed")
+                    failed("", f"{path}: the rest of what an earlier run began to remove is not removed", path)
                 continue
             try:
                 placed = under_a_root(path)
             except OSError as e:
                 failed(f"{q} is staged for {path}, whose way cannot be read ({e}); left as it is",
-                       f"the way to {path} cannot be read: {e}")
+                       f"the way to {path} cannot be read: {e}", path)
                 continue
             if not placed:
                 failed(f"{q} is staged for {path}, which is under no root a step stages from; left as it is",
-                       f"{path} is under no root a step stages from")
+                       f"{path} is under no root a step stages from", path)
                 continue
             discard = partial(recover_removal, recovery, q, path, lock_fd, duplicate=True)
             if discarding:
                 if not discard():
-                    failed("", f"{path}: the staged copy an earlier run left at {q} is not removed")
+                    failed("", f"{path}: the staged copy an earlier run left is not removed", path)
             else:
                 try:
                     if rename_back(q, path, discard):
                         say(f"restored {path}, left staged by an earlier run")
                 except OSError as e:
-                    failed("", restore_failure(q, path, e))
+                    failed("", restore_failure(q, path, e), path)
     return ok
 
 
@@ -5097,6 +5101,7 @@ class Step:
         self.not_entered: Counter[str] = Counter()
         self.passed_over: set[str] = set()
         self.error = ""
+        self.error_path: str = ""  # a path in ERROR that a notice may shorten in its middle (fit_cause)
         self.failures = 0
         self.map_retried: dict[tuple[str, str], int] = {}
         self.map_unsettled: set[tuple[str, str]] = set()
@@ -5125,12 +5130,13 @@ class Step:
         self.merged: Scan | None = None
         self.recheck: float = RECHECK_SECONDS
 
-    def fail(self, cause: str) -> None:
-        """Count a failure and keep its cause if it was the first in this step."""
+    def fail(self, cause: str, path: str = "") -> None:
+        """Count a failure and keep its cause if it was the first in this step, with PATH, a path the
+        cause names, which a notice may shorten in its middle to keep the rest whole (fit_cause)."""
         self.ok = False
         self.failures += 1
         if self.failures == 1:
-            self.error = cause
+            self.error, self.error_path = cause, path
 
     def fail_exception(self, error: BaseException) -> None:
         """Record the exception before rollback. Count it only once as it unwinds through the step."""
@@ -5414,7 +5420,8 @@ class Step:
                     say(f"FAILED: {cause}")
                     self.fail(cause)
                     continue
-                r = as_owner(common, ["rm", "-rf", "--one-file-system", "--", admin])
+                r = as_owner(common, ["rm", "-rf", "--one-file-system", "--", admin],
+                             pass_fds=() if self.lock_fd is None else (self.lock_fd,))
                 try:
                     left = "the record still exists" if there(admin) else ""
                 except OSError as e:
@@ -6757,7 +6764,7 @@ def tell(message: str, key: str) -> str:
 
 
 def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[int, int]], *,
-           recovery_passed_over_count: int = 0, leftovers: str | None = None) -> None:
+           recovery_passed_over_count: int = 0, leftovers: tuple[str, str] | None = None) -> None:
     """The run's notice, when AGENT_CLEAN_NOTIFY=1 and it failed or left a disk low (LEFTOVERS, why
     moving back what earlier runs left staged failed, as notice takes it), and its line in
     AGENT_CLEAN_LOG, when that is set."""
@@ -6773,11 +6780,29 @@ def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[
     record_line(steps, ok, started, before, after, told, log, recovery_passed_over_count=recovery_passed_over_count)
 
 
+def plain(text: str) -> str:
+    """TEXT on one line, as a notice carries it: whitespace runs as one space, undecodable bytes escaped."""
+    return " ".join(text.split()).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def fit_cause(cause: str, path: str, limit: int) -> str:
+    """CAUSE in at most LIMIT characters: PATH, a path it names, shortened first, in its middle ("…"),
+    so the rest (a pid, an error) stays whole; its end is cut ("…") only when that is not enough."""
+    if len(cause) <= limit:
+        return cause
+    if path and path in cause:
+        keep = len(path) - (len(cause) - limit) - 1  # what of PATH fits beside its "…"
+        short = f"{path[:keep // 3]}…{path[len(path) - (keep - keep // 3):]}" if keep > 1 else "…"
+        cause = cause.replace(path, short, 1)
+    return cause if len(cause) <= limit else cause[:max(0, limit - 1)] + "…"
+
+
 def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, started: float, *,
-           leftovers: str | None = None) -> str:
+           leftovers: tuple[str, str] | None = None) -> str:
     """Post the run's notice under its host and condition, with a run ID for failures. LEFTOVERS is why
-    moving back what earlier runs left staged failed (its first cause, "" when not known), or None when
-    it did not; a failed run whose steps all worked failed there. Posting it never fails the run."""
+    moving back what earlier runs left staged failed (its first cause, "" when not known, and a path it
+    names, which gives way first when it must be cut: fit_cause), or None when it did not; a failed run
+    whose steps all worked failed there. Posting it never fails the run."""
     try:
         failed: dict[tuple[str, int], list[str]] = {}
         kept = Counter[str]()
@@ -6786,13 +6811,17 @@ def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, st
                 failed.setdefault((s.error, s.failures), []).append(s.name)
             kept.update(s.kept)
         if leftovers is None and not ok and not failed:
-            leftovers = ""
+            leftovers = ("", "")
         staged = "moving back what earlier runs left staged failed"
-        why = " ".join((leftovers or "").split()).encode("utf-8", "backslashreplace").decode("utf-8")
-        if len(why) > LEFTOVERS_CAUSE:
-            why = why[:LEFTOVERS_CAUSE - 1] + "…"
-        recovered = [] if leftovers is None else [f"{staged} ({why})" if why else staged]
-        facts = recovered + ([f"{'; '.join(low)}, under {floor} GiB"] if low else [])
+
+        def recovered(limit: int) -> list[str]:
+            """The fact of a failed recovery, its cause in at most LIMIT characters (fit_cause)."""
+            if leftovers is None:
+                return []
+            why = fit_cause(plain(leftovers[0]), plain(leftovers[1]), limit) if limit > 0 else ""
+            return [f"{staged} ({why})" if why else staged]
+
+        facts = recovered(LEFTOVERS_CAUSE) + ([f"{'; '.join(low)}, under {floor} GiB"] if low else [])
         head = "AGENT-CLEAN FAILED" if not ok else f"DISK UNDER {floor} GiB FREE AFTER AGENT-CLEAN"
         host = socket.gethostname().split(".")[0]
         files = sum(s.bytes for s in steps)  # stale-tmp counts its files' bytes; a directory goes uncounted
@@ -6815,15 +6844,18 @@ def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, st
                 suffix = ""
                 totals = "."
                 where = f" {journal}"
-                facts = (([staged] if recovered else [])
-                         + ([f"{len(low)} {'disk' if len(low) == 1 else 'disks'} under {floor} GiB"] if low else []))
+                disk = [f"{len(low)} {'disk' if len(low) == 1 else 'disks'} under {floor} GiB"] if low else []
                 counts = [f"; {count}×{' each' if len(names) > 1 else ''})" for (_, count), names in failed.items()]
                 room = MESSAGE_LIMIT - len(head) - names_size - len(totals) - len(where) - sum(map(len, counts))
+                room -= sum(len(fact) + 2 for fact in disk)
+                # A failed recovery keeps its cause, cut to at most half of what is left (fit_cause).
+                facts = recovered(min(LEFTOVERS_CAUSE, room // 2 - len(staged) - 5))
                 room -= sum(len(fact) + 2 for fact in facts)
+                facts += disk
             limit = max(1, room // len(labels))
             details = []
             for (error, _), label, count in zip(failed, labels, counts, strict=True):
-                cause = " ".join(error.split()).encode("utf-8", "backslashreplace").decode("utf-8")
+                cause = plain(error)
                 if len(cause) > limit:
                     cause = cause[:limit - 1] + "…"
                 details.append(f"{label}{cause}{count}")
@@ -6938,7 +6970,7 @@ def main(argv: list[str]) -> int:
             return run_steps(names, apply, steps, leftovers_ok, started, before, bazel_workers=bazel_workers,
                              bazel_batch=bazel_batch, lock_fd=lock_fd,
                              recovery_passed_over_count=len(recovery.passed_over) if recovery is not None else 0,
-                             leftovers_cause=recovery.error if recovery is not None else "")
+                             leftovers_cause=(recovery.error, recovery.error_path) if recovery is not None else ("", ""))
         finally:
             put_back()
     finally:
@@ -6947,9 +6979,10 @@ def main(argv: list[str]) -> int:
 
 def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bool, started: float,
               before: dict[str, tuple[int, int]], *, bazel_workers: int = 1, bazel_batch: int | None = None,
-              lock_fd: int | None = None, recovery_passed_over_count: int = 0, leftovers_cause: str = "") -> int:
+              lock_fd: int | None = None, recovery_passed_over_count: int = 0,
+              leftovers_cause: tuple[str, str] = ("", "")) -> int:
     """main's steps, one at a time, into STEPS; then the run's record, with LEFTOVERS_CAUSE, the first
-    cause of a recovery that failed (restore_leftovers). The exit code."""
+    cause of a recovery that failed and a path it names (restore_leftovers). The exit code."""
     workers = BazelRemovals(bazel_workers, lock_fd) if bazel_workers > 1 and lock_fd is not None else None
     for n, name in enumerate(names):  # one step at a time
         if BUDGET.spent():  # the budget is spent: no later step runs, and none fails for it

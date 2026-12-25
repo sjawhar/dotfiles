@@ -8866,28 +8866,56 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertFalse(q.exists(), said)
         self.assertEqual(code, 0, said)
 
-    def test_every_rm_a_run_starts_keeps_the_runs_lock(self) -> None:
-        # RecProof of d6f88d3b: the rm that bazel-orphans, and every other step, runs itself had no fd of the
-        # run's lock, unlike a removal worker's or recovery's. A run killed during that rm left it running in
-        # staging with the lock free for the next run. Each rm now holds the run's lock until it exits.
+    def rm_recorder(self, lock: str) -> tuple[Path, dict[str, str]]:
+        """An `rm` first on PATH that notes, for each call, whether it holds an fd of LOCK (held or free)
+        and whether it removes a git worktree record (record) or a staged tree (staged), then runs the real
+        one: the file of those notes, one line a call, and the environment that puts it first."""
         stub = self.root / "stub"
         stub.mkdir()
         seen = self.root / "seen"
         _ = (stub / "rm").write_text("\n".join(("#!/bin/sh", "held=free", "for fd in /proc/$$/fd/*; do",
                                                 '  [ "$(readlink "$fd")" = "$TEST_LOCK" ] && held=held', "done",
-                                                'echo "$held" >>"$TEST_SEEN"', 'exec /bin/rm "$@"', "")), encoding="utf-8")
+                                                'case "$*" in */.git/worktrees/*) kind=record ;; *) kind=staged ;; esac',
+                                                'echo "$held $kind" >>"$TEST_SEEN"', 'exec /bin/rm "$@"', "")), encoding="utf-8")
         (stub / "rm").chmod(0o755)
+        return seen, {"PATH": f"{stub}:{os.environ['PATH']}", "TEST_LOCK": lock, "TEST_SEEN": str(seen)}
+
+    def test_every_rm_a_run_starts_keeps_the_runs_lock(self) -> None:
+        # RecProof of d6f88d3b: the rm that bazel-orphans, and every other step, runs itself had no fd of the
+        # run's lock, unlike a removal worker's or recovery's. A run killed during that rm left it running in
+        # staging with the lock free for the next run. Each rm now holds the run's lock until it exits.
+        seen, env = self.rm_recorder(self.m.LOCK)
         bazel = self.root / "bazel"
         base = bazel / "output"
         (base / "execroot").mkdir(parents=True)
         _ = (base / "DO_NOT_BUILD_HERE").write_bytes(os.fsencode(self.root / "missing"))
         sessions, (folder,) = self.session_folders("x")
-        env = {"PATH": f"{stub}:{os.environ['PATH']}", "TEST_LOCK": self.m.LOCK, "TEST_SEEN": str(seen),
-               "AGENT_CLEAN_BAZEL_ROOTS": str(bazel), "AGENT_CLEAN_SESSION_ROOTS": str(sessions)}
+        env |= {"AGENT_CLEAN_BAZEL_ROOTS": str(bazel), "AGENT_CLEAN_SESSION_ROOTS": str(sessions)}
         code, said = self.run_main(["bazel-orphans", "session-tmp", "--apply"], mock.patch.dict(os.environ, env))
         self.assertFalse(base.exists() or folder.exists(), said)
-        self.assertEqual(seen.read_text(encoding="utf-8").split(), ["held", "held"], said)
+        self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), ["held staged", "held staged"], said)
         self.assertEqual(code, 0, said)
+
+    def test_the_rm_of_a_removed_worktrees_git_record_keeps_the_runs_lock_too(self) -> None:
+        # Review of 722da0b8: the rm of a git worktree record, run as the repository's owner (as_owner), had no
+        # fd of the run's lock, though box-cleanup.md says each rm a run starts keeps it.
+        main = self.pushed_clone(self.root / "src" / "repo")
+        sessions = self.root / "session-tmp"
+        self.locked_worktree(main, sessions / "s1" / "tmp.Xy3abc" / "sw")
+        lock = self.root / "run.lock"
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        self.addCleanup(os.close, fd)
+        seen, env = self.rm_recorder(str(lock))
+        self.fresh_guard()
+        with mock.patch.dict(os.environ, env | {"AGENT_CLEAN_SESSION_ROOTS": str(sessions)}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.m.Step("session-tmp", True)
+            step.lock_fd = fd
+            self.m.step_session_tmp(step)
+        self.assertFalse((sessions / "s1").exists(), out.getvalue())
+        self.assertNotIn("sw", self.records(main), out.getvalue())
+        self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), ["held staged", "held record"], out.getvalue())
+        self.assertTrue(step.ok, out.getvalue())
 
     def test_recovery_moves_back_what_a_run_staged_once_it_has_exited_though_nothing_reaped_it(self) -> None:
         # Review of d6f88d3b: an exited run whose parent has not reaped it (a zombie, state Z) has its pid
@@ -8925,22 +8953,45 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                 taken.append(before)
             self.assertEqual(set(taken), {True, False}, step)
 
-    def test_a_run_whose_recovery_could_not_read_an_owner_posts_its_pid_and_the_error(self) -> None:
-        # Review of d6f88d3b: the notice said only "moving back what earlier runs left staged failed", and
-        # nothing of it when a step failed too. It names the process and the error now.
-        sessions = self.root / "session-tmp"
-        sessions.mkdir()
+    def unreadable_owner(self, path: Path) -> tuple[subprocess.Popen[bytes], Any]:
+        """A live process, an entry in this test's staging for PATH that names it as its run (pid, start
+        time 1), and the patch that makes that process's state unreadable (EACCES from start_time)."""
         later = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
         assert later.stdin is not None
         self.addCleanup(later.wait, CHILD_SECONDS)
         self.addCleanup(later.stdin.close)
-        _ = self.leftover(self.staging, sessions / "folder", f"{later.pid}-1", "0123456789")
+        _ = self.leftover(self.staging, path, f"{later.pid}-1", "0123456789")
         real_start_time = self.m.start_time
 
         def unreadable(task_dir: str) -> str:
             if task_dir == f"/proc/{later.pid}":
                 raise PermissionError(errno.EACCES, "Permission denied", task_dir)
             return real_start_time(task_dir)
+
+        return later, mock.patch.object(self.m, "start_time", side_effect=unreadable)
+
+    def notice_of(self, steps: dict[str, Callable[[object], None]], *patches: Any) -> str:
+        """The summary of the notice of a run of STEPS, each replaced by its function, under PATCHES; the
+        run must fail."""
+        lock = self.root / f"run-{len(list(self.root.glob('run-*.lock')))}.lock"
+        with contextlib.ExitStack() as stack:
+            for patch in (mock.patch.dict(os.environ, {"AGENT_CLEAN_NOTIFY": "1"}), mock.patch.dict(self.m.STEPS, steps),
+                          self.posting(), mock.patch.object(self.m, "ROOT", True), mock.patch.object(self.m, "LOCK", str(lock)),
+                          *patches):
+                _ = stack.enter_context(patch)
+            out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            _ = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            code = self.m.main([*steps, "--apply"])
+        self.assertEqual(code, 1, out.getvalue())
+        summary: str = published(self.root / "gcloud")[-1]["notification"]["summary"]
+        self.assertLessEqual(len(summary), 600, summary)
+        return summary
+
+    def test_a_run_whose_recovery_could_not_read_an_owner_posts_its_pid_and_the_error(self) -> None:
+        # Review of d6f88d3b: the notice said only "moving back what earlier runs left staged failed", and
+        # nothing of it when a step failed too. It names the process and the error now.
+        folder = self.root / "session-tmp" / "folder"
+        later, unreadable = self.unreadable_owner(folder)
 
         def quiet(_step: object) -> None:
             return None
@@ -8950,16 +9001,43 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
 
         for case, step in (("recovery alone", quiet), ("a step too", crashing)):
             with self.subTest(case=case):
-                with mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(sessions), "AGENT_CLEAN_NOTIFY": "1"}), \
-                        mock.patch.dict(self.m.STEPS, {"session-tmp": step}), self.posting(), \
-                        mock.patch.object(self.m, "ROOT", True), mock.patch.object(self.m, "start_time", side_effect=unreadable), \
-                        mock.patch.object(self.m, "LOCK", str(self.root / f"{case}.lock")), \
-                        contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
-                    code = self.m.main(["session-tmp", "--apply"])
-                self.assertEqual(code, 1, out.getvalue())
-                summary = published(self.root / "gcloud")[-1]["notification"]["summary"]
+                summary = self.notice_of({"session-tmp": step}, unreadable)
                 self.assertIn("moving back what earlier runs left staged failed (cannot tell whether the run that staged "
-                              + f"{sessions / 'folder'}, pid {later.pid}, still runs: Permission denied)", summary)
+                              + f"{folder}, pid {later.pid}, still runs: Permission denied)", summary)
+
+    def test_a_notice_shortens_the_path_of_a_long_recovery_cause_and_keeps_its_pid_and_error_whole(self) -> None:
+        # Re-proof of 722da0b8: with a 159-byte path, which a staged name carries, the recovery cause passed
+        # its 240 characters and the notice ended in "Permission de…". The path gives way in its middle.
+        sessions = self.root / "session-tmp"
+        folder = sessions / ("p" * (159 - len(str(sessions)) - 1))
+        self.assertEqual(len(str(folder)), 159)
+        later, unreadable = self.unreadable_owner(folder)
+
+        def quiet(_step: object) -> None:
+            return None
+
+        summary = self.notice_of({"session-tmp": quiet}, unreadable)
+        start = re.escape(f"moving back what earlier runs left staged failed (cannot tell whether the run that staged {str(folder)[:20]}")
+        end = re.escape(f"{str(folder)[-20:]}, pid {later.pid}, still runs: Permission denied)")
+        self.assertRegex(summary, f"{start}[^,]*…[^,]*{end}")
+
+    def test_a_notice_cut_short_for_many_failed_steps_keeps_the_pid_and_error_of_a_failed_recovery(self) -> None:
+        # Review of 722da0b8: with many failed steps the notice shortens its framing, and the recovery fact
+        # lost its cause. It keeps it, the path shortened in its middle to fit.
+        sessions = self.root / "session-tmp"
+        later, unreadable = self.unreadable_owner(sessions / ("p" * (159 - len(str(sessions)) - 1)))
+
+        def failing(name: str) -> Callable[[object], None]:
+            def step(_step: object) -> None:
+                raise OSError(f"{name} could not read what it needed to decide its folders")
+            return step
+
+        names = ("go-caches", "bazel", "buck2", "worktrees", "session-tmp", "scratch-mktemp", "stale-tmp", "docker")
+        summary = self.notice_of({name: failing(name) for name in names}, unreadable)
+        self.assertTrue(summary.startswith(f"FAILED on {HOST}: "), summary)  # the short framing
+        self.assertIn(f", pid {later.pid}, still runs: Permission denied)", summary)
+        for name in names:
+            self.assertIn(f"{name} (", summary)
 
     def test_leftovers_are_found_at_every_filesystem_root_but_pseudo_ones(self) -> None:
         # Without AGENT_CLEAN_STAGING, the staging directories are those at the point of every mount of
