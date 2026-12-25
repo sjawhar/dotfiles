@@ -1339,10 +1339,7 @@ class TeamCatalogTools(ToolsStep):
                 producer: {"name": "agent-infra", "versions": {"agent-infra": "1.0.0"}},
             },
         )
-        # theorem-labs/agent-infra's main, from which the step clones the replacement's local catalog.
-        remote = self.root / "agent-infra"
-        fake_omp.publish_agent_infra(remote, "1.0.0")
-        self.env.update(fake_omp.agent_infra_env(remote, self.root / "data", self.env))
+
         result = self._run(SYNC, "--tools", str(self.checkout))
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
