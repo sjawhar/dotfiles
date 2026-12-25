@@ -241,6 +241,27 @@ describe("the Python eval kernel's environment", () => {
 		expect(await droppedByKernel(["DOTFILES_DIR"])).toEqual([]);
 	});
 
+	test("admits the mise setup a pod's image sets, and no mise credential", async () => {
+		// A pod of Sami's image sets these beside MISE_DATA_DIR and MISE_CACHE_DIR (devpods/Dockerfile in
+		// theorem-labs/sami). MISE_GLOBAL_CONFIG_FILE names its paranoid global config, the one that trusts
+		// /work and /opt/sami/dotfiles: without it, mise in an eval cell refused a /work checkout's config,
+		// and gh-app-token's agent-secrets client stopped with "error parsing config file:
+		// /opt/mise/config.toml", so App token mints from eval cells failed. The control: mise's credentials
+		// stay out, so the setting lists names, not a MISE_ prefix.
+		const credentials = [
+			"MISE_GITHUB_TOKEN",
+			"MISE_GITHUB_ENTERPRISE_TOKEN",
+			"MISE_GITLAB_TOKEN",
+			"MISE_GITLAB_ENTERPRISE_TOKEN",
+			"MISE_FORGEJO_TOKEN",
+			"MISE_FORGEJO_ENTERPRISE_TOKEN",
+			"MISE_SOPS_AGE_KEY",
+		];
+		const setup = ["MISE_GLOBAL_CONFIG_FILE", "MISE_CARGO_HOME", "MISE_RUSTUP_HOME", "RUSTUP_HOME"];
+		expect(await droppedByKernel(credentials)).toEqual(credentials);
+		expect(await droppedByKernel(setup)).toEqual([]);
+	});
+
 	test("admits every variable the pinned broker client reads, or says why one stays out", async () => {
 		// The route test above names the broker variables by hand. This one reads them from the
 		// @sjawhar/pi-envoy release omp/plugins pins (its bundled dist/envoy.js; the package exports
