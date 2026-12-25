@@ -724,6 +724,18 @@ class AgentClean(BoundedTestCase):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("usage: agent-clean", r.stderr)
 
+    def test_a_direct_run_loads_no_module_from_the_callers_python_path(self) -> None:
+        # Review of 428b9975: `#!/usr/bin/python3` read PYTHONPATH, so `sudo --preserve-env=PYTHONPATH` ran a
+        # caller's sitecustomize.py as root before the cleaner loaded. The interpreter runs isolated (-I).
+        lib, ran = self.root / "user-lib", self.root / "ran"
+        lib.mkdir()
+        _ = (lib / "sitecustomize.py").write_text(f"open({str(ran)!r}, 'a').write('sitecustomize\\n')\n", encoding="utf-8")
+        r = subprocess.run([str(SCRIPT)], env={**self.env, "PYTHONPATH": str(lib)}, capture_output=True, text=True,
+                           timeout=120, check=False)
+        self.assertFalse(ran.exists(), r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("usage: agent-clean", r.stderr)
+
     def test_a_dry_run_takes_no_lock(self) -> None:
         # Sol's check of 8d297b71: a user's dry run made /run/lock's lock file first, and then the
         # sticky-directory rule (fs.protected_regular) denied root's open of it. A dry run removes

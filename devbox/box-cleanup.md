@@ -409,7 +409,9 @@ writes (`test_a_run_as_root_finds_its_commands_in_the_system_directories_alone`)
 reads no setting for that `PATH`: `AGENT_CLEAN_PATH` counts only in a test process that is not root
 (`test_a_process_of_uid_0_never_takes_its_commands_path_from_agent_clean_path`). The script runs on
 `/usr/bin/python3`, never on a `python3` the caller's `PATH` finds
-(`test_the_script_runs_on_the_system_python_whatever_python3_a_path_names`). A dry
+(`test_the_script_runs_on_the_system_python_whatever_python3_a_path_names`), and that interpreter runs
+isolated (`-I`), so a module of the caller's `PYTHONPATH` or user site directory, a `sitecustomize.py`
+of theirs included, is not loaded (`test_a_direct_run_loads_no_module_from_the_callers_python_path`). A dry
 run removes nothing and takes no lock. Before each directory it removes, and every 500 entries `stale-tmp` walks, a run reads `full
 avg10` from `/proc/pressure/memory`; while it is over 10, or cannot be read as a finite share from 0
 to 100, the run sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step

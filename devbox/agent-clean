@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 """agent-clean: the disk cleanup of a dev box (devbox/box-cleanup.md). An agent runs it by hand, and
 agent-clean.timer runs the steps in agent-clean.service as root every 6 hours.
 
@@ -292,8 +292,9 @@ PATH that user controls, and a program holding the run's open lock file could re
 their ionice, docker, runuser) finds its program in /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
 /sbin:/bin, the PATH agent-clean.service sets, never on the PATH the run inherited, which a run by hand
 can take from a user, with a directory that user writes; a process of uid 0 reads no setting for it.
-The script itself names /usr/bin/python3, never a python3 the caller's PATH finds. A dry run takes no
-lock.
+The script itself names /usr/bin/python3, never a python3 the caller's PATH finds, and runs it isolated
+(-I): a module of the caller's PYTHONPATH or user site directory, a sitecustomize.py of theirs included,
+is not loaded. It imports the standard library alone. A dry run takes no lock.
 Walking and removing trees fills the slab with dentries and inodes, so before each directory it
 removes, and every AGENT_CLEAN_PRESSURE_EVERY entries (500) stale-tmp walks, a run reads `full
 avg10` from AGENT_CLEAN_PRESSURE_FILE (/proc/pressure/memory). While it is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing,
