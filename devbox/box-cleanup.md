@@ -396,11 +396,13 @@ second one, the timer's or one by hand, says so and exits 0. A run with a lock f
 fixture run with only its own lock moved back four Bazel output bases that the timer's live run had
 staged (`test_a_run_with_a_lock_of_its_own_takes_the_shared_lock_too_while_it_uses_the_shared_staging`,
 `test_a_lock_spelled_like_the_shared_one_that_opens_another_file_still_takes_the_shared_one`). Each
-`rm` a run starts, of a staged tree or of the git record of a worktree it removed, and each Bazel
-removal worker, keeps the run's lock until it exits, so a run killed during an `rm` leaves the lock
-held while that `rm` runs on (`test_every_rm_a_run_starts_keeps_the_runs_lock`,
-`test_the_rm_of_a_removed_worktrees_git_record_keeps_the_runs_lock_too`). A dry run removes nothing and takes no
-lock. Before each directory it removes, and every 500 entries `stale-tmp` walks, a run reads `full
+`rm` the run starts as root, of a staged tree, and each Bazel removal worker keeps the run's lock
+until it exits, so a run killed during an `rm` leaves the lock held while that `rm` runs on
+(`test_every_rm_a_run_starts_keeps_the_runs_lock`). The `rm` of the git record of a worktree the run
+removed does not get the lock. It runs as the repository's owner, from a `PATH` that user controls,
+and a program holding the run's open lock file could release the run's flock (`LOCK_UN`) while the
+run still held it (`test_a_command_run_as_a_repositorys_owner_gets_no_fd_of_the_runs_lock`). A dry
+run removes nothing and takes no lock. Before each directory it removes, and every 500 entries `stale-tmp` walks, a run reads `full
 avg10` from `/proc/pressure/memory`; while it is over 10, or cannot be read as a finite share from 0
 to 100, the run sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step
 stops, logs "paused out on memory pressure", and keeps everything it had not yet decided, and the

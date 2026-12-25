@@ -8896,9 +8896,10 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), ["held staged", "held staged"], said)
         self.assertEqual(code, 0, said)
 
-    def test_the_rm_of_a_removed_worktrees_git_record_keeps_the_runs_lock_too(self) -> None:
-        # Review of 722da0b8: the rm of a git worktree record, run as the repository's owner (as_owner), had no
-        # fd of the run's lock, though box-cleanup.md says each rm a run starts keeps it.
+    def test_a_command_run_as_a_repositorys_owner_gets_no_fd_of_the_runs_lock(self) -> None:
+        # Review of 9b48be9a: the rm of a git worktree record runs as the repository's owner (as_owner), found
+        # on a PATH that user controls. Given the run's lock, that program could release the run's flock on
+        # the open file they share (LOCK_UN) while the run still held it. as_owner passes it no fd.
         main = self.pushed_clone(self.root / "src" / "repo")
         sessions = self.root / "session-tmp"
         self.locked_worktree(main, sessions / "s1" / "tmp.Xy3abc" / "sw")
@@ -8914,7 +8915,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
             self.m.step_session_tmp(step)
         self.assertFalse((sessions / "s1").exists(), out.getvalue())
         self.assertNotIn("sw", self.records(main), out.getvalue())
-        self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), ["held staged", "held record"], out.getvalue())
+        self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), ["held staged", "free record"], out.getvalue())
         self.assertTrue(step.ok, out.getvalue())
 
     def test_recovery_moves_back_what_a_run_staged_once_it_has_exited_though_nothing_reaped_it(self) -> None:
@@ -9023,21 +9024,43 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
 
     def test_a_notice_cut_short_for_many_failed_steps_keeps_the_pid_and_error_of_a_failed_recovery(self) -> None:
         # Review of 722da0b8: with many failed steps the notice shortens its framing, and the recovery fact
-        # lost its cause. It keeps it, the path shortened in its middle to fit.
+        # lost its cause. Review of 9b48be9a: with ten failed steps and a long host name, half the room left
+        # still cut its error ("Permiss…"). The fact takes what its pid and error need; the path gives way.
         sessions = self.root / "session-tmp"
         later, unreadable = self.unreadable_owner(sessions / ("p" * (159 - len(str(sessions)) - 1)))
 
-        def failing(name: str) -> Callable[[object], None]:
-            def step(_step: object) -> None:
+        def failing(name: str, times: int) -> Callable[[Any], None]:
+            def step(s: Any) -> None:
+                for _ in range(times - 1):
+                    s.fail(f"{name} could not read what it needed to decide its folders")
                 raise OSError(f"{name} could not read what it needed to decide its folders")
             return step
 
-        names = ("go-caches", "bazel", "buck2", "worktrees", "session-tmp", "scratch-mktemp", "stale-tmp", "docker")
-        summary = self.notice_of({name: failing(name) for name in names}, unreadable)
-        self.assertTrue(summary.startswith(f"FAILED on {HOST}: "), summary)  # the short framing
-        self.assertIn(f", pid {later.pid}, still runs: Permission denied)", summary)
-        for name in names:
-            self.assertIn(f"{name} (", summary)
+        eight = ("go-caches", "bazel", "buck2", "worktrees", "session-tmp", "scratch-mktemp", "stale-tmp", "docker")
+        # The reviewer's case: every step failing, each 1,000 times or more, a 63-character host name and two
+        # disks under their floor, which all take room from the notice.
+        for names, times, host, disks in ((eight, 1, HOST, ""), ((*eight, "docker-volumes", "bazel-orphans"), 1234, "h" * 63,
+                                                                 f"{self.root} /")):
+            with self.subTest(steps=len(names), host=len(host)):
+                summary = self.notice_of({name: failing(name, times) for name in names}, unreadable,
+                                         mock.patch.object(self.m.socket, "gethostname", return_value=host),
+                                         mock.patch.dict(os.environ, {"AGENT_CLEAN_DISKS": disks, "AGENT_CLEAN_FREE_GIB": "1000000000"}))
+                self.assertTrue(summary.startswith(f"FAILED on {host}: "), summary)  # the short framing
+                self.assertIn(f", pid {later.pid}, still runs: Permission denied)", summary)
+                for name in names:
+                    self.assertIn(f"{name} (", summary)
+                if disks:
+                    self.assertIn("2 disks under 1000000000 GiB", summary)
+
+    def test_a_cut_path_keeps_both_its_ends_while_two_characters_fit(self) -> None:
+        # Review of 9b48be9a: with two of the path's characters left beside its "…", fit_cause kept the end
+        # alone. It keeps one of each end down to two, and the "…" alone below that.
+        path = "/abcdefghij"
+        cause = f"in {path}: error"
+        for room, want in ((len(cause) - len(path) + 3, "in /…j: error"), (len(cause) - len(path) + 4, "in /…ij: error"),
+                           (len(cause) - len(path) + 2, "in …: error"), (len(cause), cause)):
+            with self.subTest(room=room):
+                self.assertEqual(self.m.fit_cause(cause, path, room), want)
 
     def test_leftovers_are_found_at_every_filesystem_root_but_pseudo_ones(self) -> None:
         # Without AGENT_CLEAN_STAGING, the staging directories are those at the point of every mount of
@@ -10374,7 +10397,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         main, trees = self.worktrees("a")
         real_as_owner = self.m.as_owner
 
-        def failing_remove(repo: str, args: list[str], timeout: int = 300) -> Any:
+        def failing_remove(repo: str, args: list[str], timeout: int = 300, **_: object) -> Any:
             if args[:2] == ["rm", "-rf"]:
                 return subprocess.CompletedProcess(args, 1, "", "rm: cannot remove\n")
             return real_as_owner(repo, args, timeout)
@@ -10409,7 +10432,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         real_as_owner = self.m.as_owner
         holders: list[subprocess.Popen[bytes]] = []
 
-        def comes_back(repo_dir: str, args: list[str], timeout: int = 300) -> Any:
+        def comes_back(repo_dir: str, args: list[str], timeout: int = 300, **_: object) -> Any:
             if not holders:
                 aside.rename(live)
                 holders.append(subprocess.Popen(["sleep", "infinity"], cwd=live))

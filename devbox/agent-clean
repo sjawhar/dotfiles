@@ -284,9 +284,11 @@ flock on AGENT_CLEAN_LOCK (/run/agent-clean/run.lock, in a directory it makes an
 write), and a second one, by hand or by the timer, says so and exits 0. A run whose AGENT_CLEAN_LOCK
 is another file (its device and inode, whatever its path spells) takes /run/agent-clean/run.lock too
 unless AGENT_CLEAN_STAGING is set: the staging directories at the filesystems' roots hold every run's
-entries. Each rm a run starts (of a staged tree, or of the git record of a worktree it removed) and
-each Bazel removal worker keeps the run's lock until it exits, so a run killed during an rm leaves its
-lock held while that rm runs on. A dry run takes no lock.
+entries. Each rm the run starts as root, of a staged tree, and each Bazel removal worker keeps the
+run's lock until it exits, so a run killed during an rm leaves its lock held while that rm runs on.
+The rm of the git record of a worktree it removed does not: it runs as the repository's owner, from a
+PATH that user controls, and a program holding the run's open lock file could release the run's flock
+(LOCK_UN) while the run still held it. A dry run takes no lock.
 Walking and removing trees fills the slab with dentries and inodes, so before each directory it
 removes, and every AGENT_CLEAN_PRESSURE_EVERY entries (500) stale-tmp walks, a run reads `full
 avg10` from AGENT_CLEAN_PRESSURE_FILE (/proc/pressure/memory). While it is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing,
@@ -3784,14 +3786,14 @@ def owner_prefix(repo: str, seconds: int = GIT_SECONDS) -> list[str] | str:
             "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes"]
 
 
-def as_owner(repo: str, args: list[str], timeout: int = 300, *,
-             pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess[str] | str:
-    """ARGS run on REPO's behalf (owner_prefix), with PASS_FDS open in it (runuser, timeout and env
-    keep them), or why it could not start or timed out."""
+def as_owner(repo: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str] | str:
+    """ARGS run on REPO's behalf (owner_prefix), or why it could not start or timed out. It is given no
+    fd of the run's lock: it runs as another user, from a PATH that user controls, and a program holding
+    the run's open lock file could release the run's flock (LOCK_UN) while the run still held it."""
     prefix = owner_prefix(repo, timeout)
     if isinstance(prefix, str):
         return f"cannot run `{args[0]}` in {repo}: {prefix}"
-    return run([*prefix, *args], timeout=timeout + 30 if ROOT else timeout, pass_fds=pass_fds)
+    return run([*prefix, *args], timeout=timeout + 30 if ROOT else timeout)
 
 
 # --- removal -----------------------------------------------------------------------------------
@@ -5420,8 +5422,7 @@ class Step:
                     say(f"FAILED: {cause}")
                     self.fail(cause)
                     continue
-                r = as_owner(common, ["rm", "-rf", "--one-file-system", "--", admin],
-                             pass_fds=() if self.lock_fd is None else (self.lock_fd,))
+                r = as_owner(common, ["rm", "-rf", "--one-file-system", "--", admin])
                 try:
                     left = "the record still exists" if there(admin) else ""
                 except OSError as e:
@@ -6787,12 +6788,14 @@ def plain(text: str) -> str:
 
 def fit_cause(cause: str, path: str, limit: int) -> str:
     """CAUSE in at most LIMIT characters: PATH, a path it names, shortened first, in its middle ("…"),
-    so the rest (a pid, an error) stays whole; its end is cut ("…") only when that is not enough."""
+    so the rest (a pid, an error) stays whole; its end is cut ("…") only when that is not enough. PATH
+    keeps at least one character of each end while two fit beside its "…", and is "…" alone below that."""
     if len(cause) <= limit:
         return cause
     if path and path in cause:
         keep = len(path) - (len(cause) - limit) - 1  # what of PATH fits beside its "…"
-        short = f"{path[:keep // 3]}…{path[len(path) - (keep - keep // 3):]}" if keep > 1 else "…"
+        head = max(1, keep // 3)
+        short = f"{path[:head]}…{path[len(path) - (keep - head):]}" if keep >= 2 else "…"
         cause = cause.replace(path, short, 1)
     return cause if len(cause) <= limit else cause[:max(0, limit - 1)] + "…"
 
@@ -6813,12 +6816,15 @@ def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, st
         if leftovers is None and not ok and not failed:
             leftovers = ("", "")
         staged = "moving back what earlier runs left staged failed"
+        why_text, why_path = (plain(leftovers[0]), plain(leftovers[1])) if leftovers is not None else ("", "")
+        # What that cause needs whole but for its path, of which one character of each end stays ("x…x").
+        need = len(why_text) - len(why_path) + min(len(why_path), 3) if why_path and why_path in why_text else len(why_text)
 
         def recovered(limit: int) -> list[str]:
             """The fact of a failed recovery, its cause in at most LIMIT characters (fit_cause)."""
             if leftovers is None:
                 return []
-            why = fit_cause(plain(leftovers[0]), plain(leftovers[1]), limit) if limit > 0 else ""
+            why = fit_cause(why_text, why_path, limit) if limit > 0 else ""
             return [f"{staged} ({why})" if why else staged]
 
         facts = recovered(LEFTOVERS_CAUSE) + ([f"{'; '.join(low)}, under {floor} GiB"] if low else [])
@@ -6848,8 +6854,9 @@ def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, st
                 counts = [f"; {count}×{' each' if len(names) > 1 else ''})" for (_, count), names in failed.items()]
                 room = MESSAGE_LIMIT - len(head) - names_size - len(totals) - len(where) - sum(map(len, counts))
                 room -= sum(len(fact) + 2 for fact in disk)
-                # A failed recovery keeps its cause, cut to at most half of what is left (fit_cause).
-                facts = recovered(min(LEFTOVERS_CAUSE, room // 2 - len(staged) - 5))
+                # A failed recovery keeps its cause: what its pid and error need, the path shortened
+                # (fit_cause), or half of what is left when that is more; the steps' causes have the rest.
+                facts = recovered(min(LEFTOVERS_CAUSE, max(need, room // 2 - len(staged) - 5)))
                 room -= sum(len(fact) + 2 for fact in facts)
                 facts += disk
             limit = max(1, room // len(labels))
