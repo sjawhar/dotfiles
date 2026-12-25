@@ -72,6 +72,14 @@ for retired in tmp-empty-prune tmp-stale-reap session-tmp-reap session-scratch-r
     disarm_user_timer devbox "$retired"
 done
 
+# After an outage that kills every process of this user (a kill(-1): 2026-12-24 23:55:55Z), a root
+# unit, user-recover@<uid>.service, starts the user manager, the agentbox relays, the workspace tmux
+# server and the omp sessions again, and keeps /run/user/<uid> mounted meanwhile
+# (devbox/user-recover). Its installer copies the script and unit into /usr/local/sbin and
+# /etc/systemd/system through `sudo -n`, for a lingering user only; scripts/dotfiles-sync re-runs it
+# after every update (installers/expected-timers.sh).
+bash "${DOTFILES_DIR}/installers/user-recover.sh"
+
 # Every 5 min, post in #fleet-alerts when a timer-driven user unit stops completing
 # its runs, has them killed at its time limit, or its timer stops firing; the units come from the
 # timers themselves (scripts/unit-health-watch.md).

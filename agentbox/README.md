@@ -91,7 +91,7 @@ before `install.sh`.) The commands that test a change to a box, and the rules fo
 | The dotfiles at `~/.dotfiles` (boxes always mount that path) | the launcher reads the image source, the mounts list and `agent-secrets/` from there | `git clone https://github.com/sjawhar/dotfiles ~/.dotfiles`, then `~/.dotfiles/install.sh` |
 | Pull access to the registry of `agentbox/Dockerfile`'s `POD_IMAGE` | the first build of the image pulls it | Docker's credential helper for that registry (`gcloud` for Artifact Registry) |
 | Repository checkouts under `~/src` (or `AGENTBOX_SRC`) | `agentbox new <repo>` reads the `origin` URL of `~/src/<repo>` and clones that remote; a checkout with no `origin` is refused | you |
-| A systemd user manager, with lingering on | the relays run as transient user units (`systemd-run --user`) | `loginctl enable-linger $USER` |
+| A systemd user manager, with lingering on | the relays run as transient user units (`systemd-run --user`); when the manager dies, they die with it, and on a dev box `user-recover@<uid>.service` (devbox/user-recover) starts the manager and the relays again | `loginctl enable-linger $USER`; `installers/user-recover.sh` |
 | A session bus at `/run/user/$UID/bus` | relayed into the box for the keyring | a login session or lingering |
 | secretsd listening on `/run/user/$UID/secretsd.sock` | `agentbox new` stops without it | `installers/secretsd.sh` (it skips when mise has no `secretsd` binary) |
 | `git`, `socat`, `jq`, `python3`, `ss` (iproute2) | clones, relays and launcher | `sudo apt-get install -y git socat jq python3 iproute2` |
