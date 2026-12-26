@@ -1,9 +1,20 @@
 #!/bin/bash
-# gws-accounts-wrapper marker lets the package wrapper skip this shim while finding real gws.
-# Refuse an absent package instead of falling through to real gws with another identity.
+# gws-accounts-wrapper marker lets the package wrappers skip this shim while finding the real gws or gwscli.
+# shims/gwscli links here: the name this shim was called by picks the package wrapper it runs.
+# Refuse an absent package instead of falling through to the real gws or gwscli with another identity.
 set -euo pipefail
 
-wrapper="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../omp/plugins/node_modules/gws-accounts/bin/gws"
+name="${BASH_SOURCE[0]##*/}"
+case "$name" in
+    gws | gwscli) ;;
+    *)
+        echo "gws-accounts: this shim runs as gws or gwscli, not as $name" >&2
+        exit 2
+        ;;
+esac
+
+resolved="$(readlink -f "${BASH_SOURCE[0]}")"
+wrapper="${resolved%/*}/../omp/plugins/node_modules/gws-accounts/bin/$name"
 if [[ ! -x "$wrapper" ]]; then
     echo "gws-accounts: wrapper missing at $wrapper; run bun install in omp/plugins" >&2
     exit 127

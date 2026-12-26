@@ -8,6 +8,10 @@ echo "=== Dotfiles Install ==="
 source "${DOTFILES_DIR}/installers/shell.sh"
 source "${DOTFILES_DIR}/installers/mailbox.sh"
 source "${DOTFILES_DIR}/installers/gws.sh"
+# A command, not source: it exits early where it has no pinned binary. Its failure (on a new machine
+# once Google's unversioned URL serves another binary) waits for the end, so every other tool installs.
+gwscli_status=0
+bash "${DOTFILES_DIR}/installers/gwscli.sh" || gwscli_status=$?
 source "${DOTFILES_DIR}/installers/mise.sh" "$@"
 source "${DOTFILES_DIR}/installers/agent-browser.sh"
 source "${DOTFILES_DIR}/installers/git.sh"
@@ -33,5 +37,10 @@ timeout 5 gh completion -s bash > "${COMPLETIONS_DIR}/gh.bash" 2>/dev/null || tr
 # Last: it joins this machine to the shared knives ledger, and a sweep that
 # would strand entries written here stops the install.
 source "${DOTFILES_DIR}/installers/knives.sh"
+
+if (( gwscli_status != 0 )); then
+    echo "=== installers/gwscli.sh failed (exit $gwscli_status); every other step ran ===" >&2
+    exit "$gwscli_status"
+fi
 
 echo "=== Done! Restart your shell or run: source ~/.bashrc ==="
