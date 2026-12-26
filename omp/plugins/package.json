@@ -7,7 +7,7 @@
     "@sjawhar/pi-envoy": "30.1.2",
     "@sjawhar/pi-legion": "https://github.com/cybermonklabs/legion/releases/download/pi-legion-v27.27.0/sjawhar-pi-legion-27.27.0.tgz",
     "ctx-memory": "github:sjawhar/ctx-memory#v0.4.26",
-    "gws-accounts": "github:sjawhar/gws-accounts#v0.2.0",
+    "gws-accounts": "github:sjawhar/gws-accounts#v0.2.1",
     "secretsd": "github:sjawhar/forward#v3.8.8",
     "superpowers": "github:obra/superpowers#v7.1.0"
   }
