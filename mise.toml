@@ -510,7 +510,21 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It does not change packages/mnemopi,
 # so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
 # Roll back that change to 18.18.6-sami.20261225-131641.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261225-171833"
+# v18.18.6-sami.20261226-071350 (commit 66a77c47, sami-build run 51913792397 on release-candidate,
+# published by run 51919030964) adds on 20261225-171833 one member, for dispatch://INFRA-9292:
+# - INFRA-9292 cache-marker repair (c10697fb): returning to an Anthropic model after a long stretch
+#   on another model can reuse the earlier cached prompt when its contents are unchanged. Before it,
+#   the deployed binary emitted no usable cache markers on that return, so every such turn sent the
+#   whole prompt past the cache; the fix was measured on the downloaded binary, which produces the
+#   markers where the previously pinned one does not. It changes three files, all in packages/ai.
+# Linux x64 SHA-256: f74ffa68c8d563447ba592f5f1de0ca3402eebf8366a134aa1e02972da6c9d5a (equal to
+# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0, and a
+# truncated copy was refused (HTTP 404, exit 1). Installed bin/omp SHA-256
+# 6a3efba084ecc6c1957d4fbc5cdbdaba269aec2604580746c9d73006040de6f4 equals the archive's;
+# `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It does not change packages/mnemopi,
+# so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
+# Roll back that change to 18.18.6-sami.20261225-171833.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261226-071350"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
