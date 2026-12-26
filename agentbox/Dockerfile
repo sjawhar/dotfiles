@@ -6,11 +6,12 @@
 # in a pod: Docker, the `chromium` that omp's browser and agent-browser launch, and
 # mise with the dotfiles' pins, where a pin the image leaves out installs at its
 # first call.
-# Pinned to theorem-labs/sami aa9bf5c (#61, built 2026-12-24 13:26Z by its devpods-image workflow as
-# devpods/1429964253:git-aa9bf5c34f9d), with dotfiles 2109b31c. The image removes the Legion base's
-# /opt/legion/bin/agent-secrets, which came first on PATH, so `agent-secrets` is the mise pin. Its tq
-# (theorem-labs/sami#60) reads only the transcript store's proxy, not the store's old tailnet door.
-ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/devpods/1429964253@sha256:b0519dde984519dd5b616098515da25aa02265533d5d7ac256aec017e0a345c6
+# Pinned to theorem-labs/sami 255d8405 (#75, built 2026-12-26 18:41Z by its devpods-image workflow
+# run 51990105819 as devpods/1429964253:git-255d84050c42), the first build with no shared public leak
+# check. The image removes the Legion base's /opt/legion/bin/agent-secrets, which came first on PATH,
+# so `agent-secrets` is the mise pin. Its tq (theorem-labs/sami#60) reads only the transcript store's
+# proxy, not the store's old tailnet door.
+ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/devpods/1429964253@sha256:e4a6345cb40a7cdccd8dd8f35fd8ef074f81c7e8b5403749aee608384f8e1697
 FROM ${POD_IMAGE}
 
 USER root
@@ -99,8 +100,7 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 # Boxes read the host's mounted rules, not a rules file inherited from the pod image.
 ENV PRIVATE_NAMES_GITLEAKS_CONFIG=
 
-# The pod image this box is built on (POD_IMAGE) sets PUBLIC_LEAK_CHECK to the shared public leak
-# check, which is deleted (dispatch://OSSV-472/ask/5ac2ffaa-4590-4d8e-aec4-ec2c6b176330), and the
-# hook Legion's base installed would still run it on a push. Empty names none. A pod image built
-# from theorem-labs/sami#75 or later sets no such value; this line goes when POD_IMAGE moves to one.
+# The shared public leak check is deleted (dispatch://OSSV-472/ask/5ac2ffaa-4590-4d8e-aec4-ec2c6b176330).
+# POD_IMAGE (theorem-labs/sami#75 or later) sets no PUBLIC_LEAK_CHECK; empty here keeps a box naming
+# none if an older pod image that still names the check is pinned again.
 ENV PUBLIC_LEAK_CHECK=
