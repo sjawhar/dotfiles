@@ -54,8 +54,8 @@ FD_PATH = re.compile(r"(?:/dev/fd/|/proc/self/fd/)(\d+)\Z")
 API_PLACEHOLDER = re.compile(r":(?:owner|repo|branch)\b|\{(?:owner|repo|branch)\}", re.ASCII)
 GITLEAKS_VERSION = "8.30.1"  # mise.toml
 # The one switch for every leak check this repository runs, scripts/leak-check.sh, whose header
-# says why it is off (dispatch://INFRA-3905). That file is shell, which the five other programs
-# source; this one asks it, below, since it is the only reader that cannot.
+# says why it is off (dispatch://INFRA-3905). That file is shell, which the other programs source;
+# this one asks it, below, since it is the only reader that cannot.
 LEAK_CHECK_SWITCH = Path(__file__).resolve().parent / "leak-check.sh"
 
 
@@ -1112,14 +1112,12 @@ def launch(command: list[str], argv: list[str], original: list[str]) -> None:
 
 # The one reader of the switch is the shell file itself. This program is Python, so it ASKS that
 # file rather than parse it: a regex that read `DOTFILES_LEAK_CHECK_DEFAULT="off"` as the word
-# `"off"` made the two readers of one declaration disagree, the gate letting a write through and
-# this program refusing it (sol-6-2 review of #920 at a87699f9). The same ask says the line where
-# one is due, so no copy of the text lives here either. `own` is this program's word for what it
-# does with the call: it hands it to gh, which looks no checker up, so off is the whole truth.
+# `"off"` would make two readers of one declaration disagree. The same ask says the line where one
+# is due, so no copy of the text lives here either.
 LEAK_CHECK_ASK = """[ -r "$1" ] || exit 1
 . "$1" || exit 1
 dotfiles_leak_check_off || exit 1
-dotfiles_leak_check_say own
+dotfiles_leak_check_say
 """
 
 
@@ -1147,8 +1145,8 @@ def main(command_size: str, *tokens: str) -> int:
         command, original = list(tokens[:split]), list(tokens[split:])
         argv = original.copy()
         # Nothing is read, scanned or looked up while the switch is off: the call goes to gh as the
-        # caller wrote it. shims/gh marks the environment when it has already said so for this
-        # call, and scripts/leak-check.sh reads that mark, so a person sees the one line once.
+        # caller wrote it. scripts/leak-check.sh marks the environment when it says its line, so a
+        # person sees the one line once.
         if leak_check_off():
             launch(command, argv, original)
         first = original[0] if original else ""

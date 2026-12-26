@@ -187,21 +187,6 @@ done
         self.sent(self.gh(*args), *args)
         self.assertEqual(self.calls.with_suffix(".prompt").read_text(), "1")
 
-    def test_new_check_reuses_stdin_already_buffered_for_the_shared_check(self) -> None:
-        check = write_executable(self.root / "shared-check", """#!/bin/bash
-[[ -n "$PUBLIC_LEAK_CHECK_STDIN" ]] || exit 4
-cat "$PUBLIC_LEAK_CHECK_STDIN" > "$CALLS.shared"
-""")
-        args = ("issue", "comment", "17", "-F", "-")
-        env = {"GH_REPO": REPO, "AGENT_SHIM_AGENT": "1", "PUBLIC_LEAK_CHECK": str(check)}
-        self.found(self.gh(*args, stdin=CANARY, **env))
-        self.assertEqual(self.calls.with_suffix(".shared").read_text(), CANARY)
-        body = "Clean notes\n\n"
-        result = self.gh(*args, stdin=body, **env)
-        self.sent(result, *args)
-        self.assertEqual(result.stdout, body)
-        self.assertEqual(self.calls.with_suffix(".shared").read_text(), body)
-
     def test_process_substitution_is_scanned_then_replayed(self) -> None:
         body_file = self.root / "body"
         argv = ["/bin/bash", "-c", 'exec "$1" pr edit 17 --body-file=<(cat "$2")',

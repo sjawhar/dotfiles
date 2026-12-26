@@ -125,10 +125,9 @@ else
   dotfiles_leak_check_say() { :; }
 fi
 if dotfiles_leak_check_off; then
-  # What the person is told is the switch file's to decide. `own` is this hook's word for it:
-  # nothing it hands the push to looks the machine's own checker up, so off is the whole truth
-  # here. On, this hook runs the scan below and no line is due, so it asks only here.
-  dotfiles_leak_check_say own
+  # What the person is told is the switch file's to decide. On, this hook runs the scan below and
+  # no line is due, so it asks only here.
+  dotfiles_leak_check_say
   exit 0
 fi
 # Ignore replacements from the source clone. The scan view uses only the ones this hook creates.

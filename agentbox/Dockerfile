@@ -63,9 +63,9 @@ COPY --from=dotfiles-scripts --chmod=0755 agent-secrets-session /opt/sami/dotfil
 # of these dotfiles, /opt/sami/dotfiles/shims/gh, baked at the commit it was built from. A box
 # session's PATH takes the mounted checkout's shims before it (session_env in scripts/agentbox),
 # but a call that reaches the image's copy must read the same switch (dispatch://INFRA-3905), so
-# this checkout's gh shim, the two programs it runs and the switch replace the baked ones.
+# this checkout's gh shim, the program it runs and the switch replace the baked ones.
 COPY --from=dotfiles-shims --chmod=0755 gh /opt/sami/dotfiles/shims/
-COPY --from=dotfiles-scripts --chmod=0755 public-text-gate gh-private-names /opt/sami/dotfiles/scripts/
+COPY --from=dotfiles-scripts --chmod=0755 gh-private-names /opt/sami/dotfiles/scripts/
 COPY --from=dotfiles-scripts --chmod=0644 leak-check.sh /opt/sami/dotfiles/scripts/
 
 # bubblewrap, setuid root (sandboxed tests run their commands inside
@@ -99,15 +99,8 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 # Boxes read the host's mounted rules, not a rules file inherited from the pod image.
 ENV PRIVATE_NAMES_GITLEAKS_CONFIG=
 
-# The shared public-text check the pod image names is NOT cleared here any more, and that is the
-# point: one value is the whole switch (dispatch://INFRA-3905). An earlier version of this file
-# carried `ENV PUBLIC_LEAK_CHECK=`, which turned the inherited check off for good: restoring it
-# then took the committed value AND an edit here AND a rebuild AND a restart, so the documented
-# way back did not work by itself (sol-6-2 review of #920). Now the programs decide as they run:
-# scripts/public-text-gate, shims/gh and agentbox/pre-push-with-private-names read the switch
-# first, and with it off the wrapper clears PUBLIC_LEAK_CHECK before it runs the hook Legion's
-# base image installed, so no shared check runs on a push either. Put the committed value back to
-# `on` and the same programs find this image's checker again, with no change to this file. A
-# checker the machine itself holds (public-leak-check.sh on PATH, or the path in
-# ${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path) belongs to whichever program looks it
-# up; this image installs neither, and the host's pointer file is not mounted into a box.
+# The pod image this box is built on (POD_IMAGE) sets PUBLIC_LEAK_CHECK to the shared public leak
+# check, which is deleted (dispatch://OSSV-472/ask/5ac2ffaa-4590-4d8e-aec4-ec2c6b176330), and the
+# hook Legion's base installed would still run it on a push. Empty names none. A pod image built
+# from theorem-labs/sami#75 or later sets no such value; this line goes when POD_IMAGE moves to one.
+ENV PUBLIC_LEAK_CHECK=

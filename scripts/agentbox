@@ -2051,7 +2051,7 @@ image_tag() {
         "$DOTFILES_DIR/agentbox/box-ssh-config" "$DOTFILES_DIR/agentbox/agentbox_sandbox_skips.py" \
         "$DOTFILES_DIR/agentbox/pre-push-with-private-names" "$DOTFILES_DIR/scripts/private-names-pre-push" \
         "$DOTFILES_DIR/scripts/leak-check.sh" "$DOTFILES_DIR/scripts/agent-secrets-session" \
-        "$DOTFILES_DIR/shims/gh" "$DOTFILES_DIR/scripts/public-text-gate" "$DOTFILES_DIR/scripts/gh-private-names" |
+        "$DOTFILES_DIR/shims/gh" "$DOTFILES_DIR/scripts/gh-private-names" |
         sha256sum | cut -c1-12)"
     echo "agentbox:$h"
 }

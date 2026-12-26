@@ -42,8 +42,7 @@
 # later one wins, so a checkout with a remote in both organizations commits as
 # cybermonk. git has no condition on a remote's pushurl, so a checkout that
 # fetches from theorem-labs and pushes to cybermonklabs commits as
-# sami@theorem.dev; on a machine with the leak check installed, its scan of
-# author and committer lines is what refuses that push.
+# sami@theorem.dev.
 [includeIf "hasconfig:remote.*.url:https://github.com/[Cc][Yy][Bb][Ee][Rr][Mm][Oo][Nn][Kk][Ll][Aa][Bb][Ss]/**"]
 	path = cybermonk-identity.gitconfig
 [includeIf "hasconfig:remote.*.url:https://*@github.com/[Cc][Yy][Bb][Ee][Rr][Mm][Oo][Nn][Kk][Ll][Aa][Bb][Ss]/**"]

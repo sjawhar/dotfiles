@@ -39,15 +39,12 @@ IMAGE_INPUTS = (
     # The baked gh path this image replaces, so a call that reaches it reads the same switch
     # (dispatch://INFRA-3905).
     "shims/gh",
-    "scripts/public-text-gate",
     "scripts/gh-private-names",
 )
 # Where the pod image keeps its own copy of these dotfiles, which /opt/sami/session-gh execs.
 IMAGE_DOTFILES = "/opt/sami/dotfiles"
-# What a program of this tree says when it skips its check, and when it is on with no checker on
-# the machine (scripts/leak-check.sh).
+# What a program of this tree says when it skips its check (scripts/leak-check.sh).
 NOTE = "leak check off (INFRA-3905)"
-ABSENT = "leak check on, but none is installed here (INFRA-3905)"
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
 
 
@@ -157,24 +154,18 @@ class BoxImageWrapper(unittest.TestCase):
                 "github.com:\n    oauth_token: placeholder\n", encoding="utf-8")
             _ = (agent_config / "config.yml").write_text("", encoding="utf-8")
             calls = root / "calls"
-            checked = root / "checked"
             binaries = root / "bin"
             binaries.mkdir()
             gh = binaries / "gh"
             _ = gh.write_text('#!/bin/bash\nprintf "%s\\0" "$@" >> "$CALLS"\nexit 0\n', encoding="utf-8")
             gh.chmod(0o755)
-            check = binaries / "stub-check"
-            _ = check.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$CHECKED"\n'
-                                 + 'echo "stub check: refusing $*" >&2\nexit 3\n', encoding="utf-8")
-            check.chmod(0o755)
             base = {"PATH": os.pathsep.join([str(binaries), "/usr/bin", "/bin"]), "HOME": str(home),
                     "XDG_CONFIG_HOME": str(home / ".config"), "TMPDIR": str(root),
-                    "CALLS": str(calls), "CHECKED": str(checked), "OMP_SESSION_ID": SESSION,
+                    "CALLS": str(calls), "OMP_SESSION_ID": SESSION,
                     "GIT_CONFIG_NOSYSTEM": "1", "KNIVES_GH_BYPASS": "1"}
 
             def run(**extra: str) -> subprocess.CompletedProcess[str]:
                 calls.unlink(missing_ok=True)
-                checked.unlink(missing_ok=True)
                 return subprocess.run([str(staged), "pr", "view", "17"], capture_output=True, text=True,
                                       check=False, timeout=60, cwd=root, env={**base, **extra})
 
@@ -185,29 +176,18 @@ class BoxImageWrapper(unittest.TestCase):
                 (DOTFILES / "scripts" / "leak-check.sh").read_text(encoding="utf-8") else "on"
             default = run()
             self.assertEqual(default.returncode, 0, default.stderr)
-            said = NOTE if committed == "off" else ABSENT
-            self.assertEqual([line for line in default.stderr.splitlines() if line == said], [said],
+            said = [NOTE] if committed == "off" else []
+            self.assertEqual([line for line in default.stderr.splitlines() if line == NOTE], said,
                              default.stderr)
             self.assertEqual(calls.read_bytes().split(b"\0")[:-1], [b"pr", b"view", b"17"])
-            self.assertFalse(checked.exists(), "the staged shim ran a check with none installed")
-            # On, with no checker in the box: the staged gate says so instead of passing in silence.
-            restored = run(DOTFILES_LEAK_CHECK="on")
-            self.assertEqual(restored.returncode, 0, restored.stderr)
-            self.assertEqual([line for line in restored.stderr.splitlines() if line == ABSENT], [ABSENT],
-                             restored.stderr)
-            self.assertEqual(calls.read_bytes().split(b"\0")[:-1], [b"pr", b"view", b"17"])
-            # On, with a checker: the staged shim runs the staged gate, which hands it the call.
-            scanned = run(DOTFILES_LEAK_CHECK="on", PUBLIC_LEAK_CHECK=str(check))
-            self.assertNotEqual(scanned.returncode, 0, scanned.stderr)
-            self.assertIn("gh-guard pr view", checked.read_text(encoding="utf-8"))
-            self.assertFalse(calls.exists(), "the staged gh ran although the check refused the call")
 
-    def test_the_image_environment_lets_the_committed_value_restore_the_inherited_check(self) -> None:
-        """The way back must be the documented one: the value in scripts/leak-check.sh, with no
-        edit to this Dockerfile and no second step. The image used to clear PUBLIC_LEAK_CHECK, so
-        the inherited check stayed off whatever that value said (sol-6-2 review of #920). This case
-        starts a container's environment as docker would, from the base image's value through every
-        ENV instruction of the Dockerfile, and runs the real hook wrapper in it at each value."""
+    def test_the_image_environment_names_no_shared_checker_the_pod_image_names(self) -> None:
+        """The pod image a box is built on still names the shared public leak check, which is
+        deleted (dispatch://OSSV-472/ask/5ac2ffaa-4590-4d8e-aec4-ec2c6b176330), and the hook Legion's
+        base installed would run it on a push. This case starts a container's environment as docker
+        would, from the pod image's value through every ENV instruction of the Dockerfile, and runs
+        the real hook wrapper in it at each value of the switch. The control runs the same hook with
+        the checker named, so the case can see a checker run."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             home = root / "home"
@@ -216,10 +196,10 @@ class BoxImageWrapper(unittest.TestCase):
             _ = checker.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CHECKED"\n'
                                    + 'echo "shared check: refusing $*" >&2\nexit 1\n', encoding="utf-8")
             checker.chmod(0o755)
-            # What the pod image gives a container, before this Dockerfile's own instructions.
+            # What the pod image gives a container, then this Dockerfile's own instructions.
             inherited = image_environment(DOCKERFILE, {"PUBLIC_LEAK_CHECK": str(checker)})
-            self.assertEqual(inherited.get("PUBLIC_LEAK_CHECK"), str(checker),
-                             "this image erases the shared checker the base image names")
+            self.assertEqual(inherited.get("PUBLIC_LEAK_CHECK"), "",
+                             "this image keeps the shared checker the pod image names")
             hooks = root / "githooks"
             hooks.mkdir()
             for name, source in (("pre-push", DOTFILES / "agentbox" / "pre-push-with-private-names"),
@@ -236,8 +216,9 @@ class BoxImageWrapper(unittest.TestCase):
                 encoding="utf-8")
             base_hook.chmod(0o755)
             checked = root / "checked"
-            for value, refused in (("off", False), ("on", True)):
-                with self.subTest(committed=value):
+            cases = (("off", {}, False), ("on", {}, False), ("on", {"PUBLIC_LEAK_CHECK": str(checker)}, True))
+            for value, named, refused in cases:
+                with self.subTest(committed=value, control=refused):
                     checked.unlink(missing_ok=True)
                     _ = (hooks / "leak-check.sh").write_text(
                         switch.replace("DOTFILES_LEAK_CHECK_DEFAULT=off", f"DOTFILES_LEAK_CHECK_DEFAULT={value}")
@@ -249,13 +230,13 @@ class BoxImageWrapper(unittest.TestCase):
                         capture_output=True, text=True, check=False, timeout=60, cwd=root,
                         env={**inherited, "PATH": "/usr/bin:/bin", "HOME": str(home),
                              "XDG_CONFIG_HOME": str(home / ".config"), "TMPDIR": str(root),
-                             "CHECKED": str(checked)})
+                             "CHECKED": str(checked), **named})
                     if refused:
                         self.assertNotEqual(ran.returncode, 0, ran.stderr)
                         self.assertIn("pre-push", checked.read_text(encoding="utf-8"))
                     else:
                         self.assertEqual(ran.returncode, 0, ran.stderr)
-                        self.assertFalse(checked.exists(), "the inherited check ran while the switch was off")
+                        self.assertFalse(checked.exists(), "the pod image's shared checker ran in a box")
 
     def test_an_edit_to_the_wrapper_names_a_new_image(self) -> None:
         """Control: an edit to a file image_tag does not read keeps the tag."""
