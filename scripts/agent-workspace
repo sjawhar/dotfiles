@@ -66,9 +66,9 @@ REMOVING. A directory deletion is not enough for a worktree: the source keeps a 
 `.git/worktrees/<name>` until it is cleared, and jj keeps the workspace in its op log until
 `jj workspace forget`. A jj workspace of a colocated source has both, and `rm` clears both: jj's
 first, by the name jj recorded for that folder, which is not the folder's name when `new --path`
-chose it (`jj_workspaces_at`), then git's. It refuses a tree holding work no remote has unless
-`--force` says otherwise; it removes a worktree together with either agent add-lock (`ADD_LOCKS`:
-shims/git's or shims/jj's, the two shims/git lets past in a session), wherever `rm` runs, and
+chose it (`jj_workspaces_at`), then git's. `rm` requires `--force` if the tree holds work no remote
+has or its working tree cannot be checked. It removes a worktree together with either agent add-lock
+(`ADD_LOCKS`: shims/git's or shims/jj's, the two shims/git lets past in a session), wherever `rm` runs, and
 leaves a tree locked for any other reason standing, jj workspace included; it clears a
 registration an earlier plain deletion left behind, by removing that one entry (`git worktree
 remove` of the vanished path) rather than running a prune (shims/git refuses a bare `git worktree
@@ -491,22 +491,44 @@ def why_not_held(cwd: Path, rev: str, tip: str | None, remotes: RemoteRefs) -> s
     return "a commit on it is on no remote's current refs (a tracking ref that holds it is stale)"
 
 
+def refuse_unreadable_tree(ws: Path, why: str) -> None:
+    die(
+        f"Git cannot read {ws}: {why}\n"
+        + "  rm cannot tell whether it holds work no remote has.\n"
+        + "  Inspect its files before you pass --force to delete it."
+    )
+
+
 def unpushed_work(ws: Path, remotes: RemoteRefs | None = None) -> str:
-    """What THIS tree holds that no remote has, as one line; empty when nothing.
+    """What this tree holds that no remote has, as one line; refuse if Git cannot read it.
 
     Scoped to the tree's own HEAD on purpose. A worktree shares the source's refs, and the
     canonical checkout of the task repository carries 1,448 local branches, so one
     `git rev-list` per branch took this check past five minutes on 2026-10-30. The other
     branches are not this workspace's work and nothing here removes them.
     """
-    if run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=ws, check=False).returncode != 0:
-        return ""
-    status = run(["git", "status", "--porcelain"], cwd=ws, check=False)
+    root = run(["git", "rev-parse", "--show-toplevel"], cwd=ws, check=False)
+    if root.returncode != 0:
+        refuse_unreadable_tree(ws, (root.stderr.strip().splitlines() or ["git rev-parse failed"])[0])
+    if Path(root.stdout.removesuffix("\n")).resolve() != ws.resolve():
+        refuse_unreadable_tree(ws, "that path is not the root of its own Git working tree")
+    status = run(["git", "status", "--porcelain", "--untracked-files=normal"], cwd=ws, check=False)
     if status.returncode != 0:
-        return f"a checkout git cannot read: {status.stderr.splitlines()[0] if status.stderr else '?'}"
+        refuse_unreadable_tree(ws, (status.stderr.strip().splitlines() or ["git status failed"])[0])
     found: list[str] = []
     if status.stdout.strip():
         found.append(f"{len(status.stdout.strip().splitlines())} uncommitted paths")
+    if run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=ws, check=False).returncode != 0:
+        # Git can report a clean status for a damaged HEAD as well as for an unborn branch.
+        branch_ref = run(["git", "symbolic-ref", "--quiet", "HEAD"], cwd=ws, check=False)
+        ref = branch_ref.stdout.strip()
+        if (
+            branch_ref.returncode != 0
+            or not ref.startswith("refs/heads/")
+            or run(["git", "show-ref", "--exists", ref], cwd=ws, check=False).returncode != 2
+        ):
+            refuse_unreadable_tree(ws, "cannot resolve HEAD or confirm that its branch has no commits")
+        return ", ".join(found)
     why = not_on_a_remote(ws, "HEAD", remotes)
     if why:
         branch = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=ws, check=False).stdout.strip()
@@ -1124,8 +1146,10 @@ def trees_cut_from(checkout: Path) -> list[str]:
     it is `default`, the store's own.
     """
     found: dict[str, str] = {}
-    if git_dir(checkout).is_dir():
-        listed = run(["git", "worktree", "list", "--porcelain"], cwd=checkout, check=False)
+    git_store = git_dir(checkout)
+    # An empty .git holds no registrations. Do not let Git discover a parent checkout instead.
+    if git_store.is_dir() and any(git_store.iterdir()):
+        listed = run(["git", "--git-dir=.git", "worktree", "list", "--porcelain"], cwd=checkout, check=False)
         if listed.returncode != 0:
             why = (listed.stderr.strip().splitlines() or ["git worktree list failed"])[0]
             die(f"cannot read the worktrees {checkout} registers, so rm cannot tell whether other trees need it: {why}")
@@ -1394,15 +1418,17 @@ def cmd_rm(args: argparse.Namespace) -> int:
     # One reading of the remotes serves both checks: the tree's HEAD, then its branch.
     remotes = RemoteRefs()
 
-    if not args.force:
-        work = unpushed_work(dest, remotes) if info["kind"] != "not-a-repository" else ""
+    kind = cast(str, info["kind"])
+    has_git = os.path.lexists(dest / ".git")
+    if not args.force and has_git:
+        work = unpushed_work(dest, remotes)
         if work:
             die(
                 f"{dest} holds work its remote does not have ({work}).\n"
                 f"  Push it, or pass --force to remove it anyway."
             )
 
-    if info["kind"] == "worktree" and info["source"] and info["source"].exists():
+    if kind == "worktree" and info["source"] and git_dir(info["source"]).is_dir():
         source = info["source"]
         reg = registration(source, dest)
         if reg is not None:
@@ -1413,15 +1439,8 @@ def cmd_rm(args: argparse.Namespace) -> int:
                 f"  path, so the tree was moved without `git worktree move`. `git -C {dest} worktree repair`\n"
                 f"  points it here; then run `{again}` again."
             )
-        # Its registration is gone, so git cannot read the tree, and `unpushed_work` saw nothing.
-        if not args.force:
-            die(
-                f"{dest} is a worktree {source} no longer registers ({info['store']} is gone), so git cannot\n"
-                f"  read it and rm cannot tell whether it holds work no remote has. Look at its files, then\n"
-                f"  pass --force to delete it."
-            )
 
-    if info["kind"] == "jj-workspace" and info["source"] and info["source"].exists():
+    if kind == "jj-workspace" and info["source"] and info["source"].exists():
         source = info["source"]
         names = jj_workspaces_at(source, dest, required=True)
         # A folder whose store is gone (`classify` calls it broken) is no workspace jj can still have.
@@ -1439,9 +1458,11 @@ def cmd_rm(args: argparse.Namespace) -> int:
         if not names:
             print(f"agent-workspace: {source} has no jj workspace at {dest} any more; jj has nothing to forget.")
         reg = registration(source, dest) if git_dir(source).is_dir() else None
+        if not args.force and not has_git and reg is None and not names:
+            refuse_unreadable_tree(dest, "no Git checkout or workspace registration at that path")
         return remove_worktree(source, dest, reg, names, args, remotes, again)
 
-    if info["kind"] not in ("clone", "shared-clone"):
+    if kind not in ("clone", "shared-clone"):
         # What a removal or a deletion cut short leaves, and `classify` names otherwise: a worktree
         # without its .git file (`git worktree remove`, which deletes the files before the
         # registration, killed), a jj workspace without its .jj/repo pointer (a "jj-clone" to
@@ -1456,7 +1477,10 @@ def cmd_rm(args: argparse.Namespace) -> int:
             )
             return remove_worktree(home, dest, reg, names, args, remotes, again)
 
-    if info["broken"] and info["kind"] == "worktree":
+    if not args.force and not has_git:
+        refuse_unreadable_tree(dest, "no Git checkout or workspace registration at that path")
+
+    if info["broken"] and kind == "worktree":
         print(
             f"agent-workspace: {dest} is a worktree nothing registers ({info['broken']}),\n"
             f"  so removing the directory is the whole job."
@@ -1526,7 +1550,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     r.add_argument("repo", help="repository name, or the workspace path when name is omitted")
     r.add_argument("name", nargs="?", help="workspace name")
-    r.add_argument("--force", action="store_true", help="remove it even when it holds unpushed work")
+    r.add_argument(
+        "--force", action="store_true", help="remove it even if Git cannot inspect it or it holds unpushed work"
+    )
     r.add_argument(
         "--keep-branch",
         action="store_true",
