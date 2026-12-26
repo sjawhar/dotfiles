@@ -259,6 +259,22 @@ export CODEGRAPH_TELEMETRY="${CODEGRAPH_TELEMETRY:-0}"
 # session_env in scripts/agentbox sets the same in a box, where it is the box session's own context.
 export OMP_CONTEXT=theorem
 
+# The leak checks' switch (scripts/leak-check.sh, dispatch://INFRA-3905): off until a check runs in
+# under a second. The value travels with the session, so a check this session's work runs from a
+# copy outside the checkout, such as the pre-push hook an image bakes into /opt/legion/githooks,
+# decides as this checkout does. A value the caller set is kept.
+# The switch comes from the checkout this script is in, then from the one DOTFILES_DIR names: a
+# caller can point DOTFILES_DIR at a tree that holds no switch (shims/tests/test_gh_user_login.py),
+# and a session then starts as it did before this file read one, carrying no value of its own.
+leak_check_switch="${_agent_session_self%/*}/leak-check.sh"
+[[ -r "$leak_check_switch" ]] || leak_check_switch="$DOTFILES_DIR/scripts/leak-check.sh"
+if [[ -r "$leak_check_switch" ]]; then
+    # shellcheck source=SCRIPTDIR/leak-check.sh
+    . "$leak_check_switch"
+    export DOTFILES_LEAK_CHECK="${DOTFILES_LEAK_CHECK:-$DOTFILES_LEAK_CHECK_DEFAULT}"
+fi
+unset leak_check_switch
+
 # Machine-local environment, outside this public repository (dispatch://BET-765). A setting that
 # names a customer may not be committed here, so each machine keeps its own file and this reads it
 # if it exists. Sourced before the session starts, so every host session and every box gets it, and

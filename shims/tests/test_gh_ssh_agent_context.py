@@ -61,6 +61,9 @@ class SshAgentContext(unittest.TestCase):
             "GH_LOG": str(self.log),
             "STUB_APP_TOKEN": "stub-app-token",
             "TMPDIR": str(self.tmp),
+            # The checks are off by default (scripts/leak-check.sh, dispatch://INFRA-3905); these
+            # cases run a call through them, so they name them on.
+            "DOTFILES_LEAK_CHECK": "on",
         }
 
     def tearDown(self):

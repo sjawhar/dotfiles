@@ -572,8 +572,10 @@ rewritten_url() {
 # global configuration, or of `-c`), they are its remote.<name>.pushurl values after insteadOf; else,
 # when pushInsteadOf rewrites any of its remote.<name>.url values, those rewritten URLs only; else every
 # url after insteadOf. A name that no configuration makes a remote is a URL or path, read as one url.
+# It keeps those URLs in push_urls, newline by newline, for the notice in refuse_unscanned_push.
 push_urls_name_legion() {
     local urls url rewritten configured
+    push_target="$1"
     if ! urls="$("$_real" "${args[@]:0:i}" remote get-url --push --all -- "$1" 2> /dev/null)"; then
         urls=""
         if configured="$("$_real" "${args[@]:0:i}" config --get-all "remote.$1.pushurl" 2> /dev/null)"; then
@@ -594,6 +596,7 @@ push_urls_name_legion() {
             fi
         fi
     fi
+    push_urls="$urls"
     [[ "${urls,,}" == *legion* ]]
 }
 
@@ -733,6 +736,41 @@ git_runs_config_hooks() {
 # Where the git package is older than 2.56 or missing and `sudo -n true` fails, installers/git.sh links
 # a user build of git instead of asking for a password.
 refuse_unscanned_push() {
+    # With the check off (scripts/leak-check.sh, dispatch://INFRA-3905) an old git skips a check
+    # that a new one would not run either, so the push is not refused for it. On such a git no hook
+    # runs, so the check cannot say so itself and a push would go quietly unchecked. The hook, not
+    # this broad prefilter, owns which destinations the check guards: run it once per push URL with
+    # no updates on its standard input, which makes it answer with a line for a push it would have
+    # scanned and with nothing for any other, and take that only as the answer to which
+    # destination this is. The refusal below keeps the prefilter's wider scope, as it had, and a
+    # tree with no switch file keeps it too: a shim that cannot read the switch never reports a
+    # check as off.
+    local switch="$_shim_dir/../scripts/leak-check.sh" hook="$_shim_dir/../scripts/private-names-pre-push"
+    local off=0 url said=""
+    if [[ -r "$switch" ]]; then
+        # shellcheck source=SCRIPTDIR/../scripts/leak-check.sh
+        . "$switch"
+        if dotfiles_leak_check_off; then off=1; fi
+    fi
+    if ((off)); then
+        if [[ -x "$hook" ]]; then
+            while IFS= read -r url; do
+                [[ -n "$url" ]] || continue
+                said="$("$hook" "${push_target:-origin}" "$url" < /dev/null 2>&1)" || said=""
+                [[ -z "$said" ]] || break
+            done <<< "${push_urls:-}"
+        fi
+        if [[ -n "$said" ]]; then
+            # The hook answered for a destination it guards. What the person is told, and the mark
+            # that keeps the hooks the real git runs below from saying it twice, belong to
+            # scripts/leak-check.sh, so this shim holds neither the text nor the marker's name.
+            # `own` is its word for what it does: on this git no hook runs at all, so nothing
+            # after this looks the machine's own checker up. A wrapper baked into an image that
+            # does run one says so itself, and that correction is never suppressed.
+            dotfiles_leak_check_say own
+        fi
+        return 0
+    fi
     local why="the git at $_real does not say its release, so it may be older than 2.54.0"
     [[ -z "$git_release" ]] || why="git $git_release at $_real is older than 2.54.0"
     printf 'git shim: refusing this push, which may go to Legion: %s, the first release that runs the private-names check. Nothing was sent. To fix it, run: bash %q\n' \

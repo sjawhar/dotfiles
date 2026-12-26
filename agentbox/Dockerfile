@@ -34,12 +34,21 @@ USER root
 
 # Older bases use Git that does not run config-based hooks. Preserve their
 # pre-push wrapper, including the inherited checks and any Git LFS upload.
+# leak-check.sh goes beside the baked hook, which reads it as the checkout's copy reads its own
+# sibling: the switch of the commit this image was built from (dispatch://INFRA-3905). An image
+# built before that commit holds a hook that predates the switch and reads neither the file nor
+# DOTFILES_LEAK_CHECK, so it still scans; scripts/agentbox's image_tag covers both files, so the
+# next launch builds a new image, and a running box takes it when its session restarts
+# (`agentbox rebuild` lists the boxes still on the old tag). The hook refuses a push when it has
+# neither its sibling file nor the setting, which is what a copy with no switch at all must do.
 RUN --mount=type=bind,from=dotfiles-scripts,source=private-names-pre-push,target=/tmp/private-names-pre-push \
+    --mount=type=bind,from=dotfiles-scripts,source=leak-check.sh,target=/tmp/leak-check.sh \
     --mount=type=bind,source=pre-push-with-private-names,target=/tmp/pre-push-with-private-names \
     set -eu; hooks=/opt/legion/githooks; \
     if [ ! -e "$hooks/private-names" ]; then \
         mv "$hooks/pre-push" "$hooks/pre-push.base"; \
         install -m 0755 /tmp/private-names-pre-push "$hooks/private-names"; \
+        install -m 0644 /tmp/leak-check.sh "$hooks/leak-check.sh"; \
         install -m 0755 /tmp/pre-push-with-private-names "$hooks/pre-push"; \
     fi
 
@@ -49,6 +58,15 @@ RUN --mount=type=bind,from=dotfiles-scripts,source=private-names-pre-push,target
 # first, does: a box that is not enrolled refuses Envoy and starts no helper (its header says how).
 # scripts/agentbox's image_tag hashes the file, so an edit to it builds a new image.
 COPY --from=dotfiles-scripts --chmod=0755 agent-secrets-session /opt/sami/dotfiles/scripts/agent-secrets-session
+
+# The gh a session finds first in the pod image, /opt/sami/session-gh, execs that image's own copy
+# of these dotfiles, /opt/sami/dotfiles/shims/gh, baked at the commit it was built from. A box
+# session's PATH takes the mounted checkout's shims before it (session_env in scripts/agentbox),
+# but a call that reaches the image's copy must read the same switch (dispatch://INFRA-3905), so
+# this checkout's gh shim, the two programs it runs and the switch replace the baked ones.
+COPY --from=dotfiles-shims --chmod=0755 gh /opt/sami/dotfiles/shims/
+COPY --from=dotfiles-scripts --chmod=0755 public-text-gate gh-private-names /opt/sami/dotfiles/scripts/
+COPY --from=dotfiles-scripts --chmod=0644 leak-check.sh /opt/sami/dotfiles/scripts/
 
 # bubblewrap, setuid root (sandboxed tests run their commands inside
 # `bwrap --unshare-net`). Unprivileged, bwrap cannot run in a box: Sysbox refuses its loopback
@@ -80,3 +98,16 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 
 # Boxes read the host's mounted rules, not a rules file inherited from the pod image.
 ENV PRIVATE_NAMES_GITLEAKS_CONFIG=
+
+# The shared public-text check the pod image names is NOT cleared here any more, and that is the
+# point: one value is the whole switch (dispatch://INFRA-3905). An earlier version of this file
+# carried `ENV PUBLIC_LEAK_CHECK=`, which turned the inherited check off for good: restoring it
+# then took the committed value AND an edit here AND a rebuild AND a restart, so the documented
+# way back did not work by itself (sol-6-2 review of #920). Now the programs decide as they run:
+# scripts/public-text-gate, shims/gh and agentbox/pre-push-with-private-names read the switch
+# first, and with it off the wrapper clears PUBLIC_LEAK_CHECK before it runs the hook Legion's
+# base image installed, so no shared check runs on a push either. Put the committed value back to
+# `on` and the same programs find this image's checker again, with no change to this file. A
+# checker the machine itself holds (public-leak-check.sh on PATH, or the path in
+# ${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path) belongs to whichever program looks it
+# up; this image installs neither, and the host's pointer file is not mounted into a box.

@@ -53,6 +53,10 @@ MAX_STREAM_BYTES = 64 * 1024 * 1024
 FD_PATH = re.compile(r"(?:/dev/fd/|/proc/self/fd/)(\d+)\Z")
 API_PLACEHOLDER = re.compile(r":(?:owner|repo|branch)\b|\{(?:owner|repo|branch)\}", re.ASCII)
 GITLEAKS_VERSION = "8.30.1"  # mise.toml
+# The one switch for every leak check this repository runs, scripts/leak-check.sh, whose header
+# says why it is off (dispatch://INFRA-3905). That file is shell, which the five other programs
+# source; this one asks it, below, since it is the only reader that cannot.
+LEAK_CHECK_SWITCH = Path(__file__).resolve().parent / "leak-check.sh"
 
 
 class Refusal(Exception):
@@ -1106,6 +1110,34 @@ def launch(command: list[str], argv: list[str], original: list[str]) -> None:
     os.execvp(command[0], command + argv)
 
 
+# The one reader of the switch is the shell file itself. This program is Python, so it ASKS that
+# file rather than parse it: a regex that read `DOTFILES_LEAK_CHECK_DEFAULT="off"` as the word
+# `"off"` made the two readers of one declaration disagree, the gate letting a write through and
+# this program refusing it (sol-6-2 review of #920 at a87699f9). The same ask says the line where
+# one is due, so no copy of the text lives here either. `own` is this program's word for what it
+# does with the call: it hands it to gh, which looks no checker up, so off is the whole truth.
+LEAK_CHECK_ASK = """[ -r "$1" ] || exit 1
+. "$1" || exit 1
+dotfiles_leak_check_off || exit 1
+dotfiles_leak_check_say own
+"""
+
+
+def leak_check_off() -> bool:
+    """Whether the switch is off, as scripts/leak-check.sh itself reads it, with the line said
+    where one is due. /bin/sh by absolute path, never a shell found on PATH: a caller may strip
+    PATH to directories that hold none, and an ask that raised there turned a notice into a
+    refusal of the call (CI shims-tests at 0f2a40f3,
+    test_gh_wrapper_loop.py::test_with_no_sha256sum_the_hop_count_stops_the_loop, 1 != 127).
+    Anything that stops the ask keeps the check and says nothing, which is the safe side and what
+    a copy with no switch file beside it does."""
+    try:
+        asked = subprocess.run(["/bin/sh", "-c", LEAK_CHECK_ASK, "_", str(LEAK_CHECK_SWITCH)], check=False)
+    except OSError:
+        return False
+    return asked.returncode == 0
+
+
 def main(command_size: str, *tokens: str) -> int:
     try:
         if command_size == "--expand-aliases":
@@ -1114,6 +1146,11 @@ def main(command_size: str, *tokens: str) -> int:
         split = int(command_size)
         command, original = list(tokens[:split]), list(tokens[split:])
         argv = original.copy()
+        # Nothing is read, scanned or looked up while the switch is off: the call goes to gh as the
+        # caller wrote it. shims/gh marks the environment when it has already said so for this
+        # call, and scripts/leak-check.sh reads that mark, so a person sees the one line once.
+        if leak_check_off():
+            launch(command, argv, original)
         first = original[0] if original else ""
         payload = None if first == "api" else typed_payload(original)
         if payload is None and first not in WRITES:

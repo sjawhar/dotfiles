@@ -16,18 +16,46 @@
 # With no check on the machine, every call runs: the gate is a no-op there, so these dotfiles work
 # on a machine that has no check installed.
 #
-# Exit 0 lets the gh call run. Any other exit refuses it.
-set -uo pipefail
+# Exit 0 lets the gh call run. Any other exit refuses it. Exit 0 is reached ONLY by running the
+# decision below to a clean end: a gate that returns success because something broke would report
+# a call as checked that nothing read, which is the failure this whole switch exists to remove
+# (sol-6-2 review of #920 at a87699f9, which invoked this file with its leak-check.sh gone and
+# got shell errors and exit 0). `set -e` alone does not give that, since a `.` of a missing file
+# and a missing function are not fatal in every shell: each step below is checked by name, and
+# the trap turns anything else into a refusal.
+set -euo pipefail
+# shellcheck disable=SC2154  # `rc` is assigned by the trap body itself, before it is read.
+trap 'rc=$?; printf "public-text-gate: this gate could not run (exit %s at line %s), so nothing was sent.\n" "$rc" "$LINENO" >&2; exit "$rc"' ERR
 
 [[ $# -gt 0 ]] || exit 0
 
-_check="${PUBLIC_LEAK_CHECK:-}"
-[[ -n "$_check" ]] || _check="$(command -v public-leak-check.sh 2>/dev/null || true)"
-if [[ -z "$_check" ]]; then
-    _pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
-    [[ -s "$_pointer" ]] && _check="$(< "$_pointer")"
+# The switch in scripts/leak-check.sh (dispatch://INFRA-3905) decides whether a check runs here
+# and what the person is told. This gate's word for what it does with the call is `own`: it runs
+# the checker itself or hands the call back to shims/gh, and nothing after it looks a checker up.
+# Off, no check is found or run; on with no checker on this machine, the line it says is why a
+# call that passed through nothing does not look like one that passed a check.
+_switch="${BASH_SOURCE[0]%/*}/leak-check.sh"
+if [[ ! -r "$_switch" ]]; then
+    printf 'public-text-gate: no leak-check.sh beside this file, so nothing was sent. Restore scripts/leak-check.sh in this checkout.\n' >&2
+    exit 1
 fi
-if [[ -x "$_check" ]]; then
+# shellcheck source=SCRIPTDIR/leak-check.sh
+. "$_switch"
+for _wanted in dotfiles_leak_check_off dotfiles_leak_check_say dotfiles_leak_check_machine_checker; do
+    if ! declare -F "$_wanted" > /dev/null; then
+        printf 'public-text-gate: %s is missing from %s, so nothing was sent.\n' "$_wanted" "$_switch" >&2
+        exit 1
+    fi
+done
+unset _wanted
+
+dotfiles_leak_check_say own
+if dotfiles_leak_check_off; then
+    exit 0
+fi
+
+_check="$(dotfiles_leak_check_machine_checker)"
+if [[ -n "$_check" ]]; then
     # A call of exactly two arguments whose first is a mode word is how a pre-push hook calls the
     # check, and leak-check-v33 and later refuse it (leak-check/README.md, "Modes"), so a gh call
     # of one word goes as `gh-guard -- WORD`. On leak-check-v32 and before, `gh-guard -- WORD`
@@ -39,9 +67,13 @@ if [[ -x "$_check" ]]; then
     # first word is `--`, which v33 reads past and v32 refuses (gh itself refuses it). Do not make
     # it `--` always: v32 reads `gh-guard -- pr comment …` as options before the command and
     # refuses it, so a machine still on v32 would refuse every gh write until its check moved.
-    (( $# == 1 )) && exec "$_check" gh-guard -- "$@"
+    if (( $# == 1 )); then
+        exec "$_check" gh-guard -- "$@"
+    fi
     exec "$_check" gh-guard "$@"
 fi
 
-# No check on this machine: let the call run.
+# No check on this machine: let the call run. The line above already said so, since the switch
+# says a check is on and silence here would read as a call that passed a check, where nothing read
+# it (sol-6-2 review of #920).
 exit 0
