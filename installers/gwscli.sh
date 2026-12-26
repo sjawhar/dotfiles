@@ -25,8 +25,8 @@ fi
 kept_dir="${HOME}/.local/share/gwscli/${VERSION}"
 kept="${kept_dir}/gwscli"
 
-# The binary writes a log file, and a link to it, into $TMPDIR on every run: each `version` below runs with this private
-# TMPDIR, made in the caller's, and the EXIT trap removes it with the download's temporary file once there is one.
+# glog writes its log file and link to GOOGLE_LOG_DIR, else TEST_TMPDIR, else TMPDIR. Each `version` sets all three to
+# this private directory, made in the caller's TMPDIR; the EXIT trap removes it and any download's temporary file.
 private_tmp="$(mktemp -d)"
 tmp=""
 trap 'rm -rf -- "$private_tmp"; [[ -z "$tmp" ]] || rm -f -- "$tmp"' EXIT
@@ -37,7 +37,7 @@ trap 'rm -rf -- "$private_tmp"; [[ -z "$tmp" ]] || rm -f -- "$tmp"' EXIT
 # pinned binary, unable to run here.
 check_version() {
     local file="$1" name="$2" outcome="$3" printed status=0
-    printed="$(TMPDIR="$private_tmp" GWSCLI_TELEMETRY_ENABLED=0 "$file" version)" || status=$?
+    printed="$(TMPDIR="$private_tmp" TEST_TMPDIR="$private_tmp" GOOGLE_LOG_DIR="$private_tmp" GWSCLI_TELEMETRY_ENABLED=0 "$file" version)" || status=$?
     if (( status != 0 )); then
         echo "gwscli: \`version\` of $name exited $status and printed '$printed': the binary did not run or failed; $outcome. Its SHA-256 is the pinned one, so the pins may be right: check that a file in $kept_dir can run (its execute bit, a noexec mount)" >&2
         exit 1

@@ -8,8 +8,8 @@ to the kept file, and never downloads over it again. The rows hold each part: a 
 downloaded; a refusal of a binary that prints another version, kept or downloaded, which says the two pins name
 different binaries; a refusal of a download whose `version` exits non-zero, which does not say so, since that binary
 may be the pinned one unable to run; an install that keeps the download and links it; a version check that leaves
-nothing in the caller's TMPDIR, where the real binary writes a log file on every run; and a second run that changes
-nothing (installers/AGENTS.md).
+nothing in the caller's directories; and a second run that changes nothing (installers/AGENTS.md). The real binary's
+glog writes its log to GOOGLE_LOG_DIR, else TEST_TMPDIR, else TMPDIR.
 
 Each test runs a copy of the installer and lib.sh in a miniature dotfiles directory, with a HOME and a TMPDIR of the
 test's own and a stand-in curl first on PATH, so no test reaches the network. Each binary offered, downloaded or kept,
@@ -66,13 +66,14 @@ def version_script(version: str) -> str:
 
 
 def tmpdir_writer_script(version: str) -> str:
-    """A stand-in gwscli binary that writes a file into $TMPDIR, as the real one writes its log on every run, records
-    the TMPDIR it was given in $VERSION_TMPDIRS, and prints `gwscli version VERSION`; a write that fails fails its
-    `version`."""
+    """A stand-in gwscli binary that writes a log in glog's directory, records it and TEST_TMPDIR, and prints
+    `gwscli version VERSION`; a write that fails fails its `version`."""
     return (
         "#!/bin/sh\n"
-        """printf '%s\\n' "$TMPDIR" >> "$VERSION_TMPDIRS"\n"""
-        """touch "$TMPDIR/gwscli.stub.log.INFO.x" || exit 1\n"""
+        """log_dir="${GOOGLE_LOG_DIR:-${TEST_TMPDIR:-$TMPDIR}}"\n"""
+        """printf '%s\\n' "$log_dir" >> "$VERSION_TMPDIRS"\n"""
+        """printf '%s\\n' "$TEST_TMPDIR" >> "${VERSION_TMPDIRS}.test-tmpdir"\n"""
+        """touch "$log_dir/gwscli.stub.log.INFO.x" || exit 1\n"""
         f"echo 'gwscli version {version}'\n"
     )
 
@@ -219,8 +220,35 @@ class GwscliInstaller(BoundedTestCase):
         self.assertEqual(Path(given[0]).parent, self.tmpdir, f"`version` ran with TMPDIR={given[0]}, not one in ours")
         self.assertFalse(os.path.lexists(given[0]), f"`version`'s TMPDIR {given[0]} stayed")
 
+    def test_the_version_check_ignores_callers_log_directories(self) -> None:
+        self.serve(tmpdir_writer_script(self.version))
+        for variable in ("GOOGLE_LOG_DIR", "TEST_TMPDIR"):
+            with self.subTest(variable=variable):
+                _ = self.env.pop("GOOGLE_LOG_DIR", None)
+                tmpdirs = self.root / f"version-log-dirs-{variable}"
+                self.env["VERSION_TMPDIRS"] = str(tmpdirs)
+                caller_log_dir = self.root / variable
+                caller_log_dir.mkdir()
+                self.env[variable] = str(caller_log_dir)
+
+                result = self.run_installer()
+
+                said = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, said)
+                self.assertEqual(list(caller_log_dir.iterdir()), [], said)
+                self.assertEqual(self.tmpdir_entries(), [], said)
+                given = tmpdirs.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(given), 1, given)
+                recorded = Path(given[-1])
+                self.assertEqual(recorded.parent, self.tmpdir, f"`version` used log directory {recorded}")
+                test_tmpdirs = Path(f"{tmpdirs}.test-tmpdir").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(test_tmpdirs, [str(recorded)], f"`version` inherited TEST_TMPDIR: {said}")
+                self.assertFalse(os.path.lexists(recorded), f"`version`'s log directory {recorded} stayed")
+
     def test_a_second_run_downloads_nothing_and_changes_nothing(self) -> None:
-        self.serve(self.binary)
+        tmpdirs = self.root / "version-tmpdirs"
+        self.env["VERSION_TMPDIRS"] = str(tmpdirs)
+        self.serve(tmpdir_writer_script(self.version))
         first = self.run_installer()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         before = self.installed()
@@ -232,6 +260,10 @@ class GwscliInstaller(BoundedTestCase):
         self.assertEqual(result.returncode, 0, said)
         self.assertEqual(self.curl_calls_made(), [], "the installer downloaded again over a kept file")
         self.assertEqual(self.installed(), before, said)
+        given = tmpdirs.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(given), 2, given)
+        self.assertEqual(Path(given[1]).parent, self.tmpdir, f"kept `version` used log directory {given[1]}")
+        self.assertFalse(os.path.lexists(given[1]), f"kept `version`'s log directory {given[1]} stayed")
         self.assertEqual(self.tmpdir_entries(), [], said)
 
     def test_a_download_that_prints_another_version_is_refused_and_nothing_is_kept(self) -> None:
