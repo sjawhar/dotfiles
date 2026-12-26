@@ -764,10 +764,7 @@ refuse_unscanned_push() {
             # The hook answered for a destination it guards. What the person is told, and the mark
             # that keeps the hooks the real git runs below from saying it twice, belong to
             # scripts/leak-check.sh, so this shim holds neither the text nor the marker's name.
-            # `own` is its word for what it does: on this git no hook runs at all, so nothing
-            # after this looks the machine's own checker up. A wrapper baked into an image that
-            # does run one says so itself, and that correction is never suppressed.
-            dotfiles_leak_check_say own
+            dotfiles_leak_check_say
         fi
         return 0
     fi

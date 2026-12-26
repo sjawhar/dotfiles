@@ -16,14 +16,6 @@ printf '%s\n' "$*" >> "$GH_LOG"
 if [[ -n "${GH_ANSWER:-}" ]]; then cat -- "$GH_ANSWER"; fi
 exit 0
 """
-STUB = r"""#!/bin/bash
-printf '%s\n' "$*" >> "$STUB_LOG"
-exit 0
-"""
-REFUSE = r"""#!/bin/bash
-printf 'synthetic check: refusing %s\n' "$*" >&2
-exit 1
-"""
 ANSWER = (
     b'{"body":"The review quotes a LEAK CHECK refusal."}\n'
     b"LEAK CHECK\n"
@@ -63,9 +55,7 @@ PREVIEW_NOTE = b"  - Event subscriptions are in preview and may not be enabled f
 class GhShimStdout(BoundedTestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
-        self.stub: Path
         self.gh_log: Path
-        self.stub_log: Path
         self.sessions: dict[str, dict[str, str]]
         self.person: dict[str, str]
 
@@ -73,9 +63,8 @@ class GhShimStdout(BoundedTestCase):
         super().setUp()
         self.private_home()
         write_executable(self.root / "bin" / "gh", FAKE_GH)
-        self.stub = write_executable(self.root / "check", STUB)
         self.gh_log = self.root / "gh.log"
-        self.stub_log = self.root / "stub.log"
+        self.gh_log.touch()
         answer = self.root / "answer"
         answer.write_bytes(ANSWER)
         base = {
@@ -88,15 +77,11 @@ class GhShimStdout(BoundedTestCase):
             "DOTFILES_DIR": str(DOTFILES),
             "KNIVES_GH_BYPASS": "1",
             "GH_LOG": str(self.gh_log),
-            "STUB_LOG": str(self.stub_log),
             "GH_ANSWER": str(answer),
-            # The gate is off by default (scripts/leak-check.sh, dispatch://INFRA-3905). These
-            # cases read what the shim prints with the check running, so each names it on AND
-            # names a checker for it to run: on with no checker is a third state, and the shim
-            # says one line about it, which these cases are not about. Its cases are in
-            # test_leak_check_off.py.
+            # The private-names check is off by default (scripts/leak-check.sh,
+            # dispatch://INFRA-3905), and off it says one line. These cases read what the shim
+            # prints, so each turns it on. Its cases are in test_leak_check_off.py.
             "DOTFILES_LEAK_CHECK": "on",
-            "PUBLIC_LEAK_CHECK": str(self.stub),
         }
         self.sessions = {
             "marker": {**base, "OMP_SESSION_ID": SESSION},
@@ -153,22 +138,6 @@ class GhShimStdout(BoundedTestCase):
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertEqual(result.stderr, diagnostic)
 
-    def test_agent_with_no_checker_installed_keeps_the_notice_and_the_diagnostic(self) -> None:
-        # The cases above name a checker, so none of them reads the third state: the check on with
-        # none installed, where the shim says one line of its own. That line must still appear, and
-        # must not disturb gh's own output. Without this case the fixture change above would have
-        # moved the coverage out of the suite (sol-6-2 review of #920 at b50bd015).
-        diagnostic = b"\n".join(EVENT_HINT.splitlines()[:3]) + b"\nactual error\n"
-        self.gh_hint_fixture(diagnostic)
-        notice = b"leak check on, but none is installed here (INFRA-3905)\n"
-        result: subprocess.CompletedProcess[bytes] = self.launch(
-            [str(GH), "pr", "view", "9", "-R", "o/r"], cwd=self.root,
-            env={**self.sessions["marker"], "PUBLIC_LEAK_CHECK": ""}, text=False, timeout=60)
-        self.assertEqual(result.returncode, 7, result.stderr)
-        self.assertEqual(result.stdout, ANSWER)
-        self.assertEqual(result.stderr, notice + diagnostic)
-        self.assertFalse(self.stub_log.exists(), "a checker ran although none was named")
-
     def test_agent_run_watch_is_refused_before_gh_runs(self) -> None:
         # gh 2.106's `run watch` reads the run and its jobs every 3 seconds, and --interval only spaces the reads out:
         # in the hour ending 05:32Z on 24 Dec 2026, 15 agent watches made about 6,100 of the agents' 12,400 calls to
@@ -185,13 +154,10 @@ class GhShimStdout(BoundedTestCase):
                 for argv in cases:
                     with self.subTest(session=session, knives_bypass=bypass, argv=argv):
                         self.gh_log.write_text("", encoding="utf-8")
-                        self.stub_log.write_text("", encoding="utf-8")
                         result: subprocess.CompletedProcess[bytes] = self.launch(
-                            [str(GH), *argv], cwd=self.root,
-                            env={**env, "KNIVES_GH_BYPASS": bypass, "PUBLIC_LEAK_CHECK": str(self.stub)},
+                            [str(GH), *argv], cwd=self.root, env={**env, "KNIVES_GH_BYPASS": bypass},
                             text=False, timeout=60)
                         self.assertEqual(self.gh_log.read_text(), "", "gh ran although the call was refused")
-                        self.assertEqual(self.stub_log.read_text(), "", "the leak check ran although the call was refused")
                         self.assertEqual(result.returncode, 1, result.stderr)
                         self.assertEqual(result.stdout, b"")
                         self.assertEqual(result.stderr.count(b"gh shim: REFUSED"), 1, result.stderr)
@@ -228,33 +194,22 @@ class GhShimStdout(BoundedTestCase):
         for session, env in self.sessions.items():
             with self.subTest(session=session):
                 self.gh_log.write_text("", encoding="utf-8")
-                self.stub_log.write_text("", encoding="utf-8")
                 result: subprocess.CompletedProcess[bytes] = self.launch(
-                    [str(GH), *argv], cwd=self.root, env={**env, "PUBLIC_LEAK_CHECK": str(self.stub)},
+                    [str(GH), *argv], cwd=self.root, env=env,
                     text=False, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, ANSWER)
                 self.assertEqual(self.gh_log.read_text(), "pr view 9 -R o/r --json body\n")
-                self.assertEqual(self.stub_log.read_text(), "gh-guard pr view 9 -R o/r --json body\n")
                 if session == "ssh":
                     self.assertIn(b"gh shim: non-interactive SSH", result.stderr)
 
-    def test_the_shim_and_gate_write_their_own_lines_only_to_stderr(self) -> None:
-        refuse = write_executable(self.root / "refuse", REFUSE)
-        cases = (
-            ("gate", ["pr", "comment", "9", "-R", "o/r", "--body", "x"], {"PUBLIC_LEAK_CHECK": str(refuse)},
-             b"synthetic check: refusing gh-guard pr comment"),
-            ("shim", ["auth", "token"], {}, b"gh shim: REFUSED"),
-        )
-        for source, argv, check, diagnostic in cases:
-            with self.subTest(source=source):
-                self.gh_log.write_text("", encoding="utf-8")
-                result: subprocess.CompletedProcess[bytes] = self.launch(
-                    [str(GH), *argv], cwd=self.root, env={**self.sessions["marker"], **check}, text=False, timeout=60)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertEqual(result.stdout, b"")
-                self.assertIn(diagnostic, result.stderr)
-                self.assertEqual(self.gh_log.read_text(), "", "gh ran although the call was refused")
+    def test_the_shim_writes_its_own_lines_only_to_stderr(self) -> None:
+        result: subprocess.CompletedProcess[bytes] = self.launch(
+            [str(GH), "auth", "token"], cwd=self.root, env=self.sessions["marker"], text=False, timeout=60)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"gh shim: REFUSED", result.stderr)
+        self.assertEqual(self.gh_log.read_text(), "", "gh ran although the call was refused")
 
 
 if __name__ == "__main__":
