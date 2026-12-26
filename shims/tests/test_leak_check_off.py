@@ -22,23 +22,34 @@ from typing import ClassVar, override
 from bounded_launch import ROOT, BoundedTestCase, write_executable
 from test_jj_lock_shim import real_binary
 
-# The leak-check SURFACE, and the four searches that derive it. Six review rounds each found a
+# The leak-check SURFACE, and the five searches that derive it. Six review rounds each found a
 # program the round before had not listed, so the list below is not remembered: the case in
 # TheSurfaceIsDerived re-runs these searches over the committed tree and fails when what they
 # find differs from what is declared, by either a file nobody declared or a declaration for a
 # file that left. Regenerate it with:
-#   git grep -l -E '<PRINTS>|<NAMES>|<EXECS>|<CARRIES>' -- . ':!*/tests/*' ':!tests/*'
+#   git grep -l -E '<PRINTS>|<NAMES>|<EXECS>|<REGISTERS>|<CARRIES>' -- . ':!*/tests/*' ':!tests/*'
 PRINTS = r"leak check (off|on)[^\"']*INFRA-3905"      # can print either notice line
 NAMES = r"public-leak-check|PUBLIC_LEAK_CHECK|gitleaks|pre-push\.base"   # names a checker
 EXECS = r"private-names-pre-push|private-names-hook"  # execs a leak-check entrypoint
+# Names a file already in the set, which is how a configuration edge reaches one: ~/.gitconfig
+# names no checker and execs nothing, and git reads it to register the pre-push dispatcher
+# (sol-6-2 review of #920 at 1f8e635b, which found that edge missing).
+REGISTERS = (r"private-names\.gitconfig|public-text-gate|gh-private-names|leak-check\.sh"
+             r"|pre-push-with-private-names")
 CARRIES = r"DOTFILES_LEAK_CHECK|dotfiles_leak_check"  # reads or exports the switch
-# Why EXECS stops where it does, and what this cannot see: the entrypoints it names ARE the
-# push-time checker, so a file that runs one can run a check, and that is the one transitive step
-# worth taking. Following every member's basename instead reaches 615 of the 1,102 committed
-# files in six rounds (measured 2026-12-25), because names like `gh` and `git` are everywhere,
-# and a list that size says nothing. Outside its reach: a program invoked under a name built at
-# run time, and every file outside this repository, of which /opt/legion/githooks/pre-push.base,
-# the hook Legion's base image installs, is the one that runs a checker.
+# Where the closure stops and what it cannot see. EXECS and REGISTERS are the transitive steps:
+# the entrypoints they name ARE the push-time checker, or register it, so a file that reaches
+# one can cause a check. Both are taken one degree, deliberately. Two measurements of the
+# alternative, on 2026-12-25: following every member's basename reaches 615 of the 1,102
+# committed files in six rounds by the probe used here (a basename after a slash, a quote or a
+# space, following only members that are programs), and 702 to 761 by a reviewer's variants,
+# because names like `gh` and `git` are everywhere. A list that size asserts nothing. The 103
+# files that invoke `gh` as a command, scripts/dotfiles-publish among them, are CALLERS of a
+# member rather than members: each reaches shims/gh, which is where the rule lives. Outside the
+# reach of all five: a program invoked under a name built at run time, and every file outside
+# this repository, of which /opt/legion/githooks/pre-push.base, the hook Legion's base image
+# installs, is the one that runs a checker, and the stock pod hook, which predates this switch
+# and ignores it.
 # Each file below carries the rule it must follow and the cases that hold it to it. "no test"
 # names a gap rather than leaving it silent.
 SURFACE: dict[str, str] = {
@@ -75,6 +86,12 @@ SURFACE: dict[str, str] = {
         "exports the setting into a box and hashes the files into the image tag; never prints, "
         + "never checks: test_agentbox_image_wrapper.py for the tag, no case of its own for the "
         + "export",
+    ".gitconfig":
+        "includes private-names.gitconfig, which is how git comes to run the dispatcher at all; "
+        + "names no checker and execs nothing, it POINTS AT one, which is why the fourth search "
+        + "exists: through PushOff, whose fixture gives the person this very file as ~/.gitconfig",
+    "installers/git.sh":
+        "installs the git release the configured hook needs; runs no checker: no test",
     "scripts/agent-session":
         "exports the setting into a session; never prints, never checks: no test",
     "agentbox/mounts":
@@ -334,6 +351,25 @@ class GateRefusesRatherThanPassOnError(BoundedTestCase):
         ran = self.run_gate(self.gate_with(switch), PUBLIC_LEAK_CHECK="")
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertEqual(ran.stderr.splitlines(), [NOTE], ran.stderr)
+
+    def test_a_named_checker_runs_where_the_environment_names_no_home(self) -> None:
+        # A clean environment with no HOME and no XDG_CONFIG_HOME, which `env -i` and a system
+        # service give: there is no pointer file to look for, and the checker named outright must
+        # still run. Working the pointer's path out before knowing whether it was needed left
+        # `$HOME` unbound, and the hardening above turned that into a refusal of a call a working
+        # checker would have read (sol-6-2 review of #920 at 1f8e635b; the revision before this
+        # branch ran that checker and exited 0).
+        switch = (ROOT / "scripts" / "leak-check.sh").read_text(encoding="utf-8")
+        gate = self.gate_with(switch)
+        checked = self.root / "checked"
+        checker = write_executable(self.root / "clean-checker",
+                                   '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CHECKED"\nexit 0\n')
+        ran: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+            [str(gate), "pr", "comment", "9", "-R", "o/r", "--body", "x"], cwd=self.root, text=True,
+            env={"PATH": os.defpath, "CHECKED": str(checked), "DOTFILES_LEAK_CHECK": "on",
+                 "PUBLIC_LEAK_CHECK": str(checker)})
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertIn("gh-guard pr comment", checked.read_text(encoding="utf-8"))
 
 
 class ThePythonReaderAsksTheOnePlace(BoundedTestCase):
@@ -1003,6 +1039,29 @@ class GhOff(BoundedTestCase):
                 self.assertEqual(notes(sent.stderr), [], sent.stderr)
                 self.assertFalse(self.calls.exists(), "gh ran although nothing had read the write")
 
+    def test_which_gh_command_groups_reach_a_check_at_all(self) -> None:
+        # A declared limit, not a claim of coverage. shims/gh hands only `api`, `pr`, `issue` and
+        # a call starting with a flag to the private-names helper, so a person's write in any
+        # other group — `gh release edit --notes …`, which a reviewer of #920 found at 1f8e635b —
+        # reaches gh with nothing read and nothing said, in all four states of the switch and the
+        # machine's checker. Measured at origin/main 5ef8c9cbd and at this branch: byte for byte
+        # the same, so this switch neither opened the gap nor widened it
+        # (/mnt/scratch/sami/session-tmp/01a27c74/release-control.sh). Closing it would scan
+        # where nothing scanned before, which is installing a check, and this switch exists
+        # because Sami asked for the opposite until one runs in under a second
+        # (dispatch://INFRA-3905, 2026-12-25 15:02Z); the under-a-second check the merge bot owns
+        # (dispatch://INFRA-3355) is where that coverage belongs. This case pins the set, so a
+        # change to it is a decision somebody took rather than a surprise.
+        for group, reaches_a_check in (("pr", True), ("issue", True),
+                                       ("release", False), ("gist", False)):
+            with self.subTest(group=group):
+                sent = self.gh(group, "edit", "9", "--body", FAKE_TOKEN, DOTFILES_LEAK_CHECK="on",
+                               PUBLIC_LEAK_CHECK="")
+                reached = "private-names:" in sent.stderr
+                self.assertEqual(reached, reaches_a_check, sent.stderr)
+                self.assertEqual(self.calls.exists(), not reaches_a_check,
+                                 "the call reached gh exactly where no check reads it")
+
     def test_both_checks_refuse_the_same_writes_with_the_check_on(self) -> None:
         agent = self.gh("pr", "comment", "17", "--body", FAKE_TOKEN, OMP_SESSION_ID=SESSION,
                         DOTFILES_LEAK_CHECK="on")
@@ -1063,7 +1122,7 @@ class TheSurfaceIsDerived(BoundedTestCase):
     def test_the_declared_surface_is_what_the_searches_find(self) -> None:
         found: set[str] = set()
         for name, pattern in (("prints", PRINTS), ("names", NAMES), ("execs", EXECS),
-                              ("carries", CARRIES)):
+                              ("registers", REGISTERS), ("carries", CARRIES)):
             hits = self.found_by(pattern)
             # A search that matched nothing has not agreed with anything; it has read nothing.
             self.assertNotEqual(hits, set(), f"the {name} search matched no file at all")

@@ -37,8 +37,17 @@ dotfiles_leak_check_off() {
 dotfiles_leak_check_machine_checker() {
     _dlc_checker="${PUBLIC_LEAK_CHECK:-}"
     [ -n "$_dlc_checker" ] || _dlc_checker=$(command -v public-leak-check.sh 2> /dev/null || true)
-    _dlc_pointer="${XDG_CONFIG_HOME:-$HOME/.config}/public-leak-check/path"
-    if [ -z "$_dlc_checker" ] && [ -s "$_dlc_pointer" ]; then
+    if [ -z "$_dlc_checker" ]; then
+        # The pointer file, worked out only now that it is needed, and out of no variable this
+        # environment may not hold: `env -i` and a system service give neither HOME nor
+        # XDG_CONFIG_HOME, and naming $HOME before knowing the pointer was wanted made a caller
+        # under `set -u` fail where a checker it had named outright was ready to run (sol-6-2
+        # review of #920 at 1f8e635b).
+        _dlc_pointer="${XDG_CONFIG_HOME:-${HOME:-}/.config}/public-leak-check/path"
+    else
+        _dlc_pointer=
+    fi
+    if [ -n "$_dlc_pointer" ] && [ -s "$_dlc_pointer" ]; then
         # The first line of the pointer, without the blanks around it. The hook Legion's base
         # image installs reads a padded pointer as a path and scans the push, so a checker missed
         # here for a leading or trailing space would be called off while it still ran: a
