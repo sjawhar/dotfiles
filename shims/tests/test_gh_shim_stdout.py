@@ -64,6 +64,7 @@ class GhShimStdout(BoundedTestCase):
         self.private_home()
         write_executable(self.root / "bin" / "gh", FAKE_GH)
         self.gh_log = self.root / "gh.log"
+        self.gh_log.touch()
         answer = self.root / "answer"
         answer.write_bytes(ANSWER)
         base = {
