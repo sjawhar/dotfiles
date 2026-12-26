@@ -381,6 +381,109 @@ class AgentWorkspaceTest(WorkspaceCase):
         self.assertIn("1 uncommitted paths", out)
         self.assertTrue(tree.exists())
 
+    def test_rm_requires_force_for_an_edited_worktree_whose_source_is_gone(self) -> None:
+        clean = self.new_tree("clean")
+        code, out = self.rm_tree(str(clean))
+        self.assertEqual(code, 0, out)
+        self.assertFalse(clean.exists(), out)
+
+        trees = [self.new_tree("orphan-store"), self.new_tree("orphan-source")]
+        for tree, lost in zip(trees, (self.source / ".git", self.source), strict=True):
+            with self.subTest(lost=lost):
+                edited = tree / "file.txt"
+                edited.write_text("uncommitted edit\n")
+                shutil.rmtree(lost)
+                code, out = self.rm_tree(str(tree))
+                self.assertTrue(edited.is_file(), out)
+                self.assertEqual(edited.read_text(), "uncommitted edit\n")
+                self.assertEqual(code, 1, out)
+                self.assertIn("cannot read", out)
+                self.assertIn("--force", out)
+
+                code, out = self.rm_tree(str(tree), "--force")
+                self.assertEqual(code, 0, out)
+                self.assertFalse(tree.exists(), out)
+
+    def test_rm_protects_uncommitted_files_on_an_unborn_branch(self) -> None:
+        empty = self.base / "empty"
+        git("init", "-q", str(empty), cwd=self.base)
+        code, out = self.rm_tree(str(empty))
+        self.assertEqual(code, 0, out)
+        self.assertFalse(empty.exists(), out)
+
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                tree = self.base / ("staged" if staged else "untracked")
+                git("init", "-q", str(tree), cwd=self.base)
+                git("config", "status.showUntrackedFiles", "no", cwd=tree)
+                work = tree / "new.txt"
+                work.write_text("first draft\n")
+                if staged:
+                    git("add", "new.txt", cwd=tree)
+                code, out = self.rm_tree(str(tree))
+                self.assertTrue(work.is_file(), out)
+                self.assertEqual(work.read_text(), "first draft\n")
+                self.assertEqual(code, 1, out)
+                self.assertIn("uncommitted", out)
+
+                code, out = self.rm_tree(str(tree), "--force")
+                self.assertEqual(code, 0, out)
+                self.assertFalse(tree.exists(), out)
+
+    def test_rm_does_not_treat_a_damaged_branch_ref_as_unborn(self) -> None:
+        tree = self.base / "damaged"
+        git("init", "-q", str(tree), cwd=self.base)
+        git("commit", "--allow-empty", "-qm", "unpushed", cwd=tree)
+        ref = git("symbolic-ref", "HEAD", cwd=tree).stdout.strip()
+        (tree / ".git" / ref).write_text("damaged ref\n")
+        self.assertEqual(git("status", "--porcelain", cwd=tree).stdout, "")
+
+        code, out = self.rm_tree(str(tree))
+        self.assertTrue(tree.is_dir(), out)
+        self.assertEqual(code, 1, out)
+        self.assertIn("cannot read", out)
+        self.assertIn("--force", out)
+
+    def test_rm_requires_force_when_a_tree_has_lost_all_git_metadata(self) -> None:
+        tree = self.new_tree("orphan")
+        edited = tree / "file.txt"
+        edited.write_text("uncommitted edit\n")
+        shutil.rmtree(self.source)
+        (tree / ".git").unlink()
+
+        code, out = self.rm_tree("proj", tree.name)
+        self.assertTrue(edited.is_file(), out)
+        self.assertEqual(edited.read_text(), "uncommitted edit\n")
+        self.assertEqual(code, 1, out)
+        self.assertIn("cannot read", out)
+        self.assertIn("--force", out)
+
+        code, out = self.rm_tree("proj", tree.name, "--force")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(tree.exists(), out)
+
+    def test_rm_does_not_read_an_enclosing_checkout_instead_of_the_tree(self) -> None:
+        sibling = self.new_tree("sibling")
+        tree = self.source / "orphan"
+        (tree / ".git").mkdir(parents=True)
+        edited = tree / "notes.txt"
+        edited.write_text("uncommitted edit\n")
+        (self.source / ".git" / "info" / "exclude").write_text("/orphan/\n")
+
+        self.assertEqual(git("rev-parse", "--show-toplevel", cwd=tree).stdout.strip(), str(self.source))
+        code, out = self.rm_tree(str(tree))
+        self.assertTrue(edited.is_file(), out)
+        self.assertEqual(edited.read_text(), "uncommitted edit\n")
+        self.assertEqual(code, 1, out)
+        self.assertIn("cannot read", out)
+        self.assertIn("--force", out)
+
+        code, out = self.rm_tree(str(tree), "--force")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(tree.exists(), out)
+        self.assertIn(str(sibling), git("worktree", "list", "--porcelain", cwd=self.source).stdout)
+        self.assertEqual((sibling / "file.txt").read_text(), "one\n")
+
     def test_an_ignored_file_alone_does_not_stop_rm(self) -> None:
         # Build output. An untracked file still stops rm: test_rm_refuses_a_tree_holding_work_no_remote_has.
         (self.source / ".git" / "info").mkdir(exist_ok=True)
