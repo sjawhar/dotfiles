@@ -192,26 +192,31 @@ services, dockerd, a command run with sudo) can also enter staging between the j
 rm, and lose its working directory. The owner accepts that root can enter: agents run as the box
 user, and a Sysbox box's root maps to a non-root host uid. Where a directory cannot be staged
 (another mount, no renameat2, an untrusted staging directory, a path too long to carry), it is kept
-and the step fails. AGENT_CLEAN_QUARANTINE_BATCH limits each batch to 200 directories for scratch-mktemp and 20
-for other directory steps by default. One read of /proc begun after a batch's last move judges
+and the step fails. AGENT_CLEAN_QUARANTINE_BATCH limits each batch to 200 directories by default.
+One read of /proc begun after a batch's last move judges
 each by its old path and by its staged one (the kernel names a working directory, root, fd or map
 by where it is now), the step's last check, and its one walk in the run, on its own filesystem after
 that read, for an object a read holds by its inode (what the batch's earlier reads held counts too);
-then rm, or it is moved back.
-With --bazel-workers=N, the Bazel apply can remove up to N already-judged directories at
-once (1–16, default 1). Bazel removal workers run at nice 19 and I/O scheduling class idle.
+then rm, or it is moved back. A directory step but the Bazel ones removes up to
+AGENT_CLEAN_REMOVAL_WORKERS (8; 1–16) of the directories it judged at once, each in a removal worker
+that checks the guard's age before chmod and rm, as a Bazel one does, but no Bazel server or
+workspace. With --bazel-workers=N, the Bazel apply can remove up to N already-judged directories at
+once (1–16, default 1). Removal workers run at nice 19 and I/O scheduling class idle.
 Use --bazel-batch=N (1–200) to override the staging batch size for either Bazel step. Discovery and
-staging still run one at a time; each worker checks the guard's age and the server before chmod and
-rm. The orphan step also checks the workspace again before rm. Every rm a step begins of a directory
+staging still run one at a time; each Bazel worker checks the guard's age and the server before chmod
+and rm. The orphan step also checks the workspace again before rm. Every rm a step begins of a directory
 it judged, in a worker or not, begins only while the read that cleared it is within its guard age,
 checked right before the rm, after any chmod and after the rename that marks a bazel-orphans rm as
 begun, and again, with the run's time budget, in the rm's own child right before exec
 (Step.remove_judged, mark_orphan_removal, remove's EXPIRES; a mark comes off again when the guard
 refuses); one whose guard expired goes back, and its step fails, said ("the removal guard of <path>
-expired before its rm began"). When the guard and the run's time budget have both passed, the one
-that passed first decides, from one reading of the clock (guard_refusal): the budget's stop fails
-nothing, a guard that ran out first fails its step, also when a server or workspace check stops for
-the budget, or a Bazel removal worker is stopped at the budget before its rm (BAZEL_WORKER_BEGAN).
+expired before its rm began"). The judge clears a directory only while its read has some of its age
+left for what comes before that check (REMOVAL_START_SECONDS), and reads /proc again past that, so a
+batch whose rms outlast one read's age does not fail its step. When the guard and the run's time
+budget have both passed, the one that passed first decides, from one reading of the clock
+(guard_refusal): the budget's stop fails nothing, a guard that ran out first fails its step, also when
+a server or workspace check stops for the budget, or a removal worker is stopped at the budget before
+its rm (BAZEL_WORKER_BEGAN).
 Recovery keeps a marked bazel-orphans directory whose DO_NOT_BUILD_HERE names a workspace that
 exists now, said with its name, since a mark that could not be taken off does not show its rm
 began; only the workspace probe decides the marker is gone (ENOENT). A collision waits for the next
@@ -375,7 +380,12 @@ began); what a step staged and has not decided goes back. Each step says what it
 something else failed. A Docker call docker-volumes began runs to its own 10 min limit. The budget
 is checked between operations; a single directory read or a single process's thread scan may finish
 past it, bounded by the unit's TimeoutStartSec. A run interrupted in between (a SIGTERM, an error)
-moves back every staged folder it has not decided. Each read
+moves back every staged folder it has not decided. Each step runs in its share of the budget: what
+is left of it over the steps still to run, the last step all that is left (Budget.share). A step
+with more work than that stops at its share as at the budget, fails nothing, says so ("session-tmp:
+its share of the run's time budget is spent (...)"), and the run goes on with its next step, which
+also gets what an earlier step left of its own: on sami-devbox on 2026-12-27 18:04Z session-tmp
+spent the whole 4 h, and scratch-mktemp, stale-tmp and bazel-orphans did not run. Each read
 of /proc runs in a child process of this script, in a process group of its own (scan_processes),
 and has until AGENT_CLEAN_GUARD_SECONDS (600) after it began, or the budget if sooner: then the whole
 group is killed, the namespace readers it started too, and the kernel closes what they held. A read
@@ -389,9 +399,10 @@ and removal. A command failure distinguishes a timeout (`timed out after N s`) f
 With AGENT_CLEAN_LOG set, a run appends one JSON line to that file (one that finds the lock held, or
 cannot take it, writes none; it says so in the journal): each step's removals, bytes,
 keeps by reason and first failure, the free space of each disk in AGENT_CLEAN_DISKS
-(/mnt/scratch /mnt/nvme) before and after, what came of its notice (`told`), and whether it reached
-its time budget (`budget_reached`). With AGENT_CLEAN_NOTIFY=1 it posts a notice in Slack's
-#fleet-alerts when the run fails or a disk has under AGENT_CLEAN_FREE_GIB (300) GiB free after it.
+(/mnt/scratch /mnt/nvme) before and after, what came of its notice (`told`), and whether its time
+budget, or a step's share of it, stopped anything (`budget_reached`). With AGENT_CLEAN_NOTIFY=1 it
+posts a notice in Slack's #fleet-alerts when the run fails or a disk has under AGENT_CLEAN_FREE_GIB
+(300) GiB free after it.
 For each failed step the notice gives the first cause and the number of failures, and for a failed
 recovery of what earlier runs left staged, its first cause (the pid and the error, for a process it
 could not read), in the short form a notice takes when many steps fail too; a cause too long for its
@@ -541,6 +552,12 @@ GIT_SECONDS = setting("AGENT_CLEAN_GIT_SECONDS", 60)
 # longer than that has its own, by the same rule (Step.guard_age). Set, it is used as is.
 RECHECK_SECONDS = setting("AGENT_CLEAN_RECHECK_SECONDS", 60)
 RECHECK_SET = "AGENT_CLEAN_RECHECK_SECONDS" in os.environ
+# How much of a read's guard age the judge leaves, at most, between clearing a directory and its rm,
+# for what comes between: its mark, a removal worker's start (0.3-0.4 s for the worker to load this
+# script on sami-devbox, 2026-12-27), a chmod. A tenth of the age when that is less, so a short age set
+# for a test still clears. A directory cleared later would reach the guard right before its rm with its
+# read past its age, go back, and fail its step (Step.judge, GUARD_EXPIRED).
+REMOVAL_START_SECONDS = 10.0
 # One removing run at a time: each --apply run takes an flock on this file, in a directory only root
 # writes, and a second one exits 0. The staging directories at the filesystems' roots, and what earlier
 # runs left in them, are every run's: a run that uses them (no AGENT_CLEAN_STAGING) also holds
@@ -550,14 +567,22 @@ LOCK = os.environ.get("AGENT_CLEAN_LOCK", SHARED_LOCK)
 BAZEL_WORKERS = 1
 BAZEL_WORKERS_MAX = 16
 BAZEL_BATCH_MAX = 200
+# How many judged directories each directory step but the Bazel ones (--bazel-workers) removes at once,
+# each in a removal worker of its own that checks the guard right before its rm (BazelRemovals,
+# remove_guarded_bazel), 1 to 16 (AGENT_CLEAN_REMOVAL_WORKERS). On sami-devbox on 2026-12-27 18:04Z a
+# read of /proc took 180 s (mean, of 70), its guard age was 299 s, and the rm of a session-tmp folder
+# took 1.2 s (mean, of 1,295): one at a time, about 100 rms could begin in the 119 s a read left, fewer
+# than a batch of 200 (QUARANTINE_BATCH). An unlink on that box's XFS waits on deferred inode
+# inactivation, which more processes at once outrun (GOCACHE_WORKERS).
+REMOVAL_WORKERS = min(BAZEL_WORKERS_MAX, max(1, setting("AGENT_CLEAN_REMOVAL_WORKERS", 8)))
 BAZEL_WORKER_BUDGET = 75
 BAZEL_WORKER_KEPT = 76
 # What a removal worker's rm child reports once past its last deadline check, right before exec (run's STARTED).
 BAZEL_WORKER_BEGAN = b"began\n"
 BAZEL_WORKER_REAP_SECONDS = 1.0
 BAZEL_PRIORITY_WARNINGS = {
-    b"n": "cannot set nice 19 for Bazel removal workers",
-    b"i": "cannot set idle I/O scheduling for Bazel removal workers",
+    b"n": "cannot set nice 19 for removal workers",
+    b"i": "cannot set idle I/O scheduling for removal workers",
 }
 # A walk reads millions of dentries and inodes, which stay in the slab, so it waits while the box's
 # memory is under pressure: every PRESSURE_EVERY entries it reads `full avg10` from PRESSURE_FILE, and
@@ -697,26 +722,57 @@ def heartbeat() -> Callable[[], None]:
 
 
 class Budget:
-    """The run's time budget (BUDGET_SECONDS), counted from begin() (main); none before it."""
+    """The run's time budget (BUDGET_SECONDS), counted from begin() (main); none before it. Each step runs
+    in its share of what is left of it (share), and ENDS is when what runs now stops: the step's share, or,
+    between steps, the run's own end (RUN_ENDS)."""
 
     def __init__(self) -> None:
         self.ends = math.inf
+        self.run_ends: float = math.inf
         self.reached = False
+        # The step whose share ENDS is (share), "" when ENDS is the run's own; what the share was, and what
+        # was left of the run's budget over how many steps when it began, for the line that says it is spent.
+        self.step: str = ""
+        self.given: tuple[float, float, int] = (0.0, 0.0, 0)
+        # Whether a step's share or the run's budget stopped anything (the log's budget_reached).
+        self.stopped: bool = False
 
     def begin(self) -> None:
-        self.ends = time.monotonic() + BUDGET_SECONDS if BUDGET_SECONDS > 0 else math.inf
-        self.reached = False
+        self.ends = self.run_ends = time.monotonic() + BUDGET_SECONDS if BUDGET_SECONDS > 0 else math.inf
+        self.reached = self.stopped = False
+        self.step = ""
+
+    def share(self, step: str, steps: int) -> None:
+        """Give STEP, the first of STEPS steps still to run, its share: what is left of the run's budget
+        over STEPS, so a step with more work than that leaves the rest to the later ones, and one that ends
+        early leaves them the rest of its own; the last has all that is left. None with no budget."""
+        self.whole()
+        now = time.monotonic()
+        left = self.run_ends - now
+        if math.isfinite(left) and steps > 1 and left > 0:
+            self.ends, self.step, self.given = now + left / steps, step, (left / steps, left, steps)
+
+    def whole(self) -> None:
+        """The run's own budget again, after a step's share (run_steps); a spent run budget stays spent."""
+        if self.step:
+            self.ends, self.step, self.reached = self.run_ends, "", False
 
     def left(self) -> float:
         """The seconds left (inf with no budget; 0 or less once it is spent)."""
         return self.ends - time.monotonic()
 
     def spent(self) -> bool:
-        """Whether the budget is spent; said the first time it is."""
+        """Whether the budget, or the step's share of it, is spent; said the first time it is."""
         if not self.reached and time.monotonic() >= self.ends:
-            self.reached = True
-            say(f"time budget reached: {BUDGET_SECONDS} s since the run began (AGENT_CLEAN_BUDGET_SECONDS); it "
-                "starts nothing new, and leaves what it has not done for the next run")
+            self.reached = self.stopped = True
+            if self.step:
+                share, left, steps = self.given
+                say(f"{self.step}: its share of the run's time budget is spent ({share:.0f} s of the {left:.0f} s left "
+                    f"when it began, over {steps} steps); it starts nothing new, and leaves what it has not done for "
+                    "the next run, and the run goes on with its next step")
+            else:
+                say(f"time budget reached: {BUDGET_SECONDS} s since the run began (AGENT_CLEAN_BUDGET_SECONDS); it "
+                    "starts nothing new, and leaves what it has not done for the next run")
         return self.reached
 
 
@@ -4091,9 +4147,11 @@ def remove(path: str, apply: bool, writable: bool = False, name: str = "", *, lo
 # only through a handle a process already held, which the read that judges it sees; and a run that
 # ends before deciding it leaves a name the next one restores from (restore_leftovers).
 STAGING = ".agent-clean-staging"
-# Each batch shares one initial post-quarantine read of /proc (Step.flush).
-QUARANTINE_BATCH = max(1, setting("AGENT_CLEAN_QUARANTINE_BATCH", 20))
-SCRATCH_QUARANTINE_BATCH = max(1, setting("AGENT_CLEAN_QUARANTINE_BATCH", 200))
+# Each batch shares one initial post-quarantine read of /proc (Step.flush): up to 200 directories in
+# every directory step (AGENT_CLEAN_QUARANTINE_BATCH; --bazel-batch for a Bazel step). On sami-devbox on
+# 2026-12-27 18:04Z, with 20, session-tmp spent 12,602 s of its 14,294 s in 70 reads of /proc (180 s,
+# mean) and removed 1,315 folders in 4 h, fewer than its roots gain in a day (about 4,000).
+QUARANTINE_BATCH = max(1, setting("AGENT_CLEAN_QUARANTINE_BATCH", 200))
 LIBC = ctypes.CDLL(None, use_errno=True)
 LIBC.syscall.restype = ctypes.c_long
 AT_FDCWD = -100
@@ -5204,21 +5262,24 @@ sys.exit(runpy.run_path(sys.argv[1])["remove_guarded_bazel"](*sys.argv[2:]))
 
 
 def remove_guarded_bazel(ends: str, expires: str, staged: str, name: str, writable: str, lock_fd: str,
-                         priority_fd: str, orphans_only: str = "0") -> int:
+                         priority_fd: str, kind: str = "0") -> int:
     """Child of the guarded parent only; not a mode of the public CLI. Its run started it with the PATH
-    the run's commands use (command_env, ROOT_PATH's as root), which this worker's commands use too."""
+    the run's commands use (command_env, ROOT_PATH's as root), which this worker's commands use too.
+    KIND: "0" for the bazel step, whose server it checks too; "1" for bazel-orphans, its server and its
+    workspace, and it takes its mark (mark_orphan_removal); "-" for another directory step, only its
+    guard, as Step.remove_judged checks it (BazelRemovals.start)."""
     ROOT_PATH.value = os.environ.get("PATH") or ROOT_PATH.value
     BUDGET.ends = float(ends)
     fd = int(priority_fd)
     unlink_started = False
 
     check = partial(check_removal_guard, float(expires),
-                    partial(bazel_removal_hold, name, staged, orphans_only == "1"))
+                    None if kind == "-" else partial(bazel_removal_hold, name, staged, kind == "1"))
 
     def before_rm() -> str | None:
         nonlocal unlink_started
         check()
-        marked = mark_orphan_removal(staged, float(expires)) if orphans_only == "1" else None
+        marked = mark_orphan_removal(staged, float(expires)) if kind == "1" else None
         unlink_started = True
         return marked
 
@@ -5243,7 +5304,9 @@ def remove_guarded_bazel(ends: str, expires: str, staged: str, name: str, writab
 
 
 class BazelRemovals:
-    """Run only the removal of already-judged, disjoint quarantine paths in parallel."""
+    """Run only the removal of already-judged, disjoint quarantine paths in parallel: the Bazel steps'
+    (--bazel-workers), and every other directory step's (REMOVAL_WORKERS), each worker with the checks of
+    its step (remove_guarded_bazel's KIND)."""
 
     def __init__(self, limit: int, lock_fd: int) -> None:
         self.limit = limit
@@ -5265,7 +5328,8 @@ class BazelRemovals:
                     child = subprocess.Popen(
                         [sys.executable, "-I", "-c", BAZEL_WORKER_START, os.path.abspath(__file__),
                          repr(BUDGET.ends), repr(expires), staged, item.path, "1" if item.writable else "0",
-                         str(self.lock_fd), str(writer), "1" if step.name == "bazel-orphans" else "0"],
+                         str(self.lock_fd), str(writer),
+                         "1" if step.name == "bazel-orphans" else "0" if step.name in BAZEL_STEPS else "-"],
                         stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(self.lock_fd, writer), env=command_env())
                 except BaseException:
                     os.close(reader)
@@ -5286,7 +5350,7 @@ class BazelRemovals:
                 try:
                     _ = child.wait(timeout=BAZEL_WORKER_REAP_SECONDS)
                 except subprocess.TimeoutExpired:
-                    say(f"cannot reap Bazel removal worker pid {child.pid}; {item.path} stays staged at {staged}")
+                    say(f"cannot reap removal worker pid {child.pid}; {item.path} stays staged at {staged}")
                 finally:
                     os.close(reader)
                 raise
@@ -5318,7 +5382,7 @@ class BazelRemovals:
         for flag, warning in BAZEL_PRIORITY_WARNINGS.items():
             if flag in flags and warning not in self.priority_warnings:
                 self.priority_warnings.add(warning)
-                say(f"bazel: {warning}; continuing with the available priorities")
+                say(f"{warning}; continuing with the available priorities")
         began = refusal.startswith(BAZEL_WORKER_BEGAN)
         kind, _, reason = refusal.removeprefix(BAZEL_WORKER_BEGAN).decode("utf-8", errors="replace").partition("\n")
         return ((kind, reason) if kind and reason else None), began
@@ -5373,7 +5437,7 @@ class BazelRemovals:
         return poller.poll(timeout)
 
     def reap(self, step: Step) -> None:
-        DOING.now(f"bazel: waiting for {len(self.active)} guarded removals")
+        DOING.now(f"{step.name}: waiting for {len(self.active)} guarded removals")
         for fd, _ in self.ready(BUDGET.ends):
             self.finish(step, fd)
         if self.active and BUDGET.spent():
@@ -5390,7 +5454,7 @@ class BazelRemovals:
             for fd, _ in ready:
                 self.finish(step, fd, aborted=True)
         for fd, (child, item, _) in list(self.active.items()):
-            cause = f"cannot reap Bazel removal worker pid {child.pid}; {item.path} stays staged at {removing_name(item.q)}"
+            cause = f"cannot reap removal worker pid {child.pid}; {item.path} stays staged at {removing_name(item.q)}"
             say(cause)
             step.fail(cause)
             _ = self.forget(fd)
@@ -5401,7 +5465,9 @@ class Step:
     def __init__(self, name: str, apply: bool) -> None:
         self.name = name
         self.apply = apply
-        self.quarantine_batch = SCRATCH_QUARANTINE_BATCH if name == "scratch-mktemp" else QUARANTINE_BATCH
+        self.quarantine_batch = QUARANTINE_BATCH
+        # What removes the directories it judged, at once (run_steps): the Bazel steps' workers
+        # (--bazel-workers), or another directory step's (REMOVAL_WORKERS); None, one at a time.
         self.bazel_removals: BazelRemovals | None = None
         # The run's lock (run_lock), which each command that removes what this step staged keeps open
         # until it exits (remove), so no later run starts while it works: None for a dry run, or a test.
@@ -5908,10 +5974,12 @@ class Step:
                     break
                 why = why or paused
                 # Removed only after a read begun after its rename, with no wait on memory pressure
-                # since it began, and still within its guard age as its rm starts; else read again and
-                # judge again, and past READS reads, keep it.
+                # since it began, and still within its guard age as its rm starts, with some of it left
+                # for what comes between (REMOVAL_START_SECONDS: its mark, a removal worker's start, a
+                # chmod); else read again and judge again, and past READS reads, keep it.
                 waited = PACER.waited > read_after
-                if why or (not waited and time.monotonic() - fresh.taken < age):
+                start = min(REMOVAL_START_SECONDS, age / 10)
+                if why or (not waited and time.monotonic() - fresh.taken < age - start):
                     cleared = not why
                     break
                 if BUDGET.spent():  # the budget, not the reads, is why it is not removed: no failure,
@@ -8197,7 +8265,7 @@ def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, t
         "disks": [{"mount": m, "total": total, "free_before": before.get(m, (None, None))[0], "free_after": free}
                   for m, (free, total) in after.items()],
         "told": told,
-        "budget_reached": BUDGET.reached,
+        "budget_reached": BUDGET.stopped,
     }
     try:
         os.makedirs(os.path.dirname(log) or ".", exist_ok=True)
@@ -8274,13 +8342,17 @@ def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bo
               before: dict[str, tuple[int, int]], *, bazel_workers: int = 1, bazel_batch: int | None = None,
               lock_fd: int | None = None, recovery_passed_over_count: int = 0,
               leftovers_cause: tuple[str, str] = ("", "")) -> int:
-    """main's steps, one at a time, into STEPS; then the run's record, with LEFTOVERS_CAUSE, the first
-    cause of a recovery that failed and a path it names (restore_leftovers). The exit code."""
+    """main's steps, one at a time, into STEPS, each in its share of what is left of the run's time budget
+    (Budget.share); then the run's record, with LEFTOVERS_CAUSE, the first cause of a recovery that failed
+    and a path it names (restore_leftovers). The exit code."""
     workers = BazelRemovals(bazel_workers, lock_fd) if bazel_workers > 1 and lock_fd is not None else None
+    removals = BazelRemovals(REMOVAL_WORKERS, lock_fd) if apply and REMOVAL_WORKERS > 1 and lock_fd is not None else None
     for n, name in enumerate(names):  # one step at a time
+        BUDGET.whole()
         if BUDGET.spent():  # the budget is spent: no later step runs, and none fails for it
             say(f"time budget reached: {', '.join(names[n:])} not run; left for the next run")
             break
+        BUDGET.share(name, len(names) - n)
         say(f"{name}{'' if apply else ' (dry run: nothing is removed)'}")
         step = Step(name, apply)
         step.lock_fd = lock_fd
@@ -8289,6 +8361,8 @@ def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bo
             if bazel_batch is not None:
                 step.quarantine_batch = bazel_batch
             step.bazel_removals = workers
+        else:
+            step.bazel_removals = removals
         steps.append(step)
         # A step that raises, or a SIGTERM (systemd's time limit, or whatever else sent it: the line names
         # the sender, take_sigterm), still gets its log line and its notice, and the run exits 1, so a
@@ -8309,7 +8383,7 @@ def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bo
             say(f"{name}: stopped by {type(e).__name__}: {e}")
             if isinstance(e, Terminated):
                 break
-        if workers is not None and workers.failed:
+        if any(w is not None and w.failed for w in (workers, removals)):
             break  # a failed worker's group may still hold the run lock while its commands exit
         # A spent wait on memory pressure ends the run: no later step walks or removes.
         if PACER.paused:
@@ -8325,6 +8399,7 @@ def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bo
             if later:
                 say(f"the read of /proc ran past its end: {', '.join(later)} not run")
             break
+    BUDGET.whole()
     retries = map_retry_counts(steps)
     say(f"map_files retries: {sum(retries.values())} processes succeeded "
         f"(second attempt: {retries['second']}, third attempt: {retries['third']})")

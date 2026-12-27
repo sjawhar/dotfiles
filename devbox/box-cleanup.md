@@ -484,8 +484,15 @@ On 2026-12-19 a run with no budget walked one session-tmp folder of about 217,00
 3.5 hours, saying nothing, and systemd stopped it at 5 hours. While a run says nothing for 60 s
 (`AGENT_CLEAN_PROGRESS_SECONDS`), it says what it is doing and how far it has got ("still session-tmp:
 walking ..., staged, for the inodes processes hold: 600 s, 81234 entries"). `docker-volumes` runs
-first, and `gocache-trim` second: a later step that pauses out on memory pressure, or runs out of
-the budget, would otherwise keep them from running at all.
+first, and `gocache-trim` second: a later step that pauses out on memory pressure would otherwise
+keep them from running at all. Each step runs in its share of the budget: what is left of it over
+the steps still to run, the last step all that is left. A step with more work than that stops at
+its share as at the budget, fails nothing, says so ("session-tmp: its share of the run's time budget
+is spent (...)"), and the run goes on with its next step, which also gets what an earlier step left
+of its own. On 2026-12-27 at 18:04Z `session-tmp` spent the whole 4 hours, and `scratch-mktemp`,
+`stale-tmp` and `bazel-orphans` did not run; at 06:02Z and 12:09Z `stale-tmp` ran to the end of the
+budget, and no run since 2026-12-25 has reached `bazel-orphans`
+(`test_a_step_with_more_work_than_its_share_leaves_the_rest_of_the_run_to_the_later_steps`).
 
 **One walker at a time, and never at others' expense.** A run's steps go one after another, and an
 `--apply` run takes an flock on `/run/agent-clean/run.lock`, in a directory only root may write: a
@@ -549,16 +556,27 @@ into `.agent-clean-staging` at its filesystem's root mount. Root owns this direc
 descriptors through a socket. A descriptor queued on a Unix socket (`SCM_RIGHTS`) is invisible to any
 `/proc` scan while in flight. Ordinary removals and recovery can both miss a descriptor received
 after their last scan. Host root processes can still enter staging by path between the scan and
-removal and lose their working directory. `scratch-mktemp` stages up to 200 directories per batch;
-`session-tmp` and the other directory steps stage up to 20.
-`AGENT_CLEAN_QUARANTINE_BATCH` overrides these limits. Each name carries its whole old path, and the
+removal and lose their working directory. Every directory step stages up to 200 directories per
+batch; `AGENT_CLEAN_QUARANTINE_BATCH` overrides this limit. Each name carries its whole old path, and the
 run that staged it: its pid and that process's start time, in base 36. The start time takes its room
 from the name's random part, so the name is no longer than one without it, and every path that fit
 before still fits (`test_a_staged_name_carries_its_run_and_takes_every_path_a_name_without_it_took`).
 One `/proc` read begins after the last move and decides the whole batch: which directories to
-remove and which to move back. The read per batch limits `scratch-mktemp` throughput, so the larger
-batch shares that cost across more directories without increasing the run's time budget or the
-guard age. `stale-tmp` unlinks files in place; its 5,000-file batches count removals for logging,
+remove and which to move back. On sami-devbox on 2026-12-27 a read took 180 s (mean of 70), and with
+batches of 20 `session-tmp` spent 12,602 s of its 14,294 s in reads and removed 1,315 folders in 4 h,
+fewer than its roots gain in a day; a batch of 200 shares that cost across more directories without
+increasing the run's time budget or the guard age. A directory step other than the Bazel ones removes
+up to 8 of the directories it judged at once (`AGENT_CLEAN_REMOVAL_WORKERS`, 1–16), each in a removal
+worker that checks the guard before `chmod` and again before `rm`, as a Bazel worker does, but checks no
+Bazel server or workspace: one at a time, an `rm` of 1.2 s (mean) let about 100 begin in the 119 s a
+read's guard age left after it, fewer than a batch
+(`test_session_tmp_removes_its_judged_folders_in_removal_workers_at_once`,
+`test_a_session_tmp_removal_worker_whose_guard_expired_puts_its_folder_back_and_fails_its_step`).
+The judge clears a directory only while its read has at least 10 s of its guard age left (a tenth of
+it when that is less), for its mark and a worker's start, and reads `/proc` again past that, so a
+batch whose removals outlast one read's age fails nothing
+(`test_a_batch_of_200_begins_each_rm_within_the_guard_age_of_the_read_that_cleared_it`).
+`stale-tmp` unlinks files in place; its 5,000-file batches count removals for logging,
 not for `/proc` reads. Each staged directory is walked once in a run, after the judging read, for
 an object a process holds by its inode. Later reads are checked against the inodes that walk kept,
 with no new walk. A walk that passes 10 minutes
@@ -614,7 +632,8 @@ keeps by reason (`held`, `recent`, `unknown`, `mount`, ...) and first failure (`
 there was none). For `bazel` and `bazel-orphans`, `passed_over` lists the unreadable paths the scan proved were on
 other filesystems; the run prints them too. The line also records which directories `stale-tmp`
 did not enter and why, the free and total bytes of `/mnt/scratch` and `/mnt/nvme` before and after,
-what came of the run's notice (`told`), and whether the run reached its time budget (`budget_reached`).
+what came of the run's notice (`told`), and whether the run's time budget, or a step's share of it,
+stopped anything (`budget_reached`).
 `journalctl -u agent-clean` has every line it printed.
 
 A step that raises, or a run systemd stops at its time limit, tries to restore what it staged and had not decided, still writes its line with the error, and sends a notice; the run exits 1.

@@ -1463,7 +1463,7 @@ os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
         r = self.clean_fixture("--apply", "bazel", "--bazel-workers=2", AGENT_CLEAN_LOG=str(log))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(all(not p.exists() for p in bases), r.stdout)
-        warning = "cannot set idle I/O scheduling for Bazel removal workers"
+        warning = "cannot set idle I/O scheduling for removal workers"
         self.assertEqual(r.stdout.count(warning), 1, r.stdout + r.stderr)
         self.assertEqual(log.read_text(encoding="utf-8").count(warning), 1)
 
@@ -5829,11 +5829,14 @@ class InProcess(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         # Every root setting is empty unless a test names its own (ROOT_SETTINGS): live_read is a scan
         # of the test's own making here, so a step that reached a default root would remove what this
-        # machine's processes hold. A run of these tests against an older script did that to /tmp.
+        # machine's processes hold. A run of these tests against an older script did that to /tmp. A step
+        # removes one directory at a time unless a test sets REMOVAL_WORKERS: a removal worker is a process
+        # of its own, which none of a test's patches reach.
         env = mock.patch.dict(os.environ, {"AGENT_CLEAN_USER": ME, "AGENT_CLEAN_TEMP_AGE": "0", "GIT_CONFIG_NOSYSTEM": "1",
                                            "GIT_CONFIG_GLOBAL": "/dev/null", "AGENT_CLEAN_DISKS": "",
                                            "AGENT_CLEAN_LOCK": str(self.root / "agent-clean.lock"),
                                            "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "pressure"),
+                                           "AGENT_CLEAN_REMOVAL_WORKERS": "1",
                                            **{name: "" for name in ROOT_SETTINGS}})
         env.start()
         self.addCleanup(env.stop)
@@ -7574,8 +7577,13 @@ class InProcess(unittest.TestCase):
         self.assertTrue(q.exists())
         self.assertIn(f"FAILED to rename {q} back to {name}", out.getvalue())
 
-    def test_session_tmp_judges_each_batch_of_up_to_20_with_one_read(self) -> None:
-        candidates = [self.root / f"c{n}" for n in range(21)]
+    def test_session_tmp_judges_each_batch_of_up_to_200_with_one_read(self) -> None:
+        # sami-devbox, 2026-12-27 18:04Z (INFRA-586): session-tmp staged 20 folders for each read of /proc.
+        # Its 70 reads took 125 to 263 s (median 175 s), and the walks and rms of a batch after its read
+        # 23 s (mean), well inside the read's guard age, so 12,602 s of its 14,294 s went to reading and
+        # it removed 1,315 of 26,309 entries. Every directory step now stages up to 200, as scratch-mktemp
+        # did, and one read begun after the last move judges them all.
+        candidates = [self.root / f"c{n:03d}" for n in range(201)]
         for c in candidates:
             (c / "x").mkdir(parents=True)
         staged_counts: list[int] = []
@@ -7585,11 +7593,206 @@ class InProcess(unittest.TestCase):
                 staged_counts.append(len(self.staged()))
             return self.guard
 
-        with mock.patch.object(self.m, "live_read", side_effect=read):
+        with mock.patch.object(self.m, "live_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()):
             step = self.folders(*candidates)
-        self.assertEqual(staged_counts, [20, 1])
-        self.assertEqual(step.removed, 21)
+        self.assertEqual(staged_counts, [200, 1])
+        self.assertEqual(step.removed, 201)
         self.assertFalse(any(c.exists() for c in candidates))
+        steps = ("go-caches", "bazel", "bazel-orphans", "buck2", "worktrees", "session-tmp", "scratch-mktemp")
+        self.assertEqual({name: self.m.Step(name, True).quarantine_batch for name in steps}, dict.fromkeys(steps, 200))
+
+    def test_a_batch_of_200_begins_each_rm_within_the_guard_age_of_the_read_that_cleared_it(self) -> None:
+        # A batch of 200 outlasts a read's guard age when its rms are slow: past the age, the judge reads
+        # again, and every rm begins while the read that cleared it is within its age (Step.remove_judged).
+        # The judge clears a folder only while its read has REMOVAL_START_SECONDS of its age left, so the
+        # steps between that check and the rm (its mark, a removal worker's start) do not run the read past
+        # its age at the guard right before the rm, which would put the folder back and fail the step at
+        # the end of every read once a batch uses its whole age. Modeled on the module's clock: the reads
+        # take no time, the step's guard age is 60 s, each rm takes 0.9 s and each mark 1 s.
+        candidates = [self.root / f"c{n:03d}" for n in range(201)]
+        for c in candidates:
+            (c / "x").mkdir(parents=True)
+        clock = SkewedClock()
+        reads: list[tuple[float, int]] = []  # each read after a quarantine: when it was taken, and how many were staged
+        began: list[tuple[float, float]] = []  # each rm: when it began, and when the read before it was taken
+        real_run, real_mark = self.m.run, self.m.mark_removal
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            scan = self.m.Scan()  # taken now, on the module's clock
+            scan.finish()
+            if quiet:
+                reads.append((scan.taken, len(self.staged())))
+            return scan
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            if args[:1] == ["rm"]:
+                began.append((clock.monotonic(), reads[-1][0]))
+                clock.skew += 0.9
+            return real_run(args, **kwargs)
+
+        def mark(path: str, prefix: str = self.m.REMOVING) -> str:
+            clock.skew += 1
+            return real_mark(path, prefix)
+
+        with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "time", clock), \
+                mock.patch.object(self.m, "run", side_effect=run), mock.patch.object(self.m, "mark_removal", side_effect=mark), \
+                mock.patch.object(self.m, "RECHECK_SECONDS", 60), contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.folders(*candidates)
+        said = out.getvalue()
+        self.assertEqual(reads[0][1], 200, said)  # one read judged the first 200
+        self.assertGreater(len(reads), 6, said)  # 201 rms of 1.9 s each outlast six ages of 60 s
+        self.assertEqual(len(began), 201, said)
+        self.assertLessEqual(max(when - taken for when, taken in began), 60, said)
+        self.assertNotIn("expired", said)
+        self.assertEqual((step.removed, step.ok), (201, True), said)
+        self.assertFalse(any(c.exists() for c in candidates))
+
+    def test_each_step_s_share_is_what_is_left_of_the_run_over_the_steps_still_to_run(self) -> None:
+        # A run's steps share its time budget: each has what is left of it over the steps still to run,
+        # so one with more work than that cannot keep a later one from running, and one that ends early
+        # leaves the rest of its share to the later ones; the last has all that is left. Between steps
+        # the budget is the run's again.
+        clock = SkewedClock()
+        with mock.patch.object(self.m, "time", clock), mock.patch.object(self.m, "BUDGET_SECONDS", 1200), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            budget = self.m.Budget()
+            budget.begin()
+            ends = budget.ends
+            budget.share("a", 4)
+            self.assertAlmostEqual(budget.ends - clock.monotonic(), 300, places=3)
+            self.assertFalse(budget.spent())
+            clock.skew += 60  # a ends early
+            budget.whole()
+            self.assertEqual((budget.ends, budget.spent()), (ends, False))
+            budget.share("b", 3)
+            self.assertAlmostEqual(budget.ends - clock.monotonic(), 380, places=3)  # 1140 s left, over 3
+            clock.skew += 381  # b has more work than that
+            self.assertTrue(budget.spent())
+            budget.whole()
+            self.assertFalse(budget.spent())
+            budget.share("c", 2)
+            self.assertAlmostEqual(budget.ends - clock.monotonic(), 379.5, places=3)  # 759 s left, over 2
+            clock.skew += 10
+            budget.whole()
+            budget.share("d", 1)
+            self.assertEqual(budget.ends, ends)  # all that is left
+            clock.skew += 750
+            self.assertTrue(budget.spent())
+            budget.whole()
+            self.assertTrue(budget.spent())  # the run's own budget is spent
+            self.assertTrue(budget.stopped)
+        said = out.getvalue()
+        self.assertIn("b: its share of the run's time budget is spent (380 s of the 1140 s left when it began, "
+                      "over 3 steps)", said)
+        self.assertIn("time budget reached: 1200 s since the run began", said)
+
+    def test_a_step_with_more_work_than_its_share_leaves_the_rest_of_the_run_to_the_later_steps(self) -> None:
+        # sami-devbox, 2026-12-27 18:04Z (INFRA-586): session-tmp spent the run's whole 4 h budget, and
+        # scratch-mktemp, stale-tmp and bazel-orphans did not run; at 06:02Z and 12:09Z stale-tmp ran to
+        # the end of the budget, and no run since 2026-12-25 has reached bazel-orphans. Each step now runs
+        # in its share of what is left of the run's budget, which stops it as the budget does: it fails
+        # nothing, moves back what it staged and had not decided, and says what it left; the next step runs.
+        session, folders = self.session_folders(*(f"s{n:02d}" for n in range(20)))
+        scratch = self.root / "scratch"
+        made = scratch / "job.aB1c2D"
+        (made / "sub").mkdir(parents=True)
+        log = self.root / "log.jsonl"
+        with self.listings(slow=session, delay=0.5):  # each directory walked in session-tmp takes 0.5 s
+            code, said = self.run_main(["session-tmp", "scratch-mktemp", "--apply"],
+                                       mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(session),
+                                                                    "AGENT_CLEAN_SCRATCH_ROOTS": str(scratch),
+                                                                    "AGENT_CLEAN_LOG": str(log)}),
+                                       BUDGET_SECONDS=4)
+        self.assertEqual(code, 0, said)
+        self.assertFalse(made.exists(), said)
+        self.assertGreater(sum((f / "sub" / "f").exists() for f in folders), 15, said)
+        self.assertEqual(self.staged(), [], said)
+        self.assertIn("session-tmp: its share of the run's time budget is spent", said)
+        self.assertIn("scratch-mktemp: removed 1 of 1", said)
+        self.assertNotIn("not run", said)
+        line = json.loads(log.read_text(encoding="utf-8"))
+        self.assertEqual(([s["step"] for s in line["steps"]], [s["ok"] for s in line["steps"]], line["budget_reached"]),
+                         (["session-tmp", "scratch-mktemp"], [True, True], True), said)
+
+    def removal_overlap_rm(self) -> tuple[Path, Path]:
+        """An rm on AGENT_CLEAN_PATH that takes 0.5 s and records in a file how many rms ran at once at
+        most; the directory of it, and that file."""
+        bin_dir, record = self.root / "bin", self.root / "rm-overlap"
+        bin_dir.mkdir()
+        _ = record.write_text("0 0", encoding="utf-8")
+        rm = bin_dir / "rm"
+        _ = rm.write_text(f"""#!/usr/bin/python3
+import fcntl, os, sys, time
+def count(by):
+    with open({str(record)!r}, "r+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        now, most = map(int, f.read().split())
+        now += by
+        f.seek(0)
+        f.truncate()
+        f.write(f"{{now}} {{max(most, now)}}")
+count(1)
+time.sleep(0.5)
+count(-1)
+os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
+""", encoding="utf-8")
+        rm.chmod(0o755)
+        return bin_dir, record
+
+    def test_session_tmp_removes_its_judged_folders_in_removal_workers_at_once(self) -> None:
+        # sami-devbox, 2026-12-27 (INFRA-586): the walk and rm of each folder session-tmp judged took 1.2 s
+        # (mean, of 1,295 at 18:04Z) of the guard age its read left, while the walk alone of most takes a
+        # few milliseconds (a dry run's, 22:14Z): the rm is the cost, and one at a time it limits a step
+        # to about 1,100 folders an hour whatever its batch. An unlink on that box's XFS waits on deferred
+        # inode inactivation, which more processes at once outrun
+        # (test_gocache_trim_removes_with_as_many_workers_as_its_setting_and_no_more). So the judged
+        # directories of a step that stages them, but the Bazel steps (--bazel-workers), are removed by
+        # up to AGENT_CLEAN_REMOVAL_WORKERS (8) removal workers at once, each checking the guard right
+        # before its rm, as a Bazel removal worker does; but not a Bazel server's pid file, which is no
+        # Bazel step's here (w0's names this process, which runs).
+        root, folders = self.session_folders(*(f"w{n}" for n in range(8)))
+        (folders[0] / "server").mkdir()
+        _ = (folders[0] / "server" / "server.pid.txt").write_text(str(os.getpid()), encoding="utf-8")
+        bin_dir, record = self.removal_overlap_rm()
+        code, said = self.run_main(["session-tmp", "--apply"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root),
+                                                                "AGENT_CLEAN_PATH": f"{bin_dir}:{self.m.SYSTEM_PATH}"}),
+                                   REMOVAL_WORKERS=4)
+        self.assertEqual(code, 0, said)
+        self.assertFalse(any(f.exists() for f in folders), said)
+        self.assertEqual(self.staged(), [], said)
+        self.assertIn("session-tmp: removed 8 of 8", said)
+        now, most = map(int, record.read_text(encoding="utf-8").split())
+        self.assertEqual(now, 0, said)
+        self.assertTrue(2 <= most <= 4, (most, said))
+        with mock.patch.dict(os.environ):
+            _ = os.environ.pop("AGENT_CLEAN_REMOVAL_WORKERS", None)
+            self.assertEqual(load_agent_clean().REMOVAL_WORKERS, 8)
+
+    def test_a_session_tmp_removal_worker_whose_guard_expired_puts_its_folder_back_and_fails_its_step(self) -> None:
+        # A removal worker of a step that is not a Bazel step checks its guard right before its rm, as a
+        # Bazel one does: one whose read of /proc passed its guard age before then refuses, the folder
+        # goes back, and the step fails, said (test_a_bazel_worker_whose_guard_expired_fails_its_step).
+        root, (x,) = self.session_folders("x")
+        real_popen = subprocess.Popen
+        dispatched = False
+
+        def popen(argv: list[str], *args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+            nonlocal dispatched
+            if argv[1:3] == ["-I", "-c"] and "remove_guarded" in argv[3]:
+                dispatched = True
+                self.assertGreater(float(argv[6]), time.monotonic())
+                argv = [*argv[:6], repr(time.monotonic() - 1), *argv[7:]]
+            return real_popen(argv, *args, **kwargs)
+
+        code, said = self.run_main(["session-tmp", "--apply"], mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}),
+                                   mock.patch.object(self.m.subprocess, "Popen", side_effect=popen), REMOVAL_WORKERS=2)
+        self.assertTrue(dispatched, said)
+        self.assertEqual(code, 1, said)
+        self.assertTrue((x / "sub" / "f").exists(), said)
+        self.assertEqual(self.staged(), [], said)
+        self.assertIn(f"keep {x}: the removal guard expired", said)
+        self.assertIn(f"the removal guard of {x} expired before its rm began", said)
 
     def test_a_held_file_moved_in_after_the_walk_keeps_the_candidate(self) -> None:
         # Sol's check of 89025bc8: a file a process held was moved into the candidate after the walk,
@@ -10565,7 +10768,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                 self.assertEqual(steps_run, ["bazel"], out.getvalue())
                 self.assertTrue(payload.is_file(), out.getvalue())
                 self.assertFalse(base.exists(), out.getvalue())
-                self.assertIn(f"cannot reap Bazel removal worker pid {child.pid}", out.getvalue())
+                self.assertIn(f"cannot reap removal worker pid {child.pid}", out.getvalue())
             finally:
                 child.kill()
 
