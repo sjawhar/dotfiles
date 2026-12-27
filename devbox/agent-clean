@@ -212,11 +212,16 @@ begun, and again, with the run's time budget, in the rm's own child right before
 refuses); one whose guard expired goes back, and its step fails, said ("the removal guard of <path>
 expired before its rm began"). The judge clears a directory only while its read has some of its age
 left for what comes before that check (REMOVAL_START_SECONDS), and reads /proc again past that, so a
-batch whose rms outlast one read's age does not fail its step. When the guard and the run's time
+batch whose rms outlast one read's age does not fail its step; the last of its READS reads is held to
+the guard age itself. When the guard and the run's time
 budget have both passed, the one that passed first decides, from one reading of the clock
 (guard_refusal): the budget's stop fails nothing, a guard that ran out first fails its step, also when
 a server or workspace check stops for the budget, or a removal worker is stopped at the budget before
-its rm (BAZEL_WORKER_BEGAN).
+its rm (BAZEL_WORKER_BEGAN). Such a worker, stopped before its rm by the budget, a step's share of it,
+or the run's stop, removed nothing: its directory goes back, its mark off (BazelRemovals.put_back),
+also a bazel-orphans one whose worker took its own mark. An rm that ran in a worker and failed fails
+its step, as one at a time (BAZEL_WORKER_FAILED); a worker that exits any other way, or one that
+cannot be reaped, ends the run before its next step.
 Recovery keeps a marked bazel-orphans directory whose DO_NOT_BUILD_HERE names a workspace that
 exists now, said with its name, since a mark that could not be taken off does not show its rm
 began; only the workspace probe decides the marker is gone (ENOENT). A collision waits for the next
@@ -385,7 +390,9 @@ is left of it over the steps still to run, the last step all that is left (Budge
 with more work than that stops at its share as at the budget, fails nothing, says so ("session-tmp:
 its share of the run's time budget is spent (...)"), and the run goes on with its next step, which
 also gets what an earlier step left of its own: on sami-devbox on 2026-12-27 18:04Z session-tmp
-spent the whole 4 h, and scratch-mktemp, stale-tmp and bazel-orphans did not run. Each read
+spent the whole 4 h, and scratch-mktemp, stale-tmp and bazel-orphans did not run. The git records
+of the worktrees in folders a step removed go while the run's own budget lasts, past its share
+(Budget.run_wide), since nothing finds one again once its folder is gone. Each read
 of /proc runs in a child process of this script, in a process group of its own (scan_processes),
 and has until AGENT_CLEAN_GUARD_SECONDS (600) after it began, or the budget if sooner: then the whole
 group is killed, the namespace readers it started too, and the kernel closes what they held. A read
@@ -451,6 +458,7 @@ from __future__ import annotations
 import array
 import base64
 import bisect
+import contextlib
 import ctypes
 import datetime
 import errno
@@ -477,7 +485,7 @@ import traceback
 import warnings
 from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from functools import partial
 from typing import Any, NamedTuple, NoReturn, cast
 
@@ -577,6 +585,9 @@ BAZEL_BATCH_MAX = 200
 REMOVAL_WORKERS = min(BAZEL_WORKERS_MAX, max(1, setting("AGENT_CLEAN_REMOVAL_WORKERS", 8)))
 BAZEL_WORKER_BUDGET = 75
 BAZEL_WORKER_KEPT = 76
+# A worker whose rm ran and failed (remove's reason on its report): its step fails, and the run goes on,
+# as when an rm one at a time fails (Step.judge); any other status it exits with is a worker lost.
+BAZEL_WORKER_FAILED = 77
 # What a removal worker's rm child reports once past its last deadline check, right before exec (run's STARTED).
 BAZEL_WORKER_BEGAN = b"began\n"
 BAZEL_WORKER_REAP_SECONDS = 1.0
@@ -729,7 +740,7 @@ class Budget:
     def __init__(self) -> None:
         self.ends = math.inf
         self.run_ends: float = math.inf
-        self.reached = False
+        self.reached: bool = False
         # The step whose share ENDS is (share), "" when ENDS is the run's own; what the share was, and what
         # was left of the run's budget over how many steps when it began, for the line that says it is spent.
         self.step: str = ""
@@ -756,6 +767,18 @@ class Budget:
         """The run's own budget again, after a step's share (run_steps); a spent run budget stays spent."""
         if self.step:
             self.ends, self.step, self.reached = self.run_ends, "", False
+
+    @contextlib.contextmanager
+    def run_wide(self) -> Generator[None]:
+        """Within it, the run's own budget, then the step's share again: the git record of a worktree its
+        step already removed goes while the run has time, as nothing finds it again once its folder is
+        gone (Step.forget_records)."""
+        ends, step, reached = self.ends, self.step, self.reached
+        self.whole()
+        try:
+            yield
+        finally:
+            self.ends, self.step, self.reached = ends, step, reached
 
     def left(self) -> float:
         """The seconds left (inf with no budget; 0 or less once it is spent)."""
@@ -5283,24 +5306,31 @@ def remove_guarded_bazel(ends: str, expires: str, staged: str, name: str, writab
         unlink_started = True
         return marked
 
+    def report(why: Keep) -> None:
+        try:
+            _ = os.write(fd, "\n".join(why).encode("utf-8", "backslashreplace")[:3000])
+        except OSError:
+            pass  # a parent that could not reap this worker may have closed its end
+
     try:
         check()
         # rm's child says it is past its last check, right before exec (BAZEL_WORKER_BEGAN): a stop
         # after that is the budget's, not its guard's (BazelRemovals.finish).
-        if remove(staged, True, writable == "1", name=name, lock_fd=int(lock_fd), before_rm=before_rm,
-                  expires=float(expires), started=(fd, BAZEL_WORKER_BEGAN)) is None:
+        cause = remove(staged, True, writable == "1", name=name, lock_fd=int(lock_fd), before_rm=before_rm,
+                       expires=float(expires), started=(fd, BAZEL_WORKER_BEGAN))
+        if cause is None:
             return 0
         if BUDGET.reached and not unlink_started:  # its guard may have run out before the budget did
             raise RemovalRefused(guard_refusal(float(expires)) or BUDGET_KEEP)
+        if not BUDGET.reached:  # its rm failed: its step fails, as one at a time (BAZEL_WORKER_FAILED)
+            report(("rm", cause))
+            return BAZEL_WORKER_FAILED
     except RemovalRefused as e:
-        try:
-            _ = os.write(fd, "\n".join(e.why).encode("utf-8", "backslashreplace")[:3000])
-        except OSError:
-            pass  # a parent that could not reap this worker may have closed its end
+        report(e.why)
         return BAZEL_WORKER_KEPT
     finally:
         os.close(fd)
-    return BAZEL_WORKER_BUDGET if BUDGET.reached else 1
+    return BAZEL_WORKER_BUDGET
 
 
 class BazelRemovals:
@@ -5396,7 +5426,7 @@ class BazelRemovals:
             outcome = os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOWAIT)
             assert outcome is not None
             if not aborted and (outcome.si_code != os.CLD_EXITED or outcome.si_status not in
-                                (0, BAZEL_WORKER_BUDGET, BAZEL_WORKER_KEPT)):
+                                (0, BAZEL_WORKER_BUDGET, BAZEL_WORKER_KEPT, BAZEL_WORKER_FAILED)):
                 self.kill(child)
                 self.failed = True
                 step.stopped = True
@@ -5412,22 +5442,38 @@ class BazelRemovals:
                 step.restore_refused(item, staged, why, stopping=aborted)
                 if refusal == BUDGET_KEEP:
                     _ = BUDGET.spent()
-            elif status == BAZEL_WORKER_BUDGET:
+            elif status == BAZEL_WORKER_FAILED:
+                step.fail(refusal[1] if refusal else f"cannot remove {item.path}")  # its rm said why
+            elif status == BAZEL_WORKER_BUDGET or (aborted and status == -signal.SIGKILL):
                 _ = BUDGET.spent()  # update the parent record, not the outcome of another worker
+                if not began:
+                    self.put_back(step, item, expires)
+                elif status != BAZEL_WORKER_BUDGET:
+                    location = item.staging if step.name == "bazel-orphans" else removing_name(item.q)
+                    rest = f"the rest of {item.path} stays staged at {location} for the next run to finish"
+                    say(f"removal worker pid {child.pid} exited {status} after its rm began; {rest}")
             else:
                 location = item.staging if step.name == "bazel-orphans" else removing_name(item.q)
                 cause = f"removal worker pid {child.pid} exited {status}; {item.path} stays staged at {location}"
                 say(cause)
-                if not aborted or status != -signal.SIGKILL:
-                    step.fail(cause)
-                elif not began and BUDGET.reached and expires <= BUDGET.ends:
-                    # Stopped at the run's time budget before its rm, with its guard run out first: it would
-                    # have refused for its guard (GUARD_EXPIRED), and that fails the step, as when it does.
-                    late = f"the removal guard of {item.path} expired before its rm began"
-                    say(f"{late}; its worker was stopped at the run's time budget")
-                    step.fail(late)
+                step.fail(cause)
         finally:
             _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    @staticmethod
+    def put_back(step: Step, item: Staged, expires: float) -> None:
+        """Move ITEM back, its mark off, as Step.remove_judged's refusal does: its worker stopped before its
+        rm began (no BAZEL_WORKER_BEGAN), at the run's time budget, a step's share of it, or the run's stop,
+        so nothing of it was removed, and its mark (removing_name: the parent's, or a bazel-orphans
+        worker's own, mark_orphan_removal, if it took it) would have the next run's recovery finish an rm
+        that never began. The budget's stop fails nothing; a guard that ran out before it fails the step
+        (GUARD_EXPIRED, guard_refusal)."""
+        if BUDGET.reached or time.monotonic() >= BUDGET.ends:
+            why = GUARD_EXPIRED if expires <= BUDGET.ends else BUDGET_KEEP
+        else:
+            why = ("unknown", "the run stopped before its rm began")
+        unmarked = step.name == "bazel-orphans" and os.path.lexists(item.q)
+        step.restore_refused(item, item.q if unmarked else removing_name(item.q), why, stopping=True)
 
     def ready(self, until: float) -> list[tuple[int, int]]:
         poller = select.poll()
@@ -5457,6 +5503,7 @@ class BazelRemovals:
             cause = f"cannot reap removal worker pid {child.pid}; {item.path} stays staged at {removing_name(item.q)}"
             say(cause)
             step.fail(cause)
+            self.failed = True  # its group may still hold the run's lock, and its rm run: no later step runs
             _ = self.forget(fd)
 
 
@@ -5823,8 +5870,14 @@ class Step:
         path cannot be looked up stays too, and fails the step. A worktree that comes back between that
         check and the rm loses its record and keeps its files. No record of a worktree this run did not
         remove is touched, so one another step or run left staged, or one in a box this host cannot see,
-        keeps its record."""
+        keeps its record. A record of a folder already removed goes while the run's own budget lasts,
+        past its step's share (Budget.run_wide)."""
         removed, self.removed_staged = self.removed_staged, []
+        with BUDGET.run_wide():
+            self.forget_walks(removed)
+
+    def forget_walks(self, removed: list[TreeWalk]) -> None:
+        """forget_records' work, on the walks of the directories REMOVED."""
         for walk in removed:
             if walk.records and BUDGET.spent():  # each rm of a record runs as the owner: none starts past the budget
                 say(f"{self.name}: the run's time budget is spent; the git records of the worktrees in {walk.path} stay")
@@ -5976,9 +6029,11 @@ class Step:
                 # Removed only after a read begun after its rename, with no wait on memory pressure
                 # since it began, and still within its guard age as its rm starts, with some of it left
                 # for what comes between (REMOVAL_START_SECONDS: its mark, a removal worker's start, a
-                # chmod); else read again and judge again, and past READS reads, keep it.
+                # chmod) while another read is left; else read again and judge again, and past READS
+                # reads, keep it. The last read is held to its age itself, which the guard right before
+                # the rm checks again.
                 waited = PACER.waited > read_after
-                start = min(REMOVAL_START_SECONDS, age / 10)
+                start = min(REMOVAL_START_SECONDS, age / 10) if attempt + 1 < READS else 0.0
                 if why or (not waited and time.monotonic() - fresh.taken < age - start):
                     cleared = not why
                     break

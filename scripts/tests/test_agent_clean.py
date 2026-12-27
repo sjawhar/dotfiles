@@ -7794,6 +7794,132 @@ os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
         self.assertIn(f"keep {x}: the removal guard expired", said)
         self.assertIn(f"the removal guard of {x} expired before its rm began", said)
 
+    def gated_workers(self, started: list[int]) -> Callable[..., Any]:
+        """A Popen whose removal workers wait, before anything else, for a file that never comes; the pid
+        of each goes on STARTED."""
+        real_popen = subprocess.Popen
+        gate = self.root / "never"
+
+        def popen(args: Any, *extra: Any, **kwargs: Any) -> Any:
+            if args[1:3] == ["-I", "-c"] and "remove_guarded_bazel" in args[3]:
+                wait = f"import time\nfrom pathlib import Path\nwhile not Path({str(gate)!r}).exists(): time.sleep(0.01)\n"
+                args = [*args[:3], wait + args[3], *args[4:]]
+                child = real_popen(args, *extra, **kwargs)
+                started.append(child.pid)
+                return child
+            return real_popen(args, *extra, **kwargs)
+
+        return popen
+
+    def test_a_removal_worker_stopped_before_its_rm_puts_its_folder_back(self) -> None:
+        # Sol's review of 4092fc4b: the parent marks a directory's rm as begun (removing_name) before its
+        # removal worker starts, and a worker stopped at the budget, or at its step's share, before its rm
+        # began left it marked, so the next run's recovery took the mark for an rm under way. It now goes
+        # back, its mark off, as a serial rm stopped before it begins does: the budget's stop fails nothing,
+        # a guard that ran out before the budget fails the step, said.
+        for case, settings, wanted in (("budget-first", {}, 0), ("guard-first", {"RECHECK_SECONDS": 2, "RECHECK_SET": True}, 1)):
+            with self.subTest(case=case):
+                root, (x,) = self.session_folders(f"x-{case}")
+                started: list[int] = []
+                self.guard = self.m.Scan()  # a read of now, so its age is the run's to spend
+                self.guard.finish()
+                try:
+                    code, said = self.run_main(["session-tmp", "--apply"],
+                                               mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}),
+                                               mock.patch.object(self.m.subprocess, "Popen", side_effect=self.gated_workers(started)),
+                                               REMOVAL_WORKERS=2, BUDGET_SECONDS=4, LOCK=str(self.root / f"lock-{case}" / "run.lock"),
+                                               **settings)
+                finally:
+                    for pid in started:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(pid, signal.SIGKILL)
+                self.assertEqual(len(started), 1, said)
+                self.assertEqual(code, wanted, said)
+                self.assertTrue((x / "sub" / "f").exists(), said)
+                self.assertEqual(self.staged(), [], said)
+                if case == "guard-first":
+                    self.assertIn(f"the removal guard of {x} expired before its rm began", said)
+                shutil.rmtree(root)
+
+    def test_a_removal_worker_that_cannot_be_reaped_ends_the_run(self) -> None:
+        # Sol's review of 4092fc4b: a removal worker that outlived its SIGKILL at a step's share (its rm in
+        # uninterruptible I/O, modelled by a kill that does nothing) was said and forgotten, and the run
+        # went on to the next step while it ran. Now no later step runs, as after a worker that failed.
+        root, _ = self.session_folders("x")
+        scratch = self.root / "scratch"
+        (scratch / "job.aB1c2D" / "sub").mkdir(parents=True)
+        log = self.root / "log.jsonl"
+        started: list[int] = []
+        try:
+            code, said = self.run_main(["session-tmp", "scratch-mktemp", "--apply"],
+                                       mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root),
+                                                                    "AGENT_CLEAN_SCRATCH_ROOTS": str(scratch),
+                                                                    "AGENT_CLEAN_LOG": str(log)}),
+                                       mock.patch.object(self.m.subprocess, "Popen", side_effect=self.gated_workers(started)),
+                                       mock.patch.object(self.m.BazelRemovals, "kill", staticmethod(lambda child: None)),
+                                       REMOVAL_WORKERS=2, BUDGET_SECONDS=4)
+        finally:
+            for pid in started:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(pid, signal.SIGKILL)
+        self.assertEqual(code, 1, said)
+        self.assertIn("cannot reap removal worker pid", said)
+        self.assertEqual([s["step"] for s in json.loads(log.read_text(encoding="utf-8"))["steps"]], ["session-tmp"], said)
+        self.assertTrue((scratch / "job.aB1c2D" / "sub").is_dir(), said)
+
+    def test_an_rm_that_fails_in_a_removal_worker_fails_its_step_and_the_run_goes_on(self) -> None:
+        # Sol's review of 4092fc4b: an rm that failed in a removal worker (EPERM, say) exited 1, which the
+        # parent took for a worker it lost, and the run ended there; one at a time the same rm failed its
+        # step and the run went on. Now the worker says the rm's failure, and only its step fails.
+        root, (x,) = self.session_folders("x")
+        scratch = self.root / "scratch"
+        (scratch / "job.aB1c2D" / "sub").mkdir(parents=True)
+        log = self.root / "log.jsonl"
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        rm = bin_dir / "rm"
+        _ = rm.write_text("#!/bin/sh\necho 'rm: cannot remove: Operation not permitted' >&2\nexit 1\n", encoding="utf-8")
+        rm.chmod(0o755)
+        code, said = self.run_main(["session-tmp", "scratch-mktemp", "--apply"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root),
+                                                                "AGENT_CLEAN_SCRATCH_ROOTS": str(scratch),
+                                                                "AGENT_CLEAN_LOG": str(log),
+                                                                "AGENT_CLEAN_PATH": f"{bin_dir}:{self.m.SYSTEM_PATH}"}),
+                                   REMOVAL_WORKERS=2)
+        self.assertEqual(code, 1, said)
+        self.assertNotIn("removal worker pid", said)
+        line = json.loads(log.read_text(encoding="utf-8"))
+        self.assertEqual([s["step"] for s in line["steps"]], ["session-tmp", "scratch-mktemp"], said)
+        self.assertFalse(line["steps"][0]["ok"], said)
+        self.assertTrue(line["steps"][0]["error"].startswith(f"cannot remove {x}: "), line["steps"][0])
+        self.assertIn("Operation not permitted", line["steps"][0]["error"])
+
+    def test_a_read_that_leaves_less_than_the_margin_still_clears_on_its_last_try(self) -> None:
+        # Sol's review of 4092fc4b: reads of 55 s with a guard age of 60 s each left 5 s, under the margin
+        # (6 s, a tenth of the age), so all READS reads missed it, and the step failed where it had removed
+        # the directory with 5 s to spare. The margin now asks for another read only while one is left;
+        # the last is held to the guard age itself, which the guard right before the rm checks again.
+        candidate = self.root / "c"
+        (candidate / "x").mkdir(parents=True)
+        clock = SkewedClock()
+        reads: list[float] = []
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            scan = self.m.Scan()  # taken now, on the module's clock
+            if quiet:
+                clock.skew += 55
+                reads.append(scan.taken)
+            scan.finish()
+            return scan
+
+        with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "time", clock), \
+                mock.patch.object(self.m, "RECHECK_SECONDS", 60), contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.folders(candidate)
+        said = out.getvalue()
+        self.assertEqual(len(reads), self.m.READS, said)
+        self.assertEqual((step.removed, step.ok), (1, True), said)
+        self.assertFalse(candidate.exists(), said)
+
     def test_a_held_file_moved_in_after_the_walk_keeps_the_candidate(self) -> None:
         # Sol's check of 89025bc8: a file a process held was moved into the candidate after the walk,
         # and the candidate went. Now it is staged (moved out of its parent) and decided by a read
@@ -10639,20 +10765,25 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         # longer came back from the chmod, refused for its guard, and failed the step. A worker now says
         # when it is past its last check, right before its rm (BAZEL_WORKER_BEGAN); one stopped at the
         # budget before that, whose guard ran out before the budget, fails the step. Controls: a guard
-        # that runs out after the budget, and a worker past its last check (its rm under way).
+        # that runs out after the budget, and a worker past its last check (its rm under way). One stopped
+        # before its rm removed nothing, so its directory goes back (BazelRemovals.put_back); one whose rm
+        # began stays staged for the next run to finish.
         for case, guard_after_budget, began in (("guard-first", -1.0, False), ("budget-first", 60.0, False),
                                                 ("rm-begun", -1.0, True)):
             with self.subTest(case=case):
                 step = self.m.Step("bazel-orphans", True)
                 workers = self.m.BazelRemovals(2, -1)
                 base = self.root / f"worker-{case}"
+                q = self.quarantined(base)
+                q.mkdir()
+                (q / "kept").touch()
                 with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"], start_new_session=True) as child:
                     fd = os.pidfd_open(child.pid)
                     reader, writer = os.pipe()
                     _ = os.write(writer, b"\n" + (b"began\n" if began else b""))  # its priorities, then BAZEL_WORKER_BEGAN
                     os.close(writer)
                     ends = time.monotonic() + 0.1
-                    workers.active[fd] = (child, mock.Mock(path=str(base), q=str(self.quarantined(base)),
+                    workers.active[fd] = (child, mock.Mock(path=str(base), q=str(q), source=str(base),
                                                            staging=str(self.staging)), reader)
                     workers.expires = {fd: ends + guard_after_budget}
                     with mock.patch.object(self.m.BUDGET, "ends", ends), mock.patch.object(self.m.BUDGET, "reached", False), \
@@ -10664,6 +10795,8 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                 self.assertEqual(step.ok, case != "guard-first", said)
                 if case == "guard-first":
                     self.assertIn(f"the removal guard of {base} expired before its rm began", said)
+                self.assertEqual((base / "kept").exists(), not began, said)
+                self.assertEqual(q.exists(), began, said)
 
     def test_bazel_worker_spawn_failure_restores_the_base_immediately(self) -> None:
         base = self.root / "bazel" / "out"
@@ -11511,18 +11644,59 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertIn("pid file is not a regular file", out.getvalue())
 
     def test_bazel_parent_kills_stalled_workers_at_the_run_deadline(self) -> None:
+        # A worker stopped at the budget before its rm began (it never said BAZEL_WORKER_BEGAN) removed
+        # nothing: its folder goes back, its mark off, and the budget's stop fails nothing.
         step = self.m.Step("bazel", True)
         workers = self.m.BazelRemovals(2, -1)
+        base = self.root / "stalled-output-base"
+        q = str(self.quarantined(base))
+        staged = Path(self.m.removing_name(q))
+        staged.mkdir()
+        (staged / "partial").touch()
         with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1.5)"], start_new_session=True) as child:
             fd = os.pidfd_open(child.pid)
             report = os.open(os.devnull, os.O_RDONLY)
-            base = self.root / "stalled-output-base"
-            workers.active[fd] = (child, mock.Mock(path=str(base), q=str(self.quarantined(base))), report)
+            workers.active[fd] = (child, mock.Mock(path=str(base), q=q, source=str(base)), report)
             with mock.patch.object(self.m.BUDGET, "ends", time.monotonic() + 0.1), contextlib.redirect_stdout(io.StringIO()):
                 workers.reap(step)
             self.assertEqual(child.returncode, -signal.SIGKILL)
         self.assertFalse(workers.active)
         self.assertTrue(step.ok)
+        self.assertTrue((base / "partial").exists())
+        self.assertFalse(staged.exists())
+
+    def test_a_worker_that_stops_at_the_budget_before_its_rm_puts_its_folder_back(self) -> None:
+        # Sol's review of 4092fc4b: a worker that exited BAZEL_WORKER_BUDGET without BAZEL_WORKER_BEGAN
+        # (its rm never started: a spawn error returned past the budget, say) left its folder marked, and
+        # the next run's recovery would finish an rm that never began, past its guard. It goes back now;
+        # the budget's stop fails nothing, and a guard that ran out before the budget fails the step. A
+        # bazel-orphans worker marks its own directory (mark_orphan_removal), so it may or may not have.
+        for case, name, guard_first, marked in (("budget-first", "session-tmp", False, True),
+                                                ("guard-first", "session-tmp", True, True),
+                                                ("orphan-marked", "bazel-orphans", False, True),
+                                                ("orphan-unmarked", "bazel-orphans", False, False)):
+            with self.subTest(case=case):
+                step = self.m.Step(name, True)
+                workers = self.m.BazelRemovals(2, -1)
+                base = self.root / f"budget-stop-{case}"
+                q = str(self.quarantined(base, case))
+                staged = Path(self.m.removing_name(q) if marked else q)
+                staged.mkdir()
+                (staged / "kept").touch()
+                ends = time.monotonic() - 1
+                with subprocess.Popen([sys.executable, "-c", f"raise SystemExit({self.m.BAZEL_WORKER_BUDGET})"],
+                                      start_new_session=True) as child:
+                    fd = os.pidfd_open(child.pid)
+                    workers.active[fd] = (child, mock.Mock(path=str(base), q=q, source=str(base)), os.open(os.devnull, os.O_RDONLY))
+                    workers.expires[fd] = ends - 1 if guard_first else ends + 60
+                    with mock.patch.object(self.m.BUDGET, "ends", ends), contextlib.redirect_stdout(io.StringIO()) as out:
+                        workers.finish(step, fd)
+                self.assertFalse(workers.active)
+                self.assertTrue((base / "kept").exists(), out.getvalue())
+                self.assertFalse(staged.exists(), out.getvalue())
+                self.assertEqual(step.ok, not guard_first, out.getvalue())
+                if guard_first:
+                    self.assertIn(f"the removal guard of {base} expired before its rm began", step.error)
 
     def test_bazel_parent_leaves_an_unreapable_worker_quarantined_and_logs_it(self) -> None:
         step = self.m.Step("bazel", True)
@@ -13563,6 +13737,43 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                 self.assertFalse(folder.exists(), out.getvalue())
                 self.assertTrue(step.ok, out.getvalue())
                 self.assertNotIn(record, self.records(main), f"the record of {tree} outlived its folder:\n{out.getvalue()}")
+
+    def test_a_removed_folders_worktree_record_goes_after_its_step_s_share_is_spent(self) -> None:
+        # Sol's review of 4092fc4b: a folder removed as its step's share of the run's budget ran out kept
+        # its worktree's locked record, which nothing finds again once the folder is gone, though the run
+        # had time left. A record of a folder already removed now goes while the run's own budget lasts.
+        main = self.pushed_clone(self.root / "src" / "repo")
+        scratch = self.root / "scratch"
+        folder, tree = scratch / "rev.aB3dE9", scratch / "rev.aB3dE9" / "mw"
+        self.locked_worktree(main, tree)
+        self.assertIn("mw", self.records(main), "the premise: git records the worktree")
+        clock = SkewedClock()
+        real_run = self.m.run
+        skewed = False
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            nonlocal skewed
+            r = real_run(args, **kwargs)
+            if args[:1] == ["rm"] and not skewed:
+                skewed = True
+                clock.skew += 51  # the step's share (50 s of the run's 100 s) runs out as the folder's rm ends
+            return r
+
+        out = io.StringIO()
+        self.fresh_guard()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SCRATCH_ROOTS": str(scratch)}), mock.patch.object(self.m, "time", clock), \
+                mock.patch.object(self.m, "run", side_effect=run), mock.patch.object(self.m, "BUDGET_SECONDS", 100), \
+                contextlib.redirect_stdout(out):
+            self.m.BUDGET.begin()
+            self.m.BUDGET.share("scratch-mktemp", 2)
+            step = self.m.Step("scratch-mktemp", True)
+            self.m.step_scratch_mktemp(step)
+            share_left, run_left = self.m.BUDGET.left(), self.m.BUDGET.run_ends - clock.monotonic()
+        self.assertTrue(skewed, out.getvalue())
+        self.assertFalse(folder.exists(), out.getvalue())
+        self.assertLessEqual(share_left, 0, "the premise: the step's share is spent")
+        self.assertGreater(run_left, 0, "the premise: the run has time left")
+        self.assertNotIn("mw", self.records(main), f"the record of {tree} outlived its folder:\n{out.getvalue()}")
 
     def test_a_folder_kept_from_staging_keeps_its_worktree_record(self) -> None:
         # a goes; b, which the read after its move holds, goes back, and its record stays with it.

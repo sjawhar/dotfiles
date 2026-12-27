@@ -447,7 +447,8 @@ class idle; if either priority cannot be set, the run logs it once and continues
 Bazel server again before changing permissions or removing a directory. The cleaner puts back a
 directory the worker refuses before removal. The workers share the run's lock and deadline. If the
 deadline expires, the cleaner sends `SIGKILL` to each worker group and waits at most one second for
-the workers to exit. It leaves partial removals quarantined. A command still in the kernel keeps the
+the workers to exit. It puts back each directory whose worker had not begun its `rm`, with its mark
+taken off, and leaves partial removals quarantined. A command still in the kernel keeps the
 lock until it exits.
 If the cleaner cannot track a worker, it stops without running later cleanup steps.
 When using these options, the cleaner reports how many directories it staged or resumed and removed
@@ -489,7 +490,10 @@ keep them from running at all. Each step runs in its share of the budget: what i
 the steps still to run, the last step all that is left. A step with more work than that stops at
 its share as at the budget, fails nothing, says so ("session-tmp: its share of the run's time budget
 is spent (...)"), and the run goes on with its next step, which also gets what an earlier step left
-of its own. On 2026-12-27 at 18:04Z `session-tmp` spent the whole 4 hours, and `scratch-mktemp`,
+of its own. The git records of the worktrees in folders a step already removed go while the run's
+own budget lasts, past the step's share, since nothing finds such a record again once its folder is
+gone (`test_a_removed_folders_worktree_record_goes_after_its_step_s_share_is_spent`). On 2026-12-27
+at 18:04Z `session-tmp` spent the whole 4 hours, and `scratch-mktemp`,
 `stale-tmp` and `bazel-orphans` did not run; at 06:02Z and 12:09Z `stale-tmp` ran to the end of the
 budget, and no run since 2026-12-25 has reached `bazel-orphans`
 (`test_a_step_with_more_work_than_its_share_leaves_the_rest_of_the_run_to_the_later_steps`).
@@ -575,7 +579,17 @@ read's guard age left after it, fewer than a batch
 The judge clears a directory only while its read has at least 10 s of its guard age left (a tenth of
 it when that is less), for its mark and a worker's start, and reads `/proc` again past that, so a
 batch whose removals outlast one read's age fails nothing
-(`test_a_batch_of_200_begins_each_rm_within_the_guard_age_of_the_read_that_cleared_it`).
+(`test_a_batch_of_200_begins_each_rm_within_the_guard_age_of_the_read_that_cleared_it`); the last of
+its three reads is held to the guard age itself, which the guard right before `rm` checks again
+(`test_a_read_that_leaves_less_than_the_margin_still_clears_on_its_last_try`). A removal worker
+stopped before its `rm` began, by the budget, a step's share of it, or the run's stop, removed
+nothing: its directory goes back with its mark taken off, so the next run does not finish an `rm`
+that never began (`test_a_removal_worker_stopped_before_its_rm_puts_its_folder_back`,
+`test_a_worker_that_stops_at_the_budget_before_its_rm_puts_its_folder_back`). An `rm` that fails in
+a worker fails its step, and the run goes on to the next step, as with one removal at a time
+(`test_an_rm_that_fails_in_a_removal_worker_fails_its_step_and_the_run_goes_on`); a worker that
+exits any other way, or cannot be reaped, ends the run before its next step
+(`test_a_removal_worker_that_cannot_be_reaped_ends_the_run`).
 `stale-tmp` unlinks files in place; its 5,000-file batches count removals for logging,
 not for `/proc` reads. Each staged directory is walked once in a run, after the judging read, for
 an object a process holds by its inode. Later reads are checked against the inodes that walk kept,
