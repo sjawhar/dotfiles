@@ -365,7 +365,7 @@ class CommittedScopes(unittest.TestCase):
 
     def test_mcp_contexts_enable_and_deny_the_expected_servers(self) -> None:
         for context, servers, disabled in (
-            ("theorem", {"apify", "slack"}, {"chathub", "retell"}),
+            ("theorem", {"apify", "slack"}, {"chathub", "retell", "slack:slack"}),
             ("personal", {"apify", "chathub", "retell"}, {"slack", "slack:slack"}),
         ):
             with self.subTest(context=context):

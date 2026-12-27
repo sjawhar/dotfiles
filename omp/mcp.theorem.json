@@ -20,5 +20,5 @@
       ]
     }
   },
-  "disabledServers": ["chathub", "retell"]
+  "disabledServers": ["chathub", "retell", "slack:slack"]
 }
