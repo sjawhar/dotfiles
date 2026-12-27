@@ -655,16 +655,77 @@ OWN_CHECKOUT = Path(__file__).resolve().parents[1]
 BROKER_URL_SH = OWN_CHECKOUT / "agent-secrets" / "broker-url.sh"
 
 
+# Set, to this process's pid, in the environment of the agent-secrets client and of secrets, the two
+# tools this shim runs to mint (mise_tool_environment), so a gh-app-token under one of them knows.
+CLIENT_PARENT_VARIABLE = "GH_APP_TOKEN_CLIENT_PID"
+
+
+def runs_under(pid: int) -> bool:
+    """Whether pid is this process or one of its ancestors, read from /proc; True where /proc
+    cannot be read, so the refusal that asks this (refuse_under_own_client) still holds there."""
+    current = os.getpid()
+    for _ in range(4096):
+        if current == pid:
+            return True
+        if current <= 1:
+            return False
+        try:
+            stat = Path(f"/proc/{current}/stat").read_text()
+            current = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            return True
+    return True
+
+
+def refuse_under_own_client() -> None:
+    """Refuse to run the agent-secrets client or secrets under the client or secrets of another
+    gh-app-token, and say why.
+
+    Each of the two can be mise's shim, run in this checkout (OWN_CHECKOUT). Before mise there asks
+    GitHub for a pin that no lockfile or cache resolves, it runs its [settings.github]
+    credential_command, `gh-app-token agent --owner sjawhar` (mise.toml): this shim again, which
+    ran the same mise in the same directory, which ran it again, with nothing to end it. On
+    2026-12-27 a gh-app-token started with no MISE_* variables in a session pod of Sami's image did
+    this from about 13:39Z until it was killed at 13:44:55Z (dispatch://INFRA-9191). A gh-app-token
+    there can only start that mise again, so it refuses and exits 1; mise then makes its GitHub call
+    with no token, and the gh-app-token above goes on. mise does not show a credential_command's
+    stderr, so the refusal is in decisions.log too (main). It comes after the token cache
+    (get_token), so a token this machine holds is still answered, and only while the gh-app-token
+    that set CLIENT_PARENT_VARIABLE runs above this one (runs_under): a process that outlived it
+    with the variable inherited still mints."""
+    value = os.environ.get(CLIENT_PARENT_VARIABLE, "")
+    if not value:
+        return
+    try:
+        above = runs_under(int(value))
+    except ValueError:
+        above = True
+    if above:
+        raise AppTokenError(
+            f"refused: this gh-app-token runs under the agent-secrets client or secrets of gh-app-token "
+            f"{value} ({CLIENT_PARENT_VARIABLE}), most likely as mise's [settings.github] credential_command; "
+            "running either here would start that mise again, without end (INFRA-9191)"
+        )
+
+
+def mise_tool_environment() -> dict[str, str]:
+    """The environment to run the agent-secrets client or secrets in, each of which can be mise's
+    shim: the caller's, with mise's data dir and configuration (mise_environment), and
+    CLIENT_PARENT_VARIABLE set to this process. Raises AppTokenError where refuse_under_own_client
+    refuses."""
+    refuse_under_own_client()
+    return {**os.environ, **mise_environment(), CLIENT_PARENT_VARIABLE: str(os.getpid())}
+
+
 def client_command() -> tuple[list[str], dict[str, str]]:
-    """The agent-secrets client, run by sh after BROKER_URL_SH, and the environment to run it in:
-    the caller's, with mise's shims dir after its PATH, so the client and secrets resolve where
-    the caller's PATH lacks them (mise_shims), and mise's data dir and configuration for those
-    shims (mise_environment). DOTFILES_DIR is this checkout where the caller names none, so
-    BROKER_URL_SH loads the broker.env beside it: without it the file reads $HOME/.dotfiles, which a
-    pod of Sami's image does not have (its dotfiles are at /opt/sami/dotfiles), and omp's eval kernel
-    passed neither DOTFILES_DIR nor AGENT_SECRETS_URL on before omp/config.yml admitted them, so a git
-    push from an eval cell there got no token."""
-    environment = {**os.environ, **mise_environment()}
+    """The agent-secrets client, run by sh after BROKER_URL_SH, and the environment to run it in
+    (mise_tool_environment), with mise's shims dir after the caller's PATH, so the client and
+    secrets resolve where the caller's PATH lacks them (mise_shims). DOTFILES_DIR is this checkout
+    where the caller names none, so BROKER_URL_SH loads the broker.env beside it: without it the
+    file reads $HOME/.dotfiles, which a pod of Sami's image does not have (its dotfiles are at
+    /opt/sami/dotfiles), and omp's eval kernel passed neither DOTFILES_DIR nor AGENT_SECRETS_URL on
+    before omp/config.yml admitted them, so a git push from an eval cell there got no token."""
+    environment = mise_tool_environment()
     environment["PATH"] = os.pathsep.join(part for part in (environment.get("PATH", ""), str(mise_shims())) if part)
     if not environment.get("DOTFILES_DIR"):
         environment["DOTFILES_DIR"] = str(OWN_CHECKOUT)
@@ -674,13 +735,14 @@ def client_command() -> tuple[list[str], dict[str, str]]:
 def resolve_secret(name: str) -> str:
     """Read a secret from secretsd: the upstream personal-access-token fallback, and on a machine
     that set key-secret, the App's key."""
+    environment = mise_tool_environment()
     try:
         result = subprocess.run(
             [secrets_executable(), "get", name, "--value"],
             capture_output=True,
             text=True,
             check=True,
-            env={**os.environ, **mise_environment()},
+            env=environment,
             cwd=OWN_CHECKOUT,
         )
     except (subprocess.CalledProcessError, FileNotFoundError) as error:
@@ -839,8 +901,8 @@ def run_client(secret_name: str, owner: str, narrowing: list[str] | None = None,
     """Ask the broker for secret_name through its client, which prints it with `printenv`, and
     return the client's stdout, never logging it. A failure raises AppTokenError naming the
     client's cause, with failure_note after it."""
-    wait_for_box_enrollment()
     client, environment = client_command()
+    wait_for_box_enrollment()
     command = [
         *client,
         secret_name,

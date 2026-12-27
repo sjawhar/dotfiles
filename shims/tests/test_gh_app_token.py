@@ -54,6 +54,7 @@ NARROWED_RESPONSE = release(sjawhar=(111, "broker-token-sjawhar-narrowed"))
 # request. The App key must never be requested from this command.
 SECRETS_STUB = """#!/bin/sh
 printf '%s\\n' "$*" >> "$SECRETS_STUB_LOG"
+printf '%s\\n' "${GH_APP_TOKEN_CLIENT_PID:-}" > "$SECRETS_STUB_LOG.parent"
 case "$2" in
   SAMI_GH_PUBLIC_REPO_PAT) printf '%s\\n' ghp_stub_upstream_token ;;
   *) printf '%s\\n' "secrets: secret '$2' not found" >&2; exit 1 ;;
@@ -63,14 +64,15 @@ esac
 # This is a controlled boundary double for the agent-secrets client. It receives the
 # real argv issued by the shim, returns a complete broker release, and records
 # every argument separately so argument boundaries and command-line token leaks
-# cannot pass unnoticed. It also records the path it was run as and the broker URL
-# it was given.
+# cannot pass unnoticed. It also records the path it was run as, the broker URL
+# it was given and the gh-app-token it was run under (refuse_under_own_client).
 CLIENT_STUB = """#!/bin/sh
 for arg do
   printf '%s\\n' "$arg" >> "$CLIENT_STUB_LOG"
 done
 printf '%s\\n' "$0" > "$CLIENT_STUB_LOG.path"
 printf '%s\\n' "${AGENT_SECRETS_URL:-}" > "$CLIENT_STUB_LOG.url"
+printf '%s\\n' "${GH_APP_TOKEN_CLIENT_PID:-}" > "$CLIENT_STUB_LOG.parent"
 if [ -n "${CLIENT_STUB_EXIT:-}" ]; then
   [ -z "${CLIENT_STUB_STDERR:-}" ] || printf '%s\\n' "$CLIENT_STUB_STDERR" >&2
   exit "$CLIENT_STUB_EXIT"
@@ -79,6 +81,16 @@ if [ "$1" = SAMI_GH_PUBLIC_REPO_PAT ]; then
   printf '%s\\n' ghp_broker_upstream_token
   exit 0
 fi
+printf '%s' "$CLIENT_STUB_RESPONSE"
+"""
+# The client as mise in the dotfiles checkout ran it on 2026-12-27: before it answers, mise runs its
+# [settings.github] credential_command, this shim, as a process of its own. It counts its entries
+# and stops past three, so a nested mint that is not refused fails a case and forks no further.
+LOOP_CLIENT_STUB = """#!/bin/sh
+printf x >> "$LOOP_LOG.entries"
+[ "$(wc -c < "$LOOP_LOG.entries")" -le 3 ] || exit 99
+"$LOOP_PYTHON" "$LOOP_SHIM" agent --owner sjawhar > "$LOOP_LOG.stdout" 2> "$LOOP_LOG.stderr"
+printf '%s\\n' "$?" > "$LOOP_LOG.status"
 printf '%s' "$CLIENT_STUB_RESPONSE"
 """
 # The repository root: broker-url.sh loads its broker.env through DOTFILES_DIR.
@@ -285,6 +297,96 @@ class GhAppTokenTests(unittest.TestCase):
         client, _ = gh_app_token.client_command()
         self.assertEqual(client[:3], ["sh", "-c", '. "$0" && exec agent-secrets "$@"'])
         self.assertEqual(Path(client[3]), DOTFILES / "agent-secrets" / "broker-url.sh")
+
+    def refusal_under_client(self, pid):
+        return (
+            f"refused: this gh-app-token runs under the agent-secrets client or secrets of gh-app-token {pid} "
+            "(GH_APP_TOKEN_CLIENT_PID), most likely as mise's [settings.github] credential_command; running "
+            "either here would start that mise again, without end (INFRA-9191)"
+        )
+
+    def test_the_client_and_secrets_run_with_this_gh_app_token_named(self):
+        self.assertEqual(gh_app_token.client_command()[1]["GH_APP_TOKEN_CLIENT_PID"], str(os.getpid()))
+        self.assertEqual(gh_app_token.resolve_secret("SAMI_GH_PUBLIC_REPO_PAT"), "ghp_stub_upstream_token")
+        self.assertEqual(Path(f"{self.secrets_log}.parent").read_text().strip(), str(os.getpid()))
+
+    def test_a_gh_app_token_under_another_s_client_runs_neither_the_client_nor_secrets(self):
+        # Given: the variable names this process, as it would name a gh-app-token above it.
+        with patch.dict(os.environ, {"GH_APP_TOKEN_CLIENT_PID": str(os.getpid())}):
+            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+            with self.assertRaises(gh_app_token.AppTokenError) as secrets:
+                gh_app_token.resolve_secret("SAMI_GH_PUBLIC_REPO_PAT")
+        refusal = self.refusal_under_client(os.getpid())
+        self.assertEqual((rc, stdout), (1, ""))
+        self.assertIn(f"gh-app-token: {refusal}", stderr)
+        self.assertEqual(str(secrets.exception), refusal)
+        self.assertEqual((self.client_calls(), self.secrets_calls()), ([], []))
+        self.assert_refusal_decision("agent", "sjawhar", refusal)
+
+    def test_a_gh_app_token_under_another_s_client_still_answers_from_its_cache(self):
+        self.cache_entry("sjawhar", "cached-token", 30)
+        with patch.dict(os.environ, {"GH_APP_TOKEN_CLIENT_PID": str(os.getpid())}):
+            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+        self.assertEqual((rc, stdout, stderr), (0, "cached-token\n", ""))
+        self.assertEqual(self.client_calls(), [])
+
+    def test_a_variable_inherited_from_a_gh_app_token_not_above_this_one_does_not_refuse(self):
+        # A process the client left running outlives its gh-app-token with the variable inherited:
+        # a gh-app-token it starts is no nested mint.
+        other = subprocess.Popen(["sleep", "30"])
+        try:
+            self.assertEqual(
+                (gh_app_token.runs_under(os.getpid()), gh_app_token.runs_under(os.getppid()), gh_app_token.runs_under(other.pid)),
+                (True, True, False),
+            )
+            with patch.dict(os.environ, {"GH_APP_TOKEN_CLIENT_PID": str(other.pid)}):
+                rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+        finally:
+            other.kill()
+            other.wait()
+        self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
+        self.assertEqual(Path(f"{self.client_log}.parent").read_text().strip(), str(os.getpid()))
+
+    def test_mise_s_credential_command_under_the_client_refuses_and_the_mint_goes_on(self):
+        # 2026-12-27 (INFRA-9191): in a session pod, mise run in this checkout for the client asked
+        # GitHub for a pin and first ran its credential_command, this shim, which ran the same mise
+        # again, without end. This client does what that mise did: before it answers, it runs this
+        # shim as a process of its own. Past three entries it stops, so a refusal that fails fails
+        # this case rather than forking without end.
+        loop_bin = Path(self.temp_dir.name) / "loop-bin"
+        loop_bin.mkdir()
+        (loop_bin / "agent-secrets").write_text(LOOP_CLIENT_STUB)
+        (loop_bin / "agent-secrets").chmod(0o700)
+        loop = Path(self.temp_dir.name) / "loop"
+        home = Path(self.temp_dir.name) / "home"
+        home.mkdir()
+        gitconfig = Path(self.temp_dir.name) / "gitconfig"
+        gitconfig.write_text('[gh-app "agent"]\n\tapp-id = 3202636\n\tbroker-secret = GITHUB_APP_SJAWHAR\n')
+        environment = {
+            "PATH": f"{loop_bin}{os.pathsep}{os.environ['PATH']}",
+            "LOOP_LOG": str(loop),
+            "LOOP_PYTHON": sys.executable,
+            "LOOP_SHIM": str(MODULE_PATH),
+            "HOME": str(home),
+            "USER": "",
+            "GIT_CONFIG_GLOBAL": str(gitconfig),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        with patch.dict(os.environ, environment):
+            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+
+        self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
+        self.assertEqual(Path(f"{loop}.entries").read_text(), "x")
+        self.assertEqual(Path(f"{loop}.status").read_text().strip(), "1")
+        refusal = self.refusal_under_client(os.getpid())
+        self.assertIn(f"gh-app-token: {refusal}", Path(f"{loop}.stderr").read_text())
+        # The nested shim's decisions.log line, written by a detached child after it exits.
+        log = home / ".cache" / "gh-app-token" / "decisions.log"
+        deadline = time.monotonic() + 10
+        while not (log.exists() and log.read_text().endswith("\n")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        decision = json.loads(log.read_text().splitlines()[0])
+        self.assertEqual((decision["decision"], decision["detail"]), ("refused", refusal))
 
     def test_the_client_gets_broker_env_s_url_when_the_caller_has_none(self):
         # A unit may lack AGENT_SECRETS_URL, an eval kernel has it only if its omp had it, and the client refuses without one.
