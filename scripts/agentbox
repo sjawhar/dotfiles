@@ -9644,10 +9644,14 @@ move_to_there_attach() {
             MOVE_TO_UNDO+=("$(printf '%q ' move_to_there_branch_back "$c" "$b" "$head" "${tips[n]}")")
             git --git-dir="$c" update-ref "refs/heads/$b" "$head" "${tips[n]}" || return 1
         fi
-        MOVE_TO_UNDO+=("$(printf '%q ' move_to_there_head_back "$w" "$head" "${refs[n]}" "${ats[n]}" "$b")")
-        if [[ -z "${refs[n]}" ]]; then git -C "$w" update-ref --no-deref HEAD "$head" "${ats[n]}" || return 1
-        elif [[ -z "$b" ]]; then git -C "$w" update-ref --no-deref HEAD "$head" || return 1; fi
-        [[ -z "$b" ]] || git -C "$w" symbolic-ref HEAD "refs/heads/$b" || return 1
+        # A tree that is on the branch already keeps its HEAD as it is, here and in the undo: a write
+        # of the same name would undo a rename of the branch that somebody makes meanwhile.
+        if [[ -z "$b" || "${refs[n]}" != "refs/heads/$b" ]]; then
+            MOVE_TO_UNDO+=("$(printf '%q ' move_to_there_head_back "$w" "$head" "${refs[n]}" "${ats[n]}" "$b")")
+            if [[ -z "${refs[n]}" ]]; then git -C "$w" update-ref --no-deref HEAD "$head" "${ats[n]}" || return 1
+            elif [[ -z "$b" ]]; then git -C "$w" update-ref --no-deref HEAD "$head" || return 1; fi
+            [[ -z "$b" ]] || git -C "$w" symbolic-ref HEAD "refs/heads/$b" || return 1
+        fi
         if [[ -e "$own/index" ]]; then
             cp -p "$own/index" "$own/new" || return 1
             MOVE_TO_UNDO+=("$(printf '%q ' cp -p "$own/index" "$dir/index")")

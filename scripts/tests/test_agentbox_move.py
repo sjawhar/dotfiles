@@ -3246,6 +3246,29 @@ class AgentboxMove(unittest.TestCase):
                 self.assertEqual([str(p) for p in (there / ".git").rglob("*") if p.name == "index.lock" or
                                   p.name.startswith("agentbox-attach")], [])
 
+    def test_a_tree_on_its_branch_already_keeps_its_head_unwritten(self) -> None:
+        """Another session may rename that branch meanwhile: HEAD follows the rename, and a write of
+        the old name, by the attach or by its undo, would leave HEAD on a branch that is gone."""
+        for i, fails in enumerate((False, True)):
+            with self.subTest(fails=fails):
+                if i:
+                    self.tearDown()
+                    self.setUp()
+                repo, there, one = self.two_linked_trees()
+                self.git("worktree", "add", "-q", "-b", "one", str(one), cwd=there)
+                _ = self.target_commit(one, "one")
+                calls = self.root / "git-calls"
+                write_stub(self.stubs, "git", f'printf "%s\\n" "$*" >>"{calls}"\n'
+                                              f'case "$*" in *"/two reset -q") {"exit 1" if fails else ":"} ;; esac\n'
+                                              'exec /usr/bin/git "$@"')
+                moved = self.two_tree_run(repo, self.FINAL)
+                self.assertEqual(moved.returncode, int(fails), moved.stdout + moved.stderr)
+                writes = [c for c in calls.read_text(encoding="utf-8").splitlines()
+                          if " symbolic-ref HEAD " in c or " update-ref --no-deref HEAD " in c]
+                self.assertTrue(any("/two " in c for c in writes), "the log of git's calls misses the writes of HEAD")
+                self.assertEqual([c for c in writes if "/one " in c], [])
+                self.assertEqual(self.git_out(one, "symbolic-ref", "HEAD"), "refs/heads/one")
+
     def test_the_attach_leaves_no_lock_and_drops_no_index_it_could_not_put_back(self) -> None:
         for i, (what, code) in enumerate({"TERM as it unlocks": 0, "TERM as it undoes": 1, "no copy back": 1,
                                           "no unlock": 1}.items()):
