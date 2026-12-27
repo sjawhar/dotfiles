@@ -8770,9 +8770,11 @@ move_pane_script() {
 # reaches the relauncher at once: bash runs a trap only after its foreground child exits, and a TERM
 # to a relauncher in the middle of a long copy otherwise waits for the copy. MOVE_TO_CHILD is what
 # the handler stops, with everything it started (move_end_tree).
-MOVE_TO_CHILD=""
+# It is `starting` between the fork and the line that records the pid, as MOVE_TO_TICK_PID is.
+MOVE_TO_CHILD="" MOVE_TO_CHILD_BEFORE=""
 move_to_fg() {
     local rc=0 running
+    MOVE_TO_CHILD_BEFORE="${!:-}" MOVE_TO_CHILD=starting
     "$@" &
     MOVE_TO_CHILD=$!
     wait "$MOVE_TO_CHILD" || rc=$?
@@ -8787,6 +8789,13 @@ move_to_fg() {
     done
     MOVE_TO_CHILD=""
     return "$rc"
+}
+move_to_child_stop() {
+    if [[ "$MOVE_TO_CHILD" == starting ]]; then
+        MOVE_TO_CHILD=""
+        [[ "${!:-}" == "$MOVE_TO_CHILD_BEFORE" ]] || MOVE_TO_CHILD="$!"
+    fi
+    [[ -z "$MOVE_TO_CHILD" ]] || move_end_tree "$MOVE_TO_CHILD"
 }
 # move_end_tree PID: TERM to a process and to everything below it. A subshell that a TERM ends leaves
 # its pipeline running. Each process is stopped while its children are listed, so it starts no more.
@@ -9203,6 +9212,8 @@ move_to_copy() {
     # into it rather than renamed, which costs time; it no longer costs another session's data,
     # since a session directory's other transcripts are never mirrored (move_to_exclude_other_sessions)
     # and a shared tree is never mirrored with --delete (move_path_shared).
+    # The passes for shared trees and for modes have a directory of their own in it: a second backup
+    # of one path in one directory replaces the first, and the first is the target's own file.
     local backup_dir="$MOVE_TO_CUTOVER/replaced/$stamp"
     # --no-group: the copy runs as the user, who cannot give a directory root's group (the
     # implied parents /home and /mnt, mirrored into the backup directory, failed a drill with it).
@@ -9257,13 +9268,13 @@ move_to_copy() {
                 "${mirror_own[@]}" "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
         fi
         if (( ${#mirror_shared[@]} )); then
-            move_to_rsync mirror-shared "$stats" --info=progress2 -aH --no-group --omit-dir-times --relative --backup --backup-dir="$backup_dir" \
+            move_to_rsync mirror-shared "$stats" --info=progress2 -aH --no-group --omit-dir-times --relative --backup --backup-dir="$backup_dir/shared" \
                 --chmod=Du+w --stats --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} -e "${MOVE_TO_SSH[*]}" \
                 "${mirror_shared[@]}" "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
         fi
         fi
         if [[ -z "$since" ]]; then
-            move_to_rsync mirror-modes "$stats" -rlptgoH --no-group --omit-dir-times --relative --existing --size-only --backup --backup-dir="$backup_dir" \
+            move_to_rsync mirror-modes "$stats" -rlptgoH --no-group --omit-dir-times --relative --existing --size-only --backup --backup-dir="$backup_dir/modes" \
                 --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} -e "${MOVE_TO_SSH[*]}" \
                 "${MOVE_TO_MIRROR[@]}" "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
         fi
@@ -9533,11 +9544,109 @@ move_commit_on_origin() {
     [[ -n "$(git -C "$tree" branch -r --contains "$sha" --list 'origin/*' 2>/dev/null | head -1)" ]]
 }
 
+# These run on the target, sent with declare -f.
+# move_to_there_free COMMON BRANCH MOVED…: true unless a tree that is not one of the MOVED ones has
+# BRANCH checked out. Git does not ask when update-ref moves a branch, and the files of that tree
+# would then read as edits somebody made.
+move_to_there_free() {
+    local common="$1" branch="$2" list line at="" tree
+    shift 2
+    [[ -n "$branch" ]] || return 0
+    list="$(git --git-dir="$common" worktree list --porcelain)" || return 1
+    while IFS= read -r line; do
+        case "$line" in
+            "worktree "*) at="${line#worktree }" ;;
+            "branch refs/heads/$branch")
+                [[ -e "$at" ]] || continue
+                for tree in "$@"; do
+                    [[ "$(realpath -m "$tree")" != "$(realpath -m "$at")" ]] || continue 2
+                done
+                echo "$branch is checked out in another tree there: $at" >&2
+                return 1 ;;
+        esac
+    done <<<"$list"
+}
+MOVE_TO_UNDO=()
+move_to_there_undo() {
+    local i
+    for ((i = ${#MOVE_TO_UNDO[@]} - 1; i >= 0; i--)); do
+        eval "${MOVE_TO_UNDO[i]}" || echo "could not put back: ${MOVE_TO_UNDO[i]}" >&2
+    done
+    MOVE_TO_UNDO=()
+}
+# move_to_there_attach TREE COMMON HEAD BRANCH FRESH, for each tree: the tree gets its source's HEAD
+# and branch, and an index rebuilt from HEAD. Every tree is checked before one is changed, and when
+# a change fails, or a signal ends this, all are put back. What a tree that is not FRESH loses is
+# kept under refs/agentbox-replaced first: a commit that the new HEAD does not have, and what was
+# staged. Prints "<commit|staged> TAB <tree> TAB <ref>" for each.
+move_to_there_attach() {
+    local -a args=("$@") trees=() dirs=() tips=() refs=() ats=()
+    local i n w c head b dir old tree
+    MOVE_TO_UNDO=()
+    trap move_to_there_undo EXIT
+    for ((i = 0; i < ${#args[@]}; i += 5)); do trees+=("${args[i]}"); done
+    for ((i = n = 0; i < ${#args[@]}; i += 5, n++)); do
+        w="${args[i]}" c="${args[i + 1]}" head="${args[i + 2]}" b="${args[i + 3]}"
+        move_to_there_free "$c" "$b" "${trees[@]}" || return 1
+        dir="$(git -C "$w" rev-parse --absolute-git-dir)" || return 1
+        [[ ! -e "$dir/index.lock" ]] || { echo "another git command works in $w there: $dir/index.lock" >&2; return 1; }
+        dirs[n]="$dir" tips[n]="" refs[n]="" ats[n]=""
+        [[ -z "$b" ]] || tips[n]="$(git --git-dir="$c" rev-parse -q --verify "refs/heads/$b^{commit}")" || tips[n]=""
+        refs[n]="$(git -C "$w" symbolic-ref -q HEAD)" || refs[n]=""
+        ats[n]="$(git -C "$w" rev-parse -q --verify 'HEAD^{commit}')" || ats[n]=""
+        [[ -z "${args[i + 4]}" ]] || continue
+        old=""
+        [[ -n "${refs[n]}" ]] || old="${ats[n]}"
+        for old in ${tips[n]} $old; do
+            ! git --git-dir="$c" merge-base --is-ancestor "$old" "$head" || continue
+            git --git-dir="$c" update-ref "refs/agentbox-replaced/$old" "$old" || return 1
+            printf 'commit\t%s\trefs/agentbox-replaced/%s\n' "$w" "$old"
+        done
+        [[ -e "$dir/index" ]] || continue
+        tree="$(git -C "$w" write-tree)" || return 1
+        [[ "$tree" != "$(git -C "$w" rev-parse -q --verify 'HEAD^{tree}')" ]] || continue
+        old="$(git -C "$w" -c user.name=agentbox -c user.email=agentbox@localhost commit-tree "$tree" \
+            ${ats[n]:+-p "${ats[n]}"} -m "staged in $w before agentbox move")" || return 1
+        git --git-dir="$c" update-ref "refs/agentbox-replaced/$old" "$old" || return 1
+        printf 'staged\t%s\trefs/agentbox-replaced/%s\n' "$w" "$old"
+    done
+    for ((i = n = 0; i < ${#args[@]}; i += 5, n++)); do
+        w="${args[i]}" c="${args[i + 1]}" head="${args[i + 2]}" b="${args[i + 3]}" dir="${dirs[n]}"
+        if [[ -n "$b" ]]; then
+            # Only from the commit it had above: a commit made there since then stops the move.
+            git --git-dir="$c" update-ref "refs/heads/$b" "$head" "${tips[n]}" || return 1
+            if [[ -n "${tips[n]}" ]]; then
+                MOVE_TO_UNDO+=("git --git-dir=$(printf '%q' "$c") update-ref $(printf '%q' "refs/heads/$b") ${tips[n]}")
+            else
+                MOVE_TO_UNDO+=("git --git-dir=$(printf '%q' "$c") update-ref -d $(printf '%q' "refs/heads/$b")")
+            fi
+        fi
+        if [[ -n "${refs[n]}" ]]; then
+            MOVE_TO_UNDO+=("git -C $(printf '%q' "$w") symbolic-ref HEAD $(printf '%q' "${refs[n]}")")
+        elif [[ -n "${ats[n]}" ]]; then
+            MOVE_TO_UNDO+=("git -C $(printf '%q' "$w") update-ref --no-deref HEAD ${ats[n]}")
+        fi
+        if [[ -n "$b" ]]; then git -C "$w" symbolic-ref HEAD "refs/heads/$b" || return 1
+        else git -C "$w" update-ref --no-deref HEAD "$head" || return 1; fi
+        if [[ -e "$dir/index" ]]; then
+            cp -p "$dir/index" "$dir/agentbox-index" || return 1
+            MOVE_TO_UNDO+=("mv $(printf '%q' "$dir/agentbox-index") $(printf '%q' "$dir/index")")
+        else
+            MOVE_TO_UNDO+=("rm -f $(printf '%q' "$dir/index")")
+        fi
+        git -C "$w" reset -q || return 1
+    done
+    MOVE_TO_UNDO=()
+    for dir in "${dirs[@]}"; do rm -f "$dir/agentbox-index"; done
+}
+
 # Before the first copy (STAGE preflight) and after the hang-up, before the last one: push each
 # tree's HEAD and register a tree the target lacks, with its HEAD detached. No branch the target has
 # moves here, so a refused move leaves each one as it was: move_to_git_native_attach moves them, last.
 # In the preflight, the objects a tree's Jujutsu history needs go too, and jj on the target reads that
-# history, so a move that cannot carry it stops before it copies a file. Sets MOVE_TO_WHY on failure.
+# history, so a move that cannot carry it stops before it copies a file. Sets MOVE_TO_WHY on failure,
+# and MOVE_TO_PUSHED[tree] to the "<HEAD> TAB <branch>" that the target now has the objects of.
+declare -gA MOVE_TO_PUSHED=()
 move_to_git_native_push() {
     local target="$1" stage="${2:-final}" n w common tag head branch script
     for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
@@ -9558,22 +9667,24 @@ move_to_git_native_push() {
             MOVE_TO_WHY="git push of $w to $target:$common failed"
             return 1
         fi
-        script="set -e
+        script="$(declare -f move_to_there_free)
+set -e
 w=$(printf '%q' "$w") c=$(printf '%q' "$common") tag=$(printf '%q' "$tag") head=$(printf '%q' "$head") b=$(printf '%q' "$branch")
-if [ -e \"\$w/.git\" ] && git -C \"\$w\" rev-parse -q --git-dir >/dev/null 2>&1; then :
+trap 'git --git-dir=\"\$c\" update-ref -d \"\$tag\"' EXIT
+move_to_there_free \"\$c\" \"\$b\" $(printf '%q ' "${MOVE_TO_NATIVE[@]%%$'\t'*}") || exit 3
+if [ -e \"\$w/.git\" ] && git -C \"\$w\" rev-parse -q --git-dir >/dev/null 2>&1; then
+    [ -z \"\$(git -C \"\$w\" ls-files -u)\" ] || { echo \"\$w there is in the middle of a merge\" >&2; exit 3; }
 elif [ -e \"\$w\" ] && [ -n \"\$(ls -A \"\$w\")\" ]; then echo \"\$w is on the target already and is not a git tree\" >&2; exit 3
-elif [ -n \"\$b\" ] && git --git-dir=\"\$c\" worktree list --porcelain | grep -qxF \"branch refs/heads/\$b\"; then
-    echo \"\$b is checked out in another tree of \$c\" >&2; exit 3
 else
     git --git-dir=\"\$c\" worktree add --no-checkout --quiet --detach \"\$w\" \"\$head\"
-fi
-git --git-dir=\"\$c\" update-ref -d \"\$tag\""
+fi"
         if ! move_remote "$target" "$script" </dev/null; then
             MOVE_TO_WHY="the git tree $w could not be registered in $target:$common"
             return 1
         fi
+        MOVE_TO_PUSHED[$w]="$head	$branch"
         if [[ "$stage" == preflight && ( -e "$w/.jj" || -L "$w/.jj" ) ]] \
-            && ! { move_to_jj_step move_to_jj_objects "$target" "$w" "$common" && move_to_jj_step move_to_jj_history "$target" "$w" "$common"; }; then
+            && ! move_to_jj_step move_to_jj_history "$target" "$w" "$common"; then
             MOVE_TO_WHY="Jujutsu history of $w could not be preserved on $target; the source is kept"
             return 1
         fi
@@ -9601,7 +9712,7 @@ move_to_jj_supported() {
     return 1
 }
 
-# move_to_jj_step FUNCTION TARGET TREE COMMON …: one of the three below, as a child that a signal can
+# move_to_jj_step FUNCTION TARGET TREE COMMON …: one of those below, as a child that a signal can
 # stop. What such a child leaves is in the move's own directory, which move_exit removes.
 move_to_jj_step() {
     [[ -n "$MOVE_TO_DELTA_DIR" ]] || MOVE_TO_DELTA_DIR="$(mktemp -d)" || return 1
@@ -9613,7 +9724,7 @@ move_to_jj_step() {
 # absence as bookmark deletions. It reads nothing the copy brings, so it runs before the first copy,
 # and again after each one, since the sessions work on during the first.
 move_to_jj_objects() (
-    local target="$1" w="$2" common="$3" tmp ref object type reach
+    local target="$1" w="$2" common="$3" tmp ref object type walk reached promised="" others=""
     tmp="$(mktemp -d -p "$MOVE_TO_DELTA_DIR")" || return 1
     trap 'rm -rf "$tmp"' EXIT
     GIT_NO_LAZY_FETCH=1 git -C "$w" cat-file --batch-all-objects --batch-check='%(objectname)' | LC_ALL=C sort >"$tmp/source" || return 1
@@ -9647,15 +9758,26 @@ move_to_jj_objects() (
         } >"$tmp/refs" || return 1
         move_remote "$target" "git --git-dir=$(printf '%q' "$common") update-ref --stdin" <"$tmp/refs" || return 1
     fi
-    # Everything those refs reach is there, beyond what the target has from the origin. A clone that
-    # is partial here (the source checkouts are blob:none) has some of it only on demand, and git
-    # fetches that from the origin as it packs it. A partial clone there may lack what its origin has.
+    # Every object those refs reach is there, also below a commit the target's origin has: a file can
+    # be lost there too, and jj does not read files to open a history. The whole walk is once in a
+    # move, before the first copy: a later one leaves out what an earlier one reached. Of the source
+    # checkouts, many are blob:none clones, which have some of it on demand only: git fetches that from
+    # the origin as it packs it. Only when both sides are such clones may the target lack an object
+    # its own origin promised it, as the source does.
     cut -d' ' -f2 "$tmp/source-refs" | sort -u >"$tmp/tips"
+    [[ -s "$tmp/tips" ]] || return 0
+    reached="$MOVE_TO_DELTA_DIR/jj-reached.$(printf '%s' "$common" | md5sum | cut -c1-12)"
+    [[ -e "$reached" ]] || : >"$reached"
+    { cat "$tmp/tips"; sed 's/^/^/' "$reached"; } >"$tmp/walk"
     : >"$tmp/sent"
-    reach="GIT_NO_LAZY_FETCH=1 git --git-dir=$(printf '%q' "$common") rev-list --objects"
-    until move_remote "$target" "$reach --exclude-promisor-objects --stdin --not --remotes" <"$tmp/tips" >/dev/null 2>&1; do
-        move_remote "$target" "set -o pipefail; $reach --missing=print --stdin --not --remotes | sed -n 's/^?//p'" \
-            <"$tmp/tips" >"$tmp/lost" || return 1
+    walk="GIT_NO_LAZY_FETCH=1 git --git-dir=$(printf '%q' "$common") rev-list --objects --stdin"
+    if git -C "$w" config --get-regexp '^remote\..*\.promisor$' true >/dev/null \
+        && move_remote "$target" "git --git-dir=$(printf '%q' "$common") config --get-regexp '^remote\..*\.promisor\$' true" </dev/null >/dev/null; then
+        promised=" --exclude-promisor-objects" others=" --not --remotes"
+    fi
+    until move_remote "$target" "$walk$promised" <"$tmp/walk" >/dev/null 2>&1; do
+        move_remote "$target" "set -o pipefail; $walk --missing=print$others | sed -n 's/^?//p'" \
+            <"$tmp/walk" >"$tmp/lost" || return 1
         if [[ ! -s "$tmp/lost" ]] || cmp -s "$tmp/lost" "$tmp/sent"; then
             echo "Jujutsu history of $w reaches objects that are not on $target: $(head -3 "$tmp/lost" | tr '\n' ' ')" >&2
             return 1
@@ -9665,18 +9787,24 @@ move_to_jj_objects() (
                 >/dev/null || return 1
         mv "$tmp/lost" "$tmp/sent"
     done
+    cat "$tmp/tips" >>"$reached"
 )
 
-# move_to_jj_history TARGET TREE COMMON: before the first copy, jj on the target reads the whole
-# history, from a copy of .jj in a scratch directory inside the target's repository and the Git
-# objects there. With no index in the copy, jj reads every operation, and every commit one names. It
-# is opened at each head of the operation log, where jj merges no heads and so writes nothing.
-move_to_jj_history() {
-    local target="$1" w="$2" common="$3" heads
-    # The heads first: an operation is on disk before it is a head, so the copy has every one.
+# move_to_jj_history TARGET TREE COMMON: before the first copy, the objects go to the target and jj
+# there reads the whole history, from a copy of .jj in a scratch directory inside the target's
+# repository. With no index in the copy, jj reads every operation, and every commit one names. It is
+# opened at each head of the operation log, where jj merges no heads and so writes nothing.
+move_to_jj_history() (
+    local target="$1" w="$2" common="$3" tmp heads
+    tmp="$(mktemp -d -p "$MOVE_TO_DELTA_DIR")" || return 1
+    trap 'rm -rf "$tmp"' EXIT
+    # The sessions still run, so the order matters. An operation is on disk before it is a head, and
+    # its Git objects before it: the heads, then .jj, then the objects, and each has what the one
+    # before it names. tar ends with 1 when a file changed or went while it read the tree.
     heads="$(ls -A "$w/.jj/repo/op_heads/heads")" && [[ -n "$heads" ]] || return 1
-    # tar ends with 1 when a file changed or went while it read the tree: the sessions still run.
-    { tar -C "$w" --exclude=.jj/repo/index -cf - .jj || (( $? == 1 )); } | move_remote "$target" "set -e
+    tar -C "$w" --exclude=.jj/repo/index -cf "$tmp/jj.tar" .jj || (( $? == 1 )) || return 1
+    move_to_jj_objects "$target" "$w" "$common" || return 1
+    move_remote "$target" "set -e
 c=$(printf '%q' "$common") heads=$(printf '%q' "$heads")
 d=\$(mktemp -d \"\$c/agentbox-jj-check.XXXXXX\")
 trap 'rm -rf \"\$d\"' EXIT
@@ -9687,8 +9815,8 @@ printf default >\"\$d/.jj/repo/index/type\"
 for h in \$heads; do
     jj -R \"\$d\" --ignore-working-copy --at-op \"\$h\" log --no-graph -r 'all()' -T commit_id >/dev/null
     jj -R \"\$d\" --ignore-working-copy --at-op \"\$h\" op log --no-graph -T id >/dev/null
-done"
-}
+done" <"$tmp/jj.tar"
+)
 
 # After the copy: jj on the target opens the history the copied .jj names.
 move_to_jj_opens() {
@@ -9704,39 +9832,33 @@ jj -R \"\$w\" --ignore-working-copy log --no-graph -r 'all()' >/dev/null
 jj -R \"\$w\" --ignore-working-copy op log --no-graph >/dev/null" </dev/null
 }
 
-# move_to_git_native_attach TARGET TREE COMMON: on the target, the tree's HEAD and branch become the
-# source's, and its index is rebuilt from HEAD. In a clone other sessions share, a commit that the
-# branch had and the source's HEAD does not have stays under refs/agentbox-replaced, and the log says so.
+# move_to_git_native_attach TARGET STAGE: the branch, HEAD and index of every tree on the target, as
+# the last push had them, in one step (move_to_there_attach); the log says what was kept. Before the
+# hang-up it is for a clone of this move's own only: another tree there is not ours yet.
 move_to_git_native_attach() {
-    local target="$1" w="$2" common="$3" head branch kept
-    head="$(git -C "$w" rev-parse -q --verify HEAD)" || { MOVE_TO_WHY="$w has no commit"; return 1; }
-    branch="$(git -C "$w" symbolic-ref -q --short HEAD || true)"
-    if ! kept="$(move_remote "$target" "set -e
-w=$(printf '%q' "$w") c=$(printf '%q' "$common") head=$(printf '%q' "$head") b=$(printf '%q' "$branch") fresh=$(printf '%q' "${MOVE_TO_FRESH[$w]:-}")
-had=
-if [ -z \"\$fresh\" ]; then
-    [ -z \"\$b\" ] || had=\$(git --git-dir=\"\$c\" rev-parse -q --verify \"refs/heads/\$b^{commit}\" || true)
-    git -C \"\$w\" symbolic-ref -q HEAD >/dev/null || had=\"\$had \$(git -C \"\$w\" rev-parse -q --verify 'HEAD^{commit}' || true)\"
-fi
-for old in \$had; do
-    if ! git --git-dir=\"\$c\" merge-base --is-ancestor \"\$old\" \"\$head\"; then
-        git --git-dir=\"\$c\" update-ref \"refs/agentbox-replaced/\$old\" \"\$old\"
-        printf ' refs/agentbox-replaced/%s' \"\$old\"
-    fi
-done
-if [ -n \"\$b\" ]; then git --git-dir=\"\$c\" update-ref \"refs/heads/\$b\" \"\$head\"; git -C \"\$w\" symbolic-ref HEAD \"refs/heads/\$b\"
-else git -C \"\$w\" update-ref --no-deref HEAD \"\$head\"; fi" </dev/null)"; then
-        MOVE_TO_WHY="the HEAD of $w could not be set on $target"
-        return 1
-    fi
-    [[ -z "$kept" ]] || say "$w on $target had commits that the moved HEAD does not have; they are kept in $common there as$kept"
-    move_remote "$target" "git -C $(printf '%q' "$w") reset -q" </dev/null \
-        || { MOVE_TO_WHY="git reset of $w on $target failed"; return 1; }
+    local target="$1" stage="$2" n w what tree ref rc=0
+    local -a trees=()
+    for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
+        w="${n%%$'\t'*}"
+        [[ "$stage" != preflight || -n "${MOVE_TO_FRESH[$w]:-}" ]] || continue
+        trees+=("$w" "${n#*$'\t'}" "${MOVE_TO_PUSHED[$w]%%$'\t'*}" "${MOVE_TO_PUSHED[$w]#*$'\t'}" "${MOVE_TO_FRESH[$w]:-}")
+    done
+    (( ${#trees[@]} )) || return 0
+    [[ -n "$MOVE_TO_DELTA_DIR" ]] || MOVE_TO_DELTA_DIR="$(mktemp -d)" || return 1
+    move_to_fg move_remote "$target" "$(declare -f move_to_there_free move_to_there_undo move_to_there_attach)
+move_to_there_attach $(printf '%q ' "${trees[@]}")" </dev/null >"$MOVE_TO_DELTA_DIR/kept" || rc=$?
+    while IFS=$'\t' read -r what tree ref; do
+        case "$what" in
+            commit) say "$tree on $target had a commit that the moved HEAD does not have; it is kept there as $ref" ;;
+            staged) say "$tree on $target had staged changes; they are kept there as $ref" ;;
+        esac
+    done <"$MOVE_TO_DELTA_DIR/kept"
+    (( rc == 0 )) || MOVE_TO_WHY="the branch, HEAD and index of the git trees could not be set on $target"
+    return "$rc"
 }
 
 # After the mirror: the objects written since the last push and jj's history on the target, for every
-# tree, and only then each tree's branch, HEAD and index, its files as the mirror left them. Before
-# the hang-up that last part is for a clone of this move's own: another tree there is not ours yet.
+# tree, and only then the trees' branches, HEADs and indexes, their files as the mirror left them.
 move_to_git_native_finish() {
     local target="$1" stage="${2:-final}" n w common
     for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
@@ -9749,12 +9871,7 @@ move_to_git_native_finish() {
             fi
         fi
     done
-    for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
-        w="${n%%$'\t'*}" common="${n#*$'\t'}"
-        [[ "$stage" != preflight || -n "${MOVE_TO_FRESH[$w]:-}" ]] || continue
-        move_to_git_native_attach "$target" "$w" "$common" || return 1
-    done
-    return 0
+    move_to_git_native_attach "$target" "$stage"
 }
 
 move_to_git_native_complete() {
@@ -10906,7 +11023,9 @@ move_to_run() {
             say "signal $1 while the sessions are hung up (state: $MOVE_TO_STATE); NOT stopping: the move finishes or rolls the group back, or they stay down on both machines" >&2
             return 0
         fi
-        [[ -z "$MOVE_TO_CHILD" ]] || move_end_tree "$MOVE_TO_CHILD"
+        # A second signal in here would leave a process that move_end_tree has stopped, stopped.
+        trap : TERM INT HUP
+        move_to_child_stop
         # Its progress subshell too, before the line below says the relauncher is gone: a
         # progress notice it is sending ends first, and none comes after that line.
         move_to_rsync_tick_stop
