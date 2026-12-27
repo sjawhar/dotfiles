@@ -15,29 +15,32 @@
 set -u
 
 self="$(readlink -f "${BASH_SOURCE[0]}")"
-self_dir="$(dirname "$self")"
+run_from="$(dirname "${BASH_SOURCE[0]}")"
 
-# The first bq past this shim's own PATH entry, so a pass-through wrapper above the shim is never
-# found again (from the top, a stand-in bq first on PATH looped with this shim: agent-infra #849's
-# test-copy.sh, 2026-10-29); from the top, skipping this file, when the shim was run by path from
-# outside PATH. This is shims/ssh-keygen's lookup.
+# The first bq on PATH past this shim's own entry, skipping every entry whose bq is this file, so a
+# pass-through wrapper above the shim is never found again (from the top, a stand-in bq first on
+# PATH looped with this shim: agent-infra #849's test-copy.sh, 2026-10-29). This is
+# shims/ssh-keygen's lookup, which says which entry is its own.
 real=""
-past_self=false
-IFS=: read -ra path_dirs <<< "${PATH:-}"
-for pass in after-self from-top; do
-	for d in "${path_dirs[@]}"; do
-		[[ -n "$d" ]] || continue
-		if [[ "$(readlink -f "$d" 2>/dev/null)" == "$self_dir" ]]; then
-			past_self=true
-			continue
-		fi
-		[[ "$pass" == from-top ]] || $past_self || continue
-		if [[ -x "$d/bq" && ! -d "$d/bq" && "$(readlink -f "$d/bq")" != "$self" ]]; then
-			real="$d/bq"
-			break 2
-		fi
-	done
-	$past_self && break
+own=-1
+IFS=: read -ra path_dirs <<< "${PATH:-}:"
+for i in "${!path_dirs[@]}"; do
+	d="${path_dirs[i]:-.}"
+	if [[ "$d" -ef "$run_from" ]]; then
+		own=$i
+		break
+	fi
+	if [[ "$own" -lt 0 && "$d/bq" -ef "$self" ]]; then
+		own=$i
+	fi
+done
+for i in "${!path_dirs[@]}"; do
+	d="${path_dirs[i]}"
+	[[ -n "$d" && "$i" -gt "$own" ]] || continue
+	if [[ -x "$d/bq" && ! -d "$d/bq" && ! "$d/bq" -ef "$self" ]]; then
+		real="$d/bq"
+		break
+	fi
 done
 
 if [[ -z "$real" ]]; then

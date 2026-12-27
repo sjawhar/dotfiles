@@ -26,32 +26,35 @@
 set -uo pipefail
 
 self="$(readlink -f "${BASH_SOURCE[0]}")"
-self_dir="$(dirname "$self")"
+run_from="$(dirname "${BASH_SOURCE[0]}")"
 # Overridable for the tests, which drive the whole shim against a cgroup tree in a temp dir.
 CGROUP_ROOT="${AGENTBOX_CGROUP_ROOT:-/sys/fs/cgroup}"
 IDENTITY_FILE="${AGENTBOX_IDENTITY_FILE:-/etc/agentbox-identity}"
 
 die() { echo "shims/systemd-run: $*" >&2; exit 1; }
 
-# The first systemd-run past this shim's own PATH entry; from the top, skipping this file, when
-# the shim was run by path from outside PATH.
+# The first systemd-run on PATH past this shim's own entry, skipping every entry whose systemd-run
+# is this file: shims/ssh-keygen's lookup, which says which entry is its own.
 real_systemd_run() {
-    local pass d real="" past_self=false path_dirs
-    IFS=: read -ra path_dirs <<< "${PATH:-}"
-    for pass in after-self from-top; do
-        for d in "${path_dirs[@]}"; do
-            [ -n "$d" ] || continue
-            if [ "$(readlink -f "$d" 2>/dev/null)" = "$self_dir" ]; then
-                past_self=true
-                continue
-            fi
-            [ "$pass" = from-top ] || $past_self || continue
-            if [ -x "$d/systemd-run" ] && [ "$(readlink -f "$d/systemd-run")" != "$self" ]; then
-                real="$d/systemd-run"
-                break 2
-            fi
-        done
-        $past_self && break
+    local i d real="" own=-1 path_dirs
+    IFS=: read -ra path_dirs <<< "${PATH:-}:"
+    for i in "${!path_dirs[@]}"; do
+        d="${path_dirs[i]:-.}"
+        if [ "$d" -ef "$run_from" ]; then
+            own=$i
+            break
+        fi
+        if [ "$own" -lt 0 ] && [ "$d/systemd-run" -ef "$self" ]; then
+            own=$i
+        fi
+    done
+    for i in "${!path_dirs[@]}"; do
+        d="${path_dirs[i]}"
+        [ -n "$d" ] && [ "$i" -gt "$own" ] || continue
+        if [ -x "$d/systemd-run" ] && ! [ "$d/systemd-run" -ef "$self" ]; then
+            real="$d/systemd-run"
+            break
+        fi
     done
     printf '%s' "$real"
 }
