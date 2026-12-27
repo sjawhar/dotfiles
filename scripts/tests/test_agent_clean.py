@@ -9516,15 +9516,16 @@ class InProcess(unittest.TestCase):
                 self.assertEqual(rms, [], said)
 
     def check_discard_stopped_before_rm(self, on_mark: Callable[[Path, Path], None], *patches: Any,
-                                        between: Callable[[Path, Path], None] | None = None) -> None:
+                                        between: Callable[[Path, Path], None] | None = None, rm_starts: bool = True) -> None:
         """Recovery marks a staged cache directory's discard, and ON_MARK (the marked name, the cache
-        directory's path) stops it before its rm starts, under PATCHES; BETWEEN runs, its tag goes. The
-        next recovery must find it under its staged name, unmarked, and check it as cache-dirs would
-        take it: kept, for its tag, never removed."""
+        directory's path) stops it before its rm starts, under PATCHES, or its rm cannot start (not
+        RM_STARTS); BETWEEN runs, its tag goes. The next recovery must find it under its staged name,
+        unmarked, and check it as cache-dirs would take it: kept, for its tag, never removed."""
         root, cache, staged = self.staged_cache_duplicate()
         env = {"AGENT_CLEAN_CACHE_ROOTS": str(root), "AGENT_CLEAN_TEMP_BEFORE": repr(time.time() + 3600)}
         real_mark, real_run = self.m.mark_removal, self.m.run
         rms: list[str] = []
+        first = True
 
         def mark(*args: Any, **kwargs: Any) -> Any:
             marked = real_mark(*args, **kwargs)
@@ -9533,15 +9534,18 @@ class InProcess(unittest.TestCase):
 
         def run(args: list[str], **kwargs: Any) -> Any:
             if args[0] == "rm":
+                if first and not rm_starts:  # as run() says a fork that fails (EAGAIN)
+                    return getattr(self.m, "NotStarted", str)("could not start: [Errno 11] Resource temporarily unavailable")
                 rms.append(args[-1])
             return real_run(args, **kwargs)
 
         with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()) as out, \
                 mock.patch.object(self.m, "run", side_effect=run):
-            with contextlib.ExitStack() as stack:
+            with contextlib.ExitStack() as stack, contextlib.suppress(self.m.Terminated):
                 for patch in (mock.patch.object(self.m, "mark_removal", side_effect=mark), *patches):
                     _ = stack.enter_context(patch)
                 _ = self.m.restore_leftovers()
+            first = False
             self.assertEqual(self.staged(), [staged], out.getvalue())  # back under its staged name
             if between is not None:
                 between(staged, cache)
@@ -9584,24 +9588,72 @@ class InProcess(unittest.TestCase):
         self.check_discard_stopped_before_rm(lambda marked, cache: None, mock.patch.object(self.m, "remove", side_effect=remove),
                                              between=lambda staged, cache: (staged / "CACHEDIR.TAG").unlink())
 
-    def test_cache_dirs_puts_back_what_the_budget_stops_before_its_rm(self) -> None:
+    def test_recovery_takes_back_the_mark_of_a_discard_whose_rm_cannot_start(self) -> None:
+        # Sol's review of a249fdd3: rm that could not start (a fork's EAGAIN) left the mark of a discard
+        # whose rm never ran.
+        self.check_discard_stopped_before_rm(lambda marked, cache: None, rm_starts=False,
+                                             between=lambda staged, cache: (staged / "CACHEDIR.TAG").unlink())
+
+    def test_recovery_takes_back_the_mark_of_a_discard_a_sigterm_stops_before_its_rm(self) -> None:
+        # Sol's review of a249fdd3: a SIGTERM (Terminated, raised where the script reports what it does)
+        # as the rm was to start left the mark.
+        real_now = self.m.DOING.now
+
+        def now(what: str, *args: Any) -> Any:
+            if what.startswith("removing "):
+                raise self.m.Terminated("SIGTERM from a test")
+            return real_now(what, *args)
+
+        self.check_discard_stopped_before_rm(lambda marked, cache: None, mock.patch.object(self.m.DOING, "now", side_effect=now),
+                                             between=lambda staged, cache: (staged / "CACHEDIR.TAG").unlink())
+
+    def test_cache_dirs_puts_back_what_stops_before_its_rm(self) -> None:
         # Sol's review of cb839f1b: the budget, spent as the rm was to start, left the staged directory
-        # marked as one whose rm began, which the next run finished without the step's checks. It goes
-        # back to its path, as a removal worker's does.
-        root = self.cache_root("proj/target")
-        cache = root / "proj" / "target"
-        real_remove = self.m.remove
+        # marked as one whose rm began, which the next run finished without the step's checks. Sol's
+        # review of a249fdd3: so did rm that could not start (EAGAIN), and a SIGTERM before the rm. It
+        # goes back to its path, as a removal worker's does.
+        for stop in ("the budget", "rm that cannot start", "a SIGTERM"):
+            with self.subTest(stop=stop):
+                self.fresh_run()
+                root = self.root / stop.replace(" ", "-") / "src"
+                cache = root / "proj" / "target"
+                (cache / "debug").mkdir(parents=True)
+                _ = (cache / "CACHEDIR.TAG").write_bytes(CACHEDIR_TAG)
+                _ = (cache / "debug" / "lib.rlib").write_text("x", encoding="utf-8")
+                real_remove, real_run, real_now = self.m.remove, self.m.run, self.m.DOING.now
 
-        def remove(*args: Any, **kwargs: Any) -> Any:
-            self.m.BUDGET.ends = time.monotonic() - 1
-            return real_remove(*args, **kwargs)
+                def remove(*args: Any, **kwargs: Any) -> Any:
+                    if stop == "the budget":
+                        self.m.BUDGET.ends = time.monotonic() - 1
+                    return real_remove(*args, **kwargs)
 
-        self.m.BUDGET.begin()
-        step, said = self.cache_dirs(root, mock.patch.object(self.m, "remove", side_effect=remove))
-        self.assertTrue((cache / "debug" / "lib.rlib").exists(), said)
-        self.assertEqual(self.staged(), [], said)
-        self.assertEqual((step.removed, step.ok), (0, True), said)
-        self.assertIn(f"keep {cache}: the run's time budget is spent", said)
+                def run(args: list[str], **kwargs: Any) -> Any:
+                    if args[0] == "rm" and stop == "rm that cannot start":
+                        return getattr(self.m, "NotStarted", str)("could not start: [Errno 11] Resource temporarily unavailable")
+                    return real_run(args, **kwargs)
+
+                def now(what: str, *args: Any) -> Any:
+                    if what.startswith("removing ") and stop == "a SIGTERM":
+                        raise self.m.Terminated("SIGTERM from a test")
+                    return real_now(what, *args)
+
+                self.m.BUDGET.begin()
+                out = io.StringIO()
+                step = self.m.Step("cache-dirs", True)
+                with mock.patch.dict(os.environ, {"AGENT_CLEAN_CACHE_ROOTS": str(root), "AGENT_CLEAN_TEMP_BEFORE": repr(time.time() + 3600)}), \
+                        mock.patch.object(self.m, "remove", side_effect=remove), mock.patch.object(self.m, "run", side_effect=run), \
+                        mock.patch.object(self.m.DOING, "now", side_effect=now), contextlib.redirect_stdout(out), \
+                        contextlib.suppress(self.m.Terminated):
+                    self.m.step_cache_dirs(step)
+                said = out.getvalue()
+                self.assertTrue((cache / "debug" / "lib.rlib").exists(), said)
+                self.assertEqual(self.staged(), [], said)
+                if stop == "the budget":
+                    self.assertEqual((step.removed, step.ok), (0, True), said)
+                    self.assertIn(f"keep {cache}: the run's time budget is spent", said)
+                elif stop == "rm that cannot start":
+                    self.assertEqual((step.removed, step.ok), (0, False), said)
+                    self.assertIn(f"keep {cache}: cannot remove {cache}: rm could not start", said)
 
     def test_recovery_reads_the_pressure_as_it_walks_a_discard_whose_rm_began(self) -> None:
         # Sol's review of 2afe37a9: the walk of a staged cache directory whose discard began read no
@@ -9637,7 +9689,7 @@ class InProcess(unittest.TestCase):
         # be found (its filesystem's root not mounted), which a removing run keeps, failing. Sol's review
         # of cb839f1b: and one whose staging directory a removing run refuses (mode 0755). A staging
         # directory not made yet is one a removing run makes: counted.
-        for case in ("not found", "refused", "not made yet"):
+        for case in ("not found", "refused", "no parent to make it in", "not made yet"):
             with self.subTest(case=case):
                 self.fresh_run()
                 root = self.root / case.replace(" ", "-")
@@ -9648,6 +9700,8 @@ class InProcess(unittest.TestCase):
                 if case == "refused":
                     staging.mkdir(mode=0o755)
                     staging.chmod(0o755)
+                elif case == "no parent to make it in":  # Sol's review of a249fdd3: a removing run's mkdir fails
+                    staging = staging / "missing" / "staging"
                 patches: list[Any] = [mock.patch.dict(os.environ, {"AGENT_CLEAN_CACHE_ROOTS": str(root), "AGENT_CLEAN_STAGING": str(staging),
                                                         "AGENT_CLEAN_TEMP_BEFORE": repr(time.time() + 3600)})]
                 if case == "not found":
@@ -9665,18 +9719,23 @@ class InProcess(unittest.TestCase):
                     self.assertEqual((step.removed, step.ok), (1, True), said)
                     continue
                 self.assertEqual((step.removed, step.ok), (0, False), said)
-                why = ("cannot find its staging directory: its filesystem's root is not mounted" if case == "not found"
-                       else f"{staging} is not a directory of uid {os.geteuid()} with mode 0700")
+                why = {"not found": "cannot find its staging directory: its filesystem's root is not mounted",
+                       "refused": f"{staging} is not a directory of uid {os.geteuid()} with mode 0700",
+                       "no parent to make it in": f"cannot make its staging directory: {staging.parent} is not a directory"}[case]
                 self.assertIn(f"keep {cache}: {why}", said)
 
     def test_cache_dirs_reads_proc_again_after_a_wait_before_it_stages_or_counts(self) -> None:
         # Sol's review of cb839f1b: no test covered take()'s read of /proc again after a wait since the
         # read it was handed (a wait as the step read a cache directory's age), and a dry run counted a
-        # directory a process took up during a wait in its walk, with no read after it.
-        for apply, during in ((True, "its age"), (False, "its walk")):
-            with self.subTest(apply=apply, during=during):
+        # directory a process took up during a wait in its walk, with no read after it. Sol's review of
+        # a249fdd3: that read, too slow for the guard, still counted it, and a budget spent as the walk
+        # ended still started it.
+        for apply, during, then in ((True, "its age", "a holder"), (False, "its walk", "a holder"),
+                                    (False, "its walk", "a slow read"), (False, "its walk", "the budget spent")):
+            with self.subTest(apply=apply, during=during, then=then):
                 self.fresh_run()
-                root = self.root / f"wait-{apply}" / "src"
+                self.m.BUDGET.begin()
+                root = self.root / f"wait-{apply}-{then.replace(' ', '-')}" / "src"
                 cache = root / "proj" / "target"
                 (cache / "debug").mkdir(parents=True)
                 _ = (cache / "CACHEDIR.TAG").write_bytes(CACHEDIR_TAG)
@@ -9699,6 +9758,8 @@ class InProcess(unittest.TestCase):
                         return real_go(walk, *args, **kwargs)
                     finally:
                         phase = ""
+                        if then == "the budget spent" and waited:  # as the walk ends, done
+                            self.m.BUDGET.ends = time.monotonic() - 1
 
                 def pressure() -> Any:
                     return (70.7 if phase == during and not waited else 0.0, "")
@@ -9711,9 +9772,11 @@ class InProcess(unittest.TestCase):
                     nonlocal reads
                     reads += 1
                     scan = self.m.Scan()
-                    if waited:
+                    if waited and then == "a holder":
                         scan.add(str(cache), "cwd")  # a build that began during the wait
                     scan.finish()
+                    if waited and then == "a slow read":
+                        scan.taken = time.monotonic() - step.recheck - 1
                     return scan
 
                 out = io.StringIO()
@@ -9728,10 +9791,43 @@ class InProcess(unittest.TestCase):
                     self.m.step_cache_dirs(step)
                 said = out.getvalue()
                 self.assertTrue(waited, said)
-                self.assertEqual(reads, 2, said)  # the first read, and one after the wait
                 stage.assert_not_called()
                 self.assertTrue((cache / "debug" / "lib.rlib").exists(), said)
-                self.assertEqual((step.removed, step.kept["held"]), (0, 1), said)
+                self.assertEqual(step.removed, 0, said)
+                if then == "the budget spent":
+                    self.assertEqual(reads, 1, said)  # no read of /proc past the budget
+                    self.assertEqual(step.kept["budget"], 1, said)
+                    continue
+                self.assertEqual(reads, 2, said)  # the first read, and one after the wait
+                if then == "a holder":
+                    self.assertEqual(step.kept["held"], 1, said)
+                else:
+                    self.assertTrue(step.stopped, said)
+                    self.assertIn("so no candidate could pass the guard; removing nothing more", said)
+
+    def test_find_dirs_lists_nothing_once_the_budget_is_spent(self) -> None:
+        # Sol's review of a249fdd3: a budget spent as the search looked at a listing's last entry still
+        # let it list each directory it had queued, the empty ones without a check at all.
+        top = self.root / "search"
+        for i in range(12):
+            (top / f"d{i:02}").mkdir(parents=True)
+        real_scandir = os.scandir
+        late: list[str] = []
+
+        def match(path: str) -> bool:
+            if path.endswith("d11"):
+                self.m.BUDGET.ends = time.monotonic() - 1
+            return False
+
+        def scandir(path: Any) -> Any:
+            if time.monotonic() >= self.m.BUDGET.ends:
+                late.append(os.fsdecode(path))
+            return real_scandir(path)
+
+        self.m.BUDGET.begin()
+        with mock.patch.object(self.m.os, "scandir", side_effect=scandir), contextlib.redirect_stdout(io.StringIO()):
+            found = self.m.find_dirs(str(top), 3, match, paced=True)
+        self.assertEqual((found, late), ([], []))
 
     def test_stale_tmp_stops_at_a_spent_time_budget(self) -> None:
         base = self.root / "stale"
@@ -13629,6 +13725,36 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                 put_back()
         self.assertEqual((signal.pthread_sigmask(signal.SIG_BLOCK, []), signal.getsignal(signal.SIGUSR1)),
                          (before_mask, before_handler))
+
+    def test_a_sigterm_during_staging_recovery_is_taken_and_ends_the_run(self) -> None:
+        # Sol's review of a249fdd3: main took SIGTERM only after staging recovery, so one sent during it
+        # killed the run outright, before recovery could take back a discard's mark (recover_removal),
+        # and the next run took the mark for an rm that began.
+        log = self.root / "log.jsonl"
+        ran: list[str] = []
+        taken: list[bool] = []
+        main_thread = threading.main_thread().ident
+        assert main_thread is not None
+
+        def recovering(lock_fd: Any = None, *, recovery: Any = None) -> bool:
+            taken.append(signal.getsignal(signal.SIGUSR1) is self.m.terminated)
+            if taken[-1]:  # as take_sigterm's thread does on a SIGTERM (not taken, SIGUSR1 would end this process)
+                signal.pthread_kill(main_thread, signal.SIGUSR1)
+                time.sleep(5)  # Terminated is raised here
+            return True
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_LOG": str(log)}), \
+                mock.patch.dict(self.m.STEPS, {"session-tmp": lambda step: ran.append(step.name)}), \
+                mock.patch.object(self.m, "restore_leftovers", side_effect=recovering), \
+                mock.patch.object(self.m, "ROOT", True), contextlib.redirect_stdout(out):
+            code = self.m.main(["session-tmp", "--apply"])
+        said = out.getvalue()
+        self.assertEqual((taken, code, ran), ([True], 1, []), said)
+        self.assertNotIn(signal.SIGTERM, signal.pthread_sigmask(signal.SIG_BLOCK, []))
+        self.assertIn("staging recovery: stopped by Terminated: ", said)
+        line = json.loads(log.read_text(encoding="utf-8"))
+        self.assertFalse(line["ok"], line)
 
     def test_a_step_that_raises_still_logs_and_posts(self) -> None:
         # Sol's review of 2b28d28f: a run that raised wrote no log line and sent no notice.

@@ -148,7 +148,8 @@ The steps, biggest first:
                   through its parent right before the rename; the staged directory's one walk reads
                   every entry's age again. Recovery discards a staged copy whose name a new one took
                   only as the step would take it, and finishes a discard whose rm began; a discard
-                  that stops before its rm starts (refused, an error, the budget) loses its mark
+                  that stops before its rm starts (refused, an error, the budget, rm that could not
+                  start, a SIGTERM) loses its mark
   worktrees       each linked git worktree nothing holds, whole, whatever it holds
   session-tmp     as root: each dead top-level directory of the session roots (each session-tmp and
                   ~/src/.gotmp, where sessions make scratch folders with mktemp); anything else there
@@ -225,8 +226,11 @@ the step decides the rest; at the step's end that walk goes on from there (it ho
 waits: the directory it stopped in is listed again, the names it had looked at passed over). A
 newly staged directory is cleared for removal only against a read begun after its move and still
 within the guard age (read again, up to READS times, else kept), with the memory pressure waited
-out first. Before removal the cleaner prefixes its suffix with "removing-". A run stopped in
-between (a SIGTERM, an error) moves back each directory it has not decided before it ends. The
+out first. Before removal the cleaner prefixes its suffix with "removing-"; each step but bazel-orphans
+moves one whose rm never starts (the budget spent, rm that could not start, a SIGTERM before it) back.
+A run stopped in between (a SIGTERM, an error) moves back each directory it has not decided before it
+ends. SIGTERM is taken from before staging recovery: one sent during it stops recovery, which takes
+back a cache directory's discard mark it wrote before its rm, and no step runs. The
 next removing run never restores marked directories, since they may no longer be whole. It
 checks for holders before resuming removal. Once the checks pass, scan age does not limit removal.
 A marked entry that names a step which stages nothing (stale-tmp, docker, docker-volumes, and
@@ -334,9 +338,12 @@ The script itself names /usr/bin/python3, never a python3 the caller's PATH find
 (-I): a module of the caller's PYTHONPATH or user site directory, a sitecustomize.py of theirs included,
 is not loaded. It imports the standard library alone. A dry run takes no lock. A dry run of a step
 that stages counts only what a removing run could stage, and keeps, failing the step, a directory
-whose path is too long to carry in a staged name or whose staging directory cannot be found or is
-one a removing run would refuse (staging_for); after a wait in a directory's walk, or a slow walk,
-it reads /proc again before it counts the directory, as a removing run's judgment would.
+whose path is too long to carry in a staged name or whose staging directory cannot be found, could
+not be made (its parent is not a directory), or is one a removing run would refuse (staging_for: a
+dry run takes one of its caller's as well as root's, as a removing run as root takes root's); after
+a wait in a directory's walk, or a slow walk, it reads /proc again before it counts the directory, as
+a removing run's judgment would, and keeps it when the budget is spent first or that read is too slow
+for the guard.
 Walking and removing trees fills the slab with dentries and inodes. A run reads `full avg10` from
 AGENT_CLEAN_PRESSURE_FILE (/proc/pressure/memory) before removing each staged directory, before
 walking each Docker volume it considers for removal, before walking each cache directory, before
@@ -1017,10 +1024,15 @@ def command_env() -> dict[str, str] | None:
     return {**os.environ, "PATH": chosen or ROOT_PATH.value}
 
 
+class NotStarted(str):
+    """Why a command never started (run), or why a removal's rm never started (remove): no process
+    of it ran."""
+
+
 def run(args: list[str], cwd: str | None = None, timeout: float = 600,
         stdin: str | None = None, pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess[str] | str:
-    """ARGS' result, with STDIN as its input, or why it could not start or timed out. Its program is
-    found on command_env's PATH."""
+    """ARGS' result, with STDIN as its input, or why it could not start (a NotStarted) or timed out. Its
+    program is found on command_env's PATH."""
     try:
         # SIGTERM unblocked (take_sigterm): a command stops with the run when systemd stops it.
         return subprocess.run(args, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout,
@@ -1030,7 +1042,7 @@ def run(args: list[str], cwd: str | None = None, timeout: float = 600,
     except subprocess.TimeoutExpired:
         return f"timed out after {timeout:g} s"
     except OSError as e:
-        return f"could not start: {e}"
+        return NotStarted(f"could not start: {e}")
 
 
 def command_error(result: subprocess.CompletedProcess[str] | str) -> str:
@@ -3990,7 +4002,8 @@ def remove(path: str, apply: bool, writable: bool = False, name: str = "", *, lo
     directories write access first (Bazel makes parts read-only). Neither command starts once the run's time
     budget is spent (Budget), checked before each, and one under way stops at it: what is left stays
     where it is, said, for the next run to finish. BEFORE_RM can return the marked path to remove.
-    Return the reason on failure, otherwise None."""
+    Return the reason on failure, a NotStarted when no rm ran (the budget, or rm could not start),
+    otherwise None."""
     if not apply:
         say(f"would remove {name or path}")
         return None
@@ -4003,7 +4016,7 @@ def remove(path: str, apply: bool, writable: bool = False, name: str = "", *, lo
 
     DOING.now(f"removing {name or path}")
     if spent():
-        return "the run's time budget is spent"
+        return NotStarted("the run's time budget is spent")
     # A worker can be killed while its rm is still in uninterruptible I/O.
     # Keep the lock open in that subprocess as well as in the worker itself.
     run_removal = run if lock_fd is None else partial(run, pass_fds=(lock_fd,))
@@ -4013,10 +4026,13 @@ def remove(path: str, apply: bool, writable: bool = False, name: str = "", *, lo
         if isinstance(chmod, str):
             say(f"chmod {path}: {chmod}")
         if spent():
-            return "the run's time budget is spent"
+            return NotStarted("the run's time budget is spent")
     if before_rm is not None:
         path = before_rm() or path
     r = run_removal(["rm", "-rf", "--one-file-system", "--", path], timeout=min(36000.0, max(1.0, BUDGET.left())))
+    if isinstance(r, NotStarted):  # no rm ran: all of it is still there
+        say(f"FAILED to remove {path}: rm {r}")
+        return NotStarted(f"cannot remove {name or path}: rm {r}")
     try:
         _ = os.lstat(path)
         said = r if isinstance(r, str) else r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "rm left the path"
@@ -4229,8 +4245,9 @@ def staging_for(path: str, dry: bool = False) -> tuple[str, str, str | None]:
     """The staging directory for PATH, made (mode 0700) when missing, PATH as reached through its mount
     (staging_dir), and why it cannot be used, or None: it is not trusted (staging_trusted), or
     not on PATH's filesystem, or PATH reached through it is not PATH. DRY (a dry run's look) makes
-    nothing: one missing is one a removing run makes, and one of root counts as the run's user's (a
-    dry run as a user foretells a removing run as root)."""
+    nothing: one missing is one a removing run makes, in its parent, which must be a directory on
+    PATH's filesystem; and one of root counts as the run's user's (a dry run as a user foretells a
+    removing run as root)."""
     try:
         staging, source = staging_dir(path)
         if not dry:
@@ -4241,12 +4258,14 @@ def staging_for(path: str, dry: bool = False) -> tuple[str, str, str | None]:
     except (OSError, ValueError) as e:
         return "", "", f"cannot {'find' if dry else 'make'} its staging directory: {e}"
     there = not dry or os.path.lexists(staging)
+    if not there and not os.path.isdir(os.path.dirname(staging)):  # a removing run's mkdir fails there
+        return "", "", f"cannot make its staging directory: {os.path.dirname(staging)} is not a directory"
     why = staging_trusted(staging, (os.geteuid(), 0) if dry else ()) if there else None
     if why:
         return staging, source, why
     try:
         st, st_source = os.lstat(path), os.lstat(source)
-        if there and os.lstat(staging).st_dev != st.st_dev:
+        if (os.lstat(staging) if there else os.stat(os.path.dirname(staging))).st_dev != st.st_dev:
             return staging, source, f"{staging} is not on its filesystem"
         if (st_source.st_dev, st_source.st_ino) != (st.st_dev, st.st_ino):
             return staging, source, f"{source}, where it is reached through its filesystem's root, is another directory"
@@ -5065,19 +5084,19 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
                     raise RemovalRefused(("unknown", "the removal guard expired"))
 
         check()
-        # A cache directory's discard that stops before its rm starts (refused, an error, the budget)
-        # loses the mark this call wrote, so no run finishes it unchecked: the next one checks it as
-        # cache-dirs would take it. Another step's keeps its mark, as before.
+        # A cache directory's discard whose rm command never starts (a refusal, an error, the budget, rm
+        # that could not start, a SIGTERM) loses the mark this call wrote, so no run finishes it
+        # unchecked: the next one checks it as cache-dirs would take it. Another step's keeps its mark,
+        # as before.
         unmarked, started = "", False
 
         def unmark() -> None:
             nonlocal staged
-            if unmarked and not started:
-                try:
-                    rename_noreplace(staged, unmarked)
-                    staged = unmarked
-                except OSError as e:
-                    say(f"cannot unmark {staged} ({e}): the next run finishes its discard")
+            try:
+                rename_noreplace(staged, unmarked)
+                staged = unmarked
+            except OSError as e:
+                say(f"cannot unmark {staged} ({e}): the next run finishes its discard")
 
         def before_rm() -> None:
             nonlocal started
@@ -5093,13 +5112,14 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
                     else f"{path} (its rm began in an earlier run)")
             cause = remove(staged, True, writable=not duplicate or owner in BAZEL_STEPS, name=name, lock_fd=lock_fd,
                            before_rm=before_rm)
-        except (RemovalRefused, OSError):
-            unmark()
+        except BaseException:
+            if unmarked and not started:
+                unmark()
             raise
         if cause is None:
             step.removed += 1
-        else:
-            unmark()  # stopped at the budget before its rm began; once it began, the mark stays
+        elif unmarked and isinstance(cause, NotStarted):  # no rm ran; once one ran, the mark stays
+            unmark()
         return cause is None or BUDGET.reached
     except RemovalRefused as e:
         say(f"keep {path} staged at {staged}: {e}")
@@ -5496,11 +5516,16 @@ class Step:
             walk.close()
             if not why and walk.done and (
                     PACER.waited != self.scan.waited or time.monotonic() - self.scan.taken > self.recheck):
-                # A wait in the walk, or a slow one: read again, as a removing run's judgment would (judge).
-                fresh = self.read()
-                if fresh is None:  # a read that is refused or fails its checks stops the step (live_read)
+                # A wait in the walk, or a slow one: read again, as a removing run's judgment would (judge),
+                # unless the budget is spent; a read too slow for the guard keeps it, as there.
+                fresh = None if BUDGET.spent() else self.read()
+                if BUDGET.reached:
+                    why = BUDGET_KEEP
+                elif fresh is None:  # a read that is refused or fails its checks stops the step (live_read)
                     self.stopped = True
                     why = ("unknown", "the read of /proc after its walk failed its checks")
+                elif (late := time.monotonic() - fresh.taken) > self.recheck:
+                    why = self.too_slow(late)
                 else:
                     self.scan = fresh
                     self.saw(fresh)
@@ -5866,8 +5891,9 @@ class Step:
         if self.name != "bazel-orphans":
             # The read the judgment took may not be past the guard age as the rm starts: marking it,
             # and a chmod (WRITABLE, which can take minutes), take time too (check_removal_guard; a
-            # refusal moves it back, restore_refused). One stopped at the budget before its rm began
-            # goes back too, as a removal worker's does (BazelRemovals): its mark says an rm began.
+            # refusal moves it back, restore_refused). One whose rm command never started (the budget,
+            # rm that could not start, a SIGTERM) goes back too, as a removal worker's does
+            # (BazelRemovals): its mark says an rm began.
             check_removal_guard(expires, None)
             started = False
 
@@ -5877,9 +5903,18 @@ class Step:
                     check_removal_guard(expires, None)
                 started = True
 
-            cause = remove(staged, True, item.writable, name=item.path, lock_fd=self.lock_fd, before_rm=rm_starts)
-            if cause and not started:
-                raise RemovalRefused(BUDGET_KEEP)
+            try:
+                cause = remove(staged, True, item.writable, name=item.path, lock_fd=self.lock_fd, before_rm=rm_starts)
+            except RemovalRefused:
+                raise
+            except BaseException:
+                if not started:  # stopped before its rm: moved back, with no check started (restore_refused)
+                    self.restore_refused(item, staged, ("unknown", "the run stopped before its rm began"), stopping=True)
+                raise
+            if isinstance(cause, NotStarted):
+                if not BUDGET.reached:
+                    self.fail(cause)
+                raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", cause))
             return cause
         assert item.also is not None
         guard = partial(item.also, staged)
@@ -5991,6 +6026,8 @@ def find_dirs(top: str, depth: int, match: Callable[[str], bool], prune: tuple[s
     found: list[str] = []
     stack = [(top, 0)]
     while stack:
+        if BUDGET.spent():  # no listing starts past it, an empty one too
+            return sorted(found)
         here, level = stack.pop()
         try:
             with os.scandir(here) as it:
@@ -8411,14 +8448,22 @@ def main(argv: list[str]) -> int:
     BUDGET.begin()
     stop_beat = heartbeat()
     try:
-        recovery = Step("staging recovery", True) if apply else None
-        leftovers_ok = restore_leftovers(lock_fd, recovery=recovery) if recovery is not None else True
-        started = time.time()
-        before = free_space()
-        disks("before")
-        steps: list[Step] = []
+        # SIGTERM is taken before staging recovery: a stop there raises Terminated where recovery can
+        # undo what it began (a discard's mark before its rm, recover_removal), and the run ends, failed.
         put_back = take_sigterm()
         try:
+            recovery = Step("staging recovery", True) if apply else None
+            try:
+                leftovers_ok = restore_leftovers(lock_fd, recovery=recovery) if recovery is not None else True
+            except Terminated as e:
+                assert recovery is not None  # a dry run recovers nothing
+                recovery.fail(f"stopped by Terminated: {e}")
+                say(f"staging recovery: stopped by Terminated: {e}; no step runs")
+                leftovers_ok, names = False, []
+            started = time.time()
+            before = free_space()
+            disks("before")
+            steps: list[Step] = []
             return run_steps(names, apply, steps, leftovers_ok, started, before, bazel_workers=bazel_workers,
                              bazel_batch=bazel_batch, lock_fd=lock_fd,
                              recovery_passed_over_count=len(recovery.passed_over) if recovery is not None else 0,
