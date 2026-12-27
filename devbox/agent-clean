@@ -132,12 +132,15 @@ The steps, biggest first:
                   never cache or install; an unreadable marker or undecidable lookup keeps it
   buck2           each buck-out directory
   worktrees       each linked git worktree nothing holds, whole, whatever it holds
-  session-tmp     as root: each dead top-level directory of the session roots; anything else there
+  session-tmp     as root: each dead top-level directory of the session roots (each session-tmp and
+                  ~/src/.gotmp, where sessions make scratch folders with mktemp); anything else there
                   is not this step's
-  scratch-mktemp  as root: each directory directly under /mnt/scratch/<user> named as `mktemp -d`
-                  names one (a name, a dot, then 6 to 10 letters and digits with a lowercase letter,
-                  a capital and a digit among them: ci5r15.azZ292) that is dead; never gocache, a
-                  named folder (project.backup, project.Backup) or anything not a directory
+  scratch-mktemp  as root: each directory directly under /mnt/scratch/<user>, /mnt/nvme/<user> or
+                  /mnt/nvme/<user>/scratch named as `mktemp -d` names one (a name, a dot, then 6 to 10
+                  letters and digits with a lowercase letter, a capital and a digit among them:
+                  ci5r15.azZ292) that is dead, and, when it is itself a Go build cache, only while no
+                  Go build runs; never the folder named exactly gocache, a name the pattern does not
+                  match (project.backup, project.Backup) or anything not a directory
   stale-tmp       as root: each regular file of the box user's under /tmp and the box user's tmp
                   roots unchanged for 2 days (mtime and ctime), except one a process holds, one
                   beside a file a process has open or mapped, one below a process's working
@@ -451,7 +454,8 @@ MKTEMP_NAME = re.compile(r"[^./][^/]*\.(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z]
 # The shared Go build cache, <scratch>/gocache: the GOCACHE .bashrc, scripts/agent-session and
 # installers/go-env.sh give every session, where <scratch> is /mnt/scratch/<user> when
 # devbox/gce-disks made it and /mnt/nvme/<user> otherwise. No step removes it: scratch-mktemp keeps
-# it whatever its name, go-caches keeps the one at the top of a root even while no Go build runs, and
+# the folder named exactly gocache (and any other Go cache while a Go build runs), go-caches keeps the
+# one at the top of a root even while no Go build runs, and
 # gocache-trim removes only entries in it. On 2026-12-17 a delete of its 1.5 TB (a `go clean
 # -cache`) ran 33 minutes, and 268 builds failed on missing cache entries meanwhile
 # (dispatch://INFRA-3905/ask/2d16d2bd-f683-433b-8173-090aa173a3c1): `go clean -cache` removes the
@@ -816,8 +820,8 @@ ROOT_SETTINGS = {
     "AGENT_CLEAN_BAZEL_ROOTS": f"~/.cache/bazel/_bazel_{USER}",
     "AGENT_CLEAN_BUCK_ROOTS": f"~/src ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt",
     "AGENT_CLEAN_WORKTREE_ROOTS": f"~/src/*/.worktrees ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt",
-    "AGENT_CLEAN_SESSION_ROOTS": f"/mnt/scratch/{USER}/session-tmp /mnt/nvme/{USER}/session-tmp",
-    "AGENT_CLEAN_SCRATCH_ROOTS": f"/mnt/scratch/{USER}",
+    "AGENT_CLEAN_SESSION_ROOTS": f"/mnt/scratch/{USER}/session-tmp /mnt/nvme/{USER}/session-tmp ~/src/.gotmp",
+    "AGENT_CLEAN_SCRATCH_ROOTS": f"/mnt/scratch/{USER} /mnt/nvme/{USER} /mnt/nvme/{USER}/scratch",
     "AGENT_CLEAN_STALE_ROOTS": f"/tmp /mnt/scratch/{USER}/tmp /mnt/nvme/{USER}/tmp",
 }
 STEP_ROOTS = {
@@ -4876,7 +4880,10 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
     owner = fields[1] if len(fields) == 3 else ""
     # A proven replacement makes the staged tree a duplicate, even when its workspace has returned.
     def removal_hold() -> Keep | None:
-        why = recovery_removal_hold(staged) or (go_build_hold() if duplicate and owner == "go-caches" else None)
+        # A Go cache staged by go-caches, or by scratch-mktemp when the staged tree is one, goes only while no
+        # Go build runs, as at its first removal (step_go_caches, step_scratch_mktemp).
+        go_cache = owner == "go-caches" or (owner == "scratch-mktemp" and is_go_cache(staged))
+        why = recovery_removal_hold(staged) or (go_build_hold() if duplicate and go_cache else None)
         return ("scan", why[1]) if duplicate and why and why[0] == "unknown" else why
 
     scan_failure: Keep = ("scan" if duplicate else "unknown", "the new process scan failed")
@@ -6911,9 +6918,11 @@ def budget_stops(step: Step, left: int) -> bool:
     return True
 
 
-def clean_folders(step: Step, entries: list[tuple[str, str]]) -> None:
-    """Remove each of ENTRIES (root, directory) that is dead (header), whole, as root. Once the run's
-    time budget is spent it looks at no further entry, and says how many it left for the next run."""
+def clean_folders(step: Step, entries: list[tuple[str, str]], also: Callable[[str], Keep | None] | None = None) -> None:
+    """Remove each of ENTRIES (root, directory) that is dead (header), whole, as root, and for which
+    ALSO, when given, names no reason to keep it, before its staging and again at the final guard.
+    Once the run's time budget is spent it looks at no further entry, and says how many it left for
+    the next run."""
     if not step.first_read():
         return
     cutoff = temp_cutoff()
@@ -6923,11 +6932,11 @@ def clean_folders(step: Step, entries: list[tuple[str, str]]) -> None:
             stopped = f"; time budget reached; {len(entries) - n} folders left for the next run"
             break
         DOING.now(f"{step.name}: at folder {n + 1} of {len(entries)}, {entry}")
-        why = step.guarded(entry, step.scan) or dir_age(entry, cutoff)
+        why = step.guarded(entry, step.scan) or dir_age(entry, cutoff) or (also(entry) if also else None)
         if why:
             step.keep(entry, why)
             continue
-        _ = step.take(entry, root)  # the final guard reads /proc again when its read is old
+        _ = step.take(entry, root, also=also)  # the final guard reads /proc again when its read is old
         if step.stopped:
             stopped = f"; stopped at entry {n + 1}"
             break
@@ -7003,7 +7012,19 @@ def step_scratch_mktemp(step: Step) -> None:
             else:
                 step.kept["named"] += 1
     say(f"scratch-mktemp: {len(entries)} directories named as mktemp names them; {step.kept['named']} named folders left alone")
-    clean_folders(step, entries)
+
+    def no_build_if_go_cache(entry: str) -> Keep | None:
+        """A folder that is itself a Go build cache goes only while no Go build runs, as the go-caches
+        step's caches do: Go can name its cache in its configuration file (go env -w GOCACHE), so no
+        process's arguments, environment or open files need show that a build uses it."""
+        if not is_go_cache(entry):
+            return None
+        why = go_build_hold()
+        if why and why[0] == "unknown":
+            step.fail(why[1])
+        return why
+
+    clean_folders(step, entries, also=no_build_if_go_cache)
 
 
 # --- stale-tmp ---------------------------------------------------------------------------------

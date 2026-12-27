@@ -8458,6 +8458,24 @@ class InProcess(unittest.TestCase):
         self.assertEqual(set(ROOT_SETTINGS), set(self.m.ROOT_SETTINGS))
         self.assertEqual({name: os.environ.get(name) for name in self.m.ROOT_SETTINGS}, dict.fromkeys(self.m.ROOT_SETTINGS, ""))
 
+    def test_the_default_session_roots_take_in_src_gotmp(self) -> None:
+        # On sami-devbox on 2026-12-27 sessions made their scratch folders with mktemp under ~/src/.gotmp
+        # (465 GiB in 1,253 folders, 929 of them older than 3 days), which no step's roots named, so
+        # nothing removed a dead one. It is a session root by default, as the session-tmp folders are.
+        with mock.patch.dict(os.environ), mock.patch.object(self.m, "box_home", return_value="/home/someone"):
+            os.environ.pop("AGENT_CLEAN_SESSION_ROOTS", None)
+            self.assertIn("/home/someone/src/.gotmp", self.m.root_words("AGENT_CLEAN_SESSION_ROOTS"))
+
+    def test_the_default_scratch_roots_take_in_the_nvme_scratch_folders(self) -> None:
+        # On sami-devbox on 2026-12-27, 740 mktemp folders directly under /mnt/nvme/sami (213 GiB) and 225
+        # under /mnt/nvme/sami/scratch were all over 2 days old, and neither folder was a default
+        # scratch-mktemp root. The step's mktemp-name rule applies there as it does under /mnt/scratch/<user>.
+        with mock.patch.dict(os.environ):
+            os.environ.pop("AGENT_CLEAN_SCRATCH_ROOTS", None)
+            words = self.m.root_words("AGENT_CLEAN_SCRATCH_ROOTS")
+        user = self.m.USER
+        self.assertEqual(words, [f"/mnt/scratch/{user}", f"/mnt/nvme/{user}", f"/mnt/nvme/{user}/scratch"])
+
     def test_stale_tmp_stops_at_a_spent_time_budget(self) -> None:
         base = self.root / "stale"
         base.mkdir()
@@ -11812,6 +11830,81 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         for name in made:
             self.assertFalse((scratch / name).exists(), name)
         self.assertEqual(step.kept["named"], len(named))
+
+    def test_scratch_mktemp_takes_a_go_cache_folder_only_while_no_go_build_runs(self) -> None:
+        # Sol's review of 1f164cca: /mnt/nvme/sami/gocache-12666.2k2i5E is a Go build cache with a
+        # mktemp name. A Go build can use it through Go's configuration file (go env -w GOCACHE), which
+        # no process's arguments, environment or open files need show, so it goes only while no Go
+        # build runs, as the go-caches step's caches do. A plain mktemp folder is not held back.
+        scratch = self.root / "scratch"
+        cache, plain = scratch / "gocache-12666.2k2i5E", scratch / "review18r3.wL54sS"
+
+        def run(hold: Any) -> Any:
+            for folder in (cache, plain):
+                folder.mkdir(parents=True, exist_ok=True)
+            _ = (cache / "trim.txt").write_text("1\n", encoding="utf-8")
+            _ = (cache / "README").write_text(self.m.GO_README + "\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AGENT_CLEAN_SCRATCH_ROOTS": str(scratch)}), \
+                    mock.patch.object(self.m, "go_build_hold", return_value=hold):
+                step = self.m.Step("scratch-mktemp", True)
+                self.m.step_scratch_mktemp(step)
+            return step
+
+        step = run(("running", "a Go build runs (4242 go1.27.3)"))
+        self.assertTrue(cache.exists())
+        self.assertFalse(plain.exists())
+        self.assertEqual((step.ok, step.removed, step.kept["running"]), (True, 1, 1))
+        step = run(("unknown", "cannot tell whether a Go build runs (4242: permission denied)"))
+        self.assertTrue(cache.exists())
+        self.assertFalse(step.ok)
+        step = run(None)
+        self.assertFalse(cache.exists())
+        self.assertFalse(plain.exists())
+        self.assertEqual((step.ok, step.removed), (True, 2))
+
+    def scratch_go_cache(self, scratch: Path) -> Path:
+        cache = scratch / "gocache-12666.2k2i5E"
+        cache.mkdir(parents=True)
+        _ = (cache / "trim.txt").write_text("1\n", encoding="utf-8")
+        _ = (cache / "README").write_text(self.m.GO_README + "\n", encoding="utf-8")
+        return cache
+
+    def test_scratch_mktemp_keeps_a_go_cache_when_a_go_build_starts_after_its_staging(self) -> None:
+        # Sol's review of 32b33edd: the last check must judge the staged copy, where the markers now are.
+        # Here no Go build runs until the cache has left its path, so only the check after staging sees one.
+        scratch = self.root / "scratch"
+        cache = self.scratch_go_cache(scratch)
+
+        def hold() -> Any:
+            return None if cache.exists() else ("running", "a Go build runs (4242 go1.27.3)")
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SCRATCH_ROOTS": str(scratch)}), \
+                mock.patch.object(self.m, "go_build_hold", side_effect=hold), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.m.Step("scratch-mktemp", True)
+            self.m.step_scratch_mktemp(step)
+        self.assertTrue((cache / "trim.txt").is_file(), out.getvalue())
+        self.assertEqual((step.removed, step.kept["running"]), (0, 1), out.getvalue())
+
+    def test_recovery_keeps_a_staged_scratch_go_cache_duplicate_while_a_go_build_runs(self) -> None:
+        # Sol's review of 32b33edd: a scratch-mktemp Go cache left in staging, its path taken again since,
+        # was discarded by the next run's recovery with no check for a Go build; a go-caches one had that
+        # check. A staged scratch-mktemp copy that is a Go cache now waits for no Go build too.
+        scratch = self.root / "scratch"
+        cache = self.scratch_go_cache(scratch)
+        step = self.m.Step("scratch-mktemp", True)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(step.take(str(cache), str(scratch)), out.getvalue())
+        [item] = step.pending
+        staged = Path(item.q)
+        cache.mkdir()  # a build made its cache again at the old path
+        roots = {"AGENT_CLEAN_SCRATCH_ROOTS": str(scratch)}
+        running = ("running", "a Go build runs (4242 go1.27.3)")
+        said = self.recover(roots, mock.patch.object(self.m, "go_build_hold", return_value=running))
+        self.assertTrue((staged / "trim.txt").is_file(), said)
+        said = self.recover(roots, mock.patch.object(self.m, "go_build_hold", return_value=None))
+        self.assertFalse(staged.exists(), said)
+        self.assertTrue(cache.is_dir(), said)
 
     def scratch_mktemp_batch(self, read_staged: Callable[[Any, dict[str, Path]], Any]) -> tuple[Any, list[Path]]:
         scratch = self.root / "scratch"
