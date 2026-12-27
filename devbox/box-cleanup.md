@@ -490,9 +490,10 @@ keep them from running at all. Each step runs in its share of the budget: what i
 the steps still to run, the last step all that is left. A step with more work than that stops at
 its share as at the budget, fails nothing, says so ("session-tmp: its share of the run's time budget
 is spent (...)"), and the run goes on with its next step, which also gets what an earlier step left
-of its own. The git records of the worktrees in folders a step already removed go while the run's
-own budget lasts, past the step's share, since nothing finds such a record again once its folder is
-gone (`test_a_removed_folders_worktree_record_goes_after_its_step_s_share_is_spent`). On 2026-12-27
+of its own. The git records of the worktrees in folders a step already removed that its share
+stopped go after the last step, in what is left of the run's own budget, since nothing finds such a
+record again once its folder is gone, and a later step keeps its share
+(`test_a_removed_folders_worktree_record_goes_after_the_later_steps_when_its_share_is_spent`). On 2026-12-27
 at 18:04Z `session-tmp` spent the whole 4 hours, and `scratch-mktemp`,
 `stale-tmp` and `bazel-orphans` did not run; at 06:02Z and 12:09Z `stale-tmp` ran to the end of the
 budget, and no run since 2026-12-25 has reached `bazel-orphans`

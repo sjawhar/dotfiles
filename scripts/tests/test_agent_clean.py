@@ -7794,9 +7794,9 @@ os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
         self.assertIn(f"keep {x}: the removal guard expired", said)
         self.assertIn(f"the removal guard of {x} expired before its rm began", said)
 
-    def gated_workers(self, started: list[int]) -> Callable[..., Any]:
-        """A Popen whose removal workers wait, before anything else, for a file that never comes; the pid
-        of each goes on STARTED."""
+    def gated_workers(self, started: list[subprocess.Popen[bytes]]) -> Callable[..., Any]:
+        """A Popen whose removal workers wait, before anything else, for a file that never comes; each goes
+        on STARTED."""
         real_popen = subprocess.Popen
         gate = self.root / "never"
 
@@ -7805,11 +7805,20 @@ os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
                 wait = f"import time\nfrom pathlib import Path\nwhile not Path({str(gate)!r}).exists(): time.sleep(0.01)\n"
                 args = [*args[:3], wait + args[3], *args[4:]]
                 child = real_popen(args, *extra, **kwargs)
-                started.append(child.pid)
+                started.append(child)
                 return child
             return real_popen(args, *extra, **kwargs)
 
         return popen
+
+    @staticmethod
+    def stop_gated(started: list[subprocess.Popen[bytes]]) -> None:
+        """Kill and wait for each gated worker the cleaner has not reaped: one it reaped has a return code,
+        and its pid may be another process's now. A gated worker starts nothing of its own."""
+        for child in started:
+            if child.poll() is None:
+                child.kill()
+                _ = child.wait()
 
     def test_a_removal_worker_stopped_before_its_rm_puts_its_folder_back(self) -> None:
         # Sol's review of 4092fc4b: the parent marks a directory's rm as begun (removing_name) before its
@@ -7820,7 +7829,7 @@ os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
         for case, settings, wanted in (("budget-first", {}, 0), ("guard-first", {"RECHECK_SECONDS": 2, "RECHECK_SET": True}, 1)):
             with self.subTest(case=case):
                 root, (x,) = self.session_folders(f"x-{case}")
-                started: list[int] = []
+                started: list[subprocess.Popen[bytes]] = []
                 self.guard = self.m.Scan()  # a read of now, so its age is the run's to spend
                 self.guard.finish()
                 try:
@@ -7830,9 +7839,7 @@ os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
                                                REMOVAL_WORKERS=2, BUDGET_SECONDS=4, LOCK=str(self.root / f"lock-{case}" / "run.lock"),
                                                **settings)
                 finally:
-                    for pid in started:
-                        with contextlib.suppress(ProcessLookupError):
-                            os.killpg(pid, signal.SIGKILL)
+                    self.stop_gated(started)
                 self.assertEqual(len(started), 1, said)
                 self.assertEqual(code, wanted, said)
                 self.assertTrue((x / "sub" / "f").exists(), said)
@@ -7849,7 +7856,7 @@ os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
         scratch = self.root / "scratch"
         (scratch / "job.aB1c2D" / "sub").mkdir(parents=True)
         log = self.root / "log.jsonl"
-        started: list[int] = []
+        started: list[subprocess.Popen[bytes]] = []
         try:
             code, said = self.run_main(["session-tmp", "scratch-mktemp", "--apply"],
                                        mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root),
@@ -7859,9 +7866,7 @@ os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
                                        mock.patch.object(self.m.BazelRemovals, "kill", staticmethod(lambda child: None)),
                                        REMOVAL_WORKERS=2, BUDGET_SECONDS=4)
         finally:
-            for pid in started:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(pid, signal.SIGKILL)
+            self.stop_gated(started)
         self.assertEqual(code, 1, said)
         self.assertIn("cannot reap removal worker pid", said)
         self.assertEqual([s["step"] for s in json.loads(log.read_text(encoding="utf-8"))["steps"]], ["session-tmp"], said)
@@ -7894,29 +7899,72 @@ os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
         self.assertTrue(line["steps"][0]["error"].startswith(f"cannot remove {x}: "), line["steps"][0])
         self.assertIn("Operation not permitted", line["steps"][0]["error"])
 
-    def test_a_read_that_leaves_less_than_the_margin_still_clears_on_its_last_try(self) -> None:
-        # Sol's review of 4092fc4b: reads of 55 s with a guard age of 60 s each left 5 s, under the margin
-        # (6 s, a tenth of the age), so all READS reads missed it, and the step failed where it had removed
-        # the directory with 5 s to spare. The margin now asks for another read only while one is left;
-        # the last is held to the guard age itself, which the guard right before the rm checks again.
-        candidate = self.root / "c"
-        (candidate / "x").mkdir(parents=True)
-        clock = SkewedClock()
-        reads: list[float] = []
+    def skewed_reads(self, clock: SkewedClock, took: float) -> tuple[Callable[..., Any], list[Any]]:
+        """A live_read whose every read of the step's judging (quiet) takes TOOK s on CLOCK; it, and the
+        reads it made."""
+        reads: list[Any] = []
 
         def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
             scan = self.m.Scan()  # taken now, on the module's clock
             if quiet:
-                clock.skew += 55
-                reads.append(scan.taken)
+                clock.skew += took
+                reads.append(scan)
             scan.finish()
             return scan
 
+        return read, reads
+
+    def test_a_read_already_inside_the_margin_as_it_is_handed_over_is_held_to_its_guard_age(self) -> None:
+        # Sol's review of 2b7db801: reads of 55 s with a guard age of 60 s were handed over inside the
+        # margin (6 s, a tenth of the age), so each folder asked for READS reads where one would do: four
+        # folders of 0.1 s rms took nine reads, 495 s, where #941 took one, 55.4 s. Another read like it
+        # is no younger, so such a read is held to its guard age itself.
+        candidates = [self.root / f"c{n}" for n in range(4)]
+        for candidate in candidates:
+            (candidate / "x").mkdir(parents=True)
+        clock = SkewedClock()
+        read, reads = self.skewed_reads(clock, 55)
+        real_run = self.m.run
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            if args[:1] == ["rm"]:
+                clock.skew += 0.1
+            return real_run(args, **kwargs)
+
         with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "time", clock), \
-                mock.patch.object(self.m, "RECHECK_SECONDS", 60), contextlib.redirect_stdout(io.StringIO()) as out:
+                mock.patch.object(self.m, "run", side_effect=run), mock.patch.object(self.m, "RECHECK_SECONDS", 60), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.folders(*candidates)
+        said = out.getvalue()
+        self.assertEqual(len(reads), 1, said)
+        self.assertEqual((step.removed, step.ok), (4, True), said)
+        self.assertFalse(any(c.exists() for c in candidates), said)
+
+    def test_a_read_that_ages_into_the_margin_still_clears_on_its_last_try(self) -> None:
+        # Sol's review of 4092fc4b: a read handed over with time to spare that aged into the margin before
+        # the judge got to it asked for another read every time, and the step failed after READS reads with
+        # 5 s of its guard age left. The margin asks for another read only while one is left; the last is
+        # held to the guard age itself, which the guard right before the rm checks again.
+        candidate = self.root / "c"
+        (candidate / "x").mkdir(parents=True)
+        clock = SkewedClock()
+        read, reads = self.skewed_reads(clock, 1)
+        real_saw = self.m.Step.saw
+        aged: list[Any] = []
+
+        def saw(step: Any, scan: Any) -> None:
+            if any(scan is r for r in reads) and not any(scan is a for a in aged):
+                aged.append(scan)
+                clock.skew += 54  # the read ages to 55 s of its 60 s before the judge checks it
+            real_saw(step, scan)
+
+        with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "time", clock), \
+                mock.patch.object(self.m.Step, "saw", saw), mock.patch.object(self.m, "RECHECK_SECONDS", 60), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
             step = self.folders(candidate)
         said = out.getvalue()
         self.assertEqual(len(reads), self.m.READS, said)
+        self.assertEqual(len(aged), self.m.READS, said)
         self.assertEqual((step.removed, step.ok), (1, True), said)
         self.assertFalse(candidate.exists(), said)
 
@@ -13738,17 +13786,22 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                 self.assertTrue(step.ok, out.getvalue())
                 self.assertNotIn(record, self.records(main), f"the record of {tree} outlived its folder:\n{out.getvalue()}")
 
-    def test_a_removed_folders_worktree_record_goes_after_its_step_s_share_is_spent(self) -> None:
-        # Sol's review of 4092fc4b: a folder removed as its step's share of the run's budget ran out kept
-        # its worktree's locked record, which nothing finds again once the folder is gone, though the run
-        # had time left. A record of a folder already removed now goes while the run's own budget lasts.
+    def test_a_removed_folders_worktree_record_goes_after_the_later_steps_when_its_share_is_spent(self) -> None:
+        # Sol's reviews of 4092fc4b and 2b7db801: a folder removed as its step's share of the run's budget
+        # ran out kept its worktree's locked record, which nothing finds again once the folder is gone,
+        # though the run had time left; and the record's removal, given the run's own budget there and
+        # then, could spend the later steps' time (a 50 s rm as the owner in a 100 s run: session-tmp did
+        # not run). The records a share stops now go after the last step, in what is left of the run.
         main = self.pushed_clone(self.root / "src" / "repo")
         scratch = self.root / "scratch"
         folder, tree = scratch / "rev.aB3dE9", scratch / "rev.aB3dE9" / "mw"
         self.locked_worktree(main, tree)
         self.assertIn("mw", self.records(main), "the premise: git records the worktree")
+        sessions, (s,) = self.session_folders("s")
+        log = self.root / "log.jsonl"
         clock = SkewedClock()
-        real_run = self.m.run
+        read, _ = self.skewed_reads(clock, 0)
+        real_run, real_as_owner = self.m.run, self.m.as_owner
         skewed = False
 
         def run(args: list[str], **kwargs: Any) -> Any:
@@ -13756,24 +13809,34 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
             r = real_run(args, **kwargs)
             if args[:1] == ["rm"] and not skewed:
                 skewed = True
-                clock.skew += 51  # the step's share (50 s of the run's 100 s) runs out as the folder's rm ends
+                clock.skew += 51  # scratch-mktemp's share (50 s of the run's 100 s) runs out as its rm ends
             return r
 
-        out = io.StringIO()
-        self.fresh_guard()
-        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SCRATCH_ROOTS": str(scratch)}), mock.patch.object(self.m, "time", clock), \
-                mock.patch.object(self.m, "run", side_effect=run), mock.patch.object(self.m, "BUDGET_SECONDS", 100), \
-                contextlib.redirect_stdout(out):
-            self.m.BUDGET.begin()
-            self.m.BUDGET.share("scratch-mktemp", 2)
-            step = self.m.Step("scratch-mktemp", True)
-            self.m.step_scratch_mktemp(step)
-            share_left, run_left = self.m.BUDGET.left(), self.m.BUDGET.run_ends - clock.monotonic()
-        self.assertTrue(skewed, out.getvalue())
-        self.assertFalse(folder.exists(), out.getvalue())
-        self.assertLessEqual(share_left, 0, "the premise: the step's share is spent")
-        self.assertGreater(run_left, 0, "the premise: the run has time left")
-        self.assertNotIn("mw", self.records(main), f"the record of {tree} outlived its folder:\n{out.getvalue()}")
+        def as_owner(*args: Any, **kwargs: Any) -> Any:
+            clock.skew += 50  # a slow rm of the record, as the repository's owner: past the run's budget
+            return real_as_owner(*args, **kwargs)
+
+        code, said = self.run_main(["scratch-mktemp", "session-tmp", "--apply"],
+                                   mock.patch.dict(os.environ, {"AGENT_CLEAN_SCRATCH_ROOTS": str(scratch),
+                                                                "AGENT_CLEAN_SESSION_ROOTS": str(sessions),
+                                                                "AGENT_CLEAN_LOG": str(log)}),
+                                   mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "time", clock),
+                                   mock.patch.object(self.m, "run", side_effect=run),
+                                   mock.patch.object(self.m, "as_owner", side_effect=as_owner),
+                                   # run_main sets ROOT, so the owner's rm would go through runuser, which
+                                   # only root may use: run it as this user, as a run without ROOT does.
+                                   mock.patch.object(self.m, "owner_prefix", return_value=[]),
+                                   BUDGET_SECONDS=100)
+        self.assertTrue(skewed, said)
+        self.assertEqual(code, 0, said)
+        self.assertFalse(folder.exists(), said)
+        self.assertFalse(s.exists(), said)
+        self.assertIn("scratch-mktemp: its share of the run's time budget is spent", said)
+        self.assertNotIn("not run", said)
+        self.assertNotIn("mw", self.records(main), f"the record of {tree} outlived its folder:\n{said}")
+        self.assertLess(said.index("session-tmp: removed 1 of 1"), said.index(f"forgot the git record of {tree}"), said)
+        line = json.loads(log.read_text(encoding="utf-8"))
+        self.assertEqual([(st["step"], st["ok"]) for st in line["steps"]], [("scratch-mktemp", True), ("session-tmp", True)], said)
 
     def test_a_folder_kept_from_staging_keeps_its_worktree_record(self) -> None:
         # a goes; b, which the read after its move holds, goes back, and its record stays with it.
