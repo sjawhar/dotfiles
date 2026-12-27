@@ -29,7 +29,9 @@ class Refusal(Exception):
     pass
 
 Part = tuple[int, int, str]
-PrefixParts = dict[Path, list[Part] | None]
+# The row's byte_len as the parts read saw it, and the parts, or None when the layout is broken.
+StoredPrefix = tuple[int, list[Part] | None]
+PrefixParts = dict[Path, StoredPrefix]
 
 
 class AdoptedFile(TypedDict):
@@ -247,22 +249,27 @@ def stored_prefix_parts(length: str) -> str:
 def store_prefix_parts(dsn: str, lengths: dict[Path, tuple[int, int]]) -> PrefixParts:
     if not lengths:
         return {}
-    values = ", ".join(f"({quote(str(path))}, {local}::bigint, {stored}::bigint)"
-                       for path, (local, stored) in lengths.items())
+    values = ", ".join(f"({quote(str(path))}, {local}::bigint)" for path, (local, _) in lengths.items())
+    # Read the layout and the length the layout is measured against in one transaction, and leave
+    # the caller to compare. Pinning the read to a byte_len from the earlier store_rows() dropped
+    # the row of every transcript its own session was still appending to, which reached the caller
+    # as a missing key and was reported as noncontiguous parts.
     query = (
-        f"SELECT json_build_array(f.path, {stored_prefix_parts('wanted.prefix_len')}) "
-        + f"FROM (VALUES {values}) AS wanted(path, prefix_len, byte_len) "
-        + "JOIN public.omp_session_files f USING (path) "
-        + "WHERE coalesce(f.byte_len, octet_length(f.content)) = wanted.byte_len;"
+        f"SELECT json_build_array(f.path, coalesce(f.byte_len, octet_length(f.content)), "
+        + f"{stored_prefix_parts('wanted.prefix_len')}) "
+        + f"FROM (VALUES {values}) AS wanted(path, prefix_len) "
+        + "JOIN public.omp_session_files f USING (path);"
     )
     lines = sql(dsn, query, prefix_bytes=sum(local for local, _ in lengths.values()))
-    return {Path(path): parts for path, parts in
-            (cast(tuple[str, list[Part] | None], json.loads(line)) for line in lines)}
+    return {Path(path): (byte_len, parts) for path, byte_len, parts in
+            (cast(tuple[str, int, list[Part] | None], json.loads(line)) for line in lines)}
 
 
-def ensure_local_prefix(path: Path, st: os.stat_result, stored: tuple[int, int], parts: list[Part] | None, *,
+def ensure_local_prefix(path: Path, st: os.stat_result, stored: tuple[int, int], prefix: StoredPrefix | None, *,
                         unchanged: bool = False, remember: bool = False) -> str | None:
-    if not unchanged and st.st_size > stored[1]:
+    # An append-only transcript can grow between the two reads; measure against what the parts read saw.
+    byte_len, parts = prefix if prefix is not None else (stored[1], None)
+    if not unchanged and st.st_size > byte_len:
         raise Refusal(f"{path} is larger than its SQL row; reconcile the transcripts before running omp --resume")
     if parts is None:
         raise Refusal(f"{path} has noncontiguous SQL transcript parts or an unverified row; reconcile it before running omp --resume")
@@ -1072,8 +1079,11 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
             for path, before in stats.items():
                 quoted = quote(str(path))
                 if path in stored:
-                    manifest.append(f"({quoted}, true, 0, NULL, NULL, {stored[path][1]}, "
-                                    + f"{quote(json.dumps(prefixes[path]))}, {before.st_size})")
+                    # The byte_len that the parts were measured against, so the import's own
+                    # verification still refuses a row that moved after this read.
+                    stored_bytes, stored_parts = prefixes[path]
+                    manifest.append(f"({quoted}, true, 0, NULL, NULL, {stored_bytes}, "
+                                    + f"{quote(json.dumps(stored_parts))}, {before.st_size})")
                     adopted[str(path)] = adopted_file(before, local_digest(path, before))
                     continue
                 if not stat.S_ISREG(before.st_mode):

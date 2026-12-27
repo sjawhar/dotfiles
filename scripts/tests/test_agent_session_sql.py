@@ -150,16 +150,16 @@ elif 'SELECT json_build_array(path, start_offset, total_bytes, content)' in quer
             print(json.dumps([path, len(data[:cut].encode()), total, data[cut:]]))
 elif "sha256(" in query:
     contents = json.loads(os.environ.get("ROW_CONTENTS", "{}"))
-    for path, prefix, size in re.findall(r"\\('((?:[^']|'')+)', (\\d+)::bigint, (\\d+)::bigint\\)", query):
+    for path, prefix in re.findall(r"\\('((?:[^']|'')+)', (\\d+)::bigint\\)", query):
         path = path.replace("''", "'")
         if path in rows:
-            if path == os.environ.get("UNVERIFIED_PATH"):
-                print(json.dumps([path, None]))
-                continue
             data = contents[path].encode() if path in contents else Path(path).read_bytes()
-            if len(data) == int(size):
-                cut = data[:int(prefix)]
-                print(json.dumps([path, [[0, len(cut), hashlib.sha256(cut).hexdigest()]] if cut else []]))
+            if path == os.environ.get("UNVERIFIED_PATH"):
+                print(json.dumps([path, len(data), None]))
+                continue
+            cut = data[:int(prefix)]
+            print(json.dumps([path, len(data),
+                              [[0, len(cut), hashlib.sha256(cut).hexdigest()]] if cut else []]))
 else:
     sizes = json.loads(os.environ.get("ROW_LENGTHS", "{}"))
     dirs = re.findall(r"""path COLLATE "C" >= '([^']+)'""", query)
