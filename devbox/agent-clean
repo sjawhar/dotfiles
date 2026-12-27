@@ -135,10 +135,11 @@ The steps, biggest first:
   session-tmp     as root: each dead top-level directory of the session roots (each session-tmp and
                   ~/src/.gotmp, where sessions make scratch folders with mktemp); anything else there
                   is not this step's
-  scratch-mktemp  as root: each directory directly under /mnt/scratch/<user> named as `mktemp -d`
-                  names one (a name, a dot, then 6 to 10 letters and digits with a lowercase letter,
-                  a capital and a digit among them: ci5r15.azZ292) that is dead; never gocache, a
-                  named folder (project.backup, project.Backup) or anything not a directory
+  scratch-mktemp  as root: each directory directly under /mnt/scratch/<user>, /mnt/nvme/<user> or
+                  /mnt/nvme/<user>/scratch named as `mktemp -d` names one (a name, a dot, then 6 to 10
+                  letters and digits with a lowercase letter, a capital and a digit among them:
+                  ci5r15.azZ292) that is dead; never gocache, a named folder (project.backup,
+                  project.Backup) or anything not a directory
   stale-tmp       as root: each regular file of the box user's under /tmp and the box user's tmp
                   roots unchanged for 2 days (mtime and ctime), except one a process holds, one
                   beside a file a process has open or mapped, one below a process's working
@@ -818,7 +819,7 @@ ROOT_SETTINGS = {
     "AGENT_CLEAN_BUCK_ROOTS": f"~/src ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt",
     "AGENT_CLEAN_WORKTREE_ROOTS": f"~/src/*/.worktrees ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt",
     "AGENT_CLEAN_SESSION_ROOTS": f"/mnt/scratch/{USER}/session-tmp /mnt/nvme/{USER}/session-tmp ~/src/.gotmp",
-    "AGENT_CLEAN_SCRATCH_ROOTS": f"/mnt/scratch/{USER}",
+    "AGENT_CLEAN_SCRATCH_ROOTS": f"/mnt/scratch/{USER} /mnt/nvme/{USER} /mnt/nvme/{USER}/scratch",
     "AGENT_CLEAN_STALE_ROOTS": f"/tmp /mnt/scratch/{USER}/tmp /mnt/nvme/{USER}/tmp",
 }
 STEP_ROOTS = {

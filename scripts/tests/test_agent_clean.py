@@ -8466,6 +8466,16 @@ class InProcess(unittest.TestCase):
             os.environ.pop("AGENT_CLEAN_SESSION_ROOTS", None)
             self.assertIn("/home/someone/src/.gotmp", self.m.root_words("AGENT_CLEAN_SESSION_ROOTS"))
 
+    def test_the_default_scratch_roots_take_in_the_nvme_scratch_folders(self) -> None:
+        # On sami-devbox on 2026-12-27, 740 mktemp folders directly under /mnt/nvme/sami (213 GiB) and 225
+        # under /mnt/nvme/sami/scratch were all over 2 days old, and no step's roots named either folder.
+        # scratch-mktemp's mktemp-name rule applies there as it does under /mnt/scratch/<user>.
+        with mock.patch.dict(os.environ):
+            os.environ.pop("AGENT_CLEAN_SCRATCH_ROOTS", None)
+            words = self.m.root_words("AGENT_CLEAN_SCRATCH_ROOTS")
+        user = self.m.USER
+        self.assertEqual(words, [f"/mnt/scratch/{user}", f"/mnt/nvme/{user}", f"/mnt/nvme/{user}/scratch"])
+
     def test_stale_tmp_stops_at_a_spent_time_budget(self) -> None:
         base = self.root / "stale"
         base.mkdir()
