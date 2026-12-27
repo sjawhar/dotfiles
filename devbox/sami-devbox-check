@@ -478,9 +478,9 @@ mise_check() {
     [[ -z "$missing" ]] && ok "mise: every pin in mise.toml is installed" || fail "mise ls --missing: $(tr '\n' ';' <<<"$missing")"
 }
 
-# Pinned tools, Docker's configured GHCR route, and the session's Slack MCP credential.
+# Pinned tools, Docker's configured GHCR route, and a real turn from each model route.
 tools_check() {
-    local got live model rc
+    local got model rc
     knives_check
 
     rc=0
@@ -495,26 +495,6 @@ tools_check() {
         fail "docker in the box: GHCR_PULL_TOKEN resolves but Docker has no credential route for ghcr.io"
     fi
 
-    # agent.db is not copied to this machine and it holds no person's login (INFRA-993 decision
-    # 18:24Z), so no live credential there is the expected state, named by two WAIT lines.
-    read -r got live < <(python3 - "$HOME/.omp/agent/agent.db" <<'PY' 2>&1
-import sqlite3, sys
-try:
-    db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
-    q = "select count(*) from auth_credentials where disabled_cause is null"
-    slack = db.execute(q + " and provider = 'mcp_oauth:profile:default:https://mcp.slack.com/mcp'").fetchone()[0]
-    print(slack, db.execute(q).fetchone()[0])
-except Exception as e:
-    print("error", str(e).replace(" ", "_"))
-PY
-)
-    if [[ "$got" == 1 ]]; then
-        ok "slack MCP: omp holds one live Slack credential"
-    elif [[ "$got" == 0 && "$live" == 0 ]]; then
-        echo "WAIT slack MCP: needs a person's Slack OAuth (Sami's), which the spec bars on this machine; agent.db is not copied (decided 18:24Z)"
-    else
-        fail "slack MCP: live Slack credentials: $got (all live credentials: $live)"
-    fi
     # anthropic/ and google/ go through the model gateway with this box's per-call token (omp/models.local.yml's
     # built-in entries, dispatch://INFRA-5923): a real turn from inside the box.
     got="$(timeout 200 omp -p "say ok" --model anthropic/claude-opus-4-8 2>&1 | tail -1)"
@@ -1002,9 +982,9 @@ host_logins() {
     host_omp_logins
 }
 
-# omp's own credential store on the host. Every live row is a person's login, with these exceptions:
-# the Slack MCP login, which the box half's "slack MCP" line judges, and two logins Sami added himself,
-# each matched by provider, account and creation time and a note: his Anthropic login of 2026-11-03
+# omp's own credential store on the host. Every live row is a person's login. Slack has none here: the
+# sessions read it through the secrets broker (scripts/slack-mcp-header). Two logins are allowed, which
+# Sami added himself, each matched by provider, account and creation time: his Anthropic login of 2026-11-03
 # 22:40Z (interactive /login in session 01a13dca's omp, while he fixed the stalled sessions), and his
 # Codex login of 2026-11-11 00:53Z, which the implementation roles run on
 # (dispatch://INFRA-2212/comment/a2e7c2d6-c3bc-4153-964d-def0409b241e; devbox/sami-devbox-model-routes).
@@ -1026,7 +1006,6 @@ PY
     while IFS= read -r row; do
         [[ -z "$row" ]] && continue
         case "$row" in
-            "mcp_oauth:profile:default:https://mcp.slack.com/mcp|"*) ;;
             "$SAMI_ANTHROPIC_LOGIN") note "logins: omp agent.db holds Sami's own login, added by him 22:40Z while fixing the stall (anthropic, sami@theorem.dev, created 2026-11-03T22:40Z)" ;;
             "$SAMI_CODEX_LOGIN") note "logins: omp agent.db holds Sami's own Codex login, added by him for the implementation roles (openai-codex, sami@theorem.dev, created 2026-11-11T00:53Z)" ;;
             *) other+=("$row") ;;
