@@ -259,6 +259,13 @@ export CODEGRAPH_TELEMETRY="${CODEGRAPH_TELEMETRY:-0}"
 # session_env in scripts/agentbox sets the same in a box, where it is the box session's own context.
 export OMP_CONTEXT=theorem
 
+# The broker secret Envoy's slack_post posts with: Theorem Bot's token. slack_post refuses to post
+# where this variable is unset, from the Legion release of cybermonklabs/legion#14760 on
+# (dispatch://INFRA-9191). The Legion Slack app's token serves Legion's own pods alone, and a box or
+# host session is not one of them, so a caller's value is replaced. session_env in scripts/agentbox
+# sets the same in a box.
+export SLACK_POST_SECRET_NAME=THEOREM_BOT_SLACK_TOKEN
+
 # The leak checks' switch (scripts/leak-check.sh, dispatch://INFRA-3905): off until a check runs in
 # under a second. The value travels with the session, so a check this session's work runs from a
 # copy outside the checkout, such as the pre-push hook an image bakes into /opt/legion/githooks,
