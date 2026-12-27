@@ -2635,7 +2635,7 @@ class AgentboxMove(unittest.TestCase):
             'say() { echo "$*"; }\n',
             f'move_to_copy_lists < <(printf "mirror\\t%s\\n" "{repo}")\n',
             'move_to_clone_missing devbox && move_to_git_native_plan devbox && ',
-            'move_to_git_native_push devbox && move_to_copy devbox first && ',
+            'move_to_git_native_push devbox preflight && move_to_copy devbox first && ',
             'move_to_git_native_finish devbox preflight || { echo "MOVE FAILED: $MOVE_TO_WHY"; exit 1; }\n',
             after]))
 
@@ -2648,6 +2648,12 @@ class AgentboxMove(unittest.TestCase):
 
     def colocated_clone_fixture(self) -> tuple[Path, Path, str, str]:
         repo, there = self.native_clone_fixture()
+        commit, operation = self.colocate(repo)
+        return repo, there, commit, operation
+
+    def colocate(self, repo: Path) -> tuple[str, str]:
+        """Make repo a colocated jj checkout with a commit that only its operation log names, and
+        return that commit and the operation that shows it."""
         resolved = subprocess.run(["mise", "which", "jj"], capture_output=True, text=True, check=True)
         jj_binary = Path(resolved.stdout.strip())
         cfg = self.root / "jj.toml"
@@ -2666,7 +2672,12 @@ class AgentboxMove(unittest.TestCase):
         refs = subprocess.run(["/usr/bin/git", "-C", str(repo), "branch", "--contains", commit],
                               capture_output=True, text=True, check=True)
         self.assertEqual(refs.stdout, "", "the fixture commit must not be on a git branch")
-        return repo, there, commit, operation
+        return commit, operation
+
+    def drop_object(self, repo: Path, revision: str) -> None:
+        name = subprocess.run(["/usr/bin/git", "-C", str(repo), "rev-parse", "--verify", revision],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        (repo / ".git/objects" / name[:2] / name[2:]).unlink()
 
     def test_a_fresh_git_move_preserves_tracked_edits_and_deletions(self) -> None:
         repo, there = self.native_clone_fixture()
@@ -2732,6 +2743,50 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(
             {str(p.relative_to(repo)): p.read_bytes() for p in repo.rglob("*") if p.is_file()},
             before, "a retried move changed its source")
+
+    def test_a_git_move_that_cannot_carry_the_jj_objects_stops_before_the_copy(self) -> None:
+        # The commit is the tip of a jj keep ref; the file's content only its tree names.
+        for i, (missing, shared) in enumerate((("", False), (":history-only", False), ("", True))):
+            with self.subTest(missing=missing or "commit", shared=shared):
+                if i:
+                    self.doCleanups()
+                    self.tearDown()
+                    self.setUp()
+                repo, there, commit, _operation = self.colocated_clone_fixture()
+                if shared:
+                    there.parent.mkdir(parents=True, exist_ok=True)
+                    _ = subprocess.run(["/usr/bin/git", "clone", "-q", str(self.root / "origin.git"), str(there)], check=True)
+                _ = (repo / "new-file").write_text("untracked work\n", encoding="utf-8")
+                self.drop_object(repo, commit + missing)
+                moved = self.native_clone_run(repo)
+                self.assertNotEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertIn("MOVE FAILED: Jujutsu history", moved.stdout)
+                self.assertTrue((there / ".git").is_dir(), "the refusal came before the clone, not from its objects")
+                self.assertFalse((self.root / "RSYNC").exists(), "files were copied before the objects were checked")
+                self.assertFalse((there / "new-file").exists())
+                self.assertFalse((there / ".jj").exists())
+
+    def test_the_relauncher_refuses_missing_jj_objects_before_its_first_copy(self) -> None:
+        _ = self.moving_session()
+        self.set_pids(999999901)
+        self.set_panes({999999900: ("%81", "agents:4.1")})
+        self.target()
+        # The target has its own clone of the session's other checkout, under a second root.
+        far = self.root / "far"
+        far.mkdir()
+        _ = subprocess.run(["/usr/bin/git", "clone", "-q", str(self.other), str(far / "other")], check=True)
+        _ = (self.stubs / "ssh").rename(self.stubs / "ssh-target")
+        self.env.update({"STUB_SRC": str(self.src), "STUB_FAR": str(far)})
+        write_stub(self.stubs, "ssh", f'exec "{self.stubs}/ssh-target" "${{@//$STUB_SRC/$STUB_FAR}}"')
+        commit, _operation = self.colocate(self.other)
+        planned = self.move_to()
+        self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
+        [job] = self.jobs()
+        self.drop_object(self.other, commit)
+        run = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn(f"refused, nothing was hung up: Jujutsu history of {self.other}", run.stdout)
+        self.assertFalse((self.root / "RSYNC").exists(), "files were copied before the objects were checked")
 
     def git_refs(self, repo: Path, *namespaces: str) -> str:
         return subprocess.run(

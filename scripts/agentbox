@@ -9490,9 +9490,10 @@ move_to_git_native_prepush() {
     return 0
 }
 
-# After the hang-up, before the mirror: push each tree's HEAD and register the tree on the
-# target. Only HEAD, a small delta once the branches went before the hang-up. Sets MOVE_TO_WHY
-# on failure.
+# Before the first copy (STAGE preflight) and after the hang-up, before the last one: push each
+# tree's HEAD and register the tree on the target. Only HEAD, a small delta once the branches went
+# before the hang-up. In the preflight, the objects a tree's Jujutsu history needs go too, so a
+# move that cannot carry them stops before it copies a file. Sets MOVE_TO_WHY on failure.
 # move_commit_on_origin TREE SHA: true when that commit is on the repository's GitHub origin, so
 # the target can fetch it instead of taking a push (only local refs are read, no network).
 move_commit_on_origin() {
@@ -9502,7 +9503,7 @@ move_commit_on_origin() {
 }
 
 move_to_git_native_push() {
-    local target="$1" n w common tag head branch script
+    local target="$1" stage="${2:-final}" n w common tag head branch script
     for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
         w="${n%%$'\t'*}" common="${n#*$'\t'}"
         move_to_jj_supported "$w" "$common" || return 1
@@ -9538,6 +9539,11 @@ git --git-dir=\"\$c\" update-ref -d \"\$tag\""
             MOVE_TO_WHY="the git tree $w could not be registered in $target:$common"
             return 1
         fi
+        if [[ "$stage" == preflight && ( -e "$w/.jj" || -L "$w/.jj" ) ]] \
+            && ! move_to_jj_objects "$target" "$w" "$common" fsck; then
+            MOVE_TO_WHY="Jujutsu history of $w could not be preserved on $target; the source is kept"
+            return 1
+        fi
     done
     return 0
 }
@@ -9562,10 +9568,12 @@ move_to_jj_supported() {
     return 1
 }
 
-# Old Jujutsu operations name objects on no Git ref. Keep those objects even across Git GC;
-# a fresh clone also needs the source's refs, or jj imports their absence as bookmark deletions.
-move_to_git_native_jj() (
-    local target="$1" w="$2" common="$3" stage="$4" tmp ref object type
+# move_to_jj_objects TARGET TREE COMMON [fsck]: old Jujutsu operations name objects on no Git ref.
+# Keep those objects even across Git GC; a fresh clone also needs the source's refs, or jj imports
+# their absence as bookmark deletions. It reads nothing the copy brings, so the preflight push runs
+# it before the first copy, with `fsck`, which reads a fresh clone's whole object graph.
+move_to_jj_objects() (
+    local target="$1" w="$2" common="$3" fsck="${4:-}" tmp ref object type
     tmp="$(mktemp -d)" || return 1
     trap 'rm -rf "$tmp"' EXIT
     GIT_NO_LAZY_FETCH=1 git -C "$w" cat-file --batch-all-objects --batch-check='%(objectname)' | LC_ALL=C sort >"$tmp/source" || return 1
@@ -9598,26 +9606,32 @@ move_to_git_native_jj() (
             printf 'prepare\ncommit\n'
         } >"$tmp/refs" || return 1
         move_remote "$target" "git --git-dir=$(printf '%q' "$common") update-ref --stdin" <"$tmp/refs" || return 1
+        [[ -z "$fsck" ]] || move_remote "$target" "git --git-dir=$(printf '%q' "$common") fsck --full --no-dangling" </dev/null || return 1
     fi
+)
+
+# After the copy: jj on the target opens the history the copied .jj names.
+move_to_jj_opens() {
+    local target="$1" w="$2" common="$3" stage="$4"
     move_remote "$target" "$(declare -f move_to_jj_supported)
 set -e
 w=$(printf '%q' "$w") c=$(printf '%q' "$common") stage=$(printf '%q' "$stage") fresh=$(printf '%q' "${MOVE_TO_FRESH[$w]:-}")
 move_to_jj_supported \"\$w\" \"\$c\" || exit 1
 if [ \"\$stage\" = preflight ] && [ -n \"\$fresh\" ]; then
-    git --git-dir=\"\$c\" fsck --full --no-dangling
     jj -R \"\$w\" --ignore-working-copy debug reindex
 fi
 jj -R \"\$w\" --ignore-working-copy log --no-graph -r 'all()' >/dev/null
 jj -R \"\$w\" --ignore-working-copy op log --no-graph >/dev/null" </dev/null
-)
+}
 
-# After the mirror: each tree's index from its HEAD, its files as the mirror left them.
+# After the mirror: the objects written since the last push, jj's history on the target, and each
+# tree's index from its HEAD, its files as the mirror left them.
 move_to_git_native_finish() {
-    local target="$1" stage="${2:-final}" n w
+    local target="$1" stage="${2:-final}" n w common
     for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
-        w="${n%%$'\t'*}"
+        w="${n%%$'\t'*}" common="${n#*$'\t'}"
         if [[ -e "$w/.jj" || -L "$w/.jj" ]]; then
-            if ! move_to_git_native_jj "$target" "$w" "${n#*$'\t'}" "$stage"; then
+            if ! move_to_jj_objects "$target" "$w" "$common" || ! move_to_jj_opens "$target" "$w" "$common" "$stage"; then
                 MOVE_TO_WHY="Jujutsu history of $w could not be preserved on $target; the source is kept"
                 return 1
             fi
@@ -10846,7 +10860,7 @@ move_to_run() {
     # sessions still run.
     MOVE_TO_STATE="copying to $target, before the hang-up"
     MOVE_TO_WHY=""
-    if ! move_to_git_native_push "$target" || ! move_to_copy "$target" "$stamp-before" "before the hang-up" \
+    if ! move_to_git_native_push "$target" preflight || ! move_to_copy "$target" "$stamp-before" "before the hang-up" \
         || ! move_to_git_native_finish "$target" preflight; then
         [[ -n "$MOVE_TO_WHY" ]] || MOVE_TO_WHY="the first copy to $target failed (above)"
         say "refused, nothing was hung up: $MOVE_TO_WHY"
