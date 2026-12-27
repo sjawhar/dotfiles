@@ -85,8 +85,8 @@ def script_argv() -> list[str]:
 
 # Every root setting of the script (its ROOT_SETTINGS): a test sets each, empty unless it names its own,
 # so no step it runs reaches a default root (/tmp, ~/.cache) of this machine.
-ROOT_SETTINGS = ("AGENT_CLEAN_GO_ROOTS", "AGENT_CLEAN_BAZEL_ROOTS", "AGENT_CLEAN_BUCK_ROOTS", "AGENT_CLEAN_WORKTREE_ROOTS",
-                 "AGENT_CLEAN_SESSION_ROOTS", "AGENT_CLEAN_SCRATCH_ROOTS", "AGENT_CLEAN_STALE_ROOTS")
+ROOT_SETTINGS = ("AGENT_CLEAN_GO_ROOTS", "AGENT_CLEAN_BAZEL_ROOTS", "AGENT_CLEAN_BUCK_ROOTS", "AGENT_CLEAN_CACHE_ROOTS",
+                 "AGENT_CLEAN_WORKTREE_ROOTS", "AGENT_CLEAN_SESSION_ROOTS", "AGENT_CLEAN_SCRATCH_ROOTS", "AGENT_CLEAN_STALE_ROOTS")
 # A notice's key names the host as agent-clean does: its short name.
 HOST = socket.gethostname().split(".")[0]
 IS_ROOT = os.getuid() == 0
@@ -97,6 +97,12 @@ CAPABILITY_TIMEOUT = 15
 
 # The lock shims/git puts on every worktree an agent session adds (AGENTC-431).
 AGENT_LOCK = "agent session: locked on add (AGENTC-431)"
+
+# The Cache Directory Tagging spec's signature (https://bford.info/cachedir/), and the whole tag Cargo
+# writes in each target/ it makes.
+CACHEDIR_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+CACHEDIR_TAG = (CACHEDIR_SIGNATURE + b"\n# This file is a cache directory tag created by cargo.\n"
+                + b"# For information about cache directory tags see https://bford.info/cachedir/\n")
 
 DOCKER_STUB = r"""#!/bin/bash
 echo "$*" >>"$STUB_LOG"
@@ -318,6 +324,18 @@ class AgentClean(BoundedTestCase):
             outs[name] = out
         self.env["AGENT_CLEAN_BUCK_ROOTS"] = str(src)
         return outs
+
+    def cache_dir(self, rel: str, tag: bytes | None = CACHEDIR_TAG) -> Path:
+        """A cache directory at SRC/REL as Cargo makes target/: a CACHEDIR.TAG holding TAG (none when
+        None) and a file two levels down; cache-dirs' root is SRC."""
+        src = self.root / "src"
+        cache = src / rel
+        (cache / "debug" / "deps").mkdir(parents=True)
+        if tag is not None:
+            _ = (cache / "CACHEDIR.TAG").write_bytes(tag)
+        _ = (cache / "debug" / "deps" / "lib.rlib").write_text("x", encoding="utf-8")
+        self.env["AGENT_CLEAN_CACHE_ROOTS"] = str(src)
+        return cache
 
     def test_a_dry_run_removes_nothing(self) -> None:
         out = self.buck_outs("old")["old"]
@@ -1939,6 +1957,174 @@ with mock.patch.dict(m, ROOT=True, READER=[*sys.orig_argv[:3], script, fd, block
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(outs["a"].exists(), r.stdout)
         self.assertTrue(outs["b"].exists(), r.stdout)
+
+    # --- cache-dirs ----------------------------------------------------------------------------
+    # On sami-devbox on 2026-12-27 the 135 clean, pushed clones under /mnt/nvme/sami/worktrees took 550,542 MiB,
+    # nearly all of it Cargo's target/ (73.5 GB in one), and no step removed any of it.
+
+    def test_cache_dirs_takes_a_directory_whose_cachedir_tag_is_signed(self) -> None:
+        cache = self.cache_dir("proj/target")
+        r = self.clean("cache-dirs", **self.aged())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"would remove {cache}\n", r.stdout)
+        self.assertIn("cache-dirs: would remove 1 of 1 cache directories", r.stdout)
+        self.assertTrue(cache.exists())
+
+    def test_cache_dirs_takes_no_directory_whose_cachedir_tag_lacks_the_signature(self) -> None:
+        # The Cache Directory Tagging spec: a CACHEDIR.TAG marks a cache only when it begins with the
+        # signature, byte for byte. Anything else of that name marks nothing: another hash, a cut-off or
+        # lower-case signature, the signature further on, an empty file, a FIFO (which must not hold
+        # the read up) and a symlink to a signed tag.
+        signed = self.cache_dir("signed/target")
+        unsigned = {
+            "other-hash": self.cache_dir("other-hash/target", b"Signature: 00000000000000000000000000000000\n"),
+            "cut-off": self.cache_dir("cut-off/target", CACHEDIR_SIGNATURE[:-1] + b"\n"),
+            "lower-case": self.cache_dir("lower-case/target", CACHEDIR_TAG.lower()),
+            "further-on": self.cache_dir("further-on/target", b"# a tag\n" + CACHEDIR_TAG),
+            "empty": self.cache_dir("empty/target", b""),
+            "fifo": self.cache_dir("fifo/target", None),
+            "symlink": self.cache_dir("symlink/target", None),
+        }
+        os.mkfifo(unsigned["fifo"] / "CACHEDIR.TAG")
+        (unsigned["symlink"] / "CACHEDIR.TAG").symlink_to(signed / "CACHEDIR.TAG")
+        r = self.clean("cache-dirs", **self.aged())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"would remove {signed}\n", r.stdout)
+        for case, cache in unsigned.items():
+            with self.subTest(case=case):
+                self.assertNotIn(str(cache), r.stdout)
+        self.assertIn("cache-dirs: would remove 1 of 1 cache directories", r.stdout)
+
+    def test_cache_dirs_keeps_a_directory_in_which_anything_changed_within_its_days(self) -> None:
+        # Cargo writes under target/debug/, not in target/ itself: a file changed in place deep down,
+        # which changes neither target/ nor its own directory, keeps the cache directory, and so does
+        # a change of its mode alone (its ctime).
+        old = self.cache_dir("old/target")
+        written = self.cache_dir("written/target")
+        chmodded = self.cache_dir("chmodded/target")
+        aged = self.aged()
+        with (written / "debug" / "deps" / "lib.rlib").open("a", encoding="utf-8") as f:
+            _ = f.write("y")
+        (chmodded / "debug" / "deps" / "lib.rlib").chmod(0o600)
+        r = self.clean("cache-dirs", **aged)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"would remove {old}\n", r.stdout)
+        for busy in (written, chmodded):
+            self.assertIn(f"keep {busy}: {busy}/debug/deps/lib.rlib changed in the last ", r.stdout)
+            self.assertNotIn(f"would remove {busy}", r.stdout)
+        self.assertIn("cache-dirs: would remove 1 of 3 cache directories; kept {'recent': 2}", r.stdout)
+
+    def test_cache_dirs_counts_seven_days_unless_told_otherwise_and_never_under_one(self) -> None:
+        cache = self.cache_dir("proj/target")
+        r = self.clean("cache-dirs")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"keep {cache}: {cache} changed in the last 168 h", r.stdout)
+        r = self.clean("cache-dirs", AGENT_CLEAN_CACHE_DAYS="2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"keep {cache}: {cache} changed in the last 48 h", r.stdout)
+        r = self.clean("cache-dirs", AGENT_CLEAN_CACHE_DAYS="0", **self.aged())
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cache-dirs: refused: AGENT_CLEAN_CACHE_DAYS must be 1 or more (it is 0); removing nothing", r.stdout)
+        self.assertNotIn("would remove", r.stdout)
+
+    def test_cache_dirs_keeps_a_directory_a_process_holds(self) -> None:
+        free = self.cache_dir("free/target")
+        held = self.cache_dir("held/target")
+        aged = self.aged()
+        proc = self.fake_proc(4242, files=(held / "debug" / "deps" / "lib.rlib",))
+        r = self.clean("cache-dirs", AGENT_CLEAN_PROC=str(proc), **aged)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"would remove {free}\n", r.stdout)
+        self.assertIn(f"keep {held}: a process holds {held}/debug/deps/lib.rlib", r.stdout)
+        self.assertNotIn(f"would remove {held}", r.stdout)
+
+    def test_cache_dirs_enters_no_git_jj_or_node_modules_directory_and_takes_none(self) -> None:
+        # A signed tag inside a repository's records or an npm tree is not looked for, and one on the
+        # directory itself does not make it a cache: removing .git would lose the repository.
+        taken = self.cache_dir("proj/target")
+        inside = [self.cache_dir(f"proj/{name}/cache") for name in (".git", ".jj", "node_modules")]
+        tagged = [self.root / "src" / "tagged" / name for name in (".git", ".jj", "node_modules")]
+        for d in tagged:
+            d.mkdir(parents=True)
+            _ = (d / "CACHEDIR.TAG").write_bytes(CACHEDIR_TAG)
+        r = self.clean("cache-dirs", **self.aged())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"would remove {taken}\n", r.stdout)
+        for d in (*inside, *tagged):
+            with self.subTest(path=str(d)):
+                self.assertNotIn(str(d), r.stdout)
+        self.assertIn("cache-dirs: would remove 1 of 1 cache directories", r.stdout)
+
+    def test_cache_dirs_never_takes_a_root_or_a_directory_that_holds_one(self) -> None:
+        src = self.root / "src"
+        taken = self.cache_dir("proj/target")
+        rooted = self.cache_dir("rooted/target")
+        holder = self.cache_dir("holder/target")
+        inner = holder / "debug"
+        aged = self.aged()
+        r = self.clean("cache-dirs", AGENT_CLEAN_CACHE_ROOTS=f"{src} {rooted} {inner}", **aged)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"would remove {taken}\n", r.stdout)
+        self.assertIn(f"keep {rooted}: it is a root of AGENT_CLEAN_CACHE_ROOTS", r.stdout)
+        self.assertIn(f"keep {holder}: it holds {inner}, a root of AGENT_CLEAN_CACHE_ROOTS", r.stdout)
+        for kept in (rooted, holder):
+            self.assertNotIn(f"would remove {kept}", r.stdout)
+
+    def test_cache_dirs_lists_each_cache_directory_once(self) -> None:
+        # Not again from a second root it is under, and never a cache directory inside it.
+        src = self.root / "src"
+        outer = self.cache_dir("proj/target")
+        nested = self.cache_dir("proj/target/debug/build")
+        aged = self.aged()
+        r = self.clean("cache-dirs", AGENT_CLEAN_CACHE_ROOTS=f"{src} {src / 'proj'}", **aged)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count(f"would remove {outer}\n"), 1, r.stdout)
+        self.assertNotIn(str(nested), r.stdout)
+        self.assertIn("cache-dirs: would remove 1 of 1 cache directories", r.stdout)
+
+    def test_cache_dirs_tells_roots_and_cache_directories_by_what_they_are_not_their_spelling(self) -> None:
+        # A bind gives a directory a second spelling (on sami-devbox /home is /mnt/nvme/home): a cache
+        # directory under two spellings of one root is looked at once, and a root spelled through the
+        # bind still keeps the cache directory it is, and the one that holds it.
+        src = self.root / "src"
+        taken = self.cache_dir("proj/target")
+        rooted = self.cache_dir("rooted/target")
+        holder = self.cache_dir("holder/target")
+        alias, _ = alias_for(self, src)
+        aged = self.aged()
+        roots = f"{src} {alias} {alias / 'rooted' / 'target'} {alias / 'holder' / 'target' / 'debug'}"
+        r = self.clean("cache-dirs", AGENT_CLEAN_CACHE_ROOTS=roots, **aged)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(re.findall(r"(?m)^agent-clean: would remove (.*)$", r.stdout), [str(taken)], r.stdout)
+        self.assertIn(f"keep {rooted}: it is a root of AGENT_CLEAN_CACHE_ROOTS", r.stdout)
+        self.assertIn(f"keep {holder}: it holds {alias / 'holder' / 'target' / 'debug'}, a root of AGENT_CLEAN_CACHE_ROOTS",
+                      r.stdout)
+        self.assertIn("cache-dirs: would remove 1 of 3 cache directories", r.stdout)
+
+    def test_cache_dirs_looks_at_most_five_levels_down(self) -> None:
+        five = self.cache_dir("a/b/c/d/target")
+        six = self.cache_dir("a/b/c/d/e/target")
+        r = self.clean("cache-dirs", **self.aged())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"would remove {five}\n", r.stdout)
+        self.assertNotIn(str(six), r.stdout)
+
+    def test_cache_dirs_removes_an_unused_cache_directory_and_nothing_else(self) -> None:
+        old = self.cache_dir("old/target")
+        held = self.cache_dir("held/target")
+        busy = self.cache_dir("busy/target")
+        untagged = self.cache_dir("untagged/target", b"not a tag\n")
+        aged = self.aged()
+        with (busy / "debug" / "deps" / "lib.rlib").open("a", encoding="utf-8") as f:
+            _ = f.write("y")
+        proc = self.fake_proc(4242, files=(held / "debug" / "deps" / "lib.rlib",))
+        r = self.clean_fixture("--apply", "cache-dirs", proc=proc, **aged)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"removed {old}", r.stdout)
+        self.assertFalse(old.exists(), r.stdout)
+        self.assertTrue(old.parent.exists(), r.stdout)  # the cache directory goes, not the checkout it is in
+        for kept in (held, busy, untagged):
+            self.assertTrue(kept.exists(), r.stdout)
 
     # --- worktrees -----------------------------------------------------------------------------
 
@@ -8476,6 +8662,64 @@ class InProcess(unittest.TestCase):
         user = self.m.USER
         self.assertEqual(words, [f"/mnt/scratch/{user}", f"/mnt/nvme/{user}", f"/mnt/nvme/{user}/scratch"])
 
+    def test_the_default_cache_roots_are_where_checkouts_and_worktrees_live(self) -> None:
+        # The box user's own folders, and the worktrees agent sessions and omp make on the NVMe disk:
+        # on sami-devbox on 2026-12-27, /mnt/nvme/sami/worktrees held 135 clean, pushed clones.
+        with mock.patch.dict(os.environ), mock.patch.object(self.m, "box_home", return_value="/home/someone"):
+            os.environ.pop("AGENT_CLEAN_CACHE_ROOTS", None)
+            words = self.m.root_words("AGENT_CLEAN_CACHE_ROOTS")
+        user = self.m.USER
+        self.assertEqual(words, ["/home/someone/src", "/home/someone/.worktrees", "/home/someone/Code",
+                                 f"/mnt/nvme/{user}/worktrees", f"/mnt/nvme/{user}/omp-worktrees",
+                                 f"/mnt/nvme/{user}/wt", f"/mnt/scratch/{user}/wt"])
+
+    def cache_root(self, *rels: str) -> Path:
+        """A root, SRC, with a cache directory as Cargo makes target/ at each of RELS under it."""
+        root = self.root / "src"
+        for rel in rels:
+            (root / rel / "debug").mkdir(parents=True)
+            _ = (root / rel / "CACHEDIR.TAG").write_bytes(CACHEDIR_TAG)
+            _ = (root / rel / "debug" / "lib.rlib").write_text("x", encoding="utf-8")
+        return root
+
+    def cache_dirs(self, root: Path, *patches: Any) -> tuple[Any, str]:
+        """The cache-dirs step, removing, over ROOT, with nothing counted as changed lately, under PATCHES;
+        the step and what it said."""
+        out = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patch in (mock.patch.dict(os.environ, {"AGENT_CLEAN_CACHE_ROOTS": str(root),
+                                                       "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}),
+                          contextlib.redirect_stdout(out), *patches):
+                _ = stack.enter_context(patch)
+            step = self.m.Step("cache-dirs", True)
+            self.m.STEPS["cache-dirs"](step)
+        return step, out.getvalue()
+
+    def test_cache_dirs_removes_an_unused_cache_directory_whole(self) -> None:
+        root = self.cache_root("proj/target")
+        step, said = self.cache_dirs(root)
+        self.assertFalse((root / "proj" / "target").exists(), said)
+        self.assertTrue((root / "proj").exists(), said)
+        self.assertEqual((step.removed, step.ok), (1, True), said)
+        self.assertEqual(self.staged(), [], said)
+        self.assertIn("cache-dirs: removed 1 of 1 cache directories", said)
+
+    def test_cache_dirs_keeps_a_directory_whose_tag_went_before_its_staging(self) -> None:
+        # The tag is read again right before the directory is staged, and at the final guard: a
+        # directory that lost it since the search (emptied, or another put in its place) is kept.
+        root = self.cache_root("proj/target")
+        cache = root / "proj" / "target"
+        real = self.m.cache_age
+
+        def age(top: str, cutoff: float) -> Any:
+            (Path(top) / "CACHEDIR.TAG").unlink()
+            return real(top, cutoff)
+
+        step, said = self.cache_dirs(root, mock.patch.object(self.m, "cache_age", side_effect=age))
+        self.assertTrue(cache.exists(), said)
+        self.assertIn(f"keep {cache}: it holds no signed CACHEDIR.TAG now", said)
+        self.assertEqual(step.removed, 0, said)
+
     def test_stale_tmp_stops_at_a_spent_time_budget(self) -> None:
         base = self.root / "stale"
         base.mkdir()
@@ -8907,6 +9151,24 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                                        BUDGET_SECONDS=1)
         self.assertEqual(code, 0, said)
         self.assertLess(time.monotonic() - began, 2.5, said)  # its 80 entries take 4 s to list
+
+    def test_a_walk_of_a_cache_directory_stops_at_the_budget(self) -> None:
+        # The walk that looks for a change in a cache directory reads an entry at a time, the budget
+        # checked before each, and leaves the directory for the next run.
+        root = self.cache_root("proj/target")
+        cache = root / "proj" / "target"
+        for n in range(80):
+            _ = (cache / f"f{n}").write_text("x", encoding="utf-8")
+        began = time.monotonic()
+        with self.listings(slow=cache, entry_delay=0.05):
+            code, said = self.run_main(["cache-dirs", "--apply"],
+                                       mock.patch.dict(os.environ, {"AGENT_CLEAN_CACHE_ROOTS": str(root),
+                                                                    "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}),
+                                       BUDGET_SECONDS=1)
+        self.assertEqual(code, 0, said)
+        self.assertLess(time.monotonic() - began, 2.5, said)  # its 82 entries take 4 s to list
+        self.assertTrue(cache.exists(), said)
+        self.assertIn(f"keep {cache}: the run's time budget is spent; left for the next run", said)
 
     def test_a_step_looks_at_no_further_folder_once_the_budget_is_spent(self) -> None:
         # Sol's check of 212fcbe0: the worktrees, buck2, bazel and go-caches steps checked each folder
@@ -9984,7 +10246,8 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
 
     def test_recovery_validates_the_step_in_marked_staging_names(self) -> None:
         # Recovery used to accept any name in STEPS as provenance, even for steps that never stage.
-        staging_steps = {"go-caches", "bazel", "bazel-orphans", "buck2", "worktrees", "session-tmp", "scratch-mktemp"}
+        staging_steps = {"go-caches", "bazel", "bazel-orphans", "buck2", "cache-dirs", "worktrees", "session-tmp",
+                         "scratch-mktemp"}
         encoded = base64.urlsafe_b64encode(str(self.root / "folder").encode()).decode().rstrip("=")
         invalid = ("unknown", "the staged name has invalid cleanup provenance")
         # A Bazel output base records its server PID file, which is absent in this fixture.
@@ -11610,9 +11873,14 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         out = self.root / "buck" / "x" / "buck-out"
         out.mkdir(parents=True)
         _, trees = self.worktrees("a")
+        cached = self.root / "caches" / "x" / "target"
+        cached.mkdir(parents=True)
+        _ = (cached / "CACHEDIR.TAG").write_bytes(CACHEDIR_TAG)
         env = {"AGENT_CLEAN_GO_ROOTS": str(self.root / "go"), "AGENT_CLEAN_BAZEL_ROOTS": str(self.root / "bazel"),
-               "AGENT_CLEAN_BUCK_ROOTS": str(self.root / "buck"), "AGENT_CLEAN_WORKTREE_ROOTS": str(trees)}
-        for name, target in (("go-caches", cache), ("bazel", base), ("buck2", out), ("worktrees", trees / "a")):
+               "AGENT_CLEAN_BUCK_ROOTS": str(self.root / "buck"), "AGENT_CLEAN_WORKTREE_ROOTS": str(trees),
+               "AGENT_CLEAN_CACHE_ROOTS": str(self.root / "caches")}
+        for name, target in (("go-caches", cache), ("bazel", base), ("buck2", out), ("worktrees", trees / "a"),
+                             ("cache-dirs", cached)):
             with self.subTest(step=name):
                 asked: list[tuple[str, bool]] = []
 

@@ -3,8 +3,9 @@
 agent-clean.timer runs the steps in agent-clean.service as root every 6 hours.
 
     agent-clean [--apply] [--bazel-workers=N] [--bazel-batch=N] STEP...
-    STEP: go-caches gocache-trim bazel bazel-orphans buck2 worktrees session-tmp scratch-mktemp
-          stale-tmp docker docker-volumes, or all (which uses bazel, not both Bazel steps)
+    STEP: go-caches gocache-trim bazel bazel-orphans buck2 cache-dirs worktrees session-tmp
+          scratch-mktemp stale-tmp docker docker-volumes, or all (which uses bazel, not both
+          Bazel steps)
 
 Without --apply it removes nothing: it prints each candidate with what it would do, and why it keeps
 the rest. A run prints `df -h` of /mnt/nvme and /mnt/scratch before and after it, and one line,
@@ -131,6 +132,14 @@ The steps, biggest first:
   bazel-orphans   only output bases whose workspace is confirmed gone by DO_NOT_BUILD_HERE;
                   never cache or install; an unreadable marker or undecidable lookup keeps it
   buck2           each buck-out directory
+  cache-dirs      each cache directory: one holding a CACHEDIR.TAG, a regular file that begins
+                  with the Cache Directory Tagging spec's signature (CACHEDIR_SIGNATURE; Cargo's
+                  target, uv's .venv, pytest's and ruff's caches), at most 5 levels below the cache
+                  roots (AGENT_CLEAN_CACHE_ROOTS), never entering .git, .jj, node_modules or a cache
+                  directory found, whole, when nothing in it (mtime and ctime, every entry, read by
+                  lstat) changed in the last AGENT_CLEAN_CACHE_DAYS days (7, at least 1); never a
+                  root, nor one that holds a root; the tag is read again before its staging and at
+                  the final guard
   worktrees       each linked git worktree nothing holds, whole, whatever it holds
   session-tmp     as root: each dead top-level directory of the session roots (each session-tmp and
                   ~/src/.gotmp, where sessions make scratch folders with mktemp); anything else there
@@ -292,7 +301,7 @@ removing nothing, when that read is not complete, is blind (it read fewer than
 AGENT_CLEAN_MIN_PROCESSES processes, 1000, or AGENT_CLEAN_MIN_FDS open files, 10000) or is stale
 (it took longer than AGENT_CLEAN_GUARD_SECONDS, 600). The box user is AGENT_CLEAN_USER, else
 SUDO_USER, else USER. Without root, session-tmp, scratch-mktemp, stale-tmp and docker-volumes refuse
-to run; a dry run of go-caches, either Bazel step, buck2 or worktrees reads what this user's processes hold, and
+to run; a dry run of go-caches, either Bazel step, buck2, cache-dirs or worktrees reads what this user's processes hold, and
 stops while a container runs or `docker ps` fails: a box's processes run as other users (Sysbox maps
 its uids), so only root reads them and what is bound into the box. gocache-trim reads no process's
 holds from /proc, and its dry run needs no root.
@@ -317,8 +326,9 @@ The script itself names /usr/bin/python3, never a python3 the caller's PATH find
 is not loaded. It imports the standard library alone. A dry run takes no lock.
 Walking and removing trees fills the slab with dentries and inodes. A run reads `full avg10` from
 AGENT_CLEAN_PRESSURE_FILE (/proc/pressure/memory) before removing each staged directory, before
-walking each Docker volume it considers for removal, every AGENT_CLEAN_PRESSURE_EVERY entries (500)
-that stale-tmp and docker-volumes walk, and before each subdirectory gocache-trim starts in a pass.
+walking each Docker volume it considers for removal, before walking each cache directory, every
+AGENT_CLEAN_PRESSURE_EVERY entries (500) that stale-tmp, docker-volumes and cache-dirs walk, and before
+each subdirectory gocache-trim starts in a pass.
 While pressure is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing, unreadable,
 malformed, or not a finite share from 0 to 100, which counts as over), the run sleeps
 AGENT_CLEAN_PRESSURE_SLEEP seconds (15) and reads again, up to AGENT_CLEAN_PRESSURE_WAIT seconds (1200)
@@ -386,12 +396,13 @@ Settings, so a test can run it against a scratch tree: AGENT_CLEAN_PATH (in a te
 process that is not root, the PATH of the commands it starts, in place of the system one; a process of
 uid 0 never reads it), AGENT_CLEAN_PROC (a /proc), and the
 whitespace-separated, glob-expanded roots AGENT_CLEAN_GO_ROOTS, AGENT_CLEAN_BAZEL_ROOTS,
-AGENT_CLEAN_BUCK_ROOTS, AGENT_CLEAN_WORKTREE_ROOTS, AGENT_CLEAN_SESSION_ROOTS,
+AGENT_CLEAN_BUCK_ROOTS, AGENT_CLEAN_CACHE_ROOTS, AGENT_CLEAN_WORKTREE_ROOTS, AGENT_CLEAN_SESSION_ROOTS,
 AGENT_CLEAN_SCRATCH_ROOTS, AGENT_CLEAN_STALE_ROOTS; AGENT_CLEAN_PROC_LINKS=1 (a scratch /proc whose
 links lead to the files, checked as /proc's are); AGENT_CLEAN_TEMP_BEFORE (an epoch second, the age
-cutoff in place of AGENT_CLEAN_TEMP_AGE); AGENT_CLEAN_IMAGE_DAYS, AGENT_CLEAN_VOLUME_DAYS,
-AGENT_CLEAN_VOLUME_NOW (an epoch second, finite, the clock docker-volumes reads a volume's age
-against), AGENT_CLEAN_FILE_BATCH (files per stale-tmp batch), and those above.
+cutoff in place of AGENT_CLEAN_TEMP_AGE and AGENT_CLEAN_CACHE_DAYS); AGENT_CLEAN_IMAGE_DAYS,
+AGENT_CLEAN_VOLUME_DAYS, AGENT_CLEAN_CACHE_DAYS, AGENT_CLEAN_VOLUME_NOW (an epoch second, finite, the
+clock docker-volumes reads a volume's age against), AGENT_CLEAN_FILE_BATCH (files per stale-tmp
+batch), and those above.
 """
 
 from __future__ import annotations
@@ -819,6 +830,8 @@ ROOT_SETTINGS = {
     "AGENT_CLEAN_GO_ROOTS": f"/mnt/scratch/{USER} /mnt/nvme/{USER} ~/.cache",
     "AGENT_CLEAN_BAZEL_ROOTS": f"~/.cache/bazel/_bazel_{USER}",
     "AGENT_CLEAN_BUCK_ROOTS": f"~/src ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt",
+    "AGENT_CLEAN_CACHE_ROOTS": (f"~/src ~/.worktrees ~/Code /mnt/nvme/{USER}/worktrees /mnt/nvme/{USER}/omp-worktrees "
+                                f"/mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt"),
     "AGENT_CLEAN_WORKTREE_ROOTS": f"~/src/*/.worktrees ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt",
     "AGENT_CLEAN_SESSION_ROOTS": f"/mnt/scratch/{USER}/session-tmp /mnt/nvme/{USER}/session-tmp ~/src/.gotmp",
     "AGENT_CLEAN_SCRATCH_ROOTS": f"/mnt/scratch/{USER} /mnt/nvme/{USER} /mnt/nvme/{USER}/scratch",
@@ -827,6 +840,7 @@ ROOT_SETTINGS = {
 STEP_ROOTS = {
     "go-caches": "AGENT_CLEAN_GO_ROOTS",
     "buck2": "AGENT_CLEAN_BUCK_ROOTS",
+    "cache-dirs": "AGENT_CLEAN_CACHE_ROOTS",
     "worktrees": "AGENT_CLEAN_WORKTREE_ROOTS",
     "session-tmp": "AGENT_CLEAN_SESSION_ROOTS",
     "scratch-mktemp": "AGENT_CLEAN_SCRATCH_ROOTS",
@@ -3753,7 +3767,7 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
     the floors) or is stale (it took longer than GUARD_SECONDS): the step then removes nothing more.
 
     It needs root, which reads every process whole, containers' too. Without root it is refused,
-    except for a dry run of a step that allows one (DRY_AS_USER: go-caches, bazel, buck2,
+    except for a dry run of a step that allows one (DRY_AS_USER: go-caches, bazel, buck2, cache-dirs,
     worktrees). That reads what this user's processes hold, and is not complete while a container
     runs (containers_running). --apply never runs without root (main)."""
     if not ROOT and not dry_as_user:
@@ -4658,8 +4672,14 @@ def dir_age(path: str, cutoff: float) -> Keep | None:
         st = os.lstat(path)
     except OSError as e:
         return ("unknown", f"cannot read it: {e}")
+    return changed_since(st, cutoff)
+
+
+def changed_since(st: os.stat_result, cutoff: float, what: str = "it") -> Keep | None:
+    """Why WHAT, whose lstat is ST, stays for its age: its mtime or ctime is after CUTOFF (dir_age,
+    and cache_age for each entry of a cache directory)."""
     if st.st_mtime > cutoff or st.st_ctime > cutoff:
-        return ("recent", f"it changed in the last {int((time.time() - cutoff) // 3600)} h")
+        return ("recent", f"{what} changed in the last {int((time.time() - cutoff) // 3600)} h")
     return None
 
 
@@ -6829,6 +6849,188 @@ def step_buck2(step: Step) -> None:
     step.flush()
 
 
+# --- cache directories (cache-dirs) --------------------------------------------------------------
+
+# The Cache Directory Tagging spec's signature (https://bford.info/cachedir/): a file named
+# CACHEDIR.TAG that begins with these bytes marks its directory as a cache its tool makes again.
+CACHEDIR_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+# How far below a cache root the search looks: a clone's target/ is 2 or 3 levels below
+# /mnt/nvme/<user>/worktrees, and a crate's own a level or two below its workspace.
+CACHE_DEPTH = 5
+# What cache-dirs never enters, nor takes for a cache directory whatever it holds: a repository's
+# records (removing .git would lose the repository), and npm's trees.
+CACHE_PRUNE = (".git", ".jj", "node_modules")
+
+
+def is_cache_dir(path: str) -> bool:
+    """Whether the directory PATH, opened without following a symlink, holds a CACHEDIR.TAG that is a
+    regular file beginning with CACHEDIR_SIGNATURE, opened without following a symlink and without
+    blocking, so a FIFO there marks nothing and holds nothing up."""
+    try:
+        dir_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        fd = os.open("CACHEDIR.TAG", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError:
+        return False
+    finally:
+        os.close(dir_fd)
+    try:
+        return stat.S_ISREG(os.fstat(fd).st_mode) and os.read(fd, len(CACHEDIR_SIGNATURE)) == CACHEDIR_SIGNATURE
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def cache_tag_hold(path: str) -> Keep | None:
+    """cache-dirs' own last check, before a directory's staging and at the final guard: why the
+    directory at PATH stays as no cache directory now (its CACHEDIR.TAG gone, or no longer signed)."""
+    return None if is_cache_dir(path) else ("untagged", "it holds no signed CACHEDIR.TAG now")
+
+
+def cache_cutoff(days: int) -> float:
+    """The moment before which a cache directory in which nothing has changed since counts as unused:
+    DAYS days ago, or the moment AGENT_CLEAN_TEMP_BEFORE names, a test's (temp_cutoff)."""
+    before = os.environ.get("AGENT_CLEAN_TEMP_BEFORE")
+    if before:
+        return float(before)
+    return time.time() - days * 86400
+
+
+def cache_age(top: str, cutoff: float) -> tuple[Keep | None, float, int]:
+    """A reason to keep the cache directory TOP for its age, or None; the newest change (mtime or
+    ctime) of TOP and of every entry under it; and the bytes they take, a hard-linked file once. Each
+    is read by lstat, on TOP's own filesystem, following no symlink, and judged as dir_age judges a
+    dead directory (changed_since): one changed after CUTOFF keeps TOP, and the walk stops there. TOP
+    stays too when a filesystem is mounted in it, an entry went while it was read (something is
+    changing it), a directory in it cannot be read, the run paused out on memory pressure, or the
+    run's time budget is spent."""
+    try:
+        st = os.lstat(top)
+    except OSError as e:
+        return ("unknown", f"cannot read it: {e}"), 0.0, 0
+    dev, newest, size = st.st_dev, 0.0, 0
+    linked: set[int] = set()
+    todo = [(top, st)]
+    while todo:
+        path, st = todo.pop()
+        if not PACER.tick():
+            paused = ("paused", "paused out on memory pressure while its files were read")
+            return BUDGET_KEEP if BUDGET.reached else paused, newest, size
+        if BUDGET.spent():
+            return BUDGET_KEEP, newest, size
+        DOING.count += 1
+        if st.st_dev != dev:
+            return ("mount", f"a filesystem is mounted at {path}"), newest, size
+        why = changed_since(st, cutoff, path)
+        if why:
+            return why, max(st.st_mtime, st.st_ctime), size
+        newest = max(newest, st.st_mtime, st.st_ctime)
+        if stat.S_ISDIR(st.st_mode) or st.st_nlink < 2 or st.st_ino not in linked:
+            size += st.st_blocks * 512
+            if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1:
+                linked.add(st.st_ino)
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                with os.scandir(path) as entries:
+                    for e in entries:
+                        if BUDGET.spent():
+                            return BUDGET_KEEP, newest, size
+                        todo.append((e.path, e.stat(follow_symlinks=False)))
+            except FileNotFoundError:
+                return ("recent", f"an entry of {path} went while it was read: something is changing it"), newest, size
+            except OSError as e:
+                return ("unknown", f"cannot read {path}: {e}"), newest, size
+    return None, newest, size
+
+
+def step_cache_dirs(step: Step) -> None:
+    """Remove each cache directory (is_cache_dir) at most CACHE_DEPTH levels below a root of
+    AGENT_CLEAN_CACHE_ROOTS, found without entering CACHE_PRUNE or a cache directory, in which
+    nothing changed in the last AGENT_CLEAN_CACHE_DAYS days (cache_age), whole, as buck2 removes a
+    buck-out: the guard, take() and its final guard, with the tag read again before its staging and
+    at that guard (cache_tag_hold). A root, and a cache directory that holds one, stays; a cache
+    directory under two roots, or two spellings of one (a bind), is looked at once. Roots and cache
+    directories are told by device and inode, whatever their spelling."""
+    days = setting("AGENT_CLEAN_CACHE_DAYS", 7)
+    if days < 1:
+        cause = f"refused: AGENT_CLEAN_CACHE_DAYS must be 1 or more (it is {days})"
+        say(f"cache-dirs: {cause}; removing nothing")
+        step.fail(cause)
+        return
+    tops = roots("AGENT_CLEAN_CACHE_ROOTS")
+    # Each root as the reason it stays, then each directory above a root as the reason it stays.
+    rooted: dict[tuple[int, int], Keep] = {}
+    for above in (False, True):
+        for root in tops:
+            here: str = os.path.dirname(root) if above else root
+            while True:
+                try:
+                    st = os.stat(here)
+                except OSError as e:
+                    cause = f"cannot read {here}, at or above the root {root}: {e}"
+                    say(f"cache-dirs: {cause}; removing nothing")
+                    step.fail(cause)
+                    return
+                why = f"it holds {root}, a root of AGENT_CLEAN_CACHE_ROOTS" if above else "it is a root of AGENT_CLEAN_CACHE_ROOTS"
+                _ = rooted.setdefault((st.st_dev, st.st_ino), ("root", why))
+                if not above or here == "/":
+                    break
+                here = os.path.dirname(here)
+    caches: list[tuple[str, str, tuple[int, int]]] = []
+    seen: set[tuple[int, int]] = set()
+    for root in tops:
+        for cache in find_dirs(root, CACHE_DEPTH, lambda p: os.path.basename(p) not in CACHE_PRUNE and is_cache_dir(p),
+                               CACHE_PRUNE):
+            try:
+                st = os.lstat(cache)
+            except OSError:
+                continue  # gone since the search found it
+            if (st.st_dev, st.st_ino) not in seen:
+                seen.add((st.st_dev, st.st_ino))
+                caches.append((root, cache, (st.st_dev, st.st_ino)))
+    if not caches:
+        say("cache-dirs: no cache directory found")
+        return
+    if not step.first_read(dry_as_user=True):
+        return
+    cutoff = cache_cutoff(days)
+    stopped = ""
+    for n, (root, cache, key) in enumerate(caches):
+        if budget_stops(step, len(caches) - n):
+            stopped = f"; time budget reached; {len(caches) - n} folders left for the next run"
+            break
+        why = rooted.get(key) or step.guarded(cache, step.scan)
+        if why:
+            step.keep(cache, why)
+            continue
+        if not PACER.check():
+            break
+        DOING.now(f"cache-dirs: at cache directory {n + 1} of {len(caches)}, reading the files of {cache}", "entries")
+        why, newest, size = cache_age(cache, cutoff)
+        if why:
+            step.keep(cache, why)
+            if PACER.paused:
+                break
+            continue
+        say(f"cache-dirs: {cache}: {gb(size)} GB, unchanged for {(time.time() - newest) / 86400:.1f} days")
+        _ = step.take(cache, root, also=cache_tag_hold)
+        if step.stopped or PACER.paused:
+            break
+    step.flush()
+    step.finish_slow()
+    if PACER.paused and not stopped:
+        stopped = "; paused out on memory pressure"
+    elif BUDGET.reached and not stopped:
+        stopped = "; time budget reached"
+    elif step.stopped and not stopped:
+        stopped = "; stopped on its read of /proc"
+    say(f"cache-dirs: {'removed' if step.apply else 'would remove'} {step.removed} of {len(caches)} cache directories; "
+        + f"kept {dict(sorted(step.kept.items()))}{stopped}")
+
+
 def step_worktrees(step: Step) -> None:
     trees: list[tuple[str, str]] = []
     for root in roots("AGENT_CLEAN_WORKTREE_ROOTS"):
@@ -7626,9 +7828,9 @@ def step_docker_volumes(step: Step) -> None:
 
 
 STEPS = {"go-caches": step_go_caches, "gocache-trim": step_gocache_trim, "bazel": step_bazel, "buck2": step_buck2,
-         "worktrees": step_worktrees, "session-tmp": step_session_tmp, "scratch-mktemp": step_scratch_mktemp,
-         "stale-tmp": step_stale_tmp, "docker": step_docker, "docker-volumes": step_docker_volumes,
-         "bazel-orphans": step_bazel}
+         "cache-dirs": step_cache_dirs, "worktrees": step_worktrees, "session-tmp": step_session_tmp,
+         "scratch-mktemp": step_scratch_mktemp, "stale-tmp": step_stale_tmp, "docker": step_docker,
+         "docker-volumes": step_docker_volumes, "bazel-orphans": step_bazel}
 
 
 # --- the run's record and its notice -----------------------------------------------------------
