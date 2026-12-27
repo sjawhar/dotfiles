@@ -166,9 +166,96 @@ The steps, biggest first:
                   directory, root or tool directory (the parent of its executable's bin), and one in
                   a repository or under an OWNER file; deleted in batches of 5000, each directory
                   opened without following a symlink and each file unlinked relative to it
-  docker          build records unused for 7 days, untagged images over 7 days old, and the tags of
-                  images no container uses that are over 7 days old, tagged neither :pin nor :keep,
-                  and that a registry can give back; a local build's tags stay
+  docker          build records unused for AGENT_CLEAN_IMAGE_DAYS days (7); then, only where Docker
+                  keeps its images in containerd (`docker info`), each image no container, running or
+                  stopped, uses (as its image, or mounted: `docker image rm` checks no mount), with no
+                  :pin or :keep tag, that is superseded: in each of its repositories (a reference
+                  without its tag or digest) another image comes after it, first seen with its
+                  references there after this one was, or first seen with it and built after it
+                  (Created, to the nanosecond; an image with none, Go's zero time, 1970-01-01 or one
+                  over 60 s after the read is ordered only by the record, and stays as no-created among
+                  those first seen with it); whose records Docker takes by ID without --force (a
+                  conservative filter: of one repository, one tag at most; any other stays as
+                  `records`, though Docker would take some of those); and whose references have been as
+                  they are for 7 days or more (AGENT_CLEAN_IMAGE_DAYS can raise the 7, never lower it).
+                  The sightings are the step's own, in its record (AGENT_CLEAN_DOCKER_RECORD,
+                  /var/lib/agent-clean/docker-images.json) of one Docker engine (its ID), never
+                  Docker's tag times. An image's references are its records (RepoTags): a pull or a tag
+                  that moves one changes the references of the images it touches, whose clocks start
+                  again (in a repository, only for the image that gained one there); a pin is left out
+                  of an image's references in its repository, and a repository where it has only pins
+                  is none of its; an image leaves the record only once Docker says it no longer has it
+                  (an image the listing leaves out that Docker still has fails the step, at the first
+                  read or the final one, before any read again); the images of a removal start their
+                  clocks again before Docker is asked, and stay so if Docker refuses one; a removal
+                  that never starts (the time budget, or the run's SIGTERM, held back from then until
+                  it starts) leaves each the age it had, when the record can be written again (if not,
+                  the step fails and says the images keep their clocks started again). An image with
+                  no reference needs only that age. A dry run reads the record and writes none.
+                  Removing the record starts
+                  it again: remove it holding the run's lock (box-cleanup.md gives the command); the
+                  step reads it again right before it writes it, and fails, writing none, when it is
+                  not as the step read it. The first runs remove nothing, as no image is old enough in
+                  the record (the last line says how many wait, and their size); never the newest image
+                  of a repository. Every Docker call goes to the endpoint the current context has when
+                  the step starts (`docker context inspect`), pinned in DOCKER_HOST, with a copy of a
+                  named context's TLS files in a folder of the step's own (mode 0700, gone when the
+                  step ends, the run's SIGTERM held back while it goes; the default context keeps its
+                  environment's TLS settings); a DOCKER_HOST set at the start stays. The build-record
+                  prune goes to that endpoint's own builder (BUILDX_BUILDER=default), not one
+                  BUILDX_BUILDER or `docker buildx use` chose. The first read
+                  reads the engine before and after it. Each Docker answer and the record are read
+                  whole and exactly as Docker 29.9.3 gives them (exit 0, not a byte on stderr, full
+                  IDs, one object for each ID asked for, each field of the form Docker gives, each JSON
+                  key once, each listing row a name); a read the step cannot take so, a mount that
+                  names its image by anything but its full ID (alone, or in a digest name
+                  r@sha256:<ID>), a record of any image that names an
+                  image ID (sha256:<hex>, which `docker image rm` of that ID takes for it), a record
+                  time after any clock the step reads, a clock gone back since Docker answered a read,
+                  or a build-record prune that fails removes no more image, writes nothing of that
+                  read, and fails the step. Names are compared as Docker shows them (docker.io/r:1 is
+                  r:1). The listing has a row for each tag of an image and one for each repository it
+                  has only a digest record of, none for a digest record beside a tag; a row is a
+                  repository and a tag, its digest left out, and is compared so. A name the
+                  listing says more than once that is one of the image's references keeps its image
+                  (records), but Docker's own two rows of one record named in another form than its
+                  ParseNamed takes (`docker image load` of an archive named r:1), where that record
+                  alone of the image's references has that row; one that is none of
+                  its references (two records RepoTags gives as one) fails the step, where the read
+                  reads that image (the first read: every image; the final read: those to remove and
+                  the images that came after them). A name Docker shows for two repositories fails
+                  the step and writes nothing, at each read, while Docker has both: a registry's
+                  repository Docker Hub has too (docker.io/localhost/r and localhost/r both show as
+                  localhost/r, so each read asks `docker image inspect` for
+                  docker.io/<repository>@<ID> of each image there, before inspect and after it, and
+                  looks each tag there up by its name, the registry's alone: one it finds of no image,
+                  or of another, makes the step read again), and a name given in another form
+                  than Docker shows it with its own digest (docker.io/docker.io/r shows as
+                  docker.io/r); either by a tag, a digest record or a record with no tag. While an
+                  image has such a name, no image goes in any run, and the failure names it. A record
+                  named by a repository and no tag keeps its image. A container Docker says
+                  "No such container" of, removed since it was listed, uses no image and is left out.
+                  "No such image" of one asked for makes the step read again, 3 times at most, once
+                  the rest of the answer is read whole and each image in it read as any other. The
+                  final-read rule: right before each removal of up to 20 images, everything the
+                  decision rests on is read again in one place, through the
+                  same readers: the engine, the containers, every record, those images and their
+                  names, the containers again, the engine again, the clock, and the step's record on
+                  disk, which must be as the run left it; and an image goes only if no container uses
+                  it, its references are the same and old enough by that read's clock and by the clock
+                  read last before Docker is asked, and the image that came after it in each of its
+                  repositories is there still, with the same references there (and, where Created
+                  ordered them, still both a Created, its the later). By full image ID, `docker image
+                  rm --no-prune`, never --force, and no `docker image prune`: Docker refuses an image a
+                  container has as its image when it checks, and the step keeps it with Docker's words;
+                  it counts what Docker says it deleted, and an answer that is not exactly Docker's (an
+                  untag of a reference the image did not have, an image said of twice or out of order)
+                  fails the step and removes no more image. Docker answers each source by itself, so no
+                  read of two is one moment: what changes in a source after the final read has read it,
+                  and a container made on an image while Docker removes it (after its check), the step
+                  cannot see. Docker's store written by anything but dockerd (ctr, nerdctl, any client
+                  of containerd's socket) is outside what the step guards against: whoever can do that
+                  can delete or retag any image already (box-cleanup.md)
   docker-volumes  as root: each anonymous Docker volume (label com.docker.volume.anonymous) that no
                   container uses (`docker volume ls --filter dangling=true`, asked again right
                   before its removal) and in whose mountpoint nothing has changed (mtime and ctime,
@@ -374,20 +461,22 @@ read or an rm under way stops (what an rm left of a staged directory stays, its 
 began); what a step staged and has not decided goes back, and nothing is staged past it. A guard age
 passed during a chmod of a Bazel tree, or its mark, keeps the tree. Each step says what it left
 ("session-tmp: time budget reached; 12 folders left for the next run"), and the run exits 0 unless
-something else failed. A Docker call docker-volumes began runs to its own 10 min limit. The budget
-is checked between operations; a single directory read or a single process's thread scan may finish
-past it, bounded by the unit's TimeoutStartSec. A run interrupted in between (a SIGTERM, an error)
-moves back every staged folder it has not decided. Each read
+something else failed. A Docker call docker-volumes began runs to its own 10 min limit; one of docker's
+has 10 min or what is left of the budget, if less, and one the budget ends fails nothing.
+The budget is checked between operations; a single directory read or a single process's thread scan
+may finish past it, bounded by the unit's TimeoutStartSec. A run interrupted in between (a SIGTERM,
+an error) moves back every staged folder it has not decided. Each read
 of /proc runs in a child process of this script, in a process group of its own (scan_processes),
 and has until AGENT_CLEAN_GUARD_SECONDS (600) after it began, or the budget if sooner: then the whole
 group is killed, the namespace readers it started too, and the kernel closes what they held. A read
 not started for the budget, killed, or past its end is not complete: its step removes nothing more
 and moves back what it staged; past AGENT_CLEAN_GUARD_SECONDS the step fails and the run ends there.
 While the run says nothing for AGENT_CLEAN_PROGRESS_SECONDS (60), a line says what it is doing and
-how far it has got ("still ...: 600 s, 81234 entries"). This includes the Docker volume queries
-and removal. A command failure distinguishes a timeout (`timed out after N s`) from a launch error
-(`could not start: <error>`: no process of it ran) and from an error once it had started (`failed once
-it had started: <error>`). A read of /proc as the user that ends past the budget starts no `docker ps`.
+how far it has got ("still ...: 600 s, 81234 entries"). This includes the Docker image and volume
+queries and removals. A command failure distinguishes a timeout (`timed out after N s`) from a
+launch error (`could not start: <error>`: no process of it ran) and from an error once it had
+started (`failed once it had started: <error>`). A read of /proc as the user that ends past the
+budget starts no `docker ps`.
 
 With AGENT_CLEAN_LOG set, a run appends one JSON line to that file (one that finds the lock held, or
 cannot take it, writes none; it says so in the journal): each step's removals, bytes,
@@ -459,11 +548,13 @@ import re
 import resource
 import secrets
 import select
+import shutil
 import signal
 import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -5504,6 +5595,10 @@ class Step:
         self.removed = 0
         self.bytes = 0
         self.kept: Counter[str] = Counter()
+        # Sizes a step can give only as its tool reports them, not as disk it got back (docker: Docker's
+        # size of the images it removed, "removed", and of those it kept for each reason, which counts a
+        # layer images share in each).
+        self.sizes: dict[str, int] = {}
         self.not_entered: Counter[str] = Counter()
         self.passed_over: set[str] = set()
         self.error = ""
@@ -7969,128 +8064,1494 @@ def docker_error(command: str, result: subprocess.CompletedProcess[str] | str) -
     """Keep timeouts and launch errors ahead of the command name if the alert must shorten them."""
     if isinstance(result, str):
         return f"{result} (docker {command})"
+    if result.returncode == 0 and result.stderr:
+        return f"docker {command} answered, exit 0, {result.stderr[:200]!r} on stderr"
     return f"docker {command} failed: {command_error(result)}"
 
 
-def docker_json(args: list[str]) -> list[dict[str, object]]:
-    r = run(["docker", *args], timeout=min(600.0, max(1.0, BUDGET.left())))
-    if isinstance(r, str) or r.returncode != 0:
-        raise RuntimeError(docker_error("image inspect" if args[0] == "image" else "inspect", r))
-    data = json.loads(r.stdout)
-    if not isinstance(data, list):
-        raise RuntimeError(f"docker {' '.join(args[:2])} did not answer a list")
-    return data
+# What Docker says, exiting 1, of an image or a container asked for by its id or name that it no longer
+# has (one removed since it was listed): `docker image inspect` and `docker image rm` "Error response
+# from daemon: No such image: X", `docker inspect --type container` "...: No such container: X".
+NO_SUCH = re.compile(r"Error response from daemon: No such (image|container): (\S+)")
 
 
-def registry_tag(tag: str, digests: list[str]) -> bool:
-    """True when TAG's repository names a registry host (its first path part holds a `.` or a `:`, as
-    Docker reads a reference: gcr.io/..., localhost:5000/...) and the image holds a digest from that
-    repository, so it came from there and can be pulled again. A local build has neither."""
-    repo = tag.rsplit(":", 1)[0]
-    first = repo.split("/", 1)[0]
-    return "/" in repo and ("." in first or ":" in first) and any(d.startswith(repo + "@") for d in digests)
+class DockerBudgetStop(Exception):
+    """The run's time budget, not Docker, ended a Docker call (STARTED) or kept it from starting."""
+
+    started: bool
+
+    def __init__(self, started: bool) -> None:
+        super().__init__(started)
+        self.started = started
 
 
-def old_images(days: int) -> list[str]:
-    """The references to remove: of each image no container, running or stopped, uses, built over
-    DAYS days ago, with no :pin or :keep tag, its tags that a registry can give back (registry_tag),
-    or its id when it has no tag. RuntimeError when a Docker query fails. Once the run's time budget is
-    spent no query starts: none is removed then."""
+# The TLS files of a Docker context the CLI takes from DOCKER_CERT_PATH (cli/flags: ca.pem, cert.pem,
+# key.pem), each of which it reads when it uses TLS.
+TLS_FILES = ("ca.pem", "cert.pem", "key.pem")
+# The environment that chooses the Docker CLI's endpoint and its TLS settings, in each process it starts.
+DOCKER_ENDPOINT_ENV = ("DOCKER_HOST", "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH")
+# The environment that chooses the builder `docker builder prune` reaches. Docker 29.9.3 hands the
+# prune to Buildx (cmd/docker/builder.go, processBuilder), which takes the builder BUILDX_BUILDER names
+# before DOCKER_HOST, and, where it names none and Docker's config aliases `builder` (`docker buildx
+# install`), the builder `docker buildx use` saved (Buildx v0.38.1, storeutil.GetCurrentInstance).
+# BUILDER, a name no builder can take (builder.Create), is the builder of the current context
+# (storeutil.GetNodeGroup), which DOCKER_HOST makes the default context: the pinned endpoint. Without
+# the alias the CLI names that context itself, where BUILDX_BUILDER is unset or empty.
+BUILDER_ENV, BUILDER = "BUILDX_BUILDER", "default"
+
+
+def pin_endpoint(tls_dir: str) -> str:
+    """The endpoint `docker` reaches now, and its TLS settings, bound for every Docker call the run makes
+    after it: the Docker CLI looks its context up again in each process it starts (Docker CLI
+    29.9.3, resolveContextName and resolveDockerEndpoint), so a `docker context use`, or a `docker
+    context update` of the context in use, between two of the step's calls would send the rest of
+    them, the removal among them, to another engine, whose images the step's record never saw. Where
+    DOCKER_HOST is set when the step starts, it stays as it is, with the DOCKER_TLS,
+    DOCKER_TLS_VERIFY and DOCKER_CERT_PATH it has: the CLI takes those from this process's
+    environment, which nothing else changes. Else the current context (`docker context inspect`):
+    its host in DOCKER_HOST; for the default context, made of this process's environment, with that
+    environment's TLS settings as they are; for a named one, its TLS files, if any, copied into
+    TLS_DIR (a folder of this run's own) in DOCKER_CERT_PATH, with DOCKER_TLS_VERIFY, or DOCKER_TLS
+    where the context skips verification (the CLI prefers DOCKER_HOST to a DOCKER_CONTEXT:
+    resolveContextName). RuntimeError when it cannot be read; ValueError when the answer is not one
+    context, as Docker 29.9.3 gives one, whose TLS settings the CLI can take so (all of TLS_FILES,
+    or no TLS); OSError when a TLS file cannot be copied. The build-cache prune goes to the pinned
+    endpoint's own builder too, by BUILDER in BUILDER_ENV, set before the endpoint is read."""
+    os.environ[BUILDER_ENV] = BUILDER
+    if os.environ.get("DOCKER_HOST"):
+        return os.environ["DOCKER_HOST"]
+    text = docker_text(["context", "inspect"], "context inspect")
+    try:
+        answer = strict_json(text)
+    except ValueError:
+        raise ValueError("docker context inspect did not answer JSON, each key once") from None
+    items = cast(list[object], answer) if isinstance(answer, list) else []
+    context = cast(dict[str, object], items[0]) if len(items) == 1 and isinstance(items[0], dict) else {}
+    def fields(value: object) -> dict[str, object]:
+        return cast(dict[str, object], value) if isinstance(value, dict) else {}
+
+    endpoints, material, storage = fields(context.get("Endpoints")), fields(context.get("TLSMaterial")), fields(context.get("Storage"))
+    docker = fields(endpoints.get("docker"))
+    host, skip = docker.get("Host"), docker.get("SkipTLSVerify")
+    if set(context) != {"Name", "Metadata", "Endpoints", "TLSMaterial", "Storage"} or set(endpoints) != {"docker"} \
+            or set(docker) != {"Host", "SkipTLSVerify"} or not (isinstance(host, str) and re.fullmatch(r"\S+", host)) \
+            or not isinstance(skip, bool) or not isinstance(context["TLSMaterial"], dict):
+        raise ValueError("docker context inspect did not answer one context with one Docker endpoint")
+    if context["Name"] == "default":
+        # The default context is this process's own flags and environment (resolveDefaultDockerEndpoint,
+        # its TLSPath "<IN MEMORY>"): its TLS settings are DOCKER_TLS_VERIFY, DOCKER_TLS and
+        # DOCKER_CERT_PATH as they are here, which nothing else changes and the CLI takes with DOCKER_HOST
+        # as before. Its host pinned is enough.
+        os.environ["DOCKER_HOST"] = host
+        return host
+    files, path = material.get("docker", []), storage.get("TLSPath")
+    if set(material) - {"docker"} or not isinstance(files, list) or (files and not isinstance(path, str)) \
+            or sorted(str(name) for name in cast(list[object], files)) != (sorted(TLS_FILES) if files or skip else []):
+        raise ValueError("docker context inspect answered TLS settings the Docker CLI cannot take from DOCKER_CERT_PATH "
+                         + f"(it takes {', '.join(TLS_FILES)}, all of them, or no TLS)")
+    for name in DOCKER_ENDPOINT_ENV:
+        _ = os.environ.pop(name, None)
+    if files:
+        for name in TLS_FILES:
+            _ = shutil.copyfile(os.path.join(cast(str, path), "docker", name), os.path.join(tls_dir, name))
+        os.environ["DOCKER_CERT_PATH"] = tls_dir
+        os.environ["DOCKER_TLS" if skip else "DOCKER_TLS_VERIFY"] = "1"
+    os.environ["DOCKER_HOST"] = host
+    return host
+
+
+def docker_call(args: list[str], launched: Callable[[], None] | None = None) -> subprocess.CompletedProcess[str] | str:
+    """`docker ARGS`' result (run, with LAUNCHED as it takes one), with a timeout of 10 min or what is
+    left of the run's time budget if less. DockerBudgetStop, starting nothing, once the budget is spent;
+    DockerBudgetStop too when the timeout the budget cut ends the call."""
     if BUDGET.spent():
-        return []
-    r = run(["docker", "ps", "-aq", "--no-trunc"], timeout=min(600.0, max(1.0, BUDGET.left())))
-    if isinstance(r, str) or r.returncode != 0:
-        raise RuntimeError(docker_error("ps -a", r))
-    containers = r.stdout.split()
-    if BUDGET.spent():
-        return []
-    used = {str(c.get("Image")) for c in docker_json(["inspect", *containers])} if containers else set()
-    if BUDGET.spent():
-        return []
-    r = run(["docker", "image", "ls", "-q", "--no-trunc"], timeout=min(600.0, max(1.0, BUDGET.left())))
-    if isinstance(r, str) or r.returncode != 0:
-        raise RuntimeError(docker_error("image ls", r))
-    ids = sorted(set(r.stdout.split()))
-    if not ids:
-        return []
-    cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
-    refs: list[str] = []
-    if BUDGET.spent():
-        return []
-    for image in docker_json(["image", "inspect", *ids]):
-        image_id = str(image.get("Id"))
-        raw_tags, raw_digests = image.get("RepoTags"), image.get("RepoDigests")
-        tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
-        digests = [str(d) for d in raw_digests] if isinstance(raw_digests, list) else []
-        created = str(image.get("Created", ""))
-        match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)", created)
-        if image_id in used or not match or any(t.endswith((":pin", ":keep")) for t in tags):
+        raise DockerBudgetStop(started=False)
+    limit = min(600.0, BUDGET.left())
+    if limit <= 0:
+        raise DockerBudgetStop(started=False)
+    r = run(["docker", *args], timeout=limit, launched=launched)
+    if isinstance(r, str) and r.startswith("timed out") and limit < 600:
+        raise DockerBudgetStop(started=True)
+    return r
+
+
+def strict_json(text: str) -> object:
+    """TEXT as JSON, each object with each key once and no NaN or Infinity, as Go's encoder writes it and
+    record_text does. ValueError otherwise: json.loads would take the last of a key said twice."""
+    def pairs(items: list[tuple[str, object]]) -> dict[str, object]:
+        keys = [key for key, _ in items]
+        if len(set(keys)) != len(keys):
+            raise ValueError("a key twice")
+        return dict(items)
+
+    def constant(name: str) -> object:
+        raise ValueError(f"{name}, which is not JSON")
+    return cast(object, json.loads(text, object_pairs_hook=pairs, parse_constant=constant))
+
+
+class Raced(Exception):
+    """Docker said, exiting 1, only that it no longer has some of what the step asked for by ID (NO_SUCH):
+    removed since the list the step took the IDs from, as agents remove containers and images all day.
+    The step reads again (read_snapshot)."""
+
+
+# How many times the step takes a read whole before it fails, when each one Docker answers Raced.
+READ_TRIES = 3
+
+
+def docker_text(args: list[str], name: str) -> str:
+    """What `docker ARGS` (NAME, for the alert) answers on stdout. RuntimeError when it does not exit 0
+    or says anything on stderr: an answer Docker says anything beside is not known to be whole.
+    DockerBudgetStop (docker_call)."""
+    r = docker_call(args)
+    if isinstance(r, str) or r.returncode != 0 or r.stderr:
+        raise RuntimeError(docker_error(name, r))
+    return r.stdout
+
+
+def docker_objects(args: list[str], asked: list[str], kind: str) -> tuple[list[dict[str, object]], str]:
+    """`docker ARGS ASKED`' answer, whole: exit 0, nothing on stderr, and a JSON list of objects, one
+    for each of ASKED (IDs, each once) by its Id, and none other; and "" (no race). When Docker says,
+    exiting 1, only that it no longer has some of ASKED (NO_SUCH, of KIND), each once, and the rest of
+    its answer is whole, one object for each of the rest, as above: those objects, and what Docker
+    said (a race, which the caller takes once it has read the objects; Sol's reviews of e363d1a0 and
+    06b7ca86: an answer read again before it was read whole, a key said twice or an object that fails
+    observe beside "No such image", was read again where it fails the read). RuntimeError when the
+    call fails otherwise; ValueError when the answer is not whole; DockerBudgetStop (docker_call)."""
+    name = " ".join(args)
+    # After --, each of ASKED is a name to inspect, never an option.
+    r = docker_call([*args, "--", *asked])
+    if isinstance(r, str):
+        raise RuntimeError(docker_error(name, r))
+    said = r.stderr.splitlines()
+    gone: list[str] = []
+    if said and r.returncode == 1 and r.stderr.endswith("\n") and all(
+            (match := NO_SUCH.fullmatch(line)) and match.group(1) == kind and match.group(2) in asked for line in said):
+        gone = [cast(re.Match[str], NO_SUCH.fullmatch(line)).group(2) for line in said]
+        if len(set(gone)) != len(gone):
+            raise RuntimeError(docker_error(name, r))
+    elif r.stderr or r.returncode != 0:
+        raise RuntimeError(docker_error(name, r))
+    try:
+        data = strict_json(r.stdout)
+    except ValueError:
+        raise ValueError(f"docker {name} did not answer JSON, each key once") from None
+    if not isinstance(data, list) or not all(isinstance(item, dict) for item in cast(list[object], data)):
+        raise ValueError(f"docker {name} did not answer a list of objects")
+    objects = cast(list[dict[str, object]], data)
+    there = [item for item in asked if item not in set(gone)]
+    if sorted(str(item.get("Id")) for item in objects) != sorted(there) or not all(isinstance(item.get("Id"), str) for item in objects):
+        raise ValueError(f"docker {name} did not answer one object for each of the {len(there)} it was asked for and has")
+    return objects, docker_error(name, r) if gone else ""
+
+
+# Docker's reference grammar (distribution/reference): a name is an optional registry host (with its
+# port) and path components; a tag may follow it after `:`, and a digest after `@`, of an algorithm
+# Docker knows, in lower-case hex of its length (go-digest: sha256 64, sha384 96, sha512 128). A
+# reference in RepoTags or RepoDigests has a tag, a digest or both: an image Docker's containerd store
+# holds by a digest record (pulled by digest, as ghcr.io/cybermonklabs/legion/ci@sha256:... on
+# sami-devbox) has that record in RepoTags too.
+_REF_HOST = r"(?:(?:[a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9])(?:\.(?:[a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]))*|\[[0-9a-fA-F:]+\])(?::[0-9]+)?"
+_REF_PATH = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+_REF_TAG = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}"
+_REF_DIGEST = r"(?:sha256:[0-9a-f]{64}|sha384:[0-9a-f]{96}|sha512:[0-9a-f]{128})"
+REFERENCE = re.compile(rf"(?:{_REF_HOST}/)?{_REF_PATH}(?:/{_REF_PATH})*(?::{_REF_TAG}(?:@{_REF_DIGEST})?|@{_REF_DIGEST})",
+                       re.ASCII)
+# Docker's limit on a repository's path, its name without the registry host (remote_name).
+REMOTE_NAME_MAX = 255
+
+# A reference that `docker image rm` of an image ID takes for that ID. Docker 29.9.3 resolves
+# `sha256:<hex>` (resolveAllReferences) by the record named exactly that first, and removes the image
+# that record names, whatever that image's ID: a record named sha256:<ID of B> on image A makes the
+# removal of B take A. Docker shows that record, and a tag of Docker Hub's library/sha256 whose tag is
+# 64 hex digits, the same way (`sha256:<hex>`); this takes both, and those names in any other form.
+ID_ALIAS = re.compile(r"(?:(?:index\.)?docker\.io/)?(?:library/)?sha256:[0-9a-fA-F]{64}")
+
+
+def split_domain(repo: str) -> tuple[str, str]:
+    """REPO's registry host and path as Docker's normalization gives them (distribution/reference
+    splitDockerDomain): a first component with `.` or `:` or an upper-case letter, or localhost, is a
+    host (index.docker.io is Docker Hub's, docker.io); else the host is docker.io; and a Docker Hub path
+    of one component has library/ before it."""
+    first, slash, rest = repo.partition("/")
+    if not slash:
+        domain, remote = "docker.io", repo
+    elif first == "localhost" or any(c in first for c in ".:") or first.lower() != first:
+        domain, remote = ("docker.io" if first == "index.docker.io" else first), rest
+    else:
+        domain, remote = "docker.io", repo
+    return domain, f"library/{remote}" if domain == "docker.io" and "/" not in remote else remote
+
+
+def remote_name(repo: str) -> str:
+    """REPO's path as Docker's normalization gives it (split_domain), which its REMOTE_NAME_MAX counts."""
+    return split_domain(repo)[1]
+
+
+def familiar(ref: str) -> str:
+    """REF as Docker shows a name (distribution/reference FamiliarString of ParseNormalizedNamed), its tag
+    and digest as they are: without docker.io/, and without library/ before a Docker Hub path of one
+    component (r:1, docker.io/r:1 and docker.io/library/r:1 are all r:1). Docker shows a record so in its
+    listing and in the answer of its removal, whatever form the record's name is in (probed by Sol's
+    review of 67750711: a record docker.io/r:old, which RepoTags gives as it is, is listed twice as r:old
+    and untagged as r:old)."""
+    name, at, digest = ref.partition("@")
+    repo, tag = reference(name)
+    domain, remote = split_domain(repo)
+    if domain == "docker.io":
+        short = remote.removeprefix("library/")
+        path = short if remote.startswith("library/") and "/" not in short else remote
+    else:
+        path = f"{domain}/{remote}"
+    return path + (f":{tag}" if tag else "") + (f"@{digest}" if at else "")
+
+
+def hub_twin(ref: str) -> bool:
+    """Whether REF, a name as Docker shows one (familiar), could show two repositories: one of the
+    registry host its first component names (localhost, or a lower-case name with a dot and no port),
+    and one of Docker Hub whose path starts with that component, which Docker shows without docker.io/
+    (probed by Sol's review of 67750711: docker.io/localhost/r:old and localhost/r:new both show as
+    repository localhost/r, and Docker resolves each full name to its own image). Not a name whose first
+    component is Docker Hub's own (docker.io/x, as Docker shows docker.io/docker.io/x): Docker shows no
+    other repository so."""
+    first, slash, _ = reference(ref)[0].partition("/")
+    return bool(slash) and (first == "localhost" or ("." in first and ":" not in first and first.lower() == first)) \
+        and first not in ("docker.io", "index.docker.io") and well_formed(f"docker.io/{ref}")
+
+
+def well_formed(name: str) -> bool:
+    """Whether NAME is a reference as Docker's grammar has it (REFERENCE, REMOTE_NAME_MAX), and not an
+    ID_ALIAS, which would make a removal by ID take another image than the one it names. Docker passes
+    a name its store holds that the grammar does not parse through as it is (`r:`, say), and such a
+    name cannot tell which repository it is of."""
+    return bool(REFERENCE.fullmatch(name)) and not ID_ALIAS.fullmatch(name) and len(remote_name(reference(name)[0])) <= REMOTE_NAME_MAX
+
+
+def canonical(ref: str) -> bool:
+    """Whether Docker gives REF, a name in RepoTags, only of a record named in the form its ParseNamed
+    takes (distribution/reference: the name as ParseNormalizedNamed gives it back): a name with a
+    registry host other than Docker Hub's, which FamiliarString leaves as it is. A Docker Hub name it
+    gives without docker.io/ (and library/), whether its record is so named or named in full."""
+    first, slash, _ = reference(ref)[0].partition("/")
+    return bool(slash) and first not in ("docker.io", "index.docker.io") and (
+        first == "localhost" or any(c in first for c in ".:") or first.lower() != first)
+
+
+def reference(ref: str) -> tuple[str, str]:
+    """REF's repository and tag ("" for none): without its digest (`@sha256:...`), a `:` after the last
+    `/` starts the tag; one before it ends a registry host and its port, as in localhost:5000/x:1."""
+    name = ref.split("@", 1)[0]
+    colon = name.rfind(":")
+    return (name[:colon], name[colon + 1:]) if colon > name.rfind("/") else (name, "")
+
+
+# The tags that keep their image, whatever its age: `docker tag x:old x:keep`.
+PIN_TAGS = ("pin", "keep")
+
+
+def repositories(refs: Iterable[str]) -> dict[str, tuple[str, ...]]:
+    """For each repository of REFS (a reference without its tag or digest), its references there but
+    its pins (PIN_TAGS), in the order of REFS; a repository where it has only pins is none of its, so
+    pinning an older image does not make it come after the newest."""
+    refs = list(refs)
+    pins = {ref for ref in refs if reference(ref)[1] in PIN_TAGS}
+    by_repo: dict[str, list[str]] = {}
+    for ref in refs:
+        by_repo.setdefault(reference(ref)[0], []).extend([] if ref in pins else [ref])
+    return {repo: tuple(names) for repo, names in by_repo.items() if names}
+
+
+def one_group(refs: Iterable[str]) -> bool:
+    """Whether the step asks `docker image rm <ID>` (no --force) to take an image with the records REFS:
+    only when they are one group as the step reads Docker 29.9.3's getSameReferences, of one repository,
+    with one tag at most besides its digest records there. This is a conservative filter, not Docker's
+    own test: Docker refuses most other images ("image is referenced in multiple repositories") before
+    it untags any record, but takes some (a literal `r:extra` record beside `docker.io/library/r:old`,
+    probed by Sol's review of 649bf161), and the step keeps those too."""
+    names = [reference(ref) for ref in refs]
+    return len({repo for repo, _ in names}) <= 1 and len({tag for _, tag in names if tag}) <= 1
+
+
+class Observed(NamedTuple):
+    """An image as the docker step reads it: its references (REFS: its records in Docker's store,
+    RepoTags, sorted), whether a tag of it is :pin or :keep (PINNED), whether its records are one group,
+    so the step asks Docker to take it by its ID without --force (WHOLE, one_group, a conservative
+    filter), Docker's SIZE of it, its references in each of its repositories
+    (BY_REPO, repositories()), which order it among the images of that repository (seen_since), when
+    Docker built it (CREATED, built_time), which orders the images first seen there at once, the
+    names Docker gives no digest of (RAW, observe), and the names of its records with no tag, as Docker
+    shows them (BARE, observe), which order nothing but read_twins reads."""
+    refs: tuple[str, ...]
+    pinned: bool
+    whole: bool
+    size: int
+    by_repo: dict[str, tuple[str, ...]]
+    created: int | None
+    raw: frozenset[str] = frozenset()
+    bare: frozenset[str] = frozenset()
+
+
+# Before any time Docker gives, for ordering only (nanoseconds since 1970).
+FIRST = -(1 << 80)
+# The first day after the one a reproducible build gives as its Created (1970-01-01), in nanoseconds.
+EPOCH_DAY_AFTER = 86_400 * 10**9
+NANOSECONDS = 10**9
+
+
+def built_time(image: dict[str, object], now: datetime.datetime) -> int | None:
+    """When Docker built IMAGE (Created, RFC 3339 to the nanosecond, which Docker leaves out where it
+    has none), in nanoseconds since 1970, each digit Docker gives counted, as two builds a nanosecond
+    apart are in that order; None where it gives none, Go's zero time, 1970-01-01 (a reproducible
+    build's) or one more than 60 s after NOW, none of which tells when the image was built. ValueError
+    when Created is not a time."""
+    if "Created" not in image or image["Created"] == "":
+        return None
+    value = image["Created"]
+    match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
+                         value) if isinstance(value, str) else None
+    try:
+        if not match:
+            raise ValueError
+        second = datetime.datetime.fromisoformat(f"{match.group(1)}{'+00:00' if match.group(3) == 'Z' else match.group(3)}")
+    except ValueError:
+        raise ValueError(f"docker image inspect answered a Created of image {image.get('Id')} that is not a time") from None
+    seconds = (second - datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)) // datetime.timedelta(seconds=1)
+    when = seconds * NANOSECONDS + int((match.group(2) or "0").ljust(9, "0"))
+    limit = (now - datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)) // datetime.timedelta(microseconds=1) * 1000 \
+        + 60 * NANOSECONDS
+    return None if when < EPOCH_DAY_AFTER or when > limit else when
+
+
+def observe(image: dict[str, object], now: datetime.datetime) -> Observed:
+    """IMAGE (Docker's object of it, by its Id), read at NOW, as Docker 29.9.3's containerd store gives
+    it (collectRepoTagsAndDigests): RepoTags, its records, each once, each well_formed; RepoDigests,
+    what Docker makes of them, each with a digest as it is, each other as its repository @ the image's
+    ID, of every name but one each of whose records is named in another form than ParseNamed takes
+    (RAW: `r:1` or docker.io/r:1 in place of docker.io/library/r:1, as `docker image load` of an archive
+    whose io.containerd.image.name is so makes; Docker gives such a record by its name as it is, and no
+    digest of it, probed by Sol's reviews of 9fedae25 and 67750711), which only a Docker Hub name can be
+    (canonical); Size, a count of bytes. Its references (REFS, and RAW) are its names as Docker shows
+    them, as its listing and its removal's answer give them: a name Docker gives with its digest as it
+    is, one without as familiar reads it; two records it shows by one name make it not WHOLE.
+    ValueError otherwise, and ValueError (built_time)."""
+    image_id, tags, digests, size = image["Id"], image.get("RepoTags"), image.get("RepoDigests"), image.get("Size")
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in cast(list[object], tags)) \
+            or len(set(cast(list[str], tags))) != len(cast(list[str], tags)):
+        raise ValueError(f"docker image inspect answered RepoTags of image {image_id} that are not a list of names, each once")
+    if alias := next((tag for tag in cast(list[str], tags) if ID_ALIAS.fullmatch(tag)), None):
+        raise ValueError(f"image {image_id} has the reference {alias}, which `docker image rm` of the image ID it names "
+                         + "would take for that image, and remove this one")
+    # A record named by a repository and no tag (`docker image load` of an archive named so; Docker lists
+    # it with the tag <none>, and gives the repository @ the ID as its digest, probed by Sol's review of
+    # 5b4621e2) is no reference the step takes: its image is not taken (WHOLE false: `records`), and the
+    # name orders nothing, so it supersedes no image. It is a name Docker shows all the same, and one
+    # that could show two repositories fails the read as any other (BARE, read_twins, and `nested`
+    # below; Sol's review of e363d1a0: set aside first, docker.io/localhost/x with no tag passed both).
+    bare = {tag for tag in cast(list[str], tags) if not well_formed(tag) and well_formed(f"{tag}:latest")}
+    if odd := next((tag for tag in cast(list[str], tags) if tag not in bare and not well_formed(tag)), None):
+        raise ValueError(f"docker image inspect answered RepoTags of image {image_id} with {odd!r}, a name Docker's grammar "
+                         + "does not parse")
+    tags = [tag for tag in cast(list[str], tags) if tag not in bare]
+    # Each digest a string before any is compared: one of another kind fails as this read's answer, not
+    # as an error of the step's own (Sol's review of 67750711: RepoDigests [{}]).
+    if not isinstance(digests, list) or not all(isinstance(d, str) for d in cast(list[object], digests)):
+        raise ValueError(f"docker image inspect answered RepoDigests of image {image_id} that are not those of its RepoTags")
+    given = set(cast(list[str], digests))
+
+    def own(tag: str) -> str:
+        """The digest Docker gives of TAG where it gives one: TAG itself, or its repository @ the ID."""
+        return tag if "@" in tag else f"{reference(tag)[0]}@{image_id}"
+
+    # A name Docker gives in another form than it shows it (docker.io/x:old, docker.io/x@<ID>, docker.io/x
+    # with no tag) with its own
+    # digest is a record named so (docker.io/docker.io/x:old), and may hide a record of repository x
+    # named in another form (docker.io/x:old, `docker image load`), which inspect gives as the same name,
+    # and the listing too, or not at all (a digest record): which repository the image is of cannot be
+    # told (Sol's reviews of 5b4621e2, 1eaae1c6 and e363d1a0), so no such image is read, and the read fails.
+    if nested := next((tag for tag in [*cast(list[str], tags), *sorted(bare)] if familiar(tag) != tag and own(tag) in given), None):
+        raise ValueError(f"docker image inspect answered image {image_id} with {nested} and its digest: a record Docker "
+                         + "gives in that form may hide one of another repository, so its references cannot be told")
+    # Every other name: one Docker gives with its own digest is as Docker shows it; one without is a
+    # record named in another form than ParseNamed takes, given as it is, and read as Docker shows it
+    # (familiar), which only a Docker Hub name can be (canonical).
+    raw_tags = [tag for tag in cast(list[str], tags) if own(tag) not in given]
+    if len(given) != len(cast(list[str], digests)) \
+            or not given <= {own(tag) for tag in cast(list[str], tags)} | {f"{name}@{image_id}" for name in bare} \
+            or any(canonical(tag) for tag in raw_tags):
+        raise ValueError(f"docker image inspect answered RepoDigests of image {image_id} that are not those of its RepoTags")
+    names = {tag: familiar(tag) if tag in raw_tags else tag for tag in cast(list[str], tags)}
+    raw = frozenset(names[tag] for tag in raw_tags)
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise ValueError(f"docker image inspect answered a Size of image {image_id} that is not a count of bytes")
+    refs = tuple(sorted(set(names.values())))
+    return Observed(refs, any(reference(ref)[1] in PIN_TAGS for ref in refs), one_group(refs) and len(refs) == len(names) and not bare, size,
+                    repositories(refs), built_time(image, now), raw, frozenset(familiar(name) for name in bare))
+
+
+class Seen(NamedTuple):
+    """When the docker step first saw an image with its references as they are (SINCE, of REFS), and
+    for each of its repositories when it first saw the image's references there, but its pins, as they
+    are (REPOS: the references, and that time)."""
+    refs: tuple[str, ...]
+    since: datetime.datetime
+    repos: dict[str, tuple[tuple[str, ...], datetime.datetime]]
+
+
+def docker_record() -> str:
+    """The docker step's record of the images it has seen (AGENT_CLEAN_DOCKER_RECORD): in the unit's
+    state directory, which a user's dry run reads too."""
+    return os.environ.get("AGENT_CLEAN_DOCKER_RECORD") or "/var/lib/agent-clean/docker-images.json"
+
+
+def record_time(value: object) -> datetime.datetime:
+    """VALUE as a time of the record (UTC, to the microsecond, as record_text writes one). ValueError
+    when it is not one."""
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}\+00:00", value):
+        raise ValueError(f"the image record holds a time that is not one: {value!r}")
+    return datetime.datetime.fromisoformat(value)  # ValueError of a month 13, say
+
+
+def record_names(value: object) -> tuple[str, ...]:
+    """VALUE as the references of a record entry: sorted, each once, each well_formed. ValueError when
+    it is not."""
+    names = cast(list[object], value) if isinstance(value, list) else None
+    if names is None or not all(isinstance(name, str) and well_formed(name) for name in names) \
+            or names != sorted(set(cast(list[str], names))):
+        raise ValueError("the image record holds references that are not a sorted list of references, each once")
+    return tuple(cast(list[str], names))
+
+
+def record_fields(value: object, keys: set[str]) -> dict[str, object]:
+    """VALUE as an object of exactly KEYS. ValueError when it is not."""
+    if not isinstance(value, dict) or set(cast(dict[object, object], value)) != keys:
+        raise ValueError(f"the image record holds an object that is not one of {sorted(keys)}")
+    return cast(dict[str, object], value)
+
+
+def read_record(path: str, now: datetime.datetime) -> tuple[str, dict[str, Seen]]:
+    """The record at PATH: the ID of the Docker engine whose images it saw, and its entries by image ID;
+    ('', {}) where there is none yet. ValueError when it is not exactly what record_text writes: version
+    1, the engine's ID, and for each image, by its full ID, its references (record_names), when it
+    first saw them, and its references in each of its repositories as repositories() gives them, each
+    first seen there no later than that; or when it holds a time after NOW: the clock went back, and
+    which image was seen first cannot be told. No image goes then, as the order and age of the images
+    cannot be told."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = strict_json(f.read())
+    except FileNotFoundError:
+        return "", {}
+    except OSError as e:
+        raise ValueError(f"cannot read the image record {path}: {e.strerror or e}") from None
+    except ValueError:
+        raise ValueError(f"the image record {path} is not JSON, each key once") from None
+    try:
+        top = record_fields(data, {"version", "engine", "images"})
+        engine, images = top["engine"], top["images"]
+        if type(top["version"]) is not int or top["version"] != 1 or not (isinstance(engine, str) and re.fullmatch(r"\S+", engine)) or not isinstance(images, dict):
+            raise ValueError("the image record is not one of version 1 of an engine")
+        record: dict[str, Seen] = {}
+        for image_id, value in cast(dict[str, object], images).items():
+            entry = record_fields(value, {"refs", "since", "repos"})
+            refs, since = record_names(entry["refs"]), record_time(entry["since"])
+            expected = repositories(refs)
+            repos = record_fields(entry["repos"], set(expected))
+            by_repo: dict[str, tuple[tuple[str, ...], datetime.datetime]] = {}
+            for repo, there in repos.items():
+                fields = record_fields(there, {"refs", "since"})
+                names = cast(list[object], fields["refs"]) if isinstance(fields["refs"], list) else None
+                at = record_time(fields["since"])
+                if names != list(expected[repo]) or at > since:
+                    raise ValueError("the image record holds references in a repository that are not those of the image")
+                by_repo[repo] = (expected[repo], at)
+            if not IMAGE_ID.fullmatch(image_id):
+                raise ValueError("the image record holds an entry under a name that is not a full image ID")
+            if since > now:
+                raise ValueError("the image record holds a time after now: the clock went back, and which image was seen "
+                                 + "first cannot be told")
+            record[image_id] = Seen(refs, since, by_repo)
+    except ValueError as e:
+        raise ValueError(f"{e} ({path})") from None
+    return cast(str, engine), record
+
+
+def record_text(record: dict[str, Seen], engine: str) -> str:
+    """RECORD of the Docker engine ENGINE (its ID) as read_record reads it."""
+    def when(t: datetime.datetime) -> str:
+        return t.astimezone(datetime.timezone.utc).isoformat(timespec="microseconds")
+    return json.dumps({"version": 1, "engine": engine, "images": {
+        image_id: {"refs": list(seen.refs), "since": when(seen.since),
+                   "repos": {repo: {"refs": list(refs), "since": when(t)} for repo, (refs, t) in sorted(seen.repos.items())}}
+        for image_id, seen in sorted(record.items())}}, indent=1) + "\n"
+
+
+def write_record(path: str, record: dict[str, Seen], engine: str) -> None:
+    """RECORD of the Docker engine ENGINE (its ID) at PATH, whole or not at all (a file of its own
+    renamed over it), readable by every user. The run's one stop (Terminated) is held back while it
+    writes, as run() holds one while a command starts: one that comes then is raised once that file is
+    renamed over PATH or removed, so no stop leaves it (Sol's review of 9fedae25). RuntimeError when it
+    cannot be written."""
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+    try:
+        temporary = f"{path}.{os.getpid()}.tmp"
+        try:
+            os.makedirs(os.path.dirname(path) or ".", mode=0o755, exist_ok=True)
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                _ = f.write(record_text(record, engine))
+                f.flush()
+                os.fchmod(f.fileno(), 0o644)
+                os.fsync(f.fileno())
+            os.replace(temporary, path)
+        except OSError as e:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise RuntimeError(f"cannot write the image record {path}: {e.strerror or e}") from None
+    finally:
+        _ = signal.pthread_sigmask(signal.SIG_SETMASK, held)  # a stop held back is raised here
+
+
+def seen_since(record: dict[str, Seen], observed: dict[str, Observed], now: datetime.datetime) -> dict[str, Seen]:
+    """The record once OBSERVED, the images Docker has, is seen NOW: an image keeps its first sighting
+    while its references are as they were, and any other is first seen NOW. In a repository it keeps
+    its first sighting while it gains no reference there: one that only lost a tag there (moved to
+    another image, a rollback among them) does not come after the image the tag moved to. An image
+    Docker no longer has leaves the record."""
+    seen: dict[str, Seen] = {}
+    for image_id, image in observed.items():
+        old = record.get(image_id)
+        repos: dict[str, tuple[tuple[str, ...], datetime.datetime]] = {}
+        for repo, refs in image.by_repo.items():
+            before = old.repos.get(repo) if old is not None else None
+            repos[repo] = (refs, before[1] if before is not None and set(refs) <= set(before[0]) else now)
+        seen[image_id] = Seen(image.refs, old.since if old is not None and old.refs == image.refs else now, repos)
+    return seen
+
+
+class Superseded(NamedTuple):
+    """An image the docker step removes: its ID, its REFS, Docker's SIZE of it, for each of its
+    repositories the image that came after it there, with that image's references there (WITNESSES),
+    and the repositories where the record first saw both at once, so that Created ordered them (TIED)."""
+    id: str
+    refs: tuple[str, ...]
+    size: int
+    witnesses: dict[str, tuple[str, tuple[str, ...]]]
+    tied: frozenset[str]
+
+
+def choose(observed: dict[str, Observed], seen: dict[str, Seen], used: set[str], days: int,
+           now: datetime.datetime) -> tuple[list[Superseded], Counter[str], dict[str, int]]:
+    """The images of OBSERVED to remove, why each other one stays, and Docker's size of those kept as
+    recent (that wait on the record's age) or no-created. An image goes when no container uses it
+    (USED); it has no :pin or :keep tag; it is superseded, as in each of its repositories another image
+    comes after it, first seen with its references there after it was (SEEN), or first seen with it and
+    built after it (Created, where both have one: built_time); Docker takes it by its ID without --force
+    (its records are one group, one_group, a conservative filter: any other stays as `records`); and its
+    references have been as they are for DAYS days or more of the step's own sightings. An image with no
+    reference needs only that age. One that only a Created it lacks would order after another first seen
+    with it is no-created."""
+    cutoff = now - datetime.timedelta(days=days)
+    # How many images were first seen in each repository at each time: where more than one, only a
+    # Created can order them.
+    ties = Counter((repo, at) for sighting in seen.values() for repo, (_, at) in sighting.repos.items())
+
+    def order(image_id: str, repo: str) -> tuple[datetime.datetime, int]:
+        return seen[image_id].repos[repo][1], observed[image_id].created or FIRST
+
+    latest: dict[str, str] = {}  # the image that comes last in each repository (the first of a tie, by ID)
+    for image_id in sorted(observed):
+        for repo in seen[image_id].repos:
+            if repo not in latest or order(image_id, repo) > order(latest[repo], repo):
+                latest[repo] = image_id
+
+    def after(repo: str, image_id: str) -> bool:
+        """Whether the image that comes last in REPO comes after IMAGE_ID there."""
+        last, created = latest[repo], observed[image_id].created
+        if seen[last].repos[repo][1] != seen[image_id].repos[repo][1]:
+            return seen[last].repos[repo][1] > seen[image_id].repos[repo][1]
+        return created is not None and observed[last].created is not None and cast(int, observed[last].created) > created
+
+    remove: list[Superseded] = []
+    kept = Counter[str]()
+    sizes = Counter[str]()
+    for image_id in sorted(observed):
+        image, sighting = observed[image_id], seen[image_id]
+        if image_id in used:
+            reason = "used"
+        elif image.pinned:
+            reason = "pinned"
+        elif not all(after(repo, image_id) for repo in sighting.repos):
+            # The newest of a repository, or one that only a Created it lacks would put before another.
+            # Such an image is incomparable only among those the record first saw there at once: one
+            # first seen there later still supersedes it, as reproducible builds (Created 1970-01-01:
+            # agent-session, bb-storage, buck2-client, legion/ci) would otherwise stay for good. Where
+            # none of those first seen with it has a Created either, none of them is known the newest.
+            reason = "no-created" if image.created is None and all(
+                after(repo, image_id) or ties[repo, at] > 1 for repo, (_, at) in sighting.repos.items()) else "newest"
+        elif not image.whole:
+            reason = "records"
+        elif sighting.since > cutoff:
+            reason = "recent"
+        else:
+            remove.append(Superseded(image_id, image.refs, image.size, {
+                repo: (latest[repo], observed[latest[repo]].by_repo[repo]) for repo in sighting.repos}, frozenset(
+                repo for repo, (_, at) in sighting.repos.items() if seen[latest[repo]].repos[repo][1] == at)))
             continue
-        when = datetime.datetime.fromisoformat(match.group(1) + (match.group(3).replace("Z", "+00:00")))
-        if when < cutoff:
-            refs += [t for t in tags if registry_tag(t, digests)] if tags else [image_id]
-    return refs
+        kept[reason] += 1
+        sizes[reason] += image.size
+    return remove, kept, dict(sizes)
+
+
+# The types of mount Docker gives (api/types/mount, Docker 29.9.3): one of any other type could be of
+# an image, which a removal by ID does not check.
+MOUNT_TYPES = frozenset({"bind", "volume", "tmpfs", "npipe", "cluster", "image"})
+
+# What `docker image ls` shows for an image with no record of a repository, and for a record with no
+# tag (a digest record): no name Docker's grammar parses has either.
+NO_NAME = "<none>"
+
+# A Docker image ID, which a container's Image always is.
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+# A name that is an image's full ID: 64 hex digits, sha256: before them or not; or a digest name of it,
+# a name @ sha256: and the ID (`--mount type=image,source=r@sha256:<ID>`), which Docker 29.9.3 resolves
+# only to the image whose ID (its target's digest, in its containerd store) is that digest (resolveImage,
+# Sol's review of b6732f6d).
+FULL_ID = re.compile(r"(?:[^@\s]+@sha256:|sha256:)?([0-9a-f]{64})")
+
+
+def container_images(container: dict[str, object]) -> set[str]:
+    """The IDs of the images CONTAINER (Docker's object of it, by its Id) uses: its Image, and each image
+    it mounts (a mount of type image), which `docker image rm <ID>` does not check (probed: it deleted
+    an image a stopped, a running and a --volumes-from container mounted). Docker gives a mount's image
+    by the name it was given, and keeps the ID of the image it took the name for where `docker inspect`
+    does not show it. Only a full ID tells that image, alone or in a digest name (FULL_ID): a tag may
+    have moved since (before a container that took the mount over with --volumes-from was made, too),
+    and fewer hex digits Docker tries as a repository, then as a short ID. ValueError when Image is not
+    a full image ID, Mounts (null, Go's nil list, is none) not a list of mounts each of a type Docker
+    gives, or an image mount names its image by anything but its full ID: no image goes then."""
+    cid, image = container["Id"], container.get("Image")
+    if not (isinstance(image, str) and IMAGE_ID.fullmatch(image)):
+        raise ValueError(f"docker inspect answered container {cid} with no image ID")
+    if "Mounts" not in container:
+        raise ValueError(f"docker inspect answered container {cid} with no mounts field")
+    listed = cast(list[object], []) if container["Mounts"] is None else container["Mounts"]
+    if not isinstance(listed, list) or not all(isinstance(m, dict) for m in cast(list[object], listed)):
+        raise ValueError(f"docker inspect answered mounts of container {cid} that are not a list of objects")
+    used = {image}
+    for mount in cast(list[dict[str, object]], listed):
+        kind, name = mount.get("Type"), mount.get("Name")
+        if not (isinstance(kind, str) and kind in MOUNT_TYPES):
+            raise ValueError(f"docker inspect answered a mount of container {cid} of no type Docker gives: {kind!r}")
+        if kind != "image":
+            continue
+        match = FULL_ID.fullmatch(name) if isinstance(name, str) else None
+        if not match:
+            raise ValueError(f"container {cid} mounts image {name}: only a full image ID, alone or in a digest name, names "
+                             + "the image a mount holds")
+        used.add("sha256:" + match.group(1))
+    return used
+
+
+def read_used() -> set[str]:
+    """The IDs of the images containers, running or stopped, use (container_images), read whole: the
+    list of every container (`docker ps -a`, each by its full ID), then each of them, exactly one
+    object for each word of the list that Docker still has. One it says "No such container" of
+    (NO_SUCH), removed since the list, uses no image: agents' short-lived containers come and go all
+    day (on sami-devbox on 2026-12-28, 24 in 6 minutes, and every read of three in a row lost one),
+    and `docker image rm` refuses an image a container has as its image, and the final read reads the
+    containers again (still_chosen). ValueError when a word of the list is not a container's full ID; as
+    docker_text and docker_objects raise."""
+    ids = docker_text(["ps", "-aq", "--no-trunc"], "ps -a").split()
+    if odd := next((word for word in ids if not re.fullmatch(r"[0-9a-f]{64}", word)), None):
+        raise ValueError(f"docker ps -a answered {odd[:200]!r}, which is not a container's full ID")
+    used: set[str] = set()
+    # A container Docker no longer has is no race: it uses no image (above).
+    containers, _ = docker_objects(["inspect", "--type", "container"], ids, "container") if ids else ([], "")
+    for container in containers:
+        used |= container_images(container)
+    return used
+
+
+def read_listing() -> tuple[set[str], dict[str, Counter[str]], dict[str, set[str]]]:
+    """The IDs of the images Docker lists (`docker image ls -a`: a classic build's untagged parent,
+    which Docker hides while its child is there, too; listed, its clock starts with the rest, and
+    removing it by ID leaves the child whole, probed), read whole, with the name of each record, as
+    only a listing gives the records of an image the step does not inspect; by image, each name
+    it says more than once, with how many times (read_images); and by image, the repositories its rows
+    show, which Docker Hub is asked of before the images are inspected (read_images). ValueError when a row is
+    not an ID and a name, when an ID is not a full one, or when any record anywhere in the store names
+    an image ID (ID_ALIAS): `docker image rm` of that ID would take the image that record names, and
+    no image goes while one is there, whichever image holds it (probed on Docker 29.9.3: a record
+    `sha256:<ID of A>` made on image B is listed as the row `B sha256 <ID of A>`, and `docker image
+    inspect` of A does not show it, so only this listing can see it). As docker_text raises."""
+    text = docker_text(["image", "ls", "-a", "--no-trunc", "--format", "{{.ID}}\t{{.Repository}}\t{{.Tag}}"], "image ls")
+    rows = text.splitlines()
+    if text and not text.endswith("\n"):
+        raise ValueError("docker image ls answered a row it did not end")
+    ids: set[str] = set()
+    twice: dict[str, Counter[str]] = {}
+    shown: dict[str, set[str]] = {}
+    for row, n in Counter(rows).items():
+        fields = row.split("\t")
+        if len(fields) != 3 or not IMAGE_ID.fullmatch(fields[0]) or not all(re.fullmatch(r"\S+", f) for f in fields[1:]):
+            raise ValueError(f"docker image ls answered a row that is not an image ID and a name: {row[:200]!r}")
+        ids.add(fields[0])
+        repo, tag = fields[1], fields[2]
+        if repo != NO_NAME:
+            shown.setdefault(fields[0], set()).add(repo)
+        if repo != NO_NAME and tag != NO_NAME and ID_ALIAS.fullmatch(f"{repo}:{tag}"):
+            raise ValueError(f"image {fields[0]} has the reference {repo}:{tag}, which `docker image rm` of the image "
+                             + "ID it names would take for that image")
+        if n > 1:
+            # A name said more than once: one record named in another form than ParseNamed takes
+            # (Docker 29.9.3's list gives it as it normalizes it and as it is, singlePlatformImage), or
+            # two records Docker gives one name (one as Docker writes it, one in another form, made
+            # with `ctr images tag`, probed), which `docker image inspect` gives once.
+            twice.setdefault(fields[0], Counter())[f"{repo}:{tag}"] = n
+    return ids, twice, shown
+
+
+# A name Docker shows for two repositories (Sol's reviews of 67750711 to b6732f6d, each of which found
+# one more spelling of it): Docker shows a name without docker.io/ (and library/), so two full names can
+# show as one, and by that name alone the step would order images of two repositories as one. Its
+# members, each of which fails the read, at the first read and the final one, and writes nothing of it:
+# a Docker Hub repository whose path starts with a registry host (docker.io/localhost/r beside the
+# registry's localhost/r, by any record, a tag, a digest record or one with no tag, in any form:
+# read_twins), and one whose path starts with docker.io/ or index.docker.io/ (docker.io/docker.io/r,
+# shown as docker.io/r, beside docker.io/library/r named docker.io/r, by any record Docker gives its
+# digest of, a tag, a digest record or one with no tag: observe). Behind observe's rule, the listing's
+# (read_images) fails a name the listing says more than once that is none of the image's references:
+# Docker 29.9.3 gives the nested record its digest, so observe fails it first, and the listing's rule
+# is a second guard, which fails too a record that went between the listing and inspect. Not members:
+# library/ and the legacy index.docker.io/ host name one repository; a Docker Hub path is lower-case,
+# so a host with a capital is a registry's alone; a path has no port. The cost: while an image has such
+# a name, no image goes in any run, and the failure names it.
+def read_twins(pairs: Iterable[tuple[str, str]], tags: Iterable[tuple[str, str]] = ()) -> str:
+    """Fails the read (ValueError) where Docker shows a repository, as it shows it, for two: one of PAIRS
+    (a repository Docker could show for a Docker Hub repository too, hub_twin, and an image ID), where
+    Docker has that image by docker.io/<repository>@<its ID>. Which of the references shown there are of
+    which repository, and so which image came last in each, cannot be told then, and a sighting written of
+    it puts an image after the newest of the other (Sol's review of b6732f6d: `docker tag localhost/r:old
+    docker.io/localhost/r:cross`, shown as localhost/r:cross, made the old image come after the new one
+    in the record's localhost/r, and once that tag went, the next run removed the new one). Docker finds a
+    digest name by any record of that image whose name normalizes to that repository, in whatever form the
+    record is named (probed on Docker 29.9.3 by Sol's review of f5c6aa9b: a record
+    index.docker.io/localhost/r:old, which a lookup of the tag docker.io/localhost/r:old misses), and no
+    record of another repository (probed: not localhost/r@<ID> of a record docker.io/localhost/r:old, nor
+    the other way). Each of TAGS (a tag as Docker shows it in such a repository, with no digest, and the
+    image it shows it of) is looked up by that name, which Docker resolves to the registry's record alone
+    (ParseNormalizedNamed: localhost/r:cross is the registry localhost's), and must name that image: else
+    the tag is not the registry's, or not of that image, as Docker answers now, and what Docker said is a
+    race, which the caller takes once it has read the rest (Sol's review of c352039b: a Docker Hub tag
+    removed right after inspect answered was gone by the lookup of docker.io/<repository>@<ID>, the step
+    wrote it as one the registry's repository gained, and the next run removed the newest image there);
+    "" when there is none. One `docker image inspect` of all those names, read whole: exit 0, or 1 with
+    only "No such image" (NO_SUCH) on stderr, each of a name asked, once, as Docker shows it (`No such
+    image: localhost/r@sha256:<ID>`); and a JSON list of one object for each name it has, in the order
+    asked (Docker's CLI asks for each in turn, cli/command/inspect/inspector.go), a digest name's by the
+    ID it asks for. RuntimeError or ValueError otherwise; DockerBudgetStop (docker_call)."""
+    pairs, tags = sorted(set(pairs)), sorted(set(tags))
+    asked = [f"{repo}@{image_id}" for repo, image_id in pairs]
+    names = sorted({name for name, _ in tags})
+    if not asked and not names:
+        return ""
+    r = docker_call(["image", "inspect", "--", *(f"docker.io/{name}" for name in asked), *names])
+    if isinstance(r, str):
+        raise RuntimeError(docker_error("image inspect", r))
+    lines = r.stderr.splitlines()
+    said = [match.group(2) for line in lines if (match := NO_SUCH.fullmatch(line)) and match.group(1) == "image"]
+    if len(said) != len(lines) or (r.stderr and not r.stderr.endswith("\n")) or r.returncode != (1 if said else 0) \
+            or len(set(said)) != len(said) or not set(said) <= {*asked, *names}:
+        raise RuntimeError(docker_error("image inspect", r))
+    found = [name for name in [*asked, *names] if name not in set(said)]
+    try:
+        data = strict_json(r.stdout)
+    except ValueError:
+        raise ValueError("docker image inspect of the names Docker shows of two repositories did not answer JSON, each key once") from None
+    objects = cast(list[object], data) if isinstance(data, list) else None
+    if objects is None or not all(isinstance(item, dict) for item in objects) or len(objects) != len(found):
+        raise ValueError(f"docker image inspect did not answer one image for each of the {len(found)} of "
+                         + f"{len(asked) + len(names)} names it has")
+    answer = {name: str(cast(dict[str, object], item).get("Id")) for name, item in zip(found, objects)}
+    if any(answer.get(name, image_id) != image_id for name, (_, image_id) in zip(asked, pairs)):
+        raise ValueError("docker image inspect did not answer each of the names Docker shows of two repositories by the ID it asks for")
+    if there := [(repo, image_id) for (repo, image_id), name in zip(pairs, asked) if name in answer]:
+        repo, image_id = there[0]
+        raise ValueError(f"Docker has image {image_id} by docker.io/{repo}@{image_id} too: it shows two repositories as {repo}, "
+                         + "Docker Hub's and the registry's, so which references are of which, and which image came last in "
+                         + "each, cannot be told; no image goes while one is there")
+    if moved := [(name, image_id) for name, image_id in tags if answer.get(name) != image_id]:
+        name, image_id = moved[0]
+        return (f"docker image inspect gave image {image_id} the tag {name}, which Docker now finds of "
+                + (f"image {answer[name]}" if name in answer else "no image") + " by the registry's record")
+    return ""
+
+
+def read_images(wanted: list[str] | None, recorded: Iterable[str] = ()) -> tuple[dict[str, Observed], set[str], datetime.datetime]:
+    """The images Docker lists (`docker image ls -a`: a classic build's untagged parent, which Docker
+    hides while its child is there, too; listed, its clock starts with the rest, and removing it by ID
+    leaves the child whole, probed), each read (observe) as Docker answers it: all of them, or of WANTED
+    (IDs, each once) those it lists, asked for in that order, as Docker answers one after another;
+    the IDs it lists; and when it answered, so no reference it gave is older. Of WANTED, or with none,
+    of RECORDED (the IDs of the step's record), those it does not list Docker must no longer have
+    (read_gone), asked before any image is inspected, at each read. An image whose listing says a name more than once
+    is not taken by its ID (WHOLE false: `records`, and `changed` at the final read), but where that is
+    Docker's own way of listing one record named in another form than ParseNamed takes: the name said
+    twice, and of the image's references one alone behind it, given by inspect with no digest of it
+    (RAW). A listing row is a repository and a tag, its digest left out, so it is compared with each
+    reference's repository and tag (rows). A repository Docker shows for two fails the read
+    (read_twins), asked of the repositories the listing shows before inspect and of the references
+    inspect gives after it. Raced, when Docker said it no longer has an image it listed, or finds a tag
+    inspect gave in such a repository of no image or another by the registry's record (read_twins),
+    only once every image it answered is read as above. As docker_text, docker_objects, read_gone and
+    read_twins raise; ValueError when the list holds a word that is no full image ID, and (observe)."""
+    ids, twice, shown = read_listing()
+    asked = sorted(ids) if wanted is None else [image_id for image_id in wanted if image_id in ids]
+    if unlisted := [image_id for image_id in (wanted if wanted is not None else sorted(set(recorded))) if image_id not in ids]:
+        # An image asked for, or in the record, leaves the record only when Docker says it no longer has
+        # it, not when its listing leaves it out (read_gone): one dropped while Docker still has it would
+        # be first seen anew when listed again, the newest of its repository. Asked of this listing, before
+        # any race reads again (Sol's review of c352039b: a recorded image the first listing left out was
+        # not asked of it once an image it listed was gone by inspect, and the read again listed it).
+        read_gone(unlisted)
+    # A repository Docker shows for two fails the read (read_twins), at the first read and the final one:
+    # asked of the repositories the listing shows before inspect, and of the references inspect gives
+    # after it, with each tag there looked up as the registry's (Sol's review of c352039b: asked after
+    # inspect alone, a Docker Hub tag removed right after inspect answered was taken as the registry's).
+    _ = read_twins({(familiar(repo), image_id) for image_id in asked for repo in shown.get(image_id, ())
+                    if hub_twin(f"{familiar(repo)}:latest")})
+    answer, raced = docker_objects(["image", "inspect"], asked, "image") if asked else ([], "")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    # Each image Docker answered is read (observe, read_twins, the listing below) before a race is taken
+    # (Sol's review of 06b7ca86: read again first, an object that fails the read was not read).
+    images = {cast(str, image["Id"]): observe(image, now) for image in answer}
+    moved = read_twins({(reference(ref)[0], image_id) for image_id, image in images.items() for ref in image.refs if hub_twin(ref)}
+                       | {(name, image_id) for image_id, image in images.items() for name in image.bare if hub_twin(f"{name}:latest")},
+                       {(ref, image_id) for image_id, image in images.items() for ref in image.refs
+                        if "@" not in ref and reference(ref)[1] and hub_twin(ref)})
+
+    def rows(refs: Iterable[str]) -> set[str]:
+        """The listing rows Docker gives of REFS: a repository and a tag each, the digest left out
+        (imageFormatTaggedAndDigest; Sol's review of e363d1a0: one raw record r:old@sha256:<ID>, listed
+        twice as r:old, and two records r:old@<D1> and r:old@<D2>, failed the read)."""
+        return {f"{repo}:{tag}" for repo, tag in map(reference, refs) if tag}
+
+    for image_id, names in twice.items():
+        if image_id not in images:
+            continue
+        # A name listed more than once that is none of the image's references: Docker gives two of its
+        # records by one name in RepoTags (docker.io/docker.io/r:old beside a record docker.io/r:old named
+        # in another form, both docker.io/r:old there) and lists each as it shows it (r:old), so the
+        # image's references, and its repositories, cannot be told (Sol's review of 5b4621e2: read as
+        # in docker.io/r alone, it was first seen in r anew once the other record moved, and superseded
+        # the newest image there).
+        if hidden := sorted(name for name in names if NO_NAME not in name.rpartition(":")[::2]
+                            and name not in rows(images[image_id].refs)):
+            raise ValueError(f"docker image ls lists image {image_id} as {hidden[0]} {names[hidden[0]]} times, a name of none "
+                             + "of its references: Docker shows one of its records by a name of another, and its "
+                             + "references cannot be told")
+        # Docker's own two rows of one raw record, but not two records behind one name (Sol's review of
+        # 06b7ca86: a raw docker.io/a:old@<D1> beside a:old@<D2>, two rows a:old, was read as the raw
+        # one's two, and the image went).
+        image = images[image_id]
+        for name, n in names.items():
+            behind = [ref for ref in image.refs if rows([ref]) == {name}]
+            if not (n == 2 and len(behind) == 1 and behind[0] in image.raw):
+                images[image_id] = image._replace(whole=False)
+    if raced or moved:
+        raise Raced(raced or moved)
+    return images, ids, now
+
+
+class Snapshot(NamedTuple):
+    """Docker as one read gives it (read_snapshot): the images containers use (USED), the images read
+    (IMAGES, by ID), the IDs Docker lists (LISTED), and when Docker answered (AT)."""
+    used: set[str]
+    images: dict[str, Observed]
+    listed: set[str]
+    at: datetime.datetime
+
+
+def read_snapshot(wanted: list[str] | None = None, again: bool = False, recorded: Iterable[str] = ()) -> Snapshot:
+    """The containers (read_used), then the images (read_images of WANTED, or RECORDED), each answer whole: taken
+    again while Docker answers one Raced, READ_TRIES times at most, then RuntimeError. With AGAIN the
+    containers are read once more, after the images, and an image either read gives as used is used:
+    a container made while the images were read mounts an image `docker image rm` of its ID does not
+    check, so the read right before a removal takes both. As read_used and read_images raise."""
+    raced = ""
+    for _ in range(READ_TRIES):
+        try:
+            used = read_used()
+            images, listed, at = read_images(wanted, recorded)
+            if again:
+                used |= read_used()
+            return Snapshot(used, images, listed, at)
+        except Raced as e:
+            raced = str(e)
+    raise RuntimeError(f"{raced}, at each of {READ_TRIES} reads")
+
+
+# What `docker info` gives as DriverStatus where Docker keeps its images in containerd (its image store
+# since Docker 29), not in its classic store.
+CONTAINERD_STORE = ["driver-type", "io.containerd.snapshotter.v1"]
+
+
+class Engine(NamedTuple):
+    """The Docker engine the step reads and removes from: its ID (`docker info`'s, kept in its data root),
+    and whether it keeps its images in containerd (CONTAINERD_STORE)."""
+    id: str
+    containerd: bool
+
+
+def read_engine() -> Engine:
+    """The Docker engine `docker` reaches. Its containerd store's `docker image rm <ID>` (no --force) the
+    step relies on: it refuses an image a container has as its image, and most whose records are not
+    one group (the step asks for none of those, one_group), before any untag; read in Docker's source
+    and probed on Docker 29.9.3. The
+    classic store's was not. A DriverStatus of null (Go's nil list, as the classic vfs driver gives) has
+    no containerd in it. Its ID ties the step's record to it: another engine's images (another
+    DOCKER_HOST, a new data root) are not the ones the record saw. As docker_text raises; ValueError
+    when the answer is not exactly an ID and a DriverStatus of rows of a name and a value."""
+    text = docker_text(["info", "--format", '{"id":{{json .ID}},"driverStatus":{{json .DriverStatus}}}'], "info")
+    try:
+        answer = strict_json(text)
+    except ValueError:
+        raise ValueError("docker info did not answer its ID and DriverStatus as JSON, each key once") from None
+    fields = cast(dict[str, object], answer) if isinstance(answer, dict) else {}
+    ident, status = fields.get("id"), fields.get("driverStatus")
+    if set(fields) != {"id", "driverStatus"} or not (isinstance(ident, str) and re.fullmatch(r"\S+", ident)):
+        raise ValueError("docker info answered no engine ID")
+    if status is None:
+        return Engine(ident, False)
+    if not isinstance(status, list) or not all(
+            isinstance(row, list) and len(cast(list[object], row)) == 2 and all(isinstance(x, str) for x in cast(list[object], row))
+            for row in cast(list[object], status)):
+        raise ValueError("docker info did not answer its DriverStatus as a list of names and values")
+    return Engine(ident, CONTAINERD_STORE in cast(list[object], status))
+
+
+def read_gone(ids: list[str]) -> None:
+    """That Docker no longer has the images IDS (full IDs, each once), which its listing no longer shows:
+    `docker image inspect` of them says, exiting 1, of each, once and only that, that it has no such
+    image (NO_SUCH). The listing leaves out an image whose records give it no row (Docker 29.9.3's CLI,
+    imageFormatTaggedAndDigest: one whose only record is a digest record and whose index Docker cannot
+    read, say), and an image that leaves the record and comes back is first seen anew, newer than the
+    rest of its repository. ValueError when Docker has any of them; RuntimeError when the answer is
+    not that; DockerBudgetStop (docker_call)."""
+    r = docker_call(["image", "inspect", "--", *ids])
+    if isinstance(r, str):
+        raise RuntimeError(docker_error("image inspect", r))
+    said = [match.group(2) for line in r.stderr.splitlines()
+            if (match := NO_SUCH.fullmatch(line)) and match.group(1) == "image"]
+    if r.returncode == 1 and r.stderr.endswith("\n") and len(said) == len(r.stderr.splitlines()) and sorted(said) == sorted(ids):
+        try:
+            if strict_json(r.stdout) == []:
+                return
+        except ValueError:
+            pass
+    there = sorted(set(ids) - set(said))
+    if there and r.returncode in (0, 1) and len(said) == len(r.stderr.splitlines()):
+        raise ValueError(f"Docker has image {there[0]} ({len(there)} in all), which its listing (`docker image ls -a`) "
+                         + "does not show: the step reads no listing that leaves an image out")
+    raise RuntimeError(docker_error("image inspect", r))
+
+
+def old_images(days: int, apply: bool, engine: Engine) -> tuple[list[Superseded], int, Counter[str], dict[str, int], dict[str, Seen]]:
+    """What to remove (choose), how many images Docker has, why it keeps each other one, the size of
+    those kept for each reason, and the record as this read leaves it (seen_since): the containers and
+    images read whole (read_snapshot, which asks Docker of the record's images its listing leaves out),
+    the step's record (docker_record) is brought up to this read, and
+    written when APPLY. ENGINE (read before) answers it, and again after it, so its answers are all of
+    one engine. A record of another engine than ENGINE (its ID) is not this engine's: its images are
+    each first seen now. As read_snapshot, read_engine, read_record and write_record raise; ValueError
+    when another engine answers after, or when the record on disk, read again after the read and right
+    before the write, is not as it was before the read; DockerBudgetStop (docker_call). A read that fails writes nothing: the
+    record stays as the last whole read left it."""
+    path = docker_record()
+    # The record before the read: each read asks Docker of the images it holds that its listing leaves
+    # out (read_images), before any read again (Sol's review of c352039b). One it cannot read then asks of
+    # none, and is read again after the read, where it fails the step as before, once Docker's own checks
+    # have had their turn (CI at 39502ee4: the record's line came before the listing's of an alias).
+    try:
+        before: tuple[str, dict[str, Seen]] | None = read_record(path, datetime.datetime.now(datetime.timezone.utc))
+    except ValueError:
+        before = None
+    snapshot = read_snapshot(recorded=sorted(before[1]) if before is not None and before[0] == engine.id else ())
+    if read_engine() != engine:
+        raise ValueError(f"another Docker engine or image store than {engine.id}'s containerd store answers after the "
+                         + "first read")
+    found = read_record(path, snapshot.at)
+    # One removed (box-cleanup.md: removing it starts the record again) or changed while the step asked
+    # Docker holds other images than those the read asked of.
+    if found != before:
+        raise ValueError(f"the image record {path} changed while the step read Docker: it writes none, and the "
+                         + "record stays as it is")
+    recorded, record = found
+    if record and recorded != engine.id:
+        say(f"docker: the image record {path} is of another Docker engine ({recorded}), not of {engine.id}: "
+            + "each image is first seen now")
+        record = {}
+    seen = seen_since(record, snapshot.images, snapshot.at)
+    if apply:
+        # The record as it is on disk, read again right before the write: one removed (box-cleanup.md:
+        # removing it starts the record again) or changed while the step asked Docker (read_gone) does
+        # not get the ages it held back. The run's flock, which the reset takes too, keeps the moment
+        # between this read and the rename.
+        # By the clock right before the write: the record takes the read's time for what it saw anew, and
+        # a clock gone back since Docker answered would leave it a time after the clock's, which the next
+        # read could not read (Sol's reviews of 9fedae25 and 67750711).
+        late = datetime.datetime.now(datetime.timezone.utc)
+        if late < snapshot.at:
+            raise ValueError(f"the clock reads {late.isoformat()}, before {snapshot.at.isoformat()}, when Docker answered the "
+                             + "read: it went back, and which image was seen first cannot be told")
+        if read_record(path, late) != found:
+            raise ValueError(f"the image record {path} changed while the step read Docker: it writes none, and the "
+                             + "record stays as it is")
+        write_record(path, seen, engine.id)
+    remove, kept, sizes = choose(snapshot.images, seen, snapshot.used, days, snapshot.at)
+    return remove, len(snapshot.images), kept, sizes, seen
+
+
+def image_batches(images: list[Superseded]) -> list[list[Superseded]]:
+    """IMAGES in groups of up to 20, each one `docker image rm` of their IDs."""
+    return [images[i:i + 20] for i in range(0, len(images), 20)]
+
+
+class Reread(NamedTuple):
+    """still_chosen's read: the images still to remove (SAME), the IDs asked for that Docker no longer
+    lists (GONE: of the batch, and of the images that came after them), how Docker gives each of the
+    rest (FOUND), when it answered (AT), and the clock read last of all (LAST), with which the images to
+    remove start their clocks again before Docker is asked."""
+    same: list[Superseded]
+    gone: set[str]
+    found: dict[str, Observed]
+    at: datetime.datetime
+    last: datetime.datetime
+
+
+def still_chosen(batch: list[Superseded], seen: dict[str, Seen], days: int, engine: Engine) -> Reread:
+    """The one place the step decides, right before each removal, that an image goes: everything that
+    decision rests on is read again here, last, and an image goes only where this read agrees with
+    the first (the final-read rule, box-cleanup.md). Read whole, in this order, through the same
+    readers as the first read and to the same endpoint (pin_endpoint): the engine (ENGINE still, its
+    store containerd's); the containers; every record of every image (read_listing: none may name an
+    image ID); the images of BATCH, then the images that came after them, so each of those is read
+    no earlier than the image it supersedes; the containers again; the engine again; the clock; and
+    the record as it is on disk, which must be what this run left in it (SEEN), as the ages the step
+    removes by are its. An image of BATCH stays to remove when no container uses it by either read
+    of the containers; it has the references it had; the record (SEEN) has had them DAYS days by the
+    clock of this read and by the clock read last of all, neither of them before a time in the
+    record; Docker still takes it by its ID (WHOLE); and in each of its repositories the image first
+    seen there after it is there still, with
+    the references it had there, so the order of their first sightings stands, and where the record
+    first saw both there at once (TIED), Docker still gives both a Created (built_time) and that
+    image the later one. What changes after this read is the race box-cleanup.md names. As
+    read_engine and read_snapshot raise; ValueError when another engine or image store answers, or the
+    clock goes back during the read."""
+    def same_engine() -> None:
+        if read_engine() != engine:
+            raise ValueError(f"another Docker engine or image store than {engine.id}'s containerd store answers "
+                             + "since the first read")
+
+    same_engine()
+    candidates = [image.id for image in batch]
+    asked = candidates + sorted({w for image in batch for w, _ in image.witnesses.values()} - set(candidates))
+    snapshot = read_snapshot(asked, again=True)
+    # The engine again, once the images are read: the removal follows it, so the step reads the same
+    # engine at both ends of this read, and only the moment after it is left (box-cleanup.md).
+    same_engine()
+    # The clock last of all: the age holds by it and by the read's, and the images to remove start
+    # their clocks again with it; one gone back since Docker answered fails the step (below).
+    last = datetime.datetime.now(datetime.timezone.utc)
+    # As read_record: a time in the record after the clock's, at this read's answer or last of all,
+    # means it went back, and which image was seen first cannot be told; what the step writes with
+    # either would be a record the next run cannot read.
+    if seen and (newest := max(entry.since for entry in seen.values())) > (earliest := min(snapshot.at, last)):
+        raise ValueError(f"the clock reads {earliest.isoformat()}, before {newest.isoformat()}, a time in the image record: "
+                         + "it went back, and which image was seen first cannot be told")
+    # The record takes this read's time for what changed in it (note): a clock that went back since
+    # Docker answered would leave a time in the record after the clock's, which the next read could not
+    # read (Sol's review of 9fedae25).
+    if last < snapshot.at:
+        raise ValueError(f"the clock reads {last.isoformat()}, before {snapshot.at.isoformat()}, when Docker answered the read "
+                         + "right before the removal: it went back, and which image was seen first cannot be told")
+    # The record too, as it is on disk: the ages the decision rests on are the ones it holds (removing
+    # the file starts the record again, box-cleanup.md).
+    path = docker_record()
+    if read_record(path, last) != (engine.id, seen):
+        raise ValueError(f"the image record {path} is not as this run left it: the ages it would remove by are not "
+                         + "the record's")
+    found, cutoff = snapshot.images, min(snapshot.at, last) - datetime.timedelta(days=days)
+
+    def built_after(witness: str, image_id: str) -> bool:
+        later, earlier = found[witness].created, found[image_id].created
+        return later is not None and earlier is not None and later > earlier
+
+    def holds(image: Superseded) -> bool:
+        return image.id not in snapshot.used and found[image.id].refs == image.refs and found[image.id].whole \
+            and seen[image.id].since <= cutoff and all(
+            witness != image.id and witness in found and found[witness].by_repo.get(repo) == refs
+            and (repo not in image.tied or built_after(witness, image.id))
+            for repo, (witness, refs) in image.witnesses.items())
+
+    gone = set(asked) - snapshot.listed
+    same = [image for image in batch if image.id in found and holds(image)]
+    return Reread(same, gone, found, snapshot.at, last)
+
+
+# What Docker says, exiting 1, of an image `docker image rm <ID>` will not delete: a container uses it
+# (running: "cannot be forced"; stopped: "must be forced"), or its records are not one group as Docker
+# groups them ("image is referenced in multiple repositories"), the reasons Docker 29.9.3 gives (checkImageDeleteConflict),
+# each with the short ID of the container or image. Probed, it says the last before it untags any of the
+# image's records; a container's use it checks before each record (deleteAll), so an image of more than
+# one record may have lost one before such a refusal.
+REFUSED = re.compile(r"Error response from daemon: conflict: unable to delete ([0-9a-f]{12}) (?:\(cannot be forced\) - "
+                     + r"(image is being used by running container [0-9a-f]{12})|\(must be forced\) - "
+                     + r"(image is being used by stopped container [0-9a-f]{12}|image is referenced in multiple repositories))")
+
+
+def read_removal(r: subprocess.CompletedProcess[str] | str,
+                 batch: list[Superseded]) -> tuple[set[str], dict[str, str], set[str], str | None]:
+    """What `docker image rm` of BATCH's IDs, in that order, did, read whole: the IDs it deleted, those it
+    refused with its words, and those it no longer had; or why its answer is not exactly what Docker
+    29.9.3's CLI says (None when it is), and then none of the three is known. For each image in turn,
+    Docker untags each of its records once (deleteAll: `Untagged: <ref>`, of each of its references,
+    and of no other) and then says `Deleted: <ID>`, on stdout; or, once it has tried each, says on
+    stderr, in the order it tried them, that it refused the image (REFUSED, by its short ID) or no
+    longer has it (NO_SUCH), and exits 1."""
+    if isinstance(r, str):
+        return set(), {}, set(), docker_error("image rm", r)
+
+    def unread(why: str) -> tuple[set[str], dict[str, str], set[str], str]:
+        return set(), {}, set(), f"docker image rm of {len(batch)} images answered what Docker does not: {why}"
+
+    def shown(line: str) -> str:
+        return repr(line if len(line) <= 200 else line[:200] + "...")
+    refs = {image.id: sorted(image.refs) for image in batch}
+    deleted: list[str] = []
+    untagged: list[str] = []  # since the last "Deleted:" line
+    if not r.stdout.endswith("\n") and r.stdout or not r.stderr.endswith("\n") and r.stderr:
+        return unread("a line it did not end")
+    for line in r.stdout.splitlines():
+        if line.startswith("Untagged: "):
+            untagged.append(line.removeprefix("Untagged: "))
+        elif line.startswith("Deleted: ") and refs.get(image_id := line.removeprefix("Deleted: ")) == sorted(untagged):
+            deleted.append(image_id)
+            untagged = []
+        else:
+            return unread(f"the line {shown(line)}, which is neither an untag nor the deletion of an image of the "
+                          + f"batch after an untag of each of its references, once (untags before it: {shown(' '.join(untagged))})")
+    if untagged:
+        return unread(f"untags after its last deletion: {shown(' '.join(untagged))}")
+    shorts = Counter(image.id.removeprefix("sha256:")[:12] for image in batch)
+    by_short = {image.id.removeprefix("sha256:")[:12]: image.id for image in batch if shorts[image.id.removeprefix("sha256:")[:12]] == 1}
+    refused: dict[str, str] = {}
+    gone: list[str] = []
+    errors: list[str] = []  # the images of its stderr, in its order
+    for line in r.stderr.splitlines():
+        if (match := REFUSED.fullmatch(line)) and match.group(1) in by_short:
+            refused[by_short[match.group(1)]] = match.group(2) or match.group(3)
+            errors.append(by_short[match.group(1)])
+        elif (match := NO_SUCH.fullmatch(line)) and match.group(1) == "image" and match.group(2) in refs:
+            gone.append(match.group(2))
+            errors.append(match.group(2))
+        else:
+            return unread(f"the line {shown(line)} on stderr, which is neither a refusal Docker gives of an image of the "
+                          + "batch nor its saying it no longer has one")
+    # In BATCH's order, each image said of once, in one way.
+    said = Counter([*deleted, *errors])
+    if any(n > 1 for n in said.values()):
+        return unread(f"more than one thing of {sorted(image_id for image_id, n in said.items() if n > 1)}")
+    if set(said) != set(refs):
+        return unread(f"nothing of {sorted(set(refs) - set(said))}")
+    order = [image.id for image in batch]
+    if deleted != [image_id for image_id in order if image_id in deleted] or errors != [i for i in order if i in errors]:
+        return unread("its images in another order than asked")
+    if r.returncode != (1 if errors else 0):
+        return unread(f"exit {r.returncode} with {len(errors)} refused or gone")
+    return set(deleted), refused, set(gone), None
+
+
+def docker_prune(step: Step, label: str, args: list[str]) -> bool:
+    """`docker ARGS` (a prune), or in a dry run what it would run. False when it fails, which fails
+    STEP; DockerBudgetStop (docker_call)."""
+    if not step.apply:
+        say(f"would run docker {' '.join(args)}")
+        return True
+    DOING.now(f"docker: {label}")
+    r = docker_call(args)
+    output = r.stdout.strip() if not isinstance(r, str) else ""
+    say(f"docker {' '.join(args)}: {output.splitlines()[-1] if output else ''}")
+    # A prune Docker says anything beside (stderr) is not known to have run whole.
+    if isinstance(r, str) or r.returncode != 0 or r.stderr:
+        cause = docker_error(" ".join(args[:2]), r)
+        step.fail(cause)
+        say(cause)
+        return False
+    return True
+
+
+# The fewest days of the step's own sightings an image waits before it can go, whatever
+# AGENT_CLEAN_IMAGE_DAYS says: that setting ages the build cache, and only raises this.
+IMAGE_DAYS_FLOOR = 7
 
 
 def step_docker(step: Step) -> None:
-    """The docker step; each command starts only within the run's time budget, its timeout no longer
-    than what is left of it, and one the budget stops fails nothing."""
-    days = int(os.environ.get("AGENT_CLEAN_IMAGE_DAYS", "7"))
-
-    def spent() -> bool:
-        if BUDGET.spent():
-            say("docker: time budget reached; the rest is left for the next run")
-            return True
-        return False
-
-    for label, args in (("pruning build cache", ["builder", "prune", "--force", "--filter", f"until={days * 24}h"]),
-                        ("pruning dangling images", ["image", "prune", "--force", "--filter", f"until={days * 24}h"])):
-        if not step.apply:
-            say(f"would run docker {' '.join(args)}")
-            continue
-        if spent():
-            return
-        DOING.now(f"docker: {label}")
-        r = run(["docker", *args], timeout=min(7200.0, max(1.0, BUDGET.left())))
-        output = r.stdout.strip() if not isinstance(r, str) else ""
-        say(f"docker {' '.join(args)}: {output.splitlines()[-1] if output else ''}")
-        if isinstance(r, str) or r.returncode != 0:
-            cause = docker_error(" ".join(args[:2]), r)
-            if not BUDGET.spent():
-                step.fail(cause)
-            say(cause)
-    if spent():
-        return
+    """The docker step (header). A Docker call the run's time budget ends or keeps from starting fails
+    nothing: the rest is left for the next run."""
+    saved = {name: os.environ.get(name) for name in (*DOCKER_ENDPOINT_ENV, BUILDER_ENV)}
+    # The run's one stop (Terminated: take_sigterm's SIGUSR1) is held back, as run() holds one while
+    # a command starts, while the folder is made and while it goes: one that comes then is raised once
+    # it is gone, so no stop leaves it, or the copies in it.
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
     try:
+        try:
+            # The TLS files pin_endpoint copies go in a folder of the run's own: mode 0700, its user's
+            # (mkdtemp), gone when the step ends, however it ends.
+            tls_dir = tempfile.mkdtemp(prefix="agent-clean-docker-tls.")
+        except OSError as e:
+            cause = f"cannot make a folder for the Docker context's TLS files: {e.strerror or e}"
+            say(f"docker: remove no image: {cause}")
+            step.fail(cause)
+            return
+        stop: Terminated | None = None
+        try:
+            _ = signal.pthread_sigmask(signal.SIG_SETMASK, held)  # a stop held back is raised here
+            docker_images(step, tls_dir)
+            _ = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+        finally:
+            # Held back since the work ended, or the stop has come (the run takes one), but for an
+            # error out of the work: then a stop that comes before it is held back is taken here.
+            try:
+                _ = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+            except Terminated as e:
+                stop = e
+            try:
+                # The endpoint and builder pinned for the step's calls (pin_endpoint) are the step's own.
+                for name, value in saved.items():
+                    if value is None:
+                        _ = os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = value
+            finally:
+                remove_tls_dir(step, tls_dir)
+            if stop is not None:
+                raise stop
+    finally:
+        _ = signal.pthread_sigmask(signal.SIG_SETMASK, held)  # a stop held back is raised here
+
+
+def remove_tls_dir(step: Step, path: str) -> None:
+    """PATH, the folder of the step's copies of TLS files, removed; STEP fails when it cannot be.
+    step_docker calls it with the run's stop held back."""
+    try:
+        shutil.rmtree(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        cause = f"cannot remove {path}, the copies of the Docker context's TLS files: {e.strerror or e}"
+        say(f"docker: {cause}")
+        step.fail(cause)
+
+
+def docker_images(step: Step, tls_dir: str) -> None:
+    """The docker step's work (step_docker), each Docker call to the one endpoint pin_endpoint gives,
+    with the TLS files it copies into TLS_DIR."""
+    days = int(os.environ.get("AGENT_CLEAN_IMAGE_DAYS", "7"))
+    image_days = max(days, IMAGE_DAYS_FLOOR)
+    until = ["--force", "--filter", f"until={days * 24}h"]
+    try:
+        try:
+            _ = pin_endpoint(tls_dir)
+        except (RuntimeError, ValueError, OSError) as e:
+            say(f"docker: remove no image: {e}")
+            step.fail(str(e))
+            return
+        if not docker_prune(step, "pruning build cache", ["builder", "prune", *until]):
+            # Like any Docker call of the step that fails (its 10 minutes, say), no image goes then.
+            say("docker: remove no image: the build cache prune failed")
+            return
         DOING.now("docker: finding unused old images")
-        refs = old_images(days)
-    except (RuntimeError, ValueError) as e:
-        if spent():  # a query the budget stopped fails nothing
+        try:
+            engine = read_engine()
+            if not engine.containerd:
+                say("docker: no image goes: Docker keeps its images in its classic store, whose removals this step does not rely on")
+                return
+            images, total, kept, first_sizes, seen = old_images(image_days, step.apply, engine)
+        except (RuntimeError, ValueError) as e:
+            say(f"docker: remove no image: {e}")
+            step.fail(str(e))
             return
-        say(f"docker: remove no image: {e}")
-        step.fail(str(e))
+    except DockerBudgetStop:
+        say("docker: time budget reached; the rest is left for the next run")
         return
-    if spent():
-        return
-    for i in range(0, len(refs), 20):
-        group = refs[i:i + 20]
+    size, stopped = 0, ""
+    batches = image_batches(images)
+    sizes = Counter[str](first_sizes)
+
+    def keep(reason: str, kept_images: Iterable[Superseded]) -> None:
+        """KEPT_IMAGES kept for REASON once the first read chose them, counted with Docker's size of each."""
+        listed = list(kept_images)
+        if listed:
+            kept[reason] += len(listed)
+            sizes[reason] += sum(image.size for image in listed)
+
+    def note(found: dict[str, Observed], gone: set[str], unsure: set[str], at: datetime.datetime) -> bool:
+        """The record brought up to what the step read or did since its first read, as of AT: an image
+        Docker gives (FOUND) is seen as seen_since sees it, so a reference it gained since starts its
+        clock again; one Docker no longer has (GONE) leaves it, so one loaded again (the same ID and
+        references) is first seen anew; and one a removal may take (UNSURE) starts its clock again, its
+        sightings in its repositories as they were, so it is no newer than before. False when the record
+        cannot be written: the step fails."""
+        noted = {**seen, **seen_since({k: seen[k] for k in found if k in seen}, found, at)}
+        noted = {image_id: entry._replace(since=at) if image_id in unsure else entry
+                 for image_id, entry in noted.items() if image_id not in gone}
+        if noted == seen:
+            return True
+        seen.clear()
+        seen.update(noted)
+        try:
+            write_record(docker_record(), seen, engine.id)
+        except RuntimeError as e:
+            step.fail(str(e))
+            say(f"docker: {e}; no more image goes")
+            return False
+        return True
+
+    def restore(entries: dict[str, Seen]) -> None:
+        """The record with ENTRIES as they were before a removal that never started restarted their
+        clocks. Where that cannot be written, the record on disk is the one the restart wrote: the step
+        fails and says so (Sol's review of e363d1a0: it failed, but the help and guide said each image
+        keeps the age it had)."""
+        restored = {**seen, **entries}
+        if restored == seen:
+            return
+        try:
+            write_record(docker_record(), restored, engine.id)
+        except RuntimeError as e:
+            cause = (f"{e}: the {len(entries)} images of a removal that never started keep their clocks started again, "
+                     + "and each waits its whole age anew")
+            step.fail(cause)
+            say(f"docker: {cause}")
+            return
+        seen.clear()
+        seen.update(restored)
+
+    for index, batch in enumerate(batches):
+        left = [image for later in batches[index + 1:] for image in later]
         if not step.apply:
-            say(f"would remove image {' '.join(group)}")
+            for image in batch:
+                say(f"would remove image {image.id} {' '.join(image.refs) or '(no reference)'}")
+            step.removed += len(batch)
+            size += sum(image.size for image in batch)
             continue
-        if spent():
-            return
-        # Without --force Docker refuses an image a container started since the list was made uses.
         DOING.now("docker: removing old images")
-        r = run(["docker", "image", "rm", *group], timeout=min(3600.0, max(1.0, BUDGET.left())))
-        done = not isinstance(r, str) and r.returncode == 0
-        say(f"docker image rm {' '.join(group)}: {'done' if done else 'FAILED'}")
-        if not done:
-            spent_at_exit = BUDGET.spent()
-            cause = docker_error("image rm", r)
-            if not spent_at_exit:
+        removing = False
+        before: dict[str, Seen] = {}
+        hold: StopHold | None = None
+        try:
+            reread = still_chosen(batch, seen, image_days, engine)
+            still = {image.id for image in reread.same}
+            keep("gone", [image for image in batch if image.id in reread.gone])
+            keep("changed", [image for image in batch if image.id not in still and image.id not in reread.gone])
+            if not note(reread.found, reread.gone, set(), reread.at):
+                keep("left", [*reread.same, *left])
+                break
+            batch = reread.same
+            if not batch:
+                continue
+            # Before Docker is asked, the images start their clocks again in the record, so a run stopped
+            # before its answer (SIGTERM, the time budget) leaves no age to an image it may have taken:
+            # loaded again, the same ID is no older than then. One Docker refuses keeps that: Docker
+            # checks a container's use before each record it untags (deleteAll), so it may have untagged
+            # one before it refused, and says only that it refused. The run's one stop is held back from
+            # here until `docker image rm` has started (StopHold, released as run starts it), so none
+            # comes in between (Sol's review of b6732f6d: one there left an image Docker never touched to
+            # wait its days again): one held back when run last looks starts no removal, the images keep
+            # the ages they had (restore, which fails the step where it cannot write them back), and the
+            # stop, raised as the hold ends, is the step's failure.
+            hold = StopHold()
+            before = {image.id: seen[image.id] for image in batch}
+            if not note({}, set(), {image.id for image in batch}, reread.last):
+                keep("left", [*batch, *left])
+                break
+            removing = True
+            # Never --force: Docker refuses an image a container started since uses. --no-prune: no
+            # untagged parent goes with it, which this step did not choose. By ID: no reference that
+            # Docker could read as another image's, nor one moved to another image since the read.
+            # Docker itself then deletes the image's records by name (29.9.3), so a tag moved off it in
+            # that moment goes from the image it moved to: nothing outside Docker closes that moment.
+            r = docker_call(["image", "rm", "--no-prune", "--", *(image.id for image in batch)], launched=hold.release)
+            if r is STOPPING:
+                restore(before)
+                keep("left", [*batch, *left])
+                break
+            if isinstance(r, NotStarted):
+                # `docker image rm` never ran (run: no process of it, or one killed before its exec): no
+                # image of the batch went, and each keeps the age it had (restore). As any failed removal, no more
+                # image goes.
+                restore(before)
+                cause = docker_error("image rm", r)
                 step.fail(cause)
+                say(f"docker: {cause}; no more image goes")
+                keep("left", [*batch, *left])
+                break
+        except DockerBudgetStop as e:
+            # A removal the budget ended may have taken some of its images: what went is unknown, and
+            # their clocks started again before it (above). One the budget kept from starting took none:
+            # its images keep the ages they had (restore).
+            if removing and not e.started:
+                restore(before)
+            keep("unknown" if removing and e.started else "left", batch)
+            keep("left", left)
+            stopped = "; time budget reached"
+            break
+        except (RuntimeError, ValueError) as e:
+            # As in the first read: an answer that cannot be read whole (a mount by a name, say) removes
+            # no image for the rest of the run, and the record stays as the last whole read left it.
+            cause = f"docker: the images of a removal cannot be read again, so no more image goes: {e}"
+            step.fail(cause)
             say(cause)
-        step.removed += len(group) if done else 0
+            keep("unread", [*batch, *left])
+            break
+        finally:
+            if hold is not None:
+                hold.release()  # a stop held back is raised here
+        deleted, refused, gone, failure = read_removal(r, batch)
+        say(f"docker image rm of {len(batch)} images: {len(deleted)} deleted{': FAILED' if failure else ''}")
+        for image in batch:
+            if image.id in refused:
+                say(f"docker: kept {image.id} ({' '.join(image.refs) or 'no reference'}): Docker refused: {refused[image.id]}")
+        unsure = {image.id for image in batch} - deleted - refused.keys() - gone
+        for reason, ids in (("refused", refused.keys()), ("gone", gone), ("failed", unsure)):
+            keep(reason, [image for image in batch if image.id in ids])
+        step.removed += len(deleted)
+        size += sum(image.size for image in batch if image.id in deleted)
+        if failure:
+            # An answer the step cannot read: what Docker did to any of the batch is not known, so no more
+            # image goes, and each stays in the record with its clock started again (above).
+            step.fail(failure)
+            say(f"{failure}; no more image goes")
+            keep("left", left)
+            break
+        if not note({}, deleted | gone, set(), datetime.datetime.now(datetime.timezone.utc)):
+            keep("left", left)
+            break
+    # Docker's size of an image counts each of its layers, one another image shares too: the disk
+    # gets back less than the sum.
+    # The images superseded, unused and unpinned that wait on the record's age (what later runs remove),
+    # and those a Created that cannot order them keeps.
+    later = "".join(f"; {kept[reason]} images, {gb(sizes[reason])} GB, {why}" for reason, why in (
+        ("recent", "wait on the record's age"), ("no-created", "kept as their Created cannot order them")) if kept[reason])
+    say(f"docker: {'removed' if step.apply else 'would remove'} {step.removed} of {total} images, {gb(size)} GB "
+        + f"by Docker's size of each (a layer they share counts in each); kept {dict(sorted(kept.items()))}{later}{stopped}")
+    # The run's log line (record_line) keeps the same: each reason with its count, and Docker's size of
+    # its images (each reason's, the first read's and those after it), apart from the bytes a step got
+    # back, which this step does not know.
+    step.kept.update(kept)
+    step.sizes = {"removed": size, **dict(sorted(sizes.items()))}
 
 
 # --- docker-volumes ----------------------------------------------------------------------------
@@ -8540,7 +10001,7 @@ def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, t
         "ok": ok,
         "steps": [{"step": s.name, "ok": s.ok, "removed": s.removed, "bytes": s.bytes, "kept": dict(s.kept),
                    "not_entered": dict(s.not_entered), "error": s.error or None, "paused": s.paused,
-                   "map_problems": s.map_problems,
+                   "map_problems": s.map_problems, **({"sizes": s.sizes} if s.sizes else {}),
                    **({"passed_over": sorted(s.passed_over)} if s.passed_over else {})} for s in steps],
         "passed_over_count": recovery_passed_over_count + sum(len(s.passed_over) for s in steps),
         "map_retry_successes": map_retry_counts(steps),

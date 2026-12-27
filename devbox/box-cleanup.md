@@ -2,7 +2,7 @@
 
 An agent cleans this box by hand, with `devbox/agent-clean`. This file says what it removes, what it
 keeps, and how to run it, biggest first. Two timers run on their own: `agent-clean.timer`, which
-runs seven of its steps as root every 6 hours, and the daily temporary-file sweeps, both at the end
+runs eight of its steps as root every 6 hours, and the daily temporary-file sweeps, both at the end
 of this file. Nothing else cleans the disks.
 
 ## How to run it
@@ -98,8 +98,17 @@ Whatever its age, it keeps:
   their host paths. A box that has a parent of the path
   bound (every box has all of `~/src`) does not hold the path by that alone;
 - **anything with a filesystem mounted in it**;
-- **Docker images tagged `:pin` or `:keep`**, and the tags of a local build, which no registry can
-  give back;
+- **a Docker image a container, running or stopped, uses, as its image or mounted (`--mount
+  type=image`), one tagged `:pin` or `:keep`, and the newest image of each repository**, whatever its
+  age (a repository is a reference without its tag or digest: `agentbox`, `localhost:5000/x`; an
+  image with references in several repositories stays while it is the newest of any one), an image
+  whose references have changed in the last 7 days of the step's own record, an image that is no
+  longer superseded when the step reads it again right before its removal, one whose records the step
+  does not take as one group (`records`, a conservative filter) and one Docker refuses, every image not
+  yet removed once a
+  container mounts one by any name but its full ID (alone, or in a digest name `r@sha256:<ID>`), a name
+  Docker shows for two repositories is there (below), or Docker gives an answer the step cannot take
+  whole, and every image where Docker keeps its images in its classic store;
 - **a named Docker volume**, and an anonymous one that a container, running or stopped, uses.
 
 **Unreadable checks fail closed.** A check that fails, or an answer it cannot read whole, keeps the
@@ -249,7 +258,7 @@ the scan incomplete. Failures reading whole processes or file descriptor tables 
 | `session-tmp` | as root: each top-level directory of `/mnt/{scratch,nvme}/<user>/session-tmp` and of `~/src/.gotmp` (where sessions make scratch folders with `mktemp`), whole, with the record of each linked git worktree in it, as for `worktrees`; anything else there (a file, a symlink) is left and counted | it is dead, below |
 | `scratch-mktemp` | as root: each directory directly under `/mnt/scratch/<user>`, `/mnt/nvme/<user>` or `/mnt/nvme/<user>/scratch` named as `mktemp -d` names one: a name, a dot, then 6 to 10 letters and digits with a lowercase letter, a capital and a digit among them (`review18r3.wL54sS`, `ci5r15.azZ292`), whole, with the record of each linked git worktree in it, as for `worktrees` | it is dead, and, for a folder that is itself a Go build cache (Go's `README` and `trim.txt` in it, as `go-caches` judges one), no Go build runs: Go can name its cache in its configuration file, which no process's arguments, environment or open files need show. Left alone: the folder named exactly `gocache` (the shared `GOCACHE` every session uses), a name the pattern does not match (`infra-6269-sweep`, `cargo-targets`, `agentbox`, `project.backup`, `project.Backup`, `project.backup2026`, `name.20261216`, and the mktemp names whose suffix lacks one of the three, about 4 in 10), and anything not a directory (a swap file). A chosen name that the pattern matches (`project.v1Test`) is a candidate like a mktemp name |
 | `stale-tmp` | as root: each regular file of the box user's under `/tmp`, `/mnt/scratch/<user>/tmp` and `/mnt/nvme/<user>/tmp`, in batches of 5,000 with the count and bytes of each | its mtime and ctime are both over 2 days old, and no process may reach it: it is not a file a process holds, not beside a file a process has open or mapped, and not below a process's working directory, root or tool directory (the parent of its executable's `bin`), or a directory its arguments or environment name. A working directory at a root keeps only the root's own files. It never enters a repository, a folder with an `OWNER` file, another filesystem or a service's private `/tmp` (`systemd-private-*`, `snap-private-tmp`), whose processes name what they hold there as `/tmp/...`. Each directory is opened without following a symlink and checked to be the one listed, and each file is unlinked relative to it, so a directory swapped for a symlink never leads out of the root. Directories stay |
-| `docker` | build records unused for 7 days (`docker builder prune`), untagged images over 7 days old (`docker image prune`), and the tags of each image no container uses that is over 7 days old and that a registry can give back: the tag's repository names a registry host (`gcr.io/...`, `localhost:5000/...`) and the image holds a digest from that repository | the image is tagged neither `:pin` nor `:keep`, and no container, running or stopped, uses it. A local build's tags stay. A failed Docker query removes no image; `docker image rm` without `--force` refuses one a container started since |
+| `docker` | build records unused for 7 days (`docker builder prune`); then, only where Docker keeps its images in containerd, each superseded image and each image with no reference, by its full ID, with `docker image rm --no-prune`, never `--force`, and never `docker image prune` (below) | no container, running or stopped, uses it, as its image or mounted, it is tagged neither `:pin` nor `:keep`, in each of its repositories another image comes after it (first seen there later, or first seen with it and built later by Docker's `Created`), Docker takes it by its ID (its records are of one repository, with one tag at most), and its references have been as they are for 7 days or more, all by the step's own record (`/var/lib/agent-clean/docker-images.json`), never Docker's tag times. Never the newest image of a repository, whatever its age. A failed Docker query, or an answer or record its strict reader cannot take whole (below), fails the step: no more image goes in that run and nothing of that read is written to the record, as with a mount whose image cannot be told; an image no longer superseded when it is read again right before its removal stays, and so does one Docker refuses, with Docker's words |
 | `docker-volumes` | as root: each anonymous Docker volume (label `com.docker.volume.anonymous`), one at a time, with `docker volume rm`, never `-f` (below) | no container, running or stopped, uses it (`docker volume ls --filter dangling=true`, asked again right before its removal), and nothing in its mountpoint has changed (mtime and ctime) for 2 days. Never a named volume |
 
 **A dead directory** (`session-tmp`, `scratch-mktemp`): no process holds it (no working directory,
@@ -315,9 +324,342 @@ the staged copy's mounts again before changing permissions and before deletion. 
 discarded copy's allocated size. An interrupted discard stays quarantined and must pass the same
 checks on the next run.
 
-Docker dates an image by when it was built, not by when it was pulled or last used. An image with no
-`RepoDigests` exists only on this box and cannot be pulled again: tag it `:keep` if it matters. Each
-`docker builder prune` walks every build record and takes tens of seconds even when it frees nothing.
+**Superseded Docker images** (`docker`). Each build of `agentbox` or a worker image, and each pull
+of a new tag of one, leaves the image before it behind. On 2026-12-27 at 19:57Z `docker system df`
+read 1,027 images, 1.253 TB, 833.4 GB of it reclaimable, and a dry run at 19:58Z of the rule before
+this one, which went by Docker's times, selected 237 of the 1,004 images it lists: no container used
+them, Docker said they were last pulled or tagged over 7 days before, and none was the newest image
+of its repository. Their sizes add to 871.2 GB by Docker's size of each, which counts a layer two
+images share in both; the layers no other image shares come to 231.4 GB by Docker's estimate
+(`docker system df -v` at 20:00Z), so what the disk gets back is likely between the two, and only
+`df` before and after can say.
+A dry run that day of the rule before that one selected 70 tags of 65 images: it removed only the
+tags a registry could give back, and kept every tag of a local build, a rule carried over from the
+retired docker-cap. Now the step removes a superseded image whether a registry can give it back or
+not, and keeps the newest image of each repository, whatever its age, a registry's too: the current
+`agentbox` or worker image is never built or pulled again for this step.
+
+The step removes images only where Docker keeps them in containerd (`docker info`'s DriverStatus
+`driver-type io.containerd.snapshotter.v1`, Docker's default store since 29, and this box's): how
+`docker image rm` of an image ID treats an image's records was read in Docker's source and probed
+there only (Docker 29.9.3, 2026-12-27). In the classic store (a DriverStatus without containerd's, or
+none at all, as the `vfs` driver gives) the step says so and removes no image;
+`docker builder prune` still runs.
+
+**The step's own record, not Docker's tag times.** Docker's times do not tell when a tag came to an
+image: its classic store dates no pull or load that moves a tag (a rollback among them), it gives an
+image one `LastTagTime` for all its tags, and an image's `Created` is what its configuration says, a
+year ahead or Go's zero time as readily as the truth. So the step keeps its own record,
+`/var/lib/agent-clean/docker-images.json` (`AGENT_CLEAN_DOCKER_RECORD`; mode 0644, in the unit's
+state directory, so a user's dry run reads it): for each image ID, its references and when the step
+first saw the image with exactly those, and in each of its repositories, when the step first saw it
+there with no reference there it has gained since; and the ID of the Docker engine whose images it
+saw (`docker info`'s, kept in its data root). A record of another engine (another `DOCKER_HOST`, a
+new data root) gives no age: each image is first seen now, and the record becomes this engine's. An
+image's references are its records in Docker's store, `RepoTags` (an image pulled by digest has that
+record there too); Docker 29.9.3 makes `RepoDigests` of them, and the step checks that it did. An
+image's references in a repository leave out its `:pin` and `:keep` tags, so pinning an older image,
+or tagging it in another repository, does not reorder the repository, and a repository where an
+image has only pins is none of its. A pull or a tag that moves a reference changes the references of
+each image it touches, whose clock starts again; in a repository, only the image that gained a
+reference there is first seen there anew, so the image a tag left does not come after the one it
+moved to: a rollback is first seen now, the newest of its repository and too recent to go.
+
+A run with `--apply` writes the record, whole, after its first read, after each read right before a
+removal, and after each removal; a read that fails writes nothing, so the record stays as the last
+whole read left it. An image Docker no longer has leaves the record, so one loaded again (the same ID
+and references) is first seen anew; and only then: an image the listing leaves out that Docker still
+has (`docker image inspect` of each recorded image the listing does not show must say "No such image"
+of it, asked of each listing before inspect) fails the step, as Docker's CLI lists no row of an image whose only record is a digest record
+it cannot read the index of (`imageFormatTaggedAndDigest`, Docker 29.9.3), and such an image, dropped
+and listed again, would be first seen anew, the newest of its repository. Before Docker is asked to remove images, they are first seen
+then, their first sightings in their repositories as they were, so a run stopped before Docker's
+answer (a SIGTERM, the time budget) leaves no age to an image Docker may have taken; one Docker
+refuses keeps that, as Docker checks a container's use before each record it untags, and may have
+untagged one before it refused. A removal that never starts (the time budget spent, `docker` that
+could not start, or the run's SIGTERM) leaves each image the age it had: the SIGTERM is held back
+from before the clocks start again until `docker image rm` has started, and one held back when the
+run last looks, right before the start, starts none, puts the ages back, and is then the step's
+failure (Sol's review of b6732f6d: one that came in between left an image Docker never touched to
+wait its days again). The ages come back with a second write of the record; where that write fails
+(a full disk, say), the record on disk keeps the clocks started again, and the step fails and says
+so: each of those images waits its whole age anew (Sol's review of e363d1a0). A dry run reads the
+record and writes none. A record that is not
+exactly what the step writes, or holds a time after now (the clock went back, and which image came
+first cannot be told), removes no image and fails the step, as does any clock the final read takes
+(when Docker answered it, or the clock read last of all) that is earlier than a time in the record,
+and a clock read after Docker answered a read (right before the first read's write, or last of all
+in the final read) that is earlier than when it answered: no image goes then, and nothing of that
+read is written; at the first read the step keeps and counts no image, and at the final read the
+images not yet removed count as `unread`.
+Removing the file starts the record again. Remove it holding the run's lock, which each `--apply` run
+holds until it exits, so the removal falls between runs: `sudo mkdir -p -m 0755 /run/agent-clean &&
+sudo flock /run/agent-clean/run.lock rm -f /var/lib/agent-clean/docker-images.json`. A removal without
+the lock is seen too, but in the moment between the step's last read of the file and its rename over
+it: the step reads the record again right before it writes it (one removed while the first read asked
+Docker about an image, in Sol's review of f5429d8d, got its ages back), and at the final read; when it
+is not as the run read or left it (removed, or changed by hand, since), the step writes none, no more
+image goes in that run, and the step fails. The next run starts from the file as it then is.
+
+In each repository, an image comes after another when the record first saw it there later, or first
+saw both there at once and Docker built it later (`Created`). `Created` orders only images first seen
+together: those already on the box when the record starts, and those that come between two runs. A
+`Created` that is missing, empty, Go's zero time, of 1970-01-01 (a reproducible build's fixed time) or
+more than 60 seconds after the read does not tell when the image was built: among the images first
+seen with it, such an image neither comes after another nor has another come after it, and it stays
+(`no-created`; where none of those first seen with it has a `Created` either, none of them is known
+the newest, and each is `no-created`). An image first seen there later still comes after it, and it
+still comes after an image first seen there before it: the reproducible builds of `agent-session`,
+`bb-storage`, `buck2-client` and `legion/ci` would otherwise stay for good. An image is superseded
+when, in each of its repositories, another image comes after it. It goes when it is superseded, no
+container, running or stopped, uses it, it has no `:pin` or `:keep` tag, Docker takes it by its ID
+(below), and its references have been as they are for 7 days of the record (`recent` until then). An
+image with no reference at all (dangling) needs only that age. **The first runs remove nothing:** no
+image is old enough in the record until 7 days after the run that first saw it.
+`AGENT_CLEAN_IMAGE_DAYS`, which ages the build cache, can raise those 7 days and never lower them. The
+last line counts those that wait on the record's age, and their size by Docker's size of each, which
+is what later runs remove, and those `no-created` keeps. Of the images on the box when the record
+starts, the order is Docker's `Created`, which cannot tell a rollback made before the first run: an
+older build that a tag was moved back to before then counts as superseded by a later build that
+still has a tag in that repository, and goes once it is old enough in the record, unless a container
+uses it. To keep an older image, tag it `:keep`.
+
+**By full image ID, and only what Docker takes by it.** The step removes an image only by its full
+ID, `docker image rm --no-prune -- sha256:<64 hex>`, up to 20 at a time; never with `--force`, and
+never `docker image prune`. No reference reaches Docker from the step: none it could read as another
+image's ID (it gives a tag `docker.io/library/sha256:<hex>` as `sha256:<hex>`), and none moved to
+another image since the step read it. Docker itself, given the ID, then deletes the image's records
+by their names (Docker 29.9.3's `imageDeleteHelper`, whose TODO is to delete them with their target),
+so a tag moved to another image in that moment goes from that image, and that image with it when the
+tag was its last reference; nothing outside Docker closes that moment. Given `sha256:<hex>`, Docker
+29.9.3 also looks first for a record named exactly that (`resolveAllReferences`), and removes the
+image that record names, whatever its ID: such a record on image A makes the removal of image B's ID
+take A. Docker shows that record in `RepoTags` as `sha256:<hex>`, the same as a tag of Docker Hub's
+`library/sha256`; so a reference that names an image ID, in that or any other form of that
+repository, removes no image and fails the step. Given an ID, Docker deletes an image whose records
+are one group (`getSameReferences`: of one repository, with one tag at most besides its digest
+records there), and refuses most others before it untags anything ("image is referenced in multiple
+repositories", probed). The step asks only for an image whose records are one group: any other stays
+as `records`. This is a conservative
+filter, not Docker's own test: Docker also takes some images whose records are not one group by this
+reading, as when a literal `r:extra` record sits beside `docker.io/library/r:old` (Docker groups a name
+`ParseNamed` does not take with the rest; Sol's probe of 649bf161 deleted one so), and the step keeps
+those too. On 2026-12-28 101 of
+the box's 1,055 images (160.0 GB by Docker's size of each) had records the step does not take as one
+group, and stay as `records`. Docker
+also refuses an image a container has as its image ("image is being used by running container",
+which cannot be forced, or "by stopped container"); the step keeps it, says so with Docker's words
+(`refused`), and fails nothing. The step counts only what Docker says it deleted.
+
+**A name Docker shows for two repositories fails the step.** Docker shows a name without `docker.io/`
+(and `library/`), so two full names can show as one, and by that name alone the step would order the
+images of two repositories as one; rounds 21 to 25 of Sol's review each found one more spelling of
+it. Each member below fails the read, at the first read and the final one, and writes nothing of it,
+so the record keeps what the last whole read saw (Sol's review of b6732f6d: `docker tag
+localhost/r:old docker.io/localhost/r:cross`, shown as `localhost/r:cross` and written as a tag the
+old image gained in `localhost/r`, put it after the new image there, and once the Docker Hub tag went
+the next run removed the new one).
+
+| Member (Docker 29.9.3) | Shown as | How the step sees it |
+| --- | --- | --- |
+| A Docker Hub repository whose path starts with a registry host (a first component `localhost`, or lower-case with a dot and no port, but not `docker.io` or `index.docker.io`): `docker.io/localhost/r`, `docker.io/reg.example/r`, `docker.io/127.0.0.1/r`, beside the registry's own `localhost/r` | `localhost/r` | each read asks `docker image inspect` for `docker.io/<repository>@<ID>` of each image and each such repository: before inspect, of those its listing rows show, and after it, of those of a reference or of a record with no tag (`read_twins`). Docker finds that digest name by any record of the image named for that repository, a tag, a digest record or a record with no tag, in whatever form the record is named (`index.docker.io/localhost/r:old` from `docker image load`, which a lookup of the tag misses, probed by Sol's review of f5c6aa9b), and by no record of the other repository (probed on Docker 29.9.3). After inspect, each tag inspect gave in such a repository, with no digest, is looked up by its own name, which Docker resolves to the registry's record alone: one it finds of no image, or of another, changed since inspect, and the read reads again (Sol's review of c352039b: asked only after inspect, a Docker Hub tag removed right after inspect answered was gone by the lookup, was written as a tag the old image gained in `localhost/r`, and the next run removed the newest image there). The two lookups do not bracket a Docker Hub digest record, or tag with its digest, made after the first and removed before the second (a pull or `docker image load` makes one, `docker tag` neither): the step looks up no name with a digest as the registry's, as Docker finds a digest name by any record of its repository |
+| A Docker Hub repository whose path starts with `docker.io/` or `index.docker.io/` (`docker.io/docker.io/r`, `docker.io/index.docker.io/r`), beside `docker.io/library/r` named in another form (`docker.io/r:1` or `index.docker.io/r:1` from `docker image load`) | `docker.io/r`, `index.docker.io/r` | a name Docker gives in another form than it shows it, with its own digest (a tag, the digest record `docker.io/r@<ID>`, or the record with no tag `docker.io/r`, given with the digest `docker.io/r@<ID>`): such a record may hide one of repository `r` that inspect gives as the same name, and the listing too or not at all (Sol's reviews of 5b4621e2, 1eaae1c6 and e363d1a0) |
+| Two records Docker gives one name in `RepoTags` (`docker.io/docker.io/r:old` beside a record `docker.io/r:old`) | one name; the listing gives a row `r:old` for each record, and one more for the raw record (three rows, Sol's format probe of 06b7ca86); a digest or tagless pair (`docker.io/docker.io/r@<ID>` beside `docker.io/r@<ID>`, or `docker.io/docker.io/r` beside `docker.io/r`, under either prefix) has no row of its own: Docker's listing gives it no digest, and its CLI lists no name without a tag (Sol's format probe of c352039b), so an image with no other name has no row at all, and one with another lists only that | the row above fails it first, as Docker 29.9.3 gives the nested record its digest; behind it, a name the listing says more than once that is none of the image's references (below) fails it too, a second guard. An image with no row at all is one the listing leaves out: one in the record fails the read (`read_gone`), and one not in it is never read, and orders no other |
+
+Not members, and why: `library/` and the legacy host `index.docker.io` (`docker.io/library/r`,
+`docker.io/r`, `index.docker.io/r`, `library/r` and `r` all name one repository, shown as `r`); case
+(a Docker Hub path is lower-case, so a host with a capital is a registry's alone, shown as it is); a
+port (`localhost:5000/r` is no Docker Hub path); and a digest record beside a tag of its own
+repository (one repository, which the listing gives no row of). **The cost:** while any image has a
+member's name, the docker step fails every run, removes no image and writes nothing, until that name
+is removed; its failure names the image and the name. The live box had none at dry35, nor at the
+probes of rounds 22 and 23 (1,075 images, no repository of two).
+
+The step compares names as Docker shows them: a name Docker gives without its own digest, a record
+named in another form than `ParseNamed` takes, as Docker shows it (`docker.io/r:1` and
+`index.docker.io/r:1` are `r:1`), as the listing and the removal's answer give them. A listing row is
+a repository and a tag, its digest left out (`imageFormatTaggedAndDigest`), so the step compares it
+with each reference's repository and tag (Sol's review of e363d1a0: one raw record
+`r:old@sha256:<ID>`, listed twice as `r:old`, and two records `r:old@<D1>` and `r:old@<D2>`, failed
+the read). Docker's own two rows of one raw record are read as one only where that record, alone of
+the image's references, has that row (Sol's review of 06b7ca86: a raw `docker.io/a:old@<D1>` beside
+`a:old@<D2>`, two rows `a:old`, was read as the raw record's two, and the image went). A name the
+listing says more than once that is none of the image's references fails the step and writes nothing,
+where the read reads that image: the first read reads every image, the final read the images to remove
+and the images that came after them, so such a name on another image waits for the next run's first
+read (the final read decides only the images it reads; Sol's review of b6732f6d). Docker gives two of
+the image's records by one name in `RepoTags` and lists each as it shows it (`r:old`), so its
+references cannot be told (Sol's review of 5b4621e2: read as of `docker.io/r` alone, it was first seen
+in `r` anew once the other record moved); a record that went between the listing and inspect fails
+the read so too. A record named by a repository and no tag (`docker image
+load` of an archive named so, listed with the tag `<none>`) keeps its image (`records`), and orders no
+other; one of a member's name above fails the read as the member does.
+
+**Mounts.** `docker image rm` of an ID checks no image mount: probed on Docker 29.9.3, it deleted an
+image that a stopped, a running, and a `--volumes-from` container mounted (`--mount type=image`), and
+the running one still read the mount's files. So an image a container mounts counts as used. Docker
+gives the mount's image by the name it was given, and keeps the ID of the image it took the name for
+where `docker inspect` does not show it, so only a name that is the image's full ID (64 hex digits,
+with `sha256:` before them or not), or a digest name of it (`r@sha256:<ID>`, which Docker 29.9.3
+resolves only to the image whose ID is that digest, `resolveImage`, Sol's review of b6732f6d), tells
+which image the mount holds. A tag may have moved to another
+image since; a container made with `--volumes-from` takes the other container's mount with its name,
+whatever the tag names when it is made; and fewer hex digits Docker tries as a repository and then
+as a short ID. Any other name removes no image and fails the step.
+
+**Each answer whole, or no more image goes.** The step reads Docker and its record through one strict
+reader for each. An answer that reader does not take whole fails the step: no image goes after it in
+that run, and nothing of that read is written to the record. Images Docker removed before it in the
+run stay removed, and the clocks a removal started before it stay started. Each reader takes an answer
+only as Docker 29.9.3 gives it on this box (each was checked against the live box on 2026-12-28: 500
+containers and 1,055 images, every answer exit 0 with nothing on stderr). Every JSON answer, and the
+record, must give each key of an object once; "nothing on stderr" is not a byte, a blank line too.
+Every Docker call goes to one endpoint, the one the current context has when the step starts (`docker
+context inspect`): its host is put in `DOCKER_HOST`. The default context is made of the step's own
+environment (`DOCKER_TLS_VERIFY`, `DOCKER_TLS`, `DOCKER_CERT_PATH`), which nothing else changes, so
+those stay as they are; a named context's TLS files, if any, are copied into a folder of the step's own (`mkdtemp`: mode 0700, the run's user's, removed when the step ends, however
+it ends: the run's SIGTERM is held back while the folder is made and while it and the endpoint settings
+go, and raised once they are gone), put in `DOCKER_CERT_PATH` with `DOCKER_TLS_VERIFY`, or `DOCKER_TLS` where the
+context skips verification. The Docker CLI reads its context again in each process it starts, and
+prefers `DOCKER_HOST` to any context (`resolveContextName`, Docker CLI 29.9.3), so neither a `docker
+context use` nor a `docker context update` of the context in use during the run sends the rest of its
+calls to another engine, whose images the record never saw. A `DOCKER_HOST` the step was started with
+stays, with the TLS settings of its environment, which nothing else changes. `docker builder prune`
+goes to that endpoint's own builder: Docker 29.9.3 hands it to Buildx, which takes the builder
+`BUILDX_BUILDER` names before `DOCKER_HOST` (probed by Sol's review of 1eaae1c6: the prune went to
+another BuildKit endpoint), and, where none is named and Docker's config aliases `builder` (`docker
+buildx install`), the builder `docker buildx use` saved (Buildx v0.38.1, `GetCurrentInstance`). So the
+step sets `BUILDX_BUILDER=default`, a name no builder can take, which Buildx reads as the builder of
+the current context (`GetNodeGroup`), and `DOCKER_HOST` makes that the default context: the pinned
+endpoint. Without the alias the CLI names the current context itself (`processBuilder`). Both settings
+are put back as they were when the step ends. The first read reads the
+engine before and after it, and writes nothing to the record when another answers.
+
+| Source | Taken whole when |
+|---|---|
+| `docker context inspect` | exit 0, nothing on stderr; one context, of exactly the fields Docker 29.9.3 gives (`Name`, `Metadata`, `Endpoints`, `TLSMaterial`, `Storage`), with one endpoint, `docker`, of a host and `SkipTLSVerify` true or false, and TLS files none or all of `ca.pem`, `cert.pem` and `key.pem` (none only where it does not skip verification) |
+| `docker info` | exit 0, nothing on stderr; exactly an engine ID and a `DriverStatus` of null or rows of a name and a value |
+| `docker ps -aq --no-trunc` | exit 0, nothing on stderr; each word a container whose object `docker inspect` gives under that Id (below) |
+| `docker inspect --type container -- <IDs>` | exit 0, nothing on stderr; one object for each ID asked for, by that Id, and none other; `Image` a full image ID; `Mounts` a list of mounts each of a type Docker gives (`bind`, `volume`, `tmpfs`, `npipe`, `cluster`, `image`), each image mount by a full image ID, alone or in a digest name `r@sha256:<ID>` |
+| `docker image ls -a --no-trunc` | exit 0, nothing on stderr; rows of an ID, a repository and a tag, each ID a full image ID, each repository and tag a name, and no record of any image that names an image ID (below). Docker 29.9.3 lists a row for each tagged name of an image, as it shows it, and one with the tag `<none>` for each repository the image has only digest records of, but of the nested pair of a digest or tagless record above, which has none; a digest record of a repository the image has a tag in has no row (`imageFormatTaggedAndDigest`, probed by Sol's reviews of 1eaae1c6 and c352039b). A name said more than once that is one of the image's references keeps its image (`records`), but where it is Docker's own way of listing one record named in another form than its `ParseNamed` takes (`r:1` or `docker.io/r:1`, in place of `docker.io/library/r:1`, which `docker image load` makes, below): said twice, of that record alone of the image's references, which `docker image inspect` gives with no digest of it (Sol's review of 06b7ca86). A name said more than once that is none of the image's references fails the step where the read reads that image (above). (`-a`: a classic build's untagged parent, which Docker hides while its child is there, is listed too; removing it by ID leaves the child whole, probed) |
+| `docker image inspect -- <IDs>` | exit 0, nothing on stderr; one object for each ID asked for, by that Id, and none other; `RepoTags` a list of references Docker's grammar parses, each once, none an image ID; `RepoDigests` (each a string) what Docker makes of them: each digest record as it is, and the repository @ the image's ID of each other name, but one whose records are named in another form than `ParseNamed` takes, which only a Docker Hub name can be; each name read as Docker shows it (`docker.io/r:1` is `r:1`), and two of one image Docker shows as one keep it (`records`); a name given in another form than Docker shows it, with its own digest, fails the step (above); `Created` absent or a time; `Size` a count of bytes |
+| `docker image inspect` of recorded images the listing does not show, before inspect, at each read | exit 1, "No such image" of each, once, and nothing else; else the listing left out an image Docker has |
+| `docker image inspect -- docker.io/<repository>@<ID> …` of each image read and each of its repositories that Docker could show for two (`localhost/…`, or a lower-case host with a dot, not `docker.io/…`): before inspect, those its listing rows show; after it, those of its references and records with no tag, with each tag inspect gave there that has no digest (`localhost/r:old`) | exit 0, or exit 1 with only "No such image" of names asked, each once, as Docker shows them (`localhost/r@sha256:<ID>`, `localhost/r:old`); a JSON list of one object for each name it has, in the order asked, a digest name's by the ID it asks for; no digest name it has: one there fails the step (above); and each tag of the image inspect gave it of, else the read reads again |
+| the record | exactly what the step writes (version the integer 1, the engine's ID; each image by its full ID, its references sorted and each once, its repositories as its references give them, each first seen no later than the image), no time after now; a clock gone back since Docker answered a read, at the write after it (the first read) or last of all (the final read), fails the step and writes nothing of that read |
+| `docker image rm` | for each image in the order asked, an `Untagged:` line for each of its references, once, then `Deleted: <ID>`; or one line on stderr, in the order asked, a refusal Docker gives or "No such image"; exit 1 after any; each image said of once |
+| `docker builder prune` | exit 0, nothing on stderr |
+
+A reference Docker's grammar parses has a tag, a digest or both; a digest of an algorithm Docker knows,
+in lower-case hex of its length; and a repository path, without its registry host (a first component
+with `.`, `:` or an upper-case letter, or `localhost`) and with `library/` before a Docker Hub name of
+one component, of at most 255 characters, as Docker counts it. Docker passes a name its store holds
+through as it is, and `r:` tells no repository. One answer only is not taken as a failure: Docker's
+"No such container" or "No such image" (exit 1, and nothing else on stderr) of one it was asked for,
+each once, one removed since the list, as agents remove containers all day, with the rest of the
+answer read whole as above, and each image in it read as any other (its names, a name Docker shows
+for two repositories, the listing's rule) before the step reads again (Sol's reviews of e363d1a0 and
+06b7ca86: a key said twice, or an image with a name given in another form with its own digest,
+beside "No such image" was read again, where it fails the read). A container so gone uses no image:
+the step leaves it out and goes on, as `docker image rm` refuses an image a container has as its
+image, and the final read reads the containers again (on sami-devbox on 2026-12-28, Legion's
+short-lived worker containers, 24 removed in 6 minutes, made each of three reads in a row lose one,
+and the step failed). For an image gone, or a tag of a repository Docker could show for two that a
+lookup of its own name finds of no image or another (above), the step reads again, the list too, 3
+times at most, and fails the step after that; each read asks Docker of the recorded images its own
+listing leaves out before it inspects any, so a read again does not pass over one (Sol's review of
+c352039b: the first listing left one out that Docker had, another image was gone by inspect, and the
+listing read again showed it). Two names an image's `RepoTags` gives in one form that is not as Docker
+shows them (`docker.io/r:old`, `docker.io/r:distinct`) with that repository's digest fail the step,
+as above.
+
+**The final-read rule.** Everything the decision to remove an image rests on is read again in one
+place (`still_chosen`), last, right before each `docker image rm`, and an image goes only where that
+final read agrees with the first. A race in which a container, a record or an image appears or changes
+between two reads is met by this rule, not case by case: what the final read sees, the step acts on;
+what changes in a source after the final read has read it is the race left (below). The final read
+reads, each whole, in this order: the
+engine, the containers, every record of every image (the listing, so a record named `sha256:<ID>` made
+since the first read on any image is seen), those images with the image that came after each in each
+of its repositories, the containers again (a container made while the images were read mounts an image
+`docker image rm` does not check), the engine again, the clock, with which the images to remove then
+start their clocks again in the record, and last the record on disk, which must be as the run left it
+(above). It keeps an image that is no longer as it was
+(`changed`): a container uses or mounts it, its references changed, the clock (gone back since the
+first read, but not since Docker answered the final read, which fails the step, above) makes it
+younger in the record than the step's days, or the
+image that came after it in
+one of its repositories went or its references there changed, or, where the record first saw both
+there at once, Docker no longer gives both a `Created` with that image's the later. One Docker no
+longer lists counts as `gone` only once Docker says it no longer has it (`docker image inspect`,
+"No such image"); one it lists no more but still has fails the step, and stays in the record: `docker
+image load` of a changed archive descriptor makes the listing leave out an image that inspect still
+returns (Sol's review of 65a12c57), and dropped, it would be first seen anew when listed again. When it cannot read them again, or another engine answers, it removes
+no more image in that run, counts each one left as `unread`, and fails the step, as the first read
+does. Docker answers the images in the order asked, so the step asks for those to remove first and
+then those that came after them. An answer to a removal that is not exactly Docker's (an untag of a
+reference the image did not have, or not said, an image said of twice, a refusal Docker does not
+give) counts the batch as `failed`, fails the step, and no more image goes in that run; each image
+of it stays in the record with its clock started again.
+
+**The trust boundary is dockerd.** The step guards against what happens through Docker: dockerd's
+own API, as `docker` and every Docker client use it. Records or content written into Docker's
+containerd namespace (`moby`) by any other client (`ctr`, `nerdctl`, or anything with root on
+containerd's socket) are outside it: whoever can write there can already delete or retag any image
+directly, so the step's checks would take no power from them. The line is who wrote the store, not
+what Docker then shows: `docker image load`, through dockerd, names a record by its archive's
+`io.containerd.image.name` annotation as it is, so it can make records a `ctr` write can. Probed on
+Docker 29.9.3 by Sol's reviews of 65a12c57 and 9fedae25, a load makes: a short `r@sha256:<ID>` record
+beside the canonical one, which `docker image inspect` and the listing both give once (below); a record
+named `sha256:<ID>`, which the listing says twice and the step fails on (it names an image ID); and a
+short `r:1` or `docker.io/r:1` record in place of `docker.io/library/r:1`, which the listing says
+twice (as Docker normalizes it and as it is, both as `r:1`) and `docker image inspect` gives once, as it
+is, with no digest of it: the step reads that as the one record it is, and takes the image as any
+other. Any other name the listing says more than once keeps its image as `records` where it is one
+of the image's references (two records Docker gives one name, as `ctr images tag` makes, probed, or a
+short record beside the canonical one of a tag), and fails the step, writing nothing, where it is
+none of them, of an image the read reads (`docker.io/docker.io/r:old` beside a record `docker.io/r:old`,
+which `RepoTags` gives as one name, above). Only a write outside dockerd makes a
+digest-only image whose index blob was deleted from containerd's content store, which the listing then
+leaves out. The step keeps the cheap checks it has for these, as they reuse reads it makes anyway (a
+record that names an image ID, and a recorded image the listing leaves out that Docker still has,
+each fail the step), and adds no read of its own for them. On the box on 2026-12-28 (probe16): 1,065
+images; the targets of `ctr -n moby images ls` were exactly the IDs `docker image ls -a` listed; 1,154
+listing rows, none said twice and none naming an image ID. If the assumption broke, a reader would see
+the step fail with one of those checks' lines ("names an image ID", or "which its listing … does not
+show"), or images kept as `records`.
+
+**A record that adds no name is not a new reference.** `docker image load` of an archive whose
+`io.containerd.image.name` annotation is the short `r@sha256:<ID>` adds a second store record beside
+`docker.io/library/r@sha256:<ID>` on an image that has it (probed by Sol's review of 65a12c57). Docker
+gives both records one name, so neither the listing nor `docker image inspect` shows anything new, and
+the record can name only this image's content. The step ages references by the names Docker gives, and
+that name already had its age, so the image keeps it, as an image loaded again with the same names
+does (below). What a reader sees: the step removes the image when it is otherwise due, Docker untags
+that name twice, and the step fails on the repeated untag line (the removal reader stays strict), so
+the run reports it.
+
+Docker answers each source (the engine, the containers, the listing, the images) by itself, and no
+read of two sources is one moment: the final read reads each as late as it can, the containers on
+both sides of the images, but a change to a source after the final read has read it, during the rest
+of that read or between it and the removal, is the one race left, and nothing outside Docker closes
+it. So an image goes with a mount a container made in that moment has of it; an image that came after
+it and goes, or a `:pin` tag put on it, in that moment does not keep it; a tag moved off it in the
+moment of its removal goes as above; and a record named `sha256:<its ID>` made on another image in
+that moment takes the removal, as above. A tag moved onto it in that moment Docker untags with it, and the step then sees an untag it did
+not read and fails; or, the image's records then not one group, Docker may refuse it instead, as it
+does most such images, and the step keeps it. Docker
+refuses an image a container has as its own when it checks, record by record, and a container made
+on the image after that check and before Docker deletes the record (inside Docker's own removal,
+`imageDeleteHelper`, Docker 29.9.3) loses its image: Docker checks no container again, and nothing
+outside Docker can. Each Docker call ends
+within 10 minutes, or when the run's time budget is spent if sooner, which fails nothing: the images
+it did not reach count as `left`, and those of a removal the budget ended as `unknown`. The step's
+last line says how many images it removed, of how many, their size and why it kept the rest, each
+image once; the run's log line (`AGENT_CLEAN_LOG`) has the same counts under `kept`, and Docker's
+sizes under `sizes` (`removed`, and each reason it kept images for, the first read's and those after it), apart from `bytes`,
+the disk a step got back, which this one does not know. The dry run as the user on 2026-12-28, 03:57:28Z to 03:59:12Z, with no record yet: `docker: would remove 0 of 1068 images, 0.0 GB by Docker's size of each (a layer they share counts in each); kept {'newest': 391, 'no-created': 22, 'pinned': 1, 'recent': 547, 'records': 24, 'used': 83}; 547 images, 2166.8 GB, wait on the record's age; 22 images, 48.5 GB, kept as their Created cannot order them`. Of the images whose records are not one group, 24 were otherwise superseded and unused in that run, and stay as `records`; Docker refuses most such images by their ID without `--force`, before any untag, so keeping them unasked costs little space the step could have got back. Each `docker builder
+prune` walks every build record and takes tens of seconds even when it frees nothing; one that fails
+(its 10 minutes, say) fails the step, and no image goes in that run.
 
 **Anonymous Docker volumes** (`docker-volumes`). Docker makes an anonymous volume for each `VOLUME`
 of a container's image, such as Postgres's data directory, and keeps it after the container goes
@@ -431,28 +773,37 @@ it can discard reusable outputs of workspaces that still exist, and it can remov
 
 ## Every 6 hours, as root (`agent-clean.timer`)
 
-`agent-clean.timer`, a system timer, runs `agent-clean docker-volumes gocache-trim session-tmp
+`agent-clean.timer`, a system timer, runs `agent-clean docker-volumes gocache-trim docker session-tmp
 scratch-mktemp stale-tmp bazel-orphans cache-dirs --apply` as root at 00:00, 06:00, 12:00 and 18:00 in the box's time zone, plus up to 10
 minutes, and catches up a run missed while the box was down. Each run may take 5 hours
 (`TimeoutStartSec`), and stops itself at 4 (`AGENT_CLEAN_BUDGET_SECONDS=14400`, set in the unit): past
 its budget it starts nothing new (no step, folder, volume, file, walk, read of `/proc`, `chmod`, `rm`
 or git call), a walk, read of `/proc` or `rm` under way stops, the cleaner tries to restore what a step
 staged and has not decided, each step says what it left ("session-tmp: time budget reached; 12 folders left for the
-next run"), and the run exits 0. What can still run past the budget is a Docker call (10 minutes at
-most), moving back what was staged, and the run's record and notice. A read of `/proc` runs in a
+next run"), and the run exits 0. What can still run past the budget is a Docker call `docker-volumes`
+began (10 minutes at most), moving back what was staged, and the run's record and notice. A read of `/proc` runs in a
 child process, in a process group of its own, which is killed at 10 minutes
 (`AGENT_CLEAN_GUARD_SECONDS`) or at the budget, the namespace readers it started too: the read is
 then not complete, its step removes nothing more and tries to restore what it staged, and past the 10
-minutes the run ends, failed. The budget is checked between operations; a single directory read or a
-single process's thread scan may finish past it, bounded by the unit's `TimeoutStartSec`. A run
+minutes the run ends, failed. The budget is a soft limit, checked between operations: one under way
+when it is spent (a single directory read, a single process's thread scan, a write of the `docker`
+step's record) may finish past it, bounded by the unit's `TimeoutStartSec`. A run
 interrupted in between (a SIGTERM, an error) tries to restore each undecided staged folder.
 On 2026-12-19 a run with no budget walked one session-tmp folder of about 217,000 directories for
 3.5 hours, saying nothing, and systemd stopped it at 5 hours. While a run says nothing for 60 s
 (`AGENT_CLEAN_PROGRESS_SECONDS`), it says what it is doing and how far it has got ("still session-tmp:
 walking ..., staged, for the inodes processes hold: 600 s, 81234 entries"). `docker-volumes` runs
-first, and `gocache-trim` second: a later step that pauses out on memory pressure, or runs out of
-the budget, would otherwise keep them from running at all. `cache-dirs` runs last: it walks each
-cache directory it may remove, and what it leaves at the budget waits for the next run.
+first, `gocache-trim` second and `docker` third: a later step that pauses out on memory pressure, or
+runs out of the budget, would otherwise keep them from running at all. `docker` is on the timer
+because nothing else removes a superseded image (above): on 2026-12-27 those the rule before this one
+selected held 871.2 GB by Docker's size of each, 231.4 GB of it in layers no other image shares by
+Docker's estimate. It removes no image until its record has had it, as it is, for 7 days, and, for an
+image of a repository, has seen a newer one come to each of its repositories; an unused image of no
+reference goes on that age alone (above). Its dry run that day took 116 s, most of it one `docker image
+inspect` of every image.
+It reads no `/proc`, and each of its Docker calls ends within 10 minutes, or when the budget is spent
+if sooner, which fails nothing. `cache-dirs` runs last: it walks each cache directory it may remove,
+and what it leaves at the budget waits for the next run.
 
 **One walker at a time, and never at others' expense.** A run's steps go one after another, and an
 `--apply` run takes an flock on `/run/agent-clean/run.lock`, in a directory only root may write: a
@@ -509,9 +860,9 @@ runs after each upgrade, lists `agent-clean.service` and never restarts a run: o
 did, mid-step. A run reads everything again when it starts, so it takes a new library at its next
 start.
 
-Each step but `docker-volumes`, which goes by Docker's record of which container uses which volume,
-and `gocache-trim`, which removes single cache entries Go builds again when they are missing, reads
-`/proc` once as root before it removes anything, and stops, removing nothing more,
+Each step but `docker` and `docker-volumes`, which go by Docker's record of which container uses
+which image or volume, and `gocache-trim`, which removes single cache entries Go builds again when
+they are missing, reads `/proc` once as root before it removes anything, and stops, removing nothing more,
 when that read did not finish, read fewer than 1,000 processes or 10,000 open files (blind), or took
 longer than 10 minutes (stale). Before its `rm`, a directory is staged: moved, never over anything,
 into `.agent-clean-staging` at its filesystem's root mount. Root owns this directory and sets mode

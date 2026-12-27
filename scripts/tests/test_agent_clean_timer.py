@@ -351,16 +351,17 @@ class AgentCleanTimer(unittest.TestCase):
         self.assertIn("agent-clean.timer: armed", r.stdout)
         self.assertTrue((self.install_root / INSTALLED["devbox/agent-clean.service"]).exists())
 
-    def test_the_unit_runs_the_seven_root_steps_every_6_hours(self) -> None:
+    def test_the_unit_runs_the_eight_root_steps_every_6_hours(self) -> None:
         service = (DOTFILES / "devbox" / "agent-clean.service").read_text(encoding="utf-8")
         timer = (DOTFILES / "devbox" / "agent-clean.timer").read_text(encoding="utf-8")
         # gocache-trim, so the shared GOCACHE stops growing between Go's own 5-day trims; second, as it
-        # takes minutes, and a step after a long one may not run before the budget ends the run.
-        # cache-dirs last: it walks every cache directory it may remove, and what it leaves at the
-        # budget waits for the next run.
+        # takes minutes, and a step after a long one may not run before the budget ends the run. docker
+        # third, so superseded images go before the long walks of session-tmp and stale-tmp. cache-dirs
+        # last: it walks every cache directory it may remove, and what it leaves at the budget waits for
+        # the next run.
         self.assertEqual(re.findall(r"(?m)^ExecStart=(.*)$", service),
-                         ["/usr/local/sbin/agent-clean docker-volumes gocache-trim session-tmp scratch-mktemp stale-tmp "
-                          + "bazel-orphans cache-dirs --apply"])
+                         ["/usr/local/sbin/agent-clean docker-volumes gocache-trim docker session-tmp scratch-mktemp "
+                          + "stale-tmp bazel-orphans cache-dirs --apply"])
         self.assertIn("AGENT_CLEAN_LOG=/var/lib/agent-clean/log.jsonl AGENT_CLEAN_NOTIFY=1", service)
         self.assertIn("StateDirectory=agent-clean", service)
         self.assertIn("Environment=AGENT_CLEAN_BUDGET_SECONDS=14400", service)
@@ -370,8 +371,8 @@ class AgentCleanTimer(unittest.TestCase):
         self.assertEqual(re.findall(r"(?m)^OnCalendar=(.*)$", timer), ["00/6:00"])
         usage = subprocess.run(["python3", str(DOTFILES / "devbox" / "agent-clean"), "nosuch"], capture_output=True,
                                text=True, check=False).stderr
-        for step in ("docker-volumes", "gocache-trim", "session-tmp", "scratch-mktemp", "stale-tmp", "bazel-orphans",
-                     "cache-dirs"):
+        for step in ("docker-volumes", "gocache-trim", "docker", "session-tmp", "scratch-mktemp", "stale-tmp",
+                     "bazel-orphans", "cache-dirs"):
             self.assertIn(step, usage.replace(",", " ").split())
 
 

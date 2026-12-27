@@ -27,9 +27,11 @@ import ast
 import base64
 import contextlib
 import ctypes
+import datetime
 import errno
 import gc
 import glob
+import hashlib
 import importlib.machinery
 import io
 import json
@@ -51,7 +53,7 @@ import types
 import unittest
 import weakref
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import cache
 from pathlib import Path
 from typing import Any, cast, final, override
@@ -92,8 +94,49 @@ HOST = socket.gethostname().split(".")[0]
 IS_ROOT = os.getuid() == 0
 ME = pwd.getpwuid(os.getuid()).pw_name
 OLD = "2026-01-01T00:00:00.123456789Z"
+OLDER = "2025-12-01T00:00:00Z"
 NEW = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def sid(name: str) -> str:
+    """A Docker image ID (sha256: and 64 hex digits) for the fixture image NAME."""
+    return "sha256:" + hashlib.sha256(name.encode()).hexdigest()
+
+
+def cid(name: str) -> str:
+    """A Docker container's full ID (64 hex digits, as `docker ps --no-trunc` gives it) for the fixture container NAME."""
+    return hashlib.sha256(f"container {name}".encode()).hexdigest()
+
+
+def record_time(when: str) -> str:
+    """WHEN (one of this file's times, RFC 3339 in UTC) as the docker step's record writes a time."""
+    match = re.fullmatch(r"(.{19})(?:\.(\d+))?Z", when)
+    assert match, when
+    return f"{match[1]}.{(match[2] or '0')[:6].ljust(6, '0')}+00:00"
+
+
+def record_entry(refs: list[str], seen: str) -> dict[str, object]:
+    """The docker step's record of an image first seen at SEEN with the references REFS (RepoTags,
+    Docker's records of it), in all and in each of its repositories (its references there but its :pin
+    and :keep tags; a repository where it has only those is none of its)."""
+    def split(ref: str) -> tuple[str, str]:
+        name = ref.split("@")[0]
+        repo, tag = (name.rsplit(":", 1) if ":" in name.rsplit("/", 1)[-1] else (name, ""))
+        return repo, tag
+
+    refs = sorted(set(refs))
+    pins = {ref for ref in refs if split(ref)[1] in ("pin", "keep")}
+    repos: dict[str, list[str]] = {}
+    for ref in refs:
+        repos.setdefault(split(ref)[0], []).extend([] if ref in pins else [ref])
+    return {"refs": refs, "since": record_time(seen),
+            "repos": {repo: {"refs": names, "since": record_time(seen)} for repo, names in repos.items() if names}}
+
+
 CAPABILITY_TIMEOUT = 15
+
+# The docker stub's engine ID (STUB_DOCKER_ENGINE), which the step's record names.
+ENGINE = "engine-1"
 
 # The lock shims/git puts on every worktree an agent session adds (AGENTC-431).
 AGENT_LOCK = "agent session: locked on add (AGENTC-431)"
@@ -106,14 +149,349 @@ CACHEDIR_TAG = (CACHEDIR_SIGNATURE + b"\n# This file is a cache directory tag cr
 
 DOCKER_STUB = r"""#!/bin/bash
 echo "$*" >>"$STUB_LOG"
-fail() { [[ " ${STUB_DOCKER_FAIL:-} " == *" $1 "* ]] && { echo "stub docker: $1 failed" >&2; exit 1; }; return 0; }
+# Each call's endpoint and TLS settings as the step gave them (DOCKER_HOST, DOCKER_TLS_VERIFY, DOCKER_TLS,
+# and the first word of DOCKER_CERT_PATH's ca.pem, or "unset"), and the call.
+echo "${DOCKER_HOST-unset} ${DOCKER_TLS_VERIFY-unset} ${DOCKER_TLS-unset} $(head -c 64 "${DOCKER_CERT_PATH:-/nonexistent}/ca.pem" 2>/dev/null || echo unset) $*" >>"$STUB_LOG.hosts"
+# Each call's builder (BUILDX_BUILDER, or "unset"), which Buildx, behind `docker builder prune`, takes before
+# DOCKER_HOST, and the call.
+echo "${BUILDX_BUILDER-unset} $*" >>"$STUB_LOG.builder"
+# An image Docker answers has RepoDigests as its containerd store makes them of its RepoTags
+# (collectRepoTagsAndDigests): each with a digest as it is, each other as its repository @ its ID. A
+# fixture that leaves RepoDigests out gets those; one that gives them gets its own. Anything that is not
+# a list of such objects (a fixture of an answer that cannot be read) is said as it is.
+DERIVE_DIGESTS='
+import json, os, re
+text = os.environ["STUB_JSON"]
+try:
+    images = json.loads(text)
+except ValueError:
+    print(text)
+    raise SystemExit
+def digests(image):
+    out = []
+    for ref in image.get("RepoTags") or []:
+        name = ref.split("@")[0]
+        repo = name.rsplit(":", 1)[0] if ":" in name.rsplit("/", 1)[-1] else name
+        d = ref if "@" in ref else repo + "@" + str(image.get("Id"))
+        out += [] if d in out else [d]
+    return out
+# STUB_DROP: images it leaves out of the answer (gone, which Docker answers "No such image" of instead).
+drop = set(os.environ.get("STUB_DROP", "").split())
+if isinstance(images, list):
+    images = [i for i in images if not (isinstance(i, dict) and i.get("Id") in drop)]
+    images = [{**i, "RepoDigests": digests(i)} if isinstance(i, dict) and "RepoDigests" not in i and isinstance(i.get("RepoTags"), list)
+              else i for i in images]
+print(json.dumps(images))
+'
+export DERIVE_DIGESTS
+# An `image inspect` of IDs: not a lookup of Docker Hub names (read_twins), and, where the fixture gives the
+# first list (STUB_DOCKER_IMAGES), of an image that list shows, not only of images no list shows (read_gone,
+# which the step asks before it inspects what it lists). CALLS: each `image inspect` the log holds.
+OF_IDS='
+import os, sys
+def words(name):
+    return os.environ.get(name, "").split()
+shows = (set(words("STUB_DOCKER_IMAGES")) | set(words("STUB_DOCKER_IMAGES_HIDDEN"))) - set(words("STUB_DOCKER_UNLISTED"))
+shows |= {row.split("\t")[0] for row in os.environ.get("STUB_DOCKER_IMAGES_LS_EXTRA", "").splitlines() if row}
+def of_ids(names):
+    names = [name for name in names if name != "--"]
+    return bool(names) and not names[0].startswith("docker.io/") and ("STUB_DOCKER_IMAGES" not in os.environ or bool(shows & set(names)))
+with open(os.environ["STUB_LOG"], encoding="utf-8") as f:
+    calls = [line.split()[2:] for line in f.read().splitlines() if line.startswith("image inspect")]
+'
+export OF_IDS
+fail() { [[ " ${STUB_DOCKER_FAIL:-} " == *" $1 "* ]] && { echo "stub docker: $1 failed" >&2; exit 1; }
+    # STUB_DOCKER_QUIET_FAIL: calls that exit 1 saying nothing.
+    [[ " ${STUB_DOCKER_QUIET_FAIL:-} " == *" $1 "* ]] && exit 1; return 0; }
 case "$1 $2" in
     "ps -q") fail ps; printf '%s\n' ${STUB_DOCKER_PS:-} ;;
-    "ps -aq") fail ps-a; printf '%s\n' ${STUB_DOCKER_PSA:-} ;;
-    "image ls") fail image-ls; printf '%s\n' ${STUB_DOCKER_IMAGES:-} ;;
-    "image inspect") fail image-inspect; echo "${STUB_DOCKER_IMAGES_JSON:-[]}" ;;
-    "image rm") fail image-rm ;;
-    "image prune" | "builder prune") ;;
+    # STUB_DOCKER_PSA_AFTER and STUB_DOCKER_CONTAINERS_JSON_AFTER, when set, answer every later list and
+    # inspect of the containers (the step reads them again right before each removal).
+    # STUB_DOCKER_PSA_LATE and STUB_DOCKER_CONTAINERS_JSON_LATE, when set, answer once a second `image
+    # inspect` has run (a container made while the step read the images right before a removal).
+    "ps -aq") fail ps-a
+        if [[ $(grep -c '^image inspect' "$STUB_LOG") -ge 2 && -n "${STUB_DOCKER_PSA_LATE+set}" ]]; then
+            printf '%s\n' ${STUB_DOCKER_PSA_LATE}
+        elif [[ $(grep -c '^ps -aq' "$STUB_LOG") -gt 1 && -n "${STUB_DOCKER_PSA_AFTER+set}" ]]; then
+            printf '%s\n' ${STUB_DOCKER_PSA_AFTER}
+        else
+            printf '%s\n' ${STUB_DOCKER_PSA:-}
+        fi
+        # STUB_DOCKER_PSA_ERR: a line Docker says besides, on stderr, exit 0.
+        [[ -z "${STUB_DOCKER_PSA_ERR:-}" ]] || echo "$STUB_DOCKER_PSA_ERR" >&2 ;;
+    # STUB_DOCKER_IMAGES_HIDDEN: images Docker lists only with -a (a classic build's untagged parent).
+    # Each later list: the images of STUB_DOCKER_IMAGES_JSON_AFTER when set, else of STUB_DOCKER_IMAGES_JSON,
+    # less those `image rm` removed and those gone since the first list (STUB_DOCKER_IMAGES_GONE).
+    # Each row is an ID, a repository and a tag, one for each of its records (RepoTags, as its fixture gives
+    # them: a digest record's tag is <none>), as `--format '{{.ID}}\t{{.Repository}}\t{{.Tag}}'` gives them;
+    # an image with none is one row of <none>. STUB_DOCKER_UNLISTED: images no list shows (Docker's CLI
+    # gives no row of an image whose only record is a digest record it cannot read), which `image inspect`
+    # still answers. STUB_DOCKER_IMAGES_LS_EXTRA, and STUB_DOCKER_IMAGES_LS_EXTRA_AFTER for each later list:
+    # rows each list says besides, as they are.
+    "image ls") fail image-ls
+        STUB_FIRST=$([[ $(grep -c '^image ls' "$STUB_LOG") -le 1 ]] && echo 1 || echo 0) \
+        STUB_QUIET=$([[ " $* " == *" -q "* ]] && echo 1 || echo 0) \
+        STUB_ALL=$([[ " $* " == *" -a "* ]] && echo 1 || echo 0) "${STUB_PYTHON:-python3}" - <<'PY'
+import json, os
+first = os.environ["STUB_FIRST"] == "1"
+text = os.environ.get("STUB_DOCKER_IMAGES_JSON") if first else (
+    os.environ.get("STUB_DOCKER_IMAGES_JSON_AFTER") or os.environ.get("STUB_DOCKER_IMAGES_JSON"))
+try:
+    images = json.loads(text or "[]")
+except ValueError:
+    images = []
+images = [i for i in images if isinstance(i, dict)] if isinstance(images, list) else []
+if first:
+    ids = os.environ.get("STUB_DOCKER_IMAGES", "").split()
+    ids += os.environ.get("STUB_DOCKER_IMAGES_HIDDEN", "").split() if os.environ["STUB_ALL"] == "1" else []
+else:
+    try:
+        with open(os.environ["STUB_LOG"] + ".removed", encoding="utf-8") as f:
+            removed = set(f.read().split())
+    except FileNotFoundError:
+        removed = set()
+    gone = set(os.environ.get("STUB_DOCKER_IMAGES_GONE", "").split())
+    ids = [i.get("Id") for i in images if i.get("Id") not in removed | gone]
+ids = [i for i in ids if i not in os.environ.get("STUB_DOCKER_UNLISTED", "").split()]
+# STUB_DOCKER_UNLISTED_AFTER: images each later list does not show, which `image inspect` still answers.
+ids = ids if first else [i for i in ids if i not in os.environ.get("STUB_DOCKER_UNLISTED_AFTER", "").split()]
+by_id = {i.get("Id"): i for i in images}
+for image_id in ids:
+    tags = by_id.get(image_id, {}).get("RepoTags")
+    rows = []
+    for ref in tags if isinstance(tags, list) else []:
+        name = str(ref).split("@")[0]
+        repo, tag = name.rsplit(":", 1) if ":" in name.rsplit("/", 1)[-1] else (name, "<none>")
+        rows.append(f"{image_id}\t{repo}\t{tag}")
+    rows = rows or [f"{image_id}\t<none>\t<none>"]
+    # -q: the ID of each row only.
+    print("\n".join(row.split("\t")[0] for row in rows) if os.environ["STUB_QUIET"] == "1" else "\n".join(rows))
+extra = os.environ.get("STUB_DOCKER_IMAGES_LS_EXTRA" if first else "STUB_DOCKER_IMAGES_LS_EXTRA_AFTER",
+                       "" if first else os.environ.get("STUB_DOCKER_IMAGES_LS_EXTRA", ""))
+if extra:
+    print(extra)
+PY
+        # STUB_DOCKER_IMAGES_LS_ERR: a line Docker says besides, on stderr, exit 0.
+        [[ -z "${STUB_DOCKER_IMAGES_LS_ERR:-}" ]] || echo "$STUB_DOCKER_IMAGES_LS_ERR" >&2 ;;
+    # Docker's image store (DriverStatus): STUB_DOCKER_DRIVER_STATUS, else its containerd store's.
+    # STUB_DOCKER_ENGINE: the engine's ID, else engine-1, and STUB_DOCKER_ENGINE_AFTER, when set, at each call
+    # after the first STUB_DOCKER_ENGINE_AFTER_CALLS (1). STUB_DOCKER_INFO_ERR: a line it says besides, exit 0.
+    "info --format") fail info; [[ -z "${STUB_DOCKER_INFO_ERR:-}" ]] || echo "$STUB_DOCKER_INFO_ERR" >&2
+        engine="${STUB_DOCKER_ENGINE-engine-1}"
+        status="${STUB_DOCKER_DRIVER_STATUS-[[\"driver-type\",\"io.containerd.snapshotter.v1\"]]}"
+        if [[ $(grep -c '^info --format' "$STUB_LOG") -gt ${STUB_DOCKER_ENGINE_AFTER_CALLS:-1} ]]; then
+            engine="${STUB_DOCKER_ENGINE_AFTER-$engine}"
+            status="${STUB_DOCKER_DRIVER_STATUS_AFTER-$status}"
+        fi
+        echo "{\"id\":\"$engine\",\"driverStatus\":$status}" ;;
+    # The first `image inspect` of IDs (OF_IDS: a lookup of Docker Hub names, read_twins, or of images no list
+    # shows, read_gone, may come before it) answers
+    # STUB_DOCKER_IMAGES_JSON as it is but STUB_DOCKER_IMAGES_GONE: images
+    # removed since the list, which Docker answers "No such image" for instead, exit 1 or
+    # STUB_DOCKER_IMAGES_GONE_EXIT (it answers the rest).
+    # STUB_DOCKER_INSPECT_ERR (the first) and STUB_DOCKER_INSPECT_ERR_AFTER (each later one): images whose
+    # object Docker cannot read, which it answers with an error line instead, exit 1 (it answers the rest).
+    "image inspect") fail image-inspect; shift 2
+        if [[ $("${STUB_PYTHON:-python3}" -c "$OF_IDS"'
+print(int(of_ids(sys.argv[1:]) and sum(map(of_ids, calls)) <= 1))' "$@") == 1 ]]; then
+            STUB_JSON="${STUB_DOCKER_IMAGES_JSON:-[]}" STUB_DROP="${STUB_DOCKER_IMAGES_GONE:-}" "${STUB_PYTHON:-python3}" -c "$DERIVE_DIGESTS"
+            [[ -z "${STUB_DOCKER_INSPECT_ERR:-}" ]] || { printf 'Error response from daemon: unable to read the config of %s\n' ${STUB_DOCKER_INSPECT_ERR} >&2; exit 1; }
+            # STUB_DOCKER_INSPECT_SAY_FIRST: a line the first says besides, on stderr, before any "No such image".
+            [[ -z "${STUB_DOCKER_INSPECT_SAY_FIRST:-}" ]] || echo "$STUB_DOCKER_INSPECT_SAY_FIRST" >&2
+            [[ -z "${STUB_DOCKER_IMAGES_GONE:-}" ]] || { printf 'Error response from daemon: No such image: %s\n' ${STUB_DOCKER_IMAGES_GONE} >&2; exit "${STUB_DOCKER_IMAGES_GONE_EXIT:-1}"; }
+            exit 0
+        fi
+        # Each later one answers, in order, the image each argument names by its id, a tag, or a short id of
+        # any length, as Docker's classic image store takes one (its containerd store, 4 digits or more), from
+        # STUB_DOCKER_IMAGES_JSON_AFTER when set (what changed since the list), less the images `image rm`
+        # removed, which are gone.
+        exec "${STUB_PYTHON:-python3}" - "$@" <<'PY'
+import json, os, re, sys
+# After --, each argument is a name.
+sys.argv[1:] = sys.argv[2:] if sys.argv[1:2] == ["--"] else sys.argv[1:]
+images = json.loads(os.environ.get("STUB_DOCKER_IMAGES_JSON_AFTER") or os.environ.get("STUB_DOCKER_IMAGES_JSON") or "[]")
+try:
+    with open(os.environ["STUB_LOG"] + ".removed", encoding="utf-8") as f:
+        removed = set(f.read().split())
+except FileNotFoundError:
+    removed = set()
+gone = set(os.environ.get("STUB_DOCKER_IMAGES_GONE", "").split())
+unreadable = set(os.environ.get("STUB_DOCKER_INSPECT_ERR_AFTER", "").split())
+# STUB_DOCKER_INSPECT_NULL_AFTER: images it answers null for instead of their object.
+nulls = set(os.environ.get("STUB_DOCKER_INSPECT_NULL_AFTER", "").split())
+# STUB_DOCKER_TWINS: the Docker Hub names docker.io/<repository>@<ID> (read_twins), or docker.io/<tag>,
+# Docker has, and STUB_DOCKER_TWINS_AFTER, when set, those it has at each inspect of such names after the
+# first read (once a second `image ls` has run: a read again, or the final read);
+# STUB_DOCKER_TWINS_BEFORE_INSPECT, when set, those it has at an inspect of such names before the first
+# `image inspect` of IDs (a Docker Hub record removed right after Docker answered that). Docker answers
+# a digest name with the image of that ID (a tag name, with the first of the
+# fixture's), and says "No such image" of any other as it shows its name, without docker.io/.
+# STUB_DOCKER_TWINS_SAY: a line such an inspect says besides.
+exec(os.environ["OF_IDS"])
+with open(os.environ["STUB_LOG"], encoding="utf-8") as f:
+    log = f.read().splitlines()
+after = sum(1 for line in log if line.startswith("image ls")) > 1
+before = not any(map(of_ids, calls))
+twins = set(os.environ.get("STUB_DOCKER_TWINS_BEFORE_INSPECT" if before and "STUB_DOCKER_TWINS_BEFORE_INSPECT" in os.environ
+                           else "STUB_DOCKER_TWINS_AFTER" if after and "STUB_DOCKER_TWINS_AFTER" in os.environ
+                           else "STUB_DOCKER_TWINS", "").split())
+found, missing, errors = [], [], []
+for arg in sys.argv[1:]:
+    if arg.startswith("docker.io/"):
+        if arg in twins:
+            # STUB_DOCKER_TWINS_WRONG: each answered with the fixture's last image instead.
+            found.append(images[-1] if os.environ.get("STUB_DOCKER_TWINS_WRONG")
+                         else next((i for i in images if "@" in arg and i["Id"] == arg.split("@", 1)[1]), images[0]))
+        else:
+            missing.append(arg.removeprefix("docker.io/"))
+        continue
+    if arg in unreadable:
+        errors.append(arg)
+        continue
+    if arg in nulls:
+        found.append(None)
+        continue
+    for image in images:
+        tags, digests = image.get("RepoTags") or [], image.get("RepoDigests") or []
+        left = [tag for tag in tags if tag not in removed]
+        refs_left = left + [digest for digest in digests if digest not in removed]
+        hit = arg in (image["Id"], *left) or (re.fullmatch(r"(sha256:)?[0-9a-f]{1,64}", arg) is not None
+                                              and image["Id"].removeprefix("sha256:").startswith(arg.removeprefix("sha256:")))
+        if image["Id"] not in gone | removed and (refs_left or not tags + digests) and hit:
+            answered = {**image, "RepoTags": left}
+            if "RepoDigests" in image:
+                answered["RepoDigests"] = [d for d in digests if d not in removed]
+            found.append(answered)
+            break
+    else:
+        missing.append(arg)
+if os.environ.get("STUB_DOCKER_INSPECT_SLEEP"):
+    # Docker takes this long to answer; STUB_LOG.answered says when it did.
+    import time
+    time.sleep(float(os.environ["STUB_DOCKER_INSPECT_SLEEP"]))
+    with open(os.environ["STUB_LOG"] + ".answered", "a", encoding="utf-8") as f:
+        f.write(f"{time.time()}\n")
+os.environ["STUB_JSON"] = json.dumps(found)
+exec(os.environ["DERIVE_DIGESTS"])
+for arg in missing:
+    print(f"Error response from daemon: No such image: {arg}", file=sys.stderr)
+for arg in errors:
+    print(f"Error response from daemon: unable to read the config of {arg}", file=sys.stderr)
+if any(arg.startswith("docker.io/") for arg in sys.argv[1:]) and os.environ.get("STUB_DOCKER_TWINS_SAY"):
+    print(os.environ["STUB_DOCKER_TWINS_SAY"], file=sys.stderr)
+sys.exit(1 if missing or errors else 0)
+PY
+        ;;
+    # Only by full ID, as the step removes: Docker refuses an image a container uses (STUB_DOCKER_RM_CONFLICT,
+    # stopped, or STUB_DOCKER_RM_WHY's reason; STUB_DOCKER_RM_RUNNING, running) and one whose records are not
+    # one group (two tags, or references in two repositories), before any untag;
+    # it says "No such image" of one it no longer has (gone since, or STUB_DOCKER_RM_GONE), and nothing of
+    # one in STUB_DOCKER_RM_SILENT; it untags and deletes any other (in STUB_LOG.removed). Exit 1 after any
+    # error, as the CLI does once it has tried each. An ID another image has as a tag (sha256:<hex>) takes that
+    # image, as Docker's lookup by name comes first.
+    "image rm") fail image-rm; shift 2
+        exec "${STUB_PYTHON:-python3}" - "$@" <<'PY'
+import json, os, sys
+args = sys.argv[1:]
+args = args[1:] if args[:1] == ["--no-prune"] else args
+args = args[1:] if args[:1] == ["--"] else args
+images = {i["Id"]: i for i in json.loads(os.environ.get("STUB_DOCKER_IMAGES_JSON_AFTER") or os.environ.get("STUB_DOCKER_IMAGES_JSON") or "[]")}
+path = os.environ["STUB_LOG"] + ".removed"
+try:
+    with open(path, encoding="utf-8") as f:
+        removed = set(f.read().split())
+except FileNotFoundError:
+    removed = set()
+named = lambda name: set(os.environ.get(name, "").split())
+status = 0
+said = []
+errs = []  # said on stderr once it has tried each, as the CLI does
+for arg in args:
+    # Docker 29.9.3 resolves sha256:<hex> by the record named exactly that first, and removes the image that
+    # record names: a tag sha256:<hex> on another image takes the removal.
+    alias = next((i for i in images.values() if arg in (i.get("RepoTags") or []) and i["Id"] != arg and i["Id"] not in removed),
+                 None)
+    arg = alias["Id"] if alias is not None else arg
+    image = images.get(arg)
+    if image is None or arg in removed | named("STUB_DOCKER_IMAGES_GONE") | named("STUB_DOCKER_RM_GONE"):
+        errs.append(f"Error response from daemon: No such image: {arg}")
+        status = 1
+        continue
+    tags = image.get("RepoTags") or []
+    repos, tagged = set(), set()
+    for ref in tags + (image.get("RepoDigests") or []):
+        name = ref.split("@")[0]
+        repos.add(name.rsplit(":", 1)[0] if ":" in name.rsplit("/", 1)[-1] else name)
+        # Docker's group (getSameReferences): one tag, with the digest records of its repository.
+        tagged |= {name} if ref in tags and ":" in name.rsplit("/", 1)[-1] else set()
+    running = arg in named("STUB_DOCKER_RM_RUNNING")
+    why = ("image is being used by running container c4c4c4c4c4c4" if running
+           else os.environ.get("STUB_DOCKER_RM_WHY", "image is being used by stopped container c3c3c3c3c3c3")
+           if arg in named("STUB_DOCKER_RM_CONFLICT")
+           else "image is referenced in multiple repositories" if len(repos) > 1 or len(tagged) > 1 else "")
+    if why:
+        force = "cannot be forced" if running else "must be forced"
+        errs.append(f"Error response from daemon: conflict: unable to delete {arg.removeprefix('sha256:')[:12]} ({force}) - {why}")
+        status = 1
+        continue
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(arg + "\n")
+    if os.environ.get("STUB_DOCKER_RM_TERM"):
+        # The run stopped (systemd's SIGTERM) once Docker deleted the image, before its answer.
+        import signal, time
+        os.kill(os.getppid(), signal.SIGTERM)
+        time.sleep(30)
+    if arg not in named("STUB_DOCKER_RM_SILENT"):
+        said.append([tags, arg])
+# STUB_DOCKER_RM_SWAP_UNTAGS: the untags of the first two images it deleted, each said under the other.
+if os.environ.get("STUB_DOCKER_RM_SWAP_UNTAGS") and len(said) > 1:
+    said[0][0], said[1][0] = said[1][0], said[0][0]
+# STUB_DOCKER_RM_UNTAG_LESS: the first image it deleted, said with none of its untags.
+if os.environ.get("STUB_DOCKER_RM_UNTAG_LESS") and said:
+    said[0][0] = []
+# STUB_DOCKER_RM_SHOWN: a JSON object of a tag as the fixture gives it to the name Docker says it untagged,
+# as it shows one (docker.io/r:old is untagged as r:old).
+shown = json.loads(os.environ.get("STUB_DOCKER_RM_SHOWN") or "{}")
+for tags, arg in said:
+    print("".join(f"Untagged: {shown.get(tag, tag)}\n" for tag in tags) + f"Deleted: {arg}")
+# STUB_DOCKER_RM_ERR_REVERSE: its errors in the other order than it tried the images.
+for line in reversed(errs) if os.environ.get("STUB_DOCKER_RM_ERR_REVERSE") else errs:
+    print(line, file=sys.stderr)
+# STUB_DOCKER_RM_SAY and STUB_DOCKER_RM_SAY_ERR: lines each `image rm` says besides (on stderr, exit 1).
+if os.environ.get("STUB_DOCKER_RM_SAY"):
+    print(os.environ["STUB_DOCKER_RM_SAY"])
+if os.environ.get("STUB_DOCKER_RM_SAY_ERR"):
+    print(os.environ["STUB_DOCKER_RM_SAY_ERR"], file=sys.stderr)
+    status = 1
+# STUB_DOCKER_RM_EXIT: the status it exits with instead.
+sys.exit(int(os.environ.get("STUB_DOCKER_RM_EXIT", status)))
+PY
+        ;;
+    # The current context, as Docker 29.9.3 gives it: its endpoint DOCKER_HOST where it is set, else
+    # STUB_DOCKER_CONTEXT_HOST, else unix:///stub/docker.sock; STUB_DOCKER_CONTEXT_SKIP its SkipTLSVerify;
+    # STUB_DOCKER_CONTEXT_TLS the folder of its TLS files (docker/ca.pem, cert.pem, key.pem), else none;
+    # STUB_DOCKER_CONTEXT_DEFAULT_TLS: the default context, of the environment's TLS files (all three, its
+    # TLSPath "<IN MEMORY>", as Docker 29.9.3 gives it with DOCKER_TLS_VERIFY and DOCKER_CERT_PATH set).
+    # STUB_DOCKER_CONTEXT_ANSWER: what it says instead.
+    "context inspect") fail context
+        if [[ -n "${STUB_DOCKER_CONTEXT_ANSWER+set}" ]]; then
+            echo "$STUB_DOCKER_CONTEXT_ANSWER"
+        else
+            "${STUB_PYTHON:-python3}" - <<'PY'
+import json, os
+host = os.environ.get("DOCKER_HOST") or os.environ.get("STUB_DOCKER_CONTEXT_HOST") or "unix:///stub/docker.sock"
+tls = os.environ.get("STUB_DOCKER_CONTEXT_TLS", "")
+default_tls = os.environ.get("STUB_DOCKER_CONTEXT_DEFAULT_TLS") == "1"
+print(json.dumps([{"Name": "stub" if tls else "default", "Metadata": {},
+                   "Endpoints": {"docker": {"Host": host, "SkipTLSVerify": os.environ.get("STUB_DOCKER_CONTEXT_SKIP") == "true"}},
+                   "TLSMaterial": {"docker": ["ca.pem", "cert.pem", "key.pem"]} if tls or default_tls else {},
+                   "Storage": {"MetadataPath": "<IN MEMORY>", "TLSPath": tls or "<IN MEMORY>"}}], indent=4))
+PY
+        fi ;;
+    # STUB_DOCKER_PRUNE_ERR: a line it says besides, on stderr, exit 0. STUB_DOCKER_CONTEXT_UPDATE: the
+    # context's ca.pem becomes that (a `docker context update` once the step read the context).
+    "builder prune") fail builder-prune; [[ -z "${STUB_DOCKER_PRUNE_ERR:-}" ]] || echo "$STUB_DOCKER_PRUNE_ERR" >&2
+        [[ -z "${STUB_DOCKER_CONTEXT_UPDATE:-}" ]] || echo "$STUB_DOCKER_CONTEXT_UPDATE" >"$STUB_DOCKER_CONTEXT_TLS/docker/ca.pem" ;;
     # The volumes no container uses: STUB_DOCKER_DANGLING, then STUB_DOCKER_DANGLING_AFTER, when set,
     # for every later list (the check right before each removal).
     "volume ls") fail volume-ls
@@ -130,7 +508,21 @@ case "$1 $2" in
         [[ " ${STUB_DOCKER_IN_USE:-} " == *" $3 "* ]] && { echo "Error response from daemon: remove $3: volume is in use - [c2]" >&2; exit 1; }
         [[ " ${STUB_DOCKER_RM_GONE:-} " == *" $3 "* ]] && { echo "Error response from daemon: get $3: no such volume" >&2; exit 1; }
         [[ " ${STUB_DOCKER_RM_FAIL:-} " == *" $3 "* ]] && { echo "Error response from daemon: remove $3: input/output error" >&2; exit 1; } ;;
-    inspect*) fail containers; echo "${STUB_DOCKER_CONTAINERS_JSON:-[]}" ;;
+    # STUB_DOCKER_CONTAINERS_GONE: containers removed since the list, which Docker answers "No such
+    # container" for, exit 1, or STUB_DOCKER_GONE_EXIT (it answers the rest). STUB_DOCKER_CONTAINERS_ERR: what
+    # it says besides, on stderr, as it is, exit 0.
+    inspect*) fail containers
+        [[ -z "${STUB_DOCKER_CONTAINERS_ERR:-}" ]] || printf '%s' "$STUB_DOCKER_CONTAINERS_ERR" >&2
+        if [[ $(grep -c '^image inspect' "$STUB_LOG") -ge 2 && -n "${STUB_DOCKER_CONTAINERS_JSON_LATE+set}" ]]; then
+            echo "${STUB_DOCKER_CONTAINERS_JSON_LATE}"
+        elif [[ $(grep -c '^inspect' "$STUB_LOG") -gt 1 && -n "${STUB_DOCKER_CONTAINERS_JSON_AFTER+set}" ]]; then
+            echo "${STUB_DOCKER_CONTAINERS_JSON_AFTER}"
+        else
+            echo "${STUB_DOCKER_CONTAINERS_JSON:-[]}"
+        fi
+        # (Only the first, unless STUB_DOCKER_CONTAINERS_GONE_EACH: removed since that list, a later one has none of them.)
+        [[ -z "${STUB_DOCKER_CONTAINERS_GONE:-}" || ( $(grep -c '^inspect' "$STUB_LOG") -gt 1 && -z "${STUB_DOCKER_CONTAINERS_GONE_EACH:-}" ) ]] \
+            || { printf "Error response from daemon: No such ${STUB_DOCKER_GONE_KIND:-container}: %s\n" ${STUB_DOCKER_CONTAINERS_GONE} >&2; exit "${STUB_DOCKER_GONE_EXIT:-1}"; } ;;
 esac
 exit 0
 """
@@ -182,12 +574,13 @@ class AgentClean(BoundedTestCase):
         # As root, the script finds its commands on AGENT_CLEAN_PATH (command_env): the stubs first, as on PATH.
         self.env = {"PATH": f"{stubs}:{os.environ['PATH']}", "AGENT_CLEAN_PATH": f"{stubs}:{os.environ['PATH']}",
                     "HOME": str(self.home), "USER": ME,
-                    "STUB_LOG": str(self.log), "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C",
+                    "STUB_LOG": str(self.log), "STUB_PYTHON": sys.executable, "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C",
                     **{name: "" for name in ROOT_SETTINGS}, "AGENT_CLEAN_DISKS": "",
                     # The run's lock in the test's tree, and a calm pressure file: no test waits on this box's memory.
                     "AGENT_CLEAN_LOCK": str(self.root / "run-lock" / "run.lock"),
                     "AGENT_CLEAN_STAGING": str(self.root / ".staging"),
-                    "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "pressure")}
+                    "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "pressure"),
+                    "AGENT_CLEAN_DOCKER_RECORD": str(self.root / "docker-images.json")}
         _ = (self.root / "pressure").write_text(CALM, encoding="utf-8")
         # CLI tests model the census unless they explicitly run the real scan in a private namespace.
         self.env["AGENT_CLEAN_PROC"] = str(self.fake_proc(4242, name="idle-proc", files=(self.root / "pressure",)))
@@ -2160,36 +2553,1385 @@ with mock.patch.dict(m, ROOT=True, READER=[*sys.orig_argv[:3], script, fd, block
 
     # --- docker --------------------------------------------------------------------------------
 
-    def images(self) -> dict[str, str]:
-        rows: list[tuple[str, str, list[str], list[str]]] = [
-            ("sha256:used", OLD, ["gcr.io/p/used:1"], ["gcr.io/p/used@sha256:1"]),
-            ("sha256:keep", OLD, ["gcr.io/p/x:keep", "gcr.io/p/x:1"], ["gcr.io/p/x@sha256:2"]),
-            ("sha256:young", NEW, ["gcr.io/p/young:1"], ["gcr.io/p/young@sha256:3"]),
-            ("sha256:old", OLD, ["gcr.io/p/old:1", "gcr.io/p/old:2", "local/old:1"], ["gcr.io/p/old@sha256:4"]),
-            # A local build: no registry host, or no digest from that repository. Nothing pulls it back.
-            ("sha256:built", OLD, ["r/built:1", "localhost/built:1"], []),
-            ("sha256:retagged", OLD, ["gcr.io/p/retagged:1"], ["gcr.io/p/other@sha256:5"]),
-            ("sha256:bare", OLD, [], [])]
-        images = [{"Id": i, "Created": c, "RepoTags": t, "RepoDigests": d} for i, c, t, d in rows]
-        return {"STUB_DOCKER_PSA": "c1", "STUB_DOCKER_CONTAINERS_JSON": json.dumps([{"Image": "sha256:used"}]),
-                "STUB_DOCKER_IMAGES": " ".join(row[0] for row in rows), "STUB_DOCKER_IMAGES_JSON": json.dumps(images)}
+    # The images of IMAGES: (id, first seen, RepoTags), each 1 GB. First seen: when the step's record
+    # (AGENT_CLEAN_DOCKER_RECORD) first saw the image with these references, in all and in each of its
+    # repositories; "" where it has not, so this run sees it first. The step's 7 days put OLDER and OLD
+    # past its cutoff, OLDER first, and NEW inside it. Docker's Created of each is that time too (NEW for
+    # ""): it orders only images first seen at once.
+    IMAGES: list[tuple[str, str, list[str]]] = [
+        # agentbox, a local build: its newest image stays whatever its age, and the older ones go.
+        ("sha256:agentbox-old", OLDER, ["agentbox:old"]),
+        ("sha256:agentbox-new", OLD, ["agentbox:new"]),
+        ("sha256:agentbox-pin", OLDER, ["agentbox:pin"]),
+        ("sha256:agentbox-keep", OLDER, ["agentbox:kept", "agentbox:keep"]),
+        # A stopped container (c2) uses the older worker image.
+        ("sha256:worker-stopped", OLDER, ["worker:1"]),
+        ("sha256:worker-new", OLD, ["worker:2"]),
+        # In two repositories, each with an image first seen there after it: superseded, but Docker refuses
+        # to remove it by its ID ("referenced in multiple repositories"), so the step does not ask: `records`.
+        ("sha256:two-superseded", OLDER, ["agentbox:two", "other:1"]),
+        ("sha256:other-new", OLD, ["other:2"]),
+        # In two repositories, the newest image of one of them: it stays.
+        ("sha256:two-one-newest", OLDER, ["agentbox:half", "solo:1"]),
+        # First seen with its tag lately (a pull moved the tag onto it): the newest of gcr.io/p/w.
+        ("sha256:pulled-again", NEW, ["gcr.io/p/w:1"]),
+        ("sha256:w-built-later", OLD, ["gcr.io/p/w:2"]),
+        # Not in the record: this run sees it first, so it is the newest of zero.
+        ("sha256:zero-new", "", ["zero:2"]),
+        ("sha256:zero-old", OLDER, ["zero:1"]),
+        # A digest reference, and a registry host with a port: both are of repository localhost:5000/x.
+        ("sha256:digest-old", OLDER, ["localhost:5000/x@sha256:" + "1" * 64]),
+        ("sha256:digest-new", OLD, ["localhost:5000/x:1"]),
+        # Superseded, but first seen with its tag lately: it waits on the record's age (`recent`).
+        ("sha256:young-old", NEW, ["young:1"]),
+        ("sha256:young-new", "", ["young:2"]),
+        # No reference at all: it goes on the record's age alone.
+        ("sha256:bare", OLD, [])]
+    SUPERSEDED = {sid(name) for name in ("sha256:agentbox-old", "sha256:w-built-later", "sha256:zero-old", "sha256:digest-old",
+                                         "sha256:bare")}
+    KEPT = "kept {'newest': 8, 'pinned': 2, 'recent': 1, 'records': 1, 'used': 1}"
 
-    def test_docker_removes_only_unused_old_unpinned_images_a_registry_can_give_back(self) -> None:
+    # The container c2, stopped, which uses the older worker image.
+    C2 = {"Id": cid("c2"), "Image": sid("sha256:worker-stopped"), "Mounts": [], "State": {"Status": "exited", "Running": False}}
+
+    @property
+    def record_path(self) -> Path:
+        return Path(self.env["AGENT_CLEAN_DOCKER_RECORD"])
+
+    def record(self, entries: dict[str, dict[str, object]]) -> None:
+        """The step's record of the images ENTRIES (record_entry) names, by ID."""
+        self.record_path.unlink(missing_ok=True)
+        _ = self.record_path.write_text(json.dumps({"version": 1, "engine": ENGINE, "images": entries}), encoding="utf-8")
+
+    def images(self, rows: list[tuple[str, str, list[str]]] | None = None) -> dict[str, str]:
+        """The docker stub's settings for ROWS (IMAGES), of which only a stopped container (C2) uses one,
+        and the step's record of them. Each row's id is a name: the image's ID is sid(name). Docker
+        built each image when the record first saw it (NEW where it has not)."""
+        rows = self.IMAGES if rows is None else rows
+
+        self.record({sid(name): record_entry(tags, seen) for name, seen, tags in rows if seen})
+        # Docker's Created of each: when the record first saw it, or NEW where it has not.
+        return self.stub([{"Id": sid(name), "RepoTags": tags, "Size": 10**9, "Created": seen or NEW} for name, seen, tags in rows])
+
+    def stub(self, images: Sequence[Mapping[str, object]]) -> dict[str, str]:
+        """The docker stub's settings for IMAGES, Docker's answer for each, and the container C2; the
+        record stays as it is."""
+        return {"STUB_DOCKER_PS": "", "STUB_DOCKER_PSA": cid("c2"), "STUB_DOCKER_CONTAINERS_JSON": json.dumps([self.C2]),
+                "STUB_DOCKER_IMAGES": " ".join(str(image["Id"]) for image in images),
+                "STUB_DOCKER_IMAGES_JSON": json.dumps(images)}
+
+    @staticmethod
+    def removals(said: str) -> list[str]:
+        """The image ID of each `would remove image` line SAID."""
+        prefix = "agent-clean: would remove image "
+        return [line.removeprefix(prefix).split()[0] for line in said.splitlines() if line.startswith(prefix)]
+
+    def removed_ids(self) -> list[str]:
+        """The arguments of each `docker image rm` the step ran, in order."""
+        return [ref for c in self.calls() if c.startswith("image rm") for ref in c.split()[2:]]
+
+    def would_remove(self, **extra: str) -> tuple[list[str], str]:
+        """A dry run of the docker step: the ID of each `would remove image` line, and its output."""
+        r = self.clean("docker", **{**self.images(), **extra})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return self.removals(r.stdout), r.stdout
+
+    def test_docker_would_remove_each_superseded_image_by_its_id(self) -> None:
+        ids, said = self.would_remove()
+        self.assertEqual(set(ids), self.SUPERSEDED, said)
+        self.assertIn(f"would remove image {sid('sha256:agentbox-old')} agentbox:old", said)
+        self.assertIn(f"would remove image {sid('sha256:bare')} (no reference)", said)
+        self.assertIn(f"docker: would remove 5 of 18 images, 5.0 GB by Docker's size of each (a layer they share "
+                      f"counts in each); {self.KEPT}", said)
+        # A dry run writes no record: the next run's first sightings are its own.
+        self.assertEqual(json.loads(self.record_path.read_text(encoding="utf-8"))["images"].keys(),
+                         {sid(name) for name, seen, _ in self.IMAGES if seen})
+
+    def test_docker_removes_by_full_id_without_force_and_runs_no_image_prune(self) -> None:
+        # Sol's review of 0b3e7ceb: a tag Docker reads as an image ID, an image prune that took a digest-only
+        # image, and a tag moved since the second read all went through `docker image rm` of a reference or
+        # `docker image prune`. The step now removes only by full image ID, and never prunes images.
         r = self.clean("--apply", "docker", **self.images())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        removed = [c for c in self.calls() if c.startswith("image rm")]
-        self.assertEqual(removed, ["image rm gcr.io/p/old:1 gcr.io/p/old:2 sha256:bare"])
-        self.assertIn("builder prune --force --filter until=168h", self.calls())
+        calls = self.calls()
+        removals = [c for c in calls if c.startswith("image rm")]
+        # --no-prune: no untagged parent goes with an image; --: nothing reads as an option.
+        self.assertEqual([c for c in removals if not c.startswith("image rm --no-prune -- ")], [], removals)
+        args = [a for c in removals for a in c.removeprefix("image rm --no-prune -- ").split()]
+        self.assertEqual([a for a in args if not re.fullmatch(r"sha256:[0-9a-f]{64}", a)], [], removals)
+        self.assertEqual(set(args), self.SUPERSEDED, r.stdout)
+        self.assertEqual([c for c in calls if c.startswith("image prune")], [], calls)
+        self.assertIn("builder prune --force --filter until=168h", calls)
+        self.assertNotIn("Docker refused", r.stdout)
+        self.assertIn("docker: removed 5 of 18 images, 5.0 GB by Docker's size of each (a layer they share counts in "
+                      "each); kept {'newest': 8, 'pinned': 2, 'recent': 1, 'records': 1, 'used': 1}", r.stdout)
+
+    def test_docker_records_when_it_first_saw_each_image_with_its_references(self) -> None:
+        r = self.clean("--apply", "docker", **self.images())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(stat.S_IMODE(self.record_path.stat().st_mode), 0o644)
+        record = json.loads(self.record_path.read_text(encoding="utf-8"))
+        self.assertEqual(record["version"], 1)
+        # Each image Docker has, but those it deleted in this run.
+        self.assertEqual(record["images"].keys(), {sid(name) for name, _, _ in self.IMAGES} - (self.SUPERSEDED - {
+            sid("sha256:two-superseded")}))
+        self.assertEqual(record["images"][sid("sha256:agentbox-new")], record_entry(["agentbox:new"], OLD))
+        first = record["images"][sid("sha256:zero-new")]
+        self.assertEqual((first["refs"], list(first["repos"])), (["zero:2"], ["zero"]))
+        self.assertGreater(first["since"], record_time(NEW))
+        self.assertEqual(first["repos"]["zero"]["since"], first["since"])
+
+    def test_docker_orders_the_images_of_its_first_sighting_by_when_docker_built_them(self) -> None:
+        # The first runs once it is installed: no record yet, so every image is first seen at once. Of
+        # those, an image built later (Docker's Created) supersedes one built before it, and none is old
+        # enough to go: the last line says how many wait on the record's age, and their size.
+        settings = self.images()
+        self.record_path.unlink()
+        r = self.clean("docker", **settings)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.removals(r.stdout), [], r.stdout)
+        self.assertIn("docker: would remove 0 of 18 images, 0.0 GB by Docker's size of each (a layer they share counts "
+                      "in each); kept {'newest': 9, 'pinned': 2, 'recent': 5, 'records': 1, 'used': 1}; 5 images, 5.0 GB, "
+                      "wait on the record's age", r.stdout)
+        # Seven days on, the record has seen them since: the same images go.
+        self.record({sid(name): record_entry(tags, OLD) for name, _, tags in self.IMAGES})
+        r = self.clean("docker", **settings)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(set(self.removals(r.stdout)), self.SUPERSEDED, r.stdout)
+        self.assertNotIn("wait on the record's age", r.stdout)
+
+    def test_docker_takes_an_image_first_seen_later_for_newer_whenever_docker_built_it(self) -> None:
+        # Images first seen together are ordered by Created; one first seen after them is newer than each,
+        # whatever its Created says.
+        self.record({sid("sha256:r-1"): record_entry(["r:1"], OLDER), sid("sha256:r-2"): record_entry(["r:2"], OLDER),
+                     sid("sha256:r-3"): record_entry(["r:3"], OLD)})
+        images = [{"Id": sid("sha256:r-1"), "RepoTags": ["r:1"], "Size": 1, "Created": OLDER},
+                  {"Id": sid("sha256:r-2"), "RepoTags": ["r:2"], "Size": 1, "Created": OLD},
+                  {"Id": sid("sha256:r-3"), "RepoTags": ["r:3"], "Size": 1, "Created": "2001-01-01T00:00:00Z"}]
+        r = self.clean("--apply", "docker", **self.stub(images))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(self.removed_ids()), sorted(["--no-prune", "--", sid("sha256:r-1"), sid("sha256:r-2")]), r.stdout)
+        self.assertIn("kept {'newest': 1}", r.stdout)
+
+    def test_docker_keeps_an_image_whose_created_cannot_order_it_among_those_first_seen_with_it(self) -> None:
+        # Sol's review of 0b3e7ceb: a zero or future time made an image a successor. Of images first seen
+        # together, one whose Created is missing, empty, Go's zero time, of 1970-01-01 (a reproducible
+        # build's) or more than 60 s after the read can neither supersede another nor be superseded by
+        # one: it stays (`no-created`), and the last line says how many and their size. Alone in its
+        # repository it is the newest.
+        for case, created in (("zero", "0001-01-01T00:00:00Z"), ("1970", "1970-01-01T00:00:00Z"),
+                              ("after now", "2035-01-01T00:00:00Z"), ("missing", None), ("empty", "")):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                self.record({sid("sha256:r-dated"): record_entry(["r:dated"], OLDER),
+                             sid("sha256:r-odd"): record_entry(["r:odd"], OLDER),
+                             sid("sha256:s-odd"): record_entry(["s:odd"], OLDER)})
+                odd = {} if created is None else {"Created": created}
+                images = [{"Id": sid("sha256:r-dated"), "RepoTags": ["r:dated"], "Size": 10**9, "Created": OLDER},
+                          {"Id": sid("sha256:r-odd"), "RepoTags": ["r:odd"], "Size": 10**9, **odd},
+                          {"Id": sid("sha256:s-odd"), "RepoTags": ["s:odd"], "Size": 10**9, **odd}]
+                r = self.clean("--apply", "docker", **self.stub(images))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.removed_ids(), [], r.stdout)
+                self.assertIn("docker: removed 0 of 3 images, 0.0 GB by Docker's size of each (a layer they share counts in "
+                              "each); kept {'newest': 2, 'no-created': 1}; 1 images, 1.0 GB, kept as their Created cannot "
+                              "order them", r.stdout)
+
+    def test_docker_judges_an_image_against_the_others_whose_created_orders_them(self) -> None:
+        # ubuntu:26.04, a reproducible build (Created 1970-01-01), and ubuntu:24.04, built before 25.10,
+        # all first seen together long ago: neither 26.04 nor 24.04 goes because of the other, and 24.04
+        # still goes because of 25.10.
+        rows = {"24.04": OLDER, "25.10": OLD, "26.04": "1970-01-01T00:00:00Z"}
+        for case, tags in (("alone with 24.04", ["24.04", "26.04"]), ("with 25.10 too", ["24.04", "25.10", "26.04"])):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                self.record({sid(f"sha256:ubuntu-{tag}"): record_entry([f"ubuntu:{tag}"], OLDER) for tag in tags})
+                images = [{"Id": sid(f"sha256:ubuntu-{tag}"), "RepoTags": [f"ubuntu:{tag}"], "Size": 1,
+                           "Created": rows[tag]} for tag in tags]
+                r = self.clean("--apply", "docker", **self.stub(images))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                gone = [sid("sha256:ubuntu-24.04")] if "25.10" in tags else []
+                self.assertEqual(self.removed_ids(), ["--no-prune", "--", *gone] if gone else [], r.stdout)
+                self.assertIn("kept {'newest': 1, 'no-created': 1}", r.stdout)
+
+    def test_docker_takes_an_image_first_seen_later_for_newer_than_one_whose_created_cannot_order_it(self) -> None:
+        # The record orders what it saw arrive: a reproducible build pulled after another goes ahead of it
+        # (both Created 1970-01-01), so the older one goes once its own references are old enough.
+        self.record({sid("sha256:session-1"): record_entry(["session:1"], OLDER),
+                     sid("sha256:session-2"): record_entry(["session:2"], OLD)})
+        images = [{"Id": sid(f"sha256:session-{n}"), "RepoTags": [f"session:{n}"], "Size": 1,
+                   "Created": "1970-01-01T00:00:00Z"} for n in (1, 2)]
+        r = self.clean("--apply", "docker", **self.stub(images))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), ["--no-prune", "--", sid("sha256:session-1")], r.stdout)
+        self.assertIn("kept {'newest': 1}", r.stdout)
+
+    def test_docker_takes_an_image_seen_with_a_moved_tag_for_new(self) -> None:
+        # Sol's review of 0b3e7ceb: a `docker pull` that moves a tag back onto an older image (a rollback)
+        # left that image its old time in Docker's classic store, and it went. Its references changed, so
+        # the record sees it first now: the newest of its repository, and too recent to go. The image the
+        # tag left changed too.
+        self.record({sid("sha256:r-rolled-back"): record_entry(["r:old"], OLDER),
+                     sid("sha256:r-left"): record_entry(["r:main"], OLD)})
+        images = [{"Id": sid("sha256:r-rolled-back"), "RepoTags": ["r:old", "r:main"], "Size": 1},
+                  {"Id": sid("sha256:r-left"), "RepoTags": [], "Size": 1}]
+        r = self.clean("--apply", "docker", **self.stub(images))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), [], r.stdout)
+        self.assertIn("docker: removed 0 of 2 images, 0.0 GB", r.stdout)
+        self.assertIn("kept {'newest': 1, 'recent': 1}", r.stdout)
+
+    def test_docker_takes_an_image_tagged_again_in_its_repository_for_its_newest(self) -> None:
+        # A tag added to an older image (`docker tag r-old r:3`, a rollback by tag) changes its references in
+        # r: the record sees it there first now, after r:2's image, which it supersedes then. Its own
+        # references changed too, so it waits on the record's age.
+        self.record({sid("sha256:r-old"): record_entry(["r:1"], OLDER), sid("sha256:r-current"): record_entry(["r:2"], OLD)})
+        images = [{"Id": sid("sha256:r-old"), "RepoTags": ["r:1", "r:3"], "Size": 1},
+                  {"Id": sid("sha256:r-current"), "RepoTags": ["r:2"], "Size": 1}]
+        r = self.clean("--apply", "docker", **self.stub(images))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), ["--no-prune", "--", sid("sha256:r-current")], r.stdout)
+        self.assertIn("docker: removed 1 of 2 images, 0.0 GB", r.stdout)
+        self.assertIn("kept {'newest': 1}", r.stdout)
+
+    def test_docker_orders_images_by_its_record_before_any_time_docker_gives(self) -> None:
+        # Sol's review of 0b3e7ceb: an image whose Created (or LastTagTime) Docker gives a year ahead came
+        # after the others of its repository, and made r:old go. The step orders images by its own record
+        # first, and reads no LastTagTime.
+        later = {"Created": "2035-01-01T00:00:00Z", "Metadata": {"LastTagTime": "2035-01-01T00:00:00Z"}}
+        self.record({sid("sha256:r-old"): record_entry(["r:old"], OLDER), sid("sha256:r-new"): record_entry(["r:new"], OLD)})
+        images = [{"Id": sid("sha256:r-old"), "RepoTags": ["r:old"], "Size": 1, **later},
+                  {"Id": sid("sha256:r-new"), "RepoTags": ["r:new"], "Size": 1,
+                   "Created": "2001-01-01T00:00:00Z", "Metadata": {"LastTagTime": "0001-01-01T00:00:00Z"}}]
+        r = self.clean("--apply", "docker", **self.stub(images))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), ["--no-prune", "--", sid("sha256:r-old")], r.stdout)
+
+    def test_docker_removes_an_image_by_its_id_whatever_its_references_read_as(self) -> None:
+        # Sol's review of 0b3e7ceb: an image tagged docker.io/library/sha256:<another image's ID>, which Docker
+        # gives as sha256:<that ID>, went by that name, which `docker image rm` reads as the other image's ID:
+        # it removed that image, a pinned one. The step names no reference to Docker: of repository sha256 it
+        # removes an image by its ID. (A tag of it that names an image ID removes no image at all, as
+        # Docker's removal of that ID would take the image with the tag: test_docker_removes_no_image_while_a_reference_names_an_image_id.)
+        rows = [("sha256:pinned", OLDER, ["keep:keep"]),
+                ("sha256:shaped-old", OLDER, ["sha256:" + "1" * 40]),
+                ("sha256:shaped-new", OLD, ["sha256:latest"])]
+        r = self.clean("--apply", "docker", **self.images(rows))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), ["--no-prune", "--", sid("sha256:shaped-old")], r.stdout)
+        self.assertIn("kept {'newest': 1, 'pinned': 1}", r.stdout)
+
+    def test_docker_keeps_the_newest_image_of_a_repository_it_knows_by_digest_alone(self) -> None:
+        # Sol's review of 0b3e7ceb: `docker image prune` removed an image with digest references and no tag,
+        # the newest of its repository. The step runs no image prune; such an image is of its repository.
+        # Docker's containerd store holds an image pulled by digest by that record, which RepoTags gives.
+        self.record({sid("sha256:x-old"): record_entry(["x:1"], OLDER),
+                     sid("sha256:x-digest"): record_entry(["x@sha256:" + "d" * 64], OLD)})
+        images = [{"Id": sid("sha256:x-old"), "RepoTags": ["x:1"], "Size": 1},
+                  {"Id": sid("sha256:x-digest"), "RepoTags": ["x@sha256:" + "d" * 64], "Size": 1}]
+        r = self.clean("--apply", "docker", **self.stub(images))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), ["--no-prune", "--", sid("sha256:x-old")], r.stdout)
+        self.assertEqual([c for c in self.calls() if c.startswith("image prune")], [])
+
+    def test_docker_removes_an_image_by_its_id_only_where_docker_takes_its_records_as_one(self) -> None:
+        # Sol's review of 0b3e7ceb: an image with a tag and a digest reference of another repository went by
+        # its tag alone, and stayed. By its ID Docker 29.9.3 takes an image whose records are one group (of
+        # one repository, one tag at most besides its digest records there: getSameReferences), and refuses
+        # any other before any untag ("image is referenced in multiple repositories"). The step asks for
+        # no removal Docker refuses: such an image stays as `records`.
+        for case, tags, goes in (("a digest record of its repository", ["r:old", "r@sha256:" + "e" * 64], True),
+                                 ("a digest record of another repository", ["r:old", "other@sha256:" + "e" * 64], False),
+                                 ("a tag of another repository", ["r:old", "other:1"], False),
+                                 ("two tags of its repository", ["r:old", "r:older"], False)):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                self.record({sid("sha256:mixed"): record_entry(tags, OLDER), sid("sha256:r-new"): record_entry(["r:new"], OLD),
+                             sid("sha256:other-new"): record_entry(["other:new"], OLD)})
+                images = [{"Id": sid("sha256:mixed"), "RepoTags": tags, "Size": 10**9},
+                          {"Id": sid("sha256:r-new"), "RepoTags": ["r:new"], "Size": 10**9},
+                          {"Id": sid("sha256:other-new"), "RepoTags": ["other:new"], "Size": 10**9}]
+                r = self.clean("--apply", "docker", **self.stub(images))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.removed_ids(), ["--no-prune", "--", sid("sha256:mixed")] if goes else [], r.stdout)
+                self.assertIn(f"docker: removed {int(goes)} of 3 images, {float(goes)} GB", r.stdout)
+                self.assertIn("kept {'newest': 2}" if goes else "kept {'newest': 2, 'records': 1}", r.stdout)
+                self.assertNotIn("Docker refused", r.stdout)
+
+    def test_docker_counts_only_what_docker_says_it_deleted(self) -> None:
+        # Sol's review of 0b3e7ceb: removals were counted by the step's intent. Docker said nothing of
+        # agentbox:old's image: an answer the step cannot take whole, so what Docker did to any image of
+        # the batch is not known: none counts as removed, each as `failed`, and the step fails.
+        r = self.clean("--apply", "docker", **self.images(), STUB_DOCKER_RM_SILENT=sid("sha256:agentbox-old"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("docker: removed 0 of 18 images, 0.0 GB", r.stdout)
+        self.assertIn("'failed': 5", r.stdout)
+
+    def test_docker_keeps_what_docker_refuses_or_no_longer_has_without_failing(self) -> None:
+        # A container made since the second read uses zero:1's image; another run removed agentbox:old's.
+        # A running container's, which Docker says "cannot be forced", uses w:2's image.
+        r = self.clean("--apply", "docker", **self.images(), STUB_DOCKER_RM_CONFLICT=sid("sha256:zero-old"),
+                       STUB_DOCKER_RM_RUNNING=sid("sha256:w-built-later"), STUB_DOCKER_RM_GONE=sid("sha256:agentbox-old"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"docker: kept {sid('sha256:zero-old')} (zero:1): Docker refused: image is being used by stopped "
+                      "container c3c3c3c3c3c3", r.stdout)
+        self.assertIn(f"docker: kept {sid('sha256:w-built-later')} (gcr.io/p/w:2): Docker refused: image is being used by "
+                      "running container c4c4c4c4c4c4", r.stdout)
+        self.assertIn("docker: removed 2 of 18 images, 2.0 GB", r.stdout)
+        self.assertIn("'gone': 1", r.stdout)
+        self.assertIn("'refused': 2", r.stdout)
+
+    def test_docker_does_not_reorder_a_repository_for_a_pin_or_a_tag_elsewhere(self) -> None:
+        # Sol's review of 7601ff3b: `docker tag a:old b:x`, or `docker tag a:old a:keep`, gave a:old's image
+        # a new time in repository a too, and made a:main go. The record orders a repository's images by
+        # their references there, pins left out: neither changes them.
+        # A pin alone, its other tag gone since, is not of the repository either.
+        for case, tags in (("pinned", ["a:old", "a:keep"]), ("tagged in another repository", ["a:old", "b:x"]),
+                           ("pinned, its tag gone", ["a:keep"])):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                self.record({sid("sha256:a-old"): record_entry(["a:old"], OLDER),
+                             sid("sha256:a-main"): record_entry(["a:main"], OLD)})
+                images = [{"Id": sid("sha256:a-old"), "RepoTags": tags, "Size": 1},
+                          {"Id": sid("sha256:a-main"), "RepoTags": ["a:main"], "Size": 1}]
+                r = self.clean("--apply", "docker", **self.stub(images))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn(sid("sha256:a-main"), self.removed_ids(), r.stdout)
+                record = json.loads(self.record_path.read_text(encoding="utf-8"))["images"]
+                self.assertEqual(record[sid("sha256:a-old")]["repos"].get("a", {"since": record_time(OLDER)})["since"],
+                                 record_time(OLDER))
 
     def test_docker_removes_no_image_when_a_query_fails(self) -> None:
-        # Sol's review of d2443b21: a failed used-image query still reached `image rm`.
-        for failing in ("ps-a", "containers", "image-ls", "image-inspect"):
+        # Sol's review of d2443b21: a failed used-image query still reached `image rm`. Sol's review of
+        # 7ac97975: a build-cache prune that failed (its 10 minutes, say) still did.
+        for failing in ("ps-a", "containers", "image-ls", "image-inspect", "info", "builder-prune"):
             with self.subTest(failing=failing):
                 self.log.unlink(missing_ok=True)
                 r = self.clean("--apply", "docker", STUB_DOCKER_FAIL=failing, **self.images())
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertIn("docker: remove no image", r.stdout)
-                self.assertEqual([c for c in self.calls() if c.startswith("image rm")], [])
+                self.assertEqual(self.removed_ids(), [])
+        # Sol's review of 93bd9aa9: `docker info` or the build-cache prune with an error said beside, exit 0.
+        # Of f0b6d872: a line of only whitespace beside, which the step stripped away.
+        for said, line in (("STUB_DOCKER_INFO_ERR", "Fatal: response incomplete"), ("STUB_DOCKER_PRUNE_ERR", "Fatal: response incomplete"),
+                           ("STUB_DOCKER_PRUNE_ERR", " "), ("STUB_DOCKER_INFO_ERR", " ")):
+            with self.subTest(said=said, line=line):
+                self.log.unlink(missing_ok=True)
+                r = self.clean("--apply", "docker", **self.images(), **{said: line})
+                if line == " ":
+                    # Sol's review of 649bf161: the failure said "failed: exit 0", as if Docker had said nothing.
+                    self.assertIn("answered, exit 0, ' \\n' on stderr", r.stdout)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("docker: remove no image", r.stdout)
+                self.assertEqual(self.removed_ids(), [])
+
+    def test_docker_removes_no_image_in_dockers_classic_image_store(self) -> None:
+        # Sol's review of 0b3e7ceb: how `docker image rm` of an ID treats an image's records was read and
+        # probed in Docker's containerd image store only. Build records still go.
+        classic = json.dumps([["Backing Filesystem", "extfs"], ["Supports d_type", "true"]])
+        for apply in ((), ("--apply",)):
+            with self.subTest(apply=bool(apply)):
+                self.log.unlink(missing_ok=True)
+                r = self.clean(*apply, "docker", **self.images(), STUB_DOCKER_DRIVER_STATUS=classic)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.removed_ids(), [], r.stdout)
+                self.assertNotIn("would remove image", r.stdout)
+                self.assertIn("docker: no image goes: Docker keeps its images in its classic store", r.stdout)
+                if apply:
+                    self.assertIn("builder prune --force --filter until=168h", self.calls(), r.stdout)
+                else:
+                    self.assertIn("would run docker builder prune --force --filter until=168h", r.stdout)
+
+    def test_docker_removes_no_image_when_an_answer_cannot_be_read(self) -> None:
+        image: dict[str, Any] = {"Id": sid("sha256:agentbox-old"), "RepoTags": ["agentbox:old"], "Size": 1}
+        # Each image case asks for that one image, so the answer accounts for what was asked and the
+        # field itself is what cannot be read; the control shows the same image read whole passes.
+        one = {"STUB_DOCKER_IMAGES": str(image["Id"])}
+        c2 = self.C2
+        entry = record_entry(["agentbox:old"], OLDER)
+        r = self.clean("docker", **{**self.images(), **one, "STUB_DOCKER_IMAGES_JSON": json.dumps([image])})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for case, extra, record in (
+                ("images not JSON", {**one, "STUB_DOCKER_IMAGES_JSON": "not json"}, None),
+                ("images not a list", {**one, "STUB_DOCKER_IMAGES_JSON": json.dumps(image)}, None),
+                ("an image not an object", {**one, "STUB_DOCKER_IMAGES_JSON": json.dumps([image, "sha256:x"])}, None),
+                ("an image with no id", {**one, "STUB_DOCKER_IMAGES_JSON": json.dumps([image, {"RepoTags": ["agentbox:x"]}])}, None),
+                ("tags not a list", {**one, "STUB_DOCKER_IMAGES_JSON": json.dumps([{**image, "RepoTags": "agentbox:old"}])}, None),
+                ("a tag not a string", {**one, "STUB_DOCKER_IMAGES_JSON": json.dumps([{**image, "RepoTags": [1]}])}, None),
+                ("an image with no tags field", {**one, "STUB_DOCKER_IMAGES_JSON": json.dumps(
+                    [{k: v for k, v in image.items() if k != "RepoTags"}])}, None),
+                ("digests not a list", {**one, "STUB_DOCKER_IMAGES_JSON": json.dumps([{**image, "RepoDigests": "x@sha256:1"}])}, None),
+                # Sol's review of 67750711: a digest of another kind than a string raised TypeError through the step,
+                # not this read's failure.
+                ("a digest that is an object", {**one, "STUB_DOCKER_IMAGES_JSON": json.dumps([{**image, "RepoDigests": [{}]}])}, None),
+                ("a Created not a time", {**one, "STUB_DOCKER_IMAGES_JSON": json.dumps([{**image, "Created": "yesterday"}])}, None),
+                ("a Created not a string", {**one, "STUB_DOCKER_IMAGES_JSON": json.dumps([{**image, "Created": 5}])}, None),
+                ("the image store not JSON", {"STUB_DOCKER_DRIVER_STATUS": "overlay2"}, None),
+                ("the image store not a list", {"STUB_DOCKER_DRIVER_STATUS": json.dumps({"driver-type": "x"})}, None),
+                # Sol's review of 7601ff3b: an answer that leaves out what was asked for, or names as
+                # gone what was not, read as complete.
+                ("an image left out of the answer", {"STUB_DOCKER_IMAGES": f"{image['Id']} {sid('x')}",
+                                                     "STUB_DOCKER_IMAGES_JSON": json.dumps([image])}, None),
+                ("an image answered twice", {**one, "STUB_DOCKER_IMAGES_JSON": json.dumps([image, image])}, None),
+                ("a container with no image", {"STUB_DOCKER_CONTAINERS_JSON": json.dumps(
+                    [{k: v for k, v in c2.items() if k != "Image"}])}, None),
+                # Sol's review of 15acf081: a container's image given as a name read as its ID.
+                ("a container image that is not an id", {"STUB_DOCKER_CONTAINERS_JSON": json.dumps([{**c2, "Image": "worker:1"}])}, None),
+                ("a container with no mounts field", {"STUB_DOCKER_CONTAINERS_JSON": json.dumps(
+                    [{k: v for k, v in c2.items() if k != "Mounts"}])}, None),
+                ("a container left out of the answer", {"STUB_DOCKER_CONTAINERS_JSON": "[]"}, None),
+                ("no answer for the containers", {"STUB_DOCKER_CONTAINERS_JSON": " "}, None),
+                ("a container answered that was not asked for",
+                 {"STUB_DOCKER_CONTAINERS_JSON": json.dumps([c2, {**c2, "Id": cid("c5")}])}, None),
+                ("gone said of a container not asked for", {"STUB_DOCKER_CONTAINERS_GONE": cid("c7")}, None),
+                ("gone said with exit 2", {"STUB_DOCKER_PSA": f"{cid('c2')} {cid('c9')}", "STUB_DOCKER_CONTAINERS_GONE": cid("c9"),
+                                           "STUB_DOCKER_GONE_EXIT": "2"}, None),
+                ("gone said of a container in an image's words", {"STUB_DOCKER_PSA": f"{cid('c2')} {cid('c9')}", "STUB_DOCKER_CONTAINERS_GONE": cid("c9"),
+                                                                  "STUB_DOCKER_GONE_KIND": "image"}, None),
+                # A mutation of da091d2c no case killed (M145): Docker says twice that a container it was asked
+                # for once is gone, which is not an answer it gives (one line for each name asked).
+                ("gone said twice of one container", {"STUB_DOCKER_PSA": f"{cid('c2')} {cid('c9')}",
+                                                      "STUB_DOCKER_CONTAINERS_GONE": f"{cid('c9')} {cid('c9')}"}, None),
+                ("mounts not a list", {"STUB_DOCKER_CONTAINERS_JSON": json.dumps([{**c2, "Mounts": {}}])}, None),
+                # Sol's review of 8c06d6a6: a mount with no type was taken for one of no image.
+                ("a mount with no type", {"STUB_DOCKER_CONTAINERS_JSON": json.dumps(
+                    [{**c2, "Mounts": [{"Name": "zero:1", "Destination": "/m"}]}])}, None),
+                ("an image mount with no name", {"STUB_DOCKER_CONTAINERS_JSON": json.dumps(
+                    [{**c2, "Mounts": [{"Type": "image", "Destination": "/m"}]}])}, None),
+                # Sol's review of f1539c0c: a word of the containers' list that is no container's full ID,
+                # which Docker then says it has no container of, and a list Docker says an error beside
+                # (exit 0), read as the whole list, so a mount went unseen. And the images' list too.
+                ("a container list word that is no full ID", {"STUB_DOCKER_PSA": f"{cid('c2')} truncated-id-output",
+                                                              "STUB_DOCKER_CONTAINERS_GONE": "truncated-id-output"}, None),
+                ("a container list with an error beside it", {"STUB_DOCKER_PSA": "",
+                                                              "STUB_DOCKER_PSA_ERR": "Error response from daemon: container list unavailable"}, None),
+                ("an image list with an error beside it", {"STUB_DOCKER_IMAGES_LS_ERR": "Error response from daemon: image list unavailable"}, None),
+                # Sol's review of 93bd9aa9: a mount of a type Docker does not give read as no image's, a
+                # DriverStatus row that is no name and value beside the containerd one, and an engine
+                # answer Docker said an error beside (exit 0), read as answers.
+                ("a mount of a type Docker does not give", {"STUB_DOCKER_CONTAINERS_JSON": json.dumps(
+                    [{**c2, "Mounts": [{"Type": "imag", "Name": "zero:1", "Destination": "/m"}]}])}, None),
+                ("the image store with a row that is no name and value", {"STUB_DOCKER_DRIVER_STATUS": json.dumps(
+                    [["driver-type", "io.containerd.snapshotter.v1"], None])}, None),
+                ("the engine with an error beside it", {"STUB_DOCKER_INFO_ERR": "Error response from daemon: response incomplete"}, None),
+                ("the engine with no ID", {"STUB_DOCKER_ENGINE": ""}, None),
+                # The step's own record, which orders the images and dates their references.
+                ("the record not JSON", {**one}, "not json"),
+                ("a record of another version", {**one}, json.dumps({"version": 2, "images": {}})),
+                ("a record entry not an object", {**one}, json.dumps({"version": 1, "engine": ENGINE, "images": {image["Id"]: []}})),
+                ("a record entry under a name not an image id", {**one}, json.dumps({"version": 1, "engine": ENGINE, "images": {"agentbox:old": entry}})),
+                ("a record time not one", {**one}, json.dumps({"version": 1, "engine": ENGINE, "images": {image["Id"]: {**entry, "since": "yesterday"}}})),
+                ("record references not a list", {**one}, json.dumps({"version": 1, "engine": ENGINE, "images": {image["Id"]: {**entry, "refs": "agentbox:old"}}})),
+                ("a record time not in UTC", {**one}, json.dumps({"version": 1, "engine": ENGINE, "images": {
+                    image["Id"]: {**entry, "since": "2026-01-01T00:00:00.000000+05:00"}}})),
+                # A record time after now: the clock was set back, and which image was seen first cannot be told.
+                ("a record time after now", {**one}, json.dumps({"version": 1, "engine": ENGINE, "images": {
+                    image["Id"]: {**entry, "since": "2035-01-01T00:00:00.000000+00:00"}}})),
+                ("a record repository time after now", {**one}, json.dumps({"version": 1, "engine": ENGINE, "images": {image["Id"]: {
+                    **entry, "repos": {"agentbox": {"refs": ["agentbox:old"], "since": "2035-01-01T00:00:00.000000+00:00"}}}}})),
+                # The step removes by ID: a listed ID that is not a full one Docker could read as a reference.
+                ("an image ID that is not a full one", {"STUB_DOCKER_IMAGES": "sha256:abc",
+                                                        "STUB_DOCKER_IMAGES_JSON": json.dumps([{**image, "Id": "sha256:abc"}])}, None),
+                # Round 15's strict readers: each field of the form Docker 29.9.3 gives, and the record exactly
+                # as the step writes it.
+                ("a Size not a count of bytes", {**one, "STUB_DOCKER_IMAGES_JSON": json.dumps([{**image, "Size": "1"}])}, None),
+                ("a Size below zero", {**one, "STUB_DOCKER_IMAGES_JSON": json.dumps([{**image, "Size": -1}])}, None),
+                ("the engine with a field besides", {"STUB_DOCKER_DRIVER_STATUS": '[["driver-type", "io.containerd.snapshotter.v1"]], "x": 1'}, None),
+                ("a record with a field it does not write", {**one}, json.dumps({"version": 1, "engine": ENGINE, "images": {}, "at": "x"})),
+                ("a record entry with a field it does not write", {**one}, json.dumps({"version": 1, "engine": ENGINE, "images": {
+                    image["Id"]: {**entry, "seen": 1}}})),
+                ("record references not sorted", {**one}, json.dumps({"version": 1, "engine": ENGINE, "images": {
+                    image["Id"]: record_entry(["agentbox:old", "agentbox:a"], OLDER) | {"refs": ["agentbox:old", "agentbox:a"]}}})),
+                ("record references not ones Docker's grammar parses", {**one}, json.dumps({"version": 1, "engine": ENGINE, "images": {
+                    image["Id"]: {**entry, "refs": ["agentbox:"]}}})),
+                ("record repositories not those of its references", {**one}, json.dumps({"version": 1, "engine": ENGINE, "images": {
+                    image["Id"]: {**entry, "repos": {}}}})),
+                ("record references in a repository not the image's", {**one}, json.dumps({"version": 1, "engine": ENGINE, "images": {
+                    image["Id"]: {**entry, "repos": {"agentbox": {"refs": ["agentbox:new"], "since": record_time(OLDER)}}}}})),
+                ("a record repository first seen after the image", {**one}, json.dumps({"version": 1, "engine": ENGINE, "images": {
+                    image["Id"]: {**entry, "repos": {"agentbox": {"refs": ["agentbox:old"], "since": record_time(OLD)}}}}})),
+                # Sol's review of 3f309419: a version the step never writes, and a key said twice, which
+                # json.loads takes the last of.
+                ("a record of version true", {**one}, json.dumps({"version": True, "engine": ENGINE, "images": {image["Id"]: entry}})),
+                ("a record of version 1.0", {**one}, json.dumps({"version": 1.0, "engine": ENGINE, "images": {image["Id"]: entry}})),
+                ("a record with a key twice", {**one}, '{"version": 1, "engine": "%s", "images": {}, "images": %s}' % (
+                    ENGINE, json.dumps({image["Id"]: entry}))),
+                ("the engine with a key twice", {"STUB_DOCKER_DRIVER_STATUS": '[["driver-type", "io.containerd.snapshotter.v1"]], "id": "x"'},
+                 None),
+                # Mutations of round 15's readers that no case killed: an exit other than 0 with nothing said,
+                # a "No such" of another kind than was asked for, and RepoTags null, which Docker never gives.
+                ("a list that exits 1 saying nothing", {"STUB_DOCKER_QUIET_FAIL": "image-ls"}, None),
+                ("a container Docker says it has no image of", {"STUB_DOCKER_PSA": f"{cid('c2')} {cid('c9')}",
+                                                                "STUB_DOCKER_PSA_AFTER": cid("c2"),
+                                                                "STUB_DOCKER_CONTAINERS_GONE": cid("c9"), "STUB_DOCKER_GONE_KIND": "image"},
+                 None),
+                ("RepoTags null", {**one, "STUB_DOCKER_IMAGES_JSON": json.dumps([{**image, "RepoTags": None, "RepoDigests": []}])},
+                 None),
+                # Sol's review of f0b6d872: a listing row with no name; two records Docker gives one name (a
+                # record of the name as Docker writes it, and one of the same name in another form, made with
+                # `ctr images tag`, probed: the list says the row twice, and `docker image inspect` gives the
+                # name once); and a line of only whitespace on stderr, which each reader stripped away.
+                ("a listing row with no name", {"STUB_DOCKER_IMAGES_LS_EXTRA": f"{sid('sha256:agentbox-old')}\t\t"}, None),
+                ("a listing row with no tag", {"STUB_DOCKER_IMAGES_LS_EXTRA": f"{sid('sha256:agentbox-old')}\tagentbox\t"}, None),
+                ("the list of containers with a blank line on stderr", {"STUB_DOCKER_PSA_ERR": " "}, None),
+                ("the engine with a blank line on stderr", {"STUB_DOCKER_INFO_ERR": " "}, None),
+                ("the listing with a blank line on stderr", {"STUB_DOCKER_IMAGES_LS_ERR": " "}, None),
+                ("the containers' objects with an empty line on stderr", {"STUB_DOCKER_CONTAINERS_ERR": "\n"}, None),
+                # Mutations of round 17's readers that no case killed: a list of containers that exits 1 saying
+                # nothing (read as no container), and an absence said beside another error (read as a race).
+                ("a list of containers that exits 1 saying nothing", {"STUB_DOCKER_QUIET_FAIL": "ps-a"}, None),
+                ("an absence beside another error", {"STUB_DOCKER_IMAGES_GONE": sid("sha256:agentbox-old"),
+                                                     "STUB_DOCKER_INSPECT_SAY_FIRST": "Error response from daemon: unable to read the config of x"},
+                 None)):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                settings = {**self.images(), **extra}
+                if record is not None:
+                    _ = self.record_path.write_text(record, encoding="utf-8")
+                    settings["STUB_DOCKER_IMAGES_JSON"] = json.dumps([image])
+                r = self.clean("docker", **settings)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("docker: remove no image", r.stdout)
+                self.assertNotIn("would remove image", r.stdout)
+
+    def test_docker_keeps_an_image_a_container_mounts(self) -> None:
+        # Sol's review of 7601ff3b: an image a container mounts (--mount type=image) counted as unused, and
+        # `docker image rm` of an ID does not check mounts (probed on Docker 29.9.3: it deleted an image a
+        # stopped, a running and a --volumes-from container mounted). Docker gives the mount's image by the
+        # name it was given; the ID it resolved the name to it keeps, and `docker inspect` does not show. Of
+        # 15acf081 to 0b3e7ceb: a tag or a short ID may name another image now than then (a tag moved since,
+        # a mount a --volumes-from container took over with its name, a short ID of any length), so only the
+        # full ID names the mounted image, and any other name leaves it unknown: no image goes.
+        zero_old = sid("sha256:zero-old").removeprefix("sha256:")
+        # Of Sol's review of b6732f6d: a digest name, `--mount type=image,source=zero@sha256:<ID>`, which Docker
+        # 29.9.3 resolves only to the image whose ID is that digest (resolveImage), names the image too.
+        for case, name in (("by its id", zero_old), ("by sha256: and its id", "sha256:" + zero_old),
+                           ("by a repository and its digest", f"zero@sha256:{zero_old}"),
+                           ("by a tag and its digest", f"zero:1@sha256:{zero_old}")):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                mount = {"Type": "image", "Name": name, "Source": "/var/lib/docker/rootfs/overlayfs/1", "Destination": "/m"}
+                containers = [{**self.C2, "Mounts": [mount]}]
+                ids, said = self.would_remove(**{**self.images(), "STUB_DOCKER_CONTAINERS_JSON": json.dumps(containers)})
+                self.assertEqual(set(ids), self.SUPERSEDED - {sid("sha256:zero-old")}, said)
+                self.assertIn("'used': 2", said)
+        for case, name in (("by a tag", "zero:1"),
+                           ("by an abbreviated id", zero_old[:12]),
+                           ("by a 4-digit id", zero_old[:4]),
+                           ("by a 3-digit id", zero_old[:3]),
+                           ("by a 1-digit id", zero_old[:1]),
+                           ("by sha256: and a 3-digit id", "sha256:" + zero_old[:3]),
+                           ("by a name Docker no longer has an image of", "gone:1"),
+                           ("by a repository and its id with no algorithm", f"zero@{zero_old}")):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                mount = {"Type": "image", "Name": name, "Source": "/var/lib/docker/rootfs/overlayfs/1", "Destination": "/m"}
+                containers = [{**self.C2, "Mounts": [mount]}]
+                r = self.clean("docker", **{**self.images(), "STUB_DOCKER_CONTAINERS_JSON": json.dumps(containers)})
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("docker: remove no image", r.stdout)
+                self.assertNotIn("would remove image", r.stdout)
+
+    def test_docker_reads_again_when_docker_says_it_no_longer_has_what_it_listed(self) -> None:
+        # A container and an image removed between their list and their read: Docker answers the rest and
+        # says "No such container" or "No such image" of it, exit 1. A container it says "No such container"
+        # of is left out, with no read again; "No such image" makes the step read again, the lists too, and go
+        # on with the first read it takes whole. An answer of anything else beside fails it.
+        r = self.clean("docker", **{**self.images(), "STUB_DOCKER_PSA": f"{cid('c2')} {cid('c9')}", "STUB_DOCKER_PSA_AFTER": cid("c2"),
+                                    "STUB_DOCKER_CONTAINERS_GONE": cid("c9"),
+                                    "STUB_DOCKER_IMAGES": f"{sid('sha256:gone')} {self.images()['STUB_DOCKER_IMAGES']}",
+                                    "STUB_DOCKER_IMAGES_GONE": sid("sha256:gone")})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(set(self.removals(r.stdout)), self.SUPERSEDED, r.stdout)
+        self.assertIn("docker: would remove 5 of 18 images", r.stdout)
+        # Read again for the image only: a container gone is left out without another read (below).
+        self.assertEqual(len([c for c in self.calls() if c.startswith("ps -aq")]), 2, self.calls())
+        # Sol's review of 4e658ffb: an image gone between the list and the read is no answer to read gone
+        # from; read again, Docker no longer lists it. (An object of an image beside "No such image" of it
+        # fails the read: test_docker_takes_no_answer_beside_no_such_image_that_it_cannot_read.)
+        self.log.unlink(missing_ok=True)
+        r = self.clean("docker", **self.images(), STUB_DOCKER_IMAGES_GONE=sid("sha256:bare"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("docker: would remove 4 of 17 images", r.stdout)
+        # A container gone at each read (on sami-devbox on 2026-12-28, agents' short-lived containers made
+        # every read of three in a row lose one, and the step failed): it uses no image, so the step leaves
+        # it out and goes on, at every read; dockerd refuses an image a container has as its image, and the
+        # final read reads the containers again.
+        self.log.unlink(missing_ok=True)
+        r = self.clean("docker", **{**self.images(), "STUB_DOCKER_PSA": f"{cid('c2')} {cid('c9')}", "STUB_DOCKER_CONTAINERS_GONE": cid("c9"),
+                                    "STUB_DOCKER_CONTAINERS_GONE_EACH": "1"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(set(self.removals(r.stdout)), self.SUPERSEDED, r.stdout)
+        self.assertEqual(len([c for c in self.calls() if c.startswith("ps -aq")]), 1, self.calls())
+        # The same at the final read, with the removal: c9 gone at each read, and the images still go.
+        self.log.unlink(missing_ok=True)
+        Path(f"{self.log}.removed").unlink(missing_ok=True)
+        r = self.clean("--apply", "docker", **{**self.images(), "STUB_DOCKER_PSA": f"{cid('c2')} {cid('c9')}",
+                                               "STUB_DOCKER_CONTAINERS_GONE": cid("c9"), "STUB_DOCKER_CONTAINERS_GONE_EACH": "1"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(set(self.removed_ids()) - {"--no-prune", "--"}, self.SUPERSEDED, r.stdout)
+
+    def test_docker_leaves_an_image_no_longer_superseded_right_before_its_removal(self) -> None:
+        # Sol's reviews of 7601ff3b and 15acf081: a tag moved to another image after the list went with that
+        # image, and worker:old went once worker:current, the image that superseded it, had gone. Right
+        # before each removal the step reads the containers and the images again: an image goes only if no
+        # container uses it, its references are the same, and the image that came after it in each of its
+        # repositories is there still, with the same references there.
+        listed = json.loads(self.images()["STUB_DOCKER_IMAGES_JSON"])
+
+        def after(image_id: str, **change: object) -> str:
+            return json.dumps([{**i, **change} if i["Id"] == sid(image_id) else i for i in listed])
+
+        c4 = {**self.C2, "Id": cid("c4"), "Image": sid("sha256:zero-old")}
+        c5 = {**self.C2, "Id": cid("c5"), "Image": sid("sha256:other"),
+              "Mounts": [{"Type": "image", "Name": sid("sha256:zero-old"), "Destination": "/m"}]}
+        for case, extra, kept in (
+                ("the newer image went", {"STUB_DOCKER_IMAGES_JSON_AFTER": json.dumps(
+                    [i for i in listed if i["Id"] != sid("sha256:agentbox-new")])}, {"sha256:agentbox-old"}),
+                ("a tag added since", {"STUB_DOCKER_IMAGES_JSON_AFTER": after("sha256:zero-old", RepoTags=["zero:1", "zero:again"])},
+                 {"sha256:zero-old"}),
+                ("a digest record of another repository since", {"STUB_DOCKER_IMAGES_JSON_AFTER": after(
+                    "sha256:zero-old", RepoTags=["zero:1", "elsewhere@sha256:" + "f" * 64])}, {"sha256:zero-old"}),
+                ("the newer image's tags there changed since", {"STUB_DOCKER_IMAGES_JSON_AFTER": after(
+                    "sha256:zero-new", RepoTags=["zero:2", "zero:3"])}, {"sha256:zero-old"}),
+                ("a container uses it since", {"STUB_DOCKER_PSA_AFTER": f"{cid('c2')} {cid('c4')}",
+                                               "STUB_DOCKER_CONTAINERS_JSON_AFTER": json.dumps([self.C2, c4])}, {"sha256:zero-old"}),
+                ("a container mounts it since", {"STUB_DOCKER_PSA_AFTER": f"{cid('c2')} {cid('c5')}", "STUB_DOCKER_CONTAINERS_JSON_AFTER": json.dumps(
+                    [self.C2, c5])}, {"sha256:zero-old"}),
+                # Sol's review of 3f309419: a container made while that read read the images, after its list
+                # of the containers, mounted the image, which went. The containers are read again after the images.
+                ("a container mounts it while the images are read", {"STUB_DOCKER_PSA_LATE": f"{cid('c2')} {cid('c5')}",
+                                                                     "STUB_DOCKER_CONTAINERS_JSON_LATE": json.dumps([self.C2, c5])},
+                 {"sha256:zero-old"})):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                r = self.clean("--apply", "docker", **self.images(), **extra)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(set(self.removed_ids()) - {"--no-prune", "--"}, self.SUPERSEDED - {sid(k) for k in kept}, r.stdout)
+                self.assertIn(f"'changed': {len(kept)}", r.stdout)
+
+    def test_docker_forgets_an_image_it_removed(self) -> None:
+        # Sol's review of 90b56685: the record kept an image Docker deleted, so the same image loaded again
+        # (`docker load`: the same ID and references) before the next run kept its old first sighting
+        # and went again at once. The record drops each image Docker says it deleted.
+        settings = self.images()
+        r = self.clean("--apply", "docker", **settings)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        deleted = self.SUPERSEDED - {sid("sha256:two-superseded")}
+        record = json.loads(self.record_path.read_text(encoding="utf-8"))["images"]
+        self.assertEqual(deleted & record.keys(), set(), r.stdout)
+        self.assertIn(sid("sha256:two-superseded"), record)
+        # Loaded again: the next run sees them first, and they wait on the record's age (each is the newest
+        # arrival of its repositories, so the image that was the newest before is superseded now).
+        self.log.unlink()
+        Path(f"{self.log}.removed").unlink()
+        r = self.clean("--apply", "docker", **settings)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(deleted & set(self.removed_ids()), set(), r.stdout)
+        record = json.loads(self.record_path.read_text(encoding="utf-8"))["images"]
+        self.assertTrue(all(record[image_id]["since"] > record_time(NEW) for image_id in deleted), r.stdout)
+
+    def test_docker_takes_no_digest_a_pin_brings_for_a_reference_of_its_repository(self) -> None:
+        # Sol's review of 90b56685: Docker's containerd store gives each tag a digest reference of its
+        # repository, so `docker tag s:1 r:keep` put s:1's image in r by r@sha256:..., first seen now,
+        # after r:current, which went. A repository where an image has only pins is none of its, digests
+        # included.
+        # The stub gives each image the digest references Docker's containerd store makes of its tags.
+        self.record({sid("sha256:s-1"): record_entry(["s:1"], OLDER), sid("sha256:r-current"): record_entry(["r:current"], OLD)})
+        images = [{"Id": sid("sha256:s-1"), "RepoTags": ["s:1", "r:keep"], "Size": 1},
+                  {"Id": sid("sha256:r-current"), "RepoTags": ["r:current"], "Size": 1}]
+        r = self.clean("--apply", "docker", **self.stub(images))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), [], r.stdout)
+        self.assertIn("kept {'newest': 1, 'pinned': 1}", r.stdout)
+        record = json.loads(self.record_path.read_text(encoding="utf-8"))["images"]
+        self.assertEqual(list(record[sid("sha256:s-1")]["repos"]), ["s"])
+
+    def test_docker_takes_the_image_a_tag_moved_to_for_newer_than_the_one_it_left(self) -> None:
+        # Sol's review of 90b56685: a rollback moved r:current from B (also r:build-new) to the older A.
+        # Both changed their references in r in one reading, so Created put B after A, and A, now
+        # r:current, went seven days later. An image that only lost references in a repository keeps its
+        # first sighting there; the one that gained r:current is first seen there now.
+        self.record({sid("sha256:a"): record_entry(["r:old"], OLDER),
+                     sid("sha256:b"): record_entry(["r:current", "r:build-new"], OLD)})
+        images = [{"Id": sid("sha256:a"), "RepoTags": ["r:old", "r:current"], "Size": 1, "Created": OLDER},
+                  {"Id": sid("sha256:b"), "RepoTags": ["r:build-new"], "Size": 1, "Created": OLD}]
+        r = self.clean("--apply", "docker", **self.stub(images))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), [], r.stdout)
+        self.assertIn("kept {'newest': 1, 'recent': 1}", r.stdout)
+        record = json.loads(self.record_path.read_text(encoding="utf-8"))["images"]
+        self.assertEqual(record[sid("sha256:b")]["repos"]["r"], {"refs": ["r:build-new"], "since": record_time(OLD)})
+        self.assertGreater(record[sid("sha256:a")]["repos"]["r"]["since"], record_time(NEW))
+
+    def test_docker_removes_nothing_more_once_a_second_read_cannot_be_read(self) -> None:
+        # Sol's review of 90b56685: an answer that could not be read right before a removal kept only that
+        # batch, and the next batch went after a read of its own. Like the first read, it removes no
+        # image for the rest of the run.
+        rows = [("sha256:big-new", OLD, ["big:new"]), *((f"sha256:big-{n}", OLDER, [f"big:{n}"]) for n in range(21))]
+        settings = self.images(rows)
+        first = min(sid(f"sha256:big-{n}") for n in range(21))
+        listed = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
+        after = [{**i, "Created": "yesterday"} if i["Id"] == first else i for i in listed]
+        r = self.clean("--apply", "docker", **settings, STUB_DOCKER_IMAGES_JSON_AFTER=json.dumps(after))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), [], r.stdout)
+        self.assertIn("docker: removed 0 of 22 images, 0.0 GB", r.stdout)
+        self.assertIn("'unread': 21", r.stdout)
+
+    def test_docker_removes_no_image_when_a_reference_is_none_docker_parses(self) -> None:
+        # Sol's review of 90b56685: Docker passes a name its store holds that its reference grammar does not
+        # parse through as it is, and `r:` on another image made it r's newest, so r:current went. Such a
+        # reference removes no image and fails the step; references the grammar parses stay readable.
+        # Each name is a record of the image (RepoTags), as Docker's containerd store gives one pulled by
+        # digest too; RepoDigests, what Docker makes of them (the stub's), but where a case gives its own.
+        for case, tags, digests, ok in (
+                ("an empty tag", ["r:"], None, False), ("no repository", [":1"], None, False),
+                # Sol's review of 5b4621e2: Docker gives a record of a repository and no tag (an archive
+                # loaded so) as the bare name; it keeps its image and orders no other, so r:current stays.
+                ("an upper-case path", ["R:1"], None, False), ("no tag", ["r"], None, True),
+                ("a digest with no hex", ["r@sha256:"], None, False), ("a digest of a name", ["r:1@x"], None, False),
+                # Sol's review of 05e069c6: a digest Docker rejects, passed through in RepoTags as containerd holds it.
+                ("a short digest", ["r@sha256:" + "a" * 32], None, False), ("an upper-case digest", ["r@sha256:" + "A" * 64], None, False),
+                ("an algorithm Docker does not know", ["r@md5:" + "a" * 32], None, False),
+                ("a name over 255 characters", ["r/" + "a" * 254 + ":1"], None, False),
+                # Sol's review of 15bbd948: Docker's 255 counts the path without the registry host, and
+                # library/ before a Docker Hub name of one component.
+                ("a long path under a registry host", ["localhost:59999/" + "a" * 250 + ":1"], None, True),
+                ("a path over 255 under a registry host", ["localhost:59999/" + "a" * 256 + ":1"], None, False),
+                ("a Docker Hub name of 247", ["a" * 247 + ":1"], None, True),
+                ("a Docker Hub name of 248", ["a" * 248 + ":1"], None, False),
+                ("a sha512 digest", ["elsewhere@sha512:" + "b" * 128], None, True),
+                ("a registry with a port", ["localhost:5000/r:1"], None, True),
+                ("a digest record", ["ghcr.io:443/a/ci@sha256:" + "e" * 64], None, True),
+                ("a host and a path", ["ghcr.io/a/b-c__d.e:v1.2_3"], None, True),
+                ("a tag and a digest", ["elsewhere:1@sha256:" + "f" * 64], None, True),
+                # Sol's review of 7ac97975: Docker takes an upper-case first component for a registry host.
+                ("a path of 255 under an upper-case host", ["ACREVIEW/" + "a" * 255 + ":1"], None, True),
+                ("a path over 255 under an upper-case host", ["ACREVIEW/" + "a" * 256 + ":1"], None, False),
+                ("a tag twice", ["elsewhere:1", "elsewhere:1"], None, False),
+                # Sol's review of 7ac97975 and the strict reader of round 15: RepoDigests are exactly what
+                # Docker 29.9.3 makes of RepoTags, or the answer is not one Docker gives.
+                ("a tag in RepoDigests", ["elsewhere:1"], ["r:new"], False),
+                ("a digest of another repository", ["elsewhere:1"], ["elsewhere@" + sid("sha256:odd"), "r@" + sid("sha256:odd")], False),
+                # Sol's review of 9fedae25: Docker gives no digest of a name whose records are named in another
+                # form than ParseNamed takes (`elsewhere:1`, not docker.io/library/elsewhere:1), which only a
+                # Docker Hub name can be; a name of another registry it gives a digest of.
+                ("a Docker Hub name's digest left out", ["elsewhere:1"], [], True),
+                ("another registry's name's digest left out", ["ghcr.io/a/elsewhere:1"], [], False),
+                ("RepoDigests null", ["elsewhere:1"], "null", False),
+                ("RepoTags null", None, None, False)):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                self.record({sid("sha256:r-current"): record_entry(["r:current"], OLDER),
+                             sid("sha256:odd"): record_entry(["elsewhere:latest"], OLDER)})
+                odd: dict[str, object] = {"Id": sid("sha256:odd"), "RepoTags": tags, "Size": 1, "Created": OLD}
+                if digests is not None:
+                    odd["RepoDigests"] = None if digests == "null" else digests
+                images = [{"Id": sid("sha256:r-current"), "RepoTags": ["r:current"], "Size": 1, "Created": OLDER}, odd]
+                r = self.clean("--apply", "docker", **self.stub(images))
+                self.assertEqual(self.removed_ids(), [], r.stdout)
+                if ok:
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                else:
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    # The listing's reader takes a row of no name, or one said twice, first.
+                    self.assertRegex(r.stdout, r"docker: remove no image: docker image (inspect answered Repo|ls answered)")
+
+    def test_docker_reads_the_images_to_remove_before_those_that_came_after_them(self) -> None:
+        # Sol's review of 90b56685: Docker answers `image inspect` one image after another, and the second
+        # read asked in ID order, so an image that came after the one to remove, read first and gone before
+        # that one was read, still kept it superseded. The second read asks for the images to remove first.
+        r = self.clean("--apply", "docker", **self.images())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        removed = set(self.removed_ids()) - {"--no-prune", "--"}
+        # Each `image inspect` of IDs after the first (a name lookup, read_twins, asks docker.io/ names).
+        second = [[word for word in c.split()[2:] if word != "--"] for c in self.calls()
+                  if c.startswith("image inspect") and " docker.io/" not in c][1:]
+        self.assertTrue(second, r.stdout)
+        for asked in second:
+            chosen = [i for i, image_id in enumerate(asked) if image_id in removed or image_id == sid("sha256:two-superseded")]
+            others = [i for i, image_id in enumerate(asked) if i not in chosen]
+            self.assertTrue(chosen and others, asked)
+            self.assertLess(max(chosen), min(others), asked)
+
+    def test_docker_removes_no_image_it_first_saw_whatever_the_days(self) -> None:
+        # Sol's review of 90b56685: AGENT_CLEAN_IMAGE_DAYS=0 removed an image with no reference the run it
+        # was first seen. The first runs remove nothing, whatever the days.
+        settings = self.stub([{"Id": sid("sha256:bare"), "RepoTags": [], "Size": 1, "Created": OLD},
+                              {"Id": sid("sha256:r-1"), "RepoTags": ["r:1"], "Size": 1, "Created": OLDER},
+                              {"Id": sid("sha256:r-2"), "RepoTags": ["r:2"], "Size": 1, "Created": OLD}])
+        self.record_path.unlink(missing_ok=True)
+        r = self.clean("--apply", "docker", **settings, AGENT_CLEAN_IMAGE_DAYS="0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), [], r.stdout)
+        self.assertIn("kept {'newest': 1, 'recent': 2}", r.stdout)
+        # Sol's review of 05e069c6: the next run, at once, removed them. AGENT_CLEAN_IMAGE_DAYS ages the
+        # build cache (until=0h) and never lowers the images' 7 days.
+        r = self.clean("--apply", "docker", **settings, AGENT_CLEAN_IMAGE_DAYS="0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), [], r.stdout)
+        self.assertIn("kept {'newest': 1, 'recent': 2}", r.stdout)
+        self.assertIn("builder prune --force --filter until=0h", self.calls())
+
+    def test_docker_keeps_as_no_created_each_image_first_seen_with_others_none_of_which_has_a_created(self) -> None:
+        # Sol's review of 90b56685: two images of r first seen together, one with an empty Created and one
+        # of 1970-01-01, were both kept as `newest`, and their size left out of the no-created clause.
+        # Neither is known the newest: both are no-created. Alone at its first sighting, one is the newest.
+        self.record({sid("sha256:r-empty"): record_entry(["r:empty"], OLDER),
+                     sid("sha256:r-1970"): record_entry(["r:1970"], OLDER),
+                     sid("sha256:s-1970"): record_entry(["s:1970"], OLDER)})
+        images = [{"Id": sid("sha256:r-empty"), "RepoTags": ["r:empty"], "Size": 10**9, "Created": ""},
+                  {"Id": sid("sha256:r-1970"), "RepoTags": ["r:1970"], "Size": 10**9,
+                   "Created": "1970-01-01T00:00:00Z"},
+                  {"Id": sid("sha256:s-1970"), "RepoTags": ["s:1970"], "Size": 10**9,
+                   "Created": "1970-01-01T00:00:00Z"}]
+        r = self.clean("--apply", "docker", **self.stub(images))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), [], r.stdout)
+        self.assertIn("kept {'newest': 1, 'no-created': 2}; 2 images, 2.0 GB, kept as their Created cannot order them",
+                      r.stdout)
+
+    def test_docker_reads_the_untagged_parent_docker_lists_only_with_all(self) -> None:
+        # Sol's review of 90b56685: Docker lists the untagged parent of a classic build only with -a while
+        # its child is there, so the record never saw it. The step lists with -a.
+        parent = {"Id": sid("sha256:parent"), "RepoTags": [], "Size": 1, "Created": OLDER}
+        settings = self.images()
+        settings["STUB_DOCKER_IMAGES_JSON"] = json.dumps([*json.loads(settings["STUB_DOCKER_IMAGES_JSON"]), parent])
+        r = self.clean("--apply", "docker", **settings, STUB_DOCKER_IMAGES_HIDDEN=sid("sha256:parent"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(any(c.startswith("image ls -a --no-trunc --format") for c in self.calls()), self.calls())
+        record = json.loads(self.record_path.read_text(encoding="utf-8"))["images"]
+        self.assertIn(sid("sha256:parent"), record)
+
+    def test_docker_forgets_an_image_gone_by_its_second_read(self) -> None:
+        # Sol's review of 05e069c6: an image Docker no longer had when the step read it again right before
+        # its removal stayed in the record, so the same image loaded again went at once. The record drops
+        # each image a read finds gone.
+        settings = self.images()
+        listed = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
+        after = [i for i in listed if i["Id"] != sid("sha256:agentbox-old")]
+        r = self.clean("--apply", "docker", **settings, STUB_DOCKER_IMAGES_JSON_AFTER=json.dumps(after))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("'gone': 1", r.stdout)
+        record = json.loads(self.record_path.read_text(encoding="utf-8"))["images"]
+        self.assertNotIn(sid("sha256:agentbox-old"), record)
+        self.assertIn(sid("sha256:agentbox-new"), record)
+
+    def test_docker_removes_nothing_more_after_a_removal_it_cannot_read(self) -> None:
+        # Sol's review of 05e069c6: `docker image rm` that said nothing of its 20 images failed the step,
+        # and the next 20 went all the same. After an answer it cannot read, no more image goes.
+        rows = [("sha256:big-new", OLD, ["big:new"]), *((f"sha256:big-{n}", OLDER, [f"big:{n}"]) for n in range(21))]
+        silent = " ".join(sid(f"sha256:big-{n}") for n in range(21))
+        r = self.clean("--apply", "docker", **self.images(rows), STUB_DOCKER_RM_SILENT=silent)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(len([c for c in self.calls() if c.startswith("image rm")]), 1, r.stdout)
+        self.assertIn("docker: removed 0 of 22 images, 0.0 GB", r.stdout)
+        self.assertIn("'failed': 20", r.stdout)
+        self.assertIn("'left': 1", r.stdout)
+
+    def test_docker_leaves_an_image_whose_created_no_longer_orders_it_right_before_its_removal(self) -> None:
+        # Sol's review of 05e069c6: of two images first seen together, ordered by Created, the second read
+        # gave the newer one an empty Created and the older one still went. Where Created ordered them, it
+        # must still: both have one, and the image that came after has the later.
+        images = [{"Id": sid("sha256:r-old"), "RepoTags": ["r:old"], "Size": 1, "Created": OLDER},
+                  {"Id": sid("sha256:r-new"), "RepoTags": ["r:new"], "Size": 1, "Created": OLD}]
+        # Sol's review of 2c854872: the same of the older one's own Created.
+        for case, older, created, goes in (("as it was", OLDER, OLD, True), ("empty", OLDER, "", False),
+                                           ("of 1970", OLDER, "1970-01-01T00:00:00Z", False),
+                                           ("before the other's", OLDER, "2025-01-01T00:00:00Z", False),
+                                           ("the older one's empty", "", OLD, False),
+                                           ("the older one's after the other's", NEW, OLD, False)):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                self.record({sid("sha256:r-old"): record_entry(["r:old"], OLDER),
+                             sid("sha256:r-new"): record_entry(["r:new"], OLDER)})
+                after = [{**images[0], "Created": older}, {**images[1], "Created": created}]
+                r = self.clean("--apply", "docker", **self.stub(images), STUB_DOCKER_IMAGES_JSON_AFTER=json.dumps(after))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.removed_ids(), ["--no-prune", "--", sid("sha256:r-old")] if goes else [], r.stdout)
+                if not goes:
+                    self.assertIn("'changed': 1", r.stdout)
+
+    def test_docker_removes_no_image_where_docker_gives_no_driver_status(self) -> None:
+        # Sol's review of 05e069c6: Docker's classic vfs driver gives DriverStatus null, which failed the
+        # step on every run. It is the classic store: no image goes, and nothing fails.
+        r = self.clean("--apply", "docker", **self.images(), STUB_DOCKER_DRIVER_STATUS="null")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("docker: no image goes: Docker keeps its images in its classic store", r.stdout)
+        self.assertEqual([c for c in self.calls() if c.startswith(("image rm", "image inspect"))], [])
+
+    def test_docker_removes_no_image_while_a_reference_names_an_image_id(self) -> None:
+        # Sol's review of 15bbd948: Docker resolves `docker image rm sha256:<hex>` by a record named exactly
+        # sha256:<hex> first, and removes the image that record names. Such a record, another image's only
+        # one, made the removal of r:old's ID take that image. A reference that names an image ID, in any form, removes no
+        # image and fails the step; a tag of repository sha256 that is no ID is any other tag.
+        hexa = sid("sha256:r-old").removeprefix("sha256:")
+        for case, alias, refused in (("as Docker shows the record", f"sha256:{hexa}", True),
+                                     ("of library/sha256", f"library/sha256:{hexa}", True),
+                                     ("of docker.io/library/sha256", f"docker.io/library/sha256:{hexa}", True),
+                                     ("of no image here", "sha256:" + "0" * 64, True),
+                                     ("no ID", "sha256:v1", False)):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                self.record({sid("sha256:r-old"): record_entry(["r:old"], OLDER),
+                             sid("sha256:r-new"): record_entry(["r:new"], OLD),
+                             sid("sha256:s-1"): record_entry([alias], OLDER)})
+                images = [{"Id": sid("sha256:r-old"), "RepoTags": ["r:old"], "Size": 1, "Created": OLDER},
+                          {"Id": sid("sha256:r-new"), "RepoTags": ["r:new"], "Size": 1, "Created": OLD},
+                          {"Id": sid("sha256:s-1"), "RepoTags": [alias], "Size": 1, "Created": OLDER}]
+                r = self.clean("--apply", "docker", **self.stub(images))
+                removed = Path(f"{self.log}.removed")
+                gone = removed.read_text(encoding="utf-8").split() if removed.exists() else []
+                if refused:
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertEqual((self.removed_ids(), gone), ([], []), r.stdout)
+                    self.assertIn(f"has the reference {alias}, which `docker image rm` of the image ID it names", r.stdout)
+                else:
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(gone, [sid("sha256:r-old")], r.stdout)
+
+    def test_docker_removes_no_image_while_any_record_names_an_image_id_by_the_read_before_its_removal(self) -> None:
+        # Sol's review of 3f309419: a record named sha256:<ID of r:old's image>, made on another image after the
+        # first read, took the removal of that ID (probed on Docker 29.9.3: `docker image rm` of A's ID answered
+        # "Untagged: sha256:<A>" and took that record off image B, which `docker image inspect` of A does not
+        # show), as the read right before it asked only for r:old's image and the one after it. Each read lists
+        # every record of every image, and one that names an image ID fails the step before any removal.
+        hexa = sid("sha256:r-old").removeprefix("sha256:")
+        settings = self.images([("sha256:r-old", OLDER, ["r:old"]), ("sha256:r-new", OLD, ["r:new"])])
+        listed = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
+        alias = {"Id": sid("sha256:b"), "RepoTags": [f"sha256:{hexa}"], "Size": 1, "Created": OLD}
+        # Sol's review of f0b6d872: a second record of r:old's own name, in another form (`ctr images tag`),
+        # made since the first read: the list says its row twice, `docker image inspect` gives the name once,
+        # and Docker untags both. No image goes while a row is said twice.
+        twice = f"{sid('sha256:r-old')}\tr\told"
+        for case, extra, refused in (("made since the first read", {"STUB_DOCKER_IMAGES_JSON_AFTER": json.dumps([*listed, alias])},
+                                      f"has the reference sha256:{hexa}, which `docker image rm` of the image ID it names"),
+                                     ("two records of one name since the first read", {"STUB_DOCKER_IMAGES_LS_EXTRA_AFTER": twice},
+                                      "kept"),
+                                     ("none", {}, "")):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                r = self.clean("--apply", "docker", **self.images([("sha256:r-old", OLDER, ["r:old"]), ("sha256:r-new", OLD, ["r:new"])]),
+                               **extra)
+                if refused == "kept":
+                    # Sol's review of 9fedae25: Docker lists a name twice of its own too, so a name said twice
+                    # keeps its image (`changed`, at the final read) and fails nothing.
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(self.removed_ids(), [], r.stdout)
+                    self.assertIn("'changed': 1", r.stdout)
+                elif refused:
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertEqual(self.removed_ids(), [], r.stdout)
+                    self.assertIn(refused, r.stdout)
+                else:
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(self.removed_ids(), ["--no-prune", "--", sid("sha256:r-old")], r.stdout)
+
+    def test_docker_sends_each_call_to_the_endpoint_and_tls_it_found_first(self) -> None:
+        # Sol's review of 3f309419: the Docker CLI reads its context again in each process it starts, so a
+        # `docker context use` during a run sent the read right before a removal, and the removal, to another
+        # engine, with the ages the record has of this one. Of f0b6d872: DOCKER_HOST alone left out the TLS
+        # settings of a named context. Of 649bf161: DOCKER_CONTEXT, a name, let a `docker context update` of
+        # that context send the rest of the run elsewhere. The step reads the context once (`docker context
+        # inspect`), and gives each Docker call after it the host (DOCKER_HOST) and a copy of its TLS files
+        # (DOCKER_CERT_PATH, with DOCKER_TLS_VERIFY, or DOCKER_TLS where the context skips verification).
+        hosts = Path(f"{self.log}.hosts")
+        tls = self.root / "context-tls"
+        (tls / "docker").mkdir(parents=True, exist_ok=True)
+        for name in ("ca.pem", "cert.pem", "key.pem"):
+            _ = (tls / "docker" / name).write_text(f"{name.removesuffix('.pem')}-1\n", encoding="utf-8")
+        for case, extra, bound in (
+                ("the default context", {"STUB_DOCKER_CONTEXT_HOST": "unix:///stub/a.sock"}, ["unix:///stub/a.sock", "unset", "unset", "unset"]),
+                ("a context with TLS, updated since", {"STUB_DOCKER_CONTEXT_HOST": "tcp://remote:2376", "STUB_DOCKER_CONTEXT_TLS": str(tls),
+                                                       "STUB_DOCKER_CONTEXT_UPDATE": "ca-2"}, ["tcp://remote:2376", "1", "unset", "ca-1"]),
+                ("a context that skips verification", {"STUB_DOCKER_CONTEXT_HOST": "tcp://remote:2376", "STUB_DOCKER_CONTEXT_TLS": str(tls),
+                                                       "STUB_DOCKER_CONTEXT_SKIP": "true"}, ["tcp://remote:2376", "unset", "1", "ca-1"]),
+                # Sol's review of 65a12c57: the default context with TLS from the environment (DOCKER_TLS_VERIFY,
+                # DOCKER_CERT_PATH) gives TLSPath "<IN MEMORY>", and the step failed copying from it. Its TLS
+                # settings are the environment's, which stay.
+                ("the default context with TLS from the environment",
+                 {"STUB_DOCKER_CONTEXT_HOST": "tcp://localhost:2376", "STUB_DOCKER_CONTEXT_DEFAULT_TLS": "1", "DOCKER_TLS_VERIFY": "1",
+                  "DOCKER_CERT_PATH": str(tls / "docker")}, ["tcp://localhost:2376", "1", "unset", "ca-1"])):
+            with self.subTest(case=case):
+                _ = (tls / "docker" / "ca.pem").write_text("ca-1\n", encoding="utf-8")
+                hosts.unlink(missing_ok=True)
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                r = self.clean("--apply", "docker", **self.images(), **extra)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                said = hosts.read_text(encoding="utf-8").splitlines()
+                found = [n for n, line in enumerate(said) if line.split()[4:6] == ["context", "inspect"]]
+                self.assertEqual(len(found), 1, said)
+                later = said[found[0] + 1:]
+                self.assertTrue(any(line.split()[4:6] == ["image", "rm"] for line in later), said)
+                self.assertEqual([line for line in later if line.split()[:4] != bound], [], said)
+                if "STUB_DOCKER_CONTEXT_UPDATE" in extra:
+                    self.assertEqual((tls / "docker" / "ca.pem").read_text(encoding="utf-8"), "ca-2\n")
+        # No context, or none read, or TLS files the CLI cannot take from DOCKER_CERT_PATH, removes no image
+        # and fails the step.
+        context = {"Name": "default", "Metadata": {}, "Endpoints": {"docker": {"Host": "unix:///stub/a.sock", "SkipTLSVerify": False}},
+                   "TLSMaterial": {}, "Storage": {"MetadataPath": "<IN MEMORY>", "TLSPath": "<IN MEMORY>"}}
+        for case, extra in (("no context", {"STUB_DOCKER_CONTEXT_ANSWER": "[]"}),
+                            ("two contexts", {"STUB_DOCKER_CONTEXT_ANSWER": json.dumps([context, context])}),
+                            ("no Docker endpoint", {"STUB_DOCKER_CONTEXT_ANSWER": json.dumps([{**context, "Endpoints": {}}])}),
+                            ("an empty host", {"STUB_DOCKER_CONTEXT_ANSWER": json.dumps(
+                                [{**context, "Endpoints": {"docker": {"Host": "", "SkipTLSVerify": False}}}])}),
+                            ("a field besides", {"STUB_DOCKER_CONTEXT_ANSWER": json.dumps([{**context, "Extra": 1}])}),
+                            ("a named context's CA file alone", {"STUB_DOCKER_CONTEXT_ANSWER": json.dumps(
+                                [{**context, "Name": "stub", "TLSMaterial": {"docker": ["ca.pem"]}, "Storage": {"MetadataPath": "x", "TLSPath": str(tls)}}])}),
+                            # A mutation of round 18 no case killed: a context that skips verification with no
+                            # TLS files, which DOCKER_HOST and DOCKER_TLS cannot give as the context does.
+                            ("a named context that skips verification with no TLS files", {"STUB_DOCKER_CONTEXT_ANSWER": json.dumps(
+                                [{**context, "Name": "stub", "Endpoints": {"docker": {"Host": "tcp://remote:2376", "SkipTLSVerify": True}},
+                                  "Storage": {"MetadataPath": "x", "TLSPath": str(tls)}}])}),
+                            ("not JSON", {"STUB_DOCKER_CONTEXT_ANSWER": "default"}),
+                            ("its context cannot be read", {"STUB_DOCKER_FAIL": "context"})):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                r = self.clean("--apply", "docker", **self.images(), **extra)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual(self.removed_ids(), [], r.stdout)
+                self.assertIn("docker: remove no image: docker context inspect", r.stdout)
+
+    def test_docker_orders_images_first_seen_together_by_each_nanosecond_docker_gives(self) -> None:
+        # Sol's review of 3f309419: Docker gives Created to the nanosecond, and the step read it to the
+        # microsecond, so of two builds a nanosecond apart, first seen together, neither came after the other.
+        self.record({sid("sha256:n-1"): record_entry(["n:1"], OLDER), sid("sha256:n-2"): record_entry(["n:2"], OLDER)})
+        for case, earlier, later, removed in (("a nanosecond apart", "2026-01-01T00:00:00.000000001Z", "2026-01-01T00:00:00.000000002Z", True),
+                                              ("at the same nanosecond", "2026-01-01T00:00:00.000000001Z", "2026-01-01T00:00:00.000000001Z", False),
+                                              ("of more digits than Docker gives", "2026-01-01T00:00:00.0000000001Z",
+                                               "2026-01-01T00:00:00.000000002Z", None)):
+            with self.subTest(case=case):
+                images = [{"Id": sid("sha256:n-1"), "RepoTags": ["n:1"], "Size": 1, "Created": earlier},
+                          {"Id": sid("sha256:n-2"), "RepoTags": ["n:2"], "Size": 1, "Created": later}]
+                r = self.clean("docker", **self.stub(images))
+                if removed is None:
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertIn("that is not a time", r.stdout)
+                    continue
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.removals(r.stdout), [sid("sha256:n-1")] if removed else [], r.stdout)
+
+    def test_docker_forgets_an_image_that_came_after_one_and_is_gone_by_the_second_read(self) -> None:
+        # Sol's review of 15bbd948: the image that came after the one to remove, gone by the second read,
+        # stayed in the record, so the same image loaded again went at once. The record drops each image
+        # the second read finds gone, of those it asked for.
+        settings = self.images([("sha256:r-old", OLDER, ["r:old"]), ("sha256:r-new", OLD, ["r:new"])])
+        listed = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
+        after = [i for i in listed if i["Id"] != sid("sha256:r-new")]
+        r = self.clean("--apply", "docker", **settings, STUB_DOCKER_IMAGES_JSON_AFTER=json.dumps(after))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), [], r.stdout)
+        self.assertIn("'changed': 1", r.stdout)
+        record = json.loads(self.record_path.read_text(encoding="utf-8"))["images"]
+        self.assertEqual(sorted(record), [sid("sha256:r-old")])
+
+    def test_docker_starts_the_clock_again_of_an_image_whose_references_changed_by_the_second_read(self) -> None:
+        # Sol's review of 15bbd948: r:keep added to r:old's image between the reads kept it that run, and
+        # once the pin came off the next run took it at once. The record takes the second read's
+        # references: the image is first seen with them then.
+        settings = self.images([("sha256:r-old", OLDER, ["r:old"]), ("sha256:r-new", OLD, ["r:new"])])
+        listed = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
+        after = [{**i, "RepoTags": ["r:old", "r:keep"]} if i["Id"] == sid("sha256:r-old") else i for i in listed]
+        r = self.clean("--apply", "docker", **settings, STUB_DOCKER_IMAGES_JSON_AFTER=json.dumps(after))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), [], r.stdout)
+        entry = json.loads(self.record_path.read_text(encoding="utf-8"))["images"][sid("sha256:r-old")]
+        self.assertEqual(entry["refs"], ["r:keep", "r:old"])
+        self.assertGreater(entry["since"], record_time(NEW))
+        self.assertEqual(entry["repos"]["r"], {"refs": ["r:old"], "since": record_time(OLDER)})
+
+    def test_docker_writes_no_record_from_a_read_it_cannot_take_whole(self) -> None:
+        # Sol's reviews of 7ac97975 to 93bd9aa9 found, round after round, another shape of an answer the
+        # step read in part. Since round 15 each answer is read whole by one strict reader or not at all:
+        # a read it cannot take whole removes no image, writes nothing, and the record stays as the last
+        # whole read left it. Each case here is one of those shapes: r:keep added to r:old's image while
+        # the other image cannot be read, at the first read or the second.
+        settings = self.images([("sha256:r-old", OLDER, ["r:old"]), ("sha256:r-new", OLD, ["r:new"])])
+        listed = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
+        pinned = [{**i, "RepoTags": ["r:old", "r:keep"]} if i["Id"] == sid("sha256:r-old") else i for i in listed]
+        odd = [{**i, "RepoTags": ["r:"]} if i["Id"] == sid("sha256:r-new") else i for i in pinned]
+        mount = {"Type": "image", "Name": "r:new", "Source": "/var/lib/docker/rootfs/overlayfs/1", "Destination": "/m"}
+        for case, extra in (("the second read", {"STUB_DOCKER_IMAGES_JSON_AFTER": json.dumps(odd)}),
+                            ("the first read", {"STUB_DOCKER_IMAGES_JSON": json.dumps(odd)}),
+                            ("a mount by a name", {"STUB_DOCKER_IMAGES_JSON": json.dumps(pinned),
+                                                   "STUB_DOCKER_CONTAINERS_JSON": json.dumps([{**self.C2, "Mounts": [mount]}])}),
+                            ("a mount by a name at the second read", {
+                                "STUB_DOCKER_IMAGES_JSON_AFTER": json.dumps(pinned),
+                                "STUB_DOCKER_CONTAINERS_JSON_AFTER": json.dumps([{**self.C2, "Mounts": [mount]}])}),
+                            # Sol's review of 2c854872: Docker answers the objects it read beside its error of
+                            # another (stderr, exit 1), and the step took none of them.
+                            ("Docker's error of the other at the second read", {
+                                "STUB_DOCKER_IMAGES_JSON_AFTER": json.dumps(pinned),
+                                "STUB_DOCKER_INSPECT_ERR_AFTER": sid("sha256:r-new")}),
+                            ("Docker's error of the other at the first read", {
+                                "STUB_DOCKER_IMAGES_JSON": json.dumps([i for i in pinned if i["Id"] != sid("sha256:r-new")]),
+                                "STUB_DOCKER_INSPECT_ERR": sid("sha256:r-new")}),
+                            # Sol's review of 4e658ffb: an object with no Id discarded the others.
+                            ("an object with no ID beside it", {
+                                "STUB_DOCKER_IMAGES_JSON": json.dumps([{**i, "Id": ""} if i["Id"] == sid("sha256:r-new") else i
+                                                                       for i in pinned])}),
+                            # Sol's review of f1539c0c: the other answered twice, or said gone with exit 0.
+                            ("an absence with exit 0", {"STUB_DOCKER_IMAGES_JSON": json.dumps([i for i in pinned if i["Id"] != sid("sha256:r-new")]),
+                                                        "STUB_DOCKER_IMAGES_GONE": sid("sha256:r-new"), "STUB_DOCKER_IMAGES_GONE_EXIT": "0"}),
+                            ("the other answered twice", {
+                                "STUB_DOCKER_IMAGES_JSON": json.dumps(pinned + [i for i in pinned if i["Id"] == sid("sha256:r-new")])}),
+                            # Sol's review of 93bd9aa9: null for the other at either read discarded r:keep's object.
+                            ("null for the other at the first read", {
+                                "STUB_DOCKER_IMAGES_JSON": json.dumps([None if i["Id"] == sid("sha256:r-new") else i for i in pinned])}),
+                            ("null for the other at the second read", {
+                                "STUB_DOCKER_IMAGES_JSON_AFTER": json.dumps(pinned),
+                                "STUB_DOCKER_INSPECT_NULL_AFTER": sid("sha256:r-new")})):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                settings = self.images([("sha256:r-old", OLDER, ["r:old"]), ("sha256:r-new", OLD, ["r:new"])])
+                before = json.loads(self.record_path.read_text(encoding="utf-8"))
+                r = self.clean("--apply", "docker", **{**settings, **extra})
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual(self.removed_ids(), [], r.stdout)
+                self.assertIn("cannot be read again" if "_AFTER" in " ".join(extra) else "docker: remove no image", r.stdout)
+                self.assertEqual(json.loads(self.record_path.read_text(encoding="utf-8")), before, r.stdout)
+        # The control: the same r:keep, read whole, starts r:old's clock again in the record.
+        self.log.unlink(missing_ok=True)
+        r = self.clean("--apply", "docker", **{**settings, "STUB_DOCKER_IMAGES_JSON": json.dumps(pinned)})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        record = json.loads(self.record_path.read_text(encoding="utf-8"))["images"]
+        self.assertEqual(record[sid("sha256:r-old")]["refs"], ["r:keep", "r:old"], r.stdout)
+        self.assertGreater(record[sid("sha256:r-old")]["since"], record_time(NEW))
+
+    def test_docker_starts_the_clock_again_of_an_image_that_gains_a_record_under_its_digest(self) -> None:
+        # Sol's review of 2c854872: Docker gives a digest of each repository of an image's in RepoDigests, and
+        # a record pulled under that digest (`docker pull r@sha256:<ID>`) adds it to RepoTags, which the
+        # union of the two did not tell: the image kept its age and went. Its references are its records
+        # (RepoTags), and a digest of RepoDigests only for a repository it has no record in.
+        digest = "r@" + sid("sha256:r-old")
+        old = {"Id": sid("sha256:r-old"), "RepoTags": ["r:old"], "RepoDigests": [digest], "Size": 1, "Created": OLDER}
+        new = {"Id": sid("sha256:r-new"), "RepoTags": ["r:new"], "RepoDigests": ["r@" + sid("sha256:r-new")], "Size": 1,
+               "Created": OLD}
+        self.record_path.unlink(missing_ok=True)
+        r = self.clean("--apply", "docker", **self.stub([old]))  # the step records r:old's image as it reads it
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        aged = json.loads(self.record_path.read_text(encoding="utf-8"))
+        for entry in aged["images"].values():
+            entry["since"] = record_time(OLDER)
+            for there in entry["repos"].values():
+                there["since"] = record_time(OLDER)
+        for case, tags, goes in (("as it was", ["r:old"], True), ("with a record under its digest", ["r:old", digest], False)):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                self.record(aged["images"])
+                r = self.clean("--apply", "docker", **self.stub([{**old, "RepoTags": tags}, new]))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.removed_ids(), ["--no-prune", "--", sid("sha256:r-old")] if goes else [], r.stdout)
+                if not goes:
+                    entry = json.loads(self.record_path.read_text(encoding="utf-8"))["images"][sid("sha256:r-old")]
+                    self.assertGreater(entry["since"], record_time(NEW))
+
+    def test_docker_dates_what_the_second_read_found_by_when_docker_answered(self) -> None:
+        # Sol's review of 4e658ffb: the second read dated what it found by when it asked, before Docker's
+        # answer, so a reference gained while Docker answered was older in the record than it was. The read
+        # is dated once Docker has answered, as the first read is.
+        settings = self.images([("sha256:r-old", OLDER, ["r:old"]), ("sha256:r-new", OLD, ["r:new"])])
+        listed = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
+        after = [{**i, "RepoTags": ["r:old", "r:keep"]} if i["Id"] == sid("sha256:r-old") else i for i in listed]
+        r = self.clean("--apply", "docker", **settings, STUB_DOCKER_IMAGES_JSON_AFTER=json.dumps(after), STUB_DOCKER_INSPECT_SLEEP="2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        answered = float(Path(f"{self.log}.answered").read_text(encoding="utf-8").split()[0])
+        entry = json.loads(self.record_path.read_text(encoding="utf-8"))["images"][sid("sha256:r-old")]
+        self.assertEqual(entry["refs"], ["r:keep", "r:old"])
+        self.assertGreaterEqual(datetime.datetime.fromisoformat(entry["since"]).timestamp(), answered)
+
+    def test_docker_starts_the_clock_again_of_an_image_whose_removal_a_stop_cut_off(self) -> None:
+        # Sol's review of 2c854872: a run stopped (SIGTERM) after Docker deleted an image and before its
+        # answer kept the image's age, and the image loaded again (the same ID) went at once. The step
+        # records the images of a removal as first seen then before it asks Docker to remove them.
+        r = self.clean("--apply", "docker", **self.images([("sha256:r-old", OLDER, ["r:old"]), ("sha256:r-new", OLD, ["r:new"])]),
+                       STUB_DOCKER_RM_TERM="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), ["--no-prune", "--", sid("sha256:r-old")], r.stdout)
+        entry = json.loads(self.record_path.read_text(encoding="utf-8"))["images"].get(sid("sha256:r-old"))
+        self.assertTrue(entry is None or entry["since"] > record_time(NEW), entry)
+
+    def test_docker_removes_nothing_more_after_a_removal_whose_answer_contradicts_itself(self) -> None:
+        # Sol's review of 15bbd948: Docker saying both "Deleted" and "No such image" of one image, or
+        # "Deleted" of an ID it was not asked for, read as an answer, and the next 20 went. Each fails the
+        # step and removes no more image.
+        rows = [("sha256:big-new", OLD, ["big:new"]), *((f"sha256:big-{n}", OLDER, [f"big:{n}"]) for n in range(21))]
+        first, second = sorted(sid(f"sha256:big-{n}") for n in range(21))[:2]
+        tag = next(f"big:{n}" for n in range(21) if sid(f"sha256:big-{n}") == first)
+        for case, said in (("deleted and gone", {"STUB_DOCKER_RM_SAY_ERR": f"Error response from daemon: No such image: {first}"}),
+                           ("deleted, not asked for", {"STUB_DOCKER_RM_SAY": "Deleted: " + sid("sha256:elsewhere")}),
+                           ("a line it does not say", {"STUB_DOCKER_RM_SAY": "Removed: " + first}),
+                           # Sol's review of 2c854872: a refusal for a reason Docker does not give, and an
+                           # untag of no reference, or of one none of the images had, read as answers.
+                           ("a refusal for a reason Docker does not give", {"STUB_DOCKER_RM_CONFLICT": first,
+                                                                            "STUB_DOCKER_RM_WHY": "deletion state unavailable"}),
+                           ("an untag of no reference", {"STUB_DOCKER_RM_SAY": "Untagged: this cannot be a Docker reference"}),
+                           ("an untag of a reference none of them had", {"STUB_DOCKER_RM_SAY": "Untagged: elsewhere:1"}),
+                           # Sol's review of 4e658ffb: an untag of the image Docker refused, and one said twice.
+                           ("an untag of the image it refused", {"STUB_DOCKER_RM_CONFLICT": first, "STUB_DOCKER_RM_SAY": f"Untagged: {tag}"}),
+                           ("an untag said twice", {"STUB_DOCKER_RM_SAY": f"Untagged: {tag}"}),
+                           # Sol's review of f1539c0c: "No such image" with exit 0, which Docker does not give.
+                           ("an absence with exit 0", {"STUB_DOCKER_RM_GONE": first, "STUB_DOCKER_RM_EXIT": "0"}),
+                           # Sol's review of 93bd9aa9: the untags of two images it deleted, each said under the other.
+                           ("untags said under the wrong image", {"STUB_DOCKER_RM_SWAP_UNTAGS": "1"}),
+                           # Round 15's strict reader: Docker untags each record of an image it deletes, so a
+                           # deleted image with a reference it did not untag is not Docker's answer.
+                           ("an image deleted with its tag not untagged", {"STUB_DOCKER_RM_UNTAG_LESS": "1"}),
+                           # Sol's review of 3f309419: Docker says its errors in the order it tried the images.
+                           ("its errors in another order than asked", {"STUB_DOCKER_RM_GONE": f"{first} {second}",
+                                                                       "STUB_DOCKER_RM_ERR_REVERSE": "1"}),
+                           # Sol's review of f0b6d872: a line of only whitespace, which the reader stripped away.
+                           ("a blank line", {"STUB_DOCKER_RM_SAY": " "}),
+                           # A mutation of round 17 no case killed: a line Docker does not say, beside a refusal
+                           # that accounts for its exit 1.
+                           ("a refusal and a line Docker does not say", {"STUB_DOCKER_RM_CONFLICT": first,
+                                                                          "STUB_DOCKER_RM_SAY_ERR": "Error response from daemon: deletion state unavailable"}),
+                           # A mutation of round 18 no case killed: "No such image" of an image not asked for,
+                           # which a later check failed too, saying only that Docker said nothing of none.
+                           ("an absence of an image not asked for", {"STUB_DOCKER_RM_SAY_ERR": "Error response from daemon: No such image: "
+                                                                     + sid("sha256:elsewhere")})):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                r = self.clean("--apply", "docker", **self.images(rows), **said)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                # Sol's review of 3f309419: the failure says what in Docker's answer it could not read.
+                self.assertIn("docker image rm of 20 images answered what Docker does not: ", r.stdout)
+                if case == "an absence of an image not asked for":
+                    self.assertIn("on stderr, which is neither a refusal Docker gives of an image of the batch nor its saying it "
+                                  + "no longer has one", r.stdout)
+                [rm] = [c for c in self.calls() if c.startswith("image rm")]
+                self.assertIn("'left': 1", r.stdout)
+                self.assertNotIn("'failed': -", r.stdout)
+                # Sol's review of f1539c0c: what Docker did to any of the batch is not known, so none leaves
+                # the record (loaded again, it would be first seen anew, the newest of its repository) or is as
+                # it was (an image it refused): each starts its clock again, its sighting in big as it was.
+                record = json.loads(self.record_path.read_text(encoding="utf-8"))["images"]
+                for image_id in rm.split()[4:]:
+                    self.assertIn(image_id, record, rm)
+                    self.assertGreater(record[image_id]["since"], record_time(NEW), image_id)
+                    self.assertEqual(record[image_id]["repos"]["big"]["since"], record_time(OLDER), image_id)
+
+    def test_docker_starts_the_clock_again_of_an_image_docker_refused(self) -> None:
+        # Sol's review of 93bd9aa9: Docker checks a container's use before each record of an image it
+        # untags (deleteAll), so an image of two records can lose one before a refusal it then gives
+        # alone, and the step took its old age back. An image Docker refuses keeps its clock started
+        # again before the removal, its first sightings in its repositories as they were: it is no newer
+        # than before, and waits its days again.
+        digest = "r@sha256:" + "d" * 64
+        for case, tags in (("one tag", ["r:old"]), ("a tag and a digest record", ["r:old", digest])):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                settings = self.images([("sha256:r-old", OLDER, tags), ("sha256:r-new", OLD, ["r:new"])])
+                before = json.loads(self.record_path.read_text(encoding="utf-8"))["images"][sid("sha256:r-old")]
+                r = self.clean("--apply", "docker", **settings, STUB_DOCKER_RM_CONFLICT=sid("sha256:r-old"))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.removed_ids(), ["--no-prune", "--", sid("sha256:r-old")], r.stdout)
+                self.assertFalse(Path(f"{self.log}.removed").exists(), r.stdout)
+                self.assertIn("Docker refused: image is being used by stopped container", r.stdout)
+                after = json.loads(self.record_path.read_text(encoding="utf-8"))["images"][sid("sha256:r-old")]
+                self.assertGreater(after["since"], record_time(NEW))
+                self.assertEqual((after["refs"], after["repos"]), (before["refs"], before["repos"]))
+
+    def test_docker_takes_no_age_from_the_record_of_another_engine(self) -> None:
+        # Sol's review of 93bd9aa9: the record holds image IDs and references only, so another Docker engine
+        # (another DOCKER_HOST, a new data root) with the same images took this one's ages, and its
+        # superseded image went at its first sighting. A record of another engine gives none; one of no
+        # engine is not one the step writes, and removes no image.
+        for case, engine in (("another engine", "engine-2"), ("no engine", None)):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                settings = self.images([("sha256:r-old", OLDER, ["r:old"]), ("sha256:r-new", OLD, ["r:new"])])
+                if engine is None:
+                    record = json.loads(self.record_path.read_text(encoding="utf-8"))
+                    _ = self.record_path.write_text(json.dumps({k: v for k, v in record.items() if k != "engine"}), encoding="utf-8")
+                before = self.record_path.read_text(encoding="utf-8")
+                r = self.clean("--apply", "docker", **settings, STUB_DOCKER_ENGINE=engine or ENGINE)
+                self.assertEqual(self.removed_ids(), [], r.stdout)
+                if engine is None:
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertIn("docker: remove no image: the image record holds an object that is not one of "
+                                  + "['engine', 'images', 'version']", r.stdout)
+                    self.assertEqual(self.record_path.read_text(encoding="utf-8"), before)
+                    continue
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn(f"is of another Docker engine ({ENGINE}), not of {engine}", r.stdout)
+                record = json.loads(self.record_path.read_text(encoding="utf-8"))
+                self.assertEqual(record["engine"], engine)
+                self.assertGreater(record["images"][sid("sha256:r-old")]["since"], record_time(NEW))
+        # The control: the same engine's record gives its ages, and the superseded image goes.
+        self.log.unlink(missing_ok=True)
+        Path(f"{self.log}.removed").unlink(missing_ok=True)
+        r = self.clean("--apply", "docker", **self.images([("sha256:r-old", OLDER, ["r:old"]), ("sha256:r-new", OLD, ["r:new"])]))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.removed_ids(), ["--no-prune", "--", sid("sha256:r-old")], r.stdout)
+        # Round 15: another engine, or this one's classic store, answers by the read right before a removal,
+        # at its start (after the 2 reads of the engine the first read makes) or at its end: no image goes,
+        # and the step fails.
+        classic = json.dumps([["Backing Filesystem", "extfs"]])
+        for case, extra in ((f"{what} after {n} reads", {name: value, "STUB_DOCKER_ENGINE_AFTER_CALLS": str(n)})
+                            for what, name, value in (("another engine", "STUB_DOCKER_ENGINE_AFTER", "engine-2"),
+                                                      ("its classic store", "STUB_DOCKER_DRIVER_STATUS_AFTER", classic))
+                            for n in (2, 3)):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                r = self.clean("--apply", "docker", **self.images([("sha256:r-old", OLDER, ["r:old"]), ("sha256:r-new", OLD, ["r:new"])]),
+                               **extra)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual(self.removed_ids(), [], r.stdout)
+                self.assertIn("another Docker engine or image store", r.stdout)
+
+    def test_docker_logs_its_keeps_and_docker_sizes_in_the_run_line(self) -> None:
+        # Sol's review of 15bbd948: the run's JSON line had the step's removals but no keep and no size.
+        log = self.root / "log.jsonl"
+        r = self.clean("--apply", "docker", **self.images(), AGENT_CLEAN_LOG=str(log))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [step] = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])["steps"]
+        self.assertEqual((step["step"], step["removed"], step["bytes"]), ("docker", 5, 0), step)
+        self.assertEqual(step["kept"], {"newest": 8, "pinned": 2, "recent": 1, "records": 1, "used": 1}, step)
+        self.assertEqual(step["sizes"], {"removed": 5 * 10**9, "newest": 8 * 10**9, "pinned": 2 * 10**9,
+                                         "recent": 10**9, "records": 10**9, "used": 10**9}, step)
+        # Sol's review of 4e658ffb: a reason whose images Docker gives as 0 bytes was left out of sizes.
+        log.unlink()
+        r = self.clean("--apply", "docker", **self.stub([{"Id": sid("sha256:empty"), "RepoTags": ["empty:1"], "Size": 0, "Created": OLD}]),
+                       AGENT_CLEAN_LOG=str(log))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [step] = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])["steps"]
+        self.assertEqual((step["kept"], step["sizes"]), ({"newest": 1}, {"removed": 0, "newest": 0}), step)
+        # Sol's review of 3f309419: an image kept after the first read chose it (here no longer as it was when
+        # read right before its removal) was counted without its size.
+        log.unlink()
+        self.log.unlink(missing_ok=True)
+        Path(f"{self.log}.removed").unlink(missing_ok=True)
+        settings = self.images()
+        listed = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
+        after = json.dumps([{**i, "RepoTags": ["zero:1", "zero:again"]} if i["Id"] == sid("sha256:zero-old") else i for i in listed])
+        r = self.clean("--apply", "docker", **settings, STUB_DOCKER_IMAGES_JSON_AFTER=after, AGENT_CLEAN_LOG=str(log))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [step] = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])["steps"]
+        self.assertEqual((step["kept"]["changed"], step["sizes"]["changed"]), (1, 10**9), step)
+
+    def test_docker_removes_up_to_20_images_at_a_time(self) -> None:
+        rows = [("sha256:big-new", OLD, ["big:new"]), *((f"sha256:big-{n}", OLDER, [f"big:{n}"]) for n in range(45))]
+        r = self.clean("--apply", "docker", **self.images(rows))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([len(c.split()) - 4 for c in self.calls() if c.startswith("image rm")], [20, 20, 5], r.stdout)
+        self.assertIn("docker: removed 45 of 46 images", r.stdout)
 
     def test_a_relative_root_is_refused(self) -> None:
         # Sol's review of f3b13f75: a relative root reached rm as given, against the working directory.
@@ -2523,6 +4265,7 @@ class DockerVolumes(unittest.TestCase):
         # ROOT is set: the script's commands are found on AGENT_CLEAN_PATH, here the stubs first (command_env).
         path = f"{stubs}:{os.environ['PATH']}"
         env = mock.patch.dict(os.environ, {"PATH": path, "AGENT_CLEAN_PATH": path, "STUB_LOG": str(self.log),
+                                           "STUB_PYTHON": sys.executable,
                                            "AGENT_CLEAN_PRESSURE_FILE": str(self.root / "pressure"),
                                            "AGENT_CLEAN_VOLUME_NOW": str(self.now)})
         _ = env.start()
@@ -2611,7 +4354,8 @@ class DockerVolumes(unittest.TestCase):
                 time.sleep(3)  # the list of containers uses up the 2 s budget
             return real_run(args, *rest, **kwargs)
 
-        env = {"STUB_DOCKER_PSA": "c1", "STUB_DOCKER_IMAGES": "sha256:aa", "AGENT_CLEAN_STAGING": str(self.root / "staging"),
+        env = {"STUB_DOCKER_PSA": cid("c1"), "STUB_DOCKER_IMAGES": "sha256:aa", "AGENT_CLEAN_STAGING": str(self.root / "staging"),
+               "AGENT_CLEAN_DOCKER_RECORD": str(self.root / "docker-images.json"),
                "AGENT_CLEAN_DISKS": "", **{name: "" for name in ROOT_SETTINGS}}
         out = io.StringIO()
         with mock.patch.dict(os.environ, env), mock.patch.object(self.m, "LOCK", str(self.root / "lock" / "run.lock")), \
@@ -2641,28 +4385,1412 @@ class DockerVolumes(unittest.TestCase):
         self.assertFalse(step.ok)
         self.assertEqual(run.call_count, 1)
 
+    # Two images of repository r, no container: r:old, first seen before r:new, is superseded.
+    def superseded_env(self, images: list[tuple[str, str, list[str]]] | None = None) -> dict[str, str]:
+        """The docker stub's settings for IMAGES (name, first seen, tags; r:old and r:new), and the step's
+        record of them in this test's tree."""
+        images = images or [("old", OLDER, ["r:old"]), ("new", OLD, ["r:new"])]
+        record = self.root / "docker-images.json"
+        _ = record.write_text(json.dumps({"version": 1, "engine": ENGINE, "images": {sid(name): record_entry(tags, seen)
+                                                                       for name, seen, tags in images}}), encoding="utf-8")
+        return {"STUB_DOCKER_PSA": cid("c1"), "AGENT_CLEAN_DOCKER_RECORD": str(record),
+                "STUB_DOCKER_CONTAINERS_JSON": json.dumps([{"Id": cid("c1"), "Image": sid("other"), "Mounts": []}]),
+                "STUB_DOCKER_IMAGES": " ".join(sid(name) for name, _, _ in images),
+                "STUB_DOCKER_IMAGES_JSON": json.dumps([{"Id": sid(name), "RepoTags": tags, "Size": 1}
+                                                       for name, _, tags in images])}
+
     def test_docker_image_commands_have_current_progress_labels(self) -> None:
         real_run = self.m.run
         progress: list[tuple[str, str]] = []
-        image = {"Id": "sha256:old", "Created": OLD, "RepoTags": [], "RepoDigests": []}
 
         def run(args: list[str], **kwargs: Any) -> Any:
             command = " ".join(args[1:3])
-            if command in ("builder prune", "image prune", "ps -aq", "image rm"):
+            if command in ("builder prune", "ps -aq", "image rm"):
                 progress.append((command, self.m.DOING.what))
             return real_run(args, **kwargs)
 
         step = self.m.Step("docker", True)
-        env = {"STUB_DOCKER_IMAGES": "sha256:old", "STUB_DOCKER_IMAGES_JSON": json.dumps([image])}
-        with mock.patch.dict(os.environ, env), mock.patch.object(self.m, "run", side_effect=run), \
+        with mock.patch.dict(os.environ, self.superseded_env()), mock.patch.object(self.m, "run", side_effect=run), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.m.step_docker(step)
         self.assertTrue(step.ok)
-        self.assertEqual(self.calls("image rm"), ["image rm sha256:old"])
+        self.assertEqual(self.calls("image rm"), [f"image rm --no-prune -- {sid('old')}"])
         self.assertEqual(progress, [("builder prune", "docker: pruning build cache"),
-                                    ("image prune", "docker: pruning dangling images"),
                                     ("ps -aq", "docker: finding unused old images"),
+                                    ("ps -aq", "docker: removing old images"),
+                                    ("ps -aq", "docker: removing old images"),
                                     ("image rm", "docker: removing old images")])
+
+    def test_docker_names_the_builder_of_the_endpoint_it_pinned_in_each_call(self) -> None:
+        # Sol's review of 1eaae1c6: Docker 29.9.3 hands `docker builder prune` to Buildx, which took the
+        # builder an explicit BUILDX_BUILDER names past the DOCKER_HOST the step pins, and pruned the cache of
+        # another BuildKit endpoint. Where BUILDX_BUILDER names none and Docker's config aliases `builder`
+        # (`docker buildx install`), Buildx takes the builder `docker buildx use` saved. Each call of the step
+        # names "default", the pinned endpoint's own builder, and BUILDX_BUILDER is as it was once the step ends.
+        builders = Path(f"{self.log}.builder")
+        named = {"Name": "stub", "Metadata": {}, "Endpoints": {"docker": {"Host": "tcp://remote:2376", "SkipTLSVerify": False}},
+                 "TLSMaterial": {}, "Storage": {"MetadataPath": "x", "TLSPath": "x"}}
+        for case, chosen, host, extra in (
+                ("another builder, DOCKER_HOST set", "other", "unix:///stub/a.sock", {}),
+                ("another builder, the default context", "other", None, {}),
+                ("another builder, a named context", "other", None, {"STUB_DOCKER_CONTEXT_ANSWER": json.dumps([named])}),
+                ("an empty name", "", None, {}),
+                ("no name", None, None, {})):
+            with self.subTest(case=case):
+                for path in (self.log, builders, Path(f"{self.log}.removed")):
+                    path.unlink(missing_ok=True)
+                step = self.m.Step("docker", True)
+                with mock.patch.dict(os.environ, {**self.superseded_env(), **extra}), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    for name, value in (("BUILDX_BUILDER", chosen), ("DOCKER_HOST", host)):
+                        if value is None:
+                            _ = os.environ.pop(name, None)
+                        else:
+                            os.environ[name] = value
+                    self.m.step_docker(step)
+                    after = os.environ.get("BUILDX_BUILDER")
+                said = builders.read_text(encoding="utf-8").splitlines()
+                self.assertTrue(step.ok, out.getvalue())
+                self.assertIn("default builder prune --force --filter until=168h", said)
+                self.assertEqual([line for line in said if not line.startswith("default ")], [], said)
+                self.assertEqual(self.calls("image rm"), [f"image rm --no-prune -- {sid('old')}"], out.getvalue())
+                self.assertEqual(after, chosen)
+
+    def test_every_docker_call_of_the_image_step_ends_within_10_minutes(self) -> None:
+        # agent-clean.timer runs the step: a call past the run's budget must end as soon as one of
+        # docker-volumes' (box-cleanup.md: "a Docker call (10 minutes at most)").
+        real_run = self.m.run
+        timeouts: dict[str, float] = {}
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            timeouts[" ".join(args[:3])] = kwargs["timeout"]
+            return real_run(args, **kwargs)
+
+        step = self.m.Step("docker", True)
+        with mock.patch.dict(os.environ, self.superseded_env()), mock.patch.object(self.m, "run", side_effect=run), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.m.step_docker(step)
+        self.assertTrue(step.ok)
+        self.assertEqual(sorted(timeouts), ["docker builder prune", "docker context inspect", "docker image inspect",
+                                            "docker image ls", "docker image rm", "docker info --format",
+                                            "docker inspect --type", "docker ps -aq"])
+        self.assertEqual({name: t for name, t in timeouts.items() if t > 600}, {})
+
+    def test_no_docker_call_of_the_image_step_is_given_longer_than_the_budget_has_left(self) -> None:
+        # Sol's review of 7601ff3b: with 50 ms of the budget left, each call still got 1 s.
+        real_run = self.m.run
+        timeouts: dict[str, float] = {}
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            timeouts[" ".join(args[:3])] = kwargs["timeout"]
+            return real_run(args, **{**kwargs, "timeout": 60})
+
+        step = self.m.Step("docker", True)
+        with mock.patch.dict(os.environ, self.superseded_env()), mock.patch.object(self.m, "run", side_effect=run), \
+                mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                mock.patch.object(self.m.BUDGET, "left", return_value=0.05), contextlib.redirect_stdout(io.StringIO()):
+            self.m.step_docker(step)
+        self.assertIn("docker image rm", timeouts)
+        self.assertEqual({name: t for name, t in timeouts.items() if t > 0.05}, {})
+
+    def test_a_failed_image_removal_is_no_budget_stop_when_the_budget_ends_as_it_is_logged(self) -> None:
+        # Sol's review of 7601ff3b: the budget ran out while `docker image rm ...: FAILED` was logged,
+        # and the step then took Docker's error for a stop of its own.
+        real_run = self.m.run
+        spent = False
+        say = self.m.say
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            if args[1:3] == ["image", "rm"]:
+                return subprocess.CompletedProcess(args, 1, "", "Error response from daemon: input/output error")
+            return real_run(args, **kwargs)
+
+        def slow_journal(line: str) -> None:
+            nonlocal spent
+            if "FAILED" in line:
+                spent = True  # the deadline passes while the journal writes the line
+            say(line)
+
+        step = self.m.Step("docker", True)
+        with mock.patch.dict(os.environ, self.superseded_env()), mock.patch.object(self.m, "run", side_effect=run), \
+                mock.patch.object(self.m.BUDGET, "spent", side_effect=lambda: spent), \
+                mock.patch.object(self.m, "say", side_effect=slow_journal), contextlib.redirect_stdout(io.StringIO()):
+            self.m.step_docker(step)
+        self.assertFalse(step.ok)
+
+    def test_docker_counts_the_images_a_budget_stop_leaves_for_the_next_run(self) -> None:
+        # Sol's review of 15acf081: the last line must count each image once, removed or kept. Three
+        # batches (20, 20 and 5): the budget ends in the second's read right before its removal, and the
+        # third, not reached, counts too.
+        env = self.superseded_env([*((f"r{n}", OLDER, [f"r:{n}"]) for n in range(45)), ("r-new", OLD, ["r:new"])])
+        real_run = self.m.run
+        removing = read_back = False
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            nonlocal removing, read_back
+            read_back = read_back or (removing and args[1:3] == ["image", "inspect"])
+            removing = removing or args[1:3] == ["image", "rm"]
+            return real_run(args, **kwargs)
+
+        step, said = self.m.Step("docker", True), io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(self.m, "run", side_effect=run), \
+                mock.patch.object(self.m.BUDGET, "spent", side_effect=lambda: read_back), contextlib.redirect_stdout(said):
+            self.m.step_docker(step)
+        self.assertTrue(step.ok, said.getvalue())
+        self.assertEqual(len(self.calls("image rm")), 1, said.getvalue())
+        self.assertIn("docker: removed 20 of 46 images", said.getvalue())
+        self.assertIn("kept {'left': 25, 'newest': 1}; time budget reached", said.getvalue())
+
+    def test_docker_counts_a_removal_the_budget_cut_off_as_unknown(self) -> None:
+        # Sol's review of 8c06d6a6: `image rm` may have taken some of its images before the budget ended it.
+        real_run = self.m.run
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            return f"timed out after {kwargs['timeout']}s" if args[1:3] == ["image", "rm"] else real_run(args, **kwargs)
+
+        step, said = self.m.Step("docker", True), io.StringIO()
+        with mock.patch.dict(os.environ, self.superseded_env()), mock.patch.object(self.m, "run", side_effect=run), \
+                mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+            self.m.step_docker(step)
+        self.assertTrue(step.ok, said.getvalue())
+        self.assertIn("docker: removed 0 of 2 images, 0.0 GB", said.getvalue())
+        self.assertIn("kept {'newest': 1, 'unknown': 1}; time budget reached", said.getvalue())
+
+    def test_docker_removes_no_image_the_clock_made_younger_than_its_days_since_the_first_read(self) -> None:
+        # Sol's review of 93bd9aa9: the first read chose an image 8 days old in the record; the clock went
+        # back 2 days before the read right before its removal, and the image went at 6 days. Each image
+        # goes only while the record has it as old as the step's days by the clock of that read.
+        real = datetime.datetime
+        start = real.now(datetime.timezone.utc)
+        # r:new 3 days old in the record: the clock 2 days back is still after each time in it.
+        eight, three = ((start - datetime.timedelta(days=n)).strftime("%Y-%m-%dT%H:%M:%S.%fZ") for n in (8, 3))
+        shifted = back = False
+
+        class Clock(real):
+            @classmethod
+            @override
+            def now(cls, tz: datetime.tzinfo | None = None) -> Any:
+                # After the first read, 2 days back, as a time server's correction would set it.
+                return real.now(tz) - (datetime.timedelta(days=2) if shifted else datetime.timedelta(0))
+
+        first_read = self.m.old_images
+
+        def read_then_shift(*args: Any, **kwargs: Any) -> Any:
+            nonlocal shifted
+            result = first_read(*args, **kwargs)
+            shifted = back
+            return result
+
+        clock = types.SimpleNamespace(datetime=Clock, timezone=datetime.timezone, timedelta=datetime.timedelta)
+        # The step removed with the clock as it was takes the image from the stub: that case goes last.
+        for back, said in ((True, "docker: removed 0 of 2 images"), (False, "docker: removed 1 of 2 images")):
+            with self.subTest(back=back):
+                shifted = False
+                step, out = self.m.Step("docker", True), io.StringIO()
+                with mock.patch.dict(os.environ, self.superseded_env([("old", eight, ["r:old"]), ("new", three, ["r:new"])])), \
+                        mock.patch.object(self.m, "datetime", clock), mock.patch.object(self.m, "old_images", side_effect=read_then_shift), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(out):
+                    self.m.step_docker(step)
+                self.assertTrue(step.ok, out.getvalue())
+                self.assertIn(said, out.getvalue())
+                self.assertEqual("'changed': 1" in out.getvalue(), back, out.getvalue())
+
+    def test_docker_removes_no_image_the_clock_made_younger_than_its_days_since_the_read_before_its_removal(self) -> None:
+        # Sol's review of 3f309419: the clock went back after Docker's last answer to the read right before a
+        # removal and before the step started the images' clocks again, which it wrote with that time, and
+        # the image went one second under its days. That read reads the clock last of all, checks the age by
+        # it, and the restart is written with it. Of 9fedae25: a clock gone back since Docker answered that
+        # read fails the step, and that read writes nothing (the record would take a time after the clock's).
+        real = datetime.datetime
+        start = real.now(datetime.timezone.utc)
+        # r:new 3 days old in the record: the clock 2 days back is still after each time in it.
+        eight, three = ((start - datetime.timedelta(days=n)).strftime("%Y-%m-%dT%H:%M:%S.%fZ") for n in (8, 3))
+        shifted = back = False
+
+        class Clock(real):
+            @classmethod
+            @override
+            def now(cls, tz: datetime.tzinfo | None = None) -> Any:
+                # Once Docker has answered the read right before the removal, 2 days back.
+                return real.now(tz) - (datetime.timedelta(days=2) if shifted else datetime.timedelta(0))
+
+        read = self.m.read_snapshot
+        reads = 0
+
+        def read_then_shift(*args: Any, **kwargs: Any) -> Any:
+            nonlocal shifted, reads
+            result = read(*args, **kwargs)
+            reads += 1
+            shifted = back and reads > 1
+            return result
+
+        clock = types.SimpleNamespace(datetime=Clock, timezone=datetime.timezone, timedelta=datetime.timedelta)
+        for back, said in ((True, "docker: removed 0 of 2 images"), (False, "docker: removed 1 of 2 images")):
+            with self.subTest(back=back):
+                # Each case from a stub with both images: a case that removed one takes it from the stub.
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                shifted, reads = False, 0
+                step, out = self.m.Step("docker", True), io.StringIO()
+                with mock.patch.dict(os.environ, self.superseded_env([("old", eight, ["r:old"]), ("new", three, ["r:new"])])), \
+                        mock.patch.object(self.m, "datetime", clock), mock.patch.object(self.m, "read_snapshot", side_effect=read_then_shift), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(out):
+                    self.m.step_docker(step)
+                self.assertEqual(step.ok, not back, out.getvalue())
+                self.assertIn(said, out.getvalue())
+                self.assertEqual("when Docker answered the read right before the removal: it went back" in out.getvalue(), back,
+                                 out.getvalue())
+                self.assertNotIn("'changed'", out.getvalue())
+
+    def test_docker_removes_no_image_once_the_clock_reads_before_a_time_in_its_record(self) -> None:
+        # Sol's review of f0b6d872: the clock went back after Docker's last answer to the read right before a
+        # removal, below the time the record first saw r:new; r:old was still old enough and went, and the
+        # record the step wrote then held a time after the clock's, which the next run cannot read. As the
+        # first read, the read right before a removal takes no clock before a time in the record.
+        real = datetime.datetime
+        start = real.now(datetime.timezone.utc)
+        ten, just = ((start - delta).strftime("%Y-%m-%dT%H:%M:%S.%fZ") for delta in (datetime.timedelta(days=10), datetime.timedelta(seconds=1)))
+        shifted = back = False
+
+        class Clock(real):
+            @classmethod
+            @override
+            def now(cls, tz: datetime.tzinfo | None = None) -> Any:
+                # Once Docker has answered the read right before the removal, an hour back.
+                return real.now(tz) - (datetime.timedelta(hours=1) if shifted else datetime.timedelta(0))
+
+        read = self.m.read_snapshot
+        reads = 0
+
+        def read_then_shift(*args: Any, **kwargs: Any) -> Any:
+            nonlocal shifted, reads
+            result = read(*args, **kwargs)
+            reads += 1
+            shifted = back and reads > 1
+            return result
+
+        clock = types.SimpleNamespace(datetime=Clock, timezone=datetime.timezone, timedelta=datetime.timedelta)
+        for back in (True, False):
+            with self.subTest(back=back):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                shifted, reads = False, 0
+                step, out = self.m.Step("docker", True), io.StringIO()
+                with mock.patch.dict(os.environ, self.superseded_env([("old", ten, ["r:old"]), ("new", just, ["r:new"])])), \
+                        mock.patch.object(self.m, "datetime", clock), mock.patch.object(self.m, "read_snapshot", side_effect=read_then_shift), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(out):
+                    self.m.step_docker(step)
+                self.assertEqual(step.ok, not back, out.getvalue())
+                self.assertEqual(len(self.calls("image rm")), 0 if back else 1, out.getvalue())
+                if back:
+                    self.assertIn("a time in the image record: it went back", out.getvalue())
+
+    def test_docker_removes_no_image_once_the_clock_read_while_docker_answered_is_before_a_time_in_its_record(self) -> None:
+        # Sol's review of 649bf161: the clock went back while Docker answered the read right before a removal
+        # and came back before its last reading; the step wrote that read's time into the record, before
+        # times the record held, and the next run could not read it. Each clock the read takes must be no
+        # earlier than any time in the record.
+        real = datetime.datetime
+        start = real.now(datetime.timezone.utc)
+        ten, just = ((start - delta).strftime("%Y-%m-%dT%H:%M:%S.%fZ") for delta in (datetime.timedelta(days=10), datetime.timedelta(seconds=1)))
+        shifted = False
+
+        class Clock(real):
+            @classmethod
+            @override
+            def now(cls, tz: datetime.tzinfo | None = None) -> Any:
+                return real.now(tz) - (datetime.timedelta(hours=1) if shifted else datetime.timedelta(0))
+
+        read = self.m.read_snapshot
+        reads = 0
+
+        def read_back(*args: Any, **kwargs: Any) -> Any:
+            # The read right before the removal (the second) answered while the clock was an hour back.
+            nonlocal shifted, reads
+            reads += 1
+            shifted = back and reads > 1
+            try:
+                return read(*args, **kwargs)
+            finally:
+                shifted = False
+
+        clock = types.SimpleNamespace(datetime=Clock, timezone=datetime.timezone, timedelta=datetime.timedelta)
+        for back in (True, False):
+            with self.subTest(back=back):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                reads = 0
+                step, out = self.m.Step("docker", True), io.StringIO()
+                with mock.patch.dict(os.environ, self.superseded_env([("old", ten, ["r:old"]), ("new", just, ["r:new"])])), \
+                        mock.patch.object(self.m, "datetime", clock), mock.patch.object(self.m, "read_snapshot", side_effect=read_back), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(out):
+                    self.m.step_docker(step)
+                self.assertEqual(step.ok, not back, out.getvalue())
+                self.assertEqual(len(self.calls("image rm")), 0 if back else 1, out.getvalue())
+
+    def test_docker_removes_no_image_by_ages_the_record_on_disk_no_longer_holds(self) -> None:
+        # Sol's review of 649bf161: the record was removed (box-cleanup.md: removing it starts the record
+        # again) after the first read, and the read right before the removal used the ages it had held,
+        # wrote them back, and r:old went. That read reads the record on disk too.
+        real = self.m.still_chosen
+
+        def reset_then_read(*args: Any, **kwargs: Any) -> Any:
+            (self.root / "docker-images.json").unlink()
+            return real(*args, **kwargs)
+
+        step, said = self.m.Step("docker", True), io.StringIO()
+        with mock.patch.dict(os.environ, self.superseded_env()), mock.patch.object(self.m, "still_chosen", side_effect=reset_then_read), \
+                mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+            self.m.step_docker(step)
+        self.assertFalse(step.ok, said.getvalue())
+        self.assertEqual(self.calls("image rm"), [], said.getvalue())
+        self.assertIn("is not as this run left it", said.getvalue())
+
+    def test_docker_writes_no_record_of_a_first_read_another_engine_answered_part_of(self) -> None:
+        # Sol's review of 649bf161: one engine answered `docker info` and another the images (the context
+        # updated between them), and the record took the second's images under the first's ID. The first
+        # read reads the engine after the images too, and writes nothing when another answers.
+        settings = self.superseded_env()
+        (self.root / "docker-images.json").unlink()
+        step, said = self.m.Step("docker", True), io.StringIO()
+        with mock.patch.dict(os.environ, {**settings, "STUB_DOCKER_ENGINE_AFTER": "engine-2"}), \
+                mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+            self.m.step_docker(step)
+        self.assertFalse(step.ok, said.getvalue())
+        self.assertIn("answers after the first read", said.getvalue())
+        self.assertFalse((self.root / "docker-images.json").exists(), said.getvalue())
+        self.assertEqual(self.calls("image rm"), [], said.getvalue())
+
+    def test_docker_keeps_its_copies_of_tls_files_in_a_folder_of_its_own_gone_however_the_step_ends(self) -> None:
+        # Main's request on the copy of 649bf161's fix: the folder the step copies a context's TLS files to
+        # is mode 0700, the run's user's, and gone when the step ends: after a success, a failure (the
+        # build cache prune, a context it cannot pin, the record unreadable), or a SIGTERM (Terminated).
+        tls, tmp = self.root / "context-tls", self.root / "tmp"
+        (tls / "docker").mkdir(parents=True, exist_ok=True)
+        tmp.mkdir()
+        for name in ("ca.pem", "cert.pem", "key.pem"):
+            _ = (tls / "docker" / name).write_text(f"{name}\n", encoding="utf-8")
+        context = {"STUB_DOCKER_CONTEXT_HOST": "tcp://remote:2376", "STUB_DOCKER_CONTEXT_TLS": str(tls)}
+        real_pin = self.m.pin_endpoint
+        seen: list[tuple[int, int, list[str]]] = []
+
+        def pin(tls_dir: str) -> Any:
+            try:
+                return real_pin(tls_dir)
+            finally:
+                st = os.stat(tls_dir)
+                seen.append((stat.S_IMODE(st.st_mode), st.st_uid, sorted(os.listdir(tls_dir))))
+
+        def terminated(*_args: Any, **_kwargs: Any) -> Any:
+            raise self.m.Terminated()
+
+        for case, extra, patches, ok, files in (
+                ("a success", {}, {}, True, ["ca.pem", "cert.pem", "key.pem"]),
+                ("the build cache prune fails", {"STUB_DOCKER_FAIL": "builder-prune"}, {}, False, ["ca.pem", "cert.pem", "key.pem"]),
+                ("a context it cannot pin", {"STUB_DOCKER_CONTEXT_ANSWER": "[]"}, {}, False, []),
+                ("a SIGTERM", {}, {"read_engine": terminated}, None, ["ca.pem", "cert.pem", "key.pem"])):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                seen.clear()
+                step, said = self.m.Step("docker", True), io.StringIO()
+                with contextlib.ExitStack() as stack:
+                    _ = stack.enter_context(mock.patch.dict(os.environ, {**self.superseded_env(), **context, **extra}))
+                    _ = stack.enter_context(mock.patch.object(self.m.tempfile, "tempdir", str(tmp)))
+                    _ = stack.enter_context(mock.patch.object(self.m, "pin_endpoint", side_effect=pin))
+                    for name, effect in patches.items():
+                        _ = stack.enter_context(mock.patch.object(self.m, name, side_effect=effect))
+                    _ = stack.enter_context(mock.patch.object(self.m.BUDGET, "spent", return_value=False))
+                    _ = stack.enter_context(mock.patch.object(self.m.BUDGET, "left", return_value=100.0))
+                    _ = stack.enter_context(contextlib.redirect_stdout(said))
+                    if ok is None:
+                        with self.assertRaises(self.m.Terminated):
+                            self.m.step_docker(step)
+                    else:
+                        self.m.step_docker(step)
+                        self.assertEqual(step.ok, ok, said.getvalue())
+                self.assertEqual(seen, [(0o700, os.geteuid(), files)], said.getvalue())
+                self.assertEqual(os.listdir(tmp), [], said.getvalue())
+                self.assertFalse(any(name in os.environ for name in ("DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")), said.getvalue())
+        # The control: the same SIGTERM with the folder's removal undone leaves it, and this test sees it.
+        with mock.patch.dict(os.environ, {**self.superseded_env(), **context}), mock.patch.object(self.m.tempfile, "tempdir", str(tmp)), \
+                mock.patch.object(self.m, "read_engine", side_effect=terminated), mock.patch.object(self.m, "remove_tls_dir"), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(self.m.Terminated):
+            self.m.step_docker(self.m.Step("docker", True))
+        self.assertEqual(len(os.listdir(tmp)), 1)
+
+    def test_docker_takes_no_reference_docker_lists_by_another_name_and_none_it_gives_no_tag(self) -> None:
+        # Sol's review of 5b4621e2. Shadowed: x:old's image loaded as docker.io/x:old (a record named in
+        # another form, listed twice as x:old) and tagged docker.io/docker.io/x:old, which RepoTags gives
+        # as one docker.io/x:old with the digest docker.io/x@<ID>, while the listing gives three x:old rows.
+        # Read as of docker.io/x alone, the image left repository x in the record, came back to it as new
+        # once the nested tag moved, and superseded x:new. Tagless: an archive named docker.io/library/x
+        # with no tag, which Docker lists with the tag <none>, and gives as x with the digest x@<ID>; the
+        # step failed on a name its grammar did not parse.
+        here = [("old", OLDER, ["x:old"]), ("new", OLD, ["x:new"])]
+        shadowed = {"RepoTags": ["docker.io/x:old"], "RepoDigests": [f"docker.io/x@{sid('old')}"]}
+        tagless = {"RepoTags": ["x"], "RepoDigests": [f"x@{sid('old')}"]}
+        for case, fields, rows, ok, kept, said in (
+                ("shadowed", shadowed, [f"{sid('old')}\tx\told"] * 3, False, "", "cannot be told"),
+                # The nested tag alone, listed once as Docker shows it: whether a record of x hides behind it
+                # cannot be told either (below).
+                ("nested alone", shadowed, [f"{sid('old')}\tx\told"], False, "", "cannot be told"),
+                # Sol's review of 1eaae1c6: digest records docker.io/x@<ID> in another form and
+                # docker.io/docker.io/x@<ID>, given as one docker.io/x@<ID>, which the listing does not show.
+                ("a digest record of one form", {"RepoTags": [f"docker.io/x@{sid('old')}", "x:anchor"],
+                                                 "RepoDigests": [f"docker.io/x@{sid('old')}", f"x@{sid('old')}"]},
+                 [f"{sid('old')}\tx\tanchor"], False, "", "cannot be told"),
+                ("tagless", tagless, [f"{sid('old')}\tx\t<none>"], True, "'records': 1", ""),
+                # Sol's review of 1eaae1c6: the record docker.io/x:old in another form beside
+                # docker.io/docker.io/x:distinct, both given as is with the one digest docker.io/x@<ID>, and
+                # listed once each as x:old and x:distinct: which of the two is of docker.io/x cannot be told.
+                ("two names of one form", {"RepoTags": ["docker.io/x:old", "docker.io/x:distinct"], "RepoDigests": [f"docker.io/x@{sid('old')}"]},
+                 [f"{sid('old')}\tx\told", f"{sid('old')}\tx\tdistinct"], False, "", "cannot be told")):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                env = self.superseded_env(here)
+                fixture = [{**image, **fields} if image["Id"] == sid("old") else image for image in json.loads(env["STUB_DOCKER_IMAGES_JSON"])]
+                record = Path(env["AGENT_CLEAN_DOCKER_RECORD"])
+                before = record.read_text(encoding="utf-8")
+                step, out = self.m.Step("docker", True), io.StringIO()
+                with mock.patch.dict(os.environ, {**env, "STUB_DOCKER_IMAGES_JSON": json.dumps(fixture), "STUB_DOCKER_UNLISTED": sid("old"),
+                                                  "STUB_DOCKER_IMAGES_LS_EXTRA": "\n".join(rows)}), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(out):
+                    self.m.step_docker(step)
+                gone = Path(f"{self.log}.removed")
+                self.assertEqual(step.ok, ok, out.getvalue())
+                self.assertEqual(gone.read_text(encoding="utf-8").split() if gone.exists() else [], [], out.getvalue())
+                self.assertIn(kept, out.getvalue())
+                self.assertIn(said, out.getvalue())
+                if not ok:
+                    self.assertEqual(record.read_text(encoding="utf-8"), before)
+
+    def test_docker_reads_each_name_as_docker_shows_it(self) -> None:
+        # Sol's review of 67750711: Docker shows a name without docker.io/ (and library/), in its listing and in
+        # the answer of a removal, so the step reads each reference so (familiar); and two records Docker shows
+        # as one name (docker.io/library/r:old, given as r:old, beside a record named docker.io/r:old, given as
+        # it is, collectRepoTagsAndDigests) make the image not one the step takes by its ID.
+        for given, shown in (("r:1", "r:1"), ("docker.io/r:1", "r:1"), ("docker.io/library/r:1", "r:1"), ("index.docker.io/r:1", "r:1"),
+                             ("docker.io/a/b:1", "a/b:1"), ("docker.io/library/a/b:1", "library/a/b:1"), ("localhost/r:1", "localhost/r:1"),
+                             ("docker.io/localhost/r:1", "localhost/r:1"), ("ghcr.io/a/b@" + "sha256:" + "1" * 64, "ghcr.io/a/b@sha256:" + "1" * 64),
+                             ("localhost:5000/r", "localhost:5000/r")):
+            with self.subTest(given=given):
+                self.assertEqual(self.m.familiar(given), shown)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        image_id = sid("old")
+        for tags, digests, refs, whole, raw in (
+                (["r:old"], [f"r@{image_id}"], ("r:old",), True, frozenset()),
+                (["docker.io/r:old"], [], ("r:old",), True, frozenset({"r:old"})),
+                (["r:old", "docker.io/r:old"], [f"r@{image_id}"], ("r:old",), False, frozenset({"r:old"})),
+                (["index.docker.io/localhost/x:old"], [], ("localhost/x:old",), True, frozenset({"localhost/x:old"}))):
+            with self.subTest(tags=tags):
+                seen = self.m.observe({"Id": image_id, "RepoTags": tags, "RepoDigests": digests, "Size": 1}, now)
+                self.assertEqual((seen.refs, seen.whole, seen.raw), (refs, whole, raw))
+        # Sol's reviews of 5b4621e2 and 1eaae1c6: a name Docker gives in another form than it shows it, with
+        # its own digest, is a record named so (docker.io/docker.io/x:nested is given as docker.io/x:nested),
+        # and may hide a record of repository x in another form, which inspect gives as the same name (or not
+        # at all, a digest record): the image's repositories cannot be told, and the read fails.
+        for tags, digests in ((["docker.io/x:nested"], [f"docker.io/x@{image_id}"]),
+                              (["docker.io/x:nested", "x:control"], [f"docker.io/x@{image_id}", f"x@{image_id}"]),
+                              ([f"docker.io/x@{image_id}", "x:anchor"], [f"docker.io/x@{image_id}", f"x@{image_id}"])):
+            with self.subTest(tags=tags):
+                with self.assertRaisesRegex(ValueError, "its references cannot be told"):
+                    _ = self.m.observe({"Id": image_id, "RepoTags": tags, "RepoDigests": digests, "Size": 1}, now)
+
+    def test_docker_readers_say_which_part_of_an_answer_docker_does_not_give(self) -> None:
+        # Mutations of round 18 that no case killed: each of these checks had another one fail the same
+        # case first, or no case at all. Each is reached here, and says what it read.
+        now = datetime.datetime.now(datetime.timezone.utc)
+        image = sid("sha256:r-1")
+        hexa = image.removeprefix("sha256:")
+        answer = subprocess.CompletedProcess(["docker"], 0, json.dumps([{"Id": image}, None]), "")
+        with mock.patch.object(self.m, "docker_call", return_value=answer), \
+                self.assertRaisesRegex(ValueError, "did not answer a list of objects"):
+            _ = self.m.docker_objects(["image", "inspect"], [image], "image")  # an item that is no object, beside one for each asked
+        for case, tags, said in (("a tag twice", ["r:1", "r:1"], "that are not a list of names, each once"),
+                                 ("a tag that names an image ID", [f"sha256:{hexa}"], "which `docker image rm` of the image ID it names "
+                                  + "would take for that image, and remove this one")):
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, re.escape(said)):
+                _ = self.m.observe({"Id": image, "RepoTags": tags, "RepoDigests": [], "Size": 1}, now)
+        unsorted = record_entry(["r:a", "r:b"], OLDER)
+        unsorted["refs"] = ["r:b", "r:a"]
+        unsorted["repos"] = {"r": {"refs": ["r:b", "r:a"], "since": record_time(OLDER)}}
+        for case, images, said in (("references out of order", {image: unsorted}, "not a sorted list of references, each once"),
+                                   ("a reference that names an image ID", {image: record_entry([f"sha256:{hexa}"], OLDER)},
+                                    "not a sorted list of references, each once"),
+                                   ("an entry under a name that is no image ID", {"r-1": record_entry(["r:a"], OLDER)},
+                                    "under a name that is not a full image ID")):
+            with self.subTest(case=case):
+                path = self.root / "record.json"
+                _ = path.write_text(json.dumps({"version": 1, "engine": ENGINE, "images": images}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, re.escape(said)):
+                    _ = self.m.read_record(str(path), now)
+
+    def test_docker_takes_no_image_of_a_repository_docker_shows_for_two(self) -> None:
+        # Sol's review of 67750711: docker.io/localhost/x:old, the only image of its Docker Hub repository, and
+        # localhost/x:new, of the registry localhost, both show as repository localhost/x (Docker leaves out
+        # docker.io/), and the step removed the first as the second's predecessor. Of f5c6aa9b: the step
+        # asked for the tag docker.io/localhost/x:old, which Docker's lookup misses where the record is named
+        # index.docker.io/localhost/x:old. The step asks for docker.io/<repository>@<ID> of each image of a
+        # repository Docker could show for both, which Docker finds by any record of that image named for
+        # that repository. Of b6732f6d: where Docker has one, the read fails and writes nothing (below).
+        here = [("old", OLDER, ["localhost/x:old"]), ("new", OLD, ["localhost/x:new"])]
+        dotted = [("old", OLDER, ["reg.example/x:old"]), ("new", OLD, ["reg.example/x:new"])]
+        port = [("old", OLDER, ["localhost:5000/x:old"]), ("new", OLD, ["localhost:5000/x:new"])]
+        nested = [("old", OLDER, ["docker.io/x:old"]), ("new", OLD, ["docker.io/x:new"])]
+
+        def hub(repo: str, name: str, tag: str = "") -> str:
+            """What Docker finds of a Docker Hub record of the fixture image NAME in REPO: its digest name, and
+            the name of its TAG where the record is named as Docker writes one (a tag lookup misses another)."""
+            return f"docker.io/{repo}@{sid(name)}" + (f" docker.io/{repo}:{tag}" if tag else "")
+
+        # Of Sol's review of f5c6aa9b: `docker image load` of an archive named index.docker.io/localhost/x:old,
+        # a record inspect gives as it is, with no digest, and the listing twice as localhost/x:old.
+        legacy = {"STUB_DOCKER_UNLISTED": sid("old"), "STUB_DOCKER_IMAGES_LS_EXTRA": "\n".join([f"{sid('old')}\tlocalhost/x\told"] * 2),
+                  "STUB_DOCKER_TWINS": hub("localhost/x", "old"),
+                  "STUB_DOCKER_RM_SHOWN": json.dumps({"index.docker.io/localhost/x:old": "localhost/x:old"})}
+        for case, images, settings, ok, removed, kept, asked in (
+                ("one registry's images", here, {}, True, [sid("old")], "", True),
+                ("the old one of Docker Hub", here, {"STUB_DOCKER_TWINS": hub("localhost/x", "old", "old")}, False, [],
+                 "docker: remove no image", True),
+                ("the new one of Docker Hub", here, {"STUB_DOCKER_TWINS": hub("localhost/x", "new", "new")}, False, [],
+                 "docker: remove no image", True),
+                ("the old one of Docker Hub, loaded under a legacy name", here, legacy, False, [], "docker: remove no image", True),
+                ("a registry with a dot", dotted, {"STUB_DOCKER_TWINS": hub("reg.example/x", "old", "old")}, False, [],
+                 "docker: remove no image", True),
+                ("one of Docker Hub since the first read", here, {"STUB_DOCKER_TWINS_AFTER": hub("localhost/x", "old", "old")}, False, [],
+                 "cannot be read again", True),
+                ("an answer it cannot read", here, {"STUB_DOCKER_TWINS_SAY": "Error response from daemon: unexpected"}, False, [],
+                 "docker: remove no image", True),
+                ("an answer of another image", here, {"STUB_DOCKER_TWINS": hub("localhost/x", "old", "old"), "STUB_DOCKER_TWINS_WRONG": "1"},
+                 False, [], "docker: remove no image", True),
+                # A registry host with a port names no Docker Hub path, and docker.io/x only Docker Hub's
+                # docker.io/docker.io/x: Docker shows each for one repository only.
+                ("a registry with a port", port, {}, True, [sid("old")], "", False),
+                # (Since Sol's review of 1eaae1c6 such a name, given with its digest, fails the read: below.)
+                ("a Docker Hub path under docker.io", nested, {}, False, [], "docker: remove no image", False)):
+            if settings is legacy:
+                fixture = [{**image, "RepoTags": ["index.docker.io/localhost/x:old"], "RepoDigests": []} if image["Id"] == sid("old")
+                           else image for image in json.loads(self.superseded_env(here)["STUB_DOCKER_IMAGES_JSON"])]
+                settings = {**settings, "STUB_DOCKER_IMAGES_JSON": json.dumps(fixture)}
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                step, said = self.m.Step("docker", True), io.StringIO()
+                with mock.patch.dict(os.environ, {**self.superseded_env(images), **settings}), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+                    self.m.step_docker(step)
+                gone = Path(f"{self.log}.removed")
+                self.assertEqual(step.ok, ok, said.getvalue())
+                self.assertEqual(gone.read_text(encoding="utf-8").split() if gone.exists() else [], removed, said.getvalue())
+                self.assertIn(kept, said.getvalue())
+                self.assertEqual(any(" docker.io/" in call for call in self.calls("image inspect")), asked, self.calls("image inspect"))
+
+    def test_docker_writes_no_sighting_of_a_name_docker_shows_for_two_repositories(self) -> None:
+        # Sol's review of b6732f6d: `docker tag localhost/x:old docker.io/localhost/x:cross` gave the old image a
+        # name Docker shows as localhost/x:cross. The step kept both images of localhost/x that run, but wrote
+        # the name as one the old image gained in the registry's localhost/x, after the new one; once the
+        # Docker Hub tag went, the next run removed the new image, the newest of localhost/x. Rounds 21 to 25
+        # each found another spelling of one fault, a name Docker shows for two repositories (box-cleanup.md
+        # lists the class). Each member fails the read, at the first read and the final one, and writes nothing
+        # of it; once the name is gone, the next run removes the old image, as where there never was one. Of
+        # e363d1a0: a record with no tag of each member (`docker image load` of an archive so named), and the
+        # listing's rows as Docker 29.9.3's formatter gives them (a row per repository and tag as it reparses
+        # the name, no `<none>` row beside a tag of its repository). Of 06b7ca86: the legacy tag's rows as Docker
+        # gives them (one cross row, one old), and the nested members' digest, tag-and-digest and the pair that
+        # inspect gives as one name (docker.io/docker.io/r:old beside a raw docker.io/r:old: three rows r:old).
+        # Of c352039b: that pair as a digest record or a record with no tag, and no tag of r: Docker lists no
+        # row of the image at all, though it has it, so the read fails as for any image its listing leaves
+        # out that is in the record (read_gone).
+        cross = "sha256:" + "c" * 64
+        old = sid("old")
+        # observe's own line, which comes before the listing's (that one says "cannot be told" too).
+        hides = "gives in that form may hide one of another repository"
+
+        def listed(*rows: str) -> dict[str, str]:
+            """The old image listed as ROWS (a repository and a tag each), and by no row of its fixture's."""
+            return {"STUB_DOCKER_UNLISTED": sid("old"), "STUB_DOCKER_IMAGES_LS_EXTRA": "\n".join(f"{sid('old')}\t{row}" for row in rows)}
+        # No row at all: the first `image inspect` answers only what the listing shows, a later one (read_gone)
+        # the image too.
+        rowless = {"STUB_DOCKER_UNLISTED": sid("old")}
+        unlisted = "which its listing (`docker image ls -a`) does not show"
+
+        def run(settings: dict[str, str]) -> tuple[Any, str, list[str]]:
+            self.log.unlink(missing_ok=True)
+            Path(f"{self.log}.removed").unlink(missing_ok=True)
+            step, out = self.m.Step("docker", True), io.StringIO()
+            with mock.patch.dict(os.environ, settings), mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                    mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(out):
+                self.m.step_docker(step)
+            return step, out.getvalue(), self.calls("image rm")
+
+        for case, repo, tags, digests, twin, final, extra, says in (
+                ("a Docker Hub tag of localhost/x", "localhost/x", ["localhost/x:cross", "localhost/x:old"], None, True, False, {},
+                 "shows two repositories as localhost/x"),
+                ("a Docker Hub tag of localhost/x since the first read", "localhost/x", ["localhost/x:cross", "localhost/x:old"], None,
+                 True, True, {}, "cannot be read again"),
+                ("a Docker Hub tag of a host with a dot", "reg.example/x", ["reg.example/x:cross", "reg.example/x:old"], None, True,
+                 False, {}, "shows two repositories as reg.example/x"),
+                ("a Docker Hub tag of an IP address", "127.0.0.1/x", ["127.0.0.1/x:cross", "127.0.0.1/x:old"], None, True, False, {},
+                 "shows two repositories as 127.0.0.1/x"),
+                ("a Docker Hub digest record", "localhost/x", ["localhost/x:old", f"localhost/x@{cross}"], None, True, False,
+                 listed("localhost/x\told"), "shows two repositories as localhost/x"),
+                ("a Docker Hub record loaded under its legacy name", "localhost/x", ["index.docker.io/localhost/x:cross", "localhost/x:old"],
+                 [f"localhost/x@{sid('old')}"], True, False, listed("localhost/x\tcross", "localhost/x\told"),
+                 "shows two repositories as localhost/x"),
+                ("a Docker Hub digest record loaded under its legacy name", "localhost/x", [f"index.docker.io/localhost/x@{cross}", "localhost/x:old"],
+                 [f"localhost/x@{sid('old')}"], True, False, listed("localhost/x\told"), "shows two repositories as localhost/x"),
+                ("a Docker Hub tag with its digest", "localhost/x", [f"localhost/x:cross@{cross}", "localhost/x:old"], None, True, False, {},
+                 "shows two repositories as localhost/x"),
+                # Sol's review of e363d1a0: a record with no tag was set aside before either rule read it.
+                ("a Docker Hub record with no tag", "localhost/x", ["localhost/x"], None, True, False, {},
+                 "shows two repositories as localhost/x"),
+                # The registry's tag stays: the stub answers each lookup after the first inspect from the later
+                # fixture, and one without localhost/x:old would be a tag gone within the first read (read again).
+                ("a Docker Hub record with no tag since the first read", "localhost/x", ["localhost/x", "localhost/x:old"], None, True, True,
+                 {}, "cannot be read again"),
+                ("a Docker Hub record with no tag of a host with a dot", "local_host.example/x", ["local_host.example/x"], None, True, False,
+                 {}, "shows two repositories as local_host.example/x"),
+                ("a Docker Hub record with no tag loaded under its legacy name", "localhost/x", ["index.docker.io/localhost/x", "other/y:old"],
+                 [f"other/y@{sid('old')}"], True, False, listed("other/y\told"), "shows two repositories as localhost/x"),
+                # Safe since Sol's review of 1eaae1c6 (observe): a name given in another form than Docker shows it,
+                # with its own digest, of docker.io/docker.io/r and of docker.io/index.docker.io/r.
+                ("a nested Docker Hub tag", "r", ["docker.io/r:cross", "r:old"], None, False, False, listed("r\tcross", "r\told"),
+                 hides),
+                ("a nested Docker Hub tag under index.docker.io", "r", ["index.docker.io/r:cross", "r:old"], None, False, False,
+                 listed("r\tcross", "r\told"), hides),
+                ("a nested Docker Hub record with no tag", "r", ["docker.io/r", "r:old"], None, False, False, listed("r\told"),
+                 hides),
+                ("a nested Docker Hub record with no tag under index.docker.io", "r", ["index.docker.io/r", "r:old"], None, False, False,
+                 listed("r\told"), hides),
+                ("a nested Docker Hub digest record", "r", [f"docker.io/r@{old}", "r:old"], [f"docker.io/r@{old}", f"r@{old}"], False, False,
+                 listed("r\told"), hides),
+                ("a nested Docker Hub digest record under index.docker.io", "r", [f"index.docker.io/r@{old}", "r:old"],
+                 [f"index.docker.io/r@{old}", f"r@{old}"], False, False, listed("r\told"), hides),
+                ("a nested Docker Hub tag with its digest", "r", [f"docker.io/r:cross@{old}", "r:old"], [f"docker.io/r:cross@{old}", f"r@{old}"],
+                 False, False, listed("r\tcross", "r\told"), hides),
+                ("a nested Docker Hub tag with its digest under index.docker.io", "r", [f"index.docker.io/r:cross@{old}", "r:old"],
+                 [f"index.docker.io/r:cross@{old}", f"r@{old}"], False, False, listed("r\tcross", "r\told"), hides),
+                ("a nested Docker Hub tag beside the raw record inspect gives as one with it", "r", ["docker.io/r:old"], [f"docker.io/r@{old}"],
+                 False, False, listed("r\told", "r\told", "r\told"), hides),
+                ("a nested Docker Hub tag under index.docker.io beside the raw record inspect gives as one with it", "r",
+                 ["index.docker.io/r:old"], [f"index.docker.io/r@{old}"], False, False, listed("r\told", "r\told", "r\told"), hides),
+                ("a nested Docker Hub digest record beside the raw one inspect gives as one with it, and no tag", "r",
+                 [f"docker.io/r@{old}"], [f"docker.io/r@{old}"], False, False, rowless, unlisted),
+                ("a nested Docker Hub digest record under index.docker.io beside the raw one inspect gives as one with it, and no tag",
+                 "r", [f"index.docker.io/r@{old}"], [f"index.docker.io/r@{old}"], False, False, rowless, unlisted),
+                ("a nested Docker Hub record with no tag beside the raw one inspect gives as one with it, and no tag", "r",
+                 ["docker.io/r"], [f"docker.io/r@{old}"], False, False, rowless, unlisted),
+                ("a nested Docker Hub record with no tag under index.docker.io beside the raw one inspect gives as one with it, and no tag",
+                 "r", ["index.docker.io/r"], [f"index.docker.io/r@{old}"], False, False, rowless, unlisted),
+                # The listing's own rule, which observe's comes before for each member above: a raw record
+                # docker.io/r:cross, which Docker lists twice, gone from the image by the time it is inspected.
+                ("a name listed twice that the image no longer has when it is inspected", "r", ["r:old"], None, False, False,
+                 listed("r\tcross", "r\tcross", "r\told"), "a name of none of its references"),
+                ("none: the control", "localhost/x", None, None, False, False, {}, "")):
+            with self.subTest(case=case):
+                settings = self.superseded_env([("old", OLDER, [f"{repo}:old"]), ("new", OLD, [f"{repo}:new"])])
+                record = self.root / "docker-images.json"
+                entry = json.loads(record.read_text(encoding="utf-8"))["images"][sid("old")]
+                first: tuple[Any, str, list[str]] | None = None
+                after: object = None
+                if tags is not None:
+                    images = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
+                    named = json.dumps([{**i, "RepoTags": tags, **({"RepoDigests": digests} if digests is not None else {})}
+                                        if i["Id"] == sid("old") else i for i in images])
+                    later = "_AFTER" if final else ""
+                    hub = {f"STUB_DOCKER_TWINS{later}": f"docker.io/{repo}@{sid('old')}"} if twin else {}
+                    first = run({**settings, f"STUB_DOCKER_IMAGES_JSON{later}": named, **hub, **extra, **({
+                        "STUB_DOCKER_IMAGES_JSON": json.dumps([i for i in images if i["Id"] != sid("old")]),
+                        "STUB_DOCKER_IMAGES_JSON_AFTER": named} if extra is rowless else {})})
+                    after = json.loads(record.read_text(encoding="utf-8"))["images"][sid("old")]
+                # The name gone, the next run removes the old image: the new one is the newest of its repository.
+                step, said, removed = run(settings)
+                self.assertEqual(removed, [f"image rm --no-prune -- {sid('old')}"], said)
+                self.assertTrue(step.ok, said)
+                if first is not None:
+                    self.assertFalse(first[0].ok, first[1])
+                    self.assertIn(says, first[1])
+                    self.assertEqual(first[2], [], first[1])
+                    self.assertEqual(after, entry, first[1])
+
+    def test_docker_reads_a_tag_docker_lists_twice_by_its_repository_and_tag(self) -> None:
+        # Sol's review of e363d1a0: Docker 29.9.3's listing gives a row as a repository and a tag, its digest left
+        # out, and lists one raw record r:old@sha256:<ID> twice (as it normalizes it and as it is); two records
+        # r:old@<D1> and r:old@<D2> of one image give two rows r:old too. The step compared each row with the
+        # image's whole references, found none, and failed the read. A row is compared with each reference's
+        # repository and tag: Docker's own two rows of one raw record are read as one, as of r:1 (the image
+        # goes), and two records listed by one name keep their image (`records`). Sol's review of 06b7ca86: a
+        # raw record docker.io/r:old@<ID> beside the canonical r:old@<D2> (`docker image load` of two annotated
+        # names) gives two rows r:old too, one of each, and was read as Docker's two rows of the raw one: only
+        # one reference behind the row, a raw one, is that. Rows as Docker 29.9.3's formatter gives them.
+        d1, d2 = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+        for case, shown, given, digests, removed in (
+                ("one raw record with its digest", [f"r:old@{sid('old')}"], None, [], [f"image rm --no-prune -- {sid('old')}"]),
+                ("two records of one tag, each with its digest", [f"r:old@{d1}", f"r:old@{d2}"], None, None, []),
+                ("a raw record and a canonical one of one tag", [f"r:old@{sid('old')}", f"r:old@{d2}"],
+                 [f"docker.io/r:old@{sid('old')}", f"r:old@{d2}"], [f"r:old@{d2}"], [])):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                settings = self.superseded_env([("old", OLDER, shown), ("new", OLD, ["r:new"])])
+                images = [{**i, "RepoTags": given or shown, **({"RepoDigests": digests} if digests is not None else {})}
+                          if i["Id"] == sid("old") else i for i in json.loads(settings["STUB_DOCKER_IMAGES_JSON"])]
+                rows = "\n".join([f"{sid('old')}\tr\told"] * 2)
+                step, said = self.m.Step("docker", True), io.StringIO()
+                with mock.patch.dict(os.environ, {**settings, "STUB_DOCKER_IMAGES_JSON": json.dumps(images), "STUB_DOCKER_UNLISTED": sid("old"),
+                                                  "STUB_DOCKER_IMAGES_LS_EXTRA": rows}), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+                    self.m.step_docker(step)
+                self.assertTrue(step.ok, said.getvalue())
+                self.assertEqual(f"'records': 1" in said.getvalue(), not removed, said.getvalue())
+                self.assertEqual(self.calls("image rm"), removed, said.getvalue())
+
+    def test_docker_takes_a_name_docker_lists_twice_of_one_record_and_keeps_only_an_image_of_two(self) -> None:
+        # Sol's review of 9fedae25: `docker image load` of an archive whose io.containerd.image.name is a
+        # short name (s:short) makes one record so named, which Docker 29.9.3 lists twice (as it normalizes
+        # it and as it is) and inspects with no digest; the step failed on the second row, and removed no
+        # image at all. Docker's own way of listing such a record is read as one; any other name said more
+        # than once keeps only its image (`records`).
+        def raw(env: dict[str, str], names: list[str], said: int) -> dict[str, str]:
+            images = json.loads(env["STUB_DOCKER_IMAGES_JSON"])
+            ids = {sid(name) for name in names}
+            for image in images:
+                if image["Id"] in ids:
+                    image["RepoDigests"] = []
+            rows = [f"{image['Id']}\t{tag.rsplit(':', 1)[0]}\t{tag.rsplit(':', 1)[1]}"
+                    for image in images if image["Id"] in ids for tag in image["RepoTags"] for _ in range(said - 1)]
+            return {**env, "STUB_DOCKER_IMAGES_JSON": json.dumps(images), "STUB_DOCKER_IMAGES_LS_EXTRA": "\n".join(rows)}
+
+        def hub(env: dict[str, str]) -> dict[str, str]:
+            # Of Sol's review of 67750711: a record named docker.io/s:old, which inspect gives as it is, with no
+            # digest, and the listing as Docker shows it, s:old, twice; Docker untags it as s:old.
+            images = [{**image, "RepoTags": ["docker.io/s:old"], "RepoDigests": []} if image["Id"] == sid("s-old") else image
+                      for image in json.loads(env["STUB_DOCKER_IMAGES_JSON"])]
+            return {**env, "STUB_DOCKER_IMAGES_JSON": json.dumps(images), "STUB_DOCKER_UNLISTED": sid("s-old"),
+                    "STUB_DOCKER_IMAGES_LS_EXTRA": "\n".join([f"{sid('s-old')}\ts\told"] * 2),
+                    "STUB_DOCKER_RM_SHOWN": json.dumps({"docker.io/s:old": "s:old"})}
+
+        four = [("old", OLDER, ["r:old"]), ("new", OLD, ["r:new"]), ("s-old", OLDER, ["s:old"]), ("s-new", OLD, ["s:new"])]
+        for case, settings, removed, records in (
+                ("records named in another form", lambda: raw(self.superseded_env(four), ["s-old", "s-new"], 2),
+                 [sid("old"), sid("s-old")], 0),
+                ("a record named docker.io/s:old", lambda: hub(self.superseded_env(four)), [sid("old"), sid("s-old")], 0),
+                ("such a record said three times", lambda: raw(self.superseded_env(four), ["s-old"], 3), [sid("old")], 1),
+                ("two records of one name",
+                 lambda: {**self.superseded_env(four), "STUB_DOCKER_IMAGES_LS_EXTRA": f"{sid('s-old')}\ts\told"}, [sid("old")], 1)):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                step, said = self.m.Step("docker", True), io.StringIO()
+                # Each case writes its own record (superseded_env): a removal in one changes the record.
+                with mock.patch.dict(os.environ, settings()), mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+                    self.m.step_docker(step)
+                self.assertTrue(step.ok, said.getvalue())
+                gone = Path(f"{self.log}.removed")
+                self.assertEqual(sorted(gone.read_text(encoding="utf-8").split() if gone.exists() else []), sorted(removed), said.getvalue())
+                self.assertEqual(f"'records': {records}" in said.getvalue(), bool(records), said.getvalue())
+
+    def test_docker_writes_no_time_after_the_clock_it_read_last(self) -> None:
+        # Sol's review of 9fedae25: the clock went back 30 s after Docker answered the read right before a
+        # removal, and the record took that read's time for what changed in it (r:new's new tag), after
+        # the clock; read by that clock it held "a time after now". A clock that goes back during that read
+        # removes no image and writes nothing of it. Of 67750711: so with the first read, which took its
+        # time for an image it saw anew (fresh, here) and wrote it, after the clock gone back since.
+        real = datetime.datetime
+        start = real.now(datetime.timezone.utc)
+        ten, day = ((start - delta).strftime("%Y-%m-%dT%H:%M:%S.%fZ") for delta in (datetime.timedelta(days=10), datetime.timedelta(days=9)))
+        shifted = False
+
+        class Clock(real):
+            @classmethod
+            @override
+            def now(cls, tz: datetime.tzinfo | None = None) -> Any:
+                return real.now(tz) - (datetime.timedelta(seconds=30) if shifted else datetime.timedelta(0))
+
+        read = self.m.read_snapshot
+        reads = 0
+
+        def read_then_back(*args: Any, **kwargs: Any) -> Any:
+            nonlocal shifted, reads
+            reads += 1
+            try:
+                return read(*args, **kwargs)
+            finally:
+                shifted = back and reads >= after  # the clock goes back once Docker has answered that read
+
+        clock = types.SimpleNamespace(datetime=Clock, timezone=datetime.timezone, timedelta=datetime.timedelta)
+        after = 2
+        for read_name, back in (("final", True), ("final", False), ("first", True)):
+            with self.subTest(read=read_name, back=back):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                reads, shifted, after = 0, False, 2 if read_name == "final" else 1
+                settings = self.superseded_env([("old", ten, ["r:old"]), ("new", day, ["r:new"])])
+                images = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
+                if read_name == "final":
+                    changed = [{**image, "RepoTags": ["r:new", "r:next"]} if image["Id"] == sid("new") else image for image in images]
+                    settings["STUB_DOCKER_IMAGES_JSON_AFTER"] = json.dumps(changed)
+                else:
+                    settings["STUB_DOCKER_IMAGES_JSON"] = json.dumps([*images, {"Id": sid("fresh"), "RepoTags": ["q:1"], "Size": 1}])
+                    settings["STUB_DOCKER_IMAGES"] += f" {sid('fresh')}"
+                before = Path(settings["AGENT_CLEAN_DOCKER_RECORD"]).read_text(encoding="utf-8")
+                step, out = self.m.Step("docker", True), io.StringIO()
+                with mock.patch.dict(os.environ, settings), \
+                        mock.patch.object(self.m, "datetime", clock), mock.patch.object(self.m, "read_snapshot", side_effect=read_then_back), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(out):
+                    self.m.step_docker(step)
+                    _ = self.m.read_record(str(self.root / "docker-images.json"), Clock.now(datetime.timezone.utc))
+                self.assertEqual(self.calls("image rm"), [], out.getvalue())
+                self.assertEqual(step.ok, not back, out.getvalue())
+                if back:
+                    self.assertIn("it went back", out.getvalue())
+                if read_name == "first":
+                    self.assertEqual(Path(settings["AGENT_CLEAN_DOCKER_RECORD"]).read_text(encoding="utf-8"), before)
+
+    def test_docker_leaves_no_temporary_record_whenever_its_one_sigterm_comes(self) -> None:
+        # Sol's review of 9fedae25: a SIGTERM right before the rename left the file the record is written
+        # to beside it, a whole record more each time. The stop is held back while the record is written.
+        # Here the run's one stop comes at each line of write_record, one line a run: the record is the old
+        # one or the new one, whole, nothing is left beside it, and the stop is raised.
+        path = self.root / "state" / "docker-images.json"
+        path.parent.mkdir()
+        before = {sid("old"): self.m.Seen(("r:old",), datetime.datetime(2025, 12, 1, tzinfo=datetime.timezone.utc),
+                                          {"r": (("r:old",), datetime.datetime(2025, 12, 1, tzinfo=datetime.timezone.utc))})}
+        after = {**before, sid("new"): self.m.Seen(("r:new",), datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+                                                   {"r": (("r:new",), datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc))})}
+        main = threading.main_thread().ident
+        assert main is not None
+        previous = signal.signal(signal.SIGUSR1, self.m.terminated)
+        try:
+            at = 0
+            while True:
+                self.m.write_record(str(path), before, ENGINE)
+                lines: list[int] = []
+
+                def trace(frame: Any, event: str, _arg: Any) -> Any:
+                    if frame.f_code is not self.m.write_record.__code__:
+                        return None
+                    if event == "line":
+                        lines.append(frame.f_lineno)
+                        if len(lines) == at + 1:
+                            signal.pthread_kill(main, signal.SIGUSR1)
+                    return trace
+
+                stopped = False
+                sys.settrace(trace)
+                try:
+                    self.m.write_record(str(path), after, ENGINE)
+                except self.m.Terminated:
+                    stopped = True
+                finally:
+                    sys.settrace(None)
+                came = len(lines) > at
+                with self.subTest(line=lines[at] if came else "none: the control"):
+                    self.assertEqual(sorted(os.listdir(path.parent)), ["docker-images.json"])
+                    self.assertIn(self.m.read_record(str(path), datetime.datetime.now(datetime.timezone.utc)),
+                                  [(ENGINE, before), (ENGINE, after)])
+                    self.assertEqual(stopped, came)
+                    self.assertNotIn(signal.SIGUSR1, signal.pthread_sigmask(signal.SIG_BLOCK, []))
+                    self.assertNotIn(signal.SIGUSR1, signal.sigpending())
+                    if not came:
+                        self.assertEqual(self.m.read_record(str(path), datetime.datetime.now(datetime.timezone.utc)), (ENGINE, after))
+                for leftover in os.listdir(path.parent):
+                    if leftover != "docker-images.json":
+                        os.unlink(path.parent / leftover)
+                if not came:
+                    break
+                at += 1
+        finally:
+            _ = signal.signal(signal.SIGUSR1, previous)
+        self.assertGreater(at, 5)  # write_record's lines were each reached
+
+    def test_docker_leaves_no_copy_of_tls_files_whenever_its_one_sigterm_comes(self) -> None:
+        # Sol's review of f5429d8d: the run's SIGTERM came as the step began to remove the folder of TLS
+        # copies (remove_tls_dir's first line), and the folder stayed, with the copies of the context's
+        # certificate and key. The stop is held back while the folder is made and while it goes. Here the
+        # run's one stop (SIGUSR1 to the main thread, as take_sigterm sends it) comes at each line the step
+        # runs outside its work (docker_images), one line a run: the folder is gone after each, the stop
+        # is raised, and none is left held back.
+        tls, tmp = self.root / "context-tls", self.root / "tmp"
+        (tls / "docker").mkdir(parents=True, exist_ok=True)
+        tmp.mkdir()
+        for name in ("ca.pem", "cert.pem", "key.pem"):
+            _ = (tls / "docker" / name).write_text(f"{name}\n", encoding="utf-8")
+        context = {"STUB_DOCKER_CONTEXT_HOST": "tcp://remote:2376", "STUB_DOCKER_CONTEXT_TLS": str(tls)}
+        copied: list[list[str]] = []
+
+        def work(_step: Any, tls_dir: str) -> None:  # docker_images: the TLS files copied, nothing more
+            _ = self.m.pin_endpoint(tls_dir)
+            copied.append(sorted(os.listdir(tls_dir)))
+
+        codes = {self.m.step_docker.__code__, self.m.remove_tls_dir.__code__}
+        main = threading.main_thread().ident
+        assert main is not None
+        previous = signal.signal(signal.SIGUSR1, self.m.terminated)
+        try:
+            at = 0
+            while True:
+                lines: list[int] = []
+
+                def trace(frame: Any, event: str, _arg: Any) -> Any:
+                    if frame.f_code not in codes:
+                        return None
+                    if event == "line":
+                        lines.append(frame.f_lineno)
+                        if len(lines) == at + 1:
+                            signal.pthread_kill(main, signal.SIGUSR1)
+                    return trace
+
+                copied.clear()
+                stopped = False
+                with mock.patch.dict(os.environ, {**self.superseded_env(), **context}), \
+                        mock.patch.object(self.m.tempfile, "tempdir", str(tmp)), mock.patch.object(self.m, "docker_images", side_effect=work), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(io.StringIO()):
+                    sys.settrace(trace)
+                    try:
+                        self.m.step_docker(self.m.Step("docker", True))
+                    except self.m.Terminated:
+                        stopped = True
+                    finally:
+                        sys.settrace(None)
+                    env = {name: os.environ.get(name) for name in ("DOCKER_HOST", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY")}
+                came = len(lines) > at
+                with self.subTest(line=lines[at] if came else "none: the control"):
+                    self.assertEqual(os.listdir(tmp), [])
+                    self.assertEqual(stopped, came)
+                    self.assertEqual(env, {"DOCKER_HOST": None, "DOCKER_CERT_PATH": None, "DOCKER_TLS_VERIFY": None})
+                    self.assertNotIn(signal.SIGUSR1, signal.pthread_sigmask(signal.SIG_BLOCK, []))
+                    self.assertNotIn(signal.SIGUSR1, signal.sigpending())
+                    if not came:  # the control: the step ran whole, and copied the files the stops find
+                        self.assertEqual(copied, [["ca.pem", "cert.pem", "key.pem"]])
+                for leftover in os.listdir(tmp):
+                    shutil.rmtree(tmp / leftover)
+                if not came:
+                    break
+                at += 1
+        finally:
+            _ = signal.signal(signal.SIGUSR1, previous)
+        self.assertGreater(at, 10)  # the step's lines were each reached
+
+    def test_docker_writes_no_record_over_one_removed_while_it_asked_docker_about_an_image(self) -> None:
+        # Sol's review of f5429d8d: the record was removed (box-cleanup.md's reset) while the first read
+        # asked Docker about a recorded image its listing leaves out (read_gone); the first write put back
+        # the ages the file had held, the final read found the record as this run had left it, and r:old
+        # went. The step reads the record again right before it writes it.
+        settings = self.superseded_env()
+        record = self.root / "docker-images.json"
+        data = json.loads(record.read_text(encoding="utf-8"))
+        data["images"][sid("gone")] = record_entry(["r:gone"], OLDER)
+        _ = record.write_text(json.dumps(data), encoding="utf-8")
+        real = self.m.read_gone
+
+        def reset_then_ask(ids: list[str]) -> Any:
+            record.unlink()
+            return real(ids)
+
+        step, said = self.m.Step("docker", True), io.StringIO()
+        with mock.patch.dict(os.environ, settings), mock.patch.object(self.m, "read_gone", side_effect=reset_then_ask) as asked, \
+                mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+            self.m.step_docker(step)
+        self.assertEqual(asked.call_args_list, [mock.call([sid("gone")])], said.getvalue())
+        self.assertFalse(step.ok, said.getvalue())
+        self.assertEqual(self.calls("image rm"), [], said.getvalue())
+        self.assertFalse(record.exists(), said.getvalue())
+        self.assertIn("changed while the step read Docker", said.getvalue())
+
+    def test_docker_keeps_in_its_record_an_image_the_final_listing_leaves_out_while_docker_has_it(self) -> None:
+        # Sol's review of 649bf161 (round 17's B1; round 18 showed it through dockerd, `docker image load`):
+        # the listing right before a removal left out an image Docker still had, the step took it as gone
+        # and dropped it from the record, and listed again it was first seen anew, the newest of its
+        # repository. An image asked for then leaves the record only when Docker says it no longer has it.
+        for case, hidden in (("the image that came after it", "new"), ("the image to remove", "old")):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                step, said = self.m.Step("docker", True), io.StringIO()
+                with mock.patch.dict(os.environ, {**self.superseded_env(), "STUB_DOCKER_UNLISTED_AFTER": sid(hidden)}), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+                    self.m.step_docker(step)
+                self.assertFalse(step.ok, said.getvalue())
+                self.assertEqual(self.calls("image rm"), [], said.getvalue())
+                self.assertIn("which its listing (`docker image ls -a`) does not show", said.getvalue())
+                record = json.loads((self.root / "docker-images.json").read_text(encoding="utf-8"))["images"]
+                self.assertEqual(sorted(record), sorted([sid("old"), sid("new")]), said.getvalue())
+
+    def test_docker_keeps_the_age_of_an_image_whose_removal_could_not_start(self) -> None:
+        # Sol's review of 649bf161: `docker image rm` could not start (EAGAIN), so no image went, yet r:old's
+        # clock had started again. As when the budget keeps it from starting, each image keeps its age.
+        real_call = self.m.docker_call
+
+        def call(args: list[str], **kwargs: Any) -> Any:
+            if args[:2] == ["image", "rm"]:
+                return self.m.NotStarted("could not start: [Errno 11] Resource temporarily unavailable")
+            return real_call(args, **kwargs)
+
+        step, said = self.m.Step("docker", True), io.StringIO()
+        with mock.patch.dict(os.environ, self.superseded_env()), mock.patch.object(self.m, "docker_call", side_effect=call), \
+                mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+            self.m.step_docker(step)
+        self.assertFalse(step.ok, said.getvalue())
+        self.assertIn("could not start", said.getvalue())
+        entry = json.loads((self.root / "docker-images.json").read_text(encoding="utf-8"))["images"][sid("old")]
+        self.assertEqual(entry["since"], record_time(OLDER), said.getvalue())
+
+    def test_docker_keeps_the_age_of_an_image_whose_removal_the_budget_kept_from_starting(self) -> None:
+        # Sol's review of f0b6d872: the image's clock started again before Docker was asked, and the budget
+        # ran out before `docker image rm` started: no image went, and r:old's 30 days were lost. A removal
+        # the budget kept from starting leaves each image the age it had.
+        real_call = self.m.docker_call
+
+        def call(args: list[str], **kwargs: Any) -> Any:
+            if args[:2] == ["image", "rm"]:
+                raise self.m.DockerBudgetStop(started=False)
+            return real_call(args, **kwargs)
+
+        step, said = self.m.Step("docker", True), io.StringIO()
+        with mock.patch.dict(os.environ, self.superseded_env()), mock.patch.object(self.m, "docker_call", side_effect=call), \
+                mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+            self.m.step_docker(step)
+        self.assertIn("'left': 1", said.getvalue())
+        self.assertEqual(self.calls("image rm"), [])
+        entry = json.loads((self.root / "docker-images.json").read_text(encoding="utf-8"))["images"][sid("old")]
+        self.assertEqual(entry["since"], record_time(OLDER), said.getvalue())
+
+    def test_docker_keeps_the_age_of_an_image_whose_removal_a_stop_kept_from_starting(self) -> None:
+        # Sol's review of b6732f6d: the run's one stop (SIGUSR1 to the main thread, as take_sigterm sends it) came
+        # as the record was written with the images' clocks started again, before `docker image rm` started: no
+        # image went, yet r:old waited its days again. The stop is held back from before the clocks start again
+        # until the removal has started: one held back then starts none, and each image keeps the age it had.
+        real_write = self.m.write_record
+        main = threading.main_thread().ident
+        assert main is not None
+        restarted = datetime.datetime(2026, 6, 1, tzinfo=datetime.timezone.utc)
+        previous = signal.signal(signal.SIGUSR1, self.m.terminated)
+        self.addCleanup(signal.signal, signal.SIGUSR1, previous)
+        for case, stop in (("a stop as the clocks start again", True), ("none: the control", False)):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                settings = self.superseded_env()
+                sent: list[str] = []
+
+                def write(path: str, record: dict[str, Any], engine: str) -> None:
+                    real_write(path, record, engine)
+                    if stop and not sent and (old := record.get(sid("old"))) is not None and old.since > restarted:
+                        sent.append(path)
+                        signal.pthread_kill(main, signal.SIGUSR1)
+
+                step, said, stopped = self.m.Step("docker", True), io.StringIO(), False
+                with mock.patch.dict(os.environ, settings), mock.patch.object(self.m, "write_record", side_effect=write), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+                    try:
+                        self.m.step_docker(step)
+                    except self.m.Terminated:
+                        stopped = True
+                entry = json.loads((self.root / "docker-images.json").read_text(encoding="utf-8"))["images"].get(sid("old"))
+                self.assertEqual((stopped, bool(sent)), (stop, stop), said.getvalue())
+                self.assertNotIn(signal.SIGUSR1, signal.sigpending())
+                self.assertNotIn(signal.SIGUSR1, signal.pthread_sigmask(signal.SIG_BLOCK, []))
+                if stop:
+                    self.assertEqual(self.calls("image rm"), [], said.getvalue())
+                    self.assertEqual(entry and entry["since"], record_time(OLDER), said.getvalue())
+                    # The stop is raised as the hold ends, before the step goes on to its last line.
+                    self.assertNotIn("docker: removed", said.getvalue())
+                else:
+                    self.assertEqual(self.calls("image rm"), [f"image rm --no-prune -- {sid('old')}"], said.getvalue())
+
+    def test_docker_says_the_ages_stay_started_again_when_it_cannot_write_them_back(self) -> None:
+        # Sol's review of e363d1a0: a removal that never started puts the images' ages back with a second write;
+        # where that write failed (ENOSPC), the record kept the clocks started again, while the docs said each
+        # image keeps the age it had. The step fails, and says the images keep their clocks started again.
+        real_write, real_call = self.m.write_record, self.m.docker_call
+        restart = datetime.datetime(2026, 6, 1, tzinfo=datetime.timezone.utc)
+        for case, answer, full in (("the budget kept it from starting", "budget", True), ("docker could not start", "not started", True),
+                                   ("none: the control, the ages written back", "budget", False)):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                settings = self.superseded_env()
+                restarted: list[str] = []
+
+                def write(path: str, record: dict[str, Any], engine: str) -> None:
+                    old = record.get(sid("old"))
+                    if full and restarted and old is not None and old.since < restart:  # the write that puts the age back
+                        raise RuntimeError(f"cannot write the image record {path}: No space left on device")
+                    real_write(path, record, engine)
+                    if old is not None and old.since > restart:
+                        restarted.append(path)
+
+                def call(args: list[str], **kwargs: Any) -> Any:
+                    if args[:2] == ["image", "rm"]:
+                        if answer == "budget":
+                            raise self.m.DockerBudgetStop(started=False)
+                        return self.m.NotStarted("could not start: [Errno 11] Resource temporarily unavailable")
+                    return real_call(args, **kwargs)
+
+                step, said = self.m.Step("docker", True), io.StringIO()
+                with mock.patch.dict(os.environ, settings), mock.patch.object(self.m, "write_record", side_effect=write), \
+                        mock.patch.object(self.m, "docker_call", side_effect=call), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+                    self.m.step_docker(step)
+                entry = json.loads((self.root / "docker-images.json").read_text(encoding="utf-8"))["images"][sid("old")]
+                self.assertTrue(restarted, said.getvalue())
+                self.assertEqual(step.ok, not full, said.getvalue())
+                self.assertEqual("No space left on device" in said.getvalue(), full, said.getvalue())
+                self.assertEqual("keep their clocks started again" in said.getvalue(), full, said.getvalue())
+                # What the step says stays on disk.
+                self.assertEqual(entry["since"] != record_time(OLDER), full, said.getvalue())
+
+    def test_docker_takes_no_answer_beside_no_such_image_that_it_cannot_read(self) -> None:
+        # Sol's review of e363d1a0: docker_objects took "No such image" of an image asked for (exit 1) as a race,
+        # and read again, before it read the rest of the answer: one with a key said twice, or with "No such
+        # image" of one image said twice, was read again where it fails the read. The rest is read whole
+        # first; only an answer read whole is a race. docker_objects gives the rest, and its caller takes the race
+        # once it has read those too (Sol's review of 06b7ca86, below).
+        a, b = sid("a"), sid("b")
+        gone = f"Error response from daemon: No such image: {b}\n"
+        for case, out, err, raised in (("a key said twice", f'[{{"Id": "{a}", "Id": "{a}"}}]', gone, ValueError),
+                                       ("an object of an image not asked for", f'[{{"Id": "{sid("c")}"}}]', gone, ValueError),
+                                       ("no such image said twice", f'[{{"Id": "{a}"}}]', gone * 2, RuntimeError),
+                                       ("an object of the image it says it has not", f'[{{"Id": "{a}"}}, {{"Id": "{b}"}}]', gone, ValueError),
+                                       ("none: the control, a race read whole", f'[{{"Id": "{a}"}}]', gone, None)):
+            with self.subTest(case=case):
+                answer = subprocess.CompletedProcess(["docker"], 1, out, err)
+                with mock.patch.object(self.m, "docker_call", return_value=answer):
+                    if raised is None:
+                        objects, raced = self.m.docker_objects(["image", "inspect"], [a, b], "image")
+                        self.assertEqual(objects, [{"Id": a}])
+                        self.assertIn(f"No such image: {b}", raced)
+                        continue
+                    with self.assertRaises(raised):
+                        _ = self.m.docker_objects(["image", "inspect"], [a, b], "image")
+
+    def test_docker_reads_whole_the_images_beside_one_docker_no_longer_has(self) -> None:
+        # Sol's review of 06b7ca86: an image gone between the listing and inspect made the read read again before
+        # it read the other images' objects: new's object, with a name Docker gives in another form with its
+        # own digest (docker.io/docker.io/r:cross), was read again, where it fails the read, and once that tag
+        # went the next read removed old. The read takes the race only once it has read the rest whole. Of
+        # c352039b: a tag in a repository Docker could show for two that the lookup of its own name finds of no
+        # image (read_twins) is a race too, taken only once the listing's rule has read new.
+        for case, race, bad, ok, says in (
+                ("a name in another form beside an image gone", "gone", "nested", False, "gives in that form may hide one of another repository"),
+                ("a name listed twice that is none of its references, beside a tag the lookup finds of no image", "moved", "hidden", False,
+                 "a name of none of its references"),
+                ("none: the control, the rest whole beside an image gone", "gone", "", True, ""),
+                ("none: the control, the rest whole beside a tag the lookup finds of no image", "moved", "", True, "")):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                # Each case from the same record: one that removes old drops it from the record.
+                settings = self.superseded_env([("old", OLDER, ["r:old"]), ("new", OLD, ["r:new"]),
+                                                ("c", OLD, ["localhost/c:1" if race == "moved" else "c:1"])])
+                images = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
+                first = [{**i, "RepoTags": ["docker.io/r:cross", "r:new"], "RepoDigests": [f"docker.io/r@{sid('new')}", f"r@{sid('new')}"]}
+                         if i["Id"] == sid("new") else i for i in images] if bad == "nested" else images
+                # Moved: localhost/c:1 is c's no more by the lookup after inspect, which answers the later fixture.
+                after = [{**i, "RepoTags": ["localhost/c:2"]} if i["Id"] == sid("c") else i for i in images] if race == "moved" else images
+                step, said = self.m.Step("docker", True), io.StringIO()
+                # The first listing shows new as Docker's formatter does (r:cross, r:new), or r:cross twice, a
+                # record gone by inspect; later ones, r:new alone.
+                cross = {"nested": f"{sid('new')}\tr\tcross\n", "hidden": f"{sid('new')}\tr\tcross\n{sid('new')}\tr\tcross\n"}.get(bad, "")
+                rows = {"STUB_DOCKER_UNLISTED": sid("new"), "STUB_DOCKER_IMAGES_LS_EXTRA": f"{cross}{sid('new')}\tr\tnew",
+                        "STUB_DOCKER_IMAGES_LS_EXTRA_AFTER": f"{sid('new')}\tr\tnew"} if bad else {}
+                with mock.patch.dict(os.environ, {**settings, "STUB_DOCKER_IMAGES_JSON": json.dumps(first), "STUB_DOCKER_IMAGES_JSON_AFTER": json.dumps(after),
+                                                  **({"STUB_DOCKER_IMAGES_GONE": sid("c")} if race == "gone" else {}), **rows}), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+                    self.m.step_docker(step)
+                self.assertEqual(step.ok, ok, said.getvalue())
+                self.assertEqual(self.calls("image rm"), [] if says else [f"image rm --no-prune -- {sid('old')}"], said.getvalue())
+                if says:
+                    self.assertIn(says, said.getvalue())
+
+    def test_docker_asks_docker_hub_before_and_after_it_reads_the_images(self) -> None:
+        # Sol's review of c352039b: `docker tag localhost/x:old docker.io/localhost/x:cross` gave the old image the
+        # names localhost/x:cross and localhost/x:old, and `docker image rm docker.io/localhost/x:cross` right
+        # after the first read's `docker image inspect` answered left the lookup of docker.io/localhost/x@<ID>
+        # after it nothing to find: the step wrote the Docker Hub tag as one the old image gained in the
+        # registry's localhost/x, after the new image; the final read kept the new one (`changed`), and the
+        # next run, Docker as it was, removed the new image, the newest of localhost/x. Docker Hub is asked of
+        # the repositories the listing shows before the images are inspected too: a record there then fails
+        # the read, and once it is gone, the next run removes the old image. A Docker Hub tag made after that
+        # and gone before the lookup after inspect: each tag inspect gave there is looked up by its name, the
+        # registry's alone, which finds no image, so the step reads again, and removes the old image.
+        for case, hub_first in (("a Docker Hub tag there when Docker Hub is first asked", True),
+                                ("a Docker Hub tag made after Docker Hub is first asked", False)):
+            with self.subTest(case=case):
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                settings = self.superseded_env([("old", OLDER, ["localhost/x:old"]), ("new", OLD, ["localhost/x:new"])])
+                crossed = json.dumps([{**i, "RepoTags": ["localhost/x:cross", "localhost/x:old"]} if i["Id"] == sid("old") else i
+                                      for i in json.loads(settings["STUB_DOCKER_IMAGES_JSON"])])
+                first = {**settings, "STUB_DOCKER_IMAGES_JSON": crossed, "STUB_DOCKER_IMAGES_JSON_AFTER": settings["STUB_DOCKER_IMAGES_JSON"],
+                         **({"STUB_DOCKER_TWINS_BEFORE_INSPECT": f"docker.io/localhost/x@{sid('old')}"} if hub_first else {})}
+                runs: list[tuple[bool, str, list[str]]] = []
+                # Once the first run removed the old image, the stub's first list would show it again: one run.
+                for env in (first, settings) if hub_first else (first,):
+                    self.log.unlink(missing_ok=True)
+                    step, said = self.m.Step("docker", True), io.StringIO()
+                    with mock.patch.dict(os.environ, env), mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                            mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+                        self.m.step_docker(step)
+                    runs.append((step.ok, said.getvalue(), self.calls("image rm")))
+                self.assertEqual([call for _, _, calls in runs for call in calls], [f"image rm --no-prune -- {sid('old')}"], runs)
+                self.assertEqual(runs[0][0], not hub_first, runs[0][1])
+                if hub_first:
+                    self.assertIn("shows two repositories as localhost/x", runs[0][1])
+                    self.assertTrue(runs[1][0], runs[1][1])
+
+    def test_docker_reads_docker_first_where_it_cannot_read_its_record(self) -> None:
+        # CI at 39502ee4 (the root-only AgentClean test of a reference that names an image ID): the record, read
+        # before the first read to ask Docker of its images the listing leaves out, failed the step on the alias
+        # reference it held, before the listing named the alias Docker has. A record the step cannot read before
+        # the first read is read again after it, as before, so Docker's own checks come first; one it reads
+        # whole then must still be as it was before the read.
+        hexa = sid("sha256:r-old").removeprefix("sha256:")
+        for case, listed, says in (("an alias reference Docker has", True, f"has the reference sha256:{hexa}, which `docker image rm` of the image ID it names"),
+                                   ("none Docker has: the record's own line", False, "the image record holds references that are not a sorted list")):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                settings = self.superseded_env([("old", OLDER, ["r:old"]), ("new", OLD, ["r:new"]), ("s", OLDER, [f"sha256:{hexa}"])])
+                if not listed:
+                    images = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
+                    settings = {**settings, "STUB_DOCKER_IMAGES": " ".join(sid(name) for name in ("old", "new")),
+                                "STUB_DOCKER_IMAGES_JSON": json.dumps([i for i in images if i["Id"] != sid("s")])}
+                step, said = self.m.Step("docker", True), io.StringIO()
+                with mock.patch.dict(os.environ, settings), mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+                    self.m.step_docker(step)
+                self.assertFalse(step.ok, said.getvalue())
+                self.assertEqual(self.calls("image rm"), [], said.getvalue())
+                self.assertIn(says, said.getvalue())
+
+    def test_docker_reads_gone_each_recorded_image_a_listing_leaves_out_before_it_reads_again(self) -> None:
+        # Sol's review of c352039b: the first read's listing left out d, which Docker still had, and c, which it
+        # listed, was gone by inspect: the step read again, d was listed then, and the step went on and removed
+        # old, though the listing it first took left out an image Docker had. Each recorded image a listing
+        # leaves out must be gone (read_gone) within the read that took that listing, before any read again.
+        for case, first_ids, ok, removed in (
+                ("one Docker has, beside one gone at inspect", ["old", "new", "c"], False, []),
+                ("none: the control, one gone at inspect alone", ["old", "new", "c", "d"], True, [f"image rm --no-prune -- {sid('old')}"])):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                settings = self.superseded_env([("old", OLDER, ["r:old"]), ("new", OLD, ["r:new"]), ("c", OLD, ["c:1"]), ("d", OLD, ["d:1"])])
+                images = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
+                listed = {sid(name) for name in first_ids}
+                step, said = self.m.Step("docker", True), io.StringIO()
+                with mock.patch.dict(os.environ, {**settings, "STUB_DOCKER_IMAGES": " ".join(sid(name) for name in first_ids),
+                                                  "STUB_DOCKER_IMAGES_JSON": json.dumps([i for i in images if i["Id"] in listed]),
+                                                  "STUB_DOCKER_IMAGES_JSON_AFTER": json.dumps(images), "STUB_DOCKER_IMAGES_GONE": sid("c")}), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+                    self.m.step_docker(step)
+                self.assertEqual(step.ok, ok, said.getvalue())
+                self.assertEqual(self.calls("image rm"), removed, said.getvalue())
+                if not ok:
+                    self.assertIn(f"Docker has image {sid('d')} (1 in all), which its listing", said.getvalue())
+
+    def test_docker_keeps_in_its_record_an_image_docker_has_and_does_not_list(self) -> None:
+        # Sol's review of f0b6d872: Docker's CLI lists no row of an image whose only record is a digest record
+        # it cannot read the index of (imageFormatTaggedAndDigest), though Docker has the image. The step took
+        # it for gone and dropped it from its record; listed again, it was first seen anew, the newest of r,
+        # and r:1, the newest image there, went. An image leaves the record only when Docker says it no
+        # longer has it.
+        rows = [("b", OLDER, ["r@sha256:" + "2" * 64]), ("a", OLD, ["r:1"])]
+        settings = self.superseded_env(rows)
+        both = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
+        unlisted = {**settings, "STUB_DOCKER_IMAGES": sid("a"), "STUB_DOCKER_UNLISTED": sid("b"),
+                    "STUB_DOCKER_IMAGES_JSON": json.dumps([i for i in both if i["Id"] == sid("a")]),
+                    "STUB_DOCKER_IMAGES_JSON_AFTER": json.dumps(both)}
+        step, said = self.m.Step("docker", True), io.StringIO()
+        with mock.patch.dict(os.environ, unlisted), mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+            self.m.step_docker(step)
+        self.assertFalse(step.ok, said.getvalue())
+        self.assertIn(f"Docker has image {sid('b')} (1 in all), which its listing", said.getvalue())
+        record = json.loads((self.root / "docker-images.json").read_text(encoding="utf-8"))["images"]
+        self.assertIn(sid("b"), record)
+        # Listed again: b keeps its first sighting, before a's, so a, the newest of r, stays, and b, which a
+        # superseded, goes.
+        self.log.unlink(missing_ok=True)
+        step, said = self.m.Step("docker", True), io.StringIO()
+        with mock.patch.dict(os.environ, settings), mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+            self.m.step_docker(step)
+        self.assertEqual(self.calls("image rm"), [f"image rm --no-prune -- {sid('b')}"], said.getvalue())
+        Path(f"{self.log}.removed").unlink(missing_ok=True)
+        # The control: an image Docker says it no longer has leaves the record.
+        self.log.unlink(missing_ok=True)
+        gone = {**unlisted, "STUB_DOCKER_IMAGES_JSON_AFTER": json.dumps([i for i in both if i["Id"] == sid("a")])}
+        step, said = self.m.Step("docker", True), io.StringIO()
+        with mock.patch.dict(os.environ, gone), mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+            self.m.step_docker(step)
+        self.assertTrue(step.ok, said.getvalue())
+        self.assertNotIn(sid("b"), json.loads((self.root / "docker-images.json").read_text(encoding="utf-8"))["images"])
+
+    def test_docker_starts_the_clock_again_of_an_image_a_removal_the_budget_cut_off_may_have_taken(self) -> None:
+        # Sol's review of 15bbd948: Docker may have deleted the image before the budget ended its removal,
+        # and the record kept its old first sighting, so the same image loaded again went at once. Its
+        # clock starts again; its first sightings in its repositories stay, so it is no newer than it was.
+        real_run = self.m.run
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            return f"timed out after {kwargs['timeout']}s" if args[1:3] == ["image", "rm"] else real_run(args, **kwargs)
+
+        step, said = self.m.Step("docker", True), io.StringIO()
+        with mock.patch.dict(os.environ, self.superseded_env()), mock.patch.object(self.m, "run", side_effect=run), \
+                mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+            self.m.step_docker(step)
+        self.assertIn("'unknown': 1", said.getvalue())
+        entry = json.loads((self.root / "docker-images.json").read_text(encoding="utf-8"))["images"][sid("old")]
+        self.assertGreater(entry["since"], record_time(NEW))
+        self.assertEqual(entry["repos"]["r"], {"refs": ["r:old"], "since": record_time(OLDER)})
+
+    def test_docker_counts_the_images_it_chose_when_the_budget_ends_its_second_read(self) -> None:
+        # Sol's review of d2bc43a2: a budget stop once the images were chosen left out the last line, which
+        # counts them.
+        real_run = self.m.run
+        seen = 0
+
+        def run(args: list[str], **kwargs: Any) -> Any:
+            nonlocal seen
+            seen += args[1:3] == ["ps", "-aq"]
+            if args[1:3] == ["ps", "-aq"] and seen == 2:
+                return f"timed out after {kwargs['timeout']}s"
+            return real_run(args, **kwargs)
+
+        step, said = self.m.Step("docker", True), io.StringIO()
+        with mock.patch.dict(os.environ, self.superseded_env()), mock.patch.object(self.m, "run", side_effect=run), \
+                mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+            self.m.step_docker(step)
+        self.assertTrue(step.ok, said.getvalue())
+        self.assertEqual(self.calls("image rm"), [], said.getvalue())
+        self.assertIn("docker: removed 0 of 2 images, 0.0 GB", said.getvalue())
+        self.assertIn("kept {'left': 1, 'newest': 1}; time budget reached", said.getvalue())
 
     def test_no_volume_inspect_starts_after_the_budget_runs_out_in_the_first_list(self) -> None:
         # Sol's check of 30fbefe6: the first `docker volume inspect` started whatever the budget, so a
