@@ -523,6 +523,9 @@ completion:
   notify: "off"
 ask:
   notify: "off"
+  # A form no one answers submits its preselected values, or nothing, after five minutes, and the
+  # turn goes on. With omp's default of 0 an unattended session held its turn for two days.
+  timeout: 300
 error:
   notify: "off"
 # Sami's rules (~/.omp/agent/SAMI-RULES.md, installers/omp.sh) must reach task subagents: AGENTS.md is dropped for them, CLAUDE.md refused here.
