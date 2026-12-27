@@ -644,6 +644,7 @@ shfmt = "3.14.1"
 "pipx:pytest" = { version = "9.2.0", uvx = "true" }
 # The version the team session image and the Envoy hubs run.
 "github:nats-io/nats-server" = "2.15.4"
+protoc = "29.5"
 
 # `forward` has one release asset, but its alias supplies the short name used by
 # the installer guard and `mise exec -- forward`.
@@ -752,12 +753,17 @@ platforms.linux-x64 = { asset_pattern = "secrets-x86_64-unknown-linux-gnu.tar.gz
 # On a later bump, check identity exit codes and machine login-status states;
 # shims/gh-app-token reads the last agent-secrets stderr line, and agentbox
 # treats ENROLL_FAILED, DRAINING and UNENROLL_FAILED as known outcomes.
-# Roll back to legion-envoy-v40.52.0 with its four checksums. That client cannot write a slack-login seed.
-version = "legion-envoy-v44.1.0"
-platforms.linux-x64   = { asset_pattern = "agent-secrets-amd64.tar.gz", checksum = "sha256:57db8c3cd47dae9576558faa8e94eb61e245a99cac191d406de6372afba68101" }
-platforms.linux-arm64 = { asset_pattern = "agent-secrets-arm64.tar.gz", checksum = "sha256:a90d2120d65042ab0552e597d1d0bbd3cf84425fb8c332caad933ac9f7de5d22" }
-platforms.macos-x64   = { asset_pattern = "agent-secrets-darwin-amd64.tar.gz", checksum = "sha256:577c4448e749f40b07cf9706ef087e4da0aa1d03673ae13da290ca45f86c27b7" }
-platforms.macos-arm64 = { asset_pattern = "agent-secrets-darwin-arm64.tar.gz", checksum = "sha256:ad6fa633e780079e1ca82804a9b7d9ff2569b4435dad2d9eb4199a3ff8ab2607" }
+# Roll back to legion-envoy-v44.1.0 with its four checksums: 57db8c3cd47dae9576558faa8e94eb61e245a99cac191d406de6372afba68101,
+# a90d2120d65042ab0552e597d1d0bbd3cf84425fb8c332caad933ac9f7de5d22, 577c4448e749f40b07cf9706ef087e4da0aa1d03673ae13da290ca45f86c27b7,
+# ad6fa633e780079e1ca82804a9b7d9ff2569b4435dad2d9eb4199a3ff8ab2607. That helper loses its socket when the runtime directory is
+# swept, which is the defect cybermonklabs/legion#14516 fixes (INFRA-10102); v49.1.5 is the first release carrying its merge.
+# Checked before this bump, new client against the live v44.1.0 helper: `identity --source` and `machine login-status` both
+# exit 0 with output identical to the installed client's.
+version = "legion-envoy-v49.1.5"
+platforms.linux-x64   = { asset_pattern = "agent-secrets-amd64.tar.gz", checksum = "sha256:8e0fabe65ede6bdbc47a46739011d15b216fbdd6f3179b7645e3902ea800b538" }
+platforms.linux-arm64 = { asset_pattern = "agent-secrets-arm64.tar.gz", checksum = "sha256:2fb0cdfe85c23333de164b03ed6d1ec6f1fd09deeee32de3fe6afcf60435b873" }
+platforms.macos-x64   = { asset_pattern = "agent-secrets-darwin-amd64.tar.gz", checksum = "sha256:f05cfacaed8ce2d40f02727da6ed6246436302e8149107bee27b1e4338e42eb9" }
+platforms.macos-arm64 = { asset_pattern = "agent-secrets-darwin-arm64.tar.gz", checksum = "sha256:f6158cf52048e6a67691d416caec80146841199c4641aae09016b78dde6fec2a" }
 
 # Gmail triage CLI + TUI (agents use --json; humans get the bubbletea TUI).
 [tools."github:sjawhar/mailbox"]
