@@ -130,7 +130,8 @@ The steps, biggest first:
   bazel           each Bazel output base whose server is not running; the repository cache and the
                   unpacked releases only while no Bazel server runs at all
   bazel-orphans   only output bases whose workspace is confirmed gone by DO_NOT_BUILD_HERE;
-                  never cache or install; an unreadable marker or undecidable lookup keeps it
+                  never cache or install; an unreadable marker or undecidable lookup keeps it, and
+                  a lookup its own 2 s timeout cut fails the step too (WORKSPACE_TIMEOUT)
   buck2           each buck-out directory
   cache-dirs      each cache directory: one holding a CACHEDIR.TAG, a regular file that begins
                   with the Cache Directory Tagging spec's signature (CACHEDIR_SIGNATURE; Cargo's
@@ -188,10 +189,11 @@ goes whole, with `rm -rf --one-file-system`, one at a time.
 
 Every directory any step removes goes through the same last steps, in this order: the run waits out
 memory pressure (below); the guard checks that nothing holds the directory and nothing is mounted in
-it, against a read of /proc at most a step's guard age old (read again when older, and after any
-wait on memory pressure, however short), the step's own last check (no Go build, no Bazel server),
-and that it is not itself an object a read holds by its inode; the directory must be under its root, with neither
-the root nor any directory between them a symlink, and resolve strictly under the root's realpath.
+it, against a read of /proc at most its guard age old (read again when older, and after any
+wait on memory pressure since that read began, however short), the step's own last check (no Go
+build, no Bazel server), and that it is not itself an object a read holds by its inode; the
+directory must be under its root, with neither the root nor any directory between them a symlink,
+and resolve strictly under the root's realpath.
 Then, removing, it is staged: moved, never over anything (renameat2 RENAME_NOREPLACE), relative to
 its parent as opened from / one part at a time without following a symlink, and only while that
 parent is still under its root (the root's device and inode on the parent's way), into
@@ -219,29 +221,76 @@ With --bazel-workers=N, the Bazel apply can remove up to N already-judged direct
 once (1–16, default 1). Bazel removal workers run at nice 19 and I/O scheduling class idle.
 Use --bazel-batch=N (1–200) to override the staging batch size for either Bazel step. Discovery and
 staging still run one at a time; each worker checks the guard's age and the server before chmod and
-rm. The orphan step also checks the workspace again before rm.
+rm. The orphan step also checks the workspace again before rm. Every rm a step begins of a directory
+it judged, in a worker or not, begins only while the read that cleared it is within its guard age,
+checked right before the rm, after any chmod and after the rename that marks a bazel-orphans rm as
+begun, and again, with the run's time budget, in the rm's own child right before exec
+(Step.remove_judged, mark_orphan_removal, remove's EXPIRES; a mark comes off again when the guard
+refuses); one whose guard expired goes back, and its step fails, said ("the removal guard of <path>
+expired before its rm began"). When the guard and the run's time budget have both passed, the one
+that passed first decides, from one reading of the clock (guard_refusal): the budget's stop fails
+nothing, a guard that ran out first fails its step, also when a server or workspace check stops for
+the budget, or a Bazel removal worker is stopped at the budget before its rm (BAZEL_WORKER_BEGAN).
+Recovery keeps a marked bazel-orphans directory whose DO_NOT_BUILD_HERE names a workspace that
+exists now, said with its name, since a mark that could not be taken off does not show its rm
+began; only the workspace probe decides the marker is gone (ENOENT). A collision waits for the next
+run's recovery while a Bazel removal worker of its step runs.
 A read after the walk is checked against the inodes the walk kept, with no new walk. A walk that
 passes AGENT_CLEAN_WALK_SECONDS (600) leaves its directory staged, its walk where it stopped, and
 the step decides the rest; at the step's end that walk goes on from there (it holds no fd while it
 waits: the directory it stopped in is listed again, the names it had looked at passed over). A
-newly staged directory is cleared for removal only against a read begun after its move and still
-within the guard age (read again, up to READS times, else kept), with the memory pressure waited
-out first. Before removal the cleaner prefixes its suffix with "removing-"; the serial removal of each
-step but bazel-orphans (not a Bazel removal worker's) moves one whose rm never starts (the budget
-spent, rm that could not start or was killed before its exec, a SIGTERM before it) back, and one
-whose rm may have started keeps its mark: one whose exec got past the kernel's point of no return
-(run, never_executed), even if it then failed before rm's code ran, as that cannot be told apart.
-A SIGTERM's stop is held back from before the mark until rm starts or the directory is
-back (StopHold), but not while a Bazel tree's chmod runs (an hour at most), and then raised. A stop
-held back when the run last looks, right before rm's start, starts no rm, and adds no failure of its
-own: the stop, with its sender, is the step's failure. One that comes after that look lets rm start,
-then kills it, and the mark stays. A stop that comes while any command starts waits until it has,
-then kills and reaps it.
+newly staged directory is cleared for removal only against a read begun after its move, with no
+wait on memory pressure since it began, and still within its guard age (read again, up to READS
+times, else kept), with the memory pressure waited out first. Before removal the cleaner prefixes
+its suffix with "removing-" (bazel-orphans right before rm, after the chmod, a Bazel removal worker of
+its own). Every mark and every rollback of one goes through one record of where the directory is
+(Mark): under its mark (MARKED), its rm started or may have (BEGAN), its mark off (UNMARKED) or not
+able to come off (STUCK). rm may have started once its exec got past the kernel's point of no return
+(run, never_executed), even if it then failed before rm's code ran, as that cannot be told apart, or
+when run() raised anything but a stop or a refusal. Each removal whose rm never starts (a refusal, the
+guard run out before rm's exec, the budget spent, rm that could not start, a stop), serial in every
+step, or in a Bazel removal worker that refused (BAZEL_WORKER_KEPT), moves back from where its Mark
+says. Its mark comes off first, in staging (Mark.take_off, Step.restore_staged). A way back that is
+taken (its name made again, as Bazel makes an output base again) is a collision: the whole tree
+stays at its staged name, unmarked, said, and recovery checks it as a duplicate. A way back blocked
+by a part that is no longer a directory (its owner put a file or a symlink there: ENOTDIR, as
+open_dir follows no symlink) keeps the whole tree at its staged name, unmarked, said, with no
+failure of its own; it is never discarded for that, and the next run moves it back once the way is
+clear (rename_back, way_blocked). One whose mark cannot come off there (EIO, its staged name taken)
+fails the step and moves back from its marked name, and one that cannot move back from there either
+stays marked, said (box-cleanup.md's known limits). A Bazel removal worker's parent cannot see its
+worker's mark: when the worker refused (BAZEL_WORKER_KEPT), the parent looks (Mark.look; one it
+cannot look up counts as marked unless its staged name is there), takes it off and moves the
+directory back. A worker that exits otherwise, or is killed, leaves the directory where it is, as
+on main: under its mark, which the next run finishes, or staged, which it moves back. Its step
+fails, unless the run killed it as it stopped its workers; then too when the run stopped it at its
+budget before its rm's child passed its last check (BAZEL_WORKER_BEGAN), its guard run out first.
+One whose rm began keeps its mark, for the next run to finish.
+A SIGTERM's stop is held back from before the mark until rm starts or the directory is back
+(StopHold), for a serial bazel-orphans removal too (its mark comes right before rm), but not while a
+Bazel tree's chmod runs (an hour at most), and then raised. It is not held back for a Bazel removal
+worker: a stop between its parent's mark and the worker's start leaves that mark on, as on main. A
+stop held back when the run last looks, right before rm's start, starts no rm, takes the mark off,
+and adds no failure of its own: the stop, with its sender, is the step's failure. One that comes
+after that look lets rm start when rm's child passes its own last check right before exec (one that
+refuses is a refusal, as above, and the stop is raised once the directory is back), then kills it,
+and the mark stays, also when it is raised as the run lets it through (run's LAUNCHED). A stop that
+comes while any command starts waits until it has, then kills and reaps it.
 A run stopped in between (a SIGTERM, an error) moves back each directory it has not decided before it
 ends. SIGTERM is taken from before staging recovery: one sent during it stops recovery, which takes
-back a cache directory's discard mark it wrote before its rm, and no step runs. The
+back the discard mark it wrote on a staged duplicate before its rm, and no step runs. Recovery takes
+that mark back through the same Mark, for every step, whenever the discard's rm never starts (a
+refusal, the guard run out before rm's exec, the budget, rm that could not start, a stop, one that
+comes as the rename that marks it returns too). The one exception: a discard mark that cannot come
+off (EIO, its staged name taken) stays, said, and fails the recovery; the next run finishes that
+discard under its other guards, without a cache directory's tag and age checks, while its
+replacement is there (box-cleanup.md's known limits). The
 next removing run never restores marked directories, since they may no longer be whole. It
 checks for holders before resuming removal. Once the checks pass, scan age does not limit removal.
+A read of /proc that fails in a recovery (of a marked entry or a staged copy whose old name a
+replacement took) fails it, whether or not the run's time budget ran out as it went, and nothing
+more is removed after it: at the run's start, no further entry; for a collision in a step, the step
+stops there, failed (recover_removal, Step.restore_staged).
 A marked entry that names a step which stages nothing (stale-tmp, docker, docker-volumes, and
 gocache-trim) stays in staging, and recovery logs why (STAGING_STEPS).
 No run touches an entry of a run still going, marked or not, whatever lock that run holds: a live
@@ -256,9 +305,11 @@ which no run staged into, is passed over, and said; a FUSE or network mount whos
 read is passed over too, and said), never over
 anything, and only to a path a step that stages directories could have chosen, judged as its roots
 are expanded: a directory the expansion of its setting reaches now is on the way to the path's
-nearest existing ancestor by device and inode, each part below it the expansion also has is the
-same directory on that way, and only below the first part the expansion lacks is the rest matched
-as text, as glob matches it (any other it leaves, and reports). Wherever a test of a path decides a
+nearest existing ancestor (above a part its owner replaced with a file or a symlink, too: the
+directory stays staged until the way is clear, rename_back) by device and inode, each part below it
+the expansion also has is the same directory on that way, and only below the first part the
+expansion lacks is the rest matched as text, as glob matches it (any other it leaves, and reports).
+Wherever a test of a path decides a
 move or a delete, only its absence (ENOENT, ENOTDIR) counts as missing: an error reading it (EIO,
 say) keeps what it decides, and says so; a root that cannot be read fails its step, a directory
 stale-tmp cannot read the inode of keeps its files and what is under it, and a path a process holds
@@ -310,18 +361,40 @@ stays too, and fails the step. stale-tmp unlinks single files
 by name, relative to their directory, after checking each file's own inode: an unlink of a file a
 process holds by a handle takes only its name, and the file stays the process's until it closes it.
 A root setting that is not an absolute path is refused, and fails the step; roots are resolved
-(realpath) when read. The guard age is AGENT_CLEAN_RECHECK_SECONDS (60), or more when the step's
-first read took longer: that read's time and half again, plus 10 s, so a fresh read is never too
-old for it; the step says the age it uses. AGENT_CLEAN_RECHECK_SECONDS, when set, is used as is. A
-read already older than the guard age as it is handed over (it took longer than that) could pass no
-candidate: the first candidate such a read does not keep stops the step there, which removes
-nothing more and fails, said; a candidate kept because no read stayed within the guard age until
-its rm, in READS reads, fails the step too.
+(realpath) when read. The guard age is AGENT_CLEAN_RECHECK_SECONDS when it is set; else it is
+max(60, round(1.5 x the step's first read's time + 10)), so a first read of 40 s gets 70 s; the first read says it. A later read
+that took longer than the step's age has its own by the same rule, said ("a read of /proc
+took 239.9 s; the final guard takes that read at most 370 s old"), so its own time does not use up its
+age (one that took nearly the step's age keeps that age, and can still be too old as it is handed over,
+which stops its step unless a hold keeps the candidate, also when the run's time budget ran out after
+that age did, before the read was handed over or after: a budget stop of a later check does not hide it);
+the step's age, and the next read's, stay as they were (Step.guard_age). A read past
+AGENT_CLEAN_GUARD_SECONDS (600) is stale and stops its step (below), so, with both settings at their
+defaults (AGENT_CLEAN_RECHECK_SECONDS unset, AGENT_CLEAN_GUARD_SECONDS 600), no read a candidate is
+judged by is allowed more than 910 s. A
+read's age may follow its time because it decides no
+holder: no non-root lookup through a staging directory reaches what is in it (host root's can: below), a reference a process made
+before the move shows in any read begun after it however long that read takes, and the mounts in
+it are read from the mount table at the final guard. What the age bounds is what a newer read could add: a descriptor
+in flight on a Unix socket, a handle moved between processes as the read passes them, a root
+process's new reference (gaps a read of any age has; a newer read narrows their window); a process
+begun since, that names the old path in its arguments or environment and so no longer reaches the
+directory; and, before a move, one that began to use the path, which the move takes from it (the
+read after the move sees a handle it holds there, and the directory goes back).
+AGENT_CLEAN_RECHECK_SECONDS, when set, is used as is: a read already older than it as it is handed
+over (it took longer than that) could pass no candidate, and the first candidate such a read does
+not keep stops the step there, which removes nothing more and fails, said. A candidate kept because
+no read stayed within its guard age until its rm, in READS reads, fails the step too, also when the
+run's time budget runs out after the last read's guard age did, whatever check the budget stopped (a
+read exactly its guard age old is too old); one kept because the run waited on memory pressure after
+its last read, while that read was still within its guard age as the wait began (by the clock: a sleep
+can outlast what it asked for), in READS reads, is left for the next run, said, and fails nothing:
+AGENT_CLEAN_PRESSURE_WAIT (below) fails the run when the pressure lasts.
 
 --apply needs root, and every step that removes reads /proc as root first (live_read): it stops,
 removing nothing, when that read is not complete, is blind (it read fewer than
 AGENT_CLEAN_MIN_PROCESSES processes, 1000, or AGENT_CLEAN_MIN_FDS open files, 10000) or is stale
-(it took longer than AGENT_CLEAN_GUARD_SECONDS, 600). The box user is AGENT_CLEAN_USER, else
+(more than AGENT_CLEAN_GUARD_SECONDS, 600, old as it is handed over, the lines it says included). The box user is AGENT_CLEAN_USER, else
 SUDO_USER, else USER. Without root, session-tmp, scratch-mktemp, stale-tmp and docker-volumes refuse
 to run; a dry run of go-caches, either Bazel step, buck2, cache-dirs or worktrees reads what this user's processes hold, and
 stops while a container runs or `docker ps` fails: a box's processes run as other users (Sysbox maps
@@ -446,6 +519,7 @@ import base64
 import bisect
 import ctypes
 import datetime
+import enum
 import errno
 import fcntl
 import fnmatch
@@ -554,7 +628,8 @@ MIN_FDS = setting("AGENT_CLEAN_MIN_FDS", 10000)
 GUARD_SECONDS = setting("AGENT_CLEAN_GUARD_SECONDS", 600)
 GIT_SECONDS = setting("AGENT_CLEAN_GIT_SECONDS", 60)
 # How old the read of /proc may be when a directory is checked for the last time, right before its rm:
-# at least this, and more when the step's first read took longer (Step.timed). Set, it is used as is.
+# at least this, and more when the step's first read took longer (Step.timed); a later read that took
+# longer than that has its own, by the same rule (Step.guard_age). Set, it is used as is.
 RECHECK_SECONDS = setting("AGENT_CLEAN_RECHECK_SECONDS", 60)
 RECHECK_SET = "AGENT_CLEAN_RECHECK_SECONDS" in os.environ
 # One removing run at a time: each --apply run takes an flock on this file, in a directory only root
@@ -568,6 +643,8 @@ BAZEL_WORKERS_MAX = 16
 BAZEL_BATCH_MAX = 200
 BAZEL_WORKER_BUDGET = 75
 BAZEL_WORKER_KEPT = 76
+# What a removal worker's rm child reports once past its last deadline check, right before exec (run's STARTED).
+BAZEL_WORKER_BEGAN = b"began\n"
 BAZEL_WORKER_REAP_SECONDS = 1.0
 BAZEL_PRIORITY_WARNINGS = {
     b"n": "cannot set nice 19 for Bazel removal workers",
@@ -772,6 +849,10 @@ class Pacer:
         self.waited = 0
         self.paused = False
         self.unread = ""
+        # When each wait began, by the clock, keyed by WAITED as it began: a sleep can outlast
+        # PRESSURE_SLEEP, which WAITED counts. The first wait after a read stamped with WAITED W
+        # (Scan.waited) began at began_at[W].
+        self.began_at: dict[int, float] = {}
 
     def tick(self) -> bool:
         """One entry walked: the pressure is read every PRESSURE_EVERY of them."""
@@ -801,6 +882,7 @@ class Pacer:
                 return False
             if self.waited == began:
                 say(f"memory pressure: full avg10 {'unreadable' if full is None else full} is over {PRESSURE_FULL}; waiting")
+                self.began_at[began] = time.monotonic()  # as the sleep begins: saying so can take its own time
             time.sleep(PRESSURE_SLEEP)
             self.waited += PRESSURE_SLEEP
         if self.waited > began:
@@ -1040,6 +1122,29 @@ class NotStarted(str):
     of it ran."""
 
 
+class TimedOut(str):
+    """A command run() stopped at its time limit: its TIMEOUT, or its ENDS, a time.monotonic()
+    deadline, when that came first (BY_DEADLINE): what stopped it, said by run, not read off a clock
+    later."""
+    by_deadline: bool
+
+    def __new__(cls, text: str, by_deadline: bool = False) -> "TimedOut":
+        self = super().__new__(cls, text)
+        self.by_deadline = by_deadline
+        return self
+
+
+class BudgetStop(str):
+    """A removal the run's time budget stopped (remove): rm stopped at the budget (TimedOut by its
+    deadline), or none started because the budget was spent (BudgetNotStarted). It fails nothing: what
+    is left is the next run's. Anything else that kept a removal from finishing is a failure,
+    whatever the clock says after it."""
+
+
+class BudgetNotStarted(NotStarted, BudgetStop):
+    """No rm started, because the run's time budget was spent (remove)."""
+
+
 PF_FORKNOEXEC = 0x40  # set in a process's flags at fork, cleared as its exec passes the point of no return
 
 
@@ -1059,17 +1164,31 @@ def never_executed(pid: int) -> bool:
         return False
 
 
+class StartTooLate(Exception):
+    """A command run() did not start: its child found its START_BY deadline passed right before exec."""
+
+
 def run(args: list[str], cwd: str | None = None, timeout: float = 600,
         stdin: str | None = None, pass_fds: tuple[int, ...] = (),
-        launched: Callable[[], None] | None = None) -> subprocess.CompletedProcess[str] | str:
+        launched: Callable[[], None] | None = None, start_by: float | None = None,
+        started: tuple[int, bytes] | None = None, ends: float | None = None) -> subprocess.CompletedProcess[str] | str:
     """ARGS' result, with STDIN as its input, or why it could not start (a NotStarted: its program
     never ran), timed out, or failed once it had started (killed then, as subprocess.run does).
-    LAUNCHED is called once it has started (never_executed), before the run waits on it. With
+    LAUNCHED is called once it has started (never_executed), before the run waits on it, also when a
+    stop held back while it started is raised as it is let through (unhold). With
     LAUNCHED, a stop held back (StopHold) when the run last looks, right before the start, starts
     none (STOPPING); one that comes after that look lets it start, and kills it once it has. A stop
     (Terminated) waits while the command starts, so that the run owns the child when the stop is
     raised, and kills and reaps it. The command gets the signal mask the run had, with SIGTERM
-    unblocked. Its program is found on command_env's PATH."""
+    unblocked. Its program is found on command_env's PATH. START_BY, a time.monotonic() deadline, is
+    checked in the child right before exec, after all the parent's setup: past it, the command does
+    not start (StartTooLate). STARTED, (fd, bytes): the child writes the bytes to the fd once past
+    that check, and closes it, so the command itself does not hold it; a write that fails starts
+    nothing (SubprocessError), so a reader that finds no bytes knows no command ran. ENDS, a time.monotonic()
+    deadline, stops it as TIMEOUT does when it comes first, by the time left once it has started (a
+    TimedOut BY_DEADLINE): the run's time budget is a soft limit, so a parent that stalls past it lets
+    the command run on for that long. A command that has ended is taken as it ended, with its exit
+    status, however late its parent comes back to it, also when the wait ran out as it ended."""
     env = command_env()
     if launched is not None and stop_pending():  # the last look before its start: none starts
         return STOPPING
@@ -1082,15 +1201,32 @@ def run(args: list[str], cwd: str | None = None, timeout: float = 600,
         if mask is not None:
             _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
+    def before_exec() -> None:
+        _ = signal.pthread_sigmask(signal.SIG_SETMASK, child_mask)
+        if start_by is not None and time.monotonic() >= start_by:
+            raise StartTooLate
+        if started is not None:  # no exec without it: its reader takes its absence for no command run
+            _ = os.write(*started)
+            try:
+                os.close(started[0])
+            except OSError:
+                pass
+
+    wait, by_deadline = timeout, False
     try:
         try:
             # SIGTERM unblocked (take_sigterm): a command stops with the run when systemd stops it.
             process = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=pass_fds,
-                                       env=env,
-                                       preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, child_mask))
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                       pass_fds=(*pass_fds, *([started[0]] if started is not None else [])),
+                                       env=env, preexec_fn=before_exec)
         except OSError as e:
             return NotStarted(f"could not start: {e}")
+        except subprocess.SubprocessError:
+            # The child's before_exec raised; the clock only goes forward, so the parent sees START_BY passed too.
+            if start_by is not None and time.monotonic() >= start_by:
+                raise StartTooLate from None
+            raise
         with process:
             try:
                 if never_executed(process.pid):  # killed before its exec: its program never ran
@@ -1098,14 +1234,28 @@ def run(args: list[str], cwd: str | None = None, timeout: float = 600,
                     if launched is not None and stop_pending():
                         return STOPPING
                     return NotStarted(f"could not start: it ended (status {status}) before {args[0]} ran")
-                unhold()
-                if launched is not None:
-                    launched()
-                out, err = process.communicate(stdin, timeout=timeout)
+                try:  # a stop held back while it started is raised here, and it has started all the same:
+                    unhold()  # LAUNCHED says so (Sol's review of ae5c1238)
+                finally:
+                    if launched is not None:
+                        launched()
+                left = math.inf if ends is None else ends - time.monotonic()  # once it has started
+                wait, by_deadline = min(timeout, left), left < timeout
+                if wait <= 0 and process.poll() is None:  # past it, and still going
+                    raise subprocess.TimeoutExpired(args, 0)
+                # One that has ended is taken as it ended, however late its parent comes back to it: what it
+                # wrote is read to its end (bounded, in case a child of its own still holds a pipe).
+                out, err = process.communicate(stdin, timeout=max(wait, 10.0) if process.returncode is not None else wait)
             except subprocess.TimeoutExpired:
-                process.kill()
-                _ = process.wait()
-                return f"timed out after {timeout:g} s"
+                killed = process.poll() is None
+                if killed:
+                    process.kill()
+                if process.wait() == -signal.SIGKILL and killed:
+                    return TimedOut(f"timed out after {max(wait, 0.0):g} s", by_deadline)
+                try:  # it ended on its own as the wait ran out: it is taken as it ended, with what it wrote
+                    out, err = process.communicate(timeout=10.0)
+                except subprocess.TimeoutExpired:
+                    out, err = "", ""
             except OSError as e:  # it ran, and may have done part of its work
                 process.kill()
                 return f"failed once it had started: {e}"
@@ -1114,7 +1264,8 @@ def run(args: list[str], cwd: str | None = None, timeout: float = 600,
                 raise
     finally:
         unhold()
-    return subprocess.CompletedProcess(args, process.returncode, out, err)
+    status = process.wait()  # it has ended (communicate read it to its end): its exit status
+    return subprocess.CompletedProcess(args, status, out, err)
 
 
 def command_error(result: subprocess.CompletedProcess[str] | str) -> str:
@@ -1387,6 +1538,13 @@ class Scan:
         # The run's wait on memory pressure so far (PACER.waited) as this read was handed over
         # (stamped): a wait since makes it stale, for whichever directory it is used.
         self.waited: int = PACER.waited
+        # How long live_read took to read it: the final guard takes it at most guard_age(scan) old.
+        self.took: float = 0.0
+        # When the read itself began and ended (scan_processes), apart from what is said before and
+        # after it: a stalled log line or a pause before it is not the read's time, which can raise its
+        # guard age (Step.guard_age). None: not stamped.
+        self.began: float | None = None
+        self.ended: float | None = None
         # An fd on each network namespace other than this process's, opened through the first thread
         # the scan sees in it (hold_netns), as root, so its unix socket table can be read when no
         # thread is in it any more (netns_table). Holding one keeps the namespace alive until the end
@@ -1406,9 +1564,10 @@ class Scan:
             os.close(fd)
         self.netns_handles.clear()
 
-    def late(self) -> bool:
-        """Whether the read has run past its end (ENDS); the first time, the read is made not complete."""
-        if not self.overran and time.monotonic() >= self.ends:
+    def late(self, now: float | None = None) -> bool:
+        """Whether the read has run past its end (ENDS) at NOW, a reading of the clock (else one made
+        here); the first time, the read is made not complete."""
+        if not self.overran and (time.monotonic() if now is None else now) >= self.ends:
             self.overran = True
             self.problems.append(SCAN_LATE)
         return self.overran
@@ -3783,12 +3942,15 @@ def scan_processes(bazel: bool = False, cleanup_root: str = "", *,
     scan.bazel = bazel
     scan.cleanup_root = cleanup_root
     scan.recovery_stagings = recovery_stagings
-    scan.ends = min(time.monotonic() + GUARD_SECONDS, BUDGET.ends)
+    scan.began = began = time.monotonic()
+    scan.ends = min(began + GUARD_SECONDS, BUDGET.ends)
     if BUDGET.spent() or time.monotonic() >= scan.ends:
         _ = scan.late()  # not started
+        scan.ended = began  # nothing read, so no time of its own, however long the budget's notice took
     else:
         read_in_child(scan)
-    _ = scan.late()  # a read that ended past its end is not complete, wherever it got to
+        scan.ended = time.monotonic()  # its time ends as the reader returns, before report_read says what it found
+        _ = scan.late(scan.ended)  # and that same reading says whether it ended past its end: not complete
     return report_read(scan)
 
 
@@ -3878,9 +4040,90 @@ def containers_running() -> str | None:
 
 
 def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Scan | None:
-    """The read of /proc a step removes by; QUIET says it only when it fails. None, said, when it is
-    refused, or the read is not complete, is blind (as root, fewer processes or open files read than
-    the floors) or is stale (it took longer than GUARD_SECONDS): the step then removes nothing more.
+    """The read of /proc a step removes by; QUIET says it only when it fails, or when it took longer
+    than the step's guard age allows and so has a longer age of its own (Step.guard_age). None, said,
+    when it is refused, or the read is not complete, is blind (as root, fewer processes or open files
+    read than the floors) or is stale (more than GUARD_SECONDS old as it is handed over, every line it
+    says included, though its own time, which sizes a guard age, stops at its end), each of which fails the step;
+    or when the run's time budget ran out and the read has nothing else wrong with it, which fails
+    nothing (recover_removal tells the two apart so). The step then removes nothing more. A read that
+    is not QUIET sets the step's guard age (Step.timed) once it passes.
+
+    Timing model. Each time below is one reading of time.monotonic().
+    - STARTED, as live_read begins, is the read's start for its age (Scan.taken): its age at a moment
+      T is T - STARTED, and every line said and every pause after STARTED is in it. Handover freshness
+      is judged from it: STARTED + GUARD_SECONDS (below).
+    - Scan.began and Scan.ended, in scan_processes, are when the read itself begins and ends: ended is
+      read as the reader returns, and that same reading says whether the read ran past its end
+      (Scan.late); ended is began for a read never started. The reader's own cutoff is another
+      deadline, Scan.ends = min(Scan.began + GUARD_SECONDS, BUDGET.ends): a read still going then is
+      killed and not complete. Scan.began comes after STARTED (a refusal check, a pause), so a read
+      within its cutoff can still be stale as it is handed over: a 70 s read begun 122 s after STARTED
+      is 192 s old at its end. TOOK = ended - began, the read's own time,
+      only sizes guard ages: Step.timed sets the step's, max(RECHECK_SECONDS, round(TOOK x 1.5 + 10)),
+      or AGENT_CLEAN_RECHECK_SECONDS as it is when set, from each read not QUIET (a step's first, and
+      stale-tmp's later reads), and Step.guard_age gives a read that took longer than that its own. No
+      deadline is compared with TOOK. So the margin a guard age leaves over a read's time,
+      Step.guard_age(scan) - TOOK, is all that covers the rest of the read's age, from STARTED to the
+      guard. For an age newly sized by that read, with the default setting, it is
+      max(60, round(TOOK x 1.5 + 10)) - TOOK: half its time and 10 s, less rounding, for a read over
+      33 s, and more for a shorter one; a read within the step's age keeps the step's age, which may
+      leave it more (a 40 s read under a 198 s age has 158 s). The margin covers: the pause
+      before the reader (STARTED to Scan.began), the lines after it, and take's checks of a candidate
+      after handover. A read whose margin those used up fails as too slow (Step.too_slow).
+    - NOW, in refused(), is one reading for both deadlines, made before live_read's last line and
+      again after it, so nothing it says follows the reading that hands a read over. AGE = NOW -
+      STARTED; the budget is spent when NOW >= BUDGET.ends. Of the read's own end (STARTED +
+      GUARD_SECONDS) and the budget's, the one passed first decides: its own end, and the read fails
+      as stale; the budget's, and the step stops for the budget, failing nothing. A whole QUIET re-read
+      whose step guard age (STARTED + Step.guard_age) ran out no later than the budget goes back to its
+      step instead of the budget's stop, which keeps it for a hold, else refuses it as too slow; with
+      the budget spent, no rm begins by it (guard_refusal). Its own end, when that came first, still
+      fails it as stale.
+    So live_read hands over no read older than GUARD_SECONDS, or past the budget, at its last reading
+    but that QUIET one. Each caller then compares NOW - Scan.taken with its own guard age, and the first
+    of that deadline and the budget decides (guard_refusal): Step.judge as a read is handed over,
+    Step.take as its checks of a candidate end, and again right before each rm against Scan.taken +
+    Step.guard_age (remove_judged, a Bazel removal worker, check_removal_guard); recovery's discard of a
+    duplicate the same way. A Bazel removal worker is started by a parent that compared the read's age
+    before the launch; path checks, the mark and the launch's own setup take time after that, so a
+    worker can begin past its deadline. Its first check (check_removal_guard, in the worker) is what
+    refuses it then, before any removal, as a step's own check would. stale-tmp reads again before it
+    unlinks by a read more than GUARD_SECONDS
+    old, its checks of that file included. A resumed (marked) removal checks holds on a read live_read
+    handed over, read again until those checks end within Step.guard_age; its rm may begin later, by
+    design (dce59364). The invariant: no removal's guard uses a read older, at that moment, than that
+    removal's guard age (Step.guard_age for a staged directory, a duplicate and a marked removal's hold
+    checks; GUARD_SECONDS for stale-tmp), or begun before a wait on memory pressure since. A candidate
+    is judged, and a Bazel removal worker started, under that condition; a worker already started may
+    run its rm while the parent waits on the pressure for the next candidate, bounded by its deadline
+    (the header's exception, dce59364). What lies between a guard and its rm is the window the header
+    accepts.
+
+    The final check. Every removal ends in one check, and any new read leads back to it, never to a
+    second path. For an unlink of a file (stale-tmp, gocache-trim): look at the name again under its
+    directory's handle without following a link (fstatat, AT_SYMLINK_NOFOLLOW), and compare the
+    device, inode, type, owner and age with what the read judged (gocache-trim judges no owner, as
+    Go's trim judges none); in stale-tmp, the file's folder must be where it was listed both before
+    and after that look, with its own mtime and ctime unchanged in between (no name in it made,
+    removed or replaced as it was looked up), and the file is looked at once more after that, the
+    last look before its unlink; a lookup that fails other than as "not found" fails the step;
+    then, after those looks, from one clock reading, the run's time budget and the read's age
+    (stale-tmp: GUARD_SECONDS; of the two that have passed, the one that passed first decides, as
+    guard_refusal has it); unlink only when all agree, else leave the file for the next run. A read
+    with a wait on memory pressure after it is read again before the checks (nothing waits between
+    those checks and this one). A cached executable (gocache-trim) is walked for mounts first,
+    removing nothing and none once the budget is spent, so its check comes after that walk, right
+    before the walk that removes; one replaced as that walk began is judged by the check. For a whole
+    tree (rm -rf of a staged directory): the move into a staging
+    directory only root may enter fixes what the name holds, the step's checks of it run at the final
+    guard (Step.judge, with ALSO: cache-dirs' cache_hold), and right before rm the guard's age and
+    the budget (check_removal_guard), then once more in rm's own child right before exec (run's
+    START_BY); rm runs until the budget's end, by the time left once it has started (run's ENDS; the
+    budget is a soft limit, which a stalled parent can overrun by that long). A tree's own files go
+    with it (rm, or gocache_tree for a cached executable, checked by device and inode as it walks), as
+    one removal; an rm that failed is a failure even when its path is gone afterwards, or when its
+    parent's wait ran out as it ended.
 
     It needs root, which reads every process whole, containers' too. Without root it is refused,
     except for a dry run of a step that allows one (DRY_AS_USER: go-caches, bazel, buck2, cache-dirs,
@@ -3907,6 +4150,11 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
         scan = scan_processes(cleanup_root=cleanup_root)
     else:
         scan = scan_processes()
+    # The read's time, from its own start to its end (Scan.began, Scan.ended), else from live_read's
+    # start to its return: not a pause before it or the lines said since (either would lengthen the
+    # guard age a slow read gets, Step.guard_age). Its age (refused) still counts from live_read's start.
+    took = (scan.ended - scan.began if scan.ended is not None and scan.began is not None
+            else time.monotonic() - started)
     for line in sorted(scan.passed_over.keys() - step.passed_over):
         say(f"{step.name}: passed over {line}")
     step.passed_over.update(scan.passed_over)
@@ -3920,35 +4168,71 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
             say(f"cannot tell what holds what: {boxes}")
             scan.problems.append(boxes)
     scan.taken = started
-    took = time.monotonic() - started
+    scan.took = took
     if not quiet:
         # This process's own peak (VmHWM), apart from what the unit's cgroup is charged for the kernel's
         # dentries, inodes and page cache that reading /proc and walking the trees fill.
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
         say(f"{step.name}: read {scan.processes} processes and {scan.fds} open files in {took:.1f} s; "
             f"this process's peak memory so far {peak} MB")
-        step.timed(took)
-    # The budget stops the step without a failure only when the read has nothing else wrong with it:
-    # cut at the budget, or whole. Any other problem, or a whole read that is blind, fails it as ever.
-    independent = [p for p in scan.problems if p != SCAN_LATE]
-    blind = ROOT and (scan.processes < MIN_PROCESSES or scan.fds < MIN_FDS)
-    if BUDGET.spent() and not independent and (scan.overran or not blind):
-        say(f"{step.name}: the run's time budget is spent; removing nothing more")
-        step.stopped = True
+
+    def refused() -> bool:
+        """Stop STEP on this read, said, and True, when the budget or a check refuses it now. It runs
+        again after the last line live_read says, so no line it says hands over a read past its end or
+        the budget's."""
+        # One reading of the clock decides the read's age and the budget alike (as guard_refusal does),
+        # so no pause between two readings can decide by a stale one.
+        now = time.monotonic()
+        spent = BUDGET.reached or now >= BUDGET.ends
+        if spent:
+            _ = BUDGET.spent()  # its notice, said the first time; with the budget spent no read is used
+        # Its age as it is handed over, every line said since it began included: what makes it stale.
+        # Its own time (TOOK) only sizes a guard age; a stalled line must not let a read older than
+        # GUARD_SECONDS through, which stale-tmp unlinks by and recovery removes by as it comes.
+        age = now - started
+        guard_first = started + GUARD_SECONDS <= BUDGET.ends  # its own end comes no later than the budget's
+        # The budget stops the step without a failure only when the read has nothing else wrong with it:
+        # cut at the budget, or whole. Any other problem, or a whole read that is blind, fails it as ever,
+        # and so does a read whose own end (GUARD_SECONDS after it began) passed before the budget ran
+        # out: it is stale, or cut there, and that came first. A whole re-read (QUIET) whose guard age ran
+        # out no later than the budget did, which once the budget is spent means it has run out, however
+        # long the read itself took, goes back to its step, which keeps for a hold and else says the read
+        # was too slow (Step.too_slow): that came first too, also when the read is past its own end, which
+        # came after the budget's (with the budget spent its step removes nothing: guard_refusal). One the
+        # budget alone cut is the budget's: it shows no hold to keep for.
+        independent = [p for p in scan.problems if p != SCAN_LATE]
+        blind = ROOT and (scan.processes < MIN_PROCESSES or scan.fds < MIN_FDS)
+        own_end_first = (scan.overran or age > GUARD_SECONDS) and guard_first
+        stale_first = quiet and not scan.problems and started + step.guard_age(scan) <= BUDGET.ends
+        if spent and not independent and not own_end_first and not stale_first and (scan.overran or not blind):
+            say(f"{step.name}: the run's time budget is spent; removing nothing more")
+            step.stopped = True
+            return True
+        why = None
+        if scan.problems:  # a problem whose reach is not known; a container's alone blocks only its reach
+            why = f"not complete ({scan.problems[0]})"
+        elif blind:
+            why = f"blind: under {MIN_PROCESSES} processes or {MIN_FDS} open files"
+        elif age > GUARD_SECONDS and guard_first:
+            why = f"stale: it is more than {GUARD_SECONDS} s old as it is handed over"
+        if why:
+            cause = f"the read of /proc is {why}"
+            say(f"{step.name}: {cause}; removing nothing more")
+            step.fail(cause)
+            step.stopped = True
+            step.overran = scan.overran
+            return True
+        return False
+
+    if refused():
         return None
-    why = None
-    if scan.problems:  # a problem whose reach is not known; a container's alone blocks only its reach
-        why = f"not complete ({scan.problems[0]})"
-    elif ROOT and (scan.processes < MIN_PROCESSES or scan.fds < MIN_FDS):
-        why = f"blind: under {MIN_PROCESSES} processes or {MIN_FDS} open files"
-    elif took > GUARD_SECONDS:
-        why = f"stale: it took longer than {GUARD_SECONDS} s"
-    if why:
-        cause = f"the read of /proc is {why}"
-        say(f"{step.name}: {cause}; removing nothing more")
-        step.fail(cause)
-        step.stopped = True
-        step.overran = scan.overran
+    recheck = step.recheck
+    if not quiet:
+        step.timed(took)
+    elif (own := step.guard_age(scan)) > step.recheck:  # it took longer than the step's age: its own
+        say(f"{step.name}: a read of /proc took {took:.1f} s; the final guard takes that read at most {own:g} s old")
+    if refused():  # the line just said may have held it past its end or the budget's
+        step.recheck = recheck  # a read refused sets no guard age
         return None
     return scan
 
@@ -4104,18 +4388,36 @@ def stop_pending() -> bool:
 STOPPING = NotStarted("the run is stopping")
 
 
+def budget_end() -> float | None:
+    """The end of the run's time budget (BUDGET.ends) as a command's START_BY and ENDS (run), read
+    right before the command; None with no budget."""
+    return BUDGET.ends if math.isfinite(BUDGET.ends) else None
+
+
 def remove(path: str, apply: bool, writable: bool = False, name: str = "", *, lock_fd: int | None = None,
-           before_rm: Callable[[], str | None] | None = None, launched: Callable[[], None] | None = None,
-           hold: StopHold | None = None) -> str | None:
+           before_rm: Callable[[], None] | None = None, launched: Callable[[], None] | None = None,
+           hold: StopHold | None = None, expires: float | None = None,
+           started: tuple[int, bytes] | None = None, mark: Mark | None = None) -> str | None:
     """Remove PATH whole, in place: `rm -rf --one-file-system`, which never descends into another
     filesystem mounted inside it, said as NAME (its name before its quarantine). WRITABLE gives
     directories write access first (Bazel makes parts read-only). Neither command starts once the run's time
-    budget is spent (Budget), or a stop is held back (StopHold), checked before each, and one under way
-    stops at the budget: what is left stays where it is, said, for the next run to finish. BEFORE_RM can
-    return the marked path to remove; LAUNCHED is called once rm has started (run). HOLD, a stop held
-    back since the mark, is paused while the chmod runs.
-    Return the reason on failure, a NotStarted when no rm ran (the budget, a stop held back, or rm
-    could not start), otherwise None."""
+    budget is spent (Budget; also checked in its child right before exec, run's START_BY), or a stop is
+    held back (StopHold), checked before each, and one under way is stopped at the budget, by the time
+    left once it has started (run's ENDS; the budget is a soft limit): what is left stays where it is, said, for the next run to
+    finish. BEFORE_RM, right before rm, can raise RemovalRefused, or put MARK on (mark_orphan_removal):
+    rm removes MARK's NAME then; LAUNCHED is called once rm has started (run). HOLD, a stop held back
+    since the mark, is paused while the chmod runs. MARK is BEGAN once rm has started, or may have (any
+    outcome but a NotStarted or a refusal): until then it stays as it is, and its rollback takes it off
+    (Step.restore_staged, or a Bazel removal worker's own).
+    EXPIRES, the removal guard's deadline, and the run's time budget are checked again in rm's child
+    right before exec (run's START_BY, the earlier of the two): past it, rm does not start, and the
+    removal is refused (RemovalRefused, guard_refusal). STARTED is written by rm's child once past that
+    check (run's STARTED). A stop held back when run last looks before rm starts none (STOPPING).
+    Return the reason on failure, a NotStarted when no rm ran (a stop held back, or rm could not
+    start), otherwise None. What the budget stopped is a BudgetStop (BudgetNotStarted when no rm ran),
+    told by what the budget did (rm stopped at its end, or none started because it was spent), never by
+    the clock read after a failure: an rm that failed, or could not start, is a failure however late
+    it came back, and also when its path is gone afterwards."""
     if not apply:
         say(f"would remove {name or path}")
         return None
@@ -4134,48 +4436,86 @@ def remove(path: str, apply: bool, writable: bool = False, name: str = "", *, lo
 
     DOING.now(f"removing {name or path}")
     if spent():
-        return NotStarted("the run's time budget is spent")
+        return BudgetNotStarted("the run's time budget is spent")
     if stopping():
         return STOPPING
     # A worker can be killed while its rm is still in uninterruptible I/O.
     # Keep the lock open in that subprocess as well as in the worker itself.
     run_removal = run if lock_fd is None else partial(run, pass_fds=(lock_fd,))
+    # Each command starts only before the run's time budget ends (in its child, right before exec) and
+    # is stopped at it, by the time left once it has started (run's START_BY and ENDS).
     if writable:
         if hold is not None:
             hold.pause()
         try:
-            chmod = run_removal([sys.executable, "-I", "-c", WRITABLE_DIRECTORIES, path],
-                                timeout=min(3600.0, max(1.0, BUDGET.left())))
+            ends = budget_end()
+            chmod = run_removal([sys.executable, "-I", "-c", WRITABLE_DIRECTORIES, path], timeout=3600.0,
+                                start_by=ends, ends=ends)
+        except StartTooLate:
+            chmod = BudgetNotStarted("the run's time budget is spent")
         finally:
             if hold is not None:
                 hold.resume()
         if isinstance(chmod, str):
             say(f"chmod {path}: {chmod}")
-        if spent():
-            return NotStarted("the run's time budget is spent")
+        if isinstance(chmod, BudgetStop) or (isinstance(chmod, TimedOut) and chmod.by_deadline) or BUDGET.spent():
+            _ = spent()  # its notice: the tree stays as it is, for the next run
+            return BudgetNotStarted("the run's time budget is spent")
     if before_rm is not None:
-        path = before_rm() or path
-    r = run_removal(["rm", "-rf", "--one-file-system", "--", path], timeout=min(36000.0, max(1.0, BUDGET.left())),
-                    launched=launched)
+        before_rm()
+    if mark is not None:
+        path = mark.name
+
+    def rm_launched() -> None:
+        if mark is not None:
+            mark.began()
+        if launched is not None:
+            launched()
+
+    # The earlier of the guard and the run's time budget: rm starts past neither.
+    ends = budget_end()
+    start_by = min(expires if expires is not None else math.inf, ends if ends is not None else math.inf)
+    try:
+        r = run_removal(["rm", "-rf", "--one-file-system", "--", path], timeout=36000.0, ends=ends,
+                        launched=rm_launched if mark is not None or launched is not None else None,
+                        start_by=start_by if math.isfinite(start_by) else None, started=started)
+    except StartTooLate:  # no rm started: MARK stays as it is, for its rollback
+        raise RemovalRefused(guard_refusal(expires) or GUARD_EXPIRED) from None
+    except (Terminated, subprocess.SubprocessError):  # before rm's start, or after it (LAUNCHED said so): as it is
+        raise
+    except BaseException:  # rm may have started: MARK stays, as it never puts back a tree rm may have taken part of
+        if mark is not None:
+            mark.began()
+        raise
     if r is STOPPING:  # a stop held back since the mark, or come since, as rm was to start (run): none started
         say(f"the run is stopping: {name or path} is not removed")
         return STOPPING
     if isinstance(r, NotStarted):  # no rm ran: all of it is still there
         say(f"FAILED to remove {path}: rm {r}")
         return NotStarted(f"cannot remove {name or path}: rm {r}")
+    if mark is not None:  # rm ran, or may have (it failed once it had started)
+        mark.began()
+    budget_stop = isinstance(r, TimedOut) and r.by_deadline  # rm stopped at the budget: what it did not get to stays
+    # What went wrong with rm itself fails the removal, whatever its path shows after it: one gone since
+    # is no success for an rm that failed.
+    error = ("" if budget_stop else r if isinstance(r, str)
+             else (r.stderr.strip().splitlines() or [f"rm exited {r.returncode}"])[-1] if r.returncode else "")
     try:
         _ = os.lstat(path)
-        said = r if isinstance(r, str) else r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "rm left the path"
+        left = True
+        said = error or ("" if isinstance(r, str) else r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "rm left the path")
     except FileNotFoundError:
-        said = ""
+        left, said = False, error
     except OSError as e:
-        said = f"cannot tell whether it is gone: {e}"
+        left, said = True, error or f"cannot tell whether it is gone: {e}"
+    if budget_stop:  # killed at the budget: not done, whatever its path shows, as an rm that failed is not
+        _ = BUDGET.spent()
+        rest = (f"The rest stays at {path} for the next run to finish" if left else
+                "Nothing of it is left, but its rm did not finish, so it is not counted as removed")
+        say(f"stopped removing {name or path} at the run's time budget: {r}. {rest}")
+        return BudgetStop(f"cannot remove {name or path}: {r}")
     if said:
-        if isinstance(r, str) and BUDGET.spent():
-            say(f"stopped removing {name or path} at the run's time budget: {r}. The rest stays at {path} "
-                "for the next run to finish")
-        else:
-            say(f"FAILED to remove all of {path}: {said}")
+        say(f"FAILED to remove all of {path}: {said}")
         return f"cannot remove {name or path}: {said}"
     say(f"removed {name or path}")
     return None
@@ -4502,6 +4842,83 @@ def mark_removal(path: str, prefix: str = REMOVING) -> str:
     return marked
 
 
+class MarkState(enum.Enum):
+    """Where a staged directory is while its removal is decided (Mark), and what its name says."""
+    UNMARKED = "its mark never went on, or came off: it is at its staged name, and no rm began"
+    MARKED = "it is under its mark, and no rm started: the mark comes off if none does"
+    STUCK = "it is under its mark, no rm started, and the mark could not come off"
+    BEGAN = "its rm started, or may have: the mark stays, and it never goes back, as it may not be whole"
+
+
+class Mark:
+    """The removal mark of one staged directory: its staged name Q, its marked name MARKED
+    (removing_name, with REMOVING, or DISCARDING for recovery's discard of a duplicate), and where it
+    is now (NAME, by STATE). Every removal that marks a directory does it here: a step's serial
+    removal (Step.decide, mark_orphan_removal), a Bazel removal worker's (remove_guarded_bazel), and
+    recovery's discard (recover_removal). remove() records rm's start (BEGAN), and every rollback reads
+    where the directory is from here, never from a name it assumes: Step.restore_staged takes a mark no
+    rm followed off (take_off) and moves the directory back from NAME, and a Bazel removal worker's
+    parent, which cannot see its worker's mark, looks (look). Each change of name and STATE is one step
+    for a SIGTERM's stop (StopHold), so no stop leaves a name STATE does not say."""
+
+    def __init__(self, q: str, prefix: str = REMOVING, state: MarkState = MarkState.UNMARKED) -> None:
+        self.q: str = q
+        self.prefix: str = prefix
+        self.marked: str = removing_name(q, prefix)
+        self.state: MarkState = state
+        self.error: OSError | None = None
+
+    @property
+    def name(self) -> str:
+        return self.q if self.state is MarkState.UNMARKED else self.marked
+
+    def put_on(self) -> str:
+        """Mark the directory's rm as begun (mark_removal: never over anything), and return its marked
+        name. OSError when the rename fails: it stays UNMARKED, at Q."""
+        hold = StopHold()
+        try:
+            if self.state is MarkState.UNMARKED:
+                self.marked = mark_removal(self.q, self.prefix)
+                self.state = MarkState.MARKED
+        finally:
+            hold.release()
+        return self.marked
+
+    def began(self) -> None:
+        """rm started, or may have (remove): the mark stays."""
+        self.state = MarkState.BEGAN
+
+    def take_off(self) -> MarkState:
+        """Take off a mark no rm followed (MARKED; STUCK is tried again), back to Q in staging, never
+        over anything; one that cannot come off is STUCK, said, with its ERROR. Return the state."""
+        hold = StopHold()
+        try:
+            if self.state in (MarkState.MARKED, MarkState.STUCK):
+                try:
+                    rename_noreplace(self.marked, self.q)
+                    self.state = MarkState.UNMARKED
+                except OSError as e:
+                    self.state, self.error = MarkState.STUCK, e
+                    say(f"cannot take the removal mark off {self.marked}: {e}")
+        finally:
+            hold.release()
+        return self.state
+
+    def look(self) -> Mark:
+        """Set STATE from where the directory is now, when no rm began and whoever marked it is gone (a
+        Bazel removal worker): under its mark (MARKED), or not (UNMARKED). One whose marked name cannot
+        be looked up is UNMARKED only when its staged name is there, else MARKED: its mark then comes off,
+        or it moves back from its marked name (Step.restore_staged), never left under a mark."""
+        try:
+            _ = os.lstat(self.marked)
+            self.state = MarkState.MARKED
+        except FileNotFoundError:
+            self.state = MarkState.UNMARKED
+        except OSError:
+            self.state = MarkState.UNMARKED if os.path.lexists(self.q) else MarkState.MARKED
+        return self
+
+
 def removal_began(q: str) -> bool:
     """Whether the staged name Q says its rm began (removing_name)."""
     parts = os.path.basename(q).split(".", 2)
@@ -4594,8 +5011,17 @@ def open_dir(path: str, like: os.stat_result | None = None, purpose: str = "") -
 
 
 def rename_back(q: str, name: str, on_collision: Callable[[], bool] | None = None) -> bool:
-    """Move Q back without replacing NAME. Return False when recovery handled the collision instead."""
-    fd, _ = open_dir(os.path.dirname(name), os.lstat(q), f"to move {name} back")
+    """Move Q back without replacing NAME. Return False when it stays at Q: NAME taken, which recovery
+    handled instead (ON_COLLISION), or its way back blocked for now (way_blocked): a part of the way to
+    NAME is no longer a directory (ENOTDIR: its owner put a file or a symlink there, and open_dir
+    follows no symlink). Nothing moves through a symlink or over an entry, and what blocks the way is
+    no replacement of Q: Q is never discarded for it. Q's mark comes off before it moves back
+    (Step.restore_staged; Sol's review of ae5c1238), so Q stays unmarked here, where main left it
+    marked for the next run to remove."""
+    try:
+        fd, _ = open_dir(os.path.dirname(name), os.lstat(q), f"to move {name} back")
+    except NotADirectoryError as e:
+        return way_blocked(q, name, e)
     try:
         rename_noreplace(q, os.path.basename(name), dst_dir=fd)
     except OSError as e:
@@ -4605,6 +5031,15 @@ def rename_back(q: str, name: str, on_collision: Callable[[], bool] | None = Non
     finally:
         os.close(fd)
     return True
+
+
+def way_blocked(q: str, name: str, error: OSError) -> bool:
+    """Keep Q staged where it is, said, with no failure of its own: a part of its way back to NAME is
+    no longer a directory (rename_back). The next run tries again, and moves it back once the way is
+    clear (restore_leftovers, which places NAME by what is above that part: under_a_root)."""
+    say(f"keep {name} staged at {q}: a part of its way back is no longer a directory ({error.strerror or error}); "
+        "the next run tries again")
+    return False
 
 
 def restore_failure(q: str, name: str, error: OSError) -> str:
@@ -4713,22 +5148,22 @@ def under_a_root(path: str) -> bool:
     as glob.glob matches them), is on the way from / to PATH's nearest existing ancestor by its device
     and inode (open_dir, following no symlink); below it, each part of PATH the expansion also has is
     the same directory on PATH's way, and only below the first part the expansion lacks is the rest
-    matched as text, part by part. So a root gone since, or reached through a symlink or a bind,
-    still counts, and a directory a mount hides, at any depth, does not. OSError when a part on the
-    way cannot be read: an error is never taken for a missing part."""
+    matched as text, part by part. So a root gone since, or a part of the way below a root its owner
+    replaced with a file or a symlink (placed by what is above it; rename_back never moves through it,
+    and keeps what is staged for it), or a root reached through a symlink or a bind, still counts, and
+    a directory a mount hides, at any depth, does not. OSError when a part on the way cannot be read:
+    an error is never taken for a missing part."""
     ancestor = os.path.dirname(path)
     while True:
         try:
             fd, chain = open_dir(ancestor)
             break
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             if ancestor == "/":
                 return False
-            ancestor = os.path.dirname(ancestor)  # gone since: what is left of the way still places it
-        except OSError as e:
-            if e.errno in (errno.ELOOP, errno.ENOTDIR):
-                return False  # a symlink on the way
-            raise
+            # Gone since, or a file or a symlink in its place (open_dir follows none): what is left of the
+            # way still places it.
+            ancestor = os.path.dirname(ancestor)
     os.close(fd)
     at = {key: n for n, key in enumerate(chain)}  # chain[n] is the directory of PATH's first n parts
     parts = [p for p in path.split("/") if p]
@@ -4802,6 +5237,15 @@ def restore_leftovers(lock_fd: int | None = None, *, recovery: Step | None = Non
         ok = False
         recovery.fail(cause, path)
 
+    def unrecovered(before: int, cause: str, path: str) -> None:
+        # A recovery that failed: counted once, by its own cause when it failed the step itself (a read
+        # of /proc, a check that failed), else by CAUSE.
+        nonlocal ok
+        if recovery.failures > before:
+            ok = False
+        else:
+            failed("", cause, path)
+
     try:
         found_stagings, unreadable = stagings()
     except OSError as e:
@@ -4838,8 +5282,9 @@ def restore_leftovers(lock_fd: int | None = None, *, recovery: Step | None = Non
                     continue
             discarding = os.path.basename(q).split(".", 2)[1].startswith(DISCARDING)
             if removal_began(q) and not discarding:
+                before = recovery.failures
                 if not recover_removal(recovery, q, path, lock_fd):
-                    failed("", f"{path}: the rest of what an earlier run began to remove is not removed", path)
+                    unrecovered(before, f"{path}: the rest of what an earlier run began to remove is not removed", path)
                 continue
             try:
                 placed = under_a_root(path)
@@ -4853,14 +5298,16 @@ def restore_leftovers(lock_fd: int | None = None, *, recovery: Step | None = Non
                 continue
             discard = partial(recover_removal, recovery, q, path, lock_fd, duplicate=True)
             if discarding:
+                before = recovery.failures
                 if not discard():
-                    failed("", f"{path}: the staged copy an earlier run left is not removed", path)
+                    unrecovered(before, f"{path}: the staged copy an earlier run left is not removed", path)
             else:
+                before = recovery.failures
                 try:
                     if rename_back(q, path, discard):
                         say(f"restored {path}, left staged by an earlier run")
-                except OSError as e:
-                    failed("", restore_failure(q, path, e), path)
+                except OSError as e:  # a collision whose discard failed the step itself is counted once
+                    unrecovered(before, restore_failure(q, path, e), path)
     return ok
 
 
@@ -5049,25 +5496,59 @@ class RemovalRefused(Exception):
         self.why = why
 
 
+# Why a directory stays when its read of /proc passed its guard age before its rm began: it goes back,
+# and its step fails (Step.restore_refused), so a person sees that removal cannot keep within the age.
+GUARD_EXPIRED: Keep = ("unknown", "the removal guard expired")
+
+
+def guard_refusal(expires: float | None) -> Keep | None:
+    """Why no rm may begin now, for the run's time budget or EXPIRES (a read of /proc's guard age): of
+    the two that have passed, the one that passed first, so a guard that ran out before the budget did
+    fails its step (GUARD_EXPIRED) and is not taken for the budget's stop, which fails nothing; or None.
+    One reading of the clock decides both."""
+    now = time.monotonic()
+    expired = expires is not None and now >= expires
+    if BUDGET.reached or now >= BUDGET.ends:
+        _ = BUDGET.spent()  # said the first time
+        return GUARD_EXPIRED if expired and expires is not None and expires <= BUDGET.ends else BUDGET_KEEP
+    return GUARD_EXPIRED if expired else None
+
+
 def check_removal_guard(expires: float | None, server_check: Callable[[], Keep | None] | None) -> None:
-    """Check the run budget, any scan deadline, and the server at the point of removal."""
-    if BUDGET.spent():
-        raise RemovalRefused(BUDGET_KEEP)
-    if expires is not None and time.monotonic() >= expires:
-        raise RemovalRefused(("unknown", "the removal guard expired"))
-    if server_check is not None and (why := server_check()):
+    """Check the run budget, any scan deadline (guard_refusal), and the server at the point of removal.
+    A SERVER_CHECK that stops for the budget is told apart from EXPIRES the same way (guard_refusal)."""
+    if why := guard_refusal(expires):
         raise RemovalRefused(why)
-    if BUDGET.spent():
-        raise RemovalRefused(BUDGET_KEEP)
-    if expires is not None and time.monotonic() >= expires:
-        raise RemovalRefused(("unknown", "the removal guard expired"))
+    if server_check is not None and (why := server_check()):
+        raise RemovalRefused((guard_refusal(expires) or why) if why[0] == "budget" else why)
+    if why := guard_refusal(expires):
+        raise RemovalRefused(why)
 
 
-def mark_orphan_removal(staged: str) -> str:
+def mark_orphan_removal(mark: Mark, expires: float | None) -> str:
+    """Put MARK on a bazel-orphans directory past its guard, right before its rm (Mark.put_on), and
+    return its marked name. A mark that cannot go on refuses as "mark", which fails its step, the
+    directory unmarked. The guard's run budget and EXPIRES are checked again after the rename, which
+    can take a while: one that refuses raises, MARK still on, and its rollback takes it off
+    (Step.restore_staged; a Bazel removal worker's own, remove_guarded_bazel), so no rm begins past
+    the guard."""
     try:
-        return mark_removal(staged)
+        marked = mark.put_on()
     except OSError as e:
         raise RemovalRefused(("mark", f"cannot mark its rm as begun: {e}")) from e
+    check_removal_guard(expires, None)
+    return marked
+
+
+def marked_orphan_hold(staged: str) -> Keep | None:
+    """Why STAGED, a bazel-orphans directory marked as removing, stays in recovery: its DO_NOT_BUILD_HERE
+    names a workspace that exists now, named in the reason so the run's `keep` line says it, or cannot
+    be read (bazel_workspace_hold, MARKED; its probe alone decides the marker is not there, on ENOENT).
+    Its mark alone does not show its rm began: a run that ended between its mark and its rollback, or
+    whose mark could not come off and could not move back from its marked name either (Mark.take_off,
+    Step.restore_staged), leaves it whole. One whose marker is gone, which its rm took, goes on. The kept
+    tree is a deferral; a person removes it once it is not wanted."""
+    return bazel_workspace_hold(staged, marked=True)
 
 
 def overlay_hold(backing: Iterable[str], *paths: str) -> Keep | None:
@@ -5111,7 +5592,11 @@ def check_replacement(path: str, walk: TreeWalk | None = None) -> None:
 
 def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, duplicate: bool = False,
                     earlier_holds: tuple[dict[tuple[int, int], str], ...] = ()) -> bool:
-    """Resume a marked rm or discard a proven duplicate after a current removal guard."""
+    """Resume a marked rm or discard a proven duplicate after a current removal guard. True when it is
+    removed, or, for a duplicate, kept for a hold, a mount, a server, a Go build, something the guard
+    could not check but the read of /proc itself, or the run's time budget. False fails recovery: a read
+    of /proc that failed (refused, or failed its checks: live_read), whether or not the budget ran out
+    as it went, is one, and it stops STEP, so recovery removes nothing more in this run after it."""
     if duplicate and not known_staging_entry(staged):
         return False
     suffix = os.path.basename(staged).split(".", 2)[1]
@@ -5129,12 +5614,25 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
         # A Go cache staged by go-caches, or by scratch-mktemp when the staged tree is one, goes only while no
         # Go build runs, as at its first removal (step_go_caches, step_scratch_mktemp).
         go_cache = owner == "go-caches" or (owner == "scratch-mktemp" and is_go_cache(staged))
-        why = recovery_removal_hold(staged) or (go_build_hold() if duplicate and go_cache else None)
+        why = (recovery_removal_hold(staged) or (go_build_hold() if duplicate and go_cache else None)
+               or (marked_orphan_hold(staged) if not duplicate and owner == "bazel-orphans" else None))
         if not why and cache and cache_tag(staged) is None:
             why = ("untagged", "it holds no signed CACHEDIR.TAG now")
         return ("scan", why[1]) if duplicate and why and why[0] == "unknown" else why
 
-    scan_failure: Keep = ("scan" if duplicate else "unknown", "the new process scan failed")
+    def read(quiet: bool) -> Scan:
+        # live_read fails STEP for each read it gives back None for, but the one the run's time budget
+        # stopped (whole, or cut at the budget), which fails nothing: that one is a deferral. A read it
+        # failed fails this entry, budget or not, and stops recovery (live_read leaves a refused read's
+        # step going), so it removes nothing more.
+        failures = step.failures
+        step.scan = scan = stamped(live_read(step, quiet=quiet))
+        if scan is not None:
+            return scan
+        if step.failures == failures:
+            raise RemovalRefused(BUDGET_KEEP)
+        step.stopped = True
+        raise RemovalRefused(("unknown", "the new process scan failed"))
 
     def held(scan: Scan) -> Keep | None:
         # The replacement may be in use; only the staged copy is discarded in this case.
@@ -5144,7 +5642,11 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
             return ("scan", why[1])
         return why
 
+    failures = step.failures  # a check that fails the step (Step.guarded, say) fails this entry too
     try:
+        if step.stopped:  # a read of /proc failed, or the budget is spent: recovery removes nothing more
+            raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else
+                                 ("unknown", "recovery stopped at a read of /proc that failed; it removes nothing more"))
         if duplicate:
             check_replacement(path)
             if why := staging_trusted(os.path.dirname(staged)):
@@ -5156,12 +5658,22 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
         # The mode blocks new non-root opens by path only. A descriptor queued on a Unix socket
         # (SCM_RIGHTS) is invisible to /proc until received. Recovery can miss a descriptor
         # received after the scan and before rm starts. Duplicate discards are still limited
-        # to step.recheck; resumed removals can start after that.
+        # to the read's guard age (Step.guard_age); resumed removals can start after that.
         if (fresh is None or fresh.recovery_stagings != step.recovery_stagings
-                or PACER.waited != fresh.waited or time.monotonic() >= fresh.taken + step.recheck):
-            step.scan = fresh = stamped(live_read(step, quiet=fresh is not None))
-        if fresh is None:
-            raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else scan_failure)
+                or PACER.waited != fresh.waited or time.monotonic() >= fresh.taken + step.guard_age(fresh)):
+            fresh = read(quiet=fresh is not None)
+        # A duplicate's read already past its guard age as it came (live_read gives one back whose guard
+        # age ran out before the budget), as too_slow is in judge, is the guard's whatever then stops it
+        # for the budget: the walk's own clock, the pressure loop's budget keep, or a read after the walk
+        # the budget refused. A read in time as it came whose guard ran out while the walk went is the
+        # budget's when the budget stops it, as in judge: the walk, not the read, was slow.
+        stale = duplicate and time.monotonic() >= fresh.taken + step.guard_age(fresh)
+        first = fresh
+
+        def budget_stop() -> Keep:
+            stale_first = stale and guard_refusal(first.taken + step.guard_age(first)) == GUARD_EXPIRED
+            return GUARD_EXPIRED if stale_first else BUDGET_KEEP
+
         if why := held(fresh):
             raise RemovalRefused(why)
         if not stat.S_ISDIR(os.lstat(staged).st_mode):
@@ -5175,22 +5687,36 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
             why = walk.go(fresh.inodes, BUDGET.ends)
         finally:
             walk.close()
-        if why:
+        if why and why != BUDGET_KEEP:
             raise RemovalRefused(("scan", why[1]) if duplicate and why[0] == "unknown" else why)
-        if not walk.done:
-            raise RemovalRefused(BUDGET_KEEP)
-        for observed in earlier_holds:
-            if why := walk.held(observed):
-                raise RemovalRefused(why)
-        if time.monotonic() >= fresh.taken + step.recheck or PACER.waited != fresh.waited:  # a wait in the walk
-            step.scan = fresh = stamped(live_read(step, quiet=True))
-            if fresh is None:
-                raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else scan_failure)
+        for observed in earlier_holds:  # a hold on what the walk listed, done or not, keeps it first
+            if held_now := walk.held(observed):
+                raise RemovalRefused(held_now)
+        if why or not walk.done:  # stopped at the budget: by its own clock, or the pressure loop's keep
+            raise RemovalRefused(budget_stop())
+        # The hold checks must end within the read's guard age (they read the mount table, and can take
+        # a while), with no wait on memory pressure since it was handed over (a cache directory's walk
+        # reads the pressure): a read past either is read again, and the directory checked again by the
+        # newer read, up to READS reads, past which the entry fails. A read the budget refuses here is
+        # the budget's, or the guard's when the first read was stale as it came (budget_stop).
+        reads = 0
+        while time.monotonic() >= fresh.taken + step.guard_age(fresh) or PACER.waited != fresh.waited:
+            if reads == READS:
+                cause = f"no read of /proc stayed within its guard age until its hold checks ended, in {READS} reads"
+                step.fail(f"{path}: {cause}")
+                raise RemovalRefused(("unknown", cause))
+            reads += 1
+            try:
+                fresh = read(quiet=True)
+            except RemovalRefused as e:
+                if e.why == BUDGET_KEEP:
+                    raise RemovalRefused(budget_stop()) from None
+                raise
             if why := held(fresh) or walk.held(fresh.inodes):
                 raise RemovalRefused(why)
         # A marked removal may proceed past the scan deadline once it passes the hold checks.
         # A duplicate discard must still begin within the scan's guard window.
-        expires = fresh.taken + step.recheck if duplicate else None
+        expires = fresh.taken + step.guard_age(fresh) if duplicate else None
 
         def check() -> None:
             check_removal_guard(expires, removal_hold)
@@ -5208,58 +5734,66 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
                     raise RemovalRefused(("scan", why[1]) if duplicate and why[0] == "unknown" else why)
                 if duplicate and (why := duplicate_mount_hold(staged, path)):
                     raise RemovalRefused(why)
-                if BUDGET.spent():
-                    raise RemovalRefused(BUDGET_KEEP)
-                if expires is not None and time.monotonic() >= expires:
-                    raise RemovalRefused(("unknown", "the removal guard expired"))
+                if why := guard_refusal(expires):
+                    raise RemovalRefused(why)
 
         check()
-        # A cache directory's discard whose rm command never starts (a refusal, an error, the budget, rm
-        # that could not start, a SIGTERM) loses the mark this call wrote, so no run finishes it
-        # unchecked: the next one checks it as cache-dirs would take it. A SIGTERM's stop is held back
-        # from before the mark until rm starts or the mark is gone (StopHold). Another step's keeps its
-        # mark, as before.
-        unmarked, started = "", False
+        # A discard whose rm command never starts (a refusal, an error, the budget, rm that could not
+        # start or that its child refused once the guard ran out, a SIGTERM) loses the mark this call
+        # wrote (Mark), for every step: the next run judges the staged directory again (cache-dirs' as
+        # cache-dirs would take it), and never finishes a discard no rm began, or strands the directory
+        # under its mark once its replacement is gone. A mark that cannot come off (Mark.take_off) fails
+        # the recovery, and the directory stays under it, judged again as a duplicate by the next run. A
+        # SIGTERM's stop is held back from before a cache directory's mark until rm starts or the mark is
+        # gone (StopHold); another step's chmod before its rm may run long, so its stop is held back only
+        # while the mark goes on or comes off (Mark).
+        mark = Mark(staged, DISCARDING) if duplicate and not suffix.startswith(DISCARDING) else None
         hold = StopHold() if cache else None
 
-        def unmark() -> None:
+        def roll_back() -> None:  # no rm started
             nonlocal staged
-            try:
-                rename_noreplace(staged, unmarked)
-                staged = unmarked
-            except OSError as e:
-                say(f"cannot unmark {staged} ({e}): the next run finishes its discard")
+            if mark is not None and mark.take_off() is MarkState.STUCK:
+                step.fail(f"cannot take the discard mark off {mark.marked}: {mark.error}")
+            staged = mark.name if mark is not None else staged
 
         def launched() -> None:
-            nonlocal started
-            started = True
             if hold is not None:
                 hold.release()
 
+        began = False  # past its last check, right before rm (a budget stop after that is the budget's)
+
+        def before_rm() -> None:
+            nonlocal began
+            check()
+            began = True
+
         try:
             try:
-                if duplicate and not suffix.startswith(DISCARDING):
-                    marked = mark_removal(staged, DISCARDING)
-                    unmarked, staged = (staged if cache else ""), marked
+                if mark is not None:
+                    staged = mark.put_on()
                     check()  # the mark took time too
                 name = (f"staged duplicate {staged} of {path} ({walk.bytes} allocated bytes)" if duplicate
                         else f"{path} (its rm began in an earlier run)")
                 cause = remove(staged, True, writable=not duplicate or owner in BAZEL_STEPS, name=name, lock_fd=lock_fd,
-                               before_rm=check, launched=launched)
+                               before_rm=before_rm, launched=launched, expires=expires, mark=mark)
             except BaseException:
-                if unmarked and not started:
-                    unmark()
+                roll_back()
                 raise
+            if isinstance(cause, BudgetStop) and not began and guard_refusal(expires) == GUARD_EXPIRED:
+                roll_back()
+                raise RemovalRefused(GUARD_EXPIRED)  # the budget stopped it before rm, after its guard ran out
             if cause is None:
                 step.removed += 1
-            elif unmarked and isinstance(cause, NotStarted):  # no rm ran; once one ran, the mark stays
-                unmark()
+            elif isinstance(cause, NotStarted):  # no rm ran; once one ran, the mark stays
+                roll_back()
         finally:
             if hold is not None:
                 hold.release()
-        return cause is None or BUDGET.reached
+        return (cause is None or isinstance(cause, BudgetStop)) and step.failures == failures
     except RemovalRefused as e:
         say(f"keep {path} staged at {staged}: {e}")
+        if step.failures != failures:  # a check failed the step: not a deferral, whatever the keep says
+            return False
         if duplicate:
             return e.why[0] in ("held", "blocked", "mount", "scan", "server", "running", "budget",
                                 "recent", "repository", "untagged", "paused")
@@ -5324,28 +5858,46 @@ def remove_guarded_bazel(ends: str, expires: str, staged: str, name: str, writab
     check = partial(check_removal_guard, float(expires),
                     partial(bazel_removal_hold, name, staged, orphans_only == "1"))
 
-    def before_rm() -> str | None:
+    # A bazel-orphans worker marks the directory itself, right before its rm (mark_orphan_removal); a
+    # bazel one removes what its parent marked. A mark of its own that no rm followed comes off before
+    # it exits, whatever ends it (but a SIGKILL); one that cannot come off stays, and its parent, which
+    # looks for it (Mark.look), takes it off or moves the directory back from under it.
+    mark = Mark(staged) if orphans_only == "1" else None
+
+    def before_rm() -> None:
         nonlocal unlink_started
         check()
-        marked = mark_orphan_removal(staged) if orphans_only == "1" else None
+        if mark is not None:
+            _ = mark_orphan_removal(mark, float(expires))
         unlink_started = True
-        return marked
 
+    cause: str | None = None
     try:
-        check()
-        if remove(staged, True, writable == "1", name=name, lock_fd=int(lock_fd), before_rm=before_rm) is None:
-            return 0
-        if BUDGET.reached and not unlink_started:
-            raise RemovalRefused(BUDGET_KEEP)
-    except RemovalRefused as e:
         try:
-            _ = os.write(fd, "\n".join(e.why).encode("utf-8", "backslashreplace")[:3000])
+            check()
+            # rm's child says it is past its last check, right before exec (BAZEL_WORKER_BEGAN): a stop
+            # after that is the budget's, not its guard's (BazelRemovals.finish).
+            cause = remove(staged, True, writable == "1", name=name, lock_fd=int(lock_fd), before_rm=before_rm,
+                           expires=float(expires), started=(fd, BAZEL_WORKER_BEGAN), mark=mark)
+            if cause is None:
+                return 0
+            if isinstance(cause, BudgetStop) and not unlink_started:  # its guard may have run out before the budget did
+                raise RemovalRefused(guard_refusal(float(expires)) or BUDGET_KEEP)
+        finally:
+            if mark is not None and mark.state is MarkState.MARKED:
+                _ = mark.take_off()
+    except RemovalRefused as e:
+        why = e.why
+        if mark is not None and mark.state is MarkState.STUCK:  # a failure of its own: "mark" fails the step
+            why = ("mark", f"{why[1]}; its removal mark could not come off: {mark.error}")
+        try:
+            _ = os.write(fd, "\n".join(why).encode("utf-8", "backslashreplace")[:3000])
         except OSError:
             pass  # a parent that could not reap this worker may have closed its end
         return BAZEL_WORKER_KEPT
     finally:
         os.close(fd)
-    return BAZEL_WORKER_BUDGET if BUDGET.reached else 1
+    return BAZEL_WORKER_BUDGET if isinstance(cause, BudgetStop) else 1
 
 
 class BazelRemovals:
@@ -5355,10 +5907,13 @@ class BazelRemovals:
         self.limit = limit
         self.lock_fd = lock_fd
         self.active: dict[int, tuple[subprocess.Popen[bytes], Staged, int]] = {}
+        # Each active worker's guard deadline (its read of /proc's guard age), by its pidfd.
+        self.expires: dict[int, float] = {}
         self.priority_warnings: set[str] = set()
         self.failed = False
 
-    def start(self, step: Step, staged: str, item: Staged, expires: float) -> None:
+    def start(self, step: Step, mark: Mark, item: Staged, expires: float) -> None:
+        staged = mark.name
         # SIGTERM becomes SIGUSR1 on the main thread. Register the child before an
         # interrupt can unwind the batch, so we can always reap it before rollback.
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
@@ -5380,7 +5935,7 @@ class BazelRemovals:
                 cause = f"cannot start removal worker for {item.path}: {e}"
                 step.fail(cause)
                 step.keep(item.path, ("unknown", cause))
-                _ = step.restore_staged(item, staged)
+                _ = step.restore_staged(item, mark)
                 return
             try:
                 fd = os.pidfd_open(child.pid)
@@ -5395,6 +5950,7 @@ class BazelRemovals:
                     os.close(reader)
                 raise
             self.active[fd] = (child, item, reader)
+            self.expires[fd] = expires
         finally:
             _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
@@ -5405,8 +5961,11 @@ class BazelRemovals:
         except ProcessLookupError:
             pass
 
-    def forget(self, fd: int) -> Keep | None:
+    def forget(self, fd: int) -> tuple[Keep | None, bool]:
+        """The worker's refusal, if it reported one, and whether it was past its last check, right before
+        its rm (BAZEL_WORKER_BEGAN)."""
         _, _, reader = self.active.pop(fd)
+        _ = self.expires.pop(fd, None)
         os.close(fd)
         try:
             report = os.read(reader, 4096)
@@ -5419,8 +5978,9 @@ class BazelRemovals:
             if flag in flags and warning not in self.priority_warnings:
                 self.priority_warnings.add(warning)
                 say(f"bazel: {warning}; continuing with the available priorities")
-        kind, _, reason = refusal.decode("utf-8", errors="replace").partition("\n")
-        return (kind, reason) if kind and reason else None
+        began = refusal.startswith(BAZEL_WORKER_BEGAN)
+        kind, _, reason = refusal.removeprefix(BAZEL_WORKER_BEGAN).decode("utf-8", errors="replace").partition("\n")
+        return ((kind, reason) if kind and reason else None), began
 
     def finish(self, step: Step, fd: int, *, aborted: bool = False) -> None:
         child, item, _ = self.active[fd]
@@ -5436,24 +5996,30 @@ class BazelRemovals:
                 self.failed = True
                 step.stopped = True
             status = child.wait()
-            refusal = self.forget(fd)
+            expires = self.expires.get(fd, math.inf)
+            refusal, began = self.forget(fd)
             if status == 0:
                 step.removed += 1
                 step.removed_staged.append(item.walk)
-            elif status == BAZEL_WORKER_KEPT:
-                staged = item.q if step.name == "bazel-orphans" else removing_name(item.q)
+            elif status == BAZEL_WORKER_KEPT:  # no rm started: under the mark its parent or it put on, or not
                 why = refusal or ("unknown", "the removal worker could not confirm its guard")
-                step.restore_refused(item, staged, why, stopping=aborted)
+                step.restore_refused(item, Mark(item.q).look(), why, stopping=aborted)
                 if refusal == BUDGET_KEEP:
                     _ = BUDGET.spent()
             elif status == BAZEL_WORKER_BUDGET:
                 _ = BUDGET.spent()  # update the parent record, not the outcome of another worker
-            else:
+            else:  # as on main: it stays where it is, and the next run's recovery finishes or restores it
                 location = item.staging if step.name == "bazel-orphans" else removing_name(item.q)
                 cause = f"removal worker pid {child.pid} exited {status}; {item.path} stays staged at {location}"
                 say(cause)
                 if not aborted or status != -signal.SIGKILL:
                     step.fail(cause)
+                elif not began and BUDGET.reached and expires <= BUDGET.ends:
+                    # Stopped at the run's time budget before its rm, with its guard run out first: it would
+                    # have refused for its guard (GUARD_EXPIRED), and that fails the step, as when it does.
+                    late = f"the removal guard of {item.path} expired before its rm began"
+                    say(f"{late}; its worker was stopped at the run's time budget")
+                    step.fail(late)
         finally:
             _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
@@ -5517,8 +6083,8 @@ class Step:
         self.paused = False
         # A read of /proc ran past its end (Scan.late): the step stopped, failed, and the run ends.
         self.overran = False
-        # The read of what processes hold that the final guard checks against, how to read it again,
-        # and how old it may be (first_read).
+        # The read of what processes hold that the final guard checks against, the run's wait on memory
+        # pressure (Pacer.waited) when it began, how to read it again, and how old it may be (guard_age).
         self.scan: Scan | None = None
         self.read: Callable[[], Scan | None] = lambda: stamped(live_read(self, quiet=True))
         # Directories staged and not yet decided (take, flush), and those whose walk passed
@@ -5557,29 +6123,70 @@ class Step:
             self.fail("paused out on memory pressure")
 
     def timed(self, took: float) -> None:
-        """Set how old a read may be at the final guard from how long the step's first read took: at
-        least RECHECK_SECONDS, else the read's time and half again, plus 10 s, so a fresh read is never
-        already too old for it. AGENT_CLEAN_RECHECK_SECONDS, when set, is used as is."""
+        """Set the step's guard age from a read that is not quiet and passed its checks (live_read), of
+        TOOK seconds, its own time (to Scan.ended): at least RECHECK_SECONDS, else the read's time and
+        half again, plus 10 s, a margin over its own time; a line said after the read is not in that
+        time, so a read such a line held up can still come too old for it (Step.too_slow).
+        AGENT_CLEAN_RECHECK_SECONDS, when set, is used as is."""
         if not RECHECK_SET:
             self.recheck = max(RECHECK_SECONDS, round(took * 1.5 + 10))
         say(f"{self.name}: the final guard takes a read of /proc at most {self.recheck:g} s old (the read took {took:.1f} s)")
 
+    def guard_age(self, scan: Scan) -> float:
+        """How old SCAN may be at the final guard: the step's guard age (timed), or, when SCAN took longer
+        than that, SCAN's own time and half again, plus 10 s, so its own time leaves it half that time
+        again, plus 10 s; a read that took nearly the step's age keeps that age, and can still be too
+        old as it is handed over (Step.too_slow). A later read keeps the step's age: a slow read
+        lengthens only its own. A read past GUARD_SECONDS stops its step (live_read), so, unless
+        AGENT_CLEAN_RECHECK_SECONDS is set (then used as is), no read a candidate is judged by is older
+        than the larger of RECHECK_SECONDS (60) and GUARD_SECONDS and half again, plus 10 s, at its
+        final guard (910 s with both settings at their defaults).
+
+        Why a read's age may follow its time: a staged directory is in a staging directory only root
+        may enter (staging_for), so no non-root lookup through that directory reaches it. A non-root
+        process reaches it only through a working directory, root, descriptor or map it held before the move, which a read
+        begun after the move shows however long the read takes (judge); the mounts in it are read
+        from the mount table at the final guard (guarded), not from the read. The age decides none of
+        these. It bounds only what a newer read could add: a descriptor in flight on a Unix socket, a
+        handle moved between two processes as the read passes them, a root process's new reference
+        (the header accepts these for a read of any age; a newer read narrows their window and closes
+        none); a process begun since that names the old path in its arguments or environment, which
+        no longer reaches the directory; and, before a move (take), a process that began to use the
+        path, which the move takes from it until the read after the move sees it and moves it back."""
+        if RECHECK_SET or scan.took <= self.recheck:
+            return self.recheck
+        return round(scan.took * 1.5 + 10)
+
     def first_read(self, dry_as_user: bool = False) -> bool:
         """Read what processes hold (live_read; DRY_AS_USER is its), and read the same way again
         before an rm whenever that read is older than the guard age or the run waited on memory
-        pressure since (take). False when the read is refused
+        pressure since it began (take). False when the read is refused
         or fails its checks, which live_read says: the step then removes nothing."""
         self.scan = stamped(live_read(self, dry_as_user=dry_as_user))
         self.read = lambda: stamped(live_read(self, quiet=True, dry_as_user=dry_as_user))
         return self.scan is not None
 
-    def too_slow(self, late: float) -> Keep:
-        """Stop the step, failed, said: a read of /proc was LATE seconds old as it was handed over, older
-        than the guard age, and kept nothing, so no candidate could pass the final guard on it or on a
-        read like it. The reason to keep the candidate it was read for."""
-        say(f"{self.name}: the read of /proc took {late:.1f} s, longer than the final guard's age of {self.recheck:g} s, "
+    def lost_read(self, failures: int, when: str) -> Keep:
+        """Why a candidate stays when its read of /proc, made WHEN, came back None (live_read), FAILURES
+        being the step's failures before it: the budget's, when the budget alone stopped it (it said so,
+        and failed nothing); else the read failed its checks, which live_read said."""
+        if BUDGET.reached and self.failures == failures:
+            return BUDGET_KEEP
+        return ("unknown", f"the read of /proc {when} failed its checks")
+
+    def too_slow(self, late: float, age: float) -> Keep:
+        """Stop the step, failed, said: a read of /proc was LATE seconds old as it was handed over, or as
+        its step's checks of a candidate ended (take), at least AGE, its guard age, and kept nothing, so no
+        candidate could pass the final guard on it or on a read like it. The age counts from live_read's
+        start (Scan.taken), so the pause before the reader, the lines said after it, and take's checks all
+        use the margin a guard age leaves over the read's own time, guard_age(scan) - TOOK (TOOK, the
+        read's own time; with the default setting, max(60, round(TOOK x 1.5 + 10)) - TOOK for an age newly sized by that read). A read that
+        took nearly the step's age keeps that age, and a short pause makes it that old. The reason to
+        keep the candidate it was read for."""
+        than = "past" if late > age else "at"  # a read exactly its guard age old is expired
+        say(f"{self.name}: the read of /proc was {late:.1f} s old, {than} the final guard's age of {age:g} s, "
             "so no candidate could pass the guard; removing nothing more")
-        cause = f"the read of /proc took {late:.1f} s, longer than the guard age ({self.recheck:g} s)"
+        cause = f"the read of /proc was {late:.1f} s old, {than} the guard age ({age:g} s)"
         self.fail(cause)
         self.stopped = True
         return ("unknown", cause)
@@ -5587,17 +6194,20 @@ class Step:
     def keep(self, path: str, why: Keep) -> None:
         self.kept[why[0]] += 1
         say(f"keep {path}: {why[1]}")
+        if why == WORKSPACE_TIMEOUT:  # its lookup hung, as the next run's would: a person must see it
+            self.fail(f"{path}: {why[1]}", path)
 
     def take(self, path: str, root: str, writable: bool = False, also: Callable[[str], Keep | None] | None = None,
              changed_after: float | None = None, source_check: Callable[[os.stat_result], Keep | None] | None = None) -> bool:
         """Remove PATH, an entry of ROOT, counted, in this order: nothing once the run's time budget is
         spent; wait out the memory pressure (a run paused out on it removes nothing more); the guard,
-        against a read of what processes hold at most RECHECK_SECONDS old (read again when older, and
-        after any wait on the pressure, however short: a process may have taken PATH up meanwhile),
+        against a read of what processes hold at most its guard age old (guard_age; read again
+        when older, and after any wait on the pressure since that read began, however short: a process
+        may have taken PATH up meanwhile),
         ALSO, a step's own last check, and PATH not itself an object that read holds by its inode;
         PATH still under ROOT with no symlink between. Then, removing, PATH is staged: moved into the
-        staging directory of its mount (staging_for), which only the run's user may enter, so nobody
-        can enter it by any path and only a handle a process already holds reaches inside, and left
+        staging directory of its mount (staging_for), which only the run's user may enter, so no lookup
+        through that directory reaches inside, only a reference made before the move, and left
         for flush() to judge with the rest of its batch and walk once. Each step flushes at its end.
         CHANGED_AFTER is that walk's (TreeWalk), and SOURCE_CHECK stage()'s CHECK, right before the
         rename. True when it is staged (or would be removed, in a dry run, which walks it in place
@@ -5613,23 +6223,32 @@ class Step:
         if not PACER.check():
             self.keep(path, BUDGET_KEEP if BUDGET.reached else ("unknown", "paused out on memory pressure"))
             return False
-        late = 0.0
-        if self.scan is None or PACER.waited != self.scan.waited or time.monotonic() - self.scan.taken > self.recheck:
+        if (self.scan is None or PACER.waited != self.scan.waited
+                or time.monotonic() - self.scan.taken >= self.guard_age(self.scan)):  # expired at its age, as below
+            failures = self.failures
             fresh = self.read()
             if fresh is None:  # a read that is refused or fails its checks stops the step (live_read)
                 self.stopped = True
-                self.keep(path, ("unknown", "the read of /proc before its rm failed its checks"))
+                self.keep(path, self.lost_read(failures, "before its rm"))
                 return False
-            late = time.monotonic() - fresh.taken  # its age as it is handed over
             self.scan = fresh
-        if self.scan is not None:
-            self.saw(self.scan)  # before anything decides, so every read since a staging counts (judge)
+        self.saw(self.scan)  # before anything decides, so every read since a staging counts (judge)
         why = self.guarded(path, self.scan) or (also(path) if also else None) or held_itself(path, self.scan)
-        if why:  # held already: not quarantined at all
+        if why and why[0] == "budget" and (held := held_itself(path, self.scan)) and held[0] == "held":
+            why = held  # a hold by its inode, known without a walk, keeps it whatever the budget
+        # Its age as these checks end, which can take a while (ALSO reads a mount table or asks a Bazel
+        # server), from one reading of the clock: a guard age that ran out while they ran decides over a
+        # budget spent since, as in guard_refusal. There is a read here: one was made above if needed.
+        taken, age = self.scan.taken, self.guard_age(self.scan)
+        late, guard_first = time.monotonic() - taken, taken + age <= BUDGET.ends
+        # A hold keeps it; a budget stop (a workspace check's) since a guard age that ran out first does
+        # not hide a read too slow for the guard, as in guard_refusal.
+        if why and not (why[0] == "budget" and late >= age and guard_first):  # held already: not quarantined at all
             self.keep(path, why)
             return False
-        if late > self.recheck:  # a read too slow for the guard, which kept nothing: none could pass it
-            self.keep(path, self.too_slow(late))
+        if late >= age:  # a read too slow for the guard (its guard age reached, as guard_refusal has it): none could pass it
+            # unless the budget ran out before its guard age did: then the budget's, as in guard_refusal
+            self.keep(path, BUDGET_KEEP if not guard_first and BUDGET.spent() else self.too_slow(late, age))
             return False
         wrong = outside(path, root)
         if wrong:
@@ -5652,7 +6271,7 @@ class Step:
             why = walk.go(self.scan.inodes if self.scan is not None else {}, BUDGET.ends)
             walk.close()
             if not why and walk.done and (
-                    PACER.waited != self.scan.waited or time.monotonic() - self.scan.taken > self.recheck):
+                    PACER.waited != self.scan.waited or time.monotonic() - self.scan.taken >= self.guard_age(self.scan)):
                 # A wait in the walk, or a slow one: read again, as a removing run's judgment would (judge),
                 # unless the budget is spent; a read too slow for the guard that finds no holder keeps it,
                 # as there.
@@ -5663,12 +6282,12 @@ class Step:
                     self.stopped = True
                     why = ("unknown", "the read of /proc after its walk failed its checks")
                 else:
-                    late = time.monotonic() - fresh.taken
                     self.scan = fresh
                     self.saw(fresh)
                     why = self.guarded(path, fresh) or (also(path) if also else None) or walk.held(fresh.inodes)
-                    if not why and late > self.recheck:
-                        why = self.too_slow(late)
+                    late, age = time.monotonic() - fresh.taken, self.guard_age(fresh)  # its age as its checks end
+                    if not why and late >= age:
+                        why = self.too_slow(late, age)
             if not why and walk.done and BUDGET.spent():  # spent as its walk ended: not counted, as not staged
                 why = BUDGET_KEEP
             if why or not walk.done:
@@ -5757,17 +6376,39 @@ class Step:
             _ = self.slow.pop(0)
             self.flush(cap=False)
 
-    def restore_staged(self, item: Staged, staged: str, *, recheck: bool = False) -> bool:
-        """Restore without replacing; return True only if the staged duplicate was removed."""
+    def restore_staged(self, item: Staged, mark: Mark | None = None, *, recheck: bool = False) -> bool:
+        """Move ITEM back from where it is now (MARK's NAME; its staged name without MARK), never over
+        anything; return True only if the staged duplicate was removed. Every rollback of what a step
+        staged comes here. A mark no rm followed comes off first, in staging (Mark.take_off), so a move
+        back that fails, or that its owner blocked (a file or a symlink on its way: way_blocked, which
+        fails nothing), leaves it for the next run to restore, never under a mark that says its rm began
+        (Sol's review of ae5c1238). One whose mark cannot come off (EIO, its
+        staged name taken) fails the step, said, and moves back from its marked name, as main did (Sol's
+        review of b2c037b4); a collision there tries to take the mark off once more, and a move back that
+        fails leaves it marked. One whose rm began (BEGAN) never goes back: it may not be whole, and the
+        next run finishes it. A collision, with RECHECK, is checked by a staging recovery of its own
+        (recover_removal): one that fails fails this step, and one whose read of /proc failed stops it
+        too, so it removes nothing more and recovers no further collision. While a Bazel removal worker
+        of this step is active, a collision waits for the next run's recovery: that worker would go on
+        past such a stop."""
+        where = mark if mark is not None else Mark(item.q)
+        if where.state is MarkState.BEGAN:
+            say(f"keep {item.path} staged at {where.name}: its rm began, and the next run finishes it")
+            return False
         removed = False
+        if where.take_off() is MarkState.STUCK:
+            cause = f"cannot take the removal mark off {where.marked}: {where.error}"
+            say(f"FAILED: {cause}; it moves back to {item.source} from its marked name")
+            self.fail(cause, where.marked)
 
         def collision() -> bool:
             nonlocal removed
-            if staged != item.q:
-                # These callers refuse before rm. Undo its mark so a later run handles a duplicate,
-                # rather than resuming a removal that never started.
-                rename_noreplace(staged, item.q)
-            if not recheck or self.stopped or PACER.paused or BUDGET.spent():
+            if where.take_off() is MarkState.STUCK:  # still marked: a later run would take it for a removal begun
+                assert where.error is not None
+                raise where.error
+            workers = self.bazel_removals
+            if (not recheck or self.stopped or PACER.paused or BUDGET.spent()
+                    or (workers is not None and bool(workers.active))):
                 say(f"keep {item.source} staged at {item.q}: the original name was taken; recovery will check it")
                 return True
             if self.scan is not None and (hold := overlay_hold(self.scan.backing, item.source)):
@@ -5783,17 +6424,25 @@ class Step:
                 self.removed += 1
             if not ok:
                 self.fail(f"cannot discard staged duplicate of {item.path}; see the recovery check")
+            if recovery.stopped and not ok:  # its read of /proc failed (recover_removal), budget or not
+                self.stopped = True
             return True
 
-        if cause := restore(staged, item.source, collision):
+        if cause := restore(where.name, item.source, collision):
             self.fail(cause)
         return removed
 
-    def restore_refused(self, item: Staged, staged: str, why: Keep, *, stopping: bool = False) -> None:
-        """Restore after a removal guard refused. Do not start another check during shutdown."""
+    def restore_refused(self, item: Staged, mark: Mark | None, why: Keep, *, stopping: bool = False) -> None:
+        """Restore after a removal guard refused (restore_staged, from where MARK says it is). Do not
+        start another check during shutdown. A guard that expired before the rm (GUARD_EXPIRED) fails the
+        step, said, as a mark that failed does."""
         if why[0] == "mark":
             self.fail(f"{item.path}: {why[1]}")
-        if not self.restore_staged(item, staged, recheck=not stopping and why[0] == "workspace"):
+        elif why == GUARD_EXPIRED:
+            cause = f"the removal guard of {item.path} expired before its rm began"
+            say(f"FAILED: {self.name}: {cause}; its read of /proc was past its guard age, so it goes back")
+            self.fail(cause, item.path)
+        if not self.restore_staged(item, mark, recheck=not stopping and why[0] == "workspace"):
             self.keep(item.path, why)
 
     def put_back(self, items: list[Staged], why: Keep) -> None:
@@ -5814,7 +6463,7 @@ class Step:
                 staged = True
             if staged:
                 item.walk.close()
-                _ = self.restore_staged(item, item.q)
+                _ = self.restore_staged(item)
                 self.keep(item.path, why)
             _ = items.pop(0)
 
@@ -5904,14 +6553,19 @@ class Step:
         name (the kernel names a working directory, root, fd or map by where it is now), the step's
         last check, its one walk (walked): neither it nor anything in it is an object a read holds by
         its inode, and still under its staging directory; then rm, or it is moved back. Before each rm
-        the memory pressure is waited out, and /proc read again when that read is older than the guard
-        age (after a wait, or a slow walk or rm), up to READS reads, each checked against the inodes
-        the walk kept, with no new walk. A step that has stopped (a read failed its checks, or was too
-        slow for the guard), a run paused out on memory pressure, or a spent time budget, decides
-        nothing more: the rest go back. CAP: a walk that passes WALK_SECONDS leaves its directory
-        staged, its walk where it stopped, in slow (finish_slow). Right before its rm a directory takes
-        its removing_name, so a run that ends during the rm leaves it marked; the walk of each one
-        removed is added to removed_staged."""
+        the memory pressure is waited out, and /proc read again when that read is older than its guard
+        age (guard_age; after a slow walk or rm) or the run waited on memory pressure since it began
+        (for this directory or an earlier one), up to READS reads, each checked against the inodes the
+        walk kept, with no new walk. Past READS reads it is kept: the step fails when the last read was
+        too old, and not when it was still within its guard age as the run began to wait on memory
+        pressure after it, which PRESSURE_WAIT bounds (Pacer).
+        A step that has stopped (a read failed its checks, or was too slow for the guard, or the read of a
+        staging recovery for a collision failed: restore_staged), a run paused out on memory pressure, or
+        a spent time budget, decides nothing more: the rest go back. CAP: a walk that passes WALK_SECONDS
+        leaves its directory staged, its walk where it stopped, in slow (finish_slow). Right before its rm
+        a directory takes its removing_name, so a run that ends during the rm leaves it marked, and its rm
+        begins only while its read is within its guard age (remove_judged); the walk of each one removed is
+        added to removed_staged."""
         if self.stopped:
             self.put_back(undecided, ("unknown", "the step stopped on its read of /proc"))
             return
@@ -5921,23 +6575,33 @@ class Step:
         if PACER.paused:  # a run paused out on memory pressure walks nothing more: all go back
             self.put_back(undecided, ("unknown", "paused out on memory pressure"))
             return
+        failures = self.failures  # the step's failures before this read (lost_read)
         fresh = self.read()
-        late = time.monotonic() - fresh.taken if fresh is not None else 0.0  # its age as it was handed over
+        if fresh is None:  # refused, failed its checks, or stopped by the budget (live_read): none is decided
+            self.stopped = True
+            self.put_back(undecided, self.lost_read(failures, "after its quarantine"))
+            return
+        late = time.monotonic() - fresh.taken  # its age as it was handed over
         while undecided:
+            if self.stopped:  # a staging recovery's read of /proc failed (restore_staged): the rest go back
+                self.put_back(undecided, ("unknown", "the step stopped on its read of /proc"))
+                return
             workers = self.bazel_removals
             if workers is not None and len(workers.active) >= workers.limit:
                 workers.reap(self)  # wait before the final freshness and pressure checks
                 if self.stopped or BUDGET.spent():
                     self.put_back(undecided, BUDGET_KEEP if BUDGET.reached else
-                                  ("unknown", "a removal worker exited unexpectedly"))
+                                  ("unknown", "a removal worker exited unexpectedly") if workers.failed else
+                                  ("unknown", "the step stopped on its read of /proc"))
                     return
             item = undecided[0]
             why: Keep | None = None
             original_hold: Keep | None = None
+            cleared, expires = False, None  # cleared for its rm, and by what deadline (its read's guard age)
             for attempt in range(READS):
-                if fresh is None:  # refused, or failed its checks: the step stops (live_read)
+                if fresh is None:  # refused, failed its checks, or stopped by the budget: the step stops (live_read)
                     self.stopped = True
-                    why = ("unknown", "the read of /proc after its quarantine failed its checks")
+                    why = self.lost_read(failures, "after its quarantine")
                     break
                 for union in (self.batch_inodes, item.inodes):  # this read only adds to what is held
                     for key, held in union.items():
@@ -5950,24 +6614,60 @@ class Step:
                 original_hold = self.guarded(item.path, fresh)
                 why = (original_hold or self.guarded(item.q, fresh)
                        or (item.also(item.q) if item.also else None) or self.walked(item, fresh, cap))
+                if why and why[0] == "budget":  # a hold known without a walk keeps it whatever the budget:
+                    itself = held_itself(item.q, fresh)  # the staged directory's own inode, walked or not,
+                    why = item.walk.held(fresh.inodes) or (itself if itself and itself[0] == "held" else why)  # and what it listed
+                age = self.guard_age(fresh)
+                expires = fresh.taken + age
+                # Its guard age runs out no later than the budget does: a guard that ran out first decides
+                # over a budget spent since (a walk's, a workspace check's, the wait's), as in guard_refusal;
+                # a hold, by name, by inode or by its workspace, keeps it whatever the read's age.
+                guard_first = fresh.taken + age <= BUDGET.ends
+                open_or_budget = why is None or why[0] == "budget"
+                if open_or_budget and late >= age and guard_first:  # too slow for the guard: no read like it could let a candidate go
+                    why = self.too_slow(late, age)
+                    break
                 if not why and not item.walk.done:
                     break  # its walk stopped at WALK_SECONDS or at the budget: below
+                paused: Keep | None = None
                 if not why and not PACER.check():
-                    why = BUDGET_KEEP if BUDGET.reached else ("unknown", "paused out on memory pressure")
-                # Removed only after a read begun after its rename and still within the guard age as
-                # its rm starts; else read again and judge again, and past READS reads, keep it.
-                if why or (PACER.waited == fresh.waited and time.monotonic() - fresh.taken <= self.recheck):
+                    paused = BUDGET_KEEP if BUDGET.reached else ("unknown", "paused out on memory pressure")
+                # Its age as the run began its first wait on memory pressure since the read was handed over
+                # (Scan.waited): a walk's (a cache directory's walk reads the pressure) or PACER.check's above,
+                # by the clock as that wait's first sleep began (Pacer.began_at), since a sleep can outlast
+                # what Pacer.waited counts; with no wait, now. A guard age reached is a guard age run out, as
+                # guard_refusal has it.
+                waited = PACER.waited != fresh.waited
+                began_wait = PACER.began_at.get(fresh.waited, time.monotonic()) if waited else time.monotonic()
+                in_time = began_wait - fresh.taken < age
+                if open_or_budget and attempt + 1 == READS and not in_time and guard_first:
+                    # Its last read was too old before the run began to wait: neither the wait nor the budget kept it.
+                    why = ("unknown", f"no read of /proc stayed within the guard age ({age:g} s) until its rm, in {READS} reads")
+                    self.fail(why[1])
                     break
-                if BUDGET.spent():  # the budget, not the reads, is why it is not removed: no failure
+                why = why or paused
+                # Removed only after a read begun after its rename, with no wait on memory pressure
+                # since it began, and still within its guard age as its rm starts; else read again and
+                # judge again, and past READS reads, keep it.
+                if why or (not waited and time.monotonic() - fresh.taken < age):
+                    cleared = not why
                     break
-                if late > self.recheck:  # too slow for the guard: no read like it could let a candidate go
-                    why = self.too_slow(late)
+                if BUDGET.spent():  # the budget, not the reads, is why it is not removed: no failure,
+                    if attempt + 1 == READS and guard_first and not (waited and in_time):
+                        # unless its last read's guard age ran out first, and no wait on memory pressure
+                        # began while that read was in time (guard_refusal's order)
+                        why = ("unknown", f"no read of /proc stayed within the guard age ({age:g} s) until its rm, in {READS} reads")
+                        self.fail(why[1])
+                    break
+                if attempt + 1 == READS and waited and in_time:  # memory pressure alone kept it: no failure
+                    why = ("unknown", f"the run waited on memory pressure after its last read of /proc, in {READS} reads; left for the next run")
                     break
                 if attempt + 1 == READS:  # kept, and the step fails: a person must see that reads cannot keep up
-                    why = ("unknown", f"no read of /proc stayed within the guard age ({self.recheck:g} s) until its rm, "
+                    why = ("unknown", f"no read of /proc stayed within the guard age ({age:g} s) until its rm, "
                            f"in {READS} reads")
                     self.fail(why[1])
                     break
+                failures = self.failures
                 fresh = self.read()
                 late = time.monotonic() - fresh.taken if fresh is not None else 0.0
             if not why and not item.walk.done and not BUDGET.spent():
@@ -5979,6 +6679,12 @@ class Step:
                 continue
             if not why and BUDGET.spent():
                 why = BUDGET_KEEP
+                if cleared and guard_refusal(expires) == GUARD_EXPIRED:
+                    # cleared for its rm, then its guard age ran out before the budget did: the guard's, as at
+                    # its rm (remove_judged)
+                    why = ("unknown", f"the removal guard of {item.path} expired before its rm began")
+                    say(f"FAILED: {self.name}: {why[1]}; its read of /proc was past its guard age, so it goes back")
+                    self.fail(why[1], item.path)
             if not why:
                 wrong = outside(item.q, item.staging)
                 if wrong:
@@ -5990,7 +6696,7 @@ class Step:
                     self.pause()
                 recheck = (original_hold is not None and original_hold[0] in ("held", "blocked", "mount")
                            or why[0] == "workspace")
-                if not self.restore_staged(item, item.q, recheck=recheck):
+                if not self.restore_staged(item, recheck=recheck):
                     self.keep(item.path, why)
                 _ = undecided.pop(0)
                 if PACER.paused or self.stopped or BUDGET.reached:  # nothing more is removed: the rest go back too
@@ -5998,18 +6704,23 @@ class Step:
                                   if PACER.paused else ("unknown", "the step stopped on its read of /proc"))
                     return
                 continue
-            staged = item.q
+            # Where the directory is (Mark): its mark goes on here (bazel-orphans' right before its rm,
+            # mark_orphan_removal), and every rollback below moves it back from where the mark says.
+            mark = Mark(item.q)
             # From before its mark until its rm starts or it is back, a SIGTERM's stop is held back
-            # (StopHold): one in between would leave a mark that says an rm began when none did.
-            hold = StopHold() if self.name != "bazel-orphans" and workers is None else None
+            # (StopHold), except while a chmod before its rm runs (remove): one in between would leave a mark
+            # that says an rm began when none did. bazel-orphans marks it right before its rm, and its stop
+            # is held back from here all the same: one raised in run() as rm's child refused would leave
+            # that mark (Sol's review of ae5c1238).
+            hold = StopHold() if workers is None else None
             try:
                 try:
                     if self.name != "bazel-orphans":
-                        staged = mark_removal(item.q)
+                        _ = mark.put_on()
                 except OSError as e:
                     item.walk.close()
                     self.fail(f"cannot mark {item.path}'s rm as begun: {e}")
-                    _ = self.restore_staged(item, item.q)
+                    _ = self.restore_staged(item, mark)
                     self.keep(item.path, ("unknown", f"cannot mark its rm as begun: {e}"))
                     _ = undecided.pop(0)
                     continue
@@ -6017,16 +6728,20 @@ class Step:
                 item.walk.close()
                 if workers is not None:
                     assert fresh is not None
-                    workers.start(self, staged, item, fresh.taken + self.recheck)
+                    workers.start(self, mark, item, fresh.taken + self.guard_age(fresh))
                     continue
                 assert fresh is not None
                 try:
-                    cause = self.remove_judged(item, staged, fresh.taken + self.recheck, hold)
+                    cause = self.remove_judged(item, mark, fresh.taken + self.guard_age(fresh), hold)
                 except RemovalRefused as e:
-                    self.restore_refused(item, staged, e.why)
+                    self.restore_refused(item, mark, e.why)
                     continue
+                except BaseException:
+                    if mark.state is not MarkState.BEGAN:  # stopped before its rm: moved back, with no check started
+                        self.restore_refused(item, mark, ("unknown", "the run stopped before its rm began"), stopping=True)
+                    raise
                 if cause:
-                    if not BUDGET.reached:  # one stopped at the budget is said, and the next run finishes it
+                    if not isinstance(cause, BudgetStop):  # one stopped at the budget is said, and the next run finishes it
                         self.fail(cause)
                     continue
                 self.removed += 1
@@ -6035,75 +6750,50 @@ class Step:
                 if hold is not None:
                     hold.release()
 
-    def remove_judged(self, item: Staged, staged: str, expires: float, hold: StopHold | None = None) -> str | None:
-        if self.name != "bazel-orphans":
-            # The read the judgment took may not be past the guard age as the rm starts: marking it,
-            # and a chmod (WRITABLE, which can take minutes), take time too (check_removal_guard; a
-            # refusal moves it back, restore_refused). One whose rm command never started (the budget,
-            # a SIGTERM's stop, held back until then: HOLD, or rm that could not start) goes back too,
-            # as a removal worker's does (BazelRemovals): its mark says an rm began.
-            check_removal_guard(expires, None)
-            started = False
-
-            def rm_starts() -> None:
-                if item.writable:
-                    check_removal_guard(expires, None)
-
-            def launched() -> None:
-                nonlocal started
-                started = True
-                if hold is not None:
-                    hold.release()
-
-            try:
-                cause = remove(staged, True, item.writable, name=item.path, lock_fd=self.lock_fd, before_rm=rm_starts,
-                               launched=launched, hold=hold)
-            except RemovalRefused:
-                raise
-            except BaseException:
-                if not started:  # stopped before its rm: moved back, with no check started (restore_refused)
-                    self.restore_refused(item, staged, ("unknown", "the run stopped before its rm began"), stopping=True)
-                raise
-            if isinstance(cause, NotStarted):
-                if not BUDGET.reached and cause != STOPPING:
-                    self.fail(cause)
-                raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", cause))
-            return cause
-        assert item.also is not None
-        guard = partial(item.also, staged)
+    def remove_judged(self, item: Staged, mark: Mark, expires: float, hold: StopHold | None = None) -> str | None:
+        """Remove ITEM, judged, where MARK says it is: under its mark, or for bazel-orphans at its staged
+        name, MARK going on right before rm, after the chmod (mark_orphan_removal), as a Bazel removal
+        worker's does. rm begins only before EXPIRES, its read of /proc's guard age, checked right
+        before rm, after any chmod and after the bazel-orphans mark (check_removal_guard; marking it, and
+        a chmod, WRITABLE, which can take minutes, take time too). RemovalRefused, with no rm started and
+        MARK as it is, when a guard refuses before rm (GUARD_EXPIRED: Step.restore_refused fails the
+        step), when a stop held back (HOLD) starts no rm, when rm could not start (which fails the step),
+        or when the budget stopped it before rm (its guard's, when that ran out first: guard_refusal);
+        its caller moves it back (Step.restore_refused). Else remove's reason on failure, or None."""
+        orphans = self.name == "bazel-orphans"
+        if orphans:
+            assert item.also is not None
+        guard = partial(item.also, mark.q) if orphans and item.also is not None else None
         check_removal_guard(expires, guard)
-        marked = False
+        began = False  # past its last check, right before rm (a budget stop after that is the budget's)
 
-        def before_rm() -> str:
-            nonlocal marked
-            # Authorize removal only after chmod. Recovery can then finish a marked tree even
-            # if that rm already deleted its workspace marker.
+        def before_rm() -> None:  # after any chmod, right before rm; rm's child checks EXPIRES again
+            nonlocal began
             check_removal_guard(expires, guard)
-            path = mark_orphan_removal(staged)
-            marked = True
-            try:  # the mark took time too
-                check_removal_guard(expires, None)
-            except RemovalRefused:
-                try:  # back to its staged name, which restore_refused moves back
-                    rename_noreplace(path, staged)
-                    marked = False
-                except OSError as e:
-                    say(f"cannot unmark {path} ({e}): its rm began, and the next run finishes it after its own guard")
-                raise
-            return path
+            if orphans:
+                # Authorize removal only after chmod. Recovery can then finish a marked tree even
+                # if that rm already deleted its workspace marker.
+                _ = mark_orphan_removal(mark, expires)
+            began = True
 
-        cause = remove(staged, True, item.writable, name=item.path, lock_fd=self.lock_fd, before_rm=before_rm)
-        if BUDGET.reached and not marked:
-            raise RemovalRefused(BUDGET_KEEP)
+        cause = remove(mark.name, True, item.writable, name=item.path, lock_fd=self.lock_fd, before_rm=before_rm,
+                       launched=hold.release if hold is not None else None, hold=hold, expires=expires, mark=mark)
+        if isinstance(cause, NotStarted):  # no rm ran: it goes back
+            budget = isinstance(cause, BudgetStop)
+            if budget and not began and guard_refusal(expires) == GUARD_EXPIRED:
+                raise RemovalRefused(GUARD_EXPIRED)  # the budget stopped it before rm, after its guard ran out
+            if not budget and cause != STOPPING:
+                self.fail(cause)
+            raise RemovalRefused(BUDGET_KEEP if budget else ("unknown", cause))
         return cause
 
     def walked(self, item: Staged, fresh: Scan, cap: bool) -> Keep | None:
-        """Why ITEM stays for an object FRESH holds by its inode: its walk (TreeWalk) goes on, checking
-        what it lists against FRESH, until it is done, or passes WALK_SECONDS (CAP), or the run's time
-        budget; once it is done, every inode it kept is checked against FRESH. No directory is walked
-        twice."""
+        """Why ITEM stays for an object FRESH holds by its inode: first what its walk (TreeWalk) listed
+        already, a parked walk's too; then the walk goes on, checking what it lists against FRESH, until
+        it is done, or passes WALK_SECONDS (CAP), or the run's time budget; once it is done, every inode
+        it kept is checked against FRESH. No directory is walked twice."""
         walk = item.walk
-        if not walk.done:
+        if not walk.done and not walk.held(fresh.inodes):
             DOING.now(f"{self.name}: walking {item.path}, staged, for the inodes processes hold", "entries")
             DOING.count = walk.entries
             why = walk.go(fresh.inodes, min(BUDGET.ends, time.monotonic() + WALK_SECONDS) if cap else BUDGET.ends)
@@ -6508,7 +7198,8 @@ class GocacheMount(OSError):
 
 
 def gocache_tree(name: str, dir_fd: int, dev: int, mnt: int, remove: bool, expect: tuple[int, int] | None = None,
-                 notes: Counter[str] | None = None, checked: bool = False, gone: list[int] | None = None) -> int:
+                 notes: Counter[str] | None = None, checked: bool = False, gone: list[int] | None = None,
+                 walked: bool = False) -> int:
     """The bytes the directory NAME in DIR_FD (a cached executable) takes on disk, walked by handles
     without following a symlink; with REMOVE, each file goes as the walk passes it, and NAME last.
     Each directory is opened by gocache_open_dir, so one on another mount than MNT is refused with
@@ -6519,13 +7210,15 @@ def gocache_tree(name: str, dir_fd: int, dev: int, mnt: int, remove: bool, expec
     at NAME after the walk: an empty directory holds nothing, and Go makes the entry again.
     With REMOVE, every entry in it is walked first, removing nothing (unless CHECKED, as the walk's
     own descent is), files too (an O_PATH handle each, so a file bound from another mount counts),
-    so a mount anywhere in it keeps it whole (GocacheMount, naming a file or a directory). A file or
+    so a mount anywhere in it keeps it whole (GocacheMount, naming a file or a directory); WALKED says
+    the caller made that walk already (and its final check after it: gocache_subdir). A file or
     a directory that becomes another mount between the two walks (a bind moved in by a rename; an
     unlink of a bound file fails with EBUSY) stops the removal: kept whole when nothing had gone yet
     (GONE counts what the removal took), else GocachePartly. That is accepted: Go makes the entry
     again, and nothing outside the cache is touched."""
     if remove and not checked:
-        _ = gocache_tree(name, dir_fd, dev, mnt, False, expect)  # a mount anywhere in it: kept whole
+        if not walked:
+            _ = gocache_tree(name, dir_fd, dev, mnt, False, expect)  # a mount anywhere in it: kept whole
         gone = [0]
         try:
             return gocache_tree(name, dir_fd, dev, mnt, True, expect, notes, True, gone)
@@ -6582,6 +7275,23 @@ def gocache_tree(name: str, dir_fd: int, dev: int, mnt: int, remove: bool, expec
     return total
 
 
+def gocache_kept_size(name: str, dir_fd: int, dev: int, mnt: int, st: os.stat_result) -> int:
+    """The size of NAME, under DIR_FD, an entry kept as used or replaced since it was listed, as ST
+    (its last look) found it: a file's own blocks, a directory's by a walk that removes nothing (a
+    member gone meanwhile is passed over, as gocache_tree passes over one). When the walk cannot go
+    on, as the directory changes (it gone, or it or a member directory replaced by a file, a symlink
+    or another directory: ENOENT, ENOTDIR, ELOOP, GocacheMoved), the directory is counted by ST's own
+    blocks: it is kept either way, so that is no failure. Another error stands, as for any walk."""
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_blocks * 512
+    try:
+        return gocache_tree(name, dir_fd, dev, mnt, False, (st.st_dev, st.st_ino))
+    except OSError as e:
+        if not (isinstance(e, (FileNotFoundError, GocacheMoved)) or e.errno in (errno.ENOTDIR, errno.ELOOP)):
+            raise
+        return st.st_blocks * 512
+
+
 def gocache_subdir(cache: str, top: int, mnt: int, n: int, age: int, floor: int, band: tuple[int, int, str] | None,
                    apply: bool, stopping: Callable[[], bool]) -> GocacheSubdir:
     """Subdirectory N (00 to ff) of the Go build cache CACHE, open as TOP, opened without following a
@@ -6591,12 +7301,18 @@ def gocache_subdir(cache: str, top: int, mnt: int, n: int, age: int, floor: int,
     entry Go last marked used before AGE is aged (an mtime before the cutoff, as trimSubdir takes it,
     so one at the cutoff stays), else one before FLOOR is recent, by the minute of its mtime, else
     held. With BAND (LO, HI, KIND) it removes (in a dry run, counts) each entry from LO up to HI, as
-    KIND (aged, or capped, never under AGE): its mtime is read again right before the removal, and
-    one used since (now HI or newer, or another file) is kept. A file is unlinked and a directory
-    (a cached executable) removed by gocache_tree. A symlink or other special file stays: Go's
+    KIND (aged, or capped, never under AGE): a cached executable (a directory) is walked for mounts
+    first, removing nothing (gocache_tree; none once STOPPING says so, and one replaced since its look,
+    which that walk cannot open as the directory it was, goes on to the look below), then its name,
+    like a file's, is looked at again right before the removal (lstat under the subdirectory's handle),
+    and one used since (now HI or newer), or another file (another device, inode or type), is kept,
+    sized by gocache_kept_size (a directory changing as it is walked fails nothing); after
+    that look, an entry STOPPING stops (the run's time budget, say) is left too. A file is unlinked and
+    a directory removed by gocache_tree. A symlink or other special file stays: Go's
     trimSubdir judges an -a or -d symlink by its target's age and unlinks it, but Go makes none,
     and a cleaner run as root follows no link a session could plant. It stops at its next entry once
-    STOPPING says so."""
+    STOPPING says so. Go's trim judges no owner, and neither does this: every user's go command
+    writes the shared GOCACHE."""
     r = GocacheSubdir()
     sub = GOCACHE_SUBDIRS[n]
     here = os.path.join(cache, sub)
@@ -6655,14 +7371,34 @@ def gocache_subdir(cache: str, top: int, mnt: int, n: int, age: int, floor: int,
                         r.counts["left_bytes"] += (st.st_blocks * 512 if stat.S_ISREG(st.st_mode)
                                                    else gocache_tree(name, fd, dev, mnt, False))
                     continue
-                fresh = os.stat(name, dir_fd=fd, follow_symlinks=False)  # a go command may have used it since
-                if fresh.st_mtime_ns >= hi or fresh.st_ino != st.st_ino:
+                ident = (st.st_dev, st.st_ino)
+                walk_error: OSError | None = None
+                if apply and stat.S_ISDIR(st.st_mode):  # its walk for mounts, removing nothing, before the final check
+                    if stopping():  # none once the budget is spent
+                        return r
+                    try:
+                        _ = gocache_tree(name, fd, dev, mnt, False, ident)
+                    except OSError as e:  # replaced since its look (a file, a symlink, another directory)? the final check tells
+                        if not (isinstance(e, GocacheMoved) or e.errno in (errno.ENOTDIR, errno.ELOOP)):
+                            raise
+                        walk_error = e
+                # The final check before an unlink: the name looked at again without following a link,
+                # under its directory's handle, as the same file (device, inode, type) of the same age
+                # (a go command may have used it since), then the budget, after that look.
+                fresh = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if (fresh.st_mtime_ns >= hi or (fresh.st_dev, fresh.st_ino) != ident
+                        or stat.S_IFMT(fresh.st_mode) != stat.S_IFMT(st.st_mode)):
                     r.counts["refreshed"] += 1
-                    r.counts["left_bytes"] += (fresh.st_blocks * 512 if stat.S_ISREG(fresh.st_mode)
-                                               else gocache_tree(name, fd, dev, mnt, False))
+                    # Kept, and sized (for the cap's warning) by gocache_kept_size: a directory that changes
+                    # as it is walked is counted by its own blocks, failing nothing.
+                    r.counts["left_bytes"] += gocache_kept_size(name, fd, dev, mnt, fresh)
                     continue
+                if walk_error is not None:  # the same entry as it was looked at: its error stands
+                    raise walk_error
+                if apply and stopping():
+                    return r
                 if stat.S_ISDIR(fresh.st_mode):
-                    size = gocache_tree(name, fd, dev, mnt, apply, (fresh.st_dev, fresh.st_ino), r.counts)
+                    size = gocache_tree(name, fd, dev, mnt, apply, ident, r.counts, walked=apply)
                 else:
                     size = fresh.st_blocks * 512
                     if apply:
@@ -7099,8 +7835,16 @@ def bazel_pid_holds(pid_file: str, *, unreadable: str = "unknown") -> Keep | Non
     return ("running", f"its server, pid {pid}, runs") if not exited(os.path.join(PROC, pid)) else None
 
 
+# A workspace check its own timeout cut (bazel_workspace_hold): the base stays, and its step fails
+# (Step.keep), before staging, after it, at its rm, in a worker too; recovery fails for it as well.
+WORKSPACE_TIMEOUT: Keep = ("unknown", "its workspace check timed out")
+
+
 # The probe does no writes. Run it outside the cleaner so a stalled mount cannot block the run.
 # Bazel records a path, not a line of prose: preserve the bytes, including trailing spaces.
+# With "marked" (a base whose rm is marked as begun), a marker that is not there exits 3: its rm
+# took it. Any other error reading it fails the probe, as without. A workspace that exists exits 2,
+# its name, as the marker holds it, on stdout.
 BAZEL_WORKSPACE_PROBE = r"""
 import os, stat, sys
 
@@ -7113,6 +7857,8 @@ try:
     if not os.path.isabs(workspace) or len(workspace) == 4096 or b"\0" in workspace:
         sys.exit("DO_NOT_BUILD_HERE does not name an absolute workspace path")
 except OSError as error:
+    if sys.argv[2:] == ["marked"] and isinstance(error, FileNotFoundError):
+        sys.exit(3)
     sys.exit(f"cannot read DO_NOT_BUILD_HERE: {error}")
 try:
     os.stat(workspace)
@@ -7120,36 +7866,48 @@ except (FileNotFoundError, NotADirectoryError):
     sys.exit(0)
 except OSError as error:
     sys.exit(f"cannot look up its workspace: {error}")
+sys.stdout.buffer.write(workspace)
 sys.exit(2)
 """
 
 
-def bazel_workspace_hold(base: str) -> Keep | None:
+def bazel_workspace_hold(base: str, marked: bool = False) -> Keep | None:
+    """Why BASE stays for its workspace (BAZEL_WORKSPACE_PROBE): its DO_NOT_BUILD_HERE names one that
+    exists, or cannot be read or looked up. MARKED, for a base whose rm is marked as begun
+    (marked_orphan_hold): a marker that is not there keeps nothing, and the reason names the workspace."""
     if BUDGET.spent():
         return BUDGET_KEEP
     marker = os.path.join(base, "DO_NOT_BUILD_HERE")
     try:
-        child = subprocess.Popen([sys.executable, "-I", "-c", BAZEL_WORKSPACE_PROBE, marker],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=command_env())
+        child = subprocess.Popen([sys.executable, "-I", "-c", BAZEL_WORKSPACE_PROBE, marker, *(["marked"] if marked else [])],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=command_env())
     except OSError as e:
         return ("unknown", f"cannot start the workspace check: {e}")
+    # Which deadline limits the call, decided before it: the budget's when less than the check's own
+    # 2 s is left, else its own, and a check its own timeout cut failed, whenever the parent resumes.
+    left = BUDGET.left()
+    budget_cut = left < 2.0
     try:
-        _, error = child.communicate(timeout=max(0.0, min(2.0, BUDGET.left())))
+        out, error = child.communicate(timeout=max(0.0, min(2.0, left)))
     except BaseException as e:
         child.kill()
         # Do not wait for an uninterruptible lookup after sending SIGKILL.
-        if child.stderr is not None:
-            child.stderr.close()
+        for pipe in (child.stdout, child.stderr):
+            if pipe is not None:
+                pipe.close()
         _ = child.poll()
         if isinstance(e, subprocess.TimeoutExpired):
-            return BUDGET_KEEP if BUDGET.spent() else ("unknown", "its workspace check timed out")
+            return BUDGET_KEEP if budget_cut and BUDGET.spent() else WORKSPACE_TIMEOUT
         raise
-    if BUDGET.spent():
-        return BUDGET_KEEP
-    if child.returncode == 0:
-        return None
+    if child.returncode == 2 and marked:  # a keep, budget or not, named
+        found = f"its workspace {out.decode('utf-8', 'backslashreplace')} exists (DO_NOT_BUILD_HERE names it), so its rm"
+        return ("workspace", found + " may never have begun; it stays until a person removes it")
     if child.returncode == 2:
         return ("workspace", "its workspace still exists")
+    if child.returncode == 0 or (marked and child.returncode == 3):
+        # Only this answer lets the base go, so it comes too late once the budget is spent.
+        return BUDGET_KEEP if BUDGET.spent() else None
+    # A probe that failed failed for itself, budget or not, as a read of /proc that failed does (live_read).
     detail = error.decode(errors="replace").strip() or f"probe exited {child.returncode}"
     return ("unknown", detail)
 
@@ -7772,11 +8530,16 @@ def walk_dirs(top: str, onerror: Callable[[OSError], None]) -> Iterator[tuple[st
         os.close(top_fd)
 
 
-def still_at(dir_fd: int, path: str) -> bool:
-    """True when the directory open as DIR_FD is still at PATH (/proc/self/fd says where it is now)."""
+def still_at(dir_fd: int, path: str, strict: bool = False) -> bool:
+    """True when the directory open as DIR_FD is still at PATH (/proc/self/fd says where it is now).
+    When /proc/self/fd cannot say, False, or with STRICT the OSError, but for one not found."""
     try:
         return os.readlink(f"/proc/self/fd/{dir_fd}") == path
+    except FileNotFoundError:
+        return False
     except OSError:
+        if strict:
+            raise
         return False
 
 
@@ -7800,6 +8563,68 @@ def step_stale_tmp(step: Step) -> None:
         say(f"stale-tmp: {verb} {step.removed} files, {gb(step.bytes)} GB, in {batches} full batches of {batch} and "
             f"{step.removed - batches * batch} more{stopped}; {scanned} files looked at; files kept "
             f"{dict(sorted(step.kept.items()))}; directories not entered {dict(sorted(step.not_entered.items()))}")
+
+    def final_check(dir_fd: int, here: str, name: str, judged: os.stat_result, scan: Scan) -> str:
+        """The one check right before a file's unlink, after every other: "" when it may go. NAME, under
+        DIR_FD, is looked at (fstatat, not following a symlink) twice, and must each time still be the
+        regular file JUDGED was (device and inode), of the box's user, and old (mtime and ctime at or
+        before the cutoff), else "changed" ("gone" when it is gone, "error: ..." when it cannot be
+        looked at, which fails the step). Its folder, open as DIR_FD, must be at HERE ("moved"; "error:
+        ..." when /proc/self/fd cannot say where it is, other than as not found) before the first look
+        and between the two, and the folder's own mtime and ctime must not change from the one look at
+        the folder to the other (else "changed": a name in it was made, removed or replaced). So a
+        folder moved during the first look at the file is seen by the second look at the folder, and a
+        name replaced during that second look at the folder by the last look at the file, even when the
+        folder's timestamps do not tell (one tick of a coarse clock). Then, from one reading of the
+        clock taken after those looks, the run's time budget ("budget") and SCAN's age ("stale", past
+        GUARD_SECONDS); when both have passed, the one that passed first decides, as guard_refusal has
+        it. A wait on memory pressure since SCAN was taken is the loop's to see, before its checks:
+        nothing waits between them and this check."""
+
+        def folder() -> os.stat_result | str:  # the folder where it was listed, as it is now, or why not
+            try:
+                if not still_at(dir_fd, here, strict=True):
+                    return "moved"
+                return os.fstat(dir_fd)
+            except OSError as e:
+                return f"error: cannot tell where its folder is: {e}"
+
+        def leaf() -> str:  # "" when NAME is still the file JUDGED was, as it was judged
+            try:
+                now_st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return "gone"
+            except OSError as e:
+                return f"error: cannot look at it again: {e}"
+            if ((now_st.st_dev, now_st.st_ino) != (judged.st_dev, judged.st_ino) or not stat.S_ISREG(now_st.st_mode)
+                    or now_st.st_uid != uid or now_st.st_mtime > cutoff or now_st.st_ctime > cutoff):
+                return "changed"
+            return ""
+
+        before = folder()
+        if isinstance(before, str):
+            return before
+        why = leaf()
+        if why:
+            return why
+        after = folder()  # moved during that look, or a name in it replaced as it was looked up again
+        if isinstance(after, str):
+            return after
+        if (after.st_mtime_ns, after.st_ctime_ns) != (before.st_mtime_ns, before.st_ctime_ns):
+            return "changed"
+        why = leaf()  # the last look before the unlink: a name replaced as its folder was looked up again
+        if why:
+            return why
+        now = time.monotonic()
+        expired = now - scan.taken > GUARD_SECONDS
+        if BUDGET.reached or now >= BUDGET.ends:
+            if expired and scan.taken + GUARD_SECONDS < BUDGET.ends:  # its age ran out before the budget did
+                return "stale"
+            _ = BUDGET.spent()  # its notice, said the first time
+            return "budget"
+        if expired:
+            return "stale"
+        return ""
 
     for root in roots("AGENT_CLEAN_STALE_ROOTS"):
         DOING.now(f"stale-tmp: walking {root}", "files looked at")
@@ -7915,32 +8740,62 @@ def step_stale_tmp(step: Step) -> None:
                 if st.st_mtime > cutoff or st.st_ctime > cutoff:
                     step.kept["recent"] += 1
                     continue
-                # Read again when the read is stale, or the walk waited on memory pressure since it
-                # was taken: a process may have opened the file meanwhile.
-                if PACER.waited > read_after or time.monotonic() - guard.taken > GUARD_SECONDS:
-                    fresh = live_read(step)
-                    if fresh is None:
-                        summary("; stopped")
-                        return
-                    guard, read_after = fresh, PACER.waited
-                    passed_devices = omitted_devices(guard)
-                    inode_trees = held_dirs(here)
-                # The mount supplying this file may have changed since the scan chose devices.
-                if st.st_dev in passed_devices:
+                # The file is judged by a read (its holds, its blocker), then checked once more right
+                # before its unlink (final_check: its directory still where it was listed, then the file
+                # itself, the last look before the unlink, then the clock). A read that is stale (past
+                # GUARD_SECONDS, or with a wait on memory pressure since it was taken) is read again, and
+                # the file judged again by the newer read, and checked again by that same final check:
+                # there is no other way to its unlink. Past READS reads none of which stayed in time until
+                # the unlink, the step fails and stops.
+                why = ""
+                for attempt in range(READS):
+                    if attempt or PACER.waited > read_after or time.monotonic() - guard.taken > GUARD_SECONDS:
+                        fresh = live_read(step)
+                        if fresh is None:
+                            summary("; stopped")
+                            return
+                        guard, read_after = fresh, PACER.waited
+                        passed_devices = omitted_devices(guard)
+                        inode_trees = held_dirs(here)
+                    # The mount supplying this file may have changed since the scan chose devices.
+                    if st.st_dev in passed_devices:
+                        why = "passed"
+                    elif (path in guard.held or guard.files_held_in(here, root) or guard.tree_over(here, root)
+                            or (st.st_dev, st.st_ino) in guard.inodes
+                            or any(here == t or here.startswith(t.rstrip("/") + "/") for t in inode_trees)):
+                        why = "held"
+                    elif guard.blocker(path):
+                        why = "blocked"  # a container that may reach it could not be read whole
+                    else:
+                        why = final_check(dir_fd, here, name, st, guard)
+                    if why != "stale":
+                        break
+                if why == "stale":
+                    cause = (f"no read of /proc stayed within {GUARD_SECONDS} s until its unlink, in {READS} reads")
+                    step.keep(path, ("unknown", cause))
+                    step.fail(f"{path}: {cause}")
+                    summary("; stopped")
+                    return
+                if why.startswith("error: "):
+                    say(f"FAILED to check {path}: {why.removeprefix('error: ')}")
+                    step.kept["failed"] += 1
+                    step.fail(f"{path}: {why.removeprefix('error: ')}")
+                    continue
+                if why == "passed":
                     cause = "the scan passed over a path on its filesystem"
                     step.keep(path, ("unknown", cause))
                     step.fail(f"{path}: {cause}")
                     summary("; stopped")
                     return
-                if (path in guard.held or guard.files_held_in(here, root) or guard.tree_over(here, root)
-                        or (st.st_dev, st.st_ino) in guard.inodes
-                        or any(here == t or here.startswith(t.rstrip("/") + "/") for t in inode_trees)):
-                    step.kept["held"] += 1
+                if why == "budget":
+                    summary("; time budget reached; the rest is left for the next run")
+                    return
+                if why in ("held", "blocked", "changed"):
+                    step.kept[why] += 1
                     continue
-                if guard.blocker(path):
-                    step.kept["blocked"] += 1  # a container that may reach it could not be read whole
+                if why == "gone":
                     continue
-                if not still_at(dir_fd, here):
+                if why == "moved":
                     step.not_entered["moved"] += 1
                     dirs[:] = []
                     break

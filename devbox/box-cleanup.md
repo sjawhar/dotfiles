@@ -263,11 +263,66 @@ Before staging a directory, the cleaner waits out memory pressure. It checks for
 and mounts, runs the step's own check (such as checking for a Go build or Bazel server), and verifies
 that the directory resolves under its configured root without following symlinks. After staging,
 it checks the original and staged paths for holds and mounts again, then checks memory pressure
-before removal. If it had to wait or the process scan is older than its guard age (60 s, or one and
-a half times the first scan's duration plus 10 s when that is longer), it scans and checks again.
-A read that fails its floors or freshness stops the step. A relative root or a directory that no
+before removal. If it waited on memory pressure since the process scan began, or the scan is older
+than its guard age, it scans and checks again. The guard age is 60 s, or one and a half times the
+step's first scan plus 10 s when that is longer. A later scan that took longer than the step's age gets
+an age of its own by the same rule, so its own time does not use up its age, and the journal says so
+("a read of /proc took 239.9 s; the final guard takes that read at most 370 s old"); a scan that took
+nearly the step's age keeps that age, and can still be too old when it is handed over. A scan's
+time runs from its start to the end of the read itself, as the reader returns (a pause after that
+is not in it), before the cleaner logs what it found, so a
+stalled log line never lengthens an age; a scan more than 10 minutes old as it is handed over, every
+log line included (the check runs again after the last one), is still stale and stops its step,
+unless the run's time budget ran out first. The
+step's age stays as it was. A scan's age may follow its time because it decides no holder: no
+non-root process can look a path up through the root-only staging directory (host root can, as below), a reference a process made before the
+move shows in any scan begun after the move however long that scan takes, and mounts are read
+from the mount table at the final guard. When none of three scans clears the directory for removal, the cleaner tries to
+move it back: the step fails when the last scan was too old (a scan exactly its guard age old is too
+old), also when the run's time budget ran out after the scan's age did (a budget stop of the wait, the
+walk or the Bazel workspace check does not hide it), and not when that scan was still in time when
+memory pressure made the run wait (the wait's start is read from the clock: a sleep can last longer
+than it asked for; the pressure's own limit fails the run when it lasts) or when the budget ran out first.
+A read that fails its floors or freshness stops the step, and so does a scan already older than its
+guard age when it is handed over, also when the budget ran out after that age did, even before the
+scan was handed over; a hold (by name, by inode or by its Bazel workspace) still keeps the directory
+without that failure. A scan's age is judged again as the checks that use it end, from one reading
+of the clock, since a check can stall: before staging, after the step's own check, so a guard age
+that ran out while a Bazel workspace or server check ran stops the step even when the budget ran out
+after it; for a resumed (marked) removal, after its hold checks, which scan again and check again
+while the scan is past its guard age; and in `stale-tmp`, after each file's hold checks and its
+check that the file is still where it was listed, which scan again and check that file again while
+the scan is more than 10 minutes old or the run waited on memory pressure since it began
+(`test_take_s_budget_keep_after_its_guard_age_ran_out_first_is_too_slow`,
+`test_a_marked_removal_s_hold_checks_end_within_its_read_s_guard_age`,
+`test_stale_tmp_unlinks_only_by_a_read_within_its_age_after_its_checks`). A relative root or a directory that no
 longer resolves under its root fails the step. `--one-file-system` stops `rm` at another filesystem.
 The mount check also keeps a directory that contains a bind mount on the same filesystem.
+
+Every removal ends in one final check, and a new scan leads back to the same check. Before an unlink
+(`stale-tmp`, `gocache-trim`), the cleaner looks at the name again through its directory's handle
+without following a link and compares its device, inode, type, owner and age with what it judged
+(`gocache-trim` judges no owner, as Go's own trim judges none); in `stale-tmp` the file's folder
+must be where it was listed both before and after that look, and the folder's own mtime and ctime
+must not change in between; then it looks at the file once more, the last look before the unlink
+(a replacement within one tick of a coarse clock leaves the folder's times as they were). Then it checks the
+run's budget and, in `stale-tmp`, the scan's age (of the two that have run out, the one that ran out
+first decides); it unlinks only when all of them agree, else it leaves the file for the next run. A
+lookup that fails other than with "not found" fails the step. `stale-tmp` reads `/proc` again when
+the run waited on memory pressure after its scan, and at most 3 times: a file no scan stays fresh
+for fails the step. A cached executable in `gocache-trim` (a directory) is walked for mounts first,
+removing nothing (none once the budget is spent), and its final check comes after that walk, right
+before the walk that removes it; one replaced as that walk began is kept by the check, failing
+nothing. Before `rm` of a staged directory, the step's checks run at the final guard, and the guard
+age and the budget are checked right before `rm` and again in `rm`'s own child just before it
+starts. The budget is a soft limit: the cleaner stops an `rm` still running at the budget's end, as
+main did, so a cleaner that stalls lets it run that much longer. An `rm` that failed is a failure
+even when its path is gone afterwards, or when the cleaner's wait for it ran out as it ended
+(`test_stale_tmp_checks_each_file_once_more_right_before_its_unlink`,
+`test_stale_tmp_s_final_check_fails_loudly_keeps_its_folder_and_orders_its_deadlines`,
+`test_gocache_trim_checks_an_entry_once_more_right_before_its_unlink`,
+`test_gocache_trim_checks_a_cached_executable_after_its_mount_walk_and_sizes_no_link`,
+`test_an_rm_s_result_is_what_it_did_whatever_its_parent_does`).
 
 A directory marked as possibly partially removed stays quarantined. Before resuming removal,
 the cleaner checks for mounts and uses a recent process scan that covers staging to check for
@@ -293,7 +348,15 @@ change file permissions, because a file in the tree can also be linked from anot
 `bazel-orphans` checks the workspace after changing permissions, then marks the base immediately
 before `rm`. Recovery can put an unmarked base back, or finish a marked removal even if `rm`
 already deleted the workspace marker (`test_bazel_orphans_restores_a_base_interrupted_during_chmod`,
-`test_bazel_orphans_recovery_finishes_a_partial_removal_without_its_marker`).
+`test_bazel_orphans_recovery_finishes_a_partial_removal_without_its_marker`). A marked base whose
+`DO_NOT_BUILD_HERE` still names a workspace that exists stays staged, and the run logs
+`keep <path> staged at <name>: its workspace <workspace> exists (DO_NOT_BUILD_HERE names it), so its
+rm may never have begun; it stays until a person removes it` without failing: a mark the guard
+refused after, which could not be taken off, leaves a whole base marked. Only the workspace probe,
+which runs apart from the cleaner, decides that the marker is gone, and only when it is not there
+(ENOENT). Any other error reading it keeps the base and fails recovery
+(`test_recovery_keeps_a_marked_orphan_whose_workspace_exists`,
+`test_recovery_keeps_a_marked_orphan_whose_marker_lookup_fails`).
 
 If the original name is free, a restore moves the staged directory back. If a different live
 entry now takes that name, the cleaner does not rename over it, change it, or remove it. It
@@ -301,9 +364,15 @@ checks the staged copy instead, even if its Bazel workspace has returned. A fres
 must cover staging. A hold by name or by inode, a mount that uses the staged tree, a Go build
 or a Bazel server can keep it. Overlay mount options can still name an old path after staging;
 such a name does not prove that only the replacement is in use. The cleaner logs why a held
-or unreadable copy stays staged without failing the step for the collision. If the step is
-stopping, or another guard has already refused removal, the next run checks the copy. Only an entry
-whose staged name records which step staged it can be discarded
+or unreadable copy stays staged without failing the step for the collision. A process scan that
+fails during that check fails the step and stops it, even when the run's time budget ran out while
+it went: it puts back what it has not decided and checks no further collision
+(`test_a_failed_read_in_collision_recovery_fails_its_step_and_the_step_removes_nothing_more`,
+`test_a_failed_read_as_the_budget_runs_out_still_fails_recovery`).
+If the step is stopping, a Bazel removal worker of the step is still running, or another guard has
+already refused removal, the next run checks the copy
+(`test_a_collision_waits_for_the_next_run_while_a_removal_worker_runs`). Only an entry whose staged
+name records which step staged it can be discarded
 (`test_bazel_orphans_collision_checks_the_staged_copy_not_the_replacement`,
 `test_bazel_orphans_recovery_checks_the_staged_copy_not_the_replacement`,
 `test_bazel_recovery_keeps_a_layer_named_by_an_overlay_before_staging`,
@@ -313,7 +382,10 @@ Recovery can reuse its scan until the guard expires, unless it waits on memory p
 descriptor received after that scan can escape the check. The cleaner checks the replacement and
 the staged copy's mounts again before changing permissions and before deletion. It logs the
 discarded copy's allocated size. An interrupted discard stays quarantined and must pass the same
-checks on the next run.
+checks on the next run. A process scan that fails during the recovery at a run's start fails the
+run, budget or not, and that recovery removes nothing more
+(`test_a_failed_read_in_duplicate_recovery_fails_recovery_and_it_removes_nothing_more`). A scan the
+budget alone cut short fails nothing: the copy waits for the next run.
 
 Docker dates an image by when it was built, not by when it was pulled or last used. An image with no
 `RepoDigests` exists only on this box and cannot be pulled again: tag it `:keep` if it matters. Each
@@ -423,8 +495,11 @@ If the cleaner cannot track a worker, it stops without running later cleanup ste
 When using these options, the cleaner reports how many directories it staged or resumed and removed
 in each batch. Neither option changes the dry run.
 
-`bazel-orphans` bounds each workspace check to two seconds
-(`test_bazel_orphans_keeps_a_base_when_the_workspace_probe_stalls`) and checks again just before
+`bazel-orphans` bounds each workspace check to two seconds, and a check cut by that timeout keeps
+the base and fails the step, before staging, after it and at the `rm`, in a removal worker too: the
+lookup hung, and the next run's would too (`test_bazel_orphans_keeps_a_base_when_the_workspace_probe_stalls`,
+`test_a_workspace_check_its_own_timeout_cut_fails_the_run_at_each_check`); a check the run's time
+budget cut is the budget's. It checks again just before
 removal (`test_bazel_orphans_rechecks_the_workspace_after_chmod`). The full `bazel` step stays by hand:
 it can discard reusable outputs of workspaces that still exist, and it can remove the shared Bazel caches.
 `all` uses the full `bazel` step rather than running both.
@@ -438,7 +513,13 @@ minutes, and catches up a run missed while the box was down. Each run may take 5
 its budget it starts nothing new (no step, folder, volume, file, walk, read of `/proc`, `chmod`, `rm`
 or git call), a walk, read of `/proc` or `rm` under way stops, the cleaner tries to restore what a step
 staged and has not decided, each step says what it left ("session-tmp: time budget reached; 12 folders left for the
-next run"), and the run exits 0. What can still run past the budget is a Docker call (10 minutes at
+next run"), and the run exits 0 unless a check failed (a guard that ran out before the budget did is
+such a failure, and so is an `rm` that failed or could not start, whenever it came back: only an
+`rm` the budget stopped, or one not started because the budget was spent, is the budget's;
+`test_a_removal_s_outcome_is_told_by_what_happened_not_by_the_clock_after`). A `chmod` or `rm` starts
+only before the budget ends, and the cleaner stops one still running at the budget's end; the budget
+is a soft limit, so a cleaner that stalls lets it run that much longer, as before
+(`test_a_removal_s_commands_start_and_run_only_within_the_budget`). What can still run past the budget is a Docker call (10 minutes at
 most), moving back what was staged, and the run's record and notice. A read of `/proc` runs in a
 child process, in a process group of its own, which is killed at 10 minutes
 (`AGENT_CLEAN_GUARD_SECONDS`) or at the budget, the namespace readers it started too: the read is
@@ -536,23 +617,88 @@ with no new walk. A walk that passes 10 minutes
 decides the rest of the batch and goes on; at the step's end that walk goes on from where it
 stopped, with what is left of the budget (it holds no handle in the folder while it waits: the
 directory it stopped in is listed again, the names it had looked at passed over). A newly staged
-directory is cleared for removal only against a read begun after its move and still within the
-guard age: 60 s, or the first read's time and half again plus 10 s when that is longer. When Bazel
-uses more than one removal worker, each worker also checks the guard age again before `rm`.
+directory is cleared for removal only against a read begun after its move, with no wait on memory
+pressure since it began, and still within its guard age: 60 s, or the step's first read's time and
+half again plus 10 s when that is longer, or the same for a later read that took longer than that.
+Each removal of a directory a step judged, by a Bazel removal worker or not, checks the guard age
+again right before `rm`, after any permission change and after the rename that marks a
+`bazel-orphans` removal as begun (a mark the guard refuses after is taken off again), and once more,
+with the run's time budget, in the `rm` child right before it runs `rm`. A directory whose guard
+expired by then goes back, and the step fails, with "the removal guard of <path> expired before its
+rm began" in the journal
+(`test_a_directory_whose_guard_expires_before_its_rm_goes_back_and_its_step_fails`,
+`test_a_bazel_worker_whose_guard_expired_fails_its_step`,
+`test_a_bazel_orphans_worker_whose_guard_expires_in_its_mark_puts_it_back`,
+`test_an_rm_whose_guard_runs_out_as_it_starts_does_not_start`,
+`test_an_rm_does_not_start_past_the_run_s_budget_either`). When the guard and the run's time budget
+have both run out, the one that ran out first decides, from one reading of the clock: the budget
+alone fails nothing, a guard that ran out first fails the step, also when a server or workspace
+check stops for the budget, and when a Bazel removal worker is stopped at the budget before its
+`rm` began, and when a staged duplicate's walk in recovery stops at the budget after a read that was
+past its guard age as it came; a hold on what a walk listed, finished or parked, still keeps it
+(`test_a_guard_that_expires_before_the_budget_fails_its_step_at_the_rm`,
+`test_a_read_stale_before_the_budget_runs_out_fails_recovery`,
+`test_a_check_s_budget_stop_after_its_guard_ran_out_fails_for_the_guard`,
+`test_a_worker_stopped_at_the_budget_after_its_guard_ran_out_fails_its_step`,
+`test_a_duplicate_s_read_stale_as_it_came_fails_recovery_when_its_walk_meets_the_budget`,
+`test_a_hold_a_parked_walk_listed_keeps_a_candidate_past_its_guard`).
 A run stopped in between (systemd's SIGTERM, an error) tries to restore each undecided directory.
 A collision leaves the copy in staging for recovery. Before removal the cleaner adds `removing-` to
-the staged name, or `discard-` if a replacement already exists. The serial removal of each step but
-`bazel-orphans` (not a Bazel removal worker's) moves a `removing-` directory back when its `rm` never
-starts (the time budget spent, `rm` that could not start or was killed before its exec, a SIGTERM
-before it), and keeps the mark of one whose `rm` may have started: its exec got past the kernel's
-point of no return, which the run reads in the child's flags (`PF_FORKNOEXEC`), even if it then failed
-before `rm`'s code ran, as that cannot be told apart. A SIGTERM's stop is held back
-from before the mark until `rm` starts or the directory is back, but not while a Bazel tree's `chmod`
-runs, then raised. A stop held back when the run last looks, right before `rm` starts, starts no `rm`,
-and the step's failure is the stop, with its sender. A stop that comes after that look lets `rm`
-start, then kills it, and the mark stays. A stop that comes while any command starts waits until it
-has started, then kills and reaps it. SIGTERM is taken from before staging recovery: one sent during it stops
-recovery, which takes back a cache directory's `discard-` mark it wrote before its `rm`, and no step runs. A later run checks these entries
+the staged name, or `discard-` if a replacement already exists. Every mark and every rollback of one,
+in every step, serial or in a Bazel removal worker, and in recovery's discard, goes through one record
+of where the directory is (`Mark` in the script): under its mark, its `rm` started or may have, its
+mark off, or its mark unable to come off. A directory whose `rm` never starts (a refusal, the guard
+run out before `rm`'s exec, the time budget spent, `rm` that could not start, a SIGTERM), serial in
+every step, or in a Bazel removal worker that refused, moves back from where that record says, and
+one whose `rm` may have started keeps its mark: its exec got past the kernel's point of no return,
+which the run reads in the child's flags (`PF_FORKNOEXEC`), even if it then failed before `rm`'s
+code ran, as that cannot be told apart. The mark comes off in staging before the directory moves
+back. A way back that is taken (its name made again, as Bazel makes an output base again) is a
+collision: the whole tree stays at its staged name, unmarked, with no failure of its own, and
+recovery checks it as a duplicate. A way back blocked by a part its owner replaced with a file or a
+symlink keeps the whole tree at its staged name, unmarked, said, with no failure of its own; it is
+never discarded for that, nothing moves through the symlink or over the file, and a later run moves
+it back once the way is clear
+(`test_a_refused_removal_whose_parent_was_replaced_stays_unmarked_for_the_next_run`,
+`test_a_removal_the_budget_stops_before_its_rm_whose_way_back_is_blocked_fails_nothing`,
+`test_recovery_keeps_a_leftover_whose_way_back_its_owner_blocked_until_it_is_clear`). One whose mark
+cannot come off there (an I/O error, its staged name taken) fails the step and moves back from its
+marked name, and one that cannot move back from there either stays marked
+(`test_a_refused_removal_whose_mark_cannot_come_off_in_staging_still_goes_back`). A Bazel removal
+worker's parent cannot see the worker's mark: when the worker refused, the parent looks for the mark
+(one it cannot look up counts as there unless the staged name is), takes it off and moves the
+directory back (`test_a_worker_s_parent_that_cannot_look_up_its_mark_still_takes_it_off`). As on
+main, a worker that ends otherwise before its `rm` (killed at the budget or by a stop, or its `rm`
+could not start), and a SIGTERM between its parent's mark and the worker's start, leave the
+directory where it is: under its mark, which the next run finishes under a current guard, or staged,
+which the next run moves back. One table test meets each of these removals with each failure: the
+mark's rename failing or a stop as it returns, the mark not coming off (an I/O error, its staged
+name taken) after `rm`'s child refused, a stop as `rm`'s child is to exec, before `rm`'s exec, and
+after it (a stand-in for `rm` having taken part of the tree), a refusal, a refusal after the
+directory's name was made again, and an `rm` that cannot start; in each the step fails, no whole
+tree stays marked but in those worker cases, and the next run, with a discard's replacement there
+and with it gone, leaves each whole, finishes it, or discards it as a duplicate
+(`test_no_rollback_leaves_an_intact_tree_under_a_removal_mark`). A SIGTERM's stop is held back from
+before the mark until `rm` starts or the directory is back, for a serial `bazel-orphans` removal too
+(its mark comes right before `rm`), but not while a Bazel tree's `chmod` runs, then raised; as on
+main, it is not held back for a Bazel removal worker. A stop held back when the run last looks,
+right before `rm` starts, starts no `rm`, takes the mark off, and the step's failure is the stop,
+with its sender. A stop that
+comes after that look lets `rm` start when `rm`'s child passes its own last check right before exec
+(one that refuses is a refusal, and the stop is raised once the directory is back), then kills it,
+and the mark stays, also when the stop is raised as the run lets it through
+(`test_recovery_keeps_the_mark_of_a_discard_whose_rm_ran_when_a_stop_comes_as_it_starts`,
+`test_a_serial_bazel_orphans_removal_a_stop_meets_before_its_rm_leaves_no_mark`). A stop that comes
+while any command starts waits until it has started, then kills and reaps it. SIGTERM is taken from
+before staging recovery: one sent during it stops
+recovery, which takes back the `discard-` mark it wrote on a staged duplicate before its `rm`, and no step runs. Recovery
+takes that mark back, for every step, whenever the discard's `rm` never starts (a refusal, the guard run out before
+`rm`'s exec, the budget, an `rm` that could not start, a stop, also one as the rename that marks it returns), so the
+next recovery judges the staged directory again
+(`test_recovery_takes_back_the_mark_of_a_discard_whose_rm_its_guard_refuses_to_start`). The one exception: a
+`discard-` mark that cannot come off (an I/O error, its staged name taken) stays, the recovery fails, and the next
+run finishes that discard under its other guards, without the tag and age checks a cache directory's discard has
+before its mark, while its replacement is there (see the known limits below). A later run checks these entries
 again before resuming removal and never restores a possibly partial tree. For unmarked entries it
 tries a restore and checks any collision as described above. Recovery touches no entry of a run
 still going, marked or not, whatever lock that run holds: a live process other than the recovering
@@ -566,6 +712,30 @@ has only the lock (`test_recovery_leaves_what_a_live_run_staged_whatever_lock_it
 `test_recovery_tells_a_gone_run_from_a_later_process_with_its_pid`,
 `test_recovery_moves_back_what_a_run_staged_once_it_has_exited_though_nothing_reaped_it`). The step
 logs the age limit on its process scan. The floors and limits are settings (`devbox/agent-clean`'s header).
+
+Known limits. Besides the Bazel worker cases above that are as on main, the removal marks hold for
+what happens on a box in ordinary use: agents making, writing, holding, removing and making again
+their own trees (Bazel making an output base again at the same path), a SIGTERM from systemd at any
+moment, and the time budget running out. The staging directory is root's, mode 0700 (`staging_for`
+makes it so, and `staging_trusted` refuses any other), and every name in it carries the run that
+made it and a random part, so only that run's own renames make or take its names. Past that, these
+sequences are out of scope, as each needs a disk fault, a broken system or a root process other
+than `agent-clean` writing into staging; what each leaves is said, and nothing whole is removed
+without a current guard:
+- An I/O error as a Bazel removal worker's parent looks up the marked name after the worker refused,
+  with another entry at the staged name: the parent moves that entry back and leaves the tree under
+  its mark; the next recovery removes it under a current guard.
+- A `bazel-orphans` worker whose mark finds its marked name taken: the parent moves the entry there back,
+  and the tree stays staged; recovery discards it as a duplicate.
+- A refused removal whose mark cannot come off (an I/O error, its staged name taken) and whose way back
+  is taken too, or a recovery discard whose mark cannot come off: it stays under `removing-` or
+  `discard-`, said, and the step or recovery fails; the next recovery removes it under a current guard,
+  or, for a discard whose replacement is gone, fails until that name is taken again.
+- A staged tree removed from staging by another process while its worker runs, which then refuses:
+  its rollback fails once (the tree is gone).
+- An `rm` that cannot start, then a discard mark that cannot come off: as the third item.
+- `pidfd_open` failing (too many open files) after a worker started: the run kills and reaps it, and
+  the tree stays under its mark; the next recovery removes it under a current guard.
 
 Each run appends one JSON line to `/var/lib/agent-clean/log.jsonl`, but one that finds the lock held,
 or cannot take it, writes none and says so in the journal. The line has each step's removals, bytes,

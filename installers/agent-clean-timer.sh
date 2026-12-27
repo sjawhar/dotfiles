@@ -5,7 +5,7 @@
 # Root runs a root-owned copy, never a file in a user's checkout: the script goes to
 # /usr/local/sbin/agent-clean, the two units to /etc/systemd/system, and a drop-in,
 # agent-clean.service.d/50-user.conf, names the user running this as the box user. Each file is
-# replaced only when it differs, and the manager is reloaded when one changed. Then
+# replaced only when it differs, in one rename, and the manager is reloaded when one changed. Then
 # /etc/needrestart/conf.d/60-agent-clean.conf tells needrestart, which unattended-upgrades runs
 # after each upgrade, to list agent-clean.service and never restart it (ensure_needrestart_keeps,
 # installers/lib.sh). Then the timer is enabled and started. A needrestart configuration that would
@@ -52,7 +52,14 @@ if [[ ! -d "$root/mnt/scratch/$user" ]]; then
 fi
 
 dropin="$(mktemp)"
-trap 'rm -f "$dropin"' EXIT
+staged=""  # a copy the loop below has written and not yet renamed over its path
+# The staged copy first, and neither removal stops the other: under set -e a failed command in the
+# trap ends it, and the copy root left would stay beside the live script.
+trap '[[ -z "$staged" ]] || sudo -n rm -f -- "$staged" || true; rm -f -- "$dropin" || true' EXIT
+# A trapped signal waits for the running child (an `install` making the staged copy) before the EXIT
+# trap runs, so the trap removes a copy that exists; an untrapped HUP ran it at once, ahead of the copy.
+trap 'exit 129' HUP
+trap 'exit 143' TERM INT
 printf '[Service]\nEnvironment=AGENT_CLEAN_USER=%s\n' "$user" >"$dropin"
 files=(
     "$dotfiles/devbox/agent-clean|/usr/local/sbin/agent-clean|0755"
@@ -105,7 +112,23 @@ changed=no
 for entry in "${files[@]}"; do
     IFS='|' read -r src dest mode <<<"$entry"
     in_place "$src" "$root$dest" "$mode" && continue
-    sudo -n install -D -o "${owner%%:*}" -g "${owner##*:}" -m "$mode" -- "$src" "$root$dest"
+    # A copy in the same directory, then one rename over the path (mv -T: a directory there fails the
+    # rename instead of taking the file inside it). `install` onto the path unlinks the old copy before
+    # it writes the new one, so a start of the service in between would run no script, or part of one;
+    # dotfiles-sync runs this while a run may be going. That run's own process keeps the code it
+    # loaded; each reader of /proc it starts later (read_in_child) runs the file at the path, whole.
+    # The copy is named before anything makes it, so the EXIT trap knows it whenever a signal comes:
+    # `staged="$(mktemp ...)"` made the file before the shell had its name. Only root writes in these
+    # directories, so a name this process alone uses ($$) needs no random part.
+    dir="$root${dest%/*}"
+    sudo -n mkdir -p -- "$dir"
+    staged="$dir/.${dest##*/}.agent-clean-timer.$$"
+    if ! sudo -n install -o "${owner%%:*}" -g "${owner##*:}" -m "$mode" -- "$src" "$staged" ||
+        ! sudo -n cmp -s -- "$src" "$staged" || ! sudo -n mv -fT -- "$staged" "$root$dest"; then
+        echo "agent-clean-timer: could not write $root$dest" >&2
+        exit 1  # the EXIT trap removes the staged copy
+    fi
+    staged=""
     echo "agent-clean-timer: wrote $root$dest ($owner $mode)"
     changed=yes
 done
