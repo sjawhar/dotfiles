@@ -138,9 +138,12 @@ The steps, biggest first:
                   roots (AGENT_CLEAN_CACHE_ROOTS), never entering .git, .jj, node_modules or a cache
                   directory found, whole, when nothing in it (mtime and ctime, every entry, read by
                   lstat) changed in the last AGENT_CLEAN_CACHE_DAYS days (7, at least 1); never a
-                  root, nor one that holds a root; before its staging and at the final guard, the
-                  directory there must still be the one it read (device and inode) with its tag, and
-                  the staged directory's one walk reads every entry's age again
+                  root, nor one that holds a root, nor one that holds a repository's records (.git,
+                  .jj, a bare repository); a root inside .git, .jj or node_modules is refused. Before
+                  its staging and at the final guard, the directory there must still be the one it
+                  read (device and inode) with its tag; before its staging its own times are read
+                  again, and the staged directory's one walk reads every entry's age again. Recovery
+                  discards a staged copy whose name a new one took only as the step would take it
   worktrees       each linked git worktree nothing holds, whole, whatever it holds
   session-tmp     as root: each dead top-level directory of the session roots (each session-tmp and
                   ~/src/.gotmp, where sessions make scratch folders with mktemp); anything else there
