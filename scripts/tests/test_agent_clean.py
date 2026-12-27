@@ -8458,6 +8458,14 @@ class InProcess(unittest.TestCase):
         self.assertEqual(set(ROOT_SETTINGS), set(self.m.ROOT_SETTINGS))
         self.assertEqual({name: os.environ.get(name) for name in self.m.ROOT_SETTINGS}, dict.fromkeys(self.m.ROOT_SETTINGS, ""))
 
+    def test_the_default_session_roots_take_in_src_gotmp(self) -> None:
+        # On sami-devbox on 2026-12-27 sessions made their scratch folders with mktemp under ~/src/.gotmp
+        # (465 GiB in 1,253 folders, 929 of them older than 3 days), which no step's roots named, so
+        # nothing removed a dead one. It is a session root by default, as the session-tmp folders are.
+        with mock.patch.dict(os.environ), mock.patch.object(self.m, "box_home", return_value="/home/someone"):
+            os.environ.pop("AGENT_CLEAN_SESSION_ROOTS", None)
+            self.assertIn("/home/someone/src/.gotmp", self.m.root_words("AGENT_CLEAN_SESSION_ROOTS"))
+
     def test_stale_tmp_stops_at_a_spent_time_budget(self) -> None:
         base = self.root / "stale"
         base.mkdir()

@@ -132,7 +132,8 @@ The steps, biggest first:
                   never cache or install; an unreadable marker or undecidable lookup keeps it
   buck2           each buck-out directory
   worktrees       each linked git worktree nothing holds, whole, whatever it holds
-  session-tmp     as root: each dead top-level directory of the session roots; anything else there
+  session-tmp     as root: each dead top-level directory of the session roots (each session-tmp and
+                  ~/src/.gotmp, where sessions make scratch folders with mktemp); anything else there
                   is not this step's
   scratch-mktemp  as root: each directory directly under /mnt/scratch/<user> named as `mktemp -d`
                   names one (a name, a dot, then 6 to 10 letters and digits with a lowercase letter,
@@ -816,7 +817,7 @@ ROOT_SETTINGS = {
     "AGENT_CLEAN_BAZEL_ROOTS": f"~/.cache/bazel/_bazel_{USER}",
     "AGENT_CLEAN_BUCK_ROOTS": f"~/src ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt",
     "AGENT_CLEAN_WORKTREE_ROOTS": f"~/src/*/.worktrees ~/.worktrees ~/Code /mnt/nvme/{USER}/wt /mnt/scratch/{USER}/wt",
-    "AGENT_CLEAN_SESSION_ROOTS": f"/mnt/scratch/{USER}/session-tmp /mnt/nvme/{USER}/session-tmp",
+    "AGENT_CLEAN_SESSION_ROOTS": f"/mnt/scratch/{USER}/session-tmp /mnt/nvme/{USER}/session-tmp ~/src/.gotmp",
     "AGENT_CLEAN_SCRATCH_ROOTS": f"/mnt/scratch/{USER}",
     "AGENT_CLEAN_STALE_ROOTS": f"/tmp /mnt/scratch/{USER}/tmp /mnt/nvme/{USER}/tmp",
 }
