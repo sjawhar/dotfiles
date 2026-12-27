@@ -7013,6 +7013,7 @@ def step_cache_dirs(step: Step) -> None:
     caches: list[tuple[str, str, tuple[int, int]]] = []
     seen: set[tuple[int, int]] = set()
     for root in tops:
+        DOING.now(f"cache-dirs: searching {root} for cache directories")
         for cache in find_dirs(root, CACHE_DEPTH, lambda p: os.path.basename(p) not in CACHE_PRUNE and is_cache_dir(p),
                                CACHE_PRUNE):
             key = cache_tag(cache)
