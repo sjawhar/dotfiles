@@ -2191,6 +2191,30 @@ def load_agent_clean() -> Any:
     return module
 
 
+@final
+class SkewedClock:
+    """The time module, with a monotonic clock that stands still but for what a test moves it on
+    (SKEW), so a read of /proc can take minutes in none, and a loaded machine moves no time a test
+    asserts; patched in as a loaded script's `time`. Its sleep moves the clock on and returns at
+    once, then calls WOKEN when a test gave one."""
+
+    def __init__(self, woken: Callable[[], None] | None = None) -> None:
+        self.base = time.monotonic()
+        self.skew = 0.0
+        self.woken = woken
+
+    def monotonic(self) -> float:
+        return self.base + self.skew
+
+    def sleep(self, seconds: float) -> None:
+        self.skew += seconds
+        if self.woken is not None:
+            self.woken()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
 def mapped_line(address: str, target: Path, name: str | Path | None = None) -> str:
     """A maps row with the real device and inode of the object reached by its map_files link."""
     st = os.stat(target)
@@ -6557,6 +6581,444 @@ class InProcess(unittest.TestCase):
         self.assertIn("longer than the final guard's age of 1 s, so no candidate could pass the guard", out.getvalue())
         self.assertEqual(self.staged(), [])
 
+    def test_a_read_too_slow_for_its_guard_stops_the_step_unless_a_hold_keeps_it(self) -> None:
+        # Sol's reviews of 4077ade6 and d35fba8f (PR #941), in guard_refusal's order: a read handed over
+        # older than its guard age (1.1 s against 1 s) stops the step, failed, also when the run's time
+        # budget ran out after that guard age did and before the check: through the walk, which stops at
+        # the budget (WALK), a Bazel workspace check that answers for the budget (WORKSPACE-BUDGET), or
+        # live_read, which gave no read back past the budget (HANDOVER: the real live_read, its read
+        # handed over at 1.125 s, the budget at 1.0625 s). Likewise a last read too old for its guard by
+        # such a workspace check (LAST: each read 1.125 s old by the check of the staged name, the budget
+        # at 1.0625 s on the last). A hold keeps it whatever the read's age: its workspace (WORKSPACE), or
+        # an inode the walk finds (INODE; round six's too_slow before the walk failed it). The controls:
+        # a budget that ran out first is the budget's, and fails nothing.
+        loaded = load_agent_clean()
+        real_guarded = self.m.Step.guarded
+        budget_keep = self.m.BUDGET_KEEP
+        cases: tuple[tuple[str, float | None, Any, str], ...] = (
+            # name, the budget (s after the read began; None: none), what the workspace check says, outcome
+            ("walk", 1.05, None, "stopped"),
+            ("walk-budget-first", 0.95, None, "deferred"),
+            ("workspace-budget", 1.05, budget_keep, "stopped"),
+            ("workspace-budget-first", 0.95, budget_keep, "deferred"),
+            ("handover", 1.0625, None, "stopped"),
+            ("handover-budget-first", 0.9375, None, "deferred"),
+            ("handover-preempted", 1.0625, None, "stopped"),
+            ("handover-preempted-budget-first", 0.9375, None, "deferred"),
+            ("last", 1.0625, budget_keep, "last"),
+            ("last-budget-first", 0.9375, budget_keep, "deferred"),
+            ("workspace", None, ("workspace", "its workspace still exists"), "workspace"),
+            ("inode", None, None, "held"),
+            ("none", None, None, "stopped"),
+        )
+        for name, budget_at, answer, outcome in cases:
+            with self.subTest(case=name):
+                candidate = self.root / f"candidate-{name}"
+                (candidate / "sub").mkdir(parents=True)
+                held = candidate / "sub" / "f"
+                _ = held.write_text("held")
+                st = os.stat(held)
+                clock = SkewedClock()
+                loaded.time = clock
+                budget = self.m.Budget()
+                quiet_reads: list[Any] = []
+                last = name.startswith("last")
+
+                preempted = "preempted" in name
+                real_age = self.m.Step.guard_age
+
+                def processes(**_: Any) -> Any:
+                    # handed over 1.125 s after it began; PREEMPTED: done at 0.875 s, its process held up
+                    # until 1.125 s before the budget's check (Sol's review of 5641c20f)
+                    clock.skew += 0.875 if preempted else 1.125
+                    scan = loaded.Scan()
+                    scan.finish()
+                    return scan
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    if not quiet:
+                        return fixture_scan(self.m)  # the first read: begun just now
+                    began = clock.monotonic()
+                    if budget_at is not None and not last:
+                        budget.ends = began + budget_at  # pyright: ignore[reportAttributeAccessIssue]
+                    if name.startswith("handover"):
+                        moved: list[bool] = []
+
+                        def guard_age(step: Any, scan: Any, began: float = began, moved: list[bool] = moved) -> Any:
+                            if preempted and not moved:  # its first question after the read: held up there
+                                moved.append(True)
+                                clock.skew = began - clock.base + 1.125
+                            return real_age(step, scan)
+
+                        with mock.patch.object(loaded, "ROOT", True), mock.patch.object(loaded, "box_uid", return_value=os.getuid() or 1000), \
+                                mock.patch.object(loaded, "MIN_PROCESSES", 0), mock.patch.object(loaded, "MIN_FDS", 0), \
+                                mock.patch.object(loaded, "BUDGET", budget), mock.patch.object(loaded, "scan_processes", side_effect=processes), \
+                                mock.patch.object(self.m.Step, "guard_age", autospec=True, side_effect=guard_age):
+                            scan = loaded.live_read(step, quiet=True)
+                    else:
+                        scan = fixture_scan(self.m)
+                        scan.taken = began
+                        if not last:
+                            clock.skew += 1.1  # handed over 1.1 s after it began
+                    if scan is not None:
+                        quiet_reads.append(scan)
+                        if name == "inode":
+                            scan.inodes[(st.st_dev, st.st_ino)] = "a process holds sub/f by its inode"
+                    return scan
+
+                def guarded(step: Any, path: str, scan: Any) -> Any:
+                    if last and any(scan is r for r in quiet_reads) and self.staging in Path(path).parents:
+                        clock.skew += 1.125  # too old for its guard by the check of the staged name
+                    return real_guarded(step, path, scan)
+
+                def also(path: str) -> Any:
+                    if self.staging not in Path(path).parents:
+                        return None  # before the move
+                    if last:
+                        if len(quiet_reads) < self.m.READS:
+                            return None
+                        if budget_at is not None:
+                            budget.ends = quiet_reads[-1].taken + budget_at  # pyright: ignore[reportAttributeAccessIssue]
+                    return answer
+
+                with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "RECHECK_SECONDS", 1), \
+                        mock.patch.object(self.m, "RECHECK_SET", True), mock.patch.object(self.m, "time", clock), \
+                        mock.patch.object(self.m, "BUDGET", budget), \
+                        mock.patch.object(self.m.Step, "guarded", autospec=True, side_effect=guarded), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    step = self.m.Step("session-tmp", True)
+                    self.assertTrue(step.first_read() and step.take(str(candidate), str(candidate.parent), also=also), out.getvalue())
+                    step.flush()
+                said = out.getvalue()
+                self.assertTrue(held.exists(), said)
+                self.assertEqual(self.staged(), [], said)
+                too_slow = "longer than the final guard's age of 1 s, so no candidate could pass the guard"
+                too_old = f"no read of /proc stayed within the guard age (1 s) until its rm, in {self.m.READS} reads"
+                if outcome == "stopped":
+                    self.assertEqual((step.removed, step.ok, step.stopped), (0, False, True), said)
+                    self.assertIn(too_slow, said)
+                elif outcome == "last":
+                    self.assertEqual((step.removed, step.ok), (0, False), said)
+                    self.assertIn(too_old, said)
+                elif outcome == "deferred":
+                    self.assertEqual((step.removed, step.ok), (0, True), said)
+                    self.assertNotIn(too_slow, said)
+                    self.assertNotIn(too_old, said)
+                else:
+                    self.assertEqual((step.removed, step.kept[outcome], step.ok, step.stopped), (0, 1, True, False), said)
+
+    def test_a_read_take_finds_too_slow_is_the_budget_s_when_the_budget_ran_out_first(self) -> None:
+        # Sol's review of 5641c20f (PR #941): take's re-read, done in time and held up before take read its
+        # age (1.125 s against a 1 s guard), stopped the step as too slow, failed, also when the budget
+        # had run out first (at 0.9375 s): that is the budget's, as in guard_refusal, and fails nothing.
+        # The control: a budget that ran out after the guard age did (at 1.0625 s) still stops the step.
+        for budget_at, stopped in ((0.9375, False), (1.0625, True)):
+            with self.subTest(budget_at=budget_at):
+                candidate = self.root / f"candidate-{budget_at}"
+                (candidate / "sub").mkdir(parents=True)
+                clock = SkewedClock()
+                budget = self.m.Budget()
+                quiet_reads: list[Any] = []
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    scan = fixture_scan(self.m)
+                    scan.taken = began = clock.monotonic()
+                    if quiet:
+                        quiet_reads.append(scan)
+                        budget.ends = began + budget_at  # pyright: ignore[reportAttributeAccessIssue]
+                        clock.skew += 1.125  # done in time, and held up until take reads its age
+                    return scan
+
+                with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "RECHECK_SECONDS", 1), \
+                        mock.patch.object(self.m, "RECHECK_SET", True), mock.patch.object(self.m, "time", clock), \
+                        mock.patch.object(self.m, "BUDGET", budget), contextlib.redirect_stdout(io.StringIO()) as out:
+                    step = self.m.Step("session-tmp", True)
+                    self.assertTrue(step.first_read(), out.getvalue())
+                    clock.skew += 2  # the step's read is too old by the time take begins: it reads again
+                    took = step.take(str(candidate), str(candidate.parent))
+                said = out.getvalue()
+                self.assertFalse(took, said)
+                self.assertEqual(len(quiet_reads), 1, said)
+                self.assertTrue((candidate / "sub").is_dir(), said)
+                too_slow = "longer than the final guard's age of 1 s, so no candidate could pass the guard"
+                if stopped:
+                    self.assertEqual((step.ok, step.stopped, step.kept["unknown"]), (False, True, 1), said)
+                    self.assertIn(too_slow, said)
+                else:
+                    self.assertEqual((step.ok, step.stopped, step.kept["budget"]), (True, False, 1), said)
+                    self.assertNotIn(too_slow, said)
+
+    def test_a_last_read_held_up_past_its_guard_and_the_budget_fails_its_step(self) -> None:
+        # Sol's review of 5641c20f (PR #941): on the last of READS reads, each before it too old by the
+        # check of the staged name, the read was in time (0.875 s against a 1 s guard) as judge sampled
+        # it after the pressure check, and the process was held up 0.25 s before the next reading of the
+        # clock. Held up before the check of its age for its rm (STALL 1), the budget's stop (at 1.0625 s)
+        # hid that its guard ran out first; held up after that check cleared it (STALL 2), the budget's
+        # keep let it skip the guard at its rm (remove_judged). Each is the guard's now, and fails the
+        # step. The controls: a budget that ran out first (at 0.9375 s) is the budget's, and with no
+        # hold-up the candidate goes.
+        real_guarded = self.m.Step.guarded
+        for budget_at, stall, outcome in ((1.0625, 1, "last"), (0.9375, 1, "budget"), (1.0625, 2, "guard"),
+                                          (0.9375, 2, "budget"), (1.0625, None, "removed")):
+            with self.subTest(budget_at=budget_at, stall=stall):
+                candidate = self.root / f"candidate-{budget_at}-{stall}"
+                (candidate / "sub").mkdir(parents=True)
+                clock = SkewedClock()
+                real_clock = clock.monotonic
+                budget = self.m.Budget()
+                pacer = self.m.Pacer()
+                real_check = pacer.check
+                reads: list[Any] = []
+                after_check: list[float] = []
+                checked: list[bool] = []
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    scan = fixture_scan(self.m)
+                    scan.taken = clock.monotonic()
+                    if quiet:
+                        reads.append(scan)
+                        if len(reads) == self.m.READS:
+                            budget.ends = scan.taken + budget_at  # pyright: ignore[reportAttributeAccessIssue]
+                    return scan
+
+                def guarded(step: Any, path: str, scan: Any) -> Any:
+                    if reads and reads[-1] is scan and self.staging in Path(path).parents:
+                        clock.skew += 0.875 if len(reads) == self.m.READS else 1.125
+                    return real_guarded(step, path, scan)
+
+                def check() -> bool:
+                    result = real_check()
+                    if len(reads) == self.m.READS:
+                        checked.append(True)
+                    return result
+
+                def monotonic(stall: int | None = stall) -> float:
+                    if checked and len(after_check) < 3:  # the clock's readings after the last pressure check
+                        if len(after_check) == stall:
+                            clock.skew += 0.25  # held up before this reading
+                        after_check.append(real_clock())
+                    return real_clock()
+
+                with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "RECHECK_SECONDS", 1), \
+                        mock.patch.object(self.m, "RECHECK_SET", True), mock.patch.object(self.m, "time", clock), \
+                        mock.patch.object(clock, "monotonic", side_effect=monotonic), mock.patch.object(self.m, "BUDGET", budget), \
+                        mock.patch.object(self.m, "PACER", pacer), mock.patch.object(pacer, "check", side_effect=check), \
+                        mock.patch.object(self.m.Step, "guarded", autospec=True, side_effect=guarded), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    step = self.m.Step("session-tmp", True)
+                    self.assertTrue(step.first_read() and step.take(str(candidate), str(candidate.parent)), out.getvalue())
+                    step.flush()
+                said = out.getvalue()
+                self.assertEqual(len(reads), self.m.READS, said)
+                self.assertEqual(self.staged(), [], said)
+                too_old = f"no read of /proc stayed within the guard age (1 s) until its rm, in {self.m.READS} reads"
+                expired = f"the removal guard of {candidate} expired before its rm began"
+                if outcome == "removed":
+                    self.assertEqual((step.removed, step.ok), (1, True), said)
+                    continue
+                self.assertTrue((candidate / "sub").is_dir(), said)
+                if outcome == "budget":
+                    self.assertEqual((step.removed, step.kept["budget"], step.ok), (0, 1, True), said)
+                else:
+                    self.assertEqual((step.removed, step.kept["unknown"], step.ok), (0, 1, False), said)
+                    self.assertIn(too_old if outcome == "last" else expired, said)
+
+    def test_a_hold_its_walk_shows_keeps_a_candidate_a_workspace_check_stopped_for_the_budget(self) -> None:
+        # Sol's review of a21bd725 (PR #941): judge's second read, 61 s old against a 60 s guard, named by
+        # its inode a file the walk of the staged directory had listed after the first read; the workspace
+        # check stopped for the budget, spent since that read and after its guard age, and that keep, ahead
+        # of the walk in the hold expression, hid the hold: the step failed as too slow. A finished walk's
+        # hold needs no walk, and keeps it whatever the budget. The controls: with no hold it fails as too
+        # slow; with no budget stop the hold keeps it.
+        for budget_stops, held in ((True, True), (True, False), (False, True)):
+            with self.subTest(budget_stops=budget_stops, held=held):
+                root = self.root / f"bazel-{budget_stops}-{held}"
+                orphan = root / "orphan"
+                payload = orphan / "execroot" / "payload"
+                payload.parent.mkdir(parents=True)
+                _ = payload.write_text("whole")
+                key = (payload.stat().st_dev, payload.stat().st_ino)
+                clock = SkewedClock(woken=lambda: self.pressure(0))
+                budget = self.m.Budget()
+                quiet_reads: list[Any] = []
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    scan = fixture_scan(self.m)
+                    scan.taken = clock.monotonic()
+                    if quiet:
+                        quiet_reads.append(scan)
+                        if len(quiet_reads) == 1:
+                            self.pressure(50)  # the run waits after this read, so judge reads again
+                        elif len(quiet_reads) == 2:
+                            if held:
+                                scan.inodes[key] = "a fixture process, by its inode"
+                            if budget_stops:
+                                budget.ends = clock.monotonic() + 60.5  # pyright: ignore[reportAttributeAccessIssue]
+                            clock.skew += 61
+                    return scan
+
+                def workspace(_: str) -> Any:
+                    return self.m.BUDGET_KEEP if budget.spent() else None
+
+                with mock.patch.object(self.m, "time", clock), mock.patch.object(self.m, "BUDGET", budget), \
+                        mock.patch.object(self.m, "PACER", self.m.Pacer()), mock.patch.object(self.m, "live_read", side_effect=read), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    step = self.m.Step("bazel-orphans", True)
+                    self.assertTrue(step.first_read(), out.getvalue())
+                    self.assertTrue(step.take(str(orphan), str(root), writable=True, also=workspace), out.getvalue())
+                    step.flush()
+                said = out.getvalue()
+                self.assertEqual(len(quiet_reads), 2, said)
+                self.assertEqual(payload.read_text(), "whole", said)
+                if held:
+                    self.assertEqual((step.ok, step.stopped, step.kept["held"]), (True, False, 1), said)
+                else:
+                    self.assertEqual((step.ok, step.stopped), (False, True), said)
+                    self.assertIn("longer than the final guard's age of 60 s", said)
+
+    def test_a_read_exactly_its_guard_age_old_as_it_came_is_too_old_for_it(self) -> None:
+        # Sol's review of e39fc86b (PR #941): take and judge judged a read too slow only when it came more
+        # than its guard age old (late > age), while guard_refusal has a read exactly its guard age old
+        # expired. A read exactly 1 s old against a 1 s guard, then a check that took the clock on to 1.125 s
+        # and answered for the budget (spent at 1.0625 s, after the guard), was a budget keep, failing
+        # nothing. The controls: 1.125 s old fails as before; the budget first (0.875 s) is the budget's.
+        for where in ("take", "judge"):
+            for age, budget_at, fails in ((1.0, 1.0625, True), (1.125, 1.0625, True), (1.0, 0.875, False)):
+                with self.subTest(where=where, age=age, budget_at=budget_at):
+                    candidate = self.root / f"exact-{where}-{age}-{budget_at}"
+                    (candidate / "sub").mkdir(parents=True)
+                    clock = SkewedClock()
+                    budget = self.m.Budget()
+                    quiet_reads: list[Any] = []
+
+                    def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                        scan = fixture_scan(self.m)
+                        scan.taken = clock.monotonic()
+                        if quiet:
+                            quiet_reads.append(scan)
+                            budget.ends = scan.taken + budget_at  # pyright: ignore[reportAttributeAccessIssue]
+                            clock.skew += age  # its age as it is handed over
+                        return scan
+
+                    def check(_: str) -> Any:  # a check that takes the clock on, and answers for the budget
+                        if quiet_reads and age == 1.0 and budget_at > 1:
+                            clock.skew += 0.125
+                        return self.m.BUDGET_KEEP if budget.spent() else None
+
+                    with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "RECHECK_SECONDS", 1), \
+                            mock.patch.object(self.m, "RECHECK_SET", True), mock.patch.object(self.m, "time", clock), \
+                            mock.patch.object(self.m, "BUDGET", budget), mock.patch.object(self.m, "PACER", self.m.Pacer()), \
+                            contextlib.redirect_stdout(io.StringIO()) as out:
+                        step = self.m.Step("session-tmp", True)
+                        self.assertTrue(step.first_read(), out.getvalue())
+                        if where == "take":
+                            clock.skew += 2  # the step's read is too old by the time take begins: it reads again
+                            self.assertFalse(step.take(str(candidate), str(candidate.parent), also=check), out.getvalue())
+                        else:
+                            self.assertTrue(step.take(str(candidate), str(candidate.parent), also=check), out.getvalue())
+                            step.flush()
+                    said = out.getvalue()
+                    self.assertEqual(len(quiet_reads), 1, said)
+                    self.assertTrue((candidate / "sub").is_dir(), said)
+                    self.assertEqual((step.ok, step.stopped), (not fails, fails), said)
+                    if fails:
+                        self.assertIn("the final guard's age of 1 s, so no candidate could pass the guard", said)
+
+    def test_a_hold_a_parked_walk_listed_keeps_a_candidate_past_its_guard(self) -> None:
+        # Sol's review of e39fc86b (PR #941): a walk parked at WALK_SECONDS had listed the staged
+        # directory's own inode; the next read, 61 s old against a 60 s guard with the budget spent since,
+        # held that inode, yet the step failed as too slow. Two paths lost the hold: a workspace check's
+        # budget keep (the check of what the walk listed required a finished walk), and with no such
+        # check, the walk going on to its deadline, the budget, before its listed inodes were checked.
+        # What a walk listed is checked first, done or not. The controls: with no hold, too slow.
+        for path, held in (("workspace", True), ("workspace", False), ("walk", True), ("walk", False)):
+            with self.subTest(path=path, held=held):
+                root = self.root / f"parked-{path}-{held}"
+                orphan = root / "orphan"
+                payload = orphan / "execroot" / "payload"
+                payload.parent.mkdir(parents=True)
+                _ = payload.write_text("whole")
+                key = (orphan.stat().st_dev, orphan.stat().st_ino)
+                clock = SkewedClock()
+                budget = self.m.Budget()
+                quiet_reads: list[Any] = []
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    scan = fixture_scan(self.m)
+                    scan.taken = clock.monotonic()
+                    if quiet:
+                        quiet_reads.append(scan)
+                        if len(quiet_reads) == 2:
+                            if held:
+                                scan.inodes[key] = "a fixture process, by its inode"
+                            budget.ends = clock.monotonic() + 60.5  # pyright: ignore[reportAttributeAccessIssue]
+                            clock.skew += 61
+                    return scan
+
+                def workspace(_: str) -> Any:
+                    return self.m.BUDGET_KEEP if budget.spent() else None
+
+                with mock.patch.object(self.m, "time", clock), mock.patch.object(self.m, "BUDGET", budget), \
+                        mock.patch.object(self.m, "PACER", self.m.Pacer()), mock.patch.object(self.m, "live_read", side_effect=read), \
+                        mock.patch.object(self.m, "WALK_SECONDS", 0), contextlib.redirect_stdout(io.StringIO()) as out:
+                    step = self.m.Step("bazel-orphans", True)
+                    self.assertTrue(step.first_read(), out.getvalue())
+                    self.assertTrue(step.take(str(orphan), str(root), writable=True,
+                                              also=workspace if path == "workspace" else None), out.getvalue())
+                    step.flush()
+                    [item] = step.slow
+                    self.assertFalse(item.walk.done, out.getvalue())  # parked, its own inode listed
+                    self.assertIn(key[1], item.walk.inos, out.getvalue())
+                    step.finish_slow()
+                said = out.getvalue()
+                self.assertEqual(len(quiet_reads), 2, said)
+                self.assertEqual(payload.read_text(), "whole", said)
+                if held:
+                    self.assertEqual((step.ok, step.stopped, step.kept["held"]), (True, False, 1), said)
+                else:
+                    self.assertEqual((step.ok, step.stopped), (False, True), said)
+                    self.assertIn("longer than the final guard's age of 60 s", said)
+
+    def test_a_hold_on_a_candidate_itself_keeps_it_when_a_workspace_check_stopped_for_the_budget(self) -> None:
+        # The same in take (Sol's review of a21bd725, PR #941): its re-read, 1.125 s old as it was handed
+        # over against a 1 s guard, held the candidate itself by its inode, and a check stopped for the
+        # budget (spent at 1.0625 s, after the guard age): that keep hid held_itself, and the step failed as
+        # too slow. The control: with no hold it still fails as too slow.
+        for held in (True, False):
+            with self.subTest(held=held):
+                candidate = self.root / f"held-{held}"
+                (candidate / "sub").mkdir(parents=True)
+                key = (candidate.stat().st_dev, candidate.stat().st_ino)
+                clock = SkewedClock()
+                budget = self.m.Budget()
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    scan = fixture_scan(self.m)
+                    scan.taken = began = clock.monotonic()
+                    if quiet:
+                        if held:
+                            scan.inodes[key] = "a fixture process, by its inode"
+                        budget.ends = began + 1.0625  # pyright: ignore[reportAttributeAccessIssue]
+                        clock.skew += 1.125  # done in time, and held up until take reads its age
+                    return scan
+
+                with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "RECHECK_SECONDS", 1), \
+                        mock.patch.object(self.m, "RECHECK_SET", True), mock.patch.object(self.m, "time", clock), \
+                        mock.patch.object(self.m, "BUDGET", budget), contextlib.redirect_stdout(io.StringIO()) as out:
+                    step = self.m.Step("session-tmp", True)
+                    self.assertTrue(step.first_read(), out.getvalue())
+                    clock.skew += 2  # the step's read is too old by the time take begins: it reads again
+                    took = step.take(str(candidate), str(candidate.parent),
+                                     also=lambda _: self.m.BUDGET_KEEP if budget.spent() else None)
+                said = out.getvalue()
+                self.assertFalse(took, said)
+                self.assertTrue((candidate / "sub").is_dir(), said)
+                if held:
+                    self.assertEqual((step.ok, step.stopped, step.kept["held"]), (True, False, 1), said)
+                else:
+                    self.assertEqual((step.ok, step.stopped, step.kept["unknown"]), (False, True, 1), said)
+                    self.assertIn("longer than the final guard's age of 1 s", said)
+
     def test_a_candidate_no_read_stays_in_time_for_fails_the_step(self) -> None:
         # Each read is in time when it is handed over (1.5 s old against a guard age of 3 s), and the
         # guard's check of the staged name against it takes 1.8 s more, so no read is within the guard
@@ -6600,6 +7062,158 @@ class InProcess(unittest.TestCase):
         self.assertIn(f"no read of /proc stayed within the guard age (3 s) until its rm, in {self.m.READS} reads", out.getvalue())
         self.assertEqual((counts[str(candidate)], counts[str(candidate / "sub")]), (1, 1), counts)
         self.assertEqual(self.staged(), [])
+
+    def test_a_later_read_slower_than_the_guard_age_has_its_own_and_the_candidate_goes(self) -> None:
+        # sami-devbox, 2026-12-27 13:42:21Z (INFRA-586): session-tmp's first read of /proc took 125.0 s,
+        # which set a guard age of 197 s; a read before a later rm took 239.9 s, older than that as it
+        # was handed over, so the step removed nothing more, failed, and told #fleet-alerts. Runs failed
+        # so every few hours. A staged directory can be reached only through a reference made before
+        # its move, which any read begun after the move sees, however long the read takes
+        # (test_a_handle_from_before_the_move_keeps_the_candidate_and_none_lets_it_go): such a read has
+        # a guard age of its own now, said, and the step's stays. AGENT_CLEAN_RECHECK_SECONDS, when
+        # set, is still used as is, and such a read still stops the step. The module's clock models the
+        # reads (live_read as root, over an empty read): the first takes no time, so the guard age is
+        # 60 s, and the one after the move takes 100 s.
+        loaded = load_agent_clean()
+        clock = SkewedClock()
+        loaded.time = clock
+        for setting in (False, True):
+            with self.subTest(set=setting):
+                candidate = self.root / f"candidate-{setting}"
+                (candidate / "sub").mkdir(parents=True)
+                reads: list[bool] = []
+
+                def processes(**_: Any) -> Any:
+                    if len(reads) > 1:
+                        clock.skew += 100  # the read after the move
+                    scan = loaded.Scan()
+                    scan.finish()
+                    return scan
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    reads.append(quiet)
+                    with mock.patch.object(loaded, "ROOT", True), mock.patch.object(loaded, "box_uid", return_value=os.getuid() or 1000), \
+                            mock.patch.object(loaded, "MIN_PROCESSES", 0), mock.patch.object(loaded, "MIN_FDS", 0), \
+                            mock.patch.object(loaded, "scan_processes", side_effect=processes):
+                        return loaded.live_read(step, quiet=quiet)
+
+                with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "time", clock), \
+                        mock.patch.object(self.m, "RECHECK_SECONDS", 60), mock.patch.object(self.m, "RECHECK_SET", setting), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    step = self.folders(candidate)
+                said = out.getvalue()
+                self.assertEqual(reads, [False, True], said)
+                self.assertEqual(self.staged(), [], said)
+                if setting:
+                    self.assertTrue((candidate / "sub").is_dir(), said)
+                    self.assertEqual((step.removed, step.ok, step.stopped), (0, False, True), said)
+                    self.assertIn("the read of /proc took 100.0 s, longer than the final guard's age of 60 s", said)
+                else:
+                    self.assertFalse(candidate.exists(), said)
+                    self.assertEqual((step.removed, step.ok, step.stopped, step.recheck), (1, True, False, 60), said)
+                    self.assertIn("session-tmp: a read of /proc took 100.0 s; the final guard takes that read at most "
+                                  "160 s old", said)
+
+    def test_a_read_s_guard_age_is_its_own_and_the_step_s_stays(self) -> None:
+        # Sol's review of the first fix, which raised the step's guard age to the slowest read's: a fast
+        # read after a slow one, a staging recovery and a Bazel removal worker's deadline then all had the
+        # slow read's longer age. Only a read that took longer than the step's age has its own now; one
+        # that fit (150 s, though 150 x 1.5 + 10 is 235) keeps the step's (bug-finder and Sol's final
+        # review: test_bazel_recovery_keeps_a_staged_duplicate_when_its_scan_expires).
+        step = self.m.Step("session-tmp", True)
+        step.recheck = 197  # a first read of 125 s
+        ages: dict[float, float] = {}
+        for took in (240.0, 150.0, 5.0, 0.0):
+            scan = self.m.Scan()
+            scan.took = took
+            ages[took] = step.guard_age(scan)
+        self.assertEqual((ages, step.recheck), ({240.0: 370, 150.0: 197, 5.0: 197, 0.0: 197}, 197))
+        scan = self.m.Scan()
+        scan.took = 240.0
+        with mock.patch.object(self.m, "RECHECK_SET", True):
+            self.assertEqual(step.guard_age(scan), 197)
+
+    def test_a_candidate_memory_pressure_follows_each_read_for_is_left_for_the_next_run(self) -> None:
+        # sami-devbox, 2026-12-27 07:54:49Z (INFRA-586): scratch-mktemp kept a directory and failed,
+        # saying no read of /proc stayed within the guard age (346 s) until its rm, in 3 reads. Its
+        # re-reads took 135 s and 196 s, well within it: the run waited on memory pressure right after
+        # each read, and a read with a wait since it began clears nothing for removal. Memory pressure,
+        # not the reads, kept it: it goes back, left for the next run, said, and the step does not fail;
+        # AGENT_CLEAN_PRESSURE_WAIT fails the run when the pressure lasts. Sol's review: a read already
+        # older than its guard age as the run began to wait was too old, whatever the wait (AGE 61: the
+        # check of the staged name outlasts it), and the step fails, as before. Sol's review of 4077ade6:
+        # a read exactly its guard age old (60) is expired too, as guard_refusal has it; and the budget,
+        # running out during the last wait (BUDGET), hid the guard that ran out first. The control: a
+        # read 59 s old as the wait began, whose budget runs out first, is the budget's. Sol's review of
+        # d35fba8f: a sleep that outlasts PRESSURE_SLEEP (OVERSLEEP 2 s) made a read 59 s old as the wait
+        # began look 61 s old, and the step failed; the wait's start is read from the clock now. Sol's
+        # review of 763f41b0: that clock was read before the line saying so, which can take its own time
+        # (STALL 2 s): a read 59 s old as the check began was 61 s old as the sleep began, and passed.
+        real_guarded = self.m.Step.guarded
+        real_say = self.m.say
+        for age, budget_first, failed, oversleep, stall in ((0, False, False, 0, 0), (61, False, True, 0, 0),
+                                                            (61, True, True, 0, 0), (60, False, True, 0, 0),
+                                                            (59, True, False, 0, 0), (59, False, False, 2, 0),
+                                                            (59, False, True, 0, 2)):
+            with self.subTest(age=age, budget=budget_first, oversleep=oversleep, stall=stall):
+                candidate = self.root / f"candidate-{age}-{budget_first}-{oversleep}-{stall}"
+                (candidate / "sub").mkdir(parents=True)
+                clock = SkewedClock()
+
+                def woken(clock: SkewedClock = clock, oversleep: int = oversleep) -> None:
+                    self.pressure(0.0)  # down again after one wait
+                    clock.skew += oversleep  # the sleep outlasted what it asked for
+
+                def say(message: str, *args: Any, clock: SkewedClock = clock, stall: int = stall, **kwargs: Any) -> Any:
+                    result = real_say(message, *args, **kwargs)
+                    if message.endswith("; waiting"):
+                        clock.skew += stall  # saying it took this long
+                    return result
+
+                clock.woken = woken
+                budget = self.m.Budget()
+                flags: list[bool] = []
+                reads: list[Any] = []
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    flags.append(quiet)
+                    scan = self.m.Scan()
+                    scan.finish()
+                    if quiet:
+                        reads.append(scan)
+                        self.pressure(50.0)  # over the line at the check before the rm this read is for
+                    return scan
+
+                def guarded(step: Any, path: str, scan: Any) -> Any:
+                    if any(scan is r for r in reads) and self.staging in Path(path).parents:
+                        clock.skew += age
+                        if budget_first and len(reads) == self.m.READS:  # it runs out during the last wait
+                            budget.ends = clock.monotonic() + (0.5 if age < 60 else 1)
+                    return real_guarded(step, path, scan)
+
+                with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "time", clock), \
+                        mock.patch.object(self.m, "BUDGET", budget), mock.patch.object(self.m, "say", side_effect=say), \
+                        mock.patch.object(self.m.Step, "guarded", autospec=True, side_effect=guarded), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    step = self.folders(candidate)
+                said = out.getvalue()
+                self.assertEqual(flags, [False, *[True] * self.m.READS], said)
+                self.assertTrue((candidate / "sub").is_dir(), said)
+                self.assertEqual(self.staged(), [], said)
+                left = (f"keep {candidate}: the run waited on memory pressure after its last read of /proc, in "
+                        f"{self.m.READS} reads; left for the next run")
+                too_old = f"no read of /proc stayed within the guard age (60 s) until its rm, in {self.m.READS} reads"
+                if failed:
+                    self.assertEqual((step.removed, step.kept["unknown"], step.ok), (0, 1, False), said)
+                    self.assertIn(too_old, said)
+                    self.assertNotIn(left, said)
+                elif budget_first:
+                    self.assertEqual((step.removed, step.kept["budget"], step.ok), (0, 1, True), said)
+                    self.assertNotIn(too_old, said)
+                else:
+                    self.assertEqual((step.removed, step.kept["unknown"], step.ok, step.stopped), (0, 1, True, False), said)
+                    self.assertIn(left, said)
+                    self.assertNotIn(too_old, said)
 
     def test_what_a_named_path_reaches_is_held_by_its_inode_whatever_the_kernel_names_it(self) -> None:
         # Sol's check of 55585ab7: names_of() trusted any absolute name the kernel gave the handle its
@@ -7382,11 +7996,13 @@ class InProcess(unittest.TestCase):
         # Past the run's time budget the step removes no further entry and says it stopped, whether the
         # age rule or the cap picked what it removes; each entry goes by one unlink, so what it leaves
         # is a valid cache: every subdirectory, README and trim.txt in place, each entry there or not.
+        # The budget leaves a loaded box's setup up to 4 s before the first round of unlinks: a 1 s
+        # budget removed nothing at times, the setup alone outlasting it (PR #941, a 1.2 s delay).
         real_unlink = os.unlink
 
         def slow_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
             real_unlink(path, *args, **kwargs)
-            time.sleep(0.6)  # 2 workers: the 1 s budget runs out in their second round
+            time.sleep(2.5)  # 2 workers: the 4 s budget runs out in their second round
 
         for case, hours_ago, settings in (("age", 26, {}), ("cap", 10, {"GOCACHE_CAP_BYTES": 0})):
             with self.subTest(case):
@@ -7395,7 +8011,7 @@ class InProcess(unittest.TestCase):
                 log = self.root / f"log-{case}.jsonl"
                 # A lock of its own: a removing run holds the run's lock until its process exits.
                 code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(cache.parent, AGENT_CLEAN_LOG=str(log)),
-                                           mock.patch.object(os, "unlink", side_effect=slow_unlink), BUDGET_SECONDS=1,
+                                           mock.patch.object(os, "unlink", side_effect=slow_unlink), BUDGET_SECONDS=4,
                                            LOCK=str(self.root / f"lock-{case}" / "run.lock"), GOCACHE_WORKERS=2, **settings)
                 self.assertEqual(code, 0, said)
                 left = [p for p in entries if p.exists()]
@@ -7648,10 +8264,10 @@ class InProcess(unittest.TestCase):
 
         def slow(path: Any, *args: Any, **kwargs: Any) -> None:
             real_unlink(path, *args, **kwargs)
-            time.sleep(1.5)
+            time.sleep(4.5)  # past the 4 s budget, which leaves a loaded box's setup up to 4 s (PR #941)
 
         code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch"),
-                                   mock.patch.object(os, "unlink", side_effect=slow), BUDGET_SECONDS=1, GOCACHE_CAP_BYTES=0)
+                                   mock.patch.object(os, "unlink", side_effect=slow), BUDGET_SECONDS=4, GOCACHE_CAP_BYTES=0)
         self.assertEqual(code, 0, said)
         self.assertFalse(older.exists(), said)
         self.assertTrue(newer.exists(), said)
@@ -7861,10 +8477,10 @@ class InProcess(unittest.TestCase):
 
         def slow(path: Any, *args: Any, **kwargs: Any) -> None:
             real_unlink(path, *args, **kwargs)
-            time.sleep(1.5)
+            time.sleep(4.5)  # past the 4 s budget, which leaves a loaded box's setup up to 4 s (PR #941)
 
         code, said = self.run_main(["gocache-trim", "--apply"], self.go_roots(self.root / "scratch"),
-                                   mock.patch.object(os, "unlink", side_effect=slow), BUDGET_SECONDS=1)
+                                   mock.patch.object(os, "unlink", side_effect=slow), BUDGET_SECONDS=4)
         self.assertEqual(code, 0, said)
         self.assertFalse(older.exists(), said)
         self.assertTrue(newer.exists(), said)
@@ -9183,6 +9799,669 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                 self.assertIn("guard expired" if name == "expired" else "its server, pid", said)
                 shutil.rmtree(base)
 
+    def test_a_bazel_worker_whose_guard_expired_fails_its_step(self) -> None:
+        # INFRA-586 (PR #941's review): a Bazel removal worker whose read of /proc passed its guard age
+        # before its rm refused, the parent moved the base back, kept as "unknown", and the run exited
+        # 0, so nobody saw that removal could not keep within the guard age. Now the step fails, said.
+        base = self.root / "bazel" / "out"
+        (base / "execroot").mkdir(parents=True)
+        payload = base / "execroot" / "payload"
+        _ = payload.write_bytes(b"whole")
+        code, said = self.run_bazel_with_worker_start(base, lambda _: None, expire=True)
+        self.assertEqual(code, 1, said)
+        self.assertTrue(payload.is_file(), said)
+        self.assertEqual(self.staged(), [], said)
+        self.assertIn(f"keep {base}: the removal guard expired", said)
+        self.assertIn(f"the removal guard of {base} expired before its rm began", said)
+
+    def test_a_directory_whose_guard_expires_before_its_rm_goes_back_and_its_step_fails(self) -> None:
+        # INFRA-586 (PR #941's review): Step.remove_judged began the rm of a directory of any step but
+        # bazel-orphans with no look at its read's guard age, so a folder a process took up after that
+        # read could be removed however old the read was by then; and a serial bazel-orphans removal
+        # whose guard expired went back with its step passing. Each now checks the guard age right
+        # before its rm, after any chmod, as a Bazel removal worker does, and one whose guard expired
+        # goes back and fails its step, said. DECIDED: the read passes its guard age just after the
+        # judge cleared the directory; CHMOD: during the chmod before its rm; MARK: during the rename
+        # that marks its rm as begun, which bazel-orphans makes after the guard (Sol's review of
+        # d4b6d2bb: its rm then began after the guard expired).
+        for name in ("session-tmp", "bazel-orphans"):
+            for when in ("decided", "chmod", "mark"):
+                with self.subTest(name=name, when=when):
+                    root = self.root / f"{name}-{when}"
+                    candidate = root / "candidate"
+                    (candidate / "sub").mkdir(parents=True)
+                    clock = SkewedClock()
+                    real_outside, real_run, real_mark = self.m.outside, self.m.run, self.m.mark_removal
+
+                    def outside(path: str, top: str) -> Any:
+                        if when == "decided" and self.staging in Path(path).parents:  # the judge's last check
+                            clock.skew += 3600
+                        return real_outside(path, top)
+
+                    def run(args: list[str], **kwargs: Any) -> Any:
+                        result = real_run(args, **kwargs)
+                        if when == "chmod" and self.is_directory_chmod(args):
+                            clock.skew += 3600
+                        return result
+
+                    def mark(path: str, prefix: str = self.m.REMOVING) -> str:
+                        marked = real_mark(path, prefix)
+                        if when == "mark":
+                            clock.skew += 3600
+                        return marked
+
+                    step = self.m.Step(name, True)
+                    with mock.patch.object(self.m, "time", clock), mock.patch.object(self.m, "outside", side_effect=outside), \
+                            mock.patch.object(self.m, "run", side_effect=run), mock.patch.object(self.m, "mark_removal", side_effect=mark), \
+                            contextlib.redirect_stdout(io.StringIO()) as out:
+                        self.assertTrue(step.take(str(candidate), str(root), writable=True, also=lambda _: None))
+                        step.flush()
+                    said = out.getvalue()
+                    self.assertTrue((candidate / "sub").is_dir(), said)
+                    self.assertEqual(self.staged(), [], said)
+                    self.assertEqual((step.removed, step.kept["unknown"], step.ok), (0, 1, False), said)
+                    self.assertIn(f"keep {candidate}: the removal guard expired", said)
+                    self.assertIn(f"the removal guard of {candidate} expired before its rm began", said)
+
+    def test_a_bazel_orphans_worker_whose_guard_expires_in_its_mark_puts_it_back(self) -> None:
+        # Sol's review of d4b6d2bb (PR #941): a bazel-orphans removal worker checked its guard, then
+        # renamed the directory to mark its rm as begun, then began the rm with no look at the guard
+        # again, so a slow rename let the rm begin after the guard expired. It checks again after the
+        # rename now; one whose guard expired by then takes its mark off, so the parent moves it back
+        # from its staged name, and refuses (BAZEL_WORKER_KEPT, GUARD_EXPIRED; BazelRemovals.finish
+        # fails the step). The control: a rename that takes no time, and the rm goes on.
+        for seconds in (0, 3600):
+            with self.subTest(rename_seconds=seconds):
+                clock = SkewedClock()
+                staged = self.root / f"{os.getpid()}-abcdef.{seconds}~bazel-orphans~out"
+                (staged / "execroot").mkdir(parents=True)
+                _ = (staged / "execroot" / "payload").write_bytes(b"whole")
+                marked = Path(self.m.removing_name(str(staged)))
+                expires = clock.monotonic() + 60
+                real_mark = self.m.mark_removal
+
+                def mark(path: str, prefix: str = self.m.REMOVING) -> str:
+                    done = real_mark(path, prefix)
+                    clock.skew += seconds
+                    return done
+
+                reader, writer = os.pipe()
+                lock = os.open(self.root / "worker.lock", os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    with mock.patch.object(self.m, "time", clock), mock.patch.object(self.m, "mark_removal", side_effect=mark), \
+                            mock.patch.object(self.m, "bazel_removal_hold", return_value=None), \
+                            contextlib.redirect_stdout(io.StringIO()) as out:
+                        code = self.m.remove_guarded_bazel("inf", repr(expires), str(staged), "fixture", "1", str(lock),
+                                                           str(writer), "1")  # it closes WRITER
+                    report = os.read(reader, 4096)
+                finally:
+                    os.close(reader)
+                    os.close(lock)
+                said = out.getvalue()
+                self.assertFalse(marked.exists(), said)
+                if seconds:
+                    self.assertEqual((code, report), (self.m.BAZEL_WORKER_KEPT, b"unknown\nthe removal guard expired"), said)
+                    self.assertEqual((staged / "execroot" / "payload").read_bytes(), b"whole", said)
+                else:
+                    self.assertEqual((code, report), (0, self.m.BAZEL_WORKER_BEGAN), said)
+                    self.assertFalse(staged.exists(), said)
+
+    def test_a_guard_that_expires_before_the_budget_fails_its_step_at_the_rm(self) -> None:
+        # Sol's review of f9f7ab7a (PR #941): when the chmod before an rm came back past both the guard
+        # and the run's time budget, the removal was taken for the budget's stop, which fails nothing,
+        # though the guard had run out first. The deadline that passed first decides now. GUARD: the
+        # guard runs out a second before the budget; BUDGET: a second after it, where the budget's stop
+        # stands as on main (session-tmp leaves the directory marked for the next run to finish;
+        # bazel-orphans, which marks only after the chmod, moves it back).
+        for name in ("session-tmp", "bazel-orphans"):
+            for first in ("guard", "budget"):
+                with self.subTest(name=name, first=first):
+                    root = self.root / f"{name}-{first}-first"
+                    candidate = root / "candidate"
+                    (candidate / "sub").mkdir(parents=True)
+                    clock = SkewedClock()
+                    budget = self.m.Budget()
+                    deadlines: list[float] = []
+                    real_remove_judged, real_run = self.m.Step.remove_judged, self.m.run
+
+                    def remove_judged(step: Any, item: Any, staged: str, expires: float) -> Any:
+                        deadlines.append(expires)
+                        return real_remove_judged(step, item, staged, expires)
+
+                    def run(args: list[str], **kwargs: Any) -> Any:
+                        result = real_run(args, **kwargs)
+                        if self.is_directory_chmod(args):  # it comes back 2 s past the guard
+                            budget.ends = deadlines[0] + (1 if first == "guard" else -1)
+                            clock.skew = deadlines[0] + 2 - clock.base
+                        return result
+
+                    step = self.m.Step(name, True)
+                    with mock.patch.object(self.m, "time", clock), mock.patch.object(self.m, "BUDGET", budget), \
+                            mock.patch.object(self.m, "run", side_effect=run), \
+                            mock.patch.object(self.m.Step, "remove_judged", remove_judged), \
+                            contextlib.redirect_stdout(io.StringIO()) as out:
+                        self.assertTrue(step.take(str(candidate), str(root), writable=True, also=lambda _: None))
+                        step.flush()
+                    said = out.getvalue()
+                    self.assertEqual(len(deadlines), 1, said)
+                    self.assertEqual((step.removed, step.ok), (0, first == "budget"), said)
+                    if first == "guard":
+                        self.assertTrue((candidate / "sub").is_dir(), said)
+                        self.assertEqual(self.staged(), [], said)
+                        self.assertIn(f"the removal guard of {candidate} expired before its rm began", said)
+                    else:
+                        self.assertNotIn("expired before its rm began", said)
+                        if name == "bazel-orphans":
+                            self.assertTrue((candidate / "sub").is_dir(), said)
+                            self.assertEqual(self.staged(), [], said)
+                        else:
+                            self.assertFalse(candidate.exists(), said)
+                            self.assertTrue([q for q in self.staged() if self.m.removal_began(str(q))], said)
+                            shutil.rmtree(self.staging)
+
+    def test_a_bazel_worker_whose_guard_expires_before_the_budget_refuses_for_the_guard(self) -> None:
+        # Sol's review of f9f7ab7a (PR #941): a removal worker whose chmod came back past its guard and
+        # the run's time budget refused for the budget, which fails nothing, though its guard had run
+        # out first. The deadline that passed first decides, as in Step.remove_judged.
+        for first in ("guard", "budget"):
+            with self.subTest(first=first):
+                clock = SkewedClock()
+                staged = self.root / f"{os.getpid()}-abcdef.{first}~bazel-orphans~out"
+                (staged / "execroot").mkdir(parents=True)
+                _ = (staged / "execroot" / "payload").write_bytes(b"whole")
+                expires = clock.monotonic() + 60
+                ends = expires + (1 if first == "guard" else -1)
+                real_run = self.m.run
+
+                def run(args: list[str], **kwargs: Any) -> Any:
+                    result = real_run(args, **kwargs)
+                    if self.is_directory_chmod(args):  # it comes back 2 s past the guard
+                        clock.skew += 62
+                    return result
+
+                reader, writer = os.pipe()
+                lock = os.open(self.root / "worker.lock", os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    with mock.patch.object(self.m, "time", clock), mock.patch.object(self.m, "run", side_effect=run), \
+                            mock.patch.object(self.m, "bazel_removal_hold", return_value=None), \
+                            contextlib.redirect_stdout(io.StringIO()) as out:
+                        code = self.m.remove_guarded_bazel(repr(ends), repr(expires), str(staged), "fixture", "1", str(lock),
+                                                           str(writer), "1")  # it closes WRITER
+                    report = os.read(reader, 4096)
+                finally:
+                    os.close(reader)
+                    os.close(lock)
+                said = out.getvalue()
+                why = self.m.GUARD_EXPIRED if first == "guard" else self.m.BUDGET_KEEP
+                self.assertEqual((code, report), (self.m.BAZEL_WORKER_KEPT, "\n".join(why).encode()), said)
+                self.assertEqual((staged / "execroot" / "payload").read_bytes(), b"whole", said)
+
+    def test_a_discard_whose_guard_expires_before_the_budget_fails_recovery(self) -> None:
+        # Sol's review of f9f7ab7a (PR #941): recovery took a staged duplicate whose chmod came back past
+        # its guard and the run's time budget for a deferral, though its guard had run out first. The
+        # deadline that passed first decides: GUARD fails recovery; BUDGET leaves the copy, as on main.
+        # Either way the copy stays, marked as a discard the next run checks again.
+        for first in ("guard", "budget"):
+            with self.subTest(first=first):
+                clock = SkewedClock()
+                budget = self.m.Budget()
+                base, staged = self.staged_bazel_duplicate(name=f"discard-{first}")
+                recovery = self.m.Step("staging recovery", True)
+                recovery.recovery_stagings = (str(self.staging),)
+                recovery.recheck = 60
+                real_run = self.m.run
+
+                def run(args: list[str], **kwargs: Any) -> Any:
+                    result = real_run(args, **kwargs)
+                    if self.is_directory_chmod(args):  # it comes back 2 s past the guard, 60 s after the read
+                        budget.ends = clock.base + (61 if first == "guard" else 59)
+                        clock.skew = 62
+                    return result
+
+                with mock.patch.object(self.m, "time", clock), mock.patch.object(self.m, "BUDGET", budget), \
+                        mock.patch.object(self.m, "run", side_effect=run), \
+                        mock.patch.object(self.m, "live_read", side_effect=self.scoped_recovery_scan), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    ok = self.m.recover_removal(recovery, str(staged), str(base), None, duplicate=True)
+                said = out.getvalue()
+                self.assertEqual(ok, first == "budget", said)
+                copies = [q for q in self.staged() if self.m.quarantined_from(str(q)) == str(base)]
+                self.assertEqual(len(copies), 1, said)
+                self.assertTrue((copies[0] / "execroot" / "old").is_file(), said)
+                self.assertIn("the removal guard expired" if first == "guard" else "the run's time budget is spent", said)
+
+    def test_a_read_stale_before_the_budget_runs_out_fails_recovery(self) -> None:
+        # Sol's review of f9f7ab7a (PR #941): live_read took a read past GUARD_SECONDS for the budget's
+        # stop, which fails nothing, whenever the run's time budget had also run out by its end, though
+        # the read went stale first. The deadline that passed first decides: a read of 602 s with the
+        # budget at 601 s is stale and fails recovery; with the budget at 599 s it is the budget's stop.
+        loaded = load_agent_clean()
+        real = types.FunctionType(loaded.live_read.__code__, self.m.__dict__, "live_read", loaded.live_read.__defaults__)
+        for budget_seconds in (599, 601):
+            with self.subTest(budget=budget_seconds):
+                clock = SkewedClock()
+                budget = self.m.Budget()
+                budget.ends = clock.monotonic() + budget_seconds
+                base, staged = self.staged_bazel_duplicate(name=f"stale-{budget_seconds}")
+                recovery = self.m.Step("staging recovery", True)
+                recovery.recovery_stagings = (str(self.staging),)
+
+                def processes(**_: Any) -> Any:
+                    scan = self.m.Scan()
+                    scan.finish()
+                    clock.skew += 602
+                    return scan
+
+                with mock.patch.object(self.m, "time", clock), mock.patch.object(self.m, "BUDGET", budget), \
+                        mock.patch.object(self.m, "ROOT", True), mock.patch.object(self.m, "box_uid", return_value=os.getuid() or 1000), \
+                        mock.patch.object(self.m, "MIN_PROCESSES", 0), mock.patch.object(self.m, "MIN_FDS", 0), \
+                        mock.patch.object(self.m, "GUARD_SECONDS", 600), mock.patch.object(self.m, "scan_processes", side_effect=processes), \
+                        mock.patch.object(self.m, "live_read", side_effect=real), contextlib.redirect_stdout(io.StringIO()) as out:
+                    ok = self.m.recover_removal(recovery, str(staged), str(base), None, duplicate=True)
+                said = out.getvalue()
+                stale_first = budget_seconds > 600
+                self.assertEqual((ok, recovery.ok), (not stale_first, not stale_first), said)
+                self.assertTrue((staged / "execroot" / "old").is_file(), said)
+                self.assertIn("the read of /proc is stale" if stale_first else "the run's time budget is spent", said)
+
+    def test_a_collision_waits_for_the_next_run_while_a_removal_worker_runs(self) -> None:
+        # Sol's review of f9f7ab7a (PR #941): a collision's recovery ran while a Bazel removal worker of
+        # the step was active; a read of /proc that failed in it stopped the step, and the worker went on
+        # to remove what it had been given all the same. A collision now waits for the next run's
+        # recovery while a worker runs. The worker is held at its start until the parent reaps it.
+        root = self.root / "workers"
+        a, b = root / "a", root / "b"
+        gate = self.root / "worker-gate"
+        for candidate in (a, b):  # orphans: each names a workspace that is gone (bazel_workspace_hold)
+            (candidate / "execroot").mkdir(parents=True)
+            _ = (candidate / "execroot" / "payload").write_bytes(b"old")
+            _ = (candidate / "DO_NOT_BUILD_HERE").write_text(str(self.root / "absent-workspace"))
+        original_popen, original_reap = subprocess.Popen, self.m.BazelRemovals.reap
+        recovery_reads: list[str] = []
+        reaped: list[int] = []
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            scan = self.m.Scan()
+            scan.recovery_stagings = step.recovery_stagings
+            if step.recovery_stagings:
+                recovery_reads.append(step.name)
+            elif not a.exists() and not b.exists():  # the read after the moves: B's replacement is held
+                b.mkdir()
+                (b / "replacement").touch()
+                scan.add(str(b / "replacement"), "the replacement's process")
+            scan.finish()
+            return scan
+
+        def popen(args: Any, *extra: Any, **kwargs: Any) -> Any:
+            if args[1:3] == ["-I", "-c"] and "remove_guarded_bazel" in args[3]:
+                wait = f"import time\nfrom pathlib import Path\nwhile not Path({str(gate)!r}).exists(): time.sleep(0.01)\n"
+                args = [*args[:3], wait + args[3], *args[4:]]
+            return original_popen(args, *extra, **kwargs)
+
+        def reap(workers: Any, step: Any) -> Any:
+            reaped.append(len(workers.active))
+            gate.touch()
+            return original_reap(workers, step)
+
+        step = self.m.Step("bazel-orphans", True)
+        with open(self.root / "lock", "ab") as lock, mock.patch.object(self.m, "live_read", side_effect=read), \
+                mock.patch.object(self.m.subprocess, "Popen", side_effect=popen), \
+                mock.patch.object(self.m.BazelRemovals, "reap", reap), contextlib.redirect_stdout(io.StringIO()) as out:
+            step.lock_fd = lock.fileno()
+            step.bazel_removals = self.m.BazelRemovals(2, lock.fileno())
+            for candidate in (a, b):
+                self.assertTrue(step.take(str(candidate), str(root), writable=True, also=lambda _: None))
+            step.flush()
+        said = out.getvalue()
+        self.assertEqual(recovery_reads, [], said)
+        self.assertEqual(reaped[:1], [1], said)
+        self.assertFalse(a.exists(), said)
+        self.assertEqual(sorted(p.name for p in b.iterdir()), ["replacement"], said)
+        copies = [q for q in self.staged() if self.m.quarantined_from(str(q)) == str(b)]
+        self.assertEqual(len(copies), 1, said)
+        self.assertEqual((step.removed, step.ok), (1, True), said)
+        self.assertIn(f"keep {b} staged at {copies[0]}: the original name was taken; recovery will check it", said)
+
+    def test_an_rm_whose_guard_runs_out_as_it_starts_does_not_start(self) -> None:
+        # Sol's review of f9f7ab7a (PR #941): the last guard check came before remove() made the rm's
+        # environment and started it, so a stall there started the rm past its guard, and the step passed.
+        # The rm's child checks the guard right before exec now (run's START_BY): past it, the rm does not
+        # start, the directory goes back (a bazel-orphans mark is taken off first), and the step fails.
+        # The control: a start with no stall, and the rm goes on.
+        for name in ("session-tmp", "bazel-orphans"):
+            for stall in (0, 3600):
+                with self.subTest(name=name, stall=stall):
+                    root = self.root / f"{name}-stall-{stall}"
+                    candidate = root / "candidate"
+                    (candidate / "sub").mkdir(parents=True)
+                    clock = SkewedClock()
+                    real_run = self.m.run
+
+                    def run(args: list[str], **kwargs: Any) -> Any:
+                        if args[:1] == ["rm"]:  # after the last check in the parent, before the fork
+                            clock.skew += stall
+                        return real_run(args, **kwargs)
+
+                    step = self.m.Step(name, True)
+                    with mock.patch.object(self.m, "time", clock), mock.patch.object(self.m, "run", side_effect=run), \
+                            contextlib.redirect_stdout(io.StringIO()) as out:
+                        self.assertTrue(step.take(str(candidate), str(root), writable=True, also=lambda _: None))
+                        step.flush()
+                    said = out.getvalue()
+                    if stall:
+                        self.assertEqual((step.removed, step.ok), (0, False), said)
+                        self.assertTrue((candidate / "sub").is_dir(), said)
+                        self.assertEqual(self.staged(), [], said)
+                        self.assertIn(f"the removal guard of {candidate} expired before its rm began", said)
+                    else:
+                        self.assertEqual((step.removed, step.ok), (1, True), said)
+                        self.assertFalse(candidate.exists(), said)
+
+    def test_a_bazel_worker_whose_guard_runs_out_as_its_rm_starts_puts_it_back(self) -> None:
+        # Sol's review of f9f7ab7a (PR #941): a removal worker's last guard check came before remove()
+        # started the rm, so a stall there started it past the guard. Its rm's child checks the guard
+        # right before exec now: past it, the rm does not start, the mark comes off, and the worker
+        # refuses (GUARD_EXPIRED), so the parent moves it back and fails the step. UNMARK_FAILS: a mark
+        # that cannot be taken off refuses as "mark", which fails the step, and it stays marked. The
+        # control: a start with no stall, and the rm goes on. Sol's review of ccdba588: the worker said
+        # it was past its last check (BAZEL_WORKER_BEGAN) before the rm's child checked the deadline, so
+        # a worker stopped in between read as an rm under way; only the rm's child, past that check,
+        # says it now, so a refused start reports no BAZEL_WORKER_BEGAN.
+        for stall, unmark_fails in ((0, False), (3600, False), (3600, True)):
+            with self.subTest(stall=stall, unmark_fails=unmark_fails):
+                clock = SkewedClock()
+                staged = self.root / f"{os.getpid()}-abcdef.{stall}{unmark_fails}~bazel-orphans~out"
+                (staged / "execroot").mkdir(parents=True)
+                _ = (staged / "execroot" / "payload").write_bytes(b"whole")
+                marked = Path(self.m.removing_name(str(staged)))
+                expires = clock.monotonic() + 60
+                real_run, real_rename = self.m.run, self.m.rename_noreplace
+
+                def run(args: list[str], **kwargs: Any) -> Any:
+                    if args[:1] == ["rm"]:
+                        clock.skew += stall
+                    return real_run(args, **kwargs)
+
+                def rename(src: str, dst: str) -> None:
+                    if unmark_fails and src == str(marked):
+                        raise OSError(errno.EIO, "injected")
+                    real_rename(src, dst)
+
+                reader, writer = os.pipe()
+                lock = os.open(self.root / "worker.lock", os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    with mock.patch.object(self.m, "time", clock), mock.patch.object(self.m, "run", side_effect=run), \
+                            mock.patch.object(self.m, "rename_noreplace", side_effect=rename), \
+                            mock.patch.object(self.m, "bazel_removal_hold", return_value=None), \
+                            contextlib.redirect_stdout(io.StringIO()) as out:
+                        code = self.m.remove_guarded_bazel("inf", repr(expires), str(staged), "fixture", "1", str(lock),
+                                                           str(writer), "1")  # it closes WRITER
+                    report = os.read(reader, 4096)
+                finally:
+                    os.close(reader)
+                    os.close(lock)
+                said = out.getvalue()
+                if not stall:
+                    self.assertEqual((code, report), (0, self.m.BAZEL_WORKER_BEGAN), said)
+                    self.assertFalse(staged.exists() or marked.exists(), said)
+                elif unmark_fails:
+                    self.assertEqual(code, self.m.BAZEL_WORKER_KEPT, said)
+                    self.assertTrue(report.startswith(b"mark\n"), report)
+                    self.assertEqual((marked / "execroot" / "payload").read_bytes(), b"whole", said)
+                else:
+                    self.assertEqual((code, report), (self.m.BAZEL_WORKER_KEPT, b"unknown\nthe removal guard expired"), said)
+                    self.assertFalse(marked.exists(), said)
+                    self.assertEqual((staged / "execroot" / "payload").read_bytes(), b"whole", said)
+
+    def test_a_workspace_check_its_own_timeout_cut_fails_past_the_budget_too(self) -> None:
+        # Sol's review of 763f41b0 (PR #941): bazel_workspace_hold took a check that timed out for the
+        # budget's stop when the budget was spent as the parent handled the timeout, also when the
+        # check's own 2 s cut it first (3 s of budget left, the parent resumed at 3.125 s): a marked
+        # orphan stayed and recovery passed. Which deadline limited the call decides now. The control:
+        # with 1 s left, the budget cut it, and that is the budget's.
+        for left, expected in ((3.0, ("unknown", "its workspace check timed out")), (1.0, self.m.BUDGET_KEEP)):
+            with self.subTest(left=left):
+                clock = SkewedClock()
+                budget = self.m.Budget()
+                budget.ends = clock.base + left
+                base = self.root / f"timeout-{left}"
+                base.mkdir()
+                _ = (base / "DO_NOT_BUILD_HERE").write_text(str(self.root))
+                real_popen = subprocess.Popen
+                asked: list[float] = []
+
+                class Hung(real_popen):  # pyright: ignore[reportUntypedBaseClass, reportMissingTypeArgument]
+                    def communicate(self, *args: Any, **kwargs: Any) -> Any:
+                        asked.append(kwargs.get("timeout", -1.0))
+                        clock.skew = 3.125  # the parent resumes past both deadlines
+                        raise subprocess.TimeoutExpired(self.args, kwargs.get("timeout") or 0.0)
+
+                with mock.patch.object(self.m, "time", clock), mock.patch.object(self.m, "BUDGET", budget), \
+                        mock.patch.object(self.m.subprocess, "Popen", Hung), contextlib.redirect_stdout(io.StringIO()) as out:
+                    why = self.m.bazel_workspace_hold(str(base), marked=True)
+                self.assertEqual(asked, [min(2.0, left)], out.getvalue())
+                self.assertEqual(why, expected, out.getvalue())
+
+    def test_a_workspace_probe_that_failed_fails_past_the_budget_too(self) -> None:
+        # Sol's review of ccdba588 (PR #941): bazel_workspace_hold took the run's time budget for its
+        # answer before it looked at what the probe found, so a probe that failed (a marked orphan's
+        # marker a symlink: ELOOP) and came back past the budget was the budget's stop, and recovery
+        # passed. A probe that failed fails for itself now, budget or not, as a read of /proc does; and a
+        # probe that found the workspace (BACK) keeps the base for it, named, budget or not (Sol's review of
+        # ccdba588: the budget dropped the name). The control: a marker naming a workspace that is gone,
+        # past the budget, is the budget's, since only that answer would let the base go.
+        for case in ("symlink", "back", "gone"):
+            with self.subTest(case=case):
+                clock = SkewedClock()
+                budget = self.m.Budget()
+                budget.ends = clock.base + 10
+                base = self.root / f"probe-{case}"
+                base.mkdir()
+                if case == "symlink":
+                    _ = (base / "named").write_text(str(self.root))
+                    (base / "DO_NOT_BUILD_HERE").symlink_to("named")
+                else:
+                    _ = (base / "DO_NOT_BUILD_HERE").write_text(str(self.root if case == "back" else self.root / "gone-workspace"))
+                real_popen = subprocess.Popen
+
+                class Late(real_popen):  # pyright: ignore[reportUntypedBaseClass, reportMissingTypeArgument]
+                    def communicate(self, *args: Any, **kwargs: Any) -> Any:
+                        result = super().communicate(*args, **kwargs)
+                        clock.skew = 11.0  # it comes back past the budget
+                        return result
+
+                with mock.patch.object(self.m, "time", clock), mock.patch.object(self.m, "BUDGET", budget), \
+                        mock.patch.object(self.m.subprocess, "Popen", Late), contextlib.redirect_stdout(io.StringIO()) as out:
+                    why = self.m.bazel_workspace_hold(str(base), marked=True)
+                if case == "symlink":
+                    self.assertEqual(why[0] if why else None, "unknown", (why, out.getvalue()))
+                    self.assertIn("cannot read DO_NOT_BUILD_HERE", why[1] if why else "")
+                elif case == "back":
+                    self.assertEqual(why[0] if why else None, "workspace", (why, out.getvalue()))
+                    self.assertIn(f"its workspace {self.root} exists", why[1] if why else "")
+                else:
+                    self.assertEqual(why, self.m.BUDGET_KEEP, out.getvalue())
+
+    def test_recovery_keeps_a_marked_orphan_whose_workspace_exists(self) -> None:
+        # Sol's review of f9f7ab7a (PR #941): a bazel-orphans directory whose guard refused after its
+        # mark, and whose mark could not be taken off (mark_orphan_removal), stays marked though no rm
+        # began; the next run's recovery took it for an rm begun in an earlier run and removed it, though
+        # its workspace had come back. Recovery keeps a marked bazel-orphans directory whose
+        # DO_NOT_BUILD_HERE names a workspace that exists now (BACK); one whose marker names a workspace
+        # that is gone (GONE), or whose marker is gone, which its rm took (NO-MARKER), is removed.
+        for case in ("back", "gone", "no-marker"):
+            with self.subTest(case=case):
+                base = self.root / "bazel" / f"orphan-{case}"
+                workspace = self.root / f"workspace-{case}"
+                base.mkdir(parents=True)
+                step = self.m.Step("bazel-orphans", True)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertTrue(step.take(str(base), str(base.parent)), out.getvalue())
+                [item] = step.pending
+                staged = Path(item.q)
+                (staged / "execroot").mkdir()
+                _ = (staged / "execroot" / "payload").write_bytes(b"whole")
+                if case != "no-marker":
+                    _ = (staged / "DO_NOT_BUILD_HERE").write_text(str(workspace))
+                if case == "back":
+                    workspace.mkdir()
+                marked = Path(self.m.mark_removal(str(staged)))
+                recovery = self.m.Step("staging recovery", True)
+                recovery.recovery_stagings = (str(self.staging),)
+                with mock.patch.object(self.m, "live_read", side_effect=self.scoped_recovery_scan), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    ok = self.m.recover_removal(recovery, str(marked), str(base), None)
+                said = out.getvalue()
+                self.assertTrue(ok, said)
+                if case == "back":
+                    self.assertEqual((marked / "execroot" / "payload").read_bytes(), b"whole", said)
+                    self.assertIn(f"keep {base} staged at {marked}: its workspace {workspace} exists", said)
+                else:
+                    self.assertFalse(marked.exists(), said)
+                    self.assertIn(f"removed {base} (its rm began in an earlier run)", said)
+
+    def test_an_rm_does_not_start_past_the_run_s_budget_either(self) -> None:
+        # Sol's review of 985c2e85 (PR #941): the rm's child checked only the guard before exec, so with
+        # the run's time budget ending first, a stall in setup past the budget started the rm. The child
+        # checks the earlier of the two now. BUDGET: budget 59 s, guard 60 s, setup done at 59.5 s;
+        # RESUMED: no guard (a resumed removal), budget 59 s; GUARD: the control, the guard first.
+        for case, guard, budget_seconds, stall, why in (("budget", 60.0, 59.0, 59.5, self.m.BUDGET_KEEP),
+                                                        ("resumed", None, 59.0, 59.5, self.m.BUDGET_KEEP),
+                                                        ("guard", 60.0, 61.0, 60.5, self.m.GUARD_EXPIRED)):
+            with self.subTest(case=case):
+                clock = SkewedClock()
+                budget = self.m.Budget()
+                budget.ends = clock.monotonic() + budget_seconds
+                expires = None if guard is None else clock.monotonic() + guard
+                target = self.root / f"start-by-{case}"
+                (target / "sub").mkdir(parents=True)
+                real_run = self.m.run
+
+                def run(args: list[str], **kwargs: Any) -> Any:
+                    if args[:1] == ["rm"]:  # after every check in the parent, before the fork
+                        clock.skew += stall
+                    return real_run(args, **kwargs)
+
+                with mock.patch.object(self.m, "time", clock), mock.patch.object(self.m, "BUDGET", budget), \
+                        mock.patch.object(self.m, "run", side_effect=run), contextlib.redirect_stdout(io.StringIO()) as out:
+                    with self.assertRaises(self.m.RemovalRefused) as refused:
+                        _ = self.m.remove(str(target), True, name="fixture", expires=expires)
+                self.assertEqual(refused.exception.why, why, out.getvalue())
+                self.assertTrue((target / "sub").is_dir(), out.getvalue())
+
+    def test_a_check_s_budget_stop_after_its_guard_ran_out_fails_for_the_guard(self) -> None:
+        # Sol's review of 985c2e85 (PR #941): check_removal_guard took a server or workspace check's
+        # budget stop as it came, though the guard had run out first; and guard_refusal read the clock
+        # once for the guard and again for the budget, so a guard read at 59 s and a budget read at 62 s
+        # was the budget's. CHECK: the check comes back at 62 s, the guard at 60 s, the budget at 61 s;
+        # SAMPLE: the clock moves from 59 s to 62 s between two readings. Each control has the budget
+        # end first, at 59 s, and is the budget's.
+        for case in ("check", "sample"):
+            for budget_seconds in (61.0, 59.0):
+                with self.subTest(case=case, budget=budget_seconds):
+                    clock = SkewedClock()
+                    budget = self.m.Budget()
+                    budget.ends = clock.base + budget_seconds
+                    expires = clock.base + 60
+                    readings = [59.0, 62.0] if case == "sample" else []
+
+                    def monotonic() -> float:
+                        if readings:
+                            clock.skew = readings.pop(0) if len(readings) > 1 else readings[0]
+                        return clock.base + clock.skew
+
+                    def server_check() -> Any:
+                        if case == "check":
+                            clock.skew = 62.0
+                        return self.m.BUDGET_KEEP if budget.spent() else None
+
+                    with mock.patch.object(clock, "monotonic", side_effect=monotonic), mock.patch.object(self.m, "time", clock), \
+                            mock.patch.object(self.m, "BUDGET", budget), contextlib.redirect_stdout(io.StringIO()) as out:
+                        with self.assertRaises(self.m.RemovalRefused) as refused:
+                            self.m.check_removal_guard(expires, server_check)
+                    want = self.m.GUARD_EXPIRED if budget_seconds > 60 else self.m.BUDGET_KEEP
+                    self.assertEqual(refused.exception.why, want, out.getvalue())
+
+    def test_recovery_keeps_a_marked_orphan_whose_marker_lookup_fails(self) -> None:
+        # Sol's review of 985c2e85 (PR #941): marked_orphan_hold looked the marker up with
+        # os.path.lexists, which says "not there" for any error (EIO), so recovery removed a whole marked
+        # base whose workspace existed. The workspace probe alone decides the marker is gone, on ENOENT.
+        # EIO: the parent's lookups of the marker fail, and the base stays for its workspace; SYMLINK
+        # (the control): the probe's own open fails (ELOOP), which keeps the base and fails recovery.
+        for case in ("eio", "symlink"):
+            with self.subTest(case=case):
+                base = self.root / "bazel" / f"lookup-{case}"
+                workspace = self.root / f"workspace-lookup-{case}"
+                workspace.mkdir()
+                base.mkdir(parents=True)
+                step = self.m.Step("bazel-orphans", True)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertTrue(step.take(str(base), str(base.parent)), out.getvalue())
+                [item] = step.pending
+                staged = Path(item.q)
+                (staged / "execroot").mkdir()
+                _ = (staged / "execroot" / "payload").write_bytes(b"whole")
+                if case == "symlink":
+                    _ = (staged / "named").write_text(str(workspace))
+                    (staged / "DO_NOT_BUILD_HERE").symlink_to("named")
+                else:
+                    _ = (staged / "DO_NOT_BUILD_HERE").write_text(str(workspace))
+                marked = Path(self.m.mark_removal(str(staged)))
+                marker = str(marked / "DO_NOT_BUILD_HERE")
+                real_lstat = os.lstat
+
+                def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+                    if case == "eio" and os.fspath(path) == marker:
+                        raise OSError(errno.EIO, "injected", marker)
+                    return real_lstat(path, *args, **kwargs)
+
+                recovery = self.m.Step("staging recovery", True)
+                recovery.recovery_stagings = (str(self.staging),)
+                with mock.patch.object(self.m, "live_read", side_effect=self.scoped_recovery_scan), \
+                        mock.patch.object(self.m.os, "lstat", side_effect=lstat), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    ok = self.m.recover_removal(recovery, str(marked), str(base), None)
+                said = out.getvalue()
+                self.assertEqual((marked / "execroot" / "payload").read_bytes(), b"whole", said)
+                if case == "eio":
+                    self.assertTrue(ok, said)
+                    self.assertIn(f"keep {base} staged at {marked}: its workspace {workspace} exists", said)
+                else:
+                    self.assertFalse(ok, said)
+                    self.assertIn("cannot read DO_NOT_BUILD_HERE", said)
+
+    def test_a_worker_stopped_at_the_budget_after_its_guard_ran_out_fails_its_step(self) -> None:
+        # Sol's review of 985c2e85 (PR #941): the parent killed a removal worker at the run's time budget
+        # while it was still in its chmod, its guard already run out, and failed nothing; a worker given
+        # longer came back from the chmod, refused for its guard, and failed the step. A worker now says
+        # when it is past its last check, right before its rm (BAZEL_WORKER_BEGAN); one stopped at the
+        # budget before that, whose guard ran out before the budget, fails the step. Controls: a guard
+        # that runs out after the budget, and a worker past its last check (its rm under way).
+        for case, guard_after_budget, began in (("guard-first", -1.0, False), ("budget-first", 60.0, False),
+                                                ("rm-begun", -1.0, True)):
+            with self.subTest(case=case):
+                step = self.m.Step("bazel-orphans", True)
+                workers = self.m.BazelRemovals(2, -1)
+                base = self.root / f"worker-{case}"
+                with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"], start_new_session=True) as child:
+                    fd = os.pidfd_open(child.pid)
+                    reader, writer = os.pipe()
+                    _ = os.write(writer, b"\n" + (b"began\n" if began else b""))  # its priorities, then BAZEL_WORKER_BEGAN
+                    os.close(writer)
+                    ends = time.monotonic() + 0.1
+                    workers.active[fd] = (child, mock.Mock(path=str(base), q=str(self.quarantined(base)),
+                                                           staging=str(self.staging)), reader)
+                    workers.expires = {fd: ends + guard_after_budget}
+                    with mock.patch.object(self.m.BUDGET, "ends", ends), mock.patch.object(self.m.BUDGET, "reached", False), \
+                            contextlib.redirect_stdout(io.StringIO()) as out:
+                        workers.reap(step)
+                    self.assertEqual(child.returncode, -signal.SIGKILL)
+                said = out.getvalue()
+                self.assertFalse(workers.active, said)
+                self.assertEqual(step.ok, case != "guard-first", said)
+                if case == "guard-first":
+                    self.assertIn(f"the removal guard of {base} expired before its rm began", said)
+
     def test_bazel_worker_spawn_failure_restores_the_base_immediately(self) -> None:
         base = self.root / "bazel" / "out"
         (base / "execroot").mkdir(parents=True)
@@ -9330,7 +10609,8 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                             old = (staged / "execroot" / "old").stat()
                             self.guard.inodes[(old.st_dev, old.st_ino)] = "the old output's open file"
                     if step.recovery_stagings and staged_hold != "none":
-                        if staged_hold == "unreadable":
+                        if staged_hold == "unreadable":  # as live_read leaves a read that fails its checks
+                            self.failed_recovery_read(step, refused=False)
                             return None
                         # A newer scan may no longer see an object held by inode in a batch read.
                         return self.scoped_recovery_scan(step)
@@ -9345,7 +10625,9 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                 self.assertEqual(base.stat().st_ino, replacement_inode, said)
                 self.assertEqual(sorted(p.name for p in base.iterdir()), ["server"], said)
                 self.assertEqual((base / "server" / "server.pid.txt").read_text(), str(os.getpid()), said)
-                self.assertTrue(step.ok, said)
+                # A held staged copy stays without failing the step; a read of /proc that failed fails it
+                # (test_a_failed_read_in_collision_recovery_fails_its_step_and_the_step_removes_nothing_more).
+                self.assertEqual(step.ok, staged_hold != "unreadable", said)
                 if staged_hold == "none":
                     self.assertEqual(self.staged(), [], said)
                     self.assertEqual(step.removed, 1, said)
@@ -9429,6 +10711,69 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertIn("removed staged duplicate", out.getvalue())
         self.assertIn(f"{size} allocated bytes", out.getvalue())
 
+    def test_a_duplicate_s_read_stale_as_it_came_fails_recovery_when_its_walk_meets_the_budget(self) -> None:
+        # Sol's review of e39fc86b (PR #941): recovery's re-read of a staged duplicate came back 61 s old
+        # against a 60 s guard, the budget ending at 60.5 s (live_read gives such a read back: its guard
+        # ran out first); the walk stopped at the spent budget, and that was a budget keep, the run exiting
+        # 0. A read past its guard age as it came, whose guard ran out first, is the guard's, as too_slow is
+        # in judge. The controls: the budget first; a hold; a read in time as it came whose walk used the
+        # budget (the walk, not the read, is slow) stay deferrals.
+        original = load_agent_clean().live_read
+        real_read = types.FunctionType(original.__code__, self.m.__dict__, "live_read", original.__defaults__)
+        for case, budget_at, code_wanted in (("stale", 60.5, 1), ("budget-first", 59.5, 0), ("held", 60.5, 0),
+                                             ("slow-walk", 60.5, 0)):
+            with self.subTest(case=case):
+                _, staged = self.staged_bazel_duplicate(name=f"dup-{case}")
+                clock = SkewedClock()
+                budget = self.m.Budget()
+                recovery = self.m.Step("staging recovery", True)
+                recovery.recovery_stagings = (str(self.staging),)
+                running: list[Any] = []
+                original_go = self.m.TreeWalk.go
+
+                def walk(tree: Any, held: Any, ends: float) -> Any:
+                    if case == "slow-walk":
+                        clock.skew += 61
+                    return original_go(tree, held, ends)
+
+                def processes(**kwargs: Any) -> Any:
+                    running.append(kwargs)
+                    scan = self.scoped_recovery_scan(recovery)
+                    if case == "held":
+                        st = staged.stat()
+                        scan.inodes[(st.st_dev, st.st_ino)] = "a fixture process, by its inode"
+                    if case != "slow-walk":
+                        clock.skew += 61
+                    return scan
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    self.assertTrue(quiet)  # recovery reads again a scan it had
+                    budget.ends = clock.monotonic() + budget_at  # pyright: ignore[reportAttributeAccessIssue]
+                    return real_read(step, quiet=quiet, dry_as_user=dry_as_user)
+
+                with mock.patch.object(self.m, "time", clock), mock.patch.object(self.m, "BUDGET", budget), \
+                        mock.patch.object(self.m, "ROOT", True), mock.patch.object(self.m, "box_uid", return_value=1000), \
+                        mock.patch.object(self.m, "MIN_PROCESSES", 0), mock.patch.object(self.m, "MIN_FDS", 0), \
+                        mock.patch.object(self.m, "RECHECK_SET", True), mock.patch.object(self.m, "scan_processes", side_effect=processes), \
+                        mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "PACER", self.m.Pacer()), \
+                        mock.patch.object(self.m, "stagings", return_value=([str(self.staging)], [])), \
+                        mock.patch.object(self.m, "owner_running", return_value=False), mock.patch.object(self.m, "disks"), \
+                        mock.patch.object(self.m.TreeWalk, "go", walk), mock.patch.object(self.m, "under_a_root", return_value=True), \
+                        mock.patch.object(self.m, "record"), contextlib.redirect_stdout(io.StringIO()) as out:
+                    recovery.recheck = 60
+                    recovery.scan = self.scoped_recovery_scan(recovery)
+                    clock.skew += 61  # the scan recovery had is too old: it reads again
+                    ok = self.m.restore_leftovers(recovery=recovery)
+                    code = self.m.run_steps([], True, [], ok, clock.time(), {})
+                said = out.getvalue()
+                self.assertEqual(len(running), 1, said)
+                self.assertTrue((staged / "execroot" / "old").is_file(), said)
+                self.assertEqual(code, code_wanted, said)
+                if code_wanted:
+                    self.assertIn("the removal guard expired", said)
+                for left in self.staging.iterdir():  # out of the way of the next case's recovery
+                    left.rename(self.root / f"done-{case}-{left.name}")
+
     def scoped_recovery_scan(self, step: Any, quiet: bool = False) -> Any:
         scan = self.m.Scan()
         scan.recovery_stagings = step.recovery_stagings
@@ -9450,6 +10795,183 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                         self.assertTrue((base / "new").is_file(), out.getvalue())
                 self.assertEqual(self.staged(), [], out.getvalue())
                 self.assertEqual(read.call_count, 1)
+
+    def failed_recovery_read(self, step: Any, refused: bool) -> None:
+        """What live_read does to STEP when its read of /proc fails: it says so and fails the step, and
+        unless the read was REFUSED (not root, or the box user is root), it stops the step too."""
+        cause = "refused: the box user is root" if refused else "the read of /proc is blind: under 1000 processes or 10000 open files"
+        self.m.say(f"{step.name}: {cause}")
+        step.fail(cause)
+        if not refused:
+            step.stopped = True
+
+    def test_a_failed_read_in_duplicate_recovery_fails_recovery_and_it_removes_nothing_more(self) -> None:
+        # INFRA-586 (PR #941's review): a read of /proc that failed while staging recovery checked a
+        # staged duplicate was taken for a deferral ("scan"), so the run reported success with the
+        # recovery step failed; and recovery read again for the next duplicate and removed it. A failed
+        # read now fails recovery, so the run fails, and recovery removes nothing more after it.
+        for refused in (False, True):
+            with self.subTest(refused=refused), contextlib.ExitStack() as patches:
+                _ = patches.enter_context(mock.patch.object(self, "staging", self.root / f"staging-{refused}"))
+                _ = patches.enter_context(mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": str(self.staging),
+                                                                       "AGENT_CLEAN_BAZEL_ROOTS": str(self.root / "bazel")}))
+                duplicates = [self.staged_bazel_duplicate(name=f"out-{refused}-{i}") for i in range(2)]
+                reads: list[str] = []
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    reads.append(step.name)
+                    if len(reads) == 1:
+                        self.failed_recovery_read(step, refused)
+                        return None
+                    return self.scoped_recovery_scan(step)
+
+                recovery = self.m.Step("staging recovery", True)
+                with mock.patch.object(self.m, "live_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()) as out:
+                    ok = self.m.restore_leftovers(recovery=recovery)
+                said = out.getvalue()
+                self.assertFalse(ok, said)
+                self.assertEqual(reads, ["staging recovery"], said)
+                for base, staged in duplicates:
+                    self.assertTrue((staged / "execroot" / "old").is_file(), said)
+                    self.assertEqual(sorted(p.name for p in base.iterdir()), ["new"], said)
+                self.assertIn("the new process scan failed", said)
+                self.assertEqual(recovery.error, "refused: the box user is root" if refused else
+                                 "the read of /proc is blind: under 1000 processes or 10000 open files")
+
+    def test_a_failed_read_in_collision_recovery_fails_its_step_and_the_step_removes_nothing_more(self) -> None:
+        # INFRA-586 (PR #941's review): the recovery of a staged copy whose name a replacement took
+        # (Step.restore_staged) took a read of /proc that failed for a deferral, so the step that staged
+        # it did not fail; the next collision read again and discarded its staged copy. A failed read
+        # now fails the step and stops it: what it has not decided goes back, and no collision is
+        # recovered in it. HELD: the replacement is held, so its candidate is kept (Step.judge);
+        # WORKSPACE: the first candidate's guard refuses at its rm (remove_judged), and the second, which
+        # nothing keeps, is not removed.
+        for via in ("held", "workspace"):
+            with self.subTest(via=via), contextlib.ExitStack() as patches:
+                _ = patches.enter_context(mock.patch.object(self, "staging", self.root / f"staging-{via}"))
+                _ = patches.enter_context(mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": str(self.staging)}))
+                root = self.root / f"bazel-{via}"
+                bases = [root / f"out-{i}" for i in range(2)]
+                for base in bases:
+                    (base / "execroot").mkdir(parents=True)
+                    _ = (base / "execroot" / "old").write_bytes(b"x")
+                recovery_reads: list[Any] = []
+                checked: list[str] = []
+
+                def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                    if step.recovery_stagings:
+                        recovery_reads.append(step)
+                        if len(recovery_reads) == 1:
+                            self.failed_recovery_read(step, refused=False)
+                            return None
+                        return self.scoped_recovery_scan(step)
+                    if not any(base.exists() for base in bases):  # the read after the batch's moves
+                        self.guard = self.m.Scan()
+                        for base in bases:
+                            (base / "new").mkdir(parents=True)
+                            if via == "held":
+                                self.guard.add(str(base / "new"), "the replacement's process")
+                        self.guard.finish()
+                    return self.guard
+
+                def also(path: str) -> Any:
+                    # In WORKSPACE, the first candidate's guard at its rm (its second check) finds its workspace back.
+                    if via != "workspace" or self.staging not in Path(path).parents:
+                        return None
+                    checked.append(path)
+                    return ("workspace", "its workspace is back") if checked.count(path) == 2 and checked[0] == path else None
+
+                step = self.m.Step("bazel-orphans", True)
+                with mock.patch.object(self.m, "live_read", side_effect=read), contextlib.redirect_stdout(io.StringIO()) as out:
+                    for base in bases:
+                        self.assertTrue(step.take(str(base), str(root), also=also))
+                    step.flush()
+                said = out.getvalue()
+                self.assertEqual(len(recovery_reads), 1, said)
+                for base in bases:
+                    self.assertEqual(sorted(p.name for p in base.iterdir()), ["new"], said)
+                    copies = [q for q in self.staged() if self.m.quarantined_from(str(q)) == str(base)]
+                    self.assertEqual(len(copies), 1, said)
+                    self.assertTrue((copies[0] / "execroot" / "old").is_file(), said)
+                self.assertEqual((step.removed, step.ok, step.stopped), (0, False, True), said)
+                self.assertIn("the new process scan failed", said)
+
+    def read_past_the_budget(self, broken: bool) -> Callable[..., Any]:
+        """live_read itself, as root, over an empty read of /proc during which the run's time budget
+        runs out: whole (the budget stops the step, and nothing fails), or BROKEN, with a problem of
+        its own (the read fails, and fails its step, budget or not)."""
+        loaded = load_agent_clean()
+        real = types.FunctionType(loaded.live_read.__code__, self.m.__dict__, "live_read", loaded.live_read.__defaults__)
+
+        def processes(**_: Any) -> Any:
+            scan = self.m.Scan()
+            if broken:
+                scan.problems.append("a reader child exited 1")
+            scan.finish()
+            self.m.BUDGET.ends = time.monotonic() - 1  # it ran out while the read went on
+            return scan
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            with mock.patch.object(self.m, "ROOT", True), mock.patch.object(self.m, "box_uid", return_value=os.getuid() or 1000), \
+                    mock.patch.object(self.m, "MIN_PROCESSES", 0), mock.patch.object(self.m, "MIN_FDS", 0), \
+                    mock.patch.object(self.m, "scan_processes", side_effect=processes):
+                return real(step, quiet, dry_as_user)
+
+        return read
+
+    def test_a_failed_read_as_the_budget_runs_out_still_fails_recovery(self) -> None:
+        # Sol's review of d4b6d2bb (PR #941): recovery took any read of /proc that came back None once
+        # the run's time budget had run out for the budget's stop, a deferral, though live_read had
+        # failed the read for a problem of its own; so restore_leftovers passed, and a collision's step
+        # neither failed nor stopped. A read live_read failed fails recovery, budget or not; a whole read
+        # the budget stopped is still a deferral. LEFTOVERS: the recovery at the run's start
+        # (restore_leftovers); COLLISION: a staged copy whose name a replacement took (Step.restore_staged).
+        for via in ("leftovers", "collision"):
+            for broken in (False, True):
+                with self.subTest(via=via, broken=broken), contextlib.ExitStack() as patches:
+                    _ = patches.enter_context(mock.patch.object(self, "staging", self.root / f"staging-{via}-{broken}"))
+                    _ = patches.enter_context(mock.patch.dict(os.environ, {"AGENT_CLEAN_STAGING": str(self.staging),
+                                                                           "AGENT_CLEAN_BAZEL_ROOTS": str(self.root / "bazel")}))
+                    _ = patches.enter_context(mock.patch.object(self.m, "BUDGET", self.m.Budget()))
+                    recovery_read = self.read_past_the_budget(broken)
+                    out = patches.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                    if via == "leftovers":
+                        duplicates = [self.staged_bazel_duplicate(name=f"out-{broken}-{i}") for i in range(2)]
+                        recovery = self.m.Step("staging recovery", True)
+                        with mock.patch.object(self.m, "live_read", side_effect=recovery_read):
+                            ok = self.m.restore_leftovers(recovery=recovery)
+                        said = out.getvalue()
+                        self.assertEqual((ok, recovery.ok), (not broken, not broken), said)
+                    else:
+                        root = self.root / f"bazel-collision-{broken}"
+                        base = root / "out"
+                        (base / "execroot").mkdir(parents=True)
+                        _ = (base / "execroot" / "old").write_bytes(b"x")
+                        duplicates: list[tuple[Path, Path]] = []
+
+                        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+                            if step.recovery_stagings:
+                                return recovery_read(step, quiet, dry_as_user)
+                            if not base.exists():  # the read after its move: the replacement is held
+                                self.guard = self.m.Scan()
+                                (base / "new").mkdir(parents=True)
+                                self.guard.add(str(base / "new"), "the replacement's process")
+                                self.guard.finish()
+                            return self.guard
+
+                        step = self.m.Step("bazel-orphans", True)
+                        with mock.patch.object(self.m, "live_read", side_effect=read):
+                            self.assertTrue(step.take(str(base), str(root), also=lambda _: None))
+                            step.flush()
+                        said = out.getvalue()
+                        self.assertEqual((step.removed, step.ok, step.stopped), (0, not broken, broken), said)
+                        copies = [q for q in self.staged() if self.m.quarantined_from(str(q)) == str(base)]
+                        self.assertEqual(len(copies), 1, said)
+                        duplicates.append((base, copies[0]))
+                    for base, staged in duplicates:
+                        self.assertTrue((staged / "execroot" / "old").is_file(), said)
+                        self.assertEqual(sorted(p.name for p in base.iterdir()), ["new"], said)
+                    self.assertIn("the new process scan failed" if broken else "the run's time budget is spent; left for the next run", said)
 
     def test_bazel_recovery_keeps_a_layer_named_by_an_overlay_before_staging(self) -> None:
         base, staged = self.staged_bazel_duplicate()
@@ -10812,12 +12334,121 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
             return popen(args, stdin=stdin, stdout=stdout, stderr=stderr, env=env)
 
         out = io.StringIO()
+        step = self.m.Step("bazel-orphans", True)
         with mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}), \
                 mock.patch.object(subprocess, "Popen", side_effect=launch), contextlib.redirect_stdout(out):
-            self.m.STEPS["bazel-orphans"](self.m.Step("bazel-orphans", True))
+            self.m.STEPS["bazel-orphans"](step)
         self.assertIn(f"keep {base}: its workspace check timed out", out.getvalue())
         self.assertTrue(base.is_dir(), out.getvalue())
         self.assertEqual(self.staged(), [])
+        self.assertFalse(step.ok, out.getvalue())  # a lookup that hung: a person must see it (Sol, a21bd725)
+
+    def test_a_workspace_check_its_own_timeout_cut_fails_the_run_at_each_check(self) -> None:
+        # Sol's review of a21bd725 (PR #941): a workspace check cut by its own 2 s timeout kept the orphan
+        # and the run exited 0, at the check before staging (take), after it (judge), before chmod and
+        # after it (remove_judged, serial: the service runs no --bazel-workers). Such a lookup hung, and
+        # the next run's would too: the step fails, and the orphan stays whole. The control: no stall,
+        # and it goes.
+        probe = self.m.BAZEL_WORKSPACE_PROBE
+        real_popen = subprocess.Popen
+        for stall_at in (None, 1, 2, 3, 4):
+            with self.subTest(stall_at=stall_at):
+                root = self.root / f"bazel-{stall_at}"
+                orphan = root / "orphan"
+                payload = orphan / "execroot" / "payload"
+                payload.parent.mkdir(parents=True)
+                _ = payload.write_text("whole")
+                _ = (orphan / "DO_NOT_BUILD_HERE").write_text(str(self.root / "absent-workspace"))
+                checks: list[str] = []
+                stalled: list[Any] = []
+
+                class StallAt(real_popen):  # pyright: ignore[reportUntypedBaseClass, reportMissingTypeArgument]
+                    def __init__(self, args: Any, *other: Any, **kwargs: Any) -> None:
+                        stall = False
+                        if probe in args:
+                            checks.append(args[4])
+                            stall = len(checks) == stall_at
+                            if stall:
+                                args = [*args[:3], "import time; time.sleep(30)\n" + args[3], *args[4:]]
+                        super().__init__(args, *other, **kwargs)
+                        if stall:
+                            stalled.append(self)
+
+                with mock.patch.object(self.m, "time", SkewedClock()), mock.patch.object(self.m.subprocess, "Popen", StallAt):
+                    code, said = self.run_main(["bazel-orphans", "--apply"],
+                                               mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}),
+                                               mock.patch.object(self.m, "stagings", return_value=([], [])), BAZEL_WORKERS=1,
+                                               LOCK=str(self.root / f"lock-{stall_at}"))  # each run a lock of its own
+                for child in stalled:
+                    _ = child.wait(timeout=5)
+                self.assertEqual(len(checks), 4 if stall_at is None else stall_at, (checks, said))
+                if stall_at is None:
+                    self.assertEqual(code, 0, said)
+                    self.assertFalse(orphan.exists(), said)
+                    continue
+                self.assertEqual(len(stalled), 1, said)
+                self.assertEqual(code, 1, said)
+                self.assertIn(f"keep {orphan}: its workspace check timed out", said)
+                self.assertEqual(payload.read_text(), "whole", said)
+                self.assertEqual(self.staged(), [], said)
+
+    def test_a_worker_s_workspace_check_timeout_fails_the_step(self) -> None:
+        # The worker path (--bazel-workers; Sol's review of e39fc86b, PR #941): a real removal worker,
+        # whose own workspace check (before its chmod, or after it) is stalled past its 2 s, writes its
+        # refusal to the parent, BazelRemovals.forget decodes it, and the parent restores the directory
+        # (restore_refused): the step fails, the run exits 1, the payload whole. The control: no stall,
+        # and the worker removes it.
+        point = 'sys.exit(runpy.run_path(sys.argv[1])["remove_guarded_bazel"](*sys.argv[2:]))'
+        self.assertIn(point, self.m.BAZEL_WORKER_START)
+        timeout = ("unknown", "its workspace check timed out")
+        for stall_at in (0, 1, 2):
+            with self.subTest(stall_at=stall_at):
+                root = self.root / f"bazel-worker-{stall_at}"
+                orphan = root / "orphan"
+                payload = orphan / "execroot" / "payload"
+                payload.parent.mkdir(parents=True)
+                _ = payload.write_text("whole")
+                _ = (orphan / "DO_NOT_BUILD_HERE").write_text(str(self.root / "absent-workspace"))
+                visits = self.root / f"worker-checks-{stall_at}"
+                stalled = (point.replace("sys.exit(", "worker = ", 1).removesuffix("(*sys.argv[2:]))") + "\n"
+                           + "import subprocess\n"
+                           + "probe = worker.__globals__['BAZEL_WORKSPACE_PROBE']\n"
+                           + "real_popen = subprocess.Popen\n"
+                           + "class StallAt(real_popen):\n"
+                           + "    count = 0\n"
+                           + "    def __init__(self, args, *other, **kwargs):\n"
+                           + "        if probe in args:\n"
+                           + "            type(self).count += 1\n"
+                           + f"            with open({str(visits)!r}, 'a') as log:\n"
+                           + "                print(type(self).count, file=log)\n"
+                           + f"            if type(self).count == {stall_at}:\n"
+                           + "                args = [*args[:3], 'import time; time.sleep(30)\\n' + args[3], *args[4:]]\n"
+                           + "        super().__init__(args, *other, **kwargs)\n"
+                           + "subprocess.Popen = StallAt\n"
+                           + "sys.exit(worker(*sys.argv[2:]))")
+                reports: list[Any] = []
+                real_forget = self.m.BazelRemovals.forget
+
+                def forget(workers: Any, fd: int) -> Any:
+                    answer = real_forget(workers, fd)
+                    reports.append(answer)
+                    return answer
+
+                with mock.patch.object(self.m, "BAZEL_WORKER_START", self.m.BAZEL_WORKER_START.replace(point, stalled)), \
+                        mock.patch.object(self.m.BazelRemovals, "forget", forget):
+                    code, said = self.run_main(["bazel-orphans", "--apply", "--bazel-workers=2"],
+                                               mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(root)}),
+                                               mock.patch.object(self.m, "stagings", return_value=([], [])),
+                                               LOCK=str(self.root / f"lock-worker-{stall_at}"))
+                checks = visits.read_text().splitlines()
+                self.assertEqual(self.staged(), [], said)
+                if stall_at == 0:
+                    self.assertEqual((code, len(checks), reports), (0, 2, [(None, True)]), said)
+                    self.assertFalse(orphan.exists(), said)
+                    continue
+                self.assertEqual((code, len(checks), reports), (1, stall_at, [(timeout, False)]), said)
+                self.assertEqual(payload.read_text(), "whole", said)
+                self.assertEqual(said.count(timeout[1]), 1, said)
 
     def test_bazel_shared_cache_fails_closed_when_the_mount_table_cannot_be_read(self) -> None:
         root = self.root / "bazel"

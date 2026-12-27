@@ -130,7 +130,7 @@ class AgentCleanTimer(unittest.TestCase):
         enable = calls.index("sudo systemctl enable --now agent-clean.timer")
         self.assertEqual(calls[enable + 1], "systemctl enable --now agent-clean.timer")
         # The files, then needrestart's file, then the timer.
-        needrestart = min(i for i, c in enumerate(calls) if c.startswith("sudo mktemp "))
+        needrestart = min(i for i, c in enumerate(calls) if c.startswith("sudo mktemp ") and "/etc/needrestart/" in c)
         self.assertLess(calls.index("systemctl daemon-reload"), needrestart)
         self.assertLess(needrestart, enable)
         self.assertIn("agent-clean.timer: armed (Thu 2026-12-17 00:00:00 UTC)", r.stdout)
@@ -157,6 +157,121 @@ class AgentCleanTimer(unittest.TestCase):
         r = self.install("--check", armed=True)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn(f"{script} differs from", r.stdout)
+
+    def test_each_copy_takes_its_place_in_one_rename(self) -> None:
+        # GNU install unlinks the old copy, then writes the new one: a start of the service in between
+        # finds no script, or part of one. dotfiles-sync runs this installer while a run may be going.
+        self.on_the_box()
+        _ = self.install()
+        script = self.install_root / INSTALLED["devbox/agent-clean"]
+        script.chmod(0o777)
+        self.log.unlink()
+        r = self.install(armed=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        calls = self.calls()
+        self.assertEqual([c for c in calls if c.startswith("sudo install") and c.endswith(f" {script}")], [])
+        moves = [c for c in calls if c.startswith("sudo mv -fT -- ") and c.endswith(f" {script}")]
+        self.assertEqual(len(moves), 1, calls)
+        staged = Path(moves[0].removeprefix("sudo mv -fT -- ").removesuffix(f" {script}"))
+        self.assertEqual(staged.parent, script.parent)
+        self.assertFalse(staged.exists())
+        self.assertEqual(stat.S_IMODE(script.stat().st_mode), 0o755)
+        self.assertEqual(script.read_bytes(), (DOTFILES / "devbox" / "agent-clean").read_bytes())
+
+    def test_a_signal_as_a_staged_copy_is_made_leaves_none(self) -> None:
+        # Sol's review of d4b6d2bb (PR #941): `staged="$(sudo -n mktemp ...)"` made the staged copy
+        # before the shell knew its name, so a SIGTERM in between (mktemp killed after it made the
+        # file and before it printed the name) left the copy beside the installed script, where the
+        # EXIT trap could not find it. The stub runs the command that makes the staged copy, whichever
+        # it is, keeps what it prints from the shell, as such a kill would, and sends SIGTERM to the
+        # installer's group.
+        self.on_the_box()
+        _ = self.install()
+        script = self.install_root / INSTALLED["devbox/agent-clean"]
+        _ = script.write_bytes(b"the old script\n")
+        write_stub(self.root / "bin", "sudo", r"""
+if [[ "${1:-}" != -n ]]; then echo "sudo without -n: $*" >>"$STUB_LOG"; exit 1; fi
+shift
+echo "sudo $*" >>"$STUB_LOG"
+target="${!#}"
+if [[ "$1" == mktemp || "$1" == install ]] && [[ "$target" == "$INSTALL_ROOT/usr/local/sbin/".* ]]; then
+    "$@" >/dev/null
+    echo "signalled after: $*" >>"$STUB_LOG"
+    kill -TERM 0
+    exit 1
+fi
+exec "$@"
+""")
+        r = self.install(armed=True)
+        calls = self.calls()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len([c for c in calls if c.startswith("signalled after: ")]), 1, calls)
+        self.assertEqual(script.read_bytes(), b"the old script\n")
+        self.assertEqual(sorted(p.name for p in script.parent.iterdir()), ["agent-clean"], calls)
+
+    def test_a_hangup_to_the_installer_alone_waits_for_its_copy_and_leaves_none(self) -> None:
+        # Sol's review of 4077ade6 (PR #941): the installer trapped TERM and INT but not HUP, so a
+        # SIGHUP to the installer alone, as its `install` child ran, ran the EXIT trap at once; the
+        # trap removed a staged copy not yet made, and the child made it after, beside the installed
+        # script. A trapped HUP waits for the child, then exits through the EXIT trap. The stub sends
+        # SIGHUP to the installer's pid only, waits, then makes the staged copy.
+        self.on_the_box()
+        _ = self.install()
+        script = self.install_root / INSTALLED["devbox/agent-clean"]
+        _ = script.write_bytes(b"the old script\n")
+        write_stub(self.root / "bin", "sudo", r"""
+if [[ "${1:-}" != -n ]]; then echo "sudo without -n: $*" >>"$STUB_LOG"; exit 1; fi
+shift
+echo "sudo $*" >>"$STUB_LOG"
+target="${!#}"
+if [[ "$1" == install ]] && [[ "$target" == "$INSTALL_ROOT/usr/local/sbin/".* ]]; then
+    kill -HUP "$PPID"
+    sleep 0.5
+    echo "made after the hangup: $*" >>"$STUB_LOG"
+    exec "$@"
+fi
+exec "$@"
+""")
+        r = self.install(armed=True)
+        calls = self.calls()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len([c for c in calls if c.startswith("made after the hangup: ")]), 1, calls)
+        self.assertEqual(script.read_bytes(), b"the old script\n")
+        self.assertEqual(sorted(p.name for p in script.parent.iterdir()), ["agent-clean"], calls)
+
+    def test_a_drop_in_that_cannot_be_removed_leaves_no_staged_copy(self) -> None:
+        # Sol's review of a21bd725 (PR #941): the EXIT trap removed the drop-in first, under set -e, so
+        # a failed unlink of it (its TMPDIR no longer writable) ended the trap before it removed the
+        # staged copy, which stayed beside the installed script. The stub makes the staged copy, then
+        # writes other bytes into it (the cmp fails) and takes write permission off the TMPDIR.
+        self.on_the_box()
+        tmp = self.root / "dropin-tmp"
+        tmp.mkdir()
+        self.addCleanup(tmp.chmod, 0o700)
+        _ = self.install(TMPDIR=str(tmp))
+        script = self.install_root / INSTALLED["devbox/agent-clean"]
+        _ = script.write_bytes(b"the old script\n")
+        self.log.unlink()
+        write_stub(self.root / "bin", "sudo", r"""
+if [[ "${1:-}" != -n ]]; then echo "sudo without -n: $*" >>"$STUB_LOG"; exit 1; fi
+shift
+echo "sudo $*" >>"$STUB_LOG"
+target="${!#}"
+if [[ "$1" == install ]] && [[ "$target" == "$INSTALL_ROOT/usr/local/sbin/".* ]]; then
+    "$@" || exit 1
+    printf 'part of a copy\n' >"$target"
+    chmod a-w "$TMPDIR"
+    exit 0
+fi
+exec "$@"
+""")
+        r = self.install(armed=True, TMPDIR=str(tmp))
+        calls = self.calls()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("could not write", r.stderr)
+        self.assertEqual(script.read_bytes(), b"the old script\n")
+        self.assertEqual(sorted(p.name for p in script.parent.iterdir()), ["agent-clean"], calls)
+        self.assertEqual(len([c for c in calls if c.startswith("sudo rm -f -- ")]), 1, calls)
 
     def test_needrestart_lists_agent_clean_and_never_restarts_it(self) -> None:
         # 2026-12-25 06:09Z: needrestart, run by unattended-upgrades after a libexpat1 update,
