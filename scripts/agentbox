@@ -8766,18 +8766,38 @@ move_pane_script() {
     printf '%s\n' "$path"
 }
 
-# A long child of the relauncher (rsync, git push), run so that a signal reaches the relauncher at
-# once: bash runs a trap only after its foreground child exits, and a TERM to a relauncher in the
-# middle of a long copy otherwise waits for the copy. MOVE_TO_CHILD is what the handler stops.
+# A long child of the relauncher (rsync, git push, a step on the target), run so that a signal
+# reaches the relauncher at once: bash runs a trap only after its foreground child exits, and a TERM
+# to a relauncher in the middle of a long copy otherwise waits for the copy. MOVE_TO_CHILD is what
+# the handler stops, with everything it started (move_end_tree).
 MOVE_TO_CHILD=""
 move_to_fg() {
-    local rc
+    local rc=0 running
     "$@" &
     MOVE_TO_CHILD=$!
-    wait "$MOVE_TO_CHILD"
-    rc=$?
+    wait "$MOVE_TO_CHILD" || rc=$?
+    # After the hang-up the handler returns, and the signal has ended the wait while the child still
+    # runs. The child's own status is what a wait answers once the child has ended.
+    while (( rc > 128 )); do
+        running=1
+        kill -0 "$MOVE_TO_CHILD" 2>/dev/null || running=0
+        rc=0
+        wait "$MOVE_TO_CHILD" || rc=$?
+        (( running )) || break
+    done
     MOVE_TO_CHILD=""
     return "$rc"
+}
+# move_end_tree PID: TERM to a process and to everything below it. A subshell that a TERM ends leaves
+# its pipeline running. Each process is stopped while its children are listed, so it starts no more.
+move_end_tree() {
+    local pid="$1" child
+    local -a children=()
+    kill -STOP "$pid" 2>/dev/null || return 0
+    mapfile -t children < <(ps -o pid= --ppid "$pid" 2>/dev/null)
+    kill -TERM "$pid" 2>/dev/null || true
+    kill -CONT "$pid" 2>/dev/null || true
+    for child in ${children[@]+"${children[@]}"}; do move_end_tree "${child// /}"; done
 }
 
 # The first git on PATH that is not shims/git (its header names git-worktree-shim), as shims/git's
@@ -8889,18 +8909,24 @@ move_to_rsync() {
     elif (( rc == 23 )); then
         # 23 is "some files were not transferred". When every one of them is a source file that is
         # gone now (a session's temp file in a shared tree: LANE-E, 01:19:59Z on 2026-11-04), there
-        # is nothing left to copy and the move goes on; any other error still fails it.
-        local bad gone=0 other=0
+        # is nothing left to copy and the move goes on; any other error still fails it. Only the
+        # sender can say that of a source file: the receiver's "No such file or directory" is a file
+        # it could not write.
+        local bad path gone=0 other=0
         while IFS= read -r bad; do
-            [[ -n "$bad" ]] || continue
             case "$bad" in
-                # A source file gone before rsync reached it: the receiver's "No such file or
-                # directory", and the SENDER's own link_stat of a tree another session deleted
-                # while this one was listed (REMOVALS, 03:03:15Z 2026-11-04).
-                *"No such file or directory"*|*"file has vanished"*|*link_stat*) gone=$((gone + 1)) ;;
+                # Gone while it was copied, or before rsync reached it: the sender's link_stat of a
+                # tree another session deleted while this one was listed (REMOVALS, 03:03:15Z
+                # 2026-11-04).
+                "file has vanished"*|"rsync: [sender] "*"No such file or directory"*) gone=$((gone + 1)) ;;
+                "rsync: ["*) other=$((other + 1)) ;;
+                *'"'*'"'*"No such file or directory"*)
+                    # An older rsync does not say which side speaks: the path it names does.
+                    path="${bad#*\"}" path="${path%%\"*}"
+                    if [[ -e "$path" || -L "$path" ]]; then other=$((other + 1)); else gone=$((gone + 1)); fi ;;
                 *) other=$((other + 1)) ;;
             esac
-        done < <(grep -E '^rsync: |^file has vanished|link_stat' "$err" 2>/dev/null || true)
+        done < <(grep -E '^rsync: |^file has vanished|^ERROR: |link_stat' "$err" 2>/dev/null || true)
         if (( other == 0 && gone > 0 )); then
             say "rsync $kind: $gone source file(s) were gone before they could be copied; the move goes on (rsync exit 23)"
             rc=0
@@ -9167,7 +9193,8 @@ move_to_copy() {
     # Files a running session makes and removes in the same second: the target does not want them
     # and each one is a vanished-file warning.
     excludes+=(--exclude="*.gstmp" --exclude=".#*" --exclude="*.tmp.*")
-    # What a mirror replaces or deletes on the target is kept under $MOVE_TO_CUTOVER/replaced.
+    # What a mirror replaces or deletes on the target is kept under $MOVE_TO_CUTOVER/replaced, in a
+    # shared tree too: a file there can hold another session's uncommitted work, newer than ours.
     # NOT a relative --backup-dir: with --relative and the destination `/`, rsync resolves a
     # relative backup dir against `/` itself, not beside each file, so the receiver tried to make
     # /.agentbox-replaced-<stamp> and every mirror failed in one second with "error in file IO
@@ -9201,8 +9228,10 @@ move_to_copy() {
             say "mirrored WITHOUT --delete (shared on $target, other sessions' files live there): $(printf '%s ' "${mirror_shared[@]}")"
         fi
         if [[ -n "$since" ]]; then
+            # --checksum, here and in the merge below, reads the listed files only: an edit that kept
+            # its file's size and time is on the list by its ctime, and rsync would skip it.
             if files="$(move_to_delta_files mirror "$since" ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"})"; then
-                move_to_rsync mirror "$stats" --info=progress2 -aH --no-group --omit-dir-times --relative \
+                move_to_rsync mirror "$stats" --info=progress2 -aH --no-group --omit-dir-times --relative --checksum \
                     --files-from="$files" --delete-missing-args --backup --backup-dir="$backup_dir" \
                     --chmod=Du+w --stats --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} -e "${MOVE_TO_SSH[*]}" \
                     / "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
@@ -9228,16 +9257,19 @@ move_to_copy() {
                 "${mirror_own[@]}" "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
         fi
         if (( ${#mirror_shared[@]} )); then
-            move_to_rsync mirror-shared "$stats" --info=progress2 -aH --no-group --omit-dir-times --relative \
+            move_to_rsync mirror-shared "$stats" --info=progress2 -aH --no-group --omit-dir-times --relative --backup --backup-dir="$backup_dir" \
                 --chmod=Du+w --stats --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} -e "${MOVE_TO_SSH[*]}" \
                 "${mirror_shared[@]}" "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
         fi
         fi
         if [[ -z "$since" ]]; then
-            move_to_rsync mirror-modes "$stats" -rlptgoH --no-group --omit-dir-times --relative --existing --size-only \
+            move_to_rsync mirror-modes "$stats" -rlptgoH --no-group --omit-dir-times --relative --existing --size-only --backup --backup-dir="$backup_dir" \
                 --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} -e "${MOVE_TO_SSH[*]}" \
                 "${MOVE_TO_MIRROR[@]}" "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
         fi
+        local replaced
+        replaced="$(move_remote "$target" "find $(printf '%q' "$backup_dir") -type f 2>/dev/null | wc -l" </dev/null 2>/dev/null)" || replaced=""
+        [[ ! "$replaced" =~ ^[1-9][0-9]*$ ]] || say "what this pass replaced or deleted on $target is kept there: $replaced file(s) under $backup_dir"
         [[ -z "$label" ]] || move_to_copy_said "mirror" "$label" "$((SECONDS - start))" "$stats"
     fi
     if (( ${#MOVE_TO_MERGE[@]} )); then
@@ -9245,7 +9277,7 @@ move_to_copy() {
         MOVE_TO_RSYNC_LABEL="$label"
         if [[ -n "$since" ]]; then
             if files="$(move_to_delta_files merge "$since" ${MOVE_TO_MERGE[@]+"${MOVE_TO_MERGE[@]}"})"; then
-                move_to_rsync merge "$stats" --info=progress2 -aH --no-group --omit-dir-times --relative --update --stats \
+                move_to_rsync merge "$stats" --info=progress2 -aH --no-group --omit-dir-times --relative --checksum --update --stats \
                     --files-from="$files" --chmod=Du+w --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} -e "${MOVE_TO_SSH[*]}" \
                     / "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
             else
@@ -9297,7 +9329,7 @@ declare -gA MOVE_TO_FRESH=()
 # clone's time and the repository's size on the target are logged.
 # $2 is a function that logs one line.
 move_to_clone_missing() {
-    local target="$1" log="${2:-echo}" w common dir url out
+    local target="$1" log="${2:-echo}" w common dir url out said
     MOVE_TO_FRESH=()
     for w in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}; do
         [[ -d "$w" && -e "$w/.git" ]] || continue
@@ -9322,7 +9354,9 @@ move_to_clone_missing() {
             "$log" "the origin of $w is $url, which the target may not be able to clone, so it is copied with rsync"
             continue
         fi
-        if out="$(move_remote "$target" "set -e
+        [[ -n "$MOVE_TO_DELTA_DIR" ]] || MOVE_TO_DELTA_DIR="$(mktemp -d)" || return 1
+        said="$MOVE_TO_DELTA_DIR/clone"
+        if move_to_fg move_remote "$target" "set -e
 d=$(printf '%q' "$dir") u=$(printf '%q' "$url")
 if [ -e \"\$d\" ]; then
     if [ -d \"\$d\" ] && [ -z \"\$(ls -A \"\$d\" 2>/dev/null)\" ]; then
@@ -9335,11 +9369,12 @@ fi
 s=\$(date +%s)
 git clone --quiet \"\$u\" \"\$d\" 2>&1 || { echo 'git clone failed'; exit 4; }
 : >\"\$d/.git/agentbox-move-incomplete\"
-echo \"CLONED \$((\$(date +%s) - s))s \$(du -sh \"\$d/.git\" 2>/dev/null | cut -f1)\"" </dev/null 2>&1)"; then
+echo \"CLONED \$((\$(date +%s) - s))s \$(du -sh \"\$d/.git\" 2>/dev/null | cut -f1)\"" </dev/null >"$said" 2>&1; then
+            out="$(<"$said")"
             "$log" "cloned $url into $dir on $target (${out#CLONED }), so $w goes through git"
             MOVE_TO_FRESH[$w]=1
         else
-            "$log" "no clone of $url into $dir on $target ($(tr '\n' ' ' <<<"$out")); $w is copied with rsync"
+            "$log" "no clone of $url into $dir on $target ($(tr '\n' ' ' <"$said")); $w is copied with rsync"
         fi
     done
     return 0
@@ -9469,7 +9504,7 @@ move_to_git_native_prepush() {
             if move_commit_on_origin "$common" "$sha"; then fetchable+=("$sha:$ref"); else refs+=("$ref:$ref"); fi
         done < <(git --git-dir="$common" for-each-ref --format='%(objectname) %(refname)' refs/heads 2>/dev/null)
         if (( ${#fetchable[@]} )); then
-            if move_remote "$target" "git --git-dir=$(printf '%q' "$common") fetch --quiet --no-write-fetch-head origin $(printf '%q ' "${fetchable[@]}")" </dev/null; then
+            if move_to_fg move_remote "$target" "git --git-dir=$(printf '%q' "$common") fetch --quiet --no-write-fetch-head origin $(printf '%q ' "${fetchable[@]}")" </dev/null; then
                 "$log" "${#fetchable[@]} branch(es) of $common are on GitHub; $target fetched them from origin ($((SECONDS - start))s)"
             else
                 "$log" "${#fetchable[@]} branch(es) of $common could not be fetched from origin on $target; they are pushed instead"
@@ -9490,10 +9525,6 @@ move_to_git_native_prepush() {
     return 0
 }
 
-# Before the first copy (STAGE preflight) and after the hang-up, before the last one: push each
-# tree's HEAD and register the tree on the target. Only HEAD, a small delta once the branches went
-# before the hang-up. In the preflight, the objects a tree's Jujutsu history needs go too, so a
-# move that cannot carry them stops before it copies a file. Sets MOVE_TO_WHY on failure.
 # move_commit_on_origin TREE SHA: true when that commit is on the repository's GitHub origin, so
 # the target can fetch it instead of taking a push (only local refs are read, no network).
 move_commit_on_origin() {
@@ -9502,6 +9533,11 @@ move_commit_on_origin() {
     [[ -n "$(git -C "$tree" branch -r --contains "$sha" --list 'origin/*' 2>/dev/null | head -1)" ]]
 }
 
+# Before the first copy (STAGE preflight) and after the hang-up, before the last one: push each
+# tree's HEAD and register a tree the target lacks, with its HEAD detached. No branch the target has
+# moves here, so a refused move leaves each one as it was: move_to_git_native_attach moves them, last.
+# In the preflight, the objects a tree's Jujutsu history needs go too, and jj on the target reads that
+# history, so a move that cannot carry it stops before it copies a file. Sets MOVE_TO_WHY on failure.
 move_to_git_native_push() {
     local target="$1" stage="${2:-final}" n w common tag head branch script
     for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
@@ -9515,7 +9551,7 @@ move_to_git_native_push() {
         # packs) failed for three moves on 2026-11-03 with non-fast-forward, exhausted file
         # descriptors and promisor fetches, while a fetch of the same commit from GitHub works.
         if move_commit_on_origin "$w" "$head" \
-            && move_remote "$target" "git --git-dir=$(printf '%q' "$common") fetch --quiet --no-write-fetch-head origin $(printf '%q' "$head"):$(printf '%q' "$tag")" </dev/null; then
+            && move_to_fg move_remote "$target" "git --git-dir=$(printf '%q' "$common") fetch --quiet --no-write-fetch-head origin $(printf '%q' "$head"):$(printf '%q' "$tag")" </dev/null; then
             :
         elif ! GIT_SSH_COMMAND="${MOVE_TO_SSH[*]}" move_to_fg "$(move_real_git)" -C "$w" push --quiet --no-verify \
             "$MOVE_TO_USER@$target:$common" "+HEAD:$tag" 2>&1; then
@@ -9526,21 +9562,18 @@ move_to_git_native_push() {
 w=$(printf '%q' "$w") c=$(printf '%q' "$common") tag=$(printf '%q' "$tag") head=$(printf '%q' "$head") b=$(printf '%q' "$branch")
 if [ -e \"\$w/.git\" ] && git -C \"\$w\" rev-parse -q --git-dir >/dev/null 2>&1; then :
 elif [ -e \"\$w\" ] && [ -n \"\$(ls -A \"\$w\")\" ]; then echo \"\$w is on the target already and is not a git tree\" >&2; exit 3
-elif [ -n \"\$b\" ]; then
-    git --git-dir=\"\$c\" update-ref \"refs/heads/\$b\" \"\$head\"
-    git --git-dir=\"\$c\" worktree add --no-checkout --quiet \"\$w\" \"\$b\"
+elif [ -n \"\$b\" ] && git --git-dir=\"\$c\" worktree list --porcelain | grep -qxF \"branch refs/heads/\$b\"; then
+    echo \"\$b is checked out in another tree of \$c\" >&2; exit 3
 else
     git --git-dir=\"\$c\" worktree add --no-checkout --quiet --detach \"\$w\" \"\$head\"
 fi
-if [ -n \"\$b\" ]; then git --git-dir=\"\$c\" update-ref \"refs/heads/\$b\" \"\$head\"; git -C \"\$w\" symbolic-ref HEAD \"refs/heads/\$b\"
-else git -C \"\$w\" update-ref --no-deref HEAD \"\$head\"; fi
 git --git-dir=\"\$c\" update-ref -d \"\$tag\""
         if ! move_remote "$target" "$script" </dev/null; then
             MOVE_TO_WHY="the git tree $w could not be registered in $target:$common"
             return 1
         fi
         if [[ "$stage" == preflight && ( -e "$w/.jj" || -L "$w/.jj" ) ]] \
-            && ! move_to_jj_objects "$target" "$w" "$common" fsck; then
+            && ! { move_to_jj_step move_to_jj_objects "$target" "$w" "$common" && move_to_jj_step move_to_jj_history "$target" "$w" "$common"; }; then
             MOVE_TO_WHY="Jujutsu history of $w could not be preserved on $target; the source is kept"
             return 1
         fi
@@ -9568,13 +9601,20 @@ move_to_jj_supported() {
     return 1
 }
 
-# move_to_jj_objects TARGET TREE COMMON [fsck]: old Jujutsu operations name objects on no Git ref.
-# Keep those objects even across Git GC; a fresh clone also needs the source's refs, or jj imports
-# their absence as bookmark deletions. It reads nothing the copy brings, so the preflight push runs
-# it before the first copy, with `fsck`, which reads a fresh clone's whole object graph.
+# move_to_jj_step FUNCTION TARGET TREE COMMON …: one of the three below, as a child that a signal can
+# stop. What such a child leaves is in the move's own directory, which move_exit removes.
+move_to_jj_step() {
+    [[ -n "$MOVE_TO_DELTA_DIR" ]] || MOVE_TO_DELTA_DIR="$(mktemp -d)" || return 1
+    move_to_fg "$@"
+}
+
+# move_to_jj_objects TARGET TREE COMMON: old Jujutsu operations name objects on no Git ref. Keep
+# those objects even across Git GC; a fresh clone also needs the source's refs, or jj imports their
+# absence as bookmark deletions. It reads nothing the copy brings, so it runs before the first copy,
+# and again after each one, since the sessions work on during the first.
 move_to_jj_objects() (
-    local target="$1" w="$2" common="$3" fsck="${4:-}" tmp ref object type
-    tmp="$(mktemp -d)" || return 1
+    local target="$1" w="$2" common="$3" tmp ref object type reach
+    tmp="$(mktemp -d -p "$MOVE_TO_DELTA_DIR")" || return 1
     trap 'rm -rf "$tmp"' EXIT
     GIT_NO_LAZY_FETCH=1 git -C "$w" cat-file --batch-all-objects --batch-check='%(objectname)' | LC_ALL=C sort >"$tmp/source" || return 1
     move_remote "$target" "git --git-dir=$(printf '%q' "$common") cat-file --batch-all-objects --batch-check='%(objectname)'" \
@@ -9606,9 +9646,49 @@ move_to_jj_objects() (
             printf 'prepare\ncommit\n'
         } >"$tmp/refs" || return 1
         move_remote "$target" "git --git-dir=$(printf '%q' "$common") update-ref --stdin" <"$tmp/refs" || return 1
-        [[ -z "$fsck" ]] || move_remote "$target" "git --git-dir=$(printf '%q' "$common") fsck --full --no-dangling" </dev/null || return 1
     fi
+    # Everything those refs reach is there, beyond what the target has from the origin. A clone that
+    # is partial here (the source checkouts are blob:none) has some of it only on demand, and git
+    # fetches that from the origin as it packs it. A partial clone there may lack what its origin has.
+    cut -d' ' -f2 "$tmp/source-refs" | sort -u >"$tmp/tips"
+    : >"$tmp/sent"
+    reach="GIT_NO_LAZY_FETCH=1 git --git-dir=$(printf '%q' "$common") rev-list --objects"
+    until move_remote "$target" "$reach --exclude-promisor-objects --stdin --not --remotes" <"$tmp/tips" >/dev/null 2>&1; do
+        move_remote "$target" "set -o pipefail; $reach --missing=print --stdin --not --remotes | sed -n 's/^?//p'" \
+            <"$tmp/tips" >"$tmp/lost" || return 1
+        if [[ ! -s "$tmp/lost" ]] || cmp -s "$tmp/lost" "$tmp/sent"; then
+            echo "Jujutsu history of $w reaches objects that are not on $target: $(head -3 "$tmp/lost" | tr '\n' ' ')" >&2
+            return 1
+        fi
+        git -C "$w" pack-objects --stdout <"$tmp/lost" \
+            | move_remote "$target" "git --git-dir=$(printf '%q' "$common") index-pack --stdin --keep=agentbox-jj-history" \
+                >/dev/null || return 1
+        mv "$tmp/lost" "$tmp/sent"
+    done
 )
+
+# move_to_jj_history TARGET TREE COMMON: before the first copy, jj on the target reads the whole
+# history, from a copy of .jj in a scratch directory inside the target's repository and the Git
+# objects there. With no index in the copy, jj reads every operation, and every commit one names. It
+# is opened at each head of the operation log, where jj merges no heads and so writes nothing.
+move_to_jj_history() {
+    local target="$1" w="$2" common="$3" heads
+    # The heads first: an operation is on disk before it is a head, so the copy has every one.
+    heads="$(ls -A "$w/.jj/repo/op_heads/heads")" && [[ -n "$heads" ]] || return 1
+    # tar ends with 1 when a file changed or went while it read the tree: the sessions still run.
+    { tar -C "$w" --exclude=.jj/repo/index -cf - .jj || (( $? == 1 )); } | move_remote "$target" "set -e
+c=$(printf '%q' "$common") heads=$(printf '%q' "$heads")
+d=\$(mktemp -d \"\$c/agentbox-jj-check.XXXXXX\")
+trap 'rm -rf \"\$d\"' EXIT
+tar -C \"\$d\" -xf -
+printf %s \"\$c\" >\"\$d/.jj/repo/store/git_target\"
+mkdir -p \"\$d/.jj/repo/index\"
+printf default >\"\$d/.jj/repo/index/type\"
+for h in \$heads; do
+    jj -R \"\$d\" --ignore-working-copy --at-op \"\$h\" log --no-graph -r 'all()' -T commit_id >/dev/null
+    jj -R \"\$d\" --ignore-working-copy --at-op \"\$h\" op log --no-graph -T id >/dev/null
+done"
+}
 
 # After the copy: jj on the target opens the history the copied .jj names.
 move_to_jj_opens() {
@@ -9624,20 +9704,55 @@ jj -R \"\$w\" --ignore-working-copy log --no-graph -r 'all()' >/dev/null
 jj -R \"\$w\" --ignore-working-copy op log --no-graph >/dev/null" </dev/null
 }
 
-# After the mirror: the objects written since the last push, jj's history on the target, and each
-# tree's index from its HEAD, its files as the mirror left them.
+# move_to_git_native_attach TARGET TREE COMMON: on the target, the tree's HEAD and branch become the
+# source's, and its index is rebuilt from HEAD. In a clone other sessions share, a commit that the
+# branch had and the source's HEAD does not have stays under refs/agentbox-replaced, and the log says so.
+move_to_git_native_attach() {
+    local target="$1" w="$2" common="$3" head branch kept
+    head="$(git -C "$w" rev-parse -q --verify HEAD)" || { MOVE_TO_WHY="$w has no commit"; return 1; }
+    branch="$(git -C "$w" symbolic-ref -q --short HEAD || true)"
+    if ! kept="$(move_remote "$target" "set -e
+w=$(printf '%q' "$w") c=$(printf '%q' "$common") head=$(printf '%q' "$head") b=$(printf '%q' "$branch") fresh=$(printf '%q' "${MOVE_TO_FRESH[$w]:-}")
+had=
+if [ -z \"\$fresh\" ]; then
+    [ -z \"\$b\" ] || had=\$(git --git-dir=\"\$c\" rev-parse -q --verify \"refs/heads/\$b^{commit}\" || true)
+    git -C \"\$w\" symbolic-ref -q HEAD >/dev/null || had=\"\$had \$(git -C \"\$w\" rev-parse -q --verify 'HEAD^{commit}' || true)\"
+fi
+for old in \$had; do
+    if ! git --git-dir=\"\$c\" merge-base --is-ancestor \"\$old\" \"\$head\"; then
+        git --git-dir=\"\$c\" update-ref \"refs/agentbox-replaced/\$old\" \"\$old\"
+        printf ' refs/agentbox-replaced/%s' \"\$old\"
+    fi
+done
+if [ -n \"\$b\" ]; then git --git-dir=\"\$c\" update-ref \"refs/heads/\$b\" \"\$head\"; git -C \"\$w\" symbolic-ref HEAD \"refs/heads/\$b\"
+else git -C \"\$w\" update-ref --no-deref HEAD \"\$head\"; fi" </dev/null)"; then
+        MOVE_TO_WHY="the HEAD of $w could not be set on $target"
+        return 1
+    fi
+    [[ -z "$kept" ]] || say "$w on $target had commits that the moved HEAD does not have; they are kept in $common there as$kept"
+    move_remote "$target" "git -C $(printf '%q' "$w") reset -q" </dev/null \
+        || { MOVE_TO_WHY="git reset of $w on $target failed"; return 1; }
+}
+
+# After the mirror: the objects written since the last push and jj's history on the target, for every
+# tree, and only then each tree's branch, HEAD and index, its files as the mirror left them. Before
+# the hang-up that last part is for a clone of this move's own: another tree there is not ours yet.
 move_to_git_native_finish() {
     local target="$1" stage="${2:-final}" n w common
     for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
         w="${n%%$'\t'*}" common="${n#*$'\t'}"
         if [[ -e "$w/.jj" || -L "$w/.jj" ]]; then
-            if ! move_to_jj_objects "$target" "$w" "$common" || ! move_to_jj_opens "$target" "$w" "$common" "$stage"; then
+            if ! move_to_jj_step move_to_jj_objects "$target" "$w" "$common" \
+                || ! move_to_jj_step move_to_jj_opens "$target" "$w" "$common" "$stage"; then
                 MOVE_TO_WHY="Jujutsu history of $w could not be preserved on $target; the source is kept"
                 return 1
             fi
         fi
-        move_remote "$target" "git -C $(printf '%q' "$w") reset -q" </dev/null \
-            || { MOVE_TO_WHY="git reset of $w on $target failed"; return 1; }
+    done
+    for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
+        w="${n%%$'\t'*}" common="${n#*$'\t'}"
+        [[ "$stage" != preflight || -n "${MOVE_TO_FRESH[$w]:-}" ]] || continue
+        move_to_git_native_attach "$target" "$w" "$common" || return 1
     done
     return 0
 }
@@ -10791,7 +10906,7 @@ move_to_run() {
             say "signal $1 while the sessions are hung up (state: $MOVE_TO_STATE); NOT stopping: the move finishes or rolls the group back, or they stay down on both machines" >&2
             return 0
         fi
-        [[ -z "$MOVE_TO_CHILD" ]] || kill -TERM "$MOVE_TO_CHILD" 2>/dev/null || true
+        [[ -z "$MOVE_TO_CHILD" ]] || move_end_tree "$MOVE_TO_CHILD"
         # Its progress subshell too, before the line below says the relauncher is gone: a
         # progress notice it is sending ends first, and none comes after that line.
         move_to_rsync_tick_stop

@@ -2744,34 +2744,235 @@ class AgentboxMove(unittest.TestCase):
             {str(p.relative_to(repo)): p.read_bytes() for p in repo.rglob("*") if p.is_file()},
             before, "a retried move changed its source")
 
-    def test_a_git_move_that_cannot_carry_the_jj_objects_stops_before_the_copy(self) -> None:
-        # The commit is the tip of a jj keep ref; the file's content only its tree names.
-        for i, (missing, shared) in enumerate((("", False), (":history-only", False), ("", True))):
-            with self.subTest(missing=missing or "commit", shared=shared):
+    def shared_clone(self, there: Path) -> None:
+        """The target's own clone of the fixture's repository, which other sessions work in."""
+        there.parent.mkdir(parents=True, exist_ok=True)
+        _ = subprocess.run(["/usr/bin/git", "clone", "-q", str(self.root / "origin.git"), str(there)], check=True)
+
+    def git_out(self, repo: Path, *args: str) -> str:
+        return subprocess.run(["/usr/bin/git", "-C", str(repo), *args],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def break_jj_history(self, repo: Path, commit: str, how: str) -> None:
+        """Lose part of the history that only repo's operation log reaches."""
+        if how == "operation":
+            operations = self.jj(repo, "--ignore-working-copy", "op", "log", "--no-graph",
+                                 "-T", 'id ++ "\\n"').stdout.splitlines()
+            (repo / ".jj/repo/op_store/operations" / operations[2]).unlink()
+            return
+        if how == "commit and its refs":
+            for ref in self.git_out(repo, "for-each-ref", "--contains", commit, "--format=%(refname)").splitlines():
+                self.git("update-ref", "-d", ref, cwd=repo)
+        self.drop_object(repo, commit + (":history-only" if how == "file content" else ""))
+
+    def test_a_git_move_that_cannot_carry_the_jj_history_stops_before_the_copy(self) -> None:
+        # The commit is the tip of a jj keep ref; the file's content only its tree names. With its
+        # refs gone too, or an older operation, only the operation log leads to what is missing.
+        cases = [(how, shared) for how in ("commit", "file content", "commit and its refs", "operation")
+                 for shared in (False, True)]
+        for i, (how, shared) in enumerate(cases):
+            with self.subTest(missing=how, shared=shared):
                 if i:
                     self.doCleanups()
                     self.tearDown()
                     self.setUp()
                 repo, there, commit, _operation = self.colocated_clone_fixture()
                 if shared:
-                    there.parent.mkdir(parents=True, exist_ok=True)
-                    _ = subprocess.run(["/usr/bin/git", "clone", "-q", str(self.root / "origin.git"), str(there)], check=True)
+                    self.shared_clone(there)
                 _ = (repo / "new-file").write_text("untracked work\n", encoding="utf-8")
-                self.drop_object(repo, commit + missing)
+                self.break_jj_history(repo, commit, how)
                 moved = self.native_clone_run(repo)
                 self.assertNotEqual(moved.returncode, 0, moved.stdout + moved.stderr)
                 self.assertIn("MOVE FAILED: Jujutsu history", moved.stdout)
                 self.assertTrue((there / ".git").is_dir(), "the refusal came before the clone, not from its objects")
-                self.assertFalse((self.root / "RSYNC").exists(), "files were copied before the objects were checked")
+                self.assertFalse((self.root / "RSYNC").exists(), "files were copied before the history was checked")
                 self.assertFalse((there / "new-file").exists())
                 self.assertFalse((there / ".jj").exists())
+                self.assertEqual([p.name for p in (there / ".git").glob("agentbox*") if p.is_dir()], [],
+                                 "the check left its scratch directory")
 
-    def test_the_relauncher_refuses_missing_jj_objects_before_its_first_copy(self) -> None:
+    def test_a_jj_object_lost_while_the_first_copy_ran_refuses_the_move(self) -> None:
+        """The source session works on during the first copy, so the history is checked after it too."""
+        for i, shared in enumerate((False, True)):
+            with self.subTest(shared=shared):
+                if i:
+                    self.doCleanups()
+                    self.tearDown()
+                    self.setUp()
+                repo, there, _commit, _operation = self.colocated_clone_fixture()
+                if shared:
+                    self.shared_clone(there)
+                late = self.root / "late"
+                write_stub(self.stubs, "rsync", "\n".join([
+                    'printf "%s\\n" "$*" >>"$STUB_RSYNC"',
+                    f'if [ ! -e "{late}" ]; then',
+                    '    set -e',
+                    f'    cd "{repo}"; echo late >late-only',
+                    '    "$STUB_JJ_BINARY" commit --quiet -m late',
+                    '    c="$("$STUB_JJ_BINARY" --ignore-working-copy log -r @- --no-graph -T commit_id)"',
+                    '    "$STUB_JJ_BINARY" new --quiet main; "$STUB_JJ_BINARY" abandon --quiet "$c"',
+                    '    blob="$(/usr/bin/git rev-parse "$c:late-only")"; rm ".git/objects/${blob:0:2}/${blob:2}"',
+                    f'    printf "%s\\n" "$blob" >"{late}"; cd /; set +e',
+                    'fi',
+                    'exec /usr/bin/rsync "$@"',
+                ]))
+                moved = self.native_clone_run(repo)
+                self.assertTrue(late.is_file(), moved.stdout + moved.stderr)
+                self.assertNotEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertIn("MOVE FAILED: Jujutsu history", moved.stdout)
+
+    def test_a_move_carries_the_jj_objects_its_partial_clone_left_on_the_origin(self) -> None:
+        """The source checkouts are blob:none clones, and a jj keep ref can name a commit that no
+        branch of the origin has any more. The source has that commit's files only on demand."""
+        repo, there, _commit, _operation = self.colocated_clone_fixture()
+        origin = self.root / "origin.git"
+        side = self.root / "side"
+        _ = subprocess.run(["/usr/bin/git", "clone", "-q", str(origin), str(side)], check=True)
+        self.git("checkout", "-q", "-b", "side", cwd=side)
+        _ = (side / "side-only").write_text("on the origin only\n", encoding="utf-8")
+        self.git("add", "side-only", cwd=side)
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "side", cwd=side)
+        self.git("push", "-q", "origin", "side", cwd=side)
+        blob = self.git_out(side, "rev-parse", "side:side-only")
+        self.git("config", "uploadpack.allowFilter", "true", cwd=origin)
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=origin)
+        there.parent.mkdir(parents=True, exist_ok=True)
+        _ = subprocess.run(["/usr/bin/git", "clone", "-q", "--no-local", "--single-branch", "-b", "main",
+                            str(origin), str(there)], check=True)
+        for key, value in (("remote.origin.url", str(origin)), ("remote.origin.promisor", "true"),
+                           ("remote.origin.partialclonefilter", "blob:none")):
+            self.git("config", key, value, cwd=repo)
+        self.git("fetch", "-q", "--filter=blob:none", "origin", "side:refs/jj/keep/side", cwd=repo)
+        lacks = ["/usr/bin/git", "cat-file", "-e", blob]
+        no_fetch = {**self.env, "GIT_NO_LAZY_FETCH": "1"}
+        self.assertNotEqual(subprocess.run(lacks, cwd=repo, env=no_fetch, capture_output=True).returncode, 0,
+                            "the source has the blob already, so this fixture tests nothing")
+        moved = self.native_clone_run(repo)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertEqual(self.git_out(there, "cat-file", "-p", blob), "on the origin only")
+
+    def target_commit(self, there: Path, branch: str = "main") -> str:
+        """A commit of another session, on a branch of the target's clone and nowhere else."""
+        self.git("checkout", "-q", branch, cwd=there)
+        _ = (there / "file").write_text("another session's commit\n", encoding="utf-8")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qam", "theirs", cwd=there)
+        return self.git_out(there, "rev-parse", "HEAD")
+
+    def test_a_refused_git_move_leaves_the_target_s_branch_and_checkout_as_they_were(self) -> None:
+        repo, there, commit, _operation = self.colocated_clone_fixture()
+        self.shared_clone(there)
+        theirs = self.target_commit(there)
+        self.drop_object(repo, commit)
+        moved = self.native_clone_run(repo)
+        self.assertNotEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertEqual(self.git_out(there, "rev-parse", "refs/heads/main"), theirs, "the refused move moved main")
+        self.assertEqual(self.git_out(there, "status", "--porcelain"), "")
+
+    def test_a_refused_move_of_a_new_worktree_leaves_the_target_s_branch_where_it_was(self) -> None:
+        # The target has the repository and the branch, and not this worktree of it. A branch that
+        # is checked out in another tree there refuses the move; else the failed copy does.
+        for i, checked_out in enumerate((False, True)):
+            with self.subTest(checked_out_elsewhere=checked_out):
+                if i:
+                    self.tearDown()
+                    self.setUp()
+                repo, there = self.native_clone_fixture()
+                linked = repo / "linked"
+                self.git("worktree", "add", "-q", "-b", "wt", str(linked), cwd=repo)
+                self.shared_clone(there)
+                self.git("branch", "wt", cwd=there)
+                theirs = self.target_commit(there, "wt")
+                if not checked_out:
+                    self.git("checkout", "-q", "main", cwd=there)
+                write_stub(self.stubs, "rsync", 'echo "rsync: connection unexpectedly closed" >&2; exit 12')
+                moved = self.native_clone_run(linked)
+                self.assertNotEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertEqual(self.git_out(there, "rev-parse", "refs/heads/wt"), theirs, "the refused move moved wt")
+
+    def test_a_finished_git_move_keeps_the_target_s_commits_its_branch_no_longer_has(self) -> None:
+        repo, there = self.native_clone_fixture()
+        self.shared_clone(there)
+        theirs = self.target_commit(there)
+        moved = self.native_clone_run(repo, "move_to_git_native_push devbox && move_to_copy devbox final after"
+                                            ' && move_to_git_native_finish devbox || { echo "MOVE FAILED: $MOVE_TO_WHY"; exit 1; }\n')
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertEqual(self.git_out(there, "rev-parse", "HEAD"), self.git_out(repo, "rev-parse", "HEAD"))
+        self.assertEqual(self.git_out(there, "symbolic-ref", "--short", "HEAD"), "main")
+        kept = self.git_out(there, "for-each-ref", "--contains", theirs, "--format=%(refname)").splitlines()
+        self.assertEqual(len(kept), 1, "nothing on the target names the commit its branch had")
+        self.assertIn(kept[0], moved.stdout, "the move did not say where the commit is")
+
+    def test_a_mirror_over_a_shared_checkout_keeps_the_work_it_replaced(self) -> None:
+        repo, there = self.native_clone_fixture()
+        self.shared_clone(there)
+        _ = (repo / "file").write_text("the moved session's edit\n", encoding="utf-8")
+        old = time.time() - 7200
+        os.utime(repo / "file", (old, old))
+        _ = (there / "file").write_text("uncommitted work of another session\n", encoding="utf-8")
+        moved = self.native_clone_run(repo)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertEqual((there / "file").read_text(encoding="utf-8"), "the moved session's edit\n")
+        replaced = self.cutover / "replaced/first"
+        kept = [p.read_text(encoding="utf-8") for p in replaced.rglob("file")] if replaced.exists() else []
+        self.assertEqual(kept, ["uncommitted work of another session\n"])
+        self.assertIn(str(replaced), moved.stdout, "the move did not say where the replaced file is")
+
+    def test_a_later_pass_carries_an_edit_that_kept_its_size_and_time(self) -> None:
+        for i, kind in enumerate(("MIRROR", "MERGE")):
+            with self.subTest(kind=kind):
+                if i:
+                    self.tearDown()
+                    self.setUp()
+                repo, there = self.native_clone_fixture()
+                tree = repo if kind == "MIRROR" else self.root / "lane"
+                if kind == "MERGE":
+                    tree.mkdir()
+                    _ = (tree / "file").write_text("x\n", encoding="utf-8")
+                    there = Path(self.env["STUB_TARGET_ROOT"] + str(tree))
+                edit = "".join([
+                    f'touch -r "{tree}/file" "{self.root}/when"; printf "X\\n" >"{tree}/file"; ',
+                    f'touch -r "{self.root}/when" "{tree}/file"\n',
+                    'move_to_copy devbox hold hold || exit 1\n'])
+                if kind == "MIRROR":
+                    moved = self.native_clone_run(repo, edit)
+                else:
+                    moved = self.run_bash(f'MOVE_TO_MIRROR=()\nMOVE_TO_MERGE=("{tree}")\nmove_to_copy devbox first || exit 1\n' + edit)
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertEqual((there / "file").read_text(encoding="utf-8"), "X\n")
+
+    def test_only_a_source_file_that_went_away_excuses_rsync_exit_23(self) -> None:
+        self.target()
+        here = self.root / "still-here"
+        _ = here.write_text("x\n", encoding="utf-8")
+        gone = 'rsync: [sender] link_stat "/w/gone" failed: No such file or directory (2)'
+        enoent = "failed: No such file or directory (2)"
+        for lines, code in (
+            ([gone], 0),
+            (['file has vanished: "/w/gone"', gone], 0),
+            # rsync before 3.2.4 or so names no role: the path decides.
+            ([f'rsync: link_stat "{self.root}/not-here" {enoent}'], 0),
+            ([f'rsync: mkstemp "{here}" {enoent}'], 23),
+            ([f'rsync: [receiver] mkstemp "/w/.f.Ab12" {enoent}'], 23),
+            ([gone, f'rsync: [generator] recv_generator: mkdir "/w/d" {enoent}'], 23),
+            ([gone, 'ERROR: w/f failed verification -- update discarded.'], 23),
+            ([gone, 'rsync: [sender] send_files failed to open "/w/f": Permission denied (13)'], 23),
+        ):
+            with self.subTest(lines=lines):
+                write_stub(self.stubs, "rsync", "\n".join([
+                    *(f"printf '%s\\n' {shlex.quote(line)} >&2" for line in lines),
+                    'echo "rsync error: some files/attrs were not transferred (see previous errors) (code 23)" >&2',
+                    "exit 23"]))
+                run = self.run_bash(f'rc=0; move_to_rsync mirror "{self.root}/stats" -a /w devbox:/ || rc=$?; echo "rc=$rc"',
+                                    {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
+                self.assertIn(f"rc={code}\n", run.stdout, run.stdout + run.stderr)
+
+    def jj_move_job(self) -> tuple[Path, str]:
+        """A move job whose session has a colocated jj checkout, self.other, that the target has a
+        clone of under a second root; and the commit that only that checkout's operation log names."""
         _ = self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
         self.target()
-        # The target has its own clone of the session's other checkout, under a second root.
         far = self.root / "far"
         far.mkdir()
         _ = subprocess.run(["/usr/bin/git", "clone", "-q", str(self.other), str(far / "other")], check=True)
@@ -2782,11 +2983,51 @@ class AgentboxMove(unittest.TestCase):
         planned = self.move_to()
         self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
         [job] = self.jobs()
+        return job, commit
+
+    def test_the_relauncher_refuses_missing_jj_objects_before_its_first_copy(self) -> None:
+        job, commit = self.jj_move_job()
         self.drop_object(self.other, commit)
         run = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
         self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
         self.assertIn(f"refused, nothing was hung up: Jujutsu history of {self.other}", run.stdout)
         self.assertFalse((self.root / "RSYNC").exists(), "files were copied before the objects were checked")
+
+    def test_a_signal_during_the_jj_object_transfer_stops_the_relauncher_and_all_it_started(self) -> None:
+        job, _commit = self.jj_move_job()
+        before_relauncher = set(self.tmpdir.rglob("*"))
+        packing = self.root / "IN_PACK"
+        write_stub(self.remote / "bin", "git",
+                   f'case "$*" in *index-pack*) touch "{packing}"; exec sleep 60 ;; esac\nexec /usr/bin/git "$@"')
+        log = self.root / "relauncher.log"
+        with log.open("w") as out:
+            proc = subprocess.Popen(["bash", "-c", f'source "{AGENTBOX}"\nmove_to_run "{job}"'],
+                                    env={**self.env, "AGENTBOX_MOVE_RSYNC_TICK": "0"}, stdout=out,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+        self.addCleanup(self.end_relauncher, proc)
+        for _ in range(int(self.TIMEOUT * 10)):
+            if packing.exists():
+                break
+            time.sleep(0.1)
+        self.assertTrue(packing.exists(), log.read_text(encoding="utf-8"))
+        proc.send_signal(signal.SIGTERM)
+        try:
+            _ = proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.fail("the relauncher waited for the transfer after its TERM")
+        self.assertEqual(proc.returncode, 143)
+        self.assert_group_ended(proc, "TERM during the jj object transfer")
+        self.assertIn("stopped by signal TERM; state: copying to devbox, before the hang-up", log.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(str(p.relative_to(self.tmpdir)) for p in set(self.tmpdir.rglob("*")) - before_relauncher), [])
+
+    def test_a_signal_the_move_does_not_stop_for_waits_for_the_running_child(self) -> None:
+        """After the hang-up the handler returns, and bash ends the `wait` it interrupted at once:
+        the copy was still running while its pass counted as failed, and the group rolled back."""
+        run = self.run_bash("trap 'echo said-so' TERM\n( sleep 1; kill -TERM $$ ) &\n"
+                            f"rc=0; move_to_fg bash -c 'sleep 3; touch \"{self.root}/child-ended\"; exit 7' || rc=$?\n"
+                            f'[[ -e "{self.root}/child-ended" ]] && echo "ended rc=$rc" || echo "still running rc=$rc"')
+        self.assertIn("said-so\n", run.stdout)
+        self.assertIn("ended rc=7\n", run.stdout)
 
     def git_refs(self, repo: Path, *namespaces: str) -> str:
         return subprocess.run(
