@@ -8682,18 +8682,27 @@ class InProcess(unittest.TestCase):
             _ = (root / rel / "debug" / "lib.rlib").write_text("x", encoding="utf-8")
         return root
 
-    def cache_dirs(self, root: Path, *patches: Any) -> tuple[Any, str]:
-        """The cache-dirs step, removing, over ROOT, with nothing counted as changed lately, under PATCHES;
-        the step and what it said."""
+    def cache_dirs(self, root: Path, *patches: Any, before: float | None = None) -> tuple[Any, str]:
+        """The cache-dirs step, removing, over ROOT, with what changed before BEFORE (an epoch second)
+        counted as old, and by default everything, under PATCHES; the step and what it said."""
         out = io.StringIO()
+        cutoff = time.time() + 3600 if before is None else before
         with contextlib.ExitStack() as stack:
             for patch in (mock.patch.dict(os.environ, {"AGENT_CLEAN_CACHE_ROOTS": str(root),
-                                                       "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}),
+                                                       "AGENT_CLEAN_TEMP_BEFORE": repr(cutoff)}),
                           contextlib.redirect_stdout(out), *patches):
                 _ = stack.enter_context(patch)
             step = self.m.Step("cache-dirs", True)
             self.m.STEPS["cache-dirs"](step)
         return step, out.getvalue()
+
+    @staticmethod
+    def moment() -> float:
+        """Now, once the kernel's coarse clock, which stamps a file's times, has passed it: what was made
+        before counts as old, and what is made after as changed."""
+        now = time.time()
+        time.sleep(0.05)
+        return now
 
     def test_cache_dirs_removes_an_unused_cache_directory_whole(self) -> None:
         root = self.cache_root("proj/target")
@@ -8704,6 +8713,79 @@ class InProcess(unittest.TestCase):
         self.assertEqual(self.staged(), [], said)
         self.assertIn("cache-dirs: removed 1 of 1 cache directories", said)
 
+    def test_cache_dirs_removes_an_old_cache_directory_though_its_staging_sets_its_ctime(self) -> None:
+        # The final guard reads the age again, of the staged copy: the rename into staging sets the
+        # directory's own ctime, which is not a use of it.
+        root = self.cache_root("proj/target")
+        step, said = self.cache_dirs(root, before=self.moment())
+        self.assertFalse((root / "proj" / "target").exists(), said)
+        self.assertEqual((step.removed, step.ok), (1, True), said)
+
+    def test_cache_dirs_keeps_a_directory_written_in_after_its_age_was_read(self) -> None:
+        # Sol's review of 2d2b3333: the age was read once, before the directory was staged, so what a
+        # build wrote in it after that read, the build gone by the final guard's read of /proc, went
+        # with it. The final guard reads the age of the staged copy again.
+        root = self.cache_root("proj/target")
+        cache = root / "proj" / "target"
+        before = self.moment()
+        real = self.m.cache_age
+        reads: list[str] = []
+
+        def age(top: str, *args: Any, **kwargs: Any) -> Any:
+            found = real(top, *args, **kwargs)
+            if not reads:
+                with (Path(top) / "debug" / "lib.rlib").open("a", encoding="utf-8") as f:
+                    _ = f.write("y")
+            reads.append(top)
+            return found
+
+        step, said = self.cache_dirs(root, mock.patch.object(self.m, "cache_age", side_effect=age), before=before)
+        self.assertTrue(cache.exists(), said)
+        self.assertEqual(step.removed, 0, said)
+        self.assertIn(f"keep {cache}: {cache}/debug/lib.rlib changed in the last ", said)
+        self.assertEqual(self.staged(), [], said)
+
+    def test_cache_dirs_keeps_a_directory_put_in_the_place_of_the_one_it_read(self) -> None:
+        # Sol's review of 2d2b3333: another tagged directory moved to the path after the checks (here a
+        # git checkout) was staged and removed in its place. The step stages only the directory it read,
+        # by device and inode: checked before its staging, and of the staged copy at the final guard.
+        root = self.cache_root("proj/target")
+        cache = root / "proj" / "target"
+        real_age, real_stage = self.m.cache_age, self.m.stage
+        for when in ("before its staging", "as it is staged"):
+            with self.subTest(when=when):
+                other = self.root / f"other-{when.replace(' ', '-')}"
+                (other / ".git").mkdir(parents=True)
+                _ = (other / "CACHEDIR.TAG").write_bytes(CACHEDIR_TAG)
+                _ = (other / "work.txt").write_text("uncommitted\n", encoding="utf-8")
+                aside = self.root / f"aside-{when.replace(' ', '-')}"
+
+                def swap() -> None:
+                    if not aside.exists():
+                        cache.rename(aside)
+                        other.rename(cache)
+
+                def age(top: str, *args: Any, **kwargs: Any) -> Any:
+                    found = real_age(top, *args, **kwargs)
+                    if when == "before its staging":
+                        swap()
+                    return found
+
+                def stage(*args: Any, **kwargs: Any) -> Any:
+                    if when == "as it is staged":
+                        swap()
+                    return real_stage(*args, **kwargs)
+
+                step, said = self.cache_dirs(root, mock.patch.object(self.m, "cache_age", side_effect=age),
+                                             mock.patch.object(self.m, "stage", side_effect=stage))
+                self.assertEqual(step.removed, 0, said)
+                self.assertTrue((cache / "work.txt").exists(), said)
+                self.assertTrue((aside / "debug" / "lib.rlib").exists(), said)
+                self.assertIn(f"keep {cache}: another directory is at its path now", said)
+                self.assertEqual(self.staged(), [], said)
+                shutil.rmtree(cache)
+                aside.rename(cache)
+
     def test_cache_dirs_keeps_a_directory_whose_tag_went_before_its_staging(self) -> None:
         # The tag is read again right before the directory is staged, and at the final guard: a
         # directory that lost it since the search (emptied, or another put in its place) is kept.
@@ -8711,9 +8793,9 @@ class InProcess(unittest.TestCase):
         cache = root / "proj" / "target"
         real = self.m.cache_age
 
-        def age(top: str, cutoff: float) -> Any:
-            (Path(top) / "CACHEDIR.TAG").unlink()
-            return real(top, cutoff)
+        def age(top: str, *args: Any, **kwargs: Any) -> Any:
+            (Path(top) / "CACHEDIR.TAG").unlink(missing_ok=True)
+            return real(top, *args, **kwargs)
 
         step, said = self.cache_dirs(root, mock.patch.object(self.m, "cache_age", side_effect=age))
         self.assertTrue(cache.exists(), said)
