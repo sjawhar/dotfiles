@@ -429,70 +429,33 @@ task:
   isolation:
     merge: patch
     enabled: true
-# Shake runs first. With no model call, it swaps old tool output, and fenced or
-# XML blocks of 400+ tokens in any message, for recovery placeholders, so a paid
-# model-written summary runs only when shake cannot free enough (the shipped
-# default tries shake after handoff). A local method first also turns off
-# speculative background compaction, which speculates only on remote, handoff or
-# soft, so when shake cannot free enough a remote summary runs synchronously at
-# the threshold. AGENTC-1288, Sami, 2026-09-30.
+# Compaction is a copy of what each model's own client does by default (Sami, 2026-12-27,
+# dispatch://INFRA-3905/comment/7f1c0e59-150a-4c72-a27b-c09e051a0109). Claude Code 2.1.358 on Anthropic models:
+# a 400K window that compacts at about 367K, or 200K (about 167K) on the 4.6 models, and once at 200K when a
+# session has been idle until its one-hour prompt cache is about to expire
+# (https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds). Codex CLI 0.180.0 on OpenAI
+# models: 90% of `context_window` in its models.json, 272K on most and 500K on the three named below.
 compaction:
-  methodOrder: [shake, remote, snapcompact, handoff, soft]
-  # No compaction.modelThresholds entry for GPT-6.1 Sol, removed at Sami's request on
-  # 2026-12-06. The fixed trigger "f250000" (2026-11-04) kept prompts under OpenAI's
-  # 272,000-token long-context price line, which bills the whole request at 2x input
-  # and 1.5x output. With it, Sol sessions compacted again about every quarter of an
-  # hour. In this box's transcript files for 2026-12-03 to 12-06, for reductions that
-  # started at 240K-285K tokens: a shake left a median 140K (1,172 shakes) and the next
-  # reduction came a median 16 minutes later; a summary left a median 79K in top-level
-  # sessions and 46K in subagents, and the next came after 14. For comparison, other
-  # models' reductions above 285K were a median 209 minutes apart.
-  # Sol now compacts at the default, its window less the reserve, as Legion's pods do.
-  # Notes-backed context windows, turned on 2026-12-27 by PODS (session 01a27c74) on Sami's
-  # "Ok" of 2026-12-26T06:40:59Z (dispatch://INFRA-3905/comment/19488e03), answering the research
-  # he asked for at 2026-12-26T04:10:00Z (dispatch://INFRA-3905/comment/dfb73153). It replaces automatic summary recompression with a local window rollover that keeps
-  # a notebook and the recent tool-call units, and it adds the context_notes and new_context
-  # tools to a running session at once (docs/compaction.md, "Experimental notes-backed context
-  # windows" in cybermonklabs/oh-my-pi).
-  #
-  # Why, from the measurements in that thread. A model-written summary keeps at most 16% of
-  # recurring details (paths, IDs, SHAs) against 79% for mechanical extraction (Compact-Bench,
-  # arXiv 2610.31710). Eight fresh sessions sharing only their working files scored 97.0% on a
-  # port that one long session scored 83.7% on (Paradigm 3). Restart sizes measured on this box:
-  # a summary leaves a top-level Sol session at a median 78.5K tokens (n=49), shake at 140K
-  # (n=1,172), an empty window at 29.3K (n=59).
-  #
-  # The trigger, lowered 2026-12-27 on the comparison Sami's "Ok" gated, not before it. The
-  # 2026-11-04 fixed 250K trigger thrashed because it ran in FRONT of shake, which only strips
-  # tool output in place; notes first, then the trigger, is the order that fixes it.
-  #
-  # The comparison, run 07:25Z-08:02Z on 2026-12-27 (PODS, session 01a27c74). Same task (read 47
-  # whole files, 2.6 MB), same fixed 200,000 trigger, same model anthropic/claude-opus-5-6, each
-  # arm alone so neither met a rate limit: zero retries and one model in both. Arm A was this
-  # config with the notes window off, arm B with it on. A control first proved the two arms
-  # differ in the intended way and nothing else: arm A reports no context_notes tool, arm B does.
-  # Each arm reduced 3 times. Prompt size at the first model call after each reduction:
-  #   arm A, shake:  66,767 / 67,149 / 66,788  median 66,788, flat
-  #   arm B, notes:  54,296 / 48,721 / 46,382  median 48,721, falling
-  # Both finished the task; arm A $6.72 in 4.7 minutes, arm B $6.38 in 4.4. So notes restarts
-  # about 27% smaller and the gap widens over cycles, where shake's floor does not fall. That is
-  # a smaller advantage than the earlier reading of "a third of a summary", which compared a
-  # summary against a brand-new session rather than against notes; this number replaces it.
-  #
-  # At this trigger a notes session starts each cycle with about 250K of headroom, against about
-  # 233K for shake. A weaker hint, from a first attempt that rate limits pushed onto
-  # anthropic/claude-opus-5 and so is not same-model: there shake's floor rose 57,954 -> 76,103
-  # over six cycles while the notes floor fell. Sol is deliberately not in the list below: 300K
-  # would put part of every cycle over OpenAI's 272,000-token long-context price line.
-  # Roll back by deleting the three lines below: the default is the model's window less its reserve.
+  # Both clients replace the window with a summary: `remote` is the provider's own compaction, `soft` a summary
+  # that the session's model writes. `shake` needs no model, for when neither call works.
+  methodOrder: [remote, soft, shake]
+  # "f" is the exact trigger. One at or past a model's window falls back to that window less its reserve.
   modelThresholds:
-    anthropic/claude-opus-5-6: f300000
-    anthropic/claude-opus-5-5: f300000
-    anthropic/claude-opus-5: f300000
-  #
-  # Roll back with one line: set this to false. That restores legacy compaction and removes both
-  # tools and the history://current/full route; notes already written stay in the journal.
-  experimentalContextManagement: true
+    anthropic/*: f367000
+    anthropic/claude-opus-4-6*: f167000
+    anthropic/claude-sonnet-4-6*: f167000
+    openai/*: f244800
+    openai/gpt-6.2-sol*: f450000
+    openai/gpt-6.1-sol*: f450000
+    openai/gpt-6.1-terra*: f450000
+    openai-codex/*: f244800
+    openai-codex/gpt-6.2-sol*: f450000
+    openai-codex/gpt-6.1-sol*: f450000
+    openai-codex/gpt-6.1-terra*: f450000
+  # omp fires this just before a one-hour cache expires. The timeout is for a model without that cache.
+  idleEnabled: true
+  idleThresholdTokens: 200000
+  idleTimeoutSeconds: 3600
 advisor:
   enabled: true
 # omp's own interceptor stays on in this shared file: a session that predates the experiments
