@@ -262,6 +262,21 @@ class TimerSend(CredentialCase):
             "--session", SESSION,
         ])
 
+    def test_a_command_with_only_dispatch_session_id_trades_and_sends_under_it(self) -> None:
+        """theorem-session's agent-start sets DISPATCH_SESSION_ID for a command that is not omp,
+        such as a schedule's run in a session pod, where the broker refuses a trade that names no
+        session. With neither harness variable set, the script names it last."""
+        result = self.envoy(
+            "send", "--message-file", "-", TARGET, stdin="a message", DISPATCH_SESSION_ID=SESSION
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.credential_argv(), [
+            "envoy-credential", "--method", "POST", "--url", f"{self.listener.url}/v1/messages/send",
+            "--session", SESSION,
+        ])
+        payload = cast(dict[str, object], json.loads(self.listener.bodies[0]))
+        self.assertEqual((payload["source"], payload["source_session"]), ("agent", SESSION))
+
     def test_a_sessionless_send_hands_agent_secrets_session_to_the_credential_command(self) -> None:
         """A box's restart waker sends `--source envoy` with AGENT_SECRETS_SESSION naming the
         session it wakes. For a request that acts as no session, the Dispatch CLI trades the

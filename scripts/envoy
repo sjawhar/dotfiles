@@ -155,7 +155,9 @@ ENVOY_CREDENTIAL_COMMAND="${ENVOY_CREDENTIAL_COMMAND:-$ENVOY_DIR/../shims/dispat
 # The session a credential is traded under: this shell's own harness session for a read, and for
 # a send the session the message names as its sender, which `--source envoy` leaves empty — a
 # timer speaks for the platform, not as whichever session ran it, and the trade says the same.
-CREDENTIAL_SESSION="${OMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-}}"
+# DISPATCH_SESSION_ID comes last: theorem-session's agent-start sets it for a command that is
+# not omp, such as a schedule's run in a session pod, where neither harness variable is set.
+CREDENTIAL_SESSION="${OMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${DISPATCH_SESSION_ID:-}}}"
 # Whether this run has already read the machine's broker route (read once, before the first
 # request that needs a credential).
 BROKER_ROUTE_READ=false
@@ -761,7 +763,8 @@ _envoy_send() {
     fi
 
     # OMP exports OMP_SESSION_ID (and OMPCODE); Claude Code exports
-    # CLAUDE_CODE_SESSION_ID (and CLAUDECODE).
+    # CLAUDE_CODE_SESSION_ID (and CLAUDECODE); theorem-session's agent-start
+    # exports DISPATCH_SESSION_ID to a command that is not omp.
     local source="human" source_session=""
     if [ -n "$asserted_source" ]; then
         source="$asserted_source"
@@ -769,6 +772,8 @@ _envoy_send() {
         source="agent"; source_session="$OMP_SESSION_ID"
     elif [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then
         source="agent"; source_session="$CLAUDE_CODE_SESSION_ID"
+    elif [ -n "${DISPATCH_SESSION_ID:-}" ]; then
+        source="agent"; source_session="$DISPATCH_SESSION_ID"
     elif [ -n "${CLAUDECODE:-}${OMPCODE:-}" ]; then
         source="agent"
     fi
