@@ -454,7 +454,8 @@ MKTEMP_NAME = re.compile(r"[^./][^/]*\.(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z]
 # The shared Go build cache, <scratch>/gocache: the GOCACHE .bashrc, scripts/agent-session and
 # installers/go-env.sh give every session, where <scratch> is /mnt/scratch/<user> when
 # devbox/gce-disks made it and /mnt/nvme/<user> otherwise. No step removes it: scratch-mktemp keeps
-# it whatever its name, go-caches keeps the one at the top of a root even while no Go build runs, and
+# the folder named exactly gocache (and any other Go cache while a Go build runs), go-caches keeps the
+# one at the top of a root even while no Go build runs, and
 # gocache-trim removes only entries in it. On 2026-12-17 a delete of its 1.5 TB (a `go clean
 # -cache`) ran 33 minutes, and 268 builds failed on missing cache entries meanwhile
 # (dispatch://INFRA-3905/ask/2d16d2bd-f683-433b-8173-090aa173a3c1): `go clean -cache` removes the
@@ -4879,7 +4880,10 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
     owner = fields[1] if len(fields) == 3 else ""
     # A proven replacement makes the staged tree a duplicate, even when its workspace has returned.
     def removal_hold() -> Keep | None:
-        why = recovery_removal_hold(staged) or (go_build_hold() if duplicate and owner == "go-caches" else None)
+        # A Go cache staged by go-caches, or by scratch-mktemp when the staged tree is one, goes only while no
+        # Go build runs, as at its first removal (step_go_caches, step_scratch_mktemp).
+        go_cache = owner == "go-caches" or (owner == "scratch-mktemp" and is_go_cache(staged))
+        why = recovery_removal_hold(staged) or (go_build_hold() if duplicate and go_cache else None)
         return ("scan", why[1]) if duplicate and why and why[0] == "unknown" else why
 
     scan_failure: Keep = ("scan" if duplicate else "unknown", "the new process scan failed")

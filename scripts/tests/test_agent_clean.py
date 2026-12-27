@@ -11862,6 +11862,50 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertFalse(plain.exists())
         self.assertEqual((step.ok, step.removed), (True, 2))
 
+    def scratch_go_cache(self, scratch: Path) -> Path:
+        cache = scratch / "gocache-12666.2k2i5E"
+        cache.mkdir(parents=True)
+        _ = (cache / "trim.txt").write_text("1\n", encoding="utf-8")
+        _ = (cache / "README").write_text(self.m.GO_README + "\n", encoding="utf-8")
+        return cache
+
+    def test_scratch_mktemp_keeps_a_go_cache_when_a_go_build_starts_after_its_staging(self) -> None:
+        # Sol's review of 32b33edd: the last check must judge the staged copy, where the markers now are.
+        # Here no Go build runs until the cache has left its path, so only the check after staging sees one.
+        scratch = self.root / "scratch"
+        cache = self.scratch_go_cache(scratch)
+
+        def hold() -> Any:
+            return None if cache.exists() else ("running", "a Go build runs (4242 go1.27.3)")
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_SCRATCH_ROOTS": str(scratch)}), \
+                mock.patch.object(self.m, "go_build_hold", side_effect=hold), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.m.Step("scratch-mktemp", True)
+            self.m.step_scratch_mktemp(step)
+        self.assertTrue((cache / "trim.txt").is_file(), out.getvalue())
+        self.assertEqual((step.removed, step.kept["running"]), (0, 1), out.getvalue())
+
+    def test_recovery_keeps_a_staged_scratch_go_cache_duplicate_while_a_go_build_runs(self) -> None:
+        # Sol's review of 32b33edd: a scratch-mktemp Go cache left in staging, its path taken again since,
+        # was discarded by the next run's recovery with no check for a Go build; a go-caches one had that
+        # check. A staged scratch-mktemp copy that is a Go cache now waits for no Go build too.
+        scratch = self.root / "scratch"
+        cache = self.scratch_go_cache(scratch)
+        step = self.m.Step("scratch-mktemp", True)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(step.take(str(cache), str(scratch)), out.getvalue())
+        [item] = step.pending
+        staged = Path(item.q)
+        cache.mkdir()  # a build made its cache again at the old path
+        roots = {"AGENT_CLEAN_SCRATCH_ROOTS": str(scratch)}
+        running = ("running", "a Go build runs (4242 go1.27.3)")
+        said = self.recover(roots, mock.patch.object(self.m, "go_build_hold", return_value=running))
+        self.assertTrue((staged / "trim.txt").is_file(), said)
+        said = self.recover(roots, mock.patch.object(self.m, "go_build_hold", return_value=None))
+        self.assertFalse(staged.exists(), said)
+        self.assertTrue(cache.is_dir(), said)
+
     def scratch_mktemp_batch(self, read_staged: Callable[[Any, dict[str, Path]], Any]) -> tuple[Any, list[Path]]:
         scratch = self.root / "scratch"
         folders = [scratch / f"job.aB{n:04d}" for n in range(200)]
