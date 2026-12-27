@@ -226,8 +226,11 @@ the step decides the rest; at the step's end that walk goes on from there (it ho
 waits: the directory it stopped in is listed again, the names it had looked at passed over). A
 newly staged directory is cleared for removal only against a read begun after its move and still
 within the guard age (read again, up to READS times, else kept), with the memory pressure waited
-out first. Before removal the cleaner prefixes its suffix with "removing-"; each step but bazel-orphans
-moves one whose rm never starts (the budget spent, rm that could not start, a SIGTERM before it) back.
+out first. Before removal the cleaner prefixes its suffix with "removing-"; the serial removal of each
+step but bazel-orphans (not a Bazel removal worker's) moves one whose rm never starts (the budget
+spent, rm that could not start, a SIGTERM before it) back, and one whose rm failed once it had started
+keeps its mark. A SIGTERM's stop is held back from before the mark until rm starts or the directory is
+back (StopHold), and then raised; a stop held back starts no rm.
 A run stopped in between (a SIGTERM, an error) moves back each directory it has not decided before it
 ends. SIGTERM is taken from before staging recovery: one sent during it stops recovery, which takes
 back a cache directory's discard mark it wrote before its rm, and no step runs. The
@@ -342,8 +345,9 @@ whose path is too long to carry in a staged name or whose staging directory cann
 not be made (its parent is not a directory), or is one a removing run would refuse (staging_for: a
 dry run takes one of its caller's as well as root's, as a removing run as root takes root's); after
 a wait in a directory's walk, or a slow walk, it reads /proc again before it counts the directory, as
-a removing run's judgment would, and keeps it when the budget is spent first or that read is too slow
-for the guard.
+a removing run's judgment would: it keeps the directory when the budget is spent first, held when that
+read finds a holder, and stops the step when that read, with none, is too slow for the guard; and it
+does not count one whose walk ends past the budget, as a removing run stages nothing then.
 Walking and removing trees fills the slab with dentries and inodes. A run reads `full avg10` from
 AGENT_CLEAN_PRESSURE_FILE (/proc/pressure/memory) before removing each staged directory, before
 walking each Docker volume it considers for removal, before walking each cache directory, before
@@ -376,7 +380,8 @@ and moves back what it staged; past AGENT_CLEAN_GUARD_SECONDS the step fails and
 While the run says nothing for AGENT_CLEAN_PROGRESS_SECONDS (60), a line says what it is doing and
 how far it has got ("still ...: 600 s, 81234 entries"). This includes the Docker volume queries
 and removal. A command failure distinguishes a timeout (`timed out after N s`) from a launch error
-(`could not start: <error>`).
+(`could not start: <error>`: no process of it ran) and from an error once it had started (`failed once
+it had started: <error>`). A read of /proc as the user that ends past the budget starts no `docker ps`.
 
 With AGENT_CLEAN_LOG set, a run appends one JSON line to that file (one that finds the lock held, or
 cannot take it, writes none; it says so in the journal): each step's removals, bytes,
@@ -1030,19 +1035,36 @@ class NotStarted(str):
 
 
 def run(args: list[str], cwd: str | None = None, timeout: float = 600,
-        stdin: str | None = None, pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess[str] | str:
-    """ARGS' result, with STDIN as its input, or why it could not start (a NotStarted) or timed out. Its
-    program is found on command_env's PATH."""
+        stdin: str | None = None, pass_fds: tuple[int, ...] = (),
+        launched: Callable[[], None] | None = None) -> subprocess.CompletedProcess[str] | str:
+    """ARGS' result, with STDIN as its input, or why it could not start (a NotStarted: no process of it
+    ran), timed out, or failed once it had started (killed then, as subprocess.run does). LAUNCHED is
+    called once its process has started, before the run waits on it. Its program is found on
+    command_env's PATH."""
     try:
         # SIGTERM unblocked (take_sigterm): a command stops with the run when systemd stops it.
-        return subprocess.run(args, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout,
-                              check=False, stdin=None if stdin is not None else subprocess.DEVNULL,
-                              pass_fds=pass_fds, env=command_env(),
-                              preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}))
-    except subprocess.TimeoutExpired:
-        return f"timed out after {timeout:g} s"
+        process = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=pass_fds,
+                                   env=command_env(),
+                                   preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}))
     except OSError as e:
         return NotStarted(f"could not start: {e}")
+    with process:
+        try:
+            if launched is not None:
+                launched()
+            out, err = process.communicate(stdin, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            _ = process.wait()
+            return f"timed out after {timeout:g} s"
+        except OSError as e:  # it ran, and may have done part of its work
+            process.kill()
+            return f"failed once it had started: {e}"
+        except BaseException:  # a SIGTERM (Terminated): the command goes with the run
+            process.kill()
+            raise
+    return subprocess.CompletedProcess(args, process.returncode, out, err)
 
 
 def command_error(result: subprocess.CompletedProcess[str] | str) -> str:
@@ -3842,7 +3864,7 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
         step.map_retried[key] = max(step.map_retried.get(key, 0), count)
     step.map_unsettled.update(scan.map_unsettled)
     step.map_problems.extend(scan.map_problems)
-    if not ROOT:
+    if not ROOT and not BUDGET.spent():  # past the budget the read stops the step below: no docker ps starts
         boxes = containers_running()
         if boxes:
             say(f"cannot tell what holds what: {boxes}")
@@ -3995,15 +4017,37 @@ for _, children, _, fd in os.fwalk(path, onerror=fail, follow_symlinks=False):
 """
 
 
+class StopHold:
+    """Holds back a SIGTERM's stop of the main thread (SIGUSR1, which raises Terminated: take_sigterm)
+    from just before a removal's mark until its rm has started (release, which remove passes to run as
+    LAUNCHED) or the mark is taken back, so no stop falls in between and leaves a mark that says an rm
+    began when none did. A stop held back makes remove start no rm (stop_pending); release, at most
+    once, lets it through, and Terminated is raised there."""
+
+    def __init__(self) -> None:
+        self.mask: set[int | signal.Signals] | None = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+
+    def release(self) -> None:
+        mask, self.mask = self.mask, None
+        if mask is not None:
+            _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def stop_pending() -> bool:
+    """Whether a SIGTERM's stop waits, held back (StopHold)."""
+    return signal.SIGUSR1 in signal.sigpending()
+
+
 def remove(path: str, apply: bool, writable: bool = False, name: str = "", *, lock_fd: int | None = None,
-           before_rm: Callable[[], str | None] | None = None) -> str | None:
+           before_rm: Callable[[], str | None] | None = None, launched: Callable[[], None] | None = None) -> str | None:
     """Remove PATH whole, in place: `rm -rf --one-file-system`, which never descends into another
     filesystem mounted inside it, said as NAME (its name before its quarantine). WRITABLE gives
     directories write access first (Bazel makes parts read-only). Neither command starts once the run's time
-    budget is spent (Budget), checked before each, and one under way stops at it: what is left stays
-    where it is, said, for the next run to finish. BEFORE_RM can return the marked path to remove.
-    Return the reason on failure, a NotStarted when no rm ran (the budget, or rm could not start),
-    otherwise None."""
+    budget is spent (Budget), or a stop is held back (StopHold), checked before each, and one under way
+    stops at the budget: what is left stays where it is, said, for the next run to finish. BEFORE_RM can
+    return the marked path to remove; LAUNCHED is called once rm has started (run).
+    Return the reason on failure, a NotStarted when no rm ran (the budget, a stop held back, or rm
+    could not start), otherwise None."""
     if not apply:
         say(f"would remove {name or path}")
         return None
@@ -4014,9 +4058,17 @@ def remove(path: str, apply: bool, writable: bool = False, name: str = "", *, lo
             return True
         return False
 
+    def stopping() -> bool:
+        if stop_pending():
+            say(f"the run is stopping: {name or path} is not removed")
+            return True
+        return False
+
     DOING.now(f"removing {name or path}")
     if spent():
         return NotStarted("the run's time budget is spent")
+    if stopping():
+        return NotStarted("the run is stopping")
     # A worker can be killed while its rm is still in uninterruptible I/O.
     # Keep the lock open in that subprocess as well as in the worker itself.
     run_removal = run if lock_fd is None else partial(run, pass_fds=(lock_fd,))
@@ -4029,7 +4081,10 @@ def remove(path: str, apply: bool, writable: bool = False, name: str = "", *, lo
             return NotStarted("the run's time budget is spent")
     if before_rm is not None:
         path = before_rm() or path
-    r = run_removal(["rm", "-rf", "--one-file-system", "--", path], timeout=min(36000.0, max(1.0, BUDGET.left())))
+    timeout = min(36000.0, max(1.0, BUDGET.left()))
+    if stopping():  # held back since before the mark, or arrived since: no rm starts
+        return NotStarted("the run is stopping")
+    r = run_removal(["rm", "-rf", "--one-file-system", "--", path], timeout=timeout, launched=launched)
     if isinstance(r, NotStarted):  # no rm ran: all of it is still there
         say(f"FAILED to remove {path}: rm {r}")
         return NotStarted(f"cannot remove {name or path}: rm {r}")
@@ -5086,9 +5141,11 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
         check()
         # A cache directory's discard whose rm command never starts (a refusal, an error, the budget, rm
         # that could not start, a SIGTERM) loses the mark this call wrote, so no run finishes it
-        # unchecked: the next one checks it as cache-dirs would take it. Another step's keeps its mark,
-        # as before.
+        # unchecked: the next one checks it as cache-dirs would take it. A SIGTERM's stop is held back
+        # from before the mark until rm starts or the mark is gone (StopHold). Another step's keeps its
+        # mark, as before.
         unmarked, started = "", False
+        hold = StopHold() if cache else None
 
         def unmark() -> None:
             nonlocal staged
@@ -5098,28 +5155,33 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
             except OSError as e:
                 say(f"cannot unmark {staged} ({e}): the next run finishes its discard")
 
-        def before_rm() -> None:
+        def launched() -> None:
             nonlocal started
-            check()
             started = True
+            if hold is not None:
+                hold.release()
 
         try:
-            if duplicate and not suffix.startswith(DISCARDING):
-                marked = mark_removal(staged, DISCARDING)
-                unmarked, staged = (staged if cache else ""), marked
-                check()  # the mark took time too
-            name = (f"staged duplicate {staged} of {path} ({walk.bytes} allocated bytes)" if duplicate
-                    else f"{path} (its rm began in an earlier run)")
-            cause = remove(staged, True, writable=not duplicate or owner in BAZEL_STEPS, name=name, lock_fd=lock_fd,
-                           before_rm=before_rm)
-        except BaseException:
-            if unmarked and not started:
+            try:
+                if duplicate and not suffix.startswith(DISCARDING):
+                    marked = mark_removal(staged, DISCARDING)
+                    unmarked, staged = (staged if cache else ""), marked
+                    check()  # the mark took time too
+                name = (f"staged duplicate {staged} of {path} ({walk.bytes} allocated bytes)" if duplicate
+                        else f"{path} (its rm began in an earlier run)")
+                cause = remove(staged, True, writable=not duplicate or owner in BAZEL_STEPS, name=name, lock_fd=lock_fd,
+                               before_rm=check, launched=launched)
+            except BaseException:
+                if unmarked and not started:
+                    unmark()
+                raise
+            if cause is None:
+                step.removed += 1
+            elif unmarked and isinstance(cause, NotStarted):  # no rm ran; once one ran, the mark stays
                 unmark()
-            raise
-        if cause is None:
-            step.removed += 1
-        elif unmarked and isinstance(cause, NotStarted):  # no rm ran; once one ran, the mark stays
-            unmark()
+        finally:
+            if hold is not None:
+                hold.release()
         return cause is None or BUDGET.reached
     except RemovalRefused as e:
         say(f"keep {path} staged at {staged}: {e}")
@@ -5517,19 +5579,23 @@ class Step:
             if not why and walk.done and (
                     PACER.waited != self.scan.waited or time.monotonic() - self.scan.taken > self.recheck):
                 # A wait in the walk, or a slow one: read again, as a removing run's judgment would (judge),
-                # unless the budget is spent; a read too slow for the guard keeps it, as there.
+                # unless the budget is spent; a read too slow for the guard that finds no holder keeps it,
+                # as there.
                 fresh = None if BUDGET.spent() else self.read()
                 if BUDGET.reached:
                     why = BUDGET_KEEP
                 elif fresh is None:  # a read that is refused or fails its checks stops the step (live_read)
                     self.stopped = True
                     why = ("unknown", "the read of /proc after its walk failed its checks")
-                elif (late := time.monotonic() - fresh.taken) > self.recheck:
-                    why = self.too_slow(late)
                 else:
+                    late = time.monotonic() - fresh.taken
                     self.scan = fresh
                     self.saw(fresh)
                     why = self.guarded(path, fresh) or (also(path) if also else None) or walk.held(fresh.inodes)
+                    if not why and late > self.recheck:
+                        why = self.too_slow(late)
+            if not why and walk.done and BUDGET.spent():  # spent as its walk ended: not counted, as not staged
+                why = BUDGET_KEEP
             if why or not walk.done:
                 self.keep(path, why or BUDGET_KEEP)
                 return False
@@ -5858,53 +5924,65 @@ class Step:
                     return
                 continue
             staged = item.q
+            # From before its mark until its rm starts or it is back, a SIGTERM's stop is held back
+            # (StopHold): one in between would leave a mark that says an rm began when none did.
+            hold = StopHold() if self.name != "bazel-orphans" and workers is None else None
             try:
-                if self.name != "bazel-orphans":
-                    staged = mark_removal(item.q)
-            except OSError as e:
-                item.walk.close()
-                self.fail(f"cannot mark {item.path}'s rm as begun: {e}")
-                _ = self.restore_staged(item, item.q)
-                self.keep(item.path, ("unknown", f"cannot mark its rm as begun: {e}"))
+                try:
+                    if self.name != "bazel-orphans":
+                        staged = mark_removal(item.q)
+                except OSError as e:
+                    item.walk.close()
+                    self.fail(f"cannot mark {item.path}'s rm as begun: {e}")
+                    _ = self.restore_staged(item, item.q)
+                    self.keep(item.path, ("unknown", f"cannot mark its rm as begun: {e}"))
+                    _ = undecided.pop(0)
+                    continue
                 _ = undecided.pop(0)
-                continue
-            _ = undecided.pop(0)
-            item.walk.close()
-            if workers is not None:
+                item.walk.close()
+                if workers is not None:
+                    assert fresh is not None
+                    workers.start(self, staged, item, fresh.taken + self.recheck)
+                    continue
                 assert fresh is not None
-                workers.start(self, staged, item, fresh.taken + self.recheck)
-                continue
-            assert fresh is not None
-            try:
-                cause = self.remove_judged(item, staged, fresh.taken + self.recheck)
-            except RemovalRefused as e:
-                self.restore_refused(item, staged, e.why)
-                continue
-            if cause:
-                if not BUDGET.reached:  # one stopped at the budget is said, and the next run finishes it
-                    self.fail(cause)
-                continue
-            self.removed += 1
-            self.removed_staged.append(item.walk)
+                try:
+                    cause = self.remove_judged(item, staged, fresh.taken + self.recheck, hold)
+                except RemovalRefused as e:
+                    self.restore_refused(item, staged, e.why)
+                    continue
+                if cause:
+                    if not BUDGET.reached:  # one stopped at the budget is said, and the next run finishes it
+                        self.fail(cause)
+                    continue
+                self.removed += 1
+                self.removed_staged.append(item.walk)
+            finally:
+                if hold is not None:
+                    hold.release()
 
-    def remove_judged(self, item: Staged, staged: str, expires: float) -> str | None:
+    def remove_judged(self, item: Staged, staged: str, expires: float, hold: StopHold | None = None) -> str | None:
         if self.name != "bazel-orphans":
             # The read the judgment took may not be past the guard age as the rm starts: marking it,
             # and a chmod (WRITABLE, which can take minutes), take time too (check_removal_guard; a
             # refusal moves it back, restore_refused). One whose rm command never started (the budget,
-            # rm that could not start, a SIGTERM) goes back too, as a removal worker's does
-            # (BazelRemovals): its mark says an rm began.
+            # a SIGTERM's stop, held back until then: HOLD, or rm that could not start) goes back too,
+            # as a removal worker's does (BazelRemovals): its mark says an rm began.
             check_removal_guard(expires, None)
             started = False
 
             def rm_starts() -> None:
-                nonlocal started
                 if item.writable:
                     check_removal_guard(expires, None)
+
+            def launched() -> None:
+                nonlocal started
                 started = True
+                if hold is not None:
+                    hold.release()
 
             try:
-                cause = remove(staged, True, item.writable, name=item.path, lock_fd=self.lock_fd, before_rm=rm_starts)
+                cause = remove(staged, True, item.writable, name=item.path, lock_fd=self.lock_fd, before_rm=rm_starts,
+                               launched=launched)
             except RemovalRefused:
                 raise
             except BaseException:
@@ -8245,10 +8323,11 @@ def tell(message: str, key: str) -> str:
 
 
 def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[int, int]], *,
-           recovery_passed_over_count: int = 0, leftovers: tuple[str, str] | None = None) -> None:
+           recovery_passed_over_count: int = 0, leftovers: tuple[str, str] | None = None,
+           apply: bool | None = None) -> None:
     """The run's notice, when AGENT_CLEAN_NOTIFY=1 and it failed or left a disk low (LEFTOVERS, why
     moving back what earlier runs left staged failed, as notice takes it), and its line in
-    AGENT_CLEAN_LOG, when that is set."""
+    AGENT_CLEAN_LOG, when that is set, saying whether the run removed (APPLY, else its first step's)."""
     after = free_space()
     floor = setting("AGENT_CLEAN_FREE_GIB", 300)
     low = [f"{m} {a / 2**30:.0f} GiB free" for m, (a, _) in after.items() if a < floor * 2**30]
@@ -8258,7 +8337,8 @@ def record(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[
         told = notice(steps, ok, low, floor, log, started, leftovers=leftovers)
     if not log:
         return
-    record_line(steps, ok, started, before, after, told, log, recovery_passed_over_count=recovery_passed_over_count)
+    record_line(steps, ok, started, before, after, told, log, recovery_passed_over_count=recovery_passed_over_count,
+                apply=apply)
 
 
 def plain(text: str) -> str:
@@ -8373,14 +8453,15 @@ def map_retry_counts(steps: list[Step]) -> dict[str, int]:
 
 def record_line(steps: list[Step], ok: bool, started: float, before: dict[str, tuple[int, int]],
                 after: dict[str, tuple[int, int]], told: str | None, log: str, *,
-                recovery_passed_over_count: int = 0) -> None:
-    """The run's line in LOG."""
+                recovery_passed_over_count: int = 0, apply: bool | None = None) -> None:
+    """The run's line in LOG; APPLY, whether the run removed, else its first step's (a run that ran
+    no step, a SIGTERM in staging recovery or a budget spent before it, has none)."""
     priority_warnings = sorted({warning for step in steps if step.bazel_removals is not None
                                 for warning in step.bazel_removals.priority_warnings})
     line = {
         "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "seconds": int(time.time() - started),
-        "apply": bool(steps and steps[0].apply),
+        "apply": apply if apply is not None else bool(steps and steps[0].apply),
         "ok": ok,
         "steps": [{"step": s.name, "ok": s.ok, "removed": s.removed, "bytes": s.bytes, "kept": dict(s.kept),
                    "not_entered": dict(s.not_entered), "error": s.error or None, "paused": s.paused,
@@ -8535,7 +8616,7 @@ def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bo
     disks("after")
     ok = leftovers_ok and all(s.ok for s in steps)
     record(steps, ok, started, before, recovery_passed_over_count=recovery_passed_over_count,
-           leftovers=None if leftovers_ok else leftovers_cause)
+           leftovers=None if leftovers_ok else leftovers_cause, apply=apply)
     return 0 if ok else 1
 
 
