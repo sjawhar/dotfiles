@@ -9574,23 +9574,44 @@ move_to_there_undo() {
     done
     MOVE_TO_UNDO=()
 }
+# Each step back is written down before its change, so it changes nothing when the change was not
+# made, or when somebody has moved the branch or HEAD on from what the move set.
+# move_to_there_head_back TREE SET REF AT, move_to_there_branch_back COMMON BRANCH SET TIP
+move_to_there_head_back() {
+    [[ "$(git -C "$1" rev-parse -q --verify HEAD)" == "$2" ]] || return 0
+    if [[ -n "$3" ]]; then git -C "$1" symbolic-ref HEAD "$3"; else git -C "$1" update-ref --no-deref HEAD "$4" "$2"; fi
+}
+move_to_there_branch_back() {
+    [[ "$(git --git-dir="$1" rev-parse -q --verify "refs/heads/$2")" == "$3" ]] || return 0
+    if [[ -n "$4" ]]; then git --git-dir="$1" update-ref "refs/heads/$2" "$4" "$3"; else git --git-dir="$1" update-ref -d "refs/heads/$2" "$3"; fi
+}
+# move_to_there_unlock GITDIR OWN: OWN/lock is the move's own name for GITDIR/index.lock.
+move_to_there_unlock() {
+    [[ ! "$2/lock" -ef "$1/index.lock" ]] || rm -f "$1/index.lock"
+    rm -rf "$2"
+}
 # move_to_there_attach TREE COMMON HEAD BRANCH FRESH, for each tree: the tree gets its source's HEAD
 # and branch, and an index rebuilt from HEAD. Every tree is checked before one is changed, and when
-# a change fails, or a signal ends this, all are put back. What a tree that is not FRESH loses is
+# a change fails, or a signal ends this, all are put back. It holds git's own lock on each index, so
+# no other git command stages or commits there meanwhile. What a tree that is not FRESH loses is
 # kept under refs/agentbox-replaced first: a commit that the new HEAD does not have, and what was
 # staged. Prints "<commit|staged> TAB <tree> TAB <ref>" for each.
 move_to_there_attach() {
-    local -a args=("$@") trees=() dirs=() tips=() refs=() ats=()
-    local i n w c head b dir old tree
+    local -a args=("$@") moved=() dirs=() owns=() tips=() refs=() ats=()
+    local i n w c head b dir own old tree
     MOVE_TO_UNDO=()
     trap move_to_there_undo EXIT
-    for ((i = 0; i < ${#args[@]}; i += 5)); do trees+=("${args[i]}"); done
+    for ((i = 0; i < ${#args[@]}; i += 5)); do moved+=("${args[i]}"); done
     for ((i = n = 0; i < ${#args[@]}; i += 5, n++)); do
         w="${args[i]}" c="${args[i + 1]}" head="${args[i + 2]}" b="${args[i + 3]}"
-        move_to_there_free "$c" "$b" "${trees[@]}" || return 1
-        dir="$(git -C "$w" rev-parse --absolute-git-dir)" || return 1
-        [[ ! -e "$dir/index.lock" ]] || { echo "another git command works in $w there: $dir/index.lock" >&2; return 1; }
-        dirs[n]="$dir" tips[n]="" refs[n]="" ats[n]=""
+        move_to_there_free "$c" "$b" "${moved[@]}" || return 1
+        dir="$(git -C "$w" rev-parse --absolute-git-dir)" && own="$(mktemp -d "$dir/agentbox-attach.XXXXXX")" || return 1
+        dirs[n]="$dir" owns[n]="$own" tips[n]="" refs[n]="" ats[n]=""
+        MOVE_TO_UNDO+=("$(printf '%q ' move_to_there_unlock "$dir" "$own")")
+        : >"$own/lock" || return 1
+        ln "$own/lock" "$dir/index.lock" 2>/dev/null \
+            || { echo "another git command works in $w there: $dir/index.lock" >&2; return 1; }
+        [[ ! -e "$dir/index" ]] || cp -p "$dir/index" "$own/index" || return 1
         [[ -z "$b" ]] || tips[n]="$(git --git-dir="$c" rev-parse -q --verify "refs/heads/$b^{commit}")" || tips[n]=""
         refs[n]="$(git -C "$w" symbolic-ref -q HEAD)" || refs[n]=""
         ats[n]="$(git -C "$w" rev-parse -q --verify 'HEAD^{commit}')" || ats[n]=""
@@ -9602,8 +9623,8 @@ move_to_there_attach() {
             git --git-dir="$c" update-ref "refs/agentbox-replaced/$old" "$old" || return 1
             printf 'commit\t%s\trefs/agentbox-replaced/%s\n' "$w" "$old"
         done
-        [[ -e "$dir/index" ]] || continue
-        tree="$(git -C "$w" write-tree)" || return 1
+        [[ -e "$own/index" ]] || continue
+        tree="$(GIT_INDEX_FILE="$own/index" git -C "$w" write-tree)" || return 1
         [[ "$tree" != "$(git -C "$w" rev-parse -q --verify 'HEAD^{tree}')" ]] || continue
         old="$(git -C "$w" -c user.name=agentbox -c user.email=agentbox@localhost commit-tree "$tree" \
             ${ats[n]:+-p "${ats[n]}"} -m "staged in $w before agentbox move")" || return 1
@@ -9611,33 +9632,27 @@ move_to_there_attach() {
         printf 'staged\t%s\trefs/agentbox-replaced/%s\n' "$w" "$old"
     done
     for ((i = n = 0; i < ${#args[@]}; i += 5, n++)); do
-        w="${args[i]}" c="${args[i + 1]}" head="${args[i + 2]}" b="${args[i + 3]}" dir="${dirs[n]}"
+        w="${args[i]}" c="${args[i + 1]}" head="${args[i + 2]}" b="${args[i + 3]}" dir="${dirs[n]}" own="${owns[n]}"
+        # A branch or a detached HEAD moves only from the commit it had above: what jj, which takes
+        # no index lock, put there since then stops the move.
         if [[ -n "$b" ]]; then
-            # Only from the commit it had above: a commit made there since then stops the move.
+            MOVE_TO_UNDO+=("$(printf '%q ' move_to_there_branch_back "$c" "$b" "$head" "${tips[n]}")")
             git --git-dir="$c" update-ref "refs/heads/$b" "$head" "${tips[n]}" || return 1
-            if [[ -n "${tips[n]}" ]]; then
-                MOVE_TO_UNDO+=("git --git-dir=$(printf '%q' "$c") update-ref $(printf '%q' "refs/heads/$b") ${tips[n]}")
-            else
-                MOVE_TO_UNDO+=("git --git-dir=$(printf '%q' "$c") update-ref -d $(printf '%q' "refs/heads/$b")")
-            fi
         fi
-        if [[ -n "${refs[n]}" ]]; then
-            MOVE_TO_UNDO+=("git -C $(printf '%q' "$w") symbolic-ref HEAD $(printf '%q' "${refs[n]}")")
-        elif [[ -n "${ats[n]}" ]]; then
-            MOVE_TO_UNDO+=("git -C $(printf '%q' "$w") update-ref --no-deref HEAD ${ats[n]}")
-        fi
-        if [[ -n "$b" ]]; then git -C "$w" symbolic-ref HEAD "refs/heads/$b" || return 1
-        else git -C "$w" update-ref --no-deref HEAD "$head" || return 1; fi
-        if [[ -e "$dir/index" ]]; then
-            cp -p "$dir/index" "$dir/agentbox-index" || return 1
-            MOVE_TO_UNDO+=("mv $(printf '%q' "$dir/agentbox-index") $(printf '%q' "$dir/index")")
+        MOVE_TO_UNDO+=("$(printf '%q ' move_to_there_head_back "$w" "$head" "${refs[n]}" "${ats[n]}")")
+        if [[ -z "${refs[n]}" ]]; then git -C "$w" update-ref --no-deref HEAD "$head" "${ats[n]}" || return 1
+        elif [[ -z "$b" ]]; then git -C "$w" update-ref --no-deref HEAD "$head" || return 1; fi
+        [[ -z "$b" ]] || git -C "$w" symbolic-ref HEAD "refs/heads/$b" || return 1
+        if [[ -e "$own/index" ]]; then
+            cp -p "$own/index" "$own/new" || return 1
+            MOVE_TO_UNDO+=("$(printf '%q ' cp -p "$own/index" "$dir/index")")
         else
-            MOVE_TO_UNDO+=("rm -f $(printf '%q' "$dir/index")")
+            MOVE_TO_UNDO+=("$(printf '%q ' rm -f "$dir/index")")
         fi
-        git -C "$w" reset -q || return 1
+        GIT_INDEX_FILE="$own/new" git -C "$w" reset -q && mv "$own/new" "$dir/index" || return 1
     done
     MOVE_TO_UNDO=()
-    for dir in "${dirs[@]}"; do rm -f "$dir/agentbox-index"; done
+    for n in "${!dirs[@]}"; do move_to_there_unlock "${dirs[n]}" "${owns[n]}"; done
 }
 
 # Before the first copy (STAGE preflight) and after the hang-up, before the last one: push each
@@ -9837,16 +9852,17 @@ jj -R \"\$w\" --ignore-working-copy op log --no-graph >/dev/null" </dev/null
 # hang-up it is for a clone of this move's own only: another tree there is not ours yet.
 move_to_git_native_attach() {
     local target="$1" stage="$2" n w what tree ref rc=0
-    local -a trees=()
+    local -a moved=()
     for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
         w="${n%%$'\t'*}"
         [[ "$stage" != preflight || -n "${MOVE_TO_FRESH[$w]:-}" ]] || continue
-        trees+=("$w" "${n#*$'\t'}" "${MOVE_TO_PUSHED[$w]%%$'\t'*}" "${MOVE_TO_PUSHED[$w]#*$'\t'}" "${MOVE_TO_FRESH[$w]:-}")
+        moved+=("$w" "${n#*$'\t'}" "${MOVE_TO_PUSHED[$w]%%$'\t'*}" "${MOVE_TO_PUSHED[$w]#*$'\t'}" "${MOVE_TO_FRESH[$w]:-}")
     done
-    (( ${#trees[@]} )) || return 0
+    (( ${#moved[@]} )) || return 0
     [[ -n "$MOVE_TO_DELTA_DIR" ]] || MOVE_TO_DELTA_DIR="$(mktemp -d)" || return 1
-    move_to_fg move_remote "$target" "$(declare -f move_to_there_free move_to_there_undo move_to_there_attach)
-move_to_there_attach $(printf '%q ' "${trees[@]}")" </dev/null >"$MOVE_TO_DELTA_DIR/kept" || rc=$?
+    move_to_fg move_remote "$target" "$(declare -f move_to_there_free move_to_there_undo move_to_there_head_back move_to_there_branch_back \
+        move_to_there_unlock move_to_there_attach)
+move_to_there_attach $(printf '%q ' "${moved[@]}")" </dev/null >"$MOVE_TO_DELTA_DIR/kept" || rc=$?
     while IFS=$'\t' read -r what tree ref; do
         case "$what" in
             commit) say "$tree on $target had a commit that the moved HEAD does not have; it is kept there as $ref" ;;

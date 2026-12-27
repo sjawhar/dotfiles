@@ -3193,7 +3193,53 @@ class AgentboxMove(unittest.TestCase):
                 self.assertEqual((self.root / "hit").exists(), how != "index.lock")
                 self.assertEqual(self.tree_state(one, two), before)
                 self.assertIn("MOVE FAILED: the branch, HEAD and index", moved.stdout)
-                self.assertEqual([str(p) for p in (there / ".git").rglob("agentbox-index")], [])
+                self.assertEqual([str(p) for p in (there / ".git").rglob("agentbox-attach*")], [])
+                self.assertEqual([str(p) for p in (there / ".git").rglob("index.lock")],
+                                 [str(there / ".git/worktrees/two/index.lock")] if how == "index.lock" else [])
+
+    def test_another_session_s_git_during_the_attach_loses_nothing(self) -> None:
+        # Tree one is changed, then the reset of tree two fails. Meanwhile somebody works in one: with
+        # git, which the lock turns away; or as jj does, which moves the branch or HEAD without it.
+        commit = 'c="$(/usr/bin/git -C "$ONE" commit-tree -p "$AT" -m theirs "HEAD^{tree}")"; echo "$c" >"$HIT"'
+        cases = {
+            "git add": ("*/two reset -q", 'env -u GIT_INDEX_FILE /usr/bin/git -C "$ONE" add file 2>"$HIT"; exit 1'),
+            "git commit": ("*/two reset -q", 'env -u GIT_INDEX_FILE /usr/bin/git -C "$ONE" commit -qam theirs 2>"$HIT"; exit 1'),
+            "jj on the branch, after the change": (
+                "*/two reset -q", f'AT=refs/heads/one; {commit}; /usr/bin/git -C "$ONE" update-ref refs/heads/one "$c"; exit 1'),
+            "jj on HEAD, before the change": (
+                "*update-ref refs/heads/one *", f'AT=HEAD; {commit}; /usr/bin/git -C "$ONE" update-ref --no-deref HEAD "$c"'),
+            "TERM after the branch moved": (
+                "*update-ref refs/heads/one *", 'echo hit >"$HIT"; /usr/bin/git "$@"; kill -TERM "$PPID"; sleep 1; exit 0'),
+        }
+        for i, (what, (when, act)) in enumerate(cases.items()):
+            with self.subTest(what=what):
+                if i:
+                    self.tearDown()
+                    self.setUp()
+                repo, there, one = self.two_linked_trees()
+                self.git("worktree", "add", "-q", "-b", "one", str(one), cwd=there)
+                _ = self.target_commit(one, "one")
+                if "HEAD" in what:
+                    self.git("checkout", "-q", "--detach", cwd=one)
+                before = self.tree_state(one)
+                hit = self.root / "hit"
+                identity = "".join(f"export GIT_{who}_{key}\n" for who in ("AUTHOR", "COMMITTER") for key in (
+                    "NAME=t", "EMAIL=t@example.com"))
+                write_stub(self.stubs, "git", f'ONE="{one}" HIT="{hit}"\nif [ ! -e "$HIT" ]; then case "$*" in\n'
+                                              f'{when.replace(" ", chr(92) + " ")}) {identity}{act} ;;\nesac; fi\nexec /usr/bin/git "$@"')
+                moved = self.two_tree_run(repo, self.FINAL)
+                self.assertEqual(moved.returncode, 1, moved.stdout + moved.stderr)
+                self.assertTrue(hit.exists(), "the other session's command did not run")
+                if what.startswith("jj"):
+                    theirs = hit.read_text(encoding="utf-8").strip()
+                    ref = "HEAD" if "HEAD" in what else "refs/heads/one"
+                    self.assertEqual(self.git_out(one, "rev-parse", ref), theirs)
+                else:
+                    self.assertEqual(self.tree_state(one), before)
+                    if what.startswith("git"):
+                        self.assertIn("index.lock", hit.read_text(encoding="utf-8"))
+                self.assertEqual([str(p) for p in (there / ".git").rglob("*") if p.name == "index.lock" or
+                                  p.name.startswith("agentbox-attach")], [])
 
     def test_a_finished_git_move_keeps_what_the_target_had_staged(self) -> None:
         repo, there = self.native_clone_fixture()
