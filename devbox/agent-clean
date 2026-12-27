@@ -138,8 +138,9 @@ The steps, biggest first:
   scratch-mktemp  as root: each directory directly under /mnt/scratch/<user>, /mnt/nvme/<user> or
                   /mnt/nvme/<user>/scratch named as `mktemp -d` names one (a name, a dot, then 6 to 10
                   letters and digits with a lowercase letter, a capital and a digit among them:
-                  ci5r15.azZ292) that is dead; never gocache, a named folder (project.backup,
-                  project.Backup) or anything not a directory
+                  ci5r15.azZ292) that is dead, and, when it is itself a Go build cache, only while no
+                  Go build runs; never the folder named exactly gocache, a name the pattern does not
+                  match (project.backup, project.Backup) or anything not a directory
   stale-tmp       as root: each regular file of the box user's under /tmp and the box user's tmp
                   roots unchanged for 2 days (mtime and ctime), except one a process holds, one
                   beside a file a process has open or mapped, one below a process's working
@@ -6913,9 +6914,11 @@ def budget_stops(step: Step, left: int) -> bool:
     return True
 
 
-def clean_folders(step: Step, entries: list[tuple[str, str]]) -> None:
-    """Remove each of ENTRIES (root, directory) that is dead (header), whole, as root. Once the run's
-    time budget is spent it looks at no further entry, and says how many it left for the next run."""
+def clean_folders(step: Step, entries: list[tuple[str, str]], also: Callable[[str], Keep | None] | None = None) -> None:
+    """Remove each of ENTRIES (root, directory) that is dead (header), whole, as root, and for which
+    ALSO, when given, names no reason to keep it, before its staging and again at the final guard.
+    Once the run's time budget is spent it looks at no further entry, and says how many it left for
+    the next run."""
     if not step.first_read():
         return
     cutoff = temp_cutoff()
@@ -6925,11 +6928,11 @@ def clean_folders(step: Step, entries: list[tuple[str, str]]) -> None:
             stopped = f"; time budget reached; {len(entries) - n} folders left for the next run"
             break
         DOING.now(f"{step.name}: at folder {n + 1} of {len(entries)}, {entry}")
-        why = step.guarded(entry, step.scan) or dir_age(entry, cutoff)
+        why = step.guarded(entry, step.scan) or dir_age(entry, cutoff) or (also(entry) if also else None)
         if why:
             step.keep(entry, why)
             continue
-        _ = step.take(entry, root)  # the final guard reads /proc again when its read is old
+        _ = step.take(entry, root, also=also)  # the final guard reads /proc again when its read is old
         if step.stopped:
             stopped = f"; stopped at entry {n + 1}"
             break
@@ -7005,7 +7008,19 @@ def step_scratch_mktemp(step: Step) -> None:
             else:
                 step.kept["named"] += 1
     say(f"scratch-mktemp: {len(entries)} directories named as mktemp names them; {step.kept['named']} named folders left alone")
-    clean_folders(step, entries)
+
+    def no_build_if_go_cache(entry: str) -> Keep | None:
+        """A folder that is itself a Go build cache goes only while no Go build runs, as the go-caches
+        step's caches do: Go can name its cache in its configuration file (go env -w GOCACHE), so no
+        process's arguments, environment or open files need show that a build uses it."""
+        if not is_go_cache(entry):
+            return None
+        why = go_build_hold()
+        if why and why[0] == "unknown":
+            step.fail(why[1])
+        return why
+
+    clean_folders(step, entries, also=no_build_if_go_cache)
 
 
 # --- stale-tmp ---------------------------------------------------------------------------------
