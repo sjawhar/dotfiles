@@ -3208,6 +3208,9 @@ class AgentboxMove(unittest.TestCase):
                 "*/two reset -q", f'AT=refs/heads/one; {commit}; /usr/bin/git -C "$ONE" update-ref refs/heads/one "$c"; exit 1'),
             "jj on HEAD, before the change": (
                 "*update-ref refs/heads/one *", f'AT=HEAD; {commit}; /usr/bin/git -C "$ONE" update-ref --no-deref HEAD "$c"'),
+            "HEAD on another branch of that commit": (
+                "*/two reset -q", '/usr/bin/git -C "$ONE" branch theirs refs/heads/one; echo hit >"$HIT"; '
+                                  '/usr/bin/git -C "$ONE" symbolic-ref HEAD refs/heads/theirs; exit 1'),
             "TERM after the branch moved": (
                 "*update-ref refs/heads/one *", 'echo hit >"$HIT"; /usr/bin/git "$@"; kill -TERM "$PPID"; sleep 1; exit 0'),
         }
@@ -3219,7 +3222,7 @@ class AgentboxMove(unittest.TestCase):
                 repo, there, one = self.two_linked_trees()
                 self.git("worktree", "add", "-q", "-b", "one", str(one), cwd=there)
                 _ = self.target_commit(one, "one")
-                if "HEAD" in what:
+                if what.startswith("jj on HEAD"):
                     self.git("checkout", "-q", "--detach", cwd=one)
                 before = self.tree_state(one)
                 hit = self.root / "hit"
@@ -3234,12 +3237,48 @@ class AgentboxMove(unittest.TestCase):
                     theirs = hit.read_text(encoding="utf-8").strip()
                     ref = "HEAD" if "HEAD" in what else "refs/heads/one"
                     self.assertEqual(self.git_out(one, "rev-parse", ref), theirs)
+                elif what.startswith("HEAD"):
+                    self.assertEqual(self.git_out(one, "symbolic-ref", "HEAD"), "refs/heads/theirs")
                 else:
                     self.assertEqual(self.tree_state(one), before)
                     if what.startswith("git"):
                         self.assertIn("index.lock", hit.read_text(encoding="utf-8"))
                 self.assertEqual([str(p) for p in (there / ".git").rglob("*") if p.name == "index.lock" or
                                   p.name.startswith("agentbox-attach")], [])
+
+    def test_the_attach_leaves_no_lock_and_drops_no_index_it_could_not_put_back(self) -> None:
+        for i, (what, code) in enumerate({"TERM as it unlocks": 0, "TERM as it undoes": 1, "no copy back": 1,
+                                          "no unlock": 1}.items()):
+            with self.subTest(what=what):
+                if i:
+                    self.tearDown()
+                    self.setUp()
+                repo, there, one = self.two_linked_trees()
+                self.git("worktree", "add", "-q", "-b", "one", str(one), cwd=there)
+                _ = self.target_commit(one, "one")
+                before, hit = self.tree_state(one), self.root / "hit"
+                gitdir = there / ".git/worktrees/one"
+                saved = (gitdir / "index").read_bytes()
+                if code and what != "no unlock":
+                    write_stub(self.stubs, "git", 'case "$*" in *"/two reset -q") exit 1 ;; esac\nexec /usr/bin/git "$@"')
+                if what == "no copy back":
+                    write_stub(self.stubs, "cp", f'case "$*" in *" {gitdir}/index") touch "{hit}"; exit 1 ;; esac\nexec /usr/bin/cp "$@"')
+                else:
+                    act = "exit 1" if what == "no unlock" else 'kill -TERM "$PPID"'
+                    write_stub(self.stubs, "rm", f'case "$*" in *"{gitdir}/index.lock") touch "{hit}"; {act} ;; esac\nexec /usr/bin/rm "$@"')
+                moved = self.two_tree_run(repo, self.FINAL)
+                self.assertEqual(moved.returncode, code, moved.stdout + moved.stderr)
+                self.assertTrue(hit.exists(), "the fault was not reached")
+                left = [q for q in (there / ".git").rglob("*") if q.name == "index.lock" or q.name.startswith("agentbox-attach")]
+                if what == "no unlock":
+                    self.assertIn(f"could not remove {gitdir}/index.lock", moved.stderr)
+                elif what == "no copy back":
+                    self.assertNotIn("index.lock", [q.name for q in left])
+                    self.assertIn(saved, [(q / "index").read_bytes() for q in left if q.parent == gitdir])
+                else:
+                    self.assertEqual(left, [])
+                    if code:
+                        self.assertEqual(self.tree_state(one), before)
 
     def test_a_finished_git_move_keeps_what_the_target_had_staged(self) -> None:
         repo, there = self.native_clone_fixture()

@@ -9566,29 +9566,33 @@ move_to_there_free() {
         esac
     done <<<"$list"
 }
-MOVE_TO_UNDO=()
+MOVE_TO_UNDO=() MOVE_TO_UNDO_FAILED=""
 move_to_there_undo() {
     local i
+    trap '' TERM INT HUP
     for ((i = ${#MOVE_TO_UNDO[@]} - 1; i >= 0; i--)); do
-        eval "${MOVE_TO_UNDO[i]}" || echo "could not put back: ${MOVE_TO_UNDO[i]}" >&2
+        eval "${MOVE_TO_UNDO[i]}" || { MOVE_TO_UNDO_FAILED=1; echo "could not put back: ${MOVE_TO_UNDO[i]}" >&2; }
     done
     MOVE_TO_UNDO=()
 }
 # Each step back is written down before its change, so it changes nothing when the change was not
 # made, or when somebody has moved the branch or HEAD on from what the move set.
-# move_to_there_head_back TREE SET REF AT, move_to_there_branch_back COMMON BRANCH SET TIP
+# move_to_there_head_back TREE SET REF AT BRANCH, move_to_there_branch_back COMMON BRANCH SET TIP
 move_to_there_head_back() {
-    [[ "$(git -C "$1" rev-parse -q --verify HEAD)" == "$2" ]] || return 0
+    local now
+    now="$(git -C "$1" symbolic-ref -q HEAD)" || now=""
+    [[ "$(git -C "$1" rev-parse -q --verify HEAD)" == "$2" && ( -z "$now" || "$now" == "refs/heads/$5" ) ]] || return 0
     if [[ -n "$3" ]]; then git -C "$1" symbolic-ref HEAD "$3"; else git -C "$1" update-ref --no-deref HEAD "$4" "$2"; fi
 }
 move_to_there_branch_back() {
     [[ "$(git --git-dir="$1" rev-parse -q --verify "refs/heads/$2")" == "$3" ]] || return 0
     if [[ -n "$4" ]]; then git --git-dir="$1" update-ref "refs/heads/$2" "$4" "$3"; else git --git-dir="$1" update-ref -d "refs/heads/$2" "$3"; fi
 }
-# move_to_there_unlock GITDIR OWN: OWN/lock is the move's own name for GITDIR/index.lock.
+# move_to_there_unlock GITDIR OWN: OWN/lock is the move's own name for GITDIR/index.lock. OWN stays
+# when a step back failed: OWN/index is then the only copy of what the tree had staged.
 move_to_there_unlock() {
-    [[ ! "$2/lock" -ef "$1/index.lock" ]] || rm -f "$1/index.lock"
-    rm -rf "$2"
+    [[ ! "$2/lock" -ef "$1/index.lock" ]] || rm -f "$1/index.lock" || return 1
+    [[ -n "$MOVE_TO_UNDO_FAILED" ]] || rm -rf "$2"
 }
 # move_to_there_attach TREE COMMON HEAD BRANCH FRESH, for each tree: the tree gets its source's HEAD
 # and branch, and an index rebuilt from HEAD. Every tree is checked before one is changed, and when
@@ -9598,17 +9602,18 @@ move_to_there_unlock() {
 # staged. Prints "<commit|staged> TAB <tree> TAB <ref>" for each.
 move_to_there_attach() {
     local -a args=("$@") moved=() dirs=() owns=() tips=() refs=() ats=()
-    local i n w c head b dir own old tree
-    MOVE_TO_UNDO=()
+    local i n w c head b dir own old tree rc=0
+    MOVE_TO_UNDO=() MOVE_TO_UNDO_FAILED=""
     trap move_to_there_undo EXIT
     for ((i = 0; i < ${#args[@]}; i += 5)); do moved+=("${args[i]}"); done
     for ((i = n = 0; i < ${#args[@]}; i += 5, n++)); do
         w="${args[i]}" c="${args[i + 1]}" head="${args[i + 2]}" b="${args[i + 3]}"
         move_to_there_free "$c" "$b" "${moved[@]}" || return 1
-        dir="$(git -C "$w" rev-parse --absolute-git-dir)" && own="$(mktemp -d "$dir/agentbox-attach.XXXXXX")" || return 1
+        dir="$(git -C "$w" rev-parse --absolute-git-dir)" || return 1
+        own="$dir/agentbox-attach.$$.$RANDOM"
         dirs[n]="$dir" owns[n]="$own" tips[n]="" refs[n]="" ats[n]=""
         MOVE_TO_UNDO+=("$(printf '%q ' move_to_there_unlock "$dir" "$own")")
-        : >"$own/lock" || return 1
+        mkdir "$own" && : >"$own/lock" || return 1
         ln "$own/lock" "$dir/index.lock" 2>/dev/null \
             || { echo "another git command works in $w there: $dir/index.lock" >&2; return 1; }
         [[ ! -e "$dir/index" ]] || cp -p "$dir/index" "$own/index" || return 1
@@ -9639,7 +9644,7 @@ move_to_there_attach() {
             MOVE_TO_UNDO+=("$(printf '%q ' move_to_there_branch_back "$c" "$b" "$head" "${tips[n]}")")
             git --git-dir="$c" update-ref "refs/heads/$b" "$head" "${tips[n]}" || return 1
         fi
-        MOVE_TO_UNDO+=("$(printf '%q ' move_to_there_head_back "$w" "$head" "${refs[n]}" "${ats[n]}")")
+        MOVE_TO_UNDO+=("$(printf '%q ' move_to_there_head_back "$w" "$head" "${refs[n]}" "${ats[n]}" "$b")")
         if [[ -z "${refs[n]}" ]]; then git -C "$w" update-ref --no-deref HEAD "$head" "${ats[n]}" || return 1
         elif [[ -z "$b" ]]; then git -C "$w" update-ref --no-deref HEAD "$head" || return 1; fi
         [[ -z "$b" ]] || git -C "$w" symbolic-ref HEAD "refs/heads/$b" || return 1
@@ -9651,8 +9656,12 @@ move_to_there_attach() {
         fi
         GIT_INDEX_FILE="$own/new" git -C "$w" reset -q && mv "$own/new" "$dir/index" || return 1
     done
+    trap '' TERM INT HUP
     MOVE_TO_UNDO=()
-    for n in "${!dirs[@]}"; do move_to_there_unlock "${dirs[n]}" "${owns[n]}"; done
+    for n in "${!dirs[@]}"; do
+        move_to_there_unlock "${dirs[n]}" "${owns[n]}" || { rc=1; echo "could not remove ${dirs[n]}/index.lock" >&2; }
+    done
+    return "$rc"
 }
 
 # Before the first copy (STAGE preflight) and after the hang-up, before the last one: push each
