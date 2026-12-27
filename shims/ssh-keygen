@@ -7,27 +7,37 @@
 set -euo pipefail
 
 self="$(readlink -f "${BASH_SOURCE[0]}")"
-self_dir="$(dirname "$self")"
+run_from="$(dirname "${BASH_SOURCE[0]}")"
 
-# The first ssh-keygen past this shim's own PATH entry; from the top, skipping this file, when
-# the shim was run by path from outside PATH.
+# The first ssh-keygen on PATH past this shim's own entry, skipping every entry whose ssh-keygen
+# is this file (`-ef`: through a link too). Its own entry is the one it was run through; when it
+# was run by a path outside PATH, the first entry whose ssh-keygen is this file; with none, the
+# search starts at the top. An empty entry, a final one too (read drops the field after a final
+# colon, so the split adds one), is the current directory here, as it is to the shell that found
+# the shim, but never a candidate. Until 2026-12-27 only shims/ itself counted as its own entry,
+# so a shim run through a link in another directory (an agent pod's /opt/sami/bin) searched from
+# the top, took a stand-in ahead of the link that runs the shim as its child for the real tool,
+# and ran it again on each pass: the pod filled with 6,215 processes.
 real=""
-past_self=false
-IFS=: read -ra path_dirs <<< "${PATH:-}"
-for pass in after-self from-top; do
-    for d in "${path_dirs[@]}"; do
-        [ -n "$d" ] || continue
-        if [ "$(readlink -f "$d" 2>/dev/null)" = "$self_dir" ]; then
-            past_self=true
-            continue
-        fi
-        [ "$pass" = from-top ] || $past_self || continue
-        if [ -x "$d/ssh-keygen" ] && [ "$(readlink -f "$d/ssh-keygen")" != "$self" ]; then
-            real="$d/ssh-keygen"
-            break 2
-        fi
-    done
-    $past_self && break
+own=-1
+IFS=: read -ra path_dirs <<< "${PATH:-}:"
+for i in "${!path_dirs[@]}"; do
+    d="${path_dirs[i]:-.}"
+    if [ "$d" -ef "$run_from" ]; then
+        own=$i
+        break
+    fi
+    if [ "$own" -lt 0 ] && [ "$d/ssh-keygen" -ef "$self" ]; then
+        own=$i
+    fi
+done
+for i in "${!path_dirs[@]}"; do
+    d="${path_dirs[i]}"
+    [ -n "$d" ] && [ "$i" -gt "$own" ] || continue
+    if [ -x "$d/ssh-keygen" ] && ! [ "$d/ssh-keygen" -ef "$self" ]; then
+        real="$d/ssh-keygen"
+        break
+    fi
 done
 [ -n "$real" ] || { echo "shims/ssh-keygen: no real ssh-keygen on PATH" >&2; exit 127; }
 

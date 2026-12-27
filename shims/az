@@ -41,28 +41,32 @@ set -euo pipefail
 
 self="$(readlink -f "${BASH_SOURCE[0]}")"
 self_dir="$(dirname "$self")"
+run_from="$(dirname "${BASH_SOURCE[0]}")"
 
-# The first az past this shim's own PATH entry; from the top, skipping this file and any other
-# shims/ copy, when the shim was run by path from outside PATH (shims/ssh-keygen's lookup).
+# The first az on PATH past this shim's own entry, skipping every entry whose az is this file or
+# another shims/ copy: shims/ssh-keygen's lookup, which says which entry is its own.
 real=""
-past_self=false
-IFS=: read -ra path_dirs <<< "${PATH:-}"
-for pass in after-self from-top; do
-    for d in "${path_dirs[@]}"; do
-        [ -n "$d" ] || continue
-        if [ "$(readlink -f "$d" 2>/dev/null)" = "$self_dir" ]; then
-            past_self=true
-            continue
-        fi
-        [ "$pass" = from-top ] || $past_self || continue
-        if [ -x "$d/az" ]; then
-            resolved="$(readlink -f "$d/az")"
-            [ "$resolved" != "$self" ] && [ "$(basename "$(dirname "$resolved")")" != shims ] || continue
-            real="$d/az"
-            break 2
-        fi
-    done
-    $past_self && break
+own=-1
+IFS=: read -ra path_dirs <<< "${PATH:-}:"
+for i in "${!path_dirs[@]}"; do
+    d="${path_dirs[i]:-.}"
+    if [ "$d" -ef "$run_from" ]; then
+        own=$i
+        break
+    fi
+    if [ "$own" -lt 0 ] && [ "$d/az" -ef "$self" ]; then
+        own=$i
+    fi
+done
+for i in "${!path_dirs[@]}"; do
+    d="${path_dirs[i]}"
+    [ -n "$d" ] && [ "$i" -gt "$own" ] || continue
+    if [ -x "$d/az" ] && ! [ "$d/az" -ef "$self" ]; then
+        resolved="$(readlink -f "$d/az")"
+        [ "$(basename "$(dirname "$resolved")")" != shims ] || continue
+        real="$d/az"
+        break
+    fi
 done
 # mise_paths: mise as this machine runs it, whatever HOME and PATH the caller set
 # (shims/tests/test_shim_moved_home.py). A Legion test pane runs a shim with a

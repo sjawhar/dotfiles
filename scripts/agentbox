@@ -2899,10 +2899,13 @@ session_env() {
     e+=(-e "UV_CACHE_DIR=$cache/uv" -e "PIP_CACHE_DIR=$cache/pip")
     # The image's PATH (agentbox/Dockerfile's base) after the dotfiles' shims and scripts, which lead
     # as on the host; mise's variables are the image's too. /opt/sami/bin, which holds the image's
-    # copies of some of those shims, comes after the system directories: shims/secrets and
-    # shims/pulumi take any other `secrets` or `pulumi` past their own entry as the real one, so a
-    # copy ahead of mise's shims makes the two exec each other without end. ~/.local/bin and
-    # ~/.pulumi/bin, the host's own tools, come last, so none of them shadows one of the image's.
+    # links to the shims of the dotfiles commit it was built from, comes after the system
+    # directories, so it only fills gaps: ahead of mise's shims, shims/secrets and shims/pulumi
+    # would take the image's copy past their own entry for the real `secrets` or `pulumi`, and an
+    # image copy from before 2026-12-27, which does not count the link it was run through as its
+    # own entry, searches PATH from the top and takes this checkout's copy, so the two exec each
+    # other without end. ~/.local/bin and ~/.pulumi/bin, the host's own tools, come last, so none of
+    # them shadows one of the image's.
     e+=(-e "PATH=$DOTFILES_DIR/shims:/opt/agentbox/docker-helpers:$DOTFILES_DIR/scripts:/opt/legion/bin:/opt/omp/bin:/opt/codegraph/bin:/opt/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/sami/bin:$HOME/.local/bin:$HOME/.pulumi/bin")
     # The base sets OMP_PROFILE=legion for the Legion pods it runs. docker run gives a name with no
     # value the value in its own environment, and removes the image's when it has none, so a box
