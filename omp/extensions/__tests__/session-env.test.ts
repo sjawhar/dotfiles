@@ -243,11 +243,13 @@ describe("the Python eval kernel's environment", () => {
 
 	test("admits the mise setup a pod's image sets, and no mise credential", async () => {
 		// A pod of Sami's image sets these beside MISE_DATA_DIR and MISE_CACHE_DIR (devpods/Dockerfile in
-		// theorem-labs/sami). MISE_GLOBAL_CONFIG_FILE names its paranoid global config, the one that trusts
-		// /work and /opt/sami/dotfiles: without it, mise in an eval cell refused a /work checkout's config,
-		// and gh-app-token's agent-secrets client stopped with "error parsing config file:
-		// /opt/mise/config.toml", so App token mints from eval cells failed. The control: mise's credentials
-		// stay out, so the setting lists names, not a MISE_ prefix.
+		// theorem-labs/sami). Before theorem-labs/sami 267ca9f2, MISE_GLOBAL_CONFIG_FILE named the image's
+		// paranoid global config, /opt/mise/config.toml: without it, mise in an eval cell refused a /work
+		// checkout's config, and gh-app-token's agent-secrets client stopped with "error parsing config
+		// file: /opt/mise/config.toml", so App token mints from eval cells failed. From 267ca9f2 on, the
+		// image keeps that config at mise's default path and these change nothing, but pods of older
+		// images still run. The control: mise's credentials stay out, so the setting lists names, not a
+		// MISE_ prefix.
 		const credentials = [
 			"MISE_GITHUB_TOKEN",
 			"MISE_GITHUB_ENTERPRISE_TOKEN",
