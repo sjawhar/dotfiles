@@ -64,11 +64,24 @@ What one run does:
      second fetch. A manifest-only engineering or dev-infra release is an exception to the lock
      threshold: the step installs or updates and enables agent-infra first, then upgrades the
      installed team plugin in place to that release. If agent-infra is not ready, the step
-     leaves the team's installed copies alone. dotfiles-sync and installers/omp.sh run this
-     same step through --team-catalog.
+     leaves the team's installed copies alone. Oh My Pi reads agent-infra as a local catalog, a
+     clone of theorem-labs/agent-infra at agent-infra-catalog in $XDG_DATA_HOME (default
+     ~/.local/share) that checks out only .claude-plugin and plugins/agent-infra. On every run where
+     agent-infra is registered, the step fetches main into the clone it is registered from, checks
+     it out over any local change and deletes every untracked file before `plugin marketplace
+     update agent-infra`; when that fails it says so, and nothing installs from the clone in that
+     run. A registration of the repository itself (a 464 MB clone) moves to the clone by one atomic
+     write of Oh My Pi's registry, so the registry always holds one of the two; the old clone then
+     moves out of Oh My Pi's download directory by renames, and a systemd user unit deletes it
+     outside the run (the next run starts another if one stopped). agent-infra
+     registered from anywhere else fails on its own, and the four still refresh. The marketplace
+     step locks the checkout's omp/plugins, the registry's directory, ~/.omp/plugins and the
+     directory that holds the clone. dotfiles-sync and installers/omp.sh run this same step through
+     --team-catalog.
      Every other lock entry with one installed marketplace record gets, below its entry, a refresh
      of its catalog (`plugin marketplace update`) and `plugin upgrade`; a plugin of the team
-     catalog outside the four gets the upgrade alone, since the step fetched that catalog. A plugin
+     catalog outside the four gets the upgrade alone, since the step fetched that catalog, and so
+     does agent-infra, only after the step read its clone at main in the same run. A plugin
      at or above its entry gets no upgrade or version failure; one below is a version failure only
      if it is still below after its upgrade, and a failed omp command is a failure whatever the
      version. Dotted-number strings compare numerically; any other pair must be equal JSON values
@@ -128,12 +141,15 @@ and DOTFILES_DIR names the default one):
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
 import fcntl
 import getpass
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -142,7 +158,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+from functools import cache
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, cast
 
@@ -410,10 +428,26 @@ RETIRED_TEAM_PLUGINS = ("engineering", "dev-infra")
 REPLACEMENT_SOURCE = "theorem-labs/agent-infra"
 REPLACEMENT_NAME = "agent-infra"
 REPLACEMENT_ID = f"{REPLACEMENT_NAME}@{REPLACEMENT_NAME}"
+# Oh My Pi has no sparse clone, and its clone of the whole of REPLACEMENT_SOURCE is 464 MB, so it
+# reads the replacement as a local catalog: a kept clone that checks out REPLACEMENT_PATHS alone
+# and fetches each blob when it needs it (replacement_clone). Oh My Pi never fetches a local
+# catalog, so the step brings the clone to REPLACEMENT_REF as published before `marketplace
+# update`: it fetches that branch, checks it out over any local change and deletes every file Git
+# does not track. The commands are the ones the README of TEAM_CATALOG_SOURCE gives a person,
+# under "Install and enable Agent Infra" and "Updating".
+REPLACEMENT_REMOTE = f"https://github.com/{REPLACEMENT_SOURCE}.git"
+REPLACEMENT_REF = "main"
+REPLACEMENT_PATHS = (".claude-plugin", "plugins/agent-infra")
+# Downloads and cutover backups wait here for detached deletion of marked entries.
+RETIRED_DOWNLOADS = "cache/.retired-marketplaces"
+RETIRED_CUTOVER_STATE = "cache/.retired-cutover-state"
+TEAM_BACKUP_PREFIX = ".team-before-"
+TEAM_BACKUP_OWNER = ".dotfiles-follow-owner"
 # The limit on one fetch of the team catalog (`marketplace update` or `marketplace add`, each a
 # clone or fetch of its repository), as theorem-labs/agent-infra's verification-skills-setup.sh
-# gives its own.
+# gives its own, and on each Git command of the replacement's clone.
 TEAM_CATALOG_FETCH_TIMEOUT = 120.0
+TEAM_CATALOG_UNRESOLVED_CUTOVER = 3
 # The GitHub spellings a registration's source can have before owner/repository.
 GITHUB_SOURCE_PREFIXES = ("https://github.com/", "git@github.com:", "ssh://git@github.com/")
 # The two shapes of `omp plugin marketplace list` (Oh My Pi 18.18.6, the pin of mise.toml): no
@@ -433,6 +467,7 @@ def run_command(
     *,
     clear_omp_profiles: bool = False,
     environment: dict[str, str] | None = None,
+    lock_fds: tuple[int, ...] = (),
 ) -> tuple[int, str, str]:
     """(status, stdout, stderr) of ARGV in CWD, killed with its whole process group after TIMEOUT
     (status 124, and a line on stderr that says so). 127 when it cannot start."""
@@ -452,6 +487,7 @@ def run_command(
             errors="replace",
             stdin=subprocess.DEVNULL,
             start_new_session=True,
+            pass_fds=lock_fds,
             # The check reads mise.toml from DOTFILES_DIR: this checkout's, whichever it is.
             env=env,
         )
@@ -648,6 +684,19 @@ def skill_files(package: Path) -> list[Path]:
     return [path.relative_to(package) for path in (package / "skills").rglob("SKILL.md") if path.is_file()]
 
 
+def package_files(package: Path) -> dict[str, bytes | str]:
+    """Each file under PACKAGE by its path relative to it: a file's bytes, a symlink's target. A
+    symlink reads as its target alone, and rglob does not walk into a symlinked directory, so a
+    change inside one would read as no change; agent-infra's package holds no symlink."""
+    files: dict[str, bytes | str] = {}
+    for path in sorted(package.rglob("*")):
+        if path.is_symlink():
+            files[str(path.relative_to(package))] = os.readlink(path)
+        elif path.is_file():
+            files[str(path.relative_to(package))] = path.read_bytes()
+    return files
+
+
 def user_install(installed: dict, ident: str) -> dict:
     rows = [row for row in installed.get(ident, []) if row.get("scope") == "user"]
     if len(rows) > 1:
@@ -660,9 +709,8 @@ def manifest_only(package: Path) -> bool:
     return set(package.iterdir()) == {metadata} and set(metadata.iterdir()) == {metadata / "plugin.json"}
 
 
-def retired_team_versions(plugins: Path, name: str) -> dict[str, str]:
-    root, entries = cached_catalog(plugins, name)
-    retired = {}
+def retired_team_versions(root: Path, entries: dict[str, dict[str, Any]]) -> dict[str, str]:
+    retired: dict[str, str] = {}
     for plugin in RETIRED_TEAM_PLUGINS:
         if plugin not in entries:
             continue
@@ -672,7 +720,7 @@ def retired_team_versions(plugins: Path, name: str) -> dict[str, str]:
         if manifest_only(package):
             version = entry.get("version")
             if not isinstance(version, str) or not version:
-                raise ValueError(f"manifest-only plugin {plugin}@{name} has no catalog version")
+                raise ValueError(f"manifest-only plugin {plugin} in {display_path(root)} has no catalog version")
             retired[plugin] = version
     return retired
 
@@ -680,6 +728,871 @@ def retired_team_versions(plugins: Path, name: str) -> dict[str, str]:
 def omp_marketplace_registry() -> Path:
     root = os.environ.get("OMP_CONFIG_ROOT")
     return (Path(root) if root else Path.home() / os.environ.get("PI_CONFIG_DIR", ".omp")) / "marketplaces.json"
+
+
+def omp_plugins_dir() -> Path:
+    """The plugins directory every checkout's omp writes, beside its marketplace registry:
+    ~/.omp/plugins, which installers/omp.sh links to ~/.dotfiles/omp/plugins."""
+    return omp_marketplace_registry().parent / "plugins"
+
+
+def write_whole(path: Path, data: bytes, *, staging: Path | None = None, mode: int | None = None) -> None:
+    """Replace the file at PATH with DATA in one step, as Oh My Pi writes its registry: DATA goes to
+    a temporary file in PATH's directory, which is flushed to disk and renamed over PATH with PATH's
+    mode. A full disk or a kill leaves PATH holding its old bytes or DATA, never part of either. A
+    symlink at PATH keeps pointing where it did: its target is replaced."""
+    target = Path(os.path.realpath(path))
+    if mode is None:
+        try:
+            mode = stat.S_IMODE(target.stat().st_mode)
+        except FileNotFoundError:
+            mode = 0o644
+    fd, temporary = tempfile.mkstemp(dir=staging or target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            _ = handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, target)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def retirement_directory(directory: Path) -> Path:
+    if directory.is_symlink():
+        raise OSError(f"retirement directory must not be a symlink: {display_path(directory)}")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return directory.resolve()
+
+
+def directory_identity(path: Path) -> list[int]:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(path)
+    return [info.st_dev, info.st_ino]
+
+
+def owned_retirement(directory: Path, name: str, source: Path | None = None) -> Path:
+    """Publish ownership for the exact directory before moving any data into the queue."""
+    entry = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=retirement_directory(directory)))
+    payload = entry / "data"
+    if source is None:
+        payload.mkdir()
+    owner = {"path": str(entry), "entry": directory_identity(entry),
+             "data": directory_identity(source if source is not None else payload)}
+    write_whole(entry / "owner", json.dumps(owner).encode())
+    if source is not None:
+        _ = source.rename(payload)
+    return payload
+
+
+def retire(plugins: Path, name: str, paths: list[Path]) -> Path:
+    """Move PATHS into an owned retirement entry, each by one rename."""
+    target = owned_retirement(plugins / RETIRED_DOWNLOADS, name)
+    for path in paths:
+        _ = path.rename(target / path.name)
+    return target
+
+
+RETIREMENT_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+RETIREMENT_FINISH_PREFIX = ".finishing-"
+RETIREMENT_REFUSAL_PREFIX = ".refused-"
+RETIREMENT_REMOVAL = re.compile(
+    r"\.removing-(?P<claim>[0-9a-f]{32})-[0-9a-f]{32}-(?P<dev>[0-9a-f]+)-(?P<ino>[0-9a-f]+)"
+    r"(?:-(?P<role>data|claim|marker))?",
+)
+STATX_MNT_ID = 0x1000
+AT_EMPTY_PATH = 0x1000
+
+
+class RetirementStatx(ctypes.Structure):
+    # linux/stat.h: struct statx is 256 bytes and stx_mnt_id is at 0x90.
+    _fields_ = [
+        ("mask", ctypes.c_uint32),
+        ("before_mount_id", ctypes.c_ubyte * 140),
+        ("mount_id", ctypes.c_uint64),
+        ("after_mount_id", ctypes.c_ubyte * 104),
+    ]
+
+
+@cache
+def retirement_statx() -> Any:
+    try:
+        call = ctypes.CDLL(None, use_errno=True).statx
+    except AttributeError as error:
+        raise OSError("cannot identify the retirement mount: statx is unavailable") from error
+    call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.POINTER(RetirementStatx)]
+    call.restype = ctypes.c_int
+    return call
+
+
+def retirement_mount_id(fd: int) -> int:
+    # st_dev is shared by same-filesystem bind mounts.
+    info = RetirementStatx()
+    if retirement_statx()(fd, b"", AT_EMPTY_PATH, STATX_MNT_ID, ctypes.byref(info)):
+        error = ctypes.get_errno()
+        raise OSError(error, f"cannot identify the retirement mount: {os.strerror(error)}")
+    if not info.mask & STATX_MNT_ID:
+        raise OSError("cannot identify the retirement mount: statx did not return STATX_MNT_ID")
+    return info.mount_id
+
+
+def require_retirement_mount(fd: int, mount_id: int, name: str) -> None:
+    if retirement_mount_id(fd) != mount_id:
+        raise OSError(f"retirement crosses a mount at {name!r}")
+
+
+def retirement_claim_token(entry_name: str) -> str:
+    # The generated name gives each claim a separate namespace that retry can reconstruct.
+    return hashlib.sha256(os.fsencode(entry_name)).hexdigest()[:32]
+
+
+class RetirementRemoval(NamedTuple):
+    entry: str
+    staged_fd: int
+    token: str
+
+    @property
+    def refusal(self) -> str:
+        return RETIREMENT_REFUSAL_PREFIX + self.entry
+
+    def block_retry(self) -> None:
+        # Preserve the refusal before returning anything to a name that retry could adopt.
+        try:
+            marker = os.open(self.refusal, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=self.staged_fd)
+        except FileExistsError:
+            pass
+        else:
+            os.close(marker)
+        os.fsync(self.staged_fd)
+
+    def require_unblocked(self) -> None:
+        if retirement_name_exists(self.refusal, self.staged_fd):
+            raise OSError(f"retirement requires inspection in the opened staging directory: {self.refusal!r}")
+
+
+class RetirementNameChanged(OSError):
+    """The reopened basename does not identify the captured inode."""
+
+
+def require_retirement_removal_identity(name: str, fd: int, token: str) -> None:
+    if (pending := RETIREMENT_REMOVAL.fullmatch(name)) and pending["claim"] == token:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) != (int(pending["dev"], 16), int(pending["ino"], 16)):
+            raise OSError(f"cannot prove ownership of pending retirement name {name!r}")
+
+
+def retirement_pending_name(name: str, fd: int, token: str, *, role: str) -> str:
+    # The token and the short role keep interrupted removals discoverable without
+    # appending the original name to a temporary basename.
+    pending = [alias for alias in os.listdir(fd) if (match := RETIREMENT_REMOVAL.fullmatch(alias))
+               and match["claim"] == token and match["role"] == role]
+    if not pending:
+        return name
+    if len(pending) != 1 or retirement_name_exists(name, fd):
+        raise OSError(f"conflicting retirement names for {name!r}")
+    return pending[0]
+
+
+def open_retirement_marker(
+    name: str, fd: int, opened: ExitStack, *, token: str, mount_id: int | None = None,
+) -> tuple[int, dict[str, Any]]:
+    owner_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    opened.callback(os.close, owner_fd)
+    require_retirement_removal_identity(name, owner_fd, token)
+    if not stat.S_ISREG(os.fstat(owner_fd).st_mode):
+        raise OSError("retirement marker must be a regular file")
+    if mount_id is not None:
+        require_retirement_mount(owner_fd, mount_id, name)
+    with os.fdopen(owner_fd, "rb", closefd=False) as marker:
+        record = json.loads(marker.read(65536))
+    if not isinstance(record, dict):
+        raise OSError("retirement marker must be an object")
+    return owner_fd, cast(dict[str, Any], record)
+
+
+def require_retirement_owner(entry: Path, record: dict[str, Any], fd: int | None) -> None:
+    identity = record.get("entry")
+    if (record.get("path") != str(entry) or not isinstance(identity, list)
+            or len(identity) != 2 or any(type(part) is not int for part in identity)):
+        raise OSError("cannot prove retirement entry ownership")
+    if fd is not None:
+        info = os.fstat(fd)
+        if identity != [info.st_dev, info.st_ino]:
+            raise OSError("cannot prove retirement entry ownership")
+
+
+def open_verified_retirement(
+    entry: Path, fd: int, opened: ExitStack, *, mount_id: int | None = None,
+) -> tuple[int, int | None, str]:
+    """Read the marker and retain the exact payload directory it authorizes."""
+    token = retirement_claim_token(entry.name)
+    owner_fd, record = open_retirement_marker("owner", fd, opened, token=token, mount_id=mount_id)
+    require_retirement_owner(entry, record, fd)
+    expected = record.get("data")
+    if not isinstance(expected, list) or len(expected) != 2 or any(type(value) is not int for value in expected):
+        raise OSError("retirement marker has no payload identity")
+    name = retirement_pending_name("data", fd, token, role="data")
+    try:
+        payload_fd = os.open(name, RETIREMENT_DIRECTORY_FLAGS, dir_fd=fd)
+    except FileNotFoundError:
+        return owner_fd, None, name
+    opened.callback(os.close, payload_fd)
+    require_retirement_removal_identity(name, payload_fd, token)
+    if mount_id is not None:
+        require_retirement_mount(payload_fd, mount_id, name)
+    payload = os.fstat(payload_fd)
+    if expected != [payload.st_dev, payload.st_ino]:
+        raise OSError("cannot prove retirement payload ownership")
+    return owner_fd, payload_fd, name
+
+
+def owns_retirement(entry: Path, *, parent_fd: int | None = None) -> bool:
+    try:
+        with ExitStack() as opened:
+            name = entry if parent_fd is None else entry.name
+            fd = os.open(name, RETIREMENT_DIRECTORY_FLAGS, dir_fd=parent_fd)
+            opened.callback(os.close, fd)
+            _ = open_verified_retirement(entry, fd, opened)
+            return True
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def require_retirement_name(name: str, fd: int, *, dir_fd: int) -> None:
+    current = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        if not os.path.samestat(os.fstat(current), os.fstat(fd)):
+            raise RetirementNameChanged(f"retirement path changed: {name}")
+        require_retirement_mount(current, retirement_mount_id(fd), name)
+    finally:
+        os.close(current)
+
+
+def remove_retirement_name(
+    name: str, fd: int, retirement: RetirementRemoval, *, dir_fd: int, role: str | None = None,
+) -> None:
+    """Move to a fresh name and verify the object that actually moved."""
+    info = os.fstat(fd)
+    pending = f".removing-{retirement.token}-{secrets.token_hex(16)}-{info.st_dev:x}-{info.st_ino:x}"
+    if role is not None:
+        pending += f"-{role}"
+    rename_noreplace(name, pending, dir_fd, dir_fd)
+    verified = False
+    try:
+        require_retirement_name(pending, fd, dir_fd=dir_fd)
+        # These checks do not defend against a deliberate same-user racer inside
+        # staging. That requires OS isolation, which the fake launcher does not verify.
+        verified = True
+        remove = os.rmdir if stat.S_ISDIR(info.st_mode) else os.unlink
+        remove(pending, dir_fd=dir_fd)
+    except OSError as error:
+        if (isinstance(error, RetirementNameChanged) or error.errno in (errno.ENOTEMPTY, errno.EEXIST)
+                or retirement_name_exists(name, dir_fd)):
+            retirement.block_retry()
+        if not verified and not isinstance(error, RetirementNameChanged):
+            raise
+        try:
+            rename_noreplace(pending, name, dir_fd, dir_fd)
+        except OSError as restore_error:
+            raise OSError(f"{error}; could not return {pending!r} through its opened parent: {restore_error}") from error
+        raise
+    if retirement_name_exists(name, dir_fd):
+        retirement.block_retry()
+        raise OSError(f"retirement basename was refilled: {name!r}")
+
+
+def retirement_name_exists(name: str, fd: int) -> bool:
+    try:
+        _ = os.stat(name, follow_symlinks=False, dir_fd=fd)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def walk_retirement_payload(fd: int, mount_id: int, retirement: RetirementRemoval, *, delete: bool) -> None:
+    # Keep only the open ancestors of the current child. Finish each directory
+    # after its contents, using the same parent descriptor for lookup and removal.
+    stack = [(fd, "", iter(os.listdir(fd)))]
+    try:
+        while stack:
+            parent_fd, basename, names = stack[-1]
+            name = next(names, None)
+            if name is None:
+                _ = stack.pop()
+                if not stack:
+                    return  # The caller owns the payload root.
+                try:
+                    if delete:
+                        outer_fd = stack[-1][0]
+                        remove_retirement_name(basename, parent_fd, retirement, dir_fd=outer_fd)
+                finally:
+                    os.close(parent_fd)
+                continue
+            child_fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent_fd)
+            try:
+                require_retirement_removal_identity(name, child_fd, retirement.token)
+                require_retirement_mount(child_fd, mount_id, name)
+                if stat.S_ISDIR(os.fstat(child_fd).st_mode):
+                    directory_fd = os.open(".", RETIREMENT_DIRECTORY_FLAGS, dir_fd=child_fd)
+                    try:
+                        require_retirement_mount(directory_fd, mount_id, name)
+                        stack.append((directory_fd, name, iter(os.listdir(directory_fd))))
+                    except BaseException:
+                        os.close(directory_fd)
+                        raise
+                elif delete:
+                    remove_retirement_name(name, child_fd, retirement, dir_fd=parent_fd)
+            finally:
+                os.close(child_fd)
+    finally:
+        for directory_fd, _, _ in reversed(stack[1:]):
+            os.close(directory_fd)
+
+
+def require_unmounted_retirement(payload_fd: int, mount_id: int, retirement: RetirementRemoval) -> None:
+    walk_retirement_payload(payload_fd, mount_id, retirement, delete=False)
+
+
+def retirement_staging(queue: Path) -> Path:
+    return queue.with_name(f"{queue.name}.claimed")
+
+
+@contextmanager
+def retirement_parent_fd(path: Path) -> Iterator[int]:
+    if path.anchor != "/" or ".." in path.parts:
+        raise OSError("retirement staging path must be canonical")
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        for name in path.parts[1:]:
+            next_fd = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def retirement_staging_fd(staging: Path, *, parent_fd: int) -> Iterator[int]:
+    fd = os.open(staging.name, RETIREMENT_DIRECTORY_FLAGS, dir_fd=parent_fd)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise OSError(f"retirement staging directory is not private: {display_path(staging)}")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def claim_retirement(entry: Path, parent_fd: int, staged_fd: int, mount_id: int, opened: ExitStack) -> int | None:
+    """Return the original queue's descriptor if this worker made the claim."""
+    try:
+        queue_fd = os.open(entry.parent.name, RETIREMENT_DIRECTORY_FLAGS, dir_fd=parent_fd)
+        opened.callback(os.close, queue_fd)
+        require_retirement_mount(queue_fd, mount_id, entry.parent.name)
+        rename_noreplace(entry.name, entry.name, queue_fd, staged_fd)
+    except (FileNotFoundError, FileExistsError):
+        return None  # Earlier work may have moved or removed this entry.
+    return queue_fd
+
+
+def finish_retirement(
+    entry: Path, fd: int | None, claimed_name: str, retirement: RetirementRemoval, mount_id: int, opened: ExitStack,
+) -> None:
+    """Keep the verified marker until after the empty claim directory is gone."""
+    retirement.require_unblocked()
+    staged_fd = retirement.staged_fd
+    marker = RETIREMENT_FINISH_PREFIX + entry.name
+    marker_name = retirement_pending_name(marker, staged_fd, retirement.token, role="marker")
+    try:
+        owner_fd, record = open_retirement_marker(marker_name, staged_fd, opened,
+                                                  token=retirement.token, mount_id=mount_id)
+    except FileNotFoundError:
+        if fd is None:
+            return  # Another worker may already have completed deletion.
+        raise
+    require_retirement_owner(entry, record, fd)
+    if fd is not None:
+        remove_retirement_name(claimed_name, fd, retirement, dir_fd=staged_fd, role="claim")
+    elif retirement_name_exists(retirement_pending_name(entry.name, staged_fd, retirement.token, role="claim"), staged_fd):
+        raise OSError("retirement claim still exists while finishing")
+    try:
+        remove_retirement_name(marker_name, owner_fd, retirement, dir_fd=staged_fd, role="marker")
+    except FileNotFoundError:
+        pass  # A concurrent retry can remove the marker once the claim directory is gone.
+
+
+def delete_owned_retirement(entry: Path) -> int:
+    """Move the entry out of the public queue before checking or deleting its contents."""
+    try:
+        staging = retirement_staging(entry.parent)
+        if (not entry.parent.name or entry.name == ".."
+                or entry.name.startswith((RETIREMENT_FINISH_PREFIX, RETIREMENT_REFUSAL_PREFIX))
+                or RETIREMENT_REMOVAL.fullmatch(entry.name)):
+            raise OSError("retirement staging path must use a queue entry name")
+        marker = RETIREMENT_FINISH_PREFIX + entry.name
+        with retirement_parent_fd(staging.parent) as parent_fd, ExitStack() as opened:
+            try:
+                os.mkdir(staging.name, mode=0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+            staged_fd = opened.enter_context(retirement_staging_fd(staging, parent_fd=parent_fd))
+            mount_id = retirement_mount_id(parent_fd)
+            require_retirement_mount(staged_fd, mount_id, staging.name)
+            queue_fd = None
+            retirement = RetirementRemoval(entry.name, staged_fd, retirement_claim_token(entry.name))
+            retirement.require_unblocked()
+            claimed_name = retirement_pending_name(entry.name, staged_fd, retirement.token, role="claim")
+            marker_name = retirement_pending_name(marker, staged_fd, retirement.token, role="marker")
+            if not retirement_name_exists(claimed_name, staged_fd) and not retirement_name_exists(marker_name, staged_fd):
+                queue_fd = claim_retirement(entry, parent_fd, staged_fd, mount_id, opened)
+            fd = None
+            try:
+                try:
+                    # Keep the claimed object's handle for rollback even if a
+                    # public replacement is a symlink or another non-directory.
+                    fd = os.open(claimed_name, os.O_PATH | os.O_NOFOLLOW, dir_fd=staged_fd)
+                    opened.callback(os.close, fd)
+                except FileNotFoundError:
+                    finish_retirement(entry, None, claimed_name, retirement, mount_id, opened)
+                    return 0
+                require_retirement_removal_identity(claimed_name, fd, retirement.token)
+                require_retirement_mount(fd, mount_id, claimed_name)
+                fd = os.open(".", RETIREMENT_DIRECTORY_FLAGS, dir_fd=fd)
+                opened.callback(os.close, fd)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return 0  # Another worker holds this claim.
+                retirement.require_unblocked()
+                if retirement_name_exists(marker_name, staged_fd):
+                    finish_retirement(entry, fd, claimed_name, retirement, mount_id, opened)
+                    return 0
+                owner_fd, payload_fd, data_name = open_verified_retirement(entry, fd, opened, mount_id=mount_id)
+                if set(os.listdir(fd)) - {"owner", data_name}:
+                    raise OSError("unexpected names in the retirement entry")
+                if payload_fd is not None:
+                    # V13 deleted unrelated sentinels through a public symlink or a
+                    # renamed ancestor without any pre-opened descriptor. A held
+                    # descriptor also allowed a late bind to cause the same loss.
+                    # A separate bind mount for staging prevents the atomic rename
+                    # with EXDEV, even on the same device (see the namespace test).
+                    require_unmounted_retirement(payload_fd, mount_id, retirement)
+            except (OSError, ValueError, RecursionError) as error:
+                if queue_fd is not None and fd is not None:
+                    try:
+                        require_retirement_name(claimed_name, fd, dir_fd=staged_fd)
+                        rename_noreplace(claimed_name, entry.name, staged_fd, queue_fd)
+                    except OSError as restore_error:
+                        raise OSError(
+                            f"{error}; could not return {entry.name!r} to the opened queue: {restore_error}; "
+                            f"left the claim in the opened staging directory as {claimed_name!r}"
+                        ) from error
+                raise
+            if payload_fd is not None:
+                # Recheck the mount of each opened child during deletion. The claim's
+                # lock stays with this process through the last removal.
+                walk_retirement_payload(payload_fd, mount_id, retirement, delete=True)
+                require_retirement_name("owner", owner_fd, dir_fd=fd)
+                remove_retirement_name(data_name, payload_fd, retirement, dir_fd=fd, role="data")
+            if os.listdir(fd) != ["owner"]:
+                retirement.block_retry()
+                raise OSError("unexpected names remain in the retirement entry")
+            require_retirement_name("owner", owner_fd, dir_fd=fd)
+            rename_noreplace("owner", marker, fd, staged_fd)
+            try:
+                require_retirement_name(marker, owner_fd, dir_fd=staged_fd)
+            except RetirementNameChanged:
+                retirement.block_retry()
+                rename_noreplace(marker, "owner", staged_fd, fd)
+                raise
+            finish_retirement(entry, fd, claimed_name, retirement, mount_id, opened)
+            return 0
+    except (OSError, ValueError, RecursionError) as error:
+        print(f"team catalog: deletion of {display_path(entry)} is pending: {error}", file=sys.stderr, flush=True)
+        return 1
+
+
+def start_deletion(entry: Path) -> str:
+    """Launch only a marked entry. A failed or interrupted launch leaves it for retry."""
+    try:
+        run_cleanup_unit([sys.executable, str(Path(__file__).resolve()), "--delete-retired-entry", str(entry)])
+    except (OSError, TeamCatalogStopped) as error:
+        return f"team catalog: deletion of {display_path(entry)} is pending: {error}"
+    return f"team catalog: deleting {display_path(entry)} in a systemd user unit"
+
+
+def staged_retirement_marker(directory: Path, fd: int, name: str, token: str) -> Path:
+    """Recover the original entry name from its verified finishing marker."""
+    with ExitStack() as opened:
+        _, record = open_retirement_marker(name, fd, opened, token=token, mount_id=retirement_mount_id(fd))
+    raw = record.get("path")
+    if not isinstance(raw, str):
+        raise OSError("finishing retirement marker has no queue path")
+    entry = Path(raw)
+    if entry.parent != directory or retirement_claim_token(entry.name) != token:
+        raise OSError("finishing retirement marker does not identify its queue entry")
+    require_retirement_owner(entry, record, None)
+    return entry
+
+
+def delete_retired(directory: Path, *, queued: frozenset[Path] = frozenset()) -> list[str]:
+    directory = directory.parent.resolve() / directory.name
+    staging = retirement_staging(directory)
+    notes: list[str] = []
+    pending: set[Path] = set()
+    if directory.is_symlink():
+        notes.append(f"team catalog: cleanup of {display_path(directory)} is pending: retirement directory is a symlink")
+    elif directory.is_dir():
+        pending.update(entry for entry in directory.iterdir() if owns_retirement(entry))
+    try:
+        with retirement_parent_fd(staging.parent) as parent_fd, retirement_staging_fd(staging, parent_fd=parent_fd) as fd:
+            names = set(os.listdir(fd))
+            for name in names:
+                if name.startswith(RETIREMENT_REFUSAL_PREFIX):
+                    continue  # The worker checks the refusal before any mutation.
+                if moved := RETIREMENT_REMOVAL.fullmatch(name):
+                    # A claim always has a finishing marker before its last move.
+                    # Once that marker moves, its own record supplies the original name.
+                    if moved["role"] == "marker":
+                        try:
+                            pending.add(staged_retirement_marker(directory, fd, name, moved["claim"]))
+                        except FileNotFoundError:
+                            continue  # The worker already removed it.
+                        except (OSError, ValueError, RecursionError) as error:
+                            notes.append(f"team catalog: deletion of {display_path(staging / name)} is pending: {error}")
+                elif name.startswith(RETIREMENT_FINISH_PREFIX):
+                    entry = directory / name.removeprefix(RETIREMENT_FINISH_PREFIX)
+                    pending.add(entry)
+                elif RETIREMENT_FINISH_PREFIX + name not in names:
+                    entry, claimed = directory / name, staging / name
+                    if owns_retirement(entry, parent_fd=fd):
+                        pending.add(entry)
+                    elif retirement_name_exists(name, fd):
+                        notes.append(f"team catalog: deletion of {display_path(claimed)} is pending: cannot prove claim ownership")
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        notes.append(f"team catalog: cleanup of {display_path(staging)} is pending: {error}")
+    notes.extend(start_deletion(entry) for entry in sorted(pending - queued))
+    return notes
+
+
+def run_cleanup_unit(command: list[str], *, wait: bool = False) -> None:
+    unit = ["systemd-run", "--user", "--collect", "--quiet"]
+    if wait:
+        unit.append("--wait")
+    # A pipe inherited by a test worker would keep the caller waiting for the deletion.
+    try:
+        with tempfile.TemporaryFile("w+") as spoken:
+            started = subprocess.run(
+                [*unit, "--", *command], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=spoken, timeout=MARKETPLACE_COMMAND_TIMEOUT,
+            )
+            if started.returncode:
+                _ = spoken.seek(0)
+                raise TeamCatalogStopped(f"`systemd-run --user` exited {started.returncode}: {tail(spoken.read()).strip()}")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise TeamCatalogStopped(f"cannot run `systemd-run --user`: {error}") from error
+
+
+def clone_staging_root(clone: Path) -> Path:
+    return clone.with_name(f".{clone.name}.staging")
+
+
+def clone_staging_identity(directory: Path, source: Path | None = None) -> bytes:
+    device, inode = directory_identity(source if source is not None else directory)
+    canonical = directory.parent.resolve() / directory.name
+    return os.fsencode(canonical) + b"\0" + f"{device}:{inode}\n".encode()
+
+
+def staging_owner_bytes(owner: Path) -> bytes | None:
+    return owner.read_bytes() if not owner.is_symlink() and owner.is_file() else None
+
+
+def require_staged_checkout(staging: Path, marker: bytes | None, root_identity: bytes) -> None:
+    if staging.is_symlink() or not staging.is_dir() or marker != root_identity + clone_staging_identity(staging):
+        raise TeamCatalogStopped(f"{display_path(staging)} is not owned by dotfiles-follow")
+
+
+def rename_noreplace(source: str, target: str, from_fd: int, to_fd: int) -> None:
+    """Rename on the same mount without overwriting a concurrent directory."""
+    try:
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError as error:
+        raise OSError("cannot rename without replacing a path: renameat2 is unavailable") from error
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    no_replace = 1  # Linux RENAME_NOREPLACE
+    if rename(from_fd, os.fsencode(source), to_fd, os.fsencode(target), no_replace):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), target)
+
+
+def rename_staged_checkout(prepared: Path, staging: Path) -> None:
+    """Publish within the staging root without replacing a checkout or spawning a child."""
+    root = os.open(staging.parent, RETIREMENT_DIRECTORY_FLAGS)
+    try:
+        rename_noreplace(prepared.name, staging.name, root, root)
+    finally:
+        os.close(root)
+
+
+def discard_staged_clone(clone: Path) -> list[str]:
+    root = clone_staging_root(clone)
+    staging = root / "checkout"
+    pending = root / "retired"
+    if root.is_symlink():
+        raise TeamCatalogStopped(f"unexpected symlink in {display_path(root)}")
+    if not root.exists():
+        return []
+    owner = root / "owner"
+    marker = staging_owner_bytes(owner)
+    identity = clone_staging_identity(root)
+    if marker is None or not marker.startswith(identity):
+        entries = set(root.iterdir())
+        if marker == b"dotfiles-follow\n" and entries <= {owner, pending}:
+            # The old marker can be upgraded once there is no checkout to claim.
+            write_whole(owner, identity)
+            marker = identity
+        elif marker == b"" and entries == {owner}:
+            # A kill after exclusive creation can leave an empty marker before Git starts.
+            owner.unlink()
+            return []
+        elif entries:
+            raise TeamCatalogStopped(f"{display_path(root)} is not owned by dotfiles-follow")
+        else:
+            return []
+    if pending.is_symlink() or (pending.exists() and not pending.is_dir()):
+        # The blocked public queue cannot accept new entries. A previous worker's
+        # verified claims in the private sibling can still finish.
+        for note in delete_retired(pending):
+            log(note)
+        raise TeamCatalogStopped(f"cannot use retirement queue {display_path(pending)}")
+    if os.path.lexists(staging):
+        require_staged_checkout(staging, marker, identity)
+        _ = owned_retirement(pending, "checkout", staging)
+    if marker != identity:
+        write_whole(owner, identity)
+    return delete_retired(pending)
+
+
+def replacement_clone() -> Path:
+    """The kept clone of REPLACEMENT_SOURCE that Oh My Pi reads as the replacement's catalog:
+    agent-infra-catalog in $XDG_DATA_HOME, or in ~/.local/share when that is unset or not absolute,
+    the directory the README of TEAM_CATALOG_SOURCE names."""
+    data = os.environ.get("XDG_DATA_HOME", "")
+    return (Path(data) if os.path.isabs(data) else Path.home() / ".local/share") / "agent-infra-catalog"
+
+
+def registered_clone(source: str) -> Path | None:
+    """The clone a local registration of the replacement reads, when SOURCE is the absolute path of
+    a directory named as replacement_clone() is: that clone under this run's XDG_DATA_HOME, or the
+    one another XDG_DATA_HOME made, which this run must still fetch, because Oh My Pi reads the
+    catalog there. require_sparse_clone then proves it is a sparse clone of REPLACEMENT_REMOTE
+    before this run fetches into it or installs from it."""
+    if not os.path.isabs(source):
+        return None
+    path = Path(source)
+    return path if path.name == replacement_clone().name else None
+
+
+def replacement_registration(listed: list[tuple[str, str]]) -> tuple[str | None, Path]:
+    """How LISTED registers REPLACEMENT_NAME, and the clone its catalog is read from: ("clone", the
+    registered clone), ("repository", this run's clone) for REPLACEMENT_SOURCE itself, ("other",
+    this run's clone) for any other source or more than one registration, which this step neither
+    fetches nor installs from, and (None, this run's clone) when it is not registered."""
+    sources = [source for name, source in listed if name == REPLACEMENT_NAME]
+    mine = replacement_clone()
+    if not sources:
+        return None, mine
+    if len(sources) == 1:
+        clone = registered_clone(sources[0])
+        if clone is not None:
+            return "clone", clone
+        if github_source(sources[0]) == REPLACEMENT_SOURCE:
+            return "repository", mine
+    return "other", mine
+
+
+def require_sparse_clone(clone: Path, git: Callable[..., str]) -> None:
+    """Stop unless CLONE is a clone of REPLACEMENT_REMOTE that checks out REPLACEMENT_PATHS alone
+    and fetches blobs on demand. GIT runs a Git command in a directory."""
+    held = (
+        git(["config", "remote.origin.url"], clone, check=False).strip(),
+        git(["config", "--bool", "core.sparseCheckout"], clone, check=False).strip(),
+        tuple(git(["sparse-checkout", "list"], clone, check=False).split()),
+        git(["config", "remote.origin.partialclonefilter"], clone, check=False).strip(),
+    )
+    if held != (REPLACEMENT_REMOTE, "true", REPLACEMENT_PATHS, "blob:none"):
+        raise TeamCatalogStopped(
+            f"{display_path(clone)} is not a clone of {REPLACEMENT_REMOTE} that checks out"
+            f" {' and '.join(REPLACEMENT_PATHS)} alone and fetches blobs on demand (origin,"
+            f" core.sparseCheckout, cone, filter: {held}); move it away, and the next run clones it again"
+        )
+
+
+def fetch_replacement_clone(clone: Path, git: Callable[..., str], notes: list[str]) -> None:
+    """Make CLONE hold REPLACEMENT_REF as published and nothing else: clone that branch the first
+    time, else fetch it, whatever the remote's default branch; then check it out over any local
+    change, delete every file Git does not track (an ignored one too), and stop unless the clone
+    then matches the branch exactly. A failure stops before any registration changes, and nothing
+    installs from the clone."""
+    published = f"refs/remotes/origin/{REPLACEMENT_REF}"
+    if os.path.lexists(clone / ".git"):
+        require_sparse_clone(clone, git)
+        _ = git(["fetch", "--depth", "1", "origin", f"+refs/heads/{REPLACEMENT_REF}:{published}"], clone)
+    elif os.path.lexists(clone):
+        raise TeamCatalogStopped(f"{display_path(clone)} is not a Git clone; move it away, and the next run clones {REPLACEMENT_SOURCE} there")
+    else:
+        root = clone_staging_root(clone)
+        root.mkdir(mode=0o700, exist_ok=True)
+        owner = root / "owner"
+        identity = clone_staging_identity(root)
+        if not owner.exists():
+            with owner.open("xb") as marker:
+                _ = marker.write(identity)
+        staging = root / "checkout"
+        if staging_owner_bytes(owner) != identity:
+            raise TeamCatalogStopped(f"{display_path(root)} is not owned by dotfiles-follow")
+        # Only publish the fixed checkout name after stamping the inode Git will use.
+        prepared = Path(tempfile.mkdtemp(prefix=".checkout-", dir=root))
+        try:
+            stamp = identity + clone_staging_identity(staging, prepared)
+            write_whole(owner, stamp)
+            rename_staged_checkout(prepared, staging)
+            require_staged_checkout(staging, staging_owner_bytes(owner), identity)
+        finally:
+            try:
+                prepared.rmdir()
+            except FileNotFoundError:
+                pass  # The directory is now at the fixed checkout name.
+        try:
+            _ = git([
+                "clone", "--depth", "1", "--filter=blob:none", "--sparse", "--branch", REPLACEMENT_REF,
+                "--single-branch", REPLACEMENT_REMOTE, str(staging),
+            ], clone.parent)
+            _ = git(["sparse-checkout", "set", *REPLACEMENT_PATHS], staging)
+            require_sparse_clone(staging, git)
+            require_staged_checkout(staging, staging_owner_bytes(owner), identity)
+            _ = staging.rename(clone)
+            write_whole(owner, identity)
+        finally:
+            if os.path.lexists(staging):
+                notes.extend(discard_staged_clone(clone))
+    _ = git(["checkout", "--quiet", "--force", "--detach", published], clone)
+    _ = git(["clean", "-ffdxq"], clone)
+    head = git(["rev-parse", "HEAD"], clone).strip()
+    tip = git(["rev-parse", published], clone).strip()
+    changed = git(["status", "--porcelain=v1", "--untracked-files=all", "--ignored"], clone)
+    if head != tip or changed:
+        raise TeamCatalogStopped(
+            f"{display_path(clone)} does not match {REPLACEMENT_SOURCE}'s published {REPLACEMENT_REF} ({tip})"
+            f" after its checkout: HEAD {head}, changes:\n{tail(changed)}"
+        )
+
+
+def switch_to_clone(clone: Path, download: Path, write: Callable[[Path, bytes], None]) -> str:
+    """Move the registration of REPLACEMENT_SOURCE to CLONE with one write of Oh My Pi's registry,
+    written whole and renamed over it as Oh My Pi writes it (write_whole): before the rename the
+    registry holds the registration of the repository, after it the registration of the clone, and
+    never neither. The entry becomes what `plugin marketplace add <clone>` writes (Oh My Pi
+    18.18.6's addMarketplace): source type local, the clone's resolved path, and the catalog file
+    marketplace.json in DOWNLOAD, its download directory; its name and addedAt stay. DOWNLOAD is
+    left in place until the transaction commits."""
+    registry = omp_marketplace_registry()
+    data = json.loads(registry.read_bytes())
+    entries = data.get("marketplaces") if isinstance(data, dict) and data.get("version") == 1 else None
+    rows = [row for row in entries or [] if isinstance(row, dict) and row.get("name") == REPLACEMENT_NAME]
+    row = rows[0] if len(rows) == 1 else {}
+    recorded = Path(str(row.get("catalogPath") or ""))
+    home = recorded.parent.parent if recorded.parent.name == ".claude-plugin" else recorded.parent
+    if (
+        not isinstance(entries, list) or len(rows) != 1 or row.get("sourceType") not in ("github", "git")
+        or github_source(str(row.get("sourceUri") or "")) != REPLACEMENT_SOURCE
+        or not recorded.is_absolute() or home.resolve() != download.resolve()
+    ):
+        raise TeamCatalogStopped(
+            f"{display_path(registry)} does not hold the one registration of {REPLACEMENT_SOURCE}, with its"
+            f" catalog in {display_path(download)}, that `omp plugin marketplace list` printed; nothing was switched"
+        )
+    now = time.time()
+    row.update(
+        sourceType="local", sourceUri=str(clone.resolve()), catalogPath=str(home / "marketplace.json"),
+        updatedAt=time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + f".{int(now * 1000) % 1000:03d}Z",
+    )
+    write(registry, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode())
+    return f"team catalog: {REPLACEMENT_NAME} is now registered from {display_path(clone)}, its sparse clone"
+
+
+def finish_replacement_download(plugins: Path, download: Path) -> None:
+    """Queue the old repository download after success, keeping the catalog Oh My Pi reads."""
+    try:
+        if download.is_symlink() or not download.is_dir():
+            return
+        leftover = sorted(path for path in download.iterdir() if path.name != "marketplace.json")
+        if not leftover:
+            return
+        target = retire(plugins, REPLACEMENT_NAME, leftover)
+        log(f"team catalog: moved the clone of {REPLACEMENT_SOURCE} out of {display_path(download)} to {display_path(target)}")
+        # The start of the marketplace step already tried the earlier entries.
+        log(start_deletion(target.parent))
+    except OSError as error:
+        log(f"cannot retire marketplace download {display_path(download)}: {error}")
+
+
+def team_backup_identity(backup: Path) -> bytes:
+    return os.fsencode(backup.resolve()) + b"\n"
+
+
+def owns_team_backup(backup: Path) -> bool:
+    """Only recover a backup stamped by its writer for this exact directory."""
+    if not backup.name.startswith(TEAM_BACKUP_PREFIX) or backup.is_symlink() or not backup.is_dir():
+        return False
+    owner = backup / TEAM_BACKUP_OWNER
+    if owner.is_symlink() or not owner.is_file():
+        return False
+    identity = team_backup_identity(backup)
+    try:
+        with owner.open("rb") as marker:
+            return marker.read(len(identity) + 1) == identity
+    except OSError:
+        return False
+
+
+def tidy_replacement(
+    plugins: Path, download: Path, kind: str | None, *, queued: frozenset[Path] = frozenset(),
+) -> list[str]:
+    """Restore or retire an owned backup, then retry pending downloads.
+    Retire an unregistered download before an add can write into it. A registered clone
+    keeps its old full download until success."""
+    notes = []
+    cache = plugins / "cache"
+    for backup in sorted(cache.iterdir()) if cache.is_dir() else []:
+        if not owns_team_backup(backup):
+            continue
+        copies = backup / "marketplaces"
+        old = copies / REPLACEMENT_NAME
+        if copies.is_symlink() or old.is_symlink() or not old.is_dir():
+            continue
+        if kind == "repository" and not os.path.lexists(download):
+            _ = old.rename(download)
+            notes.append(f"team catalog: put {REPLACEMENT_NAME}'s download back from {display_path(backup)}")
+        else:
+            target = retire(plugins, REPLACEMENT_NAME, [old])
+            notes.append(f"team catalog: moved {display_path(old)} to {display_path(target)}")
+    if kind is None and (download.is_dir() or download.is_symlink()):
+        target = retire(plugins, REPLACEMENT_NAME, [download])
+        notes.append(f"team catalog: moved {display_path(download)}, which no registration names, to {display_path(target)}")
+    notes.extend(delete_retired(plugins / RETIRED_DOWNLOADS, queued=queued))
+    return notes
 
 
 def marketplace_skip_file() -> Path:
@@ -782,6 +1695,7 @@ def catalog_current(repo: Path, target: CatalogTarget) -> bool:
 def finish_catalog_tools(
     repo: Path, team: TeamCatalog | None, target: CatalogTarget | None, timeout: float,
     environment: dict[str, str] | None = None,
+    *, cutover: Cutover | None = None,
 ) -> str:
     """Run Claude's existing updater and record success only for the actual fetched Git HEAD."""
     if not is_home_dotfiles(repo):
@@ -808,6 +1722,9 @@ def finish_catalog_tools(
             return f"{display_path(clone)} is not at the published catalog commit {target.revision}; retry next run"
     witness = catalog_witness(repo)
     witness.parent.mkdir(exist_ok=True)
+    if cutover is not None:
+        cutover.write(witness, json.dumps(target.witness()).encode())
+        return ""
     with tempfile.NamedTemporaryFile(dir=witness.parent, delete=False, mode="w") as saved:
         try:
             json.dump(target.witness(), saved)
@@ -825,15 +1742,20 @@ class TeamCatalog:
     current: the catalog's current name, the name of the registration whose fetch succeeded in
     this run (None when none did); listed: whether the step read its first `list`; registrations:
     the names of the team catalog's registrations, and registered: every registered name, both as
-    the step's last `list` read them; failures and notes: lines to report."""
+    the step's last `list` read them; replacement: True when agent-infra is registered from its
+    clone and Oh My Pi read the clone at published main in this run, False when the step tried and
+    failed (it reported why), None when agent-infra is not registered; clone: the clone its catalog
+    is read from; failures and notes: lines to report."""
 
     def __init__(self) -> None:
-        self.current = None
+        self.current: str | None = None
         self.listed = False
-        self.registrations = []
-        self.registered = []
-        self.failures = []
-        self.notes = []
+        self.registrations: list[str] = []
+        self.registered: list[str] = []
+        self.replacement: bool | None = None
+        self.clone: Path | None = None
+        self.failures: list[str] = []
+        self.notes: list[str] = []
 
     def owns(self, catalog: str) -> bool:
         """True when CATALOG, the catalog name of an installed ID, is the name of a registration of
@@ -847,10 +1769,542 @@ class TeamCatalogStopped(Exception):
 
 
 class MarketplaceDownloads:
-    def __init__(self, stack: ExitStack) -> None:
+    def __init__(self, stack: ExitStack, locks: ExitStack) -> None:
         self.stack = stack
+        self.cleanup: ExitStack = ExitStack()
+        self.cutover: bool = False
+        self.cutover_state: Cutover | None = None
+        self.save_team_download: Callable[[str], None] | None = None
+        self.locks = locks
         self.committed = False
+        self.queued: set[Path] = set()
         self.restore_failure = ""
+        self.cutover_unresolved = False
+        self.locked_directories: set[tuple[int, int]] = set()
+        self.lock_fds: list[int] = []
+
+    def run_omp(
+        self, omp: str, args: list[str], repo: Path, timeout: float, *,
+        clear_profiles: bool, environment: dict[str, str] | None,
+    ) -> tuple[int, str, str]:
+        cwd = repo
+        scope = args[3:]
+        implicit_cutover_scope = self.cutover and not any(arg.split("=", 1)[0] == "--scope" for arg in scope)
+        if args[:2] != ["plugin", "marketplace"] and ("--scope=user" in scope or implicit_cutover_scope):
+            # Oh My Pi can repoint a same-version project install even with --scope=user.
+            # The filesystem root has no project ancestors. Keep the checkout's tool lookup.
+            cwd = Path("/")
+            env = environment or {}
+            path = env.get("PATH", os.environ.get("PATH", os.defpath))
+            environment = {
+                **env, "DOTFILES_DIR": str(repo), "DOTFILES_OMP_MISE_DIR": str(repo),
+                "PATH": os.pathsep.join(str(repo / entry) for entry in path.split(os.pathsep)),
+            }
+        # A native command that outlives SIGKILL of the follower keeps the locks until it exits.
+        inherited = {"lock_fds": tuple(self.lock_fds)} if self.cutover else {}
+        return run_command(
+            [omp, *args], cwd, timeout, clear_omp_profiles=clear_profiles, environment=environment,
+            **inherited,
+        )
+
+    def queue_backup_deletion(self, backup: Path, pending: Path) -> None:
+        entry = owned_retirement(pending, backup.name, backup).parent
+        self.queue_deletion(entry)
+
+    def queue_deletion(self, entry: Path) -> None:
+        self.queued.add(entry)
+        _ = self.cleanup.callback(lambda: log(start_deletion(entry)))
+
+    def lock_directory(self, directory: Path, *, optional: bool = False) -> None:
+        try:
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        except FileNotFoundError:
+            if optional:
+                return
+            raise
+        found = os.fstat(fd)
+        inode = (found.st_dev, found.st_ino)
+        if inode in self.locked_directories:
+            os.close(fd)
+            return
+        self.locks.callback(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.locked_directories.add(inode)
+        self.lock_fds.append(fd)
+
+
+class CutoverRecoveryError(OSError):
+    """A locked marketplace run cannot safely settle an earlier cutover."""
+
+
+def cutover_identity(path: Path) -> list[int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return [info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)]
+
+
+def cutover_name(name: str) -> bool:
+    return bool(name) and Path(name).name == name and name not in (".", "..")
+
+
+class Cutover:
+    """The preimages and progress of one registry switch, under the marketplace locks."""
+
+    PREPARING_BACKUP_PREFIX = ".cutover-before-v2-"
+
+    def __init__(self, plugins: Path, backup: Path) -> None:
+        self.plugins = plugins.resolve()
+        self.roots = sorted({self.plugins, omp_plugins_dir().resolve()})
+        self.download = self.plugins / "cache/marketplaces" / REPLACEMENT_NAME
+        self.registry = omp_marketplace_registry()
+        self.anchor = self.anchor_path()
+        self.preparing = self.anchor.with_name(self.anchor.name + ".preparing")
+        self.finished = self.anchor.with_name(self.anchor.name + ".settled")
+        self.backup = backup
+        self.preparing_owner = backup / "preparing-owner"
+        self.data = backup / "preimages"
+        self.files = {
+            self.registry, self.registry.with_name(self.registry.name + ".tmp"),
+            self.download / "marketplace.json", self.plugins / "cache/.team-catalog-success.json",
+            *(root / name for root in self.roots for name in
+              ("installed_plugins.json", "omp-plugins.lock.json", "project_registries.json")),
+        }
+        self.trees = {root / name for root in self.roots for name in ("cache/plugins", "node_modules")}
+        self.state: dict[str, Any] = {}
+
+    @staticmethod
+    def anchor_path() -> Path:
+        registry = omp_marketplace_registry().resolve()
+        return registry.with_name(f".{registry.name}.dotfiles-follow-cutover")
+
+    def ownership(self) -> list[object]:
+        return [1, str(self.backup), directory_identity(self.backup), str(self.anchor), list(map(str, self.roots))]
+
+    def persist(self) -> None:
+        write_whole(self.backup / "state", json.dumps(self.state).encode())
+        self.sync_directory(self.backup)
+
+    @staticmethod
+    def sync_directory(directory: Path) -> None:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def start(self, clone: Path) -> None:
+        if self.download.is_symlink() or (self.download / "marketplace.json").is_symlink():
+            raise OSError("the cutover download and catalog must not be symlinks")
+        if os.path.lexists(self.backup):
+            raise FileExistsError(self.backup)
+        # Reserve a new cache name under the registry lock before creating the backup.
+        # Until this reference becomes the active anchor nothing can mutate live state.
+        self.preparing.symlink_to(self.backup)
+        self.sync_directory(self.anchor.parent)
+        self.backup.mkdir(mode=0o700)
+        self.sync_directory(self.backup.parent)
+        self.preparing_owner.symlink_to(self.preparing_identity())
+        self.sync_directory(self.backup)
+        self.state = {
+            "owner": self.ownership(), "phase": "preparing", "clone": str(clone),
+            "preimages": {}, "stages": {}, "add": None,
+            "download": cutover_identity(self.download),
+            "retire": {path.name: cutover_identity(path) for path in self.download.iterdir()
+                       if path.name != "marketplace.json"} if self.download.is_dir() else {},
+        }
+        self.persist()
+        _ = self.preparing.rename(self.anchor)
+        self.sync_directory(self.anchor.parent)
+
+    def preparing_identity(self) -> str:
+        return hashlib.sha256(json.dumps(self.ownership()).encode()).hexdigest()
+
+    def discard_preparing(self, downloads: MarketplaceDownloads) -> None:
+        if os.path.lexists(self.backup):
+            expected = self.preparing_identity()
+            try:
+                owner = os.readlink(self.preparing_owner)
+            except FileNotFoundError:
+                # The exclusive, versioned reservation may be empty between mkdir and
+                # recording the inode. rmdir refuses any contents at that name.
+                self.backup.rmdir()
+                self.sync_directory(self.backup.parent)
+            else:
+                if owner != expected:
+                    raise OSError(f"cannot prove ownership of {display_path(self.backup)}")
+                downloads.queue_backup_deletion(self.backup, self.plugins / RETIRED_CUTOVER_STATE)
+        self.preparing.unlink()
+        self.sync_directory(self.anchor.parent)
+
+    def snapshot(self, path: Path, *, absent: bool = False) -> None:
+        key = str(path)
+        preimages = self.state["preimages"]
+        if key in preimages:
+            return
+        file = path in self.files
+        target = self.destination(path)
+        if target.is_relative_to(self.backup) or self.backup.is_relative_to(target):
+            raise OSError(f"cutover preimage would overlap its backup: {display_path(path)}")
+        slots = {entry[1] for entry in preimages.values()}
+        slot = len(preimages)
+        while str(slot) in slots or os.path.lexists(self.data / str(slot)):
+            slot += 1
+        saved = self.data / str(slot)
+        before = None if absent else cutover_identity(target)
+        if not file:
+            parent = next(parent for parent in target.parents if parent.is_dir())
+            device = self.data.stat().st_dev
+            if parent.stat().st_dev != device or (before is not None and before[0] != device):
+                raise OSError(f"cannot back up {display_path(path)} on the cutover filesystem")
+        if before is not None:
+            if file and stat.S_ISREG(before[2]):
+                _ = shutil.copy2(target, saved)
+            elif not file and stat.S_ISDIR(before[2]):
+                _ = shutil.copytree(target, saved, symlinks=True)
+            else:
+                raise OSError(f"unexpected file type at {display_path(path)}")
+        preimages[key] = [str(target), saved.name, self.preimage_identity(saved, file)]
+
+    @classmethod
+    def directory_digest(cls, fd: int) -> str:
+        digest = hashlib.sha256()
+        for name in sorted(os.listdir(fd)):
+            seen = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            mode = seen.st_mode
+            if stat.S_ISLNK(mode):
+                content = os.readlink(name, dir_fd=fd)
+            else:
+                directory = stat.S_ISDIR(mode)
+                if not directory and not stat.S_ISREG(mode):
+                    raise OSError(f"unexpected cutover directory entry type: {name!r}")
+                flags = os.O_DIRECTORY if directory else os.O_NONBLOCK
+                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | flags, dir_fd=fd)
+                try:
+                    opened = os.fstat(child)
+                    if not os.path.samestat(seen, opened) or opened.st_mode != mode:
+                        raise OSError(f"cutover directory entry changed: {name!r}")
+                    if directory:
+                        content = cls.directory_digest(child)
+                    else:
+                        file_digest = hashlib.sha256()
+                        with os.fdopen(child, "rb", closefd=False) as handle:
+                            while chunk := handle.read(1024 * 1024):
+                                file_digest.update(chunk)
+                        content = file_digest.hexdigest()
+                finally:
+                    os.close(child)
+            # Each directory hashes its sorted names and their types, modes and contents.
+            # JSON frames the names and link targets, including newlines and arbitrary path bytes.
+            digest.update(json.dumps([name, mode, content]).encode())
+        return digest.hexdigest()
+
+    @classmethod
+    def preimage_identity(cls, saved: Path, file: bool) -> list[int | str] | None:
+        identity = cutover_identity(saved)
+        if identity is None:
+            return None
+        if file and identity[2] == stat.S_IFREG:
+            return [*identity, stat.S_IMODE(saved.stat().st_mode), hashlib.sha256(saved.read_bytes()).hexdigest()]
+        if not file and identity[2] == stat.S_IFDIR:
+            fd = os.open(saved, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                if [info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)] != identity:
+                    raise OSError(f"cutover preimage directory changed: {display_path(saved)}")
+                return [*identity, stat.S_IMODE(info.st_mode), cls.directory_digest(fd)]
+            except RecursionError as error:
+                raise OSError(f"cutover preimage directory is too deep: {display_path(saved)}") from error
+            finally:
+                os.close(fd)
+        return list(identity)
+
+    def destination(self, path: Path) -> Path:
+        if path in self.files or path in self.trees:
+            return path.resolve()
+        return path.parent.resolve() / path.name
+
+    def save_download(self, name: str) -> None:
+        if not cutover_name(name) or name == REPLACEMENT_NAME:
+            raise OSError(f"invalid team marketplace name: {name!r}")
+        for root in self.roots:
+            self.snapshot(root / "cache/marketplaces" / name)
+        self.persist()
+
+    def prepare_add(self, registered: list[str]) -> None:
+        # Native add may replace an unregistered download before writing its registry row.
+        candidates = {}
+        before = {}
+        for root in self.roots:
+            market = root / "cache/marketplaces"
+            for path in market.iterdir() if market.is_dir() else []:
+                if path.name in registered or not path.is_dir():
+                    continue
+                before[str(path)] = cutover_identity(path)
+                if path.name.startswith(".tmp-clone-") or path.is_symlink():
+                    continue
+                if str(path) not in self.state["preimages"]:
+                    self.snapshot(path)
+                    candidates[str(path)] = before[str(path)]
+        self.state["add"] = [registered, candidates, before]
+        self.persist()
+
+    def settle_add_scope(self) -> None:
+        add = self.state["add"]
+        if add is None:
+            return
+        registered, candidates, before = add
+        rows = json.loads(self.registry.read_bytes())["marketplaces"]
+        added = {row["name"] for row in rows if row["name"] not in registered
+                 and is_team_catalog_source(row["sourceUri"])}
+        found = set()
+        for root in self.roots:
+            market = root / "cache/marketplaces"
+            for path in market.iterdir() if market.is_dir() else []:
+                if path.name in registered or path.is_symlink():
+                    continue
+                if path.name not in added:
+                    if before.get(str(path)) == cutover_identity(path) or not (path / ".git/config").is_file():
+                        continue
+                    origin = git(path, "config", "--local", "--get", "remote.origin.url", timeout=1)
+                    if origin.returncode:
+                        raise OSError(f"cannot identify marketplace download {display_path(path)}")
+                    if not is_team_catalog_source(origin.stdout.strip()):
+                        continue
+                found.add(str(path))
+                self.snapshot(path, absent=True)
+        # A promotion can stop after deleting the previous download. Restore a missing candidate
+        # as well, but leave unrelated candidates that native add did not replace where they are.
+        for key in candidates:
+            path = Path(key)
+            if key not in found and os.path.lexists(path):
+                del self.state["preimages"][key]
+        self.state["add"] = None
+        self.persist()
+
+    def write(self, path: Path, data: bytes, *, mode: int | None = None) -> None:
+        target = path.resolve()
+        stage = self.data
+        if target.parent.stat().st_dev != stage.stat().st_dev:
+            stages = self.state["stages"]
+            parent = str(target.parent)
+            if parent not in stages:
+                stage = Path(tempfile.mkdtemp(prefix=f"{self.backup.name}-", dir=target.parent))
+                stages[parent] = [str(stage), directory_identity(stage)]
+                self.persist()  # No write goes to this directory until its identity is recorded.
+            else:
+                saved, identity = stages[parent]
+                stage = Path(saved)
+                if directory_identity(stage) != identity:
+                    raise OSError(f"cutover write directory moved: {display_path(stage)}")
+        write_whole(path, data, staging=stage, mode=mode)
+
+    def restore(self) -> None:
+        self.settle_add_scope()
+        records = []
+        for key, (destination, slot, identity) in self.state["preimages"].items():
+            path = Path(key)
+            file = path in self.files
+            if not (file or path in self.trees or (
+                path.parent in {root / "cache/marketplaces" for root in self.roots}
+                and path.name != REPLACEMENT_NAME and cutover_name(path.name)
+            )):
+                raise OSError(f"unexpected cutover path {display_path(path)}")
+            if not slot.isascii() or not slot.isdecimal():
+                raise OSError(f"invalid preimage slot for {display_path(path)}")
+            target = self.destination(path)
+            if str(target) != destination:
+                raise OSError(f"cutover path no longer points to {destination}: {display_path(path)}")
+            if not file and isinstance(identity, list) and len(identity) == 3 and identity[2] == stat.S_IFDIR:
+                raise OSError(f"legacy cutover directory preimage has no content digest for {display_path(path)}")
+            saved = self.data / slot
+            saved_identity = self.preimage_identity(saved, file)
+            if saved_identity != identity:
+                # Only a journal already restoring may have moved the slot to the destination.
+                # Require both its original directory inode and its complete contents there.
+                if (not file and saved_identity is None and self.state["phase"] == "restoring"
+                        and self.preimage_identity(target, file=False) == identity):
+                    continue
+                raise OSError(f"preimage missing or replaced for {display_path(path)}")
+            records.append((file, path == self.registry, path, target, saved, identity))
+        if self.state["phase"] == "active":
+            self.state["phase"] = "restoring"
+            self.persist()
+        for file, _, path, target, saved, identity in sorted(records):
+            if file:
+                if identity is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    data = saved.read_bytes()
+                    mode = stat.S_IMODE(saved.stat().st_mode)
+                    current = cutover_identity(target)
+                    if (current is None or current[2] != stat.S_IFREG or
+                            target.read_bytes() != data or stat.S_IMODE(target.stat().st_mode) != mode):
+                        self.write(path, data, mode=mode)
+            else:
+                current = cutover_identity(target)
+                if current is not None:
+                    discarded = self.data / f"discard-{saved.name}"
+                    if os.path.lexists(discarded):
+                        raise OSError(f"cutover path was replaced during recovery: {display_path(path)}")
+                    _ = target.rename(discarded)
+                if identity is not None:
+                    _ = saved.rename(target)
+        if self.state["download"] is None and self.download.is_dir():
+            self.download.rmdir()
+
+    def finish(self, downloads: MarketplaceDownloads, *, commit: bool = False) -> None:
+        phase = self.state["phase"]
+        if phase in ("active", "restoring"):
+            before = self.state["download"]
+            current = cutover_identity(self.download)
+            if (before is not None and current != before) or (current is not None and current[2] != stat.S_IFDIR):
+                raise OSError(f"cutover download moved: {display_path(self.download)}")
+            if not commit or phase == "restoring":
+                self.restore()
+            else:
+                # Record success before the old download or any preimage can be removed.
+                self.state["phase"] = phase = "committed"
+                self.persist()
+        if phase == "committed":
+            leftovers = []
+            if self.state["download"] is not None and cutover_identity(self.download) != self.state["download"]:
+                raise OSError(f"cutover download moved: {display_path(self.download)}")
+            for name, identity in self.state["retire"].items():
+                if not cutover_name(name) or name == "marketplace.json":
+                    raise OSError(f"invalid name in the original cutover download: {name!r}")
+                path = self.download / name
+                if identity is not None and cutover_identity(path) == identity:
+                    leftovers.append(path)
+            if leftovers:
+                target = retire(self.plugins, REPLACEMENT_NAME, leftovers)
+                log(f"team catalog: moved the clone of {REPLACEMENT_SOURCE} out of {display_path(self.download)} to {display_path(target)}")
+                downloads.queue_deletion(target.parent)
+        if phase != "settled":
+            self.state["phase"] = "settled"
+            self.persist()
+        for entry, identity in self.state["stages"].values():
+            stage = Path(entry)
+            if not os.path.lexists(stage):
+                continue
+            if not stage.name.startswith(f"{self.backup.name}-") or directory_identity(stage) != identity:
+                raise OSError(f"cutover write directory moved: {display_path(stage)}")
+            for path in stage.iterdir():
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    raise OSError(f"unexpected cutover write file {display_path(path)}")
+                path.unlink()
+            stage.rmdir()
+        # Keep a discoverable receipt across the rename into the deletion queue.
+        _ = self.anchor.rename(self.finished)
+        self.retire_backup(downloads)
+
+    def retire_backup(self, downloads: MarketplaceDownloads) -> None:
+        if os.path.lexists(self.backup):
+            downloads.queue_backup_deletion(self.backup, self.plugins / RETIRED_CUTOVER_STATE)
+        self.finished.unlink()
+
+
+def recover_cutover(downloads: MarketplaceDownloads, plugins: Path) -> None:
+    anchor = Cutover.anchor_path()
+    try:
+        finished = anchor.with_name(anchor.name + ".settled")
+        preparing = anchor.with_name(anchor.name + ".preparing")
+        active = os.path.lexists(anchor)
+        settled = os.path.lexists(finished)
+        reserved = os.path.lexists(preparing)
+        if sum((active, settled, reserved)) > 1:
+            raise OSError("more than one cutover reference exists")
+        if not (active or settled or reserved):
+            # V11 did not record who owned the backup, its exact scope or whether it committed.
+            # A matching registry preimage gives a reason to stop, never authority to use it.
+            cache = plugins / "cache"
+            for backup in cache.glob(".cutover-before-*"):
+                old = backup / "file-1"
+                if backup.is_symlink() or old.is_symlink() or not old.is_file():
+                    continue
+                try:
+                    rows = json.loads(old.read_bytes())["marketplaces"]
+                    sources = [(row["name"], row["sourceUri"]) for row in rows]
+                except (OSError, ValueError, TypeError, KeyError):
+                    continue
+                if replacement_registration(sources)[0] == "repository":
+                    raise OSError(f"legacy backup has no ownership or transaction state: {display_path(backup)}")
+            return
+        reference = preparing if reserved else anchor if active else finished
+        backup = reference.readlink()
+        if backup.parent != (plugins / "cache").resolve() or not backup.name.startswith(".cutover-before-"):
+            raise OSError(f"backup outside this checkout's cutover scope: {display_path(backup)}")
+        state = Cutover(plugins, backup)
+        if reserved:
+            if not re.fullmatch(r"[0-9a-f]{32}", backup.name.removeprefix(Cutover.PREPARING_BACKUP_PREFIX)):
+                raise OSError(f"invalid cutover reservation: {display_path(backup)}")
+            state.discard_preparing(downloads)
+            return
+        if settled and not os.path.lexists(backup):
+            # A previous run handed the backup to the owned deletion queue before it died.
+            state.retire_backup(downloads)
+            return
+        owner = state.ownership()
+        record = backup / "state"
+        if not stat.S_ISREG(record.lstat().st_mode):
+            raise OSError(f"invalid cutover state file: {display_path(record)}")
+        state.state = json.loads(record.read_bytes())
+        if state.state.get("owner") != owner:
+            raise OSError(f"cannot prove ownership of {display_path(backup)}")
+        phase = state.state["phase"]
+        if phase not in ("preparing", "active", "restoring", "committed", "settled"):
+            raise OSError(f"unknown cutover phase {phase!r}")
+        if settled:
+            if phase != "settled":
+                raise OSError(f"cutover backup still has phase {phase!r}: {display_path(backup)}")
+            state.retire_backup(downloads)
+            return
+        if phase in ("active", "restoring"):
+            if not {str(path) for path in state.files | state.trees} <= state.state["preimages"].keys():
+                raise OSError(f"incomplete cutover recovery scope in {display_path(backup)}")
+            if directory_identity(state.data) != state.state["preimage_directory"]:
+                raise OSError(f"cutover preimage directory was replaced: {display_path(state.data)}")
+        clone = Path(state.state["clone"])
+        if registered_clone(str(clone)) is None or clone.resolve() != clone:
+            raise OSError(f"invalid cutover clone {display_path(clone)}")
+        downloads.lock_directory(clone.parent)
+        downloads.lock_directory(clone)
+        state.finish(downloads)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        raise CutoverRecoveryError(f"cannot settle marketplace cutover at {display_path(anchor)}: {error}") from error
+
+
+def save_cutover(downloads: MarketplaceDownloads, plugins: Path, clone: Path) -> Cutover:
+    cache = (plugins / "cache").resolve()
+    cache.mkdir(exist_ok=True)
+    _ = retirement_directory(plugins / RETIRED_CUTOVER_STATE)
+    backup = cache / f"{Cutover.PREPARING_BACKUP_PREFIX}{os.urandom(16).hex()}"
+    state = Cutover(plugins, backup)
+    downloads.cutover_state = state
+    try:
+        state.start(clone)
+    except OSError:
+        if os.path.lexists(state.preparing) or os.path.lexists(state.anchor):
+            downloads.cutover_unresolved = True
+        raise
+
+    def finish() -> None:
+        try:
+            state.finish(downloads, commit=downloads.committed)
+        except (OSError, ValueError) as error:
+            downloads.restore_failure = f"cannot settle marketplace cutover backup {display_path(backup)}: {error}"
+            downloads.cutover_unresolved = True
+
+    downloads.stack.callback(finish)
+    state.data.mkdir()
+    state.state["preimage_directory"] = directory_identity(state.data)
+    for path in sorted(state.files | state.trees):
+        state.snapshot(path)
+    state.state["phase"] = "active"
+    state.persist()
+    downloads.cutover = True
+    return state
 
 
 def team_catalog_step(
@@ -871,11 +2325,11 @@ def team_catalog_step(
 
     INSTALL installs each of the four that is not installed under the current name
     (installers/omp.sh's call); without it the step installs one only to end a move. UPGRADE runs
-    `plugin upgrade` for one below its lock entry. OMP is the omp command, run in REPO with
-    OMP_PROFILE, PI_PROFILE and PI_CODING_AGENT_DIR dropped from its environment when
-    CLEAR_PROFILES, and ENVIRONMENT added. Each command's limit is the smallest of TIMEOUT (when
-    given), its own limit and the time left before DEADLINE (monotonic). The step writes the lock
-    only to take one entry out of an install's way; its caller puts the lock back."""
+    `plugin upgrade` for one below its lock entry. OMP is the omp command. When CLEAR_PROFILES is
+    set, drop OMP_PROFILE, PI_PROFILE and PI_CODING_AGENT_DIR before adding ENVIRONMENT.
+    Each command's limit is the smallest of TIMEOUT (when given), its own limit and the time left
+    before DEADLINE (monotonic). The step writes the lock only to take one entry out of an install's
+    way; its caller puts the lock back."""
     result = TeamCatalog()
     skip = marketplace_skip_file()
     try:
@@ -894,8 +2348,9 @@ def team_catalog_step(
         cache = installed_path.parent / "cache"
         cache.mkdir(exist_ok=True)
         root = cache / "marketplaces"
-        backup = Path(tempfile.mkdtemp(prefix=".team-before-", dir=cache))
+        backup = Path(tempfile.mkdtemp(prefix=TEAM_BACKUP_PREFIX, dir=cache))
         copies = backup / "marketplaces"
+        displaced = backup / "displaced"
         ready = False
         saved_names: set[str] = set()
         added: set[str] = set()
@@ -964,10 +2419,9 @@ def team_catalog_step(
                     if not name or name != Path(name).name or name in (".", ".."):
                         raise OSError(f"invalid team marketplace name: {name!r}")
                     path = root / name
-                    if path.is_symlink():
-                        path.unlink()
-                    elif path.exists():
-                        shutil.rmtree(path)
+                    if os.path.lexists(path):
+                        displaced.mkdir(exist_ok=True)
+                        _ = path.rename(displaced / name)
                     saved = copies / name
                     if saved.exists():
                         saved.rename(path)
@@ -980,7 +2434,8 @@ def team_catalog_step(
                     else:
                         data = saved.read_bytes()
                         if not file.is_file() or file.read_bytes() != data:
-                            file.write_bytes(data)
+                            # One rename: a full disk leaves the registry Oh My Pi wrote, whole.
+                            write_whole(file, data)
                 except OSError as error:
                     errors.append(str(error))
             if errors:
@@ -990,7 +2445,10 @@ def team_catalog_step(
             try:
                 if ready and not downloads.committed:
                     restore()
-                shutil.rmtree(backup)
+                if downloads.cutover:
+                    downloads.queue_backup_deletion(backup, installed_path.parent / RETIRED_CUTOVER_STATE)
+                else:
+                    shutil.rmtree(backup)
             except (OSError, ValueError) as error:
                 why = f"cannot finish team marketplace download backup {display_path(backup)}: {error}"
                 if downloads.committed:
@@ -999,6 +2457,7 @@ def team_catalog_step(
                     downloads.restore_failure = why
 
         downloads.stack.callback(finish)
+        write_whole(backup / TEAM_BACKUP_OWNER, team_backup_identity(backup))
         copies.mkdir()
         for name in names:
             save(name)
@@ -1020,7 +2479,7 @@ def team_catalog_step(
                 " it starts no more commands, and the next run tries again."
             )
         limit = min(limit, remaining) if timeout is None else min(timeout, limit, remaining)
-        return run_command([omp, *args], repo, limit, clear_omp_profiles=clear_profiles, environment=environment)
+        return downloads.run_omp(omp, args, repo, limit, clear_profiles=clear_profiles, environment=environment)
 
     def read_installed() -> dict:
         try:
@@ -1051,51 +2510,111 @@ def team_catalog_step(
         entries = data.get("plugins", {})
         if plugin in entries:
             del entries[plugin]
-            lock.write_text(json.dumps(data, indent=2) + "\n")
+            write = downloads.cutover_state.write if downloads.cutover_state else write_whole
+            write(lock, (json.dumps(data, indent=2) + "\n").encode())
 
     def require(args: list[str], limit: float) -> None:
         code, out, err = run(args, limit)
         if code:
             raise TeamCatalogStopped(f"`omp {' '.join(args)}` exited {code}:\n{tail(out + err)}")
 
-    def enable_replacement(listed: list[tuple[str, str]], save_cache: Callable[[str], None] | None) -> None:
-        registrations = [github_source(source) for name, source in listed if name == REPLACEMENT_NAME]
-        if registrations and registrations != [REPLACEMENT_SOURCE]:
-            raise TeamCatalogStopped(f"{REPLACEMENT_NAME} is registered to a different marketplace")
+    def git_in(args: list[str], cwd: Path, check: bool = True) -> str:
+        """The output of `git ARGS` in CWD, under the step's deadline. A failure stops the step, or
+        with CHECK false gives "" (`git config` of a key that is not set exits 1)."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TeamCatalogStopped(
+                f"the marketplace step's time budget was spent before `git {' '.join(args)}`;"
+                " it starts no more commands, and the next run tries again."
+            )
+        limit = min(TEAM_CATALOG_FETCH_TIMEOUT, remaining)
+        if timeout is not None:
+            limit = min(timeout, limit)
+        code, out, err = run_command(
+            ["git", *args], cwd, limit, environment={**(environment or {}), "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"},
+        )
+        if code and check:
+            raise TeamCatalogStopped(f"`git {' '.join(args)}` in {display_path(cwd)} exited {code}:\n{tail(out + err)}")
+        return "" if code else out
+
+    download = installed_path.parent / "cache/marketplaces" / REPLACEMENT_NAME
+
+    def refresh_replacement(kind: str | None, clone: Path) -> None:
+        """Bring the registered clone to published main before updating its catalog."""
+        queued = frozenset(downloads.queued)
+        result.notes.extend(tidy_replacement(installed_path.parent, download, kind, queued=queued))
+        result.notes.extend(delete_retired(installed_path.parent / RETIRED_CUTOVER_STATE, queued=queued))
+        result.notes.extend(discard_staged_clone(clone))
+        if kind is None:
+            return
+        result.replacement = False
+        if kind == "other":
+            result.failures.append(
+                f"{REPLACEMENT_NAME} is registered to a different marketplace, so {REPLACEMENT_ID} is not"
+                " updated and nothing installs from it in this run"
+            )
+            return
+        if REPLACEMENT_SOURCE in skipped:
+            result.notes.append(f"team catalog: {skip} names {REPLACEMENT_SOURCE}; it is not fetched")
+            return
+        try:
+            if kind == "repository":
+                run_cleanup_unit(["/bin/true"], wait=True)
+            fetch_replacement_clone(clone, git_in, result.notes)
+            downloads.lock_directory(clone)
+            if kind == "repository":
+                state = save_cutover(downloads, installed_path.parent, clone)
+                result.notes.append(switch_to_clone(clone, download, state.write))
+            require(["plugin", "marketplace", "update", REPLACEMENT_NAME], TEAM_CATALOG_FETCH_TIMEOUT)
+            result.replacement = True
+            if kind == "clone":
+                def retire_after_success() -> None:
+                    if downloads.committed:
+                        finish_replacement_download(installed_path.parent, download)
+
+                _ = downloads.cleanup.callback(retire_after_success)
+        except (TeamCatalogStopped, OSError, ValueError) as error:
+            result.replacement = False
+            message = f"{REPLACEMENT_ID} was not updated: {error}"
+            if downloads.cutover_state is not None:
+                raise TeamCatalogStopped(message) from error
+            result.failures.append(message)
+
+    def ensure_replacement(save_cache: Callable[[str], None] | None, *, activate: bool) -> None:
         if REPLACEMENT_SOURCE in skipped:
             raise TeamCatalogStopped(f"{skip} skips {REPLACEMENT_SOURCE}; legacy plugins were not changed")
-        if save_cache is not None:
-            save_cache(REPLACEMENT_NAME)
-        if registrations:
-            fetch = ["update", REPLACEMENT_NAME]
-        else:
-            fetch = ["add", REPLACEMENT_SOURCE]
-        require(["plugin", "marketplace", *fetch], TEAM_CATALOG_FETCH_TIMEOUT)
-        if not registrations:
+        if result.replacement is False:
+            raise TeamCatalogStopped(f"{REPLACEMENT_ID} is not ready, so legacy plugins were not changed")
+        clone = result.clone or replacement_clone()
+        if result.replacement is None:
+            # No registration: add the clone. A failure from here on removes the registration and
+            # the download the add made (save_team_cache).
+            if save_cache is not None:
+                save_cache(REPLACEMENT_NAME)
+            fetch_replacement_clone(clone, git_in, result.notes)
+            downloads.lock_directory(clone)
+            require(["plugin", "marketplace", "add", str(clone.resolve())], MARKETPLACE_COMMAND_TIMEOUT)
             after, why = read_registrations()
-            if after is None or not any(
-                name == REPLACEMENT_NAME and github_source(source) == REPLACEMENT_SOURCE
-                for name, source in after
-            ):
+            if after is None or replacement_registration(after)[0] != "clone":
                 raise TeamCatalogStopped(f"the replacement marketplace could not be confirmed after add: {why}")
-        root, entries = cached_catalog(installed_path.parent, REPLACEMENT_NAME)
+            result.replacement = True
+        _root, entries = cached_catalog(installed_path.parent, REPLACEMENT_NAME)
         entry = entries[REPLACEMENT_NAME]
+        # agent-infra's catalog may name no version (theorem-labs/agent-infra#21861 removes it), and
+        # a version that did not change can still ship new files. So the installed copy is current
+        # when it holds exactly the catalog package's files, as Oh My Pi copies them.
         version = entry.get("version")
-        if not isinstance(version, str) or not version:
-            raise TeamCatalogStopped(f"{REPLACEMENT_ID} has no catalog version")
-        source = catalog_package(root, entry)
+        if version is not None and (not isinstance(version, str) or not version):
+            raise TeamCatalogStopped(f"{REPLACEMENT_ID} has an invalid catalog version: {json.dumps(version)}")
+        source = catalog_package(clone.resolve(), entry)
         plugin_manifest(source, REPLACEMENT_NAME)
-        skills = skill_files(source)
-        if not skills:
+        if not skill_files(source):
             raise TeamCatalogStopped(f"{REPLACEMENT_ID} has no skills in the fetched catalog")
+        wanted = package_files(source)
 
-        def is_current(record: dict) -> bool:
+        def is_current(record: dict[str, Any]) -> bool:
             package = installed_package(record, REPLACEMENT_NAME)
-            return (
-                version_at_least(record.get("version"), version)
-                and package is not None
-                and all((package / skill).is_file() for skill in skills)
-            )
+            return package is not None and package_files(package) == wanted
 
         record = user_install(read_installed(), REPLACEMENT_ID)
         if not is_current(record):
@@ -1105,8 +2624,8 @@ def team_catalog_step(
             require(["plugin", action, REPLACEMENT_ID, "--scope=user"], MARKETPLACE_COMMAND_TIMEOUT)
             record = user_install(read_installed(), REPLACEMENT_ID)
             if not is_current(record):
-                raise TeamCatalogStopped(f"`omp plugin {action} {REPLACEMENT_ID}` did not install version {version} with its skills")
-        if record.get("enabled") is not True:
+                raise TeamCatalogStopped(f"`omp plugin {action} {REPLACEMENT_ID}` did not install the files of its catalog package")
+        if activate and record.get("enabled") is not True:
             require(["plugin", "enable", REPLACEMENT_ID, "--scope=user"], MARKETPLACE_COMMAND_TIMEOUT)
             record = user_install(read_installed(), REPLACEMENT_ID)
             if record.get("enabled") is not True or not is_current(record):
@@ -1133,22 +2652,49 @@ def team_catalog_step(
             if ident.rpartition("@")[0] in TEAM_CATALOG_PLUGINS and ident.rpartition("@")[2]
         ]
 
+        kind, clone = replacement_registration(listed)
+        clone = clone.resolve()
+        result.clone = clone
+        # The registered clone can be outside this run's data home. Its parent covers the
+        # first publication, and its own inode covers reads and writes after publication.
+        try:
+            clone.parent.mkdir(parents=True, exist_ok=True)
+            downloads.lock_directory(clone.parent)
+            if clone.is_dir():
+                downloads.lock_directory(clone)
+        except OSError as error:
+            raise TeamCatalogStopped(f"cannot lock the Oh My Pi marketplace step at {display_path(clone)}: {error}") from error
+        save_cache = prepare_add = None
+        added_caches: set[str] = set()
+        if kind == "repository":
+            refresh_replacement(kind, clone)
+        if (state := downloads.cutover_state) is not None:
+            save_cache = state.save_download
+            prepare_add = lambda: state.prepare_add(names)
+            for name in own:
+                save_cache(name)
+            downloads.save_team_download = save_cache
+        elif kind == "repository" or install or any(
+            ident.rpartition("@")[0] in RETIRED_TEAM_PLUGINS and result.owns(ident.rpartition("@")[2])
+            for ident in team_ids
+        ):
+            save_cache, prepare_add, added_caches = save_team_cache(own, names)
+            downloads.save_team_download = save_cache
+        if kind != "repository":
+            refresh_replacement(kind, clone)
+        refresh_installed = bool(result.replacement and user_install(installed, REPLACEMENT_ID))
+
         # 3. With no registration of the team catalog, and none of the four installed under a name
         # that no catalog is registered as, no move can be under way: fetch nothing. The catalog is
         # private, so an add there fails on a box that cannot read it.
         if not install and not own and all(ident.rpartition("@")[2] in names for ident in team_ids):
+            if refresh_installed:
+                ensure_replacement(None, activate=False)
             result.notes.append(
                 f"team catalog: no registration of {TEAM_CATALOG_SOURCE} and none of"
                 f" {', '.join(TEAM_CATALOG_PLUGINS)} under an unregistered catalog name; nothing fetched"
             )
             return
-        save_cache = prepare_add = None
-        added_caches: set[str] = set()
-        if install or any(
-            ident.rpartition("@")[0] in RETIRED_TEAM_PLUGINS and result.owns(ident.rpartition("@")[2])
-            for ident in team_ids
-        ):
-            save_cache, prepare_add, added_caches = save_team_cache(own, names)
 
         # 4. The fetch: `marketplace update` of each registration in list order until one succeeds;
         # only where none does, or none exists, `marketplace add`, which Oh My Pi registers under the
@@ -1204,9 +2750,12 @@ def team_catalog_step(
         # 5. A move is under way while one of the four is installed under another name that is the
         # team catalog's or no catalog's (a plugin to move), or a registration of the team catalog
         # under another name remains (left by a move that failed half way).
+        root, entries = cached_catalog(installed_path.parent, current)
+        removed = set(RETIRED_TEAM_PLUGINS) - entries.keys()
+        active = [plugin for plugin in TEAM_CATALOG_PLUGINS if plugin not in removed]
         to_move = [
             ident
-            for plugin in TEAM_CATALOG_PLUGINS
+            for plugin in active
             for ident in team_ids
             if ident.rpartition("@")[0] == plugin
             and ident.rpartition("@")[2] != current
@@ -1218,11 +2767,12 @@ def team_catalog_step(
         # Refreshes only write catalog metadata. A manifest-only release no longer supplies the
         # skills those installed IDs still own, so get the replacement ready before any move,
         # install or upgrade can write the legacy payloads.
-        retired = retired_team_versions(installed_path.parent, current)
+        retired = retired_team_versions(root, entries)
         # A retired ID must remain installed for plugins that depend on it. An older catalog
         # name cannot be upgraded through the refreshed registration without deleting the ID.
         blocked = [ident for ident in to_move if ident.rpartition("@")[0] in retired]
         kept = {ident.rpartition("@")[0] for ident in blocked}
+        activate = False
         if any(
             record.get("enabled", True)
             for ident in blocked
@@ -1232,9 +2782,13 @@ def team_catalog_step(
             # cannot move would leave duplicate owners even if we upgraded the other ID.
             kept.update(retired)
             result.failures.append(f"the manifest-only release has catalog name {current}; keeping {', '.join(blocked)}")
-        elif any(install or user_install(installed, f"{plugin}@{current}") for plugin in retired.keys() - kept):
+        else:
+            activate = bool(install and removed) or any(
+                install or user_install(installed, f"{plugin}@{current}") for plugin in retired.keys() - kept
+            )
+        if activate or refresh_installed:
             try:
-                enable_replacement(listed, save_cache)
+                ensure_replacement(save_cache, activate=activate)
             except (TeamCatalogStopped, OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, SystemExit):
                 result.current = None
                 raise
@@ -1261,7 +2815,7 @@ def team_catalog_step(
         holding = read_installed()
         installed_now: list[str] = []
         if moving or install:
-            for plugin in TEAM_CATALOG_PLUGINS:
+            for plugin in active:
                 ident = f"{plugin}@{current}"
                 if plugin in retired and not install:
                     continue  # Sync only upgrades existing installations to the manifest-only release.
@@ -1290,7 +2844,7 @@ def team_catalog_step(
         # 8. Only once each of the four is installed under the current name, remove the team
         # catalog's other registrations: until then the old one marks a move the next run ends.
         if moving and old_names:
-            if all(f"{plugin}@{current}" in holding for plugin in TEAM_CATALOG_PLUGINS):
+            if all(f"{plugin}@{current}" in holding for plugin in active):
                 for name in old_names:
                     if any(ident.rpartition("@")[2] == name for ident in holding):
                         continue
@@ -1306,7 +2860,7 @@ def team_catalog_step(
 
         # 9. Versions against the lock or a newer manifest-only release. The sync-only call
         # upgrades to that release too; the other plugins still follow UPGRADE and the lock.
-        for plugin in TEAM_CATALOG_PLUGINS:
+        for plugin in active:
             ident = f"{plugin}@{current}"
             release = retired.get(plugin)
             if ident not in holding or plugin in kept:
@@ -1366,7 +2920,9 @@ def defer_sigterm():
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
-def put_back_marketplace_lock(lock: Path, saved: bytes) -> str:
+def put_back_marketplace_lock(
+    lock: Path, saved: bytes, *, write: Callable[[Path, bytes], None] | None = None,
+) -> str:
     """Restore exactly the pre-command working bytes, without touching the index."""
     try:
         try:
@@ -1374,7 +2930,7 @@ def put_back_marketplace_lock(lock: Path, saved: bytes) -> str:
                 return ""
         except FileNotFoundError:
             pass
-        lock.write_bytes(saved)
+        (write or write_whole)(lock, saved)
     except OSError as error:
         return f"Cannot restore {display_path(lock)} after omp plugin commands: {error}"
     return ""
@@ -1382,23 +2938,30 @@ def put_back_marketplace_lock(lock: Path, saved: bytes) -> str:
 
 @contextmanager
 def marketplace_transaction(plugins: Path):
-    # Lock the stable directory, not a registry or lock document which Oh My Pi can replace.
-    fd = os.open(plugins, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        downloads = MarketplaceDownloads(ExitStack())
+    # Lock stable directories by inode so aliases of the same registry, store, or checkout share
+    # a lock. The step also locks the registered clone once it knows where Oh My Pi reads it.
+    registry_dir = omp_marketplace_registry().parent
+    clone_dir = replacement_clone().parent
+    for directory in (registry_dir, clone_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as locks:
+        downloads = MarketplaceDownloads(ExitStack(), locks)
+        for directory in (registry_dir, Cutover.anchor_path().parent, clone_dir, omp_plugins_dir(), plugins):
+            downloads.lock_directory(directory, optional=directory != plugins)
         try:
             try:
+                with defer_sigterm():
+                    recover_cutover(downloads, plugins)
                 yield downloads
             finally:
                 with defer_sigterm():
                     downloads.stack.close()
+                # Both restores finish before even a slow systemd-run launch can hold us up.
+                downloads.cleanup.close()
         except BaseException:
             if downloads.restore_failure:
                 print(downloads.restore_failure, file=sys.stderr, flush=True)
             raise
-    finally:
-        os.close(fd)
 
 
 def install_marketplace_plugins(
@@ -1424,6 +2987,8 @@ def install_marketplace_plugins(
             why = install_marketplace_plugins_locked(repo, lock, timeout, environment, target, downloads)
             downloads.committed = not why
         return "\n".join(filter(None, (why, downloads.restore_failure)))
+    except CutoverRecoveryError as error:
+        return str(error)
     except OSError as error:
         return f"Cannot lock the Oh My Pi marketplace step in {display_path(plugins)}: {error}"
 
@@ -1492,6 +3057,8 @@ def install_marketplace_plugins_locked(
                     failures.append(no_committed_version(name, lock))
                     continue
                 plugin = matches[0]
+                if plugin == REPLACEMENT_ID and team.replacement is not None:
+                    continue  # The team step checks the installed files instead of the version.
                 have = installed_version(installed[plugin])
                 if version_at_least(have, want):
                     continue
@@ -1499,25 +3066,29 @@ def install_marketplace_plugins_locked(
                 # installed record. Upgrade installs the catalog's version, which passes when it
                 # is at or above the entry.
                 source = plugin.rpartition("@")[2]
-                commands = [["plugin", "marketplace", "update", source], ["plugin", "upgrade", plugin]]
+                commands: list[list[str]] = [["plugin", "marketplace", "update", source], ["plugin", "upgrade", plugin]]
                 if source in team.registrations:
                     # A plugin of the team catalog outside the four: the step fetched the catalog
                     # this run, or reported why it could not.
                     if team.current is None:
                         continue
                     commands = commands[1:]
+                elif plugin == REPLACEMENT_ID:
+                    failures.append(f"{plugin}: below its entry in {display_path(lock)}, and its catalog was not read in this run")
+                    continue
                 for args in commands:
+                    if downloads.cutover and downloads.save_team_download is not None and args[:3] == ["plugin", "marketplace", "update"]:
+                        downloads.save_team_download(source)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         failures.append(f"{plugin}: marketplace step's {MARKETPLACE_TIMEOUT:g}s budget exhausted; retry next run.")
                         break
                     command_timeout = min(timeout, MARKETPLACE_COMMAND_TIMEOUT, remaining)
-                    code, out = run_step(
-                        [omp, *args], repo, command_timeout,
-                        clear_omp_profiles=True, environment=environment,
+                    code, stdout, stderr = downloads.run_omp(
+                        omp, args, repo, command_timeout, clear_profiles=True, environment=environment,
                     )
                     if code != 0:
-                        failures.append(f"{plugin}: `omp {' '.join(args)}` exited {code}:\n{tail(out)}")
+                        failures.append(f"{plugin}: `omp {' '.join(args)}` exited {code}:\n{tail(stdout + stderr)}")
                         break
                 else:
                     current = json.loads(installed_path.read_text()).get("plugins", {}).get(plugin, [])
@@ -1528,10 +3099,13 @@ def install_marketplace_plugins_locked(
                 failures.append(f"{name}: cannot install marketplace pin: {error}")
     finally:
         with defer_sigterm():
-            why = put_back_marketplace_lock(lock, saved)
+            state = downloads.cutover_state
+            why = put_back_marketplace_lock(lock, saved, write=state.write) if state else put_back_marketplace_lock(lock, saved)
         if why:
             failures.append(why)
-    return "\n".join(failures) if failures else finish_catalog_tools(repo, team, target, timeout, environment)
+    return "\n".join(failures) if failures else finish_catalog_tools(
+        repo, team, target, timeout, environment, cutover=downloads.cutover_state,
+    )
 
 
 def run_team_catalog(repo: Path, installer: bool) -> int:
@@ -1543,15 +3117,18 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
     with the environment as given, an install of each of the four that is missing and an upgrade
     of one below the lock. Notes go to stdout and each failure to stderr, its first line starting
     `dotfiles-follow: team catalog: ` and omp's last lines indented under it. Returns 1 after a
-    failure, else 0.
+    failure, else 0. With INSTALLER, returns 3 if cutover recovery is unresolved or lock contention
+    prevents checking it.
 
-    The step puts back the lock's original bytes, including any uncommitted edit.
-    SIGTERM (`timeout` in the sync's
-    tools_run) raises SystemExit(143), so the running command's process group is killed and the
-    lock is put back before the mode exits."""
+    The step puts back the lock's original bytes, including any uncommitted edit. SIGTERM
+    exits 143 after stopping the running command and attempting rollback. If rollback fails,
+    keep the backup for the next locked run and return 3 in installer mode.
+    """
 
     prefix = "dotfiles-follow: team catalog: "
     lock = repo / MARKETPLACE_LOCK
+    downloads = None
+    unresolved = False
     try:
         with marketplace_transaction(lock.parent) as downloads:
             target = None if installer else catalog_target(repo, MARKETPLACE_COMMAND_TIMEOUT)
@@ -1573,16 +3150,29 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
                 return 0
             code = run_team_catalog_locked(repo, lock, installer, prefix, target, downloads)
             downloads.committed = code == 0
-        if downloads.restore_failure:
-            print(f"{prefix}{downloads.restore_failure}", file=sys.stderr, flush=True)
-            return 1
-        return code
+    except CutoverRecoveryError as error:
+        print(f"{prefix}{error}", file=sys.stderr, flush=True)
+        unresolved = True
+        code = 1
     except BlockingIOError as error:
         print(f"{prefix}cannot lock the Oh My Pi marketplace step in {display_path(lock.parent)}: {error}", file=sys.stderr, flush=True)
-        return 1
+        # The transaction yields only after acquiring its locks and checking recovery.
+        unresolved = downloads is None
+        code = 1
     except (OSError, ValueError, AttributeError, KeyError, TypeError) as error:
         print(f"{prefix}marketplace state is UNKNOWN: {error}", file=sys.stderr, flush=True)
-        return 1
+        code = 1
+    except SystemExit as stopped:
+        if not installer or stopped.code != 143:
+            raise
+        code = 143
+    else:
+        if downloads is not None and downloads.restore_failure:
+            print(f"{prefix}{downloads.restore_failure}", file=sys.stderr, flush=True)
+            code = 1
+    if installer and (unresolved or (downloads is not None and downloads.cutover_unresolved)):
+        return TEAM_CATALOG_UNRESOLVED_CUTOVER
+    return code
 
 
 def run_team_catalog_locked(
@@ -1614,12 +3204,13 @@ def run_team_catalog_locked(
             print(note, flush=True)
     finally:
         with defer_sigterm():
-            why = put_back_marketplace_lock(lock, saved)
+            state = downloads.cutover_state
+            why = put_back_marketplace_lock(lock, saved, write=state.write) if state else put_back_marketplace_lock(lock, saved)
         if why:
             restore_failed = True
             print(f"{prefix}{why}", file=sys.stderr, flush=True)
     if not installer and not failures and not restore_failed:
-        why = finish_catalog_tools(repo, team, target, MARKETPLACE_TIMEOUT)
+        why = finish_catalog_tools(repo, team, target, MARKETPLACE_TIMEOUT, cutover=downloads.cutover_state)
         if why:
             failures.append(why)
     for line in failures:
@@ -1929,6 +3520,8 @@ def marketplace_lock_problem(repo: Path, entries: list[tuple[str, str]]) -> str:
                 return f"{MARKETPLACE_LOCK} is removed or conflicted; its working state was preserved"
             if not isinstance(native_object(lock).get("plugins"), dict):
                 raise ValueError("the lock has no plugins object")
+    except CutoverRecoveryError as error:
+        return str(error)
     except BlockingIOError as error:
         return f"Cannot lock the Oh My Pi marketplace step in {display_path(lock.parent)}: {error}"
     except (OSError, ValueError) as error:
@@ -2312,7 +3905,8 @@ def main() -> int:
         action="store_true",
         help=(
             "run only the marketplace step of the team catalog (team_catalog_step) for --repo, as"
-            " scripts/dotfiles-sync's tools step does, and exit 1 after a failure, else 0"
+            " scripts/dotfiles-sync's tools step does. Exit 0 on success, 1 on ordinary failure,"
+            " or 143 after SIGTERM unless installer mode reports unresolved recovery"
         ),
     )
     parser.add_argument(
@@ -2321,10 +3915,14 @@ def main() -> int:
         help=(
             "with --team-catalog, as installers/omp.sh calls it: omp from PATH with the environment as"
             " given and no stop on a legion profile; install each of the four plugins that is missing"
-            " and upgrade one below the lock"
+            " and upgrade one below the lock. Exit 3 if cutover recovery is unresolved or lock"
+            " contention prevents checking it"
         ),
     )
+    parser.add_argument("--delete-retired-entry", type=Path, help=argparse.SUPPRESS)
     options = parser.parse_args()
+    if options.delete_retired_entry is not None:
+        return delete_owned_retirement(options.delete_retired_entry)
     if options.installer and not options.team_catalog:
         parser.error("--installer needs --team-catalog")
     options.repo = options.repo.absolute()

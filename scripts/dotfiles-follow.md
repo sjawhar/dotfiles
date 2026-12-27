@@ -48,11 +48,18 @@ records there.
 `--no-hook-sweep` is accepted and ignored, because oryx's user manager passes it until its next
 `daemon-reload`.
 
-`dotfiles-follow --team-catalog [--installer] [--repo DIR]` runs the marketplace part of step 7 and
-returns 1 on failure or 0 on success. Without `--installer` it runs the personal Oh My Pi and
-Claude Code updates. With `--installer` it runs only Oh My Pi, including fresh installs.
-The step preserves the original lock bytes and never changes the index. A failed replacement
-leaves the old packages installed and restores the previous team catalog download.
+`dotfiles-follow --team-catalog [--installer] [--repo DIR]` runs the marketplace part of step 7.
+It returns `0` on success or `1` on ordinary failure. Without `--installer` it runs the personal
+Oh My Pi and Claude Code updates. With `--installer` it runs only Oh My Pi, including fresh
+installs, and returns `3` if cutover recovery is unresolved or lock contention prevents checking it.
+
+The step saves the lock's original working bytes for restoration and leaves the Git index alone.
+The next run settles an interrupted cutover under the marketplace locks before starting updates.
+On recovery failure, the step reports why and keeps the saved state for retry. On `SIGTERM` it stops the
+running command, attempts rollback, and exits `143`, or `3` in installer mode if rollback
+leaves an unresolved cutover. `SIGKILL` leaves recovery to the next locked run. The installer
+stops before other marketplace commands when the team step exits `3` or reports a signal
+status such as `137` for `SIGKILL`.
 
 `dotfiles-follow --catalog-needs-tools [--repo DIR]` only reads state. It returns 0 if the
 published catalog needs a tools run, 1 if it is current or unmanaged, and 2 when it cannot tell.
@@ -202,11 +209,64 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    - A manifest-only release requires the replacement plugin to be installed and active before
      either legacy plugin upgrades. If the marketplace step fails, it restores the saved Oh My Pi
      downloads and their registrations. If it cannot confirm or restore a download, it keeps the
-     backup and reports its path. It does not undo installed package changes: if one upgrade
-     succeeded before another failed, the next run retries with that progress intact.
+     backup and reports its path. Outside the repository-to-clone switch, an earlier successful
+     package install or upgrade stays in place for the next run.
+   - The replacement plugin is `agent-infra`, whose catalog is in `theorem-labs/agent-infra`, a
+     2.8 GB repository. Oh My Pi has no sparse clone, so it reads that catalog from a clone this
+     step keeps: `agent-infra-catalog` in `$XDG_DATA_HOME` (default `~/.local/share`), cloned with
+     `--depth 1 --filter=blob:none --sparse` and checking out `.claude-plugin` and
+     `plugins/agent-infra` alone. The step registers that directory as a local catalog, the
+     commands the README of `theorem-labs/verification-skills` gives a person.
+     - Oh My Pi never fetches a local catalog, so on every run where `agent-infra` is registered the
+       step first brings the clone to `main` as published: `fetch` of `main` by name, then
+       `checkout --force` and `clean -ffdx`, and it stops unless the clone then matches `main`
+       exactly. The clone is not a place to edit. A failed fetch is a failure of the step, which
+       exits non-zero; nothing installs from the clone in that run, and the installed version keeps
+       loading. After a successful refresh, the user installation must match the fetched files
+       even when the catalog has no version or the team catalog has removed its legacy entries.
+       The installer skips the removed legacy entries and installs the replacement.
+     - A run locks the registered clone and its parent until the marketplace step finishes, even
+       when another data home points to that clone.
+     - Before switching a repository registration, the step checks the systemd user launcher and
+       saves the registry, catalog file, lock, installed records, package store and runtime links.
+       It changes the registry by one atomic rename. User-scoped plugin commands run outside the
+       project during the switch and on later refreshes, with the checkout's tool pins.
+       Follow also saves any other marketplace download it refreshes during the switch.
+       The old full download stays in place until success. The registry lock protects a
+       reservation recorded before allocating the backup. After interruption, the next run
+       settles the recorded switch under that lock before reading the working lock or invoking
+       native plugin commands. Rollback checks each saved file and the names, types, contents
+       and link targets in each saved directory before restoring. A directory already moved
+       during rollback must still have its saved inode and contents. If the required evidence
+       is missing or differs, recovery reports where it stopped and keeps the backup.
+     - After success, the old download moves to `omp/plugins/cache/.retired-marketplaces` by rename.
+       The step stamps a uniquely named empty directory for the fixed checkout path before
+       an atomic rename in the follower itself. A kill before the rename leaves the fixed path
+       free for retry. Git writes only after the rename and ownership check. The step clears the
+       checkout stamp when it publishes the clone or retires the staging checkout.
+       A refused staging checkout does not block retry of the two cache queues. The systemd
+       worker renames an entry into the adjacent private `.claimed` directory on the same
+       mount. From that point it checks and deletes through open directory descriptors.
+       It reads Linux mount IDs with `statx` on the opened descriptors before deletion and at
+       each child during deletion, including bind mounts on the same device. The worker stops
+       if the kernel cannot report a mount ID. If verification fails before deletion, the worker
+       tries to return the claim without replacing the original name. If the move fails, it
+       reports the basename in the opened staging directory. An interrupted deletion leaves
+       the claim for retry.
+       Retry finds claims even if a file or symlink replaced the public queue. The worker
+       keeps the final ownership marker beside the claim until the empty directory is gone.
+       Before removing a file or directory, the worker moves it to a short random basename
+       and verifies the identity there. It records a refusal if the wrong object moved, the
+       original basename reappeared, or a directory received new contents. A refused claim
+       stays in place for inspection. After interruption, the worker checks the inode at
+       each temporary name belonging to the claim before removing it.
+     - `agent-infra` registered from anywhere else is left alone: that is a failure of the step,
+       and the four plugins still refresh.
 
    `dotfiles-sync`'s tools step and `installers/omp.sh` run the same step through
    `dotfiles-follow --team-catalog` (above).
+   The Oh My Pi installer exits `3` before updating other marketplaces if recovery is unresolved
+   or lock contention prevents the team step from checking it.
    The step does not own the other lock entries: an entry of another catalog, a plugin of the team
    catalog outside the four, and one of the four installed under another repository's catalog or
    under two IDs. When the step's `list` fails, it owns all four and reports why. For each entry it

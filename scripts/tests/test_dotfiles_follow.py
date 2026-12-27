@@ -76,6 +76,31 @@ LOCK_V1 = '{ "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@15.1.2"] }\n'
 LOCK_V2 = '{ "@sjawhar/pi-envoy": ["@sjawhar/pi-envoy@15.5.0"] }\n'
 
 
+# Model `systemd-run --user`: run a synchronous probe, or dispatch a cleanup worker in
+# its own session. Tests never submit jobs to the machine's own user manager.
+FAKE_SYSTEMD_RUN = """#!/bin/sh
+if [ -n "$FAKE_SYSTEMD_RUN_LOG" ]; then printf '%s\\n' "$*" >> "$FAKE_SYSTEMD_RUN_LOG"; fi
+if [ -n "$FAKE_SYSTEMD_RUN_FAIL" ]; then echo "Failed to connect to bus: No such file or directory" >&2; exit "$FAKE_SYSTEMD_RUN_FAIL"; fi
+while [ $# -gt 0 ]; do
+  case "$1" in --wait) wait=1; shift;; --) shift; break;; *) shift;; esac
+done
+if [ "${wait:-}" = 1 ]; then exec "$@"; fi
+if [ -n "${FAKE_SYSTEMD_RUN_PENDING_DIR:-}" ]; then
+    pending=$(mktemp "$FAKE_SYSTEMD_RUN_PENDING_DIR/cleanup.XXXXXXXX") || exit 1
+    setsid /bin/sh -c '
+        pending=$1
+        shift
+        "$@"
+        rc=$?
+        rm -- "$pending"
+        exit "$rc"
+    ' fake-systemd-run "$pending" "$@" &
+else
+    setsid "$@" &
+fi
+exit 0
+"""
+
 class Harness(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -89,7 +114,8 @@ class Harness(unittest.TestCase):
         self.fake_log = root / "fake.log"
         fakebin = root / "bin"
         fakebin.mkdir()
-        for name, body in (("mise", FAKE_MISE), ("knives", FAKE_KNIVES), ("bun", FAKE_BUN)):
+        for name, body in (("mise", FAKE_MISE), ("knives", FAKE_KNIVES), ("bun", FAKE_BUN),
+                           ("systemd-run", FAKE_SYSTEMD_RUN)):
             (fakebin / name).write_text(body)
             (fakebin / name).chmod(0o755)
         env = {

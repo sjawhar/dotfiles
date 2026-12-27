@@ -99,10 +99,16 @@ DOTFILES_DIR="${DOTFILES_DIR:-${_omp_self%/shims/*}}"
 # holds no mise configuration, the checkout's mise.toml as mise's global configuration (mise_paths).
 mise_paths
 export MISE_DATA_DIR="$_mise_data"
+mise_dir=()
+if [[ -n "${DOTFILES_OMP_MISE_DIR:-}" ]]; then
+    # The catalog cutover starts omp outside the project but resolves the checkout's tool pins.
+    mise_dir=(-C "$DOTFILES_OMP_MISE_DIR")
+    unset DOTFILES_OMP_MISE_DIR
+fi
 if [[ "$_mise_config" == "${XDG_CONFIG_HOME:-${HOME:-}/.config}/mise/config.toml" ]]; then
-    mise_env="$("$_mise_bin" env -s bash)"
+    mise_env="$("$_mise_bin" "${mise_dir[@]}" env -s bash)"
 else
-    mise_env="$(MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" env -s bash)"
+    mise_env="$(MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" "${mise_dir[@]}" env -s bash)"
 fi
 eval "$mise_env"
 

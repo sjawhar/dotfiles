@@ -7,9 +7,12 @@ only the fake omp of scripts/tests/fake_omp.py handles marketplace commands, wit
 network access.
 """
 
+import errno
 import fcntl
+import io
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -18,12 +21,13 @@ import time
 import unittest
 import unittest.mock
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 
 from scripts.tests import fake_omp
 from scripts.tests.test_dotfiles_follow import (
+    FAKE_SYSTEMD_RUN,
     FOLLOW,
     REGISTRY_COPY,
     REGISTRY_RECORD,
@@ -763,9 +767,18 @@ class MarketplacePlugins(MarketplaceFixture):
         marker = self.home.parent / "recovery-child.json"
         os.environ["FAKE_OMP_HANG"] = "dev-infra"
         os.environ["FAKE_OMP_MARKER"] = str(marker)
+        lock = self.repo / FOLLOW.MARKETPLACE_LOCK
+        saved = self.want_lock.encode()
+        write_whole = FOLLOW.write_whole
+
+        def fail_lock_restore(path, data):
+            if path == lock and data == saved:
+                raise OSError("cleanup interrupted")
+            write_whole(path, data)
+
         with (
             self.time_out_only_the_dev_infra_upgrade(),
-            unittest.mock.patch.object(Path, "write_bytes", side_effect=OSError("cleanup interrupted")),
+            unittest.mock.patch.object(FOLLOW, "write_whole", side_effect=fail_lock_restore),
         ):
             messages = self.run_follow()
         self.assertEqual(len(messages), 1)
@@ -886,6 +899,9 @@ GUARD = 120
 
 LIST = ["plugin", "marketplace", "list"]
 ADD = ["plugin", "marketplace", "add", S]
+# Files of the download Oh My Pi keeps for a registration of theorem-labs/agent-infra itself: its
+# catalog file and a clone of the whole repository.
+OLD_CLONE = ("marketplace.json", ".claude-plugin/marketplace.json", ".git/HEAD", "envoy/connect-session.sh")
 
 
 def update(name: str) -> list[str]:
@@ -990,6 +1006,631 @@ class MarketplaceList(unittest.TestCase):
                 self.assertEqual(done.stdout, (FIXTURES / name).read_bytes())
 
 
+def test_retirement_worker_does_not_unlink_an_owner_swapped_at_the_public_path(tmp_path: Path) -> None:
+    payload = FOLLOW.owned_retirement(tmp_path / "queue", "retired")
+    (payload / "retired").write_bytes(b"owned payload\n")
+    owner = payload.parent / "owner"
+    sentinel = tmp_path / "unrelated"
+    sentinel.write_bytes(b"unrelated bytes\n")
+    unlink = os.unlink
+    intervened = False
+
+    def swap_at_unlink(path: str, *, dir_fd: int | None = None) -> None:
+        nonlocal intervened
+        moved = FOLLOW.RETIREMENT_REMOVAL.fullmatch(path)
+        if dir_fd is not None and moved and moved["role"] == "marker":
+            owner.parent.mkdir(exist_ok=True)
+            sentinel.replace(owner)
+            intervened = True
+        unlink(path, dir_fd=dir_fd)
+
+    with unittest.mock.patch.object(FOLLOW.os, "unlink", swap_at_unlink):
+        assert FOLLOW.delete_owned_retirement(payload.parent) == 0
+    assert intervened, "cleanup never reached the final marker unlink"
+    assert owner.read_bytes() == b"unrelated bytes\n"
+    assert not payload.exists()
+
+
+def check_retirement_refuses_substituted_basename(tmp_path: Path, *, directory: bool) -> None:
+    payload = FOLLOW.owned_retirement(tmp_path / "queue", "retired")
+    entry = payload.parent
+    claimed = FOLLOW.retirement_staging(entry.parent) / entry.name
+    target = payload / "target"
+    replacement = tmp_path / "replacement"
+    if directory:
+        target.mkdir()
+        replacement.mkdir()
+    else:
+        target.write_bytes(b"retired bytes")
+        replacement.write_bytes(b"unrelated bytes")
+    replacement_inode = replacement.stat().st_ino
+    original = tmp_path / "original"
+    rename = FOLLOW.rename_noreplace
+    swapped = False
+
+    def swap_before_rename(name: str, pending: str, from_fd: int, to_fd: int) -> None:
+        nonlocal swapped
+        if name == target.name and from_fd == to_fd and not swapped:
+            current = claimed / "data" / name
+            current.rename(original)
+            replacement.rename(current)
+            swapped = True
+        rename(name, pending, from_fd, to_fd)
+
+    with unittest.mock.patch.object(FOLLOW, "rename_noreplace", swap_before_rename):
+        status = FOLLOW.delete_owned_retirement(entry)
+
+    assert swapped and original.exists(), "the worker did not reach the basename rename"
+    kept = claimed / "data" / target.name
+    assert status == 1 and kept.exists(), (status, kept.exists())
+    assert kept.stat().st_ino == replacement_inode
+    assert (claimed.parent / (FOLLOW.RETIREMENT_REFUSAL_PREFIX + entry.name)).is_file()
+    if not directory:
+        assert kept.read_bytes() == b"unrelated bytes"
+
+    exits, notes = retry_retirement(entry.parent)
+
+    assert exits == [1], (exits, notes)
+    assert kept.stat().st_ino == replacement_inode
+    if not directory:
+        assert kept.read_bytes() == b"unrelated bytes"
+
+
+def test_retirement_refuses_a_file_substituted_after_the_basename_check(tmp_path: Path) -> None:
+    check_retirement_refuses_substituted_basename(tmp_path, directory=False)
+
+
+def test_retirement_refuses_a_directory_substituted_after_the_basename_check(tmp_path: Path) -> None:
+    check_retirement_refuses_substituted_basename(tmp_path, directory=True)
+
+
+def test_retirement_accepts_an_ordinary_file_named_like_a_removal(tmp_path: Path) -> None:
+    payload = FOLLOW.owned_retirement(tmp_path / "queue", "retired")
+    (payload / (".removing-" + "0" * 32 + "-0-0")).write_bytes(b"ordinary retired bytes")
+    other_claim = FOLLOW.retirement_claim_token("different-claim")
+    (payload / (f".removing-{other_claim}-" + "0" * 32 + "-0-0")).mkdir()
+
+    assert FOLLOW.delete_owned_retirement(payload.parent) == 0
+    assert not list(FOLLOW.retirement_staging(payload.parent.parent).iterdir())
+
+
+def test_retirement_refuses_to_retry_a_refilled_original_basename(tmp_path: Path) -> None:
+    queue = tmp_path / "queue"
+    payload = FOLLOW.owned_retirement(queue, "retired")
+    owned = payload / "child"
+    owned.write_bytes(b"owned bytes")
+    inode = owned.stat().st_ino
+    claimed = FOLLOW.retirement_staging(queue) / payload.parent.name
+    refilled = claimed / "data/child"
+    unlink = os.unlink
+    reached = False
+
+    def refill_original(name: str, *, dir_fd: int | None = None) -> None:
+        nonlocal reached
+        owns_child = dir_fd is not None and os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_ino == inode
+        unlink(name, dir_fd=dir_fd)
+        if owns_child:
+            refilled.write_bytes(b"unrelated refill")
+            reached = True
+
+    with unittest.mock.patch.object(FOLLOW.os, "unlink", refill_original):
+        assert FOLLOW.delete_owned_retirement(payload.parent) == 1
+    assert reached and refilled.read_bytes() == b"unrelated refill"
+
+    exits, notes = retry_retirement(queue)
+
+    assert exits == [1], (exits, notes)
+    assert refilled.read_bytes() == b"unrelated refill"
+
+
+def test_retirement_refuses_to_retry_a_directory_refilled_after_walking(tmp_path: Path) -> None:
+    queue = tmp_path / "queue"
+    payload = FOLLOW.owned_retirement(queue, "retired")
+    (payload / "owned").write_bytes(b"owned bytes")
+    refill = FOLLOW.retirement_staging(queue) / payload.parent.name / "data/refill"
+    rename = FOLLOW.rename_noreplace
+    reached = False
+
+    def refill_before_data_rename(name: str, pending: str, from_fd: int, to_fd: int) -> None:
+        nonlocal reached
+        if name == "data" and from_fd == to_fd:
+            assert not (refill.parent / "owned").exists(), "the directory has not finished walking"
+            refill.write_bytes(b"late refill")
+            reached = True
+        rename(name, pending, from_fd, to_fd)
+
+    with unittest.mock.patch.object(FOLLOW, "rename_noreplace", refill_before_data_rename):
+        assert FOLLOW.delete_owned_retirement(payload.parent) == 1
+    assert reached and refill.read_bytes() == b"late refill"
+
+    exits, notes = retry_retirement(queue)
+
+    assert exits == [1], (exits, notes)
+    assert refill.read_bytes() == b"late refill"
+
+
+def test_retirement_cleans_a_189_byte_claim_basename(tmp_path: Path) -> None:
+    queue = tmp_path / "queue"
+    payload = FOLLOW.owned_retirement(queue, "r" * 180)
+    (payload / "owned").write_bytes(b"owned bytes")
+    assert len(os.fsencode(payload.parent.name)) == 189
+    assert FOLLOW.delete_owned_retirement(payload.parent) == 0
+    assert not list(FOLLOW.retirement_staging(queue).iterdir())
+
+
+def test_retirement_reports_a_retained_claim_after_an_ancestor_moves(tmp_path: Path) -> None:
+    queue = tmp_path / "cache/queue"
+    payload = FOLLOW.owned_retirement(queue, "retired")
+    (payload / "old").write_bytes(b"retired bytes")
+    moved = tmp_path / "moved-cache"
+    old_staging = FOLLOW.retirement_staging(queue)
+    kept = moved / old_staging.name / payload.parent.name / "data/old"
+    occupied = moved / queue.name / payload.parent.name
+
+    def refuse_after_move(_fd: int, _mount_id: int, _retirement: object) -> None:
+        queue.parent.rename(moved)
+        occupied.write_bytes(b"unrelated replacement")
+        raise OSError("fixture blocked deletion")
+
+    error = io.StringIO()
+    with unittest.mock.patch.object(FOLLOW, "require_unmounted_retirement", refuse_after_move), redirect_stderr(error):
+        assert FOLLOW.delete_owned_retirement(payload.parent) == 1
+
+    assert kept.read_bytes() == b"retired bytes"
+    assert occupied.read_bytes() == b"unrelated replacement"
+    assert not old_staging.exists()
+    assert f"left the claim in the opened staging directory as {payload.parent.name!r}" in error.getvalue()
+
+
+RETIREMENT_MOUNT_PROBE = r"""
+import errno
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+
+script, scratch, outer_namespace, mode = sys.argv[1:]
+root = Path(scratch)
+assert os.readlink("/proc/self/ns/mnt") != outer_namespace
+follow = runpy.run_path(script)
+foreign = root / "foreign"
+foreign.mkdir()
+sentinel = foreign / "sentinel"
+unrelated = b"unrelated bytes\n"
+sentinel.write_bytes(unrelated)
+mount_args = ["/usr/bin/mount", "--bind", str(foreign)]
+unmount = ["/usr/bin/umount"]
+queue = root / "cache/queue"
+payload = follow["owned_retirement"](queue, "retired")
+public = payload.parent
+claimed = follow["retirement_staging"](queue) / public.name
+target = payload / "target"
+target.mkdir()
+(payload / "owned").write_bytes(b"owned bytes\n")
+(target / "link").symlink_to(foreign, target_is_directory=True)
+flags = os.O_RDONLY | os.O_DIRECTORY
+
+def identity(path):
+    fd = os.open(path, flags)
+    try:
+        lines = Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
+        return os.fstat(fd).st_dev, int(next(line.split()[1] for line in lines if line.startswith("mnt_id:")))
+    finally:
+        os.close(fd)
+
+ordinary = identity(target)
+assert ordinary == identity(payload) == identity(foreign)
+control = subprocess.run([*mount_args, str(target)], capture_output=True, text=True)
+if control.returncode:
+    print(f"private bind mount unavailable: {control.stderr.strip()}")
+    raise SystemExit(77)
+try:
+    control_identity = identity(target)
+    assert control_identity[0] == ordinary[0] and control_identity[1] != ordinary[1]
+    assert (target / "sentinel").read_bytes() == unrelated
+finally:
+    subprocess.run([*unmount, str(target)], check=True)
+assert identity(target) == ordinary
+
+held = os.open(public, flags) if mode == "preopened" else None
+measured = {"ordinary_identity": ordinary, "control_bind_identity": control_identity}
+if held is not None:
+    staging = claimed.parent
+    staging.mkdir(mode=0o700)
+    subprocess.run(["/usr/bin/mount", "--bind", str(staging), str(staging)], check=True)
+    try:
+        assert identity(staging)[0] == ordinary[0] and identity(staging)[1] != ordinary[1]
+        queue_fd, stage_fd = os.open(queue, flags), os.open(staging, flags)
+        try:
+            follow["rename_noreplace"](public.name, public.name, queue_fd, stage_fd)
+        except OSError as error:
+            assert error.errno == errno.EXDEV, error
+            measured["staging_rename_errno"] = "EXDEV"
+        else:
+            raise AssertionError("rename into a separate staging bind mount succeeded")
+        finally:
+            os.close(stage_fd)
+            os.close(queue_fd)
+    finally:
+        subprocess.run([*unmount, str(staging)], check=True)
+
+worker = follow["delete_owned_retirement"]
+verify = worker.__globals__["require_unmounted_retirement"]
+reached = False
+mounted = None
+moved = root / "moved-cache"
+fdinfo = None
+
+def bind(via, actual):
+    global mounted
+    attempt = subprocess.run([*mount_args, str(via)], capture_output=True, text=True)
+    measured["bind_exit"] = attempt.returncode
+    if mode == "old-public-path":
+        assert attempt.returncode != 0, attempt
+        return
+    assert attempt.returncode == 0, attempt
+    mounted = actual
+    mounted_identity = identity(actual)
+    assert mounted_identity[0] == ordinary[0] and mounted_identity[1] != ordinary[1]
+    assert (actual / "sentinel").read_bytes() == unrelated
+    measured["attack_bind_identity"] = mounted_identity
+
+def bind_at_scan(*args):
+    global reached, fdinfo
+    if reached:
+        return verify(*args)
+    reached = True
+    assert claimed.is_dir() and not public.exists(), "worker did not claim before checking"
+    actual = claimed / "data/target"
+    if mode == "ancestor":
+        queue.parent.rename(moved)
+        assert not queue.parent.exists()
+        relocated = moved / actual.relative_to(queue.parent)
+        bind(relocated, relocated)
+        return verify(*args)
+    verify(*args)
+    if mode == "public-symlink":
+        public.symlink_to(claimed, target_is_directory=True)
+        bind(target, actual)
+    elif mode == "old-public-path":
+        bind(target, actual)
+    elif mode == "spoofed-fdinfo":
+        bind(actual, actual)
+        fake = root / "fake-fdinfo"
+        fake.mkdir()
+        for number in range(128):
+            (fake / str(number)).write_text(f"mnt_id:\t{ordinary[1]}\n")
+        proc = f"/proc/{os.getpid()}/fdinfo"
+        subprocess.run(["/usr/bin/mount", "--bind", str(fake), proc], check=True)
+        fdinfo = proc
+        witness = os.open(actual, flags)
+        try:
+            assert Path(f"/proc/self/fdinfo/{witness}").read_text() == f"mnt_id:\t{ordinary[1]}\n"
+            measured["spoofed_read"] = True
+        finally:
+            os.close(witness)
+    elif held is not None:
+        assert claimed.parent.stat().st_mode & 0o777 == 0o700
+        os.rename("owner", "moved-owner", src_dir_fd=held, dst_dir_fd=held)
+        try:
+            assert (claimed / "moved-owner").is_file()
+            measured["held_handle_can_rename"] = True
+        finally:
+            os.rename("moved-owner", "owner", src_dir_fd=held, dst_dir_fd=held)
+        bind(f"/proc/{os.getpid()}/fd/{held}/data/target", actual)
+
+worker.__globals__["require_unmounted_retirement"] = bind_at_scan
+try:
+    status = worker(public)
+    assert reached, "worker did not reach the mount check"
+    measured.update(worker=status, preserved=sentinel.is_file() and sentinel.read_bytes() == unrelated)
+    measured["claim_removed"] = not claimed.exists()
+    if mode == "ancestor":
+        restored = moved / public.relative_to(queue.parent)
+        old_claim = moved / claimed.relative_to(queue.parent)
+        measured["restored_owned_bytes"] = (
+            (restored / "data/owned").is_file() and (restored / "data/owned").read_bytes() == b"owned bytes\n"
+        )
+        measured["moved_claim_removed"] = not old_claim.exists()
+        if measured["moved_claim_removed"]:
+            mounted = restored / "data/target"
+    print(json.dumps(measured))
+finally:
+    if fdinfo is not None:
+        subprocess.run([*unmount, fdinfo], check=True)
+    if held is not None:
+        os.close(held)
+    if mounted is not None:
+        subprocess.run([*unmount, str(mounted)], check=True)
+"""
+
+
+def run_retirement_mount_probe(root: Path, mode: str) -> dict[str, object]:
+    proc = ["--pid", "--fork", "--mount-proc"] if mode == "spoofed-fdinfo" else []
+    try:
+        result = subprocess.run(
+            ["/usr/bin/unshare", "--user", "--map-root-user", "--mount", "--propagation", "private", *proc,
+             sys.executable, "-B", "-c", RETIREMENT_MOUNT_PROBE, str(SCRIPT), str(root),
+             os.readlink("/proc/self/ns/mnt"), mode],
+            env={"HOME": str(root), "TMPDIR": str(root), "PATH": os.defpath},
+            capture_output=True, text=True, timeout=GUARD,
+        )
+    except FileNotFoundError as error:
+        raise unittest.SkipTest(f"private mount probe needs unshare: {error}") from error
+    if result.returncode == 77 or (result.returncode == 1 and result.stderr.startswith("unshare: ")):
+        raise unittest.SkipTest(result.stdout.strip() or result.stderr.strip())
+    assert result.returncode == 0, result.stdout + result.stderr
+    print(f"{mode}: {result.stdout.strip()}")
+    return json.loads(result.stdout)
+
+def test_retirement_rejects_a_late_bind_when_proc_fdinfo_is_spoofed(tmp_path: Path) -> None:
+    result = run_retirement_mount_probe(tmp_path, "spoofed-fdinfo")
+    assert result["spoofed_read"] and result["bind_exit"] == 0, result
+    assert result["worker"] == 1 and result["preserved"], result
+
+
+
+def test_retirement_worker_never_traverses_a_bind_mount_added_at_the_public_path(tmp_path: Path) -> None:
+    result = run_retirement_mount_probe(tmp_path, "old-public-path")
+    assert result["preserved"], result
+    assert result["bind_exit"] != 0, result
+    assert result["worker"] == 0, result
+
+
+def test_retirement_worker_cleans_an_ordinary_same_mount_tree(tmp_path: Path) -> None:
+    result = run_retirement_mount_probe(tmp_path, "ordinary")
+    assert result["worker"] == 0 and result["claim_removed"] and result["preserved"], result
+
+
+def test_retirement_worker_refuses_late_bind_through_recreated_public_symlink(tmp_path: Path) -> None:
+    result = run_retirement_mount_probe(tmp_path, "public-symlink")
+    assert result["bind_exit"] == 0 and result["preserved"], result
+    assert result["worker"] == 1 and not result["claim_removed"], result
+
+
+def test_retirement_worker_detects_bind_after_claimed_ancestor_moves(tmp_path: Path) -> None:
+    result = run_retirement_mount_probe(tmp_path, "ancestor")
+    assert result["bind_exit"] == 0 and result["preserved"], result
+    assert result["worker"] == 1 and result["restored_owned_bytes"] and result["moved_claim_removed"], result
+
+
+
+def test_retirement_preopened_same_user_handle_survives_the_claim(tmp_path: Path) -> None:
+    """A staging rename does not revoke a held descriptor. A separate bind mount gives EXDEV."""
+    result = run_retirement_mount_probe(tmp_path, "preopened")
+    assert result["held_handle_can_rename"] and result["staging_rename_errno"] == "EXDEV", result
+    assert result["bind_exit"] == 0 and result["preserved"], result
+    assert result["worker"] == 1 and not result["claim_removed"], result
+
+
+def test_retirement_worker_keeps_payload_replaced_after_ownership_check(tmp_path: Path) -> None:
+    payload = FOLLOW.owned_retirement(tmp_path / "queue", "retired")
+    original = tmp_path / "original-payload"
+    (payload / "old").write_bytes(b"retired data\n")
+    sentinel = payload / "keep"
+    assert FOLLOW.owns_retirement(payload.parent)
+    rename = FOLLOW.rename_noreplace
+    intervened = False
+
+    def replace_payload_before_claim(source: str, target: str, from_fd: int, to_fd: int) -> None:
+        nonlocal intervened
+        if not intervened:
+            payload.rename(original)
+            payload.mkdir()
+            sentinel.write_bytes(b"personal backup\n")
+            intervened = True
+        rename(source, target, from_fd, to_fd)
+
+    # A scheduler's successful preflight does not authorize what the worker claims.
+    with unittest.mock.patch.object(FOLLOW, "rename_noreplace", replace_payload_before_claim):
+        result = FOLLOW.delete_owned_retirement(payload.parent)
+
+    assert original.is_dir(), "the fixture did not move the verified payload"
+    assert sentinel.is_file(), f"worker deleted the unrelated replacement at {sentinel}"
+    assert sentinel.read_bytes() == b"personal backup\n"
+    assert (payload.parent / "owner").is_file()
+    assert (original / "old").read_bytes() == b"retired data\n"
+    assert result == 1
+
+
+def test_retirement_worker_keeps_queue_replaced_after_ownership_check(tmp_path: Path) -> None:
+    queue = tmp_path / "queue"
+    payload = FOLLOW.owned_retirement(queue, "retired")
+    entry = payload.parent
+    (payload / "old").write_bytes(b"retired data\n")
+    original = tmp_path / "original-queue"
+    assert FOLLOW.owns_retirement(entry)
+    verify = FOLLOW.require_unmounted_retirement
+
+    def replace_queue_after_check(*args) -> None:
+        verify(*args)
+        queue.rename(original)
+        assert not (original / entry.name).exists(), "the worker did not claim the entry before deletion"
+        entry.mkdir(parents=True)
+        (entry / "keep").write_bytes(b"unrelated bytes\n")
+
+    with unittest.mock.patch.object(FOLLOW, "require_unmounted_retirement", replace_queue_after_check):
+        result = FOLLOW.delete_owned_retirement(entry)
+
+    assert original.is_dir(), "the fixture did not move the verified queue"
+    assert (entry / "keep").read_bytes() == b"unrelated bytes\n"
+    assert not (original / entry.name).exists()
+    assert not (FOLLOW.retirement_staging(queue) / entry.name).exists()
+    assert result == 0
+
+
+def test_retirement_returns_an_unexpected_symlink_without_following_it(tmp_path: Path) -> None:
+    payload = FOLLOW.owned_retirement(tmp_path / "queue", "retired")
+    entry = payload.parent
+    assert FOLLOW.owns_retirement(entry)
+    entry.rename(tmp_path / "old-owned-entry")
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    sentinel = unrelated / "keep"
+    sentinel.write_bytes(b"unrelated bytes\n")
+    entry.symlink_to(unrelated, target_is_directory=True)
+
+    assert FOLLOW.delete_owned_retirement(entry) == 1
+
+    assert entry.is_symlink() and entry.readlink() == unrelated
+    assert not list(FOLLOW.retirement_staging(entry.parent).iterdir())
+    assert sentinel.read_bytes() == b"unrelated bytes\n"
+
+
+def retry_retirement(queue: Path, *, clone: Path | None = None) -> tuple[list[int], list[str]]:
+    exits: list[int] = []
+
+    def run_worker(args: list[str]) -> None:
+        exits.append(FOLLOW.delete_owned_retirement(Path(args[-1])))
+
+    with unittest.mock.patch.object(FOLLOW, "run_cleanup_unit", run_worker):
+        if clone is None:
+            return exits, FOLLOW.delete_retired(queue)
+        with unittest.TestCase().assertRaises((FOLLOW.TeamCatalogStopped, OSError)):
+            FOLLOW.discard_staged_clone(clone)
+        return exits, []
+
+
+def check_claim_survives_replaced_queue(tmp_path: Path, *, symlink: bool, staged: bool = False) -> None:
+    clone = tmp_path / "agent-infra-catalog"
+    root = FOLLOW.clone_staging_root(clone)
+    queue = root / "retired" if staged else tmp_path / "queue"
+    payload = FOLLOW.owned_retirement(queue, "retired")
+    (payload / "old").write_bytes(b"retired bytes\n")
+    owned_inode = (payload / "old").stat().st_ino
+    claimed = FOLLOW.retirement_staging(queue) / payload.parent.name
+    unlink = os.unlink
+
+    def refuse_owned_unlink(name: str, *, dir_fd: int | None = None) -> None:
+        if dir_fd is not None and os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_ino == owned_inode:
+            raise OSError(errno.EACCES, "fixture refuses payload unlink")
+        unlink(name, dir_fd=dir_fd)
+
+    with unittest.mock.patch.object(FOLLOW.os, "unlink", refuse_owned_unlink):
+        assert FOLLOW.delete_owned_retirement(payload.parent) == 1
+    assert (claimed / "data/old").read_bytes() == b"retired bytes\n"
+    queue.rmdir()
+    if symlink:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        keep = outside / "keep"
+        queue.symlink_to(outside, target_is_directory=True)
+    else:
+        keep = queue
+    keep.write_bytes(b"unrelated bytes\n")
+
+    if staged:
+        checkout = root / "checkout"
+        checkout.mkdir()
+        (checkout / "keep").write_bytes(b"checkout awaiting retirement\n")
+        (root / "owner").write_bytes(FOLLOW.clone_staging_identity(root) + FOLLOW.clone_staging_identity(checkout))
+        exits, notes = retry_retirement(queue, clone=clone)
+        assert (checkout / "keep").read_bytes() == b"checkout awaiting retirement\n"
+    else:
+        exits, notes = retry_retirement(queue)
+
+    assert exits == [0], (exits, notes)
+    assert not claimed.exists()
+    assert queue.is_symlink() == symlink
+    assert keep.read_bytes() == b"unrelated bytes\n"
+
+
+def test_retirement_resumes_a_claim_when_the_public_queue_is_a_symlink(tmp_path: Path) -> None:
+    check_claim_survives_replaced_queue(tmp_path, symlink=True)
+
+
+def test_retirement_resumes_a_claim_when_the_public_queue_is_a_file(tmp_path: Path) -> None:
+    check_claim_survives_replaced_queue(tmp_path, symlink=False)
+
+
+def test_staged_checkout_resumes_a_claim_when_the_public_queue_is_a_symlink(tmp_path: Path) -> None:
+    check_claim_survives_replaced_queue(tmp_path, symlink=True, staged=True)
+
+
+def test_staged_checkout_resumes_a_claim_when_the_public_queue_is_a_file(tmp_path: Path) -> None:
+    check_claim_survives_replaced_queue(tmp_path, symlink=False, staged=True)
+
+
+def check_retirement_retries_after_removal_rename(
+    tmp_path: Path, kind: str, *, replace: bool = False, claim_prefix: str = "retired",
+) -> None:
+    queue = tmp_path / "queue"
+    payload = FOLLOW.owned_retirement(queue, claim_prefix)
+    snap = tmp_path / "reached-rmdir"
+    (payload / "owned").write_bytes(b"owned data\n")
+    driver = r"""
+import functools
+import os
+from pathlib import Path
+import runpy
+import signal
+import sys
+
+script, entry, snap = map(Path, sys.argv[1:4])
+kind = sys.argv[4]
+follow = runpy.run_path(str(script))
+fixed = {"file": None, "data": "data", "claim": entry.name, "marker": ".finishing-" + entry.name}[kind]
+role = None if kind == "file" else kind
+
+def kill_before_removal(remove, path, *, dir_fd=None):
+    moved = follow["RETIREMENT_REMOVAL"].fullmatch(path)
+    if dir_fd is not None and moved and moved["role"] == role:
+        parent = Path(os.readlink(f"/proc/self/fd/{dir_fd}"))
+        renamed = parent / path
+        if fixed is not None:
+            assert not (parent / fixed).exists()
+        if kind in ("data", "claim"):
+            assert renamed.is_dir() and not list(renamed.iterdir())
+        snap.write_text(str(renamed))
+        os.kill(os.getpid(), signal.SIGKILL)
+    remove(path, dir_fd=dir_fd)
+
+os.rmdir = functools.partial(kill_before_removal, os.rmdir)
+os.unlink = functools.partial(kill_before_removal, os.unlink)
+raise SystemExit(follow["delete_owned_retirement"](entry))
+"""
+    run = subprocess.run([sys.executable, "-B", "-c", driver, str(SCRIPT), str(payload.parent), str(snap), kind],
+                         env={"HOME": str(tmp_path), "TMPDIR": str(tmp_path), "PATH": os.defpath},
+                         capture_output=True, text=True, timeout=GUARD)
+    assert run.returncode == -signal.SIGKILL, run.stdout + run.stderr
+    renamed = Path(snap.read_text())
+    assert renamed.exists(), renamed
+    stage = FOLLOW.retirement_staging(queue)
+    replacement_inode = None
+    if replace:
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"unrelated bytes")
+        replacement_inode = replacement.stat().st_ino
+        replacement.replace(renamed)
+
+    exits, notes = retry_retirement(queue)
+
+    if replacement_inode is not None:
+        assert exits == [1], (exits, notes)
+        assert renamed.stat().st_ino == replacement_inode and renamed.read_bytes() == b"unrelated bytes"
+    else:
+        assert exits == [0], (exits, notes)
+        assert not list(stage.iterdir())
+
+
+def test_retirement_retries_after_kill_at_the_empty_claim(tmp_path: Path) -> None:
+    check_retirement_retries_after_removal_rename(tmp_path, "claim")
+
+
+def test_retirement_retries_after_kill_at_the_data_removal(tmp_path: Path) -> None:
+    check_retirement_retries_after_removal_rename(tmp_path, "data")
+
+
+def test_retirement_retries_after_kill_at_the_marker_removal(tmp_path: Path) -> None:
+    check_retirement_retries_after_removal_rename(tmp_path, "marker", claim_prefix="r" * 180)
+
+
+def test_retirement_does_not_adopt_a_replacement_at_an_interrupted_random_name(tmp_path: Path) -> None:
+    check_retirement_retries_after_removal_rename(tmp_path, "file", replace=True)
+
+
 class TeamCatalogStep(unittest.TestCase):
     """The team catalog step of dotfiles-follow: the rows of the state table of INFRA-5366's plan.
 
@@ -1005,7 +1646,14 @@ class TeamCatalogStep(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        cleanup_jobs = self.root / "cleanup-jobs"
+        cleanup_jobs.mkdir()
+        self.addCleanup(self.wait_for_cleanup_jobs, cleanup_jobs)
         self.fakebin = fake_omp.write(self.root / "bin" / "omp").parent
+        # A systemd user manager of this machine's own would start the deletions a run asks for, so
+        # the runs get a fake one (FAKE_SYSTEMD_RUN), which runs them here.
+        (self.fakebin / "systemd-run").write_text(FAKE_SYSTEMD_RUN)
+        (self.fakebin / "systemd-run").chmod(0o755)
         self.config = self.root / "config"
         home = self.root / "home"
         home.mkdir()
@@ -1015,7 +1663,9 @@ class TeamCatalogStep(unittest.TestCase):
         self.env = {
             "PATH": os.pathsep.join([str(self.fakebin), str(Path(sys.executable).parent), "/usr/local/bin", "/usr/bin", "/bin"]),
             "HOME": str(home),
+            "TMPDIR": str(self.root),
             "XDG_CONFIG_HOME": str(self.config),
+            "FAKE_SYSTEMD_RUN_PENDING_DIR": str(cleanup_jobs),
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_AUTHOR_NAME": "t",
@@ -1023,6 +1673,13 @@ class TeamCatalogStep(unittest.TestCase):
             "GIT_COMMITTER_NAME": "t",
             "GIT_COMMITTER_EMAIL": "t@example.com",
         }
+
+    def wait_for_cleanup_jobs(self, jobs: Path) -> None:
+        # A worker can move a queue entry while TemporaryDirectory is enumerating it.
+        deadline = time.monotonic() + GUARD
+        while pending := sorted(jobs.iterdir()):
+            self.assertLess(time.monotonic(), deadline, f"cleanup jobs still running: {pending}")
+            time.sleep(0.02)
 
     def git(self, repo: Path, *args: str) -> bytes:
         return subprocess.run(["git", "-C", str(repo), *args], env=self.env, check=True, capture_output=True).stdout
@@ -1057,8 +1714,14 @@ class TeamCatalogStep(unittest.TestCase):
             **state,
         })
         log = root / "omp-calls.jsonl"
-        env = {**self.env, "FAKE_OMP_STATE": str(state_path), "FAKE_OMP_LOG": str(log)}
-        return SimpleNamespace(repo=repo, lock=lock, state=state_path, log=log, env=env)
+        # Each machine's own Oh My Pi registry, in OMP_CONFIG_ROOT: the fake and the follower read it.
+        env = {**self.env, "FAKE_OMP_STATE": str(state_path), "FAKE_OMP_LOG": str(log), "OMP_CONFIG_ROOT": str(root / "omp")}
+        # theorem-labs/agent-infra's main, which with_replacement publishes, and the data directory
+        # that holds the replacement's local catalog, agent-infra-catalog.
+        remote, data = root / "agent-infra", root / "data"
+        env.update(fake_omp.agent_infra_env(remote, data, env))
+        return SimpleNamespace(repo=repo, lock=lock, state=state_path, log=log, env=env, remote=remote,
+                               clone=(data / "agent-infra-catalog").resolve(), registry=root / "omp/marketplaces.json")
 
     @staticmethod
     def calls(machine: SimpleNamespace) -> list[list[str]]:
@@ -1070,7 +1733,7 @@ class TeamCatalogStep(unittest.TestCase):
 
     @staticmethod
     def registrations(machine: SimpleNamespace) -> list[list[str]]:
-        return fake_omp.read_registrations(machine.state)
+        return fake_omp.read_registrations(machine.state, machine.registry)
 
     def assert_lock_at_head(self, machine: SimpleNamespace) -> None:
         self.assertEqual(machine.lock.read_bytes(), self.git(machine.repo, "show", f"HEAD:{FOLLOW.MARKETPLACE_LOCK}"))
@@ -1122,10 +1785,12 @@ class TeamCatalogStep(unittest.TestCase):
         team["versions"].update(engineering="2.0.0", **{"dev-infra": "2.0.0"})
         if retired:
             team["manifest_only"] = ["engineering", "dev-infra"]
+        # The catalog of a registration of the repository itself; the local catalog is the clone.
         state["catalogs"]["theorem-labs/agent-infra"] = {
             "name": "agent-infra", "versions": {"agent-infra": "2.0.0"},
         }
         fake_omp.write_state(machine.state, state)
+        fake_omp.publish_agent_infra(machine.remote, "2.0.0")
 
     def test_replacement_failure_leaves_legacy_records_untouched(self) -> None:
         ident = "agent-infra@agent-infra"
@@ -1188,10 +1853,10 @@ class TeamCatalogStep(unittest.TestCase):
         ]
         records_path.write_text(json.dumps(records))
         wanted = {**existing, producer: "2.0.0", f"engineering@{B}": "3.0.0", f"dev-infra@{B}": "2.0.0"}
-        registered = [*registrations, ("agent-infra", "theorem-labs/agent-infra")]
+        registered = [*registrations, ("agent-infra", str(machine.clone))]
 
         self.assert_run(machine, self.mode(machine), [
-            LIST, update(B), ["plugin", "marketplace", "add", "theorem-labs/agent-infra"],
+            LIST, update(B), ["plugin", "marketplace", "add", str(machine.clone)],
             LIST, [*install(producer), "--scope=user"], ["plugin", "enable", producer, "--scope=user"],
             [*upgrade(f"engineering@{B}"), "--scope=user"],
             [*upgrade(f"dev-infra@{B}"), "--scope=user"],
@@ -1203,7 +1868,7 @@ class TeamCatalogStep(unittest.TestCase):
         self.assertFalse(list(Path(user_now["installPath"]).rglob("SKILL.md")))
         machine.log.unlink()
         self.assert_run(machine, self.mode(machine), [
-            LIST, update(B), update("agent-infra"),
+            LIST, update("agent-infra"), update(B),
         ], wanted, registered)
 
     def test_installer_installs_manifest_only_plugin_in_user_scope(self) -> None:
@@ -1239,14 +1904,1550 @@ class TeamCatalogStep(unittest.TestCase):
     def test_failed_replacement_upgrade_does_not_upgrade_legacy(self) -> None:
         producer = "agent-infra@agent-infra"
         installed = {**at(B), producer: "1.0.0"}
-        machine = self.machine(installed, [(B, S), ("agent-infra", "theorem-labs/agent-infra")], B)
+        registrations = [(B, S), ("agent-infra", "theorem-labs/agent-infra")]
+        machine = self.machine(installed, registrations, B, registry_file=True)
         self.with_replacement(machine)
+        fake_omp.write_registry(machine.registry, registrations, machine.lock.parent)
         result = self.mode(machine, env={**machine.env, "FAKE_OMP_FAIL": "agent-infra"})
         self.assertEqual(result.code, 1, result.context())
         self.assertIn(f"plugin upgrade {producer}", result.err)
         self.assertEqual(self.calls(machine)[-1], ["plugin", "upgrade", producer, "--scope=user"])
-        self.assertEqual(self.installed(machine), {**installed, producer: "partial"})
+        self.assertEqual(self.installed(machine), installed)
         self.assert_lock_at_head(machine)
+
+    def replacement_machine(self, registration: str | None) -> SimpleNamespace:
+        """A machine in the move to agent-infra: the four at 0.2.0 under B, engineering and
+        dev-infra manifest-only at 2.0.0 in the catalog, agent-infra 2.0.0 on theorem-labs/agent-infra's
+        main, agent-infra@agent-infra installed at 2.0.0, and agent-infra registered from
+        REGISTRATION (none when None) in Oh My Pi's registry. A registration of the repository has
+        its download as Oh My Pi leaves it: the clone of the whole repository (OLD_CLONE files)."""
+        registrations = [(B, S)] + ([("agent-infra", registration)] if registration else [])
+        machine = self.machine({**at(B), "agent-infra@agent-infra": "2.0.0"}, registrations, B, registry_file=True)
+        self.with_replacement(machine)
+        fake_omp.write_registry(machine.registry, registrations, machine.lock.parent)
+        machine.download = machine.lock.parent / "cache/marketplaces/agent-infra"
+        machine.retired = machine.lock.parent / "cache/.retired-marketplaces"
+        if registration == "theorem-labs/agent-infra":
+            for path in OLD_CLONE:
+                (machine.download / path).parent.mkdir(parents=True, exist_ok=True)
+                (machine.download / path).write_text(f"old clone: {path}\n")
+        return machine
+
+    def assert_sparse_clone(self, machine: SimpleNamespace, commit: str) -> None:
+        """The clone is at COMMIT, checks out .claude-plugin and plugins/agent-infra alone, and
+        fetches blobs on demand."""
+        clone = machine.clone
+        self.assertEqual(self.git(clone, "rev-parse", "HEAD").decode().strip(), commit)
+        self.assertEqual(self.git(clone, "config", "--bool", "core.sparseCheckout").decode().strip(), "true")
+        self.assertEqual(self.git(clone, "sparse-checkout", "list").decode().split(), [".claude-plugin", "plugins/agent-infra"])
+        self.assertEqual(self.git(clone, "config", "remote.origin.partialclonefilter").decode().strip(), "blob:none")
+        self.assertTrue((clone / "plugins/agent-infra/skills/sample/SKILL.md").is_file())
+        self.assertFalse((clone / fake_omp.OUTSIDE_PATHS).exists())
+
+    def registered_row(self, machine: SimpleNamespace) -> dict[str, str]:
+        """agent-infra's one row in Oh My Pi's registry."""
+        rows = [row for row in json.loads(machine.registry.read_text())["marketplaces"] if row["name"] == "agent-infra"]
+        self.assertEqual(len(rows), 1, machine.registry.read_text())
+        return rows[0]
+
+    def assert_registered_from_clone(self, machine: SimpleNamespace) -> None:
+        row = self.registered_row(machine)
+        self.assertEqual((row["sourceType"], row["sourceUri"], row["catalogPath"]),
+                         ("local", str(machine.clone), str(machine.download / "marketplace.json")))
+
+    def installed_skill(self, machine: SimpleNamespace) -> str:
+        row, = json.loads((machine.lock.parent / "installed_plugins.json").read_text())["plugins"]["agent-infra@agent-infra"]
+        return (Path(row["installPath"]) / "skills/sample/SKILL.md").read_text()
+
+    def installed_skills(self, machine: SimpleNamespace) -> list[str]:
+        row, = json.loads((machine.lock.parent / "installed_plugins.json").read_text())["plugins"]["agent-infra@agent-infra"]
+        return sorted(str(path.relative_to(row["installPath"])) for path in Path(row["installPath"]).rglob("*") if path.is_file())
+
+    def unreachable(self, machine: SimpleNamespace) -> None:
+        """Git cannot reach theorem-labs/agent-infra from MACHINE from now on."""
+        key = next(key for key, value in machine.env.items() if value == f"url.file://{machine.remote}.insteadOf")
+        machine.env[key] = f"url.file://{machine.remote}-unreachable.insteadOf"
+
+    def wait_retired_deleted(self, machine: SimpleNamespace, seconds: float = 120.0) -> None:
+        """Wait for public queue entries and claimed entries to finish deleting."""
+        paths = (machine.retired, FOLLOW.retirement_staging(machine.retired))
+        deadline = time.monotonic() + seconds
+        while remaining := [str(entry) for root in paths if root.is_dir() for entry in root.iterdir()]:
+            self.assertLess(time.monotonic(), deadline, sorted(remaining))
+            time.sleep(0.2)
+
+    def test_without_retirement_stubs_a_refresh_updates_an_installed_replacement(self) -> None:
+        machine = self.replacement_machine("theorem-labs/agent-infra")
+        self.assertEqual(self.mode(machine).code, 0)
+        state = fake_omp.read_state(machine.state)
+        del state["catalogs"][S]["manifest_only"]
+        state["catalogs"][S]["removed"] = ["engineering", "dev-infra"]
+        fake_omp.write_state(machine.state, state)
+        main = fake_omp.publish_agent_infra(machine.remote, None, "Versionless refresh without stubs\n")
+
+        run = self.mode(machine)
+
+        self.assert_sparse_clone(machine, main)
+        self.assertEqual((run.code, self.installed_skill(machine)), (0, "Versionless refresh without stubs\n"), run.context())
+
+    def test_installer_uses_the_replacement_when_legacy_ids_are_removed(self) -> None:
+        machine = self.machine({}, [(B, S)], B)
+        self.with_replacement(machine, retired=False)
+        state = fake_omp.read_state(machine.state)
+        state["catalogs"][S]["removed"] = ["engineering", "dev-infra"]
+        fake_omp.write_state(machine.state, state)
+
+        run = self.mode(machine, "--installer")
+
+        self.assertEqual(run.code, 0, run.context())
+        self.assertEqual(self.installed(machine), {**at(B, plugins=("verification", "tasks")),
+                                                  "agent-infra@agent-infra": "2.0.0"})
+
+    def test_catalog_staging_cleanup_keeps_the_neighbouring_backup(self) -> None:
+        machine = self.replacement_machine(None)
+        neighbour = machine.clone.parent / ".agent-infra-catalog-personal-backup"
+        neighbour.mkdir(parents=True)
+        sentinel = neighbour / "sentinel"
+        sentinel.write_bytes(b"personal backup\n")
+        calls = self.root / "cleanup-calls"
+
+        run = self.mode(machine, env={**machine.env, "FAKE_SYSTEMD_RUN_LOG": str(calls)})
+
+        self.assertEqual(run.code, 0, run.context())
+        if calls.exists() and str(neighbour) in calls.read_text():
+            deadline = time.monotonic() + GUARD
+            while sentinel.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+        self.assertTrue(sentinel.is_file(), run.context())
+        self.assertEqual(sentinel.read_bytes(), b"personal backup\n")
+
+    def test_a_switch_requires_a_working_cleanup_launcher(self) -> None:
+        for fails in (False, True):
+            with self.subTest(launcher="fails" if fails else "absent"):
+                machine = self.replacement_machine("theorem-labs/agent-infra")
+                local_bin = machine.repo.parent / "bin"
+                local_bin.mkdir()
+                for tool in ("git", "rm", "setsid", "python3"):
+                    (local_bin / tool).symlink_to(Path("/usr/bin") / tool)
+                if fails:
+                    (local_bin / "systemd-run").symlink_to(self.fakebin / "systemd-run")
+                env = {**machine.env, "PATH": str(local_bin), "FAKE_SYSTEMD_RUN_FAIL": "1"}
+                before = machine.registry.read_bytes()
+
+                run = self.mode(machine, env=env)
+
+                self.assertEqual(run.code, 1, run.context())
+                self.assertEqual(machine.registry.read_bytes(), before)
+                self.assertTrue(all((machine.download / path).is_file() for path in OLD_CLONE))
+                self.assertFalse(machine.retired.exists())
+
+    def test_different_data_homes_cannot_advance_one_registered_clone_concurrently(self) -> None:
+        first = self.replacement_machine("theorem-labs/agent-infra")
+        self.assertEqual(self.mode(first).code, 0)
+        second = self.replacement_machine(str(first.clone))
+        origin_key = next(key for key, value in second.env.items() if value == f"url.file://{second.remote}.insteadOf")
+        second.env[origin_key] = f"url.file://{first.remote}.insteadOf"
+        self.assertNotEqual(first.env["XDG_DATA_HOME"], second.env["XDG_DATA_HOME"])
+        original = self.git(first.clone, "rev-parse", "HEAD").decode().strip()
+        marker = self.root / "hold-shared-clone"
+        state = fake_omp.read_state(first.state)
+        state["sleep"] = {"args": update(B), "seconds": GUARD, "marker": str(marker)}
+        fake_omp.write_state(first.state, state)
+        with subprocess.Popen(
+            [sys.executable, str(SCRIPT), "--team-catalog", "--repo", str(first.repo)], env=first.env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
+        ) as proc:
+            try:
+                deadline = time.monotonic() + GUARD
+                while not marker.exists():
+                    self.assertIsNone(proc.poll(), proc.returncode)
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                tip = fake_omp.publish_agent_infra(first.remote, "2.1.0", "New shared clone tip\n")
+                self.assertNotEqual(original, tip)
+                blocked = self.mode(second)
+                head = self.git(first.clone, "rev-parse", "HEAD").decode().strip()
+                self.assertEqual((blocked.code, head), (1, original), blocked.context())
+                self.assertIn("cannot lock", blocked.err)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.communicate(timeout=GUARD)
+        retried = self.mode(second)
+        self.assertEqual(retried.code, 0, retried.context())
+        self.assertEqual(self.git(first.clone, "rev-parse", "HEAD").decode().strip(), tip)
+
+    def cutover_machine(self) -> SimpleNamespace:
+        machine = self.replacement_machine("theorem-labs/agent-infra")
+        root = machine.repo.parent
+        for key in ("HOME", "TMPDIR"):
+            path = root / key.lower()
+            path.mkdir()
+            machine.env[key] = str(path)
+        package = machine.lock.parent / "cache/plugins" / f"engineering@{B}"
+        skill = package / "skills/sample/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_bytes(b"old engineering skills\n")
+        runtime = machine.lock.parent / "node_modules"
+        runtime.mkdir()
+        (runtime / "engineering").symlink_to(Path("../cache/plugins") / package.name)
+        team = machine.download.parent / B / "marketplace.json"
+        team.parent.mkdir()
+        team.write_bytes(b'{"name": "the prior team download"}\n')
+        return machine
+
+    def cutover_snapshot(
+        self, machine: SimpleNamespace, *, compare_success: bool = False,
+    ) -> dict[str, bytes | tuple[str, str] | str | None]:
+        root = machine.repo.parent
+        plugins = machine.lock.parent
+        state = {}
+        for path in (machine.registry, machine.lock, plugins / "installed_plugins.json",
+                     plugins / "node_modules", plugins / "cache/plugins", machine.download.parent):
+            for entry in (path, *path.rglob("*")):
+                if entry.is_symlink():
+                    value = ("link", os.readlink(entry))
+                elif entry.is_file():
+                    value = entry.read_bytes()
+                    if compare_success:
+                        if entry == machine.registry:
+                            registry = json.loads(value)
+                            for row in registry["marketplaces"]:
+                                row.pop("updatedAt")
+                            value = json.dumps(registry).encode()
+                        value = value.replace(os.fsencode(root), b"<machine>")
+                else:
+                    value = "directory" if entry.is_dir() else None
+                state[str(entry.relative_to(root))] = value
+        return state
+
+    def interrupt_cutover(self, machine: SimpleNamespace, boundary: str) -> Path:
+        """Kill the CLI at a specific write, upgrade, restore, or retirement boundary."""
+        interrupt = """
+import os
+from pathlib import Path
+import runpy
+import signal
+import sys
+from unittest.mock import patch
+
+script, repo, boundary, marker, registry, plugin, team = sys.argv[1:]
+main = runpy.run_path(script)["main"]
+sys.argv = [script, "--team-catalog", "--repo", repo]
+
+def die(at):
+    Path(marker).write_text(str(at))
+    print(f"SIGKILL at {boundary}: {at}", flush=True)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+mkdir = os.mkdir
+def interrupt_allocation(path, *args, **kwargs):
+    backup = Path(path).name.startswith(".cutover-before-")
+    if backup and boundary == "before-allocation":
+        die(path)
+    mkdir(path, *args, **kwargs)
+    if backup and boundary == "after-allocation":
+        die(path)
+
+fdopen = os.fdopen
+
+def interrupt_write(fd, *args, **kwargs):
+    path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+    handle = fdopen(fd, *args, **kwargs)
+    if boundary == "registry" and path.name.startswith(f".{Path(registry).name}.") and path.suffix == ".tmp":
+        write = handle.write
+        def partial(data):
+            write(data[:23])
+            handle.flush()
+            die(path)
+        handle.write = partial
+    if boundary == "preparing-write" and path.name.startswith(".state.") and path.suffix == ".tmp":
+        die(path)
+    return handle
+
+real_command = main.__globals__["run_command"]
+def interrupt_native(argv, *args, **kwargs):
+    outcome = real_command(argv, *args, **kwargs)
+    if boundary == "upgrade" and argv[1:] == ["plugin", "upgrade", plugin, "--scope=user"] and outcome[0] == 0:
+        die(Path(repo) / "omp/plugins/omp-plugins.lock.json")
+    if boundary == "team-add" and argv[1:] == ["plugin", "marketplace", "add", team] and outcome[0] == 0:
+        die(registry)
+    return outcome
+
+rename = Path.rename
+def interrupt_restore(path, target):
+    moved = rename(path, target)
+    if boundary == "restore" and target == Path(repo) / "omp/plugins/cache/plugins":
+        die(target)
+    return moved
+
+retire = main.__globals__["retire"]
+def interrupt_retirement(plugins, name, paths):
+    if boundary == "committed" and name == "agent-infra" and paths:
+        die(paths[0])
+    return retire(plugins, name, paths)
+
+write_whole = main.__globals__["write_whole"]
+def interrupt_preparing(path, data, **kwargs):
+    write_whole(path, data, **kwargs)
+    if boundary == "preparing" and path.name == "state" and b'"phase": "preparing"' in data:
+        die(path)
+
+main.__globals__["write_whole"] = interrupt_preparing
+main.__globals__["retire"] = interrupt_retirement
+Path.rename = interrupt_restore
+main.__globals__["run_command"] = interrupt_native
+with patch.object(os, "fdopen", interrupt_write), patch.object(os, "mkdir", interrupt_allocation):
+    raise SystemExit(main())
+"""
+        marker = machine.repo.parent / f"reached-{boundary}"
+        killed = subprocess.run(
+            [sys.executable, "-B", "-c", interrupt, str(SCRIPT), str(machine.repo), boundary,
+             str(marker), str(machine.registry), f"engineering@{B}", S],
+            env=machine.env, capture_output=True, text=True, timeout=GUARD, stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(killed.returncode, -signal.SIGKILL, killed.stdout + killed.stderr)
+        self.assertIn(f"SIGKILL at {boundary}:", killed.stdout)
+        print(killed.stdout, end="")
+        return Path(marker.read_text())
+
+    def cutover_backups(self, machine: SimpleNamespace) -> list[Path]:
+        return sorted((machine.lock.parent / "cache").glob(".cutover-before-*"))
+
+    def test_cutover_reclaims_preparing_backup_after_sigkill_before_switch(self) -> None:
+        clean = self.cutover_machine()
+        healthy = self.mode(clean)
+        self.assertEqual(healthy.code, 0, healthy.context())
+
+        for boundary in ("before-allocation", "after-allocation", "preparing-write", "preparing"):
+            with self.subTest(boundary=boundary):
+                machine = self.cutover_machine()
+                original = self.cutover_snapshot(machine)
+                before = self.interrupt_cutover(machine, boundary)
+                self.assertEqual(self.cutover_snapshot(machine), original)
+                backup = before if boundary.endswith("-allocation") else before.parent
+                self.assertEqual(self.cutover_backups(machine),
+                                 [] if boundary == "before-allocation" else [backup])
+                if boundary == "preparing":
+                    self.assertEqual(json.loads(before.read_bytes())["phase"], "preparing")
+                neighbor = backup.with_name(".cutover-before-e9z97zxr")
+                neighbor.mkdir()
+                sentinel = neighbor / "state"
+                info = neighbor.stat()
+                anchor = machine.registry.with_name(".marketplaces.json.dotfiles-follow-cutover")
+                old_state = json.dumps({
+                    "owner": [1, str(neighbor), [info.st_dev, info.st_ino], str(anchor),
+                              sorted(map(str, (machine.lock.parent, machine.registry.parent / "plugins")))],
+                    "phase": "preparing", "clone": str(machine.clone), "preimages": {}, "stages": {},
+                    "add": None, "download": None, "retire": {},
+                }).encode()
+                sentinel.write_bytes(old_state)
+                launches = self.root / f"launches-{boundary}"
+
+                retry = self.mode(machine, env={**machine.env, "FAKE_SYSTEMD_RUN_LOG": str(launches)})
+
+                self.assertEqual(retry.code, 0, retry.context())
+                self.assertEqual(self.cutover_snapshot(machine, compare_success=True),
+                                 self.cutover_snapshot(clean, compare_success=True), retry.context())
+                self.assertEqual(sentinel.read_bytes(), old_state)
+                self.assertEqual(sum(f"/{backup.name}-" in line for line in launches.read_text().splitlines()),
+                                 0 if boundary.endswith("-allocation") else 1, retry.context())
+                self.assertEqual(self.cutover_backups(machine), [neighbor],
+                                 f"interrupted at {before}, retry exit {retry.code}\n{retry.context()}")
+
+    def test_cutover_refuses_a_replacement_at_the_reserved_backup_name(self) -> None:
+        machine = self.cutover_machine()
+        original = self.cutover_snapshot(machine)
+        state = self.interrupt_cutover(machine, "preparing")
+        backup = state.parent
+        retained = backup.rename(machine.repo.parent / "owned-preparing-backup")
+        backup.mkdir()
+        sentinel = backup / "keep"
+        sentinel.write_bytes(b"unrelated data at the reserved path\n")
+        (backup / "preparing-owner").symlink_to(os.readlink(retained / "preparing-owner"))
+        calls = self.calls(machine)
+
+        refused = self.mode(machine)
+
+        self.assertEqual(refused.code, 1, refused.context())
+        self.assertIn("cannot prove ownership", refused.err)
+        self.assertEqual(self.calls(machine), calls)
+        self.assertEqual(self.cutover_snapshot(machine), original)
+        self.assertEqual(self.cutover_backups(machine), [backup])
+        self.assertEqual(sentinel.read_bytes(), b"unrelated data at the reserved path\n")
+        backup.rename(machine.repo.parent / "replacement-preparing-backup")
+        retained.rename(backup)
+        retry = self.mode(machine)
+        self.assertEqual(retry.code, 0, retry.context())
+        self.assertEqual(self.cutover_backups(machine), [])
+
+    def test_cutover_retries_after_sigkill_during_registry_atomic_write(self) -> None:
+        clean = self.cutover_machine()
+        self.assertEqual(self.mode(clean).code, 0)
+        machine = self.cutover_machine()
+        original = machine.registry.read_bytes()
+        unrelated = machine.registry.with_name(".marketplaces.json.personal.tmp")
+        unrelated.write_bytes(b"keep my temporary file\n")
+
+        stage = self.interrupt_cutover(machine, "registry")
+        self.assertEqual(stage.stat().st_size, 23)
+        self.assertEqual(machine.registry.read_bytes(), original)
+        retry = self.mode(machine)
+
+        self.assertEqual(retry.code, 0, retry.context())
+        self.assertEqual(self.cutover_snapshot(machine, compare_success=True),
+                         self.cutover_snapshot(clean, compare_success=True), retry.context())
+        self.assertEqual(unrelated.read_bytes(), b"keep my temporary file\n")
+        self.assertEqual((stage.exists(), self.cutover_backups(machine)), (False, []),
+                         f"retry exit {retry.code}, stranded file {stage}\n{retry.context()}")
+
+    def test_cutover_failed_retry_after_sigkill_restores_original_state(self) -> None:
+        control = self.cutover_machine()
+        baseline = self.cutover_snapshot(control)
+        failure = self.mode(control, env={**control.env, "FAKE_OMP_FAIL": "dev-infra"})
+        self.assertEqual(failure.code, 1, failure.context())
+        self.assertEqual(self.cutover_snapshot(control), baseline, failure.context())
+
+        machine = self.cutover_machine()
+        baseline = self.cutover_snapshot(machine)
+        self.interrupt_cutover(machine, "upgrade")
+        self.assert_registered_from_clone(machine)
+        self.assertNotEqual(machine.lock.read_bytes(), baseline[str(machine.lock.relative_to(machine.repo.parent))])
+        self.assertEqual(self.installed(machine)[f"engineering@{B}"], "2.0.0")
+        failure = self.mode(machine, env={**machine.env, "FAKE_OMP_FAIL": "dev-infra"})
+
+        self.assertEqual(failure.code, 1, failure.context())
+        self.assertIn("upgrade failed midway: dev-infra", failure.err)
+        after = self.cutover_snapshot(machine)
+        self.assertEqual(sorted(path for path in baseline.keys() | after.keys() if baseline.get(path) != after.get(path)),
+                         [], f"failed retry exit {failure.code}\n{failure.context()}")
+        self.assertEqual(self.cutover_backups(machine), [])
+
+    def test_cutover_success_after_sigkill_and_failed_retry_keeps_original_lock(self) -> None:
+        clean = self.cutover_machine()
+        self.assertEqual(self.mode(clean).code, 0)
+        machine = self.cutover_machine()
+        original = machine.lock.read_bytes()
+        self.interrupt_cutover(machine, "upgrade")
+        self.assertNotEqual(machine.lock.read_bytes(), original)
+        failed = self.mode(machine, env={**machine.env, "FAKE_OMP_FAIL": "dev-infra"})
+        self.assertEqual(failed.code, 1, failed.context())
+
+        retry = self.mode(machine)
+
+        self.assertEqual(retry.code, 0, retry.context())
+        self.assertEqual((machine.lock.read_bytes() == original, self.cutover_backups(machine)), (True, []),
+                         f"retry exit {retry.code}\n{retry.context()}")
+        self.assertEqual(self.cutover_snapshot(machine, compare_success=True),
+                         self.cutover_snapshot(clean, compare_success=True), retry.context())
+
+    def test_cutover_retries_when_sigkill_interrupts_restoring_the_install_store(self) -> None:
+        machine = self.cutover_machine()
+        original = self.cutover_snapshot(machine)
+        self.interrupt_cutover(machine, "upgrade")
+        restored = self.interrupt_cutover(machine, "restore")
+        skill = restored / f"engineering@{B}" / "skills/sample/SKILL.md"
+        self.assertEqual(skill.read_bytes(), b"old engineering skills\n")
+
+        retry = self.mode(machine, env={**machine.env, "FAKE_OMP_UPDATE_FAIL": "agent-infra"})
+
+        self.assertEqual(retry.code, 1, retry.context())
+        self.assertEqual(self.cutover_snapshot(machine), original, retry.context())
+        self.assertEqual(self.cutover_backups(machine), [])
+
+    def test_cutover_refuses_changed_directory_already_renamed_during_rollback(self) -> None:
+        machine = self.cutover_machine()
+        self.interrupt_cutover(machine, "upgrade")
+        restored = self.interrupt_cutover(machine, "restore")
+        skill = restored / f"engineering@{B}" / "skills/sample/SKILL.md"
+        self.assertEqual(skill.read_bytes(), b"old engineering skills\n")
+        skill.write_bytes(b"changed after the interrupted restore\n")
+        interrupted = self.cutover_snapshot(machine)
+        calls = self.calls(machine)
+        backup, = self.cutover_backups(machine)
+
+        retry = self.mode(machine, env={**machine.env, "FAKE_OMP_UPDATE_FAIL": "agent-infra"})
+
+        self.assertEqual(retry.code, 1, retry.context())
+        self.assertIn("preimage missing or replaced", retry.err, retry.context())
+        self.assertEqual(self.calls(machine), calls)
+        self.assertEqual(self.cutover_snapshot(machine), interrupted)
+        self.assertEqual(self.cutover_backups(machine), [backup])
+        self.assertEqual(json.loads((backup / "state").read_bytes())["phase"], "restoring")
+
+    def test_cutover_retry_resumes_retirement_after_sigkill_of_a_committed_switch(self) -> None:
+        machine = self.cutover_machine()
+        original_lock = machine.lock.read_bytes()
+        old_download = self.interrupt_cutover(machine, "committed")
+        self.assertTrue(old_download.exists(), old_download)
+        self.assert_registered_from_clone(machine)
+        committed = machine.registry.read_bytes()
+        self.unreachable(machine)
+
+        failure = self.mode(machine)
+
+        self.assertEqual(failure.code, 1, failure.context())
+        self.assertEqual(machine.registry.read_bytes(), committed, failure.context())
+        self.assertEqual(machine.lock.read_bytes(), original_lock)
+        self.assertEqual(self.installed(machine)[f"engineering@{B}"], "2.0.0")
+        self.assertEqual(sorted(path.name for path in machine.download.iterdir()), ["marketplace.json"])
+        self.assertEqual(self.cutover_backups(machine), [])
+
+    def test_cutover_refuses_missing_preimage_and_preserves_backup_for_retry(self) -> None:
+        machine = self.cutover_machine()
+        self.interrupt_cutover(machine, "upgrade")
+        interrupted = self.cutover_snapshot(machine)
+        calls = self.calls(machine)
+        backup, = self.cutover_backups(machine)
+        state = json.loads((backup / "state").read_bytes())
+        _, slot, _ = state["preimages"][str(machine.lock)]
+        preimage = backup / "preimages" / slot
+        removed = preimage.rename(machine.repo.parent / "saved-lock-preimage")
+
+        failure = self.mode(machine)
+
+        self.assertEqual(failure.code, 1, failure.context())
+        self.assertIn("preimage missing or replaced", failure.err)
+        self.assertIn(machine.lock.name, failure.err)
+        self.assertEqual(self.calls(machine), calls)
+        self.assertEqual(self.cutover_snapshot(machine), interrupted)
+        self.assertEqual(self.cutover_backups(machine), [backup])
+
+        removed.rename(preimage)
+        retry = self.mode(machine)
+        self.assertEqual(retry.code, 0, retry.context())
+        self.assert_lock_at_head(machine)
+        self.assertEqual(self.cutover_backups(machine), [])
+
+    def test_cutover_refuses_corrupted_preimage_bytes_after_sigkill(self) -> None:
+        for kind in ("file", "directory"):
+            with self.subTest(kind=kind):
+                machine = self.cutover_machine()
+                self.interrupt_cutover(machine, "upgrade")
+                store = machine.lock.parent / "cache/plugins"
+                sentinel = store / "keep-live"
+                sentinel.write_bytes(b"live data written after the kill\n")
+                interrupted = self.cutover_snapshot(machine)
+                calls = self.calls(machine)
+                backup, = self.cutover_backups(machine)
+                state = json.loads((backup / "state").read_bytes())
+                target = machine.lock if kind == "file" else store
+                _, slot, _ = state["preimages"][str(target)]
+                saved = backup / "preimages" / slot
+                damaged = saved if kind == "file" else saved / f"engineering@{B}/skills/sample/SKILL.md"
+                prior = damaged.read_bytes()
+                damaged.write_bytes(b"corrupted preimage\n")
+
+                retry = self.mode(machine, env={**machine.env, "FAKE_OMP_UPDATE_FAIL": "agent-infra"})
+
+                live_skill = store / f"engineering@{B}/skills/sample/SKILL.md"
+                actual = (retry.code, sentinel.read_bytes() if sentinel.exists() else None,
+                          live_skill.read_bytes() if live_skill.exists() else None)
+                self.assertEqual(actual, (1, b"live data written after the kill\n",
+                                          interrupted.get(str(live_skill.relative_to(machine.repo.parent)))),
+                                 retry.context())
+                self.assertIn("preimage missing or replaced", retry.err)
+                self.assertIn(str(target.name), retry.err)
+                self.assertEqual(self.calls(machine), calls)
+                self.assertEqual(self.cutover_snapshot(machine), interrupted)
+                self.assertEqual(self.cutover_backups(machine), [backup])
+                self.assertEqual(damaged.read_bytes(), b"corrupted preimage\n")
+                damaged.write_bytes(prior)
+                repaired = self.mode(machine)
+                self.assertEqual(repaired.code, 0, repaired.context())
+                self.assertEqual(self.cutover_backups(machine), [])
+
+    def test_cutover_checks_directory_names_types_and_link_targets(self) -> None:
+        for changed in ("name", "type", "link-target", "outside-bytes"):
+            with self.subTest(changed=changed):
+                machine = self.cutover_machine()
+                runtime = machine.lock.parent / "node_modules"
+                outside = machine.repo.parent / "outside"
+                outside.mkdir()
+                sentinel = outside / "keep"
+                sentinel.write_bytes(b"before\n")
+                (runtime / "empty").mkdir()
+                (runtime / "external").symlink_to(outside)
+                original = self.cutover_snapshot(machine)
+                self.interrupt_cutover(machine, "upgrade")
+                interrupted = self.cutover_snapshot(machine)
+                calls = self.calls(machine)
+                backup, = self.cutover_backups(machine)
+                state = json.loads((backup / "state").read_bytes())
+                _, slot, _ = state["preimages"][str(runtime)]
+                saved = backup / "preimages" / slot
+                if changed == "name":
+                    (saved / "empty").rename(saved / "renamed")
+                elif changed == "type":
+                    (saved / "empty").rmdir()
+                    (saved / "empty").symlink_to(outside)
+                elif changed == "link-target":
+                    (saved / "external").unlink()
+                    (saved / "external").symlink_to(outside / "missing")
+                else:
+                    sentinel.write_bytes(b"after\n")
+
+                retry = self.mode(machine, env={**machine.env, "FAKE_OMP_UPDATE_FAIL": "agent-infra"})
+
+                self.assertEqual(retry.code, 1, retry.context())
+                if changed == "outside-bytes":
+                    self.assertEqual(self.cutover_snapshot(machine), original)
+                    self.assertEqual(sentinel.read_bytes(), b"after\n")
+                    self.assertEqual(self.cutover_backups(machine), [])
+                else:
+                    self.assertIn("preimage missing or replaced", retry.err, retry.context())
+                    self.assertEqual(self.calls(machine), calls)
+                    self.assertEqual(self.cutover_snapshot(machine), interrupted)
+                    self.assertEqual(sentinel.read_bytes(), b"before\n")
+                    self.assertEqual(self.cutover_backups(machine), [backup])
+
+    def test_cutover_refuses_a_legacy_active_directory_without_a_digest(self) -> None:
+        machine = self.cutover_machine()
+        self.interrupt_cutover(machine, "upgrade")
+        interrupted = self.cutover_snapshot(machine)
+        calls = self.calls(machine)
+        backup, = self.cutover_backups(machine)
+        record = backup / "state"
+        state = json.loads(record.read_bytes())
+        store = machine.lock.parent / "cache/plugins"
+        identity = state["preimages"][str(store)][2]
+        state["preimages"][str(store)][2] = identity[:3]
+        record.write_text(json.dumps(state))
+        saved = record.read_bytes()
+
+        retry = self.mode(machine)
+
+        self.assertEqual(retry.code, 1, retry.context())
+        self.assertIn("legacy cutover directory preimage has no content digest", retry.err, retry.context())
+        self.assertEqual(self.calls(machine), calls)
+        self.assertEqual(self.cutover_snapshot(machine), interrupted)
+        self.assertEqual(self.cutover_backups(machine), [backup])
+        self.assertEqual(record.read_bytes(), saved)
+
+    def test_cutover_refuses_a_different_checkout_on_the_same_registry(self) -> None:
+        first = self.cutover_machine()
+        second = self.cutover_machine()
+        second.env["OMP_CONFIG_ROOT"] = first.env["OMP_CONFIG_ROOT"]
+        self.interrupt_cutover(first, "upgrade")
+        interrupted = self.cutover_snapshot(first)
+
+        blocked = self.mode(second)
+
+        self.assertEqual(blocked.code, 1, blocked.context())
+        self.assertIn("backup outside this checkout's cutover scope", blocked.err)
+        self.assertFalse(second.log.exists())
+        self.assertEqual(self.cutover_snapshot(first), interrupted)
+        retry = self.mode(first)
+        self.assertEqual(retry.code, 0, retry.context())
+        self.assert_lock_at_head(first)
+        self.assertEqual(self.cutover_backups(first), [])
+
+    def test_cutover_restores_the_native_team_download_after_add_and_sigkill(self) -> None:
+        machine = self.cutover_machine()
+        state = fake_omp.read_state(machine.state)
+        state["catalogs"][S]["name"] = A
+        fake_omp.write_state(machine.state, state)
+        existing = machine.download.parent / A / "marketplace.json"
+        existing.parent.mkdir()
+        existing.write_bytes(b'{"name":"unregistered team download"}\n')
+        original = self.cutover_snapshot(machine)
+        self.interrupt_cutover(machine, "team-add")
+        self.assertIn([A, S], self.registrations(machine))
+        self.assertNotEqual(existing.read_bytes(), original[str(existing.relative_to(machine.repo.parent))])
+
+        failed = self.mode(machine, env={**machine.env, "FAKE_OMP_UPDATE_FAIL": "agent-infra"})
+
+        self.assertEqual(failed.code, 1, failed.context())
+        self.assertEqual(self.cutover_snapshot(machine), original, failed.context())
+        self.assertEqual(self.cutover_backups(machine), [])
+
+    def test_cutover_preserves_a_legacy_backup_with_ambiguous_ownership(self) -> None:
+        machine = self.cutover_machine()
+        original = self.cutover_snapshot(machine)
+        old = machine.lock.parent / "cache/.cutover-before-legacy/file-1"
+        old.parent.mkdir()
+        old.write_bytes(machine.registry.read_bytes())
+
+        refused = self.mode(machine)
+
+        self.assertEqual(refused.code, 1, refused.context())
+        self.assertIn("legacy backup has no ownership or transaction state", refused.err)
+        self.assertFalse(machine.log.exists())
+        self.assertEqual(old.read_bytes(), machine.registry.read_bytes())
+        self.assertEqual(self.cutover_snapshot(machine), original)
+
+    def test_late_install_failure_rolls_back_the_repository_cutover(self) -> None:
+        machine = self.replacement_machine("theorem-labs/agent-infra")
+        machine.env["FAKE_OMP_FAIL"] = "dev-infra"
+        records = machine.lock.parent / "installed_plugins.json"
+        data = json.loads(records.read_bytes())
+        data["plugins"][f"engineering@{B}"][0]["enabled"] = False
+        records.write_text(json.dumps(data) + "\n")
+
+        def snapshot():
+            cache = machine.lock.parent / "cache"
+            return {
+                "registry": machine.registry.read_bytes(), "installed": records.read_bytes(),
+                "lock": machine.lock.read_bytes(),
+                **{
+                    str(path.relative_to(cache)): path.read_bytes() if path.is_file() else None
+                    for root in (machine.download, cache / "plugins") if root.exists()
+                    for path in [root, *root.rglob("*")]
+                },
+            }
+
+        before = snapshot()
+        run = self.mode(machine)
+        after = snapshot()
+
+        self.assertEqual(run.code, 1, run.context())
+        failure = [*upgrade(f"dev-infra@{B}"), "--scope=user"]
+        calls = self.calls(machine)
+        self.assertIn(failure, calls)
+        self.assertIn([*upgrade(f"engineering@{B}"), "--scope=user"], calls[:calls.index(failure)])
+        self.assertEqual(sorted(key for key in before.keys() | after.keys()
+                                if key not in before or key not in after or before[key] != after[key]), [], run.context())
+
+    def test_full_follow_restores_the_unrelated_download_after_a_late_cutover_failure(self) -> None:
+        machine = self.replacement_machine("theorem-labs/agent-infra")
+        state = fake_omp.read_state(machine.state)
+        registrations = [(name, source) for name, source in self.registrations(machine)]
+        registrations.append(("other", "example/other"))
+        fake_omp.write_registry(machine.registry, registrations, machine.lock.parent)
+        state["catalogs"]["example/other"] = {"name": "other", "versions": {"other-plugin": "2.0.0"}}
+        fake_omp.write_state(machine.state, state)
+        installed = {**at(B), "agent-infra@agent-infra": "2.0.0", "other-plugin@other": "1.0.0"}
+        fake_omp.write_installed(machine.lock.parent / "installed_plugins.json", installed)
+        lock = json.loads(machine.lock.read_bytes())
+        lock["plugins"]["other-plugin"] = {"version": "2.0.0"}
+        machine.lock.write_text(json.dumps(lock))
+        old_catalog = machine.lock.parent / "cache/marketplaces/other/marketplace.json"
+        old_catalog.parent.mkdir(parents=True)
+        original = b'{"name": "other", "plugins": [{"name": "other-plugin", "version": "1.0.0"}]}\n'
+        old_catalog.write_bytes(original)
+        before = machine.registry.read_bytes()
+        machine.env["FAKE_OMP_FAIL"] = "other-plugin"
+
+        run = self.follow(machine)
+
+        self.assertEqual(run.code, 1, run.context())
+        self.assertIn("upgrade other-plugin@other", run.err)
+        calls = self.calls(machine)
+        self.assertLess(calls.index(update("other")), calls.index(upgrade("other-plugin@other")))
+        self.assertEqual(machine.registry.read_bytes(), before)
+        self.assertEqual(old_catalog.read_bytes(), original, run.context())
+        self.assertEqual(sorted(path.name for path in old_catalog.parent.iterdir()), ["marketplace.json"])
+
+    def test_cleanup_keeps_unowned_children_inside_both_retirement_roots(self) -> None:
+        machine = self.machine({}, [], B)  # Cutover cleanup runs with no replacement registration.
+        launcher = self.fakebin / "systemd-run"
+        launcher.write_text('#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+        cache = machine.lock.parent / "cache"
+        sentinels = [
+            cache / root / "personal-backup/keep"
+            for root in (".retired-marketplaces", ".retired-cutover-state")
+        ]
+        for sentinel in sentinels:
+            sentinel.parent.mkdir(parents=True)
+            sentinel.write_bytes(b"personal backup\n")
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 0, run.context())
+        for sentinel in sentinels:
+            with self.subTest(sentinel=sentinel):
+                self.assertTrue(sentinel.is_file(), run.context())
+                self.assertEqual(sentinel.read_bytes(), b"personal backup\n")
+
+    def test_cleanup_keeps_a_relocated_entry_and_a_replaced_payload(self) -> None:
+        machine = self.machine({}, [], B)
+        launcher = self.fakebin / "systemd-run"
+        launcher.write_text('#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+        plugins = machine.lock.parent
+        for case in ("relocated", "replaced"):
+            with self.subTest(case=case):
+                source = self.root / case
+                source.mkdir()
+                payload = FOLLOW.retire(plugins, "agent-infra", [source])
+                if case == "relocated":
+                    entry = payload.parent.rename(payload.parent.with_name("personal-relocated"))
+                    payload = entry / payload.name
+                else:
+                    payload.rename(self.root / "original-payload")
+                    payload.mkdir()
+                sentinel = payload / "keep"
+                sentinel.write_bytes(b"keep this\n")
+
+                run = self.mode(machine)
+
+                self.assertEqual(run.code, 0, run.context())
+                self.assertTrue(sentinel.is_file(), run.context())
+                self.assertEqual(sentinel.read_bytes(), b"keep this\n")
+
+    def test_the_deletion_of_a_retired_download_runs_in_a_systemd_user_unit(self) -> None:
+        machine = self.replacement_machine("theorem-labs/agent-infra")
+        calls = self.root / "systemd-run-calls"
+        run = self.mode(machine, env={**machine.env, "FAKE_SYSTEMD_RUN_LOG": str(calls)})
+
+        self.assertEqual(run.code, 0, run.context())
+        recorded = calls.read_text()
+        self.assertIn("--user --collect --quiet --wait -- /bin/true", recorded)
+        self.assertIn(f"--delete-retired-entry {machine.retired}/", recorded)
+        self.assertIn("in a systemd user unit", run.out)
+        self.wait_retired_deleted(machine)
+
+    def test_first_clone_retries_if_killed_before_the_staged_checkout_is_published(self) -> None:
+        interrupt = """
+import os
+from pathlib import Path
+import runpy
+import signal
+import sys
+
+follow = runpy.run_path(sys.argv[1])
+clone = Path(sys.argv[2])
+root = follow["clone_staging_root"](clone)
+fetch = follow["fetch_replacement_clone"]
+write_whole = follow["write_whole"]
+
+def write_at_checkpoint(path, data):
+    if path != root / "owner":
+        return write_whole(path, data)
+    if sys.argv[3] == "after":
+        write_whole(path, data)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+def git(*args):
+    raise AssertionError("Git started before the simulated interruption")
+
+fetch.__globals__["write_whole"] = write_at_checkpoint
+fetch(clone, git, [])
+"""
+        for when, foreign in (("before", False), ("after", False), ("after", True)):
+            with self.subTest(when=when, foreign=foreign):
+                machine = self.replacement_machine(None)
+                machine.clone.parent.mkdir(parents=True)
+                killed = subprocess.run(
+                    [sys.executable, "-B", "-c", interrupt, str(SCRIPT), str(machine.clone), when],
+                    env=machine.env, capture_output=True, text=True, timeout=GUARD, check=False,
+                )
+                self.assertEqual(killed.returncode, -signal.SIGKILL, killed.stdout + killed.stderr)
+                checkout = machine.clone.parent / ".agent-infra-catalog.staging/checkout"
+                self.assertFalse(checkout.exists(), "interrupted claim left the fixed checkout in place")
+                if foreign:
+                    checkout.mkdir()
+                    (checkout / "keep").write_bytes(b"foreign checkout\n")
+
+                retry = self.mode(machine)
+
+                if foreign:
+                    self.assertEqual(retry.code, 1, retry.context())
+                    self.assertIn("not owned by dotfiles-follow", retry.err)
+                    self.assertEqual((checkout / "keep").read_bytes(), b"foreign checkout\n")
+                    self.assertFalse(machine.clone.exists())
+                else:
+                    self.assertEqual(retry.code, 0, retry.context())
+                    self.assert_registered_from_clone(machine)
+                    self.assert_sparse_clone(machine, self.git(machine.remote, "rev-parse", "main").decode().strip())
+
+    def test_retry_checks_the_identity_of_a_staged_checkout_left_by_a_kill(self) -> None:
+        interrupt_git = self.root / "interrupt-git"
+        interrupt_git.mkdir()
+        git = interrupt_git / "git"
+        git.write_text("""#!/usr/bin/env python3
+import os
+from pathlib import Path
+import signal
+import sys
+
+if sys.argv[1:3] == ["clone", "--depth"] and "--sparse" in sys.argv:
+    checkout = Path(sys.argv[-1])
+    assert checkout.is_dir() and not list(checkout.iterdir())
+    (checkout / "half.pack").write_bytes(b"half a clone\\n")
+    os.kill(os.getppid(), signal.SIGKILL)
+    sys.exit(0)
+os.execv("/usr/bin/git", sys.argv)
+""")
+        git.chmod(0o755)
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                machine = self.replacement_machine(None)
+                env = {**machine.env, "PATH": f"{interrupt_git}{os.pathsep}{machine.env['PATH']}"}
+                killed = self.mode(machine, env=env)
+                self.assertEqual(killed.code, -signal.SIGKILL, killed.context())
+                staging = machine.clone.parent / ".agent-infra-catalog.staging"
+                former = staging / "former-checkout"
+                stale = staging / "checkout"
+                self.assertEqual((stale / "half.pack").read_bytes(), b"half a clone\n")
+                if replaced:
+                    _ = stale.rename(former)
+                    stale.mkdir()
+                    (stale / "keep").write_bytes(b"foreign checkout\n")
+
+                run = self.mode(machine)
+
+                if replaced:
+                    self.assertEqual(run.code, 1, run.context())
+                    self.assertIn("not owned by dotfiles-follow", run.err)
+                    self.assertEqual((stale / "keep").read_bytes(), b"foreign checkout\n")
+                    self.assertEqual((former / "half.pack").read_bytes(), b"half a clone\n")
+                else:
+                    self.assertEqual(run.code, 0, run.context())
+                    deadline = time.monotonic() + GUARD
+                    while stale.exists() or any((staging / "retired").iterdir()):
+                        self.assertLess(time.monotonic(), deadline, f"{stale} is still there")
+                        time.sleep(0.2)
+                    self.assert_sparse_clone(machine, self.git(machine.remote, "rev-parse", "main").decode().strip())
+
+    def test_cleanup_keeps_a_staged_checkout_with_only_a_legacy_marker(self) -> None:
+        machine = self.replacement_machine(None)
+        staging = machine.clone.parent / ".agent-infra-catalog.staging"
+        sentinel = staging / "checkout/personal-backup/keep"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_bytes(b"keep this\n")
+        (staging / "owner").write_text("dotfiles-follow\n")
+        launcher = self.fakebin / "systemd-run"
+        launcher.write_text('#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+
+        run = self.mode(machine)
+
+        self.assertTrue(sentinel.is_file(), run.context())
+        self.assertEqual(sentinel.read_bytes(), b"keep this\n")
+        self.assertIn("not owned by dotfiles-follow", run.err)
+
+    def test_a_completed_clone_leaves_no_authorization_for_a_foreign_checkout(self) -> None:
+        machine = self.replacement_machine(None)
+        launcher = self.fakebin / "systemd-run"
+        launcher.write_text('#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+        first = self.mode(machine)
+        self.assertEqual(first.code, 0, first.context())
+        self.assert_registered_from_clone(machine)
+        self.assert_sparse_clone(machine, self.git(machine.remote, "rev-parse", "main").decode().strip())
+        staging = machine.clone.parent / ".agent-infra-catalog.staging"
+        foreign = staging / "checkout/personal-backup/keep"
+        foreign.parent.mkdir(parents=True)
+        foreign.write_bytes(b"foreign checkout\n")
+
+        run = self.mode(machine)
+
+        self.assertTrue(foreign.is_file(), run.context())
+        self.assertEqual(foreign.read_bytes(), b"foreign checkout\n")
+        self.assertEqual(run.code, 1, run.context())
+        self.assertIn("not owned by dotfiles-follow", run.err)
+
+    def test_both_cache_queues_retry_when_the_staged_checkout_is_unowned(self) -> None:
+        launcher = self.fakebin / "systemd-run"
+        launcher.write_text('#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+        for symlink in (False, True):
+            with self.subTest(symlink=symlink):
+                machine = self.machine({}, [], B)
+                staging = machine.clone.parent / ".agent-infra-catalog.staging"
+                if symlink:
+                    foreign = machine.clone.parent / "foreign"
+                    foreign.mkdir(parents=True)
+                    staging.symlink_to(foreign, target_is_directory=True)
+                sentinel = staging / "checkout/keep"
+                sentinel.parent.mkdir(parents=True)
+                sentinel.write_bytes(b"foreign checkout\n")
+                entries = []
+                for name in (".retired-marketplaces", ".retired-cutover-state"):
+                    queue = machine.lock.parent / "cache" / name
+                    payload = FOLLOW.owned_retirement(queue, "interrupted")
+                    first, last = payload / "first", payload / "last"
+                    first.write_bytes(b"first\n")
+                    last.write_bytes(b"last\n")
+                    first.unlink()
+                    self.assertTrue((payload.parent / "owner").is_file())
+                    entries.append(payload.parent)
+
+                run = self.mode(machine)
+
+                self.assertEqual(run.code, 1, run.context())
+                reason = "unexpected symlink" if symlink else "not owned by dotfiles-follow"
+                self.assertIn(reason, run.err)
+                self.assertEqual(sentinel.read_bytes(), b"foreign checkout\n")
+                self.assertEqual([entry for entry in entries if entry.exists()], [], run.context())
+
+    def test_retry_recovers_an_empty_staging_marker_with_no_other_data(self) -> None:
+        for other_data in (False, True):
+            with self.subTest(other_data=other_data):
+                machine = self.replacement_machine(None)
+                staging = machine.clone.parent / ".agent-infra-catalog.staging"
+                staging.mkdir(parents=True)
+                owner = staging / "owner"
+                owner.touch()  # SIGKILL after exclusive creation, before the marker write.
+                sentinel = staging / "personal-data"
+                if other_data:
+                    sentinel.write_bytes(b"preserve this\n")
+
+                run = self.mode(machine)
+
+                if other_data:
+                    self.assertEqual(run.code, 1, run.context())
+                    self.assertEqual(owner.read_bytes(), b"")
+                    self.assertEqual(sentinel.read_bytes(), b"preserve this\n")
+                    self.assertFalse(machine.clone.exists())
+                else:
+                    self.assertEqual(run.code, 0, run.context())
+                    self.assertEqual(owner.read_bytes(), FOLLOW.clone_staging_identity(staging))
+                    self.assert_sparse_clone(machine, self.git(machine.remote, "rev-parse", "main").decode().strip())
+
+    def test_a_second_checkout_sharing_the_clone_cannot_run_while_one_holds_it(self) -> None:
+        # The clone is shared state: two checkouts with their own Oh My Pi registries still write one
+        # clone when they share XDG_DATA_HOME, so the step locks the directory that holds it.
+        first = self.replacement_machine("theorem-labs/agent-infra")
+        second = self.replacement_machine(None)
+        second.env["XDG_DATA_HOME"] = first.env["XDG_DATA_HOME"]
+        marker = self.root / "sleeping-clone"
+        state = fake_omp.read_state(first.state)
+        state["sleep"] = {"args": update(B), "seconds": GUARD, "marker": str(marker)}
+        fake_omp.write_state(first.state, state)
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "--team-catalog", "--repo", str(first.repo)], env=first.env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + GUARD
+            while not marker.exists():
+                if proc.poll() is not None:
+                    self.fail(proc.communicate())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+
+            blocked = self.mode(second)
+
+            os.kill(json.loads(marker.read_text())["pid"], signal.SIGKILL)
+            out, err = proc.communicate(timeout=GUARD)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        self.assertEqual(blocked.code, 1, blocked.context())
+        self.assertIn("cannot lock the Oh My Pi marketplace step", blocked.err)
+        self.assertFalse(second.log.exists())
+        self.assertEqual(proc.returncode, 1, out + err)
+
+    def test_a_clone_registered_under_another_data_home_is_fetched_and_installed(self) -> None:
+        # A run whose XDG_DATA_HOME differs from the one that registered the clone must still read
+        # the registered clone, because that is where Oh My Pi reads the catalog.
+        producer = "agent-infra@agent-infra"
+        machine = self.replacement_machine(None)
+        self.assertEqual(self.mode(machine).code, 0)
+        moved = self.root / "another-data/agent-infra-catalog"
+        moved.parent.mkdir(parents=True)
+        machine.clone.rename(moved)
+        registrations = [(B, S), ("agent-infra", str(moved))]
+        fake_omp.write_registry(machine.registry, registrations, machine.lock.parent)
+        state = fake_omp.read_state(machine.state)
+        state["registrations"] = [list(row) for row in registrations]
+        fake_omp.write_state(machine.state, state)
+        main = fake_omp.publish_agent_infra(machine.remote, "2.1.0", "Skill at 2.1.0\n")
+        machine.log.unlink()
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 0, run.context())
+        self.assertIn(update("agent-infra"), self.calls(machine))
+        self.assertIn(update(B), self.calls(machine))
+        self.assertEqual(self.git(moved, "rev-parse", "HEAD").decode().strip(), main)
+        self.assertFalse(machine.clone.exists())
+        self.assertEqual(self.installed(machine)[producer], "2.1.0")
+        self.assertEqual(self.installed_skill(machine), "Skill at 2.1.0\n")
+
+    def test_a_foreign_marketplace_under_the_name_fails_without_stopping_the_team_catalog(self) -> None:
+        # agent-infra registered from somewhere else: the step must not touch it, and must still
+        # refresh the team catalog and leave every installed plugin alone.
+        producer = "agent-infra@agent-infra"
+        registrations = [(B, S), ("agent-infra", "elsewhere/agent-infra")]
+        machine = self.machine({**at(B), producer: "2.0.0"}, registrations, B, registry_file=True)
+        self.with_replacement(machine)
+        fake_omp.write_registry(machine.registry, registrations, machine.lock.parent)
+        installed = self.installed(machine)
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 1, run.context())
+        self.assertIn("registered to a different marketplace", run.err)
+        self.assertIn(update(B), self.calls(machine))
+        self.assertNotIn(update("agent-infra"), self.calls(machine))
+        self.assertEqual(self.installed(machine), installed)
+        self.assertEqual(self.registrations(machine), [list(row) for row in registrations])
+
+    def test_a_registration_of_the_repository_moves_to_the_sparse_clone(self) -> None:
+        producer = "agent-infra@agent-infra"
+        machine = self.replacement_machine("theorem-labs/agent-infra")
+        main = fake_omp.publish_agent_infra(machine.remote, "2.0.0", "Skill at 2.0.0\n")
+
+        run = self.mode(machine)
+
+        self.assert_run(machine, run, [
+            LIST, update("agent-infra"), update(B),
+            [*upgrade(producer), "--scope=user"], ["plugin", "enable", producer, "--scope=user"],
+            [*upgrade(f"engineering@{B}"), "--scope=user"], [*upgrade(f"dev-infra@{B}"), "--scope=user"],
+        ], {**at(B), f"engineering@{B}": "2.0.0", f"dev-infra@{B}": "2.0.0", producer: "2.0.0"},
+            [(B, S), ("agent-infra", str(machine.clone))])
+        self.assert_registered_from_clone(machine)
+        self.assert_sparse_clone(machine, main)
+        self.assertEqual(self.installed_skill(machine), "Skill at 2.0.0\n")
+        # The old clone left the download directory by renames, and a background worker deletes it.
+        self.assertEqual(sorted(path.name for path in machine.download.iterdir()), ["marketplace.json"])
+        self.assertIn("in a systemd user unit", run.out)
+        self.wait_retired_deleted(machine)
+
+    def test_a_new_main_of_agent_infra_reaches_the_installed_plugin(self) -> None:
+        producer = "agent-infra@agent-infra"
+        machine = self.replacement_machine(None)
+        self.assertEqual(self.mode(machine).code, 0)
+        main = fake_omp.publish_agent_infra(machine.remote, "2.1.0", "Skill at 2.1.0\n")
+        machine.log.unlink()
+
+        self.assert_run(machine, self.mode(machine), [
+            LIST, update("agent-infra"), update(B), [*upgrade(producer), "--scope=user"],
+        ], {**at(B), f"engineering@{B}": "2.0.0", f"dev-infra@{B}": "2.0.0", producer: "2.1.0"},
+            [(B, S), ("agent-infra", str(machine.clone))])
+        self.assert_sparse_clone(machine, main)
+        self.assertEqual(self.installed_skill(machine), "Skill at 2.1.0\n")
+
+    def test_an_unreachable_remote_leaves_the_installed_plugin_and_registration(self) -> None:
+        producer = "agent-infra@agent-infra"
+        machine = self.replacement_machine(None)
+        self.assertEqual(self.mode(machine).code, 0)
+        first = self.git(machine.clone, "rev-parse", "HEAD").decode().strip()
+        installed = self.installed(machine)
+        fake_omp.publish_agent_infra(machine.remote, "2.1.0", "Skill at 2.1.0\n")
+        machine.log.unlink()
+        self.unreachable(machine)
+
+        self.assert_run(machine, self.mode(machine), [LIST, update(B)], installed,
+                        [(B, S), ("agent-infra", str(machine.clone))],
+                        (("git fetch --depth 1 origin +refs/heads/main:refs/remotes/origin/main", "exited"), ("not ready",)))
+        self.assert_sparse_clone(machine, first)
+        self.assertEqual(installed[producer], "2.0.0")
+        self.assertEqual(self.installed_skill(machine), "Synthetic skill\n")
+
+    def test_a_failed_fetch_installs_nothing_from_the_clone_even_with_agent_infra_in_the_lock(self) -> None:
+        # F5: follow's own run, whose loop upgrades each lock entry below its version. With
+        # agent-infra in the working lock at 2.1.0 and the clone holding 2.1.0 from an earlier fetch,
+        # a fetch that fails now must not let `marketplace update` and `upgrade` install it.
+        producer = "agent-infra@agent-infra"
+        machine = self.replacement_machine(None)
+        self.assertEqual(self.mode(machine).code, 0)
+        fake_omp.publish_agent_infra(machine.remote, "2.1.0", "Skill at 2.1.0\n")
+        for args in (["fetch", "-q", "--depth", "1", "origin", "+refs/heads/main:refs/remotes/origin/main"],
+                     ["checkout", "-q", "--detach", "refs/remotes/origin/main"]):
+            subprocess.run(["git", "-C", str(machine.clone), *args], env=machine.env, check=True, capture_output=True)
+        lock = json.loads(machine.lock.read_text())
+        lock["plugins"]["agent-infra"] = {"version": "2.1.0", "enabledFeatures": None, "enabled": True}
+        edited = (json.dumps(lock, indent=2) + "\n").encode()
+        machine.lock.write_bytes(edited)
+        machine.log.unlink()
+        self.unreachable(machine)
+
+        run = self.follow(machine)
+
+        self.assertNotIn(["plugin", "marketplace", "update", "agent-infra"], self.calls(machine), run.context())
+        self.assertFalse([call for call in self.calls(machine) if producer in call], run.context())
+        self.assertEqual(self.installed(machine)[producer], "2.0.0")
+        self.assertEqual(self.installed_skill(machine), "Synthetic skill\n")
+        self.assertIn("git fetch --depth 1 origin", run.err)
+        self.assertEqual(run.code, 1, run.context())
+        self.assertEqual(machine.lock.read_bytes(), edited)
+
+    def test_the_clone_follows_main_whatever_the_remote_default_branch(self) -> None:
+        # F4: a remote whose HEAD names another branch; the first clone and each refresh take main.
+        producer = "agent-infra@agent-infra"
+        machine = self.replacement_machine(None)
+        main = fake_omp.publish_agent_infra(machine.remote, "2.0.0", "Skill at 2.0.0\n")
+        fake_omp.publish_agent_infra(machine.remote, "9.9.9", "Skill of another branch\n", branch="next")
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 0, run.context())
+        self.assert_sparse_clone(machine, main)
+        self.assertEqual(self.installed(machine)[producer], "2.0.0")
+        self.assertEqual(self.installed_skill(machine), "Skill at 2.0.0\n")
+
+    def test_a_refresh_discards_local_changes_and_untracked_files_in_the_clone(self) -> None:
+        # F4: a skill planted in the clone, an ignored file and an edit of a tracked skill must not
+        # reach the installed plugin.
+        producer = "agent-infra@agent-infra"
+        machine = self.replacement_machine(None)
+        self.assertEqual(self.mode(machine).code, 0)
+        skills = machine.clone / "plugins/agent-infra/skills"
+        (skills / "planted").mkdir()
+        (skills / "planted/SKILL.md").write_text("planted\n")
+        (machine.clone / ".git/info/exclude").write_text("ignored.md\n")
+        (skills / "ignored.md").write_text("ignored\n")
+        (skills / "sample/SKILL.md").write_text("edited here\n")
+        main = fake_omp.publish_agent_infra(machine.remote, "2.1.0")
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 0, run.context())
+        self.assert_sparse_clone(machine, main)
+        self.assertFalse((skills / "planted").exists())
+        self.assertFalse((skills / "ignored.md").exists())
+        self.assertEqual(self.installed(machine)[producer], "2.1.0")
+        self.assertEqual(self.installed_skills(machine), [".claude-plugin/plugin.json", "skills/sample/SKILL.md"])
+        self.assertEqual(self.installed_skill(machine), "Synthetic skill\n")
+
+    def test_a_killed_switch_always_leaves_one_registration_and_the_old_download(self) -> None:
+        # A kill before or after each marketplace command leaves one registration and the old
+        # download, even after the registry becomes local. An offline retry restores the original.
+        producer = "agent-infra@agent-infra"
+        probe = self.replacement_machine("theorem-labs/agent-infra")
+        run = self.mode(probe)
+        self.assertEqual(run.code, 0, run.context())
+        points = [call for call in self.calls(probe) if call[:2] == ["plugin", "marketplace"]]
+        self.assertTrue(points)
+        self.wait_retired_deleted(probe)
+        for args in points:
+            for when, sig in (("before", "KILL"), ("after", "KILL"), ("after", "TERM")):
+                with self.subTest(args=args, when=when, signal=sig):
+                    machine = self.replacement_machine("theorem-labs/agent-infra")
+                    online_env = machine.env.copy()
+                    before = {path: (machine.download / path).read_bytes() for path in OLD_CLONE}
+                    registry = machine.registry.read_bytes()
+                    state = fake_omp.read_state(machine.state)
+                    state["kill"] = {"args": args, "when": when, "signal": sig}
+                    fake_omp.write_state(machine.state, state)
+
+                    killed = self.mode(machine)
+
+                    for attempt in ("killed", "offline retry"):
+                        expected = before.copy()
+                        row = self.registered_row(machine)
+                        if row["sourceType"] == "local":
+                            self.assert_registered_from_clone(machine)
+                            if attempt == "killed":
+                                # A completed local refresh can rewrite its generated cache file.
+                                catalog = "marketplace.json"
+                                expected[catalog] = (machine.download / catalog).read_bytes()
+                        else:
+                            self.assertEqual(row["sourceUri"], "theorem-labs/agent-infra", killed.context())
+                        for path, contents in expected.items():
+                            kept = machine.download / path
+                            self.assertTrue(kept.is_file(), f"{attempt}: {path}\n{killed.context()}")
+                            self.assertEqual(kept.read_bytes(), contents)
+                        record, = json.loads((machine.lock.parent / "installed_plugins.json").read_text())["plugins"][producer]
+                        self.assertTrue(record.get("enabled", True), attempt)
+                        if attempt == "killed":
+                            state = fake_omp.read_state(machine.state)
+                            del state["kill"]
+                            fake_omp.write_state(machine.state, state)
+                            self.unreachable(machine)
+                            killed = self.mode(machine)
+                            self.assertEqual(killed.code, 1, killed.context())
+                            self.assertEqual(machine.registry.read_bytes(), registry, killed.context())
+                    if (args, when, sig) == (update("agent-infra"), "before", "KILL"):
+                        retry = self.mode(machine, env=online_env)
+                        self.assertEqual(retry.code, 0, retry.context())
+                        self.assertEqual(sorted(path.name for path in machine.download.iterdir()), ["marketplace.json"])
+                    self.wait_retired_deleted(machine)
+
+    def test_a_second_checkout_cannot_change_the_registry_while_a_run_holds_it(self) -> None:
+        # F2: two checkouts' runs share one Oh My Pi registry. While the first is inside its step,
+        # the second must stop at the lock, so neither can roll back the other's registration.
+        first = self.replacement_machine("theorem-labs/agent-infra")
+        second = self.replacement_machine(None)
+        second.env["OMP_CONFIG_ROOT"] = first.env["OMP_CONFIG_ROOT"]
+        marker = self.root / "sleeping"
+        state = fake_omp.read_state(first.state)
+        state["sleep"] = {"args": update(B), "seconds": GUARD, "marker": str(marker)}
+        fake_omp.write_state(first.state, state)
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "--team-catalog", "--repo", str(first.repo)], env=first.env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + GUARD
+            while not marker.exists():
+                if proc.poll() is not None:
+                    self.fail(proc.communicate())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+
+            blocked = self.mode(second)
+
+            # End the first run's sleeping `marketplace update`: that fetch fails, and the run with it.
+            os.kill(json.loads(marker.read_text())["pid"], signal.SIGKILL)
+            out, err = proc.communicate(timeout=GUARD)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        self.assertEqual(blocked.code, 1, blocked.context())
+        self.assertIn("cannot lock the Oh My Pi marketplace step", blocked.err)
+        self.assertFalse(second.log.exists())
+        self.assertEqual(proc.returncode, 1, out + err)
+        self.assertEqual(self.registered_row(first)["sourceUri"], "theorem-labs/agent-infra")
+        self.assertTrue(all((first.download / path).is_file() for path in OLD_CLONE))
+        self.wait_retired_deleted(first)
+
+    def test_a_full_disk_in_the_rollback_leaves_the_registry_whole(self) -> None:
+        # F3: the add of the clone writes the registry, the upgrade then fails, and the rollback's
+        # write of the registry meets a full disk. The registry must stay whole JSON.
+        producer = "agent-infra@agent-infra"
+        machine = self.replacement_machine(None)
+        machine.env["FAKE_OMP_FAIL"] = "agent-infra"
+        registry = machine.registry.resolve()
+        real_open = io.open
+
+        class FullDisk(io.RawIOBase):
+            """A file of the registry's directory whose writes stop half way with ENOSPC."""
+
+            def __init__(self, handle) -> None:
+                super().__init__()
+                self.handle = handle
+
+            def writable(self) -> bool:
+                return True
+
+            def write(self, data) -> int:
+                self.handle.write(bytes(data)[: len(data) // 2])
+                self.handle.flush()
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            def fileno(self) -> int:
+                return self.handle.fileno()
+
+            def close(self) -> None:
+                self.handle.close()
+                super().close()
+
+        def opened(file, mode="r", *args, **kwargs):
+            handle = real_open(file, mode, *args, **kwargs)
+            where = os.readlink(f"/proc/self/fd/{file}") if isinstance(file, int) else os.path.realpath(file)
+            if "w" in mode and "b" in mode and Path(where).parent == registry.parent:
+                return FullDisk(handle)
+            return handle
+
+        with unittest.mock.patch("io.open", opened):
+            run = self.follow(machine)
+
+        self.assertEqual(run.code, 1, run.context())
+        self.assertIn(f"plugin upgrade {producer}", run.err)
+        data = json.loads(machine.registry.read_text())
+        self.assertEqual(data["version"], 1, machine.registry.read_text())
+
+    def test_the_deletion_of_the_old_clone_runs_outside_the_run(self) -> None:
+        # Stop the actual worker after it removes one file. Retry must remove the rest through
+        # the user-unit launcher after the first run has already returned.
+        machine = self.replacement_machine("theorem-labs/agent-infra")
+        (machine.download / "marketplace-part").write_bytes(b"owned payload\n")
+        retired_bytes = {
+            name: (machine.download / name).read_bytes()
+            for name in (*OLD_CLONE, "marketplace-part") if name != "marketplace.json"
+        }
+        sentinel = machine.retired / "personal-backup/keep"
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_bytes(b"personal backup\n")
+        staging = FOLLOW.retirement_staging(machine.retired)
+        marker = self.root / "worker-pid"
+        calls = self.root / "worker-launches"
+        worker = self.root / "pause-retirement-worker.py"
+        worker.write_text(f"""\
+import os
+import runpy
+import sys
+import time
+from pathlib import Path
+
+staging = Path({str(staging)!r})
+marker = Path({str(marker)!r})
+unlink = os.unlink
+original_names = {dict(((machine.download / name).stat().st_ino, name) for name in retired_bytes)!r}
+
+def pause_after_unlink(name, *, dir_fd=None):
+    inode = os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_ino if dir_fd is not None else None
+    unlink(name, dir_fd=dir_fd)
+    if dir_fd is None:
+        return
+    removed = Path(os.readlink(f"/proc/self/fd/{{dir_fd}}")) / name
+    if not removed.is_relative_to(staging):
+        return
+    parts = removed.relative_to(staging).parts
+    if len(parts) < 3 or parts[1] != "data":
+        return
+    claim, tree = parts[:2]
+    assert not removed.exists(), removed
+    original = staging / claim / tree / original_names[inode]
+    marker.with_suffix(".tmp").write_text(f"{{os.getpid()}}\\n{{staging / claim / tree}}\\n{{original}}")
+    marker.with_suffix(".tmp").replace(marker)
+    time.sleep({GUARD * 2})
+    raise TimeoutError("fixture did not kill the paused retirement worker")
+
+os.unlink = pause_after_unlink
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+""")
+        launcher = self.fakebin / "systemd-run"
+        launcher.write_text(FAKE_SYSTEMD_RUN.replace(
+            'if [ "${wait:-}" = 1 ]; then exec "$@"; fi',
+            """if [ "${wait:-}" = 1 ]; then exec "$@"; fi
+if [ -n "$PAUSE_RETIREMENT_WORKER" ] && [ "${3:-}" = --delete-retired-entry ]; then
+    python=$1
+    script=$2
+    shift 2
+    set -- "$python" -B "$PAUSE_RETIREMENT_WORKER" "$script" "$@"
+fi""",
+        ))
+        env = {**machine.env, "PAUSE_RETIREMENT_WORKER": str(worker), "FAKE_SYSTEMD_RUN_LOG": str(calls)}
+
+        run = self.mode(machine, env=env)
+
+        self.assertEqual(run.code, 0, run.context())
+        deadline = time.monotonic() + GUARD
+        while not marker.exists():
+            self.assertLess(time.monotonic(), deadline, run.context())
+            time.sleep(0.05)
+        pid_text, path, removed = marker.read_text().splitlines()
+        left = Path(path)
+        entry = left.parent
+        removed = Path(removed)
+        survivors = {left / name: data for name, data in retired_bytes.items() if left / name != removed}
+        self.assertEqual(entry.parent, staging)
+        pidfd = os.pidfd_open(int(pid_text))
+        try:
+            self.assertFalse(select.select([pidfd], [], [], 0)[0], "worker exited before the follower returned")
+            self.assertEqual(sorted(path.name for path in machine.download.iterdir()), ["marketplace.json"])
+            self.assertIn(str(removed.relative_to(left)), retired_bytes)
+            self.assertFalse(removed.exists())
+            self.assertTrue(survivors)
+            self.assertEqual({path: path.read_bytes() for path in survivors}, survivors)
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            self.assertTrue(select.select([pidfd], [], [], 2)[0], "the partially deleting worker did not die")
+        finally:
+            if not select.select([pidfd], [], [], 0)[0]:
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            os.close(pidfd)
+        unavailable = self.mode(machine, env={**machine.env, "FAKE_SYSTEMD_RUN_FAIL": "1"})
+        self.assertIn("deletion of", unavailable.out)
+        self.assertIn("is pending", unavailable.out)
+        self.assertEqual({path: path.read_bytes() for path in survivors}, survivors)
+        self.assertTrue((entry / "owner").is_file())
+        self.assertEqual(sentinel.read_bytes(), b"personal backup\n")
+        retry = self.mode(machine, env={**machine.env, "FAKE_SYSTEMD_RUN_LOG": str(calls)})
+        self.assertEqual(retry.code, 0, retry.context())
+        deadline = time.monotonic() + GUARD
+        while entry.exists():
+            self.assertLess(time.monotonic(), deadline, retry.context())
+            time.sleep(0.05)
+        public_entry = machine.retired / entry.name
+        self.assertEqual(calls.read_text().count(f"--delete-retired-entry {public_entry}\n"), 2)
+        self.assertEqual(list(machine.retired.iterdir()), [sentinel.parent])
+        self.assertEqual(sentinel.read_bytes(), b"personal backup\n")
+
+    def test_a_retry_launches_each_retired_download_once(self) -> None:
+        machine = self.replacement_machine("theorem-labs/agent-infra")
+        self.assertEqual(self.mode(machine).code, 0)
+        self.wait_retired_deleted(machine)
+        pending = FOLLOW.owned_retirement(machine.retired, "retry")
+        (pending / "remaining").write_text("partially deleted download\n")
+        (machine.download / "leftover").write_text("not yet retired\n")
+        calls = self.root / "cleanup-calls"
+        # Accept the units and leave their workers queued throughout this run.
+        launcher = self.fakebin / "systemd-run"
+        launcher.write_text("""#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_SYSTEMD_RUN_LOG"
+""")
+
+        run = self.mode(machine, env={**machine.env, "FAKE_SYSTEMD_RUN_LOG": str(calls)})
+
+        self.assertEqual(run.code, 0, run.context())
+        self.assertTrue((pending / "remaining").is_file())
+        self.assertFalse((machine.download / "leftover").exists())
+        [newly_retired] = machine.retired.glob("*/data/leftover")
+        entries = [Path(line.rsplit(" --delete-retired-entry ", 1)[-1]) for line in calls.read_text().splitlines()]
+        self.assertCountEqual(
+            [entry for entry in entries if entry.parent == machine.retired],
+            [pending.parent, newly_retired.parent.parent],
+        )
+
+    def test_a_run_retires_the_download_a_stopped_run_left_in_its_backup(self) -> None:
+        # A stopped run left a download inside a backup stamped for that exact path.
+        machine = self.replacement_machine(None)
+        self.assertEqual(self.mode(machine).code, 0)
+        backup = machine.lock.parent / "cache/.team-before-stopped"
+        stale = backup / "marketplaces/agent-infra"
+        (stale / "envoy").mkdir(parents=True)
+        (stale / "envoy/connect-session.sh").write_text("old clone\n")
+        (backup / ".dotfiles-follow-owner").write_bytes(os.fsencode(backup.resolve()) + b"\n")
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 0, run.context())
+        self.assertFalse(stale.exists())
+        self.wait_retired_deleted(machine)
+
+    def test_an_owned_backup_restores_the_download_of_a_repository_registration(self) -> None:
+        machine = self.replacement_machine("theorem-labs/agent-infra")
+        backup = machine.lock.parent / "cache/.team-before-stopped"
+        copies = backup / "marketplaces"
+        copies.mkdir(parents=True)
+        stale = machine.download.rename(copies / "agent-infra")
+        (backup / ".dotfiles-follow-owner").write_bytes(os.fsencode(backup.resolve()) + b"\n")
+        before = {name: (stale / name).read_bytes() for name in OLD_CLONE}
+
+        run = self.mode(machine, env={**machine.env, "FAKE_SYSTEMD_RUN_FAIL": "1"})
+
+        self.assertEqual(run.code, 1, run.context())  # The launcher check refuses the new switch.
+        self.assertFalse(stale.exists())
+        self.assertEqual({name: (machine.download / name).read_bytes() for name in OLD_CLONE}, before)
+        self.assertEqual(self.registered_row(machine)["sourceUri"], "theorem-labs/agent-infra")
+
+    def test_a_local_catalog_keeps_nearby_backups_without_proven_ownership(self) -> None:
+        machine = self.replacement_machine(None)
+        self.assertEqual(self.mode(machine).code, 0)
+        self.assert_registered_from_clone(machine)
+        cache = machine.lock.parent / "cache"
+        personal = cache / ".team-before-personal-backup"
+        copied = cache / ".team-before-copied"
+        linked = cache / ".team-before-link"
+        foreign = self.root / "foreign-marketplaces"
+        sentinels = [personal / "marketplaces/agent-infra/keep",
+                     copied / "marketplaces/agent-infra/keep", foreign / "agent-infra/keep"]
+        for sentinel in sentinels:
+            sentinel.parent.mkdir(parents=True)
+            sentinel.write_bytes(b"personal backup content")
+        (copied / ".dotfiles-follow-owner").write_bytes(os.fsencode(cache / ".team-before-other") + b"\n")
+        linked.mkdir()
+        (linked / ".dotfiles-follow-owner").write_bytes(os.fsencode(linked.resolve()) + b"\n")
+        (linked / "marketplaces").symlink_to(foreign, target_is_directory=True)
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 0, run.context())
+        self.wait_retired_deleted(machine)
+        for sentinel in sentinels:
+            with self.subTest(sentinel=sentinel):
+                self.assertTrue(sentinel.is_file(), run.context())
+                self.assertEqual(sentinel.read_bytes(), b"personal backup content")
+
+    def test_agent_infra_without_a_catalog_version_installs_and_updates_by_its_files(self) -> None:
+        # N-1: agent-infra#21861 removes the version from agent-infra's catalog. The step must still
+        # install agent-infra, update it when its files change, and leave it alone when they do not.
+        producer = "agent-infra@agent-infra"
+        machine = self.replacement_machine(None)
+        fake_omp.publish_agent_infra(machine.remote, None, "Skill without a version\n")
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 0, run.context())
+        self.assertEqual(self.installed_skill(machine), "Skill without a version\n")
+        self.assertEqual(self.installed(machine)[f"engineering@{B}"], "2.0.0")
+        fake_omp.publish_agent_infra(machine.remote, None, "Changed skill, still no version\n")
+        machine.log.unlink()
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 0, run.context())
+        self.assertIn([*upgrade(producer), "--scope=user"], self.calls(machine), run.context())
+        self.assertEqual(self.installed_skill(machine), "Changed skill, still no version\n")
+        machine.log.unlink()
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 0, run.context())
+        self.assertFalse([call for call in self.calls(machine) if producer in call], run.context())
 
     def test_replacement_preserves_uncommitted_lock_bytes(self) -> None:
         machine = self.machine(at(B), [(B, S)], B)
@@ -1269,7 +3470,7 @@ class TeamCatalogStep(unittest.TestCase):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             for kind in ("F", "I", "follow"):
                 run = self.run_as(kind, machine)
-                self.assertEqual(run.code, 1, run.context())
+                self.assertEqual(run.code, 3 if kind == "I" else 1, run.context())
                 self.assertIn("cannot lock", run.err.lower())
             self.assertEqual(self.calls(machine), [])
         finally:
@@ -1583,6 +3784,11 @@ class TeamCatalogFollow(MarketplaceFixture):
         if fail_install:
             state["fail"] = {"install": ["agent-infra@agent-infra"]}
         fake_omp.write_state(self.fake_state, state)
+        # theorem-labs/agent-infra's main, from which the step clones the replacement's local catalog.
+        remote = self.home.parent / "agent-infra"
+        fake_omp.publish_agent_infra(remote, "1.0.0")
+        os.environ.update(fake_omp.agent_infra_env(remote, self.home.parent / "data", os.environ))
+        self.replacement_clone = (self.home.parent / "data/agent-infra-catalog").resolve()
 
     def test_full_follow_refusal_keeps_working_lock_and_catalog_cache(self) -> None:
         self.team_machine(at(B), [(B, S)], B)
@@ -1611,25 +3817,32 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.assertEqual({path.relative_to(cache): path.read_bytes() for path in cache.rglob("*") if path.is_file()}, before_cache)
         self.assertFalse(FOLLOW.catalog_witness(self.repo).exists())
 
-    def test_full_follow_refusal_restores_registered_producer_download(self) -> None:
+    def test_full_follow_refusal_restores_the_prior_producer_registration(self) -> None:
         self.team_machine(at(B), [(B, S), ("agent-infra", "theorem-labs/agent-infra")], B)
         _, url = self.published_catalog()
-        _, legacy_cache = self.omp_catalog(url)
+        registry, legacy_cache = self.omp_catalog(url)
         producer_cache = legacy_cache.parent / "agent-infra"
-        producer_cache.mkdir(parents=True)
-        original = b'{"name":"agent-infra","plugins":[]}\n'
-        (producer_cache / "marketplace.json").write_bytes(original)
+        (producer_cache / "envoy").mkdir(parents=True)
+        (producer_cache / "marketplace.json").write_bytes(b'{"name":"agent-infra","plugins":[]}\n')
+        (producer_cache / "envoy/connect-session.sh").write_text("old clone\n")
+        saved_registry = registry.read_bytes()
+        saved_download = (producer_cache / "marketplace.json").read_bytes()
         self.publish_manifest_only(fail_install=True)
 
         output = "\n".join(self.run_follow())
 
         self.assertIn("plugin install agent-infra@agent-infra", output)
-        self.assertIn(update("agent-infra"), self.calls())
-        self.assertEqual((producer_cache / "marketplace.json").read_bytes(), original)
+        self.assertNotIn(remove("agent-infra"), self.calls())
+        self.assertEqual(registry.read_bytes(), saved_registry)
+        self.assertEqual((producer_cache / "marketplace.json").read_bytes(), saved_download)
+        self.assertEqual((producer_cache / "envoy/connect-session.sh").read_text(), "old clone\n")
 
     def test_full_follow_legacy_upgrade_failure_restores_downloads_after_producer_enable(self) -> None:
         producer = "agent-infra@agent-infra"
         self.team_machine(at(B), [(B, S), ("agent-infra", "theorem-labs/agent-infra")], B)
+        records = json.loads(self.installed_path.read_bytes())
+        records["plugins"]["core-ops@core-ops"][0]["version"] = "1.0.0"
+        self.installed_path.write_text(json.dumps(records))
         remote, url = self.published_catalog()
         registry, team_cache = self.omp_catalog(url)
         producer_cache = team_cache.parent / "agent-infra"
@@ -1644,18 +3857,54 @@ class TeamCatalogFollow(MarketplaceFixture):
         lock.write_bytes(edited)
         index = self.sh("git", "ls-files", "-s", cwd=self.repo)
         saved_registry = registry.read_bytes()
+        saved_records = self.installed_path.read_bytes()
+        saved_producer_catalog = (producer_cache / "marketplace.json").read_bytes()
 
         def download(cache: Path) -> dict[Path, bytes]:
             return {path.relative_to(cache): path.read_bytes() for path in cache.rglob("*") if path.is_file()}
 
         saved_team = download(team_cache)
-        saved_producer = download(producer_cache)
         self.assertIn(Path(".git/HEAD"), saved_team)
         self.sh("git", "commit", "-qm", "manifest-only catalog", "--allow-empty", cwd=remote)
         self.publish_manifest_only()
         os.environ["FAKE_OMP_FAIL"] = "engineering"
 
-        output = "\n".join(self.run_follow())
+        launches = []
+        removed = []
+        launch = FOLLOW.start_deletion
+        remove_tree = FOLLOW.shutil.rmtree
+        native = FOLLOW.run_command
+        plugin_workdirs = []
+
+        def record_launch(path):
+            launches.append((registry.read_bytes(), download(team_cache)))
+            return launch(path)
+
+        def record_remove(path, *args, **kwargs):
+            if Path(path) in (team_cache, producer_cache):
+                removed.append(path)
+            return remove_tree(path, *args, **kwargs)
+
+        def record_native(argv, cwd, *args, **kwargs):
+            if argv[1:3] in (["plugin", "enable"], ["plugin", "upgrade"], ["plugin", "install"]):
+                plugin_workdirs.append((argv[3], Path(cwd)))
+            return native(argv, cwd, *args, **kwargs)
+
+        with (
+            unittest.mock.patch.object(FOLLOW, "start_deletion", side_effect=record_launch),
+            unittest.mock.patch.object(FOLLOW.shutil, "rmtree", side_effect=record_remove),
+            unittest.mock.patch.object(FOLLOW, "run_command", side_effect=record_native),
+        ):
+            output = "\n".join(self.run_follow())
+
+        with self.subTest("cleanup starts after both backups restore"):
+            self.assertTrue(launches)
+            self.assertTrue(all(state == (saved_registry, saved_team) for state in launches))
+        with self.subTest("rollback moves failed downloads aside"):
+            self.assertEqual(removed, [])
+        with self.subTest("native plugin mutations cannot reach the current project"):
+            self.assertIn("core-ops@core-ops", [plugin for plugin, _ in plugin_workdirs])
+            self.assertTrue(all(not cwd.is_relative_to(self.repo) for _, cwd in plugin_workdirs))
 
         self.assertIn(f"`omp plugin upgrade engineering@{B} --scope=user` exited 7", output)
         calls = self.calls()
@@ -1663,10 +3912,8 @@ class TeamCatalogFollow(MarketplaceFixture):
             calls.index(["plugin", "enable", producer, "--scope=user"]),
             calls.index(["plugin", "upgrade", f"engineering@{B}", "--scope=user"]),
         )
-        producer_row, = json.loads(self.installed_path.read_bytes())["plugins"][producer]
-        self.assertTrue(producer_row["enabled"])
-        self.assertTrue((Path(producer_row["installPath"]) / "skills/sample/SKILL.md").is_file())
-        self.assertEqual(self.installed()[f"engineering@{B}"], "partial")
+        self.assertEqual(self.installed_path.read_bytes(), saved_records)
+        self.assertFalse((self.installed_path.parent / "cache/plugins" / producer).exists())
         self.assertEqual(lock.read_bytes(), edited)
         self.assertEqual(self.sh("git", "ls-files", "-s", cwd=self.repo), index)
         self.assertEqual(registry.read_bytes(), saved_registry)
@@ -1674,7 +3921,7 @@ class TeamCatalogFollow(MarketplaceFixture):
         with self.subTest(cache=B):
             self.assertEqual(download(team_cache), saved_team)
         with self.subTest(cache="agent-infra"):
-            self.assertEqual(download(producer_cache), saved_producer)
+            self.assertEqual(download(producer_cache), {Path("marketplace.json"): saved_producer_catalog})
         self.assertFalse(list(team_cache.parent.parent.glob(".team-before-*")))
 
     def test_full_follow_catalog_finalization_failure_restores_downloads(self) -> None:
@@ -1715,10 +3962,12 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.sh("git", "commit", "-qm", "manifest-only catalog", "--allow-empty", cwd=remote)
         self.publish_manifest_only()
         replace = os.replace
+        published = []
 
         def interrupt_after_replace(source: Path, target: Path) -> None:
             replace(source, target)
-            if target == witness:
+            if target == witness and not published:
+                published.append(target)
                 self.assertNotEqual(witness.read_bytes(), original)
                 raise SystemExit(143)
 
@@ -1830,7 +4079,7 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.sh("git", "commit", "-qm", "manifest-only catalog", "--allow-empty", cwd=remote)
         self.publish_manifest_only()
         os.environ["FAKE_OMP_FAIL"] = "engineering"
-        remove, restore_lock = FOLLOW.shutil.rmtree, FOLLOW.put_back_marketplace_lock
+        rename, restore_lock = Path.rename, FOLLOW.put_back_marketplace_lock
 
         def stop(_signum, _frame):
             raise SystemExit(143)
@@ -1840,16 +4089,17 @@ class TeamCatalogFollow(MarketplaceFixture):
             signal.raise_signal(signal.SIGTERM)
             return restore_lock(path, data)
 
-        def remove_then_interrupt(path, *args, **kwargs):
-            remove(path, *args, **kwargs)
-            if Path(path) == cache:
+        def move_then_interrupt(path, target):
+            moved = rename(path, target)
+            if path == cache:
                 signal.raise_signal(signal.SIGTERM)
+            return moved
 
         old = signal.signal(signal.SIGTERM, stop)
         try:
             patch = (
                 unittest.mock.patch.object(FOLLOW, "put_back_marketplace_lock", side_effect=restore)
-                if during_lock else unittest.mock.patch.object(FOLLOW.shutil, "rmtree", side_effect=remove_then_interrupt)
+                if during_lock else unittest.mock.patch.object(Path, "rename", autospec=True, side_effect=move_then_interrupt)
             )
             with patch, self.assertRaises(SystemExit) as exited:
                 self.run_follow()
@@ -1942,6 +4192,7 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.assertIn("registration failed after clone promotion", output)
         self.assertIn("cannot identify marketplace download", output)
         backup, = cache.parent.parent.glob(".team-before-*")
+        self.assertEqual((backup / ".dotfiles-follow-owner").read_bytes(), os.fsencode(backup.resolve()) + b"\n")
         self.assertEqual((backup / "marketplaces" / B / "marketplace.json").read_bytes(), b'{"name":"orphan","plugins":[]}\n')
         self.assertFalse(FOLLOW.catalog_witness(self.repo).exists())
 
@@ -1961,14 +4212,16 @@ class TeamCatalogFollow(MarketplaceFixture):
         return remote, url
 
     def omp_catalog(self, url: str) -> tuple[Path, Path]:
+        """Serve the team catalog from URL, and give Oh My Pi its registry, as the pin keeps it, for
+        the fake's registrations: the fake reads and writes them there from now on."""
         os.environ["FAKE_OMP_TEAM_REMOTE"] = url
         registry = self.home / ".omp" / "marketplaces.json"
-        registry.parent.mkdir()
+        registry.parent.mkdir(exist_ok=True)
         cache = self.repo / "omp/plugins/cache/marketplaces" / B
-        registry.write_text(json.dumps({"marketplaces": [{
-            "name": B, "sourceUri": S,
-            "catalogPath": str(cache / "marketplace.json"),
-        }]}))
+        state = fake_omp.read_state(self.fake_state)
+        state["registry_file"] = True
+        fake_omp.write_state(self.fake_state, state)
+        fake_omp.write_registry(registry, [tuple(entry) for entry in state["registrations"]], self.repo / "omp/plugins")
         return registry, cache
 
     def test_follow_detects_new_published_catalog_after_tools_pass_at_same_head(self) -> None:

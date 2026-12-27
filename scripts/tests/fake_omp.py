@@ -13,7 +13,11 @@ It models what Oh My Pi 18.18.6 (the pin of mise.toml) does, as measured on that
   update across a change of the catalog's name).
 - `plugin marketplace add <source>` registers the catalog under its current name, beside any other
   name, and exits 1 when the add is marked as failing or that name is registered already.
-- `plugin marketplace remove <name>` removes the registration and keeps the plugins.
+- An absolute path is a local catalog: its .claude-plugin/marketplace.json gives its name and
+  versions, `add` registers its resolved path, `update` reads the file again, and an install or
+  upgrade copies the plugin's directory there (plugins/<plugin>), as the pin does.
+- `plugin marketplace remove <name>` removes the registration and its download
+  (cache/marketplaces/<name>), and keeps the plugins.
 - `plugin install <plugin>@<catalog>` exits 1 for an unregistered catalog, for a plugin of the same
   name installed under another ID, and for a marked failure. It installs nothing when the lock
   holds the plugin's name, and exits 0 there by default (see the comment in the script).
@@ -26,6 +30,13 @@ It models what Oh My Pi 18.18.6 (the pin of mise.toml) does, as measured on that
 The plugins are $DOTFILES_DIR/omp/plugins/installed_plugins.json and the lock is
 $DOTFILES_DIR/omp/plugins/omp-plugins.lock.json: dotfiles-follow's run_step sets DOTFILES_DIR to the
 checkout for every command.
+
+With registry_file set in its state, its registrations live where the pin keeps them, in
+marketplaces.json in $OMP_CONFIG_ROOT (else ~/.omp): version 1 and one row a registration ({name,
+sourceType, sourceUri, catalogPath, addedAt, updatedAt}), written to marketplaces.json.tmp and
+renamed over it. One that is not version 1 with a list reads as no registration, as the pin reads
+it. With no such file, the state's registrations are read, and the first change writes the file.
+Without registry_file, the state alone holds them and no registry is written.
 
 Its state is the JSON file FAKE_OMP_STATE (none: no registration and no catalog):
 
@@ -41,6 +52,10 @@ Its state is the JSON file FAKE_OMP_STATE (none: no registration and no catalog)
     list_output       the text `list` prints in place of the registrations
     sleep             {"args": [...], "seconds": n, "marker": path}: the call with exactly these
                       arguments writes {"pid": its pid} to the marker, then sleeps
+    registry_file     true: read and write the registrations in Oh My Pi's registry (above)
+    kill              {"args": [...], "when": "before" or "after", "signal": "KILL" or "TERM"}: the
+                      call with exactly these arguments (without a final --scope=user) sends the
+                      signal to its caller, before its command (and then exits 1) or after it
 
 Its call log is FAKE_OMP_LOG: one JSON object a line, with the call's `args`, `has_omp_profile`
 and `has_pi_profile` (whether OMP_PROFILE and PI_PROFILE were set), `agent_dir` (the value of
@@ -73,6 +88,9 @@ Under OMP_PROFILE or PI_PROFILE `legion` it logs the call and exits 1. Its envir
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +113,7 @@ SCRIPT = r'''#!/usr/bin/env python3
 # The fake omp of scripts/tests/fake_omp.py, whose docstring says what it models.
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -124,8 +143,47 @@ if env.get("OMP_PROFILE") == "legion" or env.get("PI_PROFILE") == "legion":
 
 state_path = Path(env["FAKE_OMP_STATE"]) if env.get("FAKE_OMP_STATE") else None
 state = json.loads(state_path.read_text()) if state_path and state_path.exists() else {}
-registrations = state.get("registrations", [])
 fail = state.get("fail", {})
+
+
+def registry_path():
+    """Oh My Pi's marketplace registry: marketplaces.json in OMP_CONFIG_ROOT, else in ~/.omp."""
+    root = env.get("OMP_CONFIG_ROOT")
+    return (Path(root) if root else Path(env.get("HOME", "/nonexistent")) / env.get("PI_CONFIG_DIR", ".omp")) / "marketplaces.json"
+
+
+def read_registry():
+    """The registrations as [[name, source], ...] from the registry, as the pin reads it: one that
+    is not version 1 with a list of marketplaces reads as none. With no registry, or without
+    registry_file in the state, the state's."""
+    if not state.get("registry_file"):
+        return state.get("registrations", [])
+    try:
+        data = json.loads(registry_path().read_text())
+    except FileNotFoundError:
+        return state.get("registrations", [])
+    except ValueError:
+        return []
+    rows = data.get("marketplaces") if isinstance(data, dict) and data.get("version") == 1 else None
+    if not isinstance(rows, list):
+        return []
+    return [[row["name"], row["sourceUri"]] for row in rows if isinstance(row, dict) and "name" in row and "sourceUri" in row]
+
+
+registrations = read_registry()
+kill = state.get("kill")
+if kill and kill.get("args") == args:
+    import atexit
+    import signal
+
+    def kill_caller():
+        os.kill(os.getppid(), getattr(signal, "SIG" + kill.get("signal", "KILL")))
+
+    if kill.get("when") == "after":
+        atexit.register(kill_caller)
+    else:
+        kill_caller()
+        sys.exit(1)
 
 
 def plugins_dir():
@@ -166,7 +224,23 @@ def bare(source):
     return text
 
 
+def local_catalog(source):
+    """The catalog of SOURCE when it is a local one: an absolute path whose
+    .claude-plugin/marketplace.json names it, read on each call as the pin reads it; else None."""
+    if not isinstance(source, str) or not os.path.isabs(source):
+        return None
+    try:
+        data = json.loads((Path(source) / ".claude-plugin/marketplace.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return {"name": data["name"], "versions": {entry["name"]: entry.get("version") for entry in data["plugins"]},
+            "local": str(Path(source).resolve())}
+
+
 def catalog(source):
+    found = local_catalog(source)
+    if found is not None:
+        return found
     for key, value in state.get("catalogs", {}).items():
         if bare(key) == bare(source):
             return value
@@ -188,8 +262,31 @@ def catalog_version(source, plugin):
 
 
 def save_state():
+    """Record the registrations in the state and in the registry, as the pin writes it: version 1,
+    one row a registration in order, written to marketplaces.json.tmp and renamed over it. A row
+    keeps its other fields while its source is the same."""
     state["registrations"] = registrations
     state_path.write_text(json.dumps(state))
+    if not state.get("registry_file"):
+        return
+    path = registry_path()
+    try:
+        old = {row["name"]: row for row in json.loads(path.read_text())["marketplaces"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        old = {}
+    now = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+    rows = []
+    for name, source in registrations:
+        row = dict(old.get(name, {}))
+        if row.get("sourceUri") != source:
+            kind = "local" if os.path.isabs(source) else "github" if "/" in source and ":" not in source else "git"
+            row = {"name": name, "sourceType": kind, "sourceUri": source,
+                   "catalogPath": str(plugins_dir() / "cache" / "marketplaces" / name / "marketplace.json"),
+                   "addedAt": now, "updatedAt": now}
+        rows.append(row)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.with_name(path.name + ".tmp").write_text(json.dumps({"version": 1, "marketplaces": rows}, indent=2) + "\n")
+    os.replace(path.with_name(path.name + ".tmp"), path)
 
 
 def read_json(path, empty):
@@ -214,14 +311,32 @@ def write_payload(package, plugin, version, retired):
         skill.write_text("Synthetic skill\n")
 
 
+def install_payload(source, package, plugin, version, retired):
+    """Write the installed copy of PLUGIN from SOURCE: a copy of a local catalog's plugin directory,
+    else the synthetic payload."""
+    found = catalog(source) or {}
+    if "local" in found:
+        shutil.rmtree(package, ignore_errors=True)
+        shutil.copytree(Path(found["local"]) / "plugins" / plugin, package)
+    else:
+        write_payload(package, plugin, version, retired)
+
+
 def cache_catalog(source, name):
-    """Model the cache of a fetched Git-backed catalog, not the installed payloads."""
+    """Model the cache of a fetched Git-backed catalog, not the installed payloads. Of a local
+    catalog the pin keeps the catalog file alone."""
     root = plugins_dir() / "cache" / "marketplaces" / name
     root.mkdir(parents=True, exist_ok=True)
     found = catalog(source) or {}
     names = found.get("versions", {})
+    if "local" in found:
+        entries = [{"name": plugin, "version": version, "source": f"./plugins/{plugin}"} for plugin, version in names.items()]
+        write_json(root / "marketplace.json", {"name": name, "plugins": entries})
+        return
     if bare(source) == "theorem-labs/verification-skills":
         names = {**dict.fromkeys(("verification", "tasks", "engineering", "dev-infra")), **names}
+        for plugin in found.get("removed", []):
+            names.pop(plugin, None)
         remote = env.get("FAKE_OMP_TEAM_REMOTE")
         if remote:
             if not (root / ".git").exists():
@@ -277,7 +392,7 @@ if args[:3] == ["plugin", "marketplace", "add"] and len(args) == 4:
     name = found["name"]
     if registered(name) is not None:
         refuse(f'Failed to add marketplace: Marketplace "{name}" already exists')
-    registrations.append([name, source])
+    registrations.append([name, found.get("local", source)])
     save_state()
     cache_catalog(source, name)
     print(f"\u2714 Added marketplace {name}")
@@ -289,6 +404,7 @@ if args[:3] == ["plugin", "marketplace", "remove"] and len(args) == 4:
         refuse(f'Failed to remove marketplace "{name}"')
     registrations = [entry for entry in registrations if entry[0] != name]
     save_state()
+    shutil.rmtree(plugins_dir() / "cache" / "marketplaces" / name, ignore_errors=True)
     print(f"\u2714 Removed marketplace {name}")
     sys.exit(0)
 
@@ -313,6 +429,8 @@ if args[:2] in (["plugin", "install"], ["plugin", "uninstall"]) and len(args) ==
     source = registered(name)
     if source is None:
         refuse(f'Marketplace "{name}" not found')
+    if plugin in (catalog(source) or {}).get("removed", []):
+        refuse(f'Plugin "{plugin}" not found in marketplace "{name}"')
     holder = next((other for other in plugins if other.rpartition("@")[0] == plugin and other != ident), None)
     if holder is not None:
         refuse(f'Runtime package name "{plugin}" conflicts with installed plugin "{holder}"')
@@ -329,7 +447,7 @@ if args[:2] in (["plugin", "install"], ["plugin", "uninstall"]) and len(args) ==
     record = {"scope": "user", "version": version}
     if explicit_user:
         package = plugins_dir() / "cache/plugins" / ident
-        write_payload(package, plugin, version, plugin in (catalog(source) or {}).get("manifest_only", []))
+        install_payload(source, package, plugin, version, plugin in (catalog(source) or {}).get("manifest_only", []))
         record["installPath"] = str(package)
         plugins.setdefault(ident, []).append(record)
     else:
@@ -397,7 +515,7 @@ if args[:2] == ["plugin", "upgrade"] and len(args) == 3:
     if explicit_user:
         package = plugins_dir() / "cache/plugins" / ident
         retired = plugin in (catalog(registered(name)) or {}).get("manifest_only", [])
-        write_payload(package, plugin, version, retired)
+        install_payload(registered(name), package, plugin, version, retired)
         record["installPath"] = str(package)
     installed_path.write_text(json.dumps(installed))
     lock = read_json(lock_path(), {"plugins": {}})
@@ -439,9 +557,31 @@ def read_args(log: Path) -> list[list[str]]:
     return [record["args"] for record in read_calls(log)]
 
 
-def read_registrations(state_path: Path) -> list[list[str]]:
-    """The registrations, [name, source] each, of the fake's state at STATE_PATH."""
+def read_registrations(state_path: Path, registry: Path | None = None) -> list[list[str]]:
+    """The registrations, [name, source] each, as the fake reads them: from REGISTRY, Oh My Pi's
+    marketplaces.json, when it exists (none when it is not version 1 with a list), else from the
+    fake's state at STATE_PATH."""
+    if registry is not None and registry.exists():
+        try:
+            data = json.loads(registry.read_text())
+        except ValueError:
+            return []
+        rows = data.get("marketplaces") if isinstance(data, dict) and data.get("version") == 1 else None
+        return [[row["name"], row["sourceUri"]] for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
     return read_state(state_path)["registrations"]
+
+
+def write_registry(path: Path, registrations: list[tuple[str, str]], plugins: Path) -> None:
+    """Write Oh My Pi's marketplace registry at PATH holding REGISTRATIONS ([(name, source)]) as the
+    pin writes it, each catalog file in PLUGINS/cache/marketplaces/<name>/marketplace.json."""
+    rows = [{
+        "name": name,
+        "sourceType": "local" if os.path.isabs(source) else "github" if "/" in source and ":" not in source else "git",
+        "sourceUri": source, "catalogPath": str(plugins / "cache/marketplaces" / name / "marketplace.json"),
+        "addedAt": "2026-12-01T00:00:00.000Z", "updatedAt": "2026-12-01T00:00:00.000Z",
+    } for name, source in registrations]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _ = path.write_text(json.dumps({"version": 1, "marketplaces": rows}, indent=2) + "\n")
 
 
 def write_installed(path: Path, installed: dict[str, str]) -> None:
@@ -476,3 +616,59 @@ def move_calls(old: str, new: str) -> list[list[str]]:
         *(["plugin", "install", ident] for ident in ids(new)),
         ["plugin", "marketplace", "remove", old],
     ]
+
+
+# The remote dotfiles-follow clones the replacement's local catalog from (REPLACEMENT_REMOTE).
+REPLACEMENT_REMOTE = "https://github.com/theorem-labs/agent-infra.git"
+# A file of the replacement's repository outside the two directories its clone checks out.
+OUTSIDE_PATHS = "envoy/outside.txt"
+
+
+def publish_agent_infra(remote: Path, version: str | None = "2.0.0", skill: str = "Synthetic skill\n", branch: str = "main") -> str:
+    """Commit theorem-labs/agent-infra's catalog at VERSION (none in the catalog or the plugin's
+    manifest when None), its one skill holding SKILL, and a file outside .claude-plugin and
+    plugins/agent-infra, on BRANCH of REMOTE, a repository the first call makes and that serves
+    partial clones. REMOTE's HEAD, the branch a clone follows by default, is left on BRANCH. Returns
+    the commit."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(remote.parent), "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(remote), *args], env=env, check=True, capture_output=True, text=True).stdout
+
+    if not remote.exists():
+        remote.mkdir(parents=True)
+        _ = git("init", "-q", "-b", "main")
+        _ = git("config", "uploadpack.allowFilter", "true")
+        _ = git("config", "uploadpack.allowAnySHA1InWant", "true")
+    elif git("symbolic-ref", "--short", "HEAD").strip() != branch:
+        exists = subprocess.run(["git", "-C", str(remote), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
+                                env=env, capture_output=True).returncode == 0
+        _ = git("checkout", "-q", *([branch] if exists else ["-b", branch]))
+    stamp = {} if version is None else {"version": version}
+    files = {
+        ".claude-plugin/marketplace.json": json.dumps({"name": "agent-infra", "plugins": [
+            {"name": "agent-infra", **stamp, "source": "./plugins/agent-infra"}]}),
+        "plugins/agent-infra/.claude-plugin/plugin.json": json.dumps({"name": "agent-infra", **stamp}),
+        "plugins/agent-infra/skills/sample/SKILL.md": skill,
+        OUTSIDE_PATHS: f"outside the catalog at {version} with {skill}",
+    }
+    for path, text in files.items():
+        (remote / path).parent.mkdir(parents=True, exist_ok=True)
+        _ = (remote / path).write_text(text)
+    _ = git("add", "-A")
+    _ = git("commit", "-q", "--allow-empty", "-m", f"agent-infra {version}")
+    return git("rev-parse", "HEAD").strip()
+
+
+def agent_infra_env(remote: Path, data: Path, env: Mapping[str, str]) -> dict[str, str]:
+    """The entries to add to ENV so that Git fetches REPLACEMENT_REMOTE from REMOTE and
+    dotfiles-follow keeps the replacement's clone in DATA ($XDG_DATA_HOME)."""
+    count = int(env.get("GIT_CONFIG_COUNT") or 0)
+    return {
+        "GIT_CONFIG_COUNT": str(count + 1),
+        f"GIT_CONFIG_KEY_{count}": f"url.file://{remote}.insteadOf",
+        f"GIT_CONFIG_VALUE_{count}": REPLACEMENT_REMOTE,
+        "XDG_DATA_HOME": str(data),
+    }

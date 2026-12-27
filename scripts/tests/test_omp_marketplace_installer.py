@@ -13,6 +13,8 @@ import fcntl
 import json
 import os
 import re
+import shlex
+import signal
 import stat
 import subprocess
 import tempfile
@@ -764,6 +766,241 @@ class TeamCatalogCall(unittest.TestCase):
             check=False,
             timeout=120,
         )
+
+    def run_installer(self) -> subprocess.CompletedProcess[str]:
+        # Run the entire installer. Vendor fetches and unrelated setup tools are local stubs.
+        installers = self.dotfiles / "installers"
+        installers.mkdir(exist_ok=True)
+        installer = installers / "omp.sh"
+        installer.write_bytes(INSTALLER.read_bytes())
+        library = shlex.quote(str(INSTALLER.with_name("lib.sh")))
+        (installers / "lib.sh").write_text(f"source {library}\nensure_vendor() {{ :; }}\n")
+        (self.dotfiles / "vendor/pup/skills").mkdir(parents=True, exist_ok=True)
+        for tool in (self.bin / "bun", self.bin / "gh", self.dotfiles / "scripts/omp-link-rules"):
+            write_executable(tool, "#!/bin/sh\nexit 0\n")
+        write_executable(self.dotfiles / "scripts/omp-models-build", '#!/bin/sh\n: > "$1"\n')
+        return subprocess.run(["/bin/bash", str(installer)], env=self.env, text=True, capture_output=True, timeout=60)
+
+    def installer_machine(self, *, cutover: bool = False) -> Path:
+        registrations = [(CATALOG, MARKETPLACE), ("core-ops", "theorem-labs/core-ops"),
+                         ("claude-plugins-official", "anthropics/claude-plugins-official")]
+        installed = {**dict.fromkeys(fake_omp.ids(CATALOG), "0.2.0"),
+                     "core-ops@core-ops": "1", "slack@claude-plugins-official": "1"}
+        catalogs: dict[str, dict[str, object]] = {source: {"name": name} for name, source in registrations}
+        home = Path(self.env["HOME"])
+        registry = home / ".omp/marketplaces.json"
+        if cutover:
+            registrations.append(("agent-infra", "theorem-labs/agent-infra"))
+            catalogs[MARKETPLACE].update(versions={"engineering": "2.0.0", "dev-infra": "2.0.0"},
+                                        manifest_only=["engineering", "dev-infra"])
+            data, remote = self.root / "data", self.root / "agent-infra"
+            self.env.update(fake_omp.agent_infra_env(remote, data, self.env))
+            fake_omp.publish_agent_infra(remote)
+            download = self.lock_path.parent / "cache/marketplaces/agent-infra/marketplace.json"
+            download.parent.mkdir(parents=True)
+            download.write_bytes(b'{"name":"old agent-infra download"}\n')
+            write_executable(self.bin / "systemd-run", '#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+        self.machine(installed, [[name, source] for name, source in registrations], CATALOG,
+                     catalogs=catalogs, registry_file=True)
+        fake_omp.write_registry(registry, registrations, self.lock_path.parent)
+        return registry
+
+    def late_marketplace_updates(self) -> list[list[str]]:
+        return [call for call in self.calls()
+                if call[:3] == ["plugin", "marketplace", "update"] and call[3] in ("core-ops", "claude-plugins-official")]
+
+    def test_entrypoint_stops_when_an_earlier_cutover_is_unresolved(self) -> None:
+        registry = self.installer_machine()
+        old = self.lock_path.parent / "cache/.cutover-before-legacy/file-1"
+        legacy_registry = self.root / "legacy-registry"
+        fake_omp.write_registry(legacy_registry, [("agent-infra", "theorem-labs/agent-infra")], self.lock_path.parent)
+        old.parent.mkdir(parents=True)
+        old.write_bytes(legacy_registry.read_bytes())
+        original = {path: path.read_bytes() for path in (registry, self.lock_path, self.installed_path, old)}
+
+        run = self.run_installer()
+
+        self.assertIn("legacy backup has no ownership or transaction state", run.stderr)
+        print(f"prior cutover: installer returned {run.returncode}, later updates {self.late_marketplace_updates()}")
+        self.assertEqual((run.returncode, self.calls()), (3, []), run.stdout + run.stderr)
+        self.assertEqual({path: path.read_bytes() for path in original}, original)
+
+    def test_entrypoint_stops_when_its_own_cutover_rollback_fails(self) -> None:
+        registry = self.installer_machine(cutover=True)
+        self.env["FAKE_OMP_FAIL"] = "dev-infra"
+        # Let the real team command run, then make one real rollback rename fail.
+        driver = f"""#!/usr/bin/env python3
+from pathlib import Path
+import runpy
+
+rename = Path.rename
+def rename_during_rollback(source, target):
+    if source == Path({str(self.lock_path.parent / "cache/plugins")!r}) and target.name.startswith("discard-"):
+        raise OSError("fixture refused to replace the install store during rollback")
+    return rename(source, target)
+
+Path.rename = rename_during_rollback
+raise SystemExit(runpy.run_path({str(FOLLOW_SCRIPT)!r})["main"]())
+"""
+        write_executable(self.dotfiles / "scripts/dotfiles-follow", driver)
+
+        run = self.run_installer()
+
+        self.assertIn("fixture refused to replace the install store during rollback", run.stderr)
+        self.assertTrue(registry.with_name(".marketplaces.json.dotfiles-follow-cutover").is_symlink())
+        self.assertIn(["plugin", "upgrade", f"dev-infra@{CATALOG}", "--scope=user"], self.calls())
+        print(f"current cutover: installer returned {run.returncode}, later updates {self.late_marketplace_updates()}")
+        self.assertEqual((run.returncode, self.late_marketplace_updates()), (3, []), run.stdout + run.stderr)
+
+    def run_installer_with_follower_fault(self, fault: str) -> subprocess.CompletedProcess[str]:
+        registry = self.installer_machine(cutover=True)
+        anchor = registry.with_name(".marketplaces.json.dotfiles-follow-cutover")
+        original = {path: path.read_bytes() for path in (registry, self.lock_path, self.installed_path)}
+        install_store = self.lock_path.parent / "cache/plugins"
+        install_store.mkdir()
+        (install_store / "prior").write_bytes(b"pre-cutover install store contents\n")
+        marker = self.root / "follower-checkpoint"
+        upgrade = ["plugin", "upgrade", f"engineering@{CATALOG}", "--scope=user"]
+        driver = f"""#!/usr/bin/env python3
+from pathlib import Path
+import os
+import runpy
+import signal
+
+main = runpy.run_path({str(FOLLOW_SCRIPT)!r})["main"]
+fault = {fault!r}
+real_command = main.__globals__["run_command"]
+real_team_step = main.__globals__["run_team_catalog_locked"]
+
+def reached():
+    assert Path({str(anchor)!r}).is_symlink()
+    Path({str(marker)!r}).write_text(f"{{os.getpid()}} {{fault}}")
+
+def interrupt_after_upgrade(argv, *args, **kwargs):
+    result = real_command(argv, *args, **kwargs)
+    if argv[1:] == {upgrade!r} and result[0] == 0:
+        reached()
+        os.kill(os.getpid(), getattr(signal, fault))
+    return result
+
+def fail_after_team_step(*args, **kwargs):
+    result = real_team_step(*args, **kwargs)
+    assert result == 0
+    reached()
+    raise OSError("fixture failed after the locked team catalog step")
+
+rename = Path.rename
+def rename_during_rollback(source, target):
+    if source == Path({str(install_store)!r}) and target.name.startswith("discard-"):
+        raise OSError(f"fixture refused to rename the install store after {{fault}}")
+    return rename(source, target)
+
+if fault != "SIGKILL":
+    Path.rename = rename_during_rollback
+if fault == "OSError":
+    main.__globals__["run_team_catalog_locked"] = fail_after_team_step
+else:
+    main.__globals__["run_command"] = interrupt_after_upgrade
+raise SystemExit(main())
+"""
+        write_executable(self.dotfiles / "scripts/dotfiles-follow", driver)
+
+        run = self.run_installer()
+
+        self.assertIn(upgrade, self.calls())
+        self.assertRegex(marker.read_text(), rf"^[1-9][0-9]* {fault}$")
+        self.assertTrue(anchor.is_symlink(), run.stdout + run.stderr)
+        backup = anchor.readlink()
+        state = json.loads((backup / "state").read_bytes())
+        self.assertEqual(state["phase"], "active" if fault == "SIGKILL" else "restoring")
+        for path, contents in original.items():
+            _, slot, _ = state["preimages"][str(path)]
+            self.assertEqual((backup / "preimages" / slot).read_bytes(), contents, str(path))
+        _, slot, _ = state["preimages"][str(install_store)]
+        self.assertEqual((backup / "preimages" / slot / "prior").read_bytes(), b"pre-cutover install store contents\n")
+        print(f"{marker.read_text()}: installer returned {run.returncode}, later updates {self.late_marketplace_updates()}")
+        return run
+
+    def test_entrypoint_stops_when_sigterm_interrupts_and_rollback_fails(self) -> None:
+        run = self.run_installer_with_follower_fault(signal.SIGTERM.name)
+
+        self.assertIn("fixture refused to rename the install store after SIGTERM", run.stderr)
+        self.assertEqual((run.returncode, self.late_marketplace_updates()), (3, []), run.stdout + run.stderr)
+
+    def test_entrypoint_stops_when_sigkill_interrupts_the_follower(self) -> None:
+        run = self.run_installer_with_follower_fault(signal.SIGKILL.name)
+
+        self.assertEqual((run.returncode, self.late_marketplace_updates()), (137, []), run.stdout + run.stderr)
+
+    def test_entrypoint_stops_when_the_registry_lock_hides_an_active_cutover(self) -> None:
+        initial = self.run_installer_with_follower_fault(signal.SIGKILL.name)
+        self.assertEqual(initial.returncode, 137, initial.stdout + initial.stderr)
+        self.assertEqual(self.late_marketplace_updates(), [])
+        calls_before_retry = self.calls()
+        registry_dir = Path(self.env["HOME"]) / ".omp"
+        anchor = registry_dir / ".marketplaces.json.dotfiles-follow-cutover"
+        backup = anchor.readlink()
+        journal = (backup / "state").read_bytes()
+        (self.dotfiles / "scripts/dotfiles-follow").write_bytes(FOLLOW_SCRIPT.read_bytes())
+
+        # Keep only the registry locked. Core Ops and Slack lock the checkout's
+        # plugin directory, so their commands can be observed if the installer continues.
+        self.assertFalse(registry_dir.samefile(self.lock_path.parent))
+        fd = os.open(registry_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            run = self.run_installer()
+        finally:
+            os.close(fd)
+
+        self.assertIn("cannot lock the Oh My Pi marketplace step", run.stderr)
+        self.assertEqual(anchor.readlink(), backup)
+        self.assertEqual((backup / "state").read_bytes(), journal)
+        later_updates = self.late_marketplace_updates()
+        print(f"registry lock: installer returned {run.returncode}, later updates {later_updates}")
+        print(run.stderr, end="")
+        self.assertEqual((run.returncode, later_updates), (3, []), run.stdout + run.stderr)
+        self.assertEqual(self.calls(), calls_before_retry)
+
+    def test_entrypoint_stops_when_the_locked_step_raises_and_rollback_fails(self) -> None:
+        run = self.run_installer_with_follower_fault("OSError")
+
+        self.assertIn("fixture failed after the locked team catalog step", run.stderr)
+        self.assertIn("fixture refused to rename the install store after OSError", run.stderr)
+        self.assertEqual((run.returncode, self.late_marketplace_updates()), (3, []), run.stdout + run.stderr)
+
+    def test_entrypoint_continues_when_the_follower_exits_127(self) -> None:
+        self.installer_machine()
+        write_executable(self.dotfiles / "scripts/dotfiles-follow", "#!/bin/sh\nexit 127\n")
+
+        run = self.run_installer()
+
+        self.assertIn("omp: the team catalog step exited 127", run.stderr)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(self.late_marketplace_updates(),
+                         [["plugin", "marketplace", "update", name] for name in ("core-ops", "claude-plugins-official")])
+
+    def test_entrypoint_continues_after_an_ordinary_team_failure(self) -> None:
+        self.installer_machine()
+        self.env["FAKE_OMP_UPDATE_FAIL"] = CATALOG
+
+        run = self.run_installer()
+
+        self.assertIn("omp: the team catalog step exited 1", run.stderr)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(self.late_marketplace_updates(),
+                         [["plugin", "marketplace", "update", name] for name in ("core-ops", "claude-plugins-official")])
+
+    def test_entrypoint_continues_after_a_healthy_team_run(self) -> None:
+        self.installer_machine()
+
+        run = self.run_installer()
+
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.stderr, "")
+        self.assertIn(["plugin", "marketplace", "update", CATALOG], self.calls())
+        self.assertEqual(self.late_marketplace_updates(),
+                         [["plugin", "marketplace", "update", name] for name in ("core-ops", "claude-plugins-official")])
 
     def calls(self) -> list[list[str]]:
         return fake_omp.read_args(self.log_path)

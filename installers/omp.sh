@@ -258,10 +258,15 @@ install_marketplace_plugin() {
 # IDs. The machine's skip-marketplaces list can skip the step without changing installed plugins.
 # The step is a python3 program and needs python3 3.9 or newer from the image (install.sh installs
 # none). Without python3 the call exits 127, env's message and the line below say so on stderr, and
-# install.sh goes on, as after any failure of the step.
+# install.sh goes on after ordinary catalog failures. Stop before any other marketplace command
+# when exit 3 reports unresolved recovery or a signal interrupts the team step (128 + signal).
 install_team_catalog() {
-    "${DOTFILES_DIR}/scripts/dotfiles-follow" --team-catalog --installer --repo "$DOTFILES_DIR" \
-        || echo "omp: the team catalog step exited $?; verification, tasks, engineering or dev-infra may be missing or below the lock (the lines above name each step that failed)" >&2
+    local rc=0
+    "${DOTFILES_DIR}/scripts/dotfiles-follow" --team-catalog --installer --repo "$DOTFILES_DIR" || rc=$?
+    if (( rc == 3 || rc > 128 )); then
+        return "$rc"
+    fi
+    (( rc == 0 )) || echo "omp: the team catalog step exited $rc; verification, tasks, engineering or dev-infra may be missing or below the lock (the lines above name each step that failed)" >&2
 }
 install_team_catalog
 # theorem-labs/core-ops: the company's operations skills, for the documents a customer reads.

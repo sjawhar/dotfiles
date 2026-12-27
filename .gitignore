@@ -36,6 +36,9 @@ omp/plugins/node_modules
 # omp marketplace installs (installers/omp.sh): the plugin cache and a per-machine install record
 omp/plugins/cache
 omp/plugins/installed_plugins.json
+# dotfiles-follow writes omp-plugins.lock.json whole: a temp file beside it, renamed over it. A kill
+# inside that window leaves the temp file, which the follower would read as an uncommitted change.
+omp/plugins/.*.tmp
 
 # local-only secrets (never committed; `secrets` reads these on top of the
 # committed files in the same root)
