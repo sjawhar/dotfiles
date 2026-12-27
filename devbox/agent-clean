@@ -135,15 +135,18 @@ The steps, biggest first:
   cache-dirs      each cache directory: one holding a CACHEDIR.TAG, a regular file that begins
                   with the Cache Directory Tagging spec's signature (CACHEDIR_SIGNATURE; Cargo's
                   target, uv's .venv, pytest's and ruff's caches), at most 5 levels below the cache
-                  roots (AGENT_CLEAN_CACHE_ROOTS), never entering .git, .jj, node_modules or a cache
-                  directory found, whole, when nothing in it (mtime and ctime, every entry, read by
-                  lstat) changed in the last AGENT_CLEAN_CACHE_DAYS days (7, at least 1); never a
-                  root, nor one that holds a root, nor one that holds a repository's records (.git,
-                  .jj, a bare repository); a root inside .git, .jj or node_modules is refused. Before
-                  its staging and at the final guard, the directory there must still be the one it
-                  read (device and inode) with its tag; before its staging its own times are read
-                  again, and the staged directory's one walk reads every entry's age again. Recovery
-                  discards a staged copy whose name a new one took only as the step would take it
+                  roots (AGENT_CLEAN_CACHE_ROOTS), never entering .git, .jj, node_modules, a staging
+                  directory or a cache directory found from any root, whole, when nothing in it (mtime
+                  and ctime, every entry, read by lstat) changed in the last AGENT_CLEAN_CACHE_DAYS
+                  days (7, at least 1); never a root, nor one that holds a root, nor one that holds a
+                  repository's records (.git, .jj, a bare repository, its HEAD a file or a symlink);
+                  a root inside any of those it never enters is refused. Before its staging and at
+                  the final guard, the directory there must still be the one it read (device and
+                  inode) with its tag; before its staging its own times are read again, and once more
+                  through its parent right before the rename; the staged directory's one walk reads
+                  every entry's age again. A dry run counts only what a removing run could stage.
+                  Recovery discards a staged copy whose name a new one took only as the step would
+                  take it, and finishes a discard whose rm began
   worktrees       each linked git worktree nothing holds, whole, whatever it holds
   session-tmp     as root: each dead top-level directory of the session roots (each session-tmp and
                   ~/src/.gotmp, where sessions make scratch folders with mktemp); anything else there
@@ -330,9 +333,10 @@ The script itself names /usr/bin/python3, never a python3 the caller's PATH find
 is not loaded. It imports the standard library alone. A dry run takes no lock.
 Walking and removing trees fills the slab with dentries and inodes. A run reads `full avg10` from
 AGENT_CLEAN_PRESSURE_FILE (/proc/pressure/memory) before removing each staged directory, before
-walking each Docker volume it considers for removal, before walking each cache directory, every
-AGENT_CLEAN_PRESSURE_EVERY entries (500) that stale-tmp, docker-volumes and cache-dirs walk, and before
-each subdirectory gocache-trim starts in a pass.
+walking each Docker volume it considers for removal, before walking each cache directory, before
+cache-dirs' search, every AGENT_CLEAN_PRESSURE_EVERY entries (500) that stale-tmp, docker-volumes and
+cache-dirs walk or search, and before each subdirectory gocache-trim starts in a pass. A wait makes the
+read of /proc a removal would rest on stale: it is read again, and what the walk kept checked against it.
 While pressure is over AGENT_CLEAN_PRESSURE_FULL (10), or cannot be read (missing, unreadable,
 malformed, or not a finite share from 0 to 100, which counts as over), the run sleeps
 AGENT_CLEAN_PRESSURE_SLEEP seconds (15) and reads again, up to AGENT_CLEAN_PRESSURE_WAIT seconds (1200)
@@ -343,7 +347,8 @@ A run has a time budget, AGENT_CLEAN_BUDGET_SECONDS from its start (0, the defau
 agent-clean.service sets 14400, 4 h, inside its 5 h limit). Once it is spent the run starts nothing
 new: no step, folder, volume or file, and no walk, read of /proc, chmod, rm or git call; a walk, a
 read or an rm under way stops (what an rm left of a staged directory stays, its name saying its rm
-began); what a step staged and has not decided goes back. Each step says what it left
+began); what a step staged and has not decided goes back, and nothing is staged past it. A guard age
+passed during a chmod of a Bazel tree, or its mark, keeps the tree. Each step says what it left
 ("session-tmp: time budget reached; 12 folders left for the next run"), and the run exits 0 unless
 something else failed. A Docker call docker-volumes began runs to its own 10 min limit. The budget
 is checked between operations; a single directory read or a single process's thread scan may finish
@@ -4445,13 +4450,15 @@ def restore(q: str, name: str, on_collision: Callable[[], bool] | None = None) -
     return None
 
 
-def stage(source: str, root: str, staging: str, name: str) -> None:
+def stage(source: str, root: str, staging: str, name: str, check: Callable[[os.stat_result], Keep | None] | None = None) -> None:
     """Move the directory SOURCE, an entry under ROOT, to NAME in STAGING, never over anything,
     relative to SOURCE's parent and STAGING as opened by open_dir, and only when that parent is still
     under ROOT (ROOT, opened the same way, is the device and inode of a directory on the parent's way
     from /) and STAGING, as opened, is still the run's user's, mode 0700, on SOURCE's filesystem. A
-    root or a parent swapped for a symlink since the checks leads nowhere. OSError
-    (FileExistsError when NAME is taken; PermissionError when the parent is not under ROOT now)."""
+    root or a parent swapped for a symlink since the checks leads nowhere. CHECK, a step's last look
+    at the entry it moves (its lstat through that parent, right before the rename), raises
+    RemovalRefused with why it stays. OSError (FileExistsError when NAME is taken; PermissionError
+    when the parent is not under ROOT now)."""
     rootfd, root_chain = open_dir(root)
     os.close(rootfd)
     parent, chain = open_dir(os.path.dirname(source))
@@ -4464,6 +4471,8 @@ def stage(source: str, root: str, staging: str, name: str) -> None:
             if st.st_uid != os.geteuid() or st.st_mode & 0o777 != 0o700 or st.st_dev != st_source.st_dev:
                 raise PermissionError(1, f"{staging}, as opened, is not a directory of uid {os.geteuid()} with mode 0700 "
                                          "on its filesystem", staging)
+            if check is not None and (why := check(st_source)):
+                raise RemovalRefused(why)
             rename_noreplace(os.path.basename(source), os.path.basename(name), dst_dir=to, src_dir=parent)
         finally:
             os.close(to)
@@ -4935,8 +4944,10 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
     # A cache directory cache-dirs staged is discarded as a duplicate only as the step would remove
     # it: still tagged, no repository's records in it, and nothing in it changed in the last
     # AGENT_CLEAN_CACHE_DAYS days (its walk's CHANGED_AFTER), so a copy the final guard kept for a
-    # recent change, whose name a new cache directory took meanwhile, waits in staging until then.
-    cache = duplicate and owner == "cache-dirs"
+    # recent change, whose name a new cache directory took meanwhile, waits in staging until then. A
+    # discard already marked passed those checks when it was marked: what its rm left (no tag now,
+    # its directories changed by the rm) is finished under the other guards.
+    cache = duplicate and owner == "cache-dirs" and not suffix.startswith(DISCARDING)
     # A proven replacement makes the staged tree a duplicate, even when its workspace has returned.
     def removal_hold() -> Keep | None:
         # A Go cache staged by go-caches, or by scratch-mktemp when the staged tree is one, goes only while no
@@ -4978,6 +4989,7 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
             raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else scan_failure)
         if why := held(fresh):
             raise RemovalRefused(why)
+        scan_waited = PACER.waited  # a wait on the memory pressure in the walk makes the read stale
         if not stat.S_ISDIR(os.lstat(staged).st_mode):
             raise RemovalRefused(("unknown", "the staged path is not a directory"))
         try:
@@ -4996,7 +5008,7 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
         for observed in earlier_holds:
             if why := walk.held(observed):
                 raise RemovalRefused(why)
-        if time.monotonic() >= fresh.taken + step.recheck:
+        if time.monotonic() >= fresh.taken + step.recheck or PACER.waited != scan_waited:
             step.scan = fresh = live_read(step, quiet=True)
             if fresh is None:
                 raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else scan_failure)
@@ -5372,7 +5384,7 @@ class Step:
         say(f"keep {path}: {why[1]}")
 
     def take(self, path: str, root: str, writable: bool = False, also: Callable[[str], Keep | None] | None = None,
-             changed_after: float | None = None) -> bool:
+             changed_after: float | None = None, source_check: Callable[[os.stat_result], Keep | None] | None = None) -> bool:
         """Remove PATH, an entry of ROOT, counted, in this order: nothing once the run's time budget is
         spent; wait out the memory pressure (a run paused out on it removes nothing more); the guard,
         against a read of what processes hold at most RECHECK_SECONDS old (read again when older, and
@@ -5382,8 +5394,10 @@ class Step:
         staging directory of its mount (staging_for), which only the run's user may enter, so nobody
         can enter it by any path and only a handle a process already holds reaches inside, and left
         for flush() to judge with the rest of its batch and walk once. Each step flushes at its end.
-        CHANGED_AFTER is that walk's (TreeWalk). True when it is staged (or would be removed, in a dry
-        run, which walks it in place instead). A failure, or a path outside its root, fails the step."""
+        CHANGED_AFTER is that walk's (TreeWalk), and SOURCE_CHECK stage()'s CHECK, right before the
+        rename. True when it is staged (or would be removed, in a dry run, which walks it in place
+        instead, and counts only what a removing run could stage: a path a staged name can carry). A
+        failure, or a path outside its root, fails the step."""
         if BUDGET.spent():
             self.keep(path, BUDGET_KEEP)
             return False
@@ -5417,7 +5431,17 @@ class Step:
             self.fail(f"refused: {wrong}")
             self.keep(path, ("unknown", f"refused: {wrong}"))
             return False
+        pid_tag = BAZEL_PID_TAG if self.name in BAZEL_STEPS and os.path.basename(path) not in BAZEL_SHARED_DIRS else ""
         if not self.apply:  # nothing is staged: its one walk is in place, as a removing run's would be once staged
+            try:
+                staging, source = staging_dir(path)  # made by no dry run
+            except (OSError, ValueError):
+                staging = source = ""
+            if source and quarantine_name(source, staging, self.name, pid_tag) is None:
+                why = ("unknown", "its path is too long to carry in a staged name")
+                self.fail(f"cannot stage {path}: {why[1]}")
+                self.keep(path, why)
+                return False
             walk = TreeWalk(path, path, changed_after=changed_after)
             DOING.now(f"{self.name}: walking {path} for the inodes processes hold", "entries")
             why = walk.go(self.scan.inodes if self.scan is not None else {}, BUDGET.ends)
@@ -5428,13 +5452,15 @@ class Step:
             if remove(path, False) is None:
                 self.removed += 1
             return True
+        if BUDGET.spent():  # spent during the checks above: nothing is staged
+            self.keep(path, BUDGET_KEEP)
+            return False
         staging, source, untrusted = staging_for(path)
         if untrusted:
             self.fail(f"cannot stage {path}: {untrusted}")
             self.keep(path, ("unknown", f"cannot be staged: {untrusted}"))
             return False
         q, why = "", ("unknown", "no free name in its staging directory")
-        pid_tag = BAZEL_PID_TAG if self.name in BAZEL_STEPS and os.path.basename(path) not in BAZEL_SHARED_DIRS else ""
         for _ in range(5):
             name = quarantine_name(source, staging, self.name, pid_tag)
             if name is None:
@@ -5444,9 +5470,13 @@ class Step:
             self.pending.append(Staged(name, path, source, staging, writable, also,
                                        TreeWalk(name, path, changed_after=changed_after), {}))
             try:
-                stage(source, root, staging, name)
+                stage(source, root, staging, name, source_check)
                 q = name
                 break
+            except RemovalRefused as e:  # the step's last look at it, right before the rename
+                _ = self.pending.pop()
+                self.keep(path, e.why)
+                return False
             except FileExistsError:
                 _ = self.pending.pop()
                 continue  # that name is taken: never rename over it, take another
@@ -5686,12 +5716,14 @@ class Step:
                         fresh.inodes.setdefault(key, held)
                 self.saw(fresh)
                 self.scan = fresh
+                # A wait on the memory pressure since this read was handed over, in the walk (a cache
+                # directory's walk reads the pressure) or in PACER.check below, makes it stale.
+                waited = PACER.waited
                 original_hold = self.guarded(item.path, fresh)
                 why = (original_hold or self.guarded(item.q, fresh)
                        or (item.also(item.q) if item.also else None) or self.walked(item, fresh, cap))
                 if not why and not item.walk.done:
                     break  # its walk stopped at WALK_SECONDS or at the budget: below
-                waited = PACER.waited
                 if not why and not PACER.check():
                     why = BUDGET_KEEP if BUDGET.reached else ("unknown", "paused out on memory pressure")
                 # Removed only after a read begun after its rename and still within the guard age as
@@ -5770,10 +5802,12 @@ class Step:
 
     def remove_judged(self, item: Staged, staged: str, expires: float) -> str | None:
         if self.name != "bazel-orphans":
-            # The read the judgment took may not be past the guard age as the rm starts: marking it
-            # took time too (check_removal_guard; a refusal moves it back, restore_refused).
+            # The read the judgment took may not be past the guard age as the rm starts: marking it,
+            # and a chmod (WRITABLE, which can take minutes), take time too (check_removal_guard; a
+            # refusal moves it back, restore_refused).
             check_removal_guard(expires, None)
-            return remove(staged, True, item.writable, name=item.path, lock_fd=self.lock_fd)
+            after_chmod = partial(check_removal_guard, expires, None) if item.writable else None
+            return remove(staged, True, item.writable, name=item.path, lock_fd=self.lock_fd, before_rm=after_chmod)
         assert item.also is not None
         guard = partial(item.also, staged)
         check_removal_guard(expires, guard)
@@ -5783,9 +5817,18 @@ class Step:
             nonlocal marked
             # Authorize removal only after chmod. Recovery can then finish a marked tree even
             # if that rm already deleted its workspace marker.
-            check_removal_guard(None, guard)
+            check_removal_guard(expires, guard)
             path = mark_orphan_removal(staged)
             marked = True
+            try:  # the mark took time too
+                check_removal_guard(expires, None)
+            except RemovalRefused:
+                try:  # back to its staged name, which restore_refused moves back
+                    rename_noreplace(path, staged)
+                    marked = False
+                except OSError as e:
+                    say(f"cannot unmark {path} ({e}): its rm began, and the next run finishes it after its own guard")
+                raise
             return path
 
         cause = remove(staged, True, item.writable, name=item.path, lock_fd=self.lock_fd, before_rm=before_rm)
@@ -5865,10 +5908,13 @@ def held_itself(path: str, scan: Scan | None) -> Keep | None:
     return ("held", f"a process holds it by its inode: {scan.inodes[key]}") if key in scan.inodes else None
 
 
-def find_dirs(top: str, depth: int, match: Callable[[str], bool], prune: tuple[str, ...] = ()) -> list[str]:
+def find_dirs(top: str, depth: int, match: Callable[[str], bool], prune: tuple[str, ...] = (), *,
+              paced: bool = False) -> list[str]:
     """The directories under TOP, at most DEPTH below it, that MATCH, not descending into a match or
     into a name in PRUNE; symlinks are not followed. Each listing is read an entry at a time, and the
-    search stops, with what it found so far, once the run's time budget is spent."""
+    search stops, with what it found so far, once the run's time budget is spent, or, PACED (a search
+    whose MATCH opens each directory: cache-dirs), once the run paused out on memory pressure, read
+    as each entry is looked at (PACER.tick)."""
     found: list[str] = []
     stack = [(top, 0)]
     while stack:
@@ -5883,7 +5929,7 @@ def find_dirs(top: str, depth: int, match: Callable[[str], bool], prune: tuple[s
         except OSError:
             continue
         for e in entries:
-            if BUDGET.spent():
+            if BUDGET.spent() or (paced and not PACER.tick()):
                 return sorted(found)
             try:
                 if not e.is_dir(follow_symlinks=False):
@@ -6912,8 +6958,9 @@ CACHEDIR_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 # /mnt/nvme/<user>/worktrees, and a crate's own a level or two below its workspace.
 CACHE_DEPTH = 5
 # What cache-dirs never enters, nor takes for a cache directory whatever it holds: a repository's
-# records (removing .git would lose the repository), and npm's trees.
-CACHE_PRUNE = (".git", ".jj", "node_modules")
+# records (removing .git would lose the repository), npm's trees, and a staging directory, whose
+# entries are a run's to decide (restore_leftovers).
+CACHE_PRUNE = (".git", ".jj", "node_modules", STAGING)
 
 
 def cache_tag(path: str) -> os.stat_result | None:
@@ -6948,9 +6995,10 @@ def is_cache_dir(path: str) -> bool:
 
 def repository_entry(d: str, name: str) -> str | None:
     """The repository's records the entry NAME of the directory D is, or is part of, or None: a .git
-    or .jj, or objects beside a HEAD file and a refs directory (a bare git repository, D). A cache
-    directory that holds one is no tool's to make again (cache_age, TreeWalk). OSError for a HEAD or
-    refs that cannot be read for any reason but its absence."""
+    or .jj, or objects beside a HEAD (a file, or a symlink, which git takes too) and a refs directory
+    (a bare git repository, D). A cache directory that holds one is no tool's to make again
+    (cache_age, TreeWalk). OSError for a HEAD or refs that cannot be read for any reason but its
+    absence."""
     if name in (".git", ".jj"):
         return os.path.join(d, name)
     if name != "objects":
@@ -6959,7 +7007,7 @@ def repository_entry(d: str, name: str) -> str | None:
         head, refs = os.lstat(os.path.join(d, "HEAD")), os.lstat(os.path.join(d, "refs"))
     except (FileNotFoundError, NotADirectoryError):
         return None
-    return d if stat.S_ISREG(head.st_mode) and stat.S_ISDIR(refs.st_mode) else None
+    return d if (stat.S_ISREG(head.st_mode) or stat.S_ISLNK(head.st_mode)) and stat.S_ISDIR(refs.st_mode) else None
 
 
 def cache_hold(cache: str, key: tuple[int, int], cutoff: float) -> Callable[[str], Keep | None]:
@@ -6979,6 +7027,19 @@ def cache_hold(cache: str, key: tuple[int, int], cutoff: float) -> Callable[[str
         return changed_since(st, cutoff) if path == cache else None
 
     return hold
+
+
+def cache_source(key: tuple[int, int], cutoff: float) -> Callable[[os.stat_result], Keep | None]:
+    """cache-dirs' look at the cache directory right before its staging rename (stage()'s CHECK): it is
+    still the one the search found (KEY), and its own mtime and ctime are still before CUTOFF (a
+    chmod since cache_hold read it, which the staged walk could not tell from the rename's own)."""
+
+    def check(st: os.stat_result) -> Keep | None:
+        if (st.st_dev, st.st_ino) != key:
+            return ("swapped", "another directory is at its path now")
+        return changed_since(st, cutoff)
+
+    return check
 
 
 def cache_cutoff(days: int) -> float:
@@ -7048,24 +7109,21 @@ def cache_age(top: str, cutoff: float) -> tuple[Keep | None, float, int]:
 
 def step_cache_dirs(step: Step) -> None:
     """Remove each cache directory (is_cache_dir) at most CACHE_DEPTH levels below a root of
-    AGENT_CLEAN_CACHE_ROOTS, found without entering CACHE_PRUNE or a cache directory, in which
-    nothing changed in the last AGENT_CLEAN_CACHE_DAYS days (cache_age), whole, as buck2 removes a
-    buck-out: the guard, take() and its final guard. Before its staging and at that guard the step
-    checks that the directory there is still the one it read, with its tag, and before its staging its
-    own times again (cache_hold); the one walk of the staged directory reads every entry's age again
-    (TreeWalk's CHANGED_AFTER), so what changed since cache_age read it keeps it. A cache directory
-    that holds a repository's records stays (repository_entry). A root, and a cache directory that
-    holds one, stays; a root inside a CACHE_PRUNE directory is refused. A cache directory under two
-    roots, or two spellings of one (a bind), is looked at once. Roots and cache directories are told
-    by device and inode, whatever their spelling, read with the tag through one handle (cache_tag)."""
-    days = setting("AGENT_CLEAN_CACHE_DAYS", 7)
-    if days < 1:
-        cause = f"refused: AGENT_CLEAN_CACHE_DAYS must be 1 or more (it is {days})"
-        say(f"cache-dirs: {cause}; removing nothing")
-        step.fail(cause)
-        return
-    try:
-        cutoff = cache_cutoff(days)
+    AGENT_CLEAN_CACHE_ROOTS, found without entering CACHE_PRUNE or a cache directory found from any
+    root, in which nothing changed in the last AGENT_CLEAN_CACHE_DAYS days (cache_age), whole, as
+    buck2 removes a buck-out: the guard, take() and its final guard. Nothing is read once the budget
+    is spent, and the search reads the memory pressure before it starts and as it goes (find_dirs'
+    PACED). Before its staging and at that guard the step checks that the directory there is still the
+    one it read, with its tag, and before its staging its own times again (cache_hold), and once more
+    right before the rename (cache_source); the one walk of the staged directory reads every entry's
+    age again (TreeWalk's CHANGED_AFTER), so what changed since cache_age read it keeps it. A cache
+    directory that holds a repository's records stays (repository_entry). A root, and a cache
+    directory that holds one, stays; a root inside a CACHE_PRUNE directory is refused. A cache
+    directory under two roots, or two spellings of one (a bind), is looked at once. Roots and cache
+    directories are told by device and inode, whatever their spelling, read with the tag through one
+    handle (cache_tag)."""
+    try:  # days under 1, or a cutoff that is no finite time, refuse the step
+        cutoff = cache_cutoff(setting("AGENT_CLEAN_CACHE_DAYS", 7))
     except ValueError as e:
         cause = f"refused: {e}"
         say(f"cache-dirs: {cause}; removing nothing")
@@ -7079,6 +7137,10 @@ def step_cache_dirs(step: Step) -> None:
             say(f"cache-dirs: {cause}; removing nothing")
             step.fail(cause)
             return
+    if BUDGET.spent() or not PACER.check():  # nothing is read then, a root's way up neither
+        say("cache-dirs: " + ("paused out on memory pressure" if PACER.paused else "time budget reached")
+            + "; nothing looked at, all left for the next run")
+        return
     # Each root as the reason it stays, then each directory above a root as the reason it stays.
     rooted: dict[tuple[int, int], Keep] = {}
     for above in (False, True):
@@ -7110,14 +7172,36 @@ def step_cache_dirs(step: Step) -> None:
         return st is not None
 
     for root in tops:
-        if BUDGET.spent():
+        if BUDGET.spent() or PACER.paused:
             break
         DOING.now(f"cache-dirs: searching {root} for cache directories")
-        for cache in find_dirs(root, CACHE_DEPTH, match, CACHE_PRUNE):
+        for cache in find_dirs(root, CACHE_DEPTH, match, CACHE_PRUNE, paced=True):
             key = (tagged[cache].st_dev, tagged[cache].st_ino)
             if key not in seen:
                 seen.add(key)
                 caches.append((root, cache, key))
+    if PACER.paused:
+        say("cache-dirs: paused out on memory pressure while it searched; removing nothing")
+        return
+    # A cache directory inside another one found (from another root, which a root inside the outer one
+    # makes) is the outer one's: the search enters no cache directory it found, from any root.
+    inner: list[tuple[str, str]] = []
+    for _, cache, _ in caches:
+        here = os.path.dirname(cache)
+        while here != os.path.dirname(here):
+            try:
+                st = os.lstat(here)
+            except OSError as e:
+                inner.append((cache, f"cannot read {here}, above it: {e}"))
+                break
+            if (st.st_dev, st.st_ino) in seen:
+                inner.append((cache, f"it is inside the cache directory {here}, which the search enters from no root"))
+                break
+            here = os.path.dirname(here)
+    for cache, why in inner:
+        step.keep(cache, ("nested", why))
+    dropped = {cache for cache, _ in inner}
+    caches = [c for c in caches if c[1] not in dropped]
     if not caches:
         say("cache-dirs: no cache directory found")
         return
@@ -7142,7 +7226,8 @@ def step_cache_dirs(step: Step) -> None:
                 break
             continue
         say(f"cache-dirs: {cache}: {gb(size)} GB, unchanged for {(time.time() - newest) / 86400:.1f} days")
-        _ = step.take(cache, root, also=cache_hold(cache, key, cutoff), changed_after=cutoff)
+        _ = step.take(cache, root, also=cache_hold(cache, key, cutoff), changed_after=cutoff,
+                      source_check=cache_source(key, cutoff))
         if step.stopped or PACER.paused:
             break
     step.flush()
