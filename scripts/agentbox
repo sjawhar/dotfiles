@@ -9197,17 +9197,31 @@ move_to_exclude_other_sessions() {
     return 0
 }
 
+# move_to_there_whole REPOSITORY, on the target: it is one that git can use, and no stopped copy left
+# it. Git takes a push into a part that has HEAD and refs, and what is missing below stays missing.
+MOVE_TO_HALF=agentbox-copy-incomplete
+move_to_there_whole() {
+    [ -d "$1/objects" ] && [ -d "$1/refs" ] && [ -e "$1/HEAD" ] && [ ! -e "$1/agentbox-copy-incomplete" ]
+}
+# move_to_target_has TARGET REPOSITORY: 0 when it has, 1 when it has not, ssh's 255 when it did not say.
+move_to_target_has() {
+    move_remote "$1" "$(declare -f move_to_there_whole); move_to_there_whole $(printf '%q' "$2")" </dev/null >/dev/null 2>&1
+}
+
 # move_to_lacked_claim TARGET: right before the first copy, the place of each repository the plan
 # found the target to lack. Pushing other repositories' branches can take 40 minutes in between
 # (move_to_git_native_prepush), and a repository made there meanwhile is another session's: the move
 # is refused, and the next one goes through git. A directory made in each place keeps a `git clone`
-# out of it while the copy runs. All are checked before one is made, so a refusal leaves nothing.
+# out of it while the copy runs, and the mark in it says that the repository is not whole yet. All
+# are checked before one is made, so a refusal leaves nothing.
 MOVE_TO_LACKED=()
 move_to_lacked_claim() {
     local target="$1" places there rc=0
     (( ${#MOVE_TO_LACKED[@]} )) || return 0
     places="$(printf '%q ' "${MOVE_TO_LACKED[@]}")"
-    there="$(move_remote "$target" "for c in $places; do if [ -e \"\$c/objects\" ]; then echo \"\$c\"; exit 3; fi; done; mkdir -p $places" </dev/null)" || rc=$?
+    there="$(move_remote "$target" "$(declare -f move_to_there_whole)
+for c in $places; do if move_to_there_whole \"\$c\"; then echo \"\$c\"; exit 3; fi; done
+for c in $places; do mkdir -p \"\$c\" && : >\"\$c/$MOVE_TO_HALF\" || exit 1; done" </dev/null)" || rc=$?
     (( rc )) || return 0
     if (( rc == 3 )); then
         MOVE_TO_WHY="$target got the repository $there after this move was planned, so another session made it; no file was copied. Ask for the move again: it then goes through git"
@@ -9215,6 +9229,16 @@ move_to_lacked_claim() {
         MOVE_TO_WHY="could not take the place of ${MOVE_TO_LACKED[*]} on $target before the first copy (above)"
     fi
     return 1
+}
+# move_to_lacked_done TARGET: after the second pass, which brings what the sessions wrote during the
+# first, those repositories are whole. From then on one is the target's own, also if this move stops.
+move_to_lacked_done() {
+    (( ${#MOVE_TO_LACKED[@]} )) || return 0
+    if ! move_remote "$1" "rm -f $(printf '%q ' "${MOVE_TO_LACKED[@]/%//$MOVE_TO_HALF}")" </dev/null; then
+        MOVE_TO_WHY="could not finish the copy of ${MOVE_TO_LACKED[*]} on $1 (above)"
+        return 1
+    fi
+    MOVE_TO_LACKED=()
 }
 
 move_to_copy() {
@@ -9244,7 +9268,7 @@ move_to_copy() {
     fi
     # Files a running session makes and removes in the same second: the target does not want them
     # and each one is a vanished-file warning.
-    always=(--exclude="*.gstmp" --exclude=".#*" --exclude="*.tmp.*")
+    always=(--exclude="*.gstmp" --exclude=".#*" --exclude="*.tmp.*" --exclude="$MOVE_TO_HALF")
     move_to_leave_out mirror
     for p in ${MOVE_TO_LEFT_OUT[@]+"${MOVE_TO_LEFT_OUT[@]}"}; do
         if [[ -d "$p" ]]; then excludes+=("--exclude=$p/"); else excludes+=("--exclude=$p"); fi
@@ -9281,6 +9305,13 @@ move_to_copy() {
             elif move_path_shared "$p"; then mirror_shared+=("$p")
             else mirror_own+=("$p"); fi
         done
+        if [[ -z "$since" ]] && (( ${#MOVE_TO_LACKED[@]} )); then
+            # Also under a shared root this matches the source: all that can be there is what a stopped
+            # copy left, and an old branch file in it would hide a newer commit.
+            move_to_rsync storage "$stats" --info=progress2 -aH --no-group --omit-dir-times --relative --delete --backup --backup-dir="$backup_dir/storage" \
+                --chmod=Du+w --stats --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} -e "${MOVE_TO_SSH[*]}" \
+                "${MOVE_TO_LACKED[@]}" "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
+        fi
         if [[ -z "$since" ]] && (( ${#mirror_fresh[@]} )); then
             # A clone made by this move has no other session's files. Match the source even
             # when clone timestamps conceal an edit, and remove files the source deleted.
@@ -9371,7 +9402,7 @@ move_to_copy() {
     mv "$MOVE_TO_DELTA_DIR/mirror.new" "$MOVE_TO_DELTA_DIR/mirror.list" 2>/dev/null || true
     mv "$MOVE_TO_DELTA_DIR/merge.new" "$MOVE_TO_DELTA_DIR/merge.list" 2>/dev/null || true
     mv "$MOVE_TO_DELTA_DIR/stamp.new" "$MOVE_TO_DELTA_DIR/stamp"
-    return 0
+    [[ -z "$since" ]] || move_to_lacked_done "$target"
 }
 
 # A git working tree whose repository the target has already (its own clone at the same path,
@@ -9402,7 +9433,7 @@ move_to_clone_missing() {
         common="$(git -C "$w" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || continue
         move_to_jj_supported "$w" "$common" || return 1
         url="$(git -C "$w" remote get-url origin 2>/dev/null)" || url=""
-        if move_remote "$target" "test -d $(printf '%q' "$common/objects")" </dev/null >/dev/null 2>&1; then
+        if move_to_target_has "$target" "$common"; then
             if move_remote "$target" "test -f $(printf '%q' "$common/agentbox-move-incomplete")" </dev/null; then
                 MOVE_TO_FRESH[$w]=1
             fi
@@ -9478,7 +9509,7 @@ move_to_git_native_plan() {
     for w in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}; do
         [[ -d "$w" && -e "$w/.git" ]] || continue
         common="$(git -C "$w" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || continue
-        move_remote "$target" "test -d $(printf '%q' "$common/objects")" </dev/null >/dev/null 2>&1 || continue
+        move_to_target_has "$target" "$common" || continue
         if ! git -C "$w" rev-parse -q --verify HEAD >/dev/null 2>&1; then
             MOVE_TO_UNBORN+=("$common")
             continue
@@ -9509,7 +9540,7 @@ move_to_git_native_plan() {
             continue
         fi
         rc=0
-        move_remote "$target" "test -d $(printf '%q' "$c/objects")" </dev/null >/dev/null 2>&1 || rc=$?
+        move_to_target_has "$target" "$c" || rc=$?
         if (( rc == 0 )); then held+=("$p"); elif (( rc == 1 )) && [[ "$c" == "$p" ]]; then MOVE_TO_LACKED+=("$p"); fi
     done
     # A repository the target lacks (1 is its answer; ssh fails with 255) holds no other session's work
@@ -9798,6 +9829,11 @@ fi"
         if [[ "$stage" == preflight && ( -e "$w/.jj" || -L "$w/.jj" ) ]] \
             && ! move_to_jj_step move_to_jj_history "$target" "$w" "$common"; then
             MOVE_TO_WHY="Jujutsu history of $w could not be preserved on $target; the source is kept"
+            return 1
+        elif [[ "$stage" == preflight && ! -e "$w/.jj" ]] \
+            && ! move_remote "$target" "git --git-dir=$(printf '%q' "$common") rev-list $(printf '%q' "$head") >/dev/null" </dev/null; then
+            # Git takes a push onto a commit it has without looking for that commit's parents.
+            MOVE_TO_WHY="the history of $w is not whole in $target:$common (above): a stopped copy can have left only a part of that repository there"
             return 1
         fi
     done

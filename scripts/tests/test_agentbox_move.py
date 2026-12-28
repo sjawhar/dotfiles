@@ -2286,9 +2286,9 @@ class AgentboxMove(unittest.TestCase):
             '[[ "$*" == "bash -lc "* ]] || { export PATH="$STUB_REMOTE/bin:$PATH"; exec bash -c "$*"; }',
             'cmd="$*"; cmd="${cmd#bash -lc }"',
             # A path listed in MISSING is not on the target (the check of the working directory,
-            # and of the target's own clone: <common dir>/objects).
+            # and of the target's own clone, by its common dir).
             'eval "script=$cmd"',
-            'if [[ "$script" == "test -d "* ]] && grep -qxF -- "${script#test -d }" "$STUB_REMOTE/MISSING" 2>/dev/null; then exit 1; fi',
+            'if [[ "$script" == "test -d "* || "$script" == *"; move_to_there_whole "* ]] && grep -qxF -- "${script##* }" "$STUB_REMOTE/MISSING" 2>/dev/null; then exit 1; fi',
             'export PATH="$STUB_REMOTE/bin:$PATH" STUB_PGREP="$STUB_REMOTE/PGREP" AGENTBOX_PROC="$STUB_REMOTE/proc"',
             'eval "exec bash -c $cmd"',
         ]))
@@ -3192,6 +3192,68 @@ class AgentboxMove(unittest.TestCase):
         self.assertNotEqual((self.root / "CLONE").read_text(encoding="utf-8"), "0\n", "the clone went into it")
         self.assertEqual(self.git_out(there, "log", "--format=%H"), self.git_out(repo, "log", "--format=%H"))
 
+    def test_the_next_move_completes_the_repository_a_stopped_copy_left(self) -> None:
+        """A part of a repository is not one: with no HEAD or refs git refuses the push, and with
+        both it takes the push and the history has a hole."""
+        for left_out, then in (("/HEAD", ""), ("/refs", ""), ("/objects/OLD", ""), ("/index", "commit"), ("/index", "commit and gc"),
+                               ("/HEAD", "no mark"), ("/refs", "no mark")):
+            with self.subTest(left_out=left_out, then=then):
+                self.tearDown()
+                self.setUp()
+                repo, there = self.native_clone_fixture()
+                self.git("remote", "remove", "origin", cwd=repo)
+                old = self.git_out(repo, "rev-parse", "HEAD:file")
+                for n in range(2):
+                    _ = (repo / "file").write_text(f"{n}\n", encoding="utf-8")
+                    self.git("commit", "-qam", str(n), cwd=repo)
+                left_out = left_out.replace("OLD", f"{old[:2]}/{old[2:]}")
+                write_stub(self.stubs, "rsync", "\n".join([
+                    f'[ -e "{self.root}/STOPPED" ] && exec /usr/bin/rsync "$@"',
+                    f'echo >"{self.root}/STOPPED"; /usr/bin/rsync --exclude="{repo}/.git{left_out}" "$@"; exit 12']))
+                stopped = self.native_clone_run(repo)
+                self.assertNotEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+                self.assertTrue((there / ".git/objects").is_dir())
+                self.assertFalse((there / f".git{left_out}").exists())
+                if then == "no mark":  # as a version before the mark left it
+                    (there / ".git/agentbox-copy-incomplete").unlink(missing_ok=True)
+                elif then:
+                    self.git("commit", "-q", "--allow-empty", "-m", "late", cwd=repo)
+                if "gc" in then:
+                    self.git("gc", "-q", cwd=repo)
+                moved = self.native_clone_run(repo, self.FINAL)
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertEqual(self.git_out(there, "log", "--format=%H"), self.git_out(repo, "log", "--format=%H"))
+                self.assertEqual(self.git_out(there, "status", "--porcelain"), "")
+                self.git("fsck", "--connectivity-only", cwd=there)
+                self.assertFalse((there / ".git/agentbox-copy-incomplete").exists())
+
+    def test_a_repository_that_a_refused_move_copied_whole_is_the_target_s_from_then_on(self) -> None:
+        repo, there = self.native_clone_fixture()
+        self.git("remote", "remove", "origin", cwd=repo)
+        first = self.native_clone_run(repo, f'[ -e "{there}/.git/agentbox-copy-incomplete" ] || echo NO MARK; move_to_copy devbox hold')
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertNotIn("NO MARK", first.stdout)
+        self.assertFalse((there / ".git/agentbox-copy-incomplete").exists())
+        self.git("branch", "theirs", cwd=there)
+        moved = self.native_clone_run(repo, self.FINAL)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertEqual(self.git_out(there, "rev-parse", "theirs"), self.git_out(repo, "rev-parse", "HEAD"))
+
+    def test_a_push_into_a_repository_with_a_hole_in_its_history_is_refused(self) -> None:
+        """Earlier versions could leave a new commit there without its parents, and no mark."""
+        repo, there = self.native_clone_fixture()
+        self.git("remote", "remove", "origin", cwd=repo)
+        self.shared_clone(there)
+        parent = self.git_out(repo, "rev-parse", "HEAD")
+        self.git("commit", "-q", "--allow-empty", "-m", "late", cwd=repo)
+        self.git("push", "-q", str(there), "HEAD:late", cwd=repo)
+        for ref in ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/heads/main"):
+            self.git("update-ref", "--no-deref", "-d", ref, cwd=there)
+        (there / f".git/objects/{parent[:2]}/{parent[2:]}").unlink()
+        moved = self.native_clone_run(repo, self.FINAL)
+        self.assertNotEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertIn(f"the history of {repo} is not whole in devbox:{repo}/.git", moved.stdout)
+
     def test_a_merged_path_inside_a_mirrored_tree_is_copied(self) -> None:
         """The mirror leaves it to the merge, and the merge must not leave it out as well."""
         repo, there = self.native_clone_fixture()
@@ -3746,7 +3808,7 @@ class AgentboxMove(unittest.TestCase):
         self.target()
         self.assertEqual(self.move_to().returncode, 0)
         [job] = self.jobs()
-        (self.remote / "MISSING").write_text(f"{self.src / 'repo/.git'}/objects\n{self.src / 'other/.git'}/objects\n", encoding="utf-8")
+        (self.remote / "MISSING").write_text(f"{self.src / 'repo/.git'}\n{self.src / 'other/.git'}\n", encoding="utf-8")
         self.set_pids()
         # The stub's target is this machine, so a second look finds the repositories that MISSING
         # hides from the plan. The tests with a second filesystem root cover that look.
@@ -3760,7 +3822,11 @@ class AgentboxMove(unittest.TestCase):
         [merge] = [l for l in calls if "--update" in l]
         self.assertIn(f"{self.lane} sami@devbox:/", merge)
         # other is mirrored whole, its .git with it; of repo only a worktree is, so its .git is named.
-        [mirror] = [l for l in calls if f" {self.src / 'repo/.git'} " in l]
+        # Before it, the storage alone matches the source: what a stopped copy left goes.
+        [storage] = [l for l in calls if f" {self.src / 'other/.git'} " in l]
+        self.assertIn("--delete ", storage)
+        self.assertNotIn(f" {self.src / 'other'} ", storage)
+        [mirror] = [l for l in calls if f" {self.src / 'repo/.git'} " in l and l != storage]
         self.assertIn(f" {self.src / 'other'} ", mirror)
         self.assertNotIn("--update", mirror)
         self.assertNotIn("--delete ", mirror)
