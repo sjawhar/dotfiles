@@ -6,12 +6,12 @@
 # in a pod: Docker, the `chromium` that omp's browser and agent-browser launch, and
 # mise with the dotfiles' pins, where a pin the image leaves out installs at its
 # first call.
-# Pinned to theorem-labs/sami 255d8405 (#75, built 2026-12-26 18:41Z by its devpods-image workflow
-# run 51990105819 as devpods/1429964253:git-255d84050c42), the first build with no shared public leak
-# check. The image removes the Legion base's /opt/legion/bin/agent-secrets, which came first on PATH,
-# so `agent-secrets` is the mise pin. Its tq (theorem-labs/sami#60) reads only the transcript store's
-# proxy, not the store's old tailnet door.
-ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/devpods/1429964253@sha256:e4a6345cb40a7cdccd8dd8f35fd8ef074f81c7e8b5403749aee608384f8e1697
+# Pinned to theorem-labs/sami 490d0d4e (#79, built 2026-12-27 23:43Z by its devpods-image workflow
+# run 52188297080 as devpods/1429964253:git-490d0d4e7a59), with dotfiles a3e9de5d. It names no shared
+# public leak check (theorem-labs/sami#75). The image removes the Legion base's
+# /opt/legion/bin/agent-secrets, which came first on PATH, so `agent-secrets` is the mise pin. Its tq
+# (theorem-labs/sami#60) reads only the transcript store's proxy, not the store's old tailnet door.
+ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/devpods/1429964253@sha256:e5be3c47be18452c27cc1d1465f978ed1d49d3db8b9e057bc9c9b3689299ed59
 FROM ${POD_IMAGE}
 
 USER root
