@@ -7805,7 +7805,7 @@ os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
                     and (not only or any(only in str(a) for a in args[4:]))):
                 wait = f"import time\nfrom pathlib import Path\nwhile not Path({str(gate)!r}).exists(): time.sleep(0.01)\n"
                 args = [*args[:3], wait + args[3], *args[4:]]
-                child = real_popen(args, *extra, **kwargs)
+                child = cast("subprocess.Popen[bytes]", real_popen(args, *extra, **kwargs))  # the workers' pipes are bytes
                 started.append(child)
                 return child
             return real_popen(args, *extra, **kwargs)
@@ -13804,11 +13804,13 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                 self.assertNotIn(record, self.records(main), f"the record of {tree} outlived its folder:\n{out.getvalue()}")
 
     def record_run(self, case: str, steps: list[str], rm_takes: float, owner_takes: float = 0.0,
-                   check_takes: float = 0.0) -> tuple[int, str, Path, Path, Path, Path]:
+                   check_takes: float = 0.0, plain: bool = False,
+                   extra: tuple[Any, ...] = ()) -> tuple[int, str, Path, Path, Path, Path]:
         """main(STEPS) on a 100 s budget, on a clock that moves only as told: the first rm (scratch-mktemp's
         folder, holding a locked worktree) takes RM_TAKES s, the owner's rm of a git record OWNER_TAKES s,
-        and the check of a record before it (not_a_record) CHECK_TAKES s. Its exit code and what it said,
-        the repository, the worktree, the session folder and the run's log."""
+        and the check of a record before it (not_a_record) CHECK_TAKES s; PLAIN: a second mktemp folder,
+        which holds no worktree; EXTRA: more patches. Its exit code and what it said, the repository, the
+        worktree, the session folder and the run's log."""
         main = self.pushed_clone(self.root / case / "src" / f"repo-{case}")
         scratch, sessions = self.root / case / "scratch", self.root / case / "session-tmp"
         tree = scratch / "rev.aB3dE9" / "mw"
@@ -13817,6 +13819,11 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         s = sessions / "s"
         (s / "sub").mkdir(parents=True)
         _ = (s / "sub" / "f").write_text("x", encoding="utf-8")
+        other = scratch / "tmp.Zz9Yy8"
+        if plain:
+            (other / "a").mkdir(parents=True)
+            for n in range(3):
+                _ = (other / "a" / f"f{n}").write_text("x", encoding="utf-8")
         log = self.root / case / "log.jsonl"
         clock = SkewedClock()
         read, _ = self.skewed_reads(clock, 0)
@@ -13849,10 +13856,11 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                                    mock.patch.object(self.m, "not_a_record", side_effect=not_a_record),
                                    # run_main sets ROOT, so the owner's rm would go through runuser, which
                                    # only root may use: run it as this user, as a run without ROOT does.
-                                   mock.patch.object(self.m, "owner_prefix", return_value=[]),
+                                   mock.patch.object(self.m, "owner_prefix", return_value=[]), *extra,
                                    BUDGET_SECONDS=100, LOCK=str(self.root / case / "lock" / "run.lock"))
         self.assertEqual(moved, ["rm"], said)
         self.assertFalse(tree.parent.exists(), said)
+        self.assertFalse(other.exists(), said)
         return code, said, main, tree, s, log
 
     def test_a_removed_folders_worktree_record_goes_after_the_later_steps(self) -> None:
@@ -13883,6 +13891,54 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.assertIn("mw", self.records(main), f"an rm of the git record of {tree} began past the budget:\n{said}")
         admin = main / ".git" / "worktrees" / "mw"
         self.assertIn(f"scratch-mktemp: the run's time budget is spent; the git record {admin} stays", said)
+
+    def test_a_step_keeps_only_the_git_records_of_the_folders_it_removed_for_after_the_last_step(self) -> None:
+        # Sol's review of cf300b47: a step with a later step queued the whole walk of each folder it removed,
+        # inodes and all, records or not: two batches of 200 folders of 20,000 inodes each kept 64,000,000
+        # bytes of inode arrays to the end of the run. It keeps the records of a folder that held some, and
+        # nothing of one that held none; the walks go with their batch.
+        left: list[tuple[str, list[Any]]] = []
+        real = self.m.forget_records_left
+
+        def forget_records_left(steps: list[Any], stopped: str = "") -> None:
+            left.extend((st.name, list(st.records_left)) for st in steps)
+            real(steps, stopped)
+
+        code, said, main, tree, _, _ = self.record_run(
+            "only-records", ["scratch-mktemp", "session-tmp"], 0, plain=True,
+            extra=(mock.patch.object(self.m, "forget_records_left", side_effect=forget_records_left),))
+        self.assertEqual(code, 0, said)
+        queued = dict(left)["scratch-mktemp"]
+        admin = str(main / ".git" / "worktrees" / "mw")
+        self.assertEqual([(q.path, list(q.records)) for q in queued], [(str(tree.parent), [admin])], said)
+        self.assertEqual(sum(len(getattr(q, "inos", ())) for q in queued), 0, "a queued folder kept its walk's inodes")
+        self.assertNotIn("mw", self.records(main), f"the record of {tree} outlived its folder:\n{said}")
+
+    def test_no_owner_command_starts_past_its_deadline_behind_the_owner_s_wrappers(self) -> None:
+        # Sol's review of cf300b47: run() checks START_BY before exec of the first of the owner's wrappers
+        # (runuser, then timeout and env, owner_prefix), which take their own time to start: behind a slow
+        # stand-in, a command began 0.181 s past its deadline. as_owner checks it again right before exec of
+        # the command, and raises StartTooLate. A stand-in that marks it ran, then waits DELAY s.
+        stand_in = ("import os, sys, time\n"
+                    "open(sys.argv[1], 'w').close()\n"
+                    "time.sleep(float(sys.argv[2]))\n"
+                    "os.execvp(sys.argv[3], sys.argv[3:])\n")
+        for case, delay, within, starts in (("slow-wrapper", 4.0, 2.0, False), ("fast-wrapper", 0.0, 120.0, True),
+                                            ("no-deadline", 0.5, None, True)):
+            with self.subTest(case=case):
+                d = self.root / case
+                d.mkdir()
+                ran, made = d / "wrapper-ran", d / "made"
+                start_by = None if within is None else time.monotonic() + within
+                r: Any = None
+                with mock.patch.object(self.m, "owner_prefix", return_value=[sys.executable, "-I", "-c", stand_in, str(ran), str(delay)]):
+                    try:
+                        r = self.m.as_owner(str(d), ["touch", str(made)], start_by=start_by)
+                    except self.m.StartTooLate:
+                        r = "StartTooLate"
+                self.assertTrue(ran.exists(), f"the premise: the wrapper ran, so run()'s own check passed: {r}")
+                self.assertEqual(made.exists(), starts, r)
+                self.assertEqual(r if r == "StartTooLate" else r.returncode, 0 if starts else "StartTooLate", r)
 
     def test_a_folder_kept_from_staging_keeps_its_worktree_record(self) -> None:
         # a goes; b, which the read after its move holds, goes back, and its record stays with it.

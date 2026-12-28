@@ -494,10 +494,16 @@ of its own. A step with a later step to run leaves the git records of the worktr
 it removed for after the last step, in what is left of the run's own budget: the `rm` of a record,
 as the repository's owner, has a limit of its own, which would spend a later step's share, and
 nothing finds such a record again once its folder is gone
-(`test_a_removed_folders_worktree_record_goes_after_the_later_steps`). None starts past the budget
-(`test_no_rm_of_a_git_record_starts_past_the_run_s_budget`). A run sent SIGTERM, paused out on
-memory pressure, or with a removal worker it lost or could not reap starts none of them, and says
-how many stay (`test_a_removal_worker_that_cannot_be_reaped_ends_the_run`). On 2026-12-27
+(`test_a_removed_folders_worktree_record_goes_after_the_later_steps`). It keeps those records, not
+the walks of the folders, whose inodes go with their batch
+(`test_a_step_keeps_only_the_git_records_of_the_folders_it_removed_for_after_the_last_step`). None
+starts past the budget (`test_no_rm_of_a_git_record_starts_past_the_run_s_budget`), checked again
+right before the `rm` itself, behind `runuser`, `timeout` and `env`, which take their own time to
+start (`test_no_owner_command_starts_past_its_deadline_behind_the_owner_s_wrappers`); one that
+began runs to its own limit, since an `rm` killed partway can leave a locked record without its
+`gitdir`, which neither this tool nor `git worktree prune` removes. A run sent SIGTERM, paused out
+on memory pressure, or with a removal worker it lost or could not reap starts none of them, and
+says how many stay (`test_a_removal_worker_that_cannot_be_reaped_ends_the_run`). On 2026-12-27
 at 18:04Z `session-tmp` spent the whole 4 hours, and `scratch-mktemp`,
 `stale-tmp` and `bazel-orphans` did not run; at 06:02Z and 12:09Z `stale-tmp` ran to the end of the
 budget, and no run since 2026-12-25 has reached `bazel-orphans`

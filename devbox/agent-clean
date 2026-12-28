@@ -4053,16 +4053,35 @@ def owner_prefix(repo: str, seconds: int = GIT_SECONDS) -> list[str] | str:
             "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes"]
 
 
+# Run behind an owner's wrappers (owner_prefix: runuser, timeout, env), right before exec of the
+# command in argv[2:]: past the deadline in argv[1] (time.monotonic(), CLOCK_MONOTONIC, one clock for
+# every process on the host) the command does not start, said on stderr (as_owner: StartTooLate). The
+# wrappers take their own time to start, so run's check before exec of runuser is not enough.
+START_BY_EXEC = r"""
+import os, sys, time
+if time.monotonic() >= float(sys.argv[1]):
+    sys.stderr.write("agent-clean: start too late\n")
+    sys.exit(75)
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
+START_TOO_LATE = (75, "agent-clean: start too late")
+
+
 def as_owner(repo: str, args: list[str], timeout: int = 300,
              start_by: float | None = None) -> subprocess.CompletedProcess[str] | str:
     """ARGS run on REPO's behalf (owner_prefix), or why it could not start or timed out; past START_BY
-    it does not start (run's, StartTooLate). It is given no fd of the run's lock: it runs as another
-    user, from a PATH that user controls, and a program holding the run's open lock file could release
-    the run's flock (LOCK_UN) while the run still held it."""
+    it does not start (StartTooLate), checked right before exec of ARGS, behind the owner's wrappers
+    (START_BY_EXEC), and before exec of the first of them (run's). It is given no fd of the run's lock:
+    it runs as another user, from a PATH that user controls, and a program holding the run's open lock
+    file could release the run's flock (LOCK_UN) while the run still held it."""
     prefix = owner_prefix(repo, timeout)
     if isinstance(prefix, str):
         return f"cannot run `{args[0]}` in {repo}: {prefix}"
-    return run([*prefix, *args], timeout=timeout + 30 if ROOT else timeout, start_by=start_by)
+    gate = [sys.executable, "-I", "-c", START_BY_EXEC, repr(start_by)] if start_by is not None else []
+    r = run([*prefix, *gate, *args], timeout=timeout + 30 if ROOT else timeout, start_by=start_by)
+    if gate and not isinstance(r, str) and (r.returncode, r.stderr.strip()) == START_TOO_LATE:
+        raise StartTooLate
+    return r
 
 
 # --- removal -----------------------------------------------------------------------------------
@@ -5249,6 +5268,15 @@ class Staged(NamedTuple):
     inodes: dict[tuple[int, int], str]
 
 
+class Removed(NamedTuple):
+    """What forget_records needs of a directory a step removed, from its walk (TreeWalk): its name PATH,
+    the git records of the linked worktrees it held (RECORDS), and whether it held what could not be
+    read whole (UNKNOWN). Not the walk itself, whose inodes go with its batch."""
+    path: str
+    records: tuple[str, ...]
+    unknown: bool
+
+
 # Set the priorities before loading the cleaner in the worker, not in the threaded parent.
 BAZEL_WORKER_START = r"""
 import os, signal, subprocess, sys
@@ -5426,8 +5454,7 @@ class BazelRemovals:
             expires = self.expires.get(fd, math.inf)
             refusal, began = self.forget(fd)
             if status == 0:
-                step.removed += 1
-                step.removed_staged.append(item.walk)
+                step.note_removed(item.walk)
             elif status == BAZEL_WORKER_KEPT:
                 staged = item.q if step.name == "bazel-orphans" else removing_name(item.q)
                 why = refusal or ("unknown", "the removal worker could not confirm its guard")
@@ -5540,12 +5567,12 @@ class Step:
         # the step's end (finish_slow).
         self.pending: list[Staged] = []
         self.slow: list[Staged] = []
-        # The walks of the directories removed whose worktree records are not yet removed
-        # (forget_records).
-        self.removed_staged: list[TreeWalk] = []
-        # The walks of the directories it removed while it had a share of the run's budget, whose git
+        # What forget_records needs of the directories removed whose worktree records are not yet
+        # removed (Removed), never their walks, whose inodes go with their batch.
+        self.removed_staged: list[Removed] = []
+        # The same, of the directories it removed while it had a share of the run's budget, whose git
         # records go after the last step (forget_records, forget_records_left).
-        self.records_left: list[TreeWalk] = []
+        self.records_left: list[Removed] = []
         # What every read since the batch began held by inode: a later read only adds to it (a rename
         # may break the alias a process reached an object by), until the batch is decided.
         self.batch_inodes: dict[tuple[int, int], str] = {}
@@ -5852,6 +5879,13 @@ class Step:
         self.put_back(self.pending, why)
         self.put_back(self.slow, why)
 
+    def note_removed(self, walk: TreeWalk) -> None:
+        """The directory of WALK is removed: counted, and what forget_records needs of it kept (Removed),
+        if anything, never WALK, whose inodes go with its batch."""
+        self.removed += 1
+        if walk.records or walk.unknown:
+            self.removed_staged.append(Removed(walk.path, tuple(walk.records), walk.unknown))
+
     def forget_records(self) -> None:
         """The git record of each linked worktree a directory this step removed held goes too: the
         record's own directory (<git dir>/worktrees/<name>, checked by not_a_record) removed with `rm -rf
@@ -5868,16 +5902,17 @@ class Step:
         keeps its record. A step with a share of the run's budget (Budget.share), so a later step to
         run, leaves these records for after the last step (records_left, forget_records_left): an rm as
         the owner has a limit of its own (as_owner), which would spend a later step's share, and nothing
-        finds a record again once its folder is gone. The last step removes them as it goes. None starts
-        past the budget (the rm's START_BY)."""
+        finds a record again once its folder is gone. It keeps the records (note_removed), not the walks.
+        The last step removes them as it goes. None starts past the budget (the rm's START_BY, checked
+        again behind the owner's wrappers, as_owner)."""
         removed, self.removed_staged = self.removed_staged, []
         if BUDGET.step:
             self.records_left.extend(removed)
             return
         self.forget_walks(removed)
 
-    def forget_walks(self, removed: list[TreeWalk]) -> None:
-        """forget_records' work, on the walks of the directories REMOVED."""
+    def forget_walks(self, removed: list[Removed]) -> None:
+        """forget_records' work, on the directories REMOVED."""
         for walk in removed:
             if walk.records and BUDGET.spent():  # each rm of a record runs as the owner: none starts past the budget
                 say(f"{self.name}: the run's time budget is spent; the git records of the worktrees in {walk.path} stay")
@@ -6124,8 +6159,7 @@ class Step:
                 if not BUDGET.reached:  # one stopped at the budget is said, and the next run finishes it
                     self.fail(cause)
                 continue
-            self.removed += 1
-            self.removed_staged.append(item.walk)
+            self.note_removed(item.walk)
 
     def remove_judged(self, item: Staged, staged: str, expires: float) -> str | None:
         """Remove ITEM, judged, at STAGED (its removing_name, or for bazel-orphans its staged name, which
@@ -8411,7 +8445,7 @@ def forget_records_left(steps: list[Step], stopped: str = "") -> None:
         left, step.records_left = step.records_left, []
         if not left:
             continue
-        count = sum(1 for walk in left if walk.records)
+        count = sum(1 for walk in left if walk.records)  # one that held what could not be read whole has none
         if stopped:
             if count:
                 say(f"{step.name}: the git records of the worktrees in {count} removed folders stay: {stopped}")
