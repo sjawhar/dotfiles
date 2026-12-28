@@ -215,6 +215,14 @@ tools_run() {
     fi
   fi
   if (( status == 0 )); then
+    if (( output_made )) && [[ "$command" = "dotfiles-follow --team-catalog" || "$command" = "claude-plugins-update" ]]; then
+      local line
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+          'warning: '*|'claude-plugins-update: warning: '*) printf '%s\n' "$line" ;;
+        esac
+      done <"$output"
+    fi
     printf 'tools: %s%s%s passed in %s\n' "$tick" "$command" "$tick" "$cwd"
   else
     tools_error "$command" "$cwd" "$status" "$limit" "$output" "$ran"

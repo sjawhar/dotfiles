@@ -28,6 +28,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -201,6 +202,9 @@ elif args[:3] == ["plugin", "marketplace", "update"]:
         refuse(f"Marketplace '{name}' not found")
     fetch_catalog(name, known[name]["source"])
 elif args[:2] == ["plugin", "list"] and args[2:] == ["--json"]:
+    if state.get("garbled_listing"):
+        print("{ invalid JSON")
+        sys.exit(0)
     print(json.dumps([{"id": plugin, **record, "enabled": settings.get("enabledPlugins", {}).get(plugin, False)
                        and plugin not in state.get("inactive", [])}
                       for plugin, entries in installed["plugins"].items() for record in entries]))
@@ -210,12 +214,16 @@ elif args[:2] == ["plugin", "uninstall"] and args[3:] == ["--scope", "user"]:
     remaining = [record for record in entries if record["scope"] != "user"]
     if entries == remaining:
         refuse(f'Plugin "{ident}" is not installed at user scope')
-    if remaining:
-        installed["plugins"][ident] = remaining
-    else:
-        del installed["plugins"][ident]
+    if not state.get("uninstall_noop"):
+        if remaining:
+            installed["plugins"][ident] = remaining
+        else:
+            del installed["plugins"][ident]
     settings["enabledPlugins"].pop(ident, None)
-    (config / "settings.json").write_text(json.dumps(settings, indent=4))
+    updated = json.dumps(settings, indent=4)
+    if state.get("uninstall_extra_bytes"):
+        updated = updated.replace('        "tasks@theorem-skills"', '      "tasks@theorem-skills"')
+    (config / "settings.json").write_text(updated)
     save()
 elif args[:2] in (["plugin", "install"], ["plugin", "update"]):
     plugin, _, market = args[2].rpartition("@")
@@ -910,14 +918,148 @@ class ClaudeLegacyMigration(FakeClaudeMachine):
         self.assertIn("DOTFILES_TEAM_CATALOG_REVISION", r.stdout)
         self.assertEqual(self.calls(), [])
 
-    def test_a_machine_with_a_legacy_install_reports_missing_claude(self) -> None:
-        self.prepare("engineering")
-        (self.root / "bin" / "claude").unlink()
+    def test_missing_claude_keeps_legacy_and_reports_an_independent_stale_pin(self) -> None:
+        for stale_pin in (False, True):
+            with self.subTest(stale_pin=stale_pin):
+                self.prepare("engineering")
+                (self.root / "bin" / "claude").unlink(missing_ok=True)
+                self.env["PATH"] = str(self.root / "bin")
+                python = self.root / "bin" / "python3"
+                if not python.exists():
+                    python.symlink_to(sys.executable)
+                if stale_pin:
+                    before = self.installed()
+                    self.install({**{name: (row["version"], row["gitCommitSha"]) for name, row in before.items()},
+                                  "fixture@legion-plugins": ("1.0.0", "a" * 40)})
+                    self.declare({"legion-plugins": {"source": {
+                        "source": "settings", "name": "legion-plugins", "plugins": [{
+                            "name": "fixture", "source": {"source": "npm", "version": "2.0.0"},
+                        }],
+                    }}})
+                before = self.installed()
+
+                run = self.update()
+
+                self.assertEqual(run.returncode, int(stale_pin), run.stdout + run.stderr)
+                self.assert_legacy_warning(run, "agent-infra@agent-infra")
+                if stale_pin:
+                    self.assertIn("fixture@legion-plugins", run.stdout)
+                self.assertEqual(self.installed(), before)
+                self.assertEqual(self.calls(), [])
+
+    def assert_legacy_warning(self, run: subprocess.CompletedProcess[str], ident: str) -> None:
+        warnings = [line for line in run.stdout.splitlines() if "warning:" in line]
+        self.assertEqual(len(warnings), 1, run.stdout)
+        self.assertIn(ident, warnings[0])
+
+    def test_current_stub_does_not_start_claude_even_with_a_broken_listing(self) -> None:
+        self.prepare("engineering", producer_enabled=True)
+        first = self.update()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(self.installed()["engineering@theorem-skills"]["version"], "2.0.0")
         before = self.installed()
-        r = self.update()
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("no claude on PATH", r.stdout)
+        self.log.unlink()
+        state = json.loads(self.state.read_bytes())
+        state["fail"] = ["plugin list --json"]
+        _ = self.state.write_text(json.dumps(state))
+
+        run = self.update()
+
+        self.assertEqual((run.returncode, self.calls()), (0, []), run.stdout + run.stderr)
+        self.assertNotIn("warning:", run.stdout)
         self.assertEqual(self.installed(), before)
+
+    def test_unreadable_legacy_catalog_only_warns(self) -> None:
+        self.prepare("engineering", producer_enabled=False)
+        known = self.known()
+        known["theorem-skills"]["lastUpdated"] = now_text()
+        _ = (self.plugins_dir / "known_marketplaces.json").write_text(json.dumps(known))
+        before = self.installed()
+
+        run = self.update()
+
+        self.assertEqual((run.returncode, self.calls()), (0, []), run.stdout + run.stderr)
+        self.assert_legacy_warning(run, "agent-infra@agent-infra")
+        self.assertEqual(self.installed(), before)
+
+    def test_broken_replacement_listing_does_not_mask_an_independent_failure(self) -> None:
+        for garbled in (False, True):
+            for independent in (False, True):
+                with self.subTest(garbled=garbled, independent=independent):
+                    self.prepare("engineering", producer_enabled=True)
+                    self.log.unlink(missing_ok=True)
+                    state = json.loads(self.state.read_bytes())
+                    state["garbled_listing"] = garbled
+                    if not garbled:
+                        state["fail"].append("plugin list --json")
+                    if independent:
+                        state["fail"].append("plugin update tasks@theorem-skills --scope user")
+                    _ = self.state.write_text(json.dumps(state))
+                    before = self.installed()["engineering@theorem-skills"]
+
+                    run = self.update()
+
+                    self.assertEqual(run.returncode, int(independent), run.stdout + run.stderr)
+                    self.assert_legacy_warning(run, "agent-infra@agent-infra")
+                    self.assertEqual(self.installed()["engineering@theorem-skills"], before)
+                    self.assertEqual(self.calls(), ["plugin marketplace update theorem-skills",
+                                                    "plugin list --json",
+                                                    "plugin update tasks@theorem-skills --scope user"])
+
+    def test_failed_legacy_commands_warn_and_allow_the_next_legacy_command(self) -> None:
+        for action in ("uninstall", "update"):
+            with self.subTest(action=action):
+                self.prepare("engineering", "dev-infra", producer_enabled=True)
+                self.log.unlink(missing_ok=True)
+                state = json.loads(self.state.read_bytes())
+                ident = "engineering@theorem-skills"
+                other = "dev-infra@theorem-skills"
+                command = f"plugin {action} {ident} --scope user"
+                state["fail"] = [command]
+                if action == "uninstall":
+                    catalog = state["catalogs"]["theorem-labs/verification-skills"]
+                    for plugin in ("engineering", "dev-infra"):
+                        del catalog["packages"][plugin], catalog["plugins"][plugin]
+                _ = self.state.write_text(json.dumps(state))
+                before = self.installed()[ident]
+
+                run = self.update()
+
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assert_legacy_warning(run, ident)
+                self.assertEqual(self.installed()[ident], before)
+                self.assertIn(command, self.calls())
+                self.assertIn(f"plugin {action} {other} --scope user", self.calls())
+                if action == "uninstall":
+                    self.assertNotIn(other, self.installed())
+                else:
+                    self.assertEqual(self.installed()[other]["version"], "2.0.0")
+
+    def test_uninstall_restores_settings_on_noop_or_an_unrelated_byte_change(self) -> None:
+        for fault in ("uninstall_noop", "uninstall_extra_bytes"):
+            with self.subTest(fault=fault):
+                self.prepare("engineering", producer_enabled=True)
+                self.log.unlink(missing_ok=True)
+                state = json.loads(self.state.read_bytes())
+                catalog = state["catalogs"]["theorem-labs/verification-skills"]
+                del catalog["packages"]["engineering"], catalog["plugins"]["engineering"]
+                state[fault] = True
+                _ = self.state.write_text(json.dumps(state))
+                settings = self.checkout / ".claude/settings.json"
+                original = json.dumps(json.loads(settings.read_bytes()), indent=4).encode()
+                _ = settings.write_bytes(original)
+                before = self.installed()["engineering@theorem-skills"]
+
+                run = self.update()
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+                if fault == "uninstall_noop":
+                    self.assert_legacy_warning(run, "engineering@theorem-skills")
+                    self.assertEqual(self.installed()["engineering@theorem-skills"], before)
+                else:
+                    self.assertNotIn("engineering@theorem-skills", self.installed())
+                self.assertIn("plugin uninstall engineering@theorem-skills --scope user", self.calls())
+                self.assertEqual(settings.read_bytes(), original)
 
     def test_does_not_migrate_without_a_legacy_install_or_before_release(self) -> None:
         for legacy, publish in (((), True), (("engineering",), False)):
@@ -1233,6 +1375,19 @@ class SyncToolsStepUpdatesClaudePlugins(FakeClaudeMachine):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("tools: `claude-plugins-update` passed", r.stdout)
         self.assertIn("plugin update superpowers@claude-plugins-official", self.calls())
+
+    def test_successful_claude_step_prints_only_warning_lines(self) -> None:
+        updater = self.checkout / "scripts" / SCRIPT.name
+        write_executable(updater, "#!/bin/sh\n"
+                         "printf '%s\\n' 'claude-plugins-update: warning: agent-infra@agent-infra inactive' "
+                         "'claude-plugins-update: idle' 'diagnostic contains the word warning:'\n")
+
+        run = self.sync_tools(self.checkout)
+
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("claude-plugins-update: warning: agent-infra@agent-infra", run.stdout)
+        self.assertNotIn("claude-plugins-update: idle", run.stdout)
+        self.assertNotIn("diagnostic contains", run.stdout)
 
     def test_a_failed_update_fails_the_step_and_the_installs_still_run(self) -> None:
         self.with_stale("claude-plugins-official")

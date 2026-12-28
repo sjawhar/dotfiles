@@ -1708,6 +1708,9 @@ def finish_catalog_tools(
         code, out = run_step([str(updater)], repo, timeout, environment=updater_env)
         if code:
             return f"`scripts/claude-plugins-update` exited {code}:\n{tail(out)}"
+        for line in out.splitlines():
+            if line.startswith("claude-plugins-update: warning: "):
+                print(line, flush=True)
     elif target is not None and target.claude:
         return f"{display_path(updater)} is not executable"
     if target is None:
@@ -2550,6 +2553,41 @@ def team_catalog_step(
         if code:
             raise TeamCatalogStopped(f"`omp {' '.join(args)}` exited {code}:\n{tail(out + err)}")
 
+    def change_legacy(ident: str, release: str | None = None) -> None:
+        before = read_installed()
+        plugin = ident.partition("@")[0]
+        action = "uninstall" if release is None else "upgrade"
+        try:
+            record = user_install(before, ident)
+            if not record:
+                return
+            if release is not None:
+                package = installed_package(record, plugin)
+                if version_at_least(record.get("version"), release) and package and manifest_only(package):
+                    return
+            require(["plugin", action, ident, "--scope=user"], MARKETPLACE_COMMAND_TIMEOUT)
+            after = read_installed()
+            updated = user_install(after, ident)
+            if release is None:
+                if updated:
+                    raise TeamCatalogStopped("Oh My Pi did not remove its user install")
+                result.notes.append(f"team catalog: removed the user install of {ident}")
+            else:
+                package = installed_package(updated, plugin)
+                if not version_at_least(updated.get("version"), release) or not package or not manifest_only(package):
+                    raise TeamCatalogStopped("Oh My Pi did not install its manifest-only release")
+                if updated.get("enabled", True) != record.get("enabled", True):
+                    raise TeamCatalogStopped("Oh My Pi changed its enabled state")
+        except (TeamCatalogStopped, OSError, ValueError, TypeError, KeyError, AttributeError, IndexError) as error:
+            # Preserve other plugin rows when Oh My Pi writes a partial record before failing.
+            data = native_object(installed_path)
+            plugins = data.get("plugins", {})
+            if plugins.get(ident) != before.get(ident):
+                plugins[ident] = before[ident]
+                data["plugins"] = plugins
+                write_whole(installed_path, (json.dumps(data, indent=2) + "\n").encode())
+            result.notes.append(f"warning: {ident} could not complete {action}: {error}")
+
     def git_in(args: list[str], cwd: Path, check: bool = True) -> str:
         """The output of `git ARGS` in CWD, under the step's deadline. A failure stops the step, or
         with CHECK false gives "" (`git config` of a key that is not set exits 1)."""
@@ -2612,11 +2650,9 @@ def team_catalog_step(
                 raise TeamCatalogStopped(message) from error
             result.failures.append(message)
 
-    def ensure_replacement(save_cache: Callable[[str], None] | None, *, activate: bool) -> None:
+    def ensure_replacement(save_cache: Callable[[str], None] | None, *, activate: bool) -> set[Path]:
         if REPLACEMENT_SOURCE in skipped:
-            raise TeamCatalogStopped(f"{skip} skips {REPLACEMENT_SOURCE}; legacy plugins were not changed")
-        if result.replacement is False:
-            raise TeamCatalogStopped(f"{REPLACEMENT_ID} is not ready, so legacy plugins were not changed")
+            raise TeamCatalogStopped(f"{skip} skips {REPLACEMENT_SOURCE}")
         clone = result.clone or replacement_clone()
         if result.replacement is None:
             # No registration: add the clone. A failure from here on removes the registration and
@@ -2640,7 +2676,8 @@ def team_catalog_step(
             raise TeamCatalogStopped(f"{REPLACEMENT_ID} has an invalid catalog version: {json.dumps(version)}")
         source = catalog_package(clone.resolve(), entry)
         plugin_manifest(source, REPLACEMENT_NAME)
-        if not skill_files(source):
+        skills = set(skill_files(source))
+        if not skills:
             raise TeamCatalogStopped(f"{REPLACEMENT_ID} has no skills in the fetched catalog")
         wanted = package_files(source)
 
@@ -2662,6 +2699,7 @@ def team_catalog_step(
             record = user_install(read_installed(), REPLACEMENT_ID)
             if record.get("enabled") is not True or not is_current(record):
                 raise TeamCatalogStopped(f"`omp plugin enable {REPLACEMENT_ID}` did not enable its installed copy")
+        return skills
 
     def steps() -> None:
         # 1. What Oh My Pi holds, and the lock's entries.
@@ -2716,7 +2754,8 @@ def team_catalog_step(
             downloads.save_team_download = save_cache
         if kind != "repository":
             refresh_replacement(kind, clone)
-        refresh_installed = bool(result.replacement and user_install(installed, REPLACEMENT_ID))
+        replacement_users = [row for row in installed.get(REPLACEMENT_ID, []) if row.get("scope") == "user"]
+        refresh_installed = result.replacement is True and bool(replacement_users)
 
         # A machine with no team registration or orphaned team plugin may lack access to the private catalog.
         if not install and not own and all(ident.rpartition("@")[2] in names for ident in team_ids):
@@ -2766,25 +2805,27 @@ def team_catalog_step(
                     own, _names = record_registrations(after)
                     listed = after
         if current is None:
-            # The fetch failed: nothing is uninstalled and no registration is removed (R2).
-            result.failures.append(
-                f"{TEAM_CATALOG_SOURCE} could not be fetched, so no plugin is moved and no registration"
-                " is removed:\n" + "\n".join(tried)
-            )
+            replacement = f"; {REPLACEMENT_ID} was not installed" if install else ""
+            result.failures.append(f"{TEAM_CATALOG_SOURCE} could not be fetched{replacement}:\n" + "\n".join(tried))
             return
         if expected_revision is not None:
             clone = installed_path.parent / "cache/marketplaces" / current
             if not (clone / ".git").exists() or rev(clone, "HEAD") != expected_revision:
                 raise TeamCatalogStopped(f"the native team checkout does not match published Git HEAD {expected_revision}")
+        try:
+            root, entries = cached_catalog(installed_path.parent, current)
+            retired = retired_team_versions(root, entries)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError) as error:
+            replacement = f"; {REPLACEMENT_ID} was not installed" if install else ""
+            raise TeamCatalogStopped(f"{error}{replacement}") from error
         result.current = current
         result.notes.append(f"team catalog: fetched {TEAM_CATALOG_SOURCE}, whose catalog is named {current}")
 
-        # The old registration keeps a partial rename visible for the next run.
-        root, entries = cached_catalog(installed_path.parent, current)
         removed = set(RETIRED_TEAM_PLUGINS) - entries.keys()
+        retiring = removed | retired.keys()
         legacy = [
             ident for ident in team_ids
-            if ident.rpartition("@")[0] in RETIRED_TEAM_PLUGINS
+            if ident.rpartition("@")[0] in retiring
             and result.owns(ident.rpartition("@")[2])
         ]
         to_remove = [
@@ -2803,45 +2844,56 @@ def team_catalog_step(
         old_names = [name for name in own if name != current]
         moving = bool(to_move or old_names)
 
-        # The fetched catalog can stop carrying installed skills or remove their plugin IDs.
-        # Verify the replacement before either change reaches the installed packages.
-        retired = retired_team_versions(root, entries)
-        # A retired ID must remain installed for plugins that depend on it. An older catalog
-        # name cannot be upgraded through the refreshed registration without deleting the ID.
+        # A stub under the current name cannot replace an older ID while that ID is installed.
         blocked = [
-            ident for ident in legacy
-            if ident.rpartition("@")[0] in retired and ident.rpartition("@")[2] != current
+            ident for ident in team_ids
+            if ident.partition("@")[0] in retired and ident.partition("@")[2] != current
+            and (result.owns(ident.partition("@")[2]) or ident.partition("@")[2] not in names)
             and user_install(installed, ident)
         ]
-        kept = {ident.rpartition("@")[0] for ident in blocked}
-        activate = False
-        if any(
-            record.get("enabled", True)
-            for ident in blocked
-            if (record := user_install(installed, ident))
-        ):
-            # The replacement supplies both sets of skills. Enabling it while an active old ID
-            # cannot move would leave duplicate owners even if we upgraded the other ID.
-            kept.update(retired)
-            result.failures.append(f"the manifest-only release has catalog name {current}; keeping {', '.join(blocked)}")
-        else:
-            activate = install or bool(to_remove) or any(
-                user_install(installed, f"{plugin}@{current}") for plugin in retired.keys() - kept
-            )
+        to_stub = {
+            plugin: release for plugin, release in retired.items()
+            if f"{plugin}@{current}" in legacy and user_install(installed, f"{plugin}@{current}")
+            and not any(ident.partition("@")[0] == plugin for ident in blocked)
+        }
+        if blocked:
+            prefix = "team catalog:" if to_remove or to_stub else "warning:"
+            result.notes.append(f"{prefix} keeping {', '.join(blocked)} under their older catalog name")
+        activate = install or bool(to_remove or to_stub)
         if activate or refresh_installed:
-            try:
-                ensure_replacement(save_cache, activate=activate)
-            except (TeamCatalogStopped, OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, SystemExit):
-                result.current = None
-                raise
+            if result.replacement is False and REPLACEMENT_SOURCE not in skipped:
+                # The independent refresh already reported its failure.
+                to_stub.clear()
+            else:
+                try:
+                    skills = ensure_replacement(save_cache, activate=activate)
+                except (TeamCatalogStopped, OSError, ValueError, TypeError, KeyError, AttributeError, IndexError) as error:
+                    if downloads.cutover_state is not None:
+                        result.current = None
+                        raise
+                    reason = f"{REPLACEMENT_ID} is unavailable: {error}"
+                    if install or (refresh_installed and (
+                        not activate or len(replacement_users) == 1 and replacement_users[0].get("enabled", True)
+                    )):
+                        result.failures.append(reason)
+                    else:
+                        result.notes.append(f"warning: keeping the legacy team plugins. {reason}")
+                    to_stub.clear()
+                else:
+                    uncovered = []
+                    for ident in to_remove:
+                        record = user_install(installed, ident)
+                        package = installed_package(record, ident.partition("@")[0])
+                        if record.get("installPath") and (package is None or not skills.issuperset(skill_files(package))):
+                            uncovered.append(ident)
+                        else:
+                            change_legacy(ident)
+                    if uncovered:
+                        result.notes.append(
+                            f"warning: keeping {', '.join(uncovered)}; could not verify their skills in {REPLACEMENT_ID}"
+                        )
 
-        if activate:
-            for ident in to_remove:
-                require(["plugin", "uninstall", ident, "--scope=user"], MARKETPLACE_COMMAND_TIMEOUT)
-                if user_install(read_installed(), ident):
-                    raise TeamCatalogStopped(f"`omp plugin uninstall {ident}` did not remove its user install")
-                result.notes.append(f"team catalog: removed the user install of {ident}")
-
+        kept: set[str] = set()
         # 6. Uninstall each plugin to move: Oh My Pi refuses the new ID while the old one is
         # installed, so a plugin whose old ID stays gets no install in this run.
         for ident in to_move:
@@ -2896,29 +2948,11 @@ def team_catalog_step(
                         result.notes.append(f"team catalog: removed the registration {name}")
                 holding = read_installed()
 
-        # 9. Versions against the lock or a newer manifest-only release. The sync-only call
-        # upgrades to that release too; the other plugins still follow UPGRADE and the lock.
         for plugin in (*TEAM_CATALOG_PLUGINS, *RETIRED_TEAM_PLUGINS):
             ident = f"{plugin}@{current}"
-            release = retired.get(plugin)
-            if plugin in removed or ident not in holding or plugin in kept:
+            if plugin in retiring or ident not in holding or plugin in kept:
                 continue
             try:
-                if release is not None:
-                    record = user_install(holding, ident)
-                    if not record:
-                        continue
-                    package = installed_package(record, plugin)
-                    if version_at_least(record.get("version"), release) and package and manifest_only(package):
-                        continue
-                    require(["plugin", "upgrade", ident, "--scope=user"], MARKETPLACE_COMMAND_TIMEOUT)
-                    updated = user_install(read_installed(), ident)
-                    package = installed_package(updated, plugin)
-                    if not version_at_least(updated.get("version"), release) or not package or not manifest_only(package):
-                        raise TeamCatalogStopped(f"`omp plugin upgrade {ident}` did not install its manifest-only release")
-                    if updated.get("enabled", True) != record.get("enabled", True):
-                        raise TeamCatalogStopped(f"`omp plugin upgrade {ident}` changed its enabled state")
-                    continue
                 if plugin not in wanted or not (upgrade or ident in installed_now):
                     continue
                 want = wanted[plugin].get("version")
@@ -2938,6 +2972,8 @@ def team_catalog_step(
                     result.failures.append(below_lock(ident, have, want, lock))
             except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError) as error:
                 result.failures.append(f"{plugin}: cannot install marketplace pin: {error}")
+        for plugin, release in to_stub.items():
+            change_legacy(f"{plugin}@{current}", release)
 
     try:
         steps()

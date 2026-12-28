@@ -346,6 +346,8 @@ def cache_catalog(source, name):
         version = catalog_version(source, plugin)
         write_payload(root / "plugins" / plugin, plugin, version, plugin in found.get("manifest_only", []))
         entries.append({"name": plugin, "version": version, "source": f"./plugins/{plugin}"})
+    if duplicate := found.get("duplicate_entry"):
+        entries.extend(entry.copy() for entry in entries[:] if entry["name"] == duplicate)
     write_json(root / "marketplace.json", {"name": name, "plugins": entries})
 
 
@@ -419,6 +421,8 @@ if args[:2] in (["plugin", "install"], ["plugin", "uninstall"]) and len(args) ==
             refuse(f'Plugin "{ident}" is not installed')
         if ident in fail.get("uninstall", []):
             refuse(f"Failed to uninstall {ident}: EBUSY: resource busy or locked")
+        if ident in fail.get("uninstall_noop", []):
+            sys.exit(0)
         remaining = [row for row in records if explicit_user and row["scope"] != "user"]
         if remaining:
             plugins[ident] = remaining

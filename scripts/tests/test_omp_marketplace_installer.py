@@ -899,7 +899,10 @@ exit "$rc"
 
     def test_entrypoint_stops_when_its_own_cutover_rollback_fails(self) -> None:
         registry = self.installer_machine(cutover=True)
-        self.env["FAKE_OMP_FAIL"] = "dev-infra"
+        producer = "agent-infra@agent-infra"
+        state = fake_omp.read_state(self.state_path)
+        state["fail"] = {"enable": [producer]}
+        fake_omp.write_state(self.state_path, state)
         # Let the real team command run, then make one real rollback rename fail.
         driver = f"""#!/usr/bin/env python3
 from pathlib import Path
@@ -920,7 +923,9 @@ raise SystemExit(runpy.run_path({str(FOLLOW_SCRIPT)!r})["main"]())
 
         self.assertIn("fixture refused to replace the install store during rollback", run.stderr)
         self.assertTrue(registry.with_name(".marketplaces.json.dotfiles-follow-cutover").is_symlink())
-        self.assertIn(["plugin", "upgrade", f"dev-infra@{CATALOG}", "--scope=user"], self.calls())
+        calls = self.calls()
+        self.assertLess(calls.index(["plugin", "install", producer, "--scope=user"]),
+                        calls.index(["plugin", "enable", producer, "--scope=user"]))
         print(f"current cutover: installer returned {run.returncode}, later updates {self.late_marketplace_updates()}")
         self.assertEqual((run.returncode, self.late_marketplace_updates()), (3, []), run.stdout + run.stderr)
 

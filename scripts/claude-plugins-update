@@ -35,20 +35,21 @@ marketplaces and ten plugins took 5 min 16 s and 20 CPU-minutes, so a run with n
 none. Other declared marketplaces with no registration are normally left to Claude Code.
 Before updating a legacy theorem-skills user install to a manifest-only release or removing an ID
 absent from the catalog, check that agent-infra is installed and enabled in the same configuration.
-If the replacement is unavailable, warn and keep the installed legacy copies.
+If the replacement cannot be confirmed, or a legacy plugin command fails, warn and continue
+with the other updates. If Claude Code reports a successful uninstall, verify the user record is gone.
 When DOTFILES_TEAM_CATALOG_REVISION names a commit, refresh the canonical team catalog if its
 checkout differs, even if the last fetch was recent. Do not update its plugins from another commit.
 
-The run exits 1 if any command fails, or if Claude Code is missing with a legacy user install
-or an installed Legion plugin that needs a pin change.
+Independent command failures still make the run exit 1. Missing Claude Code also fails a pending
+Legion plugin pin change.
 scripts/dotfiles-sync's tools step runs it for ~/.dotfiles alone, so `dotfiles-sync local` and
 dotfiles-publish run it after each move.
 The updater restores settings formatting (Claude.put_back). It keeps a legacy enable entry deletion
-when it is the only byte change Claude Code made to settings.json. It adds no Agent
-Infra entry, except in two cases that leave the sparse declaration in the file for the person to
-remove: the run is killed (SIGKILL) after Claude Code's add, or Claude Code changes another key of
-the file during the move. A SIGTERM ends the run through the same put_back. An Agent Infra
-declaration already there follows the sparse catalog the run registers.
+only after verifying the user uninstall and confirming every byte outside the entry still matches.
+It adds no Agent Infra entry, except in two cases that leave the sparse declaration in the file for
+the person to remove: the run is killed (SIGKILL) after Claude Code's add, or Claude Code changes
+another key of the file during the move. A SIGTERM ends the run through the same put_back. An Agent
+Infra declaration already there follows the sparse catalog the run registers.
 """
 
 from __future__ import annotations
@@ -166,39 +167,75 @@ def find_claude(dotfiles: Path) -> Path | None:
     return None
 
 
+def warn_legacy(problem: str) -> None:
+    log(f"warning: legacy {TEAM_MARKET} installs were not changed. {problem}.")
+
+
+def only_deleted_enable_entry(before: bytes, after: bytes, plugin: str) -> bool:
+    entry = re.escape(json.dumps(plugin).encode()) + rb"[ \t]*:[ \t]*(?:true|false)"
+    # A comma belongs to the deleted entry. For a whole line, its indentation goes with it.
+    for pattern in (
+        rb"(?m)^[ \t]*" + entry + rb",[ \t]*\r?\n",
+        rb",[ \t]*\r?\n[ \t]*" + entry + rb"[ \t]*(?=\r?\n)",
+        entry + rb",[ \t]*",
+        rb",[ \t]*" + entry,
+        entry,
+    ):
+        for match in re.finditer(pattern, before):
+            if before[:match.start()] + before[match.end():] == after:
+                return True
+    return False
+
+
 class Claude:
     """Runs `claude` on one configuration directory and protects its settings.json."""
 
     def __init__(self, config: Path, binary: Path) -> None:
+        self.config: Path = config
         self.binary: Path = binary
         self.env: dict[str, str] = {**os.environ, "CLAUDE_CONFIG_DIR": str(config)}
         self.settings: Path = config / "settings.json"
         self.held: bytes | None = self.settings.read_bytes() if self.settings.exists() else None
         self.failures: list[str] = []
 
-    def run(self, args: list[str], *, sync_plugins: bool = False, check_settings: bool = True) -> str | None:
-        """Return stdout on success; on failure record the command, status and last output."""
+    def run(self, args: list[str], *, sync_plugins: bool = False, required: bool = True,
+            check_settings: bool = True) -> str | None:
+        """Return stdout on success, or report a command failure."""
         env = {**self.env, "CLAUDE_CODE_SYNC_PLUGIN_INSTALL": "1"} if sync_plugins else self.env
-        result = subprocess.run(
-            [str(self.binary), *args], cwd="/", env=env, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, check=False,
-        )
+        try:
+            result = subprocess.run(
+                [str(self.binary), *args], cwd="/", env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, check=False,
+            )
+        except OSError as error:
+            if required:
+                raise
+            log(f"could not start `claude {' '.join(args)}`: {error}")
+            return None
         if check_settings:
-            uninstalled = args[2] if (
-                result.returncode == 0 and args[:2] == ["plugin", "uninstall"] and args[2] in LEGACY_IDS
-            ) else None
-            self.put_back(uninstalled)
+            uninstalling = args[2] if args[:2] == ["plugin", "uninstall"] and args[2] in LEGACY_IDS else None
+            removed = False
+            if uninstalling and result.returncode == 0:
+                try:
+                    removed = uninstalling not in installed(self.config)
+                except (OSError, ValueError) as error:
+                    log(f"warning: could not verify the user uninstall of {uninstalling}: {error}")
+                else:
+                    if not removed:
+                        log(f"warning: Claude Code did not remove the user install of {uninstalling}")
+            self.put_back(uninstalling, removed=removed)
         shown = "`claude " + " ".join(args) + "`"
         if result.returncode == 0:
             log(f"{shown} passed")
             return result.stdout
         tail = "\n".join((result.stdout + result.stderr).strip().splitlines()[-5:])
-        self.failures.append(f"{shown} exited {result.returncode}: {tail}")
+        if required:
+            self.failures.append(f"{shown} exited {result.returncode}: {tail}")
         log(f"{shown} exited {result.returncode}:\n{tail}")
         return None
 
-    def put_back(self, uninstalled: str | None = None, *, agent_infra_move: bool = False,
-                 agent_infra_source: JsonObject | None = None) -> None:
+    def put_back(self, uninstalling: str | None = None, *, removed: bool = False,
+                 agent_infra_move: bool = False, agent_infra_source: JsonObject | None = None) -> None:
         """Undo Claude Code's rewrite of settings.json, which here is the tracked .claude/settings.json.
 
         `claude plugin marketplace add` writes the marketplace it adds into the user settings, and
@@ -213,8 +250,8 @@ class Claude:
         registered: Claude Code refuses `claude plugin marketplace update` while the declared source
         differs from the registered one.
 
-        After the scoped uninstall of UNINSTALLED, restore the saved bytes unless the uninstall only
-        deleted its enable entry.
+        After the scoped uninstall of UNINSTALLING, restore the saved bytes unless a verified
+        uninstall (REMOVED) only deleted its enable entry.
         """
         if self.held is None:
             return
@@ -229,17 +266,14 @@ class Claude:
             expected = expected_settings(self.held, now, agent_infra_move, agent_infra_source)
             previous = cast(object, json.loads(self.held))
             current = cast(object, json.loads(now))
-            if expected is None and uninstalled is not None and isinstance(previous, dict) and isinstance(current, dict):
+            if expected is None and uninstalling is not None and isinstance(previous, dict) and isinstance(current, dict):
                 original = cast(JsonObject, previous)
                 enabled = as_object(original.get("enabledPlugins"))
-                _ = enabled.pop(uninstalled, None)
+                _ = enabled.pop(uninstalling, None)
                 if not enabled and "enabledPlugins" not in current:
                     _ = original.pop("enabledPlugins", None)
                 if original == current:
-                    # Accept the deletion only when every byte outside it still matches.
-                    deleted = len(self.held) - len(now)
-                    start = next((i for i, (old, new) in enumerate(zip(self.held, now)) if old != new), len(now))
-                    if deleted > 0 and self.held[start + deleted:] == now[start:]:
+                    if removed and only_deleted_enable_entry(self.held, now, uninstalling):
                         self.held = now
                         return
                     expected = cast(object, json.loads(self.held))
@@ -253,7 +287,7 @@ class Claude:
         if expected == cast(object, json.loads(self.held)):
             settled = self.held
             reason = (f"as it was before {PRODUCER_MARKET}'s move" if agent_infra_move
-                      else f"as it was: Claude Code rewrote settings while removing {uninstalled}" if uninstalled
+                      else f"as it was: Claude Code rewrote settings while removing {uninstalling}" if uninstalling
                       else "as it was: Claude Code wrote the same settings in its own form")
         else:
             settled = now if expected == cast(object, json.loads(now)) else (
@@ -504,7 +538,7 @@ def producer_problem(claude: Claude, registered: JsonObject, record: JsonObject,
             or not skills or not needed <= skills):
         return f"{PRODUCER_ID} does not provide all the retiring skills"
     failure_count = len(claude.failures)
-    listing = claude.run(["plugin", "list", "--json"])
+    listing = claude.run(["plugin", "list", "--json"], required=False)
     if listing is None or len(claude.failures) != failure_count:
         return f"could not confirm whether {PRODUCER_ID} is active"
     rows = cast(object, json.loads(listing))
@@ -517,13 +551,13 @@ def producer_problem(claude: Claude, registered: JsonObject, record: JsonObject,
     return None
 
 
-def pending_legacy_actions(claude: Claude, config: Path, plugins: dict[str, JsonObject]) -> dict[str, str | None] | None:
+def pending_legacy_actions(claude: Claude, config: Path, plugins: dict[str, JsonObject]) -> dict[str, str] | None:
     """Commands for installed legacy IDs after checking the replacement."""
     known = read_object(config / "plugins/known_marketplaces.json")
     team = as_object(known.get(TEAM_MARKET))
     if not is_github_source(team, TEAM_SOURCE):
         raise ValueError(f"could not confirm the source of {TEAM_MARKET}")
-    retiring: dict[str, str | None] = {}
+    retiring: dict[str, str] = {}
     needed: set[Path] = set()
     for plugin in sorted(LEGACY_IDS & plugins.keys()):
         package = catalog_package(team, TEAM_MARKET, plugin.partition("@")[0])
@@ -533,12 +567,11 @@ def pending_legacy_actions(claude: Claude, config: Path, plugins: dict[str, Json
         if isinstance(location, str) and location and Path(location).is_dir():
             old = Path(location)
             if package is not None and manifest_only(old):
-                retiring[plugin] = None
                 continue
             needed.update(skill_paths(old))
         retiring[plugin] = "uninstall" if package is None else "update"
     if retiring and (problem := producer_problem(claude, known, installed(config).get(PRODUCER_ID, {}), needed)):
-        log(f"warning: legacy {TEAM_MARKET} installs were not changed. {problem}.")
+        warn_legacy(problem)
         return None
     return retiring
 
@@ -585,15 +618,13 @@ def main() -> int:
         legion_pins = legion_npm_pins(legion_source)
         binary = find_claude(dotfiles)
         if binary is None:
+            if LEGACY_IDS & before.keys():
+                warn_legacy(f"no claude on PATH to verify {PRODUCER_ID}")
             stale = [f"{plugin}: {before[plugin].get('version')} -> {version}"
                      for plugin, version in legion_pins.items()
                      if plugin in before and before[plugin].get("version") != version]
             if stale:
                 log(f"no claude on PATH; cannot update {', '.join(stale)}")
-                return 1
-            legacy = sorted(LEGACY_IDS & before.keys())
-            if legacy:
-                log(f"no claude on PATH; cannot update {', '.join(legacy)}")
                 return 1
             log("no claude on PATH; Claude Code plugins not updated")
             return 0
@@ -689,28 +720,23 @@ def main() -> int:
                     claude.failures.append(reason)
                     log(reason)
                     continue
-        retiring: dict[str, str | None] | None = {}
+        retiring: dict[str, str] | None = {}
         if canonical_team and LEGACY_IDS & plugins.keys():
             try:
                 # A previous run may have fetched the catalog and then refused the cutover.
                 retiring = pending_legacy_actions(claude, config, plugins)
             except (OSError, ValueError) as error:
                 retiring = None
-                reason = f"{error}; legacy {TEAM_MARKET} installs were not changed"
-                claude.failures.append(reason)
-                log(reason)
+                warn_legacy(f"could not verify {PRODUCER_ID} for retirement: {error}")
         for plugin in plugins:
             action = (retiring or {}).get(plugin)
-            if (retiring is None and plugin in LEGACY_IDS) or (why is None and action is None):
+            legacy = canonical_team and plugin in LEGACY_IDS
+            if (retiring is None and legacy) or (why is None and action is None):
                 continue
             scope = USER_SCOPE if name == TEAM_MARKET else []
-            if claude.run(["plugin", action or "update", plugin, *scope]) is not None and action == "uninstall":
-                try:
-                    if plugin in installed(config):
-                        raise ValueError(f"Claude Code did not remove the user install of {plugin}")
-                except (OSError, ValueError) as error:
-                    claude.failures.append(str(error))
-                    log(str(error))
+            command = action or "update"
+            if claude.run(["plugin", command, plugin, *scope], required=not legacy) is None and legacy:
+                log(f"warning: Claude Code could not {command} the user install of {plugin}")
 
     try:
         after = installed(config)

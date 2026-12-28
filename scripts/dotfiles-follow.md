@@ -188,8 +188,9 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    per-version lock in mise's cache.
    The team step reads `theorem-labs/verification-skills` for `verification` and `tasks`.
    Oh My Pi names each registration after its catalog.
-   - If `$XDG_CONFIG_HOME/omp/skip-marketplaces` (default: `~/.config/omp/skip-marketplaces`)
-     lists the source, the step skips the catalog without changing existing installs.
+   - A machine that skips `theorem-labs/verification-skills` in Oh My Pi's skip file
+     (`$XDG_CONFIG_HOME/omp/skip-marketplaces`, normally `~/.config/omp/skip-marketplaces`)
+     also gets no agent-infra from this step. To get it there, remove that skip.
    - The sync and follow modes skip the team fetch when Oh My Pi has no registration or
      unregistered plugin from the team catalog.
    - Otherwise it fetches the catalog once in each run, whatever the installed versions. It runs
@@ -201,12 +202,20 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    - After a catalog rename, the step moves `verification` and `tasks` to the new name. It
      uninstalls the old IDs and installs the missing new IDs. It keeps the old registration for
      retry until both plugins are installed under the new name and nothing uses the old one.
-   - The installer bootstraps `verification`, `tasks` and `agent-infra`. Follow installs the team
-     plugins to finish a rename and upgrades them if they fall below their lock entries.
-   - Sync and follow install and enable `agent-infra` when a user install of `engineering` or
-     `dev-infra` can upgrade to a manifest-only release at the current catalog name, or when the
-     refreshed catalog drops its ID. A dropped ID is removed only from a catalog registered to
-     the team source at the start of the run.
+   - The installer installs `verification`, `tasks` and `agent-infra`. It still installs
+     `verification` and `tasks` if agent-infra cannot be made ready, then reports the agent-infra
+     failure to `install.sh`. Follow upgrades the retained plugins when they fall below their lock entries.
+     Older lock entries for `engineering` and `dev-infra` use the same version checks while the fetched
+     catalog still publishes their full packages.
+   - Sync and follow install and enable `agent-infra` when an eligible `engineering` or `dev-infra`
+     user install can move to a manifest-only release or can be removed because the catalog dropped
+     its ID. If the replacement cannot be made ready for retirement, they keep the old copies,
+     print a warning and run the Claude updater. Sync leaves existing retained pins at their
+     installed versions. Follow brings them to the lock.
+   - Removal requires a user install from a catalog already registered to the team source at the
+     start of the run. The installed, enabled replacement must provide the retiring copy's skills.
+     Copies from other sources, project installations, and copies under names that have never
+     been registered are kept. An old-name copy stays while the catalog still lists its stub.
      If the marketplace step fails, it restores the saved Oh My Pi
      downloads and their registrations. If it cannot confirm or restore a download, it keeps the
      backup and reports its path. Outside the repository-to-clone switch, an earlier successful
@@ -282,10 +291,10 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    (120 s for a fetch of the team catalog), and the marketplace step has a 300 s budget. Follow
    saves the working lock before plugin commands and restores those bytes after the commands.
    It does not read the Git index to undo native client changes.
-   omp installs a catalog plugin only at the version its catalog resolves now, so no machine can go
-   back to an older entry. A plugin at or above its entry gets no upgrade or version failure. A
-   plugin below its entry is upgraded after a fetch of its catalog, and is a version failure only
-   if it is still below afterward; a failed omp command is a failure whatever the version.
+   Oh My Pi installs a catalog plugin at the version its catalog currently resolves.
+   For other marketplace pins, a plugin at or above its entry gets no upgrade or version failure.
+   A plugin below its entry is upgraded after a fetch of its catalog. Its version check fails if it
+   is still below the entry afterward. A failed command to update one of those pins reports a failure.
    Dotted-number strings compare numerically; any other pair must be equal JSON values of the same
    type, and object key order does not matter. An installed plugin whose lock entry has an empty
    or missing version is a failure. Every omp command removes `OMP_PROFILE`, `PI_PROFILE`, and
