@@ -131,9 +131,8 @@ jobs:
           shards: ${{ strategy.job-total }}
           weights: .github/scripts-tests-weights.json
 
-  # The run's result: every shard passed, every test file pytest found ran in exactly one shard, and
-  # their reports together hold no skip the list does not name and leave no test file under
-  # scripts/tests unrun.
+  # The run's result: every shard passed, every test file pytest found was collected in exactly one
+  # shard and ran a test there, and the reports together hold no skip the list does not name.
   scripts-tests:
     needs: scripts-tests-shard
     if: always()
@@ -151,7 +150,7 @@ jobs:
           pattern: scripts-tests-shard-junit-*
           path: ${{ runner.temp }}/shards
           merge-multiple: true
-      - name: every shard passed, every test file ran once, and the skip-list guard on all reports
+      - name: every shard passed, every test file ran in one shard, and the skip-list guard
         env:
           RESULT: ${{ needs.scripts-tests-shard.result }}
           SHARDS: ${{ runner.temp }}/shards
@@ -176,8 +175,12 @@ jobs:
           scripts/pytest-shard --check "$SHARDS" || rc=1
           shopt -s nullglob
           reports=("$SHARDS"/pytest-junit-*-of-*.xml)
-          if ((${#reports[@]})); then
-            scripts/pytest-expected-skips "${reports[@]}" scripts/tests || rc=1
+          found=("$SHARDS"/found-1-of-*.txt)
+          # The guard holds each test file pytest found (shard 1's list: --check holds every shard's
+          # to it) to a test that ran, and every report to the skip list. --check has said what is
+          # missing when there is no report or list.
+          if ((${#reports[@]} && ${#found[@]} == 1)); then
+            scripts/pytest-expected-skips --files "${found[0]}" "${reports[@]}" scripts/tests || rc=1
           else
             rc=1
           fi

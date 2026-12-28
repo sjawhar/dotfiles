@@ -27,10 +27,10 @@ inputs:
       This job's shard, from 1, when the job is one of the shards input's jobs that split the test
       directory between them: of the test files pytest finds in the directory, pytest collects only
       those scripts/pytest-shard gives this shard. The artifact `<job>-junit-<shard>` holds
-      found-, ran- and pytest-junit-<shard>-of-<shards>: what pytest found, what this shard ran,
-      and its report, for the job that needs every shard to check with `scripts/pytest-shard
-      --check` and scripts/pytest-expected-skips. The skip-list guard does not run here (the skips
-      input is unused).
+      found-, ran- and pytest-junit-<shard>-of-<shards>: what pytest found, what this shard
+      collected, and its report, for the job that needs every shard to check with `scripts/pytest-shard
+      --check` and `scripts/pytest-expected-skips --files`. The skip-list guard does not run here
+      (the skips input is unused).
     required: false
     default: ""
   shards:
@@ -55,8 +55,9 @@ runs:
     # beside this file, records in the report the node id and the file pytest collected each test
     # under: junit files a test under the file that defines it.
     # scripts/tests/test_pytest_expected_skips.py tests each failure the guard reports. A shard
-    # leaves the guard to the job that reads every shard's files, which also fails on a test file
-    # pytest found that no shard ran and on one two shards ran (scripts/tests/test_pytest_shard.py).
+    # leaves the guard to the job that reads every shard's files, which holds each test file pytest
+    # found, not only those the guard's walk finds, to one shard and a test that ran
+    # (scripts/tests/test_pytest_shard.py).
     - name: pytest, then the skip-list guard
       shell: bash
       env:
@@ -102,7 +103,7 @@ runs:
         [[ -n "$SHARD" ]] || scripts/pytest-expected-skips "$report" "$TESTS" || rc=1
         exit "$rc"
     # The report names each test and its result, for reading what a run collected and ran; a
-    # shard's artifact also holds the lists of test files it found and ran.
+    # shard's artifact also holds the lists of test files it found and collected.
     - uses: actions/upload-artifact@v7
       if: always()
       with:

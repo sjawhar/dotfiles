@@ -6,14 +6,15 @@ scripts/pytest-expected-skips holds the skip list against the node id and the fi
 so this plugin records both as properties of each test case. The pytest-guarded action loads it with
 `-p pytest_collected_ids`.
 
-A test file is one pytest's collection made a test module of (pytest.Module, a doctest text file included), whether
-its tests then run, skip or fail to import: pytest finds it by its own file patterns and directory walk, symbolic links
-to directories included. Each is named by its path from the root, one a line. Two options, for the shards of
-scripts-tests (scripts/pytest-shard):
-- `--only-files=PATH`: pytest collects a test module only from the files PATH lists. It still walks the paths it is
-  given as a whole run would, so it finds those files as that run would, whatever their names hold (`::` included);
-  the others are left as if they were never found, and are not imported.
-- `--collected-files=PATH`: writes to PATH the test files the run collected, after `--only-files`.
+A test file is one that pytest's collection made a file collector of (pytest.File: a Python module, a doctest text file,
+or a file a plugin or conftest collects), whether its tests then run, skip or fail to import: pytest finds it by its own
+file patterns and directory walk, symbolic links to directories included. Each is named by its path from the root, one
+a line. Two options, for the shards of scripts-tests (scripts/pytest-shard):
+- `--only-files=PATH`: pytest collects tests only from the test files PATH lists. It still walks the paths it is given
+  as a whole run would, so it finds those files as that run would, whatever their names hold (`::` included); the
+  others are left as if they were never found, and are not imported.
+- `--collected-files=PATH`: writes to PATH the test files the run collected, after `--only-files`. A test that a later
+  step deselects is still collected: scripts/pytest-expected-skips, given this list, holds each file to a test that ran.
 """
 
 from __future__ import annotations
@@ -30,9 +31,9 @@ ONLY = pytest.StashKey["set[str] | None"]()
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--collected-files", metavar="PATH",
-                     help="write each file pytest collects a test module from, one a line from the root, to PATH")
+                     help="write each file pytest collects tests from, one a line from the root, to PATH")
     parser.addoption("--only-files", metavar="PATH",
-                     help="collect test modules only from the files PATH lists, one a line from the root")
+                     help="collect tests only from the files PATH lists, one a line from the root")
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -46,7 +47,7 @@ def pytest_configure(config: pytest.Config) -> None:
 def pytest_collect_file(file_path: Path, parent: pytest.Collector) -> Generator[None, list[pytest.Collector],
                                                                                list[pytest.Collector]]:
     collectors = yield
-    if any(isinstance(collector, pytest.Module) for collector in collectors):
+    if any(isinstance(collector, pytest.File) for collector in collectors):
         path = os.path.relpath(file_path, parent.config.rootpath).replace(os.sep, "/")
         only = parent.config.stash[ONLY]
         if only is not None and path not in only:

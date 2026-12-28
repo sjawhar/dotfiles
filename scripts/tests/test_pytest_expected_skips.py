@@ -322,3 +322,38 @@ def test_a_missing_shard_report_is_no_pass(tmp_path):
     assert r.returncode == 1
     assert fails(r) == ["FAIL: cannot tell what ran: 3 test files under t, and the report report-1.xml is there, "
                         "the report report-2.xml is missing"]
+
+
+# With --files, the files the guard expects to run are those the list names (pytest's own list, in scripts-tests), not
+# those of its walk: a doctest text file it names is held to a test that ran like any other.
+def guard_files(tmp: Path, names: list[str] | None, listed: str = LISTED) -> subprocess.CompletedProcess[str]:
+    if names is not None:
+        _ = (tmp / "files.txt").write_text("".join(f"{name}\n" for name in names), encoding="utf-8")
+    return subprocess.run([sys.executable, str(SCRIPT), "--files", "files.txt", "report.xml", "t"], cwd=tmp,
+                          capture_output=True, text=True, env={**os.environ, "EXPECTED_SKIPS": listed})
+
+
+NOTES = {**SUITE, "test_notes.txt": ">>> 1 + 1\n2\n"}
+FOUND = ["t/sub/test_c.py", "t/test_a.py", "t/test_b.py", "t/test_notes.txt"]
+
+
+def test_the_files_a_list_names_are_the_files_it_expects_to_run(tmp_path):
+    assert run(tmp_path, NOTES, LISTED).returncode == 0
+    r = guard_files(tmp_path, FOUND)
+    assert r.returncode == 0, r.stdout
+    assert "    1 ran  t/test_notes.txt" in r.stdout.splitlines()
+    assert "8 collected, 5 ran, 3 skipped, in 4 files" in r.stdout
+
+
+def test_a_file_the_list_names_that_ran_no_test_fails(tmp_path):
+    assert run(tmp_path, NOTES, LISTED, "--deselect=t/test_notes.txt::").returncode == 0
+    r = guard_files(tmp_path, FOUND)
+    assert r.returncode == 1
+    assert fails(r) == [f"FAIL: t/test_notes.txt {RAN_NONE}"]
+
+
+def test_a_list_that_cannot_be_read_is_no_pass(tmp_path):
+    assert run(tmp_path, NOTES, LISTED).returncode == 0
+    r = guard_files(tmp_path, None)
+    assert r.returncode == 1
+    assert fails(r) == ["FAIL: cannot tell what ran: 0 test files listed in files.txt, and the report report.xml is there"]

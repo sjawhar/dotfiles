@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 """Whether a pytest run ran every test it should: the guard of a CI job whose skip list names what may not run.
 
-Usage: EXPECTED_SKIPS=<list> pytest-expected-skips JUNIT_XML... TEST_DIR
+Usage: EXPECTED_SKIPS=<list> pytest-expected-skips [--files LIST] JUNIT_XML... TEST_DIR
 
 JUNIT_XML is the run's report (`pytest -p pytest_collected_ids --junitxml=... -o junit_family=xunit1`, with
 .github/actions/pytest-guarded on PYTHONPATH): the plugin records the node id and the file pytest collected each test
 under, which junit alone does not give. Several reports are the shards of one run, each of which ran a share of
 TEST_DIR's files (scripts/pytest-shard): they are held together as that run's one report. TEST_DIR is the directory
 the run collected, whose test_*.py and *_test.py files (pytest's default file patterns), at any depth and through a
-symbolic link to a directory as pytest walks one, are the files it expects to run. EXPECTED_SKIPS lists the tests that
-may skip, one node id a line (`<file>::<class>::<test>`; a class or a file names every test in it, and a test with no
-parameter id names each of its parameters), each under a `# ` line giving the reason; the reason line before an entry
-is its reason.
+symbolic link to a directory as pytest walks one, are the files it expects to run. With `--files LIST`, the files it
+expects to run are instead those LIST names, one a line from the checkout root: the test files pytest itself found
+(the plugin's `--collected-files`), doctest and plugin-collected files and each path through a link included.
+EXPECTED_SKIPS lists the tests that may skip, one node id a line (`<file>::<class>::<test>`; a class or a file names
+every test in it, and a test with no parameter id names each of its parameters), each under a `# ` line giving the
+reason; the reason line before an entry is its reason.
 
 It prints each file's count of tests that ran, then a count line, then each failure, and exits 1 on any of:
 - a test that skipped and that the list does not name;
 - a listed test that ran;
 - a list entry that names no test that skipped (a test renamed or gone, or one that now runs);
-- a test file under TEST_DIR that ran no test: it collected none, or skipped every one. The one exception is a file
+- a test file it expects to run that ran no test: it collected none, or skipped every one. The one exception is a file
   the list names as a whole, and only when pytest reports a skip from that very file, a module-level skip included:
   its entry says that no test in it runs here;
 - a test that more than one report holds: the shards that wrote them overlap;
@@ -45,14 +47,14 @@ from pathlib import Path
 def expected_skips(text: str) -> dict[str, str]:
     """The list's entries, each mapped to the reason line above it. An entry before any reason is refused."""
     listed: dict[str, str] = {}
-    reason = None
+    reason: str | None = None
     for line in text.splitlines():
         line = line.strip()
         if line.startswith("#"):
             reason = line
-        elif line and reason is None:
-            raise ValueError(f"the skip list names {line} under no reason")
         elif line:
+            if reason is None:
+                raise ValueError(f"the skip list names {line} under no reason")
             listed[line] = reason
     return listed
 
@@ -60,7 +62,8 @@ def expected_skips(text: str) -> dict[str, str]:
 def test_files(test_dir: Path) -> list[str]:
     """TEST_DIR's test files, through links to directories (Path.rglob does not follow them); a directory already seen
     by its real path is not walked again, so a link to a directory above it ends."""
-    found, seen = set(), set()
+    found: set[str] = set()
+    seen: set[str] = set()
     for root, dirs, names in os.walk(test_dir, followlinks=True):
         real = os.path.realpath(root)
         if real in seen:
@@ -72,12 +75,23 @@ def test_files(test_dir: Path) -> list[str]:
     return sorted(found)
 
 
-def check(reports: list[Path], test_dir: Path, listed: dict[str, str]) -> tuple[list[str], list[str]]:
+def listed_files(inventory: Path) -> list[str]:
+    """The test files LIST names; none when it cannot be read."""
+    try:
+        text = inventory.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return sorted({line.strip() for line in text.splitlines() if line.strip()})
+
+
+def check(reports: list[Path], test_dir: Path, listed: dict[str, str],
+          inventory: Path | None = None) -> tuple[list[str], list[str]]:
     """The lines to print and the failures, for the run whose junit reports are REPORTS."""
-    files = test_files(test_dir)
+    files = test_files(test_dir) if inventory is None else listed_files(inventory)
     if not files or not all(report.is_file() for report in reports):
+        where = f"under {test_dir}" if inventory is None else f"listed in {inventory}"
         state = ", ".join(f"the report {report} is {'there' if report.is_file() else 'missing'}" for report in reports)
-        return [], [f"FAIL: cannot tell what ran: {len(files)} test files under {test_dir}, and {state}"]
+        return [], [f"FAIL: cannot tell what ran: {len(files)} test files {where}, and {state}"]
 
     # Each test's collected file and node id. Where a skip or an error stopped pytest collecting a test, it wrote a
     # record for the collector itself: that record carries no test. A module's record is named for its file, and a
@@ -99,7 +113,7 @@ def check(reports: list[Path], test_dir: Path, listed: dict[str, str]) -> tuple[
                 node = path if name == module else "::".join([path, *(part for part in inner if part), name])
             else:
                 return [], [f"FAIL: cannot tell where pytest collected {case.get('classname')}.{case.get('name')}: "
-                            "the report has no collected-path for it (run pytest with -p pytest_collected_ids)"]
+                            + "the report has no collected-path for it (run pytest with -p pytest_collected_ids)"]
             cases.append((path, node, skip, collector))
             holders.setdefault(node, set()).add(index)
     # An entry that is a test file's path names that whole file, and is never read as a class or a test of another.
@@ -116,7 +130,9 @@ def check(reports: list[Path], test_dir: Path, listed: dict[str, str]) -> tuple[
     # in teardown); two reports that hold one test are shards that both ran it.
     errors = [f"FAIL: {node} is in {len(held)} reports: the shards that wrote them overlap"
               for node, held in holders.items() if len(held) > 1]
-    ran, skipped, met = dict.fromkeys(files, 0), {}, set()
+    ran: dict[str, int] = dict.fromkeys(files, 0)
+    skipped: dict[str, str] = {}
+    met: set[str] = set()
     for path, node, skip, collector in cases:
         listed_as = entry(path, node)
         if skip is not None and skip.get("type") != "pytest.xfail":
@@ -144,15 +160,18 @@ def check(reports: list[Path], test_dir: Path, listed: dict[str, str]) -> tuple[
 
 
 def main(argv: list[str]) -> int:
+    inventory = None
+    if argv[:1] == ["--files"] and len(argv) > 1:
+        inventory, argv = Path(argv[1]), argv[2:]
     if len(argv) < 2:
-        print(__doc__.split("\n\n", 2)[1], file=sys.stderr)
+        print((__doc__ or "").split("\n\n", 2)[1], file=sys.stderr)
         return 2
     try:
         listed = expected_skips(os.environ.get("EXPECTED_SKIPS", ""))
     except ValueError as error:
         print(f"FAIL: {error}")
         return 1
-    lines, errors = check([Path(a) for a in argv[:-1]], Path(argv[-1]), listed)
+    lines, errors = check([Path(a) for a in argv[:-1]], Path(argv[-1]), listed, inventory)
     print("\n".join(lines + errors))
     return 1 if errors else 0
 

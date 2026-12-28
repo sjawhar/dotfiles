@@ -3,9 +3,10 @@
 Each case writes a small test directory and lists its test files as a shard job does: pytest's own collection, with the
 pytest_collected_ids plugin the pytest-guarded action loads and its --collected-files option. The plan cases run the
 script on that list and read the files it prints for each shard. The last cases run each shard as the action does
-(pytest on the whole directory, with --only-files set to that shard's files) and hold what the shards found, ran and
-reported against `pytest-shard --check` and scripts/pytest-expected-skips, as scripts-tests' last job does: the shards
-it gives pass, and the same shards with one file dropped from one shard fail.
+(pytest on the whole directory, with --only-files set to that shard's files) and hold what the shards found, collected
+and reported against `pytest-shard --check` and `pytest-expected-skips --files`, as scripts-tests' last job does: the
+shards it gives pass, and the same shards fail with one file dropped from one shard, or with one file's tests
+deselected.
 """
 
 from __future__ import annotations
@@ -177,8 +178,9 @@ def test_the_weights_are_each_files_seconds_the_mean_over_the_reports_that_name_
     assert weights["t/test_fast.py"] < weights["t/test_slow.py"]
 
 
-def run_shards(tmp: Path, count: int, drop: str | None = None) -> Path:
-    """Run COUNT shards of t as the pytest-guarded action does, DROP left out of its shard's files, into tmp/shards."""
+def run_shards(tmp: Path, count: int, drop: str | None = None, deselect: str | None = None) -> Path:
+    """Run COUNT shards of t as the pytest-guarded action does, into tmp/shards: DROP left out of its shard's files,
+    and DESELECT's tests deselected after collection."""
     out = tmp / "shards"
     out.mkdir()
     for index in range(1, count + 1):
@@ -191,7 +193,8 @@ def run_shards(tmp: Path, count: int, drop: str | None = None) -> Path:
         mine = [f for f in r.stdout.splitlines() if f != drop]
         _ = (tmp / "mine.txt").write_text("".join(f"{f}\n" for f in mine), encoding="utf-8")
         r = pytest_run(tmp, "-o", "junit_family=xunit1", f"--junitxml={out}/pytest-junit-{index}-of-{count}.xml",
-                       "--only-files=mine.txt", f"--collected-files={ran}", "t")
+                       "--only-files=mine.txt", f"--collected-files={ran}",
+                       *([f"--deselect={deselect}::"] if deselect else []), "t")
         assert r.returncode == 0, r.stdout + r.stderr
         assert ran.read_text(encoding="utf-8").splitlines() == sorted(mine)
     return out
@@ -202,16 +205,36 @@ def check(out: Path) -> subprocess.CompletedProcess[str]:
 
 
 def guard(tmp: Path, out: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, str(GUARD), *map(str, sorted(out.glob("pytest-junit-*.xml"))), "t"],
+    """The guard as scripts-tests' last job runs it: over pytest's own list of test files."""
+    return subprocess.run([sys.executable, str(GUARD), "--files", str(sorted(out.glob("found-1-of-*.txt"))[0]),
+                           *map(str, sorted(out.glob("pytest-junit-*.xml"))), "t"],
                           cwd=tmp, capture_output=True, text=True, env={**os.environ, "EXPECTED_SKIPS": ""})
 
 
 # A test file behind a link to a directory outside t (Path.rglob does not follow one), files pytest finds under two paths
-# (a link to a directory inside t: pytest collects both), a doctest text file, and a file whose path holds `::` (pytest
-# reads such a path argument as a node id).
-CONTROL_TREE = {**TREE, "test_notes.txt": ">>> 1 + 1\n2\n", "a::b/test_colon.py": "def test_colon():\n    pass\n"}
+# (a link to a directory inside t: pytest collects both), a doctest text file, a file whose path holds `::` (pytest reads
+# such a path argument as a node id), and a file a conftest collects (a pytest.File that is no Python module).
+JSON_CONFTEST = """import pytest
+
+
+class JsonFile(pytest.File):
+    def collect(self):
+        yield JsonItem.from_parent(self, name="case")
+
+
+class JsonItem(pytest.Item):
+    def runtest(self):
+        pass
+
+
+def pytest_collect_file(file_path, parent):
+    if file_path.suffix == ".json" and file_path.name.startswith("test_"):
+        return JsonFile.from_parent(parent, path=file_path)
+"""
+CONTROL_TREE = {**TREE, "test_notes.txt": ">>> 1 + 1\n2\n", "a::b/test_colon.py": "def test_colon():\n    pass\n",
+                "conftest.py": JSON_CONFTEST}
 CONTROL_FILES = sorted([*TEST_FILES, "t/a::b/test_colon.py", "t/alias/deep/f_test.py", "t/alias/test_e.py",
-                        "t/linked/test_l.py", "t/test_notes.txt"])
+                        "t/data/test_g.json", "t/linked/test_l.py", "t/test_notes.txt"])
 
 
 def write_control(tmp: Path) -> None:
@@ -222,8 +245,8 @@ def write_control(tmp: Path) -> None:
     (tmp / "t" / "alias").symlink_to("sub", target_is_directory=True)
 
 
-# The control of the check scripts-tests' last job makes: dropping any one file from one shard must fail it, or its pass
-# says nothing.
+# The control of the checks scripts-tests' last job makes: dropping any one file from one shard must fail them, and so
+# must deselecting a file's tests after collection, or their pass says nothing.
 @pytest.mark.parametrize("drop", [None, *CONTROL_FILES])
 def test_the_shards_it_gives_run_every_file_and_a_dropped_file_fails_the_check(tmp_path, drop):
     write_control(tmp_path)
@@ -233,17 +256,27 @@ def test_the_shards_it_gives_run_every_file_and_a_dropped_file_fails_the_check(t
     if drop is None:
         assert r.returncode == 0, r.stdout
         assert sorted(f for n in (1, 2, 3) for f in (out / f"ran-{n}-of-3.txt").read_text().split()) == CONTROL_FILES
-        assert r.stdout.splitlines() == [f"shard {n} of 3 ran {len((out / f'ran-{n}-of-3.txt').read_text().split())} "
-                                         f"of the 11 test files" for n in (1, 2, 3)]
-        # The guard holds the skip list; it counts a test as ran only in a .py file of its own walk, which holds neither
-        # the doctest file nor the second path to sub, so the check above is what holds every file pytest found.
+        assert r.stdout.splitlines() == [
+            f"shard {n} of 3 collected {len((out / f'ran-{n}-of-3.txt').read_text().split())} of the 12 test files"
+            for n in (1, 2, 3)]
         g = guard(tmp_path, out)
         assert g.returncode == 0, g.stdout
-        assert "11 collected, 8 ran, 0 skipped, in 8 files, from 3 reports" in g.stdout
+        assert "12 collected, 12 ran, 0 skipped, in 12 files, from 3 reports" in g.stdout
     else:
         assert r.returncode == 1
         assert [line for line in r.stdout.splitlines() if line.startswith("FAIL")] == [
-            f"FAIL: {drop} is a test file pytest found, and no shard ran it"]
+            f"FAIL: {drop} is a test file pytest found, and no shard collected it"]
+
+
+@pytest.mark.parametrize("deselect", CONTROL_FILES)
+def test_a_file_whose_tests_a_shard_collects_and_then_deselects_fails_the_guard(tmp_path, deselect):
+    write_control(tmp_path)
+    out = run_shards(tmp_path, 3, deselect=deselect)
+    assert check(out).returncode == 0
+    g = guard(tmp_path, out)
+    assert g.returncode == 1
+    assert [line for line in g.stdout.splitlines() if line.startswith("FAIL")] == [
+        f"FAIL: {deselect} ran no test: it collected none, or skipped every one"]
 
 
 def test_a_shard_runs_a_file_whose_path_holds_a_node_id_separator(tmp_path):
@@ -272,8 +305,8 @@ GOOD = {"found-1-of-2.txt": "t/a.py\nt/b.py\n", "found-2-of-2.txt": "t/a.py\nt/b
     ({"found-3-of-2.txt": ""}, ["FAIL: found-3-of-2.txt is of no shard from 1 to 2"]),
     ({"ran-1-of-3.txt": ""}, ["FAIL: cannot tell the shards: the shard files in {out} name 2 shard counts (2, 3)"]),
     ({"found-2-of-2.txt": "t/a.py\n"}, ["FAIL: shard 2 of 2 found other test files than shard 1 did"]),
-    ({"ran-2-of-2.txt": "t/a.py\nt/b.py\n"}, ["FAIL: t/a.py ran in shards 1, 2"]),
-    ({"ran-2-of-2.txt": "t/b.py\nt/c.py\n"}, ["FAIL: shard 2 ran t/c.py, which pytest did not find"]),
+    ({"ran-2-of-2.txt": "t/a.py\nt/b.py\n"}, ["FAIL: t/a.py was collected in shards 1, 2"]),
+    ({"ran-2-of-2.txt": "t/b.py\nt/c.py\n"}, ["FAIL: shard 2 collected t/c.py, which pytest did not find"]),
 ])
 def test_the_check_fails_on_each_fault_of_the_shards_files(tmp_path, change, fails):
     files = {k: v for k, v in {**GOOD, **change}.items() if v is not None}
