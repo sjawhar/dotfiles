@@ -1830,6 +1830,57 @@ class TeamCatalogStep(unittest.TestCase):
         self.with_replacement(machine, retired=False)
         self.assert_run(machine, self.mode(machine), [LIST, update(B)], at(B), [(B, S)])
 
+    def test_sync_and_follow_without_legacy_user_installs_do_not_bootstrap_agent_infra(self) -> None:
+        for mode in ("F", "follow"):
+            for stubs in (False, True):
+                with self.subTest(mode=mode, stubs=stubs):
+                    old = retained_at(B)
+                    catalog = {"manifest_only": ["engineering", "dev-infra"]} if stubs else {
+                        "removed": ["engineering", "dev-infra"],
+                    }
+                    machine = self.machine(old, [(B, S)], B, catalogs={S: {"name": B, **catalog}})
+                    path = machine.lock.parent / "installed_plugins.json"
+                    records = json.loads(path.read_text())
+                    records["plugins"][f"engineering@{B}"] = [{"scope": "project", "version": "3.0.0"}]
+                    path.write_text(json.dumps(records))
+
+                    run = self.run_as(mode, machine)
+
+                    self.assertEqual(run.code, 0, run.context())
+                    self.assert_run(machine, run, [LIST, update(B)], {**old, f"engineering@{B}": "3.0.0"}, [(B, S)])
+                    self.assertEqual(json.loads(path.read_text()), records)
+
+    def test_new_team_registration_does_not_adopt_and_remove_an_orphan_in_one_run(self) -> None:
+        orphan = f"engineering@{B}"
+        machine = self.machine({orphan: "1.0.0"}, [], B)
+        self.with_replacement(machine, retired=False)
+        state = fake_omp.read_state(machine.state)
+        state["catalogs"][S]["removed"] = ["engineering", "dev-infra"]
+        fake_omp.write_state(machine.state, state)
+
+        self.assert_run(machine, self.mode(machine), [LIST, ADD, LIST], {orphan: "1.0.0"}, [(B, S)])
+
+        self.assert_run(
+            machine, self.mode(machine),
+            [LIST, ADD, LIST, LIST, update(B), *fake_omp.replacement_install_calls(machine.clone),
+             ["plugin", "uninstall", orphan, "--scope=user"]],
+            {"agent-infra@agent-infra": "2.0.0"}, [(B, S), ("agent-infra", str(machine.clone))],
+        )
+
+    def test_malformed_catalog_name_cannot_be_treated_as_a_removed_plugin(self) -> None:
+        ident = f"engineering@{B}"
+        machine = self.machine({ident: "1.0.0"}, [(B, S)], B, {"": "2.0.0"})
+        self.with_replacement(machine, retired=False)
+        state = fake_omp.read_state(machine.state)
+        state["catalogs"][S]["removed"] = ["engineering"]
+        fake_omp.write_state(machine.state, state)
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 1, run.context())
+        self.assert_run(machine, run, [LIST, update(B)], {ident: "1.0.0"}, [(B, S)],
+                        (("invalid plugin name",),))
+
     def test_manifest_only_release_does_not_remove_older_catalog_ids(self) -> None:
         machine = self.machine(at(A), [(A, S)], B)
         self.with_replacement(machine)

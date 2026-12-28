@@ -199,13 +199,14 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
      fetch succeeded is the catalog's current name. A fetch that fails uninstalls nothing and
      removes no registration.
    - After a catalog rename, the step moves `verification` and `tasks` to the new name. It
-     uninstalls the old IDs, installs the missing new IDs, and removes an old registration once
-     nothing is installed under it. The old registration marks a partial move for the next run.
+     uninstalls the old IDs and installs the missing new IDs. It keeps the old registration for
+     retry until both plugins are installed under the new name and nothing uses the old one.
    - The installer bootstraps `verification`, `tasks` and `agent-infra`. Follow installs the team
      plugins to finish a rename and upgrades them if they fall below their lock entries.
-   - Once `agent-infra` is active, an existing `engineering` or `dev-infra` user install can
-     upgrade to a manifest-only release. When the refreshed catalog drops the ID, the step
-     removes its user install.
+   - Sync and follow install and enable `agent-infra` when a user install of `engineering` or
+     `dev-infra` can upgrade to a manifest-only release at the current catalog name, or when the
+     refreshed catalog drops its ID. A dropped ID is removed only from a catalog registered to
+     the team source at the start of the run.
      If the marketplace step fails, it restores the saved Oh My Pi
      downloads and their registrations. If it cannot confirm or restore a download, it keeps the
      backup and reports its path. Outside the repository-to-clone switch, an earlier successful
@@ -273,7 +274,8 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    installer also exits `3`. A failure restoring the separate team-download backup is an ordinary
    failure once the Agent Infra switch has settled, since recovery never replays that backup.
    The step does not own the other lock entries: an entry of another catalog, a plugin of the team
-   catalog that it does not manage, or a plugin installed under multiple catalog names.
+   catalog other than `verification`, `tasks` and the two legacy IDs, or a plugin installed
+   under multiple catalog names.
    Each non-Bun plugin with one installed record below the lock gets a catalog refresh and upgrade.
    A plugin whose catalog the team step already fetched gets the upgrade alone.
    Each below-entry plugin is attempted even if another fails. Each omp command has a 60 s cap

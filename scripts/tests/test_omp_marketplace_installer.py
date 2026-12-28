@@ -742,6 +742,7 @@ class TeamCatalogCall(unittest.TestCase):
             "FAKE_OMP_LOG": str(self.log_path),
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_ALLOW_PROTOCOL": "file",
             "GIT_AUTHOR_NAME": "t",
             "GIT_AUTHOR_EMAIL": "t@example.com",
             "GIT_COMMITTER_NAME": "t",
@@ -771,6 +772,23 @@ class TeamCatalogCall(unittest.TestCase):
             timeout=360,
         )
 
+    def record_team_status(self) -> None:
+        follow = self.dotfiles / "scripts/dotfiles-follow"
+        real = follow.with_name("dotfiles-follow-real")
+        status = self.root / "team-status"
+        follow.rename(real)
+        write_executable(follow, f"""#!/bin/sh
+{shlex.quote(str(real))} "$@"
+rc=$?
+printf '%s\\n' "$rc" > {shlex.quote(str(status))}
+exit "$rc"
+""")
+
+    def assert_team_status(self, expected: int, run: subprocess.CompletedProcess[str]) -> None:
+        status = self.root / "team-status"
+        self.assertTrue(status.is_file(), f"missing team status:\n{run.stdout}{run.stderr}")
+        self.assertEqual(int(status.read_text()), expected, run.stdout + run.stderr)
+
     def run_installer(self) -> subprocess.CompletedProcess[str]:
         # Run the entire installer. Vendor fetches and unrelated setup tools are local stubs.
         installers = self.dotfiles / "installers"
@@ -795,13 +813,13 @@ class TeamCatalogCall(unittest.TestCase):
             installed.update({f"{name}@{CATALOG}": "0.2.0" for name in ("engineering", "dev-infra")})
         home = Path(self.env["HOME"])
         registry = home / ".omp/marketplaces.json"
+        remote = self.root / "agent-infra"
+        self.env.update(fake_omp.agent_infra_env(remote, self.root / "data", self.env))
+        fake_omp.publish_agent_infra(remote)
         if cutover:
             registrations.append(("agent-infra", "theorem-labs/agent-infra"))
             catalogs[MARKETPLACE].update(versions={"engineering": "2.0.0", "dev-infra": "2.0.0"},
                                         manifest_only=["engineering", "dev-infra"])
-            data, remote = self.root / "data", self.root / "agent-infra"
-            self.env.update(fake_omp.agent_infra_env(remote, data, self.env))
-            fake_omp.publish_agent_infra(remote)
             download = self.lock_path.parent / "cache/marketplaces/agent-infra/marketplace.json"
             download.parent.mkdir(parents=True)
             download.write_bytes(b'{"name":"old agent-infra download"}\n')
@@ -831,6 +849,7 @@ class TeamCatalogCall(unittest.TestCase):
         self.machine(installed, [list(entry) for entry in registrations], NEW, catalogs=catalogs, registry_file=True)
         fake_omp.write_registry(Path(self.env["HOME"]) / ".omp/marketplaces.json", registrations, self.lock_path.parent)
 
+        self.record_team_status()
         run = self.run_installer()
 
         rows = json.loads(self.installed_path.read_text())["plugins"]
@@ -839,7 +858,7 @@ class TeamCatalogCall(unittest.TestCase):
                 and ident.rpartition("@")[2] in (NEW, "agent-infra")}
         print(f"stubs={stubs} warm={warm} installer exit={run.returncode} active plugins={team}")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertNotIn("the team catalog step exited", run.stderr)
+        self.assert_team_status(0, run)
         expected = retained | (legacy if warm and stubs else {})
         self.assertEqual(team, {**{f"{name}@{NEW}": version for name, version in expected.items()},
                                 "agent-infra@agent-infra": "1.0.12"})
@@ -1038,9 +1057,10 @@ raise SystemExit(main())
         self.installer_machine()
         write_executable(self.dotfiles / "scripts/dotfiles-follow", "#!/bin/sh\nexit 127\n")
 
+        self.record_team_status()
         run = self.run_installer()
 
-        self.assertIn("omp: the team catalog step exited 127", run.stderr)
+        self.assert_team_status(127, run)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(self.late_marketplace_updates(),
                          [["plugin", "marketplace", "update", name] for name in ("core-ops", "claude-plugins-official")])
@@ -1113,9 +1133,10 @@ raise SystemExit(main())
         self.installer_machine()
         self.env["FAKE_OMP_UPDATE_FAIL"] = CATALOG
 
+        self.record_team_status()
         run = self.run_installer()
 
-        self.assertIn("omp: the team catalog step exited 1", run.stderr)
+        self.assert_team_status(1, run)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(self.late_marketplace_updates(),
                          [["plugin", "marketplace", "update", name] for name in ("core-ops", "claude-plugins-official")])
@@ -1123,10 +1144,11 @@ raise SystemExit(main())
     def test_entrypoint_continues_after_a_healthy_team_run(self) -> None:
         self.installer_machine()
 
+        self.record_team_status()
         run = self.run_installer()
 
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertEqual(run.stderr, "")
+        self.assert_team_status(0, run)
         self.assertIn(["plugin", "marketplace", "update", CATALOG], self.calls())
         self.assertEqual(self.late_marketplace_updates(),
                          [["plugin", "marketplace", "update", name] for name in ("core-ops", "claude-plugins-official")])
@@ -1165,6 +1187,7 @@ raise SystemExit(main())
             {ident: "0.2.0" for ident in fake_omp.ids(CATALOG)}, [[CATALOG, MARKETPLACE]], NEW, fail={"install": [f"tasks@{NEW}"]},
         )
 
+        self.record_team_status()
         result = self.install()
 
         self.assert_returned(result)
@@ -1173,7 +1196,7 @@ raise SystemExit(main())
             [line for line in lines if line.startswith("dotfiles-follow: team catalog: ") and f"plugin install tasks@{NEW}" in line],
             result.stderr,
         )
-        self.assertTrue([line for line in lines if line.startswith("omp: the team catalog step exited 1")], result.stderr)
+        self.assert_team_status(1, result)
         clone = self.root / "data/agent-infra-catalog"
         self.assertEqual(self.installed(), {f"verification@{NEW}": "0.2.0", "agent-infra@agent-infra": "2.0.0"})
         self.assertEqual(self.registrations(), [[CATALOG, MARKETPLACE], [NEW, MARKETPLACE], ["agent-infra", str(clone)]])

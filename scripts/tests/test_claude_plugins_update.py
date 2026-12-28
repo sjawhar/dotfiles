@@ -716,7 +716,7 @@ class ClaudeLegacyMigration(FakeClaudeMachine):
         self.assertEqual(updated["plugins"]["engineering@theorem-skills"][1], override)
         self.assertEqual(settings.read_bytes(), before)
 
-    def test_uninstalls_missing_legacy_ids_in_user_scope_after_replacement_is_active(self) -> None:
+    def check_missing_legacy_removal(self, *, stable_format: bool) -> None:
         self.prepare("engineering", "dev-infra", producer_enabled=True)
         state = json.loads(self.state.read_bytes())
         catalog = state["catalogs"]["theorem-labs/verification-skills"]
@@ -730,6 +730,8 @@ class ClaudeLegacyMigration(FakeClaudeMachine):
         registry["plugins"]["engineering@theorem-skills"].append(override)
         _ = path.write_text(json.dumps(registry))
         settings = self.checkout / ".claude/settings.json"
+        if stable_format:
+            _ = settings.write_text(json.dumps(json.loads(settings.read_bytes()), indent=4))
         original_settings = settings.read_bytes()
 
         run = self.update()
@@ -743,7 +745,58 @@ class ClaudeLegacyMigration(FakeClaudeMachine):
         self.assertEqual(rows["engineering@theorem-skills"], [override])
         self.assertNotIn("dev-infra@theorem-skills", rows)
         self.assertIn("agent-infra@agent-infra", rows)
-        self.assertEqual(settings.read_bytes(), original_settings)
+        expected = original_settings
+        if stable_format:
+            expected = expected.replace(b'        "engineering@theorem-skills": true,\n', b"")
+            expected = expected.replace(b'        "dev-infra@theorem-skills": true,\n', b"")
+            self.assertNotEqual(expected, original_settings)
+        self.assertEqual(settings.read_bytes(), expected)
+
+    def test_uninstalls_missing_legacy_ids_and_keeps_only_the_settings_deletions(self) -> None:
+        self.check_missing_legacy_removal(stable_format=True)
+
+    def test_uninstalls_missing_legacy_ids_and_restores_reformatted_settings(self) -> None:
+        self.check_missing_legacy_removal(stable_format=False)
+
+    def test_four_plugin_home_preserves_legacy_installs_without_agent_infra(self) -> None:
+        for stubs in (False, True):
+            with self.subTest(stubs=stubs):
+                self.prepare("engineering", "dev-infra")
+                state = json.loads(self.state.read_bytes())
+                catalog = state["catalogs"]["theorem-labs/verification-skills"]
+                catalog["plugins"]["verification"] = "2.0.0"
+                catalog["packages"]["verification"] = ["keep"]
+                if not stubs:
+                    for name in ("engineering", "dev-infra"):
+                        del catalog["plugins"][name]
+                        del catalog["packages"][name]
+                _ = self.state.write_text(json.dumps(state))
+                path = self.plugins_dir / "installed_plugins.json"
+                registry = json.loads(path.read_bytes())
+                registry["plugins"]["verification@theorem-skills"] = [self.seed_cache("verification", "keep")]
+                _ = path.write_text(json.dumps(registry))
+                settings = self.checkout / ".claude/settings.json"
+                declared = json.loads(settings.read_bytes())
+                del declared["enabledPlugins"]["agent-infra@agent-infra"]
+                declared["enabledPlugins"]["verification@theorem-skills"] = True
+                _ = settings.write_text(json.dumps(declared))
+                original = settings.read_bytes()
+
+                run = self.update()
+
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                warnings = [line for line in run.stdout.splitlines() if "agent-infra@agent-infra" in line]
+                self.assertEqual(len(warnings), 1, run.stdout)
+                self.assertIn("warning", warnings[0])
+                self.assertEqual(settings.read_bytes(), original)
+                current = self.installed()
+                self.assertEqual(set(current), set(registry["plugins"]))
+                for name in ("engineering", "dev-infra"):
+                    ident = f"{name}@theorem-skills"
+                    self.assertEqual(current[ident], registry["plugins"][ident][0])
+                    self.assertFalse([call for call in self.calls() if ident in call], self.calls())
+                self.assertEqual(current["verification@theorem-skills"]["version"], "2.0.0")
+                self.log.unlink()
 
     def test_refuses_manifest_only_update_without_an_active_replacement(self) -> None:
         for case, producer in (("missing", None), ("disabled", False), ("inactive", True), ("missing skill", True)):
@@ -761,7 +814,7 @@ class ClaudeLegacyMigration(FakeClaudeMachine):
                 settings = self.checkout / ".claude/settings.json"
                 prior_settings = settings.read_bytes()
                 r = self.update()
-                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("agent-infra@agent-infra", r.stdout)
                 self.assertIn("legacy theorem-skills installs were not changed", r.stdout)
                 self.assertEqual(self.installed()["dev-infra@theorem-skills"], before)
@@ -774,10 +827,10 @@ class ClaudeLegacyMigration(FakeClaudeMachine):
     def test_refusal_survives_a_fresh_catalog_and_recovers_after_manual_enable(self) -> None:
         self.prepare("dev-infra", producer_enabled=False)
         first = self.update()
-        self.assertEqual(first.returncode, 1, first.stdout + first.stderr)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.log.unlink()
         retry = self.update()
-        self.assertEqual(retry.returncode, 1, retry.stdout + retry.stderr)
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
         self.assertEqual(self.calls(), [])
         settings = self.checkout / ".claude/settings.json"
         data = cast(dict[str, dict[str, object]], json.loads(settings.read_bytes()))

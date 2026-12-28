@@ -51,11 +51,11 @@ What one run does:
      upgraded, runs no omp command, and goes on.
      The team step fetches theorem-labs/verification-skills once and reads its current name
      from Oh My Pi's registration. It moves verification and tasks after a catalog rename and
-     removes the old registration once no installed plugin uses it. The installer bootstraps
-     verification, tasks and agent-infra. Follow installs verification and tasks to finish a
-     rename and upgrades them when below their lock entries. Existing engineering and dev-infra
-     user installs can upgrade to a manifest-only release. Once the catalog drops an ID, the
-     step removes its user install after it verifies agent-infra is active.
+     leaves the old registration for retry until both plugins are installed under the new name
+     and nothing uses the old name. The installer bootstraps verification, tasks and agent-infra.
+     Follow installs verification and tasks to finish a rename and upgrades them when below their
+     lock entries. Sync and follow activate agent-infra when a legacy team user install can
+     move to a stub or must be removed because the catalog dropped it.
      Oh My Pi reads agent-infra as a local catalog, a
      clone of theorem-labs/agent-infra at agent-infra-catalog in $XDG_DATA_HOME (default
      ~/.local/share) with .claude-plugin and plugins/agent-infra as its sparse checkout directories.
@@ -71,9 +71,9 @@ What one run does:
      directory that holds the clone. dotfiles-sync and installers/omp.sh run this same step through
      --team-catalog.
      Every other lock entry with one installed marketplace record gets, below its entry, a refresh
-     of its catalog (`plugin marketplace update`) and `plugin upgrade`; a plugin of the team
-     catalog outside the four gets the upgrade alone, since the step fetched that catalog, and so
-     does agent-infra, only after the step read its clone at main in the same run. A plugin
+     of its catalog (`plugin marketplace update`) and `plugin upgrade`; other plugins of the team
+     catalog get the upgrade alone, since the step fetched that catalog. Agent-infra uses the
+     clone fetched at main in the same run. A plugin
      at or above its entry gets no upgrade or version failure; one below is a version failure only
      if it is still below after its upgrade, and a failed omp command is a failure whatever the
      version. Dotted-number strings compare numerically; any other pair must be equal JSON values
@@ -639,6 +639,9 @@ def cached_catalog(plugins: Path, name: str) -> tuple[Path, dict]:
     entries = data["plugins"]
     if data["name"] != name or not isinstance(entries, list):
         raise ValueError(f"invalid marketplace catalog at {root}")
+    if any(not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"]
+           for entry in entries):
+        raise ValueError(f"invalid plugin name in marketplace catalog at {root}")
     by_name = {entry["name"]: entry for entry in entries}
     if len(by_name) != len(entries):
         raise ValueError(f"duplicate plugin names in {root}")
@@ -2676,6 +2679,7 @@ def team_catalog_step(
             return
         result.listed = True
         own, names = record_registrations(listed)
+        own_before_fetch = frozenset(own)
         team_ids = [
             ident for ident in installed
             if ident.rpartition("@")[0] in (*TEAM_CATALOG_PLUGINS, *RETIRED_TEAM_PLUGINS)
@@ -2704,7 +2708,7 @@ def team_catalog_step(
             for name in own:
                 save_cache(name)
             downloads.save_team_download = save_cache
-        elif kind == "repository" or install or (own and kind is None) or any(
+        elif kind == "repository" or install or any(
             ident.rpartition("@")[0] in RETIRED_TEAM_PLUGINS and result.owns(ident.rpartition("@")[2])
             for ident in team_ids
         ):
@@ -2785,7 +2789,7 @@ def team_catalog_step(
         ]
         to_remove = [
             ident for ident in legacy
-            if ident.rpartition("@")[0] in removed and ident.rpartition("@")[2] in own
+            if ident.rpartition("@")[0] in removed and ident.rpartition("@")[2] in own_before_fetch
             and user_install(installed, ident)
         ]
         to_move = [
@@ -2821,7 +2825,9 @@ def team_catalog_step(
             kept.update(retired)
             result.failures.append(f"the manifest-only release has catalog name {current}; keeping {', '.join(blocked)}")
         else:
-            activate = install or bool(retired or removed)
+            activate = install or bool(to_remove) or any(
+                user_install(installed, f"{plugin}@{current}") for plugin in retired.keys() - kept
+            )
         if activate or refresh_installed:
             try:
                 ensure_replacement(save_cache, activate=activate)
@@ -3149,8 +3155,7 @@ def install_marketplace_plugins_locked(
                 source = plugin.rpartition("@")[2]
                 commands: list[list[str]] = [["plugin", "marketplace", "update", source], ["plugin", "upgrade", plugin]]
                 if source in team.registrations:
-                    # A plugin of the team catalog outside the four: the step fetched the catalog
-                    # this run, or reported why it could not.
+                    # The team step already fetched this catalog or reported why it could not.
                     if team.current is None:
                         continue
                     commands = commands[1:]
@@ -3193,10 +3198,11 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
     """`dotfiles-follow --team-catalog [--installer]`: team_catalog_step alone, for REPO's lock.
 
     Without INSTALLER it is scripts/dotfiles-sync's call: it stops on a machine profile of legion,
-    runs REPO's shims/omp with no OMP_PROFILE, PI_PROFILE or PI_CODING_AGENT_DIR, and installs one
-    of the four only to end a move. With INSTALLER it is installers/omp.sh's call: omp from PATH
-    with the environment as given, an install of each of the four that is missing and an upgrade
-    of one below the lock. Notes go to stdout and each failure to stderr, its first line starting
+    runs REPO's shims/omp with no OMP_PROFILE, PI_PROFILE or PI_CODING_AGENT_DIR, and installs
+    verification and tasks only to finish a rename. It activates agent-infra for eligible
+    legacy user installs. With INSTALLER it runs omp from PATH with the environment as given,
+    installs missing team plugins and agent-infra, and upgrades team plugins below the lock.
+    Notes go to stdout and each failure to stderr, its first line starting
     `dotfiles-follow: team catalog: ` and omp's last lines indented under it. Returns 0 on success.
     With INSTALLER, a failure returns 3 unless the locked transaction confirmed that no cutover is
     pending and any cutover started by this run settled. Ordinary failures return 1.

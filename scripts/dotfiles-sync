@@ -37,16 +37,12 @@
 # checkout without scripts/dotfiles-follow skips it. The team catalog is the catalog of
 # theorem-labs/verification-skills. The team catalog step takes the catalog's current name from
 # Oh My Pi's registration of it, and fetches the catalog once in each run, whatever the installed
-# versions. When the catalog's name changed, it moves the catalog's four plugins (verification,
-# tasks, engineering and dev-infra) to the new name: it uninstalls each under the old name and
-# installs it under the new one, and it removes the old registration only when all four are on the
-# new name, so the next run ends a move that failed half way. On a machine with no registration of
-# that repository and none of the four under a catalog name that no registration holds, it
-# fetches nothing and runs only `omp plugin marketplace list`. It installs one of the four only to
-# end a move: bootstrapping stays an install.sh job. When the catalog offers manifest-only
-# engineering or dev-infra, the step upgrades those installed plugins in place only after it
-# installs or updates and enables agent-infra. The step restores the managed plugin lock
-# after commands that change it; a run that does not touch it keeps an uncommitted edit.
+# versions. When the name changes, it moves verification and tasks to the new name. It keeps
+# the old registration for retry until both plugins are installed under the new name and nothing
+# uses the old one. Without a team registration or a team plugin whose catalog is unregistered,
+# it skips the team fetch. Sync activates agent-infra only when a legacy team plugin at user
+# scope can upgrade to a manifest-only release or the catalog has dropped its ID. The step
+# restores the working plugin lock bytes after commands that change them.
 # The tools step runs after every move that ends on main, also
 # when main brought nothing new, so a later sync installs a pin an earlier step did not.
 # `mise install` holds an exclusive lock on $MISE_DATA_DIR/.dotfiles-install.lock, the one
@@ -352,10 +348,8 @@ tools_step() (
     [[ "$bun" = /* ]] || bun="$PWD/$bun"
     tools_run "bun install --frozen-lockfile" "$dir/omp/plugins" "$limit" "$bun" install --frozen-lockfile || return $?
   fi
-  # Last, the team catalog step (team_catalog_step in scripts/dotfiles-follow: it fetches the team
-  # catalog and moves its four plugins when the catalog's name changed), only from ~/.dotfiles, as
-  # the rules: it changes the machine's Oh My Pi plugins, whose records Oh My Pi keeps in
-  # ~/.dotfiles/omp/plugins (~/.omp/plugins links there).
+  # The team step fetches the catalog and moves verification and tasks if its name changed.
+  # Like the rule links, it runs only from ~/.dotfiles so it updates this machine's plugins.
   if [[ ! "$dir" -ef "$HOME/.dotfiles" ]]; then
     printf 'tools: %s is not ~/.dotfiles; team catalog not fetched\n' "$dir"
   elif [[ ! -x "$dir/scripts/dotfiles-follow" ]]; then
