@@ -3464,6 +3464,25 @@ class AgentboxMove(unittest.TestCase):
                     self.assertEqual({f.name: f.read_text(encoding="utf-8") for f in Path(root + str(disk / "work")).iterdir()},
                                      {"file": "first\n", "late": "late\n"})
 
+    def test_what_a_copy_leaves_out_below_a_symlink_on_the_target_stays_out(self) -> None:
+        """A directory can become a link after the move was planned, so its lists name only that path."""
+        _repo, _there = self.native_clone_fixture()
+        disk, link = self.src / "disk", self.src / "data"
+        shared, far = disk / "work/shared", Path(self.env["STUB_TARGET_ROOT"] + str(disk / "work/shared"))
+        for root, text in ((shared, "source\n"), (far, "newer, of another session\n")):
+            root.mkdir(parents=True)
+            _ = (root / "file").write_text(text, encoding="utf-8")
+        os.utime(shared / "file", (1000, 1000))
+        for root in (link, Path(self.env["STUB_TARGET_ROOT"] + str(link))):
+            root.symlink_to(disk)
+        moved = self.run_bash("".join([
+            f'move_remote() {{ local s="${{2//$STUB_SRC/$STUB_FAR}}"; bash -c "$s" | sed "s#{self.env["STUB_TARGET_ROOT"]}##g"; }}\n',
+            'say() { echo "$*"; }\n',
+            f'MOVE_TO_MIRROR=("{link}/work") MOVE_TO_MERGE=("{link}/work/shared") MOVE_TO_EXCLUDE=("{link}/work/shared")\n',
+            'move_to_links_there devbox && move_to_copy devbox first']))
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertEqual((far / "file").read_text(encoding="utf-8"), "newer, of another session\n")
+
     def test_a_link_on_the_target_that_a_copy_would_replace_refuses_the_move(self) -> None:
         self.moving_session()
         self.set_pids(999999901)

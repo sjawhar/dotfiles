@@ -8971,7 +8971,7 @@ move_to_add_link_targets() {
 # move_to_links_there TARGET: the parents of a listed path that are symlinks on the target. rsync sends
 # the parents as real directories and put one in the place of such a link, so all else below it was out
 # of reach there. Where the link leads to the same place on both machines, the path goes by its real
-# path alone. Where it does not, the move is refused.
+# path alone, and so does what the copy leaves out below it. Where it does not, the move is refused.
 move_to_links_there() {
     local target="$1" kind p q d real there
     local -A parents=() leads=()
@@ -8984,7 +8984,7 @@ move_to_links_there() {
         || { MOVE_TO_WHY="could not read which directories are symlinks on $target"; return 1; }
     while IFS=$'\t' read -r d real; do [[ -z "$d" ]] || leads[$d]="$real"; done <<<"$there"
     (( ${#leads[@]} )) || return 0
-    for kind in MOVE_TO_MIRROR MOVE_TO_MERGE; do
+    for kind in MOVE_TO_MIRROR MOVE_TO_MERGE MOVE_TO_EXCLUDE; do
         local -n list="$kind"
         local -a go=()
         for p in ${list[@]+"${list[@]}"}; do
