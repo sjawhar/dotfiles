@@ -145,9 +145,10 @@ holds it), so run every Pulumi command through
 |---|---|
 | `envoy:ghcrToken` | Pulls container images from GHCR |
 
-To rotate:
+To rotate, on the laptop (with no value on the command line, Pulumi prompts for it, so it lands
+in no shell history):
 ```bash
-pulumi config set --secret envoy:ghcrToken "<value>" --stack laptop
+AWS_PROFILE=default secrets PULUMI_CONFIG_PASSPHRASE -- pulumi config set --secret envoy:ghcrToken --stack laptop
 ```
 
 ## Stack Configuration

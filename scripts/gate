@@ -326,9 +326,8 @@ while :; do
 				# THE BAR THAT BITES FIRST HERE IS IO, NOT CPU (box-health lead): watch `io full avg10`,
 				# not load1 — a writeback stall shows there minutes before load moves, and a writeback
 				# stall took this box down four times before the kernel fix. ROLL BACK TO 6 if io full
-				# avg10 holds above 5 for a minute (that is the reading the off-box watcher refuses
-				# restarts on), or on the standing bars: load1 > 270, CPU some avg60 > 65%, memory some
-				# avg60 > 1%.
+				# avg10 holds above 5 for a minute, or on the standing bars: load1 > 270, CPU some
+				# avg60 > 65%, memory some avg60 > 1%.
 				# KNOWN WART, named by the box-health lead and NOT fixed here: this number is what the
 				# cap reads, not what a ticket can take, so a reader still has to subtract the
 				# reservations. The right fix is naming the pools separately in the config so one
