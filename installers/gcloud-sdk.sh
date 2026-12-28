@@ -1,7 +1,6 @@
 #!/bin/bash
 # The Google Cloud SDK at ~/.gcloud/google-cloud-sdk, with gke-gcloud-auth-plugin, and a kubectl
-# context for each GKE cluster in KUBE_CLUSTERS. Devbox role installer: devbox/install.sh runs it
-# before installers/gcloud-box.sh.
+# context for each GKE cluster in KUBE_CLUSTERS. Devbox role installer: devbox/install.sh runs it.
 #
 # Why this path and not the distribution's: shims/gcloud falls back to it, so one SDK serves every
 # session on the machine. A Google VM's image ships gcloud as a snap under /snap. sami-rocqperf
@@ -107,7 +106,7 @@ fi
 # the active named configuration (configurations/named_configs.py, ActivePropertiesFile), so the
 # property in each configuration holds for every gcloud that reads this configuration directory,
 # whatever its installation and its environment. A configuration made later gets it at this
-# installer's next run; installers/gcloud-box.sh sets it in the `box` configuration it creates.
+# installer's next run.
 gcloud_config_dir="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
 for config_file in "$gcloud_config_dir"/configurations/config_*; do
     [[ -f "$config_file" ]] || continue

@@ -12,10 +12,6 @@
 #     launching shell's mise hook may have put the real gh ahead of shims/gh;
 #   - points GH_CONFIG_DIR at the gh config directory with no login of the user's
 #     (scripts/gh-agent-config), so a gh that runs past shims/gh never acts as the user;
-#   - points GOOGLE_APPLICATION_CREDENTIALS at the machine's own Google identity, where it has one
-#     (installers/gcloud-box.sh), so a Google client library or Pulumi acts as the machine, not as
-#     the user, unless the caller names a credential file of its own; on a Google VM it sets
-#     none, and the libraries take the VM's account from the metadata server;
 #   - turns gcloud's file logging off (CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true) unless the caller
 #     set it, so a gcloud run past shims/gcloud writes no token into a log file (below);
 #   - turns CodeGraph's usage telemetry off (CODEGRAPH_TELEMETRY=0) unless the caller set it (below);
@@ -139,29 +135,6 @@ if [[ -z "${GH_CONFIG_DIR:-}" || "${GH_CONFIG_DIR%/}" == "$user_gh_cfg" ]]; then
     else
         echo "agent-session: scripts/gh-agent-config failed; GH_CONFIG_DIR is not set, so only shims/gh keeps gh off the user's login" >&2
     fi
-fi
-
-# Google's application default credentials (ADC). Client libraries, gcloud's application-default
-# commands, Pulumi's gcp provider and its gs:// backend read GOOGLE_APPLICATION_CREDENTIALS, and
-# without it the well-known file application_default_credentials.json, which holds whoever last
-# ran an ADC login: on sami-rocqperf the user's own login since 2026-11-01T02:53Z, so an agent's
-# library call ran as him. On a machine enrolled in the box identity, installers/gcloud-box.sh
-# writes the keyless external_account configuration of its service account to
-# box_credential_config.json, a file only that installer writes (gcloud rewrites its own copy under
-# legacy_credentials/ whenever it stores credentials). A file a caller chose is kept, unless it is
-# the well-known file, which names no identity of its own.
-#
-# A Google VM (sami-devbox, dispatch://INFRA-993) has no such file: gcloud-box.sh removes it and the
-# well-known file, and ADC falls through to the metadata server, which is the VM's attached
-# account. A box_credential_config.json there is one carried over from an Azure machine; it fetches
-# its token from Azure's IMDS, which a Google VM does not have, so it is not exported. The probe
-# runs only when that file exists, so a machine without one pays nothing for it.
-gcloud_cfg="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
-box_adc="$gcloud_cfg/box_credential_config.json"
-if [[ -f "$box_adc" ]] && [[ -z "${GOOGLE_APPLICATION_CREDENTIALS:-}" \
-    || "$(realpath -m "$GOOGLE_APPLICATION_CREDENTIALS")" == "$(realpath -m "$gcloud_cfg/application_default_credentials.json")" ]] \
-    && ! "$DOTFILES_DIR/scripts/on-google-vm"; then
-    export GOOGLE_APPLICATION_CREDENTIALS="$box_adc"
 fi
 
 # gcloud copies each command's output into a file under its configuration directory's logs/, so a
@@ -322,9 +295,8 @@ unset route_reader
 # laptop).
 #
 # TMPDIR is per session: the directory is named for this shell's pid, which is the agent's own pid
-# (every hop from here is an exec), and devbox/session-scratch-reap, which an agent runs by hand,
-# removes a directory no live process holds once the session is gone. A nested launch inherits the
-# session's directory rather than making one that outlives it.
+# (every hop from here is an exec). A nested launch inherits the session's directory rather than
+# making one that outlives it.
 #
 # New sessions use scratch unless NVMe has more available space and over 1,000 GiB.
 # A tie or an unavailable measurement keeps scratch; without scratch, use NVMe.
@@ -396,8 +368,8 @@ if [[ -d "$nvme_home" ]]; then
             export GOMODCACHE="$scratch_home/gomodcache"
         fi
     fi
-    # GOTMPDIR is the session's own <scratch>/gotmp, removed with the scratch directory by
-    # devbox/session-scratch-reap. On 2026-11-03 at 16:20:04Z one session's cleanup,
+    # GOTMPDIR is the session's own <scratch>/gotmp, inside the session's scratch directory. On
+    # 2026-11-03 at 16:20:04Z one session's cleanup,
     # `rm -rf /mnt/nvme/sami/gotmp/go-build*`, deleted the live build tree of another session's
     # `go test` in the box-wide directory, and that build failed on "vet.cfg: no such file or
     # directory". The box-wide value that .bashrc and the systemd manager (devbox/nvme-tmp.conf,

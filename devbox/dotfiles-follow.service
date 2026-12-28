@@ -6,8 +6,8 @@ Documentation=file:%h/.dotfiles/scripts/dotfiles-follow.md
 Type=oneshot
 Nice=5
 IOSchedulingClass=idle
-# A user unit's PATH holds neither the dotfiles nor mise's shims: `mise install` and the pin lines
-# of devbox/sami-devbox-check need mise (bin/), knives (shims/) and the tools mise installs.
+# A user unit's PATH holds neither the dotfiles nor mise's shims: `mise install` and
+# scripts/pin-check need mise (bin/), knives (shims/) and the tools mise installs.
 # Trust comes from the global mise config (mise.toml's trusted_config_paths, which
 # this unit's mise reads at ~/.config/mise/config.toml), not an env var here: that
 # config is the one source of truth since dispatch://INFRA-5432 set paranoid = true.
@@ -15,7 +15,7 @@ IOSchedulingClass=idle
 # No MISE_CACHE_DIR: dotfiles-follow gives its tools commands the one the checkout's .bashrc sets.
 Environment=PATH=%h/.dotfiles/shims:%h/.dotfiles/bin:%h/.mise/shims:/usr/local/bin:/usr/bin:/bin
 Environment=MISE_DATA_DIR=%h/.mise
-# Under two of the timer's 10-minute periods, so unit-health-watch never reads a run as one that
-# never ends.
+# Under two of the timer's 10-minute periods, so a run that hangs ends before a second period
+# passes.
 TimeoutStartSec=1170
 ExecStart=%h/.dotfiles/scripts/dotfiles-follow

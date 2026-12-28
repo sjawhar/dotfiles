@@ -3,7 +3,7 @@
 
 On 2026-11-03 at 16:20:04Z one session's cleanup, `rm -rf /mnt/nvme/sami/gotmp/go-build*`, deleted
 the live build tree of another session's `go test` in the box-wide GOTMPDIR. Each session now builds
-in <its AGENT_SESSION_SCRATCH>/gotmp, which session-scratch-reap removes with the scratch directory.
+in <its AGENT_SESSION_SCRATCH>/gotmp, inside the session's own scratch directory.
 The box-wide value every shell inherits counts as unset; any other value a caller set wins; GOCACHE
 stays shared.
 

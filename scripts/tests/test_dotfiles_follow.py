@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Tests for dotfiles-follow: it fast-forwards a clean checkout and installs its tools, keeps the
-SECRET_FILES copies, and refuses, changing nothing, on every other change.
+machine's own copies of KEPT_FILES, and refuses, changing nothing, on every other change.
 
 Each case builds a throwaway origin and a clone of it at $HOME/.dotfiles in a temp dir, with the
-real devbox/sami-devbox-provision (so the kept files are read from its SECRET_FILES) and the real
-devbox/sami-devbox-check (so the pin lines that run are the check's own), and stand-in `mise` and
+real scripts/pin-check (so the pin lines that run are the check's own), and stand-in `mise` and
 `knives` on PATH. A run's reports are what run_once returns (it writes them to its log too). A
 refusal case prints the report and asserts that HEAD, the index and every file of the checkout are
 as they were.
@@ -116,12 +115,10 @@ class Harness(unittest.TestCase):
 
         self.sh("git", "init", "-q", "--bare", str(self.origin))
         self.sh("git", "clone", "-q", str(self.origin), str(self.upstream))
-        (self.upstream / "devbox").mkdir()
-        for name in ("sami-devbox-provision", "sami-devbox-check"):
-            shutil.copy2(DOTFILES / "devbox" / name, self.upstream / "devbox" / name)
         (self.upstream / "mise.toml").write_text(f'[tools]\n"github:sjawhar/knives" = "{PIN}"\n')
         (self.upstream / "secrets.env").write_text("COMMITTED=1\n")
         (self.upstream / "scripts").mkdir()
+        shutil.copy2(DOTFILES / "scripts" / "pin-check", self.upstream / "scripts" / "pin-check")
         (self.upstream / "scripts" / "tool").write_text("v1\n")
         linker = self.upstream / "scripts/omp-link-rules"
         linker.write_text("#!/bin/sh\nexit 0\n")
@@ -186,7 +183,6 @@ class Harness(unittest.TestCase):
             "repo": self.repo,
             "remote": "origin",
             "branch": "main",
-            "provision": self.repo / "devbox/sami-devbox-provision",
             "state": self.state,
             "fetch_grace": 3,
             "fetch_timeout": 60.0,
@@ -305,7 +301,7 @@ class InstallTools(Harness):
         self.assertEqual(records, [f"install data={self.home / '.mise'}"])
 
     def write_recording_pin_check(self) -> None:
-        check = self.repo / "devbox/sami-devbox-check"
+        check = self.repo / "scripts/pin-check"
         check.write_text('#!/bin/sh\necho "check data=${MISE_DATA_DIR-unset}" >> "$FAKE_LOG"\n')
         check.chmod(0o755)
 
@@ -408,14 +404,14 @@ echo "link $DOTFILES_DIR" >> "$FAKE_LOG"
 exit "${FAKE_LINK_RC:-0}"
 """
 # What install_tools logs in ~/.dotfiles once mise, Bun, the marketplace pins and the pin check all passed.
-TOOLS_PASSED = "tools: mise install, frozen Bun install, marketplace pins and sami-devbox-check --pins passed"
+TOOLS_PASSED = "tools: mise install, frozen Bun install, marketplace pins and pin-check passed"
 
 
 def tools_passed_in(other: Path) -> str:
     """What install_tools logs in OTHER, a checkout that is not ~/.dotfiles, once mise, Bun and the
     pin check passed: it names only what ran, and the steps it skipped there."""
     return (
-        "tools: mise install, frozen Bun install and sami-devbox-check --pins passed;"
+        "tools: mise install, frozen Bun install and pin-check passed;"
         f" rules and marketplace plugins skipped: {other} is not ~/.dotfiles"
     )
 
@@ -442,7 +438,7 @@ class RuleLinks(Harness):
         # before; a run of ~/.dotfiles links.
         other = self.other_checkout()
         with self.subTest(checkout="another clone"):
-            lines = self.logged_run(1_000_000.0, repo=other, provision=other / "devbox/sami-devbox-provision")
+            lines = self.logged_run(1_000_000.0, repo=other)
             self.assertEqual(self.links(), [])
             self.assertIn(f"rules: {other} is not ~/.dotfiles; omp rules not linked", lines)
             self.assertNotIn("rules: omp/rules/*.md linked into ~/.omp/agent/rules/", lines)
@@ -485,7 +481,7 @@ class RuleLinks(Harness):
                 incident = self.state_data()["incidents"]["tools"]
                 other = make()
                 self.assertEqual(self.sh("git", "rev-parse", "HEAD", cwd=other) == self.new, same_head)
-                lines = self.logged_run(now + 600, repo=other, provision=other / "devbox/sami-devbox-provision")
+                lines = self.logged_run(now + 600, repo=other)
                 self.assertIn(f"rules: {other} is not ~/.dotfiles; omp rules not linked", lines)
                 self.assertIn(tools_passed_in(other), lines)
                 self.assertEqual(self.state_data()["incidents"].get("tools"), incident)
@@ -500,14 +496,21 @@ class RuleLinks(Harness):
 
 
 class Follows(Harness):
-    def test_secret_files_come_from_the_provision_script(self) -> None:
-        kept, note = FOLLOW.kept_paths(self.repo, self.repo / "devbox/sami-devbox-provision")
+    def test_kept_files_are_the_machines_own_copies(self) -> None:
+        # The ~/.dotfiles entries of the list sami-devbox's provisioning copied, unchanged: a run
+        # keeps the same files it kept when it read them from that script.
+        self.assertEqual(FOLLOW.KEPT_FILES, (
+            ".dotfiles/secrets.env",
+            ".dotfiles/.secrets/",
+            ".dotfiles/secrets.human.d/CAP_BROWSER.local.env",
+            ".dotfiles/omp/config.local.yml",
+            ".dotfiles/omp/models.local.yml",
+            ".dotfiles/.claude/envoy.json",
+        ))
+        kept, note = FOLLOW.kept_paths(self.repo)
         self.assertEqual(note, "")
-        # secrets.env is the one SECRET_FILES path git tracks; .secrets/ and omp/*.local.yml are ignored.
+        # secrets.env is the one kept path git tracks; .secrets/ and omp/*.local.yml are ignored.
         self.assertEqual(kept, {"secrets.env"})
-        entries = FOLLOW.secret_files(self.repo / "devbox/sami-devbox-provision")
-        self.assertIn(".dotfiles/secrets.env", entries)
-        self.assertIn(".dotfiles/.secrets/", entries)
 
     def test_fast_forwards_keeps_the_secrets_copy_and_installs_tools(self) -> None:
         new = self.commit_upstream("change a tool", scripts__tool="v2\n")
@@ -1323,9 +1326,8 @@ class KnivesRegistry(RegistryCopy, Harness):
         # run logs why.
         other = self.other_checkout()
         skipped = f"registry: {other} is not ~/.dotfiles; knives registry copy not written"
-        provision = other / "devbox/sami-devbox-provision"
         with self.subTest(copy="none yet"):
-            lines = self.logged_run(1_000_000.0, repo=other, provision=provision)
+            lines = self.logged_run(1_000_000.0, repo=other)
             self.assertFalse(self.copy.exists(), lines)
             self.assertIn(skipped, lines)
         # ~/.dotfiles writes the copy, over any copy a failed row above left.
@@ -1333,7 +1335,7 @@ class KnivesRegistry(RegistryCopy, Harness):
         self.assert_copy_renders(REGISTRY_V1)
         written = (self.copy.read_text(), self.identity(self.copy), self.identity(self.render_record))
         with self.subTest(copy="written by ~/.dotfiles", named="--repo"):
-            lines = self.logged_run(1_000_600.0, repo=other, provision=provision)
+            lines = self.logged_run(1_000_600.0, repo=other)
             self.assertEqual((self.copy.read_text(), self.identity(self.copy), self.identity(self.render_record)), written)
             self.assertIn(skipped, lines)
         with self.subTest(copy="written by ~/.dotfiles", named="DOTFILES_DIR"):
@@ -1345,7 +1347,7 @@ class KnivesRegistry(RegistryCopy, Harness):
             bare = Path(self.tmp.name) / "bare-home"
             bare.mkdir()
             with unittest.mock.patch.dict(os.environ, {"HOME": str(bare)}):
-                lines = self.logged_run(1_001_200.0, repo=other, provision=provision)
+                lines = self.logged_run(1_001_200.0, repo=other)
             self.assertFalse((bare / REGISTRY_COPY).exists(), lines)
             self.assertIn(skipped, lines)
 
@@ -1407,7 +1409,7 @@ class KnivesRegistry(RegistryCopy, Harness):
         # ~/.dotfiles holds REGISTRY_V2 now, so the other clone's own commit goes back to REGISTRY_V1.
         other = self.other_checkout(**{"knives/repos.toml": REGISTRY_V1})
         with self.subTest(run="another checkout"):
-            lines = self.logged_run(1_001_200.0, repo=other, provision=other / "devbox/sami-devbox-provision")
+            lines = self.logged_run(1_001_200.0, repo=other)
             self.assertIn(f"registry: {other} is not ~/.dotfiles; knives registry copy not written", lines)
             self.assertEqual(self.state_data()["incidents"].get("registry"), incident)
             self.assertEqual((self.copy.read_text(), self.identity(self.copy), self.identity(self.render_record)), held)
@@ -1419,7 +1421,7 @@ class KnivesRegistry(RegistryCopy, Harness):
             self.assert_copy_renders(REGISTRY_V2)
 
     def test_a_home_dotfiles_symlinked_out_of_home_keeps_secrets_env_moves_and_renders(self) -> None:
-        # SECRET_FILES names .dotfiles/secrets.env relative to HOME. With ~/.dotfiles a symlink to a
+        # KEPT_FILES names .dotfiles/secrets.env relative to HOME. With ~/.dotfiles a symlink to a
         # directory outside HOME, kept_paths took the checkout's resolved path, ../real-dotfiles/,
         # as the prefix, kept nothing, and every run refused the step-2 secrets.env as UNCOMMITTED
         # CHANGES. Now the run keeps it, fast-forwards and renders, whether it names the checkout
@@ -1430,7 +1432,7 @@ class KnivesRegistry(RegistryCopy, Harness):
             source = next(registries)
             new = self.commit_upstream("knives: another registry", **{"knives/repos.toml": source})
             with unittest.mock.patch.object(FOLLOW, "log", wraps=FOLLOW.log) as logged:
-                messages = self.run_follow(now=now, repo=repo, provision=repo / "devbox/sami-devbox-provision")
+                messages = self.run_follow(now=now, repo=repo)
             lines = [call.args[0] for call in logged.call_args_list]
             self.assertEqual(messages, [])
             self.assertEqual(self.head(), new)

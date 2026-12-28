@@ -14,8 +14,8 @@
 # does the same for Go. CARGO_HOME and HF_HOME have no config file to name them in.
 #
 # The values are the ones .bashrc and scripts/agent-session set: uv's and pip's caches in
-# <scratch>/cache/uv and <scratch>/cache/pip, where <scratch> is /mnt/scratch/<user> when
-# devbox/gce-disks made it and /mnt/nvme/<user> otherwise, with uv's link-mode = "copy" on the
+# <scratch>/cache/uv and <scratch>/cache/pip, where <scratch> is /mnt/scratch/<user> where it
+# exists and /mnt/nvme/<user> otherwise, with uv's link-mode = "copy" on the
 # scratch disk (a venv on another disk cannot hardlink from it), and bun's in
 # /mnt/nvme/<user>/cache/bun.
 #

@@ -1741,8 +1741,8 @@ class GcloudAzureCredentialOnGoogleVm(unittest.TestCase):
 
     def test_a_changed_store_waits_for_the_next_boot_and_its_azure_entry_then_goes(self) -> None:
         """A clean check covers its config dir for the rest of the boot, even after the store
-        changes: on a Google VM nothing writes an Azure entry (only installers/gcloud-box.sh does, on
-        an Azure box), and until 73bc4345 every write to the store bought another read and another
+        changes: on a Google VM nothing writes an Azure entry (only an Azure box's identity setup did),
+        and until 73bc4345 every write to the store bought another read and another
         CWS signal. So a dir copied from an Azure box over a path already checked this boot is
         noticed at the next boot; then the changed store is read again and the entry it gained is
         removed as before."""
@@ -2432,9 +2432,9 @@ class GcloudSessionConfig(unittest.TestCase):
         self.assertEqual(self.rows(self.copy / "credentials.db"), ["refresh-1"])
 
     def test_a_copy_older_than_the_active_configuration_is_copied_again(self) -> None:
-        """installers/gcloud-box.sh changes configuration box's account when the box's metadata server serves another
-        account (installers/agent-identity.sh). A copy made before that would ask the server for the old account, which
-        it no longer serves, so a copy older than the active configuration's file is set aside and made again."""
+        """The origin's configuration names another account when its metadata server serves another one. A copy made
+        before that would ask the server for the old account, which it no longer serves, so a copy older than the active
+        configuration's file is set aside and made again."""
         self.run_shim(["auth", "list"])
         config = self.origin / "configurations" / "config_default"
         config.write_text("[core]\naccount = b@p.iam.gserviceaccount.com\n")

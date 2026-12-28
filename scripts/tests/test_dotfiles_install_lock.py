@@ -8,8 +8,8 @@ not for the lock; a knives call made under a holder's `mise install` carries
 DOTFILES_INSTALL_LOCK_HELD=1 and so does not wait on the lock its ancestor holds.
 
 Technique: every party runs for real (shims/knives, scripts/dotfiles-follow's `install_tools`,
-`scripts/dotfiles-sync --tools`, scripts/agent-session, installers/mise.sh,
-installers/librarian-harness-host.sh and `oryx/install.sh op`) with one stand-in `mise`
+`scripts/dotfiles-sync --tools`, scripts/agent-session, installers/mise.sh and
+`oryx/install.sh op`) with one stand-in `mise`
 (STAND_IN_MISE) first on PATH. The stand-in's `install` marks itself in progress with
 `mkdir <state>/installing`; an install that starts while another runs fails there, as the knives
 install of 2026-11-20 15:34Z did, and logs `overlap <role>`. Two installs meet because the test
@@ -47,7 +47,6 @@ FOLLOW = REPO / "scripts" / "dotfiles-follow"
 SYNC = REPO / "scripts" / "dotfiles-sync"
 SESSION = REPO / "scripts" / "agent-session"
 MISE_INSTALLER = REPO / "installers" / "mise.sh"
-LIBRARIAN_INSTALLER = REPO / "installers" / "librarian-harness-host.sh"
 ORYX_INSTALLER = REPO / "oryx" / "install.sh"
 
 PIN = "9.9.9"
@@ -75,17 +74,17 @@ WAIT_LINE_PART = "is held by another install; waiting up to"
 # hold the lock around it. `grep -rn 'mise install\|dotfiles-install.lock' scripts shims
 # installers` found them: scripts/dotfiles-follow (`install_tools`), scripts/dotfiles-sync
 # (`tools_step`) and scripts/agent-session. The same search finds the shim's own install
-# (shims/knives `install_pin`) and three installers that ran `mise install` with no lock before
-# this change and now take it, installers/mise.sh, installers/librarian-harness-host.sh and
-# oryx/install.sh's op step; those three are in INSTALLERS and have rows of their own (L11, L12,
-# L14 and L15). A new writer of mise's data dir goes into this list, or into a row of its own.
+# (shims/knives `install_pin`) and two installers that ran `mise install` with no lock before
+# this change and now take it, installers/mise.sh and oryx/install.sh's op step; those two are in
+# INSTALLERS and have rows of their own (L11, L14 and L15). A new writer of mise's data dir goes
+# into this list, or into a row of its own.
 HOLDERS = ("follow", "sync", "session")
-INSTALLERS = ("mise_sh", "librarian", "oryx_op")
+INSTALLERS = ("mise_sh", "oryx_op")
 
 # Follow's tools commands, each run with install_tools' `environment` (scripts/dotfiles-follow
 # `install_tools`), which holds the MISE_CACHE_DIR of the checkout's .bashrc: `mise install`,
 # `bun install --frozen-lockfile`, the marketplace step's `shims/omp` calls and
-# `devbox/sami-devbox-check --pins`. L10 runs each of them; a new tools command goes into this list.
+# `scripts/pin-check`. L10 runs each of them; a new tools command goes into this list.
 FOLLOW_TOOLS = ("mise", "bun", "marketplace", "pin check")
 
 # The follow holder: scripts/dotfiles-follow loaded by its path, so this file runs unchanged at
@@ -170,13 +169,11 @@ case "${1:-}" in
 esac
 
 # `install -C / github:sjawhar/knives@<pin>` is the shim's; any other install (bare, from a holder
-# or installers/mise.sh; `github:sjawhar/oh-my-pi@<v>`, from the librarian installer) is `tools`.
+# or installers/mise.sh) is `tools`.
 role=tools
-omp=""
 for arg in "$@"; do
     case "$arg" in
         github:sjawhar/knives@*) role=shim ;;
-        github:sjawhar/oh-my-pi@*) omp="${arg#*@}" ;;
     esac
 done
 [[ ! -e "$state/ignore-term-$role" ]] || trap '' TERM
@@ -206,7 +203,6 @@ fi
 # 5.
 if [[ ! -e "$state/place-none-$role" ]]; then
     place "$knives" "knives $pin"
-    [[ -z "$omp" ]] || place "$data/installs/github-sjawhar-oh-my-pi/$omp/bin/omp" "omp $omp"
     note "placed $role"
 fi
 # 6. mise goes on after the pin is in place, as it does while it rebuilds every tool's shims.
@@ -237,7 +233,7 @@ exit 0
 """
 
 # A command a holder runs after its locked `mise install`: follow's pin check
-# (devbox/sami-devbox-check), sync's Bun, the agent agent-session execs. With <state>/after-knives
+# (scripts/pin-check), sync's Bun, the agent agent-session execs. With <state>/after-knives
 # it makes a knives call and exits with that call's status.
 AFTER_LOCK = r"""#!/bin/bash
 @FIRST@
@@ -367,7 +363,7 @@ class InstallLock(unittest.TestCase):
         # execs (as scripts/tests/test_agent_session_install.py sets it up), what installers/mise.sh
         # links, and the .bashrc and bin/mise that dotfiles-sync's tools step reads.
         executable(self.checkout / "scripts" / "omp-link-rules", "#!/bin/bash\nexit 0\n")
-        executable(self.checkout / "devbox" / "sami-devbox-check", fill(AFTER_LOCK, FIRST="# the pin check"))
+        executable(self.checkout / "scripts" / "pin-check", fill(AFTER_LOCK, FIRST="# the pin check"))
         executable(self.checkout / "scripts" / "agent-secrets-session", '#!/bin/bash\nexec "$@"\n')
         executable(self.checkout / "scripts" / "gh-agent-config", "#!/bin/bash\necho /nonexistent\n")
         (self.checkout / "scripts" / "agent-spend-env.sh").write_text("agent_spend_env() { :; }\n", encoding="utf-8")
@@ -409,7 +405,7 @@ class InstallLock(unittest.TestCase):
         return self.start("shim", [str(SHIM), "--version"], self.env() if env is None else env)
 
     def start_holder(self, holder: str, env: dict[str, str] | None = None) -> Party:
-        """A holder of the lock, or one of the three installers, run as its callers run it."""
+        """A holder of the lock, or one of the two installers, run as its callers run it."""
         env = self.env() if env is None else env
         if holder == "follow":
             argv = [sys.executable, "-c", FOLLOW_CODE, str(FOLLOW), str(self.checkout)]
@@ -428,8 +424,6 @@ class InstallLock(unittest.TestCase):
             # Sourced, as install.sh does; no XDG_RUNTIME_DIR in env, so no systemctl.
             argv = ["bash", "-c", f"source {shlex.quote(str(MISE_INSTALLER))}"]
             env = {**env, "DOTFILES_DIR": str(self.checkout)}
-        elif holder == "librarian":
-            argv = ["bash", str(LIBRARIAN_INSTALLER)]
         elif holder == "oryx_op":
             hostname_bin = self.root / "oryx-op-bin"
             _ = executable(hostname_bin / "hostname", "#!/bin/bash\nprintf 'oryx\\n'\n")
@@ -695,7 +689,7 @@ class InstallLock(unittest.TestCase):
     def row_l14(self, installer: str) -> None:
         """L14: a `mise install` that itself exits 75 is a failed install, not a wait for the lock
         that ran out: no line names the lock; installers/mise.sh prints its rate-limit line, tries
-        again and goes on, and the librarian installer ends non-zero."""
+        again and goes on, and oryx's op step ends 1."""
         self.flag("exit-75-tools")
         party = self.start_holder(installer)
         self.finish(party, installer)
@@ -818,7 +812,7 @@ class InstallLock(unittest.TestCase):
         # the lock fails it before the pin check; so the upgrade raises it, as the real one does.
         raise_record = f'[[ "${{1-}} ${{2-}}" != "plugin upgrade" ]] || printf %s {shlex.quote(record("2.0.0"))} > {shlex.quote(str(installed))}'
         tool(self.checkout / "shims" / "omp", "marketplace", f"{list_registrations}\n{write_catalog}\n{raise_record}")
-        tool(self.checkout / "devbox" / "sami-devbox-check", "pin check")
+        tool(self.checkout / "scripts" / "pin-check", "pin check")
         # Restoring the working lock bytes does not need Git.
         executable(self.bin / "git", "#!/bin/bash\nexit 128\n")
 
@@ -861,14 +855,6 @@ class InstallLock(unittest.TestCase):
         """L11 (b)."""
         self.row_installer_with_the_lock_held_by_its_caller("mise_sh")
 
-    def test_l12a_the_librarian_installer_holds_the_lock_and_the_shim_waits(self) -> None:
-        """L12 (a): installers/librarian-harness-host.sh's install runs: as L1."""
-        self.row_l1("librarian")
-
-    def test_l12b_the_librarian_installer_under_a_caller_that_holds_the_lock(self) -> None:
-        """L12 (b)."""
-        self.row_installer_with_the_lock_held_by_its_caller("librarian")
-
     def test_l13_the_shims_install_is_capped_and_lets_go_of_the_lock(self) -> None:
         """L13: a hung install that ignores TERM is killed at the cap, and the lock is free after."""
         self.flag("gate-shim")
@@ -908,8 +894,8 @@ class InstallLock(unittest.TestCase):
 
     def test_l14b_installers_mise_sh_under_a_caller_that_holds_the_lock_reports_mises_75_as_a_failed_install(self) -> None:
         """L14 (b): L14 for installers/mise.sh under a caller that holds the lock and sets the
-        marker, as L11 (b) sets it up, so mise.sh runs mise without flock. The librarian installer
-        prints no lock line in that branch, so it has no such row."""
+        marker, as L11 (b) sets it up, so mise.sh runs mise without flock. L15 (c) is the same row
+        for oryx's op step."""
         self.flag("exit-75-tools")
         self.data.mkdir(parents=True, exist_ok=True)
         with self.lock.open("a") as held:

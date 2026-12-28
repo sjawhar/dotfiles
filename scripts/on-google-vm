@@ -2,10 +2,11 @@
 # on-google-vm: exit 0 when this machine is a Google Compute Engine VM, 1 otherwise. No output.
 #
 # The one test for a Google VM in this repository (dispatch://INFRA-993): every script that takes a
-# Google branch (installers/gcloud-box.sh, scripts/agent-session, shims/az, shims/gcloud,
-# devbox/gce-host.sh) calls this rather than a copy of it. The test is the metadata server
-# answering this instance's id, the check Google documents for "am I on Compute Engine"; the DMI
-# product name is not used, because inside a container it is the host's or missing.
+# Google branch (devbox/install.sh, installers/gcloud-sdk.sh, installers/gh-app-host.sh,
+# installers/agent-secrets-signin.sh, scripts/gateway-token, shims/az, shims/gcloud) calls this
+# rather than a copy of it. The test is the metadata server answering this instance's id, the check
+# Google documents for "am I on Compute Engine"; the DMI product name is not used, because inside a
+# container it is the host's or missing.
 #
 # GCE_METADATA_HOST names the metadata server, as it does for Google's own client libraries
 # (google-auth's compute_engine/_metadata.py, cloud.google.com/go/compute/metadata); tests set it

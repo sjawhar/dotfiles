@@ -11,10 +11,8 @@
 #
 # Who it prints a token for:
 #   - no ACCOUNT, on a Google VM: the account the metadata server serves, which issues a token of
-#     any audience for its own identity and needs no IAM role. On sami-devbox that server is the
-#     host's relay, which serves dev-box@theorem-agent-infra once ~/.config/agent-identity/account
-#     names it (installers/agent-identity.sh) and the VM's attached account before; each is an
-#     account ossv_box_accounts.py serves with no pins, so this script impersonates nobody there.
+#     any audience for its own identity and needs no IAM role. The gateway accepts it when
+#     ossv_box_accounts.py serves that account with no pins; this script impersonates nobody there.
 #   - ACCOUNT, on a Google VM: that account's token through IAM Credentials generateIdToken, with
 #     this VM's own access token. The caller needs roles/iam.serviceAccountOpenIdTokenCreator on it.
 #   - ACCOUNT, off Google Cloud: the same generateIdToken, with the box's federated access token
@@ -25,12 +23,11 @@
 # Where it is used: the `apiKey: "!…"` of each gateway provider in a machine's omp
 # models.local.yml. omp runs such a command when a provider is first used, keeps the value in
 # memory, and runs it again on a 401 -- which is exactly the lifecycle of an hour-long token.
-# Mint cost measured 2026-11-04: 0.017 s on sami-devbox (metadata), 0.46 s on
+# Mint cost measured 2026-11-04: 0.017 s on a Google VM (metadata), 0.46 s on
 # sami-rocqperf (federation plus generateIdToken), both well inside omp's 10 s `!command` limit.
 #
-# The token is printed and never written anywhere, so a reboot leaves nothing to put back and an
-# agent box needs no credential mount: inside a box the metadata server is the host's relay, which
-# GCE_METADATA_HOST names (agentbox/README.md), and this script reads that variable.
+# The token is printed and never written anywhere, so a reboot leaves nothing to put back. A
+# metadata server at another address is named by GCE_METADATA_HOST, and this script reads it.
 set -euo pipefail
 
 # The callers are omp's `/bin/sh` and systemd-less shells, neither of which has a login PATH; jq
@@ -41,8 +38,8 @@ export PATH="$HOME/.dotfiles/shims:$HOME/.dotfiles/bin:$PATH"
 audience=model-gateway-gce
 target=${1:-}
 cred=${GOOGLE_APPLICATION_CREDENTIALS:-$HOME/.config/gcloud/application_default_credentials.json}
-# GCE_METADATA_HOST names the metadata server, as it does for Google's own libraries (and in an
-# agent box, the host's relay); tests point it at a stub.
+# GCE_METADATA_HOST names the metadata server, as it does for Google's own libraries; tests point it
+# at a stub.
 metadata=${GCE_METADATA_HOST:-metadata.google.internal}
 # scripts/on-google-vm is the one test for a Google VM in this repository, and it is read beside
 # this file rather than under $HOME, so a copy run from a workspace checkout tests with its own.

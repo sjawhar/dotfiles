@@ -17,8 +17,7 @@
 # Where it publishes, and as whom: the alert sink's Slack topic and the account the sink lets
 # publish, the same two values failed.sh names (SLACK_TOPIC and ALERT_PUBLISHER's default). They
 # are defaults here so that every dev box that runs this repository posts, with nothing to install:
-# neither is a secret, and this repository already names both
-# the project and the account (devbox/sami-devbox-check's ACCOUNT). FLEET_ALERT_TOPIC
+# neither is a secret. FLEET_ALERT_TOPIC
 # (projects/<project>/topics/<topic>) and FLEET_ALERT_PUBLISHER override them for another
 # deployment. Like failed.sh, it mints an access token for the publisher from the Application
 # Default Credentials, and falls back to the Application Default Credentials' own token when that

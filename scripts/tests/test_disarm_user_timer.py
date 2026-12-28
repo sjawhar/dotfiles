@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """installers/lib.sh disarm_user_timer: take back a user timer that arm_user_timer armed.
 
-devbox/install.sh arms box-cleanup.timer, which runs the daily sweeps, and disarms the timers it no
-longer arms: the daily cleaners' own and the timers whose units this repository removed, the 15-minute
-caps pass and the cleaners it ran. A timer whose unit file is gone can no longer be `disable`d, so its
-.wants link goes by hand.
+devbox/install.sh disarms dotfiles-follow.timer on a Google VM that armed it before. A timer whose
+unit file is gone can no longer be `disable`d, so its .wants link goes by hand.
 
 Technique: the stub of test_arm_user_timer (`systemctl` logs each call); HOME is a scratch directory
 with the ~/.dotfiles units and the links
@@ -14,7 +12,6 @@ arm_user_timer would have made.
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import tempfile
 import unittest
@@ -166,29 +163,6 @@ class DisarmUserTimer(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((mine / "demo.timer").is_symlink())
         self.assertTrue((theirs / "demo.timer").is_symlink())
-
-
-class DevboxInstallCleaners(unittest.TestCase):
-    """devbox/install.sh arms box-cleanup's timer, and disarms every cleaner's own and every retired one."""
-
-    def test_arms_box_cleanup_and_disarms_the_rest(self) -> None:
-        install = (DOTFILES / "devbox" / "install.sh").read_text()
-        steps = re.findall(r'^\s*"([a-z0-9-]+)\|/', (DOTFILES / "devbox" / "box-cleanup").read_text(), re.M)
-        self.assertEqual(len(steps), 3, steps)
-        armed = re.findall(r"^\s*arm_user_timer devbox ([a-z0-9-]+)\s*$", install, re.M)
-        self.assertIn("box-cleanup", armed)
-        self.assertEqual([s for s in steps if s in armed], [], "a step box-cleanup runs has its own timer armed")
-        loop = re.search(r"^for retired in (.*?); do\n\s*disarm_user_timer devbox \"\$retired\"\ndone$",
-                         install, re.M | re.S)
-        self.assertIsNotNone(loop, "no disarm loop over the retired timers")
-        assert loop is not None
-        retired = loop.group(1).replace("\\\n", " ").split()
-        # Each step, and each cleaner retired before them: a timer of their own stays disarmed, and
-        # the unit files this repository once had for them are gone.
-        for name in (*steps, "box-cleanup-caps", "gocache-cap", "nvme-cache-cap", "docker-cap", "session-scratch-reap"):
-            self.assertIn(name, retired)
-            self.assertFalse((DOTFILES / "devbox" / f"{name}.timer").exists(), name)
-        self.assertEqual([name for name in retired if name in armed], [])
 
 
 if __name__ == "__main__":

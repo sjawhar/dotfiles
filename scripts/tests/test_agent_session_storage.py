@@ -1,7 +1,7 @@
 """scripts/agent-session leaves omp on file storage, as on the laptop, and passes a caller's own SQL
-store through unchanged. sami-devbox's route to the session database (scripts/omp-session-dsn, its
-DSN file in $XDG_RUNTIME_DIR and the ~/.omp/session-sql-enabled marker) is gone: a leftover DSN file
-or marker selects nothing. omp, the secrets wrapper and omp-session-live are stubs; the stub omp
+store through unchanged. sami-devbox's route to the session database (a DSN file a timer wrote in
+$XDG_RUNTIME_DIR and the ~/.omp/session-sql-enabled marker) is gone: a leftover DSN file or marker
+selects nothing. omp, the secrets wrapper and omp-session-live are stubs; the stub omp
 prints the storage settings it got, one per line."""
 
 import os

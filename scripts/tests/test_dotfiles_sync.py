@@ -490,31 +490,6 @@ class Publish(DotfilesCheckout):
         self.assertEqual(self.run_ok("git", "branch", "--list", "dotfiles-publish/*", cwd=self.origin), "")
         return main
 
-    def timer_installer(self) -> Path:
-        """A dev box's user unit link into the checkout's devbox/, and the path of its timer installer."""
-        devbox = self.checkout / "devbox"
-        devbox.mkdir()
-        unit = devbox / "example.timer"
-        unit.touch()
-        user_units = self.home / ".config/systemd/user"
-        user_units.mkdir(parents=True)
-        (user_units / unit.name).symlink_to(unit)
-        installer = self.checkout / "installers/expected-timers.sh"
-        installer.parent.mkdir()
-        return installer
-
-    def test_publish_on_host_still_reports_timer_failure_after_merge(self) -> None:
-        self.timer_installer().write_text("echo 'timer reconciliation failed' >&2\nexit 7\n")
-        base = self.origin_main()
-
-        result = self.publish(self.my_commit("other.txt", "my edit\n"))
-
-        self.assertIn("main is ", result.stdout, result.stdout + result.stderr)
-        self.assert_squash_merged(base, "other.txt", "my edit\n")
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("timer reconciliation failed", result.stderr)
-        self.assertNotIn("UNKNOWN", result.stderr)
-
     def test_a_conflicting_commit_is_refused_and_no_file_moves(self) -> None:
         change = self.my_commit("shared.txt", "my edit\n")
         (self.upstream / "shared.txt").write_text("upstream edit\n")

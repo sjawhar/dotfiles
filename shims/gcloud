@@ -507,8 +507,8 @@ agent_context() {
 # access_tokens.db and credentials.db took 2,148 fsyncs and 238 s of fsync time, gcloud led the
 # processes blocked on that disk (46 at 08:50Z), and this shim logged 2,000-4,200 `database is
 # locked` lines an hour. So an agent session's gcloud runs with CLOUDSDK_CONFIG at
-# $AGENT_SESSION_SCRATCH/gcloud: the session's own scratch directory (scripts/agent-session;
-# devbox/session-scratch-reap removes it once the session is gone), seeded from ~/.config/gcloud at the
+# $AGENT_SESSION_SCRATCH/gcloud: the session's own scratch directory (scripts/agent-session),
+# seeded from ~/.config/gcloud at the
 # session's first call by scripts/gcloud-session-config. It is left alone when the caller set
 # CLOUDSDK_CONFIG (the Linux eval lane gives each attempt its own) and where no copy can be made
 # (the call then runs on ~/.config/gcloud as before). A command whose change must outlive the session (a
@@ -566,10 +566,9 @@ use_session_config() { # ARGV
     resolve_user_home 2> /dev/null || return 0
     origin="${GCLOUD_USER_HOME}/.config/gcloud"
     # A copy of this origin whose active configuration no longer holds what the origin's holds is set
-    # aside, and this call copies again: installers/gcloud-box.sh changes configuration box's account
-    # when the box's metadata server serves another account (installers/agent-identity.sh), and a copy
-    # kept from before would ask that server for the old account, which it no longer serves. The copy
-    # is judged by what it holds, not by its time: the helper copies configurations/ before it writes
+    # aside, and this call copies again: when the origin's configuration names another account (its
+    # metadata server serves another one), a copy kept from before would ask that server for the old
+    # account, which it no longer serves. The copy is judged by what it holds, not by its time: the helper copies configurations/ before it writes
     # its marker, so a change in between gives an old copy a newer marker. A copy of another origin is
     # left alone (below). Reads only, with builtins: no process per call.
     copied=""
@@ -1153,8 +1152,8 @@ route_get_credentials_kubeconfig() {
 # gcloud reads it before it asks the Google metadata server, so every call fails with "Unable to
 # retrieve Identity Pool subject token ... gcloud auth login". On 2026-11-03 the agent session of
 # LINUX-1248, moved from sami-rocqperf to sami-devbox (dispatch://INFRA-993), brought such a dir as
-# its own CLOUDSDK_CONFIG. installers/gcloud-box.sh repairs ~/.config/gcloud once; this repairs
-# whichever dir a call uses, through the same scripts/gcloud-drop-azure-credential. The checks run
+# its own CLOUDSDK_CONFIG. This repairs whichever dir a call uses, through
+# scripts/gcloud-drop-azure-credential. The checks run
 # cheapest first, so a call elsewhere pays a file test and at most one grep: the store holds the
 # Azure path's bytes, this machine can be a Google VM (GCE_METADATA_HOST names a metadata server,
 # as the tests set it; the VM itself has Google's DMI product name), and scripts/on-google-vm
@@ -1167,8 +1166,8 @@ route_get_credentials_kubeconfig() {
 # and again as a [high] at 2026-11-06 09:15:05Z. Nothing here opens the store any more. The
 # verdict is remembered per config dir, keyed by the store's identity and mtime (nanoseconds),
 # size and inode, which `stat` reads from the inode without opening the file, AND by the boot:
-# on a Google VM no process writes an Azure external_account entry into a store -- only
-# installers/gcloud-box.sh does, on an Azure box -- so a dir that reads absent here stays absent
+# on a Google VM no process writes an Azure external_account entry into a store -- only an Azure
+# box's own identity setup did -- so a dir that reads absent here stays absent
 # for the life of the boot however often gcloud rewrites the file. Without the boot key every
 # write bought another read and another signal. The cost is that a config dir copied from an
 # Azure box over a path already checked this boot is not noticed until the next boot, and gcloud

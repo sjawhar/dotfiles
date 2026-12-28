@@ -11,10 +11,9 @@ What one run does:
   1. `git fetch origin main`, or `jj git fetch` through dotfiles-sync in a colocated jj checkout.
   2. Refuse, and change nothing, while the checkout holds any change git sees: a tracked file
      modified, staged, deleted or in conflict, an untracked file that no .gitignore covers, or a
-     merge, rebase or cherry-pick in progress. One exception: a path that SECRET_FILES in
-     devbox/sami-devbox-provision names and git tracks (today secrets.env). Step 2 of the cutover
-     copies the working copy there, which differs from its commit on purpose, so it may be
-     modified. It may not be deleted, renamed or in conflict. A tracked file modified in the work
+     merge, rebase or cherry-pick in progress. One exception: a path that KEPT_FILES names and
+     git tracks (today secrets.env). The machine keeps its own copy there, which differs from its
+     commit on purpose, so it may be modified. It may not be deleted, renamed or in conflict. A tracked file modified in the work
      tree to exactly the bytes (and mode) origin/main holds at that path is no block either: the
      fast-forward writes the same bytes, so step 5 discards that edit (`git checkout -- <file>`)
      first and logs a note. On 2026-11-03 a hand install of pi-envoy 15.5.0 wrote main's new
@@ -236,46 +235,32 @@ def rev(repo: Path, name: str) -> str:
     return done.stdout.strip() if done.returncode == 0 else ""
 
 
-def secret_files(provision: Path) -> list[str]:
-    """SECRET_FILES of devbox/sami-devbox-provision, as bash reads the array.
-
-    Read from that script, never copied here, so the list the cutover copies and the list this
-    tool lets differ from their commits are one list.
-    """
-    text = provision.read_text()
-    match = re.search(r"^SECRET_FILES=\($.*?^\)$", text, re.MULTILINE | re.DOTALL)
-    if not match:
-        raise ValueError(f"{provision} has no SECRET_FILES=( ... ) array")
-    done = subprocess.run(
-        ["bash", "-c", 'eval "$1" && printf "%s\\0" "${SECRET_FILES[@]}"', "_", match.group(0)],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=10,
-        stdin=subprocess.DEVNULL,
-    )
-    if done.returncode != 0:
-        raise ValueError(f"bash could not read SECRET_FILES of {provision}: {done.stderr.strip()}")
-    return [entry for entry in done.stdout.split("\0") if entry]
+# The files under ~/.dotfiles that each machine keeps its own copy of, relative to $HOME: its
+# secrets, its omp settings and models, and its Envoy client settings. A machine gets them by hand,
+# not from git. Only secrets.env is tracked today; git ignores the rest.
+KEPT_FILES = (
+    ".dotfiles/secrets.env",
+    ".dotfiles/.secrets/",
+    ".dotfiles/secrets.human.d/CAP_BROWSER.local.env",
+    ".dotfiles/omp/config.local.yml",
+    ".dotfiles/omp/models.local.yml",
+    ".dotfiles/.claude/envoy.json",
+)
 
 
-def kept_paths(repo: Path, provision: Path) -> tuple[set[str], str]:
-    """(repo-relative paths that may differ from their commit, a note when the list is unread).
+def kept_paths(repo: Path) -> tuple[set[str], str]:
+    """(repo-relative paths that may differ from their commit, a note when git cannot list them).
 
-    SECRET_FILES' paths are relative to $HOME; those inside this checkout that git tracks are kept.
+    KEPT_FILES' paths are relative to $HOME; those inside this checkout that git tracks are kept.
     An entry is inside when its directory, resolved, lies in the checkout's resolved path, so a
     ~/.dotfiles that is a symlink to a directory outside HOME keeps .dotfiles/secrets.env whether
     the run names it ~/.dotfiles or by its real path. The entry's last part is never resolved: a
     kept file that is itself a link is still its path in the checkout. Untracked ones need no
     exception: git ignores them (.gitignore) or this tool refuses them.
     """
-    try:
-        entries = secret_files(provision)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return set(), f"SECRET_FILES could not be read, so no file is kept: {error}"
     root = repo.resolve()
     inside = []
-    for entry in entries:
+    for entry in KEPT_FILES:
         path = Path.home() / entry
         try:
             relative = (path.parent.resolve() / path.name).relative_to(root)
@@ -1731,15 +1716,15 @@ def install_tools(repo: Path, options: argparse.Namespace, target: CatalogTarget
         why = install_marketplace_plugins(repo, options.mise_timeout, environment=environment, target=target)
         if why:
             return why
-    check = repo / "devbox/sami-devbox-check"
-    code, out = run_step([str(check), "--pins"], repo, options.check_timeout, environment=environment)
+    check = repo / "scripts/pin-check"
+    code, out = run_step([str(check)], repo, options.check_timeout, environment=environment)
     if code != 0:
-        return f"`mise install` and the plugin installs passed, but `devbox/sami-devbox-check --pins` exited {code}:\n{tail(out)}"
+        return f"`mise install` and the plugin installs passed, but `scripts/pin-check` exited {code}:\n{tail(out)}"
     if home:
-        log(f"tools: mise install, frozen Bun install, marketplace pins and {check.name} --pins passed")
+        log(f"tools: mise install, frozen Bun install, marketplace pins and {check.name} passed")
     else:
         log(
-            f"tools: mise install, frozen Bun install and {check.name} --pins passed;"
+            f"tools: mise install, frozen Bun install and {check.name} passed;"
             f" rules and marketplace plugins skipped: {display_path(repo)} is not ~/.dotfiles"
         )
     for line in out.strip().splitlines():
@@ -2046,7 +2031,7 @@ def assess_and_follow(
         found["not-ff"] = f"{display}: HEAD is {short(head)} and {target_ref} is {short(target)}; one of them does not resolve."
         return found, judged, facts
 
-    kept, note = kept_paths(repo, options.provision)
+    kept, note = kept_paths(repo)
     entries, error = worktree_status(repo)
     lock_error = marketplace_lock_problem(repo, entries)
     if lock_error:
@@ -2080,7 +2065,7 @@ def assess_and_follow(
             + (f"\n    ... and {more} more (git -C {display} status)" if more else "")
         )
         if modified_kept:
-            why += f"\n  Kept on purpose and not judged: {', '.join(modified_kept)} (SECRET_FILES in devbox/sami-devbox-provision)."
+            why += f"\n  Kept on purpose and not judged: {', '.join(modified_kept)} (KEPT_FILES in scripts/dotfiles-follow)."
         if same:
             why += (
                 f"\n  Not judged, since they hold {short(target)}'s bytes already: {', '.join(sorted(same))}"
@@ -2119,8 +2104,8 @@ def assess_and_follow(
         if touched_paths:
             found["kept-file"] = (
                 f"{options.remote}/{options.branch} ({short(target)}, {behind} commit(s) ahead of {short(head)}) changes"
-                f" {', '.join(touched_paths)}, which differs here on purpose (SECRET_FILES in"
-                f" devbox/sami-devbox-provision), so {display} stays at {short(head)}.\n"
+                f" {', '.join(touched_paths)}, which differs here on purpose (KEPT_FILES in"
+                f" scripts/dotfiles-follow), so {display} stays at {short(head)}.\n"
                 f"  Merge the committed change into this machine's copy by hand (git -C {display} diff {short(head)} {short(target)} -- {' '.join(touched_paths)}),"
                 " then commit it or make the copy equal the new commit; the next run fast-forwards."
             )
@@ -2281,12 +2266,6 @@ def main() -> int:
     parser.add_argument("--remote", default="origin")
     parser.add_argument("--branch", default="main")
     parser.add_argument(
-        "--provision",
-        type=Path,
-        default=None,
-        help="the script whose SECRET_FILES names the kept files (default <repo>/devbox/sami-devbox-provision)",
-    )
-    parser.add_argument(
         "--state",
         type=Path,
         default=None,
@@ -2348,8 +2327,6 @@ def main() -> int:
         return run_team_catalog(options.repo, options.installer)
     if options.state is None:
         options.state = default_state(options.repo)
-    if options.provision is None:
-        options.provision = options.repo / "devbox/sami-devbox-provision"
     run_once(options)
     return 0
 

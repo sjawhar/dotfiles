@@ -230,14 +230,13 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    or missing version is a failure. Every omp command removes `OMP_PROFILE`, `PI_PROFILE`, and
    `PI_CODING_AGENT_DIR` from its environment. If
    `${XDG_CONFIG_HOME:-~/.config}/omp/profile` contains `legion`, follow does not run omp and
-   reports the plugin step as failed. Finally, `devbox/sami-devbox-check --pins` checks knives and
-   mise pins. A report when any step fails; the next run retries any marketplace plugin still below
+   reports the plugin step as failed. Finally, `scripts/pin-check` checks knives and mise pins. A report when any step fails; the next run retries any marketplace plugin still below
    its entry, and ends a move that failed half way. The run judges `TOOLS NOT INSTALLED` and
    records a pass at HEAD (`tools_ok_head`) in the state file it uses (rule B, above). In
    `~/.dotfiles` the pass line is
-   `tools: mise install, frozen Bun install, marketplace pins and sami-devbox-check --pins passed`,
+   `tools: mise install, frozen Bun install, marketplace pins and pin-check passed`,
    and in another `--repo` it is
-   `tools: mise install, frozen Bun install and sami-devbox-check --pins passed; rules and
+   `tools: mise install, frozen Bun install and pin-check passed; rules and
    marketplace plugins skipped: <repo> is not ~/.dotfiles`. The line names the tools step's parts
    whether or not each had work: it names the frozen Bun install when `omp/plugins/package.json` is
    missing and no Bun command ran, and the marketplace pins when there is no lock, so no omp
@@ -255,19 +254,17 @@ marketplace plugins in `~/.omp/plugins`, and moves the team catalog's four plugi
 changes Oh My Pi's registrations of that catalog. A run that writes the copy logs it, and the
 footer of any report that run writes says so.
 
-## The kept files: SECRET_FILES that git tracks
+## The kept files: KEPT_FILES that git tracks
 
-Step 2 of the cutover (`devbox/sami-devbox-provision`, `SECRET_FILES`) copies files that no
-repository holds. Most are gitignored (`omp/*.local.yml`, `.secrets/`, which is a separate
-repository, `secrets.human.d/*.local.env`), so git does not see them. One is tracked:
-`secrets.env`, the working copy, which differs from its commit on purpose. Without an exception
-the follower would refuse on it for ever.
+`KEPT_FILES` in `scripts/dotfiles-follow` names the files under `~/.dotfiles` that each machine
+keeps its own copy of, which no repository holds and a machine gets by hand. Most are gitignored
+(`omp/*.local.yml`, `.secrets/`, which is a separate repository, `secrets.human.d/*.local.env`),
+so git does not see them. One is tracked: `secrets.env`, the working copy, which differs from its
+commit on purpose. Without an exception the follower would refuse on it for ever.
 
-So a path that `SECRET_FILES` names inside the checkout **and** git tracks may be modified (in the
-work tree or the index). It may not be deleted, renamed or in conflict. The list is read from
-`devbox/sami-devbox-provision` on every run (bash evaluates the array), never copied, so a file
-added there is kept here too. Today that is `secrets.env` alone. Its paths are relative to
-`$HOME`, and one is inside the checkout when its directory, resolved, lies in the checkout's real
+So a path that `KEPT_FILES` names inside the checkout **and** git tracks may be modified (in the
+work tree or the index). It may not be deleted, renamed or in conflict. Today that is
+`secrets.env` alone. Its paths are relative to `$HOME`, and one is inside the checkout when its directory, resolved, lies in the checkout's real
 path: a `~/.dotfiles` that is a symlink to a directory outside `$HOME` keeps `secrets.env` too,
 whether the run names it `~/.dotfiles` or by its real path.
 
@@ -321,7 +318,7 @@ run is left (`pgrep -af dotfiles-follow`). After that every run takes the same l
 ## Tests
 
 `python3 -m unittest scripts.tests.test_dotfiles_follow scripts.tests.test_dotfiles_follow_marketplace scripts.tests.test_omp_marketplace_installer scripts.tests.test_dotfiles_follow_jj scripts.tests.test_dotfiles_install_lock scripts.tests.test_dotfiles_tools`:
-the follower cases build a throwaway origin and clone with the real provision and check scripts,
+the follower cases build a throwaway origin and clone with the real `scripts/pin-check`,
 and stand-in `mise`, `knives` and `bun`. Refusal cases assert that HEAD, the index and each file
 are unchanged. Marketplace cases use the fake omp of
 `scripts/tests/fake_omp.py` (below) as `shims/omp`, set to rewrite the tracked lock on every call,

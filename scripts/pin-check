@@ -1,0 +1,40 @@
+#!/bin/bash
+# pin-check: the pin lines scripts/dotfiles-follow runs after each fast-forward and its
+# `mise install`: knives is mise.toml's pin, and mise has every pin of mise.toml installed.
+#
+#   pin-check
+#
+# Each line is `ok` or `FAIL`, with what was expected and what was read; exit 0 only when every
+# line is `ok`. No log file, no marker. DOTFILES_DIR names the checkout whose mise.toml is read
+# (dotfiles-follow sets it to the checkout it runs), else ~/.dotfiles. The two checks are the ones
+# `devbox/sami-devbox-check --pins` ran, moved here unchanged when that file went with the VM
+# sami-devbox (dispatch://INFRA-9191).
+set -uo pipefail
+
+if (( $# )); then
+    echo "usage: pin-check" >&2
+    exit 2
+fi
+
+DOTFILES_DIR="${DOTFILES_DIR:-$HOME/.dotfiles}"
+
+fails=0
+ok() { echo "ok   $*"; }
+fail() { echo "FAIL $*"; fails=$((fails + 1)); }
+
+knives_check() {
+    local pin got
+    pin="$(sed -n 's/^"github:sjawhar\/knives" = "\([^"]*\)".*/\1/p' "$DOTFILES_DIR/mise.toml")"
+    got="$(knives --version 2>&1 | tail -1)"
+    [[ -n "$pin" && "$got" == "knives $pin" ]] && ok "knives: $got (the mise.toml pin)" || fail "knives: want 'knives $pin', got: $got"
+}
+
+mise_check() {
+    local missing
+    missing="$(cd "$DOTFILES_DIR" && mise ls --missing 2>&1)"
+    [[ -z "$missing" ]] && ok "mise: every pin in mise.toml is installed" || fail "mise ls --missing: $(tr '\n' ';' <<<"$missing")"
+}
+
+knives_check
+mise_check
+(( fails == 0 ))

@@ -119,14 +119,12 @@ export PLAYWRIGHT_SKIP_BROWSER_GC=1
 
 # Language caches on the big disk, where a machine has one (/mnt/nvme/$USER, as on the devboxes):
 # uv's cache (20 GB) and Go's module cache (9 GB) otherwise grow on a root disk shared with every
-# session (dispatch://INFRA-6). Go's build cache is one directory for every session and lane:
-# devbox/agent-clean's go-caches step never removes it, and its gocache-trim step removes only old
-# entries from it (devbox/box-cleanup.md). A venv on the root disk can no longer hardlink from uv's
-# cache, so uv falls back to copying.
+# session (dispatch://INFRA-6). Go's build cache is one directory for every session and lane. A venv
+# on the root disk can no longer hardlink from uv's cache, so uv falls back to copying.
 # Guarded on the directory, so a machine without it keeps the home defaults;
 # a value the caller already has wins.
 # On sami-devbox the losable part goes to the local-SSD scratch, /mnt/scratch/$USER, made at
-# every boot with the same layout by devbox/gce-disks (dispatch://INFRA-993, "Shape and disks"):
+# every boot with the same layout (dispatch://INFRA-993, "Shape and disks"):
 # TMPDIR, GOTMPDIR, the Go build cache and the uv and pip caches. A machine without that
 # directory (sami-rocqperf) keeps all of it on /mnt/nvme.
 if [ -d "/mnt/nvme/${USER:-$(id -un)}" ]; then
@@ -156,8 +154,7 @@ if [ -d "/mnt/nvme/${USER:-$(id -un)}" ]; then
     # GOTMPDIR first and TMPDIR only as its fallback, so both are set. The directory is made and
     # tested for writability before anything points at it, and a value the caller already has
     # wins: an agent session's own per-session scratch (scripts/agent-session) and an explicitly
-    # exported TMPDIR both keep their value. Empty tmp* dirs left here are pruned daily
-    # (devbox/tmp-empty-prune, a step of devbox/box-cleanup).
+    # exported TMPDIR both keep their value.
     _nvme_tmp="$_scratch/tmp"
     if [ -z "${TMPDIR:-}" ] && mkdir -p "$_nvme_tmp" 2>/dev/null && [ -w "$_nvme_tmp" ]; then
         export TMPDIR="$_nvme_tmp"

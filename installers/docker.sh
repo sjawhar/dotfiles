@@ -5,8 +5,8 @@
 # nor the compose plugin.
 #
 # By default Docker comes from the official installer (get.docker.com), at its latest version, and
-# only when the machine has no `docker`. A role script turns on three more steps (devbox/gce-host.sh
-# does, for sami-devbox, dispatch://INFRA-4893):
+# only when the machine has no `docker`. A caller turns on three more steps (sami-devbox's host
+# installer did, dispatch://INFRA-4893):
 #
 #   DOCKER_LIVE_RESTORE=1        dockerd's "live-restore": true in /etc/docker/daemon.json, merged
 #                                with jq so every other key and value stays. With it, running
@@ -146,7 +146,7 @@ docker_ce_pin() {
         write_root_file "$sources" 0644 \
             "deb [arch=$arch signed-by=$keyring] https://download.docker.com/linux/ubuntu $codename stable" || return 1
     fi
-    pin="# Pinned by installers/docker.sh (DOCKER_CE_VERSION, set by devbox/gce-host.sh); to upgrade, change docker_ce_version in devbox/gce-host.sh and run it again.
+    pin="# Pinned by installers/docker.sh (DOCKER_CE_VERSION); to upgrade, run it again with DOCKER_CE_VERSION set to the new version.
 Package: docker-ce docker-ce-cli
 Pin: version $version
 Pin-Priority: 1001"

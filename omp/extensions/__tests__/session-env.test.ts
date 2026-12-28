@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { agentGhConfigDir, agentGoogleCredentials, sharedConfigLast, userConfigChain } from "../session-env";
+import { agentGhConfigDir, sharedConfigLast, userConfigChain } from "../session-env";
 
 const dirs: string[] = [];
 /** An environment whose PATH finds a `jj` running `body` first. */
@@ -67,63 +67,6 @@ describe("agentGhConfigDir", () => {
 	});
 });
 
-describe("agentGoogleCredentials", () => {
-	// Without GOOGLE_APPLICATION_CREDENTIALS a client library reads the well-known ADC file, which
-	// holds whoever last ran an ADC login: the user's own on sami-rocqperf since 2026-11-01.
-	const home = (box: boolean) => {
-		const dir = mkdtempSync(path.join(os.tmpdir(), "session-env-adc-"));
-		dirs.push(dir);
-		mkdirSync(path.join(dir, ".config", "gcloud"), { recursive: true });
-		if (box) writeFileSync(path.join(dir, ".config", "gcloud", "box_credential_config.json"), "{}");
-		return dir;
-	};
-	// The machine kind, as scripts/on-google-vm answers it: by exit status alone.
-	const NOT_GOOGLE = "/bin/false";
-	const GOOGLE = "/bin/true";
-
-	test("points an unset variable, or the well-known file, at the box identity", () => {
-		const h = home(true);
-		const box = path.join(h, ".config", "gcloud", "box_credential_config.json");
-		expect(agentGoogleCredentials({ HOME: h }, NOT_GOOGLE)).toBe(box);
-		expect(
-			agentGoogleCredentials({ HOME: h, GOOGLE_APPLICATION_CREDENTIALS: `${h}/.config/gcloud/./application_default_credentials.json` }, NOT_GOOGLE),
-		).toBe(box);
-	});
-
-	test("honours CLOUDSDK_CONFIG for both files", () => {
-		const h = home(false);
-		const cfg = path.join(home(true), ".config", "gcloud");
-		const box = path.join(cfg, "box_credential_config.json");
-		expect(agentGoogleCredentials({ HOME: h, CLOUDSDK_CONFIG: cfg }, NOT_GOOGLE)).toBe(box);
-		expect(
-			agentGoogleCredentials({
-				HOME: h,
-				CLOUDSDK_CONFIG: cfg,
-				GOOGLE_APPLICATION_CREDENTIALS: path.join(cfg, "application_default_credentials.json"),
-			}, NOT_GOOGLE),
-		).toBe(box);
-	});
-
-	test("keeps a file a launcher chose", () => {
-		const h = home(true);
-		const own = path.join(h, ".config", "gcloud", "legacy_credentials", "sami@theorem.dev", "adc.json");
-		expect(agentGoogleCredentials({ HOME: h, GOOGLE_APPLICATION_CREDENTIALS: own }, NOT_GOOGLE)).toBe(own);
-		expect(agentGoogleCredentials({ HOME: h, GOOGLE_APPLICATION_CREDENTIALS: own }, GOOGLE)).toBe(own);
-	});
-
-	test("sets nothing on a machine with no box identity", () => {
-		expect(agentGoogleCredentials({ HOME: home(false) }, NOT_GOOGLE)).toBeUndefined();
-	});
-
-	test("sets nothing on a Google VM, whose ADC is the metadata server", () => {
-		// A box_credential_config.json there was carried over from an Azure box (dispatch://INFRA-993).
-		const h = home(true);
-		expect(agentGoogleCredentials({ HOME: h }, GOOGLE)).toBeUndefined();
-		const wellKnown = path.join(h, ".config", "gcloud", "application_default_credentials.json");
-		expect(agentGoogleCredentials({ HOME: h, GOOGLE_APPLICATION_CREDENTIALS: wellKnown }, GOOGLE)).toBe(wellKnown);
-	});
-});
-
 describe("the Python eval kernel's environment", () => {
 	// omp starts the Python eval kernel with its built-in allowlist only (fixed names plus the
 	// LC_, XDG_ and PI_ prefixes, packages/coding-agent/src/eval/py/runtime.ts) and what
@@ -143,7 +86,7 @@ describe("the Python eval kernel's environment", () => {
 		const source = await Bun.file(path.join(import.meta.dir, "..", "session-env.ts")).text();
 		const exported = [...new Set(Array.from(source.matchAll(/process\.env\.([A-Z][A-Z0-9_]*)\s*=(?!=)/g), m => m[1]))];
 		expect(exported).toEqual(
-			expect.arrayContaining(["OMP_SESSION_ID", "PI_COMMIT_TRAILERS", "JJ_CONFIG", "GH_CONFIG_DIR", "GOOGLE_APPLICATION_CREDENTIALS"]),
+			expect.arrayContaining(["OMP_SESSION_ID", "PI_COMMIT_TRAILERS", "JJ_CONFIG", "GH_CONFIG_DIR"]),
 		);
 		expect(await droppedByKernel(exported)).toEqual([]);
 	});

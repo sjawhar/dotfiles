@@ -61,19 +61,6 @@
 //     Python eval cell's `gh pr review --approve` ran mise's gh on the user's
 //     login and approved theorem-labs/agent-infra#1178 as him.
 //
-//   GOOGLE_APPLICATION_CREDENTIALS — the machine's own Google identity: the
-//     keyless external_account configuration installers/gcloud-box.sh writes
-//     to box_credential_config.json in gcloud's config dir, where that file
-//     exists. Client libraries, Pulumi and omp's own google-vertex reader take
-//     it before the well-known application_default_credentials.json, which
-//     holds whoever last ran an ADC login: on sami-rocqperf the user's own login
-//     since 2026-11-01T02:53Z, so an agent's library call ran as him. Set once at
-//     load, like GH_CONFIG_DIR (scripts/agent-session sets it too). A file a
-//     launcher chose is kept, unless it is that well-known file. A Google VM
-//     (scripts/on-google-vm, asked only when the file exists) gets none: its
-//     ADC is the metadata server, and a box_credential_config.json there is one
-//     carried over from an Azure box, whose token source a Google VM lacks.
-//
 // It also names a host session to the agent-secrets helper (dispatch://INFRA-3848):
 // `agent-secrets register --session-id <id>`, run in the background, so a restart
 // of the helper keeps the session's broker identity and its grants. The launcher
@@ -120,7 +107,7 @@
 // paths instead of holding the session past omp's 30 s extension-handler
 // deadline.
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -257,7 +244,6 @@ function withoutOverlays(chain: string): string {
 
 const SCRIPTS = path.join(path.dirname(realpathSync(import.meta.path)), "..", "..", "scripts");
 const GH_AGENT_CONFIG = path.join(SCRIPTS, "gh-agent-config");
-const ON_GOOGLE_VM = path.join(SCRIPTS, "on-google-vm");
 
 /** The GH_CONFIG_DIR an agent process gets: the caller's own, unless it is unset or the user's default. */
 export function agentGhConfigDir(env: NodeJS.ProcessEnv = process.env, script = GH_AGENT_CONFIG): string | undefined {
@@ -268,22 +254,6 @@ export function agentGhConfigDir(env: NodeJS.ProcessEnv = process.env, script = 
 		return execFileSync(script, { env, encoding: "utf8", timeout: 10_000 }).trim() || undefined;
 	} catch {
 		return undefined;
-	}
-}
-
-/** The ADC file an agent process gets: the caller's own, unless it is unset or the well-known file. */
-export function agentGoogleCredentials(env: NodeJS.ProcessEnv = process.env, onGoogleVm = ON_GOOGLE_VM): string | undefined {
-	const gcloudDir = env.CLOUDSDK_CONFIG || path.join(env.HOME || homedir(), ".config", "gcloud");
-	const current = env.GOOGLE_APPLICATION_CREDENTIALS;
-	const wellKnown = path.join(gcloudDir, "application_default_credentials.json");
-	if (current && path.resolve(current) !== path.resolve(wellKnown)) return current;
-	const box = path.join(gcloudDir, "box_credential_config.json");
-	if (!existsSync(box)) return current;
-	try {
-		execFileSync(onGoogleVm, { env, stdio: "ignore", timeout: 10_000 });
-		return current;
-	} catch {
-		return box;
 	}
 }
 
@@ -367,8 +337,6 @@ type SessionContext = {
 export default function (pi: ExtensionAPI) {
 	const ghConfigDir = agentGhConfigDir();
 	if (ghConfigDir) process.env.GH_CONFIG_DIR = ghConfigDir;
-	const googleCredentials = agentGoogleCredentials();
-	if (googleCredentials) process.env.GOOGLE_APPLICATION_CREDENTIALS = googleCredentials;
 	const set = async (_event: unknown, ctx: SessionContext) => {
 		if (ctx.agent?.kind === "sub") return; // a subagent keeps its family's identity
 		const file = ctx.sessionManager?.getSessionFile?.();

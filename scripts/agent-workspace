@@ -1077,8 +1077,7 @@ def trees_cut_from(checkout: Path) -> list[str]:
     (`read_borrowers`). [] for a tree that is no source: in a worktree or a jj workspace, .git and
     .jj/repo are files.
 
-    rm takes a tree away by its path, and `scripts/agent-new` and devbox/sami-devbox.md name one
-    `~/src/<repo>-<N>`. Without its `-<N>` that path is the main checkout, which rm deleted once it
+    rm takes a tree away by its path, and `scripts/agent-new` names one `~/src/<repo>-<N>`. Without its `-<N>` that path is the main checkout, which rm deleted once it
     was clean and pushed, and with it the objects of every tree cut from it (a reviewer reproduced it
     for INFRA-9309 on 2026-12-19). A listing git or jj cannot give stops rm as well: an empty one
     would then be no answer. A jj workspace jj recorded no root for counts as one elsewhere, unless

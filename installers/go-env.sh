@@ -14,7 +14,7 @@
 # variable a process has still wins, so the shells and the agent sessions keep theirs.
 #
 # The values are the ones .bashrc sets: GOCACHE=<scratch>/gocache, where <scratch> is
-# /mnt/scratch/<user> when devbox/gce-disks made it and /mnt/nvme/<user> otherwise, and
+# /mnt/scratch/<user> where it exists and /mnt/nvme/<user> otherwise, and
 # GOMODCACHE=/mnt/nvme/<user>/gomodcache. Every other line of the file is kept. A machine without
 # /mnt/nvme/<user> is left alone, and so is a GOENV of "off", which turns the file off.
 #

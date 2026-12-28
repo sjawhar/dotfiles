@@ -87,7 +87,7 @@ PARALLEL_SHARE = 0.7
 # single oversized step, the one shape a bigger pod fixes.
 ALONE_CORES = 1.5
 # The N6 farm's runs bucket, where a run's job.json and result.json live when this machine
-# has no job-buckets record of the run (devbox/sami-devbox-check, N6_BUCKETS).
+# has no job-buckets record of the run.
 RUNS_BUCKET = "gs://theorem-ossv-runs"
 # The build workers of the Kueue MultiKueue manager theorem-multikueue, in the order the manager
 # lists them (agent-infra cluster-grants/manager.go, managerWorkerNames): the manager sends a
@@ -824,7 +824,7 @@ def bucket_roots() -> list[str]:
 
 def bucket_of(run: str) -> str | None:
     """The bucket the farm recorded for this run, else $OSSV_RUNS_BUCKET, else the farm's
-    own bucket -- the one devbox/sami-devbox-check names as the N6 runs bucket."""
+    own bucket, RUNS_BUCKET."""
     for root in bucket_roots():
         try:
             with open(os.path.join(root, "job-buckets", run), encoding="utf-8") as handle:

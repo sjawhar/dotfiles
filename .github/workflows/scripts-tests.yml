@@ -70,13 +70,10 @@ jobs:
           binaries: jj knives yq bun tmux codegraph age
       # sami-devbox's layout, where the tests read it:
       #   - Unprivileged user namespaces, which Ubuntu 24.04's AppArmor restricts and sami-devbox
-      #     allows (kernel.apparmor_restrict_unprivileged_userns reads 0 there): the mount tests of
-      #     the reapers run in `unshare -rm`, and test_commit_identity.py's lock
-      #     test in a pid namespace of its own. The probe is the command
-      #     test_session_scratch_reap.py runs.
-      #   - /mnt/nvme, a file system of its own, as sami-devbox's NVMe disk is:
-      #     test_session_tmp_reap.py's device gate, and test_disk_gate.py's second disk
-      #     (DISK_GATE_TEST_OTHER_DISK, below).
+      #     allows (kernel.apparmor_restrict_unprivileged_userns reads 0 there): test_commit_identity.py's
+      #     lock test runs in a pid namespace of its own. The probe makes a user and mount namespace.
+      #   - /mnt/nvme, a file system of its own, as sami-devbox's NVMe disk is: test_disk_gate.py's
+      #     second disk (DISK_GATE_TEST_OTHER_DISK, below).
       #   - The snap's gcloud at /snap/bin/gcloud, as sami-devbox has it:
       #     test_agent_session_gcloud_file_logging.py runs a gcloud outside ~/.gcloud.
       - name: the dev box's layout
@@ -93,7 +90,8 @@ jobs:
           mkdir /mnt/nvme/scratch
           sudo snap install google-cloud-cli --classic
           [[ -x /snap/bin/gcloud ]] || { echo "the snap installed no /snap/bin/gcloud" >&2; exit 1; }
-      # The cleaner and reaper tests use BoundedTestCase to run commands in a transient user scope.
+      # test_gwscli_installer.py and test_omp_scopes.py use BoundedTestCase to run commands in a
+      # transient user scope.
       - name: a scope of the user manager
         run: systemd-run --user --scope --quiet --collect -p TasksMax=64 -- true
       # Let the pinned runtime create its own schema; no private importer or copied schema.
@@ -102,7 +100,7 @@ jobs:
           set -euo pipefail
           binary="$(mise which omp)"
           home="$(mktemp -d "$RUNNER_TEMP/omp-home.XXXXXXXX")"
-          dsn="$RUNNER_TEMP/omp-session-dsn"
+          dsn="$RUNNER_TEMP/omp-sql-dsn"
           printf '%s\n' 'postgres://postgres@127.0.0.1:5432/omp_sessions?sslmode=disable' > "$dsn"
           mkdir -p "$home/.omp/agent"
           cat > "$home/.omp/agent/models.yml" <<'YAML'
@@ -154,20 +152,9 @@ jobs:
           RESULT: ${{ needs.scripts-tests-shard.result }}
           SHARDS: ${{ runner.temp }}/shards
           EXPECTED_SKIPS: |
-            # A live test of this machine's own identity, which a runner does not have: it mints a
-            # token as dev-sjawhar through the Azure box identity (box_credential_config.json, which
-            # installers/gcloud-box.sh writes only on an Azure VM enrolled in box-identity).
-            # sami-devbox, a Google VM, has none and skips it too.
-            scripts/tests/test_agent_session_google_adc.py::AgentSessionGoogleAdcTest::test_live_this_machines_session_mints_as_the_box_account
             # A live test of this machine's own state, which a runner does not have: it scans the omp
             # sessions running on this host, and a runner runs none.
             scripts/tests/test_devbox_offbox_act_live.py::test_live_answers_inside_its_budget_on_this_host
-            # These cases adopt a file into SQL or inject a failure into the real importer.
-            # The private importer is installed on the dev box, not on GitHub runners.
-            scripts/tests/test_agent_session_sql_limits.py::test_implicit_resume_leaves_skipped_transcript_recoverable
-            scripts/tests/test_agent_session_sql_limits.py::test_named_resume_never_opens_an_older_sql_copy
-            scripts/tests/test_agent_session_sql_limits.py::test_resume_compares_local_bytes_with_sql_prefix
-            scripts/tests/test_agent_session_sql_limits.py::test_batched_part_verification_rolls_back_the_tree
         run: |
           rc=0
           [[ "$RESULT" == success ]] || { echo "FAIL: the shards' result is $RESULT, not success"; rc=1; }

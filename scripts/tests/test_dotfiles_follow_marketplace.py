@@ -204,7 +204,7 @@ class MarketplacePlugins(MarketplaceFixture):
         with self.subTest(checkout="another clone"):
             self.assertEqual((other / FOLLOW.MARKETPLACE_LOCK).read_text(), self.want_lock)
             before = other_installed.read_text()
-            lines = self.logged_run(1_000_000.0, repo=other, provision=other / "devbox/sami-devbox-provision")
+            lines = self.logged_run(1_000_000.0, repo=other)
             self.assertEqual(self.calls(), [])
             self.assertIn(f"plugins: {other} is not ~/.dotfiles; marketplace plugins not upgraded", lines)
             self.assertIn(tools_passed_in(other), lines)

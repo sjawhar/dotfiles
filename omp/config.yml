@@ -605,9 +605,9 @@ codexResets:
 # scripts/agent-session) is the gh config directory with no login of the user's:
 # without it a kernel's gh reads ~/.config/gh, and on 2026-11-02T00:07Z an eval
 # cell's `gh pr review --approve` approved a pull request as the user that way.
-# GOOGLE_APPLICATION_CREDENTIALS (same two places) names the machine's own
-# Google identity: without it a kernel's google.auth.default() reads the
-# well-known ADC file, which is the user's own login on sami-rocqperf.
+# GOOGLE_APPLICATION_CREDENTIALS, when a launcher sets it, names the Google
+# identity its commands act as: without it a kernel's google.auth.default()
+# reads the well-known ADC file, which holds whoever last ran an ADC login.
 # The cache directories scripts/agent-session and .bashrc set on the big disk
 # (dispatch://INFRA-613) did not reach a kernel either. On 2026-11-21 a fresh
 # kernel had none of the eight below while its omp parent had them all, and its
@@ -617,8 +617,8 @@ codexResets:
 # says why). mise's python3 shim keeps a CARGO_HOME it is given and sets
 # ~/.cargo only when there is none.
 # The rest of the session environment those two set, for the same reason: the
-# session's own TMPDIR root and Go build tree (AGENT_SESSION_SCRATCH, GOTMPDIR,
-# which session-scratch-reap removes with the session), mise's store and cache
+# session's own TMPDIR root and Go build tree (AGENT_SESSION_SCRATCH, GOTMPDIR),
+# mise's store and cache
 # (MISE_DATA_DIR, MISE_CACHE_DIR), the browser downloads (PLAYWRIGHT_BROWSERS_PATH,
 # PUPPETEER_CACHE_DIR) and npm's global prefix (NPM_CONFIG_PREFIX). Without
 # PLAYWRIGHT_SKIP_BROWSER_GC a `playwright install` from an eval cell deletes

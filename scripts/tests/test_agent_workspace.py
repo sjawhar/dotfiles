@@ -1504,7 +1504,7 @@ class AddLockTest(WorkspaceCase):
         self.assertEqual(self.locks()[str(made)], ADD_LOCK, out)
 
     # ------------------------------------------------------------------ a main checkout
-    # `scripts/agent-new` and devbox/sami-devbox.md name a tree `rm ~/src/<repo>-<N>`; without its
+    # `scripts/agent-new` names a tree `rm ~/src/<repo>-<N>`; without its
     # `-<N>` that is the main checkout, which rm deleted once it was clean and pushed, and with it the
     # objects of every tree cut from it (a reviewer reproduced it for INFRA-9309 on 2026-12-19).
 
