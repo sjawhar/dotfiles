@@ -81,6 +81,8 @@ def rewrite_settings(edit):
 def key(source):
     if source["source"] == "settings":
         return source["name"]
+    if source["source"] == "git":
+        return source["url"]
     return source["repo"] + ("#" + source["ref"] if source.get("ref") else "")
 
 
@@ -114,7 +116,9 @@ def fetch_catalog(name, source):
                 (folder / "SKILL.md").write_text("synthetic skill\n")
             entries.append({"name": plugin, "source": "./plugins/" + plugin, "version": catalog["plugins"][plugin]})
         (location / ".claude-plugin").mkdir(exist_ok=True)
-        (location / ".claude-plugin/marketplace.json").write_text(json.dumps({"name": name, "plugins": entries}))
+        (location / ".claude-plugin/marketplace.json").write_text(json.dumps({
+            "name": catalog["name"], "plugins": entries,
+        }))
     elif "clone" in catalog:
         # A real clone of a local repository; a source with sparsePaths gets a partial clone in cone
         # mode, which checks out those paths and the files at the repository root, as Claude Code
@@ -231,9 +235,9 @@ elif args[:2] in (["plugin", "install"], ["plugin", "update"]):
         # Native Claude Code 2.1.353 refuses an install while the declaration names another source.
         refuse(f'Plugin "{plugin}" not found in marketplace "{market}"')
     fetched = state.get("fetched", {}).get(market)
-    if fetched is None:
+    catalog = state["catalogs"].get(fetched)
+    if catalog is None or plugin not in catalog["plugins"]:
         refuse(f'Plugin "{plugin}" not found')
-    catalog = state["catalogs"][fetched]
     record = {"scope": "user", "version": catalog["plugins"][plugin], "gitCommitSha": catalog["sha"]}
     if "packages" in catalog or "clone" in catalog:
         package = Path(known[market]["installLocation"]) / "plugins" / plugin
@@ -660,33 +664,35 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
 
 @final
 class ClaudeLegacyMigration(FakeClaudeMachine):
-    def prepare(self, *legacy: str, publish_shims: bool = True, producer_enabled: bool | None = None) -> None:
-        team = {"source": "github", "repo": "theorem-labs/verification-skills"}
+    def prepare(self, *legacy: str, publish_shims: bool = True, producer_enabled: bool | None = None,
+                market: str = "theorem-skills", team: Mapping[str, str] | None = None,
+                catalog_name: str = "theorem-skills") -> None:
+        team = team or {"source": "github", "repo": "theorem-labs/verification-skills"}
         # agent-infra ready to replace the legacy installs: on its sparse catalog, where the updater
         # leaves it; one registered from the whole repository would be moved first.
         producer = {"source": "github", "repo": "theorem-labs/agent-infra",
                     "sparsePaths": [".claude-plugin", "plugins/agent-infra"]}
-        self.register({"theorem-skills": (team, LONG_AGO),
+        self.register({market: (team, LONG_AGO),
                        **({"agent-infra": (producer, FRESH)} if producer_enabled is not None else {})})
-        self.declare({"theorem-skills": {"source": team}})
+        self.declare({market: {"source": team}})
         settings = self.checkout / ".claude/settings.json"
         data = cast(dict[str, object], json.loads(settings.read_bytes()))
         _ = settings.write_text(json.dumps({
-            **data, "enabledPlugins": {**{name+"@theorem-skills": True for name in legacy},
-                                       "tasks@theorem-skills": True, "agent-infra@agent-infra": producer_enabled is True},
+            **data, "enabledPlugins": {**{f"{name}@{market}": True for name in legacy},
+                                       f"tasks@{market}": True, "agent-infra@agent-infra": producer_enabled is True},
             "permissions": {"deny": ["Read(./private.txt)"]},
         }))
         rows: dict[str, list[dict[str, str]]] = {
-            "tasks@theorem-skills": [{"scope": "user", "version": "1.0.0", "gitCommitSha": "a"*40}],
+            f"tasks@{market}": [{"scope": "user", "version": "1.0.0", "gitCommitSha": "a"*40}],
         }
         for name, skill in (("engineering", "example-one"), ("dev-infra", "example-two")):
             if name in legacy:
-                rows[name+"@theorem-skills"] = [self.seed_cache(name, skill)]
+                rows[f"{name}@{market}"] = [self.seed_cache(name, skill)]
         if producer_enabled is not None:
             rows["agent-infra@agent-infra"] = [self.seed_cache("agent-infra", "example-one", "example-two")]
         _ = (self.plugins_dir / "installed_plugins.json").write_text(json.dumps({"version": 2, "plugins": rows}))
         self.set_state(catalogs={
-            team["repo"]: {"name": "theorem-skills", "sha": "c"*40,
+            team.get("repo") or team["url"]: {"name": catalog_name, "sha": "c"*40,
                            "plugins": {"engineering": "2.0.0", "dev-infra": "2.0.0", "tasks": "1.0.0"},
                            "packages": {"engineering": [] if publish_shims else ["example-one"],
                                         "dev-infra": [] if publish_shims else ["example-two"], "tasks": ["keep"]}},
@@ -765,6 +771,118 @@ class ClaudeLegacyMigration(FakeClaudeMachine):
 
     def test_uninstalls_missing_legacy_ids_and_restores_reformatted_settings(self) -> None:
         self.check_missing_legacy_removal(stable_format=False)
+
+    def drop_from_catalog(self, source: str, *names: str) -> None:
+        state = cast(dict[str, object], json.loads(self.state.read_bytes()))
+        catalogs = cast(dict[str, dict[str, object]], state["catalogs"])
+        for field in ("plugins", "packages"):
+            entries = cast(dict[str, object], catalogs[source][field])
+            for name in names:
+                del entries[name]
+        _ = self.state.write_text(json.dumps(state))
+
+    def test_retires_dropped_plugins_under_the_registered_team_key(self) -> None:
+        sources = (
+            ("verification-skills", {"source": "github", "repo": "theorem-labs/verification-skills"}),
+            ("older-team", {"source": "git", "url": "https://GitHub.com/Theorem-Labs/Verification-Skills.git/"}),
+            ("git-team", {"source": "git", "url": "git@github.com:theorem-labs/verification-skills.git"}),
+            ("ssh-team", {"source": "git", "url": "ssh://git@github.com/theorem-labs/verification-skills"}),
+        )
+        for market, source in sources:
+            with self.subTest(market=market):
+                self.prepare("engineering", "dev-infra", producer_enabled=True, market=market, team=source)
+                self.log.unlink(missing_ok=True)
+                self.drop_from_catalog(source.get("repo") or source["url"], "engineering", "dev-infra")
+                settings = self.checkout / ".claude/settings.json"
+                _ = settings.write_text(json.dumps(json.loads(settings.read_bytes()), indent=4))
+                original = settings.read_bytes()
+                expected = original
+
+                run = self.update()
+
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn(market, self.known())
+                calls = self.calls()
+                self.assertEqual(calls[0], f"plugin marketplace update {market}")
+                for name in ("engineering", "dev-infra"):
+                    ident = f"{name}@{market}"
+                    self.assertLess(calls.index("plugin list --json"),
+                                    calls.index(f"plugin uninstall {ident} --scope user"))
+                    self.assertNotIn(ident, self.installed())
+                    expected = expected.replace(f'        "{ident}": true,\n'.encode(), b"")
+                self.assertNotEqual(expected, original)
+                self.assertEqual(settings.read_bytes(), expected)
+                self.assertIn(f"plugin update tasks@{market}", calls)
+
+    def test_old_key_updates_a_full_package_after_the_first_rename(self) -> None:
+        market = "verification-skills"
+        ident = f"dev-infra@{market}"
+        self.prepare("dev-infra", publish_shims=False, market=market, catalog_name="agent-skills")
+        settings = self.checkout / ".claude/settings.json"
+        original = settings.read_bytes()
+
+        run = self.update()
+
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertNotIn("warning:", run.stdout)
+        self.assertNotIn("plugin list --json", self.calls())
+        record = self.installed()[ident]
+        self.assertEqual(record["version"], "2.0.0")
+        self.assertTrue((Path(record["installPath"]) / "skills/example-two/SKILL.md").is_file())
+        self.assertEqual(settings.read_bytes(), original)
+
+    def test_keeps_old_key_without_replacement_skill_coverage(self) -> None:
+        market = "verification-skills"
+        ident = f"dev-infra@{market}"
+        for case in ("dropped", "stub", "missing skill"):
+            with self.subTest(case=case):
+                self.prepare("dev-infra", producer_enabled=True if case == "missing skill" else None, market=market)
+                self.log.unlink(missing_ok=True)
+                if case == "dropped":
+                    self.drop_from_catalog("theorem-labs/verification-skills", "dev-infra")
+                if case == "missing skill":
+                    (self.plugins_dir / "synthetic-cache/agent-infra/skills/example-two/SKILL.md").unlink()
+                before = self.installed()[ident]
+                skill = Path(before["installPath"]) / "skills/example-two/SKILL.md"
+                payload = skill.read_bytes()
+                settings = self.checkout / ".claude/settings.json"
+                original = settings.read_bytes()
+
+                run = self.update()
+
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assert_legacy_warning(run, "agent-infra@agent-infra")
+                self.assertEqual(self.installed()[ident], before)
+                self.assertEqual(skill.read_bytes(), payload)
+                self.assertEqual(settings.read_bytes(), original)
+                self.assertFalse([call for call in self.calls() if ident in call], self.calls())
+                self.assertIn(f"plugin update tasks@{market}", self.calls())
+
+    def test_leaves_a_legacy_name_in_a_foreign_registration_alone(self) -> None:
+        for market, url in (
+            ("theorem-skills", "https://github.com/another-owner/verification-skills.git"),
+            ("verification-skills", "https://github.com.example/theorem-labs/verification-skills.git"),
+        ):
+            with self.subTest(market=market):
+                self.prepare("dev-infra", producer_enabled=True, market=market, team={"source": "git", "url": url})
+                catalog = self.plugins_dir / "marketplaces" / market
+                (catalog / ".claude-plugin").mkdir(parents=True)
+                _ = (catalog / ".claude-plugin/marketplace.json").write_text(json.dumps({
+                    "name": market, "plugins": [],
+                }))
+                known = self.known()
+                known[market].update(installLocation=str(catalog), lastUpdated=now_text())
+                _ = (self.plugins_dir / "known_marketplaces.json").write_text(json.dumps(known))
+                before = self.installed()
+                settings = self.checkout / ".claude/settings.json"
+                original = settings.read_bytes()
+
+                run = self.update()
+
+                self.assertEqual((run.returncode, self.calls()), (0, []), run.stdout + run.stderr)
+                self.assertNotIn("warning:", run.stdout)
+                self.assertEqual(self.installed(), before)
+                self.assertEqual(settings.read_bytes(), original)
 
     def test_four_plugin_home_preserves_legacy_installs_without_agent_infra(self) -> None:
         for stubs in (False, True):

@@ -33,8 +33,9 @@ pinned one), then `claude plugin update <id>` for each user-scope plugin of it. 
 update costs a Claude Code process: at a load of 1,500 on sami-devbox, one run over all five
 marketplaces and ten plugins took 5 min 16 s and 20 CPU-minutes, so a run with nothing to do runs
 none. Other declared marketplaces with no registration are normally left to Claude Code.
-Before updating a legacy theorem-skills user install to a manifest-only release or removing an ID
-absent from the catalog, check that agent-infra is installed and enabled in the same configuration.
+Before updating a legacy team user install to a manifest-only release or removing an ID absent
+from the catalog, check that agent-infra is installed and enabled in the same configuration.
+Claude keeps the registration key when the team catalog is renamed.
 If the replacement cannot be confirmed, or a legacy plugin command fails, warn and continue
 with the other updates. If Claude Code reports a successful uninstall, verify the user record is gone.
 When DOTFILES_TEAM_CATALOG_REVISION names a commit, refresh the canonical team catalog if its
@@ -75,7 +76,8 @@ GITHUB_KEYS = {"source", "repo", "ref"}
 LEGION_MARKET = "legion-plugins"
 TEAM_SOURCE = "theorem-labs/verification-skills"
 TEAM_MARKET = "theorem-skills"
-LEGACY_IDS = {"engineering@theorem-skills", "dev-infra@theorem-skills"}
+TEAM_CATALOG_NAMES = (TEAM_MARKET, "agent-skills", "verification-skills")
+LEGACY_PLUGINS = {"engineering", "dev-infra"}
 PRODUCER_SOURCE = "theorem-labs/agent-infra"
 PRODUCER_MARKET = "agent-infra"
 PRODUCER_ID = "agent-infra@agent-infra"
@@ -199,7 +201,7 @@ class Claude:
         self.failures: list[str] = []
 
     def run(self, args: list[str], *, sync_plugins: bool = False, required: bool = True,
-            check_settings: bool = True) -> str | None:
+            check_settings: bool = True, uninstalling: str | None = None) -> str | None:
         """Return stdout on success, or report a command failure."""
         env = {**self.env, "CLAUDE_CODE_SYNC_PLUGIN_INSTALL": "1"} if sync_plugins else self.env
         try:
@@ -213,7 +215,6 @@ class Claude:
             log(f"could not start `claude {' '.join(args)}`: {error}")
             return None
         if check_settings:
-            uninstalling = args[2] if args[:2] == ["plugin", "uninstall"] and args[2] in LEGACY_IDS else None
             removed = False
             if uninstalling and result.returncode == 0:
                 try:
@@ -481,12 +482,17 @@ def behind_checkout(dotfiles: Path, paths: list[str], plugins: dict[str, JsonObj
 def is_github_source(record: JsonObject, repo: str) -> bool:
     source = as_object(record.get("source"))
     if source.get("source") == "github":
-        return source.get("repo") == repo
+        name = source.get("repo")
+        return isinstance(name, str) and name.lower().rstrip("/").removesuffix(".git") == repo
     url = source.get("url")
-    if source.get("source") == "git" and isinstance(url, str):
-        return any(url.rstrip("/").removesuffix(".git") == prefix + repo
-                   for prefix in ("https://github.com/", "git@github.com:", "ssh://git@github.com/"))
-    return False
+    if source.get("source") != "git" or not isinstance(url, str):
+        return False
+    match = re.fullmatch(
+        r"(?:https?://github\.com(?::(?:80|443))?/|git://github\.com(?::9418)?/"
+        + r"|ssh://git@(?:github\.com(?::22)?|ssh\.github\.com:443)/|git@github\.com:)(.+)",
+        url.lower(),
+    )
+    return match is not None and match[1].rstrip("/").removesuffix(".git") == repo
 
 
 def catalog_package(record: JsonObject, market: str, plugin: str) -> Path | None:
@@ -496,7 +502,7 @@ def catalog_package(record: JsonObject, market: str, plugin: str) -> Path | None
     root = Path(location).resolve()
     manifest = read_object(root / ".claude-plugin/marketplace.json")
     entries = manifest.get("plugins")
-    if manifest.get("name") != market or not isinstance(entries, list):
+    if manifest.get("name") not in (market, *TEAM_CATALOG_NAMES) or not isinstance(entries, list):
         raise ValueError(f"invalid marketplace catalog at {root}")
     rows = [as_object(entry) for entry in cast(list[object], entries)]
     if any(not isinstance(row.get("name"), str) or not row["name"] for row in rows):
@@ -551,19 +557,20 @@ def producer_problem(claude: Claude, registered: JsonObject, record: JsonObject,
     return None
 
 
-def pending_legacy_actions(claude: Claude, config: Path, plugins: dict[str, JsonObject]) -> dict[str, str] | None:
+def pending_legacy_actions(claude: Claude, config: Path, market: str,
+                           plugins: dict[str, JsonObject]) -> dict[str, str] | None:
     """Commands for installed legacy IDs after checking the replacement."""
     known = read_object(config / "plugins/known_marketplaces.json")
-    team = as_object(known.get(TEAM_MARKET))
+    team = as_object(known.get(market))
     if not is_github_source(team, TEAM_SOURCE):
-        raise ValueError(f"could not confirm the source of {TEAM_MARKET}")
+        raise ValueError(f"could not confirm the source of {market}")
     retiring: dict[str, str] = {}
     needed: set[Path] = set()
-    for plugin in sorted(LEGACY_IDS & plugins.keys()):
-        package = catalog_package(team, TEAM_MARKET, plugin.partition("@")[0])
+    for plugin, record in sorted(plugins.items()):
+        package = catalog_package(team, market, plugin.partition("@")[0])
         if package is not None and not manifest_only(package):
             continue
-        location = plugins[plugin].get("installPath")
+        location = record.get("installPath")
         if isinstance(location, str) and location and Path(location).is_dir():
             old = Path(location)
             if package is not None and manifest_only(old):
@@ -618,7 +625,14 @@ def main() -> int:
         legion_pins = legion_npm_pins(legion_source)
         binary = find_claude(dotfiles)
         if binary is None:
-            if LEGACY_IDS & before.keys():
+            try:
+                registered = read_object(config / "plugins/known_marketplaces.json")
+            except (OSError, ValueError):
+                registered = {}
+            if any(
+                name in LEGACY_PLUGINS and is_github_source(as_object(registered.get(market)), TEAM_SOURCE)
+                for name, _, market in (plugin.rpartition("@") for plugin in before)
+            ):
                 warn_legacy(f"no claude on PATH to verify {PRODUCER_ID}")
             stale = [f"{plugin}: {before[plugin].get('version')} -> {version}"
                      for plugin, version in legion_pins.items()
@@ -679,8 +693,8 @@ def main() -> int:
                 claude.failures.append(f"{name}: {error}")
             continue
         plugins = {plugin: entry for plugin, entry in before.items() if plugin.rpartition("@")[2] == name}
-        canonical_team = name == TEAM_MARKET and (
-            is_github_source(record, TEAM_SOURCE) or is_github_source({"source": want}, TEAM_SOURCE)
+        canonical_team = is_github_source(record, TEAM_SOURCE) or (
+            name == TEAM_MARKET and is_github_source({"source": want}, TEAM_SOURCE)
         )
         team_revision = expected if canonical_team else None
         moved = bool(want) and not same_source(want, have)
@@ -710,7 +724,7 @@ def main() -> int:
             if team_revision is not None:
                 try:
                     updated = read_object(config / "plugins/known_marketplaces.json")
-                    team = as_object(updated.get(TEAM_MARKET))
+                    team = as_object(updated.get(name))
                     head = catalog_head(team) if is_github_source(team, TEAM_SOURCE) else None
                 except (OSError, ValueError) as error:
                     head = None
@@ -721,21 +735,26 @@ def main() -> int:
                     log(reason)
                     continue
         retiring: dict[str, str] | None = {}
-        if canonical_team and LEGACY_IDS & plugins.keys():
+        legacy_plugins = {
+            plugin: entry for plugin, entry in plugins.items()
+            if canonical_team and plugin.partition("@")[0] in LEGACY_PLUGINS
+        }
+        if legacy_plugins:
             try:
                 # A previous run may have fetched the catalog and then refused the cutover.
-                retiring = pending_legacy_actions(claude, config, plugins)
+                retiring = pending_legacy_actions(claude, config, name, legacy_plugins)
             except (OSError, ValueError) as error:
                 retiring = None
                 warn_legacy(f"could not verify {PRODUCER_ID} for retirement: {error}")
         for plugin in plugins:
             action = (retiring or {}).get(plugin)
-            legacy = canonical_team and plugin in LEGACY_IDS
+            legacy = plugin in legacy_plugins
             if (retiring is None and legacy) or (why is None and action is None):
                 continue
-            scope = USER_SCOPE if name == TEAM_MARKET else []
+            scope = USER_SCOPE if legacy or name == TEAM_MARKET else []
             command = action or "update"
-            if claude.run(["plugin", command, plugin, *scope], required=not legacy) is None and legacy:
+            if claude.run(["plugin", command, plugin, *scope], required=not legacy,
+                          uninstalling=plugin if action == "uninstall" else None) is None and legacy:
                 log(f"warning: Claude Code could not {command} the user install of {plugin}")
 
     try:
