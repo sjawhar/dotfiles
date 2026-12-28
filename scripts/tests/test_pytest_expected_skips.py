@@ -324,8 +324,9 @@ def test_a_missing_shard_report_is_no_pass(tmp_path):
                         "the report report-2.xml is missing"]
 
 
-# With --files, the files the guard expects to run are those the list names (pytest's own list, in scripts-tests), not
-# those of its walk: a doctest text file it names is held to a test that ran like any other.
+# With --files, the guard also expects to run the files the list names (pytest's own list, in scripts-tests): a doctest
+# text file it names is held to a test that ran like any other, and a .py file of its walk that pytest left out is still
+# expected.
 def guard_files(tmp: Path, names: list[str] | None, listed: str = LISTED) -> subprocess.CompletedProcess[str]:
     if names is not None:
         _ = (tmp / "files.txt").write_text("".join(f"{name}\n" for name in names), encoding="utf-8")
@@ -352,8 +353,21 @@ def test_a_file_the_list_names_that_ran_no_test_fails(tmp_path):
     assert fails(r) == [f"FAIL: t/test_notes.txt {RAN_NONE}"]
 
 
-def test_a_list_that_cannot_be_read_is_no_pass(tmp_path):
-    assert run(tmp_path, NOTES, LISTED).returncode == 0
-    r = guard_files(tmp_path, None)
+@pytest.mark.parametrize("files,args", [
+    ({**NOTES, "conftest.py": "collect_ignore = ['sub/test_c.py']\n"}, ()),
+    (NOTES, ("--ignore=t/sub/test_c.py",)),
+])
+def test_a_file_the_walk_finds_and_pytest_left_out_is_still_expected(tmp_path, files, args):
+    assert run(tmp_path, files, LISTED, *args).returncode == 1
+    r = guard_files(tmp_path, [f for f in FOUND if f != "t/sub/test_c.py"])
     assert r.returncode == 1
-    assert fails(r) == ["FAIL: cannot tell what ran: 0 test files listed in files.txt, and the report report.xml is there"]
+    assert fails(r) == [f"FAIL: t/sub/test_c.py {RAN_NONE}"]
+
+
+@pytest.mark.parametrize("names", [None, []])
+def test_a_list_that_cannot_be_read_or_names_no_file_is_no_pass(tmp_path, names):
+    assert run(tmp_path, NOTES, LISTED).returncode == 0
+    r = guard_files(tmp_path, names)
+    assert r.returncode == 1
+    assert fails(r) == ["FAIL: cannot tell what ran: 0 test files under t and listed in files.txt, and the report "
+                        + "report.xml is there"]

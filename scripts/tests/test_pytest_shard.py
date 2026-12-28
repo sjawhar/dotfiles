@@ -279,6 +279,21 @@ def test_a_file_whose_tests_a_shard_collects_and_then_deselects_fails_the_guard(
         f"FAIL: {deselect} ran no test: it collected none, or skipped every one"]
 
 
+# A test file pytest does not find (a conftest's collect_ignore) is in no shard and fails no check of pytest's list; the
+# guard's own walk still expects it, as the serial job's guard did.
+def test_a_test_file_pytest_ignores_fails_the_guard(tmp_path):
+    write_control(tmp_path)
+    _ = (tmp_path / "t" / "test_ignored.py").write_text("def test_x():\n    assert False\n", encoding="utf-8")
+    with (tmp_path / "t" / "conftest.py").open("a", encoding="utf-8") as conftest:
+        _ = conftest.write("\ncollect_ignore = ['test_ignored.py']\n")
+    out = run_shards(tmp_path, 3)
+    assert check(out).returncode == 0
+    g = guard(tmp_path, out)
+    assert g.returncode == 1
+    assert [line for line in g.stdout.splitlines() if line.startswith("FAIL")] == [
+        "FAIL: t/test_ignored.py ran no test: it collected none, or skipped every one"]
+
+
 def test_a_shard_runs_a_file_whose_path_holds_a_node_id_separator(tmp_path):
     write(tmp_path, {"a::b/test_colon.py": "def test_colon():\n    pass\n"})
     out = run_shards(tmp_path, 1)
