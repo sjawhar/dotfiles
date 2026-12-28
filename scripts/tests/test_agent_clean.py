@@ -184,9 +184,11 @@ if isinstance(images, list):
 print(json.dumps(images))
 '
 export DERIVE_DIGESTS
-# An `image inspect` of IDs: not a lookup of Docker Hub names (read_twins), and, where the fixture gives the
+# An `image inspect` of IDs: not a lookup of Docker Hub names, read_twins, and, where the fixture gives the
 # first list (STUB_DOCKER_IMAGES), of an image that list shows, not only of images no list shows (read_gone,
-# which the step asks before it inspects what it lists). CALLS: each `image inspect` the log holds.
+# which the step asks before it inspects what it lists). CALLS: each `image inspect` the log holds. LOOKUPS:
+# each `image inspect` since the first read (a second `image ls`) that looks a tag up by its name (by_name:
+# read_twins, after inspect).
 OF_IDS='
 import os, sys
 def words(name):
@@ -196,8 +198,15 @@ shows |= {row.split("\t")[0] for row in os.environ.get("STUB_DOCKER_IMAGES_LS_EX
 def of_ids(names):
     names = [name for name in names if name != "--"]
     return bool(names) and not names[0].startswith("docker.io/") and ("STUB_DOCKER_IMAGES" not in os.environ or bool(shows & set(names)))
+def by_name(names):
+    return any(":" in name.rsplit("/", 1)[-1] and not name.startswith(("docker.io/", "sha256:")) for name in names)
 with open(os.environ["STUB_LOG"], encoding="utf-8") as f:
-    calls = [line.split()[2:] for line in f.read().splitlines() if line.startswith("image inspect")]
+    log = f.read().splitlines()
+calls = [line.split()[2:] for line in log if line.startswith("image inspect")]
+lists = lookups = 0
+for line in log:
+    lists += line.startswith("image ls")
+    lookups += line.startswith("image inspect") and lists > 1 and by_name(line.split()[2:])
 '
 export OF_IDS
 fail() { [[ " ${STUB_DOCKER_FAIL:-} " == *" $1 "* ]] && { echo "stub docker: $1 failed" >&2; exit 1; }
@@ -236,6 +245,11 @@ import json, os
 first = os.environ["STUB_FIRST"] == "1"
 text = os.environ.get("STUB_DOCKER_IMAGES_JSON") if first else (
     os.environ.get("STUB_DOCKER_IMAGES_JSON_AFTER") or os.environ.get("STUB_DOCKER_IMAGES_JSON"))
+# STUB_DOCKER_IMAGES_JSON_AGAIN (image inspect, below): each list after the first read. STUB_DOCKER_IMAGES_JSON_LOOKED:
+# each list after the first lookup of a tag by its name since then.
+exec(os.environ["OF_IDS"])
+text = os.environ.get("STUB_DOCKER_IMAGES_JSON_AGAIN") or text if not first else text
+text = os.environ.get("STUB_DOCKER_IMAGES_JSON_LOOKED") or text if lookups else text
 try:
     images = json.loads(text or "[]")
 except ValueError:
@@ -327,16 +341,31 @@ nulls = set(os.environ.get("STUB_DOCKER_INSPECT_NULL_AFTER", "").split())
 # a digest name with the image of that ID (a tag name, with the first of the
 # fixture's), and says "No such image" of any other as it shows its name, without docker.io/.
 # STUB_DOCKER_TWINS_SAY: a line such an inspect says besides.
+# STUB_DOCKER_LOOKUP: a JSON object of a tag name to what the first `image inspect` since the first read
+# that looks a tag up by its name (LOOKUPS, OF_IDS) answers of it, null for "No such image", in place of
+# the fixture's: Docker resolves the name, then reads the records of its image anew, which may have
+# changed in between (Sol's review of 794e4595). STUB_DOCKER_IMAGES_JSON_LOOKED, when set: the fixture
+# each call after that inspect answers from (`image ls` and `image rm` too). STUB_DOCKER_IMAGES_JSON_AGAIN,
+# when set: the fixture each call after the first read answers from (once a second `image ls` has run: a
+# read again, or the final read), in place of the later fixture, which the first read's own lookups and
+# read_gone answer from too (`image ls` and `image rm` too).
 exec(os.environ["OF_IDS"])
-with open(os.environ["STUB_LOG"], encoding="utf-8") as f:
-    log = f.read().splitlines()
-after = sum(1 for line in log if line.startswith("image ls")) > 1
+after = lists > 1
+if after and os.environ.get("STUB_DOCKER_IMAGES_JSON_AGAIN"):
+    images = json.loads(os.environ["STUB_DOCKER_IMAGES_JSON_AGAIN"])
+first_lookup = after and by_name(sys.argv[1:]) and lookups == 1
+lookup = json.loads(os.environ.get("STUB_DOCKER_LOOKUP") or "{}") if first_lookup else {}
+if lookups and not first_lookup and os.environ.get("STUB_DOCKER_IMAGES_JSON_LOOKED"):
+    images = json.loads(os.environ["STUB_DOCKER_IMAGES_JSON_LOOKED"])
 before = not any(map(of_ids, calls))
 twins = set(os.environ.get("STUB_DOCKER_TWINS_BEFORE_INSPECT" if before and "STUB_DOCKER_TWINS_BEFORE_INSPECT" in os.environ
                            else "STUB_DOCKER_TWINS_AFTER" if after and "STUB_DOCKER_TWINS_AFTER" in os.environ
                            else "STUB_DOCKER_TWINS", "").split())
 found, missing, errors = [], [], []
 for arg in sys.argv[1:]:
+    if arg in lookup:
+        (missing.append(arg) if lookup[arg] is None else found.append(lookup[arg]))
+        continue
     if arg.startswith("docker.io/"):
         if arg in twins:
             # STUB_DOCKER_TWINS_WRONG: each answered with the fixture's last image instead.
@@ -396,6 +425,13 @@ args = sys.argv[1:]
 args = args[1:] if args[:1] == ["--no-prune"] else args
 args = args[1:] if args[:1] == ["--"] else args
 images = {i["Id"]: i for i in json.loads(os.environ.get("STUB_DOCKER_IMAGES_JSON_AFTER") or os.environ.get("STUB_DOCKER_IMAGES_JSON") or "[]")}
+# STUB_DOCKER_IMAGES_JSON_AGAIN and STUB_DOCKER_IMAGES_JSON_LOOKED (image inspect, above): after the first read, and
+# after the first lookup of a tag by its name since then.
+exec(os.environ["OF_IDS"])
+images = {i["Id"]: i for i in json.loads(os.environ["STUB_DOCKER_IMAGES_JSON_AGAIN"])} \
+    if lists > 1 and os.environ.get("STUB_DOCKER_IMAGES_JSON_AGAIN") else images
+images = {i["Id"]: i for i in json.loads(os.environ["STUB_DOCKER_IMAGES_JSON_LOOKED"])} \
+    if lookups and os.environ.get("STUB_DOCKER_IMAGES_JSON_LOOKED") else images
 path = os.environ["STUB_LOG"] + ".removed"
 try:
     with open(path, encoding="utf-8") as f:
@@ -5010,7 +5046,12 @@ class DockerVolumes(unittest.TestCase):
         # inspect gives as one name (docker.io/docker.io/r:old beside a raw docker.io/r:old: three rows r:old).
         # Of c352039b: that pair as a digest record or a record with no tag, and no tag of r: Docker lists no
         # row of the image at all, though it has it, so the read fails as for any image its listing leaves
-        # out that is in the record (read_gone).
+        # out that is in the record (read_gone). Of 794e4595: each Docker Hub member made between Docker Hub's
+        # two lookups (none at the one before inspect: the one after it must find it alone), the legacy tag with
+        # its digest, the nested pairs beside an unrelated tag (one row, of that tag), the nested tag with its
+        # digest beside the raw record inspect gives as one with it, and the legacy record with no tag since the
+        # first read listed as Docker lists it (one row, of the registry's tag). Rows as Docker 29.9.3's
+        # formatter gives them (Sol's formatter probe of 794e4595).
         cross = "sha256:" + "c" * 64
         old = sid("old")
         # observe's own line, which comes before the listing's (that one says "cannot be told" too).
@@ -5051,13 +5092,16 @@ class DockerVolumes(unittest.TestCase):
                  [f"localhost/x@{sid('old')}"], True, False, listed("localhost/x\told"), "shows two repositories as localhost/x"),
                 ("a Docker Hub tag with its digest", "localhost/x", [f"localhost/x:cross@{cross}", "localhost/x:old"], None, True, False, {},
                  "shows two repositories as localhost/x"),
+                ("a Docker Hub tag with its digest loaded under its legacy name", "localhost/x",
+                 [f"index.docker.io/localhost/x:cross@{cross}", "localhost/x:old"], [f"localhost/x@{sid('old')}"], True, False,
+                 listed("localhost/x\tcross", "localhost/x\told"), "shows two repositories as localhost/x"),
                 # Sol's review of e363d1a0: a record with no tag was set aside before either rule read it.
                 ("a Docker Hub record with no tag", "localhost/x", ["localhost/x"], None, True, False, {},
                  "shows two repositories as localhost/x"),
-                # The registry's tag stays: the stub answers each lookup after the first inspect from the later
-                # fixture, and one without localhost/x:old would be a tag gone within the first read (read again).
+                # Beside the registry's tag, made since the first read (STUB_DOCKER_IMAGES_JSON_AGAIN, as the tag
+                # above), listed as Docker lists it: one row, of the registry's tag.
                 ("a Docker Hub record with no tag since the first read", "localhost/x", ["localhost/x", "localhost/x:old"], None, True, True,
-                 {}, "cannot be read again"),
+                 listed("localhost/x\told"), "cannot be read again"),
                 ("a Docker Hub record with no tag of a host with a dot", "local_host.example/x", ["local_host.example/x"], None, True, False,
                  {}, "shows two repositories as local_host.example/x"),
                 ("a Docker Hub record with no tag loaded under its legacy name", "localhost/x", ["index.docker.io/localhost/x", "other/y:old"],
@@ -5084,6 +5128,20 @@ class DockerVolumes(unittest.TestCase):
                  False, False, listed("r\told", "r\told", "r\told"), hides),
                 ("a nested Docker Hub tag under index.docker.io beside the raw record inspect gives as one with it", "r",
                  ["index.docker.io/r:old"], [f"index.docker.io/r@{old}"], False, False, listed("r\told", "r\told", "r\told"), hides),
+                ("a nested Docker Hub tag with its digest beside the raw record inspect gives as one with it", "r", [f"docker.io/r:old@{old}"],
+                 [f"docker.io/r:old@{old}"], False, False, listed("r\told", "r\told", "r\told"), hides),
+                ("a nested Docker Hub tag with its digest under index.docker.io beside the raw record inspect gives as one with it", "r",
+                 [f"index.docker.io/r:old@{old}"], [f"index.docker.io/r:old@{old}"], False, False, listed("r\told", "r\told", "r\told"), hides),
+                ("a nested Docker Hub digest record beside the raw one inspect gives as one with it, and an unrelated tag", "r",
+                 [f"docker.io/r@{old}", "other/y:old"], [f"docker.io/r@{old}", f"other/y@{old}"], False, False, listed("other/y\told"), hides),
+                ("a nested Docker Hub digest record under index.docker.io beside the raw one inspect gives as one with it, and an unrelated "
+                 "tag", "r", [f"index.docker.io/r@{old}", "other/y:old"], [f"index.docker.io/r@{old}", f"other/y@{old}"], False, False,
+                 listed("other/y\told"), hides),
+                ("a nested Docker Hub record with no tag beside the raw one inspect gives as one with it, and an unrelated tag", "r",
+                 ["docker.io/r", "other/y:old"], [f"docker.io/r@{old}", f"other/y@{old}"], False, False, listed("other/y\told"), hides),
+                ("a nested Docker Hub record with no tag under index.docker.io beside the raw one inspect gives as one with it, and an "
+                 "unrelated tag", "r", ["index.docker.io/r", "other/y:old"], [f"index.docker.io/r@{old}", f"other/y@{old}"], False, False,
+                 listed("other/y\told"), hides),
                 ("a nested Docker Hub digest record beside the raw one inspect gives as one with it, and no tag", "r",
                  [f"docker.io/r@{old}"], [f"docker.io/r@{old}"], False, False, rowless, unlisted),
                 ("a nested Docker Hub digest record under index.docker.io beside the raw one inspect gives as one with it, and no tag",
@@ -5097,31 +5155,35 @@ class DockerVolumes(unittest.TestCase):
                 ("a name listed twice that the image no longer has when it is inspected", "r", ["r:old"], None, False, False,
                  listed("r\tcross", "r\tcross", "r\told"), "a name of none of its references"),
                 ("none: the control", "localhost/x", None, None, False, False, {}, "")):
-            with self.subTest(case=case):
-                settings = self.superseded_env([("old", OLDER, [f"{repo}:old"]), ("new", OLD, [f"{repo}:new"])])
-                record = self.root / "docker-images.json"
-                entry = json.loads(record.read_text(encoding="utf-8"))["images"][sid("old")]
-                first: tuple[Any, str, list[str]] | None = None
-                after: object = None
-                if tags is not None:
-                    images = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
-                    named = json.dumps([{**i, "RepoTags": tags, **({"RepoDigests": digests} if digests is not None else {})}
-                                        if i["Id"] == sid("old") else i for i in images])
-                    later = "_AFTER" if final else ""
-                    hub = {f"STUB_DOCKER_TWINS{later}": f"docker.io/{repo}@{sid('old')}"} if twin else {}
-                    first = run({**settings, f"STUB_DOCKER_IMAGES_JSON{later}": named, **hub, **extra, **({
-                        "STUB_DOCKER_IMAGES_JSON": json.dumps([i for i in images if i["Id"] != sid("old")]),
-                        "STUB_DOCKER_IMAGES_JSON_AFTER": named} if extra is rowless else {})})
-                    after = json.loads(record.read_text(encoding="utf-8"))["images"][sid("old")]
-                # The name gone, the next run removes the old image: the new one is the newest of its repository.
-                step, said, removed = run(settings)
-                self.assertEqual(removed, [f"image rm --no-prune -- {sid('old')}"], said)
-                self.assertTrue(step.ok, said)
-                if first is not None:
-                    self.assertFalse(first[0].ok, first[1])
-                    self.assertIn(says, first[1])
-                    self.assertEqual(first[2], [], first[1])
-                    self.assertEqual(after, entry, first[1])
+            # BETWEEN: a Docker Hub record made between Docker Hub's two lookups of the first read: the one before
+            # inspect finds none (STUB_DOCKER_TWINS_BEFORE_INSPECT), and the one after it must find it alone.
+            for between in (False, True) if twin and not final else (False,):
+                with self.subTest(case=case, between=between):
+                    settings = self.superseded_env([("old", OLDER, [f"{repo}:old"]), ("new", OLD, [f"{repo}:new"])])
+                    record = self.root / "docker-images.json"
+                    entry = json.loads(record.read_text(encoding="utf-8"))["images"][sid("old")]
+                    first: tuple[Any, str, list[str]] | None = None
+                    after: object = None
+                    if tags is not None:
+                        images = json.loads(settings["STUB_DOCKER_IMAGES_JSON"])
+                        named = json.dumps([{**i, "RepoTags": tags, **({"RepoDigests": digests} if digests is not None else {})}
+                                            if i["Id"] == sid("old") else i for i in images])
+                        later = "_AFTER" if final else ""
+                        hub = {f"STUB_DOCKER_TWINS{later}": f"docker.io/{repo}@{sid('old')}",
+                               **({"STUB_DOCKER_TWINS_BEFORE_INSPECT": ""} if between else {})} if twin else {}
+                        first = run({**settings, f"STUB_DOCKER_IMAGES_JSON{'_AGAIN' if final else ''}": named, **hub, **extra, **({
+                            "STUB_DOCKER_IMAGES_JSON": json.dumps([i for i in images if i["Id"] != sid("old")]),
+                            "STUB_DOCKER_IMAGES_JSON_AFTER": named} if extra is rowless else {})})
+                        after = json.loads(record.read_text(encoding="utf-8"))["images"][sid("old")]
+                    # The name gone, the next run removes the old image: the new one is the newest of its repository.
+                    step, said, removed = run(settings)
+                    self.assertEqual(removed, [f"image rm --no-prune -- {sid('old')}"], said)
+                    self.assertTrue(step.ok, said)
+                    if first is not None:
+                        self.assertFalse(first[0].ok, first[1])
+                        self.assertIn(says, first[1])
+                        self.assertEqual(first[2], [], first[1])
+                        self.assertEqual(after, entry, first[1])
 
     def test_docker_reads_a_tag_docker_lists_twice_by_its_repository_and_tag(self) -> None:
         # Sol's review of e363d1a0: Docker 29.9.3's listing gives a row as a repository and a tag, its digest left
@@ -5659,6 +5721,125 @@ class DockerVolumes(unittest.TestCase):
                 if hub_first:
                     self.assertIn("shows two repositories as localhost/x", runs[0][1])
                     self.assertTrue(runs[1][0], runs[1][1])
+
+    def lookup_env(self, new_tags: list[str], lookup: dict[str, Any], looked: dict[str, list[str]] | None = None) -> dict[str, str]:
+        """The old image localhost/x:old and the new one with NEW_TAGS, where the final read's lookup of tags by
+        their names (read_twins) answers LOOKUP of each name: a list, the tags of the image the name is of
+        (localhost/x:<old or new>) as the lookup reads them; another image's name ("old" or "new"); an int,
+        that image's object with that Id; or None, "No such image". With LOOKED (an image's tags, by its
+        name), each call after that lookup answers Docker's records so changed."""
+        settings = self.superseded_env([("old", OLDER, ["localhost/x:old"]), ("new", OLD, new_tags)])
+        images: dict[str, Any] = dict(zip(("old", "new"), json.loads(settings["STUB_DOCKER_IMAGES_JSON"])))
+
+        def answer(name: str, given: Any) -> Any:
+            own = images[name.rpartition(":")[2]]
+            return (images[given] if isinstance(given, str) else {**own, "Id": given} if isinstance(given, int)
+                    else {**own, "RepoTags": given} if isinstance(given, list) else None)
+
+        changed = [{**image, "RepoTags": (looked or {}).get(name, image["RepoTags"])} for name, image in images.items()]
+        return {**settings, "STUB_DOCKER_LOOKUP": json.dumps({name: answer(name, given) for name, given in lookup.items()}),
+                **({"STUB_DOCKER_IMAGES_JSON_LOOKED": json.dumps(changed)} if looked else {})}
+
+    def test_docker_reads_again_where_a_tag_lookup_answers_its_image_otherwise_than_inspect(self) -> None:
+        # Sol's review of 794e4595: Docker answers the lookup of a tag by its name (read_twins) with the records of the
+        # image it resolved the name to as they are when it reads them. The final read's lookup of localhost/x:old
+        # answered the old image with a :keep tag `docker tag` had just given it, its tag old gone, or the lookup of
+        # localhost/x:new answered the new image without that tag, which ordered it after the old one: the step
+        # took each answer by its ID alone, and removed the old image, pinned in the one, the newest of
+        # localhost/x by what orders it in the other. An answer that is not the image as inspect read it is a race:
+        # the step reads again, and keeps the old image.
+        for case, new_tags, lookup, looked in (
+                ("the old image pinned, its tag old gone, as the lookup reads it", ["localhost/x:new"],
+                 {"localhost/x:old": ["localhost/x:keep"]}, {"old": ["localhost/x:keep"]}),
+                ("the new image without the tag that ordered it, as the lookup reads it", ["localhost/x:keep", "localhost/x:new"],
+                 {"localhost/x:new": ["localhost/x:keep"]}, {"new": ["localhost/x:keep"]}),
+                ("none: the control, the lookup reads each image as inspect did", ["localhost/x:new"], {}, {})):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                step, said = self.m.Step("docker", True), io.StringIO()
+                with mock.patch.dict(os.environ, self.lookup_env(new_tags, lookup, looked)), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+                    self.m.step_docker(step)
+                self.assertTrue(step.ok, said.getvalue())
+                self.assertEqual(self.calls("image rm"), [] if lookup else [f"image rm --no-prune -- {sid('old')}"], said.getvalue())
+                self.assertEqual(len(self.calls("image ls")), 3 if lookup else 2, said.getvalue())
+
+    def test_docker_reads_whole_each_image_a_tag_lookup_answers_before_it_reads_again(self) -> None:
+        # Sol's review of 794e4595: the final read's lookup of tags by their names (read_twins) answered one tag of no
+        # image, a race, beside an answer of the old image with a name Docker gives in another form with its own
+        # digest (docker.io/r:cross), which observe fails; or answered an object whose Id is no image ID (42), taken
+        # as another image's. Either was read again first, and once that name was gone, the old image went. Each
+        # image a lookup answers is read whole first; a tag the lookup finds of another image, well formed, is a
+        # race, taken once the rest is read.
+        nested = "gives in that form may hide one of another repository"
+        for case, lookup, ok, says in (
+                ("a name observe fails, beside a tag the lookup finds of no image",
+                 {"localhost/x:old": ["docker.io/r:cross", "localhost/x:old"], "localhost/x:new": None}, False, nested),
+                ("an object whose Id is no image ID", {"localhost/x:old": 42}, False, "by its full ID"),
+                ("a tag the lookup finds of another image, beside a name observe fails",
+                 {"localhost/x:old": "new", "localhost/x:new": ["docker.io/r:cross", "localhost/x:new"]}, False, nested),
+                ("none: the control, a tag the lookup finds of another image", {"localhost/x:old": "new"}, True, ""),
+                ("none: the control, a tag the lookup finds of no image", {"localhost/x:new": None}, True, "")):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+                step, said = self.m.Step("docker", True), io.StringIO()
+                with mock.patch.dict(os.environ, self.lookup_env(["localhost/x:new"], lookup)), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+                    self.m.step_docker(step)
+                self.assertEqual(step.ok, ok, said.getvalue())
+                self.assertEqual(self.calls("image rm"), [] if says else [f"image rm --no-prune -- {sid('old')}"], said.getvalue())
+                if says:
+                    self.assertIn(says, said.getvalue())
+                else:  # the race: the final read read again
+                    self.assertEqual(len(self.calls("image ls")), 3, said.getvalue())
+
+    def test_docker_keeps_the_age_of_an_image_whose_removal_failed_before_its_exec(self) -> None:
+        # Sol's review of 794e4595: Popen raises SubprocessError ("Exception occurred in preexec_fn.") where the child
+        # fails in run's preexec_fn, before its exec: `docker image rm` never ran, yet run let the error through, the
+        # restore was skipped, and the batch's clocks stayed started again; with a stop held back, the stop came
+        # as the hold ended and hid the error. A child that fails before its exec never started (NotStarted): each
+        # image keeps its age, and a stop held back is raised once they are back.
+        real_popen = subprocess.Popen
+        main = threading.main_thread().ident
+        assert main is not None
+        previous = signal.signal(signal.SIGUSR1, self.m.terminated)
+        self.addCleanup(signal.signal, signal.SIGUSR1, previous)
+        for case, stop in (("a failure before its exec", False), ("a failure before its exec, a stop held back", True)):
+            with self.subTest(case=case):
+                self.log.unlink(missing_ok=True)
+                Path(f"{self.log}.removed").unlink(missing_ok=True)
+
+                def popen(command: list[str], **kwargs: Any) -> Any:
+                    if command[1:3] == ["image", "rm"]:
+                        def refuse() -> None:
+                            raise OSError(errno.EINVAL, "refused before its exec")
+
+                        kwargs["preexec_fn"] = refuse
+                        if stop:
+                            signal.pthread_kill(main, signal.SIGUSR1)
+                    return real_popen(command, **kwargs)
+
+                step, said, stopped, escaped = self.m.Step("docker", True), io.StringIO(), False, ""
+                with mock.patch.dict(os.environ, self.superseded_env()), mock.patch.object(self.m.subprocess, "Popen", side_effect=popen), \
+                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
+                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
+                    try:
+                        self.m.step_docker(step)
+                    except self.m.Terminated:
+                        stopped = True
+                    except subprocess.SubprocessError as e:
+                        escaped = str(e)
+                entry = json.loads((self.root / "docker-images.json").read_text(encoding="utf-8"))["images"][sid("old")]
+                self.assertEqual((escaped, stopped), ("", stop), said.getvalue())
+                self.assertEqual(entry["since"], record_time(OLDER), said.getvalue())
+                self.assertEqual(self.calls("image rm"), [], said.getvalue())
+                self.assertIn("could not start: Exception occurred in preexec_fn", said.getvalue())
+                self.assertNotIn(signal.SIGUSR1, signal.sigpending())
+                self.assertNotIn(signal.SIGUSR1, signal.pthread_sigmask(signal.SIG_BLOCK, []))
 
     def test_docker_reads_docker_first_where_it_cannot_read_its_record(self) -> None:
         # CI at 39502ee4 (the root-only AgentClean test of a reference that names an image ID): the record, read

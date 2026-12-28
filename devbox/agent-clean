@@ -214,9 +214,11 @@ The steps, biggest first:
                   time after any clock the step reads, a clock gone back since Docker answered a read,
                   or a build-record prune that fails removes no more image, writes nothing of that
                   read, and fails the step. Names are compared as Docker shows them (docker.io/r:1 is
-                  r:1). The listing has a row for each tag of an image and one for each repository it
-                  has only a digest record of, none for a digest record beside a tag; a row is a
-                  repository and a tag, its digest left out, and is compared so. A name the
+                  r:1). The listing has a row for each tag of an image, and at most one of tag
+                  <none>, of the repository of the record it lists the image by, where it has no tag
+                  there (an image whose only records are digest records or records with no tag of
+                  other repositories has no row at all); a row is a repository and a tag, its digest
+                  left out, and is compared so. A name the
                   listing says more than once that is one of the image's references keeps its image
                   (records), but Docker's own two rows of one record named in another form than its
                   ParseNamed takes (`docker image load` of an archive named r:1), where that record
@@ -224,14 +226,18 @@ The steps, biggest first:
                   its references (two records RepoTags gives as one) fails the step, where the read
                   reads that image (the first read: every image; the final read: those to remove and
                   the images that came after them). A name Docker shows for two repositories fails
-                  the step and writes nothing, at each read, while Docker has both: a registry's
-                  repository Docker Hub has too (docker.io/localhost/r and localhost/r both show as
-                  localhost/r, so each read asks `docker image inspect` for
+                  the step and writes nothing, at each read, while Docker has both, where the read
+                  sees its image (one the listing shows, or one in the record or asked for that it
+                  leaves out, which fails the read as such; one it shows no row of that is neither
+                  is never read, recorded or removed, and orders nothing, until it is listed): a
+                  registry's repository Docker Hub has too (docker.io/localhost/r and localhost/r
+                  both show as localhost/r, so each read asks `docker image inspect` for
                   docker.io/<repository>@<ID> of each image there, before inspect and after it, and
-                  looks each tag there up by its name, the registry's alone: one it finds of no image,
-                  or of another, makes the step read again), and a name given in another form
-                  than Docker shows it with its own digest (docker.io/docker.io/r shows as
-                  docker.io/r); either by a tag, a digest record or a record with no tag. While an
+                  looks each tag there up by its name, the registry's alone, each answer read as
+                  inspect's: one it finds of no image, of another, or of that image with other
+                  records than inspect gave, makes the step read again), and a name given in
+                  another form than Docker shows it with its own digest (docker.io/docker.io/r shows
+                  as docker.io/r); either by a tag, a digest record or a record with no tag. While an
                   image has such a name, no image goes in any run, and the failure names it. A record
                   named by a repository and no tag keeps its image. A container Docker says
                   "No such container" of, removed since it was listed, uses no image and is left out.
@@ -561,7 +567,7 @@ import traceback
 import warnings
 from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial
 from typing import Any, NamedTuple, cast
 
@@ -1180,7 +1186,10 @@ def run(args: list[str], cwd: str | None = None, timeout: float = 600,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=pass_fds,
                                        env=env,
                                        preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, child_mask))
-        except OSError as e:
+        except (OSError, subprocess.SubprocessError) as e:
+            # SubprocessError: the child failed before its exec (an exception in preexec_fn, which Popen
+            # says through its error pipe, then reaps the child): its program never ran (Sol's review of
+            # 794e4595: let through, a `docker image rm` that never ran left its images' clocks started again).
             return NotStarted(f"could not start: {e}")
         with process:
             try:
@@ -8816,7 +8825,8 @@ def read_listing() -> tuple[set[str], dict[str, Counter[str]], dict[str, set[str
 # A name Docker shows for two repositories (Sol's reviews of 67750711 to b6732f6d, each of which found
 # one more spelling of it): Docker shows a name without docker.io/ (and library/), so two full names can
 # show as one, and by that name alone the step would order images of two repositories as one. Its
-# members, each of which fails the read, at the first read and the final one, and writes nothing of it:
+# members, each of which fails the read of an image it sees, at the first read and the final one, and
+# writes nothing of it:
 # a Docker Hub repository whose path starts with a registry host (docker.io/localhost/r beside the
 # registry's localhost/r, by any record, a tag, a digest record or one with no tag, in any form:
 # read_twins), and one whose path starts with docker.io/ or index.docker.io/ (docker.io/docker.io/r,
@@ -8827,8 +8837,11 @@ def read_listing() -> tuple[set[str], dict[str, Counter[str]], dict[str, set[str
 # is a second guard, which fails too a record that went between the listing and inspect. Not members:
 # library/ and the legacy index.docker.io/ host name one repository; a Docker Hub path is lower-case,
 # so a host with a capital is a registry's alone; a path has no port. The cost: while an image has such
-# a name, no image goes in any run, and the failure names it.
-def read_twins(pairs: Iterable[tuple[str, str]], tags: Iterable[tuple[str, str]] = ()) -> str:
+# a name, no image goes in any run, and the failure names it. Each rule reads the images the read sees:
+# an image the listing shows no row of (a nested digest or tagless pair, or a digest record, with no other
+# name) that is neither in the record nor asked for is never read, recorded or removed, and orders nothing.
+def read_twins(pairs: Iterable[tuple[str, str]], images: Mapping[str, Observed] | None = None,
+               now: datetime.datetime | None = None) -> str:
     """Fails the read (ValueError) where Docker shows a repository, as it shows it, for two: one of PAIRS
     (a repository Docker could show for a Docker Hub repository too, hub_twin, and an image ID), where
     Docker has that image by docker.io/<repository>@<its ID>. Which of the references shown there are of
@@ -8840,19 +8853,26 @@ def read_twins(pairs: Iterable[tuple[str, str]], tags: Iterable[tuple[str, str]]
     record is named (probed on Docker 29.9.3 by Sol's review of f5c6aa9b: a record
     index.docker.io/localhost/r:old, which a lookup of the tag docker.io/localhost/r:old misses), and no
     record of another repository (probed: not localhost/r@<ID> of a record docker.io/localhost/r:old, nor
-    the other way). Each of TAGS (a tag as Docker shows it in such a repository, with no digest, and the
-    image it shows it of) is looked up by that name, which Docker resolves to the registry's record alone
-    (ParseNormalizedNamed: localhost/r:cross is the registry localhost's), and must name that image: else
-    the tag is not the registry's, or not of that image, as Docker answers now, and what Docker said is a
-    race, which the caller takes once it has read the rest (Sol's review of c352039b: a Docker Hub tag
-    removed right after inspect answered was gone by the lookup of docker.io/<repository>@<ID>, the step
-    wrote it as one the registry's repository gained, and the next run removed the newest image there);
-    "" when there is none. One `docker image inspect` of all those names, read whole: exit 0, or 1 with
-    only "No such image" (NO_SUCH) on stderr, each of a name asked, once, as Docker shows it (`No such
-    image: localhost/r@sha256:<ID>`); and a JSON list of one object for each name it has, in the order
-    asked (Docker's CLI asks for each in turn, cli/command/inspect/inspector.go), a digest name's by the
-    ID it asks for. RuntimeError or ValueError otherwise; DockerBudgetStop (docker_call)."""
-    pairs, tags = sorted(set(pairs)), sorted(set(tags))
+    the other way). Each tag of IMAGES (inspect's reading of each, observe, at NOW) in such a repository,
+    with no digest, is looked up by that name, which Docker resolves to the registry's record alone
+    (ParseNormalizedNamed: localhost/r:cross is the registry localhost's): Docker's answer is read as
+    inspect's (observe, which fails the read as there), and must be that image as inspect read it; else
+    the tag is not the registry's, or not of that image, or the image's records changed between the two
+    answers, as Docker answers now, and what Docker said is a race, which the caller takes once it has
+    read the rest (Sol's review of c352039b: a Docker Hub tag removed right after inspect answered was gone
+    by the lookup of docker.io/<repository>@<ID>, the step wrote it as one the registry's repository
+    gained, and the next run removed the newest image there; Sol's review of 794e4595: a lookup that
+    answered the old image with a :keep tag inspect had not given, or the new one without the tag that
+    ordered it, was taken by its ID alone, and the image the answer kept, or the old one, went); "" when
+    there is none. One `docker image inspect` of all those names, read whole: exit 0, or 1 with only "No
+    such image" (NO_SUCH) on stderr, each of a name asked, once, as Docker shows it (`No such image:
+    localhost/r@sha256:<ID>`); and a JSON list of one object for each name it has, each by a full image
+    ID, in the order asked (Docker's CLI asks for each in turn, cli/command/inspect/inspector.go), a
+    digest name's by the ID it asks for. RuntimeError or ValueError otherwise, and ValueError (observe);
+    DockerBudgetStop (docker_call)."""
+    pairs = sorted(set(pairs))
+    tags = sorted({(ref, image_id) for image_id, image in (images or {}).items() for ref in image.refs
+                   if "@" not in ref and reference(ref)[1] and hub_twin(ref)})
     asked = [f"{repo}@{image_id}" for repo, image_id in pairs]
     names = sorted({name for name, _ in tags})
     if not asked and not names:
@@ -8871,10 +8891,13 @@ def read_twins(pairs: Iterable[tuple[str, str]], tags: Iterable[tuple[str, str]]
     except ValueError:
         raise ValueError("docker image inspect of the names Docker shows of two repositories did not answer JSON, each key once") from None
     objects = cast(list[object], data) if isinstance(data, list) else None
-    if objects is None or not all(isinstance(item, dict) for item in objects) or len(objects) != len(found):
-        raise ValueError(f"docker image inspect did not answer one image for each of the {len(found)} of "
+    if objects is None or not all(isinstance(item, dict) and isinstance(cast(dict[str, object], item).get("Id"), str)
+                                  and IMAGE_ID.fullmatch(cast(str, cast(dict[str, object], item)["Id"])) for item in objects) \
+            or len(objects) != len(found):
+        raise ValueError(f"docker image inspect did not answer one image, by its full ID, for each of the {len(found)} of "
                          + f"{len(asked) + len(names)} names it has")
-    answer = {name: str(cast(dict[str, object], item).get("Id")) for name, item in zip(found, objects)}
+    given = {name: cast(dict[str, object], item) for name, item in zip(found, objects)}
+    answer = {name: cast(str, item["Id"]) for name, item in given.items()}
     if any(answer.get(name, image_id) != image_id for name, (_, image_id) in zip(asked, pairs)):
         raise ValueError("docker image inspect did not answer each of the names Docker shows of two repositories by the ID it asks for")
     if there := [(repo, image_id) for (repo, image_id), name in zip(pairs, asked) if name in answer]:
@@ -8882,10 +8905,18 @@ def read_twins(pairs: Iterable[tuple[str, str]], tags: Iterable[tuple[str, str]]
         raise ValueError(f"Docker has image {image_id} by docker.io/{repo}@{image_id} too: it shows two repositories as {repo}, "
                          + "Docker Hub's and the registry's, so which references are of which, and which image came last in "
                          + "each, cannot be told; no image goes while one is there")
-    if moved := [(name, image_id) for name, image_id in tags if answer.get(name) != image_id]:
-        name, image_id = moved[0]
-        return (f"docker image inspect gave image {image_id} the tag {name}, which Docker now finds of "
-                + (f"image {answer[name]}" if name in answer else "no image") + " by the registry's record")
+    # Each image a tag's lookup answers is read as inspect's, whichever image it is, before any race is
+    # taken (Sol's review of 794e4595: one answer of a tag gone, beside another with a name observe fails,
+    # read again first, and that name had gone by then).
+    at = now or datetime.datetime.now(datetime.timezone.utc)
+    read = {name: observe(given[name], at) for name in names if name in given}
+    for name, image_id in tags:
+        if answer.get(name) != image_id:
+            return (f"docker image inspect gave image {image_id} the tag {name}, which Docker now finds of "
+                    + (f"image {answer[name]}" if name in answer else "no image") + " by the registry's record")
+        if images is not None and read[name] != images[image_id]:
+            return (f"docker image inspect gave image {image_id} otherwise by its tag {name} than by its ID: Docker "
+                    + "changed the image's records between the two answers")
     return ""
 
 
@@ -8904,8 +8935,9 @@ def read_images(wanted: list[str] | None, recorded: Iterable[str] = ()) -> tuple
     reference's repository and tag (rows). A repository Docker shows for two fails the read
     (read_twins), asked of the repositories the listing shows before inspect and of the references
     inspect gives after it. Raced, when Docker said it no longer has an image it listed, or finds a tag
-    inspect gave in such a repository of no image or another by the registry's record (read_twins),
-    only once every image it answered is read as above. As docker_text, docker_objects, read_gone and
+    inspect gave in such a repository of no image or another by the registry's record, or answers that
+    tag's image otherwise than inspect did (read_twins), only once every image it answered, by its ID or
+    by such a tag, is read as above. As docker_text, docker_objects, read_gone and
     read_twins raise; ValueError when the list holds a word that is no full image ID, and (observe)."""
     ids, twice, shown = read_listing()
     asked = sorted(ids) if wanted is None else [image_id for image_id in wanted if image_id in ids]
@@ -8929,8 +8961,7 @@ def read_images(wanted: list[str] | None, recorded: Iterable[str] = ()) -> tuple
     images = {cast(str, image["Id"]): observe(image, now) for image in answer}
     moved = read_twins({(reference(ref)[0], image_id) for image_id, image in images.items() for ref in image.refs if hub_twin(ref)}
                        | {(name, image_id) for image_id, image in images.items() for name in image.bare if hub_twin(f"{name}:latest")},
-                       {(ref, image_id) for image_id, image in images.items() for ref in image.refs
-                        if "@" not in ref and reference(ref)[1] and hub_twin(ref)})
+                       images, now)
 
     def rows(refs: Iterable[str]) -> set[str]:
         """The listing rows Docker gives of REFS: a repository and a tag each, the digest left out
