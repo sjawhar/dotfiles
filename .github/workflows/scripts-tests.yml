@@ -15,8 +15,8 @@ name: scripts-tests
 # test files pytest finds, and scripts/pytest-shard gives each file to one shard by the seconds it
 # took, as .github/scripts-tests-weights.json records them; `scripts/pytest-shard --weights` makes
 # that file again from the scripts-tests-shard-junit-* reports of runs on main. The scripts-tests
-# job then holds every shard's report against the skip list: it fails on a missing report, on a
-# test file that no shard ran, and on a test that two shards ran.
+# job then checks the shards: every test file pytest found ran in exactly one shard
+# (`scripts/pytest-shard --check`), and their reports together hold no skip the list does not name.
 on:
   push:
     branches: [main]
@@ -131,8 +131,9 @@ jobs:
           shards: ${{ strategy.job-total }}
           weights: .github/scripts-tests-weights.json
 
-  # The run's result: every shard passed, each uploaded its report, and the reports together ran
-  # every test file under scripts/tests, each in one shard, with no skip the list does not name.
+  # The run's result: every shard passed, every test file pytest found ran in exactly one shard, and
+  # their reports together hold no skip the list does not name and leave no test file under
+  # scripts/tests unrun.
   scripts-tests:
     needs: scripts-tests-shard
     if: always()
@@ -142,17 +143,18 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      # One directory for every report, however many artifacts there are: with merge-multiple off,
-      # a lone artifact is unpacked into the path itself, and several each into a directory of its own.
+      # One directory for every shard's files, however many artifacts there are: with
+      # merge-multiple off, a lone artifact is unpacked into the path itself, and several each into
+      # a directory of its own.
       - uses: actions/download-artifact@v8
         with:
           pattern: scripts-tests-shard-junit-*
-          path: ${{ runner.temp }}/reports
+          path: ${{ runner.temp }}/shards
           merge-multiple: true
-      - name: every shard passed, and the skip-list guard on all their reports
+      - name: every shard passed, every test file ran once, and the skip-list guard on all reports
         env:
           RESULT: ${{ needs.scripts-tests-shard.result }}
-          REPORTS: ${{ runner.temp }}/reports
+          SHARDS: ${{ runner.temp }}/shards
           EXPECTED_SKIPS: |
             # A live test of this machine's own identity, which a runner does not have: it mints a
             # token as dev-sjawhar through the Azure box identity (box_credential_config.json, which
@@ -171,18 +173,12 @@ jobs:
         run: |
           rc=0
           [[ "$RESULT" == success ]] || { echo "FAIL: the shards' result is $RESULT, not success"; rc=1; }
-          # Each shard's report is pytest-junit-<shard>-of-<shards>.xml: one for each shard from 1
-          # to <shards>, and no other.
+          scripts/pytest-shard --check "$SHARDS" || rc=1
           shopt -s nullglob
-          found=("$REPORTS"/pytest-junit-*-of-*.xml)
-          shards="${found[0]##*-of-}"
-          shards="${shards%.xml}"
-          if [[ ! "$shards" =~ ^[1-9][0-9]*$ ]]; then
-            echo "FAIL: no shard uploaded a report"
-            exit 1
+          reports=("$SHARDS"/pytest-junit-*-of-*.xml)
+          if ((${#reports[@]})); then
+            scripts/pytest-expected-skips "${reports[@]}" scripts/tests || rc=1
+          else
+            rc=1
           fi
-          reports=()
-          for ((i = 1; i <= shards; i++)); do reports+=("$REPORTS/pytest-junit-$i-of-$shards.xml"); done
-          ((${#found[@]} == shards)) || { echo "FAIL: ${#found[@]} reports for $shards shards: ${found[*]##*/}"; rc=1; }
-          scripts/pytest-expected-skips "${reports[@]}" scripts/tests || rc=1
           exit "$rc"

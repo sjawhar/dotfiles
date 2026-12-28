@@ -2,9 +2,10 @@
 
 Each case writes a small test directory and lists its test files as a shard job does: pytest's own collection, with the
 pytest_collected_ids plugin the pytest-guarded action loads and its --collected-files option. The plan cases run the
-script on that list and read the files it prints for each shard. The last cases run pytest on each shard's files and
-hold the reports against scripts/pytest-expected-skips, as scripts-tests' last job does: the reports of the shards it
-gives pass, and the same reports with one file dropped from a shard fail.
+script on that list and read the files it prints for each shard. The last cases run each shard as the action does
+(pytest on the whole directory, with --only-files set to that shard's files) and hold what the shards found, ran and
+reported against `pytest-shard --check` and scripts/pytest-expected-skips, as scripts-tests' last job does: the shards
+it gives pass, and the same shards with one file dropped from one shard fail.
 """
 
 from __future__ import annotations
@@ -176,27 +177,116 @@ def test_the_weights_are_each_files_seconds_the_mean_over_the_reports_that_name_
     assert weights["t/test_fast.py"] < weights["t/test_slow.py"]
 
 
-# The control of the check scripts-tests' last job makes: each shard runs the files pytest-shard gives it from pytest's
-# own list, and the guard holds every shard's report. The tree holds a test file behind a link to a directory, which
-# Path.rglob does not follow. Dropping one file from one shard's list must fail the guard, or its pass says nothing.
-@pytest.mark.parametrize("drop", [None, "t/test_c.py", "t/linked/test_l.py"])
-def test_the_shards_it_gives_run_every_file_and_a_dropped_file_fails_the_guard(tmp_path, drop):
-    write(tmp_path, TREE, WEIGHTS)
-    (tmp_path / "elsewhere").mkdir()
-    _ = (tmp_path / "elsewhere" / "test_l.py").write_text("def test_l():\n    pass\n", encoding="utf-8")
-    (tmp_path / "t" / "linked").symlink_to("../elsewhere", target_is_directory=True)
-    assert "t/linked/test_l.py" in discover(tmp_path)
-    shards = plan(tmp_path, 3)
-    assert drop is None or sum(drop in s for s in shards) == 1
-    reports = [f"report-{index}.xml" for index in range(1, len(shards) + 1)]
-    for report, files in zip(reports, shards):
-        _ = pytest_run(tmp_path, "-o", "junit_family=xunit1", f"--junitxml={report}", *(f for f in files if f != drop))
-    r = subprocess.run([sys.executable, str(GUARD), *reports, "t"], cwd=tmp_path, capture_output=True, text=True,
-                       env={**os.environ, "EXPECTED_SKIPS": ""})
+def run_shards(tmp: Path, count: int, drop: str | None = None) -> Path:
+    """Run COUNT shards of t as the pytest-guarded action does, DROP left out of its shard's files, into tmp/shards."""
+    out = tmp / "shards"
+    out.mkdir()
+    for index in range(1, count + 1):
+        found, ran = out / f"found-{index}-of-{count}.txt", out / f"ran-{index}-of-{count}.txt"
+        r = pytest_run(tmp, "--collect-only", f"--collected-files={found}", "t")
+        assert r.returncode in (0, 2), r.stdout + r.stderr
+        r = subprocess.run([sys.executable, str(SCRIPT), str(found), "weights.json", str(index), str(count)], cwd=tmp,
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        mine = [f for f in r.stdout.splitlines() if f != drop]
+        _ = (tmp / "mine.txt").write_text("".join(f"{f}\n" for f in mine), encoding="utf-8")
+        r = pytest_run(tmp, "-o", "junit_family=xunit1", f"--junitxml={out}/pytest-junit-{index}-of-{count}.xml",
+                       "--only-files=mine.txt", f"--collected-files={ran}", "t")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert ran.read_text(encoding="utf-8").splitlines() == sorted(mine)
+    return out
+
+
+def check(out: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, str(SCRIPT), "--check", str(out)], capture_output=True, text=True)
+
+
+def guard(tmp: Path, out: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, str(GUARD), *map(str, sorted(out.glob("pytest-junit-*.xml"))), "t"],
+                          cwd=tmp, capture_output=True, text=True, env={**os.environ, "EXPECTED_SKIPS": ""})
+
+
+# A test file behind a link to a directory outside t (Path.rglob does not follow one), files pytest finds under two paths
+# (a link to a directory inside t: pytest collects both), a doctest text file, and a file whose path holds `::` (pytest
+# reads such a path argument as a node id).
+CONTROL_TREE = {**TREE, "test_notes.txt": ">>> 1 + 1\n2\n", "a::b/test_colon.py": "def test_colon():\n    pass\n"}
+CONTROL_FILES = sorted([*TEST_FILES, "t/a::b/test_colon.py", "t/alias/deep/f_test.py", "t/alias/test_e.py",
+                        "t/linked/test_l.py", "t/test_notes.txt"])
+
+
+def write_control(tmp: Path) -> None:
+    write(tmp, CONTROL_TREE, WEIGHTS)
+    (tmp / "elsewhere").mkdir()
+    _ = (tmp / "elsewhere" / "test_l.py").write_text("def test_l():\n    pass\n", encoding="utf-8")
+    (tmp / "t" / "linked").symlink_to("../elsewhere", target_is_directory=True)
+    (tmp / "t" / "alias").symlink_to("sub", target_is_directory=True)
+
+
+# The control of the check scripts-tests' last job makes: dropping any one file from one shard must fail it, or its pass
+# says nothing.
+@pytest.mark.parametrize("drop", [None, *CONTROL_FILES])
+def test_the_shards_it_gives_run_every_file_and_a_dropped_file_fails_the_check(tmp_path, drop):
+    write_control(tmp_path)
+    assert discover(tmp_path) == CONTROL_FILES
+    out = run_shards(tmp_path, 3, drop)
+    r = check(out)
     if drop is None:
         assert r.returncode == 0, r.stdout
-        assert "7 collected, 7 ran, 0 skipped, in 7 files, from 3 reports" in r.stdout
+        assert sorted(f for n in (1, 2, 3) for f in (out / f"ran-{n}-of-3.txt").read_text().split()) == CONTROL_FILES
+        assert r.stdout.splitlines() == [f"shard {n} of 3 ran {len((out / f'ran-{n}-of-3.txt').read_text().split())} "
+                                         f"of the 11 test files" for n in (1, 2, 3)]
+        # The guard holds the skip list; it counts a test as ran only in a .py file of its own walk, which holds neither
+        # the doctest file nor the second path to sub, so the check above is what holds every file pytest found.
+        g = guard(tmp_path, out)
+        assert g.returncode == 0, g.stdout
+        assert "11 collected, 8 ran, 0 skipped, in 8 files, from 3 reports" in g.stdout
     else:
         assert r.returncode == 1
         assert [line for line in r.stdout.splitlines() if line.startswith("FAIL")] == [
-            f"FAIL: {drop} ran no test: it collected none, or skipped every one"]
+            f"FAIL: {drop} is a test file pytest found, and no shard ran it"]
+
+
+def test_a_shard_runs_a_file_whose_path_holds_a_node_id_separator(tmp_path):
+    write(tmp_path, {"a::b/test_colon.py": "def test_colon():\n    pass\n"})
+    out = run_shards(tmp_path, 1)
+    assert (out / "ran-1-of-1.txt").read_text(encoding="utf-8") == "t/a::b/test_colon.py\n"
+    assert 'name="test_colon"' in (out / "pytest-junit-1-of-1.xml").read_text(encoding="utf-8")
+
+
+def shards_of(tmp: Path, files: dict[str, str]) -> Path:
+    out = tmp / "shards"
+    out.mkdir()
+    for name, text in files.items():
+        _ = (out / name).write_text(text, encoding="utf-8")
+    return out
+
+
+GOOD = {"found-1-of-2.txt": "t/a.py\nt/b.py\n", "found-2-of-2.txt": "t/a.py\nt/b.py\n", "ran-1-of-2.txt": "t/a.py\n",
+        "ran-2-of-2.txt": "t/b.py\n", "pytest-junit-1-of-2.xml": "", "pytest-junit-2-of-2.xml": ""}
+
+
+@pytest.mark.parametrize("change,fails", [
+    ({}, []),
+    ({"ran-2-of-2.txt": None}, ["FAIL: shard 2 of 2 left no ran-2-of-2.txt"]),
+    ({"pytest-junit-1-of-2.xml": None}, ["FAIL: shard 1 of 2 left no pytest-junit-1-of-2.xml"]),
+    ({"found-3-of-2.txt": ""}, ["FAIL: found-3-of-2.txt is of no shard from 1 to 2"]),
+    ({"ran-1-of-3.txt": ""}, ["FAIL: cannot tell the shards: the shard files in {out} name 2 shard counts (2, 3)"]),
+    ({"found-2-of-2.txt": "t/a.py\n"}, ["FAIL: shard 2 of 2 found other test files than shard 1 did"]),
+    ({"ran-2-of-2.txt": "t/a.py\nt/b.py\n"}, ["FAIL: t/a.py ran in shards 1, 2"]),
+    ({"ran-2-of-2.txt": "t/b.py\nt/c.py\n"}, ["FAIL: shard 2 ran t/c.py, which pytest did not find"]),
+])
+def test_the_check_fails_on_each_fault_of_the_shards_files(tmp_path, change, fails):
+    files = {k: v for k, v in {**GOOD, **change}.items() if v is not None}
+    out = shards_of(tmp_path, files)
+    r = check(out)
+    assert r.returncode == (1 if fails else 0)
+    assert [line for line in r.stdout.splitlines() if line.startswith("FAIL")] == [f.format(out=out) for f in fails]
+
+
+def test_the_check_fails_on_no_shard_files(tmp_path):
+    r = check(shards_of(tmp_path, {}))
+    assert r.returncode == 1
+    assert r.stdout.startswith("FAIL: cannot tell the shards:")
+    r = check(tmp_path / "missing")
+    assert r.returncode == 1
+    assert r.stdout.startswith("FAIL: cannot tell the shards:")
