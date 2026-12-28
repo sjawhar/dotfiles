@@ -24,7 +24,7 @@ TIMEOUT = 20
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stdin_cases import SSH_CONNECTION, SSH_TTY, run_with_tty, run_without_tty  # noqa: E402
 
-AGENT_VARS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGENTBOX_SESSION",
+AGENT_VARS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL",
               "CLAUDECODE", "ENVOY_SESSION_ID", "AGENT_SHIM_AGENT", "LEGION_ROLE", "LEGION_TREE",
               "LEGION_CONTROLLER", "LEGION_DAEMON_URL")
 
@@ -299,13 +299,13 @@ class SecretsShim(unittest.TestCase):
         """One marker set across all six shims (round 3 of INFRA-1538).
 
         This shim read OMP_SESSION_ID, PI_SESSION_FILE, CLAUDECODE and ENVOY_SESSION_ID only, so
-        a boxed agent (AGENTBOX_SESSION, or the gh-app routing include and nothing else) reached
+        an agent with only another marker (or the gh-app routing include and nothing else) reached
         the human tier here while every other shim called it an agent.
         """
         routing = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "include.path",
                    "GIT_CONFIG_VALUE_0": "/home/u/.dotfiles/gh-app-routes.gitconfig"}
         cases: tuple[dict[str, str], ...] = (
-            {"PI_TOOL_BRIDGE_URL": "http://127.0.0.1:1"}, {"AGENTBOX_SESSION": "agentbox-01"},
+            {"PI_TOOL_BRIDGE_URL": "http://127.0.0.1:1"},
             {"LEGION_ROLE": "worker"}, {"LEGION_TREE": "t"}, {"LEGION_CONTROLLER": "1"},
             {"LEGION_DAEMON_URL": "http://127.0.0.1:2"}, routing,
         )

@@ -82,12 +82,6 @@ also needs AGENT_SECRETS_URL, which such units may lack, and an eval kernel has 
 it, so it runs after agent-secrets/broker-url.sh, which loads broker.env's URL when the caller has
 none.
 
-In an agent box the broker identity arrives after the box does, so a request waits while the
-launcher's enrollment.pending marker says one is still under way, up to 300 s
-(ENROLLMENT_WAIT_SECONDS). The marker is looked for in the key dir the agent-secrets client
-reads: AGENT_SECRETS_KEY_DIR, else $XDG_RUNTIME_DIR/agent-secrets, else
-/run/user/<uid>/agent-secrets. Nowhere else is there such a marker, so nothing else waits.
-
 --repo and --read-only narrow the token of one owner (INFRA-322). This helper passes the client
 --target <owner>, or --target <owner>/<repo> once for each --repo. --read-only asks for the
 profile's read secret, its broker-secret with _READ appended (GITHUB_APP_<PERSON>_READ, which
@@ -142,9 +136,9 @@ def default_cache_dir() -> Path:
     whose ext4 journal ran out of space under load: on 2026-11-03 at 09:50Z 428 helper processes sat
     writing decisions.log there and every push on the box hung.
 
-    /mnt/nvme/<user> counts only when this process can write it. Inside an agent box that does not bind
-    it, the path exists as an empty root-owned directory, and choosing it failed every push from that box
-    with 'failed to update covered-owner cache' (LINUX-1274, 2026-11-04 12:57Z)."""
+    /mnt/nvme/<user> counts only when this process can write it: where the path exists as an empty
+    root-owned directory, choosing it failed every push with 'failed to update covered-owner cache'
+    (LINUX-1274, 2026-11-04 12:57Z)."""
     user = os.environ.get("USER") or ""
     nvme = Path("/mnt/nvme", user)
     if user and nvme.is_dir() and os.access(nvme, os.W_OK | os.X_OK):
@@ -195,26 +189,6 @@ TOKEN_REFRESH_MARGIN = 300  # Refresh five minutes before expiry.
 LIVENESS_INTERVAL = 60
 LIVENESS_TIMEOUT = 5
 MIN_LIFETIME_ENV = "GH_APP_TOKEN_MIN_LIFETIME"
-# An agent box gets its broker identity after it starts, not before: scripts/agentbox puts
-# enrollment.pending in the box's key dir ahead of `docker run` and keeps it fresh until the
-# enrollment ends, which took 116 s from box start on 2026-11-01 and 132 s on the same host an
-# hour later, both at load 400 (a keygen inside the box, then the broker call). The agent-secrets
-# client waits 20 s for that marker and then fails the call,
-# so the first GitHub command of a new box - the normal case, since `agentbox new … -- omp
-# --resume <id>` gives the agent a prompt at once - failed with "no session identity" and git was
-# told quit=1, which reads as "this box has no GitHub access" rather than "wait" (INFRA-702).
-# Wait here for that enrollment to END, but only while the marker says one is under way: nothing
-# else creates it, a host session's key dir holds none (its $XDG_RUNTIME_DIR/agent-secrets keeps
-# only the helper's socket), and the launcher removes it on success and on failure alike, so the
-# 20 s wait of the client stays the whole story everywhere else. The key dir is the one the
-# client reads, its default included, since an environment that dropped AGENT_SECRETS_* still
-# reaches the box's key dir through XDG_RUNTIME_DIR, and the client would then meet the marker
-# with only its own 20 s. The bound is generous because the marker is the real guard: it is
-# renewed only while the launcher is still working, so a launcher that dies or gives up ends the
-# wait inside the freshness window below, which is the client's own.
-ENROLLMENT_MARKER = "enrollment.pending"
-ENROLLMENT_MARKER_FRESH_SECONDS = 160
-ENROLLMENT_WAIT_SECONDS = 300
 # Each line that the agent-secrets client starts on stderr on this shim's path starts with this,
 # except a flag-parse error and the usage text after it; a message that holds a newline (a
 # multi-line enrollment.error, chain.go) goes on over lines without it (broker_failure_cause).
@@ -845,22 +819,11 @@ def parse_broker_installations(release: str) -> dict[str, BrokerInstallation]:
     return parsed
 
 
-def box_key_dir() -> Path:
-    """The key dir the agent-secrets client reads (its keyDir): AGENT_SECRETS_KEY_DIR, else
-    $XDG_RUNTIME_DIR/agent-secrets, else /run/user/<uid>/agent-secrets (helper.DefaultSocket's
-    directory)."""
-    key_dir = os.environ.get("AGENT_SECRETS_KEY_DIR")
-    if key_dir:
-        return Path(key_dir)
-    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    return Path(runtime_dir) / "agent-secrets"
-
-
 def broker_failure_cause(stderr: str) -> str:
     """The cause of a failed broker call: the last line of the client's stderr that starts with
     CLIENT_STDERR_PREFIX. On this shim's path the client (legion-envoy-v35.99.0,
-    packages/envoy/cmd/cipher/main.go's cmdExec) writes its notices first (a launcher still
-    enrolling the box, an identity source it passed over, a sign-in it cannot keep renewed, a
+    packages/envoy/cmd/cipher/main.go's cmdExec) writes its notices first (an identity source it
+    passed over, a sign-in it cannot keep renewed, a
     request that waits for a person) and the line that ends the command last, and then exits. A
     notice can hold the broker's own words, so the place of the line, not its text, tells the cause.
     Where the command itself fails after the release, the last such line names the released secrets,
@@ -876,36 +839,11 @@ def broker_failure_cause(stderr: str) -> str:
     return lines[0] if lines else "no message"
 
 
-def wait_for_box_enrollment() -> None:
-    """Block while this box's secrets-broker enrollment is still under way, up to
-    ENROLLMENT_WAIT_SECONDS. Returns at once - and so changes nothing - wherever there is no
-    marker, or a marker no launcher is renewing."""
-    marker = box_key_dir() / ENROLLMENT_MARKER
-    deadline = time.monotonic() + ENROLLMENT_WAIT_SECONDS
-    announced = False
-    while True:
-        try:
-            age = time.time() - marker.stat().st_mtime
-        except OSError:
-            return  # Enrolled, or the enrollment failed: either way the launcher is done.
-        if age > ENROLLMENT_MARKER_FRESH_SECONDS or time.monotonic() >= deadline:
-            return
-        if not announced:
-            print(
-                "gh-app-token: this box is still being enrolled with the secrets broker; "
-                f"waiting up to {ENROLLMENT_WAIT_SECONDS}s for it...",
-                file=sys.stderr,
-            )
-            announced = True
-        time.sleep(1)
-
-
 def run_client(secret_name: str, owner: str, narrowing: list[str] | None = None, failure_note: str = "") -> str:
     """Ask the broker for secret_name through its client, which prints it with `printenv`, and
     return the client's stdout, never logging it. A failure raises AppTokenError naming the
     client's cause, with failure_note after it."""
     client, environment = client_command()
-    wait_for_box_enrollment()
     command = [
         *client,
         secret_name,

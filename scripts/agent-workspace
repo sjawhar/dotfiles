@@ -72,8 +72,8 @@ has or its working tree cannot be checked. It removes a worktree together with e
 leaves a tree locked for any other reason standing, jj workspace included; it clears a
 registration an earlier plain deletion left behind, by removing that one entry (`git worktree
 remove` of the vanished path) rather than running a prune (shims/git refuses a bare `git worktree
-prune` in an agent session, because from inside a box every other box's worktree looks missing and
-a prune deletes live registrations); and it deletes the workspace's branch from the shared source
+prune` in an agent session, because a prune deletes the registration of every worktree whose path
+it cannot see, live ones of other sessions included); and it deletes the workspace's branch from the shared source
 when a remote already holds every commit on it, which loses nothing, and keeps a branch with any
 commit no remote has. A remote-tracking ref that holds the branch is confirmed against the remote's
 own refs first, since a stale one would otherwise pass. It keeps the branch too when it cannot read
@@ -93,10 +93,7 @@ workspace and registration.
 
 WHERE THEY GO. `/mnt/nvme/<user>/worktrees` on a machine with that disk, `/work/worktrees` in a
 session pod, else `~/.worktrees` (`ws_roots`). Trees already under `~/.worktrees` stay there and
-keep working: `list`, `rm` and every other lookup walk every root. In an agent box the root must
-be a HOST path: the box's `$HOME`, its `/tmp` and its own layer die with the container, so a new
-workspace goes under one of the box's `--dir` directories (`AGENTBOX_DIRS`), and with none `new`
-refuses and names AGENT_WORKSPACE_ROOT (`ws_root`).
+keep working: `list`, `rm` and every other lookup walk every root.
 """
 
 from __future__ import annotations
@@ -116,8 +113,7 @@ from typing import Any, cast
 
 GIT_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
 BORROWERS = "agent-workspace-borrowers"
-# The machine's big disk, where it has one. Tested exactly as `scripts/agentbox` tests it for a
-# box's checkouts; a constant so a test can point it somewhere else.
+# The machine's big disk, where it has one; a constant so a test can point it somewhere else.
 NVME = Path("/mnt/nvme")
 # A session pod's kept disk. Its HOME is on the container root, which a restart empties and whose
 # ephemeral-storage limit evicts the pod; a constant so a test can point it somewhere else.
@@ -222,45 +218,11 @@ def src_root() -> Path:
     return Path(os.environ.get("AGENT_WORKSPACE_SRC", str(Path.home() / "src")))
 
 
-def in_box() -> bool:
-    """This process runs inside an agent box (`scripts/agentbox`'s own test)."""
-    return bool(os.environ.get("AGENTBOX_BOX")) or Path(
-        os.environ.get("AGENTBOX_IDENTITY_FILE", "/etc/agentbox-identity")).exists()
-
-
-def box_dirs() -> list[Path]:
-    """The host directories this box was given with `--dir` (AGENTBOX_DIRS), the only writable
-    host paths a box is sure to have. A directory that is not itself a git working tree comes
-    first: a workspace root inside a shared checkout is clutter in every session's tree."""
-    named = [Path(d) for d in os.environ.get("AGENTBOX_DIRS", "").split(":") if d]
-    plain = [d for d in named if d.is_dir() and not (d / ".git").exists()]
-    return plain + [d for d in named if d not in plain]
-
-
-def box_private(path: Path) -> bool:
-    """True when PATH dies with the box: under the box's `$HOME` or `/tmp` (both on its own disk
-    image), or on its container layer, which is the device `/` is on. A host bind is a mount of
-    its own: inside a box on 2026-11-04 `/mnt/nvme/sami` was the box's layer (the device of `/`)
-    while the bound `/mnt/nvme/sami/tmp` was the host's xfs. The nearest existing ancestor
-    decides the device, since a root this call is choosing does not exist yet."""
-    probe = path if path.is_absolute() else Path.cwd() / path
-    for own in (Path.home(), Path("/tmp")):
-        if probe == own or own in probe.parents:
-            return True
-    while True:
-        try:
-            return probe.stat().st_dev == Path("/").stat().st_dev
-        except OSError:
-            if probe.parent == probe:
-                return True
-            probe = probe.parent
-
-
 def ws_roots() -> list[Path]:
     """Every root a workspace of this machine may be under, the one `new` writes to first.
 
-    The default root is on the big disk where the machine has one, `/mnt/nvme/<user>/worktrees`
-    — the test `scripts/agentbox` makes for a box's checkouts, plus writability. The root
+    The default root is on the big disk where the machine has one, `/mnt/nvme/<user>/worktrees`,
+    where this user can write it. The root
     filesystem of sami-rocqperf is 495 GiB shared by about a hundred sessions and it reached
     about 1 GiB free at 05:19Z on 2026-11-01 from new checkouts alone, against an 18 GiB floor,
     while /mnt/nvme holds 3.4 TB.
@@ -271,8 +233,7 @@ def ws_roots() -> list[Path]:
     neither the big disk nor `/work` has only the one root, and AGENT_WORKSPACE_ROOT overrides the
     whole list.
 
-    In a box the `--dir` roots are walked too, since that is where a box's own workspaces go. A
-    session pod has `/work`: on 2026-12-24 at 14:56:30Z about 8 trees under the pod's
+    A session pod has `/work`: on 2026-12-24 at 14:56:30Z about 8 trees under the pod's
     `~/.worktrees`, on its container root, passed its 9920Mi ephemeral-storage limit and the pod
     was evicted, losing their uncommitted edits.
     """
@@ -283,10 +244,8 @@ def ws_roots() -> list[Path]:
     big = NVME / pwd.getpwuid(os.getuid()).pw_name
     if big.is_dir() and os.access(big, os.W_OK | os.X_OK):
         roots.append(big / "worktrees")
-    if in_box():
-        roots += [d / "worktrees" for d in box_dirs() if d / "worktrees" not in roots]
-    elif WORK.is_dir() and os.access(WORK, os.W_OK | os.X_OK) and WORK / "worktrees" not in roots:
-        # Pods keep /work; an AgentBox's /work is disposable unless named as a host bind.
+    if WORK.is_dir() and os.access(WORK, os.W_OK | os.X_OK) and WORK / "worktrees" not in roots:
+        # Pods keep /work.
         roots.append(WORK / "worktrees")
     legacy = Path.home() / ".worktrees"
     if legacy not in roots:
@@ -295,28 +254,8 @@ def ws_roots() -> list[Path]:
 
 
 def ws_root() -> Path:
-    """Where a new workspace goes.
-
-    In a box it must be a HOST path. The box's `$HOME`, its `/tmp` and its container layer die
-    with the container, and a box is given only named host directories, so `~/.worktrees` and a
-    `/mnt/nvme/<user>` that is the box's own layer are both private there: a session with 7
-    workspaces under the box home loses all 7 when the box ends (BP, 2026-11-04). The first root
-    that is a host bind is used, and with none the command refuses and says what to set.
-    """
-    roots = ws_roots()
-    if not in_box() or os.environ.get("AGENT_WORKSPACE_ROOT"):
-        return roots[0]
-    for root in roots:
-        if not box_private(root):
-            return root
-    die(
-        "this session is in an agent box and no workspace root here is a host path: "
-        f"{', '.join(str(r) for r in roots)} all live on the box's own disk and would be lost "
-        "when the box ends. Give the box a host directory to work in "
-        "(`agentbox move --self --dir PATH`, or a new box with `--dir PATH`) and point "
-        "AGENT_WORKSPACE_ROOT at a directory under it."
-    )
-    raise AssertionError("die() does not return")
+    """Where a new workspace goes: the first root."""
+    return ws_roots()[0]
 
 
 def resolve_source(repo: str) -> Path:
@@ -1040,8 +979,8 @@ def forget_registration(source: Path, dest: Path) -> None:
     """Remove the source's registration of THIS worktree, and no other, by hand.
 
     `git worktree prune` is what git offers here, and it is refused in an agent session
-    (shims/git, AGENTC-431) because from inside a box every other box's worktree looks missing
-    and a prune deletes live registrations — it did so 17 times on 2026-09-26. Removing the
+    (shims/git, AGENTC-431) because a prune deletes the registration of every worktree whose
+    path it cannot see, live ones included — it did so 17 times on 2026-09-26. Removing the
     directory `registration_dirs` finds clears this entry and touches nobody else's.
     `remove_worktree` falls back to it only when `git worktree remove` reports success and the
     entry is still there.

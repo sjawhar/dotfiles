@@ -1,19 +1,16 @@
 #!/usr/bin/env bash
 # omp-session-live <session id, id prefix, or transcript path>: print "<pid>\t<how>" for each live
 # omp process on this machine that runs that session, and a line for its SQL lease (below), and
-# exit 0 when there is one, 1 when there is none. scripts/agent-session and `agentbox new` ask it
-# before any `omp --resume`, so no resume path (tmux-resurrect-omp, a pane restarter, a move's
-# relauncher, a person) starts a session a second time: on 2026-11-03 a second tmux server's
-# restore resumed 50 live sessions again (00:30Z), and a pane restarter resumed one whose omp was
-# alive because a CHILD of it had been killed (00:37Z).
+# exit 0 when there is one, 1 when there is none. scripts/agent-session asks it before any
+# `omp --resume`, so no resume path (tmux-resurrect-omp, a pane restarter, a person) starts a
+# session a second time: on 2026-11-03 a second tmux server's restore resumed 50 live sessions
+# again (00:30Z), and a pane restarter resumed one whose omp was alive because a CHILD of it had
+# been killed (00:37Z).
 #
 # An omp runs a session when its command line names the ID or the requested resume path, or it
-# holds that transcript open FOR WRITING (a new session or one
-# resumed by a prefix), or when it is the omp that the session file of its agent box names (a box
-# started after dispatch://INFRA-1720; the end of this file). omp's helper processes
-# (`__omp_worker_*`) are not sessions. A process inside an agent box is seen by its command line
-# and its box's session file; its descriptors are the box's. OMP_SESSION_LIVE_PROC replaces /proc
-# and AGENTBOX_RUN_BASE the boxes' run directory for the tests.
+# holds that transcript open FOR WRITING (a new session or one resumed by a prefix). omp's helper
+# processes (`__omp_worker_*`) are not sessions. OMP_SESSION_LIVE_PROC replaces /proc for the
+# tests.
 #
 # Only a writer runs a transcript. omp's session writer holds its file O_WRONLY|O_APPEND for its
 # life (flags 02102001 in /proc/<pid>/fdinfo/<fd> on every writer here), while an omp opens
@@ -25,26 +22,23 @@
 # A transcript path names one file, not every file of its session. So an omp runs a path when it
 # holds that same file open (device and inode) or its command line names that same real path (a
 # relative one read from that omp's directory). One that names the session by id alone runs the
-# transcript of it that it holds; for a boxed omp root on this host reads its descriptors
-# (`sudo -n`), since this user cannot, and where root cannot, the box is asked (`docker exec`).
-# When it holds none that can be seen (a transcript not opened yet, a box that no read reaches),
-# it may run this one, and it counts.
+# transcript of it that it holds. When it holds none that can be seen (a transcript not opened
+# yet), it may run this one, and it counts.
 #
 # A transcript path names one file, not every file of its session, and a path on a command line
 # counts for a bare id when its file name ends `_<id>.jsonl` -- wherever that file is. It used to
 # have to sit in a folder named `sessions`, which made every session started with a
 # `--session-dir` (or PI_CODING_AGENT_SESSION_DIR) of another name invisible: on 2026-11-04 at
-# 20:00Z, of 103 ids that agent boxes' own `ps` named on sami-devbox, this script called 2 dead --
+# 20:00Z, of 103 ids that `ps` named on sami-devbox, this script called 2 dead --
 # 01a1a682-6912 and -6922, both resumed from `.../RefreezeAM17/session/<stamp>_<id>.jsonl`, both
 # working. Every resume path asks this script first, so their duplicate refusal was off too, and
 # twins were started.
 #
 # --wait SECONDS: ask again every 2 s until no omp runs the session or SECONDS pass. A relaunch
-# that follows a hang-up (a move, a restart, `respawn-pane -k`) starts while the old omp is still
+# that follows a hang-up (a restart, `respawn-pane -k`) starts while the old omp is still
 # tearing down, and must not be refused for it.
 # --list [--stdin]: print IDs once each. --stdin takes candidate IDs and checks actual writers,
 # not UUID-shaped arguments: the adoption check does not predict a process's session selection.
-# Exit 3 if a box could still hold a session but a census or renamed-path check cannot read it after a retry.
 #
 # An omp on SQL session storage (OMP_SESSION_STORAGE=sql, the launchers' choice wherever the DSN
 # file below exists) writes no local transcript, so one started from a prompt names its session
@@ -64,7 +58,7 @@
 # its parent's directory, is under its parent's lease.
 #
 # The database is the one the launchers give omp: the file OMP_SESSION_SQL_DSN_FILE names, else
-# (outside an agent box only) $XDG_RUNTIME_DIR/omp-session-sql/dsn, else /run/user/<uid>/... for
+# $XDG_RUNTIME_DIR/omp-session-sql/dsn, else /run/user/<uid>/... for
 # the login HOME only, as scripts/agent-session finds it. With no such file no lease is read; a
 # path under a directory this user may not search, or through a symbolic link it cannot follow,
 # is no such answer. With one, at most one read-only psql call per run, bounded as retry_timeout
@@ -74,11 +68,9 @@
 # failure. A single target is asked only when no process shows it live already, since a lease can
 # add an answer and never take one away. The first field of a lease's line is the HOST's pid of
 # its holder where that is exact: a lease from this machine (its host is this kernel's hostname)
-# whose pid /proc shows is an omp session, or one from a box that runs here (its host is the box's
-# name, which is its hostname) when exactly one omp of that container has that pid in its box and
-# it is an omp session too, not omp's helper. Otherwise it is `lease`, which no caller can take
-# for a pid: agentbox's move hangs up only an omp this names by its pid; agent-session, `agentbox
-# new` and omp-session-adopt print the line and refuse on any exit but 1; devbox-offbox-act says
+# whose pid /proc shows is an omp session, not omp's helper. Otherwise it is `lease`, which
+# no caller can take
+# for a pid: agent-session and omp-session-adopt print the line and refuse on any exit but 1; devbox-offbox-act says
 # exit 3 as `unknown`, which its watch never restarts. --wait: an omp that exits releases its
 # lease, and one killed keeps it, and this answer, for up to 30 s, as long as omp's own claim
 # waits.
@@ -88,17 +80,6 @@ wait_for=0
 if [[ "${1:-}" == --wait ]]; then wait_for="${2:-0}"; shift 2; fi
 target="${1:-}"
 [[ -n "$target" ]] || { echo "usage: omp-session-live [--wait SECONDS] <session id | id prefix | transcript path>" >&2; exit 2; }
-# Inside an agent box this script can see only the box's own processes, so "no omp runs that
-# session" is a thing it cannot know, and saying it would be a failed read wearing the shape of
-# a clean answer. Exit 3, distinct from 1, and say what to run instead. At 13:47Z on 2026-11-05
-# a fleet broadcast gated on this script, run from a box, judged all 99 registered sessions dead
-# and sent nothing while reporting "delivered to 0 live sessions"; the same loop on the host
-# reached 71. OMP_SESSION_LIVE_PROC means a caller supplies its own /proc (the tests), which is
-# an answer about that tree and not about the host, so the guard stands aside for it.
-if [[ -z "${OMP_SESSION_LIVE_PROC:-}" && -e /.dockerenv ]]; then
-    echo "omp-session-live: this is an agent box (/.dockerenv), which sees only its own processes, so whether an omp on the host runs $target cannot be answered here. Ask the host: ssh ${AGENTBOX_HOST:-<host>} omp-session-live $target" >&2
-    exit 3
-fi
 if (( wait_for > 0 )); then
     deadline=$((SECONDS + wait_for))
     while :; do
@@ -162,7 +143,6 @@ if [[ -n "$file" ]]; then
 fi
 found=1
 pids=()
-declare -A printed=()
 declare -A reason_by_pid=()
 for d in "$P"/[0-9]*; do
     c=""; read -r c 2>/dev/null <"$d/comm" || continue
@@ -216,25 +196,8 @@ elif (( ${#pids[@]} )); then
         done < <(stat -L -c $'%d:%i\t%n' -- "${links[@]}" 2>/dev/null || true)
     fi
 fi
-# The command name in /proc/PID/stat can contain spaces and parentheses. Strip it
-# through its last ')' before reading field 22 (start time in clock ticks).
-process_start() {
-    local line
-    { line="$(<"$P/$1/stat")"; } 2>/dev/null || return 1
-    local -a fields
-    read -r -a fields <<<"${line##*) }"
-    [[ "${fields[19]:-}" =~ ^[0-9]+$ ]] && printf '%s\n' "${fields[19]}"
-}
-process_gone() {
-    local now
-    [[ ! -d "$P/$1" ]] && return 0
-    # An unreadable start time is not evidence of exit.
-    if [[ -n "$2" ]] && now="$(process_start "$1")" && [[ "$now" != "$2" ]]; then return 0; fi
-    [[ ! -d "$P/$1" ]]
-}
-
-# Use the same load-per-CPU scale and 5x cap as adopt's host census, with a 10 s
-# base for one read of boxes' descriptors (root's or a box's). The first attempt keeps the fast limit.
+# Use the same load-per-CPU scale and 5x cap as adopt's host census, with a 10 s base for one
+# read. The first attempt keeps the fast limit.
 retry_timeout() {
     local load=0 cpus
     { read -r load _ <"$P/loadavg"; } 2>/dev/null || load=0
@@ -248,13 +211,9 @@ retry_timeout() {
 # The SQL session database the launchers give omp on this machine (the header says how it is
 # found), or empty where there is none. A path that cannot be looked at, under a directory this
 # user may not search, is no answer: it stays, and sql_unknown says why, so a reading that needs
-# the leases fails as a failed read does. In an agent box only the file its environment names
-# counts: `agentbox new` gives a box made with the route OMP_SESSION_SQL_DSN_FILE, and a DSN file
-# in a box's runtime directory is no route (scripts/agent-session: one that omp-session-dsn wrote
-# in agentbox-ffcfd86bfcac sent its relaunch to an SQL store the box cannot reach, 2026-12-24
-# 11:24Z). Read there, it would fail and refuse the in-place relaunch of the box's own session.
+# the leases fails as a failed read does.
 sql_dsn="${OMP_SESSION_SQL_DSN_FILE:-}"
-if [[ -z "$sql_dsn" && -z "${AGENTBOX_BOX:-}" && ! -e /.dockerenv ]]; then
+if [[ -z "$sql_dsn" ]]; then
     runtime_dir="${XDG_RUNTIME_DIR:-}"
     if [[ -z "$runtime_dir" ]]; then
         login_home="$(getent passwd "$UID" 2>/dev/null | cut -d: -f6)"
@@ -436,222 +395,19 @@ session_omp() {
 host_name=""
 { read -r host_name <"$P/sys/kernel/hostname"; } 2>/dev/null
 lease_holder() {
-    local cid cg p match=""
     [[ "$2" =~ ^[1-9][0-9]{0,9}$ ]] || return 1
-    if [[ -n "$host_name" && "$1" == "$host_name" ]]; then
-        session_omp "$2" || return 1
-        printf '%s\n' "$2"
-        return 0
-    fi
-    [[ "$1" =~ ^agentbox-[0-9a-f]+$ ]] || return 1
-    cid="$(timeout 10 docker inspect -f '{{.Id}}' "$1" 2>/dev/null)" && [[ "$cid" =~ ^[0-9a-f]{64}$ ]] || return 1
-    for p in ${pids[@]+"${pids[@]}"}; do
-        cg=""
-        { cg="$(<"$P/$p/cgroup")"; } 2>/dev/null
-        [[ "$cg" == *"docker-$cid.scope"* && "$(box_pid "$p")" == "$2" ]] || continue
-        [[ -z "$match" ]] || return 1  # Two (one in a namespace nested in the box): not exact.
-        match="$p"
-    done
-    # The one omp with that pid in the box runs a session, and is not omp's helper.
-    [[ -n "$match" ]] && session_omp "$match" && printf '%s\n' "$match"
+    [[ -n "$host_name" && "$1" == "$host_name" ]] || return 1
+    session_omp "$2" || return 1
+    printf '%s\n' "$2"
 }
 
-box_descriptors() {
-    local cid="$1" ns="$2" seconds="$3"
-    # The box's own fdinfo, the same rule: a descriptor the box holds read-only runs nothing.
-    # shellcheck disable=SC2016 # The quoted script expands in the box, not on the host.
-    timeout "$seconds" docker exec "$cid" sh -c '
-        base=/proc/'"$ns"'
-        want="'"$want"'" list='"$list"' strict=false
-        if "$list" || [ -z "$want" ]; then
-            strict=true
-            [ -r "$base/fd" ] && [ -x "$base/fd" ] || exit 1
-        fi
-        for fd in /proc/'"$ns"'/fd/*; do
-            if ! target=$(readlink "$fd"); then
-                if "$strict" && [ -L "$fd" ]; then exit 1; fi
-                continue
-            fi
-            if "$list" || [ -n "$want" ]; then
-                case "$target" in (*_"$want"*.jsonl) ;; (*) continue;; esac
-            fi
-            flags=$(awk "/^flags:/ { print \$2 }" "/proc/'"$ns"'/fdinfo/${fd##*/}" 2>/dev/null)
-            case "$flags" in
-                ""|*[!0-7]*) if "$strict" && [ -L "$fd" ]; then exit 1; fi; continue ;;
-            esac
-            [ $(( 0$flags & 3 )) -ne 0 ] || continue
-            if "$list"; then
-                printf "%s\n" "$target"
-            elif ! stat -L -c %d:%i "$fd" && [ -z "$want" ] && [ -L "$fd" ]; then
-                exit 1
-            fi
-        done' 2>/dev/null
-}
-box_pid() { awk '/^NSpid:/ {print $NF}' "$P/$1/status" 2>/dev/null; }
-
-# The sh program root runs on this host (`sudo -n sh -c`) to read the descriptors of boxed omps.
-# A boxed omp runs under its box's user namespace (host uid 101000 on sami-devbox), so this user
-# cannot list its /proc/<pid>/fd, and root can, by its HOST pid, with no help from the box or its
-# container runtime: from 2026-12-24 06:56Z `docker exec` into every agent box on sami-devbox
-# failed (exit 128, "unsafe procfs detected") after unattended-upgrades restarted sysbox under
-# them, and this census, which then asked each box, refused every resume. The rule is the box's:
-# a descriptor held read-only runs nothing. Arguments: the id prefix, true for --list, then each
-# omp's /proc directory. It prints `R<TAB>pid` for each directory whose descriptors it can list,
-# `W<TAB>pid<TAB>x` for each descriptor open for writing on a transcript of the session (x its
-# path with --list, else its device:inode), `U<TAB>pid` for a descriptor of that omp that may be
-# such a writer but that it cannot judge (its fdinfo, link or file unreadable while the link is
-# there, or with --list a target with a tab or newline, which would break these lines), and `E` last, only
-# when find read every listed directory to its end. find prints only the descriptor's own path,
-# which the kernel names; the box names the target, so it is read per match and never framed raw.
-# One `find` reads every box: one sudo for a census, not one per box.
-# shellcheck disable=SC2016 # The sh that root runs expands it.
-host_reader='
-want=$1 list=$2
-shift 2
-n=$# readable=0
-for base do
-    if [ -r "$base/fd" ] && [ -x "$base/fd" ]; then
-        printf "R\t%s\n" "${base##*/}"
-        set -- "$@" "$base/fd"
-        readable=$((readable + 1))
-    fi
-done
-shift "$n"
-if [ "$readable" -eq 0 ]; then echo E; exit 0; fi
-tab=$(printf "\t") nl=$(printf "\nx")
-nl=${nl%x}
-pattern="*_${want}*.jsonl"
-if [ -z "$want" ] && [ "$list" = false ]; then pattern="*"; fi
-{ find "$@" -maxdepth 1 -type l -lname "$pattern" -printf "%p\n" 2>/dev/null; printf "!%s\n" "$?"; } |
-while IFS= read -r fd; do
-    case $fd in "!0") echo E; continue ;; "!"*) exit 3 ;; esac
-    base=${fd%/fd/*}
-    pid=${base##*/}
-    flags=$(awk "/^flags:/ { print \$2 }" "$base/fdinfo/${fd##*/}" 2>/dev/null)
-    case $flags in
-        ""|*[!0-7]*) if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi; continue ;;
-    esac
-    [ $(( 0$flags & 3 )) -ne 0 ] || continue
-    if [ "$list" = true ]; then
-        if ! x=$(readlink "$fd"); then
-            if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi
-            continue
-        fi
-        case $x in *"$tab"*|*"$nl"*) printf "U\t%s\n" "$pid"; continue ;; esac
-    elif ! x=$(stat -L -c %d:%i "$fd" 2>/dev/null); then
-        if [ -L "$fd" ]; then printf "U\t%s\n" "$pid"; fi
-        continue
-    fi
-    printf "W\t%s\t%s\n" "$pid" "$x"
-done'
-declare -A host_read=() host_seen=()
-# host_descriptors SECONDS DIR...: run host_reader as root over these /proc directories. Record in
-# host_read each pid whose descriptors root listed and judged, and in host_seen what it holds open
-# for writing; a pid with a descriptor root could not judge is left to its box, as is every pid of
-# a read without its `E` or one that ran out of time, since either could have hidden a writer.
-# Returns timeout's 124 when the read ran out of time, and 3 when find failed (a process can exit
-# while it reads), so a caller can retry it.
-host_descriptors() {
-    local seconds="$1" out rc=0 kind pid x
-    local -A unsure=()
-    shift
-    out="$(timeout "$seconds" sudo -n sh -c "$host_reader" sh "$want" "$list" "$@" 2>/dev/null)" || rc=$?
-    (( rc != 124 )) && [[ "$out" == E || "$out" == *$'\n'E ]] || return "$(( rc ? rc : 1 ))"
-    while IFS=$'\t' read -r kind pid x; do
-        [[ "$pid" =~ ^[0-9]+$ ]] || continue
-        case "$kind" in
-            R) host_read[$pid]=1 ;;
-            W) host_seen[$pid]+="$x"$'\n' ;;
-            U) unsure[$pid]=1 ;;
-        esac
-    done <<<"$out"
-    for pid in "${!unsure[@]}"; do unset "host_read[$pid]"; done
-}
-
-# Single-session path checks keep their conservative argv fallback when no read reaches the box.
-box_holds() {
-    local cg="" ns cid
-    { cg="$(<"$P/$1/cgroup")"; } 2>/dev/null
-    [[ "$cg" =~ docker-([0-9a-f]{64})\.scope ]] || return 0
-    cid="${BASH_REMATCH[1]}"
-    if host_descriptors 10 "$P/$1" && [[ -n "${host_read[$1]:-}" ]]; then
-        printf '%s' "${host_seen[$1]:-}"
-        return 0
-    fi
-    ns="$(box_pid "$1")"
-    [[ "$ns" =~ ^[0-9]+$ ]] || return 0
-    box_descriptors "$cid" "$ns" 10
-}
-
-# Exit 1 if the original process is gone, and 3 if neither reader could judge it.
-# The census also needs the recovered namespace PID to match a later box session report.
-read_box_descriptors() {
-    local pid="$1" cid="${boxed_cids[$1]}" start="${starts[$1]}" ns="${boxed_pids[$1]}" rc name
-    box_descriptor_values="" box_read_error=""
-    process_gone "$pid" "$start" && return 1
-    if [[ -n "${host_read[$pid]:-}" ]]; then
-        box_descriptor_values="${host_seen[$pid]:-}"
-        return 0
-    fi
-    if [[ ! "$ns" =~ ^[0-9]+$ ]]; then
-        ns="$(box_pid "$pid")"
-        process_gone "$pid" "$start" && return 1
-        if [[ ! "$ns" =~ ^[0-9]+$ ]]; then
-            printf -v box_read_error 'omp-session-live: cannot read the namespace PID for box %s (host PID %s)' "$cid" "$pid"
-            return 3
-        fi
-        boxed_pids[$pid]="$ns"
-    fi
-    if box_descriptor_values="$(box_descriptors "$cid" "$ns" 10)"; then
-        :
-    else
-        process_gone "$pid" "$start" && return 1
-        if box_descriptor_values="$(box_descriptors "$cid" "$ns" "$(retry_timeout)")"; then
-            :
-        else
-            rc=$?
-            process_gone "$pid" "$start" && return 1
-            name="$(timeout 2 docker inspect --format '{{.Name}}' "$cid" 2>/dev/null)" || name=""
-            process_gone "$pid" "$start" && return 1
-            name="${name#/}"
-            [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || name=""
-            printf -v box_read_error 'omp-session-live: cannot read box %s (host PID %s). Root on this host could not read its descriptors (sudo -n), and docker exec failed twice (last exit %s).' \
-                "${name:+$name / }$cid" "$pid" "$rc"
-            return 3
-        fi
-    fi
-    process_gone "$pid" "$start" && return 1
-    return 0
-}
-# A census lists every session whose lease is live, before it reads any box: when they cover every
-# candidate there is nothing left to prove. A read that fails is held against the census only at
-# its end, and only if some candidate is still unproven then.
+# A census lists every session whose lease is live first: when they cover every candidate there
+# is nothing left to prove. A read that fails is held against the census only at its end, and
+# only if some candidate is still unproven then.
 if "$list" && [[ -n "$sql_dsn" ]]; then
     if read_leases ""; then
         for row in ${lease_rows[@]+"${lease_rows[@]}"}; do list_id "${row%%$'\t'*}"; done
         if "$limited" && (( ${#listed[@]} == ${#wanted[@]} )); then exit 0; fi
-    fi
-fi
-declare -A boxed_cids=() boxed_pids=() starts=() unread_boxes=()
-if "$list" || [[ -n "$file" && -z "$want" && -n "$inode" ]]; then
-    # Record boxed processes even if their command line cannot identify a writer.
-    # The box's session report can independently prove that one holds a session.
-    unread=()
-    for pid in ${pids[@]+"${pids[@]}"}; do
-        [[ "$pid" == "$$" ]] && continue
-        start="$(process_start "$pid")"
-        cg=""
-        { cg="$(<"$P/$pid/cgroup")"; } 2>/dev/null
-        if [[ "$cg" =~ docker-([0-9a-f]{64})\.scope ]]; then
-            boxed_cids[$pid]="${BASH_REMATCH[1]}" starts[$pid]="$start"
-            boxed_pids[$pid]="$(box_pid "$pid")"
-            [[ -n "${held_ids[$pid]:-}${holds[$pid]:-}" ]] || unread+=("$P/$pid")
-        fi
-    done
-    # Root reads every box at once, after each start time was read: a pid reused since then
-    # is caught below by that start time. A box root cannot read is asked itself, one by one.
-    if (( ${#unread[@]} )); then
-        host_descriptors 10 "${unread[@]}" || if (( $? == 124 || $? == 3 )); then host_descriptors "$(retry_timeout)" "${unread[@]}" || :; fi
     fi
 fi
 
@@ -671,10 +427,7 @@ matches_renamed_resume_arg() {
 
 for pid in ${pids[@]+"${pids[@]}"}; do
     [[ "$pid" == "$$" ]] && continue
-    if ! mapfile -d '' -t args 2>/dev/null <"$P/$pid/cmdline"; then
-        [[ -n "$file" && -z "$want" && -v "boxed_cids[$pid]" ]] || continue
-        args=()
-    fi
+    mapfile -d '' -t args 2>/dev/null <"$P/$pid/cmdline" || continue
     case " ${args[*]} " in *__omp_worker*) continue ;; esac
     how="" byid=""
     if ! "$limited"; then
@@ -710,127 +463,15 @@ for pid in ${pids[@]+"${pids[@]}"}; do
         for id in ${held_ids[$pid]:-}; do list_id "$id"; done
         # If every candidate is already known live, there is nothing left to prove.
         if "$limited" && (( ${#listed[@]} == ${#wanted[@]} )); then exit 0; fi
-        # The host can see the omp PID without seeing its descriptors. Use root's read of them,
-        # or else ask its box, if the host's scan found no writer for a candidate.
-        cid="${boxed_cids[$pid]:-}"
-        if [[ -n "$cid" && -z "${held_ids[$pid]:-}" ]]; then
-            if read_box_descriptors "$pid"; then
-                :
-            elif (( $? == 3 )); then
-                printf '%s\n' "$box_read_error" >&2
-                exit 3
-            else
-                continue
-            fi
-            while IFS= read -r held; do
-                if [[ "$held" =~ _(${uuid})\.jsonl$ ]]; then list_id "${BASH_REMATCH[1]}"; fi
-            done <<<"$box_descriptor_values"
-        fi
         continue
     fi
     [[ -z "$how" && -n "${holds[$pid]:-}" ]] && how="it holds ${holds[$pid]} open"
-    if [[ -z "$how" && -n "$file" ]]; then
-        if [[ -z "$want" && -n "$inode" && -v "boxed_cids[$pid]" ]]; then
-            if read_box_descriptors "$pid"; then
-                if [[ $'\n'"$box_descriptor_values"$'\n' == *$'\n'"$inode"$'\n'* ]]; then
-                    how="it holds $file open in its box"
-                fi
-            elif (( $? == 3 )); then
-                unread_boxes[$pid]="$box_read_error"
-            fi
-        elif [[ -n "$byid" && -z "${other[$pid]:-}" ]]; then
-            seen="$(box_holds "$pid")"
-            if [[ -z "$seen" ]]; then how="its command line names $want"
-            elif [[ -n "$inode" && $'\n'"$seen"$'\n' == *$'\n'"$inode"$'\n'* ]]; then how="it holds $file open in its box"; fi
-        fi
+    if [[ -z "$how" && -n "$file" && -n "$byid" && -z "${other[$pid]:-}" ]]; then
+        how="its command line names $want"
     fi
     if [[ -n "$how" ]]; then reason_by_pid[$pid]="$how"; fi
 done
 
-# A session that runs in a box started after dispatch://INFRA-1720 is named by that box's session
-# file, whatever the box's command line names: a fresh `-- omp` box's command line names no id, so
-# this script called a live boxed session dead (dispatch://INFRA-1890), and each resume path that
-# asks it could start the session a second time. The box's omp writes the file in the box's
-# runtime dir, which the host keeps at $RUN_BASE/<box>/run-user (scripts/agentbox,
-# omp/extensions/session-env.ts). The box can write anything there, so only a regular file counts,
-# and only its version, a UUID, a pid and a path. The pid is the omp's in the box; what is printed
-# is the HOST's pid of that omp, the omp above whose cgroup names the box's container and whose
-# last NSpid is that pid, as box_holds finds a boxed omp. A box that does not run has no such
-# process, and its file names no live session.
-run_base="${AGENTBOX_RUN_BASE:-/run/user/$(id -u)/agentbox}"
-declare -A running_boxes=()
-read_boxes=false
-# A session report can only refer to a boxed omp with this namespace PID.
-# With a container ID we can also confirm the box, and not just the PID.
-report_pid() {
-    local pid
-    for pid in "${!boxed_pids[@]}"; do
-        [[ "${boxed_pids[$pid]}" == "$1" && ( -z "$2" || "${boxed_cids[$pid]}" == "$2" ) ]] || continue
-        process_gone "$pid" "${starts[$pid]}" && continue
-        printf '%s\n' "$pid"
-        return 0
-    done
-    return 1
-}
-for f in "$run_base"/agentbox-*/run-user/agentbox-session; do
-    [[ -f "$f" && ! -L "$f" ]] || continue
-    version="" sid="" inpid="" sfile=""
-    while IFS= read -r line; do
-        case "$line" in
-            version=*) version="${line#version=}" ;;
-            session=*) sid="${line#session=}" ;;
-            pid=*) inpid="${line#pid=}" ;;
-            file=*) sfile="${line#file=}" ;;
-        esac
-    done < <(timeout 5 head -c 65536 -- "$f" 2>/dev/null | head -n 16)
-    [[ "$version" == 1 && "$sid" =~ ^${uuid}$ && "$inpid" =~ ^[1-9][0-9]{0,9}$ ]] || continue
-    want_id "$sid" || continue
-    if [[ -n "$file" ]]; then
-        [[ "$sfile" == /* && "$(realpath -m -- "$sfile")" == "$file" ]] || continue
-    else
-        [[ "$sid" == "$want"* ]] || continue
-    fi
-    box="${f%/run-user/agentbox-session}"
-    box="${box##*/}"
-    if "$list"; then
-        [[ "$box" =~ ^agentbox-[0-9a-f]+$ ]] || continue
-        [[ ! -v "listed[$sid]" ]] || continue
-        if ! "$read_boxes"; then
-            report_pid "$inpid" "" >/dev/null || continue
-            docker_list=(docker ps --no-trunc --filter 'name=^agentbox-' --format $'{{.Names}}\t{{.ID}}')
-            if ! boxes="$(timeout 10 "${docker_list[@]}" 2>/dev/null)"; then
-                report_pid "$inpid" "" >/dev/null || continue
-                if ! boxes="$(timeout "$(retry_timeout)" "${docker_list[@]}" 2>/dev/null)"; then
-                    pid="$(report_pid "$inpid" "")" || continue
-                    printf 'omp-session-live: cannot verify box %s (possible host PID %s). Docker ps failed twice.\n' \
-                        "$box" "$pid" >&2
-                    exit 3
-                fi
-            fi
-            while IFS=$'\t' read -r name container; do
-                if [[ "$name" =~ ^agentbox-[0-9a-f]+$ && "$container" =~ ^[0-9a-f]{64}$ ]]; then
-                    running_boxes[$name]="$container"
-                fi
-            done <<<"$boxes"
-            read_boxes=true
-        fi
-        cid="${running_boxes[$box]:-}"
-        if [[ -n "$cid" ]] && report_pid "$inpid" "$cid" >/dev/null; then list_id "$sid"; fi
-        continue
-    fi
-    cid="$(timeout 10 docker inspect -f '{{.Id}}' "$box" 2>/dev/null)" || continue
-    [[ "$cid" =~ ^[0-9a-f]{64}$ ]] || continue
-    for pid in ${pids[@]+"${pids[@]}"}; do
-        [[ -z "${printed[$pid]:-}" ]] || continue
-        cg=""
-        { cg="$(<"$P/$pid/cgroup")"; } 2>/dev/null
-        [[ "$cg" == *"docker-$cid.scope"* ]] || continue
-        [[ "$(box_pid "$pid")" == "$inpid" ]] || continue
-        printf '%s\t%s\n' "$pid" "the session file of box $box names $sid"
-        found=0
-        printed[$pid]=1
-    done
-done
 if "$list"; then
     if [[ -n "$lease_error" ]] && ! { "$limited" && (( ${#listed[@]} == ${#wanted[@]} )); }; then
         printf 'omp-session-live: %s\n' "$lease_error" >&2
@@ -839,7 +480,7 @@ if "$list"; then
     exit 0
 fi
 for pid in "${pids[@]}"; do
-    if [[ -z "${printed[$pid]:-}" && -n "${reason_by_pid[$pid]:-}" ]]; then
+    if [[ -n "${reason_by_pid[$pid]:-}" ]]; then
         printf '%s\t%s\n' "$pid" "${reason_by_pid[$pid]}"
         found=0
     fi
@@ -855,19 +496,10 @@ if (( found )) && [[ -n "$sql_dsn" && -n "$lease_key" ]]; then
             printf '%s\t%s\n' "$holder" "it holds the SQL lease of $sid ($renewed)"
         elif [[ "$host" == "$host_name" ]]; then
             printf 'lease\t%s\n' "pid $pid on this machine holds the SQL lease of $sid ($renewed), and no omp session runs as that pid now"
-        elif [[ "$host" =~ ^agentbox-[0-9a-f]+$ ]]; then
-            printf 'lease\t%s\n' "pid $pid in box $host holds the SQL lease of $sid ($renewed); it matches no single omp of a box of that name that runs here"
         else
             printf 'lease\t%s\n' "pid $pid on $host holds the SQL lease of $sid ($renewed)"
         fi
         found=0
-    done
-fi
-if (( found )); then
-    for pid in "${!unread_boxes[@]}"; do
-        process_gone "$pid" "${starts[$pid]}" && continue
-        printf '%s\n' "${unread_boxes[$pid]}" >&2
-        exit 3
     done
 fi
 exit "$found"

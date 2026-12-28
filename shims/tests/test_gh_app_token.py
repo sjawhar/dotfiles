@@ -1476,121 +1476,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
         self.assertEqual(self.broker_mints(), 1)
 
-class BoxEnrollmentWait(unittest.TestCase):
-    """A new agent box has no broker identity for its first ~100 s, so its first GitHub call
-    waits for the enrollment instead of failing it (dispatch://INFRA-702). The wait is keyed on
-    the enrollment.pending marker scripts/agentbox writes and keeps fresh, and on nothing else:
-    a host session has no key dir of that shape, so it never waits at all.
-    """
-
-    def __init__(self, methodName: str = "runTest") -> None:
-        super().__init__(methodName)
-        self.temp_dir: tempfile.TemporaryDirectory[str]
-        self.key_dir: Path
-        self.marker: Path
-
-    def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp_dir.cleanup)
-        self.key_dir = Path(self.temp_dir.name) / "agent-secrets"
-        self.key_dir.mkdir()
-        self.marker = self.key_dir / gh_app_token.ENROLLMENT_MARKER
-
-    def wait(self, sleep, environment=None):
-        """wait_for_box_enrollment with `sleep` standing in for time.sleep, in environment (by
-        default one naming this test's key dir); returns its stderr."""
-        if environment is None:
-            environment = {"AGENT_SECRETS_KEY_DIR": str(self.key_dir)}
-        err = io.StringIO()
-        with (
-            patch.dict(os.environ, environment, clear=True),
-            patch.object(gh_app_token.time, "sleep", sleep),
-            redirect_stderr(err),
-        ):
-            gh_app_token.wait_for_box_enrollment()
-        return err.getvalue()
-
-    def never_sleeps(self, seconds):
-        self.fail(f"waited {seconds}s where nothing says an enrollment is under way")
-
-    def test_a_host_session_never_waits(self):
-        """A host session's key dir is its runtime dir's agent-secrets, which holds the helper's
-        socket and no marker; a marker in another dir holds nothing."""
-        self.marker.touch()
-        host = Path(self.temp_dir.name) / "host-runtime"
-        (host / "agent-secrets").mkdir(parents=True)
-        (host / "agent-secrets" / "helper.sock").touch()
-        self.assertEqual(self.wait(self.never_sleeps, environment={"XDG_RUNTIME_DIR": str(host)}), "")
-
-    def test_a_box_whose_enrollment_has_ended_never_waits(self):
-        self.assertEqual(self.wait(self.never_sleeps), "")
-
-    def test_a_marker_no_launcher_is_renewing_never_waits(self):
-        """The launcher renews the marker while it works; one older than the client's own trust
-        window means the launcher is gone, and waiting for it would hang the call."""
-        self.marker.touch()
-        stale = gh_app_token.time.time() - gh_app_token.ENROLLMENT_MARKER_FRESH_SECONDS - 10
-        os.utime(self.marker, (stale, stale))
-        self.assertEqual(self.wait(self.never_sleeps), "")
-
-    def test_it_waits_until_the_enrollment_ends(self):
-        self.marker.touch()
-        slept = []
-
-        def sleep(seconds):
-            slept.append(seconds)
-            if len(slept) == 3:
-                self.marker.unlink()  # The launcher enrolled the box, or gave up.
-
-        stderr = self.wait(sleep)
-        self.assertEqual(len(slept), 3)
-        # Said once, not once per second.
-        self.assertEqual(stderr.count("still being enrolled"), 1)
-
-    def test_the_wait_is_bounded_even_while_the_marker_stays_fresh(self):
-        self.marker.touch()
-        clock = [0.0]
-
-        def sleep(seconds):
-            clock[0] += seconds
-            os.utime(self.marker, None)  # A launcher that never finishes keeps it fresh.
-
-        with patch.object(gh_app_token.time, "monotonic", lambda: clock[0]):
-            self.wait(sleep)
-        self.assertEqual(clock[0], gh_app_token.ENROLLMENT_WAIT_SECONDS)
-        # Long enough for the 116 s a box took to enroll on 2026-11-01.
-        self.assertGreaterEqual(gh_app_token.ENROLLMENT_WAIT_SECONDS, 160)
-
-    def test_an_environment_without_the_key_dir_variable_waits_on_the_clients_default(self):
-        """An environment without AGENT_SECRETS_* (omp's eval kernel, before omp/config.yml passed them on) still
-        reaches the box's key dir: the agent-secrets client falls back to $XDG_RUNTIME_DIR/agent-secrets, so
-        the wait does too, or the client would meet the marker with only its own 20 s."""
-        self.marker.touch()
-        slept = []
-
-        def sleep(seconds):
-            slept.append(seconds)
-            self.marker.unlink()
-
-        stderr = self.wait(sleep, environment={"XDG_RUNTIME_DIR": self.temp_dir.name})
-        self.assertEqual(len(slept), 1)
-        self.assertEqual(stderr.count("still being enrolled"), 1)
-
-    def test_a_named_key_dir_is_the_only_one_read(self):
-        """The client reads the default only when AGENT_SECRETS_KEY_DIR is unset, so a marker in
-        the default dir does not hold a call whose named key dir has none."""
-        self.marker.touch()
-        named = Path(self.temp_dir.name) / "named"
-        named.mkdir()
-        environment = {"AGENT_SECRETS_KEY_DIR": str(named), "XDG_RUNTIME_DIR": self.temp_dir.name}
-        self.assertEqual(self.wait(self.never_sleeps, environment=environment), "")
-
-    def test_with_neither_variable_the_key_dir_is_the_clients_last_default(self):
-        """The client's last default is helper.DefaultSocket's directory under /run/user/<uid>."""
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(gh_app_token.box_key_dir(), Path(f"/run/user/{os.getuid()}") / "agent-secrets")
-
-
 
 class CacheOffTheRootDisk(unittest.TestCase):
     """The cache and decisions.log live on /mnt/nvme/<user> where that disk is, seeded once from the old
@@ -1626,8 +1511,8 @@ class CacheOffTheRootDisk(unittest.TestCase):
         self.assertEqual((new / "covered-1.json").read_text(), "{}", "a published cache was replaced")
 
     def test_the_cache_is_on_nvme_only_when_that_directory_is_writable(self):
-        # Inside an agent box that does not bind /mnt/nvme/<user>, the path exists as an empty
-        # root-owned directory; choosing it failed every push from the box (LINUX-1274, 2026-11-04).
+        # Where /mnt/nvme/<user> exists as an empty root-owned directory, choosing it failed every
+        # push (LINUX-1274, 2026-11-04).
         from unittest import mock
         home_cache = Path.home() / ".cache" / "gh-app-token"
         with mock.patch.dict(os.environ, {"USER": "someone"}), \

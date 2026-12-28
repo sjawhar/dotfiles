@@ -44,7 +44,7 @@ done
 # compares the copies). This shim needs it twice over:
 # for what it adds below, and for what it refuses.
 agent_context() {
-    [[ -n "${OMP_SESSION_ID:-}${PI_SESSION_FILE:-}${PI_TOOL_BRIDGE_URL:-}${AGENTBOX_SESSION:-}${CLAUDECODE:-}${ENVOY_SESSION_ID:-}${AGENT_SHIM_AGENT:-}${LEGION_ROLE:-}${LEGION_TREE:-}${LEGION_CONTROLLER:-}${LEGION_DAEMON_URL:-}" ]] && return 0
+    [[ -n "${OMP_SESSION_ID:-}${PI_SESSION_FILE:-}${PI_TOOL_BRIDGE_URL:-}${CLAUDECODE:-}${ENVOY_SESSION_ID:-}${AGENT_SHIM_AGENT:-}${LEGION_ROLE:-}${LEGION_TREE:-}${LEGION_CONTROLLER:-}${LEGION_DAEMON_URL:-}" ]] && return 0
     local i v
     for ((i = 0; i < ${GIT_CONFIG_COUNT:-0}; i++)); do
         v="GIT_CONFIG_VALUE_$i"
@@ -53,9 +53,9 @@ agent_context() {
     # There is no exception for tmux. A pane takes the SERVER's environment, not the environment
     # of whoever asked for the pane, so "inside tmux means the person" let an agent's own
     # `tmux new-window` under the person's server produce a pane with no marker that then ran as
-    # the person (round 3 of INFRA-1538). The fix is the other way round: shims/tmux and
-    # scripts/agentbox-tmux-guard pass the caller's markers to the new pane with tmux's -e, so an
-    # agent's pane carries them and is caught above.
+    # the person (round 3 of INFRA-1538). The fix is the other way round: shims/tmux passes the
+    # caller's markers to the new pane with tmux's -e, so an agent's pane carries them and is
+    # caught above.
     # A command that arrives over SSH in a session with no controlling terminal (`ssh host az
     # account show`) is an agent's, not a person's. The session's terminal decides, not this
     # command's stdin and not SSH_TTY alone: a person's session has one (sshd's for an interactive
@@ -94,8 +94,7 @@ agent_context() {
 #     which run a shell command and take no -e. The original goes inside a shell of its own, so
 #     the markers cover all of it: a bare `env …` prefix set them for the first simple command
 #     only (`true && gcloud …` ran unmarked) and broke a builtin (`cd … && …`, exit 127), round
-#     5. run-shell is marked and not refused because `scripts/agentbox move` starts the box
-#     relauncher with `tmux run-shell -b`.
+#     5. run-shell is marked and not refused.
 #   Nothing for a command that hands the SERVER a tmux command to run later or elsewhere —
 #     if-shell, bind-key, set-hook, confirm-before, command-prompt, display-menu, run-shell -C.
 #     The environment of an if-shell condition is not the environment of its branch, so there is
@@ -274,21 +273,10 @@ if_shell_branch_allowed() {
     ((commands))
 }
 
-# A boxed caller's command goes through this shim AND through scripts/agentbox-tmux-guard on
-# the host. Exactly one of them may rewrite it, and it must be the one on the machine the tmux
-# server runs on, which is the relay: the file this shim would write is not in the host's
-# filesystem. So when the call is bound for the relay, run-shell and pipe-pane pass through
-# untouched and the relay wraps them, with its own marker set (round 7).
-relaying=0
-if [[ -n "${AGENTBOX_TMUX_GUARD_SOCK:-}" && -S "${AGENTBOX_TMUX_GUARD_SOCK:-}" ]] \
-    && { ((! explicit_socket)) || [[ -n "$explicit_path" && "$explicit_path" == "$AGENTBOX_TMUX_GUARD_SOCK" ]]; }; then
-    relaying=1
-fi
-
 if agent_context; then
     marker_env=()
     marker_prefix=""
-    for marker in OMP_SESSION_ID PI_SESSION_FILE PI_TOOL_BRIDGE_URL AGENTBOX_SESSION \
+    for marker in OMP_SESSION_ID PI_SESSION_FILE PI_TOOL_BRIDGE_URL \
         CLAUDECODE ENVOY_SESSION_ID LEGION_ROLE LEGION_TREE LEGION_ISSUE LEGION_CONTROLLER \
         LEGION_DAEMON_URL LEGION_STATE_DIR; do
         [[ -n "${!marker:-}" ]] && marker_env+=(-e "$marker=${!marker}")
@@ -363,8 +351,7 @@ if agent_context; then
                     ;;
                 run | run-s* | pipep | pipe-p*)
                     marked+=("$arg")
-                    # Bound for the relay: it wraps these, on the host, exactly once.
-                    ((ends_command || relaying)) || awaiting_shell_command=1
+                    ((ends_command)) || awaiting_shell_command=1
                     ;;
                 *) marked+=("$arg") ;;
             esac
@@ -424,59 +411,6 @@ if agent_context; then
     set -- ${marked[@]+"${marked[@]}"}
 fi
 
-# In an agent box the host's tmux server is reached through a guard, not through its own
-# protocol: scripts/agentbox-tmux-guard answers the box's relay socket, runs the command as the
-# user against the host server, and refuses `kill-server` and the kills aimed at panes the box
-# does not own. AGENTBOX_TMUX_GUARD_SOCK is that
-# socket, set by `agentbox new` and by nothing else, so a host shell and a box started before
-# the change take none of this. A call that names another socket or a -L server is a box-local
-# tmux and goes to the real binary below.
-if [[ -n "${AGENTBOX_TMUX_GUARD_SOCK:-}" && -S "${AGENTBOX_TMUX_GUARD_SOCK:-}" ]] \
-    && { (( ! explicit_socket )) || [[ -n "$explicit_path" && "$explicit_path" == "$AGENTBOX_TMUX_GUARD_SOCK" ]]; }; then
-    # -t 300, because socat's default is to wait half a second after the request ends and then
-    # close: the guard is a python process that starts cold, and at load 110 on 2026-11-05 about
-    # one call in ten lost its connection that way. The box then saw `this socket is not tmux's
-    # protocol`, and a `$(tmux new-window -P -F '#{pane_id}')` came back EMPTY, so the next
-    # command ran with an empty target - which the guard refused, because an empty target
-    # resolves to the server's current pane and that belonged to another session (%637,
-    # ad-gt-1592-cross, measured in box agentbox-6378059a3ea1 at 03:00:59Z).
-    # Each argument as one base64 line, so a newline inside a `send-keys` argument survives; the
-    # working directory too, since the guard is not in the box's filesystem and a new window
-    # would otherwise start in the guard's own. The answer is the command's stdout, its stderr
-    # and its exit status, each framed the same way.
-    # The -S naming this very socket is dropped: the guard adds the host socket itself, and
-    # refuses any -S or -L it is handed, since those name another server.
-    guard_args=()
-    j=0
-    while (( j < i )); do
-        arg="${@:j+1:1}"
-        case "$arg" in
-            -S) j=$((j + 2)); continue ;;
-            -S?*) j=$((j + 1)); continue ;;
-        esac
-        guard_args+=("$arg")
-        j=$((j + 1))
-    done
-    guard_args+=("${@:i+1}")
-    guard_exit=1
-    while IFS= read -r line; do
-        case "$line" in
-            'O '*) printf '%s' "${line#O }" | base64 -d ;;
-            'E '*) printf '%s' "${line#E }" | base64 -d >&2 ;;
-            'X '*) guard_exit="${line#X }" ;;
-            *) printf '%s\n' "$line" >&2 ;;
-        esac
-    done < <(
-        {
-            for arg in ${guard_args[@]+"${guard_args[@]}"}; do
-                printf 'A %s\n' "$(printf '%s' "$arg" | base64 -w0)"
-            done
-            printf 'CWD %s\nGO\n' "$(printf '%s' "$PWD" | base64 -w0)"
-        } | socat -t 300 - "UNIX-CONNECT:$AGENTBOX_TMUX_GUARD_SOCK"
-    )
-    exit "$guard_exit"
-fi
-
 # tmux accepts unambiguous command prefixes: kill-ser, kill-serv, ... Scan every
 # remaining word so `\;`-chained invocations are covered too.
 kills_server=0
@@ -495,13 +429,13 @@ fi
 # /tmp/tmux-<uid>/default, where the workspace server is not, and a `new-session` there STARTS a
 # second server: at 00:29:44Z on 2026-11-03 a review job's `tmux new-session -d` did, and its
 # config restored the snapshot and resumed 51 live sessions a second time. So the workspace
-# directory is the default here, on the host; a box sets its own TMUX_TMPDIR (scripts/agentbox).
+# directory is the default here.
 # A caller that cleared its environment has no HOME either (a Legion daemon test runs
 # `tmux show-environment -s -g` that way), and a bare $HOME under `set -u` ended the shim before
 # tmux ran. Its home is then the uid's home in the passwd database, which ~ reads when HOME is
 # unset (as in mise_paths below); never /.tmux/sockets, and without one the call is refused
 # rather than sent to a server in /tmp.
-if [[ -z "${TMUX_TMPDIR:-}" && ! -e /etc/agentbox-identity ]]; then
+if [[ -z "${TMUX_TMPDIR:-}" ]]; then
     home="${HOME:-}"
     if [[ -z "$home" ]]; then
         home="$(unset HOME; printf '%s' ~)"

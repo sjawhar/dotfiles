@@ -1162,13 +1162,6 @@ def test_existing_sql_row_at_another_path_keeps_same_id_out_of_adoption(launch: 
     assert got.returncode == 0, got.stderr
     assert rows.read_text() == original
 
-def test_box_launch_uses_sql_without_importing_local_transcripts(launch: Fixture) -> None:
-    run, _, _, _, rows, _ = launch
-    got = run("--resume", SID, AGENTBOX_BOX="agentbox-1234")
-    assert got.returncode == 0, got.stderr
-    assert rows.read_text() == "{}"
-
-
 def test_box_wide_dry_run_counts_without_importing(launch: Fixture, tmp_path: Path) -> None:
     _, dsn, transcript, _, rows, _ = launch
     helper = tmp_path / "dotfiles/scripts/omp-session-adopt.py"
@@ -1326,37 +1319,6 @@ def test_old_box_without_any_session_prints_a_marked_transcript_field(launch: Fi
     assert got.returncode == 3
     assert "transcript is unknown" in got.stderr
     assert shlex.split(got.stderr.partition("on the host run ")[2])[-3:] == ["omp", "--resume", "<transcript>"]
-
-
-@pytest.mark.parametrize(("launcher", "storage", "stray_dsn", "file_storage"), [
-    ("runner", "", False, True), ("runner", "", True, True),
-    ("another process", "", False, False), ("runner", "sql", False, False),
-])
-def test_box_without_route_keeps_its_runner_launch_on_file_storage(
-    launch: Fixture, tmp_path: Path, launcher: str, storage: str, stray_dsn: bool, file_storage: bool,
-) -> None:
-    """A box made without the route runs its session on file storage, and its runner
-    (scripts/agentbox-run.ts, here this test process) relaunches it there on a restart. The
-    launcher refused that relaunch after the hang-up and ended four box sessions (2026-12-22 and
-    2026-12-24). A DSN file in the box's own runtime directory gives it no route: one written in
-    agentbox-ffcfd86bfcac sent its relaunch to SQL, which it could not reach, and ended it
-    (2026-12-24 11:24Z). Any other omp in the box, and a box whose session is on SQL, are still
-    refused with the host command."""
-    run, dsn, transcript, _, rows, _ = launch
-    if not stray_dsn:
-        dsn.unlink()
-    (tmp_path / "home/.omp/session-sql-enabled").touch()
-    got = run("--resume", str(transcript), AGENTBOX_BOX="agentbox-1234", AGENTBOX_DIRS=str(tmp_path),
-              AGENTBOX_RUNNER_PID=str(os.getpid() if launcher == "runner" else 1),
-              **({"OMP_SESSION_STORAGE": storage} if storage else {}))
-    if file_storage:
-        assert got.returncode == 0, got.stderr
-        assert got.stdout.splitlines() == ["file", "none", "unset", "1"]
-        assert rows.with_suffix(".json.argv").read_bytes() == f"--resume\0{transcript}\0".encode()
-    else:
-        assert got.returncode == 3 and "has no SQL route" in got.stderr, got.stderr
-        assert not rows.with_suffix(".json.argv").exists()
-    assert dsn.exists() == stray_dsn and rows.read_text() == "{}"
 
 
 def test_dsn_writer_writes_no_dsn_in_a_box(launch: Fixture, tmp_path: Path) -> None:

@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """No resume path starts a session whose omp is live (scripts/omp-session-live).
 
-On 2026-11-03 a second tmux server's restore resumed 51 live sessions a second time (00:30Z;
-36 on the host, 15 in new boxes), and a pane restarter resumed one whose omp was alive because a
-child of it had died (00:37Z). scripts/agent-session (every host or in-box omp launch) and
-`agentbox new` (a box launched on the host) now ask omp-session-live and refuse, exit 3 and 1.
+On 2026-11-03 a second tmux server's restore resumed 51 live sessions a second time (00:30Z),
+and a pane restarter resumed one whose omp was alive because a child of it had died (00:37Z).
+scripts/agent-session (every omp launch) now asks omp-session-live and refuses, exit 3.
 
 A transcript path names one file, not every file of that session, and a path on a command line
 counts for a bare id when its file name ends `_<id>.jsonl` wherever that file sits: a session
 started with a `--session-dir` of any name was otherwise invisible (2026-11-04, 20:00Z).
 
 Technique: a fixture /proc (OMP_SESSION_LIVE_PROC) with comm, cmdline, cwd and fd links; for
-agent-session, a scratch DOTFILES_DIR as test_agent_session_moved.py builds it.
+agent-session, a scratch DOTFILES_DIR as test_agent_session_spend.py builds it.
 """
 
 from __future__ import annotations
@@ -19,7 +18,6 @@ from __future__ import annotations
 import atexit
 import functools
 import os
-import re
 import shutil
 import socket
 import stat
@@ -35,10 +33,8 @@ from urllib.parse import quote, unquote, urlsplit
 DOTFILES = Path(__file__).resolve().parents[2]
 LIVE = DOTFILES / "scripts" / "omp-session-live"
 SESSION = DOTFILES / "scripts" / "agent-session"
-AGENTBOX = DOTFILES / "scripts" / "agentbox"
 SID = "01a19336-7537-7291-98db-3b4c6de1d7de"
 OTHER = "01a19336-0000-7000-8000-000000000002"
-BOX = "2f03dfecf19dab0cf93409361f42c0496fa2dd8c685498693a3061bc10e8086d"
 # The database's clock in a lease read (ms since the epoch), and the fixture's hostname.
 NOW = 1_798_100_000_000
 HOST = "testhost"
@@ -144,56 +140,11 @@ class OmpSessionLive(unittest.TestCase):
         if cwd:
             os.symlink(cwd, d / "cwd")
 
-    def box(self, pid: int, nspid: int, root: bool = False) -> Path:
-        """Put omp PID in an agent box: its cgroup names the container, its status its pid there.
-        A stub `docker` answers `docker exec BOX ...` from BOX's own /proc, box-proc/ here, where
-        the omp writes the transcript on fd 32; it logs each call to DOCKER. A stub `sudo` logs
-        each call to SUDO and refuses, as on a host where this user has no passwordless sudo;
-        with ROOT it runs the command as root on the host would see /proc: the boxed omp's
-        descriptors under its host pid, the same process's that box-proc holds under its pid in
-        the box (root-proc/PID is a link to box-proc/NSPID)."""
-        d = self.proc / str(pid)
-        (d / "cgroup").write_text(f"0::/user.slice/user-1000.slice/user-1000-agentbox.slice/docker-{BOX}.scope/init.scope\n",
-                                  encoding="utf-8")
-        (d / "status").write_text(f"Name:\tomp\nNSpid:\t{pid}\t{nspid}\n", encoding="utf-8")
-        box_proc = self.root / "box-proc" / str(nspid)
-        (box_proc / "fd").mkdir(parents=True)
-        (box_proc / "fdinfo").mkdir()
-        os.symlink(self.transcript, box_proc / "fd" / "32")
-        (box_proc / "fdinfo" / "32").write_text("pos:\t0\nflags:\t02102001\nmnt_id:\t30\nino:\t1\n",
-                                                encoding="utf-8")
-        (self.root / "root-proc").mkdir(exist_ok=True)
-        os.symlink(box_proc, self.root / "root-proc" / str(pid))
-        stubs = self.root / "stubs"
-        stubs.mkdir()
-        executable(stubs / "docker", f'echo "$*" >>"{self.root}/DOCKER"\n'
-                                     f'[[ "$1 $2" == "exec {BOX}" && ! -e "{self.root}/BOX_GONE" ]] || exit 1\n'
-                                     f'shift 2\nexec "${{@//\\/proc\\//{self.root}/box-proc/}}"')
-        self.sudo(stubs, root)
-        return stubs
-
-    def sudo(self, stubs: Path, root: bool) -> None:
-        log = f'{{ printf "%q " "$@"; echo; }} >>"{self.root}/SUDO"\n'  # one line a call
-        if root:
-            executable(stubs / "sudo", log + '[[ "$1" == -n ]] || exit 99\nshift\n'
-                                       + f'p="{self.proc}/"\nexec "${{@//"$p"/{self.root}/root-proc/}}"')
-        else:
-            executable(stubs / "sudo", log + 'echo "sudo: a password is required" >&2\nexit 1')
-
-    def docker_exec_fails_as_into_sysbox(self, stubs: Path) -> None:
-        """`docker exec` as it fails into every agent box on sami-devbox since 2026-12-24 06:56Z."""
-        refusal = ("OCI runtime exec failed: exec failed: container_linux.go:439: starting container process caused:"
-                   + " get handle to /proc/thread-self/fd: unsafe procfs detected: openat2"
-                   + " fsmount:fscontext:proc/thread-self/fd/: operation not permitted: unknown")
-        executable(stubs / "docker", f'echo "$*" >>"{self.root}/DOCKER"\n[[ "$1" == exec ]] || exit 1\n'
-                   + f'echo "{refusal}" >&2\nexit 128')
-
     def ask(self, *args: str, path: Path | str | None = None, stdin: str | None = None,
             env: dict[str, str | None] | None = None, timeout: float = 60) -> subprocess.CompletedProcess[str]:
-        # The run base is the fixture's, never the host's own boxes' session files, and so is the
-        # session database: never the one this session's own environment names. None unsets.
-        full = {**os.environ, "OMP_SESSION_LIVE_PROC": str(self.proc), "AGENTBOX_RUN_BASE": str(self.root / "run"),
-                "OMP_SESSION_SQL_DSN_FILE": str(self.dsn)}
+        # The session database is the fixture's, never the one this session's own environment
+        # names. None unsets.
+        full = {**os.environ, "OMP_SESSION_LIVE_PROC": str(self.proc), "OMP_SESSION_SQL_DSN_FILE": str(self.dsn)}
         for key, value in (env or {}).items():
             if value is None:
                 _ = full.pop(key, None)
@@ -206,9 +157,6 @@ class OmpSessionLive(unittest.TestCase):
 
     def live(self, target: str, path: Path | str | None = None) -> subprocess.CompletedProcess[str]:
         return self.ask(target, path=path)
-
-    def boxed_census(self, stubs: Path) -> subprocess.CompletedProcess[str]:
-        return self.ask("--list", "--stdin", path=stubs, stdin=f"{SID}\n{OTHER}\n", timeout=15)
 
     def hostname(self, name: str) -> None:
         """This machine's kernel hostname, as /proc/sys/kernel/hostname gives it."""
@@ -246,260 +194,22 @@ class OmpSessionLive(unittest.TestCase):
                    + f'printf "%s\\n" "$q" >"{self.root}/PSQL-IN"\n' + answer)
         return pg
 
-    def test_box_exiting_during_exec_does_not_stop_the_census(self) -> None:
-        self.omp(100, ["omp"])
-        self.omp(101, ["omp"], holds=self.other)
-        stubs = self.box(100, 12)
-        executable(stubs / "docker", f'[[ "$1 $2" == "exec {BOX}" ]] || exit 99\n'
-                   + f'rm -r "{self.proc}/100"\necho "No such container" >&2\nexit 1')
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), [OTHER])
-        self.assertFalse((self.proc / "100").exists())
-
-    def test_reused_pid_does_not_keep_an_exited_box_in_the_census(self) -> None:
-        self.omp(100, ["omp"])
-        stubs = self.box(100, 12)
-        replacement = "100 (replacement ) process) S " + "0 " * 18 + "67890 0"
-        executable(stubs / "docker", f'[[ "$1 $2" == "exec {BOX}" ]] || exit 99\n'
-                   + f'echo "{replacement}" >"{self.proc}/100/stat"\nexit 1')
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "")
-        self.assertEqual((self.proc / "100/stat").read_text(), replacement + "\n")
-
-    def test_slow_box_answers_after_the_census_retries_with_a_scaled_timeout(self) -> None:
-        self.omp(100, ["omp"])
-        stubs = self.box(100, 12)
-        _ = (self.proc / "loadavg").write_text("8.00 1.00 1.00 1/100 101\n", encoding="utf-8")
-        executable(stubs / "nproc", "echo 2")
-        # Simulate a Docker exec that needs 20 seconds, without sleeping in the test.
-        attempts = self.root / "attempts"
-        executable(stubs / "timeout",
-                   '[[ "$1" =~ ^[0-9]+$ && "$2 $3" == "docker exec" ]] || exit 99\n'
-                   + f'echo "$1" >>"{attempts}"\n'
-                   + '(( $1 >= 20 )) || exit 124\nshift\nexec "$@"')
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), [SID])
-        self.assertEqual(attempts.read_text().splitlines(), ["10", "40"])
-
-    def test_unreadable_live_box_exits_three_and_names_the_box_and_pid(self) -> None:
-        self.omp(100, ["omp"])
-        stubs = self.box(100, 12)
-        name = "agentbox-0123456789ab"
-        docker = stubs / "docker"
-        docker.rename(stubs / "docker-exec")
-        executable(docker, f'if [[ "$*" == "inspect --format {{{{.Name}}}} {BOX}" ]]; then\n'
-                   + f'    echo "/{name}"\nelse\n    exec "{stubs}/docker-exec" "$@"\nfi')
-        executable(stubs / "timeout", '[[ "$2 $3" == "docker exec" ]] && exit 124\nshift\nexec "$@"')
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn(BOX, result.stderr)
-        self.assertIn(name, result.stderr)
-        self.assertIn("PID 100", result.stderr)
-
-    def test_box_descriptor_directory_missing_while_host_pid_is_live_refuses(self) -> None:
-        self.omp(100, ["omp"])
-        stubs = self.box(100, 12)
-        # A readable directory with no descriptors is a successful lookup.
-        fd_dir = self.root / "box-proc/12/fd"
-        (fd_dir / "32").unlink()
-        self.assertEqual(self.boxed_census(stubs).returncode, 0)
-        fd_dir.rmdir()
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn(BOX, result.stderr)
-        self.assertIn("PID 100", result.stderr)
-
-    def test_census_reads_boxes_as_root_on_the_host_when_docker_exec_fails(self) -> None:
-        """Since 2026-12-24 06:56Z `docker exec` into every agent box on sami-devbox fails (exit
-        128, `unsafe procfs detected`), and the census refused every resume: it asked each box.
-        Root on the host reads a boxed omp's descriptors by its host pid, for every box in one
-        sudo, and a box root cannot read either is still refused."""
-        self.omp(100, ["omp"])
-        self.omp(101, ["omp"], holds=self.other)
-        stubs = self.box(100, 12, root=True)
-        # A second box, another container whose omp has the same pid in its box, 12, and holds
-        # no transcript: root reads each omp by its host pid, never by its pid in a box.
-        self.omp(102, ["omp"])
-        _ = (self.proc / "102/cgroup").write_text(
-            f"0::/user.slice/user-1000.slice/user-1000-agentbox.slice/docker-{'b' * 64}.scope/init.scope\n")
-        _ = (self.proc / "102/status").write_text("Name:\tomp\nNSpid:\t102\t12\n")
-        (self.root / "box2-proc/12/fd").mkdir(parents=True)
-        (self.root / "box2-proc/12/fdinfo").mkdir()
-        os.symlink(self.root / "box2-proc/12", self.root / "root-proc/102")
-        self.docker_exec_fails_as_into_sysbox(stubs)
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertCountEqual(result.stdout.splitlines(), [SID, OTHER])
-        self.assertEqual(len((self.root / "SUDO").read_text().splitlines()), 1, "one sudo for every box")
-        self.assertFalse((self.root / "DOCKER").exists(), "no box was asked")
-        # Control: the boxed omp holds the transcript read-only, as a tool reading it does.
-        _ = (self.root / "box-proc/12/fdinfo/32").write_text("pos:\t0\nflags:\t02100000\nmnt_id:\t30\nino:\t1\n")
-        result = self.boxed_census(stubs)
-        self.assertEqual((result.returncode, result.stdout.splitlines()), (0, [OTHER]), result.stderr)
-        # A descriptor root cannot judge leaves its omp to the box, as the box's own rule does:
-        # here one whose fdinfo cannot be read while its link is there.
-        info = self.root / "box-proc/12/fdinfo/32"
-        held = info.read_text()
-        info.unlink()
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
-        _ = info.write_text(held)
-        # The box names a descriptor's target, and a target can hold a newline: it is never framed
-        # raw, so a box cannot pass off a line of its own, naming another box's descriptor, as a
-        # writer of this session.
-        forged = self.root / "box-proc/12/fd/33"
-        os.symlink(f"/x\n{self.root}/root-proc/102/fd/34\t/y_{SID}.jsonl", forged)
-        _ = (self.root / "box-proc/12/fdinfo/33").write_text("pos:\t0\nflags:\t02102001\n")
-        os.symlink(self.other, self.root / "box2-proc/12/fd/34")
-        _ = (self.root / "box2-proc/12/fdinfo/34").write_text("pos:\t0\nflags:\t02102001\n")
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
-        self.assertNotIn(SID, result.stdout)
-        forged.unlink()
-        result = self.boxed_census(stubs)
-        self.assertEqual((result.returncode, result.stdout.splitlines()), (0, [OTHER]), result.stderr)
-        # A read cut off before its end proves nothing, since it could have hidden a writer: the
-        # box is asked, and as it does not answer, the census refuses.
-        executable(stubs / "sudo", f'shift\np="{self.proc}/"\n"${{@//"$p"/{self.root}/root-proc/}}" | grep -vx E')
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
-        self.assertIn("PID 100", result.stderr)
-        # Neither root nor the box can read it: refused, naming the box, the pid and both reads.
-        self.sudo(stubs, root=False)
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn(BOX, result.stderr)
-        self.assertIn("PID 100", result.stderr)
-        self.assertIn("sudo -n", result.stderr)
-        self.assertIn("docker exec", result.stderr)
-
-    def test_root_reads_only_what_it_read_whole(self) -> None:
-        """Root's read counts only when it saw every box to the end in time; else the box is asked
-        (which fails here, as on sami-devbox since 06:56Z) and the census refuses or retries."""
-        self.omp(100, ["omp"])
-        self.omp(101, ["omp"], holds=self.other)
-        stubs = self.box(100, 12, root=True)
-        self.docker_exec_fails_as_into_sysbox(stubs)
-        sudo_log = self.root / "SUDO"
-        once = self.root / "ONCE"
-        # find fails part-way through the boxes, here losing the writer's link: refused, as it
-        # fails again on the retry...
-        executable(stubs / "find", '[[ "$*" == *root-proc* ]] || exec /usr/bin/find "$@"\n'
-                   + f'[[ -e "{once}" ]] && exec /usr/bin/find "$@"\n'
-                   + '/usr/bin/find "$@" | grep -v "/fd/32$"\nexit 1')
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
-        self.assertEqual(len(sudo_log.read_text().splitlines()), 2, "one retry")
-        # ...and read whole by the retry when the failure passed (a process that exited mid-read).
-        sudo_log.unlink()
-        executable(stubs / "find", '[[ "$*" == *root-proc* ]] || exec /usr/bin/find "$@"\n'
-                   + f'[[ -e "{once}" ]] && exec /usr/bin/find "$@"\ntouch "{once}"\n'
-                   + '/usr/bin/find "$@" | grep -v "/fd/32$"\nexit 1')
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertCountEqual(result.stdout.splitlines(), [SID, OTHER])
-        self.assertEqual(len(sudo_log.read_text().splitlines()), 2)
-        (stubs / "find").unlink()
-        # A read that ran out of time proves nothing even if its end arrived: retried.
-        sudo_log.unlink()
-        once.unlink()
-        executable(stubs / "timeout", f'if [[ "$2" == sudo && ! -e "{once}" ]]; then\n'
-                   + f'    touch "{once}"; shift; "$@" | grep -v "^W"; exit 124\nfi\nshift\nexec "$@"')
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertCountEqual(result.stdout.splitlines(), [SID, OTHER])
-        self.assertEqual(len(sudo_log.read_text().splitlines()), 2)
-        (stubs / "timeout").unlink()
-        # A descriptor held read-only is no writer, whatever its target: it makes nothing unsure.
-        os.symlink(f"/dir\twith-tab/z_{OTHER}.jsonl", self.root / "box-proc/12/fd/35")
-        _ = (self.root / "box-proc/12/fdinfo/35").write_text("pos:\t0\nflags:\t02100000\n")
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertCountEqual(result.stdout.splitlines(), [SID, OTHER])
-
     def test_adopt_refusal_includes_census_stderr(self) -> None:
+        """A census that cannot read the session database's leases is no answer, and
+        omp-session-adopt says why it refused."""
         self.omp(100, ["omp"])
-        stubs = self.box(100, 12)
-        executable(stubs / "timeout", '[[ "$2 $3" == "docker exec" ]] && exit 124\nshift\nexec "$@"')
-        dsn = self.root / "dsn"
-        _ = dsn.write_text("postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable\n")
-        # The census's lease read finds no lease, so the box it cannot read is the only refusal.
-        executable(stubs / "psql", 'q="$(cat)"\n[[ "$q" != *omp_session_leases* ]] || echo E')
+        pg = self.lease_db([], psql='echo "psql: error: connection refused" >&2\nexit 2')
         result = subprocess.run(
             ["/usr/bin/python3", str(DOTFILES / "scripts/omp-session-adopt.py"), "prepare",
              "--session-dir", str(self.transcript.parent), "--dry-run"],
-            env={"PATH": f"{stubs}:/usr/bin:/bin", "HOME": str(self.root),
-                 "OMP_SESSION_LIVE_PROC": str(self.proc), "AGENTBOX_RUN_BASE": str(self.root / "run"),
-                 "OMP_SESSION_SQL_DSN_FILE": str(dsn)},
+            env={"PATH": f"{pg}:/usr/bin:/bin", "HOME": str(self.root),
+                 "OMP_SESSION_LIVE_PROC": str(self.proc), "OMP_SESSION_SQL_DSN_FILE": str(self.dsn)},
             capture_output=True, text=True, timeout=15, check=False,
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cannot enumerate live sessions", result.stderr)
-        self.assertIn(BOX, result.stderr)
-        self.assertIn("PID 100", result.stderr)
-
-    def box_session_report(self) -> str:
-        name = "agentbox-0123456789ab"
-        run_user = self.root / "run" / name / "run-user"
-        run_user.mkdir(parents=True)
-        _ = (run_user / "agentbox-session").write_text(
-            f"version=1\npid=12\nsession={SID}\nfile={self.transcript}\n", encoding="utf-8")
-        return name
-
-    def test_box_session_report_survives_a_namespace_pid_read_retry(self) -> None:
-        self.omp(100, ["omp"])
-        stubs = self.box(100, 12)
-        name = self.box_session_report()
-        (self.root / "box-proc/12/fd/32").unlink()
-        attempted = self.root / "ns-read"
-        executable(stubs / "awk",
-                   f'if [[ "$1" == *NSpid* && ! -e "{attempted}" ]]; then\n'
-                   f'    touch "{attempted}"; exit 1\nfi\nexec /usr/bin/awk "$@"')
-        executable(stubs / "timeout", 'if [[ "$2 $3" == "docker ps" ]]; then\n'
-                   + f'    printf "%s\\t%s\\n" "{name}" "{BOX}"\n    exit 0\nfi\nshift\nexec "$@"')
-
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), [SID])
-
-    def test_docker_list_timeout_retries_to_verify_the_box_session_report(self) -> None:
-        # The argv filter must not mask a report from a real omp with this path.
-        self.omp(100, ["omp", "--session-dir", "/work/__omp_worker-notes"])
-        stubs = self.box(100, 12)
-        name = self.box_session_report()
-        _ = (self.proc / "loadavg").write_text("8.00 1.00 1.00 1/100 101\n", encoding="utf-8")
-        executable(stubs / "nproc", "echo 2")
-        executable(stubs / "timeout", 'if [[ "$2 $3" == "docker ps" ]]; then\n'
-                   + '    [[ "$1" =~ ^[0-9]+$ ]] || exit 99\n    (( $1 >= 20 )) || exit 124\n'
-                   + f'    printf "%s\\t%s\\n" "{name}" "{BOX}"\n    exit 0\nfi\nshift\nexec "$@"')
-        # The agent box's report is the only source for this session ID.
-        (self.root / "box-proc/12/fd/32").unlink()
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), [SID])
-
-    def test_docker_list_failure_only_refuses_if_the_report_could_name_a_live_omp(self) -> None:
-        self.omp(100, ["omp"])
-        stubs = self.box(100, 12)
-        name = self.box_session_report()
-        (self.root / "box-proc/12/fd/32").unlink()
-        executable(stubs / "timeout", '[[ "$2 $3" == "docker ps" ]] && exit 124\nshift\nexec "$@"')
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn(name, result.stderr)
-        self.assertIn("PID 100", result.stderr)
-
-        attempted = self.root / "attempted-list"
-        executable(stubs / "timeout", 'if [[ "$2 $3" == "docker ps" ]]; then\n'
-                   + f'    if [[ -e "{attempted}" ]]; then rm -r "{self.proc}/100"; fi\n'
-                   + f'    touch "{attempted}"\n    exit 124\nfi\nshift\nexec "$@"')
-        result = self.boxed_census(stubs)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "")
-        self.assertFalse((self.proc / "100").exists())
+        self.assertIn("cannot read the SQL session leases", result.stderr)
+        self.assertIn("connection refused", result.stderr)
 
     def test_list_names_all_live_ids_in_one_pass(self) -> None:
         self.omp(100, ["omp", "--continue", SID])
@@ -510,14 +220,14 @@ class OmpSessionLive(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertCountEqual(result.stdout.splitlines(), [SID, OTHER])
 
-    def test_bulk_host_census_finds_a_writer_in_a_second_proc(self) -> None:
-        self.omp(100, ["omp"])
-        stubs = self.box(100, 12)
-        result = self.live("--list", stubs)
+    def test_adopt_counts_a_session_the_census_finds_live(self) -> None:
+        self.omp(100, ["omp"], holds=self.transcript)
+        result = self.live("--list")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [SID])
-        dsn = self.root / "dsn"
-        dsn.write_text("postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable\n")
+        stubs = self.root / "stubs"
+        stubs.mkdir()
+        _ = self.dsn.write_text("postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable\n")
         # adopt's own read is recorded; the census's lease read finds no lease.
         executable(stubs / "psql", 'q="$(cat)"\n'
                    + 'if [[ "$q" == *omp_session_leases* ]]; then echo E; else printf "%s" "$q" >"$HOME/sql-read"; fi')
@@ -525,8 +235,7 @@ class OmpSessionLive(unittest.TestCase):
             ["/usr/bin/python3", str(DOTFILES / "scripts/omp-session-adopt.py"), "prepare",
              "--session-dir", str(self.transcript.parent), "--dry-run"],
             env={"PATH": f"{stubs}:/usr/bin:/bin", "HOME": str(self.root),
-                 "OMP_SESSION_LIVE_PROC": str(self.proc), "AGENTBOX_RUN_BASE": str(self.root / "run"),
-                 "OMP_SESSION_SQL_DSN_FILE": str(dsn)},
+                 "OMP_SESSION_LIVE_PROC": str(self.proc), "OMP_SESSION_SQL_DSN_FILE": str(self.dsn)},
             capture_output=True, text=True, timeout=15, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -635,8 +344,8 @@ class OmpSessionLive(unittest.TestCase):
         """`--session-dir` (and PI_CODING_AGENT_SESSION_DIR) can name any directory, and the id is
         in the file name either way. Until 2026-11-04 a path counted for a bare id only inside a
         folder named `sessions`, so a session resumed from `.../RefreezeAM17/session/<stamp>_<id>
-        .jsonl` was reported dead while it worked: 2 of the 103 ids that agent boxes' own `ps`
-        named on sami-devbox at 20:00Z, 01a1a682-6912 and -6922, and every resume path asks this
+        .jsonl` was reported dead while it worked: 2 of the 103 ids that `ps` named on sami-devbox
+        at 20:00Z, 01a1a682-6912 and -6922, and every resume path asks this
         script before it starts an omp."""
         for n, folder in enumerate(("session", "RefreezeAM17", "s"), start=530):
             elsewhere = self.root / folder / self.transcript.name
@@ -676,86 +385,12 @@ class OmpSessionLive(unittest.TestCase):
         self.assertEqual(copied.returncode, 0, copied.stderr)
         self.assertIn("LAUNCHED -p", copied.stdout)
 
-    def test_a_renamed_transcript_is_unknown_when_neither_box_reader_can_see_its_writer(self) -> None:
-        self.omp(620, ["omp"])
-        stubs = self.box(620, 884)
-        renamed = self.transcript.with_name("renamed note.jsonl")
-        self.transcript.rename(renamed)
-        fd = self.root / "box-proc/884/fd/32"
-        fd.unlink()
-        fd.symlink_to(renamed)
-        descriptor = self.root / "box-proc/884/fdinfo/32"
-        executable(stubs / "docker", f'echo "$1" >>"{self.root}/DOCKER"\nexit 128')
-
-        result = self.live(str(renamed), stubs)
-        self.assertEqual((result.returncode, result.stdout), (3, ""), result.stderr)
-        self.assertIn("620", result.stderr)
-        self.assertEqual((self.root / "DOCKER").read_text().splitlines().count("exec"), 2)
-
-        self.sudo(stubs, root=True)
-        visible = self.live(str(renamed), stubs)
-        self.assertEqual(visible.returncode, 0, visible.stderr)
-        self.assertTrue(visible.stdout.startswith("620\t"), visible.stdout)
-
-        _ = descriptor.write_text("pos:\t0\nflags:\t02100000\n")
-        idle = self.live(str(renamed), stubs)
-        self.assertEqual((idle.returncode, idle.stdout), (1, ""), idle.stderr)
-
-    def test_a_boxed_omp_resumed_by_id_is_asked_in_its_box_which_file_it_holds(self) -> None:
-        """A boxed omp runs under the box's uid: the host cannot read its fd links, so the box
-        is asked (rounds 213 and 214 interviewed 01a175f1 and 01a19225, both boxed, both resumed by id)."""
-        self.omp(620, ["omp", "--resume", SID])
-        stubs = self.box(620, 884)
-        self.assertIn(f"620\tit holds {self.real} open in its box", self.live(str(self.transcript), stubs).stdout)
-        result = self.live(str(self.copy), stubs)
-        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
-        # The box is asked for the descriptors of pid 884 AND for their access mode.
-        asked = (self.root / "DOCKER").read_text(encoding="utf-8")
-        self.assertIn(f"exec {BOX} sh -c", asked)
-        self.assertIn('/proc/884/fd/', asked)
-        self.assertIn("/proc/884/fdinfo/", asked)
-
-    def test_a_boxed_omp_resumed_by_id_is_read_as_root_on_the_host_when_docker_exec_fails(self) -> None:
-        self.omp(620, ["omp", "--resume", SID])
-        stubs = self.box(620, 884, root=True)
-        self.docker_exec_fails_as_into_sysbox(stubs)
-        self.assertIn(f"620\tit holds {self.real} open in its box", self.live(str(self.transcript), stubs).stdout)
-        result = self.live(str(self.copy), stubs)
-        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
-        self.assertFalse((self.root / "DOCKER").exists(), "no box was asked")
-        # A tab in the path it writes breaks no line here, where root prints a device and inode:
-        # the copy is still not it.
-        tabbed = self.root / "tab\tdir" / self.transcript.name
-        tabbed.parent.mkdir()
-        _ = shutil.copyfile(self.transcript, tabbed)
-        (self.root / "box-proc/884/fd/32").unlink()
-        os.symlink(tabbed, self.root / "box-proc/884/fd/32")
-        result = self.live(str(self.copy), stubs)
-        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
-        self.assertIn(f"620\tit holds {tabbed} open in its box", self.live(str(tabbed), stubs).stdout)
-        (self.root / "box-proc/884/fd/32").unlink()
-        os.symlink(self.transcript, self.root / "box-proc/884/fd/32")
-        # It also writes a copy of the transcript, and root cannot stat the one asked about: the
-        # copy alone is no answer, so the box is asked, and as it fails, the command line counts.
-        os.symlink(self.copy, self.root / "box-proc/884/fd/33")
-        _ = (self.root / "box-proc/884/fdinfo/33").write_text("pos:\t0\nflags:\t02102001\n")
-        executable(stubs / "stat", '[[ "$*" == *root-proc/620/fd/32* ]] && exit 1\nexec /usr/bin/stat "$@"')
-        result = self.live(str(self.transcript), stubs)
-        self.assertEqual((result.returncode, result.stdout), (0, f"620\tits command line names {SID}\n"),
-                         result.stderr)
-
     def test_an_omp_resumed_by_id_whose_transcript_cannot_be_seen_may_run_any_file_of_it(self) -> None:
-        """No transcript of it in sight: an omp just started has not opened one yet, and a box
-        that does not answer shows none. Its command line is all there is."""
+        """No transcript of it in sight: an omp just started has not opened one yet. Its command
+        line is all there is."""
         self.omp(610, ["omp", "--resume", SID])
         self.assertIn(f"610\tits command line names {SID}", self.live(str(self.transcript)).stdout)
         self.assertIn(f"610\tits command line names {SID}", self.live(str(self.copy)).stdout)
-        stubs = self.box(610, 885)
-        (self.root / "BOX_GONE").touch()
-        self.assertIn(f"610\tits command line names {SID}", self.live(str(self.copy), stubs).stdout)
-        asked = (self.root / "DOCKER").read_text(encoding="utf-8")
-        self.assertIn(f"exec {BOX} sh -c", asked)
-        self.assertIn('/proc/885/fd/', asked)
 
     def test_resuming_a_live_session_is_refused_after_a_child_dies(self) -> None:
         """A child ending does not make the session's own live omp safe to resume."""
@@ -765,114 +400,6 @@ class OmpSessionLive(unittest.TestCase):
         shutil.rmtree(self.proc / "701")
         self.assert_refused(self.resume("--resume", SID, "."), "(700: its command line names")
         self.assert_refused(self.resume("--resume", str(self.transcript)), "is running already on this machine (700: ")
-
-    def test_agentbox_new_starts_no_box_for_a_live_session(self) -> None:
-        self.omp(400, ["omp", "--resume", str(self.transcript)])
-        lane = self.root / "lane"
-        lane.mkdir()
-        stubs = self.root / "stubs"
-        stubs.mkdir()
-        executable(stubs / "docker", f'echo "docker $*" >>"{self.root}/DOCKER"; exit 0')
-        result = subprocess.run(
-            ["bash", "-c", f'source "{AGENTBOX}"\ncmd_new --dir "{lane}" -- omp --resume "{self.transcript}"'],
-            env={"HOME": str(self.root), "PATH": f"{stubs}:/usr/bin:/bin", "DOTFILES_DIR": str(DOTFILES),
-                 "AGENTBOX_BOXES": str(self.root / "boxes"), "AGENTBOX_DISK": "0",
-                 "OMP_SESSION_LIVE_PROC": str(self.proc), "AGENT_SESSION_LIVE_WAIT": "0"},
-            capture_output=True, text=True, timeout=120, check=False)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn(f"session {self.transcript} is running already on this machine (400:", result.stderr)
-        self.assertFalse((self.root / "DOCKER").exists())
-
-    def test_session_live_names_a_boxed_session(self) -> None:
-        """A box started after dispatch://INFRA-1720 names its session in its session file,
-        whatever its command line names: a fresh `-- omp` box's command line names no id, so this
-        script called a live boxed session dead (dispatch://INFRA-1890), and every resume path
-        that asks it could start the session a second time. It prints the HOST's pid of that omp,
-        found through the box's cgroup and NSpid, and counts only a box that runs: the session
-        file of a box whose container is gone names nobody."""
-        box_name = "agentbox-0123456789ab"
-        self.omp(900, ["omp"])
-        self.box(900, 42)
-        # The box's own /proc answers nothing: the omp holds no transcript a reader could see.
-        shutil.rmtree(self.root / "box-proc")
-        run_user = self.root / "run" / box_name / "run-user"
-        run_user.mkdir(parents=True)
-        (run_user / "agentbox-session").write_text(
-            f"version=1\npid=42\nsession={SID}\nfile={self.transcript}\n", encoding="utf-8")
-        stubs = self.root / "stubs"
-        running = self.root / "RUNNING"
-        running.touch()
-        executable(stubs / "docker", f'echo "$*" >>"{self.root}/DOCKER"\n'
-                                     f'[[ "$1" == inspect && -e "{running}" ]] || exit 1\n'
-                                     f'case "$*" in *.State.Running*) echo true ;; *.Id*) echo {BOX} ;; esac')
-        for target in (SID, SID[:13], str(self.transcript)):
-            with self.subTest(target=target):
-                result = self.live(target, stubs)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(result.stdout, f"900\tthe session file of box {box_name} names {SID}\n")
-        # Another session, and a copy of the transcript, are not it.
-        for target in (OTHER, str(self.copy)):
-            with self.subTest(target=target):
-                result = self.live(target, stubs)
-                self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
-        # The omp the file names is not the box's omp (pid 41 in the box): nothing to point at.
-        (run_user / "agentbox-session").write_text(
-            f"version=1\npid=41\nsession={SID}\nfile={self.transcript}\n", encoding="utf-8")
-        result = self.live(SID, stubs)
-        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
-        # A box that does not run.
-        (run_user / "agentbox-session").write_text(
-            f"version=1\npid=42\nsession={SID}\nfile={self.transcript}\n", encoding="utf-8")
-        running.unlink()
-        result = self.live(SID, stubs)
-        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
-        # An exited box, whose container docker still knows: no running process's cgroup names its
-        # id. Another box's omp (pid 900, in the cgroup of container BOX) has the same pid in its
-        # box, 42, and is not the omp this file names.
-        running.touch()
-        executable(stubs / "docker", f'echo "$*" >>"{self.root}/DOCKER"\n'
-                                     f'[[ "$1" == inspect ]] || exit 1\n'
-                                     f'case "$*" in *.State.Running*) echo false ;; *.Id*) echo {"e" * 64} ;; esac')
-        result = self.live(SID, stubs)
-        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
-        executable(stubs / "docker", f'echo "$*" >>"{self.root}/DOCKER"\n'
-                                     f'[[ "$1" == inspect && -e "{running}" ]] || exit 1\n'
-                                     f'case "$*" in *.State.Running*) echo true ;; *.Id*) echo {BOX} ;; esac')
-        # A command line that names the session is still its own route, as today.
-        running.touch()
-        self.omp(901, ["omp", "--resume", SID])
-        result = self.live(SID, stubs)
-        self.assertIn(f"901\tits command line names {SID}", result.stdout)
-        self.assertIn(f"900\tthe session file of box {box_name} names {SID}", result.stdout)
-        # Prefer the verified box name even when this omp also names the ID in argv.
-        (self.proc / "900/cmdline").write_bytes(f"omp\0--resume\0{SID}\0".encode())
-        result = self.live(SID, stubs)
-        self.assertIn(f"900\tthe session file of box {box_name} names {SID}", result.stdout)
-        self.assertNotIn("900\tits command line", result.stdout)
-
-    def test_a_boxed_session_whose_transcript_was_deleted_is_still_live(self) -> None:
-        """The descriptor of a transcript deleted under its omp reads `<path> (deleted)`, so no
-        reading by open transcript sees that omp (devbox-offbox-act's two scans match
-        `-lname '*.jsonl'`). A boxed session is still live here by its box's session file, which
-        names the session whatever became of the transcript, and devbox-offbox-act's `live` asks
-        this script for every id: the watch does not restart a boxed session for a deleted
-        transcript."""
-        box_name = "agentbox-0123456789ab"
-        self.omp(900, ["omp"])
-        self.box(900, 42)
-        shutil.rmtree(self.root / "box-proc")
-        run_user = self.root / "run" / box_name / "run-user"
-        run_user.mkdir(parents=True)
-        (run_user / "agentbox-session").write_text(
-            f"version=1\npid=42\nsession={SID}\nfile={self.transcript}\n", encoding="utf-8")
-        self.transcript.unlink()
-        stubs = self.root / "stubs"
-        executable(stubs / "docker", f'echo "$*" >>"{self.root}/DOCKER"\n'
-                                     f'[[ "$1" == inspect ]] || exit 1\n'
-                                     f'case "$*" in *.State.Running*) echo true ;; *.Id*) echo {BOX} ;; esac')
-        result = self.live(SID, stubs)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout, f"900\tthe session file of box {box_name} names {SID}\n")
 
     # -- SQL session leases --------------------------------------------------------------------
 
@@ -996,25 +523,6 @@ class OmpSessionLive(unittest.TestCase):
         result = self.ask("--list", path=pg)
         self.assertEqual((result.returncode, result.stdout), (3, f"{SID}\n"), result.stderr)
 
-    def test_a_census_whose_candidates_all_hold_leases_reads_no_box(self) -> None:
-        """Since 06:56Z on 2026-12-24 no `docker exec` reaches a box on sami-devbox. A census whose
-        every candidate holds a live lease has its answer before it reads a box, so a box that
-        nobody can read does not refuse it."""
-        self.hostname(HOST)
-        self.omp(100, ["omp"])
-        stubs = self.box(100, 12)
-        self.docker_exec_fails_as_into_sysbox(stubs)
-        # With no lease to read, the box nobody can read refuses the census.
-        self.assertEqual(self.boxed_census(stubs).returncode, 3)
-        (self.root / "SUDO").unlink()
-        (self.root / "DOCKER").unlink()
-        pg = self.lease_db([(SID, HOST, 800, 1_000), (OTHER, "agentbox-0123456789ab", 12, 1_000)])
-        result = self.ask("--list", "--stdin", path=f"{stubs}:{pg}", stdin=f"{SID}\n{OTHER}\n", timeout=15)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertCountEqual(result.stdout.splitlines(), [SID, OTHER])
-        self.assertFalse((self.root / "SUDO").exists(), "root read no box")
-        self.assertFalse((self.root / "DOCKER").exists(), "no box was asked")
-
     def test_with_no_session_database_no_lease_is_read(self) -> None:
         self.hostname(HOST)
         self.prompt_omp(800)
@@ -1042,17 +550,6 @@ class OmpSessionLive(unittest.TestCase):
         result = self.ask(SID, path=pg, env={"OMP_SESSION_SQL_DSN_FILE": None, "XDG_RUNTIME_DIR": None,
                                              "HOME": str(self.root)})
         self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
-        # In an agent box a DSN file in its runtime directory is no route (scripts/agent-session):
-        # only the file the box's environment names is read, as a box made with the route has.
-        asked = len((self.root / "PSQL").read_text().splitlines())
-        result = self.ask(SID, path=pg, env={"OMP_SESSION_SQL_DSN_FILE": None, "XDG_RUNTIME_DIR": str(runtime),
-                                             "AGENTBOX_BOX": "agentbox-0123456789ab"})
-        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
-        self.assertEqual(len((self.root / "PSQL").read_text().splitlines()), asked)
-        result = self.ask(SID, path=pg, env={"OMP_SESSION_SQL_DSN_FILE": str(runtime / "omp-session-sql/dsn"),
-                                             "AGENTBOX_BOX": "agentbox-0123456789ab"})
-        self.assertEqual((result.returncode, result.stdout),
-                         (0, f"800\tit holds the SQL lease of {SID} (renewed 1.0 s ago)\n"), result.stderr)
 
     def test_a_dsn_under_a_directory_this_user_may_not_search_is_no_answer(self) -> None:
         """A DSN file this user cannot look for is not a DSN file that is not there: whether SQL
@@ -1202,8 +699,8 @@ class OmpSessionLive(unittest.TestCase):
 
     def test_both_resume_guards_ask_a_subagents_path_under_its_parents_lease(self) -> None:
         """A subagent's transcript sits in its parent's directory and is under its parent's lease
-        (sessionLeaseRoot). `agentbox new` and omp-session-adopt each cut such a path to its own
-        id before they asked, so a resume of it passed both while its parent's omp ran."""
+        (sessionLeaseRoot). omp-session-adopt cut such a path to its own id before it asked, so a
+        resume of it passed while its parent's omp ran. agent-session asks about the path itself."""
         self.hostname(HOST)
         self.prompt_omp(800)
         child = self.transcript.with_suffix("") / f"2026-11-02T09-20-00-000Z_{OTHER}.jsonl"
@@ -1211,76 +708,22 @@ class OmpSessionLive(unittest.TestCase):
         _ = child.write_text("{}\n", encoding="utf-8")
         pg = self.lease_db([(SID, HOST, 800, 1_000)])
         held = f"(800: it holds the SQL lease of {SID} (renewed 1.0 s ago))"
-        lane = self.root / "lane"
-        lane.mkdir()
-        stubs = self.root / "stubs"
-        stubs.mkdir()
-        executable(stubs / "docker", f'echo "docker $*" >>"{self.root}/DOCKER"; exit 0')
-        result = subprocess.run(
-            ["bash", "-c", f'source "{AGENTBOX}"\ncmd_new --dir "{lane}" -- omp --resume "{child}"'],
-            env={"HOME": str(self.root), "PATH": f"{stubs}:{pg}:/usr/bin:/bin", "DOTFILES_DIR": str(DOTFILES),
-                 "AGENTBOX_BOXES": str(self.root / "boxes"), "AGENTBOX_DISK": "0",
-                 "OMP_SESSION_LIVE_PROC": str(self.proc), "AGENT_SESSION_LIVE_WAIT": "0",
-                 "OMP_SESSION_SQL_DSN_FILE": str(self.dsn)},
-            capture_output=True, text=True, timeout=120, check=False)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn(f"session {child} is running already on this machine {held}", result.stderr)
-        self.assertFalse((self.root / "DOCKER").exists())
+        self.assert_refused(self.resume("--resume", str(child), env={"OMP_SESSION_SQL_DSN_FILE": str(self.dsn)}, path=pg),
+                            f"session {child} is running already on this machine {held}")
         result = subprocess.run(
             ["/usr/bin/python3", str(DOTFILES / "scripts/omp-session-adopt.py"), "prepare",
              "--session-dir", str(self.transcript.parent), f"--include={child}", "--", str(self.root)],
             env={"PATH": f"{pg}:/usr/bin:/bin", "HOME": str(self.root), "OMP_SESSION_LIVE_PROC": str(self.proc),
-                 "AGENTBOX_RUN_BASE": str(self.root / "run"), "OMP_SESSION_SQL_DSN_FILE": str(self.dsn),
-                 "OMP_SESSION_IMPORT_SCOPE": "1"},
+                 "OMP_SESSION_SQL_DSN_FILE": str(self.dsn), "OMP_SESSION_IMPORT_SCOPE": "1"},
             cwd=self.root, capture_output=True, text=True, timeout=60, check=False)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"session {child} is running already {held}", result.stderr)
 
     def test_a_lease_names_its_holders_host_pid_only_where_that_is_exact(self) -> None:
-        """A caller takes the first field for the omp's pid on this host (agentbox's move hangs it
-        up). A box's lease carries its omp's pid in the box: the host pid of the one omp of that
-        container with that pid there. Anything else reads `lease`."""
+        """A caller takes the first field for the omp's pid on this host: that is a lease from this
+        machine whose pid /proc shows is an omp session. Anything else reads `lease`."""
         self.hostname(HOST)
-        box_name = "agentbox-0123456789ab"
         self.omp(100, ["omp"])
-        stubs = self.box(100, 12)
-        shutil.rmtree(self.root / "box-proc")  # Nothing the box holds open shows the session.
-        running = self.root / "RUNNING"
-        running.touch()
-        executable(stubs / "docker", f'echo "$*" >>"{self.root}/DOCKER"\n'
-                   + f'[[ -e "{running}" && "$*" == "inspect -f {{{{.Id}}}} {box_name}" ]] || exit 1\necho {BOX}')
-        pg = self.lease_db([(SID, box_name, 12, 2_000)])
-        path = f"{stubs}:{pg}"
-        result = self.live(SID, path)
-        self.assertEqual((result.returncode, result.stdout),
-                         (0, f"100\tit holds the SQL lease of {SID} (renewed 2.0 s ago)\n"), result.stderr)
-        # An omp of another box that has pid 12 in that box is not this box's.
-        self.omp(103, ["omp"])
-        _ = (self.proc / "103/cgroup").write_text(
-            f"0::/user.slice/user-1000.slice/user-1000-agentbox.slice/docker-{'b' * 64}.scope/init.scope\n")
-        _ = (self.proc / "103/status").write_text("Name:\tomp\nNSpid:\t103\t12\n")
-        result = self.live(SID, path)
-        self.assertEqual((result.returncode, result.stdout),
-                         (0, f"100\tit holds the SQL lease of {SID} (renewed 2.0 s ago)\n"), result.stderr)
-        unmatched = (f"lease\tpid 12 in box {box_name} holds the SQL lease of {SID} (renewed 2.0 s ago); it matches"
-                     + " no single omp of a box of that name that runs here\n")
-        # Two omps of that container have pid 12 there, one in a namespace nested in the box.
-        self.omp(101, ["omp"])
-        _ = (self.proc / "101/cgroup").write_text((self.proc / "100/cgroup").read_text())
-        _ = (self.proc / "101/status").write_text("Name:\tomp\nNSpid:\t101\t50\t12\n")
-        result = self.live(SID, path)
-        self.assertEqual((result.returncode, result.stdout), (0, unmatched), result.stderr)
-        shutil.rmtree(self.proc / "101")
-        # The one omp of that box with pid 12 there is omp's helper, which holds no session: the
-        # move would hang it up as the session's omp.
-        _ = (self.proc / "100/cmdline").write_bytes(b"omp\0__omp_worker_daemon_broker\0")
-        result = self.live(SID, path)
-        self.assertEqual((result.returncode, result.stdout), (0, unmatched), result.stderr)
-        _ = (self.proc / "100/cmdline").write_bytes(b"omp\0")
-        # No box of that name runs here.
-        running.unlink()
-        result = self.live(SID, path)
-        self.assertEqual((result.returncode, result.stdout), (0, unmatched), result.stderr)
         # A Legion pod's lease, whose pid is an omp's here too; this machine's, of a pid that runs no
         # process, another program, or only omp's helper.
         pod = "agent-session-01a2a724-43fd-7b22-9c92-a5ae76e1f493"
@@ -1295,7 +738,7 @@ class OmpSessionLive(unittest.TestCase):
                 (HOST, 100, f"100\tit holds the SQL lease of {SID} (renewed 0.5 s ago)\n")):
             with self.subTest(host=host, pid=pid):
                 pg = self.lease_db([(SID, host, pid, 500)])
-                result = self.live(SID, path)
+                result = self.live(SID, pg)
                 self.assertEqual((result.returncode, result.stdout), (0, line), result.stderr)
 
     def test_a_subagents_transcript_is_asked_under_its_parents_lease(self) -> None:
@@ -1337,35 +780,6 @@ class OmpSessionLive(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
         self.assertLess(time.monotonic() - start, 15)
         self.assertTrue(asked.exists())
-
-    def test_a_move_takes_a_pid_only_from_a_line_that_has_one(self) -> None:
-        """agentbox's move takes the session's omp from omp-session-live's first field, and reads
-        that pid's environment and hangs it up; a lease it cannot tie to a process here has
-        `lease` there."""
-        dotfiles = self.root / "move-dotfiles"
-        lines = self.root / "LIVE-LINES"
-        (dotfiles / "scripts").mkdir(parents=True)
-        (dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")  # agentbox sources it.
-        code = self.root / "LIVE-EXIT"
-        executable(dotfiles / "scripts/omp-session-live", f'cat "{lines}"\nexit "$(<"{code}")"')
-
-        def taken(text: str, status: int = 0) -> str:
-            _ = lines.write_text(text)
-            _ = code.write_text(str(status))
-            # `|| true`, as the move calls it: agentbox runs under errexit and pipefail.
-            result = subprocess.run(["bash", "-c", f'source "{AGENTBOX}"\nmove_live_pid {SID} || true\necho ran'],
-                                    env={"HOME": str(self.root), "PATH": "/usr/bin:/bin", "DOTFILES_DIR": str(dotfiles),
-                                         "AGENTBOX_BOXES": str(self.root / "boxes")},
-                                    capture_output=True, text=True, timeout=60, check=False)
-            # The function ran to its end: an empty answer is not a failed source.
-            self.assertEqual((result.returncode, result.stdout[-4:]), (0, "ran\n"), result.stderr)
-            return result.stdout.removesuffix("ran\n")
-
-        pod = f"lease\tpid 1 on agent-session-x holds the SQL lease of {SID} (renewed 1.0 s ago)\n"
-        self.assertEqual(taken(pod), "")
-        self.assertEqual(taken(pod + f"4242\tits command line names {SID}\n"), "4242\n")
-        self.assertEqual(taken(f"4242\tit holds the SQL lease of {SID} (renewed 1.0 s ago)\n"), "4242\n")
-        self.assertEqual(taken("", 3), "")  # no answer: a lease read that failed
 
 
 if __name__ == "__main__":

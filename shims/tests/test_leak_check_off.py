@@ -63,22 +63,12 @@ SURFACE: dict[str, str] = {
     "shims/git":
         "asks the hook which destinations are guarded, then asks the switch: OldGitPushOff, "
         + "OldGitUnguardedPush, OldGitHookStillRuns, NoSwitchFileKeepsTheOldGitRefusal",
-    "agentbox/pre-push-with-private-names":
-        "asks the switch, runs the baked hooks: ImageWrapperOff, "
-        + "scripts/tests/test_agentbox_image_wrapper.py",
     "scripts/private-names-hook":
         "dispatches to whichever pre-push copy scans; says nothing and decides nothing: covered "
         + "through PushOff, which reaches the hook the way ~/.gitconfig registers it",
     "private-names.gitconfig":
         "registers that dispatcher as git's pre-push hook; runs no checker itself: covered "
         + "through PushOff, whose fixture includes this file",
-    "agentbox/Dockerfile":
-        "installs the switch beside the baked hook, and empties the pod image's PUBLIC_LEAK_CHECK: "
-        + "scripts/tests/test_agentbox_image_wrapper.py",
-    "scripts/agentbox":
-        "exports the setting into a box and hashes the files into the image tag; never prints, "
-        + "never checks: test_agentbox_image_wrapper.py for the tag, no case of its own for the "
-        + "export",
     ".gitconfig":
         "includes private-names.gitconfig, which is how git comes to run the dispatcher at all; "
         + "names no checker and execs nothing, it POINTS AT one, which is why the fourth search "
@@ -87,15 +77,11 @@ SURFACE: dict[str, str] = {
         "installs the git release the configured hook needs; runs no checker: no test",
     "scripts/agent-session":
         "exports the setting into a session; never prints, never checks: no test",
-    "agentbox/mounts":
-        "mounts no checker and no pointer file into a box: no test",
     "mise.toml":
         "pins the gitleaks the hook requires; runs nothing: no test",
     ".github/workflows/shims-tests.yml":
         "installs that gitleaks for CI; runs nothing of its own: no test",
     "README.md":
-        "documentation: no test",
-    "agentbox/README.md":
         "documentation: no test",
 }
 
@@ -471,92 +457,6 @@ class OldGitHookStillRuns(OldGitPushOff):
                 self.assertEqual(pushed.returncode, 0, pushed.stderr)
                 self.assertEqual(notes(pushed.stderr), [NOTE], pushed.stderr)
                 self.assertEqual(self.remote_tip(), self.tip)
-
-
-class ImageWrapperOff(BoundedTestCase):
-    """agentbox/pre-push-with-private-names, the wrapper an image puts at
-    /opt/legion/githooks/pre-push: it feeds the same proposed updates to the private-names hook and
-    then to the hook Legion's base image installed. Off, it must do no work of the private-names
-    check, not even the temporary file that feeds it, and hand the inherited hook the caller's own
-    standard input (sol-6-2 container review of #920)."""
-
-    hooks: Path  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns these fixtures.
-    inherited: Path  # pyright: ignore[reportUninitializedInstanceVariable]
-
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        self.private_home()
-        self.hooks = self.root / "githooks"
-        self.inherited = self.root / "inherited-input"
-        _ = write_executable(self.hooks / "pre-push",
-                             (ROOT / "agentbox" / "pre-push-with-private-names").read_text(encoding="utf-8"))
-        # The image installs the hook and the switch beside it (agentbox/Dockerfile).
-        _ = write_executable(self.hooks / "private-names",
-                             (ROOT / "scripts" / "private-names-pre-push").read_text(encoding="utf-8"))
-        _ = (self.hooks / "leak-check.sh").write_text(
-            (ROOT / "scripts" / "leak-check.sh").read_text(encoding="utf-8"), encoding="utf-8")
-        _ = write_executable(self.hooks / "pre-push.base",
-                             '#!/bin/sh\ncat > "$INHERITED_INPUT"\n')
-
-    def run_hook(self, url: str = "https://github.com/cybermonklabs/legion.git", **env: str
-                 ) -> subprocess.CompletedProcess[str]:
-        updates = f"refs/heads/main {'0' * 40} refs/heads/main {'0' * 40}\n"
-        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
-            [str(self.hooks / "pre-push"), "origin", url],
-            cwd=self.root, text=True, input=updates,
-            env={"PATH": os.defpath, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg),
-                 "INHERITED_INPUT": str(self.inherited), **env})
-
-    def test_a_push_needs_no_temporary_directory_while_off(self) -> None:
-        for setting in SETTINGS:
-            with self.subTest(setting=setting or "the committed default"):
-                self.inherited.unlink(missing_ok=True)
-                ran = self.run_hook(TMPDIR=str(self.root / "no-such-directory"), **setting)
-                self.assertEqual(ran.returncode, 0, ran.stderr)
-                self.assertEqual(notes(ran.stderr), [NOTE], ran.stderr)
-                self.assertEqual(self.inherited.read_text(encoding="utf-8").split()[0], "refs/heads/main")
-
-    def test_an_inherited_hook_that_makes_its_own_file_still_runs(self) -> None:
-        # Legion's inherited hook reads the updates into a temporary file of its own. Off, a
-        # temporary directory that is gone must not turn the push into a refusal (sol-6-2 container
-        # review of #920), so the wrapper leaves a TMPDIR that names no usable directory behind.
-        _ = write_executable(self.hooks / "pre-push.base",
-                             '#!/bin/sh\nset -eu\nupdates=$(mktemp)\ncat > "$updates"\n'
-                             + 'cp "$updates" "$INHERITED_INPUT"\nrm -f -- "$updates"\n')
-        # A directory a push cannot write, and one it can write but not enter: mode 0200 passes a
-        # write test and still fails every mktemp in it (sol-6-2 container review of #920).
-        unusable = self.root / "unusable-tmpdir"
-        unusable.mkdir(mode=0o200)
-        self.addCleanup(unusable.chmod, 0o700)
-        for directory in (self.root / "no-such-directory", unusable):
-            for setting in SETTINGS:
-                with self.subTest(tmpdir=directory.name, setting=setting or "the committed default"):
-                    self.inherited.unlink(missing_ok=True)
-                    ran = self.run_hook(TMPDIR=str(directory), **setting)
-                    self.assertEqual(ran.returncode, 0, ran.stderr)
-                    self.assertEqual(notes(ran.stderr), [NOTE], ran.stderr)
-                    self.assertEqual(self.inherited.read_text(encoding="utf-8").split()[0], "refs/heads/main")
-
-    def test_a_push_the_hook_does_not_guard_is_not_silent(self) -> None:
-        # A destination this repository's hook never guards must still say the check is off,
-        # rather than pass with no word at all (sol-6-2 container review of #920).
-        for setting in SETTINGS:
-            with self.subTest(setting=setting or "the committed default"):
-                self.inherited.unlink(missing_ok=True)
-                ran = self.run_hook(url="https://github.com/theorem-labs/agent-infra.git",
-                                    TMPDIR=str(self.tmpdir), **setting)
-                self.assertEqual(ran.returncode, 0, ran.stderr)
-                self.assertEqual(notes(ran.stderr), [NOTE], ran.stderr)
-                self.assertEqual(self.inherited.read_text(encoding="utf-8").split()[0], "refs/heads/main")
-
-    def test_the_same_push_is_refused_with_the_check_on(self) -> None:
-        # No rules file, so the private-names hook refuses, and the inherited hook never runs.
-        refused = self.run_hook(TMPDIR=str(self.tmpdir), DOTFILES_LEAK_CHECK="on")
-        self.assertNotEqual(refused.returncode, 0, refused.stderr)
-        self.assertNotIn(NOTE, refused.stderr)
-        self.assertIn("private-names: no rules file", refused.stderr)
-        self.assertFalse(self.inherited.exists(), "the inherited hook ran although the check refused the push")
 
 
 class GhOff(BoundedTestCase):

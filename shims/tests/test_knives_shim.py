@@ -312,57 +312,31 @@ else:
         self.assertEqual((result.returncode, result.stdout), (0, f"knives {version}\n"), result.stderr)
         self.assertEqual(self.mise_log.exists(), uses_mise)
 
-    def test_box_uses_dotfiles_dir_pin_before_system_pin(self) -> None:
+    def test_uses_dotfiles_dir_pin_before_system_pin(self) -> None:
         other = self.root / "other-checkout"
         other.mkdir()
         (other / ".git").write_text("gitdir: ../checkout/.git/worktrees/other\n", encoding="utf-8")
         shutil.copy2(self.checkout / "mise.toml", other / "mise.toml")
         (self.checkout / "mise.toml").write_text(PIN_CONFIG.format(version="1.0.0"), encoding="utf-8")
-        self.assert_version("2.0.0", AGENTBOX_BOX="agentbox-test", DOTFILES_DIR=str(other))
+        self.assert_version("2.0.0", DOTFILES_DIR=str(other))
 
     def test_uses_shim_checkout_when_dotfiles_dir_is_unset(self) -> None:
         self.assert_version("2.0.0")
-
-    def test_box_uses_shim_checkout_over_baked_snapshot(self) -> None:
-        image = self.root / "image-dotfiles"
-        image.mkdir()
-        (image / "mise.toml").write_text(PIN_CONFIG.format(version="1.0.0"), encoding="utf-8")
-        self.assert_version("2.0.0", AGENTBOX_BOX="agentbox-test", DOTFILES_DIR=str(image))
 
     def test_host_keeps_global_pin_over_checkout_pin(self) -> None:
         self.global_config.write_text(PIN_CONFIG.format(version="1.0.0"), encoding="utf-8")
         self.assert_version("1.0.0", DOTFILES_DIR=str(self.checkout))
 
-    def test_box_keeps_global_pin_when_dotfiles_dir_names_the_image(self) -> None:
-        image = self.root / "image-dotfiles"
-        image.mkdir()
-        (image / "mise.toml").write_text(PIN_CONFIG.format(version="2.0.0"), encoding="utf-8")
-        self.global_config.write_text(PIN_CONFIG.format(version="1.0.0"), encoding="utf-8")
-        self.assert_version("1.0.0", AGENTBOX_BOX="agentbox-test", DOTFILES_DIR=str(image))
-
-    def test_box_without_checkout_pin_still_asks_mise(self) -> None:
+    def test_a_dotfiles_dir_without_a_pin_still_asks_mise(self) -> None:
         (self.checkout / ".git").rmdir()
         image = self.root / "image-dotfiles"
         image.mkdir()
         (image / "mise.toml").write_text("[tools]\n", encoding="utf-8")
-        self.assert_version("1.0.0", uses_mise=True, AGENTBOX_BOX="agentbox-test", DOTFILES_DIR=str(image))
+        self.assert_version("1.0.0", uses_mise=True, DOTFILES_DIR=str(image))
 
     def test_host_leaves_table_form_global_pin_to_mise(self) -> None:
         self.global_config.write_text('[tools."github:sjawhar/knives"]\nversion = "1.0.0"\n', encoding="utf-8")
         self.assert_version("1.0.0", uses_mise=True, DOTFILES_DIR=str(self.checkout))
-
-    def test_box_mise_lookup_keeps_global_settings_and_uses_checkout_version(self) -> None:
-        image_bin = self.root / "image-dotfiles" / "bin"
-        image_bin.mkdir(parents=True)
-        shutil.copy2(self.stub_mise, image_bin / "mise")
-        alternate = self.pinned.rename(self.root / "alternate-knives")
-        self.assert_version(
-            "2.0.0", uses_mise=True, AGENTBOX_BOX="agentbox-test", DOTFILES_DIR=str(image_bin.parent),
-            PATH=f"{self.shim.parent}:/usr/bin:/bin", STUB_ALTERNATE_INSTALL=str(alternate),
-        )
-        self.assertEqual(
-            self.mise_log.read_text(encoding="utf-8"), f"{self.global_config}\ngithub:sjawhar/knives@2.0.0\n"
-        )
 
 
 class KnivesShimWithoutMise(ShimFixture):

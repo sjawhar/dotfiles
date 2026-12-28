@@ -20,7 +20,7 @@ through the link or by the shim's own path. The stand-in fails on its second pas
 the case at once; behind that, each case runs in a cgroup of its own under a task limit and a timeout
 (`BoundedTestCase.launch`), so a lookup that loops some other way fails too instead of forking without end. shims/
 itself as the own entry is the control: the shims always recognized it. The environment is built from nothing: no
-agent session, no agent box, and no dotfiles checkout or mise data dir to fall back on, so each shim hands the call to
+agent session, and no dotfiles checkout or mise data dir to fall back on, so each shim hands the call to
 a stub or fails.
 """
 from __future__ import annotations
@@ -81,7 +81,6 @@ class OwnEntryThroughALink(BoundedTestCase):
             "PATH": os.pathsep.join(map(str, [*path, *(["/usr/bin", "/bin"] if system else [])])),
             "DOTFILES_DIR": str(self.root / "dotfiles"),
             "MISE_DATA_DIR": str(self.root / "mise"),
-            "AGENTBOX_IDENTITY_FILE": str(self.root / "no-box-identity"),
         }
         return self.launch([str(argv0), *TOOLS[tool]], cwd=cwd or self.root, env=env, timeout=TIMEOUT)
 

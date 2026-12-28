@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import itertools
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -19,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # Every variable that makes a shim read its caller as an agent. Each test environment starts without them (and
 # without PI_*, LEGION_* and GIT_CONFIG_* variables), so the test alone decides who runs a case.
 AGENT_MARKERS = (
-    "OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGENTBOX_SESSION", "CLAUDECODE",
+    "OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "CLAUDECODE",
     "ENVOY_SESSION_ID", "AGENT_SHIM_AGENT", "LEGION_ROLE", "LEGION_TREE", "LEGION_CONTROLLER",
     "LEGION_DAEMON_URL", "SSH_CONNECTION", "SSH_TTY", "TMUX", "AGENT_SHIM_PERSON",
 )
@@ -32,12 +31,9 @@ AGENT_MARKERS = (
 # three runs of a test.
 TASK_LIMIT = 1024 + 4 * (os.cpu_count() or 1)
 # Its memory limit (MemoryMax, no swap) holds that command alone too, with OOMPolicy=kill: when a process of it runs
-# past the limit, systemd on the host and shims/systemd-run in a box (memory.oom.group) kill the whole command, not the
-# kernel's one victim (INFRA-4943). A command killed so fails its test (launch) rather than the host.
+# past the limit, systemd (memory.oom.group) kills the whole command, not the kernel's one victim (INFRA-4943). A
+# command killed so fails its test (launch) rather than the host.
 MEMORY_LIMIT = "4G"
-# The systemd-run of an agent box (scope_runner), and the line it writes when the kernel OOM-killed in its cgroup.
-BOX_SCOPE_RUNNER = str(ROOT / "shims" / "systemd-run")
-BOX_OOM_REPORT = re.compile(r"^shims/systemd-run: oom_kill=[1-9][0-9]* in ", re.MULTILINE)
 # Each host scope launch makes is named test-shims-<pid>-<n>.
 SCOPE_NUMBERS = itertools.count()
 LAUNCH_TIMEOUT = 120
@@ -77,12 +73,8 @@ def write_executable(path: Path, content: str) -> Path:
 
 @lru_cache(maxsize=1)
 def scope_runner() -> str:
-    """The systemd-run that puts a command in a transient cgroup of its own: the first one past shims/ on PATH, except
-    in an agent box, where the host's user manager cannot adopt a box's process and shims/systemd-run makes the cgroup
-    under the box's delegated root instead. The shim's own lookup costs about 0.3 s a call on the host, the real one
-    0.015 s."""
-    if os.environ.get("AGENTBOX_BOX") or Path("/etc/agentbox-identity").exists():
-        return BOX_SCOPE_RUNNER
+    """The systemd-run that puts a command in a transient cgroup of its own: the first one past shims/ on PATH. The
+    shim's own lookup costs about 0.3 s a call on the host, the real one 0.015 s."""
     shims = (ROOT / "shims").resolve()
     entries = [entry for entry in os.environ.get("PATH", os.defpath).split(os.pathsep) if entry]
     found = shutil.which("systemd-run", path=os.pathsep.join(entry for entry in entries if Path(entry).resolve() != shims))
@@ -141,15 +133,12 @@ class BoundedTestCase(unittest.TestCase):
         (MEMORY_LIMIT unless a test sets it), with OOMPolicy=kill, stdin /dev/null unless INPUT is given. A command
         that outlives TIMEOUT fails the test after its whole cgroup and process group are killed, descendants holding
         its pipes included. A command a signal ended fails the test as past the memory limit when its cgroup recorded
-        an OOM kill: on the host the scope's Result=oom-kill, which the user manager may record only after the command
-        ended (scope_result waits for the scope's end), in a box the shim's
-        BOX_OOM_REPORT line. Any signal, not only SIGKILL: on the host an OOM kill ends the command by the kernel's
-        group kill (memory.oom.group, SIGKILL) or by the user manager's stop of the unit (OOMPolicy=kill, SIGTERM),
-        whichever reaches it first. Under 8 parallel runs on sami-devbox on 2026-11-25 the SIGTERM came first in 6 of
-        80, and such a run, read as no kill at all, passed as a normal end. A command killed by SIGKILL with no OOM
-        kill fails the test too. In a box shims/systemd-run ends by SIGKILL only after such an OOM kill and passes
-        every other status through, so a SIGKILL with no OOM kill reads as 137 there, the same as an exit of 137:
-        launch fails a box run that returns 137 too, naming both."""
+        an OOM kill: the scope's Result=oom-kill, which the user manager may record only after the command
+        ended (scope_result waits for the scope's end). Any signal, not only SIGKILL: an OOM kill ends the command by
+        the kernel's group kill (memory.oom.group, SIGKILL) or by the user manager's stop of the unit (OOMPolicy=kill,
+        SIGTERM), whichever reaches it first. Under 8 parallel runs on sami-devbox on 2026-11-25 the SIGTERM came first
+        in 6 of 80, and such a run, read as no kill at all, passed as a normal end. A command killed by SIGKILL with no
+        OOM kill fails the test too."""
         if "=" in os.fspath(argv[0]):
             raise ValueError(f"env would read {argv[0]!r} as a variable, not a command")
         environment = os.environ if env is None else env
@@ -157,19 +146,17 @@ class BoundedTestCase(unittest.TestCase):
         # the durable disk: a test's call goes to its own directory unless the test names the place itself ("" for the
         # default places).
         environment = {"KNIVES_GH_CALL_LOG_DIR": str(self.root / "gh-call-records"), **environment}
-        # systemd-run runs with this process's environment, which reaches the user manager and, in a box, finds the
-        # shim's tools; env -i then gives ARGV exactly ENVIRONMENT and finds ARGV[0] on its PATH, as Popen would.
+        # systemd-run runs with this process's environment, which reaches the user manager; env -i then gives ARGV
+        # exactly ENVIRONMENT and finds ARGV[0] on its PATH, as Popen would.
         # The description replaces the unit's default one, the whole command line: with the environment in it each
         # "Started run-u….scope" journal line was about 15 KB, 99% of the user journal's bytes while the suite ran,
-        # and the journal kept only about 18 hours (sami-devbox, 2026-11-17). shims/systemd-run ignores it in a box.
-        # On the host the scope is named and not collected: an OOM kill leaves it failed, with Result=oom-kill for
+        # and the journal kept only about 18 hours (sami-devbox, 2026-11-17).
+        # The scope is named and not collected: an OOM kill leaves it failed, with Result=oom-kill for
         # scope_result to read before it resets it; a scope that ends any other way is gone at once, as with --collect.
-        # In a box shims/systemd-run reports an OOM kill on stderr itself, and a --unit would keep its cgroup from the
-        # sweep of ended runs' cgroups.
         runner = scope_runner()
-        unit = None if runner == BOX_SCOPE_RUNNER else f"test-shims-{os.getpid()}-{next(SCOPE_NUMBERS)}"
+        unit = f"test-shims-{os.getpid()}-{next(SCOPE_NUMBERS)}"
         command = [
-            runner, "--user", "--scope", "--quiet", *(["--collect"] if unit is None else [f"--unit={unit}"]),
+            runner, "--user", "--scope", "--quiet", f"--unit={unit}",
             f"--description=shims test {Path(os.fspath(argv[0])).name}", "-p", f"TasksMax={self.task_limit}",
             "-p", f"MemoryMax={self.memory_limit}", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill", "--",
             "/usr/bin/env", "-i", *(f"{name}={value}" for name, value in environment.items()), *argv,
@@ -186,8 +173,7 @@ class BoundedTestCase(unittest.TestCase):
         try:
             stdout, stderr = process.communicate(input, timeout=timeout)
         except subprocess.TimeoutExpired:
-            # The leader is not reaped yet, so its pid still names its cgroup and its group. In a box the leader is
-            # shims/systemd-run, which stays in the box's own cgroup, so only the group kill applies there.
+            # The leader is not reaped yet, so its pid still names its cgroup and its group.
             cgroup = command_cgroup(process.pid)
             if cgroup is not None and (cgroup / "cgroup.kill").exists():
                 (cgroup / "cgroup.kill").write_text("1", encoding="ascii")
@@ -196,20 +182,16 @@ class BoundedTestCase(unittest.TestCase):
             self.scope_result(unit)
             self.fail(f"{argv[0]} ran past {timeout} s; its cgroup and process group were killed: {stderr!r}")
         if process.returncode < 0:
-            said = stderr if isinstance(stderr, str) else (stderr or b"").decode("utf-8", errors="replace")
-            if self.scope_result(unit) == "oom-kill" or BOX_OOM_REPORT.search(said):
+            if self.scope_result(unit) == "oom-kill":
                 self.fail(f"{argv[0]} ran past MemoryMax={self.memory_limit}, and its cgroup's OOM policy killed the "
                           f"whole command (signal {-process.returncode}): {stderr!r}")
             if process.returncode == -signal.SIGKILL:
                 self.fail(f"{argv[0]} was killed by SIGKILL, and its cgroup recorded no OOM kill: {stderr!r}")
-        if runner == BOX_SCOPE_RUNNER and process.returncode == 137:
-            self.fail(f"{argv[0]} exited 137 (SIGKILL, or the command exited 137), and its cgroup recorded no OOM "
-                      f"kill: {stderr!r}")
         return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
     def scope_result(self, unit: str | None) -> str | None:
-        """The Result systemd recorded for launch's host scope UNIT (`oom-kill` after an OOM kill), its failed state then
-        reset so the unit does not stay loaded; None in a box, where launch names no unit. It reads until a read shows
+        """The Result systemd recorded for launch's scope UNIT (`oom-kill` after an OOM kill), its failed state then
+        reset so the unit does not stay loaded. It reads until a read shows
         the scope ended (inactive or failed), when its Result is final and a reset clears it for good, or until
         self.scope_result_deadline s (SCOPE_RESULT_DEADLINE) have passed, and gives the Result of its last read."""
         if unit is None:

@@ -87,9 +87,6 @@ mise_paths() {
 # may give omp a HOME of its own (shims/tests/test_shim_moved_home.py).
 _omp_self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")"
 DOTFILES_DIR="${DOTFILES_DIR:-${_omp_self%/shims/*}}"
-# The image shim exports its own checkout. A box instead uses the host checkout of the
-# shim on PATH; only the live bind may update shared agent configuration (below).
-[[ -z "${AGENTBOX_BOX:-}" ]] || DOTFILES_DIR="${_omp_self%/shims/*}"
 
 # mise's environment for this directory. A session keeps the PATH it started with, so a PATH can
 # still name the install dir of an older pin; mise puts the current pin's dir in its place. A pin
@@ -604,8 +601,8 @@ fi
 # OOMPolicy=continue: at the ceiling the kernel kills the largest process in the scope, usually a
 # runaway child, and the session should live on. systemd's default for a scope is `stop`, which
 # ends the whole scope after that kill: at 2026-11-02T03:22:08Z the kernel killed the right child
-# and systemd then stopped the session with its 40 subagents. Agent boxes already run this way
-# (their docker scopes are OOMPolicy=continue). If omp itself is the one killed, the wrapper says so.
+# and systemd then stopped the session with its 40 subagents. If omp itself is the one killed, the
+# wrapper says so.
 # The default ceiling (dispatch://INFRA-898, answered on its ask on 2026-10-31): 24 GiB per session,
 # above every session measured that day (the largest of 44 held 17.8 GiB at 17:07Z). It scales
 # with the host (dispatch://INFRA-993): the larger of 24 GiB and MemTotal/20, in whole GiB, read
@@ -651,16 +648,7 @@ if [[ -z "${OMP_MEMORY_SCOPE:-}" ]]; then
         fi
     fi
 fi
-# In an agent box no scope is asked for at all. The box's own cgroup, set at `docker run
-# --memory` by scripts/agentbox, already is this session's ceiling and kills it the same way,
-# and since `shims/systemd-run` makes `--user --scope` work inside a box (2026-11-04) a probe
-# there would now SUCCEED and wrap every boxed session in a second cgroup of its own, with the
-# host's RAM deciding its size (a box reads the host's /proc/meminfo) — a ceiling above the
-# box's own, under a different cgroup than the box's, for no gain.
-if [[ -n "${OMP_MEMORY_MAX:-}" ]] && [[ -e "${AGENTBOX_IDENTITY_FILE:-/etc/agentbox-identity}" ]]; then
-    unset OMP_MEMORY_MAX
-    echo "omp: in an agent box; this session's memory ceiling is the box's own cgroup." >&2
-elif [[ -n "${OMP_MEMORY_MAX:-}" ]] && command -v systemd-run >/dev/null 2>&1; then
+if [[ -n "${OMP_MEMORY_MAX:-}" ]] && command -v systemd-run >/dev/null 2>&1; then
     mem_max="$OMP_MEMORY_MAX"
     unset OMP_MEMORY_MAX
     export OMP_MEMORY_SCOPE="$mem_max"
@@ -670,7 +658,7 @@ elif [[ -n "${OMP_MEMORY_MAX:-}" ]] && command -v systemd-run >/dev/null 2>&1; t
     # clitest.test processes, each sizing its Go runtime to the host's 288 CPUs; the box counted
     # 669,042 tasks at 12:36Z, and nothing on it answered until a reset at 15:56Z
     # (dispatch://INFRA-5874). At the ceiling a fork inside the scope fails, and the box goes on.
-    # 131072, not the 32768 an agent box gets (scripts/agentbox, BOX_PIDS): every program here
+    # 131072: every program here
     # sizes its thread pools to the 288 CPUs (omp about 1,500 threads, each bazel server about 260,
     # each go tool about 145), and by 2026-12-15 16 of the 60 session scopes had reached 32768,
     # with up to 72,537 forks refused in one. A refused thread start aborts omp itself: JavaScriptCore's
@@ -686,7 +674,7 @@ elif [[ -n "${OMP_MEMORY_MAX:-}" ]] && command -v systemd-run >/dev/null 2>&1; t
     # times out ("Failed to start transient scope unit: Connection timed out"): 5 of 7 tries did
     # between 05:04 and 05:20Z on 2026-11-02, at load 450-520. A session started then would run
     # with no ceiling and no OOMPolicy, so the probe tries once more after 10 s before falling
-    # back. A box never reaches here: it took the branch above.
+    # back.
     scope_probe() {
         systemd-run --user --scope -q -p MemoryMax="$mem_max" -p MemorySwapMax=0 -p TasksMax="$tasks_max" \
             -p OOMPolicy=continue -- true >/dev/null 2>&1

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """scripts/tmux-resurrect-omp rewrites a saved pane into the command that resumes its session.
 
-Two things it must never do: read a session id out of text that is not an argument of the process
-(a prompt holding `git ls-tree -r f1006fe8` named a session that way), and bring back a session
-that moved to another machine.
+One thing it must never do: read a session id out of text that is not an argument of the process
+(a prompt holding `git ls-tree -r f1006fe8` named a session that way).
 """
 
 from __future__ import annotations
@@ -68,10 +67,6 @@ class ProfileSurvivesRestore(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        moved = self.root / "agentbox-moved"
-        moved.mkdir()
-        self.addCleanup(setattr, resurrect, "MOVED_INDEX", resurrect.MOVED_INDEX)
-        setattr(resurrect, "MOVED_INDEX", moved)
         self.fake_omp = self.root / "omp"  # comm "omp", like the real binary
         _ = self.fake_omp.write_bytes(Path("/bin/sleep").read_bytes())
         self.fake_omp.chmod(0o755)
@@ -150,27 +145,18 @@ class ProfileSurvivesRestore(unittest.TestCase):
                 pid = self.pane_running_omp(f"{index}/.omp/agent/sessions/-src", overlays)
                 self.assertEqual(self.restored_command(pid, "omp", "omp"), f"omp --resume {self.SID}")
 
-    def test_a_box_line_sets_no_context(self) -> None:
-        """session_env in scripts/agentbox gives a box's session its context."""
-        self.assertEqual(resurrect.resume_command("--dir /src", self.SID, None, "theorem"),
-                         f"agentbox new --drop-gone-dirs --dir /src -- omp --resume {self.SID}")
-
 
 class UnresolvedRestore(unittest.TestCase):
     SID: str = NamedSession.SID
-    BOX: str = "agentbox new --dir /work -- omp"
 
-    def rewrite(self, command: str, *, recovered: bool = False) -> tuple[str, str]:
+    def rewrite(self, command: str) -> tuple[str, str]:
         notices = io.StringIO()
         with tempfile.TemporaryDirectory() as directory:
             save = Path(directory) / "save.txt"
             fields = ["pane", "dev", "2", "1", ":*", "1", "title", ":/work", "1", "bash", ":" + command]
             _ = save.write_text("\t".join(fields) + "\n")
-            boxes = {"%9": (None, self.SID, None)} if recovered else {}
             with (patch.object(resurrect, "panes", return_value={("dev", "2", "1"): (100, "%9")}),
-                  patch.object(resurrect, "box_sessions", return_value=boxes),
                   patch.object(resurrect, "host_session_for", return_value=None),
-                  patch.object(resurrect, "moved_away", return_value=False),
                   contextlib.redirect_stderr(notices)):
                 rewrite = cast(Callable[[Path], tuple[int, int]], vars(resurrect)["rewrite"])
                 _ = rewrite(save)
@@ -179,9 +165,8 @@ class UnresolvedRestore(unittest.TestCase):
             return result[-1], notices.getvalue()
 
     def test_unresolved_resume_that_tmux_would_replay_is_removed(self) -> None:
-        for command in (f"{self.BOX} -c", f"{self.BOX} --continue --model demo", f"{self.BOX} --resume",
-                        f"{self.BOX} --session=", "omp --resume", f"{self.BOX} --continue={self.SID}",
-                        f"{self.BOX} -c={self.SID}"):
+        for command in ("omp --resume", "omp --resume --model demo", "omp --resume -c",
+                        "bash /home/u/.dotfiles/shims/omp --resume", f"omp --resume --continue={self.SID}"):
             with self.subTest(command=command):
                 saved, notice = self.rewrite(command)
                 self.assertEqual(saved, ":", "tmux-resurrect skips process replay for an empty command field")
@@ -189,41 +174,11 @@ class UnresolvedRestore(unittest.TestCase):
                 self.assertIn("dev:2.1", notice)
                 self.assertIn("omp --resume <id-or-prefix>", notice)
 
-    def test_unresolved_host_control_and_explicit_or_fresh_box_commands_are_unchanged(self) -> None:
-        for command in ("omp -c", f"{self.BOX} --resume {self.SID}", f"{self.BOX} -c {self.SID}",
-                        f"{self.BOX} --session={self.SID}", self.BOX, f"{self.BOX} -- -c"):
+    def test_unresolved_commands_tmux_would_not_replay_or_that_name_a_session_are_unchanged(self) -> None:
+        for command in ("omp -c", f"omp --resume {self.SID}", f"omp --resume={self.SID}",
+                        f"omp --resume -c {self.SID}", "nvim omp --resume"):
             with self.subTest(command=command):
                 self.assertEqual(self.rewrite(command), (":" + command, ""))
-
-    def test_resolved_box_keeps_its_session_by_id(self) -> None:
-        saved, notice = self.rewrite(f"{self.BOX} -c", recovered=True)
-        self.assertEqual(saved, f":agentbox new --drop-gone-dirs --dir /work -- omp --resume {self.SID}")
-        self.assertEqual(notice, "")
-
-
-class MovedAway(unittest.TestCase):
-    SID = "01a19700-0000-7000-8000-0000000e0001"
-
-    def setUp(self) -> None:
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.index = Path(self.temp.name) / "agentbox-moved"
-        self.index.mkdir()
-        self.old_index = resurrect.MOVED_INDEX
-        resurrect.MOVED_INDEX = self.index
-        self.addCleanup(setattr, resurrect, "MOVED_INDEX", self.old_index)
-        os.environ["AGENTBOX_HOST"] = "oldbox"
-        self.addCleanup(os.environ.pop, "AGENTBOX_HOST", None)
-
-    def test_a_session_that_left_this_machine_is_not_resumed_here(self) -> None:
-        (self.index / self.SID).write_text("from=oldbox\nto=devbox\ntime=2026-11-03T23:50:00Z\n", encoding="utf-8")
-        self.assertTrue(resurrect.moved_away(self.SID))
-
-    def test_a_marker_of_another_machine_or_none_holds_nothing(self) -> None:
-        self.assertFalse(resurrect.moved_away(self.SID), "no marker, nothing to hold")
-        (self.index / self.SID).write_text("from=devbox\nto=oldbox\n", encoding="utf-8")
-        self.assertFalse(resurrect.moved_away(self.SID),
-                         "a marker the move copied to the target is inert there")
 
 
 class NameNotUtf8(unittest.TestCase):

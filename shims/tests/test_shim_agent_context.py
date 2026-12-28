@@ -44,7 +44,7 @@ from stdin_cases import SSH_CONNECTION, SSH_PERSON, SSH_TTY, run_with_tty, run_w
 
 # shims/tmux holds the same function: it decides what it marks and what it refuses with it.
 COPIES = ("az", "gcloud", "gh", "git", "jj", "tmux")
-MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGENTBOX_SESSION",
+MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL",
            "CLAUDECODE", "ENVOY_SESSION_ID", "AGENT_SHIM_AGENT", "LEGION_ROLE", "LEGION_TREE",
            "LEGION_CONTROLLER", "LEGION_DAEMON_URL")
 ROUTING_INCLUDE = {
@@ -344,8 +344,7 @@ class TmuxPanes(unittest.TestCase):
 
     def test_run_shell_from_an_agent_runs_a_marked_command(self) -> None:
         # run-shell makes no pane and takes no -e, so its shell command gets an `env` prefix
-        # instead. It is marked and not refused: `scripts/agentbox move` starts the box
-        # relauncher with `tmux run-shell -b` (round 4 of INFRA-1538).
+        # instead. It is marked and not refused (round 4 of INFRA-1538).
         self.start_server(self.person_env)
         got = self.pane("run-shell", "-b", "-t", "s0", env=self.agent_env(), name="run-shell")
         self.assertEqual(got["omp"], "01a00000-0000-7000-8000-000000000000", got)
@@ -659,21 +658,6 @@ class TmuxMarkedArgv(unittest.TestCase):
                     got = self.argv(command, "-t", "s0", shape)
                     self.assertEqual(self.wrapped(got), shape)
                     self.assertNotIn("-e", got, "a command that takes no -e was given one")
-
-    def test_a_boxed_caller_leaves_the_shell_command_to_the_relay(self) -> None:
-        # Both wrappers would otherwise rewrite one command, and two rewrites broke `${#v}`
-        # (round 7). The relay wraps it, on the host where the tmux server is.
-        sock = self.dir / "relay.sock"
-        server = socket.socket(socket.AF_UNIX)
-        server.bind(str(sock))
-        self.addCleanup(server.close)
-        env = {**self.env, "OMP_SESSION_ID": self.MARKER, "AGENTBOX_TMUX_GUARD_SOCK": str(sock)}
-        done = subprocess.run([str(SHIMS / "tmux"), "-S", str(sock), "run-shell", "echo hello"],
-                              env=env, capture_output=True, text=True, timeout=30, check=False)
-        # The relay is a bare socket here, so the call gets no answer; what matters is the argv
-        # the shim sent, which the shim's own stub cannot show. The file is the proof: none.
-        self.assertFalse(list(self.dir.glob("**/agent-*")), "the shim wrapped a relayed command")
-        del done
 
     def test_a_command_that_hands_the_server_a_tmux_command_is_refused(self) -> None:
         for command in (["if-shell", "true", "new-window"], ["if", "true", "new-window"],

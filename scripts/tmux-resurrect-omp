@@ -19,7 +19,7 @@ on the command line, and is resolvable only while its fd is open.
 Each omp pane line is rewritten to a command that resumes that session where it
 was running, in the profile and the omp context it ran in:
 
-- a pane running omp on the host becomes `omp --resume <id>`, with
+- a pane running omp becomes `omp --resume <id>`, with
   `--profile <name>` after the id for a named profile (its session file sits
   under ~/.omp/profiles/<name>/, else its argv names it). The id comes first
   because `@resurrect-processes` matches `omp --resume`; omp reads `--profile`
@@ -35,20 +35,9 @@ was running, in the profile and the omp context it ran in:
   whose omp names no such overlay gets no variable; the shim selects the context
   as it does for a new session.
   A pane whose omp runs under a memory ceiling shows the shim as its command
-  (`bash …/shims/omp …`, which waits on the scope), not `omp`;
-- a pane running `agentbox new … -- …` (scripts/agentbox) shows the launcher
-  as its command; the omp process lives in the box under another uid, so it is
-  found by asking each box for omp processes whose TMUX_PANE names this pane,
-  and the line becomes `agentbox new <spec> -- omp --resume <id>`, where
-  <spec> is everything the launcher was given before `--` (its repos and -e
-  variables). A pane whose command carries no such launcher line (the exec
-  client naming the box, or a box launched before the `--` form) falls back to
-  the repo in the session file's own directory bucket (a box works in
-  ~/boxes/<box>/<repo>, so the bucket is `-boxes-<box>-<repo>`); the launcher
-  makes a fresh box and workspaces on resume, and omp relocates the session
-  file into its bucket.
+  (`bash …/shims/omp …`, which waits on the scope), not `omp`.
 
-`@resurrect-processes` in .tmux.conf lists both shapes. When the hook cannot
+`@resurrect-processes` in .tmux.conf lists that shape. When the hook cannot
 identify a session, it clears an unnamed resume that would otherwise replay.
 The pane comes back as a shell in the same directory.
 """
@@ -58,7 +47,6 @@ from __future__ import annotations
 import os
 import re
 import shlex
-import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -79,32 +67,9 @@ SESSION_FILE = re.compile(
 RESUME_ARG = re.compile(r"(?:^|\s)(?:--resume|--restore|-r)[=\s]+(?P<value>\S+)")
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:[0-9a-f-]*[0-9a-f])?$")
 FULL_SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
-# A pane whose foreground process is a box session. resurrect records the pane
-# leader's argv: the launcher itself (`bash /…/scripts/agentbox new …`, since
-# it waits on `docker run` to run the close phase rather than exec-ing it), a
-# `agentbox new <spec> -- omp --resume <id>` line, or the exec client naming the box.
-BOX_PANE = re.compile(r"(?:^|[\s/])agentbox(?:\s+new(?:\s|$)|-[^\s]+)")
-# What a launcher line was given before its `--`: repos and -e variables.
-LAUNCH_SPEC = re.compile(r"(?:^|[\s/])agentbox\s+new\s+(?P<spec>.+?)\s+--(?:\s|$)")
 MAX_DEPTH = 4
 MAX_PROCESSES = 32
 FIELD_SEP = "\t"
-
-# Run inside a box: every omp process's pane id, open session files and argv.
-BOX_SESSIONS_SCRIPT = r"""
-for p in $(pgrep -x omp); do
-  pane="$(tr '\0' '\n' < /proc/$p/environ 2>/dev/null | sed -n 's/^TMUX_PANE=//p')"
-  [ -n "$pane" ] || continue
-  printf 'arg\t%s\t0\t%s\n' "$pane" "$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)"
-  for fd in /proc/$p/fd/*; do
-    t="$(readlink "$fd" 2>/dev/null)" || continue
-    case "$t" in
-      */.omp/agent/sessions/*.jsonl|*/.omp/profiles/*/agent/sessions/*.jsonl)
-        printf 'fd\t%s\t%s\t%s\n' "$pane" "$(stat -c %Y "$t" 2>/dev/null || echo 0)" "$t" ;;
-    esac
-  done
-done
-"""
 
 
 def panes() -> dict[tuple[str, str, str], tuple[int, str]]:
@@ -197,8 +162,7 @@ def named_session(command: str) -> str | None:
     id is read from the LAST path component of its value: a prompt that holds
     `git ls-tree -r f1006fe8` named a session that way, and a subagent's
     transcript sits under its parent's directory, so the parent's id is in the
-    path of every child (2026-11-03, dotfiles c9aeae7b for the same rule in
-    scripts/agentbox).
+    path of every child (2026-11-03, dotfiles c9aeae7b).
     """
     try:
         words = shlex.split(command)
@@ -254,23 +218,6 @@ def launches_omp(command: str) -> bool:
     return bool(words) and os.path.basename(words[0]) == "omp"
 
 
-# A session `agentbox move --to <machine>` took to another machine must never be resumed here:
-# the move leaves `agentbox-moved` in the session's own directory and as
-# ~/.omp/agentbox-moved/<id>, with `from=` the machine it left.
-MOVED_INDEX = Path.home() / ".omp" / "agentbox-moved"
-
-
-def moved_away(sid: str) -> bool:
-    """True when that session moved away FROM this machine."""
-    try:
-        text = (MOVED_INDEX / sid).read_text(errors="replace")
-    except OSError:
-        return False
-    fields = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
-    here = os.environ.get("AGENTBOX_HOST") or socket.gethostname().split(".")[0]
-    return bool(fields) and fields.get("from") == here
-
-
 def cmdline(pid: int) -> str:
     try:
         return Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace").replace("\0", " ")
@@ -314,91 +261,21 @@ def host_session_for(pane_pid: int, full_command: str) -> tuple[str, str | None,
     return (sid, named_profile(full_command), None) if sid else None
 
 
-# The bucket a boxed session lives in. omp names it after the working directory, so where the
-# box tree is decides its shape: `-boxes-agentbox-<12 hex>-<repo>` under $HOME,
-# `--mnt-nvme-<user>-agentbox-boxes-agentbox-<12 hex>-<repo>--` on a machine whose boxes live on
-# the big disk (agentbox's BOXES). The box name is the anchor; the repo is what follows it.
-BOX_BUCKET = re.compile(r"-agentbox-[0-9a-f]{12}-(?P<repo>.+?)-*$")
-
-
-def box_sessions(boxes: list[str] | None = None) -> dict[str, tuple[str | None, str, str | None]]:
-    """pane id -> (repo or None, session id, profile or None) for every omp in the agentboxes named.
-
-    Every running agentbox when `boxes` is None. An open session file names all three; an idle
-    session's argv names the id and the profile, and that pane is restorable only when its own
-    launcher line carries the repo (`rewrite`).
-    """
-    if boxes is None:
-        boxes = subprocess.run(
-            ["docker", "ps", "--filter", "name=^agentbox-", "--format", "{{.Names}}"],
-            capture_output=True, text=True, timeout=10,
-        ).stdout.split()
-    best: dict[str, tuple[float, str | None, str, str | None]] = {}
-    for box in boxes:
-        # A wedged box must not stall every autosave (resurrect runs this hook inline).
-        try:
-            out = subprocess.run(
-                ["docker", "exec", box, "sh", "-c", BOX_SESSIONS_SCRIPT],
-                capture_output=True, text=True, timeout=10,
-            ).stdout
-        except subprocess.TimeoutExpired:
-            print(f"tmux-resurrect-omp: {box} did not answer within 10s; its panes are left as saved",
-                  file=sys.stderr)
-            continue
-        for line in out.splitlines():
-            parts = line.split(FIELD_SEP, 3)
-            if len(parts) != 4:
-                continue
-            kind, pane_id, mtime, target = parts
-            repo: str | None = None
-            if kind == "fd":
-                m = SESSION_FILE.search(target)
-                if not m:
-                    continue
-                sid = m.group("sid")
-                profile = m.group("profile")
-                bucket = BOX_BUCKET.search(m.group("bucket"))
-                # A session started outside a box (resumed into one from a
-                # mounted directory) has no repo in its bucket.
-                repo = bucket.group("repo") if bucket else None
-            else:
-                sid = named_session(target)
-                if sid is None:
-                    continue
-                profile = named_profile(target)
-            current = best.get(pane_id)
-            # An open session file is the live answer and outranks the argv the
-            # process started with, which is why `arg` lines carry mtime 0.
-            if current is None or float(mtime) > current[0]:
-                best[pane_id] = (float(mtime), repo, sid, profile)
-    return {pane: (repo, sid, profile) for pane, (_, repo, sid, profile) in best.items()}
-
-
-def resume_command(spec: str | None, sid: str, profile: str | None = None, context: str | None = None) -> str:
-    """The line a restored pane runs. A host session's line sets OMP_CONTEXT to the context it ran
-    in, when that is known; a box's session gets its own from session_env in scripts/agentbox. A
-    box's spec is what it was given when it started, so a --dir removed since then is left out
-    (`agentbox new --drop-gone-dirs`) instead of refusing the whole resume, which is how 01a1798a's
-    pane sat at a shell on 2026-11-02 at 16:23Z."""
+def resume_command(sid: str, profile: str | None = None, context: str | None = None) -> str:
+    """The line a restored pane runs. It sets OMP_CONTEXT to the context the session ran in, when
+    that is known."""
     resume = f"omp --resume {sid}" + (f" --profile {shlex.quote(profile)}" if profile else "")
-    if not spec:
-        return f"OMP_CONTEXT={context} {resume}" if context else resume
-    drop = "" if "--drop-gone-dirs" in spec.split() else "--drop-gone-dirs "
-    return f"agentbox new {drop}{spec} -- {resume}"
+    return f"OMP_CONTEXT={context} {resume}" if context else resume
 
 
-def would_replay_unnamed_resume(command: str, is_box: bool) -> bool:
-    # .tmux.conf allows "omp --resume" and "agentbox new", but not host "omp -c".
-    if not is_box and "omp --resume" not in command:
+def would_replay_unnamed_resume(command: str) -> bool:
+    # .tmux.conf allows "omp --resume", but not "omp -c".
+    if "omp --resume" not in command:
         return False
     try:
         words = shlex.split(command)
     except ValueError:
         words = command.split()
-    if is_box:
-        if "--" not in words:
-            return False
-        words = words[words.index("--") + 1:]
     if words and os.path.basename(words[0]) in SCRIPT_RUNNERS:
         words = words[1:]
     if not words or os.path.basename(words[0]) != "omp":
@@ -426,7 +303,6 @@ def would_replay_unnamed_resume(command: str, is_box: bool) -> bool:
 
 def rewrite(save_file: Path) -> tuple[int, int]:
     pane_map = panes()
-    boxed: dict[str, tuple[str | None, str, str | None]] | None = None
     lines = save_file.read_text().split("\n")
     rewritten = 0
     omp_panes = 0
@@ -437,33 +313,21 @@ def rewrite(save_file: Path) -> tuple[int, int]:
         if len(fields) != 11 or fields[0] != "pane":
             continue
         command, full_command = fields[9], fields[10][1:]
-        is_box = BOX_PANE.search(full_command) is not None
-        if command != "omp" and not is_box and not launches_omp(full_command):
+        if command != "omp" and not launches_omp(full_command):
             continue
         omp_panes += 1
         pane = (fields[1], fields[2], fields[5])
         located = pane_map.get(pane)
         restored: str | None = None
         if located is not None:
-            pane_pid, pane_id = located
-            if is_box:
-                if boxed is None:
-                    boxed = box_sessions()
-                if found_box := boxed.get(pane_id):
-                    repo, sid, profile = found_box
-                    launch = LAUNCH_SPEC.search(full_command)
-                    spec = launch.group("spec") if launch else repo
-                    # Do not resume a boxed session on the host when its repo is unknown.
-                    if spec is not None and not moved_away(sid):
-                        restored = resume_command(spec, sid, profile)
-            elif found_host := host_session_for(pane_pid, full_command):
-                sid, profile, context = found_host
-                if not moved_away(sid):
-                    restored = resume_command(None, sid, profile, context)
+            pane_pid, _ = located
+            if found := host_session_for(pane_pid, full_command):
+                sid, profile, context = found
+                restored = resume_command(sid, profile, context)
         if restored is not None:
             fields[10] = ":" + restored
             rewritten += 1
-        elif would_replay_unnamed_resume(full_command, is_box):
+        elif would_replay_unnamed_resume(full_command):
             fields[10] = ":"  # An empty full-command field skips tmux-resurrect's replay.
             session, window, index = pane
             print(f"tmux-resurrect-omp: {session}:{window}.{index}: left at a shell; "

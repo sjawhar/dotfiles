@@ -10,7 +10,7 @@ later, read from the version directory of the binary's real path. No stamp, or o
 gets no file. A list without omp/config.yml, or a checkout without the file, gets none either: omp
 refuses to start on an overlay that does not exist ("Config overlay not found").
 
-Technique, as test_agent_session_moved.py: a scratch DOTFILES_DIR whose agent-secrets-session execs
+Technique, as test_agent_session_spend.py: a scratch DOTFILES_DIR whose agent-secrets-session execs
 its argv, and an agent named `omp` at a path shaped as mise installs it
 (<installs>/<tool>/<version>/bin/omp) that prints its PI_CONFIG_FILES. AGENT_SESSION_SCRIPT names
 another copy of the script, as test_agent_session_gotmp.py allows.

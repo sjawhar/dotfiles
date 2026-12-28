@@ -165,11 +165,11 @@ fi
 
 # The one test every identity shim makes, copied into each of them
 # (shims/tests/test_shim_agent_context.py): a session marker of any harness — omp, a pi tool
-# bridge, Claude Code, an envoy session, an agent box, a Legion pane (LEGION_ROLE and the rest of
+# bridge, Claude Code, an envoy session, a Legion pane (LEGION_ROLE and the rest of
 # its runtime-owned set, packages/daemon/internal/runtime/tmux/spawn.go) — or the gh-app routing
 # include, or a command over SSH in a session with no terminal.
 agent_context() {
-    [[ -n "${OMP_SESSION_ID:-}${PI_SESSION_FILE:-}${PI_TOOL_BRIDGE_URL:-}${AGENTBOX_SESSION:-}${CLAUDECODE:-}${ENVOY_SESSION_ID:-}${AGENT_SHIM_AGENT:-}${LEGION_ROLE:-}${LEGION_TREE:-}${LEGION_CONTROLLER:-}${LEGION_DAEMON_URL:-}" ]] && return 0
+    [[ -n "${OMP_SESSION_ID:-}${PI_SESSION_FILE:-}${PI_TOOL_BRIDGE_URL:-}${CLAUDECODE:-}${ENVOY_SESSION_ID:-}${AGENT_SHIM_AGENT:-}${LEGION_ROLE:-}${LEGION_TREE:-}${LEGION_CONTROLLER:-}${LEGION_DAEMON_URL:-}" ]] && return 0
     local i v
     for ((i = 0; i < ${GIT_CONFIG_COUNT:-0}; i++)); do
         v="GIT_CONFIG_VALUE_$i"
@@ -178,9 +178,9 @@ agent_context() {
     # There is no exception for tmux. A pane takes the SERVER's environment, not the environment
     # of whoever asked for the pane, so "inside tmux means the person" let an agent's own
     # `tmux new-window` under the person's server produce a pane with no marker that then ran as
-    # the person (round 3 of INFRA-1538). The fix is the other way round: shims/tmux and
-    # scripts/agentbox-tmux-guard pass the caller's markers to the new pane with tmux's -e, so an
-    # agent's pane carries them and is caught above.
+    # the person (round 3 of INFRA-1538). The fix is the other way round: shims/tmux passes the
+    # caller's markers to the new pane with tmux's -e, so an agent's pane carries them and is
+    # caught above.
     # A command that arrives over SSH in a session with no controlling terminal (`ssh host az
     # account show`) is an agent's, not a person's. The session's terminal decides, not this
     # command's stdin and not SSH_TTY alone: a person's session has one (sshd's for an interactive

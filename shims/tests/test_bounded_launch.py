@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
-from bounded_launch import BOX_SCOPE_RUNNER, BoundedTestCase, scope_runner, write_executable
+from bounded_launch import BoundedTestCase, write_executable
 
 # A systemctl for launch's reads of its host scope (BoundedTestCase.scope_result), put first on PATH. It answers `show`,
 # for the properties asked, with answers.json's "early" answer until "delay" s after its first read and with its "late"
@@ -110,15 +110,10 @@ class BoundedLaunch(BoundedTestCase):
             self.launch(["/bin/sh", "-c", f"{shlex.quote(sys.executable)} -c {shlex.quote(eater)}; "
                                           f"echo after > {shlex.quote(str(after))}"], timeout=60)
         self.assertFalse(after.exists(), "the shell went on after its child's OOM kill")
-        plain = (r"(was killed by SIGKILL|exited 137 \(SIGKILL, or the command exited 137\)), and its cgroup recorded no "
-                 r"OOM kill")
+        plain = r"was killed by SIGKILL, and its cgroup recorded no OOM kill"
         with self.assertRaisesRegex(AssertionError, plain):
             self.launch(["/bin/sh", "-c", "kill -KILL $$"], timeout=60)
-        if scope_runner() == BOX_SCOPE_RUNNER:
-            with self.assertRaisesRegex(AssertionError, plain):
-                self.launch(["/bin/sh", "-c", "exit 137"], timeout=60)
-        else:
-            self.assertEqual(self.launch(["/bin/sh", "-c", "exit 137"], timeout=60).returncode, 137)
+        self.assertEqual(self.launch(["/bin/sh", "-c", "exit 137"], timeout=60).returncode, 137)
 
     @contextmanager
     def systemctl_answering(self, early: dict[str, str], late: dict[str, str], delay: float) -> Iterator[Path]:
@@ -144,8 +139,6 @@ class BoundedLaunch(BoundedTestCase):
         # ended and names the OOM kill. A read that shows the OOM kill while the manager still stops the scope does not
         # end the wait, so the scope's failed state is reset only once the scope ended, and the unit does not stay
         # loaded.
-        if scope_runner() == BOX_SCOPE_RUNNER:
-            self.skipTest("in an agent box launch names no host scope: shims/systemd-run reports an OOM kill itself")
         oom = {"ActiveState": "failed", "Result": "oom-kill"}
         stopping = {"ActiveState": "deactivating", "Result": "oom-kill"}
         for early in ({}, {"ActiveState": "active", "Result": "success"}, stopping):
@@ -160,8 +153,6 @@ class BoundedLaunch(BoundedTestCase):
         # The control of that wait: a SIGKILL with no OOM kill behind it is still named a plain SIGKILL. launch reads no
         # more once a read shows the scope ended, and when no read ever shows it, launch stops at its deadline rather
         # than hang. The deadline is 2 s here, not the harness's own, so the second case runs out its wait quickly.
-        if scope_runner() == BOX_SCOPE_RUNNER:
-            self.skipTest("in an agent box launch names no host scope: shims/systemd-run reports an OOM kill itself")
         self.scope_result_deadline = 2
         plain = r"was killed by SIGKILL, and its cgroup recorded no OOM kill"
         running = {"ActiveState": "active", "Result": "success"}

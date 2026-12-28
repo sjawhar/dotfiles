@@ -29,7 +29,7 @@ from gce_metadata_stub import MetadataStub, id_token  # noqa: E402 - found throu
 from stdin_cases import SSH_CONNECTION, SSH_TTY, run_with_tty, run_without_tty  # noqa: E402
 
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
-AGENT_MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGENTBOX_SESSION",
+AGENT_MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL",
                  "CLAUDECODE", "ENVOY_SESSION_ID", "AGENT_SHIM_AGENT", "LEGION_ROLE", "LEGION_TREE",
                  "LEGION_CONTROLLER", "LEGION_DAEMON_URL")
 TIMEOUT = 20

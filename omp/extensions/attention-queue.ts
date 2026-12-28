@@ -20,8 +20,7 @@
 // ones that still reach a listener are filtered here so a swap into a
 // different-sized cell never counts as typing.
 //
-// Runs unchanged in an agent box: TMUX and TMUX_PANE are passed in and
-// ~/.dotfiles and ~/.omp are mounted. Only a top-level session in omp's
+// Only a top-level session in omp's
 // terminal UI has a pane Sami answers, so every handler checks `answerable`:
 // a subagent binds these handlers too and inherits the parent's TMUX_PANE
 // (`ctx.agent.kind` is `"sub"` for anything spawned), and `omp -p` or
@@ -136,9 +135,7 @@ export default function (pi: ExtensionAPI) {
 	// now runs in this pane into the cockpit. omp awaits this handler for at most
 	// 2 s and then exits, and when omp is the pane's own command the pane's
 	// hangup ends omp's whole process group; the drop, in a session of its own,
-	// finishes whenever it gets the queue lock. In an agent box it dies with the
-	// container all the same; scripts/agentbox drops the pane from the host once
-	// the box is gone.
+	// finishes whenever it gets the queue lock.
 	pi.on("session_shutdown", (_event: unknown, ctx: Ctx) => {
 		if (!answerable(ctx)) return;
 		return drop(ctx);

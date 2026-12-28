@@ -1,37 +1,33 @@
 #!/usr/bin/env bash
 # agent-new: start a fresh omp agent for one request, in a new tmux pane, in one command.
 #
-#   agent-new [--box|--host] [--window W | --session S] [--repo R --name N [--base REF]]
+#   agent-new [--window W | --session S] [--repo R --name N [--base REF]]
 #             [--dry-run] REQUEST
 #
 # REQUEST is a Dispatch issue key (INFRA-897), a brief file (@brief.md or a path to one), or the
 # request as text. A key becomes a first message that tells the agent to read, claim and finish
 # the issue; a file is attached to the first message as omp's @file; text is sent as it is.
 #
-# --box     run the session in an agent box: the pane runs `agentbox new --dir <dir> -- omp …`
-#           (scripts/agentbox's header). The default on a Google VM (scripts/on-google-vm), where every
-#           session runs in a box (sami-devbox, dispatch://INFRA-993); --host is the default
-#           elsewhere and runs `omp` on the host. A brief outside <dir>, ~/src and
-#           /mnt/durable/<user> gives the box its directory as one more --dir.
 # --window  split a pane in this tmux window. Each stream has one window on sami-rocqperf
 #           (dispatch://INFRA-202, "Windows on sami-rocqperf"). A window that does not exist
 #           yet is made, as --session S --name W would make it (S:W; a bare W is in the caller's
 #           tmux session): on sami-devbox the stream windows are made by their first start.
 # --session open the pane as a new window named N in this tmux session, made if absent.
-#           Without --window or --session, a host session splits the caller's window, and a boxed
-#           session, or any session started outside tmux, opens a new window in the caller's
-#           tmux session (outside tmux: session `agents`). The window's name is N: --name, else
-#           the issue key in lower case, else the brief file's name without its extension.
+#           Without --window or --session, a session started in tmux splits the caller's window,
+#           and one started outside tmux opens a new window in tmux session `agents`. The
+#           window's name is N: --name, else the issue key in lower case, else the brief file's
+#           name without its extension.
 # --repo    start in a new worktree of ~/src/R at ~/src/R-N on branch N, cut by agent-workspace
 #           (from origin's default branch, or --base). Without --repo the pane starts in the
 #           caller's current directory, as typing `omp` there would.
 #
-# The pane runs through the user's interactive bash, so shims/omp and scripts/agent-session give
-# the session its usual environment (gh-app routing, shims-first PATH, secrets-broker identity),
-# and a box gets its own from scripts/agentbox. The pane exports OMP_CONTEXT=theorem before omp
-# starts: tmux gives a new pane its server's environment, not the caller's, so a host session would
-# otherwise take the machine's omp context file, and oryx's says `personal` (see shims/omp's
-# context selection). When omp exits, the pane keeps a shell; a box closes with it.
+# The pane runs `omp` on this machine through the user's interactive bash, so shims/omp and
+# scripts/agent-session give the session its usual environment (gh-app routing, shims-first PATH,
+# secrets-broker identity).
+# The pane exports OMP_CONTEXT=theorem before omp starts: tmux gives a new pane its server's
+# environment, not the caller's, so the session would otherwise take the machine's omp context
+# file, and oryx's says `personal` (see shims/omp's context selection). When omp exits, the pane
+# keeps a shell.
 # Why this exists: a request folded into a running session is done only where it
 # overlaps (dispatch://INFRA-897).
 set -euo pipefail
@@ -43,11 +39,9 @@ usage() {
     exit 2
 }
 
-window="" session="" repo="" name="" base="" dry=0 box=""
+window="" session="" repo="" name="" base="" dry=0
 while (($#)); do
     case "$1" in
-        --box) box=1; shift ;;
-        --host) box=0; shift ;;
         --window) window="${2:?--window needs a value}"; shift 2 ;;
         --session) session="${2:?--session needs a value}"; shift 2 ;;
         --repo) repo="${2:?--repo needs a value}"; shift 2 ;;
@@ -63,9 +57,6 @@ done
 (($#)) || usage
 request="$*"
 [[ -z "$window" || -z "$session" ]] || { echo "agent-new: give --window or --session, not both" >&2; exit 2; }
-if [[ -z "$box" ]]; then
-    if "$DOTFILES_DIR/scripts/on-google-vm"; then box=1; else box=0; fi
-fi
 
 brief=""
 if [[ "$request" =~ ^[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
@@ -91,30 +82,12 @@ else
     ws=()
 fi
 
-if ((box)); then
-    run=(agentbox new --dir "$dir")
-    # The box sees ~/src, /mnt/durable/<user>, its --dirs and the home allow-list, and nothing
-    # else of the host: a brief anywhere else would be a missing file in the box.
-    if [[ -n "$brief" ]]; then
-        brief_dir="${brief%/*}"
-        case "$brief/" in
-            "$dir"/* | "$HOME/src/"* | "/mnt/durable/$(id -un)/"*) ;;
-            *)
-                [[ "$brief_dir" != "$HOME" && "$brief_dir" != / ]] \
-                    || { echo "agent-new: a box cannot be given all of $brief_dir for the brief; put $brief in a directory of its own" >&2; exit 1; }
-                run+=(--dir "$brief_dir")
-                ;;
-        esac
-    fi
-    run+=(-- omp "$msg")
-else
-    run=(omp "$msg")
-fi
+run=(omp "$msg")
 pane_cmd="export OMP_CONTEXT=theorem; $(printf '%q ' "${run[@]}"); exec bash"
 
 in_tmux=0
 [[ -n "${TMUX_PANE:-}" ]] && in_tmux=1
-if [[ -z "$window" && -z "$session" ]] && ((in_tmux)) && ! ((box)); then
+if [[ -z "$window" && -z "$session" ]] && ((in_tmux)); then
     window="$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}:#{window_index}')"
 fi
 # A --window that does not exist yet is made (see --window). `tmux display-message -t` cannot tell: tmux 3.8 prints
@@ -177,6 +150,6 @@ if ! pane="$("${open[@]}" 2>/tmp/agent-new.$$.err)"; then
 fi
 rm -f /tmp/agent-new.$$.err
 
-echo "pane $pane in $where, directory $dir$( ((box)) && echo ', in an agent box')"
+echo "pane $pane in $where, directory $dir"
 ((${#ws[@]})) && echo "when done: agent-workspace rm $dir"
 exit 0

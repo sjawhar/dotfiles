@@ -3,8 +3,7 @@
 
 Reads a snapshot JSON (written by tmux-snapshot) and recreates the tmux
 workspace: windows, panes, working directories, and omp sessions, each resumed
-with the command the snapshot recorded (`omp --resume <id>`, or
-`agentbox new <spec> -- omp --resume <id>` for a session in an agent box).
+with the command the snapshot recorded (`omp --resume <id>`).
 """
 
 from __future__ import annotations

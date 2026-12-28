@@ -89,8 +89,7 @@
 // another id, and the process's broker identity, with the requests and grants
 // bound to it, stays under that first id for as long as the process runs. A
 // register that failed named nothing, so the next id the process switches to is
-// tried; no id is tried twice. It does nothing in a box (AGENTBOX_BOX: the box's
-// launcher names its session), with no helper socket, for a subagent (below), and
+// tried; no id is tried twice. It does nothing with no helper socket, for a subagent (below), and
 // for a subagent transcript resumed on its own: that process commits as its
 // session but is not it, and naming it would take that session's broker identity
 // from the process that holds it. A refusal writes one line that says what to run instead, and never
@@ -120,11 +119,8 @@
 // answers (a PATH wrapper that loops) falls back to jj's default user config
 // paths instead of holding the session past omp's 30 s extension-handler
 // deadline.
-//
-// In an agent box it also tells the box's runner (scripts/agentbox-run.ts) which session the box
-// runs, in one file the runner restarts from and nothing else: see BOX_SESSION_FILE below.
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -148,7 +144,7 @@ const SESSION_DIRECTORY = new RegExp(`^\\d{4}-\\d{2}-\\d{2}T[\\d-]+Z_(${UUID})$`
  *
  * Not the transcript's own header id: `omp --resume <header id>` of a subagent
  * transcript answers `Session "<id>" not found` (omp 18.16.0), and
- * `ls ~/.omp/agent/sessions/*\/*_<id>*.jsonl`, agentbox and
+ * `ls ~/.omp/agent/sessions/*\/*_<id>*.jsonl` and
  * agent-spend find only top-level ids. The owning session's id is the one a
  * reader of a commit can follow back, and the one that subagent's commits
  * carried before its parent died. Keep it so.
@@ -221,7 +217,7 @@ const CHILD_REFUSAL = /this process is in session (\S+), which cannot become ses
  * named one already. The rules are in the header above.
  */
 function nameSessionToHelper(id: string, report: (message: string) => void): void {
-	if (process.env.AGENTBOX_BOX || askedHelper.has(id)) return;
+	if (askedHelper.has(id)) return;
 	const sock =
 		process.env.AGENT_SECRETS_HELPER_SOCK ||
 		path.join(process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.() ?? 0}`, "agent-secrets", "helper.sock");
@@ -361,71 +357,12 @@ async function dropOverlays(): Promise<void> {
 	process.env.JJ_CONFIG = (process.env.JJ_CONFIG ? withoutOverlays(process.env.JJ_CONFIG) : "") || (await jjConfigBase());
 }
 
-// The session file of an agent box (dispatch://INFRA-1720, spec v13): `version=1`, this omp's
-// pid, the main session's id and its transcript path, one `key=value` per line. The box's runner
-// restarts the session this file names, resumed by that path, and refuses when there is none. It
-// used to guess instead -- the transcript omp held open, the newest file in a directory named
-// after the box, its own `--resume` flag -- and each guess was wrong for some session: one that
-// held no writer, worked in a shared tree, or had forked or switched since its launch.
-//
-// Only the omp the runner started writes it: AGENTBOX_RUNNER_PID is exported to every process in
-// the box, so an `omp -p` that a tool runs (whose parent is a shell) must not overwrite the
-// report of the session the box runs. Only for the main session: a subagent's and an advisor's
-// events reach these handlers in the same process, with `ctx.agent.kind === "sub"`. omp fires no
-// event when it changes a session's id silently or when /move moves its transcript, so turn_end,
-// each tool call and a timer write again whenever the id or path differs from the last report;
-// the in-box `agentbox restart` is itself a tool call, so the runner reads a current file. Each
-// write first saves the session (ensureOnDisk, as omp's own /new does), so a session with no
-// prompt yet has a transcript to resume. Written to a temporary file in the same directory and
-// renamed over the old one, so a reader never sees half a file.
-const IN_BOX = !!process.env.AGENTBOX_RUNNER_PID && process.env.AGENTBOX_RUNNER_PID === String(process.ppid);
-const BOX_SESSION_FILE = path.join(process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.()}`, "agentbox-session");
-const BOX_SESSION_INTERVAL_MS = Number(process.env.OMP_AGENTBOX_SESSION_MS) > 0 ? Number(process.env.OMP_AGENTBOX_SESSION_MS) : 10_000;
-
-type SessionSource = {
-	getSessionId?: () => string | undefined;
-	getSessionFile?: () => string | undefined;
-	ensureOnDisk?: () => Promise<void>;
-};
 type SessionContext = {
 	agent?: { kind: "main" | "sub" };
 	hasUI?: boolean;
 	ui?: { notify: (message: string, type?: "info" | "warning" | "error") => void };
-	sessionManager?: SessionSource;
+	sessionManager?: { getSessionFile?: () => string | undefined };
 };
-// One per process: omp rebinds this extension to every subagent session, in the same process.
-/** The main session's manager, kept from the last main event, which the timer reads. */
-let boxSession: SessionSource | undefined;
-/** What this omp last wrote to the session file. */
-let boxReported: { id: string; file: string } | undefined;
-let boxTimerStarted = false;
-
-async function reportBoxSession(session: SessionSource, always: boolean): Promise<void> {
-	try {
-		const id = session.getSessionId?.();
-		const file = session.getSessionFile?.();
-		if (!id || !file) return; // `--no-session`: nothing to resume
-		if (!always && id === boxReported?.id && file === boxReported.file) return;
-		await session.ensureOnDisk?.();
-		// Read again after the save: a report that started later may already have written a newer
-		// id, and this one must not put the older one back.
-		const nowId = session.getSessionId?.();
-		const nowFile = session.getSessionFile?.();
-		if (!nowId || !nowFile || nowFile.includes("\n")) return;
-		const tmp = `${BOX_SESSION_FILE}.${process.pid}.tmp`;
-		writeFileSync(tmp, `version=1\npid=${process.pid}\nsession=${nowId}\nfile=${nowFile}\n`);
-		renameSync(tmp, BOX_SESSION_FILE);
-		boxReported = { id: nowId, file: nowFile };
-	} catch {
-		// Never fatal for omp. Without a report the runner refuses a restart and says why.
-	}
-}
-
-async function reportBox(ctx: SessionContext, always: boolean): Promise<void> {
-	if (!IN_BOX || ctx.agent?.kind === "sub" || !ctx.sessionManager) return;
-	boxSession = ctx.sessionManager;
-	await reportBoxSession(ctx.sessionManager, always);
-}
 
 export default function (pi: ExtensionAPI) {
 	const ghConfigDir = agentGhConfigDir();
@@ -477,22 +414,7 @@ export default function (pi: ExtensionAPI) {
 			process.env.JJ_CONFIG = base; // degrade to no trailer, never a stale one
 		}
 	};
-	// The box's report first: `set` can wait on jj for seconds.
-	const onSession = async (event: unknown, ctx: SessionContext) => {
-		await reportBox(ctx, true);
-		await set(event, ctx);
-	};
-	pi.on("session_start", onSession);
-	pi.on("session_switch", onSession);
-	pi.on("session_branch", onSession);
-	if (IN_BOX) {
-		pi.on("turn_end", (_event: unknown, ctx: SessionContext) => reportBox(ctx, false));
-		pi.on("tool_call", (_event: unknown, ctx: SessionContext) => reportBox(ctx, false));
-		if (!boxTimerStarted) {
-			boxTimerStarted = true;
-			setInterval(() => {
-				if (boxSession) void reportBoxSession(boxSession, false);
-			}, BOX_SESSION_INTERVAL_MS).unref();
-		}
-	}
+	pi.on("session_start", set);
+	pi.on("session_switch", set);
+	pi.on("session_branch", set);
 }

@@ -4,16 +4,15 @@
 On a host with the agent-secrets helper's unit installed, the session execs the agent under
 `agent-secrets register --exec --`, keeping the pid, and adds `--wait 10` only while `agent-secrets
 machine login-status` prints `issued`. It registers nothing when `login-status` prints no state
-(the helper does not answer, or the client cannot run), when agent-secrets is missing, in a box
+(the helper does not answer, or the client cannot run), when agent-secrets is missing, in a pod
 (AGENT_SECRETS_KEY_DIR) or on a machine without the helper; the agent starts either way.
-test_agent_secrets_session_pod.py tests a pod or an agent box of Sami's image
-(DOTFILES_AGENT_SECRETS_POD_DIR).
+test_agent_secrets_session_pod.py tests a pod of Sami's image (DOTFILES_AGENT_SECRETS_POD_DIR).
 
 scripts/agent-secrets-login names the operator by the email they sign in to Dispatch with: a GitHub
 login is refused (exit 2) before the operator file is written.
 
-Every consumer of agent-secrets/broker.env (agent-secrets-session, agent-secrets-login, .bashrc,
-scripts/agentbox) ends with the same AGENT_SECRETS_URL,
+Every consumer of agent-secrets/broker.env (agent-secrets-session, agent-secrets-login, .bashrc)
+ends with the same AGENT_SECRETS_URL,
 by agent-secrets/broker-url.sh: broker.env's, or env.local's over it, exported with its record
 DOTFILES_AGENT_SECRETS_URL, when the caller has no URL or has the one a dotfiles load recorded (a
 stale default); a URL the caller chose itself stays.
@@ -43,7 +42,6 @@ BROKER_URL = next(
     if line.startswith("AGENT_SECRETS_URL=")
 )
 BASHRC = DOTFILES / ".bashrc"
-AGENTBOX = DOTFILES / "scripts" / "agentbox"
 STALE_URL = "https://stale.example"
 CHOSEN_URL = "http://127.0.0.1:8443"
 LOCAL_URL = "https://local.example"
@@ -364,8 +362,8 @@ class AgentSecretsSession(unittest.TestCase):
 
 
 class SourcedBrokerUrl(unittest.TestCase):
-    """.bashrc, which every shell sources, and scripts/agentbox, sourced as its own tests source it:
-    a child of the sourcing shell gets the URL and its record."""
+    """.bashrc, which every shell sources: a child of the sourcing shell gets the URL and its
+    record."""
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -403,11 +401,10 @@ class SourcedBrokerUrl(unittest.TestCase):
         return result.stdout.splitlines()[-1]
 
     def test_url_follows_broker_env_unless_the_caller_chose_one(self) -> None:
-        for path in (BASHRC, AGENTBOX):
-            for case, (caller, local, (url, mark)) in URL_CASES.items():
-                with self.subTest(file=path.name, case=case):
-                    write_env_local(self.home, local)
-                    self.assertEqual(self.child_sees(path, caller), f"URL={url} MARK={mark}")
+        for case, (caller, local, (url, mark)) in URL_CASES.items():
+            with self.subTest(case=case):
+                write_env_local(self.home, local)
+                self.assertEqual(self.child_sees(BASHRC, caller), f"URL={url} MARK={mark}")
 
 
 class HelperWrapper(unittest.TestCase):

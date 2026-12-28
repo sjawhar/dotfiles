@@ -466,10 +466,10 @@ is_box_routed_auth_login() {
     ((GCLOUD_READING_KINDS == 1)) && login_lands_on_box "$@"
 }
 
-# Agent session: the test `shims/gh` uses (omp's bash tool and eval kernel, an agentbox session,
+# Agent session: the test `shims/gh` uses (omp's bash tool and eval kernel,
 # anything launched with the gh-app routing include). Any other process is the user's own.
 agent_context() {
-    [[ -n "${OMP_SESSION_ID:-}${PI_SESSION_FILE:-}${PI_TOOL_BRIDGE_URL:-}${AGENTBOX_SESSION:-}${CLAUDECODE:-}${ENVOY_SESSION_ID:-}${AGENT_SHIM_AGENT:-}${LEGION_ROLE:-}${LEGION_TREE:-}${LEGION_CONTROLLER:-}${LEGION_DAEMON_URL:-}" ]] && return 0
+    [[ -n "${OMP_SESSION_ID:-}${PI_SESSION_FILE:-}${PI_TOOL_BRIDGE_URL:-}${CLAUDECODE:-}${ENVOY_SESSION_ID:-}${AGENT_SHIM_AGENT:-}${LEGION_ROLE:-}${LEGION_TREE:-}${LEGION_CONTROLLER:-}${LEGION_DAEMON_URL:-}" ]] && return 0
     local i v
     for ((i = 0; i < ${GIT_CONFIG_COUNT:-0}; i++)); do
         v="GIT_CONFIG_VALUE_$i"
@@ -478,9 +478,9 @@ agent_context() {
     # There is no exception for tmux. A pane takes the SERVER's environment, not the environment
     # of whoever asked for the pane, so "inside tmux means the person" let an agent's own
     # `tmux new-window` under the person's server produce a pane with no marker that then ran as
-    # the person (round 3 of INFRA-1538). The fix is the other way round: shims/tmux and
-    # scripts/agentbox-tmux-guard pass the caller's markers to the new pane with tmux's -e, so an
-    # agent's pane carries them and is caught above.
+    # the person (round 3 of INFRA-1538). The fix is the other way round: shims/tmux passes the
+    # caller's markers to the new pane with tmux's -e, so an agent's pane carries them and is
+    # caught above.
     # A command that arrives over SSH in a session with no controlling terminal (`ssh host az
     # account show`) is an agent's, not a person's. The session's terminal decides, not this
     # command's stdin and not SSH_TTY alone: a person's session has one (sshd's for an interactive
@@ -509,10 +509,7 @@ agent_context() {
 # locked` lines an hour. So an agent session's gcloud runs with CLOUDSDK_CONFIG at
 # $AGENT_SESSION_SCRATCH/gcloud: the session's own scratch directory (scripts/agent-session;
 # devbox/session-scratch-reap removes it once the session is gone), seeded from ~/.config/gcloud at the
-# session's first call by scripts/gcloud-session-config. An agentbox session has no such scratch;
-# its copy is at $XDG_RUNTIME_DIR/gcloud-session/<the session its marker names>/gcloud, seeded from
-# the host's ~/.config/gcloud that the box binds: boxes were 76 of about 120 processes still writing
-# that directory after the session copies went live (10:30Z). It is left alone when the caller set
+# session's first call by scripts/gcloud-session-config. It is left alone when the caller set
 # CLOUDSDK_CONFIG (the Linux eval lane gives each attempt its own) and where no copy can be made
 # (the call then runs on ~/.config/gcloud as before). A command whose change must outlive the session (a
 # sign-in, a credential activated or revoked, a property, a configuration, `init`, or a path an
@@ -559,20 +556,7 @@ private_dir() {
 use_session_config() { # ARGV
     agent_context || return 0
     [[ -z "${CLOUDSDK_CONFIG:-}" ]] || return 0
-    local scratch="${AGENT_SESSION_SCRATCH:-}" target origin copied key runtime="${XDG_RUNTIME_DIR:-}"
-    if [[ -z "$scratch" && -n "${AGENTBOX_BOX:-}${AGENTBOX_SESSION:-}" ]]; then
-        # An agentbox session has no scratch of its own, so its copy goes in the user's runtime directory, in a
-        # directory of the session its marker names: nobody else reaches it, and no other session of this user
-        # shares it. Until 2026-11-17 it was ${TMPDIR:-/tmp}/agentbox-gcloud-session, private inside a box, whose /tmp
-        # is its own, but on the host (a pane the tmux relay starts with a box's marker, a test) one fixed name in the
-        # shared /tmp, used by whoever made it first. With no private runtime directory there is no copy.
-        key="${AGENTBOX_SESSION:-${AGENTBOX_BOX:-}}"
-        key="${key//[^A-Za-z0-9._-]/_}"
-        [[ -n "$runtime" && "$key" != . && "$key" != .. ]] || return 0
-        private_dir "$runtime" && private_dir "$runtime/gcloud-session" create || return 0
-        scratch="$runtime/gcloud-session/$key"
-        private_dir "$scratch" create || return 0
-    fi
+    local scratch="${AGENT_SESSION_SCRATCH:-}" target origin copied
     [[ -n "$scratch" ]] && private_dir "$scratch" || return 0
     target="$scratch/gcloud"
     if persists_config_change "$@"; then
@@ -607,11 +591,9 @@ use_session_config() { # ARGV
             > /dev/null 2>&1 || return 0
     fi
     # A copy serves only the configuration directory it was made from, which its marker names. The scratch is shared
-    # by whatever shares the session's scratch or marker (a child with a HOME of its own, a test with a fake one), and
-    # the first call publishes its copy for all of them. Until 2026-11-17 any copy was taken: under the agentbox marker
-    # with no TMPDIR, gcloud tests that ran in parallel read /tmp/agentbox-gcloud-session/gcloud, which another test's
-    # HOME had made, and judged a person's login by a configuration directory that was not the caller's. A copy of
-    # another directory leaves this call on its own, as one that cannot be copied does.
+    # by whatever shares the session's scratch (a child with a HOME of its own, a test with a fake one), and the first
+    # call publishes its copy for all of them. A copy of another directory leaves this call on its own, as one that
+    # cannot be copied does.
     copied=""
     IFS= read -r copied 2> /dev/null < "$target/$GCLOUD_SESSION_COPIED" || true
     [[ "$copied" == "$origin" ]] || return 0
@@ -1174,8 +1156,8 @@ route_get_credentials_kubeconfig() {
 # its own CLOUDSDK_CONFIG. installers/gcloud-box.sh repairs ~/.config/gcloud once; this repairs
 # whichever dir a call uses, through the same scripts/gcloud-drop-azure-credential. The checks run
 # cheapest first, so a call elsewhere pays a file test and at most one grep: the store holds the
-# Azure path's bytes, this machine can be a Google VM (an agent box on one has GCE_METADATA_HOST,
-# set by scripts/agentbox; the VM itself has Google's DMI product name), and scripts/on-google-vm
+# Azure path's bytes, this machine can be a Google VM (GCE_METADATA_HOST names a metadata server,
+# as the tests set it; the VM itself has Google's DMI product name), and scripts/on-google-vm
 # says it is one. On an Azure box the second check stops it, so no call there waits for the
 # metadata lookup. The removal's report goes to stderr; a failed removal is reported and the call
 # runs anyway, and gcloud then says what is wrong.

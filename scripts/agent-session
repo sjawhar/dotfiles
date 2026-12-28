@@ -24,16 +24,14 @@
 #   - gives the session a TMPDIR of its own and sets defaults for the uv, Cargo and Go caches
 #     on a machine with a disk for them (below);
 #   - exports the model-spend telemetry variables when this machine holds the collector's token (below);
-#   - refuses to resume an omp session that `agentbox move --to` moved off this machine (below);
 #   - on a machine with the session database route, writes omp transcripts to Postgres and
-#     adopts a named file-backed session before resuming it; every resume keeps its id; a box
-#     made without the route keeps its own session on file storage when its runner restarts it,
-#     and OMP_SESSION_FILE_STORAGE=1 keeps one launch on file storage (below);
+#     adopts a named file-backed session before resuming it; every resume keeps its id, and
+#     OMP_SESSION_FILE_STORAGE=1 keeps one launch on file storage (below);
 #   - names omp/config.probe.yml, which turns the subagent progress probe on, in an omp session's
 #     PI_CONFIG_FILES only when the omp it runs is a release that holds the probe's fix (below);
 #   - sets none of DISPATCH_URL, DISPATCH_TOKEN(_FILE), ENVOY_URL, ENVOY_NATS_URL, ENVOY_TOKEN(_FILE)
 #     and NATS_NKEY_SEED(_FILE): each overrides one field of every profile's envoy.json, and would
-#     turn Envoy on for a profile that has none (scripts/agentbox's session_env sets none either);
+#     turn Envoy on for a profile that has none;
 #   - execs the first <agent> on PATH that is not a wrapper, through scripts/agent-secrets-session;
 #     for claude alone, next ~/.local/bin/claude, where Claude Code's installer puts it, unless it
 #     is a wrapper or a link to mise. A wrapper is a file whose real path is in a shims/ directory
@@ -56,7 +54,7 @@ set -euo pipefail
 # USERGROUPS_ENAB in login.defs), one started another way 0022, so the same command made
 # group-writable files in one session and not in the next: after the reset of 2026-11-25
 # (dispatch://INFRA-5874) every host session had 0002, and a test suite that refuses a
-# group-writable file failed on its own fixtures. A box's sessions run with docker's 0022.
+# group-writable file failed on its own fixtures.
 # This adds 022 to the caller's mask and keeps a stricter one (0077 stays 0077).
 umask "$(printf '%04o' $(( 8#$(umask) | 8#022 )))"
 
@@ -76,41 +74,14 @@ if [[ "${agent##*/}" == omp && -v OMP_CONTEXT ]]; then
     omp_retry_context=("OMP_CONTEXT=$OMP_CONTEXT")
 fi
 
-recover_box_resume() {
-    [[ "${AGENT_SESSION_PREPARE_ONLY:-}" != 1 && -z "${AGENTBOX_BOX:-}" ]] || return 0
-    [[ -n "${OMP_SESSION_LIVE_PROC:-}" || ! -e /.dockerenv ]] || return 0
-    [[ -d "${AGENTBOX_RUN_BASE:-/run/user/$UID/agentbox}" ]] || return 0
-    [[ -x "$DOTFILES_DIR/scripts/agentbox" ]] || return 0
-    local rc=0
-    "$DOTFILES_DIR/scripts/agentbox" recover-exec --resume-target "$1" || rc=$?
-    case "$rc" in 0) exit 0 ;; 1) return 0 ;; *) exit 3 ;; esac
-}
-
-# A session `agentbox move --to <machine>` moved to another machine runs THERE now, and one
-# session id must never run on two machines at once (dispatch://INFRA-993, R4). The move writes
-# a marker, `agentbox-moved`, in the session's own directory (its transcript path without
-# `.jsonl`, which holds its subagent transcripts) and the same file as
-# ~/.omp/agentbox-moved/<session id>, since a resume by id cannot afford the walk of the session
-# tree that finds the transcript (12.5 s on sami-rocqperf, 2026-11-02). Every launcher of omp
-# comes through here (shims/omp; scripts/agentbox-run.ts checks it too, in a box), so a resume of
-# that session - by path or by id (or a prefix of one) - stops here. The marker counts only on the
-# machine it names as `from=`: a copy that reaches the target with a later bulk copy is inert
-# there. The move removes it again when the resume on the target fails.
-
+# A session is not resumed while an omp on this machine runs it (scripts/omp-session-live): every
+# resume path comes through here - tmux-resurrect-omp, a pane restarter, a person - and on
+# 2026-11-03 two of them started 51 live sessions a second time. It waits up to 60 s, since a
+# relaunch that follows a hang-up starts while the old omp is still tearing down. Only exit 1 says
+# no omp runs it; any other answer (3: an SQL lease read that could not be read) is no answer, and
+# the session is not resumed on it.
 guard_file_resume() {
-    local moved_index="$HOME/.omp/agentbox-moved" this_machine
-    this_machine="${AGENTBOX_HOST:-$(hostname -s)}"
-    moved_refuse() {
-        local marker="$1" from="" to="" at=""
-        [[ -f "$marker" ]] || return 0
-        from="$(sed -n 's/^from=//p' "$marker" | head -1)"
-        [[ "$from" == "$this_machine" ]] || return 0
-        to="$(sed -n 's/^to=//p' "$marker" | head -1)"
-        at="$(sed -n 's/^time=//p' "$marker" | head -1)"
-        echo "agent-session: this session moved to $to at $at (marker $marker); it runs there now, and one session must not run on two machines. Resume it on $to. If that move failed, the move removes this marker itself; remove it by hand only after checking that the session is not running on $to." >&2
-        exit 3
-    }
-    local target="" continue_target="" prev="" arg marker
+    local target="" prev="" arg
     for arg in "$@"; do
         case "$arg" in --) break ;; --no-session|--goal|--goal=*|--fresh) return 0 ;; esac
         case "$prev" in
@@ -118,51 +89,17 @@ guard_file_resume() {
                 if [[ "$arg" != -* ]]; then target="$arg"; fi ;;
         esac
         case "$arg" in --resume=*|-r=*|--session=*|--restore=*|--session-id=*) target="${arg#*=}" ;; esac
-        if [[ "$prev" == @(--continue|-c) && "$arg" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
-            continue_target="$arg"
-        fi
         prev="$arg"
     done
-    if [[ -n "$target" ]]; then
-        if [[ "$target" == *.jsonl ]]; then
-            moved_refuse "${target%.jsonl}/agentbox-moved"
-            [[ "$target" =~ _([0-9a-f-]{36})\.jsonl$ ]] && moved_refuse "$moved_index/${BASH_REMATCH[1]}"
-        elif [[ "$target" =~ ^[0-9a-f-]+$ && -d "$moved_index" ]]; then
-            for marker in "$moved_index/$target"*; do moved_refuse "$marker"; done
-        fi
-    fi
-    unset -f moved_refuse
-    if [[ -n "${target:-$continue_target}" ]]; then
-        recover_box_resume "${target:-$continue_target}"
-    fi
-    # Nor is a session resumed while an omp on this machine runs it (scripts/omp-session-live):
-    # every resume path comes through here - tmux-resurrect-omp, a pane restarter, a move's
-    # relauncher, a person - and on 2026-11-03 two of them started 51 live sessions a second time.
-    # It waits up to 60 s, since a relaunch that follows a hang-up starts while the old omp is
-    # still tearing down.
-    # Inside an agent box omp-session-live refuses to answer about the HOST and exits 3, and a
-    # non-zero exit here used to read as "no omp runs it": measured 2026-11-05, `omp --resume <id>`
-    # run inside a box whose own omp was running that very session (pid 2433) passed this guard and
-    # started a second copy. A box can answer about ITSELF, which is where an in-box duplicate
-    # is made - an `agentbox restart` relaunch, a move's respawn, a person or an agent at the
-    # box's own shell - so it is asked that way, with its own /proc. A duplicate of this session
-    # in ANOTHER box, or on the host, is refused where such a launch happens: `agentbox new` on
-    # the host asks the host's /proc before it starts a box at all. Only exit 1 says no omp runs
-    # it; any other answer (3: a box or an SQL lease read that could not be read) is no answer, and
-    # the session is not resumed on it.
-    local live_env=() live_where="on this machine" live live_rc=0
-    if [[ -e /.dockerenv && -z "${OMP_SESSION_LIVE_PROC:-}" ]]; then
-        live_env=(env OMP_SESSION_LIVE_PROC=/proc)
-        live_where="in this agent box"
-    fi
     [[ -n "$target" ]] || return 0
-    live="$("${live_env[@]}" "$DOTFILES_DIR/scripts/omp-session-live" --wait "${AGENT_SESSION_LIVE_WAIT:-60}" "$target")" || live_rc=$?
+    local live live_rc=0
+    live="$("$DOTFILES_DIR/scripts/omp-session-live" --wait "${AGENT_SESSION_LIVE_WAIT:-60}" "$target")" || live_rc=$?
     if (( live_rc == 0 )); then
         # shellcheck disable=SC2001 # Format the first tab of each line in the listing.
-        echo "agent-session: session $target is running already $live_where ($(sed 's/\t/: /' <<<"$live" | paste -sd ';')); one session must not run twice, so it is not resumed. If that omp is stuck, end it by its pid first." >&2
+        echo "agent-session: session $target is running already on this machine ($(sed 's/\t/: /' <<<"$live" | paste -sd ';')); one session must not run twice, so it is not resumed. If that omp is stuck, end it by its pid first." >&2
         exit 3
     elif (( live_rc != 1 )); then
-        echo "agent-session: could not check whether session $target is running $live_where (omp-session-live exited $live_rc, above), so it is not resumed." >&2
+        echo "agent-session: could not check whether session $target is running on this machine (omp-session-live exited $live_rc, above), so it is not resumed." >&2
         exit 3
     fi
 }
@@ -190,13 +127,12 @@ for dir in "${dirs[@]}"; do PATH+=":$dir"; done
 export PATH
 
 # Envoy's machine identity. pi-envoy uses ENVOY_MACHINE_ID, else the kernel's hostname, which on
-# a Google VM is the FQDN. Nothing set it for a session outside an agent box, so an unboxed
-# session registered as `sami-devbox.us-west4-a.c.theorem-agent-infra.internal` while every boxed
-# session on the same machine registered as `sami-devbox` (scripts/agentbox sets it from
-# AGENTBOX_HOST): one machine appeared as two, and anything scoped to a machine -- a broadcast,
-# a role check, a census -- saw one group of them. A box's value, and any a caller chose, stay.
+# a Google VM is the FQDN: a session registered as `sami-devbox.us-west4-a.c.theorem-agent-infra.internal`
+# while others on the same machine registered as `sami-devbox`, so one machine appeared as two,
+# and anything scoped to a machine -- a broadcast, a role check, a census -- saw one group of them.
+# A value a caller chose stays.
 if [[ -z "${ENVOY_MACHINE_ID:-}" ]]; then
-    envoy_machine="${AGENTBOX_HOST:-$(hostname -s)}"
+    envoy_machine="$(hostname -s)"
     export ENVOY_MACHINE_ID="${envoy_machine%%.*}"
 fi
 
@@ -238,7 +174,7 @@ fi
 # it runs and installers/gcloud-sdk.sh for ~/.gcloud's SDK, but a gcloud run by its path past both
 # reads neither: a Google VM's snap /snap/bin/gcloud wrote one log file holding a made-up token on
 # sami-devbox on 2026-11-20. gcloud reads this variable before any configuration file. A value the
-# caller set is kept, as the shim keeps it. session_env in scripts/agentbox does the same in a box.
+# caller set is kept, as the shim keeps it.
 export CLOUDSDK_CORE_DISABLE_FILE_LOGGING="${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:-true}"
 
 # The codegraph CLI (pinned in mise.toml; omp's codegraph tool runs it) records each command it
@@ -247,7 +183,7 @@ export CLOUDSDK_CORE_DISABLE_FILE_LOGGING="${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:
 # On sami-devbox on 2026-11-21 its queue held 339 agent commands at 04:30Z, 90 minutes after its
 # first run there (the queue file's mtime, and the updated_at of ~/.codegraph/telemetry.json).
 # Legion's worker warm-up sets DO_NOT_TRACK; this is the narrower switch, so other tools keep their
-# own settings. A value the caller set is kept. session_env in scripts/agentbox does the same in a box.
+# own settings. A value the caller set is kept.
 export CODEGRAPH_TELEMETRY="${CODEGRAPH_TELEMETRY:-0}"
 
 # The omp context of each omp started from this session's environment: theorem, so
@@ -256,14 +192,12 @@ export CODEGRAPH_TELEMETRY="${CODEGRAPH_TELEMETRY:-0}"
 # it reads it before it execs this script: the variable decides the context of each omp this session
 # starts (an `omp -p` its tools or a script run), not this session's own. A caller's value is
 # replaced, since an omp started from Sami's own session (`personal` by oryx's file) is an agent's.
-# session_env in scripts/agentbox sets the same in a box, where it is the box session's own context.
 export OMP_CONTEXT=theorem
 
 # The broker secret Envoy's slack_post posts with: Theorem Bot's token. slack_post refuses to post
 # where this variable is unset, from the Legion release of cybermonklabs/legion#14760 on
-# (dispatch://INFRA-9191). The Legion Slack app's token serves Legion's own pods alone, and a box or
-# host session is not one of them, so a caller's value is replaced. session_env in scripts/agentbox
-# sets the same in a box.
+# (dispatch://INFRA-9191). The Legion Slack app's token serves Legion's own pods alone, and a host
+# session is not one of them, so a caller's value is replaced.
 export SLACK_POST_SECRET_NAME=THEOREM_BOT_SLACK_TOKEN
 
 # The leak checks' switch (scripts/leak-check.sh, dispatch://INFRA-3905): off until a check runs in
@@ -284,12 +218,11 @@ unset leak_check_switch
 
 # Machine-local environment, outside this public repository (dispatch://BET-765). A setting that
 # names a customer may not be committed here, so each machine keeps its own file and this reads it
-# if it exists. Sourced before the session starts, so every host session and every box gets it, and
+# if it exists. Sourced before the session starts, so every host session gets it, and
 # a value already in the environment still wins when the file uses the ${VAR:-default} form. Owned
 # by this user and not group- or world-writable, or it is ignored: it runs as the session.
-# New agent boxes already loaded the file on the host, keeping box-owned storage defaults.
 session_env="${XDG_CONFIG_HOME:-$HOME/.config}/agent-session/env"
-if [[ "${AGENTBOX_SESSION_ENV_LOADED:-}" != 1 && -f "$session_env" && -O "$session_env" ]]; then
+if [[ -f "$session_env" && -O "$session_env" ]]; then
     if [[ -n "$(find "$session_env" -perm /022 -print -quit 2> /dev/null)" ]]; then
         printf 'agent-session: ignoring %s: group- or world-writable\n' "$session_env" >&2
     else
@@ -313,32 +246,14 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
         if [[ -n "$login_home" && "$HOME" -ef "$login_home" ]]; then runtime_dir="/run/user/$UID"; fi
     fi
     dsn="${runtime_dir:+$runtime_dir/omp-session-sql/dsn}"
-    # Two launches keep a session on file storage on a machine with the route, as a restart keeps a
-    # SQL session on SQL:
-    #  - the launches of the runner of a box made without the route (scripts/agentbox-run.ts: the
-    #    box's start, and each in-place restart, which the runner spawns as its child after it
-    #    checked the transcript file). Such a box is one made before its host opted in, or one
-    #    `agentbox move --self` made for a session on file storage, and Docker cannot add the
-    #    route's mount or relay to a running box. omp-session-dsn refused those relaunches after the
-    #    runner had hung the old omp up, and four box sessions ended so, on 2026-12-22 and 2026-12-24
-    #    (01a27705, 01a294ea, 01a294cf, 01a294cd-48b9). The box's own environment says which store it
-    #    was made with: `agentbox new` gives OMP_SESSION_STORAGE=sql with the route's mount, and
-    #    nothing else does. A DSN file in the box's runtime directory is no route: one written there
-    #    by a run of omp-session-dsn in agentbox-ffcfd86bfcac sent its relaunch to SQL, which the box
-    #    cannot reach, and ended it (2026-12-24 11:24Z). Any other omp in such a box, a tool's or a
-    #    person's, is still refused below, with the host command that starts it in a box with the
-    #    route;
-    #  - a launch whose caller sets OMP_SESSION_FILE_STORAGE=1 to resume a file-storage session on
-    #    file storage (the host's restart loop of dispatch://INFRA-9191). It is read and unset here,
-    #    so an omp the session starts chooses its own store.
-    # Either still gets guard_file_resume's checks, and omp gets OMP_SESSION_STORAGE=file.
+    # A launch whose caller sets OMP_SESSION_FILE_STORAGE=1 resumes a file-storage session on file
+    # storage on a machine with the route, as a restart keeps a SQL session on SQL (the host's
+    # restart loop of dispatch://INFRA-9191). It is read and unset here, so an omp the session
+    # starts chooses its own store. It still gets guard_file_resume's checks, and omp gets
+    # OMP_SESSION_STORAGE=file.
     file_launch=false
     [[ "${OMP_SESSION_FILE_STORAGE:-}" != 1 ]] || file_launch=true
     unset OMP_SESSION_FILE_STORAGE
-    if [[ "${OMP_SESSION_STORAGE:-}" != sql && -n "${AGENTBOX_RUNNER_PID:-}" && "$PPID" == "$AGENTBOX_RUNNER_PID" ]] \
-        && [[ -n "${AGENTBOX_BOX:-}" || -e /.dockerenv ]]; then
-        file_launch=true
-    fi
     if "$file_launch"; then
         export OMP_SESSION_STORAGE=file
         unset OMP_SESSION_SQL_DSN_FILE OMP_SESSION_SQL_CREATE_TABLE
@@ -352,7 +267,7 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
         session_dir="${PI_CODING_AGENT_SESSION_DIR:-}" profile="" session_cwd="$PWD" resuming=false
         session_id="" fork_target="" resume_target="" resume_seen=false
         continuing=false continue_next="" continue_seen=false continue_pending=false
-        first_residual=true end_options=false unrecognized=false recovery_resume=true
+        first_residual=true end_options=false unrecognized=false
         adopt_args=() launch_args=("$@") messages=()
         full_id='^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
         # With no explicit target, a standalone full ID can be an import/check hint.
@@ -375,9 +290,6 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
                 fi
                 if "$continue_pending"; then continue_next="$arg"; continue_pending=false; fi
             fi
-            case "$flag" in
-                --no-session|--fresh|--goal|--help|-h|--version|-v|--fork) recovery_resume=false ;;
-            esac
             case "$flag" in
                 --) end_options=true ;;
                 --resume|-r|--restore|--session)
@@ -438,15 +350,9 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
             fi
         fi
         if [[ -n "$named_target" ]]; then adopt_args=("--include=$named_target" --named-only); fi
-        boxed=false
-        if [[ -n "${AGENTBOX_BOX:-}" || -e /.dockerenv ]]; then boxed=true; fi
-        if ! "$boxed" && "$recovery_resume" && [[ -n "$named_target" ]]; then
-            recover_box_resume "$named_target"
-        fi
         # A launch that names no session and asks for no resume starts a new one: it has nothing
         # to adopt, so it runs no adoption and no live-session check (Sami, INFRA-3905, 16:49Z).
-        if (( ${#adopt_args[@]} )) || { ! "$boxed" && "$resuming"; }; then
-            if "$boxed"; then adopt_args+=(--verify-only); fi
+        if (( ${#adopt_args[@]} )) || "$resuming"; then
             [[ -z "$session_dir" ]] || adopt_args+=(--session-dir "$session_dir")
             [[ -z "$profile" ]] || adopt_args+=(--profile "$profile")
             prepared_dir="$(/usr/bin/python3 "$DOTFILES_DIR/scripts/omp-session-adopt.py" prepare "${adopt_args[@]}" -- "$session_cwd")" || {
@@ -474,7 +380,7 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
                 fi
                 exit "$prepare_rc"
             }
-            if ! "$boxed" && [[ -v DOTFILES_OMP_ADOPTION_ROOT && -z "$session_dir" ]]; then
+            if [[ -v DOTFILES_OMP_ADOPTION_ROOT && -z "$session_dir" ]]; then
                 export PI_CODING_AGENT_SESSION_DIR="$prepared_dir"
             fi
         fi
@@ -508,16 +414,15 @@ if [[ "${AGENT_SESSION_PREPARE_ONLY:-}" == 1 ]]; then exit 0; fi
 # and the session received nothing.
 #
 # A session that proves another identity than the file's gets nothing from it, the sign-in client
-# included: a box or a pod (AGENT_SECRETS_KEY_DIR names its own key, and the host's sign-in client
-# never goes into one, agent-secrets/AGENTS.md), a test, a caller trading as another machine, or
-# one of another identity kind. AGENT_SECRETS_URL is left out on purpose: on a machine with the
+# included: a pod (AGENT_SECRETS_KEY_DIR names its own key, and the host's sign-in client never
+# goes into one, agent-secrets/AGENTS.md), a test, a caller trading as another machine, or one of
+# another identity kind. AGENT_SECRETS_URL is left out on purpose: on a machine with the
 # agent-secrets helper, scripts/agent-secrets-session sources agent-secrets/broker-url.sh, which
 # owns that rule and records DOTFILES_AGENT_SECRETS_URL, so a changed broker.env still reaches the
-# session. session_env in scripts/agentbox passes a box its own route (box_broker_route), from the
-# same reader.
+# session.
 route_reader="$DOTFILES_DIR/agent-secrets/machine-route.sh"
 if [[ -n "${AGENT_SECRETS_KEY_DIR:-}" ]]; then
-    : # A box or a pod: its key directory is its identity, and it takes none of the host's route.
+    : # A pod: its key directory is its identity, and it takes none of the host's route.
 elif [[ ! -r "$route_reader" ]]; then
     # A checkout always has it; a tree that does not, or holds it unreadable, is a fixture or a
     # broken install, and the session starts with the route it was handed, as it did before this
@@ -554,9 +459,7 @@ unset route_reader
 
 # Scratch and language caches on the big disk, where this machine has one (dispatch://INFRA-613).
 # A caller's non-default value wins, and a machine without the directory keeps the home defaults (a
-# laptop). An agent box sets its own cache variables (session_env in scripts/agentbox), which win. It
-# has the directory only as the root-owned parent of a path it was given under it, so this block runs
-# there but every mkdir in it fails, and CARGO_HOME, TMPDIR and GOTMPDIR stay as the box had them.
+# laptop).
 #
 # TMPDIR is per session: the directory is named for this shell's pid, which is the agent's own pid
 # (every hop from here is an exec), and devbox/session-scratch-reap, which an agent runs by hand,

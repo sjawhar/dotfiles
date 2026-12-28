@@ -108,7 +108,7 @@ class GcloudRouting(unittest.TestCase):
             (self.configs_dir / f"config_{name}").write_text("[core]\n", encoding="utf-8")
         (self.cloudsdk_config / "active_config").write_text("box\n", encoding="utf-8")
         # A TMPDIR of the test's own, so nothing a call writes there reaches the machine's /tmp, which every test and
-        # session shares. No XDG_RUNTIME_DIR: an agentbox session then makes no copy of the configuration directory.
+        # session shares.
         (self.stub_dir / "tmp").mkdir()
         self.env = {
             "PATH": f"{self.stub_dir}:{SHIMS}:/usr/bin:/bin",
@@ -1027,7 +1027,6 @@ class GcloudRouting(unittest.TestCase):
     AGENT_MARKERS = (
         {"OMP_SESSION_ID": "01a00000-0000-7000-8000-000000000000"},
         {"PI_SESSION_FILE": "/tmp/session.jsonl"},
-        {"AGENTBOX_SESSION": "1"},
         # What shims/tmux puts in the pane of an agent that had no marker of its own, so every
         # refusal below holds for the pane an SSH-only agent opens (round 5 of INFRA-1538).
         {"AGENT_SHIM_AGENT": "1"},
@@ -1330,8 +1329,7 @@ class GcloudRouting(unittest.TestCase):
         (copy / "active_config").write_text("box\n", encoding="utf-8")
         marker = copy / ".gcloud-session-copied"
         marker.write_text(f"{self.stub_dir / 'another-home'}/.config/gcloud\n", encoding="utf-8")
-        sessions = ({"AGENTBOX_SESSION": "1", "XDG_RUNTIME_DIR": str(runtime)},
-                    {**self.AGENT_MARKERS[0], "AGENT_SESSION_SCRATCH": str(scratch)})
+        sessions = ({**self.AGENT_MARKERS[0], "AGENT_SESSION_SCRATCH": str(scratch)},)
         for session in sessions:
             with self.subTest(session=session):
                 result = self.run_shim({**session, "CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"},
@@ -2304,8 +2302,8 @@ class GcloudLockLog(unittest.TestCase):
 
 class GcloudShimCopiesOnPath(unittest.TestCase):
     """Two copies of the shim on PATH must not take each other for the real gcloud: at 06:23Z on
-    2026-11-03 a scratch copy ahead of shims/ and the installed shim called each other until an
-    agent box's 8192 processes were used up (dispatch://INFRA-993). A copy is skipped when it has
+    2026-11-03 a scratch copy ahead of shims/ and the installed shim called each other until 8192
+    processes were used up (dispatch://INFRA-993). A copy is skipped when it has
     the same bytes or holds the shim's marker line (another version), and the real one runs."""
 
     def setUp(self) -> None:
@@ -2369,7 +2367,7 @@ class GcloudShimCopiesOnPath(unittest.TestCase):
 class GcloudSessionConfig(unittest.TestCase):
     """An agent session's gcloud runs on its own copy of ~/.config/gcloud, at $AGENT_SESSION_SCRATCH/gcloud, made at
     the session's first call: the shared sqlite stores on the root disk took 2,148 fsyncs in 300 s and gave 2,000-4,200
-    `database is locked` lines an hour (2026-11-03). A caller's CLOUDSDK_CONFIG, an agentbox, a process outside an agent
+    `database is locked` lines an hour (2026-11-03). A caller's CLOUDSDK_CONFIG, a process outside an agent
     session, and a session with no scratch directory keep the old directory; so does a command whose change must last,
     which also sets the session's copy aside so the next call copies again."""
 
@@ -2493,42 +2491,6 @@ class GcloudSessionConfig(unittest.TestCase):
                 self.assertEqual(self.run_shim(["auth", "list"]), str(self.copy))
                 self.assertEqual(self.rows(self.copy / "credentials.db"), ["-".join(args)])
         self.assertTrue(list(self.scratch.glob("gcloud.replaced.*")))
-
-    def test_an_agentbox_session_runs_on_a_copy_in_its_runtime_directory(self) -> None:
-        runtime = Path(self.tmp.name) / "runtime"
-        runtime.mkdir(mode=0o700)
-        box_copy = runtime / "gcloud-session" / "agentbox-0123" / "gcloud"
-        got = self.run_shim(["storage", "ls"], AGENT_SESSION_SCRATCH=None, AGENTBOX_BOX="agentbox-0123",
-                            XDG_RUNTIME_DIR=str(runtime))
-        self.assertEqual(got, str(box_copy))
-        self.assertEqual(self.rows(box_copy / "credentials.db"), ["refresh-1"])
-        for directory in (box_copy.parent, box_copy.parent.parent):
-            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
-        self.assertFalse(self.copy.exists())
-        self.assertEqual(self.rows(self.origin / "credentials.db"), ["refresh-1"], "the box's seed was written")
-
-    def test_two_agentbox_sessions_of_one_user_never_share_a_copy(self) -> None:
-        """A session with no scratch keeps its copy in <XDG_RUNTIME_DIR>/gcloud-session/<its session>, the user's own
-        directory, mode 0700: two sessions that share /tmp (on the host, panes the tmux relay starts with two boxes'
-        markers) share no copy. Until 2026-11-17 both took ${TMPDIR:-/tmp}/agentbox-gcloud-session/gcloud, and the
-        second ran on the first one's copy."""
-        shared_tmp = Path(self.tmp.name) / "shared-tmp"
-        shared_tmp.mkdir()
-        runtime = Path(self.tmp.name) / "runtime"
-        runtime.mkdir(mode=0o700)
-        env = {"AGENT_SESSION_SCRATCH": None, "TMPDIR": str(shared_tmp), "XDG_RUNTIME_DIR": str(runtime)}
-        for session in ("agentbox-aaaa", "agentbox-bbbb"):
-            with self.subTest(session=session):
-                got = self.run_shim(["storage", "ls"], AGENTBOX_SESSION=session, **env)
-                self.assertEqual(got, str(runtime / "gcloud-session" / session / "gcloud"))
-        self.assertEqual(list(shared_tmp.iterdir()), [], "a copy went to the shared /tmp")
-        # Controls: a runtime directory another user can reach, and none at all, make no copy.
-        runtime.chmod(0o755)
-        self.assertEqual(self.run_shim(["storage", "ls"], AGENTBOX_SESSION="agentbox-cccc", **env), "<unset>")
-        runtime.chmod(0o700)
-        self.assertEqual(self.run_shim(["storage", "ls"], AGENTBOX_SESSION="agentbox-cccc",
-                                       **{**env, "XDG_RUNTIME_DIR": None}), "<unset>")
-        self.assertFalse((runtime / "gcloud-session" / "agentbox-cccc").exists())
 
     def test_a_copy_that_cannot_be_made_leaves_the_call_on_the_shared_directory(self) -> None:
         (self.origin / "credentials.db").write_text("not a sqlite database")

@@ -31,15 +31,12 @@ shim_checkout_path() {
     _shim_checkout="${self%/shims/*}"
 }
 
-# A box can inherit DOTFILES_DIR from the image. If the running shim comes
-# from a mounted checkout, use that checkout's pin, not the image's.
+# The pin comes from the checkout DOTFILES_DIR names, else from the checkout this shim is in.
 pin_checkout_path() {
     _pin_checkout="${DOTFILES_DIR:-}"
-    if [[ -z "$_pin_checkout" || ( ! -e "$_pin_checkout/.git" && ( -n "${AGENTBOX_BOX:-}" || -f /etc/agentbox-identity ) ) ]]; then
+    if [[ -z "$_pin_checkout" ]]; then
         shim_checkout_path
-        if [[ -z "$_pin_checkout" || -e "$_shim_checkout/.git" ]]; then
-            _pin_checkout="$_shim_checkout"
-        fi
+        _pin_checkout="$_shim_checkout"
     fi
 }
 
@@ -234,8 +231,7 @@ if [[ -z "$_knives" ]]; then
     # The install holds <data dir>/.dotfiles-install.lock. oryx/install.sh's op step,
     # dotfiles-follow, dotfiles-sync, agent-session, installers/mise.sh and
     # installers/librarian-harness-host.sh hold the same lock around their `mise install`, so two
-    # installs into one data dir never run at the same time. Agent boxes mount the data dir, so
-    # the host and its boxes install once between them.
+    # installs into one data dir never run at the same time.
     # A call that finds the lock held waits for the pin, not for the lock: the other install can
     # put the pin in place minutes before it lets go. A failed install is not tried again for
     # 60 s, so an outage does not make every gh call wait for an install of its own.

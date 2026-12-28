@@ -2,8 +2,8 @@
 """Snapshot tmux workspace: capture pane state and omp session IDs.
 
 Non-destructive: reads each omp pane's session from the session file the omp
-process holds open (on the host, or inside an agent box), the same way
-tmux-resurrect-omp does, instead of interrupting running sessions.
+process holds open, the same way tmux-resurrect-omp does, instead of
+interrupting running sessions.
 """
 
 from __future__ import annotations
@@ -19,8 +19,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-# Session lookup is tmux-resurrect-omp's: find_omp/open_session for host panes,
-# box_sessions for panes running in an agent box.
+# Session lookup is tmux-resurrect-omp's (host_session_for).
 _loader = importlib.machinery.SourceFileLoader(
     "tmux_resurrect_omp", str(Path(__file__).resolve().parent / "tmux-resurrect-omp")
 )
@@ -109,56 +108,24 @@ def list_panes_for_session(tmux_session: str, own_pane_id: str | None) -> list[P
     return panes
 
 
-def launcher_spec(pane_pid: int) -> str | None:
-    """What an `agentbox new <spec> -- …` launcher under the pane was given before `--`."""
-    frontier = [pane_pid]
-    for _ in range(omp_sessions.MAX_DEPTH):
-        next_frontier: list[int] = []
-        for pid in frontier:
-            try:
-                argv = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf8", "replace")
-            except OSError:
-                argv = ""
-            m = omp_sessions.LAUNCH_SPEC.search(argv)
-            if m:
-                return m.group("spec")
-            next_frontier += omp_sessions.children(pid)
-        frontier = next_frontier
-    return None
-
-
-def find_session(pane: Pane, boxed: dict[str, tuple[str, str]] | None) -> tuple[str, str | None] | None:
-    """(session id, agentbox spec or None) of the omp session running in the pane."""
-    omp = omp_sessions.find_omp(pane.pane_pid)
-    if omp is not None:
-        sid = omp_sessions.open_session(omp)
-        if sid:
-            return sid, None
-    if boxed and pane.pane_id in boxed:
-        repo, sid = boxed[pane.pane_id]
-        return sid, launcher_spec(pane.pane_pid) or repo
-    return None
+def find_session(pane: Pane) -> tuple[str, str | None, str | None] | None:
+    """(session id, profile or None, omp context or None) of the omp session running in the pane."""
+    return omp_sessions.host_session_for(pane.pane_pid, "")
 
 
 def build_snapshot(panes: list[Pane], tmux_session: str) -> dict[str, object]:
-    boxed: dict[str, tuple[str, str]] | None = None
-    try:
-        boxed = omp_sessions.box_sessions()
-    except (OSError, subprocess.SubprocessError) as exc:
-        eprint(f"warning: agent boxes not checked: {exc}")
-
     pane_entries: list[dict[str, object]] = []
     matched = 0
     for pane in panes:
         ai_session: dict[str, str] | None = None
-        found = find_session(pane, boxed)
+        found = find_session(pane)
         if found:
-            sid, spec = found
+            sid, profile, context = found
             ai_session = {
                 "type": "omp",
                 "session_id": sid,
                 "title": pane.title,
-                "resume_cmd": omp_sessions.resume_command(spec, sid),
+                "resume_cmd": omp_sessions.resume_command(sid, profile, context),
             }
             matched += 1
         elif pane.command == "omp":

@@ -103,7 +103,6 @@ async function start(
 		"CLOUDSDK_CONFIG",
 		"GOOGLE_APPLICATION_CREDENTIALS",
 		"AGENT_SECRETS_HELPER_SOCK",
-		"AGENTBOX_BOX",
 		"DOTFILES_AGENT_SECRETS_POD_DIR",
 	]) {
 		delete env[key];
@@ -195,7 +194,6 @@ describe("a host omp session names itself to the secrets helper", () => {
 	});
 
 	test.each([
-		["in a box", "main", async () => ({ AGENT_SECRETS_HELPER_SOCK: await listen(path.join(home, "h.sock")), AGENTBOX_BOX: "agentbox-0123456789ab" })],
 		["for a subagent", "sub", async () => ({ AGENT_SECRETS_HELPER_SOCK: await listen(path.join(home, "h.sock")) })],
 		["with no socket", "main", async () => ({ AGENT_SECRETS_HELPER_SOCK: path.join(home, "absent.sock") })],
 		[
@@ -206,7 +204,7 @@ describe("a host omp session names itself to the secrets helper", () => {
 				return { AGENT_SECRETS_HELPER_SOCK: path.join(home, "file.sock") };
 			},
 		],
-	] as const)("doesNothingInABoxForASubagentOrWithNoSocket: %s", async (_name, kind, env) => {
+	] as const)("doesNothingForASubagentOrWithNoSocket: %s", async (_name, kind, env) => {
 		await start({ kind, file: transcript }, await env());
 		expect(logged()).toEqual([]);
 	});

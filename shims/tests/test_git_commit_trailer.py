@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 SHIMS = Path(__file__).parents[1]
-AGENT_MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGENTBOX_SESSION",
+AGENT_MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL",
                  "CLAUDECODE", "ENVOY_SESSION_ID", "AGENT_SHIM_AGENT", "LEGION_ROLE", "LEGION_TREE",
                  "LEGION_CONTROLLER", "LEGION_DAEMON_URL")
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
@@ -72,7 +72,7 @@ class GitCommitTrailerTest(unittest.TestCase):
         self.assertEqual(self.git("log", "-1", "--format=%B", env=self.plain).strip(), "work")
 
     def test_a_malformed_session_id_adds_no_trailer(self):
-        self.git("commit", "-q", "--allow-empty", "-m", "work", env={**self.plain, "OMP_SESSION_ID": "test-session", "AGENTBOX_SESSION": "1"})
+        self.git("commit", "-q", "--allow-empty", "-m", "work", env={**self.plain, "OMP_SESSION_ID": "test-session"})
         self.assertEqual(self.trailers(), [])
 
     def test_the_repository_commit_msg_hook_still_runs(self):

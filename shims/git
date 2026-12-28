@@ -8,9 +8,9 @@
 # push that may go to Legion when the real git is older than 2.54.0 and so would skip the
 # private-names check, and keep a pruning `git fetch` from deleting the destination of a
 # short-named refspec.
-# From inside an agent box every other box's worktree path looks missing, so a
-# prune there deletes live sessions' registrations in the shared store
-# (AGENTC-431: 17 bare prunes on 2026-09-26, from five boxes). A locked
+# A prune deletes the registration of every worktree whose path it cannot see, so a
+# prune can delete live sessions' registrations in the shared store
+# (AGENTC-431: 17 bare prunes on 2026-09-26). A locked
 # registration survives a prune. Everything else goes straight to the real git.
 # A git that hands a call back to this shim by exec (a test's fake that runs it again by its path)
 # is not chosen again, and a chain of passes, a fake that runs it as a child included, is refused
@@ -119,10 +119,10 @@ export DOTFILES_GIT_SHIM="$$ $((_marker_hops + 1)) $_handed"
 # caller's PATH omits the system dirs; appending keeps the caller's dirs first.
 PATH="$PATH:/usr/bin:/bin"
 
-# Same test as shims/gh: an omp session, an agentbox session, or anything
+# Same test as shims/gh: an omp session, or anything
 # launched with the gh-app routing include.
 agent_context() {
-    [[ -n "${OMP_SESSION_ID:-}${PI_SESSION_FILE:-}${PI_TOOL_BRIDGE_URL:-}${AGENTBOX_SESSION:-}${CLAUDECODE:-}${ENVOY_SESSION_ID:-}${AGENT_SHIM_AGENT:-}${LEGION_ROLE:-}${LEGION_TREE:-}${LEGION_CONTROLLER:-}${LEGION_DAEMON_URL:-}" ]] && return 0
+    [[ -n "${OMP_SESSION_ID:-}${PI_SESSION_FILE:-}${PI_TOOL_BRIDGE_URL:-}${CLAUDECODE:-}${ENVOY_SESSION_ID:-}${AGENT_SHIM_AGENT:-}${LEGION_ROLE:-}${LEGION_TREE:-}${LEGION_CONTROLLER:-}${LEGION_DAEMON_URL:-}" ]] && return 0
     local i v
     for ((i = 0; i < ${GIT_CONFIG_COUNT:-0}; i++)); do
         v="GIT_CONFIG_VALUE_$i"
@@ -131,9 +131,9 @@ agent_context() {
     # There is no exception for tmux. A pane takes the SERVER's environment, not the environment
     # of whoever asked for the pane, so "inside tmux means the person" let an agent's own
     # `tmux new-window` under the person's server produce a pane with no marker that then ran as
-    # the person (round 3 of INFRA-1538). The fix is the other way round: shims/tmux and
-    # scripts/agentbox-tmux-guard pass the caller's markers to the new pane with tmux's -e, so an
-    # agent's pane carries them and is caught above.
+    # the person (round 3 of INFRA-1538). The fix is the other way round: shims/tmux passes the
+    # caller's markers to the new pane with tmux's -e, so an agent's pane carries them and is
+    # caught above.
     # A command that arrives over SSH in a session with no controlling terminal (`ssh host az
     # account show`) is an agent's, not a person's. The session's terminal decides, not this
     # command's stdin and not SSH_TTY alone: a person's session has one (sshd's for an interactive
@@ -981,8 +981,8 @@ case "$verb" in
         cat >&2 << EOF
 git shim: \`git worktree prune\` is refused in an agent session (AGENTC-431).
 This repository keeps its worktree registrations in ${prune_common:-a store git did not name},
-which other sessions and agent boxes can share. From inside a box every other box's
-worktree looks missing, so a prune deletes live sessions' registrations; it did so 17 times
+which other sessions can share. A prune deletes the registration of every worktree whose
+path it cannot see, so a prune can delete live sessions' registrations; it did so 17 times
 on 2026-09-26.
 A prune runs only where no other session can have a worktree: a repository whose store lies
 under a temporary root (\$TMPDIR, /tmp, /var/tmp, /mnt/nvme/<user>/session-tmp,

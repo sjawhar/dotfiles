@@ -19,7 +19,7 @@ from test_jj_lock_shim import real_jj  # noqa: E402
 
 SHIMS = Path(__file__).parents[1]
 SCRIPTS = SHIMS.parent / "scripts"
-AGENT_MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGENTBOX_SESSION",
+AGENT_MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL",
                  "CLAUDECODE", "ENVOY_SESSION_ID", "AGENT_SHIM_AGENT", "LEGION_ROLE", "LEGION_TREE",
                  "LEGION_CONTROLLER", "LEGION_DAEMON_URL")
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
