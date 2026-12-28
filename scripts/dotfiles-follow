@@ -159,8 +159,9 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from functools import cache
+from io import UnsupportedOperation
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, cast
 
@@ -1418,8 +1419,7 @@ def replacement_registration(listed: list[tuple[str, str]]) -> tuple[str | None,
 
 
 def require_sparse_clone(clone: Path, git: Callable[..., str]) -> None:
-    """Require the configured origin, sparse checkout directories and on-demand blob fetching.
-    GIT runs a Git command in a directory."""
+    """Check the Git origin, sparse checkout configuration and partial clone filter."""
     held = (
         git(["config", "remote.origin.url"], clone, check=False).strip(),
         git(["config", "--bool", "core.sparseCheckout"], clone, check=False).strip(),
@@ -1428,9 +1428,9 @@ def require_sparse_clone(clone: Path, git: Callable[..., str]) -> None:
     )
     if held != (REPLACEMENT_REMOTE, "true", REPLACEMENT_PATHS, "blob:none"):
         raise TeamCatalogStopped(
-            f"{display_path(clone)} is not a clone of {REPLACEMENT_REMOTE} that checks out"
-            f" {' and '.join(REPLACEMENT_PATHS)} alone and fetches blobs on demand (origin,"
-            f" core.sparseCheckout, cone, filter: {held}); move it away, and the next run clones it again"
+            f"{display_path(clone)} must use origin {REPLACEMENT_REMOTE}, sparse directories"
+            f" {' and '.join(REPLACEMENT_PATHS)}, and a blob:none filter (found origin,"
+            f" core.sparseCheckout, sparse directories, filter: {held}). Move it away to clone it again."
         )
 
 
@@ -2081,19 +2081,24 @@ class Cutover:
 
     def write(self, path: Path, data: bytes, *, mode: int | None = None) -> None:
         target = path.resolve()
-        stage = self.data
-        if target.parent.stat().st_dev != stage.stat().st_dev:
-            stages = self.state["stages"]
-            parent = str(target.parent)
-            if parent not in stages:
-                stage = Path(tempfile.mkdtemp(prefix=f"{self.backup.name}-", dir=target.parent))
-                stages[parent] = [str(stage), directory_identity(stage)]
-                self.persist()  # No write goes to this directory until its identity is recorded.
-            else:
-                saved, identity = stages[parent]
-                stage = Path(saved)
-                if directory_identity(stage) != identity:
-                    raise OSError(f"cutover write directory moved: {display_path(stage)}")
+        try:
+            write_whole(path, data, staging=self.data, mode=mode)
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+        else:
+            return
+        # Separate mounts of the same filesystem also need a stage beside the destination.
+        stages = self.state["stages"]
+        parent = str(target.parent)
+        saved, identity = stages.get(parent, (None, None))
+        stage = Path(saved) if saved is not None else None
+        if stage is None or cutover_identity(stage) is None:
+            stage = Path(tempfile.mkdtemp(prefix=f"{self.backup.name}-", dir=target.parent))
+            stages[parent] = [str(stage), directory_identity(stage)]
+            self.persist()
+        elif directory_identity(stage) != identity:
+            raise OSError(f"cutover write directory moved: {display_path(stage)}")
         write_whole(path, data, staging=stage, mode=mode)
 
     def restore(self) -> None:
@@ -2212,18 +2217,31 @@ def recover_cutover(downloads: MarketplaceDownloads, plugins: Path) -> None:
         if sum((active, settled, reserved)) > 1:
             raise OSError("more than one cutover reference exists")
         if not (active or settled or reserved):
-            # V11 did not record who owned the backup, its exact scope or whether it committed.
-            # A matching registry preimage gives a reason to stop, never authority to use it.
-            cache = plugins / "cache"
-            for backup in cache.glob(".cutover-before-*"):
+            # A legacy registry preimage can show a pending switch without authorizing rollback.
+            try:
+                backups = list((plugins / "cache").iterdir())
+            except FileNotFoundError:
+                return
+            for backup in backups:
+                if not backup.name.startswith(".cutover-before-"):
+                    continue
+                identity = cutover_identity(backup)
+                if identity is None or identity[2] != stat.S_IFDIR:
+                    continue
                 old = backup / "file-1"
-                if backup.is_symlink() or old.is_symlink() or not old.is_file():
+                identity = cutover_identity(old)
+                if identity is None or identity[2] != stat.S_IFREG:
                     continue
                 try:
-                    rows = json.loads(old.read_bytes())["marketplaces"]
-                    sources = [(row["name"], row["sourceUri"]) for row in rows]
-                except (OSError, ValueError, TypeError, KeyError):
-                    continue
+                    rows = native_object(old).get("marketplaces")
+                except ValueError as error:
+                    raise ValueError(f"invalid marketplace records in {display_path(old)}: {error}") from error
+                if not isinstance(rows, list) or any(
+                    not isinstance(row, dict) or not isinstance(row.get("name"), str)
+                    or not isinstance(row.get("sourceUri"), str) for row in rows
+                ):
+                    raise ValueError(f"invalid marketplace records in {display_path(old)}")
+                sources = [(row["name"], row["sourceUri"]) for row in rows]
                 if replacement_registration(sources)[0] == "repository":
                     raise OSError(f"legacy backup has no ownership or transaction state: {display_path(backup)}")
             return
@@ -2262,10 +2280,11 @@ def recover_cutover(downloads: MarketplaceDownloads, plugins: Path) -> None:
             if directory_identity(state.data) != state.state["preimage_directory"]:
                 raise OSError(f"cutover preimage directory was replaced: {display_path(state.data)}")
         clone = Path(state.state["clone"])
-        if registered_clone(str(clone)) is None or clone.resolve() != clone:
+        if registered_clone(str(clone)) is None or ".." in clone.parts or (clone.is_dir() and clone.resolve() != clone):
             raise OSError(f"invalid cutover clone {display_path(clone)}")
-        downloads.lock_directory(clone.parent)
-        downloads.lock_directory(clone)
+        # The registry and stores are shared with agent boxes. Their catalog clones are private.
+        downloads.lock_directory(clone.parent, optional=True)
+        downloads.lock_directory(clone, optional=True)
         state.finish(downloads)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         raise CutoverRecoveryError(f"cannot settle marketplace cutover at {display_path(anchor)}: {error}") from error
@@ -2928,6 +2947,20 @@ def put_back_marketplace_lock(
     return ""
 
 
+def report_marketplace_failure(message: str) -> None:
+    # A failed flush of buffered stderr can otherwise replace the exit status at Python shutdown.
+    stream = sys.stderr
+    if stream is None:
+        return
+    with suppress(OSError, ValueError):
+        try:
+            fd = stream.fileno()
+        except UnsupportedOperation:
+            print(message, file=stream, flush=True)
+        else:
+            _ = os.write(fd, (message + "\n").encode(stream.encoding or "utf-8", "backslashreplace"))
+
+
 @contextmanager
 def marketplace_transaction(plugins: Path):
     # Lock stable directories by inode so aliases of the same registry, store, or checkout share
@@ -2952,7 +2985,7 @@ def marketplace_transaction(plugins: Path):
                 downloads.cleanup.close()
         except BaseException:
             if downloads.restore_failure:
-                print(downloads.restore_failure, file=sys.stderr, flush=True)
+                report_marketplace_failure(downloads.restore_failure)
             raise
 
 
@@ -3113,13 +3146,14 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
     pending and any cutover started by this run settled. Ordinary failures return 1.
 
     The step puts back the lock's original bytes, including any uncommitted edit. SIGTERM
-    exits 143 after stopping the running command and attempting rollback, or 3 in installer mode
-    if the cutover state is still unknown.
+    exits 143 after stopping the running command and attempting any rollback this run registered.
+    In installer mode it exits 3 if the cutover state is still unknown.
     """
 
     prefix = "dotfiles-follow: team catalog: "
     lock = repo / MARKETPLACE_LOCK
     downloads = None
+    failure = ""
     try:
         with marketplace_transaction(lock.parent) as downloads:
             target = None if installer else catalog_target(repo, MARKETPLACE_COMMAND_TIMEOUT)
@@ -3129,28 +3163,28 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
                     if target and target.claude else "omp plugin commands are not run because the machine profile is legion."
                 )
                 if why:
-                    print(f"{prefix}{why}", file=sys.stderr, flush=True)
+                    report_marketplace_failure(f"{prefix}{why}")
                     return 1
                 return 0
             if not lock.is_file():
                 print(f"team catalog: {display_path(lock)} does not exist, so no omp plugin command runs.", flush=True)
                 why = "" if installer else finish_catalog_tools(repo, None, target, MARKETPLACE_TIMEOUT)
                 if why:
-                    print(f"{prefix}{why}", file=sys.stderr, flush=True)
+                    report_marketplace_failure(f"{prefix}{why}")
                     return 1
                 return 0
             code = run_team_catalog_locked(repo, lock, installer, prefix, target, downloads)
             downloads.committed = code == 0
     except CutoverRecoveryError as error:
-        print(f"{prefix}{error}", file=sys.stderr, flush=True)
+        failure = str(error)
         code = 1
     except BlockingIOError as error:
-        print(f"{prefix}cannot lock the Oh My Pi marketplace step in {display_path(lock.parent)}: {error}", file=sys.stderr, flush=True)
+        failure = f"cannot lock the Oh My Pi marketplace step in {display_path(lock.parent)}: {error}"
         code = 1
     except Exception as error:
         if not installer and not isinstance(error, (OSError, ValueError, AttributeError, KeyError, TypeError)):
             raise
-        print(f"{prefix}marketplace state is UNKNOWN: {error}", file=sys.stderr, flush=True)
+        failure = f"marketplace state is UNKNOWN: {error}"
         code = 1
     except SystemExit as stopped:
         if not installer or stopped.code != 143:
@@ -3158,12 +3192,14 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
         code = 143
     else:
         if downloads is not None and downloads.restore_failure:
-            print(f"{prefix}{downloads.restore_failure}", file=sys.stderr, flush=True)
+            failure = downloads.restore_failure
             code = 1
     # Entering the transaction proves recovery completed under lock. Starting another switch
     # invalidates that proof until its own commit or rollback finishes.
     if installer and (downloads is None or downloads.cutover_unresolved):
-        return TEAM_CATALOG_UNRESOLVED_CUTOVER
+        code = TEAM_CATALOG_UNRESOLVED_CUTOVER
+    if failure:
+        report_marketplace_failure(f"{prefix}{failure}")
     return code
 
 
@@ -3174,7 +3210,7 @@ def run_team_catalog_locked(
     try:
         saved = lock.read_bytes()
     except OSError as error:
-        print(f"{prefix}cannot read {display_path(lock)}: {error}", file=sys.stderr, flush=True)
+        report_marketplace_failure(f"{prefix}cannot read {display_path(lock)}: {error}")
         return 1
     failures: list[str] = []
     restore_failed = False
@@ -3200,13 +3236,13 @@ def run_team_catalog_locked(
             why = put_back_marketplace_lock(lock, saved, write=state.write) if state else put_back_marketplace_lock(lock, saved)
         if why:
             restore_failed = True
-            print(f"{prefix}{why}", file=sys.stderr, flush=True)
+            report_marketplace_failure(f"{prefix}{why}")
     if not installer and not failures and not restore_failed:
         why = finish_catalog_tools(repo, team, target, MARKETPLACE_TIMEOUT, cutover=downloads.cutover_state)
         if why:
             failures.append(why)
     for line in failures:
-        print(f"{prefix}{line}", file=sys.stderr, flush=True)
+        report_marketplace_failure(f"{prefix}{line}")
     return 1 if failures or restore_failed else 0
 
 

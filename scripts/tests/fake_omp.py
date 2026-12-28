@@ -620,16 +620,15 @@ def move_calls(old: str, new: str) -> list[list[str]]:
 
 # The remote dotfiles-follow clones the replacement's local catalog from (REPLACEMENT_REMOTE).
 REPLACEMENT_REMOTE = "https://github.com/theorem-labs/agent-infra.git"
-# A file of the replacement's repository outside the two directories its clone checks out.
+# Paths the catalog clone should leave out, including a sibling in the plugins directory.
 OUTSIDE_PATHS = "envoy/outside.txt"
+SIBLING_PLUGIN = "plugins/other/SKILL.md"
 
 
 def publish_agent_infra(remote: Path, version: str | None = "2.0.0", skill: str = "Synthetic skill\n", branch: str = "main") -> str:
-    """Commit theorem-labs/agent-infra's catalog at VERSION (none in the catalog or the plugin's
-    manifest when None), a root README, its one skill holding SKILL, and a file outside
-    .claude-plugin and plugins/agent-infra, on BRANCH of REMOTE. The repository serves
-    partial clones. REMOTE's HEAD, the branch a clone follows by default, is left on BRANCH. Returns
-    the commit."""
+    """Publish a catalog, a root README and a sample skill, plus files outside the catalog's
+    sparse checkout. Return the commit. A new remote starts on main and serves partial clones.
+    For an existing remote, check out BRANCH before publishing."""
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(remote.parent), "GIT_CONFIG_GLOBAL": os.devnull,
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
@@ -654,6 +653,7 @@ def publish_agent_infra(remote: Path, version: str | None = "2.0.0", skill: str 
         "plugins/agent-infra/.claude-plugin/plugin.json": json.dumps({"name": "agent-infra", **stamp}),
         "plugins/agent-infra/skills/sample/SKILL.md": skill,
         OUTSIDE_PATHS: f"outside the catalog at {version} with {skill}",
+        SIBLING_PLUGIN: "A different plugin\n",
     }
     for path, text in files.items():
         (remote / path).parent.mkdir(parents=True, exist_ok=True)

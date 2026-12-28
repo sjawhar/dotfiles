@@ -1944,6 +1944,9 @@ class TeamCatalogStep(unittest.TestCase):
         outside = Path(fake_omp.OUTSIDE_PATHS)
         self.assertTrue((machine.remote / outside).is_file(), outside)
         self.assertFalse(os.path.lexists(clone / outside.parts[0]), outside)
+        sibling = Path(fake_omp.SIBLING_PLUGIN)
+        self.assertTrue((machine.remote / sibling).is_file(), sibling)
+        self.assertFalse(os.path.lexists(clone / sibling.parent), sibling)
 
     def registered_row(self, machine: SimpleNamespace) -> dict[str, str]:
         """agent-infra's one row in Oh My Pi's registry."""
@@ -2214,6 +2217,85 @@ with patch.object(os, "fdopen", interrupt_write), patch.object(os, "mkdir", inte
 
     def cutover_backups(self, machine: SimpleNamespace) -> list[Path]:
         return sorted((machine.lock.parent / "cache").glob(".cutover-before-*"))
+
+    def test_recovery_after_a_box_switch_with_a_missing_private_data_home(self) -> None:
+        for boundary in ("registry", "upgrade", "committed"):
+            with self.subTest(boundary=boundary):
+                machine = self.cutover_machine()
+                machine.env["AGENTBOX_BOX"] = "switching-box"
+                self.interrupt_cutover(machine, boundary)
+                anchor = machine.registry.with_name(".marketplaces.json.dotfiles-follow-cutover")
+                self.assertTrue(anchor.is_symlink())
+                old_data = machine.clone.parent
+                old_data.rename(old_data.with_name("private-box-data"))
+                self.assertFalse(old_data.exists())
+
+                env = {**machine.env, "XDG_DATA_HOME": str(old_data.with_name("host-data"))}
+                del env["AGENTBOX_BOX"]
+                recovered = self.mode(machine, "--installer", env=env)
+
+                print(f"absent private data home, interrupted at {boundary}: installer exited {recovered.code}")
+                self.assertEqual(recovered.code, 0, recovered.context())
+                self.assertFalse(os.path.lexists(anchor))
+                self.assertEqual(self.cutover_backups(machine), [])
+                clone = machine.clone if boundary == "committed" else Path(env["XDG_DATA_HOME"]) / machine.clone.name
+                row = self.registered_row(machine)
+                self.assertEqual((row["sourceType"], row["sourceUri"]), ("local", str(clone)))
+                self.assertTrue((clone / "plugins/agent-infra/skills/sample/SKILL.md").is_file())
+                self.assert_lock_at_head(machine)
+
+    def test_switch_writes_registry_across_distinct_mounts(self) -> None:
+        machine = self.cutover_machine()
+        driver = """
+import errno
+import os
+from pathlib import Path
+import runpy
+import sys
+
+script, registry, repo = sys.argv[1:]
+replace = os.replace
+
+def replace_on_same_mount(source, target, *args, **kwargs):
+    if target == Path(registry) and not Path(source).is_relative_to(Path(registry).parent):
+        print("registry rename crossed a mount", flush=True)
+        raise OSError(errno.EXDEV, "registry and backup are on different mounts")
+    return replace(source, target, *args, **kwargs)
+
+os.replace = replace_on_same_mount
+sys.argv = [script, "--team-catalog", "--installer", "--repo", repo]
+raise SystemExit(runpy.run_path(script)["main"]())
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", driver, str(SCRIPT), str(machine.registry), str(machine.repo)],
+            env=machine.env, capture_output=True, text=True, timeout=GUARD, stdin=subprocess.DEVNULL,
+        )
+        print(f"registry on separate mount: installer exited {result.returncode}")
+        self.assertIn("registry rename crossed a mount", result.stdout, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_registered_from_clone(machine)
+        self.assertEqual(self.cutover_backups(machine), [])
+        self.assertEqual(list(machine.registry.parent.glob(".cutover-before-*")), [])
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
+    def test_installer_exits_three_when_stderr_rejects_the_recovery_diagnostic(self) -> None:
+        machine = self.machine({}, [], B)
+        blocked = machine.repo.parent / "data-parent"
+        blocked.write_text("a file cannot hold the data home")
+        env = {**machine.env, "XDG_DATA_HOME": str(blocked / "data")}
+        control = self.mode(machine, "--installer", env=env)
+        self.assertEqual(control.code, 3, control.context())
+        self.assertIn("Not a directory", control.err)
+
+        with Path("/dev/full").open("wb") as stderr:
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--team-catalog", "--installer", "--repo", str(machine.repo)],
+                env=env, stderr=stderr, stdout=subprocess.PIPE, text=True, timeout=GUARD,
+            )
+
+        print(f"before recovery with stderr at /dev/full: installer exited {result.returncode}")
+        self.assertEqual(result.returncode, 3, result.stdout)
+        self.assertEqual(self.calls(machine), [])
 
     def test_installer_stops_when_data_home_hides_an_interrupted_cutover(self) -> None:
         machine = self.cutover_machine()
@@ -2651,6 +2733,30 @@ with patch.object(os, "fdopen", interrupt_write), patch.object(os, "mkdir", inte
         self.assertFalse(machine.log.exists())
         self.assertEqual(old.read_bytes(), machine.registry.read_bytes())
         self.assertEqual(self.cutover_snapshot(machine), original)
+
+    def test_installer_stops_when_a_legacy_cutover_cannot_be_checked(self) -> None:
+        for fault in ("unreadable cache", "unreadable preimage", "malformed preimage"):
+            with self.subTest(fault=fault):
+                machine = self.replacement_machine("theorem-labs/agent-infra")
+                cache = machine.lock.parent / "cache"
+                preimage = cache / ".cutover-before-legacy/file-1"
+                preimage.parent.mkdir()
+                preimage.write_bytes(machine.registry.read_bytes())
+                if fault == "malformed preimage":
+                    preimage.write_bytes(b"invalid JSON\n")
+                else:
+                    blocked = cache if fault == "unreadable cache" else preimage
+                    self.addCleanup(blocked.chmod, blocked.stat().st_mode & 0o777)
+                    blocked.chmod(0o111 if blocked == cache else 0o000)
+                    if os.access(blocked, os.R_OK):
+                        self.skipTest(f"{blocked.name} is still readable")
+
+                run = self.mode(machine, "--installer")
+
+                print(f"legacy cutover, {fault}: installer mode exited {run.code}")
+                self.assertEqual(run.code, 3, run.context())
+                self.assertIn("cannot settle marketplace cutover", run.err, run.context())
+                self.assertEqual(self.calls(machine), [])
 
     def test_late_install_failure_rolls_back_the_repository_cutover(self) -> None:
         machine = self.replacement_machine("theorem-labs/agent-infra")

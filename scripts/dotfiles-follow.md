@@ -56,11 +56,11 @@ earlier switch and any switch started by this run have settled.
 
 The step saves the lock's original working bytes for restoration and leaves the Git index alone.
 The next run settles an interrupted cutover under the marketplace locks before starting updates.
-On recovery failure, the step reports why and keeps the saved state for retry. On `SIGTERM` it stops the
-running command, attempts rollback, and exits `143`, or `3` in installer mode when it cannot
-confirm that the switch has settled. `SIGKILL` leaves recovery to the next locked run. The installer
-stops before other marketplace commands when the team step exits `3` or reports a signal
-status such as `137` for `SIGKILL`.
+On recovery failure, the step reports why and keeps the saved state for retry. On `SIGTERM` it stops
+the running command and attempts any rollback already registered. It exits `143`, or `3` in installer
+mode if the switch state remains unknown. The next locked run discards an earlier reservation or
+settles a switch interrupted by `SIGKILL`. The installer stops before other marketplace commands when
+the team step exits `3` or reports a signal status such as `137` for `SIGKILL`.
 
 `dotfiles-follow --catalog-needs-tools [--repo DIR]` only reads state. It returns 0 if the
 published catalog needs a tools run, 1 if it is current or unmanaged, and 2 when it cannot tell.
@@ -229,6 +229,8 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
        The installer skips the removed legacy entries and installs the replacement.
      - A run locks the registered clone and its parent until the marketplace step finishes, even
        when another data home points to that clone.
+       Recovery locks the recorded clone and its parent when present. The next run can settle
+       a switch from an agent box even if it cannot see that box's private clone.
      - Before switching a repository registration, the step checks the systemd user launcher and
        saves the registry, catalog file, lock, installed records, package store and runtime links.
        It changes the registry by one atomic rename. User-scoped plugin commands run outside the

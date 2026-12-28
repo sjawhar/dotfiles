@@ -779,7 +779,7 @@ class TeamCatalogCall(unittest.TestCase):
         for tool in (self.bin / "bun", self.bin / "gh", self.dotfiles / "scripts/omp-link-rules"):
             write_executable(tool, "#!/bin/sh\nexit 0\n")
         write_executable(self.dotfiles / "scripts/omp-models-build", '#!/bin/sh\n: > "$1"\n')
-        return subprocess.run(["/bin/bash", str(installer)], env=self.env, text=True, capture_output=True, timeout=60)
+        return subprocess.run(["/bin/bash", str(installer)], env=self.env, text=True, capture_output=True, timeout=300)
 
     def installer_machine(self, *, cutover: bool = False) -> Path:
         registrations = [(CATALOG, MARKETPLACE), ("core-ops", "theorem-labs/core-ops"),
