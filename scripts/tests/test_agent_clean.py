@@ -14303,7 +14303,9 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                 now = started + elapsed
                 self.assertTrue(self.m.recover_removal(step, str(staged), str(base), None, duplicate=True), out.getvalue())
         self.assertEqual(self.staged(), [], out.getvalue())
-        self.assertEqual([taken - started for taken in reads], [0, 10])
+        # The clock's own values, as the test set them: a difference of two floats is not always the whole number
+        # (CI at 39502ee4 read 9.999999999999886 for 10).
+        self.assertEqual(reads, [started, started + 10])
 
     def test_bazel_recovery_keeps_a_staged_duplicate_with_a_live_hold(self) -> None:
         base, staged = self.staged_bazel_duplicate()
