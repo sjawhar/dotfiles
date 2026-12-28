@@ -34,7 +34,8 @@ IDENTITY_FILE="${AGENTBOX_IDENTITY_FILE:-/etc/agentbox-identity}"
 die() { echo "shims/systemd-run: $*" >&2; exit 1; }
 
 # The first systemd-run on PATH past this shim's own entry, skipping every entry whose systemd-run
-# is this file: shims/ssh-keygen's lookup, which says which entry is its own.
+# is this file and every one the same call was handed to: shims/ssh-keygen's lookup, which says
+# which entry is its own.
 real_systemd_run() {
     local i d real="" own=-1 path_dirs
     IFS=: read -ra path_dirs <<< "${PATH:-}:"
@@ -51,7 +52,7 @@ real_systemd_run() {
     for i in "${!path_dirs[@]}"; do
         d="${path_dirs[i]}"
         [ -n "$d" ] && [ "$i" -gt "$own" ] || continue
-        if [ -x "$d/systemd-run" ] && ! [ "$d/systemd-run" -ef "$self" ]; then
+        if [ -x "$d/systemd-run" ] && ! [ "$d/systemd-run" -ef "$self" ] && ! handed_back "$d/systemd-run"; then
             real="$d/systemd-run"
             break
         fi
@@ -59,10 +60,34 @@ real_systemd_run() {
     printf '%s' "$real"
 }
 
+# handed_back TOOL: whether TOOL, or any path to the same file, is one the same call was handed to.
+handed_back() {
+    local tool tools
+    IFS=: read -ra tools <<< "$_handed"
+    for tool in ${tools[@]+"${tools[@]}"}; do
+        [[ -n "$tool" && "$1" -ef "$tool" ]] && return 0
+    done
+    return 1
+}
+
+# A systemd-run this shim hands the call to can hand it back: shims/ssh-keygen's guard, which says
+# how. A run this shim makes in a box hands nothing on, so only a hand-off reads the marker.
 pass_through() {
-    local real
+    local real _max_hops=8 _marker_hops _marker_call _marker_handed _call _abs
+    read -r _marker_hops _marker_call _marker_handed <<< "${DOTFILES_SYSTEMD_RUN_SHIM:-}"
+    [[ "$_marker_hops" =~ ^[0-9]{1,4}$ ]] && _marker_hops=$((10#$_marker_hops)) || _marker_hops=0 _marker_call="" _marker_handed=""
+    ((_marker_hops < _max_hops)) || die "refusing: this chain of processes already handed a call to a systemd-run $_marker_hops times through this shim (DOTFILES_SYSTEMD_RUN_SHIM, at most $_max_hops), so a systemd-run on PATH ($PATH) keeps handing calls back to it${_marker_handed:+; the last pass handed one to ${_marker_handed//:/, }}"
+    _call="$({ pwd -P; printf '%s\0' "$@"; } | command -p cksum 2> /dev/null)" || _call=""
+    _call="${_call// /.}"
+    _handed=""
+    [[ -z "$_call" || "$_call" != "$_marker_call" ]] || _handed="$_marker_handed"
+    export DOTFILES_SYSTEMD_RUN_SHIM="$((_marker_hops + 1)) ${_call:--} $_handed"
     real="$(real_systemd_run)"
-    [ -n "$real" ] || die "no real systemd-run on PATH"
+    [ -n "$real" ] || die "no real systemd-run on PATH${_handed:+; ${_handed//:/, } handed the call back to this shim}"
+    _abs="$real"
+    [[ "$_abs" == /* ]] || _abs="$PWD/$_abs"
+    _handed="${_handed:+$_handed:}$_abs"
+    export DOTFILES_SYSTEMD_RUN_SHIM="$((_marker_hops + 1)) ${_call:--} $_handed"
     exec "$real" "$@"
 }
 
@@ -263,6 +288,7 @@ else
 fi
 
 cleanup() {
+    # shellcheck disable=SC2319 # in the EXIT trap, $? is the status the shim ends with; the one direct call ignores it
     local status=$? left
     if [ -d "$scope" ]; then
         rmdir "$scope" 2>/dev/null || { [ -n "$sudo" ] && $sudo rmdir "$scope" 2>/dev/null; } || {
@@ -313,6 +339,7 @@ else
 fi
 
 $quiet || echo "Running as a cgroup of this agent box: $scope" >&2
+# shellcheck disable=SC2329 # the traps below invoke it
 forward() { kill -"$1" "$child" 2>/dev/null; }
 trap 'forward TERM' TERM
 trap 'forward INT' INT
