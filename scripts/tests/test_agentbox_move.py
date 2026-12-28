@@ -3318,6 +3318,89 @@ class AgentboxMove(unittest.TestCase):
                 self.assertEqual(self.git_out(there, "rev-parse", "main"), theirs)
                 self.assertEqual(self.git_out(there.parent / "two", "symbolic-ref", "--short", "HEAD"), "two")
 
+    def test_a_repository_brings_no_entry_of_a_worktree_that_does_not_move(self) -> None:
+        """The target has no files of that one, and git refuses to add a tree that is listed and missing."""
+        for added in ("before", "relative", "planned", "copied", "left"):  # left: listed by what a stopped copy left
+            with self.subTest(added=added):
+                self.tearDown()
+                self.setUp()
+                repo, there = self.native_clone_fixture()
+                self.git("remote", "remove", "origin", cwd=repo)
+                two = self.src / "two"
+                add = f'/usr/bin/git -C "{repo}" worktree add -q -b two "{two}"'
+                if added in ("before", "relative", "left"):
+                    self.git("worktree", "add", "-q", "-b", "two", str(two), cwd=repo)
+                if added == "relative":
+                    _ = (repo / ".git/worktrees/two/gitdir").write_text("../../../../two/.git\n", encoding="utf-8")
+                if added == "left":
+                    _ = shutil.copytree(repo / ".git", there / ".git")
+                    _ = (there / ".git/agentbox-copy-incomplete").write_text("a stopped move\n", encoding="utf-8")
+                moved = self.native_clone_run(repo, (add + "\n" if added == "copied" else "") + self.FINAL,
+                                              planned=add if added == "planned" else "true")
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertFalse((there / ".git/worktrees/two").exists(), "the target lists a tree it does not have")
+                again = self.native_clone_run(two, self.FINAL)
+                self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+                self.assertEqual(self.git_out(there.parent / "two", "symbolic-ref", "--short", "HEAD"), "two")
+
+    def test_a_repository_brings_the_entry_of_each_worktree_that_moves(self) -> None:
+        """Without it git finds no repository in the tree there, and what was staged is lost."""
+        for case in ("plain", "renamed", "replaced", "relative", "inside", "moved in"):
+            with self.subTest(case=case):
+                self.tearDown()
+                self.setUp()
+                repo, there = self.native_clone_fixture()
+                self.git("remote", "remove", "origin", cwd=repo)
+                tree = moves = self.src / "two"
+                staged = f'echo staged >"{tree}/file"; /usr/bin/git -C "{tree}" add file'
+                late = ""
+                if case == "inside":  # a session's own worktree in its checkout, made while the first copy ran
+                    tree, moves = repo / "trees/two", repo
+                    late = f'/usr/bin/git -C "{repo}" worktree add -q -b two "{tree}"; {staged.replace(str(self.src / "two"), str(tree))}\n'
+                else:
+                    self.git("worktree", "add", "-q", "-b", "two", str(tree), cwd=repo)
+                    _ = subprocess.run(["bash", "-c", staged], env=self.env, check=True)
+                if case in ("renamed", "replaced"):  # git writes the new path into the entry later, or on `git worktree repair`
+                    tree = moves = tree.rename(tree.with_name("renamed"))
+                if case == "replaced":  # a worktree of another repository is in its old place
+                    _ = shutil.copytree(repo, self.src / "other")
+                    self.git("worktree", "prune", "--expire=now", cwd=self.src / "other")
+                    self.git("worktree", "add", "-q", "--detach", str(self.src / "two"), cwd=self.src / "other")
+                if case == "relative":
+                    _ = (repo / ".git/worktrees/two/gitdir").write_text("../../../../two/.git\n", encoding="utf-8")
+                if case == "moved in":
+                    tree, moves = repo / "trees/two", repo
+                    late = f'mkdir "{repo}/trees"; /usr/bin/git -C "{repo}" worktree move "{self.src}/two" "{tree}"\n'
+                time.sleep(1.2)  # a pass counts what changed up to a second before it as new
+                moved = self.native_clone_run(moves, late + self.FINAL)
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                far = Path(self.env["STUB_TARGET_ROOT"] + str(tree))
+                # Its .git file names the source's path, which the target has at its own root here.
+                entry = there / ".git/worktrees/two"
+                self.assertEqual((entry / "HEAD").read_text(encoding="utf-8"), "ref: refs/heads/two\n")
+                self.assertEqual((entry / "index").read_bytes(), (repo / ".git/worktrees/two/index").read_bytes())
+                self.assertEqual((far / "file").read_text(encoding="utf-8"), "staged\n")
+
+    def test_a_directory_renamed_between_two_passes_arrives(self) -> None:
+        """Its files keep their times, so a list of what is newer than the last pass has none of them."""
+        for kind in ("mirror", "merge"):
+            with self.subTest(kind=kind):
+                self.tearDown()
+                self.setUp()
+                _repo, _there = self.native_clone_fixture()
+                mine = self.src / "work"
+                far = Path(self.env["STUB_TARGET_ROOT"] + str(mine))
+                (mine / "old/deep").mkdir(parents=True)
+                _ = (mine / "old/deep/file").write_text("work\n", encoding="utf-8")
+                time.sleep(1.2)  # a pass counts what changed up to a second before it as new
+                moved = self.run_bash("".join([
+                    'move_remote() { local s="${2//$STUB_SRC/$STUB_FAR}"; bash -c "$s"; }\nsay() { echo "$*"; }\n',
+                    f'move_to_copy_lists < <(printf "{kind}\\t%s\\n" "{mine}")\n',
+                    f'move_to_copy devbox first && mv "{mine}/old" "{mine}/new" && move_to_copy devbox final']))
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertEqual((far / "new/deep/file").read_text(encoding="utf-8"), "work\n")
+                self.assertEqual((far / "old/deep/file").exists(), kind == "merge")  # which deletes nothing
+
     def test_a_tree_the_target_lists_at_a_path_with_nothing_there_is_refused(self) -> None:
         """Its entry has a HEAD and staged files, and a tree that was renamed there still uses it."""
         for case in ("deleted", "renamed", "locked"):
@@ -5222,11 +5305,24 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(self.git_out(there, "rev-parse", "main"), theirs, "the target's own branch moved")
 
     def test_a_later_pass_whose_list_fails_does_not_pass_for_one_with_no_change(self) -> None:
-        repo, _there = self.native_clone_fixture()
-        write_stub(self.stubs, "awk", 'case "$*" in *mirror.files.excluded*) exit 1 ;; esac; exec /usr/bin/awk "$@"')
-        moved = self.native_clone_run(repo, f'echo late >"{repo}/late"; move_to_copy devbox final after || echo COPY FAILED\n')
-        self.assertIn("COPY FAILED", moved.stdout, moved.stderr)
-        self.assertNotIn("nothing changed since the last pass", moved.stdout)
+        """Nor for one after everything went: what is not on a pass's list is deleted on the target."""
+        for tool, call in (("awk", 1), ("awk", 2), ("sort", 1), ("sort", 2), ("comm", 1), ("mv", 1), ("mv", 3)):
+            with self.subTest(tool=tool, call=call):
+                self.tearDown()
+                self.setUp()
+                repo, there = self.native_clone_fixture()
+                calls = self.root / "CALLS"
+                write_stub(self.stubs, tool, "\n".join([
+                    f'if [ -e "{calls}" ]; then echo >>"{calls}"; [ "$(wc -l <"{calls}")" != {call} ] || exit 1; fi',
+                    f'exec /usr/bin/{tool} "$@"']))
+                moved = self.native_clone_run(repo, "; ".join([
+                    f'echo late >"{repo}/late"', f': >"{calls}"', 'move_to_copy devbox final after || echo COPY FAILED',
+                    f'rm "{calls}"', 'move_to_copy devbox again && echo AGAIN\n']))
+                self.assertIn("COPY FAILED", moved.stdout, moved.stderr)
+                self.assertNotIn("nothing changed since the last pass", moved.stdout)
+                self.assertIn("AGAIN", moved.stdout, moved.stderr)
+                self.assertEqual((there / "late").read_text(encoding="utf-8"), "late\n")
+                self.assertTrue((there / "file").exists())
 
     def test_go_before_the_hold_says_the_move_is_running_not_that_none_exists(self) -> None:
         """A move can be running and not at its hold yet: waiting for a flight slot, cloning, or

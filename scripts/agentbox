@@ -9078,7 +9078,9 @@ MOVE_TO_DELTA_DIR=""
 # Paths no pass of the copy has carried yet, which the next delta must send WHOLE: a git-native
 # tree that lost its HEAD and became a plain copy after the first pass.
 MOVE_TO_DELTA_FULL=()
-# move_to_delta_record KIND PATH…: the list of every file of these paths, now, for the next pass.
+# move_to_delta_record KIND PATH…: the list of every file of these paths that this pass brings, for the
+# next one. A list that could not be made fails the copy: the next pass would take each file that is
+# not on it for one that is gone, and delete it on the target.
 move_to_delta_record() {
     local kind="$1"
     shift
@@ -9087,7 +9089,34 @@ move_to_delta_record() {
     # is a symlink into /mnt/durable, and a link's own mtime never changes when its target is
     # appended to, so without this the delta passes carried none of the session's new lines: 29 of
     # 99 sessions moved on 2026-11-03/04 landed with a transcript missing its last 500-2,000 lines.
-    find -H "$@" \( -type f -o -type l \) -print 2>/dev/null | sort >"$MOVE_TO_DELTA_DIR/$kind.new"
+    find -H "$@" \( -type f -o -type l \) -print 2>/dev/null | move_to_brought "$kind" | sort >"$MOVE_TO_DELTA_DIR/$kind.new"
+    # find's own 1 says only that a file went while it looked.
+    (( PIPESTATUS[0] < 126 && PIPESTATUS[1] == 0 && PIPESTATUS[2] == 0 ))
+}
+# move_to_entries: MOVE_TO_ENTRIES, the worktrees that this pass lists in the repositories the target
+# lacks. One that does not move stays out. The target has no files of it, and git would refuse a later
+# move of it there: it is listed already, and missing. An entry whose tree is not at the place that it
+# names goes, since a tree that was renamed can still use it. One made while the pass runs waits for
+# the next pass, so this is asked again before each.
+MOVE_TO_ENTRIES=()
+move_to_entries() {
+    local c entry tree p
+    MOVE_TO_ENTRIES=()
+    for c in ${MOVE_TO_LACKED[@]+"${MOVE_TO_LACKED[@]}"}; do
+        for entry in "$c"/worktrees/*; do
+            [[ -e "$entry/gitdir" ]] || continue
+            tree="$(<"$entry/gitdir")"
+            [[ "$tree" == /* ]] || tree="$entry/$tree"
+            if [[ -f "$tree" && "$(git -C "${tree%/.git}" rev-parse --absolute-git-dir 2>/dev/null)" -ef "$entry" ]]; then
+                tree="$(readlink -f "${tree%/.git}")"
+                for p in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"} ${MOVE_TO_MERGE[@]+"${MOVE_TO_MERGE[@]}"} ""; do
+                    [[ -n "$p" ]] || continue 2
+                    ! move_within "$tree" "$p" || break
+                done
+            fi
+            MOVE_TO_ENTRIES+=("$entry")
+        done
+    done
 }
 # move_to_leave_out KIND: MOVE_TO_LEFT_OUT, what the KIND copy (mirror or merge) leaves out. An entry
 # of MOVE_TO_EXCLUDE can be there to keep the mirror off a path that the merge brings, as a tree's own
@@ -9102,16 +9131,28 @@ move_to_leave_out() {
         MOVE_TO_LEFT_OUT+=("$p")
     done
 }
+# move_to_brought KIND: of the paths on stdin, those that the KIND copy brings. The nearest directory
+# that is named decides: what move_to_leave_out names is out with all below it, and so is the list of
+# worktrees of a repository the target lacks, but for MOVE_TO_ENTRIES.
+move_to_brought() {
+    local -a MOVE_TO_LEFT_OUT=()
+    move_to_leave_out "$1"
+    awk 'FILENAME == ARGV[1] { if ($0 != "") brought[$0]; next }
+        FILENAME == ARGV[2] { if ($0 != "") left[$0]; next }
+        { for (p = $0; !(p in left);) if (p in brought || !sub("/[^/]*$", "", p)) { print; next } }' \
+        <(printf '%s\n' ${MOVE_TO_ENTRIES[@]+"${MOVE_TO_ENTRIES[@]}"}) \
+        <(printf '%s\n' ${MOVE_TO_LACKED[@]+"${MOVE_TO_LACKED[@]/%//worktrees}"} ${MOVE_TO_LEFT_OUT[@]+"${MOVE_TO_LEFT_OUT[@]}"}) -
+}
 # move_to_delta_files KIND SINCE PATH…: a --files-from list of what changed since SINCE (the
 # stamp FILE the last pass left, so the comparison has the filesystem's own resolution and a file
-# written in the same second as that pass is still caught) and of what the last pass saw and is
-# gone now (rsync --delete-missing-args removes each of those on the target). What move_to_leave_out
-# names is left out here, with all below it: rsync's --exclude of a directory does not hold for a
-# path in it that --files-from names, so the source's .git went over the target's own. Prints the
-# list's path, or returns 1 when there is nothing to send, and 2 when the list could not be made.
+# written in the same second as that pass is still caught), of what the last pass did not see (a file
+# in a directory that was renamed keeps its times), and of what it saw and is gone now (rsync
+# --delete-missing-args removes each of those on the target). What this copy leaves out is taken from
+# the list: rsync's --exclude of a directory does not hold for a path in it that --files-from names,
+# so the source's .git went over the target's own. Prints the list's path, or returns 1 when there is
+# nothing to send, and 2 when the list could not be made.
 move_to_delta_files() {
     local kind="$1" since="$2" p
-    local -a MOVE_TO_LEFT_OUT=()
     local out="$MOVE_TO_DELTA_DIR/$kind.files"
     shift 2
     : >"$out"
@@ -9125,17 +9166,8 @@ move_to_delta_files() {
         done
         (( ${#whole[@]} == 0 )) || find -H "${whole[@]}" \( -type f -o -type l \) -print 2>/dev/null >>"$out"
     fi
-    if [[ -s "$MOVE_TO_DELTA_DIR/$kind.list" ]]; then
-        comm -23 "$MOVE_TO_DELTA_DIR/$kind.list" "$MOVE_TO_DELTA_DIR/$kind.new" >>"$out"
-    fi
-    sort -u "$out" -o "$out" || return 2
-    move_to_leave_out "$kind"
-    if (( ${#MOVE_TO_LEFT_OUT[@]} )); then
-        printf '%s\n' "${MOVE_TO_LEFT_OUT[@]}" >"$out.excluded"
-        awk 'FILENAME == ARGV[1] { excluded[$0]; next }
-            { for (p = $0; !(p in excluded);) if (!sub("/[^/]*$", "", p)) { print; next } }' \
-            "$out.excluded" "$out" >"$out.kept" && mv "$out.kept" "$out" || return 2
-    fi
+    comm -3 "$MOVE_TO_DELTA_DIR/$kind.list" "$MOVE_TO_DELTA_DIR/$kind.new" | sed 's/^\t//' >>"$out" || return 2
+    sort -u "$out" | move_to_brought "$kind" >"$out.brought" && mv "$out.brought" "$out" || return 2
     [[ -s "$out" ]] || return 1
     printf '%s\n' "$out"
 }
@@ -9305,14 +9337,18 @@ move_to_copy() {
     : >"$stats"
     # A second back, so a file written while the pass before it ran is in this one.
     touch -d "1 second ago" "$MOVE_TO_DELTA_DIR/stamp.new"
-    move_to_delta_record mirror ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}
-    move_to_delta_record merge ${MOVE_TO_MERGE[@]+"${MOVE_TO_MERGE[@]}"}
+    move_to_entries
+    move_to_delta_record mirror ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"} || return 1
+    move_to_delta_record merge ${MOVE_TO_MERGE[@]+"${MOVE_TO_MERGE[@]}"} || return 1
     if (( ${#MOVE_TO_MKDIR[@]} )); then
         move_remote "$target" "mkdir -p $(printf '%q ' "${MOVE_TO_MKDIR[@]}")" </dev/null || return 1
     fi
     # Files a running session makes and removes in the same second: the target does not want them
     # and each one is a vanished-file warning.
     always=(--exclude="*.gstmp" --exclude=".#*" --exclude="*.tmp.*" --exclude="$MOVE_TO_HALF")
+    # Shown and hidden here only, so --delete still takes an entry that a stopped copy left there.
+    for p in ${MOVE_TO_ENTRIES[@]+"${MOVE_TO_ENTRIES[@]}"}; do excludes+=("--filter=S $p/"); done
+    for p in ${MOVE_TO_LACKED[@]+"${MOVE_TO_LACKED[@]}"}; do excludes+=("--filter=H $p/worktrees/*"); done
     move_to_leave_out mirror
     for p in ${MOVE_TO_LEFT_OUT[@]+"${MOVE_TO_LEFT_OUT[@]}"}; do
         if [[ -d "$p" ]]; then excludes+=("--exclude=$p/"); else excludes+=("--exclude=$p"); fi
@@ -9443,9 +9479,9 @@ move_to_copy() {
     fi
     rm -f "$stats"
     # This pass is now the one the next delta measures against.
-    mv "$MOVE_TO_DELTA_DIR/mirror.new" "$MOVE_TO_DELTA_DIR/mirror.list" 2>/dev/null || true
-    mv "$MOVE_TO_DELTA_DIR/merge.new" "$MOVE_TO_DELTA_DIR/merge.list" 2>/dev/null || true
-    mv "$MOVE_TO_DELTA_DIR/stamp.new" "$MOVE_TO_DELTA_DIR/stamp"
+    mv "$MOVE_TO_DELTA_DIR/mirror.new" "$MOVE_TO_DELTA_DIR/mirror.list" \
+        && mv "$MOVE_TO_DELTA_DIR/merge.new" "$MOVE_TO_DELTA_DIR/merge.list" \
+        && mv "$MOVE_TO_DELTA_DIR/stamp.new" "$MOVE_TO_DELTA_DIR/stamp" || return 1
     [[ -z "$since" ]] || move_to_lacked_done "$target"
 }
 
@@ -9569,7 +9605,7 @@ move_to_git_native_plan() {
     # whose .git/objects resolves to it: PROCS's job (06:53Z) carried that store alone.
     local -a held=()
     local -A store_of=()
-    local c real rc tree
+    local c real rc
     for c in "$SRC"/*/.git; do
         [[ -d "$c/objects" ]] || continue
         real="$(readlink -f "$c/objects" 2>/dev/null)" || continue
@@ -9595,16 +9631,6 @@ move_to_git_native_plan() {
     for c in ${MOVE_TO_LACKED[@]+"${MOVE_TO_LACKED[@]}"}; do
         for n in "${!MOVE_TO_MERGE[@]}"; do [[ "${MOVE_TO_MERGE[n]}" != "$c" ]] || unset "MOVE_TO_MERGE[n]"; done
         for n in "${!MOVE_TO_EXCLUDE[@]}"; do [[ "${MOVE_TO_EXCLUDE[n]}" != "$c" ]] || unset "MOVE_TO_EXCLUDE[n]"; done
-        # Its list of worktrees goes for those that move. The target has no files of the others, and
-        # git would refuse a later move of one: it is listed there already, and missing.
-        for n in "$c"/worktrees/*/gitdir; do
-            [[ -e "$n" ]] || continue
-            tree="$(<"$n")"
-            for p in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"} ${MOVE_TO_MERGE[@]+"${MOVE_TO_MERGE[@]}"}; do
-                ! move_within "${tree%/.git}" "$p" || continue 2
-            done
-            MOVE_TO_EXCLUDE+=("${n%/gitdir}")
-        done
         for p in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}; do ! move_within "$c" "$p" || continue 2; done
         MOVE_TO_MIRROR+=("$c")
     done
