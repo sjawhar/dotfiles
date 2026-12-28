@@ -177,7 +177,7 @@ class AgentSessionGoogleAdcTest(unittest.TestCase):
         """After the switch the metadata server a session reads is the box's relay, which serves dev-box@ with tokens
         it mints (scripts/agentbox-gce-metadata-relay, installers/agent-identity.sh). google-auth's metadata-server
         credential, refreshed, names dev-box@ and carries the relay's minted token, not the VM's own."""
-        metadata = MetadataStub.start()  # the VM's own account
+        metadata = MetadataStub.start()  # the VM's own account, dev-sjawhar@
         self.addCleanup(metadata.stop)
         iam = IamCredentialsStub.start()
         self.addCleanup(iam.stop)
