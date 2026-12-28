@@ -12,7 +12,7 @@ The Legion Slack app and its token, `LEGION_SLACK_BOT_TOKEN`, serve Legion's own
 
 Post, read, and send direct messages as Theorem Bot, with the broker secret `THEOREM_BOT_SLACK_TOKEN`:
 
-- Read `skill://posting-to-slack` from the `agent-infra@agent-infra` plugin (installed or updated from the catalog, and enabled) and follow it. Without the skill, the same text and its poster are in a theorem-labs/agent-infra checkout, at `plugins/agent-infra/skills/posting-to-slack/`.
+- Read `skill://posting-to-slack` from the `agent-infra@agent-infra` plugin (the `agent-infra` marketplace, theorem-labs/agent-infra) and follow it. Without the skill, the same text and its poster are in a theorem-labs/agent-infra checkout, at `plugins/agent-infra/skills/posting-to-slack/`.
 - Post with its poster, `agent-secrets THEOREM_BOT_SLACK_TOKEN --reason "<why>" -- python3 -I <skill dir>/scripts/slack_post.py --channel <id> [--thread-ts <ts>] < message.txt`. It sends once. After exit 3, the message may already be posted: read the channel before you post again.
 - Read a channel or a thread with `conversations.history` or `conversations.replies`, inside the same `agent-secrets THEOREM_BOT_SLACK_TOKEN` run.
 - Theorem Bot reads and posts only in the channels people invited it to. A `not_in_channel` refusal means: ask the channel's people to `/invite @Theorem Bot`.
