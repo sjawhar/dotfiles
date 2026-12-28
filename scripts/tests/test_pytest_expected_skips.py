@@ -251,32 +251,6 @@ def test_an_entry_under_no_reason_is_refused(tmp_path):
     assert (r.returncode, r.stdout.strip()) == (1, "FAIL: the skip list names t/test_a.py::A::test_skips under no reason")
 
 
-# pytest walks through a link to a directory, and so does the guard (Path.rglob does not): a file behind one that
-# skipped every test fails like any other. A link back to a directory above ends the walk there.
-def test_a_test_file_behind_a_link_to_a_directory_is_expected_to_run(tmp_path):
-    (tmp_path / "elsewhere").mkdir()
-    _ = (tmp_path / "elsewhere" / "test_l.py").write_text("import pytest\n\n\ndef test_l():\n    pytest.skip('unlisted')\n",
-                                                          encoding="utf-8")
-    (tmp_path / "t").mkdir()
-    (tmp_path / "t" / "linked").symlink_to("../elsewhere", target_is_directory=True)
-    r = run(tmp_path, SUITE, LISTED)
-    assert r.returncode == 1
-    assert [line for line in r.stdout.splitlines() if line.startswith("FAIL")] == [
-        "FAIL: t/linked/test_l.py::test_l skipped, and the skip list does not name it: unlisted",
-        f"FAIL: t/linked/test_l.py {RAN_NONE}"]
-
-
-def test_a_link_to_a_directory_above_ends_the_walk(tmp_path):
-    assert run(tmp_path, SUITE, LISTED).returncode == 0
-    # Made after pytest ran, which the link would send around it for good.
-    (tmp_path / "t" / "sub" / "up").symlink_to("..", target_is_directory=True)
-    r = subprocess.run([sys.executable, str(SCRIPT), "report.xml", "t"], cwd=tmp_path, capture_output=True, text=True,
-                       env={**os.environ, "EXPECTED_SKIPS": LISTED}, timeout=30)
-    assert r.returncode == 0, r.stdout
-    assert "7 collected, 4 ran, 3 skipped, in 3 files" in r.stdout
-
-
-
 # Shards: each runs some of the files into a report of its own, and the guard holds the reports together as one run's.
 def run_shards(tmp: Path, files: dict[str, str], listed: str, shards: list[list[str]],
                missing: int | None = None) -> subprocess.CompletedProcess[str]:
@@ -371,3 +345,31 @@ def test_a_list_that_cannot_be_read_or_names_no_file_is_no_pass(tmp_path, names)
     assert r.returncode == 1
     assert fails(r) == ["FAIL: cannot tell what ran: 0 test files under t and listed in files.txt, and the report "
                         + "report.xml is there"]
+
+
+def collected_files(tmp: Path) -> list[str]:
+    """pytest's own list of the test files under t, written to files.txt as scripts-tests' shards write it."""
+    path = os.pathsep.join(filter(None, (str(PLUGINS), os.environ.get("PYTHONPATH"))))
+    _ = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "pytest_collected_ids",
+                        "--collect-only", "--collected-files=files.txt", "t"], cwd=tmp, capture_output=True, text=True,
+                       env={**os.environ, "PYTHONPATH": path})
+    return (tmp / "files.txt").read_text(encoding="utf-8").splitlines()
+
+
+# The guard's own scan does not go through a link to a directory (Path.rglob). pytest's list holds the files pytest
+# collects through one, and only those: pytest does not walk a link named for a directory it skips (norecursedirs).
+@pytest.mark.parametrize("name,collected", [("linked", True), ("build", False)])
+def test_a_file_behind_a_link_is_expected_where_pytest_collects_it(tmp_path, name, collected):
+    (tmp_path / "elsewhere").mkdir()
+    _ = (tmp_path / "elsewhere" / "test_l.py").write_text("def test_l():\n    pass\n", encoding="utf-8")
+    (tmp_path / "t").mkdir()
+    (tmp_path / "t" / name).symlink_to("../elsewhere", target_is_directory=True)
+    assert run(tmp_path, SUITE, LISTED, f"--deselect=t/{name}/test_l.py::").returncode == 0
+    assert (f"t/{name}/test_l.py" in collected_files(tmp_path)) == collected
+    r = guard_files(tmp_path, None)
+    if collected:
+        assert r.returncode == 1
+        assert fails(r) == [f"FAIL: t/{name}/test_l.py {RAN_NONE}"]
+    else:
+        assert r.returncode == 0, r.stdout
+        assert "7 collected, 4 ran, 3 skipped, in 3 files" in r.stdout

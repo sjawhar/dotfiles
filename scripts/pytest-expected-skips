@@ -7,12 +7,12 @@ JUNIT_XML is the run's report (`pytest -p pytest_collected_ids --junitxml=... -o
 .github/actions/pytest-guarded on PYTHONPATH): the plugin records the node id and the file pytest collected each test
 under, which junit alone does not give. Several reports are the shards of one run, each of which ran a share of
 TEST_DIR's files (scripts/pytest-shard): they are held together as that run's one report. TEST_DIR is the directory
-the run collected, whose test_*.py and *_test.py files (pytest's default file patterns), at any depth and through a
-symbolic link to a directory as pytest walks one, are the files it expects to run. With `--files LIST`, it also expects
-to run each file LIST names, one a line from the checkout root: the test files pytest itself found (the plugin's
-`--collected-files`), doctest and plugin-collected files and each path through a link included. A .py file pytest
-did not find (a conftest's collect_ignore) is still expected, from the walk; a LIST that cannot be read or names no
-file is no pass.
+the run collected, whose test_*.py and *_test.py files (pytest's default file patterns), at any depth, are the files it
+expects to run; this scan does not go through a link to a directory. With `--files LIST`, it also expects to run each
+file LIST names, one a line from the checkout root: the test files pytest itself found (the plugin's
+`--collected-files`), doctest and plugin-collected files and each path pytest walks through a link included. A .py
+file pytest did not find (a conftest's collect_ignore) is still expected, from the scan; a LIST that cannot be read or
+names no file is no pass.
 EXPECTED_SKIPS lists the tests that may skip, one node id a line (`<file>::<class>::<test>`; a class or a file names
 every test in it, and a test with no parameter id names each of its parameters), each under a `# ` line giving the
 reason; the reason line before an entry is its reason.
@@ -42,7 +42,6 @@ from __future__ import annotations
 import os
 import sys
 import xml.etree.ElementTree as ET
-from fnmatch import fnmatchcase
 from pathlib import Path
 
 
@@ -62,19 +61,7 @@ def expected_skips(text: str) -> dict[str, str]:
 
 
 def test_files(test_dir: Path) -> list[str]:
-    """TEST_DIR's test files, through links to directories (Path.rglob does not follow them); a directory already seen
-    by its real path is not walked again, so a link to a directory above it ends."""
-    found: set[str] = set()
-    seen: set[str] = set()
-    for root, dirs, names in os.walk(test_dir, followlinks=True):
-        real = os.path.realpath(root)
-        if real in seen:
-            dirs[:] = []
-            continue
-        seen.add(real)
-        found |= {Path(root, name).as_posix() for name in names
-                  if fnmatchcase(name, "test_*.py") or fnmatchcase(name, "*_test.py")}
-    return sorted(found)
+    return sorted({p.as_posix() for pattern in ("test_*.py", "*_test.py") for p in test_dir.rglob(pattern)})
 
 
 def listed_files(inventory: Path) -> list[str]:
