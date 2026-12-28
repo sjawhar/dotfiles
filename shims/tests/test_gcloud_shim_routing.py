@@ -1063,7 +1063,7 @@ class GcloudRouting(unittest.TestCase):
         self.assertIn("CI apply", result.stderr)
         self.assertIn("GCP_ADMIN", result.stderr)
         self.assertIn("one-hour", result.stderr)
-        self.assertIn("GCLOUD_SAMI", result.stderr)
+        self.assertIn("SAMI_GCLOUD", result.stderr)
         self.assertIn(f"never as {self.APPLIER}", result.stderr)
         # Route 4, the person's own login, is not a route the refusal offers.
         self.assertNotIn("own login", result.stderr)
