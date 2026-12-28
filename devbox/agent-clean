@@ -228,10 +228,14 @@ newly staged directory is cleared for removal only against a read begun after it
 within the guard age (read again, up to READS times, else kept), with the memory pressure waited
 out first. Before removal the cleaner prefixes its suffix with "removing-"; the serial removal of each
 step but bazel-orphans (not a Bazel removal worker's) moves one whose rm never starts (the budget
-spent, rm that could not start, a SIGTERM before it) back, and one whose rm failed once it had started
-keeps its mark. A SIGTERM's stop is held back from before the mark until rm starts or the directory is
-back (StopHold), but not while a Bazel tree's chmod runs (an hour at most), and then raised; a stop held
-back starts no rm, and adds no failure of its own: the stop, with its sender, is the step's failure.
+spent, rm that could not start or was killed before it executed, a SIGTERM before it) back, and one
+whose rm failed once it had started keeps its mark: an rm has started once its program executes (run,
+never_executed). A SIGTERM's stop is held back from before the mark until rm starts or the directory is
+back (StopHold), but not while a Bazel tree's chmod runs (an hour at most), and then raised. A stop
+held back when the run last looks, right before rm's start, starts no rm, and adds no failure of its
+own: the stop, with its sender, is the step's failure. One that comes after that look lets rm start,
+then kills it, and the mark stays. A stop that comes while any command starts waits until it has,
+then kills and reaps it.
 A run stopped in between (a SIGTERM, an error) moves back each directory it has not decided before it
 ends. SIGTERM is taken from before staging recovery: one sent during it stops recovery, which takes
 back a cache directory's discard mark it wrote before its rm, and no step runs. The
@@ -1031,43 +1035,79 @@ def command_env() -> dict[str, str] | None:
 
 
 class NotStarted(str):
-    """Why a command never started (run), or why a removal's rm never started (remove): no process
+    """Why a command never started (run), or why a removal's rm never started (remove): no program
     of it ran."""
+
+
+PF_FORKNOEXEC = 0x40  # set in a process's flags at fork, cleared once it executes a program (exec)
+
+
+def never_executed(pid: int) -> bool:
+    """Whether child PID, ended and not yet reaped or still running, never executed its program: its
+    flags (/proc/PID/stat) still hold PF_FORKNOEXEC. Popen returns once the child's exec succeeds or
+    the child ends, so a child killed before its exec returns from Popen as one that started. One
+    whose flags cannot be read counts as executed."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            data = f.read()
+        return bool(int(data[data.rindex(b")") + 2:].split()[6]) & PF_FORKNOEXEC)
+    except (OSError, ValueError, IndexError):
+        return False
 
 
 def run(args: list[str], cwd: str | None = None, timeout: float = 600,
         stdin: str | None = None, pass_fds: tuple[int, ...] = (),
         launched: Callable[[], None] | None = None) -> subprocess.CompletedProcess[str] | str:
-    """ARGS' result, with STDIN as its input, or why it could not start (a NotStarted: no process of it
-    ran), timed out, or failed once it had started (killed then, as subprocess.run does). LAUNCHED is
-    called once its process has started, before the run waits on it; with it, a stop held back
-    (StopHold) by then starts none (STOPPING). Its program is found on command_env's PATH."""
+    """ARGS' result, with STDIN as its input, or why it could not start (a NotStarted: its program
+    never ran), timed out, or failed once it had started (killed then, as subprocess.run does).
+    LAUNCHED is called once its program has started (never_executed), before the run waits on it.
+    With LAUNCHED, a stop held back (StopHold) when the run last looks, right before the start, starts
+    none (STOPPING); one that comes after that look lets it start, and kills it once it has. A stop
+    (Terminated) waits while the command starts, so that the run owns the child when the stop is
+    raised, and kills and reaps it. Its program is found on command_env's PATH."""
     env = command_env()
     if launched is not None and stop_pending():  # the last look before its start: none starts
         return STOPPING
+    held: set[int | signal.Signals] | None = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+
+    def unhold() -> None:  # a stop that came while it started is raised here
+        nonlocal held
+        mask, held = held, None
+        if mask is not None:
+            _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
     try:
-        # SIGTERM unblocked (take_sigterm): a command stops with the run when systemd stops it.
-        process = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=pass_fds,
-                                   env=env,
-                                   preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}))
-    except OSError as e:
-        return NotStarted(f"could not start: {e}")
-    with process:
         try:
-            if launched is not None:
-                launched()
-            out, err = process.communicate(stdin, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            _ = process.wait()
-            return f"timed out after {timeout:g} s"
-        except OSError as e:  # it ran, and may have done part of its work
-            process.kill()
-            return f"failed once it had started: {e}"
-        except BaseException:  # a SIGTERM (Terminated): the command goes with the run
-            process.kill()
-            raise
+            # SIGTERM unblocked (take_sigterm): a command stops with the run when systemd stops it.
+            process = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=pass_fds,
+                                       env=env,
+                                       preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}))
+        except OSError as e:
+            return NotStarted(f"could not start: {e}")
+        with process:
+            try:
+                if never_executed(process.pid):  # killed before its exec: its program never ran
+                    status = process.wait()
+                    if launched is not None and stop_pending():
+                        return STOPPING
+                    return NotStarted(f"could not start: it ended (status {status}) before {args[0]} ran")
+                unhold()
+                if launched is not None:
+                    launched()
+                out, err = process.communicate(stdin, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                _ = process.wait()
+                return f"timed out after {timeout:g} s"
+            except OSError as e:  # it ran, and may have done part of its work
+                process.kill()
+                return f"failed once it had started: {e}"
+            except BaseException:  # a SIGTERM (Terminated): the command goes with the run
+                process.kill()
+                raise
+    finally:
+        unhold()
     return subprocess.CompletedProcess(args, process.returncode, out, err)
 
 
@@ -4025,9 +4065,10 @@ class StopHold:
     """Holds back a SIGTERM's stop of the main thread (SIGUSR1, which raises Terminated: take_sigterm)
     from just before a removal's mark until its rm has started (release, which remove passes to run as
     LAUNCHED) or the mark is taken back, so no stop falls in between and leaves a mark that says an rm
-    began when none did. A stop held back makes remove start no rm (stop_pending); release, at most
-    once, lets it through, and Terminated is raised there. Paused (remove, while a Bazel tree's chmod
-    runs, which can take an hour), a stop goes through at once, and the caller puts the directory back.
+    began when none did. A stop held back when run last looks, right before rm's start, starts no rm
+    (stop_pending); release, at most once, lets it through, and Terminated is raised there. Paused
+    (remove, while a Bazel tree's chmod runs, which can take an hour), a stop goes through at once, and
+    the caller puts the directory back.
     """
 
     def __init__(self) -> None:

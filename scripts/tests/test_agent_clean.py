@@ -9551,7 +9551,7 @@ class InProcess(unittest.TestCase):
             if first and not rm_starts:  # as run() says a fork that fails (EAGAIN)
                 return getattr(self.m, "NotStarted", str)("could not start: [Errno 11] Resource temporarily unavailable")
             r = real_run(args, **kwargs)
-            if r is not getattr(self.m, "STOPPING", None):  # a stop held back as it was to start starts none
+            if not isinstance(r, self.m.NotStarted):  # one whose program never ran, a stop held back too, did nothing
                 rms.append(args[-1])
             return r
 
@@ -9650,6 +9650,18 @@ class InProcess(unittest.TestCase):
                                              between=lambda staged, cache: (staged / "CACHEDIR.TAG").unlink(), stops=True)
         self.assertEqual(launched, [])
 
+    def test_recovery_takes_back_the_mark_of_a_discard_whose_rm_is_killed_before_it_runs(self) -> None:
+        # Sol's review of 4e2d2673: rm killed before its exec (as a SIGTERM to the run's whole unit kills
+        # it) returned from Popen as one that started, and its discard mark stayed.
+        self.check_discard_stopped_before_rm(lambda marked, cache: None, self.rm_dies_before_it_runs(False),
+                                             between=lambda staged, cache: (staged / "CACHEDIR.TAG").unlink())
+
+    def test_recovery_takes_back_the_mark_of_a_discard_whose_rm_is_killed_before_it_runs_by_a_stop(self) -> None:
+        # Sol's review of 4e2d2673: the same, with the run's own stop as it started, after its last look.
+        self.take_stop()
+        self.check_discard_stopped_before_rm(lambda marked, cache: None, self.rm_dies_before_it_runs(True),
+                                             between=lambda staged, cache: (staged / "CACHEDIR.TAG").unlink(), stops=True)
+
     def take_stop(self) -> None:
         """SIGUSR1 raises Terminated, as take_sigterm makes it, for this test; undone after it, SIGUSR1
         unblocked first, so a stop left held back (StopHold) cannot end the test process."""
@@ -9702,6 +9714,29 @@ class InProcess(unittest.TestCase):
         return [mock.patch.object(self.m.DOING, "now", side_effect=now), mock.patch.object(self.m.BUDGET, "left", side_effect=left),
                 mock.patch.object(self.m, "command_env", side_effect=env), mock.patch.object(self.m.subprocess, "Popen", side_effect=popen)]
 
+    def rm_dies_before_it_runs(self, stop: bool) -> Any:
+        """A patch of Popen whose rm child is killed (SIGKILL) before its exec, as a SIGTERM to the run's
+        whole unit can kill it: Popen returns all the same. With STOP, a stop (send_stop) comes as it
+        started, after the run's last look."""
+        real_popen = subprocess.Popen
+
+        def popen(command: list[str], **kwargs: Any) -> Any:
+            if command[0] == "rm":
+                first = kwargs.get("preexec_fn")
+
+                def die() -> None:
+                    if first is not None:
+                        first()
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+                kwargs["preexec_fn"] = die
+            process = real_popen(command, **kwargs)
+            if command[0] == "rm" and stop:
+                self.send_stop()
+            return process
+
+        return mock.patch.object(self.m.subprocess, "Popen", side_effect=popen)
+
     def test_cache_dirs_puts_back_what_stops_before_its_rm(self) -> None:
         # Sol's review of cb839f1b: the budget, spent as the rm was to start, left the staged directory
         # marked as one whose rm began, which the next run finished without the step's checks. Sol's
@@ -9709,7 +9744,8 @@ class InProcess(unittest.TestCase):
         # review of b8dd4ec0: and a real one right after the mark, or as the rm's time was read. It goes
         # back to its path, as a removal worker's does.
         for stop in ("the budget", "rm that cannot start", "a SIGTERM", "a SIGTERM right after its mark",
-                     "a SIGTERM as its rm's time is read", "a SIGTERM as its rm is launched"):
+                     "a SIGTERM as its rm's time is read", "a SIGTERM as its rm is launched", "rm killed before it runs",
+                     "a SIGTERM as rm is killed before it runs"):
             with self.subTest(stop=stop):
                 self.fresh_run()
                 self.take_stop()
@@ -9746,6 +9782,7 @@ class InProcess(unittest.TestCase):
                                       mock.patch.object(self.m, "mark_removal", side_effect=mark)]
                 patches += self.stop_at_rm("time") if stop == "a SIGTERM as its rm's time is read" else \
                     self.stop_at_rm("launch", launched) if stop == "a SIGTERM as its rm is launched" else \
+                    [self.rm_dies_before_it_runs(stop.startswith("a SIGTERM"))] if stop.endswith("killed before it runs") else \
                     [mock.patch.object(self.m.DOING, "now", side_effect=now)]
                 self.m.BUDGET.begin()
                 out = io.StringIO()
@@ -9768,6 +9805,9 @@ class InProcess(unittest.TestCase):
                 elif stop == "rm that cannot start":
                     self.assertEqual((step.removed, step.ok), (0, False), said)
                     self.assertIn(f"keep {cache}: cannot remove {cache}: rm could not start", said)
+                elif stop == "rm killed before it runs":  # Sol's review of 4e2d2673: Popen returned, and its mark stayed
+                    self.assertEqual((step.removed, step.ok), (0, False), said)
+                    self.assertIn(f"keep {cache}: cannot remove {cache}: rm could not start: it ended (status -9) before rm ran", said)
                 elif stop != "a SIGTERM":  # held back to the rm's start: the stop (Terminated) is the step's one
                     # failure, so its notice names the sender (round 8 failed it first with "the run is stopping")
                     self.assertEqual((step.removed, step.failures, step.error.split(":")[0]), (0, 1, "Terminated"), said)
@@ -9777,30 +9817,46 @@ class InProcess(unittest.TestCase):
     def test_a_stop_during_a_writable_trees_chmod_is_not_held_back(self) -> None:
         # Sol's review of b3e4ab41: the stop held back from a removal's mark to its rm (StopHold) also
         # waited for a writable (Bazel) tree's chmod, which can run for an hour, so a SIGTERM to the run
-        # alone waited for it. It goes through at once, and the tree goes back.
-        self.take_stop()
-        root = self.cache_root("proj/target")
-        cache = root / "proj" / "target"
-        real_run = self.m.run
-        finished: list[bool] = []
+        # alone waited for it. It goes through at once, and the tree goes back. Sol's review of 4e2d2673:
+        # a stop as the chmod started left it running, holding the run's lock; it is killed and reaped.
+        for when in ("as it runs", "as it starts"):
+            with self.subTest(when=when):
+                self.fresh_run()
+                self.take_stop()
+                root = self.cache_root(f"{when.replace(' ', '-')}/proj/target")
+                cache = root / when.replace(" ", "-") / "proj" / "target"
+                real_run, real_popen = self.m.run, subprocess.Popen
+                finished: list[bool] = []
+                chmods: list[subprocess.Popen[str]] = []
 
-        def run(args: list[str], **kwargs: Any) -> Any:
-            if args[:3] == [sys.executable, "-I", "-c"]:  # the chmod
-                self.send_stop()
-                time.sleep(0.5)  # the stop is raised here, unless held back
-                finished.append(True)
-            return real_run(args, **kwargs)
+                def run(args: list[str], **kwargs: Any) -> Any:
+                    if args[:3] == [sys.executable, "-I", "-c"] and when == "as it runs":  # the chmod
+                        self.send_stop()
+                        time.sleep(0.5)  # the stop is raised here, unless held back
+                        finished.append(True)
+                    return real_run(args, **kwargs)
 
-        step = self.m.Step("cache-dirs", True)
-        with mock.patch.dict(os.environ, {"AGENT_CLEAN_CACHE_ROOTS": str(root)}), mock.patch.object(self.m, "run", side_effect=run), \
-                contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertTrue(step.take(str(cache), str(root), writable=True), out.getvalue())
-            with self.assertRaises(self.m.Terminated):
-                step.flush()
-        said = out.getvalue()
-        self.assertEqual(finished, [], said)
-        self.assertTrue((cache / "debug" / "lib.rlib").exists(), said)
-        self.assertEqual(self.staged(), [], said)
+                def popen(command: list[str], **kwargs: Any) -> Any:
+                    if command[:3] != [sys.executable, "-I", "-c"] or when != "as it starts":
+                        return real_popen(command, **kwargs)
+                    process = real_popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"], **kwargs)
+                    chmods.append(process)
+                    self.addCleanup(lambda: (process.kill(), process.wait()))
+                    self.send_stop()  # as it starts: before the run holds it
+                    return process
+
+                step = self.m.Step("cache-dirs", True)
+                with mock.patch.dict(os.environ, {"AGENT_CLEAN_CACHE_ROOTS": str(root)}), \
+                        mock.patch.object(self.m, "run", side_effect=run), mock.patch.object(self.m.subprocess, "Popen", side_effect=popen), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertTrue(step.take(str(cache), str(root), writable=True), out.getvalue())
+                    with self.assertRaises(self.m.Terminated):
+                        step.flush()
+                said = out.getvalue()
+                self.assertEqual(finished, [], said)
+                self.assertEqual([p.returncode for p in chmods], [-signal.SIGKILL] if when == "as it starts" else [], said)
+                self.assertTrue((cache / "debug" / "lib.rlib").exists(), said)
+                self.assertEqual(self.staged(), [], said)
 
     def test_cache_dirs_keeps_marked_what_fails_once_its_rm_has_started(self) -> None:
         # Sol's review of b8dd4ec0: rm started and removed part of the directory, then reading its output
