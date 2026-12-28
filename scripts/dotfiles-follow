@@ -2868,13 +2868,14 @@ def team_catalog_step(
                 try:
                     skills = ensure_replacement(save_cache, activate=activate)
                 except (TeamCatalogStopped, OSError, ValueError, TypeError, KeyError, AttributeError, IndexError) as error:
-                    if downloads.cutover_state is not None:
+                    independent = install or (refresh_installed and (
+                        not activate or len(replacement_users) == 1 and replacement_users[0].get("enabled", True)
+                    ))
+                    if downloads.cutover_state is not None and independent:
                         result.current = None
                         raise
                     reason = f"{REPLACEMENT_ID} is unavailable: {error}"
-                    if install or (refresh_installed and (
-                        not activate or len(replacement_users) == 1 and replacement_users[0].get("enabled", True)
-                    )):
+                    if independent:
                         result.failures.append(reason)
                     else:
                         result.notes.append(f"warning: keeping the legacy team plugins. {reason}")

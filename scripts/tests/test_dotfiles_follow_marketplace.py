@@ -2276,14 +2276,15 @@ class TeamCatalogStep(unittest.TestCase):
         self.assertEqual(self.installed(machine), installed)
         self.assert_lock_at_head(machine)
 
-    def replacement_machine(self, registration: str | None) -> SimpleNamespace:
+    def replacement_machine(self, registration: str | None, *, home_checkout: bool = False) -> SimpleNamespace:
         """A machine in the move to agent-infra: the four at 0.2.0 under B, engineering and
         dev-infra manifest-only at 2.0.0 in the catalog, agent-infra 2.0.0 on theorem-labs/agent-infra's
         main, agent-infra@agent-infra installed at 2.0.0, and agent-infra registered from
         REGISTRATION (none when None) in Oh My Pi's registry. A registration of the repository has
         its download as Oh My Pi leaves it: the clone of the whole repository (OLD_CLONE files)."""
         registrations = [(B, S)] + ([("agent-infra", registration)] if registration else [])
-        machine = self.machine({**at(B), "agent-infra@agent-infra": "2.0.0"}, registrations, B, registry_file=True)
+        machine = self.machine({**at(B), "agent-infra@agent-infra": "2.0.0"}, registrations, B,
+                               home_checkout=home_checkout, registry_file=True)
         self.with_replacement(machine)
         fake_omp.write_registry(machine.registry, registrations, machine.lock.parent)
         machine.download = machine.lock.parent / "cache/marketplaces/agent-infra"
@@ -2319,6 +2320,75 @@ class TeamCatalogStep(unittest.TestCase):
         row = self.registered_row(machine)
         self.assertEqual((row["sourceType"], row["sourceUri"], row["catalogPath"]),
                          ("local", str(machine.clone), str(machine.download / "marketplace.json")))
+
+    def check_legacy_replacement_failure(
+        self, mode: str, fault: str, registration: str | None, *, has_legacy: bool,
+    ) -> None:
+        producer = "agent-infra@agent-infra"
+        retired = ("engineering", "dev-infra")
+        legacy_ids = tuple(f"{name}@{B}" for name in retired)
+        machine = self.replacement_machine(registration, home_checkout=True)
+        records = machine.lock.parent / "installed_plugins.json"
+        initial = json.loads(records.read_bytes())
+        if not has_legacy:
+            for ident in legacy_ids:
+                del initial["plugins"][ident]
+        if fault == "install":
+            del initial["plugins"][producer]
+        else:
+            initial["plugins"][producer][0]["enabled"] = False
+        records.write_text(json.dumps(initial))
+        state = fake_omp.read_state(machine.state)
+        state["catalogs"][S]["removed"] = list(retired)
+        state["fail"] = {fault: [producer]}
+        fake_omp.write_state(machine.state, state)
+        machine.env.update(FAKE_OMP_TEAM_REMOTE=str(machine.remote), GIT_CONFIG_COUNT="2",
+                           GIT_CONFIG_KEY_1=f"url.{machine.remote.as_uri()}.insteadOf",
+                           GIT_CONFIG_VALUE_1="https://github.com/theorem-labs/verification-skills.git")
+        updater = machine.repo / "scripts/claude-plugins-update"
+        updater.parent.mkdir()
+        updater.write_text("#!/bin/sh\nprintf '%s\\n' ran > \"$HOME/claude-ran\"\n")
+        updater.chmod(0o755)
+
+        output = io.StringIO()
+        with unittest.mock.patch("sys.stdout", output):
+            run = self.run_as(mode, machine)
+
+        self.assertEqual(["plugin", fault, producer, "--scope=user"] in self.calls(machine), has_legacy)
+        notes = run.out + output.getvalue()
+        self.assertEqual(run.code, 0, run.context() + notes)
+        if has_legacy:
+            self.assert_warning(notes, producer)
+        else:
+            self.assertNotIn("warning:", notes)
+        current = json.loads(records.read_bytes())["plugins"]
+        self.assertEqual({ident: current.get(ident) for ident in legacy_ids},
+                         {ident: initial["plugins"].get(ident) for ident in legacy_ids})
+        self.assertFalse(any(row.get("enabled", True) for row in current.get(producer, [])))
+        self.assert_registered_from_clone(machine)
+        self.assertFalse(machine.registry.with_name(".marketplaces.json.dotfiles-follow-cutover").is_symlink())
+        self.assertEqual((Path(machine.env["HOME"]) / "claude-ran").read_text(), "ran\n")
+        self.assert_lock_at_head(machine)
+
+    def test_cutover_warns_when_legacy_replacement_fails(self) -> None:
+        for mode in ("F", "follow"):
+            for fault in ("install", "enable"):
+                with self.subTest(mode=mode, fault=fault):
+                    self.check_legacy_replacement_failure(
+                        mode, fault, "theorem-labs/agent-infra", has_legacy=True,
+                    )
+
+    def test_without_cutover_warns_when_legacy_replacement_fails(self) -> None:
+        for fault in ("install", "enable"):
+            with self.subTest(fault=fault):
+                self.check_legacy_replacement_failure("F", fault, None, has_legacy=True)
+
+    def test_cutover_without_legacy_does_not_activate_replacement(self) -> None:
+        for fault in ("install", "enable"):
+            with self.subTest(fault=fault):
+                self.check_legacy_replacement_failure(
+                    "F", fault, "theorem-labs/agent-infra", has_legacy=False,
+                )
 
     def installed_skill(self, machine: SimpleNamespace) -> str:
         row, = json.loads((machine.lock.parent / "installed_plugins.json").read_text())["plugins"]["agent-infra@agent-infra"]
