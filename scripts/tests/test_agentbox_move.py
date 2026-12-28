@@ -3698,8 +3698,8 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(f"exclude {repo}/.git\n", result.stdout)
 
     def test_a_tree_whose_repository_the_target_lacks_copies_its_storage(self) -> None:
-        """Without a clone of the repository on the target there is nothing to push into, so the
-        tree's git storage is merged by rsync as before."""
+        """Without a clone of the repository on the target there is nothing to push into, so rsync
+        copies the tree's git storage, with the mirror: no other session works in it there."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
@@ -3711,11 +3711,18 @@ class AgentboxMove(unittest.TestCase):
         run = self.run_bash(f'move_to_run "{job}"')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertNotIn("through git:", run.stdout)
-        # The merge of the first pass, by what it is: a walk (no --files-from) that only updates
-        # and carries data (the modes pass that follows it also has --update, and --size-only).
-        [merge] = [l for l in (self.root / "RSYNC").read_text(encoding="utf-8").splitlines()
-                   if "--update" in l and "--files-from" not in l and "--size-only" not in l]
-        self.assertIn(f"{self.lane} {self.src / 'other/.git'} {self.src / 'repo/.git'} sami@devbox:/", merge)
+        # The calls of the first pass that carry data: walks (no --files-from), and not the modes
+        # passes (--size-only). The merge is the one that only updates.
+        calls = [l for l in (self.root / "RSYNC").read_text(encoding="utf-8").splitlines()
+                 if "--files-from" not in l and "--size-only" not in l]
+        [merge] = [l for l in calls if "--update" in l]
+        self.assertIn(f"{self.lane} sami@devbox:/", merge)
+        # other is mirrored whole, its .git with it; of repo only a worktree is, so its .git is named.
+        [mirror] = [l for l in calls if f" {self.src / 'repo/.git'} " in l]
+        self.assertIn(f" {self.src / 'other'} ", mirror)
+        self.assertNotIn("--update", mirror)
+        self.assertNotIn("--delete ", mirror)
+        self.assertNotIn(f"--exclude={self.src}", mirror)
 
     def test_a_tree_moved_through_git_keeps_its_branch_head_and_uncommitted_change(self) -> None:
         """On the target the tree is a worktree of the target's own clone, on the same branch at
