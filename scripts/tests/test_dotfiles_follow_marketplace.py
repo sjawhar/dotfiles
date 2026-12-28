@@ -3104,7 +3104,7 @@ raise SystemExit(entry())
                     anchor = machine.registry.with_name(".marketplaces.json.dotfiles-follow-cutover")
                     env = dict(machine.env)
                     if expected:
-                        env["FAKE_OMP_FAIL"] = "dev-infra"
+                        env["FAKE_OMP_FAIL"] = "agent-infra"
                     block = "restore" if outcome == "blocked" else ""
                     at = {"commit-cleanup": "cleanup", "rollback-note": "restore"}.get(outcome, "")
                     run = self.installer_with_output_fault(machine, sink, at=at, block=block, env=env)
@@ -3143,6 +3143,7 @@ raise SystemExit(entry())
             with self.subTest(sink=sink, outcome="completed-backup"):
                 machine = self.machine(at(B), [(B, S)], B, registry_file=True)
                 fake_omp.write_registry(machine.registry, [(B, S)], machine.lock.parent)
+                self.with_replacement(machine, retired=False)
                 original_lock = machine.lock.read_bytes()
 
                 run = self.installer_with_output_fault(machine, sink, block="backup")
