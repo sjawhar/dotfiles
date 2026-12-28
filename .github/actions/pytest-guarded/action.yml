@@ -1,7 +1,9 @@
 name: pytest, guarded
 description: >-
   Runs pytest on a test directory from the checkout root, then scripts/pytest-expected-skips on the
-  run's junit report against the suite's skip list, and uploads the report.
+  run's junit report against the suite's skip list, and uploads the report. A shard of the directory
+  (the shard input) runs pytest on its share of the files and uploads the report, and a job that
+  needs every shard runs scripts/pytest-expected-skips on all their reports.
 
 inputs:
   tests:
@@ -20,6 +22,24 @@ inputs:
       tests find it on PATH and no command they run by name resolves to it first.
     required: false
     default: ""
+  shard:
+    description: >-
+      This job's shard, from 1, when the job is one of the shards input's jobs that split the test
+      directory between them: pytest runs only the files scripts/pytest-shard gives this shard, the
+      report is uploaded as `<job>-junit-<shard>`, and the skip-list guard does not run here (the
+      skips input is unused).
+    required: false
+    default: ""
+  shards:
+    description: The number of shards the test directory is split into, with the shard input.
+    required: false
+    default: ""
+  weights:
+    description: >-
+      scripts/pytest-shard's WEIGHTS, each test file's seconds, from the checkout root, with the
+      shard input.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -31,26 +51,40 @@ runs:
     # file and pytest reports a skip from it, a module-level skip included. pytest_collected_ids,
     # beside this file, records in the report the node id and the file pytest collected each test
     # under: junit files a test under the file that defines it.
-    # scripts/tests/test_pytest_expected_skips.py tests each failure the guard reports.
+    # scripts/tests/test_pytest_expected_skips.py tests each failure the guard reports. A shard
+    # leaves the guard to the job that reads every shard's report, which fails on a test file no
+    # shard ran and on a test two shards ran (scripts/tests/test_pytest_shard.py).
     - name: pytest, then the skip-list guard
       shell: bash
       env:
         TESTS: ${{ inputs.tests }}
         EXPECTED_SKIPS: ${{ inputs.skips }}
         PATH_AFTER: ${{ inputs.path-after }}
+        SHARD: ${{ inputs.shard }}
+        SHARDS: ${{ inputs.shards }}
+        WEIGHTS: ${{ inputs.weights }}
         PLUGINS: ${{ github.action_path }}
         REPORT: ${{ runner.temp }}/pytest-junit.xml
       run: |
         rc=0
         [[ -z "$PATH_AFTER" ]] || PATH="$PATH:$PATH_AFTER"
+        paths=("$TESTS")
+        if [[ -n "$SHARD" ]]; then
+          # pytest-shard exits 1 on a shard with no file: pytest given no path would run every test
+          # under the checkout root.
+          files="$(scripts/pytest-shard "$TESTS" "$WEIGHTS" "$SHARD" "$SHARDS")" || exit 1
+          mapfile -t paths <<< "$files"
+          echo "shard $SHARD of $SHARDS runs ${#paths[@]} test files:"
+          printf '  %s\n' "${paths[@]}"
+        fi
         PYTHONPATH="$PLUGINS${PYTHONPATH:+:$PYTHONPATH}" uvx pytest@9.2.0 -p no:cacheprovider -p pytest_collected_ids \
-          -rs -o junit_family=xunit1 --junitxml="$REPORT" "$TESTS" || rc=$?
-        scripts/pytest-expected-skips "$REPORT" "$TESTS" || rc=1
+          -rs -o junit_family=xunit1 --junitxml="$REPORT" "${paths[@]}" || rc=$?
+        [[ -n "$SHARD" ]] || scripts/pytest-expected-skips "$REPORT" "$TESTS" || rc=1
         exit "$rc"
     # The report names each test and its result, for reading what a run collected and ran.
     - uses: actions/upload-artifact@v7
       if: always()
       with:
-        name: ${{ github.job }}-junit
+        name: ${{ github.job }}-junit${{ inputs.shard && format('-{0}', inputs.shard) || '' }}
         path: ${{ runner.temp }}/pytest-junit.xml
         if-no-files-found: ignore

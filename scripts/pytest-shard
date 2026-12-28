@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Which test files each of the CI jobs that split one test directory between them runs.
+
+Usage: pytest-shard TEST_DIR WEIGHTS SHARD SHARDS
+       pytest-shard --weights JUNIT_XML...
+
+The first form prints, one a line, the test files under TEST_DIR that shard SHARD of SHARDS runs (SHARD from 1). The
+test files are the test_*.py and *_test.py files under TEST_DIR at any depth, pytest's default file patterns, as
+scripts/pytest-expected-skips counts them. Each file lands in exactly one shard, so the shards together run every file
+once, and a new file lands in one with no change here. A shard runs whole files, never part of one.
+
+WEIGHTS is a JSON object of each file's seconds, by its path from the checkout root, as the second form prints it. The
+files it names go to the shards longest first, each to the shard with the fewest seconds so far (the lower shard on a
+tie, and a tie of seconds in path order), so their shards depend on WEIGHTS and SHARDS alone: a new or deleted test file
+moves none of them. A name that is no file still holds its seconds, until WEIGHTS is made again. The files it does not
+name follow in path order, each to the shard with the fewest seconds so far, as if each took the median of WEIGHTS.
+
+It exits 1 when shard SHARD has no file: pytest with no path runs every test under the checkout root.
+
+The second form prints WEIGHTS from junit reports that `pytest -p pytest_collected_ids` wrote (with
+.github/actions/pytest-guarded on PYTHONPATH): each file's seconds are its tests' seconds in a report, the mean over the
+reports that name it, so the reports of several runs' shards make one WEIGHTS. A test the report does not say where
+pytest collected (a collection error's or skip's record) counts for no file.
+
+Why it exists: scripts-tests ran scripts/tests one file after another on one runner, 43 minutes at the median and up to
+58 (dispatch://INFRA-586). Its files wait out real deadlines and share paths and a database, so they do not run
+in parallel on one runner; separate runners each run a share of the files.
+"""
+
+from __future__ import annotations
+
+import heapq
+import json
+import statistics
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+
+def test_files(test_dir: Path) -> list[str]:
+    return sorted({p.as_posix() for pattern in ("test_*.py", "*_test.py") for p in test_dir.rglob(pattern)})
+
+
+def plan(files: list[str], weights: dict[str, float], shards: int) -> list[list[str]]:
+    """Every file of FILES in exactly one of SHARDS lists, each list in path order."""
+    placed: list[list[str]] = [[] for _ in range(shards)]
+    heap = [(0.0, i) for i in range(shards)]
+
+    def place(path: str, seconds: float) -> None:
+        total, i = heapq.heappop(heap)
+        placed[i].append(path)
+        heapq.heappush(heap, (total + seconds, i))
+
+    for path in sorted(weights, key=lambda p: (-weights[p], p)):
+        place(path, weights[path])
+    median = statistics.median(weights.values()) if weights else 1.0
+    for path in sorted(set(files) - set(weights)):
+        place(path, median)
+    present = set(files)
+    return [sorted(p for p in shard if p in present) for shard in placed]
+
+
+def read_weights(path: Path) -> dict[str, float]:
+    weights: object = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(weights, dict) or not all(
+            isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+            for k, v in weights.items()):
+        raise ValueError(f"{path} is not a JSON object of seconds (a number, 0 or more) by file")
+    return {k: float(v) for k, v in weights.items()}
+
+
+def weights_from(reports: list[Path]) -> dict[str, float]:
+    seconds: dict[str, list[float]] = {}
+    for report in reports:
+        here: dict[str, float] = {}
+        for case in ET.parse(report).iter("testcase"):
+            ids = {prop.get("name"): prop.get("value") for prop in case.iter("property")}
+            if path := ids.get("collected-path"):
+                here[path] = here.get(path, 0.0) + float(case.get("time") or 0)
+        for path, total in here.items():
+            seconds.setdefault(path, []).append(total)
+    return {path: round(sum(s) / len(s), 1) for path, s in sorted(seconds.items())}
+
+
+def main(argv: list[str]) -> int:
+    usage = (__doc__ or "").split("\n\n", 2)[1]
+    if len(argv) >= 2 and argv[0] == "--weights":
+        print(json.dumps(weights_from([Path(a) for a in argv[1:]]), indent=2))
+        return 0
+    if len(argv) != 4 or not argv[2].isdecimal() or not argv[3].isdecimal() or not 1 <= int(argv[2]) <= int(argv[3]):
+        print(usage, file=sys.stderr)
+        return 2
+    test_dir, shard, shards = Path(argv[0]), int(argv[2]), int(argv[3])
+    try:
+        weights = read_weights(Path(argv[1]))
+    except (OSError, ValueError) as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        return 1
+    files = plan(test_files(test_dir), weights, shards)[shard - 1]
+    if not files:
+        print(f"FAIL: shard {shard} of {shards} has no test file under {test_dir}", file=sys.stderr)
+        return 1
+    print("\n".join(files))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

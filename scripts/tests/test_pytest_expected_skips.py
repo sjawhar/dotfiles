@@ -249,3 +249,50 @@ def test_no_report_is_no_pass(tmp_path):
 def test_an_entry_under_no_reason_is_refused(tmp_path):
     r = run(tmp_path, SUITE, "t/test_a.py::A::test_skips\n")
     assert (r.returncode, r.stdout.strip()) == (1, "FAIL: the skip list names t/test_a.py::A::test_skips under no reason")
+
+
+# Shards: each runs some of the files into a report of its own, and the guard holds the reports together as one run's.
+def run_shards(tmp: Path, files: dict[str, str], listed: str, shards: list[list[str]],
+               missing: int | None = None) -> subprocess.CompletedProcess[str]:
+    for name, text in files.items():
+        (tmp / "t" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp / "t" / name).write_text(text, encoding="utf-8")
+    path = os.pathsep.join(filter(None, (str(PLUGINS), os.environ.get("PYTHONPATH"))))
+    reports = [f"report-{i}.xml" for i in range(1, len(shards) + 1)]
+    for report, shard in zip(reports, shards):
+        if report != f"report-{missing}.xml":
+            subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "pytest_collected_ids",
+                            "-o", "junit_family=xunit1", f"--junitxml={report}", *shard], cwd=tmp, capture_output=True,
+                           text=True, env={**os.environ, "PYTHONPATH": path})
+    return subprocess.run([sys.executable, str(SCRIPT), *reports, "t"], cwd=tmp, capture_output=True, text=True,
+                          env={**os.environ, "EXPECTED_SKIPS": listed})
+
+
+def fails(r: subprocess.CompletedProcess[str]) -> list[str]:
+    return [line for line in r.stdout.splitlines() if line.startswith("FAIL")]
+
+
+def test_the_shards_that_ran_every_file_once_pass_together(tmp_path):
+    # Each shard's report holds a listed skip of its own, and neither holds the other's file.
+    r = run_shards(tmp_path, SUITE, LISTED, [["t/test_a.py"], ["t/test_b.py", "t/sub/test_c.py"]])
+    assert r.returncode == 0, r.stdout
+    assert "7 collected, 4 ran, 3 skipped, in 3 files, from 2 reports" in r.stdout
+
+
+def test_a_file_no_shard_ran_fails(tmp_path):
+    r = run_shards(tmp_path, SUITE, LISTED, [["t/test_a.py"], ["t/test_b.py"]])
+    assert r.returncode == 1
+    assert fails(r) == [f"FAIL: t/sub/test_c.py {RAN_NONE}"]
+
+
+def test_a_test_two_shards_ran_fails(tmp_path):
+    r = run_shards(tmp_path, SUITE, LISTED, [["t/test_a.py", "t/sub/test_c.py"], ["t/test_b.py", "t/sub/test_c.py"]])
+    assert r.returncode == 1
+    assert fails(r) == ["FAIL: t/sub/test_c.py::test_runs is in 2 reports: the shards that wrote them overlap"]
+
+
+def test_a_missing_shard_report_is_no_pass(tmp_path):
+    r = run_shards(tmp_path, SUITE, LISTED, [["t/test_a.py"], ["t/test_b.py", "t/sub/test_c.py"]], missing=2)
+    assert r.returncode == 1
+    assert fails(r) == ["FAIL: cannot tell what ran: 3 test files under t, and the report report-1.xml is there, "
+                        "the report report-2.xml is missing"]
