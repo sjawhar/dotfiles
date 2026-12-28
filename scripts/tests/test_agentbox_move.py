@@ -3133,6 +3133,41 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual({f.name: f.read_text(encoding="utf-8") for f in (far / other.name).iterdir()},
                          {"goes": "target\n", "stays": "target\n"})
 
+    def test_a_tree_whose_repository_the_target_cannot_clone_brings_its_commits(self) -> None:
+        # Its .git is no other session's there, so it is mirrored with the tree. The merge took it
+        # before: rsync copied nothing of it, since the exclude that kept the mirror off it was given
+        # to the merge too, and a merge leaves an old branch file that git has packed away here.
+        for i, late in enumerate(("nothing", "a commit", "a commit and gc")):
+            with self.subTest(after_the_first_copy=late):
+                if i:
+                    self.tearDown()
+                    self.setUp()
+                repo, there = self.native_clone_fixture()
+                self.git("remote", "remove", "origin", cwd=repo)
+                git = f'/usr/bin/git -C "{repo}" -c user.name=t -c user.email=t@example.com'
+                moved = self.native_clone_run(repo, "" if not i else f"{git} commit -q --allow-empty -m late\n"
+                                              + (f"{git} gc -q\n" if i == 2 else "") + self.FINAL)
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertTrue((there / "file").exists())
+                self.assertEqual(self.git_out(there, "log", "--format=%H"), self.git_out(repo, "log", "--format=%H"))
+                self.assertEqual(self.git_out(there, "status", "--porcelain"), "")
+
+    def test_a_merged_path_inside_a_mirrored_tree_is_copied(self) -> None:
+        """The mirror leaves it to the merge, and the merge must not leave it out as well."""
+        repo, there = self.native_clone_fixture()
+        shared = repo / "shared"
+        shared.mkdir()
+        _ = (shared / "file").write_text("source\n", encoding="utf-8")
+        there.mkdir(parents=True)
+        moved = self.run_bash("".join([
+            'move_remote() { local s="${2//$STUB_SRC/$STUB_FAR}"; bash -c "$s"; }\nsay() { echo "$*"; }\n',
+            f'move_to_copy_lists < <(printf "mirror\\t%s\\nmerge\\t%s\\n" "{repo}" "{shared}")\n',
+            f'move_to_copy devbox first; [ -e "{there}/shared/file" ] || echo LEFT OUT; echo late >"{shared}/late"; move_to_copy devbox final',
+        ]))
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertNotIn("LEFT OUT", moved.stdout)
+        self.assertEqual((there / "shared/late").read_text(encoding="utf-8"), "late\n")
+
     def test_the_modes_pass_does_not_replace_the_backup_of_a_shared_file(self) -> None:
         repo, there = self.native_clone_fixture()
         self.shared_clone(there)
@@ -4890,17 +4925,48 @@ class AgentboxMove(unittest.TestCase):
             f'cat "$MOVE_TO_DELTA_DIR/mirror.files" 2>/dev/null')
         self.assertNotIn(str(tree / "sub" / "old.txt"), other.stdout)
 
-    def test_a_git_tree_that_loses_its_commits_brings_its_storage_as_files(self) -> None:
-        """Its .git is left out of the copy while it goes through git, and no longer after that."""
+    def test_a_git_tree_that_loses_its_commits_during_the_move_leaves_the_target_s_storage(self) -> None:
+        """Its files go, as for a tree that had no commit from the start. The target's .git holds other
+        sessions' branches, and a linked tree's pointer names its registration there, not here."""
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                if linked:
+                    self.tearDown()
+                    self.setUp()
+                repo, there = self.native_clone_fixture()
+                self.shared_clone(there)
+                tree, far = repo, there
+                if linked:
+                    tree, far = repo / "linked", there / "linked"
+                    self.git("worktree", "add", "-q", "-b", "linked", str(tree), cwd=repo)
+                    (there / "other").mkdir()
+                    self.git("worktree", "add", "-q", "-b", "theirs", str(there / "other/linked"), cwd=there)
+                there_before = self.root / "there-before"
+                moved = self.native_clone_run(tree, "\n".join([
+                    f'cat "{far}/.git" "{there}/.git/config" >"{there_before}" 2>/dev/null || true',
+                    f'/usr/bin/git -C "{tree}" switch -q --orphan unborn; echo late >"{tree}/late"',
+                    f'/usr/bin/git -C "{repo}" config agentbox.test source; echo x >"{repo}/.git/only-here"',
+                    'move_to_drop_gone; move_to_copy devbox go && ' + self.FINAL]))
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertEqual((far / "late").read_text(encoding="utf-8"), "late\n")
+                self.assertFalse((there / ".git/only-here").exists())
+                now = ((far / ".git").read_text(encoding="utf-8") if linked else "") + (there / ".git/config").read_text(encoding="utf-8")
+                self.assertEqual(now, there_before.read_text(encoding="utf-8"))
+                self.assertIn(f"{tree} has no commit to push any more", moved.stdout)
+
+    def test_a_tree_that_gets_its_first_commit_during_the_move_brings_it(self) -> None:
         repo, there = self.native_clone_fixture()
+        self.git("checkout", "-q", "--orphan", "first", cwd=repo)
         self.shared_clone(there)
+        theirs = self.target_commit(there)
         moved = self.native_clone_run(repo, "\n".join([
-            f'/usr/bin/git -C "{repo}" symbolic-ref HEAD refs/heads/unborn; echo kept >"{repo}/.git/only-here"',
-            f'touch -d "1 hour ago" "{repo}/.git/only-here"; move_to_drop_gone',
-            '(( ${#MOVE_TO_NATIVE[@]} == 0 )) || echo STILL NATIVE; move_to_copy devbox final after\n']))
+            f'/usr/bin/git -C "{repo}" -c user.name=t -c user.email=t@example.com commit -qam first',
+            'move_to_drop_gone; move_to_copy devbox go && ' + self.FINAL]))
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
-        self.assertNotIn("STILL NATIVE", moved.stdout)
-        self.assertEqual((there / ".git/only-here").read_text(encoding="utf-8"), "kept\n")
+        self.assertEqual(self.git_out(there, "rev-parse", "HEAD"), self.git_out(repo, "rev-parse", "HEAD"))
+        self.assertEqual(self.git_out(there, "symbolic-ref", "--short", "HEAD"), "first")
+        self.assertEqual(self.git_out(there, "status", "--porcelain"), "")
+        self.assertEqual(self.git_out(there, "rev-parse", "main"), theirs, "the target's own branch moved")
 
     def test_a_later_pass_whose_list_fails_does_not_pass_for_one_with_no_change(self) -> None:
         repo, _there = self.native_clone_fixture()
@@ -4962,10 +5028,14 @@ class AgentboxMove(unittest.TestCase):
         alone = self.run_bash(f'MOVE_TO_MIRROR=()\nMOVE_TO_MERGE=("{store}" "{self.root}/lane")\n'
                               'move_to_git_native_plan devbox\nprintf "merge %s\\n" "${MOVE_TO_MERGE[@]}"')
         self.assertEqual(alone.stdout.splitlines(), [f"merge {self.root}/lane"], alone.stderr)
-        (self.remote / "MISSING").write_text(f"{repo}/.git/objects\n", encoding="utf-8")
-        lacked = self.run_bash(plan)
-        self.assertEqual(sorted(lacked.stdout.splitlines()),
-                         sorted([f"merge {repo}/.git", f"merge {store}", f"merge {self.root}/lane"]))
+        # A repository the target lacks is no other session's there: it is mirrored. With no answer
+        # from the target it stays in the merge, which deletes nothing.
+        plan += '\nprintf "mirror %s\\n" ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}'
+        for answer, kind in ((1, "mirror"), (255, "merge")):
+            with self.subTest(answer=answer):
+                lacked = self.run_bash(f'move_remote() {{ return {answer}; }}\n' + plan)
+                self.assertEqual(sorted(line for line in lacked.stdout.splitlines() if line != "mirror "),
+                                 sorted([f"{kind} {repo}/.git", f"merge {store}", f"merge {self.root}/lane"]))
 
     def test_a_member_resumes_in_its_transcript_header_s_cwd_not_the_shell_s(self) -> None:
         """omp adopts the transcript header's cwd on every resume. LINUX-1248's box worked in its

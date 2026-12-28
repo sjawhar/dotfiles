@@ -9022,9 +9022,10 @@ move_to_check_transcripts() {
 # plan, with a line each. Run right before the hang-up: a move holds for the session's `agentbox
 # move --go`, and a session at work removes a tree (the librarian's ~/src/legion-turnfix, 17:27Z
 # on 2026-11-03, whose native push then failed after the hang-up and rolled the group back). A
-# native tree whose HEAD no longer resolves is copied as files instead.
+# native tree whose HEAD no longer resolves is from then on one with no commit (MOVE_TO_UNBORN): the
+# target has its repository, with other sessions' branches, so its storage does not go.
 move_to_drop_gone() {
-    local p i kept=() gone=() tree common
+    local p kept=() gone=() tree common
     for p in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}; do
         if [[ -e "$p" ]]; then kept+=("$p"); else gone+=("$p"); fi
     done
@@ -9041,17 +9042,14 @@ move_to_drop_gone() {
             continue
         fi
         if ! git -C "$tree" rev-parse -q --verify HEAD >/dev/null 2>&1; then
-            say "$tree has no commit to push any more; it is copied as files, in full"
+            say "$tree has no commit to push any more; its files are copied, in full, and its commits and branches stay here"
             [[ " ${MOVE_TO_MIRROR[*]-} " == *" $tree "* ]] || MOVE_TO_MIRROR+=("$tree")
-            [[ " ${MOVE_TO_MERGE[*]-} " == *" $common "* ]] || MOVE_TO_MERGE+=("$common")
+            MOVE_TO_UNBORN+=("$common")
             # A tree that went through git until now has had NO pass of the copy: every pass
             # after the first sends only what changed since the pass before it, so without this
             # the target would get the few files written since the move began and nothing else
             # (item 49, 2026-11-04). It is sent whole by the next pass.
-            MOVE_TO_DELTA_FULL+=("$tree" "$common")
-            for i in "${!MOVE_TO_EXCLUDE[@]}"; do
-                [[ "${MOVE_TO_EXCLUDE[i]}" != "$tree/.git" ]] || unset "MOVE_TO_EXCLUDE[i]"
-            done
+            MOVE_TO_DELTA_FULL+=("$tree")
             continue
         fi
         native+=("$p")
@@ -9091,15 +9089,29 @@ move_to_delta_record() {
     # 99 sessions moved on 2026-11-03/04 landed with a transcript missing its last 500-2,000 lines.
     find -H "$@" \( -type f -o -type l \) -print 2>/dev/null | sort >"$MOVE_TO_DELTA_DIR/$kind.new"
 }
+# move_to_leave_out KIND: MOVE_TO_LEFT_OUT, what the KIND copy (mirror or merge) leaves out. An entry
+# of MOVE_TO_EXCLUDE can be there to keep the mirror off a path that the merge brings, as a tree's own
+# .git: that one is not for the merge, since rsync copies nothing of a source that is excluded too.
+move_to_leave_out() {
+    local p m
+    MOVE_TO_LEFT_OUT=()
+    for p in ${MOVE_TO_EXCLUDE[@]+"${MOVE_TO_EXCLUDE[@]}"}; do
+        if [[ "$1" == merge ]]; then
+            for m in ${MOVE_TO_MERGE[@]+"${MOVE_TO_MERGE[@]}"}; do ! move_within "$m" "$p" || continue 2; done
+        fi
+        MOVE_TO_LEFT_OUT+=("$p")
+    done
+}
 # move_to_delta_files KIND SINCE PATH…: a --files-from list of what changed since SINCE (the
 # stamp FILE the last pass left, so the comparison has the filesystem's own resolution and a file
 # written in the same second as that pass is still caught) and of what the last pass saw and is
-# gone now (rsync --delete-missing-args removes each of those on the target). What MOVE_TO_EXCLUDE
+# gone now (rsync --delete-missing-args removes each of those on the target). What move_to_leave_out
 # names is left out here, with all below it: rsync's --exclude of a directory does not hold for a
 # path in it that --files-from names, so the source's .git went over the target's own. Prints the
 # list's path, or returns 1 when there is nothing to send, and 2 when the list could not be made.
 move_to_delta_files() {
     local kind="$1" since="$2" p
+    local -a MOVE_TO_LEFT_OUT=()
     local out="$MOVE_TO_DELTA_DIR/$kind.files"
     shift 2
     : >"$out"
@@ -9117,8 +9129,9 @@ move_to_delta_files() {
         comm -23 "$MOVE_TO_DELTA_DIR/$kind.list" "$MOVE_TO_DELTA_DIR/$kind.new" >>"$out"
     fi
     sort -u "$out" -o "$out" || return 2
-    if (( ${#MOVE_TO_EXCLUDE[@]} )); then
-        printf '%s\n' "${MOVE_TO_EXCLUDE[@]}" >"$out.excluded"
+    move_to_leave_out "$kind"
+    if (( ${#MOVE_TO_LEFT_OUT[@]} )); then
+        printf '%s\n' "${MOVE_TO_LEFT_OUT[@]}" >"$out.excluded"
         awk 'FILENAME == ARGV[1] { excluded[$0]; next }
             { for (p = $0; !(p in excluded);) if (!sub("/[^/]*$", "", p)) { print; next } }' \
             "$out.excluded" "$out" >"$out.kept" && mv "$out.kept" "$out" || return 2
@@ -9186,6 +9199,7 @@ move_to_exclude_other_sessions() {
 
 move_to_copy() {
     local target="$1" stamp="$2" label="${3:-}" excludes=() p stats start
+    local -a MOVE_TO_LEFT_OUT=() merge_excludes=() always=()
     local since="" files
     for p in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
         move_to_jj_supported "${p%%$'\t'*}" "${p#*$'\t'}" || return 1
@@ -9207,12 +9221,19 @@ move_to_copy() {
     if (( ${#MOVE_TO_MKDIR[@]} )); then
         move_remote "$target" "mkdir -p $(printf '%q ' "${MOVE_TO_MKDIR[@]}")" </dev/null || return 1
     fi
-    for p in ${MOVE_TO_EXCLUDE[@]+"${MOVE_TO_EXCLUDE[@]}"}; do
-        if [[ -d "$p" ]]; then excludes+=("--exclude=$p/"); else excludes+=("--exclude=$p"); fi
-    done
     # Files a running session makes and removes in the same second: the target does not want them
     # and each one is a vanished-file warning.
-    excludes+=(--exclude="*.gstmp" --exclude=".#*" --exclude="*.tmp.*")
+    always=(--exclude="*.gstmp" --exclude=".#*" --exclude="*.tmp.*")
+    move_to_leave_out mirror
+    for p in ${MOVE_TO_LEFT_OUT[@]+"${MOVE_TO_LEFT_OUT[@]}"}; do
+        if [[ -d "$p" ]]; then excludes+=("--exclude=$p/"); else excludes+=("--exclude=$p"); fi
+    done
+    excludes+=("${always[@]}")
+    move_to_leave_out merge
+    for p in ${MOVE_TO_LEFT_OUT[@]+"${MOVE_TO_LEFT_OUT[@]}"}; do
+        if [[ -d "$p" ]]; then merge_excludes+=("--exclude=$p/"); else merge_excludes+=("--exclude=$p"); fi
+    done
+    merge_excludes+=("${always[@]}")
     # What a mirror replaces or deletes on the target is kept under $MOVE_TO_CUTOVER/replaced, in a
     # shared tree too: a file there can hold another session's uncommitted work, newer than ours.
     # NOT a relative --backup-dir: with --relative and the destination `/`, rsync resolves a
@@ -9301,7 +9322,7 @@ move_to_copy() {
         if [[ -n "$since" ]]; then
             if files="$(move_to_delta_files merge "$since" ${MOVE_TO_MERGE[@]+"${MOVE_TO_MERGE[@]}"})"; then
                 move_to_rsync merge "$stats" --info=progress2 -aH --no-group --omit-dir-times --relative --checksum --update --stats \
-                    --files-from="$files" --chmod=Du+w --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} -e "${MOVE_TO_SSH[*]}" \
+                    --files-from="$files" --chmod=Du+w --exclude="$MOVE_MARKER" "${merge_excludes[@]}" -e "${MOVE_TO_SSH[*]}" \
                     / "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
             elif (( $? == 2 )); then rm -f "$stats"; return 1
             else
@@ -9309,7 +9330,7 @@ move_to_copy() {
             fi
         else
             move_to_rsync merge "$stats" --info=progress2 -aH --no-group --omit-dir-times --relative --update --stats \
-                --chmod=Du+w --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} -e "${MOVE_TO_SSH[*]}" \
+                --chmod=Du+w --exclude="$MOVE_MARKER" "${merge_excludes[@]}" -e "${MOVE_TO_SSH[*]}" \
                 "${MOVE_TO_MERGE[@]}" "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
             # --update, as the merge pass above has it: MERGE paths are shared with other
             # sessions on the target, and without it this pass is not modes-only. --size-only
@@ -9319,7 +9340,7 @@ move_to_copy() {
             # that follows it (job g-01a19e63 rewrote another session's evidence files on
             # sami-devbox at 02:58-03:02Z and 03:24-03:25Z, 2026-11-04).
             move_to_rsync merge-modes "$stats" -rlptgoH --no-group --omit-dir-times --relative --existing --size-only --update \
-                --exclude="$MOVE_MARKER" ${excludes[@]+"${excludes[@]}"} -e "${MOVE_TO_SSH[*]}" \
+                --exclude="$MOVE_MARKER" "${merge_excludes[@]}" -e "${MOVE_TO_SSH[*]}" \
                 "${MOVE_TO_MERGE[@]}" "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
         fi
         [[ -z "$label" ]] || move_to_copy_said "merge" "$label" "$((SECONDS - start))" "$stats"
@@ -9410,6 +9431,23 @@ echo \"CLONED \$((\$(date +%s) - s))s \$(du -sh \"\$d/.git\" 2>/dev/null | cut -
 # ~/src/machcsl-riscv was such a tree on 2026-11-03 - an unborn branch, everything staged - and
 # the push failed AFTER the hang-up, which rolled the move back.
 MOVE_TO_UNBORN=()
+# move_to_git_native_born: a tree of those that has a commit by now goes through git from here on.
+move_to_git_native_born() {
+    local w common n
+    (( ${#MOVE_TO_UNBORN[@]} )) || return 0
+    for w in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}; do
+        [[ -d "$w" && -e "$w/.git" ]] || continue
+        for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do [[ "${n%%$'\t'*}" != "$w" ]] || continue 2; done
+        common="$(git -C "$w" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || continue
+        for n in "${MOVE_TO_UNBORN[@]}"; do
+            [[ "$n" == "$common" ]] || continue
+            git -C "$w" rev-parse -q --verify HEAD >/dev/null 2>&1 || continue 2
+            say "$w has a commit now, so it goes through git"
+            MOVE_TO_NATIVE+=("$w	$common")
+            continue 2
+        done
+    done
+}
 # How long another move's push of the same repository to the same target stands for (minutes).
 MOVE_TO_PUSH_AGAIN_MIN="${AGENTBOX_MOVE_PUSH_AGAIN_MIN:-60}"
 move_to_git_native_plan() {
@@ -9433,9 +9471,9 @@ move_to_git_native_plan() {
     # An object store merged on its own (a tree's objects linked elsewhere, as
     # /mnt/nvme/<user>/git-objects/machcsl-riscv for ~/src/machcsl-riscv) counts as the checkout
     # whose .git/objects resolves to it: PROCS's job (06:53Z) carried that store alone.
-    local -a held=()
+    local -a held=() lacked=()
     local -A store_of=()
-    local c real
+    local c real rc
     for c in "$SRC"/*/.git; do
         [[ -d "$c/objects" ]] || continue
         real="$(readlink -f "$c/objects" 2>/dev/null)" || continue
@@ -9449,8 +9487,18 @@ move_to_git_native_plan() {
         else
             continue
         fi
-        move_remote "$target" "test -d $(printf '%q' "$c/objects")" </dev/null >/dev/null 2>&1 || continue
-        held+=("$p")
+        rc=0
+        move_remote "$target" "test -d $(printf '%q' "$c/objects")" </dev/null >/dev/null 2>&1 || rc=$?
+        if (( rc == 0 )); then held+=("$p"); elif (( rc == 1 )) && [[ "$c" == "$p" ]]; then lacked+=("$p"); fi
+    done
+    # A repository the target lacks (1 is its answer; ssh fails with 255) holds no other session's work
+    # there, so it goes with the mirror, which also removes what is gone here. The merge does not, and
+    # a branch file that git packed away here would hide the newer commit there.
+    for c in ${lacked[@]+"${lacked[@]}"}; do
+        for n in "${!MOVE_TO_MERGE[@]}"; do [[ "${MOVE_TO_MERGE[n]}" != "$c" ]] || unset "MOVE_TO_MERGE[n]"; done
+        for n in "${!MOVE_TO_EXCLUDE[@]}"; do [[ "${MOVE_TO_EXCLUDE[n]}" != "$c" ]] || unset "MOVE_TO_EXCLUDE[n]"; done
+        for p in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}; do ! move_within "$c" "$p" || continue 2; done
+        MOVE_TO_MIRROR+=("$c")
     done
     (( ${#MOVE_TO_NATIVE[@]} + ${#MOVE_TO_UNBORN[@]} + ${#held[@]} )) || return 0
     # The target's repository is not overwritten: its storage leaves the merge, and each tree's
@@ -9690,6 +9738,7 @@ move_to_there_attach() {
 declare -gA MOVE_TO_PUSHED=()
 move_to_git_native_push() {
     local target="$1" stage="${2:-final}" n w common tag head branch script
+    move_to_git_native_born
     for n in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]}"}; do
         w="${n%%$'\t'*}" common="${n#*$'\t'}"
         move_to_jj_supported "$w" "$common" || return 1
