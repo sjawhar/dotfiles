@@ -9788,6 +9788,333 @@ class InProcess(unittest.TestCase):
         self.assertFalse(older.exists(), said)
         self.assertTrue(newer.exists(), said)
 
+    def test_gocache_trim_removes_nothing_from_a_cached_executable_moved_from_its_name(self) -> None:
+        # Sol's review of 2129888d (PR #941), B9, from Sol's probe-files.py (go-rmdir-swap), also on main:
+        # - OPEN: after the walk that removes opened the cached executable, it was renamed out of the cache
+        #   and an empty directory put at its name; the walk unlinked the old payload through its handle
+        #   (emptying a directory now outside the cache), then rmdir'd the new directory by its name.
+        # - RMDIR: the same swap after its last file went: the new directory was rmdir'd by name.
+        # The name is checked against the open directory before anything in it goes, and again right
+        # before its rmdir (an empty directory swapped in between that look and the rmdir itself can
+        # still go: no rmdir works by handle). Control: no swap, removed.
+        for mode in ("open", "rmdir", "control"):
+            with self.subTest(mode=mode):
+                cache = self.shared_gocache(name=f"gocache-swap-{mode}")
+                target = cache / "ab" / f"ab01-{mode}-d"
+                target.mkdir()
+                payload = target / "binary"
+                payload.touch()
+                now = time.time_ns()
+                os.utime(target, ns=(now - 10**12, now - 10**12))
+                parked = self.root / f"parked-{mode}"
+                lookup = self.m.gocache_open_dir
+                real_unlink = os.unlink
+                opens = [0]
+
+                def open_dir(parent: Any, name: str, *a: Any, mode: str = mode, target: Path = target,
+                             parked: Path = parked, **kw: Any) -> Any:
+                    result = lookup(parent, name, *a, **kw)
+                    if name == target.name:
+                        opens[0] += 1
+                        if opens[0] == 2 and mode == "open":  # the walk that removes has opened it
+                            target.rename(parked)
+                            target.mkdir()
+                    return result
+
+                def unlink(name: Any, *a: Any, mode: str = mode, target: Path = target, parked: Path = parked, **kw: Any) -> Any:
+                    real_unlink(name, *a, **kw)
+                    if mode == "rmdir" and name == "binary" and not parked.exists():  # its last file went
+                        target.rename(parked)
+                        target.mkdir()
+
+                top = os.open(cache, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with mock.patch.object(self.m, "gocache_open_dir", open_dir), mock.patch.object(os, "unlink", unlink):
+                        result = self.m.gocache_subdir(str(cache), top, self.m.fd_mount_id(top), self.m.GOCACHE_SUBDIRS.index("ab"),
+                                                       now, now, (0, now, "aged"), True, lambda: False)
+                finally:
+                    os.close(top)
+                said = f"counts={dict(result.counts)} problems={result.problems}"
+                if mode == "control":
+                    self.assertEqual((target.exists(), result.counts["aged"]), (False, 1), said)
+                    continue
+                self.assertTrue(target.is_dir(), said)  # the directory put at its name stays
+                self.assertEqual(result.counts["aged"], 0, said)
+                if mode == "open":
+                    self.assertTrue((parked / "binary").exists(), said)  # nothing in the moved one went
+                shutil.rmtree(parked)
+                shutil.rmtree(target)
+
+    def test_gocache_trim_removes_nothing_through_a_cache_subdirectory_moved_from_its_place(self) -> None:
+        # Sol's review of f7de4f5e (PR #941), pre-existing, also on main (probe-files.py): the cache
+        # subdirectory "ab" was renamed out of the cache, and a new one put at its name, as an aged
+        # entry's last look ended; the entry was then removed through the moved subdirectory's handle:
+        # - FILE: an aged file was unlinked in the moved directory.
+        # - TREE: an aged cached executable in it was emptied and rmdir'd there.
+        # The subdirectory is checked to be still at its name in the cache, by device and inode, right
+        # before each removal; a moved one is left whole, failing nothing. Control: no move, removed.
+        for mode in ("file", "tree", "control"):
+            with self.subTest(mode=mode):
+                cache = self.shared_gocache(name=f"gocache-subdir-{mode}")
+                now = time.time_ns()
+                if mode == "tree":
+                    target = cache / "ab" / f"ab01-{mode}-d"
+                    target.mkdir()
+                    (target / "binary").touch()
+                    os.utime(target, ns=(now - 10**12, now - 10**12))
+                else:
+                    target = self.entry(cache, f"ab01-{mode}-a", 26)
+                parked = self.root / f"parked-sub-{mode}"
+                real_stat = os.stat
+                looked = [0]
+
+                def moving(name: Any, *a: Any, mode: str = mode, target: Path = target, parked: Path = parked,
+                           cache: Path = cache, **kw: Any) -> Any:
+                    result = real_stat(name, *a, **kw)
+                    if name == target.name and kw.get("dir_fd") is not None:
+                        looked[0] += 1
+                        if looked[0] == 2 and mode != "control":  # as the entry's last look ends
+                            (cache / "ab").rename(parked)
+                            (cache / "ab").mkdir()
+                    return result
+
+                top = os.open(cache, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with mock.patch.object(os, "stat", moving):
+                        result = self.m.gocache_subdir(str(cache), top, self.m.fd_mount_id(top), self.m.GOCACHE_SUBDIRS.index("ab"),
+                                                       now, now, (0, now, "aged"), True, lambda: False)
+                finally:
+                    os.close(top)
+                said = f"counts={dict(result.counts)} problems={result.problems}"
+                if mode == "control":
+                    self.assertEqual((target.exists(), result.counts["aged"]), (False, 1), said)
+                    continue
+                self.assertEqual(((parked / target.name).exists(), result.counts["aged"], result.problems),
+                                 (True, 0, []), said)
+                shutil.rmtree(parked)
+
+    def test_gocache_trim_sizes_a_directory_that_changes_as_it_is_measured_and_fails_nothing(self) -> None:
+        # Sol's review of 433793ba (PR #941) found a kept executable directory's sizing walk failing on
+        # a member that became a file (ENOTDIR); PR #941 sizes a kept entry by gocache_kept_size. The
+        # same walk sizes each entry of the count pass and each one a removing pass leaves outside its
+        # band, on main too: a member turned into a file between its listing and its open (ENOTDIR)
+        # failed the step ("cannot read it", "cannot remove it") for an entry nothing was to remove.
+        # - COUNT: the count pass (no band). OUTSIDE: a removing pass whose band leaves the entry.
+        # Controls: the same walks, nothing changing, count the member's bytes and fail nothing.
+        for mode in ("count", "outside", "count-control", "outside-control"):
+            with self.subTest(mode=mode):
+                cache = self.shared_gocache(name=f"gocache-measure-{mode}")
+                now = time.time_ns()
+                target = cache / "ab" / f"ab01-{mode}-d"
+                (target / "child").mkdir(parents=True)
+                _ = (target / "child" / "tool").write_bytes(b"x" * 65536)
+                os.utime(target, ns=(now - 10**12, now - 10**12))
+                lookup = self.m.gocache_open_dir
+                opened: list[str] = []
+
+                def open_dir(parent: Any, name: str, *a: Any, mode: str = mode, target: Path = target,
+                             opened: list[str] = opened, **kw: Any) -> Any:
+                    opened.append(name)
+                    if name == "child" and not mode.endswith("control"):  # a file now, since its listing
+                        shutil.rmtree(target / "child")
+                        _ = (target / "child").write_text("a file now", encoding="utf-8")
+                    return lookup(parent, name, *a, **kw)
+
+                band = None if mode.startswith("count") else (0, now - 2 * 10**12, "aged")  # the entry is newer
+                top = os.open(cache, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with mock.patch.object(self.m, "gocache_open_dir", open_dir):
+                        result = self.m.gocache_subdir(str(cache), top, self.m.fd_mount_id(top), self.m.GOCACHE_SUBDIRS.index("ab"),
+                                                       now, now, band, True, lambda: False)
+                finally:
+                    os.close(top)
+                said = f"counts={dict(result.counts)} problems={result.problems} opened={opened}"
+                self.assertEqual((result.problems, target.is_dir(), "child" in opened), ([], True, True), said)
+                if mode.endswith("control"):
+                    measured = result.counts["aged_bytes" if mode.startswith("count") else "left_bytes"]
+                    self.assertGreaterEqual(measured, 65536, said)
+                shutil.rmtree(target)
+
+    def test_stale_tmp_fails_loudly_on_a_first_look_that_fails_other_than_as_gone(self) -> None:
+        # Sol's review of f7de4f5e (PR #941), pre-existing, also on main (probe-files.py): an EIO at
+        # stale-tmp's first look at a file (fstatat under its directory's handle) left the file, with
+        # no file looked at and no failure. A file gone since the listing passes (GONE); any other
+        # error fails the step, said, and the walk goes on. DIR-EIO, the same next to it: an EIO at the
+        # first look at a subdirectory skipped it silently; it is counted as not entered, unreadable, as a
+        # directory the walk cannot open is (a deferral, failing nothing). Control: it goes.
+        original = load_agent_clean().live_read
+        real_stat = os.stat
+        for mode in ("eio", "dir-eio", "gone", "control"):
+            with self.subTest(mode=mode):
+                stale = self.root / f"first-look-{mode}"
+                stale.mkdir()
+                payload = stale / "old"
+                _ = payload.write_text("data", encoding="utf-8")
+                inner = stale / "sub" / "old"
+                inner.parent.mkdir()
+                _ = inner.write_text("data", encoding="utf-8")
+                live = types.FunctionType(original.__code__, self.m.__dict__, "live_read", original.__defaults__)
+
+                def looking(name: Any, *a: Any, mode: str = mode, payload: Path = payload, **kw: Any) -> Any:
+                    if name == "sub" and mode == "dir-eio" and kw.get("dir_fd") is not None:
+                        raise OSError(errno.EIO, "an I/O error on the first look")
+                    if name == "old" and kw.get("dir_fd") is not None:
+                        if mode == "eio":
+                            raise OSError(errno.EIO, "an I/O error on the first look")
+                        if mode == "gone" and payload.exists():
+                            payload.unlink()
+                    return real_stat(name, *a, **kw)
+
+                step = self.m.Step("stale-tmp", True)
+                with mock.patch.multiple(self.m, ROOT=True, MIN_PROCESSES=0, MIN_FDS=0, GUARD_SECONDS=600,
+                                         live_read=live, read_in_child=lambda scan: None), \
+                        mock.patch.object(self.m, "box_uid", return_value=os.getuid()), \
+                        mock.patch.object(os, "stat", side_effect=looking), \
+                        mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(stale),
+                                                     "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.m.step_stale_tmp(step)
+                said = out.getvalue()
+                if mode == "control":
+                    self.assertEqual((step.removed, step.failures, payload.exists()), (2, 0, False), said)
+                elif mode == "dir-eio":
+                    self.assertEqual((step.removed, step.failures, inner.exists(), step.not_entered["unreadable"]),
+                                     (1, 0, True, 1), said)
+                elif mode == "gone":
+                    self.assertEqual((step.failures, inner.exists()), (0, False), said)
+                else:
+                    self.assertEqual((step.failures, payload.exists(), step.kept["failed"]), (2, True, 2), said)
+                    self.assertIn(f"FAILED to check {payload}", said)
+                    self.assertIn(f"FAILED to check {inner}", said)
+
+    def test_a_bazel_orphans_rm_that_never_started_takes_its_mark_off(self) -> None:
+        # Sol's review of a74d9b66 (PR #941), pre-existing, also on main (probe-remaining.py, orphan-launch):
+        # bazel-orphans marks a staged base as removing (its rm began) right before its rm; when rm then
+        # could not start (ENOENT at its launch), the intact base stayed marked removing-, so the next
+        # run's recovery would take it for an rm begun and finish it. The mark comes off, the base goes
+        # back to where it was, and the step fails for the launch. Control: rm runs, and the base goes.
+        actual_popen = subprocess.Popen
+        for mode in ("launch-fails", "control"):
+            with self.subTest(mode=mode):
+                candidate = self.root / "bazel" / f"orphan-{mode}"
+                (candidate / "execroot").mkdir(parents=True)
+                (candidate / "execroot" / "payload").touch()
+                _ = (candidate / "DO_NOT_BUILD_HERE").write_text(str(self.root / f"gone-workspace-{mode}"), encoding="utf-8")
+                calls: list[bool] = []
+
+                def popen(args: list[str], *a: Any, mode: str = mode, calls: list[bool] = calls, **kw: Any) -> Any:
+                    if args[0] == "rm":
+                        calls.append(self.m.removal_began(args[-1]))
+                        if mode == "launch-fails":
+                            raise FileNotFoundError(errno.ENOENT, "rm cannot exec")
+                    return actual_popen(args, *a, **kw)
+
+                step = self.m.Step("bazel-orphans", True)
+                earlier = set(self.staged())  # what an earlier subtest left: not this one's
+                with mock.patch.object(self.m.subprocess, "Popen", popen), \
+                        mock.patch.dict(os.environ, {"AGENT_CLEAN_BAZEL_ROOTS": str(candidate.parent)}), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertTrue(step.take(str(candidate), str(candidate.parent), writable=True,
+                                              also=self.m.bazel_workspace_hold))
+                    step.flush()
+                said = out.getvalue()
+                marked = [p for p in self.staged() if p not in earlier and self.m.removal_began(str(p))]
+                self.assertEqual(calls, [True], said)  # its rm was to start on the marked name
+                if mode == "control":
+                    self.assertEqual((step.removed, step.failures, candidate.exists(), marked), (1, 0, False, []), said)
+                else:
+                    self.assertEqual((step.removed, step.failures, marked, (candidate / "execroot" / "payload").exists()),
+                                     (0, 1, [], True), said)
+
+    def test_stale_tmp_keeps_a_file_another_replaced_as_it_was_unlinked(self) -> None:
+        # Sol's review of a74d9b66 (PR #941), pre-existing, also on main (probe-concurrent-syscalls.py): the
+        # file was replaced by a directory right before its unlink; the unlink failed (EISDIR), and the
+        # step failed, though the replacement, another's, was rightly kept. The name is looked at again: a
+        # replacement is kept as changed, failing nothing (DIR-SWAP); the same file that cannot be unlinked
+        # still fails the step (STUCK). Control: it goes.
+        original = load_agent_clean().live_read
+        real_unlink = os.unlink
+        for mode in ("dir-swap", "stuck", "control"):
+            with self.subTest(mode=mode):
+                stale = self.root / f"unlink-{mode}"
+                stale.mkdir()
+                payload = stale / "old"
+                _ = payload.write_text("data", encoding="utf-8")
+                live = types.FunctionType(original.__code__, self.m.__dict__, "live_read", original.__defaults__)
+
+                def unlink(name: Any, *a: Any, mode: str = mode, payload: Path = payload, **kw: Any) -> Any:
+                    if name == "old" and kw.get("dir_fd") is not None:
+                        if mode == "dir-swap":  # another's directory put at its name right before its unlink
+                            payload.unlink()
+                            payload.mkdir()
+                        if mode == "stuck":
+                            raise PermissionError(errno.EPERM, "Operation not permitted", "old")
+                    return real_unlink(name, *a, **kw)
+
+                step = self.m.Step("stale-tmp", True)
+                with mock.patch.multiple(self.m, ROOT=True, MIN_PROCESSES=0, MIN_FDS=0, GUARD_SECONDS=600,
+                                         live_read=live, read_in_child=lambda scan: None), \
+                        mock.patch.object(self.m, "box_uid", return_value=os.getuid()), \
+                        mock.patch.object(os, "unlink", side_effect=unlink), \
+                        mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(stale),
+                                                     "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.m.step_stale_tmp(step)
+                said = out.getvalue()
+                if mode == "control":
+                    self.assertEqual((step.removed, step.failures, payload.exists()), (1, 0, False), said)
+                elif mode == "dir-swap":
+                    self.assertEqual((step.removed, step.failures, payload.is_dir(), step.kept["changed"]), (0, 0, True, 1), said)
+                else:
+                    self.assertEqual((step.removed, step.failures, payload.is_file(), step.kept["failed"]), (0, 1, True, 1), said)
+
+    def test_a_worktree_record_s_rm_starts_and_runs_only_within_the_budget(self) -> None:
+        # Sol's review of 2129888d (PR #941), SF1, from Sol's probe-guards.py (records-late), also on main:
+        # the check of a removed worktree's git record ended at 51 s, past the budget (50 s), and the
+        # record's rm, run as the repository's owner, still started and removed it. The budget is checked
+        # after that check, and rm starts only before the budget's end and runs only until it. Control:
+        # the check within the budget, the record goes.
+        for mode in ("late", "control"):
+            with self.subTest(mode=mode):
+                clock = SkewedClock()
+                budget = self.m.Budget()
+                budget.ends = clock.base + 50  # pyright: ignore[reportAttributeAccessIssue]
+                repo = self.pushed_clone(self.root / f"repository-{mode}")
+                target = self.root / f"worktrees-{mode}" / "fixture"
+                target.parent.mkdir()
+                self.git("worktree", "add", "--detach", str(target), cwd=repo)
+                admin = Path(self.m.worktree_record(str(target), str(target / ".git")))
+                self.assertTrue(admin.exists())
+                check = self.m.not_a_record
+                calls: list[str] = []
+                invoke = self.m.as_owner
+
+                def validated(*a: Any, mode: str = mode, clock: Any = clock, **kw: Any) -> Any:
+                    reason = check(*a, **kw)
+                    if mode == "late":
+                        clock.skew = 51
+                    return reason
+
+                def as_owner(repo: str, args: list[str], *a: Any, **kw: Any) -> Any:
+                    if args[0] == "rm":
+                        calls.append("rm")
+                    return invoke(repo, args, *a, **kw)
+
+                with mock.patch.multiple(self.m, time=clock, BUDGET=budget, RECHECK_SECONDS=60, RECHECK_SET=True,
+                                         not_a_record=validated, as_owner=as_owner), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    step = self.m.Step("worktrees", True)
+                    self.assertTrue(step.take(str(target), str(target.parent)))
+                    step.flush()
+                    step.forget_records()
+                said = out.getvalue()
+                self.assertFalse(target.exists(), said)
+                if mode == "control":
+                    self.assertEqual((admin.exists(), step.failures), (False, 0), said)
+                else:
+                    self.assertEqual((admin.exists(), step.failures, calls), (True, 0, []), said)
+                    self.assertIn("time budget", said)
+
     def test_gocache_trim_checks_a_cached_executable_after_its_mount_walk_and_sizes_no_link(self) -> None:
         # Sol's review of 2129888d (PR #941), from Sol's probe-files.py:
         # - REFRESH: a go command used a cached executable (its mtime now newer) during gocache_tree's

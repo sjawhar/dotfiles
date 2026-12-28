@@ -322,7 +322,32 @@ even when its path is gone afterwards, or when the cleaner's wait for it ran out
 `test_stale_tmp_s_final_check_fails_loudly_keeps_its_folder_and_orders_its_deadlines`,
 `test_gocache_trim_checks_an_entry_once_more_right_before_its_unlink`,
 `test_gocache_trim_checks_a_cached_executable_after_its_mount_walk_and_sizes_no_link`,
-`test_an_rm_s_result_is_what_it_did_whatever_its_parent_does`).
+`test_an_rm_s_result_is_what_it_did_whatever_its_parent_does`). Before it removes anything in a
+cached executable's directory, and again right before that directory's `rmdir`, `gocache-trim`
+checks that the name still names the directory it opened; one moved from its name keeps what the
+walk had not reached, and the directory now at the name stays. An empty directory swapped in between
+that last look and the `rmdir` itself can still go, since no `rmdir` works through a handle; it holds
+nothing, and Go makes the entry again. Right before each removal, `gocache-trim` also checks that
+the cache subdirectory (`00` to `ff`) it works through is still at its name in the cache; when it
+was moved, nothing in it goes, and nothing fails. `stale-tmp`'s first look at a file that fails
+other than as "not found" fails the step ("FAILED to check"), and one at a directory counts it as
+not entered, unreadable, as one the walk cannot open. When `stale-tmp`'s unlink fails, it looks at
+the name again: another file put there since its final check (a directory, say) is kept, failing
+nothing; the same file that cannot be unlinked fails the step. A `bazel-orphans` base marked as
+removing whose `rm` then never started (it could not be launched, or a stop came as it was to start)
+has its mark taken off and goes back, so no later run takes it for an `rm` begun. The `rm` of a
+removed worktree's git record
+starts only before the budget's end, checked after the record's checks and again in its child right
+before it starts, and runs only until then (through its `timeout` as root). A cache directory that
+stays (only counted, outside a pass's band, or kept as used) is measured by a walk that removes
+nothing; when what is in it changes as it is walked, its own size is counted and nothing fails
+(`test_gocache_trim_removes_nothing_from_a_cached_executable_moved_from_its_name`,
+`test_gocache_trim_removes_nothing_through_a_cache_subdirectory_moved_from_its_place`,
+`test_stale_tmp_fails_loudly_on_a_first_look_that_fails_other_than_as_gone`,
+`test_stale_tmp_keeps_a_file_another_replaced_as_it_was_unlinked`,
+`test_a_bazel_orphans_rm_that_never_started_takes_its_mark_off`,
+`test_a_worktree_record_s_rm_starts_and_runs_only_within_the_budget`,
+`test_gocache_trim_sizes_a_directory_that_changes_as_it_is_measured_and_fails_nothing`).
 
 A directory marked as possibly partially removed stays quarantined. Before resuming removal,
 the cleaner checks for mounts and uses a recent process scan that covers staging to check for

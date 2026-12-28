@@ -328,7 +328,8 @@ whatever is there when git runs. Never `git worktree prune`, which passes over a
 good and, from inside a box, takes every other box's live worktree for one whose folder is gone. A
 record whose path is there again stays, and so does every record of a worktree this run did not
 remove, one an earlier run or another step left staged included; one whose path cannot be looked up
-stays too, and fails the step. stale-tmp unlinks single files
+stays too, and fails the step; a record's rm starts only before the run's time budget ends, checked
+after the record's checks, and runs only until then. stale-tmp unlinks single files
 by name, relative to their directory, after checking each file's own inode: an unlink of a file a
 process holds by a handle takes only its name, and the file stays the process's until it closes it.
 A root setting that is not an absolute path is refused, and fails the step; roots are resolved
@@ -4264,7 +4265,7 @@ def mounts_inside(path: str) -> Keep | None:
 # --- running git as a repository's owner (Step.forget_records) ---------------------------------
 
 
-def owner_prefix(repo: str, seconds: int = GIT_SECONDS) -> list[str] | str:
+def owner_prefix(repo: str, seconds: float = GIT_SECONDS) -> list[str] | str:
     """How to run a git command on REPO. As root: as the user who owns REPO, through runuser, under
     `timeout`, never as root, since git refuses another user's repository as root and would leave
     root-owned files in it; a string says why it cannot run. Otherwise as this user."""
@@ -4278,19 +4279,30 @@ def owner_prefix(repo: str, seconds: int = GIT_SECONDS) -> list[str] | str:
     if uid == 0:
         return f"root owns {repo}, and git and jj never run as root"
     home = owner.pw_dir
-    return ["runuser", "-u", owner.pw_name, "--", "timeout", str(seconds), "env",
+    return ["runuser", "-u", owner.pw_name, "--", "timeout", f"{seconds:g}", "env",
             f"PATH={home}/.dotfiles/bin:{home}/.local/bin:{home}/.mise/shims:/usr/local/bin:/usr/bin:/bin",
             "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes"]
 
 
-def as_owner(repo: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str] | str:
+def as_owner(repo: str, args: list[str], timeout: int = 300, start_by: float | None = None,
+             ends: float | None = None) -> subprocess.CompletedProcess[str] | str:
     """ARGS run on REPO's behalf (owner_prefix), or why it could not start or timed out. It is given no
     fd of the run's lock: it runs as another user, from a PATH that user controls, and a program holding
-    the run's open lock file could release the run's flock (LOCK_UN) while the run still held it."""
-    prefix = owner_prefix(repo, timeout)
+    the run's open lock file could release the run's flock (LOCK_UN) while the run still held it.
+    START_BY, a time.monotonic() deadline, is checked in its child right before exec (run: past it,
+    StartTooLate). ENDS, another, stops it there: as root through its `timeout`, whose time is cut to
+    what is left (runuser forks, so killing runuser at ENDS would leave its child running), else
+    through run's ENDS, its wait cut to the time left; either way it comes back a TimedOut BY_DEADLINE."""
+    left = math.inf if ends is None else ends - time.monotonic()
+    seconds = min(float(timeout), max(left, 0.001))
+    prefix = owner_prefix(repo, seconds)
     if isinstance(prefix, str):
         return f"cannot run `{args[0]}` in {repo}: {prefix}"
-    return run([*prefix, *args], timeout=timeout + 30 if ROOT else timeout)
+    r = run([*prefix, *args], timeout=timeout + 30 if ROOT else timeout, start_by=start_by,
+            ends=None if prefix else ends)
+    if prefix and left < timeout and isinstance(r, subprocess.CompletedProcess) and r.returncode == 124:
+        return TimedOut("stopped at its deadline", True)  # its `timeout`, cut to the time left, stopped it
+    return r
 
 
 # --- removal -----------------------------------------------------------------------------------
@@ -6327,7 +6339,8 @@ class Step:
         path cannot be looked up stays too, and fails the step. A worktree that comes back between that
         check and the rm loses its record and keeps its files. No record of a worktree this run did not
         remove is touched, so one another step or run left staged, or one in a box this host cannot see,
-        keeps its record."""
+        keeps its record. A record's rm starts only before the run's time budget ends, checked after the
+        record's checks and again in its child right before exec, and runs only until then (as_owner)."""
         removed, self.removed_staged = self.removed_staged, []
         for walk in removed:
             if walk.records and BUDGET.spent():  # each rm of a record runs as the owner: none starts past the budget
@@ -6359,7 +6372,22 @@ class Step:
                     say(f"FAILED: {cause}")
                     self.fail(cause)
                     continue
-                r = as_owner(common, ["rm", "-rf", "--one-file-system", "--", admin])
+                # Its rm starts only before the budget's end, checked after the record's checks and again
+                # in its child right before exec, and runs only until then (as_owner's START_BY and ENDS).
+                ends = budget_end()
+                if BUDGET.spent():
+                    say(f"{self.name}: the run's time budget is spent; the git record {admin} stays")
+                    break
+                try:
+                    r = as_owner(common, ["rm", "-rf", "--one-file-system", "--", admin], start_by=ends, ends=ends)
+                except StartTooLate:
+                    _ = BUDGET.spent()
+                    say(f"{self.name}: the run's time budget is spent; the git record {admin} stays")
+                    break
+                if isinstance(r, TimedOut) and r.by_deadline:  # stopped at the budget: what it did not get to stays, said
+                    _ = BUDGET.spent()
+                    say(f"{self.name}: stopped removing the git record {admin} of {tree} at the run's time budget: {r}")
+                    break
                 try:
                     left = "the record still exists" if there(admin) else ""
                 except OSError as e:
@@ -6631,14 +6659,15 @@ class Step:
         guard = partial(item.also, staged)
         check_removal_guard(expires, guard)
         marked = False
+        marked_at = staged
 
         def before_rm() -> str:
-            nonlocal marked
+            nonlocal marked, marked_at
             # Authorize removal only after chmod. Recovery can then finish a marked tree even
             # if that rm already deleted its workspace marker.
             check_removal_guard(expires, guard)
             path = mark_orphan_removal(staged, expires)
-            marked = True
+            marked, marked_at = True, path
             try:  # the mark took time too
                 check_removal_guard(expires, None)
             except RemovalRefused:
@@ -6652,6 +6681,18 @@ class Step:
 
         cause = remove(staged, True, item.writable, name=item.path, lock_fd=self.lock_fd, before_rm=before_rm,
                        expires=expires)
+        if isinstance(cause, NotStarted) and marked:
+            # No rm ran after its mark (rm could not start, or a stop held back came as it was to start):
+            # the mark, which says an rm began, comes off, and the directory goes back (restore_refused).
+            # One whose mark cannot come off refuses as "mark", which restore_refused fails, once.
+            budget = isinstance(cause, BudgetStop)
+            why: Keep = BUDGET_KEEP if budget else ("unknown", cause)
+            try:
+                take_mark_off(marked_at, staged, why)
+            except RemovalRefused as e:
+                if e.why == why and not budget and cause != STOPPING:
+                    self.fail(cause)
+                raise
         if isinstance(cause, BudgetStop) and not marked:
             raise RemovalRefused(guard_refusal(expires) or BUDGET_KEEP)
         return cause
@@ -7074,9 +7115,13 @@ def gocache_tree(name: str, dir_fd: int, dev: int, mnt: int, remove: bool, expec
     Each directory is opened by gocache_open_dir, so one on another mount than MNT is refused with
     OSError (EXDEV), GocacheMount for one in it. Before it removes anything in a directory: OSError
     for one on another device than DEV, and GocacheMoved for one that is not the directory its
-    listing read (EXPECT, its device and inode), as shutil.rmtree checks. What another removed
-    meanwhile is counted in NOTES (vanished). The last rmdir can take an empty directory swapped in
-    at NAME after the walk: an empty directory holds nothing, and Go makes the entry again.
+    listing read (EXPECT, its device and inode), as shutil.rmtree checks, or that NAME no longer names
+    (moved from it since it was opened: nothing in it goes). Right before the rmdir NAME is looked at
+    again: a directory moved from it during the walk keeps its name's new directory (GocacheMoved).
+    What another removed meanwhile is counted in NOTES (vanished). An empty directory swapped in at
+    NAME between that last look and the rmdir can still go: an empty directory holds nothing, and Go
+    makes the entry again; a directory moved from NAME during the walk can lose the files the walk
+    had not reached yet, which were the cache's.
     With REMOVE, every entry in it is walked first, removing nothing (unless CHECKED, as the walk's
     own descent is), files too (an O_PATH handle each, so a file bound from another mount counts),
     so a mount anywhere in it keeps it whole (GocacheMount, naming a file or a directory); WALKED says
@@ -7103,6 +7148,8 @@ def gocache_tree(name: str, dir_fd: int, dev: int, mnt: int, remove: bool, expec
             raise GocacheMoved(errno.ESTALE, "it is not the directory its listing read", name)
         if st.st_dev != dev:
             raise OSError(errno.EXDEV, "on another filesystem", name)
+        if remove and not gocache_named(dir_fd, name, st):  # moved from its name since it was opened
+            raise GocacheMoved(errno.ESTALE, "it was moved from its name before anything in it went", name)
         total = st.st_blocks * 512
         for entry in os.listdir(fd):
             try:
@@ -7138,6 +7185,8 @@ def gocache_tree(name: str, dir_fd: int, dev: int, mnt: int, remove: bool, expec
     finally:
         os.close(fd)
     if remove:
+        if not gocache_named(dir_fd, name, st):  # right before its rmdir: a directory put at its name stays
+            raise GocacheMoved(errno.ESTALE, "it was moved from its name as its files went", name)
         os.rmdir(name, dir_fd=dir_fd)
         if gone is not None:
             gone[0] += 1
@@ -7145,12 +7194,13 @@ def gocache_tree(name: str, dir_fd: int, dev: int, mnt: int, remove: bool, expec
 
 
 def gocache_kept_size(name: str, dir_fd: int, dev: int, mnt: int, st: os.stat_result) -> int:
-    """The size of NAME, under DIR_FD, an entry kept as used or replaced since it was listed, as ST
-    (its last look) found it: a file's own blocks, a directory's by a walk that removes nothing (a
-    member gone meanwhile is passed over, as gocache_tree passes over one). When the walk cannot go
-    on, as the directory changes (it gone, or it or a member directory replaced by a file, a symlink
-    or another directory: ENOENT, ENOTDIR, ELOOP, GocacheMoved), the directory is counted by ST's own
-    blocks: it is kept either way, so that is no failure. Another error stands, as for any walk."""
+    """The size of NAME, under DIR_FD, an entry this pass does not remove (only counted, outside its
+    band, or kept as used or replaced since it was listed), as ST (its last look) found it: a file's
+    own blocks, a directory's by a walk that removes nothing (a member gone meanwhile is passed over,
+    as gocache_tree passes over one). When the walk cannot go on, as the directory changes (it gone,
+    or it or a member directory replaced by a file, a symlink or another directory: ENOENT, ENOTDIR,
+    ELOOP, GocacheMoved), the directory is counted by ST's own blocks: it stays either way, so that
+    is no failure. Another error stands, as for any walk."""
     if not stat.S_ISDIR(st.st_mode):
         return st.st_blocks * 512
     try:
@@ -7159,6 +7209,16 @@ def gocache_kept_size(name: str, dir_fd: int, dev: int, mnt: int, st: os.stat_re
         if not (isinstance(e, (FileNotFoundError, GocacheMoved)) or e.errno in (errno.ENOTDIR, errno.ELOOP)):
             raise
         return st.st_blocks * 512
+
+
+def gocache_named(dir_fd: int, name: str, st: os.stat_result) -> bool:
+    """Whether NAME in DIR_FD is still the directory ST (an open handle's fstat), by device and inode,
+    looked at without following a link. A lookup that fails other than as "not found" is raised."""
+    try:
+        now = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino)
 
 
 def gocache_subdir(cache: str, top: int, mnt: int, n: int, age: int, floor: int, band: tuple[int, int, str] | None,
@@ -7176,7 +7236,9 @@ def gocache_subdir(cache: str, top: int, mnt: int, n: int, age: int, floor: int,
     like a file's, is looked at again right before the removal (lstat under the subdirectory's handle),
     and one used since (now HI or newer), or another file (another device, inode or type), is kept,
     sized by gocache_kept_size (a directory changing as it is walked fails nothing); after
-    that look, an entry STOPPING stops (the run's time budget, say) is left too. A file is unlinked and
+    that look, an entry STOPPING stops (the run's time budget, say) is left too, and so is all of
+    subdirectory N once it is no longer at its name in CACHE (moved, by device and inode, gocache_named):
+    nothing goes through a handle on a directory moved out of the cache. A file is unlinked and
     a directory removed by gocache_tree. A symlink or other special file stays: Go's
     trimSubdir judges an -a or -d symlink by its target's age and unlinks it, but Go makes none,
     and a cleaner run as root follows no link a session could plant. It stops at its next entry once
@@ -7200,7 +7262,8 @@ def gocache_subdir(cache: str, top: int, mnt: int, n: int, age: int, floor: int,
         return r
     try:
         dev = os.fstat(top).st_dev
-        if os.fstat(fd).st_dev != dev:
+        sub_st = os.fstat(fd)
+        if sub_st.st_dev != dev:
             r.problems.append((here, "mount", "another filesystem is mounted on it"))
             r.done = True
             return r
@@ -7224,7 +7287,7 @@ def gocache_subdir(cache: str, top: int, mnt: int, n: int, age: int, floor: int,
                     if not entry:
                         r.counts["not-an-entry"] += 1
                         continue
-                    size = st.st_blocks * 512 if stat.S_ISREG(st.st_mode) else gocache_tree(name, fd, dev, mnt, False)
+                    size = gocache_kept_size(name, fd, dev, mnt, st)
                     kind = "aged" if st.st_mtime_ns < age else "recent" if st.st_mtime_ns < floor else "held"
                     r.counts[kind] += 1
                     if kind == "recent":
@@ -7237,8 +7300,7 @@ def gocache_subdir(cache: str, top: int, mnt: int, n: int, age: int, floor: int,
                 lo, hi, kind = band
                 if not entry or not lo <= st.st_mtime_ns < hi or (kind == "capped" and st.st_mtime_ns < age):
                     if entry:  # what the pass leaves, measured
-                        r.counts["left_bytes"] += (st.st_blocks * 512 if stat.S_ISREG(st.st_mode)
-                                                   else gocache_tree(name, fd, dev, mnt, False))
+                        r.counts["left_bytes"] += gocache_kept_size(name, fd, dev, mnt, st)
                     continue
                 ident = (st.st_dev, st.st_ino)
                 walk_error: OSError | None = None
@@ -7265,6 +7327,10 @@ def gocache_subdir(cache: str, top: int, mnt: int, n: int, age: int, floor: int,
                 if walk_error is not None:  # the same entry as it was looked at: its error stands
                     raise walk_error
                 if apply and stopping():
+                    return r
+                if apply and not gocache_named(top, sub, sub_st):  # the subdirectory moved from its place: none of it goes
+                    r.counts["moved"] += 1
+                    r.done = True
                     return r
                 if stat.S_ISDIR(fresh.st_mode):
                     size = gocache_tree(name, fd, dev, mnt, apply, ident, r.counts, walked=apply)
@@ -8570,8 +8636,11 @@ def step_stale_tmp(step: Step) -> None:
                 path = os.path.join(here, name)
                 try:
                     st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-                except OSError:
+                except FileNotFoundError:
                     continue  # gone since the directory was read
+                except OSError:  # cannot be told: it keeps what is under it, counted as walk_dirs counts one it cannot open
+                    step.not_entered["unreadable"] += 1
+                    continue
                 if not stat.S_ISDIR(st.st_mode):
                     continue  # a symlink to a directory is never followed
                 if st.st_dev != dev:
@@ -8597,8 +8666,14 @@ def step_stale_tmp(step: Step) -> None:
                 path = os.path.join(here, name)
                 try:
                     st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-                except OSError:
+                except FileNotFoundError:
                     continue  # gone since the directory was read
+                except OSError as e:  # cannot be told: it stays, and the step fails, as at its final check
+                    scanned += 1
+                    say(f"FAILED to check {path}: cannot look at it: {e}")
+                    step.kept["failed"] += 1
+                    step.fail(f"{path}: cannot look at it: {e}")
+                    continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
                 scanned += 1
@@ -8674,6 +8749,17 @@ def step_stale_tmp(step: Step) -> None:
                     except FileNotFoundError:
                         continue
                     except OSError as err:
+                        # Another file put at its name since its final check (a directory, say: EISDIR) is a
+                        # concurrent change, kept; the same file that cannot be unlinked fails the step.
+                        try:
+                            again = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            again = st
+                        if (again.st_dev, again.st_ino) != (st.st_dev, st.st_ino):
+                            step.kept["changed"] += 1
+                            continue
                         say(f"FAILED to remove {path}: {err}")
                         step.kept["failed"] += 1
                         step.fail(f"cannot remove {path}: {err}")
