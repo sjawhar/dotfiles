@@ -279,7 +279,9 @@ describe("the Python eval kernel's environment", () => {
 			throw new Error(`${client} is missing: run \`bun install --frozen-lockfile\` in ${plugins}`);
 		expect((await Bun.file(path.join(client, "package.json")).json()).version).toBe(pinned);
 		const bundle = await Bun.file(path.join(client, "dist", "envoy.js")).text();
-		const list = bundle.match(/^var BROKER_VARIABLES = \[\n([\s\S]*?)\n\];$/m);
+		// From pi-envoy 33.0.3 the bundle is built with --minify-whitespace: a declaration can share a
+		// line with others and has no spaces around `=`. These patterns read both layouts.
+		const list = bundle.match(/(?<![\w$])var BROKER_VARIABLES\s*=\s*\[([^\]]*)\]/);
 		expect(list).not.toBeNull();
 		const unresolved: string[] = [];
 		const read = (list?.[1] ?? "")
@@ -289,7 +291,7 @@ describe("the Python eval kernel's environment", () => {
 			.map(entry => {
 				if (/^"[A-Z][A-Z0-9_]*"$/.test(entry)) return JSON.parse(entry) as string;
 				const constant = /^[A-Za-z_$][\w$]*$/.test(entry)
-					? bundle.match(new RegExp(`^var ${entry.replaceAll("$", "\\$")} = ("[A-Z][A-Z0-9_]*");$`, "m"))
+					? bundle.match(new RegExp(`(?<![\\w$])var ${entry.replaceAll("$", "\\$")}\\s*=\\s*("[A-Z][A-Z0-9_]*");`))
 					: null;
 				if (constant === null) unresolved.push(entry);
 				return constant === null ? entry : (JSON.parse(constant[1]) as string);
@@ -302,7 +304,7 @@ describe("the Python eval kernel's environment", () => {
 		// one of them before pi-envoy 25.21.0 (cybermonklabs/legion#11060). So every constant in the
 		// bundle that holds such a name counts too.
 		const constants = Array.from(
-			bundle.matchAll(/^var [A-Za-z_$][\w$]* = "((?:AGENT_SECRETS_|GCE_METADATA_|PERSON_)[A-Z0-9_]*)";$/gm),
+			bundle.matchAll(/(?<![\w$])var [A-Za-z_$][\w$]*\s*=\s*"((?:AGENT_SECRETS_|GCE_METADATA_|PERSON_)[A-Z0-9_]*)";/g),
 			m => m[1],
 		);
 		expect(constants).toEqual(expect.arrayContaining(["GCE_METADATA_HOST", "AGENT_SECRETS_TRADE_ATTEMPT_MS"]));
