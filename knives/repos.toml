@@ -376,12 +376,6 @@ origin = "https://github.com/sjawhar/slack-mcp-server"
 base = "master"
 ledger = "sjawhar/.knives-ledger"
 
-[repos.sysbox-fs]
-upstream = "https://github.com/nestybox/sysbox-fs"
-origin = "https://github.com/sjawhar/sysbox-fs"
-base = "master"
-ledger = "sjawhar/.knives-ledger"
-
 [repos.termlib]
 upstream = "https://github.com/connectbot/termlib"
 origin = "https://github.com/sjawhar/termlib"

@@ -16,8 +16,8 @@ from google.auth.transport.requests import Request
 
 SECRET = "production/devbox/machine-identity-google-wif"
 SCOPE_PREFIX = "https://www.googleapis.com/auth/"
-# The same override the AWS SDKs honor: an agentbox reaches the metadata service
-# only through the host forwarder that scripts/agentbox names here.
+# The same override the AWS SDKs honor, for a process that reaches the metadata service
+# only through a forwarder.
 IMDS_BASE = os.environ.get("AWS_EC2_METADATA_SERVICE_ENDPOINT", "http://169.254.169.254").rstrip("/") + "/latest"
 
 class UserTokenError(Exception): pass
@@ -63,7 +63,7 @@ def owner_email() -> str:
 def mint_token(subject: str, scopes: tuple[str, ...], config: dict) -> str:
     adc = dict(config["adc"])
     # The WIF credential_source embeds literal 169.254.169.254 URLs; point them at
-    # the same forwarder the direct IMDS calls above use, or the mint hangs in a box.
+    # the same forwarder the direct IMDS calls above use, or the mint hangs behind it.
     if (source_cfg := adc.get("credential_source")) and IMDS_BASE != "http://169.254.169.254/latest":
         adc["credential_source"] = {
             key: value.replace("http://169.254.169.254", IMDS_BASE.removesuffix("/latest")) if isinstance(value, str) else value

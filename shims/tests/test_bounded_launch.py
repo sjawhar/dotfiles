@@ -100,8 +100,7 @@ class BoundedLaunch(BoundedTestCase):
     def test_harness_launch_names_an_oom_kill_and_a_plain_sigkill(self) -> None:
         # The memory bound made to fire: a child of the command that runs past the limit takes the whole command with
         # it, the shell that would go on to write a file included, and the failure names the limit; a SIGKILL with no
-        # OOM kill behind it is named as only that (on the host -9; in a box 137, the same as an exit of 137), and an
-        # exit of 137 in a box too.
+        # OOM kill behind it is named as only that (-9), and an exit of 137 stays an exit of 137.
         self.memory_limit = "64M"
         after = self.root / "after"
         eater = "x = bytearray()\nfor _ in range(400):\n    x += bytearray(1024 * 1024)\n"

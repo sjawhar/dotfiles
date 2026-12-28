@@ -6,8 +6,8 @@ longer arms: the daily cleaners' own and the timers whose units this repository 
 caps pass and the cleaners it ran. A timer whose unit file is gone can no longer be `disable`d, so its
 .wants link goes by hand.
 
-Technique: the stubs of test_arm_user_timer (`systemctl` logs each call, `systemd-detect-virt`
-answers $STUB_VIRT); HOME is a scratch directory with the ~/.dotfiles units and the links
+Technique: the stub of test_arm_user_timer (`systemctl` logs each call); HOME is a scratch directory
+with the ~/.dotfiles units and the links
 arm_user_timer would have made.
 """
 
@@ -20,7 +20,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.tests.test_arm_user_timer import IN_AGENTBOX, LIB, SYSTEMCTL_STUB, write_stub
+from scripts.tests.test_arm_user_timer import LIB, SYSTEMCTL_STUB, write_stub
 
 DOTFILES = Path(__file__).resolve().parents[2]
 
@@ -37,7 +37,6 @@ class DisarmUserTimer(unittest.TestCase):
         stub_dir = root / "bin"
         stub_dir.mkdir()
         write_stub(stub_dir, "systemctl", SYSTEMCTL_STUB)
-        write_stub(stub_dir, "systemd-detect-virt", 'echo "${STUB_VIRT:-none}"')
         self.log = root / "systemctl.log"
         self.user_units = self.home / ".config" / "systemd" / "user"
         self.user_units.mkdir(parents=True)
@@ -60,7 +59,6 @@ class DisarmUserTimer(unittest.TestCase):
     def calls(self) -> list[str]:
         return self.log.read_text().splitlines() if self.log.exists() else []
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_disables_the_timer_and_removes_both_links(self) -> None:
         timer, service = self.link("timer"), self.link("service")
         result = self.disarm()
@@ -72,13 +70,11 @@ class DisarmUserTimer(unittest.TestCase):
         self.assertIn("disarming it", result.stdout)
         self.assertTrue((self.units / "demo.timer").exists(), "the unit in ~/.dotfiles stays")
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_box_that_never_armed_it_changes_nothing(self) -> None:
         result = self.disarm()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((result.stdout, self.calls()), ("", []))
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_unit_of_the_same_name_from_elsewhere_is_left_alone(self) -> None:
         other = self.home / "elsewhere"
         other.mkdir()
@@ -89,7 +85,6 @@ class DisarmUserTimer(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         self.assertTrue(timer.is_symlink())
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_failed_disable_fails_it_and_keeps_the_links(self) -> None:
         timer = self.link("timer")
         stub = Path(self.env["PATH"].split(":")[0]) / "systemctl"
@@ -99,7 +94,6 @@ class DisarmUserTimer(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(timer.is_symlink())
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_link_that_cannot_be_resolved_stays_and_fails_it(self) -> None:
         # Sol's review of 2461c423: with both realpath calls failing, two empty answers matched and a
         # foreign link was removed.
@@ -114,13 +108,6 @@ class DisarmUserTimer(unittest.TestCase):
         self.assertTrue(timer.is_symlink())
         self.assertEqual(self.calls(), [])
 
-    def test_refuses_inside_an_agentbox(self) -> None:
-        self.link("timer")
-        result = self.disarm(STUB_VIRT="docker")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.calls(), [])
-
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_timer_whose_unit_file_is_gone_is_stopped_and_unlinked(self) -> None:
         timer, service = self.link("timer"), self.link("service")
         wants = self.user_units / "timers.target.wants"
@@ -137,7 +124,6 @@ class DisarmUserTimer(unittest.TestCase):
         for link in (timer, service, wants / "demo.timer"):
             self.assertFalse(link.is_symlink(), link)
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_stopped_timer_whose_unit_file_is_gone_is_only_unlinked(self) -> None:
         timer = self.link("timer")
         (self.units / "demo.timer").unlink()
@@ -146,7 +132,6 @@ class DisarmUserTimer(unittest.TestCase):
         self.assertNotIn("--user stop demo.timer", self.calls())
         self.assertFalse(timer.is_symlink())
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_timer_whose_state_cannot_be_read_keeps_its_links(self) -> None:
         # Sol's probe: a manager that cannot be reached read as "not running", and the links went.
         timer = self.link("timer")
@@ -156,7 +141,6 @@ class DisarmUserTimer(unittest.TestCase):
         self.assertIn("cannot tell whether demo.timer runs", result.stderr)
         self.assertTrue(timer.is_symlink())
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_relative_link_to_a_gone_unit_is_taken_back(self) -> None:
         # Sol's review of b21d8881: a relative link escaped retirement.
         for suffix in ("timer", "service"):
@@ -167,7 +151,6 @@ class DisarmUserTimer(unittest.TestCase):
         for suffix in ("timer", "service"):
             self.assertFalse((self.user_units / f"demo.{suffix}").is_symlink(), suffix)
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_wants_link_of_the_same_name_to_another_unit_stays(self) -> None:
         # Sol's review of b21d8881: a .wants link was matched by its name alone.
         timer = self.link("timer")

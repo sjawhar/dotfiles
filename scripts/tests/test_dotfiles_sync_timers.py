@@ -30,7 +30,6 @@ from typing import final, override
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SYNC = DOTFILES / "scripts" / "dotfiles-sync"
-IN_AGENTBOX = Path("/.dockerenv").exists()
 
 # systemctl --user, for what installers/lib.sh and installers/expected-timers.sh ask: a unit is enabled
 # and active once `enable --now` named it, or when STUB_PRE_ARMED lists it, until `stop` or
@@ -78,7 +77,6 @@ def write_stub(directory: Path, name: str, text: str) -> None:
 
 
 @final
-@unittest.skipIf(IN_AGENTBOX, "inside an agentbox the installer refuses by design")
 class SyncArmsDeclaredTimers(unittest.TestCase):
     root: Path = Path()
     home: Path = Path()
@@ -180,7 +178,6 @@ TIMERS_LINE = 'tools_run "expected-timers.sh" "$dir" "$limit" bash "$dir/install
 
 
 @final
-@unittest.skipIf(IN_AGENTBOX, "inside an agentbox the installer refuses by design")
 class LocalSyncArmsTheMovedCheckoutsTimers(unittest.TestCase):
     """`dotfiles-sync local`, run from ~/.dotfiles as on the box, runs the tools step of the commit it moved
     onto, not of the script that made the move.

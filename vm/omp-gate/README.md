@@ -1,7 +1,7 @@
 # omp gate VM
 
-Provisioning for the gate VM that oh-my-pi lanes build and test Rust on, because
-the agent boxes have no cargo. `toolchain/` builds `/data/toolchain` on a fresh
+Provisioning for the gate VM that oh-my-pi lanes build and test Rust on.
+`toolchain/` builds `/data/toolchain` on a fresh
 machine from nothing; `toolchain/README.md` and `toolchain/MANIFEST.md` say what
 it installs and how it was measured.
 

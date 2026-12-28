@@ -809,7 +809,7 @@ class JjIdentityTest(Home):
         # chain it exports.
         env = {k: v for k, v in self.env.items()
                if k not in ("JJ_CONFIG", "OMP_SESSION_ID", "PI_COMMIT_TRAILERS", "GH_CONFIG_DIR", "CLOUDSDK_CONFIG",
-                            "GOOGLE_APPLICATION_CREDENTIALS", "AGENT_SECRETS_HELPER_SOCK", "AGENTBOX_BOX")}
+                            "GOOGLE_APPLICATION_CREDENTIALS", "AGENT_SECRETS_HELPER_SOCK")}
         env["XDG_RUNTIME_DIR"] = str(self.tmp)
         driver = DOTFILES / "omp" / "extensions" / "__tests__" / "session-env-driver.ts"
         start = {"kind": "main", "file": str(self.home / "notes" / "handmade.jsonl")}

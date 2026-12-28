@@ -26,4 +26,4 @@ A `task` subagent reuses the extensions its parent already loaded, so the tool d
 
 A subagent without an eval tool cannot "use eval instead". Define a tool in your own kernel and pass its name: `@tool def shell(command, timeout_seconds)` running `subprocess.run(["bash", "-lc", command])` and returning the exit code with both streams, then dispatch with `tools: ["shell"]` (or `agent(..., tools=["shell"])`). The tool keeps no state between calls.
 
-That subprocess starts from the kernel's environment, not the box's. In an agent box it lacks `AWS_EC2_METADATA_SERVICE_ENDPOINT`, so AWS commands fail with `NoCredentialsError`: read the value from `/proc/<pid>/environ` of the box's own omp process and set it in the tool's environment.
+That subprocess starts from the kernel's environment, not the session's. Where the session holds a variable the kernel lacks (`AWS_EC2_METADATA_SERVICE_ENDPOINT`, say), a command that needs it fails (AWS commands with `NoCredentialsError`): read the value from `/proc/<pid>/environ` of the session's own omp process and set it in the tool's environment.

@@ -125,10 +125,8 @@ def default_layout(root: Path, config_dir: str = ".omp") -> Scratch:
         # 10 s scope retry, and the memory ceiling has its own test.
         "OMP_MEMORY_SCOPE": "off",
         # scripts/agent-session makes directories under /mnt/nvme/<user> (or /mnt/scratch/<user>)
-        # and /mnt/durable/<user> where they exist. A big-disk home that does not exist and no
-        # durable disk keep every launch's writes inside ROOT.
+        # where they exist. A big-disk home that does not exist keeps every launch's writes inside ROOT.
         "AGENT_SESSION_NVME_HOME": str(root / "no-nvme"),
-        "AGENTBOX_DURABLE": "none",
     }
     if config_dir != ".omp":
         env["PI_CONFIG_DIR"] = config_dir

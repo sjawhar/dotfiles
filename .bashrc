@@ -114,8 +114,7 @@ export ANTHROPIC_1M_CONTEXT=true
 
 # Playwright's `install` deletes every browser in its browsers directory (~/.cache/ms-playwright, or
 # PLAYWRIGHT_BROWSERS_PATH below on a machine with the big disk) whose .links target it cannot read,
-# and the cache is shared with every agent box, whose checkouts this shell cannot see (agentbox/mounts).
-# Boxes get the same setting from scripts/agentbox's session_env.
+# and the cache is shared by every checkout on the machine, so no one install decides for the rest.
 export PLAYWRIGHT_SKIP_BROWSER_GC=1
 
 # Language caches on the big disk, where a machine has one (/mnt/nvme/$USER, as on the devboxes):
@@ -124,7 +123,7 @@ export PLAYWRIGHT_SKIP_BROWSER_GC=1
 # devbox/agent-clean's go-caches step never removes it, and its gocache-trim step removes only old
 # entries from it (devbox/box-cleanup.md). A venv on the root disk can no longer hardlink from uv's
 # cache, so uv falls back to copying.
-# Guarded on the directory, so an agent box, which does not mount it, keeps the home defaults;
+# Guarded on the directory, so a machine without it keeps the home defaults;
 # a value the caller already has wins.
 # On sami-devbox the losable part goes to the local-SSD scratch, /mnt/scratch/$USER, made at
 # every boot with the same layout by devbox/gce-disks (dispatch://INFRA-993, "Shape and disks"):
@@ -190,8 +189,7 @@ fi
 . "${DOTFILES_DIR}/agent-secrets/broker-url.sh"
 # A host session gets its broker proofs from the agent-secrets helper over this socket
 # (installers/agent-secrets.sh; the agent launchers register each session through
-# scripts/agent-secrets-session). Agent boxes have a key dir instead: scripts/agentbox sets
-# AGENT_SECRETS_KEY_DIR and never mounts this socket. Present only where the helper is installed,
+# scripts/agent-secrets-session). Present only where the helper is installed,
 # like PULSE_SERVER above; a value the caller already has wins.
 if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -e "${HOME}/.config/systemd/user/agent-secrets-helper.service" ]; then
     export AGENT_SECRETS_HELPER_SOCK="${AGENT_SECRETS_HELPER_SOCK:-${XDG_RUNTIME_DIR}/agent-secrets/helper.sock}"
@@ -199,8 +197,7 @@ fi
 
 # The team memory graph (sjawhar/ctx-memory). `ctx`, pinned in mise.toml, runs every command on
 # the graph's server over the tailnet, which names the caller by its Tailscale login, so a shell
-# needs no clone and no credential. A value the caller already has wins; agent boxes get the same
-# from scripts/agentbox's session_env.
+# needs no clone and no credential. A value the caller already has wins.
 export CTX_SERVER="${CTX_SERVER:-http://ctx-memory.tail12ec1c.ts.net}"
 
 # Google's metadata server through this host's relay, once installers/agent-identity.sh has pointed

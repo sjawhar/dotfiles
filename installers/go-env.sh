@@ -11,8 +11,7 @@
 # three `go test` runs under an eval kernel had no GOCACHE, ~/.cache/go-build held 475 GB and
 # ~/go/pkg/mod 11 GB. Every go command reads this file for a variable its environment does not
 # have, so those commands now use the shared caches on the big disk. A
-# variable a process has still wins, so the shells, the agent sessions and an agent box (whose
-# ~/.config is its own) keep theirs.
+# variable a process has still wins, so the shells and the agent sessions keep theirs.
 #
 # The values are the ones .bashrc sets: GOCACHE=<scratch>/gocache, where <scratch> is
 # /mnt/scratch/<user> when devbox/gce-disks made it and /mnt/nvme/<user> otherwise, and

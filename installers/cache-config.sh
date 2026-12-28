@@ -9,8 +9,8 @@
 # tools only an allow-list of variables without them (packages/coding-agent/src/eval/py/runtime.ts
 # in oh-my-pi), and a systemd user unit gets neither file's variables. Each tool reads its config
 # file for a setting its environment does not give, so those runs now use the shared caches on the
-# big disk. A variable a process has still wins, so the shells, the agent
-# sessions and an agent box (whose home has none of these files) keep theirs. installers/go-env.sh
+# big disk. A variable a process has still wins, so the shells and the agent
+# sessions keep theirs. installers/go-env.sh
 # does the same for Go. CARGO_HOME and HF_HOME have no config file to name them in.
 #
 # The values are the ones .bashrc and scripts/agent-session set: uv's and pip's caches in

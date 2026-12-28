@@ -2,7 +2,7 @@
 """installers/lib.sh arm_user_timer: link a user timer's units from ~/.dotfiles, start it, prove it,
 and leave alone a timer someone stopped on purpose.
 
-Technique: `systemctl` and `systemd-detect-virt` are stubs first on PATH. The systemctl stub logs
+Technique: `systemctl` is a stub first on PATH. The systemctl stub logs
 each call, answers `list-timers` with $STUB_LISTED, so a test can make the timer register or not,
 and answers the unit's state from $STUB_ENABLED (an is-enabled word) and $STUB_ACTIVE (an is-active
 word) until an `enable --now` succeeds, then enabled and active. `enable --now` exits
@@ -22,7 +22,6 @@ from pathlib import Path
 
 DOTFILES = Path(__file__).resolve().parents[2]
 LIB = DOTFILES / "installers" / "lib.sh"
-IN_AGENTBOX = Path("/.dockerenv").exists()
 
 SYSTEMCTL_STUB = r"""
 echo "$*" >>"$STUB_LOG"
@@ -62,7 +61,6 @@ class ArmUserTimer(unittest.TestCase):
         stub_dir = root / "bin"
         stub_dir.mkdir()
         write_stub(stub_dir, "systemctl", SYSTEMCTL_STUB)
-        write_stub(stub_dir, "systemd-detect-virt", 'echo "${STUB_VIRT:-none}"')
         self.log = root / "systemctl.log"
         self.user_units = self.home / ".config" / "systemd" / "user"
         self.env = {
@@ -107,7 +105,6 @@ class ArmUserTimer(unittest.TestCase):
     def links(self) -> list[str]:
         return sorted(path.name for path in self.user_units.iterdir()) if self.user_units.exists() else []
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_links_from_home_dotfiles_enables_and_proves_the_timer(self) -> None:
         self.with_units("service", "timer")
         result = self.arm()
@@ -128,7 +125,6 @@ class ArmUserTimer(unittest.TestCase):
         )
         self.assertEqual(result.stdout, "demo: armed (Thu 2026-10-01 00:00:00 UTC)\n")
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_timer_someone_stopped_is_left_alone(self) -> None:
         # Measured on systemd 255: `systemctl --user disable --now demo.timer` removes the timer's
         # own link, since it points outside the unit search path, and keeps the service's link; the
@@ -155,7 +151,6 @@ class ArmUserTimer(unittest.TestCase):
                 self.assertEqual(self.calls(), ["--user is-active --quiet demo.timer", "--user is-enabled demo.timer"])
                 self.assertEqual(self.links(), sorted(f"demo.{suffix}" for suffix in links))
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_an_enabled_or_running_timer_is_armed_again(self) -> None:
         self.with_units("service", "timer")
         for enabled, active in (("enabled", "inactive"), ("enabled", "active"), ("linked", "active")):
@@ -170,7 +165,6 @@ class ArmUserTimer(unittest.TestCase):
                 self.assertEqual(calls[0], "--user is-active --quiet demo.timer", "the state is read before acting")
                 self.assertIn("--user enable --now demo.timer", calls)
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_new_timer_beside_a_service_link_of_another_unit_is_armed(self) -> None:
         # Only a service link that is this repository's unit says the timer was armed here before.
         self.with_units("service", "timer")
@@ -185,15 +179,6 @@ class ArmUserTimer(unittest.TestCase):
         self.assertIn("demo: armed", result.stdout)
         self.assertIn("--user is-enabled demo.timer", self.calls())
 
-    def test_refuses_inside_an_agentbox(self) -> None:
-        self.with_units("service", "timer")
-        result = self.arm(STUB_VIRT="docker")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("agentbox", result.stderr)
-        self.assertFalse(self.user_units.exists())
-        self.assertEqual(self.calls(), [])
-
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses before it looks at the units")
     def test_refuses_before_linking_when_a_unit_is_missing(self) -> None:
         for present, missing in (("service", "timer"), ("timer", "service")):
             with self.subTest(missing=missing):
@@ -206,7 +191,6 @@ class ArmUserTimer(unittest.TestCase):
                 self.assertFalse(self.user_units.exists())
                 self.assertEqual(self.calls(), [])
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_fails_when_the_timer_does_not_register(self) -> None:
         self.with_units("service", "timer")
         result = self.arm(STUB_LISTED="NEXT LEFT LAST PASSED UNIT ACTIVATES\n\n0 timers listed.\n")
@@ -214,7 +198,6 @@ class ArmUserTimer(unittest.TestCase):
         self.assertIn("demo: timer did not register", result.stderr)
         self.assertNotIn("armed", result.stdout)
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_failed_step_fails_it_when_called_in_a_condition(self) -> None:
         # `|| exit 1` switches set -e off inside the function, so each step must return itself.
         self.with_units("service", "timer")
@@ -230,7 +213,6 @@ class ArmUserTimer(unittest.TestCase):
         self.assertNotIn("armed", result.stdout)
         self.assertNotIn("--user list-timers --all demo.timer", self.calls())
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_long_listing_after_the_row_still_proves_the_timer(self) -> None:
         # Piped into `grep -q`, the listing would be cut off at the row and systemctl, writing the
         # rest, would die of SIGPIPE; under pipefail a registered timer would then read as a failure.

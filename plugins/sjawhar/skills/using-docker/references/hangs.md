@@ -7,7 +7,7 @@
 Confirm it in `/proc` instead of guessing. Read the thread's `wchan` and `syscall` as root: where `kernel.kptr_restrict` is 1, an unprivileged `wchan` read prints `0`. Expect `wchan=sync_inodes_sb` and `syscall=166` (`umount2`):
 
 ```bash
-# The daemon in this PID namespace: on a host whose agent boxes run their own dockerd,
+# The daemon in this PID namespace: on a host whose containers run their own dockerd,
 # `pgrep -x dockerd` returns several PIDs, and the glob then reads none of this daemon's threads.
 for t in /proc/$(sudo -n pgrep -x --ns $$ --nslist pid dockerd)/task/*; do
   awk '$3=="D"{f=1} END{exit !f}' "$t/stat" &&

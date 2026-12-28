@@ -27,7 +27,6 @@ from __future__ import annotations
 import socket
 import stat
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path

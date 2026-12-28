@@ -3,7 +3,7 @@
 ## Add one
 
 - `agent-workspace new` makes a workspace of a repository under the machine's workspaces root, and `agent-workspace rm` forgets it and deletes the directory. `agent-workspace --help` has the arguments.
-- By hand, put `<path>` where the script would (`agent-workspace`'s header says where). In an agent box (the container `scripts/agentbox` runs one agent session in) that is a host directory: the box's `$HOME`, its `/tmp` and every other path on the box's own disk die with the box.
+- By hand, put `<path>` where the script would (`agent-workspace`'s header says where).
 - Pass the store: without `-R` the add uses whatever store the current directory resolves to. `jj -R ~/src/<repo> workspace add <path> --name <name>`. Then check that the files are there (`ls <path>`), and that the new `<path>/.jj/repo` and `<path>/.git` pointers both point into that store.
 - Keep the default colocated add; jj then prints `Created Git worktree for the new workspace.` An add colocates only when the workspace you run it in is colocated, with a valid `.git`.
 - In a repository with LFS files, a `--no-colocate` add, or any add that does not colocate, aborts halfway (`Failed to call the lfs filter`) and leaves a 0-byte file; `git` run in that workspace exits 128.
@@ -21,7 +21,7 @@ An add that got `--ignore-working-copy` by mistake is in the same state; finish 
 
 ## Worktree registration
 
-- In an agent box, another box's bare `git worktree prune` deletes an unlocked worktree entry, because from inside a box every other box's worktree looks missing; git then fails with `fatal: not a git repository`. `shims/jj` locks the entry `jj workspace add` creates, and `shims/git` locks each `git worktree add` and refuses a bare prune. Check the lock: `git -C <store> worktree list --porcelain` prints `locked` under the entry. After the shims install, run `hash -r` in an older shell.
+- A bare `git worktree prune` run where another workspace's directory is not visible (another container's mount) deletes that workspace's unlocked entry; git there then fails with `fatal: not a git repository`. `shims/jj` locks the entry `jj workspace add` creates, and `shims/git` locks each `git worktree add` and refuses a bare prune. Check the lock: `git -C <store> worktree list --porcelain` prints `locked` under the entry. After the shims install, run `hash -r` in an older shell.
 - Where the lock is missing, run `git -C <store> worktree lock <path> --reason '<why>'`, a named exception to using jj.
 - If git says `fatal: not a git repository` in a workspace, read its `.git`. No file: the workspace is not colocated; run git and `gh` from a colocated checkout (its jj state is intact).
 

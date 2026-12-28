@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # http-url: read URLs as the Envoy session plugin reads them, with Bun's own WHATWG `new URL`
-# (the plugin runs in Bun), so scripts/envoy, the reflect skill's extract-dispatch-human.py and
-# `agentbox doctor` cannot read a URL differently from it or from each other.
+# (the plugin runs in Bun), so scripts/envoy and the reflect skill's extract-dispatch-human.py
+# cannot read a URL differently from it or from each other.
 #
 # stdin: a JSON array of {"value": <any JSON value>, "trim": <boolean>}. trim true is a file
 # value (zod 4.3.6's z.url: JavaScript trim(), then new URL); trim false is a variable

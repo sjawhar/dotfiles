@@ -428,7 +428,7 @@ if ((json)); then
         jq -c -R 'split("\t") | {name:.[0],status:.[1],identity:.[2],expiry:.[3],command:.[4],detail:(.[5] // "")}' <"$tmp/$name"
     done | jq -s '.'
 else
-    # No dependency on `column`: it is not on PATH inside an agent box image.
+    # No dependency on `column`: it is not on every machine's PATH.
     {
         printf 'NAME\tSTATUS\tIDENTITY\tEXPIRY\tCOMMAND\tDETAIL\n'
         for name in "${order[@]}"; do

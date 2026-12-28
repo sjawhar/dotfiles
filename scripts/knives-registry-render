@@ -48,8 +48,8 @@ worktrees="$HOME/.worktrees/oh-my-pi"
 # The big disk's directory is named for the home it belongs to, not for the login name.
 # KNIVES_REGISTRY_NVME_ROOT replaces /mnt/nvme (the tests point it at a scratch tree).
 nvme="${KNIVES_REGISTRY_NVME_ROOT:-/mnt/nvme}/$(basename "$HOME")"
-# It counts only where this user can make the workspaces: an agent box mounts that directory
-# owned by root, and a workspaces path no one can create makes every `knives start` fail. So the
+# It counts only where this user can make the workspaces: a directory owned by root makes a
+# workspaces path no one can create, and that makes every `knives start` fail. So the
 # deepest of the three directories that exists must be writable.
 for dir in "$nvme/omp-worktrees/branches" "$nvme/omp-worktrees" "$nvme"; do
     if [[ -d "$dir" ]]; then

@@ -102,8 +102,8 @@ secretsd_config_toml() {
 # ${SECRETSD_PROC_ROOT:-/proc}/PID/cgroup ends in /secretsd.service, or, in a
 # file with no 0:: line, the path of the cgroup v1 <n>:name=systemd: line does.
 # Fails, printing nothing, when the file is missing or unreadable or has neither
-# line. In an agent box `systemctl --user` reaches the host's user manager while
-# /proc shows the box's processes, so a MainPID can name an unrelated process.
+# line. /proc can show another pid namespace than the user manager's, so a
+# MainPID can name an unrelated process.
 # SECRETSD_PROC_ROOT stands in for /proc in tests.
 secretsd_main_in_unit() {
     local cgroup_file="${SECRETSD_PROC_ROOT:-/proc}/$1/cgroup"
@@ -526,8 +526,8 @@ if [ -x "$SECRETSD_BIN" ] && [ -n "$UNIT_SRC" ] && \
     else
         # systemd passes the ExecStart path as argv[0], so argv[0] names the
         # release the daemon started from (secretsd is non-dumpable, so its exe
-        # link is not readable from every user namespace; its cmdline is). In an
-        # agent box the host's MainPID can name an unrelated box process, so a
+        # link is not readable from every user namespace; its cmdline is). A
+        # MainPID can name an unrelated process in another pid namespace, so a
         # process outside the unit's cgroup is never compared or run.
         secretsd_argv0=""
         if secretsd_main_in_unit "$secretsd_main_pid" \

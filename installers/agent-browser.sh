@@ -26,11 +26,8 @@ agent-browser install
 # Chrome outside /opt/google/chrome cannot create the user namespace its
 # sandbox needs and exits with "No usable sandbox!". Give the downloaded build
 # the same unconfined-with-userns profile Ubuntu ships for /opt/google/chrome
-# (/etc/apparmor.d/chrome), rather than run it with --no-sandbox. AppArmor
-# profiles load into the host kernel, so the step runs on the host, not in an
-# agent box.
-if [[ -z "${AGENTBOX_BOX:-}" ]] &&
-    [[ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" == 1 ]]; then
+# (/etc/apparmor.d/chrome), rather than run it with --no-sandbox.
+if [[ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" == 1 ]]; then
     profile=/etc/apparmor.d/agent-browser-chrome
     wanted="$(cat <<'EOF'
 # Written by ~/.dotfiles/installers/agent-browser.sh. Lets the Chrome for

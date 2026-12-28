@@ -1116,7 +1116,7 @@ class KnivesRegistry(RegistryCopy, Harness):
 
     @unittest.skipIf(os.geteuid() == 0, "root can write a directory whatever its mode")
     def test_a_big_disk_directory_this_user_cannot_write_is_not_used(self) -> None:
-        # An agent box mounts the big disk's directory owned by root: a workspaces path there could
+        # A big disk's directory owned by root: a workspaces path there could
         # not be made, and every `knives start` would fail. The render keeps ~/.worktrees/oh-my-pi
         # until the directory can be written, then renders the big disk's path once.
         self.nvme_root = Path(self.tmp.name) / "nvme"

@@ -14,9 +14,8 @@ Do not move the separate `tools.secrets` pin or restart secretsd for this migrat
 Python 3.11 or newer, a joined Tailscale client on the laptop and each VM, and a
 working systemd user session are required. Oryx is not a Tailscale VM: its
 loopback pair rides `forward-oryx` through Cloudflare Access. Forward uses
-`~/.config/forward/config.toml` for the shell, user units
-and agent boxes. `XDG_CONFIG_HOME` must be unset, empty or exactly
-`$HOME/.config`; installers and box channel discovery reject other values. The
+`~/.config/forward/config.toml` for the shell and user units. `XDG_CONFIG_HOME`
+must be unset, empty or exactly `$HOME/.config`; installers reject other values. The
 installer checks this before writing files or changing services. Both Forward
 user units also pass this config path explicitly, so a different
 `XDG_CONFIG_HOME` inherited by the user manager cannot select another config.
@@ -81,15 +80,8 @@ coordinate steps 2 and 3 as one migration window.
    Verify the URL, callback, browser-grant, PC/SC and audio channels in `doctor`;
    a locked browser relay with no grant is normal. For a browser session, request
    `forward browser grant --ttl 30m` and use its printed `app.cdp_url`. No ambient
-   browser relay endpoint is installed. New agent boxes read the canonical serve
-   config and relay only its exact live loopback endpoints: preview, callback
-   bridge and grant feed on `listen`; URL, browser relay, PC/SC and audio on
-   `peer`. Custom channel ports outside 128xx are supported. Conflicting gateway
-   destinations fail discovery, including conflicts with metadata, Envoy or
-   other loopback-service relays; identical routes are not installed twice. The
-   gateway identifies targets by port only, so assign distinct channel ports.
-   Direct tailnet addresses route normally; the box does not bind the host's
-   tailnet IP.
+   browser relay endpoint is installed. Custom channel ports outside 128xx are
+   supported.
 
 4. Remove obsolete tailnet pair artifacts.
 

@@ -954,7 +954,7 @@ git_would_remove() {
 }
 
 # Succeeds when the repository's common directory (its store of worktree registrations) lies
-# under a temporary root of this session, where no other session or box can register a
+# under a temporary root of this session, where no other session can register a
 # worktree: a throwaway repository a test made with mkdtemp. Both sides are resolved through
 # symlinks (git 2.43 already prints the common directory resolved; realpath keeps that true
 # for a git that does not) and compared by whole path components, so /tmpfoo is not under

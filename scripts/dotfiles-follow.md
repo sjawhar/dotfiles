@@ -128,7 +128,7 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    `~/.config/knives/repos.toml.source-sha256`: the sha256 of the file it rendered, the oh-my-pi
    workspaces path it wrote (`/mnt/nvme/<home name>/omp-worktrees/branches` where the big local
    disk's directory `/mnt/nvme/<home name>` exists and the deepest existing directory of that path
-   is writable, else `~/.worktrees/oh-my-pi`; an agent box mounts that directory owned by root),
+   is writable, else `~/.worktrees/oh-my-pi`),
    the sha256 of `scripts/knives-registry-render` itself, whose sed is the render's rule, the
    sha256 of the bytes it wrote to the copy, and the real path of `knives/repos.toml`, the file
    `knives register` writes a new entry into. It writes nothing while the copy

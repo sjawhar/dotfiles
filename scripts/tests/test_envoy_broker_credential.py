@@ -32,8 +32,8 @@ DOTFILES = Path(__file__).resolve().parents[2]
 ENVOY = DOTFILES / "scripts" / "envoy"
 TARGET = "01a220d7-7e15-7561-b708-2cfe79bb2c60"
 SESSION = "01a24497-6c2d-7bb3-9f3a-5f5b2d4a1c77"
-# The name a box's restart waker hands the Dispatch CLI in AGENT_SECRETS_SESSION: the session it
-# wakes (scripts/agentbox move_wake).
+# The name a caller with no harness session hands the Dispatch CLI in AGENT_SECRETS_SESSION: the
+# session it acts for.
 WOKEN = "01a2b0c5-0000-7000-8000-00000000b0c5"
 ROUTE = (
     "export AGENT_SECRETS_URL=https://broker.example\n"
@@ -278,8 +278,8 @@ class TimerSend(CredentialCase):
         self.assertEqual((payload["source"], payload["source_session"]), ("agent", SESSION))
 
     def test_a_sessionless_send_hands_agent_secrets_session_to_the_credential_command(self) -> None:
-        """A box's restart waker sends `--source envoy` with AGENT_SECRETS_SESSION naming the
-        session it wakes. For a request that acts as no session, the Dispatch CLI trades the
+        """A caller with no harness session sends `--source envoy` with AGENT_SECRETS_SESSION naming
+        the session it acts for. For a request that acts as no session, the Dispatch CLI trades the
         machine under that variable (tradeSession, packages/cipher-client/src/environment.ts in
         sjawhar/legion), so the script hands the variable on and adds neither a --session nor a
         source_session: the hub still records a notice from the platform, from no session."""
@@ -294,8 +294,8 @@ class TimerSend(CredentialCase):
         self.assertNotIn("source_session", payload)
 
     def test_a_read_with_no_harness_session_hands_agent_secrets_session_on(self) -> None:
-        """The waker's other call, `envoy ps --json`, from the runner's environment: no
-        OMP_SESSION_ID and no CLAUDE_CODE_SESSION_ID."""
+        """The same caller's read, `envoy ps --json`: no OMP_SESSION_ID and no
+        CLAUDE_CODE_SESSION_ID."""
         result = self.envoy("ps", "--json", AGENT_SECRETS_SESSION=WOKEN)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.credential_argv(), [

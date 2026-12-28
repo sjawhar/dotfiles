@@ -3,19 +3,17 @@
 
 slack_post posts with the broker secret SLACK_POST_SECRET_NAME names, and refuses to post where the
 variable is unset (cybermonklabs/legion#14760, dispatch://INFRA-9191). The Legion Slack app's token
-serves Legion's own pods alone. scripts/agent-session (every host launcher) and session_env in
-scripts/agentbox (every box) set SLACK_POST_SECRET_NAME=THEOREM_BOT_SLACK_TOKEN, and replace a value
-the caller set.
+serves Legion's own pods alone. scripts/agent-session (every host launcher) sets
+SLACK_POST_SECRET_NAME=THEOREM_BOT_SLACK_TOKEN, and replaces a value the caller set.
 
 Technique: as test_agent_session_codegraph_telemetry.py, agent-session launches a stand-in agent that
-prints the variable, and session_env is sourced from scripts/agentbox and its `-e` arguments read.
+prints the variable.
 Each check also runs with the caller's value LEGION_SLACK_BOT_TOKEN, which must not survive.
 """
 
 from __future__ import annotations
 
 import os
-import shlex
 import shutil
 import stat
 import subprocess
@@ -25,7 +23,6 @@ from pathlib import Path
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "scripts" / "agent-session"
-AGENTBOX = DOTFILES / "scripts" / "agentbox"
 USER = "agent-session-slack-post-secret-test-user"
 NAME, WANT, LEGION = "SLACK_POST_SECRET_NAME", "THEOREM_BOT_SLACK_TOKEN", "LEGION_SLACK_BOT_TOKEN"
 
@@ -76,34 +73,6 @@ class AgentSessionSlackPostSecret(unittest.TestCase):
         out = self.launch({NAME: LEGION})
         self.assertIn(f"{NAME}={WANT}", out)
         self.assertNotIn(f"{NAME}={LEGION}", out)
-
-
-class AgentboxSessionEnvSlackPostSecret(unittest.TestCase):
-    def run_session_env(self, **env: str) -> list[str]:
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
-        base = {**os.environ, "AGENTBOX_IDENTITY_FILE": str(root / "not-a-box"), "AGENTBOX_BOX": "",
-                "AGENTBOX_HOST": "sami-devbox", "AGENTBOX_BOXES": str(root / "boxes"),
-                "AGENTBOX_DISKS": str(root / "disks"), "AGENTBOX_CACHE_ROOT": str(root / "box-cache"),
-                "XDG_CONFIG_HOME": str(root / "config"), "DOTFILES_DIR": str(AGENTBOX.parents[1])}
-        base.pop(NAME, None)
-        body = ("NETWORK_GATEWAY=172.31.0.1; forward_channels() { :; }; loopback_services() { :; }; "
-                "session_env agentbox-slackposttest")
-        result = subprocess.run(["bash", "-c", f"source {shlex.quote(str(AGENTBOX))}\n{body}"],
-                                env={**base, **env}, text=True, capture_output=True, timeout=60, check=False)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout.splitlines()
-
-    def test_a_box_session_names_theorem_bots_token(self) -> None:
-        args = self.run_session_env()
-        self.assertTrue(args, "session_env printed nothing, so this test reads nothing")
-        self.assertIn(f"{NAME}={WANT}", args)
-
-    def test_a_launcher_naming_the_legion_token_is_replaced(self) -> None:
-        args = self.run_session_env(**{NAME: LEGION})
-        self.assertIn(f"{NAME}={WANT}", args)
-        self.assertNotIn(f"{NAME}={LEGION}", args)
 
 
 if __name__ == "__main__":

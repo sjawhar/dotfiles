@@ -590,7 +590,7 @@ install_oryx() {
 }
 
 [[ "${XDG_CONFIG_HOME:-$config_home}" = "$config_home" ]] \
-    || fail "$role" "XDG_CONFIG_HOME must be unset or exactly $config_home; Forward's user units and agent boxes use ~/.config/forward."
+    || fail "$role" "XDG_CONFIG_HOME must be unset or exactly $config_home; Forward's user units use ~/.config/forward."
 
 host="$(hostname -s)"
 if [[ "$role" = serve ]] && is_tunnel_pair "$host"; then

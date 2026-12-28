@@ -329,7 +329,7 @@ ensure_vendor https://github.com/pulumi/agent-skills.git pulumi-agent-skills ed5
 # pinned to the cli/cli v2.106.1 tag commit, matching mise.toml's
 # `gh = "2.106.1"` pin (a newer skill documents flags, e.g. `--attach`, that an
 # older installed `gh` rejects) - re-pin here whenever mise.toml's gh version
-# moves. Non-fatal when `gh` is absent (agent boxes without it) or `gh skill`
+# moves. Non-fatal when `gh` is absent or `gh skill`
 # is unavailable.
 GH_SKILL_PIN="9171e63e7e6028db976bd064d9f65ce62c93d2ff"
 GH_SKILL_FILE="${HOME}/.agents/skills/gh/SKILL.md"

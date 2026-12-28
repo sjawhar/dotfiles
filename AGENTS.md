@@ -26,7 +26,7 @@ In `~/.dotfiles`, do not run `jj rebase` onto main, `git pull`, `git rebase`, `g
 - Sami's own software installs from a pinned release (a GitHub tag or SHA, or an exact npm version). A local path or a symlink to a checkout is for a prototype and never lands; the one exception is a `file://` plugin entry for a script in this repository. When a consumer needs something from the source repository (an `omp` manifest, an export, a release asset), change that repository; never commit its build output.
 - `vendor/` holds third-party clones the installers make: never edit them there.
 - Upgrade a pinned tool without asking, also when running sessions must restart for it (bun, node, omp), then say what changed and how to roll it back.
-- Two places build an agent session's environment: `scripts/agent-session`, which every host launcher execs, and `session_env()` in `scripts/agentbox`, for a box. A change every session needs goes in both: a launcher without it makes its sessions act as Sami on GitHub or Google Cloud, lose Envoy messaging, or commit as the wrong author.
+- `scripts/agent-session`, which every host launcher execs, builds an agent session's environment. A launcher that bypasses it makes its sessions act as Sami on GitHub or Google Cloud, lose Envoy messaging, or commit as the wrong author.
 
 ## Tests and lint
 
@@ -39,7 +39,7 @@ In `~/.dotfiles`, do not run `jj rebase` onto main, `git pull`, `git rebase`, `g
 - Envoy tools exist only in Sami's own sessions: do not tell anyone else to use them.
 - On the devbox the Dispatch token in a session's `envoy.json` is the shared token deployed for agent sessions, not Sami's personal credential: a session may read it there. Never commit it.
 - systemd user lingering must stay enabled (`loginctl enable-linger <user>`): without it the user's services die with the last login session. Cleanup of "lingering processes" is unrelated; do not disable linger.
-- To show Sami a file on a dev box, send the URL `forward url <path>` prints. A `file://` link or a hand-written `localhost` link opens the path on the wrong machine. `forward port <port>…` makes a port on a dev box, or in an agent box, reach his laptop's `localhost`.
+- To show Sami a file on a dev box, send the URL `forward url <path>` prints. A `file://` link or a hand-written `localhost` link opens the path on the wrong machine. `forward port <port>…` makes a port on a dev box reach his laptop's `localhost`.
 - A dev box reaches the laptop's YubiKey through forward's pcsc channel (`forward doctor` shows it). On the laptop, polkit refuses PC/SC to SSH-session processes and permits systemd `--user` ones: test with `systemd-run --user`, never a raw SSH shell.
 
 ## Commit signing and identity

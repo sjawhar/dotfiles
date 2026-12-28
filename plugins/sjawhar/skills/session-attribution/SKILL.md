@@ -22,7 +22,7 @@ gh api repos/<owner>/<repo>/issues/comments/<id> -q .body | grep -o '<!-- legion
 
 1. Live: list sessions with `envoy_sessions`, then message one with `envoy_send`. For a commit, `tell-head-session` messages the session its trailer names (its header gives the usage).
 2. Resume: resume it by its id on the machine that holds the transcript (`omp --help`).
-3. Read: the session's transcript and its subagents' transcripts (each one's brief is in its `session_init` record), where `omp://session.md` places them. The directory beside the transcript, named as it is, holds `local/<name>` for each `local://<name>` file the session wrote. Files it left in an agent box's home or `/tmp` died with the box.
+3. Read: the session's transcript and its subagents' transcripts (each one's brief is in its `session_init` record), where `omp://session.md` places them. The directory beside the transcript, named as it is, holds `local/<name>` for each `local://<name>` file the session wrote.
 
 ## List what a session touched
 

@@ -491,7 +491,7 @@ class Publish(DotfilesCheckout):
         return main
 
     def timer_installer(self) -> Path:
-        """A box can have the same on-disk unit links as a host."""
+        """A dev box's user unit link into the checkout's devbox/, and the path of its timer installer."""
         devbox = self.checkout / "devbox"
         devbox.mkdir()
         unit = devbox / "example.timer"
@@ -502,26 +502,6 @@ class Publish(DotfilesCheckout):
         installer = self.checkout / "installers/expected-timers.sh"
         installer.parent.mkdir()
         return installer
-
-    def test_publish_in_agentbox_reports_host_timers_unknown_after_merge(self) -> None:
-        installer = self.timer_installer()
-        for name in (installer.name, "lib.sh"):
-            shutil.copyfile(SYNC.parents[1] / "installers" / name, installer.parent / name)
-        (self.checkout / "devbox/expected-timers.txt").touch()
-        self.env["AGENTBOX_BOX"] = "agentbox-test"
-        detect_virt = self.home.parent / "bin/systemd-detect-virt"
-        detect_virt.write_text("#!/bin/sh\nprintf 'docker\\n'\n")
-        detect_virt.chmod(0o755)
-        base = self.origin_main()
-
-        result = self.publish(self.my_commit("other.txt", "my edit\n"))
-
-        self.assertIn("main is ", result.stdout, result.stdout + result.stderr)
-        self.assert_squash_merged(base, "other.txt", "my edit\n")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("UNKNOWN: host timers were not reconciled", result.stderr)
-        self.assertNotIn("`expected-timers.sh`", result.stdout + result.stderr)
-        self.assertIn("`mise install` passed", result.stdout)
 
     def test_publish_on_host_still_reports_timer_failure_after_merge(self) -> None:
         self.timer_installer().write_text("echo 'timer reconciliation failed' >&2\nexit 7\n")

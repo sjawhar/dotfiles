@@ -7,7 +7,7 @@
 # out of band: it is copied over ssh to ~/.cache/omp/pasted-images on the machine
 # the focused window is on (into the laptop's own when that is the laptop), and the
 # path ~/.cache/omp/pasted-images/<name> is pasted into the window. That one path is
-# right on any machine and inside every agent box, which mounts ~/.cache/omp; omp
+# right on any machine; omp
 # attaches a pasted image path when the file exists where it runs, expanding ~
 # against its own home. The clipboard holds the path afterwards, not the image.
 #

@@ -622,8 +622,8 @@ codexResets:
 # (MISE_DATA_DIR, MISE_CACHE_DIR), the browser downloads (PLAYWRIGHT_BROWSERS_PATH,
 # PUPPETEER_CACHE_DIR) and npm's global prefix (NPM_CONFIG_PREFIX). Without
 # PLAYWRIGHT_SKIP_BROWSER_GC a `playwright install` from an eval cell deletes
-# every browser whose links it cannot read in the browsers directory agent boxes
-# share (.bashrc says why); on 2026-11-21 a fresh kernel had none of the eight.
+# every browser whose links it cannot read in the shared browsers directory
+# (.bashrc says why); on 2026-11-21 a fresh kernel had none of the eight.
 # dispatch://INFRA-7414: an Envoy or Dispatch call from an eval cell through
 # `dispatch envoy-credential`, or any client that takes the broker route from
 # its environment, carries a broker token only when that client reaches the
@@ -657,8 +657,7 @@ codexResets:
 # from an eval cell with no DOTFILES_DIR, where there is no ~/.dotfiles, they
 # would stop at that line before they ask the broker.
 # GCE_METADATA_HOST, GCE_METADATA_ROOT and GCE_METADATA_IP (same issue) name
-# Google's metadata server through the host's relay: an agent box on a Google
-# VM gets them (scripts/agentbox), and so does the host once
+# Google's metadata server through the host's relay, once
 # installers/agent-identity.sh switches it. The broker client's metadata
 # identity reads GCE_METADATA_HOST (outside its BROKER_VARIABLES list), gcloud
 # GCE_METADATA_ROOT and google-auth all three; without them a client in an eval
@@ -667,8 +666,7 @@ codexResets:
 # MISE_GLOBAL_CONFIG_FILE, MISE_CARGO_HOME, MISE_RUSTUP_HOME and RUSTUP_HOME
 # (same issue) are the rest of mise's setup that a pod of Sami's image sets
 # beside MISE_DATA_DIR and MISE_CACHE_DIR (devpods/Dockerfile in
-# theorem-labs/sami; agentbox/entrypoint.sh names a box image's global config
-# too). From theorem-labs/sami 267ca9f2 on, the image keeps its global config
+# theorem-labs/sami). From theorem-labs/sami 267ca9f2 on, the image keeps its global config
 # at mise's default path, ~/.config/mise/config.toml, and links
 # ~/.local/share/mise, ~/.cargo and ~/.rustup into /opt/mise, so mise in an
 # eval cell finds the same tools and config without these names, and passing

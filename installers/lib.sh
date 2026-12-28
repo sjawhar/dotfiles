@@ -635,16 +635,6 @@ systemctl_reporting() {
 arm_user_timer() {
     local dir="$1" name="$2" suffix listed
     local units="$HOME/.dotfiles/$dir"
-    # Must run on the host, not inside an agentbox. A box reaches the HOST's systemd
-    # user manager over the relayed session bus, but its ~/.config/systemd is the
-    # container's own -- so `systemctl enable` writes a unit the manager will never
-    # load, while `systemctl cat` reads it back happily because that half is
-    # client-side. The result looks armed and is not. Refuse instead.
-    if [[ -f /.dockerenv ]] || [[ "$(systemd-detect-virt 2>/dev/null)" == docker ]]; then
-        echo "$name: this is an agentbox; the host systemd cannot see its ~/.config/systemd." >&2
-        echo "  Run $0 from a host shell instead." >&2
-        return 1
-    fi
     # Both units before either link: ~/.dotfiles advanced to a main that has the
     # watch's script but not yet its units would leave a dangling link behind a
     # failed `enable --now`.
@@ -686,16 +676,11 @@ arm_user_timer() {
 # link it into ~/.config/systemd/user, enable and start it, and prove it is running. For a
 # watch that follows something (a journal, an inotify stream) rather than waking on a period,
 # where a timer would be the wrong shape: the state it watches for can be unobservable by the
-# time the next period comes round. Same refusals as arm_user_timer, for the same reasons, and a
-# service someone stopped on purpose likewise stays stopped.
+# time the next period comes round. A service someone stopped on purpose stays stopped, as a
+# timer does for arm_user_timer.
 arm_user_service() {
     local dir="$1" name="$2" state
     local units="$HOME/.dotfiles/$dir"
-    if [[ -f /.dockerenv ]] || [[ "$(systemd-detect-virt 2>/dev/null)" == docker ]]; then
-        echo "$name: this is an agentbox; the host systemd cannot see its ~/.config/systemd." >&2
-        echo "  Run $0 from a host shell instead." >&2
-        return 1
-    fi
     [[ -f "$units/$name.service" ]] || {
         echo "$name: $units/$name.service is missing; advance ~/.dotfiles to a main that has it" >&2
         return 1
@@ -742,17 +727,11 @@ links_to() {
 # before its own link, since one made through that link leads to this unit only while it stands. A
 # service whose unit file this repository has removed keeps its links while it still runs, and this
 # returns 1 naming it: stopping it is a person's call. A machine that never armed the
-# timer changes nothing and prints nothing. Same refusal as arm_user_timer inside an agentbox, for
-# the same reason. Returns 1 on any failure.
+# timer changes nothing and prints nothing. Returns 1 on any failure.
 disarm_user_timer() {
     local dir="$1" name="$2" link wants state removed=0 hit
     local -a service_links=()
     local links="$HOME/.config/systemd/user" unit="$HOME/.dotfiles/$1/$2"
-    if [[ -f /.dockerenv ]] || [[ "$(systemd-detect-virt 2>/dev/null)" == docker ]]; then
-        echo "$name: this is an agentbox; the host systemd cannot see its ~/.config/systemd." >&2
-        echo "  Run $0 from a host shell instead." >&2
-        return 1
-    fi
     link="$links/$name.timer"
     hit=0
     links_to "$link" "$unit.timer" || hit=$?

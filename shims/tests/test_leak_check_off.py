@@ -33,8 +33,7 @@ EXECS = r"private-names-pre-push|private-names-hook"  # execs a leak-check entry
 # Names a file already in the set, which is how a configuration edge reaches one: ~/.gitconfig
 # names no checker and execs nothing, and git reads it to register the pre-push dispatcher
 # (sol-6-2 review of #920 at 1f8e635b, which found that edge missing).
-REGISTERS = (r"private-names\.gitconfig|gh-private-names|leak-check\.sh"
-             r"|pre-push-with-private-names")
+REGISTERS = r"private-names\.gitconfig|gh-private-names|leak-check\.sh"
 CARRIES = r"DOTFILES_LEAK_CHECK|dotfiles_leak_check"  # reads or exports the switch
 # Where the closure stops and what it cannot see. EXECS and REGISTERS are the transitive steps:
 # the entrypoints they name ARE the push-time checker, or register it, so a file that reaches

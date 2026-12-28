@@ -4,15 +4,13 @@
 gcloud copies each command's output into a file under its configuration directory's logs/, so a
 token it prints lands on disk. shims/gcloud and installers/gcloud-sdk.sh turn that off for the shim's
 callers and for ~/.gcloud's SDK; a gcloud run by its path past both, such as a Google VM's snap
-/snap/bin/gcloud, read neither. scripts/agent-session (every host launcher) and session_env in
-scripts/agentbox (every box) export CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true, which gcloud reads before
+/snap/bin/gcloud, read neither. scripts/agent-session (every host launcher) exports
+CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true, which gcloud reads before
 any configuration file. A value the caller set is kept, as the shim keeps it.
 
 Technique: as test_agent_session_gotmp.py, agent-session launches a stand-in agent that prints its
 environment; where a real gcloud outside ~/.gcloud is installed (/snap/bin/gcloud), the agent runs it
 by its path against a made-up token in a scratch CLOUDSDK_CONFIG and lists the log files it wrote.
-session_env is sourced from scripts/agentbox and its `-e` arguments read, as test_agentbox_storage.py
-does.
 """
 
 from __future__ import annotations
@@ -28,7 +26,6 @@ from pathlib import Path
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "scripts" / "agent-session"
-AGENTBOX = DOTFILES / "scripts" / "agentbox"
 USER = "agent-session-gcloud-logging-test-user"
 SNAP_GCLOUD = Path("/snap/bin/gcloud")
 TOKEN = "file-logging-test-not-a-credential"
@@ -98,32 +95,6 @@ class AgentSessionGcloudFileLogging(unittest.TestCase):
         self.assertEqual((self.root / "printed").read_text(encoding="utf-8").strip(), TOKEN,
                          "the snap gcloud printed no token, so nothing ran")
         self.assertEqual([line for line in out.splitlines() if line.startswith("LOG=")], [])
-
-
-class AgentboxSessionEnvGcloudFileLogging(unittest.TestCase):
-    def run_session_env(self, **env: str) -> list[str]:
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
-        base = {**os.environ, "AGENTBOX_IDENTITY_FILE": str(root / "not-a-box"), "AGENTBOX_BOX": "",
-                "AGENTBOX_HOST": "sami-devbox", "AGENTBOX_BOXES": str(root / "boxes"),
-                "AGENTBOX_DISKS": str(root / "disks"), "AGENTBOX_CACHE_ROOT": str(root / "box-cache"),
-                "XDG_CONFIG_HOME": str(root / "config"), "DOTFILES_DIR": str(AGENTBOX.parents[1])}
-        base.pop("CLOUDSDK_CORE_DISABLE_FILE_LOGGING", None)
-        body = ("NETWORK_GATEWAY=172.31.0.1; forward_channels() { :; }; loopback_services() { :; }; "
-                "session_env agentbox-loggingtest")
-        result = subprocess.run(["bash", "-c", f"source {shlex.quote(str(AGENTBOX))}\n{body}"],
-                                env={**base, **env}, text=True, capture_output=True, timeout=60, check=False)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout.splitlines()
-
-    def test_a_box_session_gets_file_logging_off(self) -> None:
-        self.assertIn("CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true", self.run_session_env())
-
-    def test_the_launchers_own_value_is_kept(self) -> None:
-        args = self.run_session_env(CLOUDSDK_CORE_DISABLE_FILE_LOGGING="false")
-        self.assertIn("CLOUDSDK_CORE_DISABLE_FILE_LOGGING=false", args)
-        self.assertNotIn("CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true", args)
 
 
 if __name__ == "__main__":

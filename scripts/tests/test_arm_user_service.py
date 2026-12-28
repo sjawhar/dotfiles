@@ -2,9 +2,9 @@
 """installers/lib.sh arm_user_service: link a user service from ~/.dotfiles, start it, prove it runs,
 and leave alone a service someone stopped on purpose.
 
-Technique: the stubs of test_arm_user_timer (`systemctl` logs each call and answers the unit's state
-from $STUB_ENABLED and $STUB_ACTIVE until an `enable --now` succeeds; `systemd-detect-virt` answers
-$STUB_VIRT), and a `sleep` that returns at once; HOME is a scratch directory with the ~/.dotfiles unit.
+Technique: the stub of test_arm_user_timer (`systemctl` logs each call and answers the unit's state
+from $STUB_ENABLED and $STUB_ACTIVE until an `enable --now` succeeds), and a `sleep` that returns at
+once; HOME is a scratch directory with the ~/.dotfiles unit.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.tests.test_arm_user_timer import IN_AGENTBOX, LIB, SYSTEMCTL_STUB, write_stub
+from scripts.tests.test_arm_user_timer import LIB, SYSTEMCTL_STUB, write_stub
 
 
 class ArmUserService(unittest.TestCase):
@@ -30,7 +30,6 @@ class ArmUserService(unittest.TestCase):
         stub_dir = root / "bin"
         stub_dir.mkdir()
         write_stub(stub_dir, "systemctl", SYSTEMCTL_STUB)
-        write_stub(stub_dir, "systemd-detect-virt", 'echo "${STUB_VIRT:-none}"')
         write_stub(stub_dir, "sleep", "exit 0")
         self.log = root / "systemctl.log"
         self.user_units = self.home / ".config" / "systemd" / "user"
@@ -59,7 +58,6 @@ class ArmUserService(unittest.TestCase):
         for path in (self.log, Path(f"{self.log}.armed")):
             path.unlink(missing_ok=True)
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_service_someone_stopped_is_left_alone(self) -> None:
         # Linked and wanted by nothing, or a unit file in the search path that reads disabled; not
         # running, whether it stopped cleanly or failed.
@@ -78,7 +76,6 @@ class ArmUserService(unittest.TestCase):
                 self.assertEqual(self.calls(), ["--user is-active --quiet demo.service", "--user is-enabled demo.service"])
                 self.assertEqual((self.user_units / "demo.service").is_symlink(), linked)
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_new_service_is_linked_started_and_proved(self) -> None:
         result = self.arm()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -93,7 +90,6 @@ class ArmUserService(unittest.TestCase):
         ])
         self.assertEqual(result.stdout, "demo: armed (running, 4242)\n")
 
-    @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_an_enabled_or_running_service_is_armed_again(self) -> None:
         for enabled, active in (("enabled", "inactive"), ("enabled", "active"), ("linked", "active")):
             with self.subTest(enabled=enabled, active=active):
@@ -105,14 +101,6 @@ class ArmUserService(unittest.TestCase):
                 calls = self.calls()
                 self.assertEqual(calls[0], "--user is-active --quiet demo.service", "the state is read before acting")
                 self.assertIn("--user enable --now demo.service", calls)
-
-    def test_refuses_inside_an_agentbox(self) -> None:
-        result = self.arm(STUB_VIRT="docker")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("agentbox", result.stderr)
-        self.assertFalse(self.user_units.exists())
-        self.assertEqual(self.calls(), [])
-
 
 if __name__ == "__main__":
     unittest.main()

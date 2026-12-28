@@ -563,8 +563,8 @@ zoxide = "0.10.0"
 
 "npm:@googleworkspace/cli" = "0.22.5"
 "npm:@openai/codex" = "0.174.0"
-# Vercel CLI: agent boxes read Lyon's Vercel request logs with the host's own CLI
-# login, mounted by agentbox/mounts (AGENTC-61).
+# Vercel CLI: sessions read Lyon's Vercel request logs with the host's own CLI
+# login (AGENTC-61).
 "npm:vercel" = "59.14.0"
 # Chat hub (docs/plans/2026-10-03-chat-hub-design.md): Tuwunel, the mautrix bridges
 # and matrix-mcp, the agents' client (scripts/chathub-mcp), run on oryx only
@@ -751,8 +751,7 @@ platforms.linux-x64 = { asset_pattern = "secrets-x86_64-unknown-linux-gnu.tar.gz
 # Role pods can enroll as their owner without --service. Slack sign-in uses the
 # slack-login type, which must also be supported by the deployed broker.
 # On a later bump, check identity exit codes and machine login-status states;
-# shims/gh-app-token reads the last agent-secrets stderr line, and agentbox
-# treats ENROLL_FAILED, DRAINING and UNENROLL_FAILED as known outcomes.
+# shims/gh-app-token reads the last agent-secrets stderr line.
 # Roll back to legion-envoy-v44.1.0 with its four checksums: 57db8c3cd47dae9576558faa8e94eb61e245a99cac191d406de6372afba68101,
 # a90d2120d65042ab0552e597d1d0bbd3cf84425fb8c332caad933ac9f7de5d22, 577c4448e749f40b07cf9706ef087e4da0aa1d03673ae13da290ca45f86c27b7,
 # ad6fa633e780079e1ca82804a9b7d9ff2569b4435dad2d9eb4199a3ff8ab2607. That helper loses its socket when the runtime directory is
@@ -772,7 +771,7 @@ platforms.linux-x64   = { asset_pattern = "mailbox-linux-amd64.tar.gz" }
 platforms.macos-arm64 = { asset_pattern = "mailbox-darwin-arm64.tar.gz" }
 
 # ctx, the team memory graph's client (sjawhar/ctx-memory). It runs every command on the server
-# CTX_SERVER names (.bashrc, scripts/agentbox, shims/ctx). Static musl builds, so one archive
+# CTX_SERVER names (.bashrc, shims/ctx). Static musl builds, so one archive
 # serves every Linux machine; a bump is the version line alone.
 [tools."github:sjawhar/ctx-memory"]
 version = "0.4.26"

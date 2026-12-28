@@ -24,14 +24,13 @@ EOF
 
 # Server options precede the first command word. -L/-S name the socket.
 explicit_socket=0
-explicit_path=""
 i=0
 while (( i < $# )); do
     arg="${@:i+1:1}"
     case "$arg" in
-        -S) explicit_socket=1; explicit_path="${@:i+2:1}"; i=$((i + 2)) ;;
+        -S) explicit_socket=1; i=$((i + 2)) ;;
         -L) explicit_socket=1; i=$((i + 2)) ;;
-        -S?*) explicit_socket=1; explicit_path="${arg#-S}"; i=$((i + 1)) ;;
+        -S?*) explicit_socket=1; i=$((i + 1)) ;;
         -L?*) explicit_socket=1; i=$((i + 1)) ;;
         -c|-f|-T) i=$((i + 2)) ;;
         --) i=$((i + 1)); break ;;

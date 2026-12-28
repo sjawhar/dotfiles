@@ -4,15 +4,13 @@
 The codegraph CLI (pinned in mise.toml; omp's codegraph tool runs it) records each command and sends
 the counts to telemetry.getcodegraph.com at its next init, index or sync, unless DO_NOT_TRACK or
 CODEGRAPH_TELEMETRY=0 is set or `codegraph telemetry off` was run. scripts/agent-session (every host
-launcher) and session_env in scripts/agentbox (every box, whose ~/.codegraph is its own) export
-CODEGRAPH_TELEMETRY=0. A value the caller set is kept.
+launcher) exports CODEGRAPH_TELEMETRY=0. A value the caller set is kept.
 
 Technique: as test_agent_session_gcloud_file_logging.py, agent-session launches a stand-in agent that
 prints its environment or runs the pinned codegraph by its path; codegraph's own endpoint override
 (CODEGRAPH_TELEMETRY_ENDPOINT) points at a listener in this test, under a HOME of the test's own
 where no choice is stored. The control runs the same command without agent-session and must reach
 the listener, so a quiet listener means codegraph sent nothing, not that it could not send.
-session_env is sourced from scripts/agentbox and its `-e` arguments read.
 """
 
 from __future__ import annotations
@@ -33,7 +31,6 @@ from typing import cast
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "scripts" / "agent-session"
-AGENTBOX = DOTFILES / "scripts" / "agentbox"
 USER = "agent-session-codegraph-telemetry-test-user"
 
 
@@ -165,32 +162,6 @@ class AgentSessionCodegraphTelemetry(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         events = [event["event"] for body in listener.posts for event in json.loads(body)["events"]]
         self.assertIn("index", events, f"the control sent nothing, so the check above could not fail: {result.stderr}")
-
-
-class AgentboxSessionEnvCodegraphTelemetry(unittest.TestCase):
-    def run_session_env(self, **env: str) -> list[str]:
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
-        base = {**os.environ, "AGENTBOX_IDENTITY_FILE": str(root / "not-a-box"), "AGENTBOX_BOX": "",
-                "AGENTBOX_HOST": "sami-devbox", "AGENTBOX_BOXES": str(root / "boxes"),
-                "AGENTBOX_DISKS": str(root / "disks"), "AGENTBOX_CACHE_ROOT": str(root / "box-cache"),
-                "XDG_CONFIG_HOME": str(root / "config"), "DOTFILES_DIR": str(AGENTBOX.parents[1])}
-        base.pop("CODEGRAPH_TELEMETRY", None)
-        body = ("NETWORK_GATEWAY=172.31.0.1; forward_channels() { :; }; loopback_services() { :; }; "
-                "session_env agentbox-telemetrytest")
-        result = subprocess.run(["bash", "-c", f"source {shlex.quote(str(AGENTBOX))}\n{body}"],
-                                env={**base, **env}, text=True, capture_output=True, timeout=60, check=False)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout.splitlines()
-
-    def test_a_box_session_gets_telemetry_off(self) -> None:
-        self.assertIn("CODEGRAPH_TELEMETRY=0", self.run_session_env())
-
-    def test_the_launchers_own_value_is_kept(self) -> None:
-        args = self.run_session_env(CODEGRAPH_TELEMETRY="1")
-        self.assertIn("CODEGRAPH_TELEMETRY=1", args)
-        self.assertNotIn("CODEGRAPH_TELEMETRY=0", args)
 
 
 if __name__ == "__main__":

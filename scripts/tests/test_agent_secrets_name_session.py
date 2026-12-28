@@ -6,7 +6,7 @@ stdin. It runs `agent-secrets register --session-id <session_id>` only after `ag
 identity` exits 0 (dispatch://INFRA-3848), and not when `agent-secrets-helper sessions` shows the
 nearest session root above it named already or an omp process: a claude process names one id,
 `/clear` gives it another, and an omp root is another session, which a claude id must never name.
-It does nothing in an agent box, with no helper socket, or with no session id. A refusal
+It does nothing with no helper socket or with no session id. A refusal
 writes one line on stderr and exits 0. Claude owns the background process and collects its output
 without delaying session start; the script keeps its parent link. The hook is registered for the
 sources startup, resume and clear and not compact; SessionStart does not fire for a subagent.
@@ -230,9 +230,8 @@ class NameSessionTest(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertEqual(self.logged(), ["identity", f"register --session-id {SESSION}"])
 
-    def test_does_nothing_in_a_box_with_no_socket_or_with_no_id(self) -> None:
+    def test_does_nothing_with_no_socket_or_with_no_id(self) -> None:
         cases = {
-            "a box": ({"session_id": SESSION}, {"AGENTBOX_BOX": "agentbox-0123456789ab"}),
             "no socket": ({"session_id": SESSION}, {"AGENT_SECRETS_HELPER_SOCK": str(self.tmp / "absent.sock")}),
             "a plain file": ({"session_id": SESSION}, {"AGENT_SECRETS_HELPER_SOCK": str(self.calls.parent / "plain")}),
             "no session id": ({"source": "startup"}, {}),

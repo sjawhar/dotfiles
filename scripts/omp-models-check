@@ -3,7 +3,7 @@
 
 Check apiKey and header values (provider, model and model override). The first shell
 word must be a literal absolute path; quoting is allowed. No executable lookup or
-shell expansion: this host's PATH and files need not be those of an agent box.
+shell expansion: this host's PATH and files need not be those of the machine that runs omp.
 Uses the same yq as both builders, including its YAML aliases and source lines.
 """
 

@@ -3,10 +3,8 @@
 # context for each GKE cluster in KUBE_CLUSTERS. Devbox role installer: devbox/install.sh runs it
 # before installers/gcloud-box.sh.
 #
-# Why this path and not the distribution's: agent boxes mount ~/.gcloud read-only
-# (agentbox/mounts) and shims/gcloud falls back to it, so one SDK serves host sessions and every
-# box. A Google VM's image ships gcloud as a snap under /snap, which no box can see; on
-# sami-devbox's first run (2026-11-02) a box answered "real gcloud binary not found". sami-rocqperf
+# Why this path and not the distribution's: shims/gcloud falls back to it, so one SDK serves every
+# session on the machine. A Google VM's image ships gcloud as a snap under /snap. sami-rocqperf
 # has 589.0.0 at this path, installed by hand; this installer is that step in code.
 #
 # KUBE_CLUSTERS is the one list of the clusters this machine's sessions reach, as `<cluster>
@@ -66,8 +64,7 @@ KUBE_DNS_CLUSTERS=(theorem-us-central1 theorem-multikueue)
 # The Artifact Registry hosts docker authenticates to through docker-credential-gcloud, which
 # trades gcloud's identity for a token; docker asks a helper only for a host its config names
 # (`credHelpers`), and sends nothing to any other ("Unauthenticated request"). This is
-# sami-rocqperf's list of 2026-11-04; sami-devbox had only us-east1 and us-west1, and an agent
-# box mirrors the host's entries (scripts/agentbox, AGENTBOX_CRED_HELPERS), dispatch://INFRA-993.
+# sami-rocqperf's list of 2026-11-04; sami-devbox had only us-east1 and us-west1, dispatch://INFRA-993.
 DOCKER_REGISTRIES=(
     us-central1-docker.pkg.dev
     us-east1-docker.pkg.dev
@@ -125,15 +122,10 @@ done
 if [[ ! -x "$GCLOUD_SDK_ROOT/google-cloud-sdk/bin/gke-gcloud-auth-plugin" ]]; then
     "$GCLOUD_SDK_BIN" components install gke-gcloud-auth-plugin --quiet
 fi
-# kubectl finds the plugin on PATH, and the SDK's bin is not on PATH (in a box or out); the
-# link is what agentbox/mounts' `.gcloud` entry relies on.
+# kubectl finds the plugin on PATH, and the SDK's bin is not on PATH, hence the link.
 mkdir -p "$HOME/.local/bin"
 ln -sfn "$GCLOUD_SDK_ROOT/google-cloud-sdk/bin/gke-gcloud-auth-plugin" "$HOME/.local/bin/gke-gcloud-auth-plugin"
-# The same for docker's credential helper: docker runs docker-credential-gcloud by name, and the
-# agentbox entrypoint names a registry's helper in a box only when it is on the box's PATH. A
-# Google VM's snap gcloud puts one under /snap/bin, which no box can see; without this link a box
-# on sami-devbox printed "docker-credential-gcloud is not on PATH" and its pulls from Artifact
-# Registry failed "Unauthenticated".
+# The same for docker's credential helper: docker runs docker-credential-gcloud by name.
 ln -sfn "$GCLOUD_SDK_ROOT/google-cloud-sdk/bin/docker-credential-gcloud" "$HOME/.local/bin/docker-credential-gcloud"
 docker_config="$HOME/.docker/config.json"
 missing=()

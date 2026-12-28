@@ -1,4 +1,4 @@
-# Shared jj config. Shells (.bashrc), agent boxes and omp sessions
+# Shared jj config. Shells (.bashrc) and omp sessions
 # (omp/extensions/session-env.ts) load it through JJ_CONFIG after
 # ~/.config/jj/config.toml, the per-machine file holding user.name and
 # user.email, so a value here wins over that file, the identity scopes below

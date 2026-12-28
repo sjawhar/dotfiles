@@ -414,8 +414,8 @@ class PaneSwapping(unittest.TestCase):
         self.assertFalse((self.dir / "visiting").exists())
 
     # The cockpit view watches its directory with inotifywait (inotify-tools),
-    # which installers/tmux.sh puts on the host; the agent-box image has none,
-    # so inside a box these two tests skip rather than time out.
+    # which installers/tmux.sh puts on the host; where it is missing these two
+    # tests skip rather than time out.
     @unittest.skipUnless(shutil.which("inotifywait"), "inotifywait (inotify-tools) is not installed; the cockpit view needs it")
     def test_cockpit_exit_sends_visitor_home(self) -> None:
         (self.dir / "cockpit").unlink()

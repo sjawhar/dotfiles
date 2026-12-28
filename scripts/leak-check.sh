@@ -1,13 +1,12 @@
 # shellcheck shell=sh
 # The one switch for the private-names checks this repository runs, and the one place that decides
 # what a person is told about them. Sourced by every program that runs a check or speaks for one:
-# scripts/private-names-pre-push, shims/git and the wrapper an image bakes beside its hooks,
-# agentbox/pre-push-with-private-names; scripts/gh-private-names asks this file in a shell, since it
-# is Python. scripts/agent-session and session_env() in scripts/agentbox export the value as
-# DOTFILES_LEAK_CHECK, so a check that a box or a pod runs from a copy baked into its image, which
-# may have no checkout to read, decides as this checkout does. A program that finds no copy of this
-# file keeps the check and says nothing, which is the safe side: it can neither claim a check is off
-# nor skip one. The file is POSIX shell, since a hook wrapper that sources it is /bin/sh.
+# scripts/private-names-pre-push and shims/git; scripts/gh-private-names asks this file in a shell,
+# since it is Python. scripts/agent-session exports the value as DOTFILES_LEAK_CHECK, so a check
+# that a pod runs from a copy baked into its image, which may have no checkout to read, decides as
+# this checkout does. A program that finds no copy of this file keeps the check and says nothing,
+# which is the safe side: it can neither claim a check is off nor skip one. The file is POSIX
+# shell, so /bin/sh can source it (the pod image's own check does, through `sh -c`).
 #
 # Sami turned the installed checks off on 2026-12-25 at 15:34Z ("Turn it off",
 # dispatch://INFRA-3905/ask/5d01a464-d068-484f-8e12-cbd091bc51c6), under the rule he gave at 15:02Z

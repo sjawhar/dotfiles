@@ -18,7 +18,7 @@ AGENT_MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL",
                  "LEGION_CONTROLLER", "LEGION_DAEMON_URL")
 # The porcelain line of the lock shims/git puts on every `git worktree add` of an agent session.
 ADD_LOCK = "locked agent session: locked on add (AGENTC-431)"
-# Where the checkouts other sessions and boxes share live; never a temporary root.
+# Where the checkouts other sessions share live; never a temporary root.
 SRC = Path.home() / "src"
 
 

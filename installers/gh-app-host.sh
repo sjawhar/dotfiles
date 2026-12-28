@@ -1,9 +1,9 @@
 #!/bin/bash
 # gh-app-host: on a machine that holds no person's GitHub login, git run outside an agent session
-# (an ssh shell, the remote commands of `agentbox move --to`, a unit) gets the GitHub App's token,
+# (an ssh shell, a unit) gets the GitHub App's token,
 # as an agent session's git does.
 #
-# Sessions and boxes include gh-app-routes.gitconfig; a host shell does not, so its git asks
+# Sessions include gh-app-routes.gitconfig; a host shell does not, so its git asks
 # ~/.gitconfig's helper, `gh auth git-credential`, for the user's own login. On sami-devbox
 # (dispatch://INFRA-993) no person's login may exist, so `git ls-remote` of a private theorem-labs
 # repository from an ssh shell failed with "could not read Username" (2026-11-03). An include of

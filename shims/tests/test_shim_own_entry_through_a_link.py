@@ -6,15 +6,15 @@ On 2026-12-27 a Go test in an agent pod wrapped pulumi in a stand-in of its own:
 `pulumi` runs, as its child, the pulumi the test had found, `/opt/sami/bin/pulumi`, a link to shims/pulumi in the pod
 image's directory of links. shims/pulumi took for its own PATH entry only a directory that resolves to shims/, so it
 found none, searched PATH from the top and took the stand-in for the real pulumi. Each pass left one more process
-waiting for its child, until the pod held 6,215 processes. Six shims share that lookup (shims/ssh-keygen's): az, bq,
-pulumi, secrets, ssh-keygen and systemd-run.
+waiting for its child, until the pod held 6,215 processes. Five shims share that lookup (shims/ssh-keygen's): az, bq,
+pulumi, secrets and ssh-keygen.
 
 The rule each shim now follows: its own entry is the PATH entry it was run through, an empty one being the current
 directory as it is to the shell; when it was run by a path outside PATH, the first entry whose tool is the shim
 (through a link too); with neither, the search starts at the top. Every entry whose tool is the shim, and every empty
 entry, is skipped as a candidate.
 
-Technique: for each of the six, stubs of the real tool in `first/` and `second/` that print their name and arguments,
+Technique: for each of the five, stubs of the real tool in `first/` and `second/` that print their name and arguments,
 a directory of links to the shims (`links/`), and a stand-in that logs each pass and runs the shim as its child,
 through the link or by the shim's own path. The stand-in fails on its second pass, so a lookup that takes it fails
 the case at once; behind that, each case runs in a cgroup of its own under a task limit and a timeout
@@ -36,14 +36,13 @@ from typing import override
 from bounded_launch import BoundedTestCase, write_executable
 
 SHIMS = Path(__file__).resolve().parents[1]
-# Each shim with this lookup, and arguments it hands to the real tool unchanged outside an agent session and a box.
+# Each shim with this lookup, and arguments it hands to the real tool unchanged outside an agent session.
 TOOLS = {
     "az": ("version",),
     "bq": ("version",),
     "pulumi": ("version",),
     "secrets": ("--help",),
     "ssh-keygen": ("-l", "-f", "key.pub"),
-    "systemd-run": ("--version",),
 }
 # A lookup that loops adds a waiting process on each pass and reaches this limit within seconds; one pass of a shim's
 # lookup needs a handful of tasks.
@@ -123,7 +122,7 @@ class OwnEntryThroughALink(BoundedTestCase):
         if tool == "bq":
             self.assertEqual((result.returncode, result.stdout), (0, "sdk bq version\n"), result.stderr)
         else:
-            self.assertEqual(result.returncode, 1 if tool == "systemd-run" else 127, result.stderr)
+            self.assertEqual(result.returncode, 127, result.stderr)
             self.assertIn(f"shims/{tool}: no real {tool} on PATH", result.stderr)
 
     def assert_runs(self, stub: Path, result: subprocess.CompletedProcess[str], tool: str, note: str = "") -> None:

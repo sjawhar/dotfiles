@@ -28,15 +28,6 @@ fi
 # tree, and commits as the machine each one's `knives.machine` names. Nothing
 # else under ~/.config/knives (state.json, seen.json, hook-sessions/) leaves
 # this machine.
-#
-# An agent box mounts the host's ~/.config/knives and shares the host's
-# ledger, so the setup belongs to the host alone; scripts/agentbox marks a box
-# with AGENTBOX_BOX. Any other container (a devcontainer) has its own
-# ~/.config/knives and joins like a host. install.sh sources this file last,
-# so a failure here skips nothing else; `return`, not `exit`, for the box.
-if [[ -n "${AGENTBOX_BOX:-}" ]]; then
-    return 0 2>/dev/null || exit 0
-fi
 
 ledger_root="$HOME/.config/knives/ledger"
 repositories="$HOME/.config/knives/ledger-repositories"

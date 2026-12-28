@@ -7,8 +7,8 @@ Read [AGENTS.md](AGENTS.md) before changing these files.
 Export private values such as `BUILD_SERVICE_ENDPOINT` in
 `${XDG_CONFIG_HOME:-$HOME/.config}/agent-session/env` on the host, not in this
 repository. Use the endpoint from the private build service's client config.
-Both `scripts/agent-session` and `scripts/agentbox` read this file for new
-sessions. Keep it owned by the launcher user and not writable by other users.
+`scripts/agent-session` reads this file for new sessions. Keep it owned by the
+launcher user and not writable by other users.
 
 ## Publishing to Legion
 

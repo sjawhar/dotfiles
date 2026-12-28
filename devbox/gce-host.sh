@@ -235,12 +235,7 @@ docker_server_version="${docker_server_version%%-*}"
 # installers/docker.sh is a user installer: USER names whom it adds to the docker group.
 USER="$devbox_user" DOCKER_LIVE_RESTORE=1 DOCKER_CE_VERSION="$docker_ce_version" DOCKER_CONNTRACK_TIME_WAIT=1 \
     bash "${DOTFILES_DIR}/installers/docker.sh"
-# shellcheck source=installers/sysbox.sh
-source "${DOTFILES_DIR}/installers/sysbox.sh"
 systemctl is-active --quiet docker.service || die "docker.service is not active"
-systemctl is-active --quiet sysbox.service || die "sysbox.service is not active"
-# After Sysbox: its package's install script rewrites /etc/docker/daemon.json (jq merges that keep
-# the other keys) and restarts dockerd.
 live_restore="$(docker info -f '{{.LiveRestoreEnabled}}')" || die "docker info failed"
 [[ "$live_restore" == true ]] || die "dockerd's live-restore is $live_restore, not true (/etc/docker/daemon.json)"
 server_version="$(docker version -f '{{.Server.Version}}')" || die "docker version failed"
