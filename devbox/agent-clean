@@ -220,7 +220,8 @@ once (1–16, default 1). Bazel removal workers run at nice 19 and I/O schedulin
 Use --bazel-batch=N (1–200) to override the staging batch size for either Bazel step. Discovery and
 staging still run one at a time; each worker checks the guard's age and the server before chmod and
 rm. The orphan step also checks the workspace again before rm.
-A read after the walk is checked against the inodes the walk kept, with no new walk. A walk that
+A read after the walk is checked against the inodes the walk kept, with no new walk of them (a read
+with an age of its own adds a change walk, below). A walk that
 passes AGENT_CLEAN_WALK_SECONDS (600) leaves its directory staged, its walk where it stopped, and
 the step decides the rest; at the step's end that walk goes on from there (it holds no fd while it
 waits: the directory it stopped in is listed again, the names it had looked at passed over). A
@@ -312,15 +313,22 @@ process holds by a handle takes only its name, and the file stays the process's 
 A root setting that is not an absolute path is refused, and fails the step; roots are resolved
 (realpath) when read. The guard age is AGENT_CLEAN_RECHECK_SECONDS (60), or more when the step's
 first read took longer: that read's time and half again, plus 10 s, so a fresh read is never too
-old for it; the step says the age it uses. A later read whose time and half again, plus 10 s, is
-more than the step's age has that as an age of its own, said (Step.age). That age lets more time
-pass between the read and the rm, in which a process the read had passed may take up a file in the
-directory through a hard link from outside it, which no read shows: so a directory such a read
-cleared is walked once more before its rm, and stays, failing nothing, when anything in it changed
-(its ctime) after that read began, when a file in it has more than one link, or when that walk does
-not end within the read's age (Step.changed_during); in staging recovery, a duplicate whose guard
-ends after that walk, or whose replacement goes, stays too, failing nothing, without its discard
-mark. AGENT_CLEAN_RECHECK_SECONDS, when set, is used as is, for every read. A
+old for it; the step says the age it uses. Every read is judged against that age, and /proc is
+read again where it passes, except a later read that itself took longer than that age, which could
+pass no candidate: that read has an age of its own, its time and half again, plus 10 s, rounded,
+said (Step.age). So a run differs from one without such ages only where that one fails or stops a
+step. That age lets more time pass between the read and the rm, in which a process the read had
+passed may take up a file in the directory through a hard link from outside it, which no read
+shows: so a directory staged or judged under such a read is walked once more before its rm (a walk
+of its own, apart from its one walk), and stays, failing nothing, when anything in it changed (its
+ctime, with 1 s to spare) after the earliest such read began, when a file in it has more than one
+link, or when that walk does not end within the final read's age or the run's budget
+(Step.changed_during). A process that starts after such a read passed it and names the directory's
+old path, not its inodes, is not seen before its rm: no read as slow could see it in time. Staging
+recovery reads /proc again where it would without such ages; only a duplicate's discard takes the
+age of the read it ends with, and one whose guard ends after that walk, or whose replacement is
+gone, stays, failing nothing, and loses the discard mark that call made, if its rm never began.
+AGENT_CLEAN_RECHECK_SECONDS, when set, is used as is, for every read. A
 read already older than its guard age as it is handed over could pass no candidate: the first
 candidate such a read does not keep stops the step there, which removes nothing more and fails,
 said; a candidate kept because no read stayed within the guard age until its rm, in READS reads,
@@ -3896,7 +3904,8 @@ def containers_running() -> str | None:
 
 
 def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Scan | None:
-    """The read of /proc a step removes by; QUIET says it only when it fails. None, said, when it is
+    """The read of /proc a step removes by; QUIET says it only when it fails, or when it has an age of
+    its own (Step.age, said with that age). None, said, when it is
     refused, or the read is not complete, is blind (as root, fewer processes or open files read than
     the floors) or is stale (it took longer than GUARD_SECONDS): the step then removes nothing more.
 
@@ -3946,7 +3955,7 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
         say(f"{step.name}: read {scan.processes} processes and {scan.fds} open files in {took:.1f} s; "
             f"this process's peak memory so far {peak} MB")
         step.timed(took)
-    elif step.age(scan) > step.recheck:  # slower than the step's first read: an age of its own (Step.age)
+    elif step.age(scan) > step.recheck:  # slower than the step's age: an age of its own (Step.age)
         say(f"{step.name}: a read of /proc took {took:.1f} s; the final guard takes that read at most "
             + f"{step.age(scan):g} s old")
     # The budget stops the step without a failure only when the read has nothing else wrong with it:
@@ -4907,7 +4916,8 @@ class TreeWalk:
     """The one walk of the staged directory Q, which was PATH, in a run (Step.judge): on Q's own
     filesystem, as rm --one-file-system goes (a directory on another is not entered), following no
     symlink, in parts if need be (go). It keeps the inode of Q and of each entry it lists, which every
-    read of /proc after it is checked against (held), so no read walks Q again; and, from each .git
+    read of /proc after it is checked against (held), so no read walks Q again for its inodes (a change
+    walk, CTIME_AFTER below, is a walk of its own); and, from each .git
     file it finds (in .git directories too), the git record of each linked worktree in Q
     (worktree_record, a relative gitdir taken from where that worktree was under PATH), for
     Step.forget_records. UNKNOWN: a record may have been missed (a .git that is neither a file nor a
@@ -5189,10 +5199,11 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
         # staging_for creates root-owned staging with mode 0700; staging_trusted checks it.
         # The mode blocks new non-root opens by path only. A descriptor queued on a Unix socket
         # (SCM_RIGHTS) is invisible to /proc until received. Recovery can miss a descriptor
-        # received after the scan and before rm starts. Duplicate discards are still limited
-        # to the read's guard age (Step.age); resumed removals can start after that.
+        # received after the scan and before rm starts. It reads /proc again where main does (at the
+        # step's age); a duplicate discard is limited to the guard age of the read it ends with (Step.age),
+        # which is the step's unless that read took longer; resumed removals can start after that.
         if (fresh is None or fresh.recovery_stagings != step.recovery_stagings
-                or PACER.waited != fresh.waited or time.monotonic() >= fresh.taken + step.age(fresh)):
+                or PACER.waited != fresh.waited or time.monotonic() >= fresh.taken + step.recheck):
             step.scan = fresh = stamped(live_read(step, quiet=fresh is not None))
         if fresh is None:
             raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else scan_failure)
@@ -5216,7 +5227,7 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
         for observed in earlier_holds:
             if why := walk.held(observed):
                 raise RemovalRefused(why)
-        if time.monotonic() >= fresh.taken + step.age(fresh) or PACER.waited != fresh.waited:  # a wait in the walk
+        if time.monotonic() >= fresh.taken + step.recheck or PACER.waited != fresh.waited:  # a wait in the walk
             step.scan = fresh = stamped(live_read(step, quiet=True))
             if fresh is None:
                 raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else scan_failure)
@@ -5225,8 +5236,8 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
         if why := step.changed_during(staged, path, fresh):  # a read with an age of its own: a change since it began
             raise RemovalRefused(why)
         # That check took time main's discard does not: the guard ending after it, or the agent removing
-        # what took the duplicate's place, keeps it, failing nothing, and the discard mark this call made
-        # comes off (unmark), so the next run decides it with checks of its own.
+        # what took the duplicate's place (or a directory on the way to it), keeps it, failing nothing, and
+        # the discard mark this call made comes off (unmark), so the next run decides it with checks of its own.
         own_age = step.age(fresh) > step.recheck
         # A marked removal may proceed past the scan deadline once it passes the hold checks.
         # A duplicate discard must still begin within the scan's guard window.
@@ -5237,7 +5248,7 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
             if duplicate:
                 try:
                     check_replacement(path, walk)
-                except FileNotFoundError:
+                except (FileNotFoundError, NotADirectoryError):  # no-follow (open_dir): a part made a symlink
                     if not own_age:
                         raise
                     raise RemovalRefused(("recent", "what took its place is gone")) from None
@@ -5261,11 +5272,13 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
         check()
         # A cache directory's discard whose rm command never starts (a refusal, an error, the budget, rm
         # that could not start, a SIGTERM) loses the mark this call wrote, so no run finishes it
-        # unchecked: the next one checks it as cache-dirs would take it. A SIGTERM's stop is held back
-        # from before the mark until rm starts or the mark is gone (StopHold). Another step's keeps its
-        # mark, as before, but after a read with an age of its own (OWN_AGE), whose discard loses it too.
+        # unchecked: the next one checks it as cache-dirs would take it. Another step's keeps its mark, as
+        # before, but after a read with an age of its own (OWN_AGE), whose discard loses it too. A
+        # SIGTERM's stop is held back from before such a mark until rm starts or the mark is gone
+        # (StopHold; paused while a Bazel tree's chmod runs, remove).
+        marks = duplicate and not suffix.startswith(DISCARDING)
         unmarked, started = "", False
-        hold = StopHold() if cache else None
+        hold = StopHold() if cache or (own_age and marks) else None
 
         def unmark() -> None:
             nonlocal staged
@@ -5283,14 +5296,14 @@ def recover_removal(step: Step, staged: str, path: str, lock_fd: int | None, *, 
 
         try:
             try:
-                if duplicate and not suffix.startswith(DISCARDING):
+                if marks:
                     marked = mark_removal(staged, DISCARDING)
                     unmarked, staged = (staged if cache or own_age else ""), marked
                     check()  # the mark took time too
                 name = (f"staged duplicate {staged} of {path} ({walk.bytes} allocated bytes)" if duplicate
                         else f"{path} (its rm began in an earlier run)")
                 cause = remove(staged, True, writable=not duplicate or owner in BAZEL_STEPS, name=name, lock_fd=lock_fd,
-                               before_rm=check, launched=launched)
+                               before_rm=check, launched=launched, hold=hold)
             except BaseException:
                 if unmarked and not started:
                     unmark()
@@ -5320,7 +5333,9 @@ class Staged(NamedTuple):
     it is moved back to (SOURCE, its name through its filesystem's root mount, staging_dir), its
     STAGING directory, whether to give write access back (WRITABLE), the step's own last check (ALSO),
     its one walk (WALK), and what every read of /proc since it was staged held by inode (INODES),
-    kept while it waits in slow, so the reads of its batch still count when it is decided (judge)."""
+    kept while it waits in slow, so the reads of its batch still count when it is decided (judge).
+    SINCE: when it was staged under a read with an age of its own (Step.age), when that read began,
+    so its judgment checks it for a change from then (Step.changed_during)."""
     q: str
     path: str
     source: str
@@ -5329,6 +5344,7 @@ class Staged(NamedTuple):
     also: Callable[[str], Keep | None] | None
     walk: TreeWalk
     inodes: dict[tuple[int, int], str]
+    since: float | None = None
 
 
 # Set the priorities before loading the cleaner in the worker, not in the threaded parent.
@@ -5611,26 +5627,32 @@ class Step:
         say(f"{self.name}: the final guard takes a read of /proc at most {self.recheck:g} s old (the read took {took:.1f} s)")
 
     def age(self, scan: Scan) -> float:
-        """How old SCAN may be at the final guard: the step's age (timed), or, when SCAN's own time and
-        half again, plus 10 s, rounded, is more, that: an age of its own, so a slow read is not too old
-        for its guard as it is handed over. AGENT_CLEAN_RECHECK_SECONDS, when set, is used as is."""
-        if RECHECK_SET or scan.took is None:
+        """How old SCAN may be at the final guard: the step's age (timed), as before, unless SCAN took
+        longer than that age, which then could pass no candidate and stop the step (too_slow): such a
+        read has an age of its own, its time and half again, plus 10 s, rounded (more than the step's,
+        since it took longer), so it is not too old for its guard as it is handed over. So a read is
+        judged as before wherever that does not stop or fail the step. AGENT_CLEAN_RECHECK_SECONDS, when
+        set, is used as is."""
+        if RECHECK_SET or scan.took is None or scan.took <= self.recheck:
             return self.recheck
-        return max(self.recheck, round(scan.took * 1.5 + 10))
+        return round(scan.took * 1.5 + 10)
 
-    def changed_during(self, q: str, path: str, scan: Scan) -> Keep | None:
-        """Why Q, which was PATH, stays when SCAN, the read that cleared it, has an age of its own
-        (age): that age lets more time pass between the read and the rm than the step's, and a process
-        the read has passed may take up something in Q meanwhile through a hard link from outside Q,
-        which no read shows. So Q stays, failing nothing, when anything in it changed after SCAN began
-        (its ctime), when a file in it has more than one link (one outside Q lets a process change it
-        after this check, too), or when this check does not end before SCAN's age, or the budget, does.
-        It is a walk of Q of its own, begun now: the step's one walk of Q (Staged.walk, recovery's) may
-        have passed an entry before SCAN began."""
+    def changed_during(self, q: str, path: str, scan: Scan, since: float | None = None) -> Keep | None:
+        """Why Q, which was PATH, stays after a read with an age of its own (age): SCAN, the read that
+        cleared it, or one it was staged or judged under, the earliest of which began at SINCE
+        (Staged.since). That age lets more time pass between such a read and the rm than the step's,
+        and a process the read has passed may take up something in Q meanwhile through a hard link from
+        outside Q, which no read shows. So Q stays, failing nothing, when anything in it changed after
+        the earliest such read began (its ctime), when a file in it has more than one link (one outside
+        Q lets a process change it after this check, too), or when this check does not end before
+        SCAN's age, or the budget, does. It is a walk of Q of its own, begun now: the step's one walk of
+        Q (Staged.walk, recovery's) may have passed an entry before such a read began."""
         age = self.age(scan)
-        if age <= self.recheck:
+        if age > self.recheck:
+            since = scan.began if since is None else min(since, scan.began)
+        if since is None:
             return None
-        walk = TreeWalk(q, path, ctime_after=scan.began - 1)  # a ctime is stamped by a coarser clock
+        walk = TreeWalk(q, path, ctime_after=since - 1)  # a ctime is stamped by a coarser clock
         DOING.now(f"{self.name}: checking {path} for a change since a slow read of /proc", "entries")
         try:
             why = walk.go({}, min(BUDGET.ends, scan.taken + age))
@@ -5669,7 +5691,7 @@ class Step:
              changed_after: float | None = None, source_check: Callable[[os.stat_result], Keep | None] | None = None) -> bool:
         """Remove PATH, an entry of ROOT, counted, in this order: nothing once the run's time budget is
         spent; wait out the memory pressure (a run paused out on it removes nothing more); the guard,
-        against a read of what processes hold at most RECHECK_SECONDS old (read again when older, and
+        against a read of what processes hold at most its guard age old (Step.age; read again when older, and
         after any wait on the pressure, however short: a process may have taken PATH up meanwhile),
         ALSO, a step's own last check, and PATH not itself an object that read holds by its inode;
         PATH still under ROOT with no symlink between. Then, removing, PATH is staged: moved into the
@@ -5771,9 +5793,11 @@ class Step:
             if BUDGET.spent():  # spent as its staging directory was made or named: it is not moved
                 self.keep(path, BUDGET_KEEP)
                 return False
-            # Listed before its move, so a stop during the move still finds it (put_back).
+            # Listed before its move, so a stop during the move still finds it (put_back). Staged under a
+            # read with an age of its own, it is checked for a change from that read's start (SINCE).
+            since = self.scan.began if self.scan is not None and self.age(self.scan) > self.recheck else None
             self.pending.append(Staged(name, path, source, staging, writable, also,
-                                       TreeWalk(name, path, changed_after=changed_after), {}))
+                                       TreeWalk(name, path, changed_after=changed_after), {}, since))
             try:
                 stage(source, root, staging, name, source_check)
                 q = name
@@ -5983,7 +6007,9 @@ class Step:
         its inode, and still under its staging directory; then rm, or it is moved back. Before each rm
         the memory pressure is waited out, and /proc read again when that read is older than the guard
         age (after a wait, or a slow walk or rm), up to READS reads, each checked against the inodes
-        the walk kept, with no new walk. A step that has stopped (a read failed its checks, or was too
+        the walk kept, with no new walk of them; one staged or judged under a read with an age of its
+        own (Step.age) also gets a change walk from the earliest such read's start (changed_during).
+        A step that has stopped (a read failed its checks, or was too
         slow for the guard), a run paused out on memory pressure, or a spent time budget, decides
         nothing more: the rest go back. CAP: a walk that passes WALK_SECONDS leaves its directory
         staged, its walk where it stopped, in slow (finish_slow). Right before its rm a directory takes
@@ -6011,6 +6037,7 @@ class Step:
             item = undecided[0]
             why: Keep | None = None
             original_hold: Keep | None = None
+            since = item.since  # when the earliest read with an age of its own it went through began
             for attempt in range(READS):
                 if fresh is None:  # refused, or failed its checks: the step stops (live_read)
                     self.stopped = True
@@ -6021,6 +6048,8 @@ class Step:
                         fresh.inodes.setdefault(key, held)
                 self.saw(fresh)
                 self.scan = fresh
+                if self.age(fresh) > self.recheck:
+                    since = fresh.began if since is None else min(since, fresh.began)
                 # A wait on the memory pressure since this read was handed over (Scan.waited), in a walk
                 # (a cache directory's walk reads the pressure), this one's or an earlier directory's
                 # with the same read, or in PACER.check below, makes it stale.
@@ -6068,8 +6097,8 @@ class Step:
                 if wrong:
                     why = ("unknown", f"refused: {wrong}")
                     self.fail(why[1])
-            if not why and fresh is not None:  # a read with an age of its own: anything changed since it began stays
-                why = self.changed_during(item.q, item.path, fresh)
+            if not why and fresh is not None:  # after a read with an age of its own: anything changed since it began stays
+                why = self.changed_during(item.q, item.path, fresh, since)
             if why:
                 item.walk.close()
                 if PACER.paused:
