@@ -22,7 +22,7 @@ import unittest
 from pathlib import Path
 from typing import final, override
 
-from scripts.tests.test_arm_user_timer import IN_AGENTBOX, write_stub
+from scripts.tests.test_arm_user_timer import write_stub
 from scripts.tests.test_needrestart_keeps import DEFAULTS, DEFAULTS_SNIPPET, LOADER, NEEDRESTART_HEAD, run_in_own_group
 
 DOTFILES = Path(__file__).resolve().parents[2]
@@ -60,7 +60,6 @@ ARMED = {"STUB_STATE": "enabled", "STUB_ACTIVE": "active"}
 
 
 @final
-@unittest.skipIf(IN_AGENTBOX, "inside an agentbox the installer refuses by design")
 class AgentCleanTimer(unittest.TestCase):
     root: Path = Path()
     install_root: Path = Path()

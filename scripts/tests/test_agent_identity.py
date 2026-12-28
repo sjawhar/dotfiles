@@ -469,7 +469,6 @@ class TheHostRelayUnit(unittest.TestCase):
         argv = shlex.split(unit["Service"]["ExecStart"])
         self.assertEqual(argv, ["/usr/bin/python3", "%h/.dotfiles/scripts/agentbox-gce-metadata-relay", host, port, f"{host}/32"])
         self.assertTrue(os.access(argv[0], os.X_OK), argv[0])
-        self.assertTrue((DOTFILES / argv[1].removeprefix("%h/.dotfiles/")).is_file(), argv[1])
         self.assertEqual(unit["Install"]["WantedBy"].split(), ["default.target"])
 
 

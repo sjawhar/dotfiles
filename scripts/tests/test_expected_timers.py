@@ -17,12 +17,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.tests.test_arm_user_timer import IN_AGENTBOX, SYSTEMCTL_STUB, write_stub
+from scripts.tests.test_arm_user_timer import SYSTEMCTL_STUB, write_stub
 
 INSTALLER = Path(__file__).resolve().parents[2] / "installers" / "expected-timers.sh"
 
 
-@unittest.skipIf(IN_AGENTBOX, "inside an agentbox the installer refuses by design")
 class ExpectedTimers(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
