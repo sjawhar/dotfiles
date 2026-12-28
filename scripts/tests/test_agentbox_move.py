@@ -2321,6 +2321,7 @@ class AgentboxMove(unittest.TestCase):
             "AGENTBOX_MOVE_POLL": "0",
             "AGENTBOX_MOVE_START_WAIT": "0",
             "AGENTBOX_MOVE_HANGUP_WAIT": "0",
+            "AGENTBOX_MOVE_RETRY_WAIT": "0",
             "AGENTBOX_RESPAWN_TRIES": "1",
             "AGENTBOX_RESPAWN_WAIT": "0",
             "XDG_CACHE_HOME": str(self.root / "cache"),
@@ -4705,7 +4706,7 @@ class AgentboxMove(unittest.TestCase):
         log = self.root / "relauncher.log"
         proc = subprocess.Popen(
             ["bash", "-c", f'source "{AGENTBOX}"\n'
-             f'orig() {{ :; }}\nmove_to_start() {{ touch "{self.root}/STARTING"; sleep 30; echo "@9"; }}\n'
+             f'orig() {{ :; }}\nmove_to_start() {{ touch "{self.root}/STARTING"; sleep 3; echo "@9"; }}\n'
              f'move_to_run "{job}"'],
             env={**self.env, "AGENTBOX_MOVE_RSYNC_TICK": "0"},
             stdout=log.open("w"), stderr=subprocess.STDOUT, start_new_session=True)
@@ -5301,7 +5302,7 @@ class AgentboxMove(unittest.TestCase):
         # The old omp outlives the respawn: two of them hold the session while the rollback runs.
         self.make_proc(999999902, ppid=1, cwd=self.worktree, session=self.TO)
         self.set_pids(999999901, 999999902)
-        run = self.run_bash(f'AGENTBOX_ONE_OMP_WAIT=1\nmove_to_run "{job}"')
+        run = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_ONE_OMP_WAIT": "1"})
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         self.assertIn("TWO omp processes hold this session after the respawn", run.stdout + run.stderr)
         self.assertIn(f"{self.TO}: DOWN: two omp processes hold this session here", run.stdout)
