@@ -104,4 +104,3 @@ def test_plugin_command_gets_no_session_setting(tree: Path, run: Run, command: s
     assert got.returncode == 0, got.stderr
     assert got.stdout.splitlines() == ["files", "none", "unset", "unset", "unset"]
     assert (tree / "calls.argv").read_bytes() == command.encode() + b"\0marketplace\0list\0"
-

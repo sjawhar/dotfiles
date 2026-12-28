@@ -54,7 +54,6 @@ jobs:
           persist-credentials: false
       # sami-devbox's tools (.github/actions/dev-box-tools says which, and how), and these the tests
       # call besides:
-      #   - zsh: test_agent_identity.py runs .bashrc in bash and zsh.
       #   - socat and inotify-tools, from Ubuntu as on sami-devbox: test_tmux_attention.py's cockpit
       #     view.
       #   - The pins the tests resolve through mise or find on PATH: jj, knives, yq, bun, tmux,
@@ -63,7 +62,7 @@ jobs:
       #     finds).
       - uses: ./.github/actions/dev-box-tools
         with:
-          apt: zsh socat inotify-tools postgresql-client
+          apt: socat inotify-tools postgresql-client
           tools: >-
             github:sjawhar/jj github:sjawhar/knives yq bun github:sjawhar/tmux-builds
             github:colbymchenry/codegraph age github:sjawhar/oh-my-pi

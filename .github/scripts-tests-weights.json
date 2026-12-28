@@ -1,7 +1,6 @@
 {
   "scripts/tests/test_agent_access.py": 5.2,
   "scripts/tests/test_agent_browser_installer.py": 0.0,
-  "scripts/tests/test_agent_identity.py": 92.1,
   "scripts/tests/test_agent_secrets_launchers.py": 10.6,
   "scripts/tests/test_agent_secrets_local.py": 46.7,
   "scripts/tests/test_agent_secrets_name_session.py": 34.2,
