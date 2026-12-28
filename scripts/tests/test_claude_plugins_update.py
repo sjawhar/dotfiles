@@ -10,40 +10,39 @@ box, so a run with nothing to do starts none.
 
 Technique: a fake `claude` that keeps Claude Code's two records, plugins/known_marketplaces.json and
 plugins/installed_plugins.json, under $CLAUDE_CONFIG_DIR as Claude Code does, reads the declarations
-from $CLAUDE_CONFIG_DIR/settings.json, refuses an update or an add as Claude Code does, and logs
-each call; a ~/.dotfiles that is a git repository holding this repository's marketplace.
+from $CLAUDE_CONFIG_DIR/settings.json, refuses an update, an add or an install as Claude Code does,
+and logs each call; a ~/.dotfiles that is a git repository holding this repository's marketplace. The
+fake's `plugin marketplace add <repo> --sparse <path>...`, `plugin marketplace remove` and `plugin
+install` change the records and the user settings as native Claude Code 2.1.353 did on 2026-12-28;
+the sparse add makes a real partial, sparse clone of a local repository shaped like
+theorem-labs/agent-infra.
 """
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import cast, final, override
+from typing import Protocol, cast, final, override
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "scripts" / "claude-plugins-update"
 SYNC = DOTFILES / "scripts" / "dotfiles-sync"
 
 
-def test_tracked_settings_keep_claude_rewrite_format() -> None:
-    text = (DOTFILES / ".claude" / "settings.json").read_bytes()
-    settings = cast(dict[str, dict[str, object]], json.loads(text))
-    assert text == (json.dumps(settings, indent=2, ensure_ascii=False) + "\n").encode()
-    assert list(settings["permissions"])[-2:] == ["deny", "defaultMode"]
-    assert list(settings["enabledPlugins"])[-1:] == ["agent-infra@agent-infra"]
-    assert list(settings["extraKnownMarketplaces"])[-1:] == ["agent-infra"]
-
-
 FAKE_CLAUDE = r"""#!/usr/bin/env python3
-import json, os, subprocess, sys
+import json, os, shutil, signal, subprocess, sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -52,9 +51,11 @@ known_path = config / "plugins" / "known_marketplaces.json"
 installed_path = config / "plugins" / "installed_plugins.json"
 state_path = Path(os.environ["FAKE_CLAUDE_STATE"])
 state = json.loads(state_path.read_text())
-known = json.loads(known_path.read_text())
-installed = json.loads(installed_path.read_text())
+# A fresh configuration has no plugins/ records until Claude Code writes them.
+known = json.loads(known_path.read_text()) if known_path.exists() else {}
+installed = json.loads(installed_path.read_text()) if installed_path.exists() else {"version": 2, "plugins": {}}
 args = sys.argv[1:]
+command = " ".join(args)
 with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
     log.write(json.dumps({"args": args, "config": str(config)}) + "\n")
 settings = json.loads((config / "settings.json").read_text())
@@ -63,9 +64,17 @@ now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00
 
 
 def save():
+    known_path.parent.mkdir(parents=True, exist_ok=True)
     known_path.write_text(json.dumps(known))
     installed_path.write_text(json.dumps(installed))
     state_path.write_text(json.dumps(state))
+
+
+def rewrite_settings(edit):
+    # Claude Code writes the user settings whole, in its own key order and indentation.
+    rewritten = json.loads((config / "settings.json").read_text())
+    edit(rewritten)
+    (config / "settings.json").write_text(json.dumps(rewritten, indent=4, sort_keys=True))
 
 
 def key(source):
@@ -77,6 +86,11 @@ def key(source):
 def refuse(text):
     print(text, file=sys.stderr)
     sys.exit(1)
+
+
+def named(prefixes):
+    # A prefix of whole words names every command that starts with it.
+    return any(command == prefix or command.startswith(prefix + " ") for prefix in prefixes)
 
 
 def fetch_catalog(name, source):
@@ -100,13 +114,25 @@ def fetch_catalog(name, source):
             entries.append({"name": plugin, "source": "./plugins/" + plugin, "version": catalog["plugins"][plugin]})
         (location / ".claude-plugin").mkdir(exist_ok=True)
         (location / ".claude-plugin/marketplace.json").write_text(json.dumps({"name": name, "plugins": entries}))
+    elif "clone" in catalog:
+        # A real clone of a local repository; a source with sparsePaths gets a partial clone in cone
+        # mode, which checks out those paths and the files at the repository root, as Claude Code
+        # clones a catalog added with --sparse.
+        shutil.rmtree(location, ignore_errors=True)
+        location.parent.mkdir(parents=True, exist_ok=True)
+        paths = source.get("sparsePaths", [])
+        subprocess.run(["git", "clone", "-q", *(["--filter=blob:none", "--sparse"] if paths else []),
+                        catalog["clone"], str(location)], check=True, capture_output=True)
+        if paths:
+            subprocess.run(["git", "-C", str(location), "sparse-checkout", "set", *paths],
+                           check=True, capture_output=True)
     known[name] = {"source": source, "installLocation": str(location), "lastUpdated": now}
     state.setdefault("fetched", {})[name] = key(source)
     save()
 
 
-if " ".join(args) in state.get("fail", []):
-    refuse("simulated failure: " + " ".join(args))
+if named(state.get("fail", [])):
+    refuse("simulated failure: " + command)
 if args[:1] == ["--setting-sources"]:
     if os.environ.get("CLAUDE_CODE_SYNC_PLUGIN_INSTALL") != "1":
         refuse("inline marketplace sync was not requested")
@@ -120,20 +146,55 @@ if args[:1] == ["--setting-sources"]:
             fetch_catalog(name, source)
 elif args[:3] == ["plugin", "marketplace", "add"]:
     repo, _, ref = args[3].partition("#")
-    source = {"source": "github", "repo": repo, **({"ref": ref} if ref else {})}
+    sparse = args[5:] if args[4:5] == ["--sparse"] else []
+    source = {"source": "github", "repo": repo, **({"ref": ref} if ref else {}),
+              **({"sparsePaths": sparse} if sparse else {})}
     name = state["catalogs"][key(source)]["name"]
     if name in declared and declared[name] != source:
         refuse(f'Cannot add marketplace "{name}": its source doesn\'t match its extraKnownMarketplaces entry')
     if name in known and known[name]["source"] == source:
         print(f"Marketplace '{name}' already on disk")
         sys.exit(0)
+    # A registration of another source is replaced in place (the same installLocation) and the
+    # install records stay as they are, as native Claude Code 2.1.358 did (P1, 2026-12-28).
     fetch_catalog(name, source)
+
     # Claude Code writes the marketplace it adds into the user settings, the whole file in its own
     # key order and indentation; FAKE_CLAUDE_SETTINGS_EDIT stands for a change of what it holds.
-    rewritten = json.loads((config / "settings.json").read_text())
-    if os.environ.get("FAKE_CLAUDE_SETTINGS_EDIT"):
-        rewritten["editedDuringTheRun"] = True
-    (config / "settings.json").write_text(json.dumps(rewritten, indent=4, sort_keys=True))
+    def declare(rewritten):
+        marketplaces = rewritten.setdefault("extraKnownMarketplaces", {})
+        marketplaces[name] = {**marketplaces.get(name, {}), "source": source}
+        if os.environ.get("FAKE_CLAUDE_SETTINGS_EDIT"):
+            rewritten["editedDuringTheRun"] = True
+    rewrite_settings(declare)
+    hang = state.get("hang")
+    if hang and named([hang["command"]]):
+        # A slow add, after it wrote the settings: say so, then wait until a signal ends the process.
+        Path(hang["ready"]).touch()
+        signal.pause()
+elif args[:3] == ["plugin", "marketplace", "remove"]:
+    # Claude Code drops the registration and its clone, uninstalls the marketplace's plugins, and takes
+    # their enabledPlugins entries and the marketplace's declaration out of the user settings.
+    name = args[3]
+    if name not in known:
+        refuse(f"Marketplace '{name}' not found")
+    location = Path(known.pop(name).get("installLocation") or config / "plugins" / "marketplaces" / name)
+    if location.is_relative_to(config):
+        shutil.rmtree(location, ignore_errors=True)
+    state.get("fetched", {}).pop(name, None)
+    for plugin in [plugin for plugin in installed["plugins"] if plugin.rpartition("@")[2] == name]:
+        del installed["plugins"][plugin]
+    save()
+
+    def forget(rewritten):
+        enabled = rewritten.get("enabledPlugins", {})
+        for plugin in [plugin for plugin in enabled if plugin.rpartition("@")[2] == name]:
+            del enabled[plugin]
+        marketplaces = rewritten.get("extraKnownMarketplaces", {})
+        marketplaces.pop(name, None)
+        if not marketplaces:
+            rewritten.pop("extraKnownMarketplaces", None)
+    rewrite_settings(forget)
 elif args[:3] == ["plugin", "marketplace", "update"]:
     name = args[3]
     if name not in known or (name in declared and declared[name] != known[name]["source"]):
@@ -145,13 +206,15 @@ elif args[:2] == ["plugin", "list"] and args[2:] == ["--json"]:
                       for plugin, entries in installed["plugins"].items() for record in entries]))
 elif args[:2] in (["plugin", "install"], ["plugin", "update"]):
     plugin, _, market = args[2].rpartition("@")
+    if args[1] == "install" and market in declared and market in known and declared[market] != known[market]["source"]:
+        # Native Claude Code 2.1.353 refuses an install while the declaration names another source.
+        refuse(f'Plugin "{plugin}" not found in marketplace "{market}"')
     fetched = state.get("fetched", {}).get(market)
     if fetched is None:
         refuse(f'Plugin "{plugin}" not found')
     catalog = state["catalogs"][fetched]
     record = {"scope": "user", "version": catalog["plugins"][plugin], "gitCommitSha": catalog["sha"]}
-    if "packages" in catalog:
-        import shutil
+    if "packages" in catalog or "clone" in catalog:
         package = Path(known[market]["installLocation"]) / "plugins" / plugin
         target = config / "plugins" / "cache" / market / plugin / record["version"]
         shutil.copytree(package, target, dirs_exist_ok=True)
@@ -162,6 +225,9 @@ elif args[:2] in (["plugin", "install"], ["plugin", "update"]):
     else:
         installed["plugins"][args[2]] = [*other_scopes[1:], {**record, "scope": other_scopes[0]["scope"]}]
     save()
+    if args[1] == "install":
+        # Claude Code enables the plugin it installs in the user settings.
+        rewrite_settings(lambda rewritten: rewritten.setdefault("enabledPlugins", {}).update({args[2]: True}))
 else:
     refuse("fake claude: unexpected call " + " ".join(args))
 """
@@ -198,6 +264,26 @@ REGISTERED = {
     "ctx-memory": {"source": "github", "repo": "sjawhar/ctx-memory", "ref": "v0.4.14"},
 }
 
+# A repository shaped like theorem-labs/agent-infra: root files, its catalog, the agent-infra plugin
+# with one skill, a sibling plugin and a top-level directory of no plugin. The names are the test's own.
+AGENT_INFRA = "theorem-labs/agent-infra"
+AGENT_INFRA_ID = "agent-infra@agent-infra"
+FIXTURE_SKILL = "skills/fixture-skill/SKILL.md"
+FIXTURE_SKILL_TEXT = "the fixture skill at the head of the catalog\n"
+AGENT_INFRA_FILES = {
+    "README.md": "a root file\n",
+    "package.json": "{}\n",
+    ".claude-plugin/marketplace.json": json.dumps({"name": "agent-infra", "plugins": [
+        {"name": "agent-infra", "source": "./plugins/agent-infra"},
+        {"name": "other", "source": "./plugins/other"},
+    ]}),
+    "plugins/agent-infra/.claude-plugin/plugin.json": json.dumps({"name": "agent-infra", "version": "1.0.0"}),
+    f"plugins/agent-infra/{FIXTURE_SKILL}": FIXTURE_SKILL_TEXT,
+    "plugins/other/.claude-plugin/plugin.json": json.dumps({"name": "other", "version": "1.0.0"}),
+    "plugins/other/skills/other-skill/SKILL.md": "a skill of the sibling plugin\n",
+    "envoy/README.md": "a top-level directory that is no plugin\n",
+}
+
 GIT_ENV = {
     "GIT_CONFIG_GLOBAL": "/dev/null",
     "GIT_CONFIG_NOSYSTEM": "1",
@@ -215,6 +301,38 @@ def write_executable(path: Path, text: str) -> None:
 
 def now_text() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class ClaudeRunner(Protocol):
+    failures: list[str]
+
+
+class Updater(Protocol):
+    """The parts of scripts/claude-plugins-update a test calls directly."""
+
+    Claude: Callable[[Path, Path], ClaudeRunner]
+
+    def migrate_agent_infra(self, claude: ClaudeRunner, config: Path, *, moved: bool, install: bool) -> bool: ...
+
+
+def load_updater() -> Updater:
+    loader = importlib.machinery.SourceFileLoader("claude_plugins_update", str(SCRIPT))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return cast(Updater, cast(object, module))
+
+
+def end_process_group(process: subprocess.Popen[str]) -> None:
+    """Kill what is left of PROCESS's group (a fake `claude` it left waiting), and reap PROCESS."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    _ = process.wait()
+    if process.stdout is not None:
+        process.stdout.close()
 
 
 class FakeClaudeMachine(unittest.TestCase):
@@ -247,6 +365,7 @@ class FakeClaudeMachine(unittest.TestCase):
             "FAKE_CLAUDE_LOG": str(self.log),
             "MISE_DATA_DIR": str(self.root / "mise"),
             "DOTFILES_TOOLS_TIMEOUT": "60",
+            "TMPDIR": tempfile.gettempdir(),
             **GIT_ENV,
         }
         # ~/.dotfiles: this repository's marketplace and its one plugin, committed.
@@ -289,7 +408,7 @@ class FakeClaudeMachine(unittest.TestCase):
         text = json.dumps({"extraKnownMarketplaces": marketplaces}, indent=2)
         _ = (self.checkout / ".claude" / "settings.json").write_text(text, encoding="utf-8")
 
-    def register(self, registrations: Mapping[str, tuple[Mapping[str, str], str | None]]) -> None:
+    def register(self, registrations: Mapping[str, tuple[Mapping[str, object], str | None]]) -> None:
         known: dict[str, object] = {}
         for name, (source, when) in registrations.items():
             record: dict[str, object] = {"source": dict(source), "installLocation": f"/x/{name}"}
@@ -522,7 +641,10 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
 class ClaudeLegacyMigration(FakeClaudeMachine):
     def prepare(self, *legacy: str, publish_shims: bool = True, producer_enabled: bool | None = None) -> None:
         team = {"source": "github", "repo": "theorem-labs/verification-skills"}
-        producer = {"source": "github", "repo": "theorem-labs/agent-infra"}
+        # agent-infra ready to replace the legacy installs: on its sparse catalog, where the updater
+        # leaves it; one registered from the whole repository would be moved first.
+        producer = {"source": "github", "repo": "theorem-labs/agent-infra",
+                    "sparsePaths": [".claude-plugin", "plugins/agent-infra"]}
         self.register({"theorem-skills": (team, LONG_AGO),
                        **({"agent-infra": (producer, FRESH)} if producer_enabled is not None else {})})
         self.declare({"theorem-skills": {"source": team}})
@@ -710,6 +832,296 @@ class ClaudeLegacyMigration(FakeClaudeMachine):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertFalse([call for call in self.calls() if "agent-infra" in call], self.calls())
                 self.log.unlink()
+
+
+@final
+class AgentInfraIsNoDefault(FakeClaudeMachine):
+    """Agent Infra is installed in some Claude configurations and is no default of these dotfiles. The
+    tracked .claude/settings.json is the user settings of the configuration .bashrc makes the default,
+    so a configuration without Agent Infra stays without it, and one with it moves to the sparse
+    catalog with its own settings entries as they were."""
+
+    tracked: bytes = b""
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        # The repository's real tracked settings, read when the test runs.
+        self.tracked = (DOTFILES / ".claude" / "settings.json").read_bytes()
+
+    def settings(self) -> Path:
+        return self.checkout / ".claude" / "settings.json"
+
+    def agent_infra_catalog(self) -> dict[str, object]:
+        """Commit AGENT_INFRA_FILES in a local repository; return the fake's catalog of it."""
+        remote = self.root / "producer-remote"
+        for path, text in AGENT_INFRA_FILES.items():
+            (remote / path).parent.mkdir(parents=True, exist_ok=True)
+            _ = (remote / path).write_text(text, encoding="utf-8")
+        _ = self.git("-C", str(remote), "init", "-q", "-b", "main")
+        _ = self.git("-C", str(remote), "config", "uploadpack.allowFilter", "true")
+        _ = self.git("-C", str(remote), "add", "-A")
+        _ = self.git("-C", str(remote), "commit", "-qm", "the fixture of Agent Infra")
+        head = self.git("-C", str(remote), "rev-parse", "HEAD")
+        return {"name": "agent-infra", "clone": remote.as_uri(), "sha": head, "plugins": {"agent-infra": "1.0.0"}}
+
+    def inline_catalogs(self) -> dict[str, object]:
+        """A catalog for each inline marketplace the tracked settings declare, at the npm versions they pin."""
+        settings = cast(dict[str, object], json.loads(self.tracked))
+        marketplaces = cast(dict[str, dict[str, dict[str, object]]], settings.get("extraKnownMarketplaces", {}))
+        catalogs: dict[str, object] = {}
+        for name, entry in marketplaces.items():
+            if entry["source"].get("source") == "settings":
+                pins = {cast(str, plugin["name"]): cast(dict[str, str], plugin["source"])["version"]
+                        for plugin in cast(list[dict[str, object]], entry["source"]["plugins"])}
+                catalogs[name] = {"name": name, "sha": "7" * 40, "plugins": pins}
+        return catalogs
+
+    def with_agent_infra_from_the_whole_repository(self, catalog: Mapping[str, object], *, registered: bool = True,
+                                                   installed: bool) -> dict[str, str] | None:
+        """Agent Infra added from its whole repository, as Claude Code leaves it: when REGISTERED,
+        registered from {"source": "github", "repo": AGENT_INFRA} with a full clone, and, when
+        INSTALLED, agent-infra@agent-infra at user scope from a copy of its plugin there. Return the
+        install record, if any; with neither, the configuration has no plugins/ state."""
+        shutil.rmtree(self.plugins_dir, ignore_errors=True)
+        self.set_state(catalogs={**self.inline_catalogs(), AGENT_INFRA: catalog})
+        self.log.unlink(missing_ok=True)
+        if not registered:
+            return None
+        clone = self.plugins_dir / "marketplaces" / "agent-infra"
+        clone.parent.mkdir(parents=True)
+        _ = self.git("clone", "-q", str(catalog["clone"]), str(clone))
+        known = {"agent-infra": {"source": {"source": "github", "repo": AGENT_INFRA},
+                                 "installLocation": str(clone), "lastUpdated": now_text()}}
+        _ = (self.plugins_dir / "known_marketplaces.json").write_text(json.dumps(known), encoding="utf-8")
+        records: dict[str, list[dict[str, str]]] = {}
+        if installed:
+            copy = self.plugins_dir / "cache" / "agent-infra" / "agent-infra" / "0.9.0"
+            _ = shutil.copytree(clone / "plugins" / "agent-infra", copy)
+            records[AGENT_INFRA_ID] = [{"scope": "user", "version": "0.9.0", "gitCommitSha": "9" * 40,
+                                        "installPath": str(copy)}]
+        _ = (self.plugins_dir / "installed_plugins.json").write_text(
+            json.dumps({"version": 2, "plugins": records}), encoding="utf-8")
+        return records[AGENT_INFRA_ID][0] if installed else None
+
+    def assert_sparse_clone(self) -> dict[str, object]:
+        """The registered clone holds the catalog and the agent-infra plugin, and no other part.
+        Return the registration."""
+        registration = self.known()["agent-infra"]
+        clone = Path(cast(str, registration["installLocation"]))
+        self.assertTrue((clone / ".claude-plugin/marketplace.json").is_file())
+        skill = clone / "plugins/agent-infra" / FIXTURE_SKILL
+        self.assertEqual(skill.read_text(encoding="utf-8"), FIXTURE_SKILL_TEXT)
+        self.assertFalse((clone / "plugins/other").exists(), f"{clone} holds the sibling plugin")
+        self.assertFalse((clone / "envoy").exists(), f"{clone} holds envoy/")
+        return registration
+
+    def declared_and_enabled(self) -> bytes:
+        """(a)'s settings: the tracked file with Claude Code's declaration of the whole repository and
+        the enable it writes on install."""
+        declared = cast(dict[str, dict[str, object]], json.loads(self.tracked))
+        declared["extraKnownMarketplaces"]["agent-infra"] = {"source": {"source": "github", "repo": AGENT_INFRA}}
+        declared["enabledPlugins"][AGENT_INFRA_ID] = True
+        return json.dumps(declared, indent=2).encode()
+
+    def assert_settings_after_the_move(self, start: bytes, registration: Mapping[str, object]) -> None:
+        """The enable value is the one START held; a declaration START held follows REGISTRATION."""
+        before = cast(dict[str, dict[str, object]], json.loads(start))
+        after = cast(dict[str, dict[str, object]], json.loads(self.settings().read_bytes()))
+        self.assertEqual(after.get("enabledPlugins", {}).get(AGENT_INFRA_ID),
+                         before.get("enabledPlugins", {}).get(AGENT_INFRA_ID))
+        if "agent-infra" in before.get("extraKnownMarketplaces", {}):
+            before["extraKnownMarketplaces"]["agent-infra"] = {"source": registration["source"]}
+            self.assertEqual(after, before)
+        else:
+            self.assertEqual(self.settings().read_bytes(), start)
+
+    def change_state(self, **entries: object) -> None:
+        """Set ENTRIES in the fake's state, keeping the rest."""
+        state = cast(dict[str, object], json.loads(self.state.read_bytes()))
+        _ = self.state.write_text(json.dumps({**state, **entries}), encoding="utf-8")
+
+    def enabled_inline_pins(self) -> dict[str, str]:
+        """Each plugin of an inline marketplace that the tracked settings enable, by id, at the version they pin."""
+        enabled = cast(dict[str, object], cast(dict[str, object], json.loads(self.tracked)).get("enabledPlugins", {}))
+        return {f"{plugin}@{name}": version
+                for name, catalog in self.inline_catalogs().items()
+                for plugin, version in cast(dict[str, dict[str, str]], catalog)["plugins"].items()
+                if enabled.get(f"{plugin}@{name}") is True}
+
+    def test_a_fresh_configuration_with_the_tracked_settings_gets_no_agent_infra(self) -> None:
+        # A fresh configuration: the tracked settings and no plugins/ records. Agent Infra's catalog
+        # is there for the fake to clone, so only the updater decides whether it is added.
+        _ = self.settings().write_bytes(self.tracked)
+        shutil.rmtree(self.plugins_dir)
+        self.set_state(catalogs={**self.inline_catalogs(), AGENT_INFRA: self.agent_infra_catalog()})
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # The run reached the steps after Agent Infra's: each plugin of an inline marketplace that the
+        # tracked settings enable is installed at the version they pin.
+        pins = self.enabled_inline_pins()
+        self.assertTrue(pins, "the tracked settings enable no plugin of an inline marketplace")
+        records = self.plugins_dir / "installed_plugins.json"
+        found = self.installed() if records.exists() else {}
+        self.assertEqual({plugin: found.get(plugin, {}).get("version") for plugin in pins}, pins, r.stdout)
+        self.assertEqual([call for call in self.calls() if "agent-infra" in call], [], r.stdout)
+        known = self.plugins_dir / "known_marketplaces.json"
+        self.assertNotIn("agent-infra", self.known() if known.exists() else {})
+        self.assertNotIn(AGENT_INFRA_ID, self.installed() if records.exists() else {})
+        self.assertFalse((self.plugins_dir / "marketplaces" / "agent-infra").exists())
+        self.assertEqual(self.settings().read_bytes(), self.tracked)
+
+    def test_an_installed_agent_infra_moves_to_the_sparse_catalog_with_its_settings_as_they_were(self) -> None:
+        catalog = self.agent_infra_catalog()
+        # (a) A person installed Agent Infra in this configuration: Claude Code declared the whole
+        # repository and enabled the plugin, and wrote the file in its own form. (d) The same
+        # settings in a configuration with no plugins/ state.
+        declared = self.declared_and_enabled()
+        # (c) Enabled in the settings, not installed.
+        enabled = cast(dict[str, dict[str, object]], json.loads(self.tracked))
+        enabled["enabledPlugins"][AGENT_INFRA_ID] = True
+        cases = (
+            ("a: installed, declared and enabled", declared, True, True),
+            ("b: installed, the tracked settings", self.tracked, True, True),
+            ("c: enabled, not installed", json.dumps(enabled, indent=2).encode(), True, False),
+            ("d: declared and enabled, no plugins/ state", declared, False, False),
+        )
+        for case, start, registered, installed in cases:
+            with self.subTest(case=case):
+                seeded = self.with_agent_infra_from_the_whole_repository(catalog, registered=registered,
+                                                                         installed=installed)
+                _ = self.settings().write_bytes(start)
+                r = self.update()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                registration = self.assert_sparse_clone()
+                record = self.installed()[AGENT_INFRA_ID]
+                self.assertEqual((Path(record["installPath"]) / FIXTURE_SKILL).read_text(encoding="utf-8"),
+                                 FIXTURE_SKILL_TEXT)
+                if seeded is not None:
+                    # The sparse catalog replaced the registration in place and kept the install.
+                    self.assertEqual(record, seeded)
+                # The enable value is the one the case started with; a declaration follows the registration.
+                self.assert_settings_after_the_move(start, registration)
+                # A second run finds agent-infra installed from the sparse catalog and moves nothing.
+                self.log.unlink()
+                again = self.update()
+                self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+                moves = ("plugin marketplace add", "plugin marketplace remove", "plugin install")
+                self.assertEqual([call for call in self.calls() if call.startswith(moves)], [])
+
+    def test_a_registered_agent_infra_that_is_neither_installed_nor_enabled_stays_as_it_is(self) -> None:
+        # (f) Registered from the whole repository, not installed, not enabled, the tracked settings.
+        _ = self.with_agent_infra_from_the_whole_repository(self.agent_infra_catalog(), installed=False)
+        _ = self.settings().write_bytes(self.tracked)
+        registration = self.known()["agent-infra"]
+        clone = Path(cast(str, registration["installLocation"]))
+
+        def files() -> dict[str, bytes]:
+            return {str(path.relative_to(clone)): path.read_bytes() for path in clone.rglob("*")
+                    if path.is_file() and ".git" not in path.relative_to(clone).parts}
+
+        whole = files()
+        self.assertIn(str(Path("plugins/other/.claude-plugin/plugin.json")), whole)
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([call for call in self.calls() if "agent-infra" in call], [], r.stdout)
+        self.assertEqual(self.known()["agent-infra"], registration)
+        self.assertEqual(files(), whole)
+        self.assertNotIn(AGENT_INFRA_ID, self.installed())
+        self.assertEqual(self.settings().read_bytes(), self.tracked)
+
+    def test_a_failed_sparse_add_keeps_agent_infra_as_it_was_and_the_next_run_moves_it(self) -> None:
+        # The sparse add fails once: (e) case (b), installed with the tracked settings, and (g) case
+        # (a), installed, declared and enabled. The fault names the operation and the repository.
+        catalog = self.agent_infra_catalog()
+        add = f"plugin marketplace add {AGENT_INFRA}"
+        for case, start in (("e: case b", self.tracked), ("g: case a", self.declared_and_enabled())):
+            seeded = self.with_agent_infra_from_the_whole_repository(catalog, installed=True)
+            whole = self.known()["agent-infra"]
+            _ = self.settings().write_bytes(start)
+            self.change_state(fail=[add])
+            with self.subTest(case=case, run="the failed run"):
+                r = self.update()
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual(len([call for call in self.calls() if call.startswith(add + " ")]), 1, r.stdout)
+                self.assertIn(f"simulated failure: {add} ", r.stdout)
+                self.assertEqual(self.known()["agent-infra"], whole)
+                self.assertTrue((Path(cast(str, whole["installLocation"])) / "plugins/other").is_dir())
+                self.assertEqual(self.installed().get(AGENT_INFRA_ID), seeded)
+                self.assertEqual(self.settings().read_bytes(), start)
+            self.change_state(fail=[])
+            with self.subTest(case=case, run="the next run, without the fault"):
+                r = self.update()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.installed().get(AGENT_INFRA_ID), seeded)
+                self.assert_settings_after_the_move(start, self.assert_sparse_clone())
+
+    def test_a_settings_change_after_the_run_read_them_stops_the_move_before_any_write(self) -> None:
+        # (h) The updater's own functions, loaded from the script. Another key of settings.json
+        # changes after Claude() read the file and before the move: the change stays, and no
+        # Claude Code command runs.
+        updater = load_updater()
+        start = self.declared_and_enabled()
+        _ = self.settings().write_bytes(start)
+        reached = self.root / "claude-reached"
+        stub = self.root / "claude-stub"
+        write_executable(stub, f"#!/bin/sh\necho \"$*\" >> '{reached}'\nexit 1\n")
+        claude = updater.Claude(self.settings().parent, stub)
+        changed = cast(dict[str, object], json.loads(start))
+        changed["changedAfterTheRunReadTheFile"] = True
+        changed_bytes = json.dumps(changed, indent=2).encode()
+        _ = self.settings().write_bytes(changed_bytes)
+        self.assertFalse(updater.migrate_agent_infra(claude, self.settings().parent, moved=True, install=True))
+        self.assertFalse(reached.exists(), "a Claude Code command ran")
+        self.assertEqual(self.settings().read_bytes(), changed_bytes)
+        self.assertEqual(len(claude.failures), 1, claude.failures)
+        self.assertIn(str(self.settings()), claude.failures[0])
+
+    def terminate_during_the_add(self) -> tuple[int, str]:
+        """Start the updater, send it SIGTERM while the fake's add waits after it wrote the registration
+        and the settings, and return its exit status and output."""
+        waiting = self.root / "claude-waiting"
+        self.change_state(hang={"command": f"plugin marketplace add {AGENT_INFRA}", "ready": str(waiting)})
+        run = subprocess.Popen([str(self.checkout / "scripts" / SCRIPT.name)], env=self.env, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        self.addCleanup(end_process_group, run)
+        deadline = time.monotonic() + 60
+        while not waiting.exists():
+            self.assertLess(time.monotonic(), deadline, "the fake's add did not wait")
+            try:
+                _ = run.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                continue
+            self.fail(f"the run ended before the add waited: {run.communicate()[0]}")
+        run.send_signal(signal.SIGTERM)
+        output = run.communicate(timeout=60)[0]
+        self.change_state(hang=None)
+        return run.returncode, output
+
+    def test_a_sigterm_during_the_add_puts_the_settings_back(self) -> None:
+        # (i) Case (b). scripts/dotfiles-sync runs the updater under `timeout -k`, whose SIGTERM can
+        # come while Claude Code's add runs, after the add wrote its declaration into the settings.
+        _ = self.with_agent_infra_from_the_whole_repository(self.agent_infra_catalog(), installed=True)
+        _ = self.settings().write_bytes(self.tracked)
+        returncode, output = self.terminate_during_the_add()
+        self.assertEqual(self.settings().read_bytes(), self.tracked, output)
+        self.assertEqual(returncode, 128 + signal.SIGTERM, output)
+
+    def test_a_sigterm_after_claude_code_registered_the_sparse_catalog_and_the_next_run_finishes_the_move(
+            self) -> None:
+        # (j) Case (a): installed, declared and enabled. The SIGTERM comes after Claude Code's add
+        # registered the sparse catalog; the next run, with no fault, ends as an uninterrupted move.
+        seeded = self.with_agent_infra_from_the_whole_repository(self.agent_infra_catalog(), installed=True)
+        start = self.declared_and_enabled()
+        _ = self.settings().write_bytes(start)
+        returncode, output = self.terminate_during_the_add()
+        self.assertEqual(returncode, 128 + signal.SIGTERM, output)
+        # The SIGTERM came after Claude Code registered the sparse catalog.
+        _ = self.assert_sparse_clone()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.installed().get(AGENT_INFRA_ID), seeded)
+        self.assert_settings_after_the_move(start, self.assert_sparse_clone())
 
 
 @final

@@ -25,10 +25,8 @@
     "OTEL_EXPORTER_OTLP_METRICS_HEADERS": ""
   },
   "permissions": {
-    "deny": [
-      "Skill(superpowers:writing-skills)"
-    ],
-    "defaultMode": "auto"
+    "defaultMode": "auto",
+    "deny": ["Skill(superpowers:writing-skills)"]
   },
   "model": "opus[1m]",
   "hooks": {
@@ -73,8 +71,7 @@
     "sjawhar@sjawhar": true,
     "claude-envoy@legion-plugins": true,
     "slack@claude-plugins-official": true,
-    "ctx-memory@ctx-memory": true,
-    "agent-infra@agent-infra": true
+    "ctx-memory@ctx-memory": true
   },
   "extraKnownMarketplaces": {
     "sjawhar": {
@@ -118,16 +115,6 @@
         "source": "github",
         "repo": "sjawhar/ctx-memory",
         "ref": "v0.4.26"
-      }
-    },
-    "agent-infra": {
-      "source": {
-        "source": "github",
-        "repo": "theorem-labs/agent-infra",
-        "sparsePaths": [
-          ".claude-plugin",
-          "plugins/agent-infra"
-        ]
       }
     }
   },

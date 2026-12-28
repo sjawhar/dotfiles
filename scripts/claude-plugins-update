@@ -17,8 +17,11 @@ when one of these holds:
     script runs in the place of the update.
   - settings.json declares an inline marketplace. Reconcile it through Claude Code before installing
     or updating an exact npm pin; do not update a plugin from the superseded catalog.
-  - settings.json declares Agent Infra's sparse GitHub catalog and enabled user plugin. Switch a
-    full registration to it, or install it on a home that has no registration yet.
+  - agent-infra@agent-infra is installed at user scope or enabled in settings.json, and is not
+    installed from Agent Infra's sparse GitHub catalog (PRODUCER_SPARSE). Register that catalog;
+    `claude plugin marketplace add --sparse` replaces another registration in place and keeps the
+    install. Install the plugin from it if it is not installed. A configuration without Agent Infra
+    stays without it: Agent Infra is not a default of these dotfiles.
   - its record says it was last fetched more than STALE_AFTER ago, or does not say when: a catalog
     on a branch (claude-plugins-official, this repository's sjawhar) moves without a commit here,
     and a plugin update that failed after its catalog was fetched is tried again then.
@@ -40,7 +43,11 @@ The run exits 1 if any command fails, or if Claude Code is missing with a legacy
 or an installed Legion plugin that needs a pin change.
 scripts/dotfiles-sync's tools step runs it for ~/.dotfiles alone, so `dotfiles-sync local` and
 dotfiles-publish run it after each move.
-The run leaves tracked .claude/settings.json as it found it (Claude.put_back).
+The run leaves tracked .claude/settings.json as it found it (Claude.put_back). It adds no Agent
+Infra entry, except in two cases that leave the sparse declaration in the file for the person to
+remove: the run is killed (SIGKILL) after Claude Code's add, or Claude Code changes another key of
+the file during the move. A SIGTERM ends the run through the same put_back. An Agent Infra
+declaration already there follows the sparse catalog the run registers.
 """
 
 from __future__ import annotations
@@ -50,12 +57,14 @@ import os
 import pwd
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import cast
+from types import FrameType
+from typing import NoReturn, cast
 
 NAME = "claude-plugins-update"
 STALE_AFTER = timedelta(hours=24)
@@ -70,6 +79,9 @@ PRODUCER_MARKET = "agent-infra"
 PRODUCER_ID = "agent-infra@agent-infra"
 USER_SCOPE = ["--scope", "user"]
 JsonObject = dict[str, object]
+# Agent Infra's catalog and its one plugin alone, as `claude plugin marketplace add --sparse` registers them.
+PRODUCER_SPARSE: JsonObject = {"source": "github", "repo": PRODUCER_SOURCE,
+                               "sparsePaths": [".claude-plugin", "plugins/agent-infra"]}
 
 
 def as_object(value: object) -> JsonObject:
@@ -181,7 +193,7 @@ class Claude:
         log(f"{shown} exited {result.returncode}:\n{tail}")
         return None
 
-    def put_back(self, *, interrupted_agent_infra: bool = False) -> None:
+    def put_back(self, *, agent_infra_move: bool = False, agent_infra_source: JsonObject | None = None) -> None:
         """Undo Claude Code's rewrite of settings.json, which here is the tracked .claude/settings.json.
 
         `claude plugin marketplace add` writes the marketplace it adds into the user settings, and
@@ -189,6 +201,12 @@ class Claude:
         2026-12-20 a run left the permissions block of .claude/settings.json reordered, an edit nobody
         made. Bytes that hold the same JSON as before the call go back to how they were; any other
         change stays as it is, and is a failure.
+
+        After Agent Infra's move (AGENT_INFRA_MOVE), whose declaration written before the add, add
+        and install each change its entries, those entries end as they were before the move, or
+        absent. A declaration it had follows AGENT_INFRA_SOURCE, the sparse source a complete move
+        registered: Claude Code refuses `claude plugin marketplace update` while the declared source
+        differs from the registered one.
         """
         if self.held is None:
             return
@@ -197,32 +215,66 @@ class Claude:
         except OSError as error:
             self.failures.append(f"{self.settings}: {error}")
             return
-        if now == self.held:
+        if now == self.held and not agent_infra_move:
             return
         try:
-            old_settings, new_settings = cast(object, json.loads(self.held)), cast(object, json.loads(now))
-            if interrupted_agent_infra:
-                for key, entry in (("extraKnownMarketplaces", PRODUCER_MARKET), ("enabledPlugins", PRODUCER_ID)):
-                    old_entries = as_object(as_object(old_settings).get(key))
-                    current = as_object(new_settings)
-                    if key not in current:
-                        current[key] = {}
-                    if entry in old_entries and isinstance(current.get(key), dict):
-                        as_object(current[key])[entry] = old_entries[entry]
-            same = new_settings == old_settings
+            expected = expected_settings(self.held, now, agent_infra_move, agent_infra_source)
         except ValueError:
-            same = False
-        if not same:
+            expected = None
+        if expected is None:
             self.failures.append(f"{self.settings} changed during the run; left as it is")
             log(f"{self.settings} changed during the run; left as it is")
             self.held = now
             return
+        if expected == cast(object, json.loads(self.held)):
+            settled = self.held
+            reason = (f"as it was before {PRODUCER_MARKET}'s move" if agent_infra_move
+                      else "as it was: Claude Code wrote the same settings in its own form")
+        else:
+            settled = now if expected == cast(object, json.loads(now)) else (
+                json.dumps(expected, indent=2, ensure_ascii=False) + "\n").encode()
+            reason = f"{PRODUCER_MARKET}'s declaration follows its sparse registration"
+        if settled != now:
+            self.replace_settings(settled)
+        if settled != self.held:
+            log(f"{self.settings}: {reason}")
+        elif settled != now:
+            log(f"put {self.settings} back {reason}")
+        self.held = settled
+
+    def replace_settings(self, data: bytes) -> None:
+        """Write DATA to settings.json in one rename, keeping its mode."""
         target = self.settings.resolve()
         temporary = target.with_name(f".{target.name}.{os.getpid()}")
-        _ = temporary.write_bytes(self.held)
+        _ = temporary.write_bytes(data)
         shutil.copymode(target, temporary)
         _ = temporary.replace(target)
-        log(f"put {self.settings} back as it was: Claude Code wrote the same settings in its own form")
+
+
+def expected_settings(held: bytes, now: bytes, agent_infra_move: bool, agent_infra_source: JsonObject | None) -> object:
+    """The settings HELD and NOW should end as (Claude.put_back), or None when NOW changed more."""
+    expected, found = cast(object, json.loads(held)), cast(object, json.loads(now))
+    if not agent_infra_move:
+        return expected if found == expected else None
+    declared = as_object(as_object(expected).get("extraKnownMarketplaces"))
+    if agent_infra_source is not None and PRODUCER_MARKET in declared:
+        declared[PRODUCER_MARKET] = {**as_object(declared[PRODUCER_MARKET]), "source": agent_infra_source}
+    # Take Agent Infra's two entries from EXPECTED; every other key must already be as it was.
+    wanted_settings, current = as_object(expected), as_object(found)
+    for key, entry in (("extraKnownMarketplaces", PRODUCER_MARKET), ("enabledPlugins", PRODUCER_ID)):
+        if isinstance(wanted_settings.get(key), dict):
+            _ = current.setdefault(key, {})
+        entries = current.get(key)
+        if not isinstance(entries, dict):
+            continue
+        entries, wanted = cast(JsonObject, entries), as_object(wanted_settings.get(key))
+        if entry in wanted:
+            entries[entry] = wanted[entry]
+        else:
+            _ = entries.pop(entry, None)
+        if not entries and key not in wanted_settings:
+            del current[key]
+    return expected if found == expected else None
 
 
 def same_source(declared: JsonObject, registered: JsonObject) -> bool:
@@ -230,27 +282,57 @@ def same_source(declared: JsonObject, registered: JsonObject) -> bool:
     return all(registered.get(key) == declared.get(key) for key in {*declared, "ref"})
 
 
-def migrate_agent_infra(claude: Claude, config: Path, want: JsonObject, paths: list[str],
-                        *, moved: bool, registered: bool) -> bool:
+def producer_registration(config: Path) -> JsonObject | None:
+    """The source Claude Code registered for Agent Infra when it is the sparse one, else None."""
+    try:
+        known = read_object(config / "plugins/known_marketplaces.json")
+    except (OSError, ValueError):
+        return None
+    source = as_object(as_object(known.get(PRODUCER_MARKET)).get("source"))
+    return source if same_source(PRODUCER_SPARSE, source) else None
+
+
+def migrate_agent_infra(claude: Claude, config: Path, *, moved: bool, install: bool) -> bool:
+    """Register PRODUCER_SPARSE in the place of the registered catalog when MOVED, and install
+    agent-infra from it when INSTALL (it is not installed at user scope)."""
+    held: object = json.loads(claude.held) if claude.held is not None else None
+    enable = as_object(as_object(held).get("enabledPlugins")).get(PRODUCER_ID)
+    paths = [str(path) for path in cast(list[object], PRODUCER_SPARSE["sparsePaths"])]
+    # The declaration below is written from the bytes the run read first: a change made since then
+    # would be lost.
+    if (claude.settings.read_bytes() if claude.settings.exists() else None) != claude.held:
+        reason = f"{claude.settings} changed since the run read it; {PRODUCER_MARKET} was not moved"
+        claude.failures.append(reason)
+        log(reason)
+        return False
     complete = False
     try:
-        if moved:
-            if registered and claude.run(["plugin", "marketplace", "remove", PRODUCER_MARKET], check_settings=False) is None:
-                return False
-            target = str(want["repo"]) + (f"#{want['ref']}" if want.get("ref") else "")
-            if claude.run(["plugin", "marketplace", "add", target, "--sparse", *paths], check_settings=False) is None:
-                return False
-        if claude.run(["plugin", "install", PRODUCER_ID, *USER_SCOPE], check_settings=False) is None:
+        # Claude Code refuses to add a catalog whose declaration names another source, so a
+        # declaration of another source names the sparse one first; put_back below settles it.
+        settings = as_object(cast(object, json.loads(claude.held)) if claude.held is not None else None)
+        declared = as_object(settings.get("extraKnownMarketplaces"))
+        declaration = as_object(declared.get(PRODUCER_MARKET))
+        if isinstance(declared.get(PRODUCER_MARKET), dict) and declaration.get("source") != PRODUCER_SPARSE:
+            declared[PRODUCER_MARKET] = {**declaration, "source": PRODUCER_SPARSE}
+            claude.replace_settings((json.dumps(settings, indent=2, ensure_ascii=False) + "\n").encode())
+        if moved and claude.run(["plugin", "marketplace", "add", PRODUCER_SOURCE, "--sparse", *paths],
+                                check_settings=False) is None:
+            return False
+        if install and claude.run(["plugin", "install", PRODUCER_ID, *USER_SCOPE], check_settings=False) is None:
             return False
         complete = True
     finally:
-        # Remove and add can change both keys temporarily. Compare to the pre-migration bytes.
-        claude.put_back(interrupted_agent_infra=not complete)
-    known = read_object(config / "plugins/known_marketplaces.json")
-    source = as_object(as_object(known.get(PRODUCER_MARKET)).get("source"))
-    enabled = as_object(read_object(claude.settings).get("enabledPlugins"))
-    if not same_source(want, source) or PRODUCER_ID not in installed(config) or enabled.get(PRODUCER_ID) is not True:
-        raise ValueError(f"Claude Code did not register the sparse catalog and enable {PRODUCER_ID} at user scope")
+        # The declaration written above, the add and the install each change the settings. Compare
+        # them to the bytes before the move.
+        registration = producer_registration(config)
+        claude.put_back(agent_infra_move=True, agent_infra_source=registration if complete else None)
+    enabled = as_object(read_object(claude.settings).get("enabledPlugins")).get(PRODUCER_ID)
+    present = PRODUCER_ID in installed(config)
+    if registration is None or not present or enabled != enable:
+        raise ValueError(
+            f"after the move, {PRODUCER_MARKET} is {'' if registration is not None else 'not '}registered from "
+            + f"the sparse catalog, {PRODUCER_ID} is {'' if present else 'not '}installed at user scope, and "
+            + f"its settings.json enable value is {json.dumps(enabled)} ({json.dumps(enable)} before the move)")
     return moved
 
 
@@ -449,7 +531,15 @@ def catalog_head(record: JsonObject) -> str | None:
     return None
 
 
+def end_on_sigterm(signum: int, _frame: FrameType | None) -> NoReturn:
+    """Python's default SIGTERM action ends the process at once, so no `finally` would run."""
+    raise SystemExit(128 + signum)
+
+
 def main() -> int:
+    # scripts/dotfiles-sync runs this step under `timeout -k`. On its SIGTERM, subprocess.run kills
+    # the running claude, and migrate_agent_infra's `finally` puts the settings back.
+    _ = signal.signal(signal.SIGTERM, end_on_sigterm)
     expected = os.environ.get("DOTFILES_TEAM_CATALOG_REVISION")
     if expected is not None and re.fullmatch(r"[0-9a-f]{40}", expected) is None:
         log("DOTFILES_TEAM_CATALOG_REVISION must be a full lowercase Git commit SHA")
@@ -491,25 +581,23 @@ def main() -> int:
     now = datetime.now(timezone.utc)
     done: set[str] = set()
     inline: set[str] = {LEGION_MARKET} if legion_pins else set()
-    producer = as_object(declared.get(PRODUCER_MARKET))
-    producer_source = as_object(producer.get("source"))
-    producer_record = as_object(registered.get(PRODUCER_MARKET))
-    producer_have = as_object(producer_record.get("source"))
-    moved_producer = not same_source(producer_source, producer_have)
-    sparse_paths = producer_source.get("sparsePaths")
-    paths = cast(list[object], sparse_paths) if isinstance(sparse_paths, list) else []
+    producer_have = as_object(as_object(registered.get(PRODUCER_MARKET)).get("source"))
+    moved_producer = not same_source(PRODUCER_SPARSE, producer_have)
+    # A move that ended after Claude Code registered the sparse catalog (a SIGTERM during its add) can
+    # leave a declaration of another source; the next run finishes it.
+    producer_declared = as_object(as_object(declared.get(PRODUCER_MARKET)).get("source"))
+    unfinished = (not moved_producer and PRODUCER_MARKET in declared
+                  and not same_source(PRODUCER_SPARSE, producer_declared))
+    # Only a configuration that already has Agent Infra moves: installed at user scope, or enabled.
     migrate = (
-        producer_source.get("source") == "github" and producer_source.get("repo") == PRODUCER_SOURCE
-        and bool(paths) and all(isinstance(path, str) for path in paths)
-        and as_object(settings.get("enabledPlugins")).get(PRODUCER_ID) is True
-        and (moved_producer or PRODUCER_ID not in before)
+        (PRODUCER_ID in before or as_object(settings.get("enabledPlugins")).get(PRODUCER_ID) is True)
+        and (moved_producer or PRODUCER_ID not in before or unfinished)
     )
     markets = registered.keys() | inline
     if migrate:
         markets.add(PRODUCER_MARKET)
         try:
-            if migrate_agent_infra(claude, config, producer_source, cast(list[str], paths),
-                                   moved=moved_producer, registered=PRODUCER_MARKET in registered):
+            if migrate_agent_infra(claude, config, moved=moved_producer, install=PRODUCER_ID not in before):
                 done.add(PRODUCER_MARKET)
         except (OSError, ValueError) as error:
             claude.failures.append(f"{PRODUCER_MARKET}: {error}")
