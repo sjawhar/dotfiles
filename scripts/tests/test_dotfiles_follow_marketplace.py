@@ -4929,11 +4929,13 @@ class TeamCatalogFollow(MarketplaceFixture):
         (producer_cache / "envoy/connect-session.sh").write_text("old clone\n")
         saved_registry = registry.read_bytes()
         saved_download = (producer_cache / "marketplace.json").read_bytes()
+        self.fail_claude_finalization()
         self.publish_manifest_only(fail_install=True)
 
         output = "\n".join(self.run_follow())
 
-        self.assertIn("plugin install agent-infra@agent-infra", output)
+        self.assertIn([*install("agent-infra@agent-infra"), "--scope=user"], self.calls())
+        self.assertIn("`scripts/claude-plugins-update` exited 13", output)
         self.assertNotIn(remove("agent-infra"), self.calls())
         self.assertEqual(registry.read_bytes(), saved_registry)
         self.assertEqual((producer_cache / "marketplace.json").read_bytes(), saved_download)
