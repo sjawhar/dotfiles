@@ -327,6 +327,19 @@ class TimerSend(CredentialCase):
         ])
         self.assertEqual(self.listener.requests[0][0], "GET")
 
+    def test_a_read_with_only_dispatch_session_id_trades_under_it(self) -> None:
+        """The read side of the DISPATCH_SESSION_ID fallback: `envoy ps --json` from a command
+        that is not omp, whose environment holds neither OMP_SESSION_ID nor
+        CLAUDE_CODE_SESSION_ID. A send names the trade's session itself, from the message's
+        sender, so only a read takes the session the script reads when it starts."""
+        self.assertFalse({"OMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID"} & self.env.keys())
+        result = self.envoy("ps", "--json", DISPATCH_SESSION_ID=SESSION)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.credential_argv(), [
+            "envoy-credential", "--method", "GET", "--url", f"{self.listener.url}/v1/sessions",
+            "--session", SESSION,
+        ])
+
     def test_a_configured_bearer_is_sent_and_no_credential_is_traded(self) -> None:
         self.write_config(url=self.listener.url, token="file-token-1")
         result = self.send(TARGET)
