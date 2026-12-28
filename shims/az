@@ -24,8 +24,8 @@
 # identity. There the box dir holds the agents' own Azure identity `agent-azure` (a user-assigned
 # managed identity, Virtual Machine Contributor on resource group SAMI; agent-infra
 # box-identity/agentazure.go, theorem-labs/agent-infra#1146), whose federated credential trusts the
-# Google ID tokens of the VM's account dev-sjawhar@ (subject its unique id, audience
-# api://AzureADTokenExchange). The shim signs in with `az login --service-principal
+# Google ID tokens of one account (subject its unique id, audience api://AzureADTokenExchange): the
+# account of the box sami-devbox, which leaves with that box (dispatch://INFRA-9191). The shim signs in with `az login --service-principal
 # --federated-token`, the token straight from the metadata server, no secret anywhere. Once the
 # host's relay serves dev-box@theorem-agent-infra (installers/agent-identity.sh), that server's
 # ID token is dev-box@'s, which the credential does not trust, so the sign-in is refused: these

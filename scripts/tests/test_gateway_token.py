@@ -27,7 +27,7 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parents[1]
 SCRIPT = SCRIPTS / "gateway-token"
 DEV_BOX = "dev-box@theorem-agent-infra.iam.gserviceaccount.com"
-VM_ACCOUNT = "dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com"
+VM_ACCOUNT = "vm@example-project.iam.gserviceaccount.com"
 POOL_ACCOUNT = "dev-x@p.iam.gserviceaccount.com"
 GENERATE = f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{DEV_BOX}:generateIdToken"
 BASE = "http://metadata.test/computeMetadata/v1/instance"
@@ -94,7 +94,7 @@ elif "/service-accounts/default/identity" in url:
         sys.exit(22)
     emit(os.environ.get("STUB_ID_TOKEN", "header.payload.signature"))
 elif url.endswith("/service-accounts/default/email"):
-    emit(os.environ.get("STUB_GCE_EMAIL", "dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com"), end="")
+    emit(os.environ.get("STUB_GCE_EMAIL", "vm@example-project.iam.gserviceaccount.com"), end="")
 elif url.endswith("/service-accounts/default/token"):
     emit(json.dumps({ACCESS: "gce-token"}))
 elif url.endswith(":generateIdToken"):

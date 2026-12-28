@@ -20,7 +20,7 @@ import sys
 import threading
 import urllib.parse
 
-ACCOUNT = "dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com"
+ACCOUNT = "vm@example-project.iam.gserviceaccount.com"
 PROJECT = "theorem-agent-infra"
 NUMERIC_PROJECT = "805240912354"
 SCOPES = ["https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email"]

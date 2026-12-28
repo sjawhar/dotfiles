@@ -13,9 +13,7 @@ external_account configuration and a synthetic user login as the well-known file
 is a Python with google-auth calling google.auth.default(), which builds both kinds offline. The
 Google-VM cases run the real scripts/on-google-vm against gce_metadata_stub.py, a stand-in metadata
 server that GCE_METADATA_HOST and GCE_METADATA_IP name (every other case names a closed port, so no
-case depends on the machine the suite runs on). The live case runs the same agent against this
-machine's own gcloud config dir and mints a token, printing only the account Google's tokeninfo
-names; it is skipped where the machine has no box identity.
+case depends on the machine the suite runs on).
 """
 
 from __future__ import annotations
@@ -38,29 +36,15 @@ from iam_credentials_stub import IamCredentialsStub
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "scripts" / "agent-session"
 BOX_ACCOUNT = "agent@example-project.iam.gserviceaccount.com"
-LIVE_ACCOUNT = "dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com"
 DEV_BOX = "dev-box@theorem-agent-infra.iam.gserviceaccount.com"
-LIVE_GCLOUD = Path(os.environ.get("HOME", "/nonexistent")) / ".config" / "gcloud"
 
 AGENT = """
 import json, os, sys
 import google.auth
-# Scopes only for the live refresh: given scopes, default() asks STS for an external_account's
-# project, a network call the offline cases must not make.
-scopes = ["https://www.googleapis.com/auth/cloud-platform",
-          "https://www.googleapis.com/auth/userinfo.email"] if "--refresh" in sys.argv else None
-creds, _ = google.auth.default(scopes=scopes)
+creds, _ = google.auth.default()
 out = {"kind": type(creds).__module__ + "." + type(creds).__name__,
        "file": os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"),
        "service_account_email": getattr(creds, "service_account_email", None)}
-# Mint only as a machine identity: a user login here would be the user's own.
-if "--refresh" in sys.argv and out["kind"] == "google.auth.identity_pool.Credentials":
-    import requests
-    from google.auth.transport.requests import Request
-    creds.refresh(Request())
-    info = requests.get("https://oauth2.googleapis.com/tokeninfo",
-                        params={"access_token": creds.token}, timeout=60).json()
-    out["tokeninfo_email"] = info.get("email")
 # The metadata server's credential, refreshed: its account and token come from that server.
 if "--refresh-gce" in sys.argv and out["kind"] == "google.auth.compute_engine.credentials.Credentials":
     from google.auth.transport.requests import Request
@@ -193,7 +177,7 @@ class AgentSessionGoogleAdcTest(unittest.TestCase):
         """After the switch the metadata server a session reads is the box's relay, which serves dev-box@ with tokens
         it mints (scripts/agentbox-gce-metadata-relay, installers/agent-identity.sh). google-auth's metadata-server
         credential, refreshed, names dev-box@ and carries the relay's minted token, not the VM's own."""
-        metadata = MetadataStub.start()  # the VM's own account, dev-sjawhar@
+        metadata = MetadataStub.start()  # the VM's own account
         self.addCleanup(metadata.stop)
         iam = IamCredentialsStub.start()
         self.addCleanup(iam.stop)
@@ -230,13 +214,6 @@ class AgentSessionGoogleAdcTest(unittest.TestCase):
         user_login(own)
         out = self.agent({**self.google_vm(), "GOOGLE_APPLICATION_CREDENTIALS": str(own)})
         self.assertEqual((out["kind"], out["file"]), (USER, str(own)))
-
-    @unittest.skipUnless((LIVE_GCLOUD / "box_credential_config.json").is_file(), "this machine has no box identity")
-    def test_live_this_machines_session_mints_as_the_box_account(self) -> None:
-        # The machine's own gcloud config dir, read only: google-auth writes nothing there.
-        out = self.agent({"CLOUDSDK_CONFIG": str(LIVE_GCLOUD)}, "--refresh")
-        self.assertEqual(out["kind"], EXTERNAL)
-        self.assertEqual((out["service_account_email"], out["tokeninfo_email"]), (LIVE_ACCOUNT, LIVE_ACCOUNT))
 
 
 if __name__ == "__main__":

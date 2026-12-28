@@ -1242,7 +1242,7 @@ class GcloudRouting(unittest.TestCase):
     # shell exported CLOUDSDK_CORE_ACCOUNT=sami@theorem.dev, and every later kubectl in it created
     # GKE Jobs as him through gke-gcloud-auth-plugin's `gcloud config config-helper`.
     USER = "sami@theorem.dev"
-    BOX = "dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com"
+    BOX = "vm@example-project.iam.gserviceaccount.com"
 
     def write_identity_configs(self) -> None:
         (self.configs_dir / "config_theorem").write_text(f"[core]\naccount = {self.USER}\n", encoding="utf-8")
@@ -1589,7 +1589,7 @@ class GcloudAzureCredentialOnGoogleVm(unittest.TestCase):
     Identity Pool subject token". On a Google VM the shim removes that entry from whichever dir the
     call uses, and nothing else; elsewhere it changes nothing."""
 
-    ACCOUNT = "dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com"
+    ACCOUNT = "vm@example-project.iam.gserviceaccount.com"
     PERSON = "someone@example.com"
     AZURE = {"type": "external_account", "audience": "//iam.googleapis.com/projects/1/locations/global/"
              "workloadIdentityPools/azure/providers/entra", "token_url": "https://sts.googleapis.com/v1/token",
