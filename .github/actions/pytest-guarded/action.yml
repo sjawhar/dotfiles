@@ -93,6 +93,8 @@ runs:
           fi
           rc=0
           scripts/pytest-shard "$found" "$WEIGHTS" "$SHARD" "$SHARDS" > "$mine" || exit 1
+          # RED CONTROL, never merged: shard 2 drops the first file of its list.
+          [[ "$SHARD" != 2 ]] || sed -i 1d "$mine"
           echo "shard $SHARD of $SHARDS runs $(wc -l < "$mine") of the $(wc -l < "$found") test files:"
           sed 's/^/  /' "$mine"
           # pytest walks the directory as a whole run does and collects only this shard's files, so
