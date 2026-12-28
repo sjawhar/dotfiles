@@ -155,6 +155,11 @@ jobs:
           RESULT: ${{ needs.scripts-tests-shard.result }}
           SHARDS: ${{ runner.temp }}/shards
           EXPECTED_SKIPS: |
+            # A live test of this machine's own identity, which a runner does not have: it mints a
+            # token as dev-sjawhar through the Azure box identity (box_credential_config.json, which
+            # installers/gcloud-box.sh writes only on an Azure VM enrolled in box-identity).
+            # sami-devbox, a Google VM, has none and skips it too.
+            scripts/tests/test_agent_session_google_adc.py::AgentSessionGoogleAdcTest::test_live_this_machines_session_mints_as_the_box_account
             # A live test of this machine's own state, which a runner does not have: it scans the omp
             # sessions running on this host, and a runner runs none.
             scripts/tests/test_devbox_offbox_act_live.py::test_live_answers_inside_its_budget_on_this_host
