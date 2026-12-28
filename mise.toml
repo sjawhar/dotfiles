@@ -524,7 +524,30 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. It does not change packages/mnemopi,
 # so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
 # Roll back that change to 18.18.6-sami.20261225-171833.
-"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261226-071350"
+# v18.18.6-sami.20261226-233647 (commit c0944ab1, sami-build run 52025670771 on release-candidate,
+# published by run 52418628579) adds on 20261226-071350 three members, all in packages/ai: the two
+# of 20261226-171551 (edb9d6ef, never pinned here) and 987883ed. Pinned for dispatch://INFRA-9191.
+# - 018474f9: a return to an Anthropic model restores the earlier cache marker after a turn whose
+#   replayed thinking block the provider reported dropping, when that response is whole through
+#   message_stop, its cache write is attributable to it and its drop report is consistent.
+# - 00ac6698: a transformed write whose opening frame carried content (which the provider discards)
+#   no longer counts as a restore point; ordinary writes are unchanged.
+# - 987883ed: the same restore when the provider reports several dropped thinking blocks, each a
+#   distinct earlier thinking block, in complete reports that agree in any order.
+# Check that fails on the old pin: `git merge-base --is-ancestor 987883ed <tag commit>` exits 1 for
+# 66a77c47 and 0 for c0944ab1. c0944ab1's packages/ai/test/anthropic-return-cache.test.ts on each
+# tag's tree: 66a77c47 94 pass, 16 fail (after four drops the return marks [27, 28], not [6, 28]);
+# edb9d6ef 104 pass, 6 fail (987883ed's multi-drop cases); c0944ab1 110 pass.
+# Linux x64 SHA-256: bf3c754612e00d65d6d8e447c8c06adfb6fb4b884aa6b3ce7da103404fda28e8 (equal to
+# the release's asset digest); `gh attestation verify --repo cybermonklabs/oh-my-pi` exited 0 (SLSA
+# provenance from sami-build.yml on release-candidate, run 52025670771, source c0944ab1), and a
+# truncated copy was refused (HTTP 404, exit 1). Installed bin/omp SHA-256
+# 52ea216623c5d64033b304cf6f776dbe9f73b70ef78fb68101d44d65236eae06 equals the archive's;
+# `omp --version` gives omp/18.18.6 and `omp --smoke-test` ok. packages/mnemopi does not change
+# from 66a77c47 to c0944ab1 (`git diff --name-only` lists no file; its control, b40fd3c3 to
+# 34021711, lists 11), so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
+# Roll back these three changes to 18.18.6-sami.20261226-071350.
+"github:sjawhar/oh-my-pi" = "18.18.6-sami.20261226-233647"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
