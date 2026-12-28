@@ -548,6 +548,25 @@ class Follows(Harness):
         self.assertEqual(self.run_follow(now=1_000_600.0), [])
         self.assertEqual(self.fake_log.read_text().split("\n").count("install"), 1)
 
+    def test_tools_pass_at_another_head_does_not_skip_tools(self) -> None:
+        self.assertEqual(self.run_follow(), [])
+        state = self.state_data()
+        self.assertEqual(state["tools_ok_head"], self.head())
+        self.assertTrue(state["tools_ok_code"])
+
+        new = self.commit_upstream("change a tool", scripts__tool="v2\n")
+        self.sh("git", "pull", "-q", "--ff-only", cwd=self.repo)
+        self.assertEqual(self.head(), new)
+        # A released follower updates the head and leaves the existing code marker in the file.
+        state["tools_ok_head"] = new
+        self.state.write_text(json.dumps(state))
+        self.fake_log.write_text("")
+
+        self.assertEqual(self.run_follow(now=1_000_600.0), [])
+        self.assertEqual(self.fake_log.read_text().splitlines().count("install"), 1)
+        self.assertEqual(self.run_follow(now=1_001_200.0), [])
+        self.assertEqual(self.fake_log.read_text().splitlines().count("install"), 1)
+
     def test_a_hooks_incident_an_older_version_wrote_is_dropped(self) -> None:
         # An older version of dotfiles-follow wrote a `hooks` incident, a kind nothing judges now:
         # kept, it stayed open for ever and the outcome was never ok. The run is main(), started as
@@ -1227,7 +1246,8 @@ class KnivesRegistry(RegistryCopy, Harness):
         self.assertEqual(self.run_follow(), [])
         self.assert_copy_renders(REGISTRY_V1)
         self.assertEqual(self.installs(), 1)
-        self.assertEqual(self.state_data()["tools_ok_code"], hashlib.sha256(SCRIPT.read_bytes()).hexdigest())
+        code = hashlib.sha256(SCRIPT.read_bytes()).hexdigest()
+        self.assertEqual(self.state_data()["tools_ok_code"], f"{self.head()} {code}")
         written = (self.identity(self.copy), self.identity(self.render_record))
         self.assertEqual(self.run_follow(now=1_000_600.0), [])
         self.assertEqual((self.identity(self.copy), self.identity(self.render_record)), written)

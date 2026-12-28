@@ -87,10 +87,10 @@ of a checkout other than `~/.dotfiles` does:
   shared `MISE_DATA_DIR`, under the install lock (step 7); and Bun's cache (step 7).
 - **(B) Judgments and records go to the state file the run uses.** On a file other than
   `~/.dotfiles`' (its own, by default) another checkout opens and clears its own conditions,
-  `TOOLS NOT INSTALLED` included, as `~/.dotfiles` does on its file. It records its own tools pass
-  (`tools_ok_head` and `tools_ok_code`), and skips its tools step after one at the same HEAD while
-  its follower file is unchanged. It never renders, so it
-  never judges `KNIVES REGISTRY NOT WRITTEN`. A run of another checkout on `~/.dotfiles`' file,
+  `TOOLS NOT INSTALLED` included, as `~/.dotfiles` does on its file. Its tools pass records HEAD
+  (`tools_ok_head`) and pairs that HEAD with the running follower's SHA-256 (`tools_ok_code`).
+  Skipping tools requires that pair for the current HEAD and running follower. It never renders,
+  so it never judges `KNIVES REGISTRY NOT WRITTEN`. A run of another checkout on `~/.dotfiles`' file,
   named by `--state` (by any spelling of its path), records nothing: it takes that file's lock,
   so it never runs beside the timer's run, and reads the file, but commits nothing to it.
   `~/.dotfiles`' conditions, `tools_ok_head`, `tools_ok_code`, `head`, `target`, `last_outcome`,
@@ -161,11 +161,11 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    another `--repo` (or `DOTFILES_DIR`) logs
    `registry: <repo> is not ~/.dotfiles; knives registry copy not written` and writes no copy.
 7. After a fast-forward, until tools pass at HEAD with the running follower's code, and when the
-   published team catalog changes. The pass records the SHA-256 of the follower file the run
-   started from (`tools_ok_code`). A fast-forward replaces that file while the old code still
-   runs, so the old code's pass names the old file, and the next run, which starts from the new
-   file, runs the tools step again with the new code. A pass recorded without that field (by a
-   release before it) never skips the step.
+   published team catalog changes. A successful run records the current HEAD and the SHA-256 of the
+   follower file it started from together in `tools_ok_code`. A fast-forward can replace that file
+   while the old code still runs. Its marker carries the digest of the old file, so the next run
+   runs tools with the new code. If a released follower updates only `tools_ok_head`, any retained
+   `tools_ok_code` still carries the head of its earlier pass.
    Then
    `scripts/omp-link-rules`, which links `omp/rules/*.md` into `~/.omp/agent/rules/`, only for
    `~/.dotfiles` (rule A, above), as `dotfiles-sync`'s tools step does: a link made from another
