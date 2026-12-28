@@ -759,6 +759,9 @@ class TeamCatalogCall(unittest.TestCase):
         })
 
     def install(self) -> subprocess.CompletedProcess[str]:
+        remote = self.root / "agent-infra"
+        fake_omp.publish_agent_infra(remote)
+        self.env.update(fake_omp.agent_infra_env(remote, self.root / "data", self.env))
         return subprocess.run(
             ["bash", "-c", 'set -euo pipefail; source "$1"; install_team_catalog; echo INSTALLER-STEP-RETURNED', "_", str(self.functions)],
             capture_output=True,
@@ -788,6 +791,8 @@ class TeamCatalogCall(unittest.TestCase):
         installed = {**dict.fromkeys(fake_omp.ids(CATALOG), "0.2.0"),
                      "core-ops@core-ops": "1", "slack@claude-plugins-official": "1"}
         catalogs: dict[str, dict[str, object]] = {source: {"name": name} for name, source in registrations}
+        if cutover:
+            installed.update({f"{name}@{CATALOG}": "0.2.0" for name in ("engineering", "dev-infra")})
         home = Path(self.env["HOME"])
         registry = home / ".omp/marketplaces.json"
         if cutover:
@@ -805,6 +810,53 @@ class TeamCatalogCall(unittest.TestCase):
                      catalogs=catalogs, registry_file=True)
         fake_omp.write_registry(registry, registrations, self.lock_path.parent)
         return registry
+
+    def assert_team_install(self, *, warm: bool, stubs: bool) -> None:
+        registrations = [("core-ops", "theorem-labs/core-ops"),
+                         ("claude-plugins-official", "anthropics/claude-plugins-official")]
+        retained = {"verification": "0.31.1", "tasks": "0.10.2"}
+        legacy = {"engineering": "0.21.0", "dev-infra": "0.11.0"}
+        installed = {"core-ops@core-ops": "1", "slack@claude-plugins-official": "1"}
+        if warm:
+            registrations.append((NEW, MARKETPLACE))
+            installed.update({f"{name}@{NEW}": version for name, version in (retained | legacy).items()})
+        catalogs = {source: {"name": name} for name, source in registrations}
+        catalogs[MARKETPLACE] = {
+            "name": NEW, "versions": retained | (legacy if stubs else {}),
+            "manifest_only": list(legacy) if stubs else [], "removed": [] if stubs else list(legacy),
+        }
+        remote = self.root / "agent-infra"
+        self.env.update(fake_omp.agent_infra_env(remote, self.root / "data", self.env))
+        fake_omp.publish_agent_infra(remote, "1.0.12")
+        self.machine(installed, [list(entry) for entry in registrations], NEW, catalogs=catalogs, registry_file=True)
+        fake_omp.write_registry(Path(self.env["HOME"]) / ".omp/marketplaces.json", registrations, self.lock_path.parent)
+
+        run = self.run_installer()
+
+        rows = json.loads(self.installed_path.read_text())["plugins"]
+        team = {ident: row["version"] for ident, records in rows.items()
+                for row in records if row["scope"] == "user" and row.get("enabled", True)
+                and ident.rpartition("@")[2] in (NEW, "agent-infra")}
+        print(f"stubs={stubs} warm={warm} installer exit={run.returncode} active plugins={team}")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertNotIn("the team catalog step exited", run.stderr)
+        expected = retained | (legacy if warm and stubs else {})
+        self.assertEqual(team, {**{f"{name}@{NEW}": version for name, version in expected.items()},
+                                "agent-infra@agent-infra": "1.0.12"})
+        for name in legacy.keys() - expected.keys():
+            self.assertNotIn(f"{name}@{NEW}", rows)
+
+    def test_fresh_team_install_with_stubs(self) -> None:
+        self.assert_team_install(warm=False, stubs=True)
+
+    def test_fresh_team_install_without_stubs(self) -> None:
+        self.assert_team_install(warm=False, stubs=False)
+
+    def test_warm_team_install_with_stubs(self) -> None:
+        self.assert_team_install(warm=True, stubs=True)
+
+    def test_warm_team_install_without_stubs(self) -> None:
+        self.assert_team_install(warm=True, stubs=False)
 
     def late_marketplace_updates(self) -> list[list[str]]:
         return [call for call in self.calls()
@@ -1094,15 +1146,18 @@ raise SystemExit(main())
         self.assertEqual(result.stdout.splitlines()[-1:], ["INSTALLER-STEP-RETURNED"], result.stdout + result.stderr)
         self.assertEqual(self.lock_path.read_text(), fake_omp.TEAM_LOCK)
 
-    def test_in1_a_change_of_name_moves_the_four(self) -> None:
+    def test_in1_a_change_of_name_moves_verification_and_tasks(self) -> None:
         self.machine({ident: "0.2.0" for ident in fake_omp.ids(CATALOG)}, [[CATALOG, MARKETPLACE]], NEW)
 
         result = self.install()
 
         self.assert_returned(result)
-        self.assertEqual(self.calls(), fake_omp.move_calls(CATALOG, NEW))
-        self.assertEqual(self.installed(), {ident: "0.2.0" for ident in fake_omp.ids(NEW)})
-        self.assertEqual(self.registrations(), [[NEW, MARKETPLACE]])
+        clone = self.root / "data/agent-infra-catalog"
+        calls = fake_omp.move_calls(CATALOG, NEW)
+        self.assertEqual(self.calls(), [*calls[:4], *fake_omp.replacement_install_calls(clone), *calls[4:]])
+        self.assertEqual(self.installed(), {**dict.fromkeys(fake_omp.ids(NEW), "0.2.0"),
+                                            "agent-infra@agent-infra": "2.0.0"})
+        self.assertEqual(self.registrations(), [[NEW, MARKETPLACE], ["agent-infra", str(clone)]])
         self.assertEqual(result.stderr, "")
 
     def test_in2_a_failed_install_is_reported_and_the_installer_goes_on(self) -> None:
@@ -1119,24 +1174,27 @@ raise SystemExit(main())
             result.stderr,
         )
         self.assertTrue([line for line in lines if line.startswith("omp: the team catalog step exited 1")], result.stderr)
-        others = ("verification", "engineering", "dev-infra")
-        self.assertEqual(self.installed(), {ident: "0.2.0" for ident in fake_omp.ids(NEW, others)})
-        self.assertEqual(self.registrations(), [[CATALOG, MARKETPLACE], [NEW, MARKETPLACE]])
+        clone = self.root / "data/agent-infra-catalog"
+        self.assertEqual(self.installed(), {f"verification@{NEW}": "0.2.0", "agent-infra@agent-infra": "2.0.0"})
+        self.assertEqual(self.registrations(), [[CATALOG, MARKETPLACE], [NEW, MARKETPLACE], ["agent-infra", str(clone)]])
 
-    def test_in3_a_home_with_none_of_the_four_gets_all_four(self) -> None:
+    def test_in3_a_fresh_home_gets_the_team_plugins_and_agent_infra(self) -> None:
         self.machine({}, [], NEW)
 
         result = self.install()
 
         self.assert_returned(result)
+        clone = self.root / "data/agent-infra-catalog"
         self.assertEqual(self.calls(), [
             ["plugin", "marketplace", "list"],
             ["plugin", "marketplace", "add", MARKETPLACE],
             ["plugin", "marketplace", "list"],
+            *fake_omp.replacement_install_calls(clone),
             *(["plugin", "install", ident] for ident in fake_omp.ids(NEW)),
         ])
-        self.assertEqual(self.installed(), {ident: "0.2.0" for ident in fake_omp.ids(NEW)})
-        self.assertEqual(self.registrations(), [[NEW, MARKETPLACE]])
+        self.assertEqual(self.installed(), {**dict.fromkeys(fake_omp.ids(NEW), "0.2.0"),
+                                            "agent-infra@agent-infra": "2.0.0"})
+        self.assertEqual(self.registrations(), [[NEW, MARKETPLACE], ["agent-infra", str(clone)]])
         self.assertEqual(result.stderr, "")
 
     def test_in4_no_change_of_name_fetches_the_catalog_once(self) -> None:
@@ -1145,8 +1203,11 @@ raise SystemExit(main())
         result = self.install()
 
         self.assert_returned(result)
-        self.assertEqual(self.calls(), [["plugin", "marketplace", "list"], ["plugin", "marketplace", "update", CATALOG]])
-        self.assertEqual(self.installed(), {ident: "0.2.0" for ident in fake_omp.ids(CATALOG)})
+        clone = self.root / "data/agent-infra-catalog"
+        self.assertEqual(self.calls(), [["plugin", "marketplace", "list"], ["plugin", "marketplace", "update", CATALOG],
+                                        *fake_omp.replacement_install_calls(clone)])
+        self.assertEqual(self.installed(), {**dict.fromkeys(fake_omp.ids(CATALOG), "0.2.0"),
+                                            "agent-infra@agent-infra": "2.0.0"})
         self.assertEqual(result.stderr, "")
 
     def test_renamed_catalog_respects_the_machine_skip_list(self) -> None:

@@ -101,9 +101,7 @@ OLD_NAME = "agent-skills"
 NEW_NAME = "theorem-skills"
 OTHER_NAME = "other-cat"
 OTHER_SOURCE = "example/other"
-TEAM_PLUGINS = ("verification", "tasks", "engineering", "dev-infra")
-# The lock the tests commit: the four at 0.1.0, below 0.2.0, the version the fake gives a plugin
-# whose catalog names none.
+TEAM_PLUGINS = ("verification", "tasks")
 TEAM_LOCK = json.dumps({
     "plugins": {plugin: {"version": "0.1.0", "enabledFeatures": None, "enabled": True} for plugin in TEAM_PLUGINS},
     "settings": {},
@@ -416,11 +414,16 @@ if args[:2] in (["plugin", "install"], ["plugin", "uninstall"]) and len(args) ==
     plugins = installed.setdefault("plugins", {})
     lock = read_json(lock_path(), {"plugins": {}})
     if args[1] == "uninstall":
-        if ident not in plugins:
+        records = plugins.get(ident, [])
+        if not records or (explicit_user and not any(row["scope"] == "user" for row in records)):
             refuse(f'Plugin "{ident}" is not installed')
         if ident in fail.get("uninstall", []):
             refuse(f"Failed to uninstall {ident}: EBUSY: resource busy or locked")
-        del plugins[ident]
+        remaining = [row for row in records if explicit_user and row["scope"] != "user"]
+        if remaining:
+            plugins[ident] = remaining
+        else:
+            del plugins[ident]
         write_json(installed_path, installed)
         lock.setdefault("plugins", {}).pop(plugin, None)
         write_json(lock_path(), lock)
@@ -604,9 +607,7 @@ def ids(name: str, plugins: tuple[str, ...] = TEAM_PLUGINS) -> list[str]:
 
 
 def move_calls(old: str, new: str) -> list[list[str]]:
-    """The calls of a move of the four from the team catalog's name OLD to NEW (row ST1): the fetch
-    (the update, which Oh My Pi refuses across the change of name, then the add and a second list),
-    every uninstall, every install, then the removal of the old registration."""
+    """Native command sequence for moving the retained team plugins to a renamed catalog."""
     return [
         ["plugin", "marketplace", "list"],
         ["plugin", "marketplace", "update", old],
@@ -615,6 +616,15 @@ def move_calls(old: str, new: str) -> list[list[str]]:
         *(["plugin", "uninstall", ident] for ident in ids(old)),
         *(["plugin", "install", ident] for ident in ids(new)),
         ["plugin", "marketplace", "remove", old],
+    ]
+
+
+def replacement_install_calls(clone: Path) -> list[list[str]]:
+    return [
+        ["plugin", "marketplace", "add", str(clone)],
+        ["plugin", "marketplace", "list"],
+        ["plugin", "install", "agent-infra@agent-infra", "--scope=user"],
+        ["plugin", "enable", "agent-infra@agent-infra", "--scope=user"],
     ]
 
 

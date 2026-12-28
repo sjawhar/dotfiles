@@ -186,36 +186,27 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    the omp commands and the pin check get the `MISE_CACHE_DIR` that the checkout's `.bashrc`
    gives a shell (read under `--check-timeout`), so this mise and a session's take the same
    per-version lock in mise's cache.
-   The marketplace step starts with the team catalog step (`team_catalog_step`). The team catalog
-   is the catalog of `theorem-labs/verification-skills`, and the step owns four of its plugins:
-   `verification`, `tasks`, `engineering` and `dev-infra`. The code does not hardcode the catalog
-   name. Oh My Pi names a registration after its catalog, and the step reads the name there.
+   The team step reads `theorem-labs/verification-skills` for `verification` and `tasks`.
+   Oh My Pi names each registration after its catalog.
    - If `$XDG_CONFIG_HOME/omp/skip-marketplaces` (default: `~/.config/omp/skip-marketplaces`)
      lists the source, the step skips the catalog without changing existing installs.
-   - It runs `shims/omp plugin marketplace list` first. On a machine with no registration of the
-     repository and none of the four installed under a catalog name that no registration holds,
-     no move can be under way: the step fetches nothing and runs no other omp command.
+   - The sync and follow modes skip the team fetch when Oh My Pi has no registration or
+     unregistered plugin from the team catalog.
    - Otherwise it fetches the catalog once in each run, whatever the installed versions. It runs
      `plugin marketplace update <name>` for each registration of the repository, in the order
      `list` prints them, until one succeeds. Only when none succeeds, or none exists, it runs
      `plugin marketplace add theorem-labs/verification-skills`. The name of the registration whose
      fetch succeeded is the catalog's current name. A fetch that fails uninstalls nothing and
      removes no registration.
-   - When the catalog's name changed, the step moves the four to the new name. A plugin to move is
-     one of the four installed under another name that a registration of the repository holds, or
-     that no registration holds; one of another repository's catalog stays. The step runs
-     `plugin uninstall <plugin>@<old name>` for each plugin to move, then
-     `plugin install <plugin>@<new name>` for each of the four not under the new name, except one
-     whose uninstall failed, with that plugin's entry taken out of the lock first (omp refuses an
-     install whose name the lock holds). Only once all four are under the new name does it run
-     `plugin marketplace remove <old name>`. So the old registration marks a move that failed half
-     way, and the next run ends it.
-   - Follow installs one of the four only to end such a move. Bootstrapping stays an `install.sh`
-     job.
-   - It runs `plugin upgrade <plugin>@<current name>` for each of the four that is below its lock
-     entry, with no second fetch.
-   - A manifest-only release requires the replacement plugin to be installed and active before
-     either legacy plugin upgrades. If the marketplace step fails, it restores the saved Oh My Pi
+   - After a catalog rename, the step moves `verification` and `tasks` to the new name. It
+     uninstalls the old IDs, installs the missing new IDs, and removes an old registration once
+     nothing is installed under it. The old registration marks a partial move for the next run.
+   - The installer bootstraps `verification`, `tasks` and `agent-infra`. Follow installs the team
+     plugins to finish a rename and upgrades them if they fall below their lock entries.
+   - Once `agent-infra` is active, an existing `engineering` or `dev-infra` user install can
+     upgrade to a manifest-only release. When the refreshed catalog drops the ID, the step
+     removes its user install.
+     If the marketplace step fails, it restores the saved Oh My Pi
      downloads and their registrations. If it cannot confirm or restore a download, it keeps the
      backup and reports its path. Outside the repository-to-clone switch, an earlier successful
      package install or upgrade stays in place for the next run.
@@ -233,7 +224,6 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
        exits non-zero; nothing installs from the clone in that run, and the installed version keeps
        loading. After a successful refresh, the user installation must match the fetched files
        even when the catalog has no version or the team catalog has removed its legacy entries.
-       The installer skips the removed legacy entries and installs the replacement.
      - A refresh locks the registered clone and its parent until the marketplace step finishes,
        even when another data home points to that clone.
        Recovery uses the shared switch record and plugin files without opening the earlier run's
@@ -273,8 +263,7 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
        original basename reappeared, or a directory received new contents. A refused claim
        stays in place for inspection. After interruption, the worker checks the inode at
        each temporary name belonging to the claim before removing it.
-     - `agent-infra` registered from anywhere else is left alone: that is a failure of the step,
-       and the four plugins still refresh.
+     - A registration of `agent-infra` from another source reports a failure.
 
    `dotfiles-sync`'s tools step and `installers/omp.sh` run the same step through
    `dotfiles-follow --team-catalog` (above).
@@ -284,15 +273,9 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    installer also exits `3`. A failure restoring the separate team-download backup is an ordinary
    failure once the Agent Infra switch has settled, since recovery never replays that backup.
    The step does not own the other lock entries: an entry of another catalog, a plugin of the team
-   catalog outside the four, and one of the four installed under another repository's catalog or
-   under two IDs. When the step's `list` fails, it owns all four and reports why. For each entry it
-   does not own, a unique `installed_plugins.json` record identifies its source. Lock entries with
-   no record are silently skipped: these include vendored plugins such as compound-engineering and
-   new marketplace plugins not yet bootstrapped. Multiple matching records are a reported
-   ambiguity. Each registered non-Bun marketplace plugin below the lowest version its lock entry
-   requires gets `shims/omp plugin marketplace update <source>` and
-   `shims/omp plugin upgrade <name>@<source>`. A plugin of the team catalog outside the four gets
-   the upgrade alone, since the step fetched its catalog, and nothing when that fetch failed.
+   catalog that it does not manage, or a plugin installed under multiple catalog names.
+   Each non-Bun plugin with one installed record below the lock gets a catalog refresh and upgrade.
+   A plugin whose catalog the team step already fetched gets the upgrade alone.
    Each below-entry plugin is attempted even if another fails. Each omp command has a 60 s cap
    (120 s for a fetch of the team catalog), and the marketplace step has a 300 s budget. Follow
    saves the working lock before plugin commands and restores those bytes after the commands.
@@ -328,8 +311,8 @@ origin/main already holds their bytes. Outside the checkout, and only from
 `~/.dotfiles` (rule A), step 6 writes `~/.config/knives/repos.toml` and its record only when the
 copy is missing or not a plain file, or `knives/repos.toml`, the workspaces path or the render
 script changed since the last render, and step 7 links rules into `~/.omp/agent/rules/`, upgrades
-marketplace plugins in `~/.omp/plugins`, and moves the team catalog's four plugins there and
-changes Oh My Pi's registrations of that catalog. A run that writes the copy logs it, and the
+marketplace plugins in `~/.omp/plugins`, and reconciles Oh My Pi's team marketplace registrations.
+A run that writes the copy logs it, and the
 footer of any report that run writes says so.
 
 ## The kept files: SECRET_FILES that git tracks
@@ -433,31 +416,16 @@ raises, and checks that the fake prints the bytes of the three fixtures without 
 `TeamCatalogStep` runs the team catalog step on a machine of its own for each case, through the
 sync's call (`--team-catalog`), the installer's (`--installer`) or follow's run. Most cases check
 the exact omp calls, the installed records and registrations after the run, the failures and exit
-status, and that the lock holds HEAD's bytes. A change of name moves the four, also when the
-lock's refusal of an install exits 1 and when the registration is spelled as a URL; with no change
-of name, a second run after a move included, the step fetches once and changes nothing; a failed
-fetch uninstalls nothing and removes no registration; the updates go in list order until one
-succeeds; a failed install keeps the old registration, and the next run ends the move through the
-new one; with no registration and none of the four the sync's call fetches nothing, and the
-installer installs all four; a plugin under an unregistered name, or whose old registration is
-gone, is moved, and one of another repository's catalog is not; a failed uninstall, an install
-that exits 0 and installs nothing, and a moved plugin below the lock are failures; the installer
-and follow upgrade a plugin below the lock, and the sync's call does not; the sync's call with no
-move keeps an uncommitted edit of the lock byte for byte, and follow's run puts back a lock a
-killed run left; SIGTERM kills the running command and puts the lock back; a spent budget starts
-no more commands; a `legion` profile stops the sync's call only; the sync's call clears the
-profile variables and the installer's call keeps them; a `list` output of no known shape is a
-failure; and without a lock the mode runs no omp command.
+status, and that the lock holds HEAD's bytes. The cases cover catalog renames, partial moves,
+failed fetches and package commands, version floors, preservation of local lock edits, timeout
+and signal cleanup, and unregistered or skipped marketplaces.
 `TeamCatalogFollow` runs the step through follow's run on the marketplace fixture: a failed fetch
-opens `TOOLS NOT INSTALLED`, and the next run moves the four and clears it; with no change of name
-the catalog is fetched once; a plugin of the team catalog outside the four gets no second update;
-a failed install opens `TOOLS NOT INSTALLED`; and a plugin of another repository's catalog keeps
-its update and upgrade.
+opens `TOOLS NOT INSTALLED`, and the next successful move clears it. Other cases verify that the
+team catalog is fetched once and that plugins from other sources still manage their own updates.
+A failed install opens `TOOLS NOT INSTALLED`.
 `TeamCatalogCall`, in the installer module, runs `install_team_catalog`, taken from
-`installers/omp.sh`, under `set -euo pipefail` with a copy of the real `scripts/dotfiles-follow`
-and the fake on `PATH`: a change of name moves the four, a failed install is reported and the
-installer goes on, a home with none of the four gets all four, and with no change of name the
-catalog is fetched once.
+`installers/omp.sh`, under `set -euo pipefail`. Full installer tests run fresh and warm
+installations against team catalogs with and without the retired IDs.
 `TeamCatalogTools`, in `test_dotfiles_tools`, runs `dotfiles-sync`'s tools step with the real
 `scripts/dotfiles-follow` and the fake as `shims/omp`: the move runs after Bun; a failed install
 fails the sync and keeps the move; another checkout, and a checkout without

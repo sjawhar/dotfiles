@@ -204,6 +204,19 @@ elif args[:2] == ["plugin", "list"] and args[2:] == ["--json"]:
     print(json.dumps([{"id": plugin, **record, "enabled": settings.get("enabledPlugins", {}).get(plugin, False)
                        and plugin not in state.get("inactive", [])}
                       for plugin, entries in installed["plugins"].items() for record in entries]))
+elif args[:2] == ["plugin", "uninstall"] and args[3:] == ["--scope", "user"]:
+    ident = args[2]
+    entries = installed["plugins"].get(ident, [])
+    remaining = [record for record in entries if record["scope"] != "user"]
+    if entries == remaining:
+        refuse(f'Plugin "{ident}" is not installed at user scope')
+    if remaining:
+        installed["plugins"][ident] = remaining
+    else:
+        del installed["plugins"][ident]
+    settings["enabledPlugins"].pop(ident, None)
+    (config / "settings.json").write_text(json.dumps(settings, indent=4))
+    save()
 elif args[:2] in (["plugin", "install"], ["plugin", "update"]):
     plugin, _, market = args[2].rpartition("@")
     if args[1] == "install" and market in declared and market in known and declared[market] != known[market]["source"]:
@@ -702,6 +715,35 @@ class ClaudeLegacyMigration(FakeClaudeMachine):
         updated = cast(dict[str, dict[str, list[dict[str, str]]]], json.loads(registry.read_bytes()))
         self.assertEqual(updated["plugins"]["engineering@theorem-skills"][1], override)
         self.assertEqual(settings.read_bytes(), before)
+
+    def test_uninstalls_missing_legacy_ids_in_user_scope_after_replacement_is_active(self) -> None:
+        self.prepare("engineering", "dev-infra", producer_enabled=True)
+        state = json.loads(self.state.read_bytes())
+        catalog = state["catalogs"]["theorem-labs/verification-skills"]
+        for name in ("engineering", "dev-infra"):
+            del catalog["packages"][name]
+            del catalog["plugins"][name]
+        _ = self.state.write_text(json.dumps(state))
+        path = self.plugins_dir / "installed_plugins.json"
+        registry = json.loads(path.read_bytes())
+        override = {"scope": "project", "version": "7.0.0", "projectPath": "/synthetic/project"}
+        registry["plugins"]["engineering@theorem-skills"].append(override)
+        _ = path.write_text(json.dumps(registry))
+        settings = self.checkout / ".claude/settings.json"
+        original_settings = settings.read_bytes()
+
+        run = self.update()
+
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        calls = self.calls()
+        for name in ("engineering", "dev-infra"):
+            self.assertLess(calls.index("plugin list --json"),
+                            calls.index(f"plugin uninstall {name}@theorem-skills --scope user"))
+        rows = json.loads(path.read_bytes())["plugins"]
+        self.assertEqual(rows["engineering@theorem-skills"], [override])
+        self.assertNotIn("dev-infra@theorem-skills", rows)
+        self.assertIn("agent-infra@agent-infra", rows)
+        self.assertEqual(settings.read_bytes(), original_settings)
 
     def test_refuses_manifest_only_update_without_an_active_replacement(self) -> None:
         for case, producer in (("missing", None), ("disabled", False), ("inactive", True), ("missing skill", True)):

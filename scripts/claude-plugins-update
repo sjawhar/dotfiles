@@ -33,9 +33,8 @@ pinned one), then `claude plugin update <id>` for each user-scope plugin of it. 
 update costs a Claude Code process: at a load of 1,500 on sami-devbox, one run over all five
 marketplaces and ten plugins took 5 min 16 s and 20 CPU-minutes, so a run with nothing to do runs
 none. Other declared marketplaces with no registration are normally left to Claude Code.
-Before replacing a legacy theorem-skills user install with a manifest-only release, check that
-agent-infra is already installed and enabled at user scope in the same Claude configuration.
-If it is not ready, leave the legacy installs alone and continue the other updates.
+Before updating a legacy theorem-skills user install to a manifest-only release or removing an ID
+absent from the catalog, check that agent-infra is installed and enabled in the same configuration.
 When DOTFILES_TEAM_CATALOG_REVISION names a commit, refresh the canonical team catalog if its
 checkout differs, even if the last fetch was recent. Do not update its plugins from another commit.
 
@@ -48,6 +47,7 @@ Infra entry, except in two cases that leave the sparse declaration in the file f
 remove: the run is killed (SIGKILL) after Claude Code's add, or Claude Code changes another key of
 the file during the move. A SIGTERM ends the run through the same put_back. An Agent Infra
 declaration already there follows the sparse catalog the run registers.
+The updater restores .claude/settings.json after formatting changes or removal of a legacy enable entry.
 """
 
 from __future__ import annotations
@@ -183,7 +183,7 @@ class Claude:
             capture_output=True, text=True, check=False,
         )
         if check_settings:
-            self.put_back()
+            self.put_back(args[2] if args[:2] == ["plugin", "uninstall"] and args[2] in LEGACY_IDS else None)
         shown = "`claude " + " ".join(args) + "`"
         if result.returncode == 0:
             log(f"{shown} passed")
@@ -193,7 +193,8 @@ class Claude:
         log(f"{shown} exited {result.returncode}:\n{tail}")
         return None
 
-    def put_back(self, *, agent_infra_move: bool = False, agent_infra_source: JsonObject | None = None) -> None:
+    def put_back(self, uninstalled: str | None = None, *, agent_infra_move: bool = False,
+                 agent_infra_source: JsonObject | None = None) -> None:
         """Undo Claude Code's rewrite of settings.json, which here is the tracked .claude/settings.json.
 
         `claude plugin marketplace add` writes the marketplace it adds into the user settings, and
@@ -207,6 +208,9 @@ class Claude:
         absent. A declaration it had follows AGENT_INFRA_SOURCE, the sparse source a complete move
         registered: Claude Code refuses `claude plugin marketplace update` while the declared source
         differs from the registered one.
+
+        After the scoped uninstall of UNINSTALLED, settings that lost only its enable entry also go
+        back as they were.
         """
         if self.held is None:
             return
@@ -219,6 +223,16 @@ class Claude:
             return
         try:
             expected = expected_settings(self.held, now, agent_infra_move, agent_infra_source)
+            previous = cast(object, json.loads(self.held))
+            current = cast(object, json.loads(now))
+            if expected is None and uninstalled is not None and isinstance(previous, dict) and isinstance(current, dict):
+                original = cast(JsonObject, previous)
+                enabled = as_object(original.get("enabledPlugins"))
+                _ = enabled.pop(uninstalled, None)
+                if not enabled and "enabledPlugins" not in current:
+                    _ = original.pop("enabledPlugins", None)
+                if original == current:
+                    expected = cast(object, json.loads(self.held))
         except ValueError:
             expected = None
         if expected is None:
@@ -229,6 +243,7 @@ class Claude:
         if expected == cast(object, json.loads(self.held)):
             settled = self.held
             reason = (f"as it was before {PRODUCER_MARKET}'s move" if agent_infra_move
+                      else f"as it was: Claude Code rewrote settings while removing {uninstalled}" if uninstalled
                       else "as it was: Claude Code wrote the same settings in its own form")
         else:
             settled = now if expected == cast(object, json.loads(now)) else (
@@ -430,7 +445,7 @@ def is_github_source(record: JsonObject, repo: str) -> bool:
     return False
 
 
-def catalog_package(record: JsonObject, market: str, plugin: str) -> Path:
+def catalog_package(record: JsonObject, market: str, plugin: str) -> Path | None:
     location = record.get("installLocation")
     if not isinstance(location, str) or not location:
         raise ValueError(f"{market} has no catalog checkout")
@@ -439,7 +454,12 @@ def catalog_package(record: JsonObject, market: str, plugin: str) -> Path:
     entries = manifest.get("plugins")
     if manifest.get("name") != market or not isinstance(entries, list):
         raise ValueError(f"invalid marketplace catalog at {root}")
-    matches = [entry for entry in map(as_object, cast(list[object], entries)) if entry.get("name") == plugin]
+    rows = [as_object(entry) for entry in cast(list[object], entries)]
+    if any(not isinstance(row.get("name"), str) or not row["name"] for row in rows):
+        raise ValueError(f"invalid plugin name in marketplace catalog at {root}")
+    matches = [row for row in rows if row["name"] == plugin]
+    if not matches:
+        return None
     if len(matches) != 1:
         raise ValueError(f"{root} does not list {plugin} exactly once")
     source = matches[0].get("source")
@@ -487,25 +507,25 @@ def producer_ready(claude: Claude, registered: JsonObject, record: JsonObject, n
     return True
 
 
-def pending_legacy_updates(claude: Claude, config: Path, plugins: dict[str, JsonObject]) -> set[str] | None:
-    """IDs still to retire, or None after a failed native check of the replacement."""
+def pending_legacy_actions(claude: Claude, config: Path, plugins: dict[str, JsonObject]) -> dict[str, str] | None:
+    """Commands for installed legacy IDs after checking the replacement."""
     known = read_object(config / "plugins/known_marketplaces.json")
     team = as_object(known.get(TEAM_MARKET))
     if not is_github_source(team, TEAM_SOURCE):
         raise ValueError(f"could not confirm the source of {TEAM_MARKET}")
-    retiring: set[str] = set()
+    retiring: dict[str, str] = {}
     needed: set[Path] = set()
     for plugin in sorted(LEGACY_IDS & plugins.keys()):
         package = catalog_package(team, TEAM_MARKET, plugin.partition("@")[0])
-        if not manifest_only(package):
+        if package is not None and not manifest_only(package):
             continue
         location = plugins[plugin].get("installPath")
         if isinstance(location, str) and location and Path(location).is_dir():
             old = Path(location)
-            if manifest_only(old):
+            if package is not None and manifest_only(old):
                 continue
             needed.update(skill_paths(old))
-        retiring.add(plugin)
+        retiring[plugin] = "uninstall" if package is None else "update"
     if retiring and not producer_ready(claude, known, installed(config).get(PRODUCER_ID, {}), needed):
         log(f"legacy {TEAM_MARKET} installs were not changed")
         return None
@@ -658,21 +678,28 @@ def main() -> int:
                     claude.failures.append(reason)
                     log(reason)
                     continue
-        retiring: set[str] | None = set()
+        retiring: dict[str, str] | None = {}
         if canonical_team and LEGACY_IDS & plugins.keys():
             try:
                 # A previous run may have fetched the catalog and then refused the cutover.
-                retiring = pending_legacy_updates(claude, config, plugins)
+                retiring = pending_legacy_actions(claude, config, plugins)
             except (OSError, ValueError) as error:
                 retiring = None
                 reason = f"{error}; legacy {TEAM_MARKET} installs were not changed"
                 claude.failures.append(reason)
                 log(reason)
         for plugin in plugins:
-            if (retiring is None and plugin in LEGACY_IDS) or (why is None and plugin not in (retiring or ())):
+            action = (retiring or {}).get(plugin)
+            if (retiring is None and plugin in LEGACY_IDS) or (why is None and action is None):
                 continue
             scope = USER_SCOPE if name == TEAM_MARKET else []
-            _ = claude.run(["plugin", "update", plugin, *scope])
+            if claude.run(["plugin", action or "update", plugin, *scope]) is not None and action == "uninstall":
+                try:
+                    if plugin in installed(config):
+                        raise ValueError(f"Claude Code did not remove the user install of {plugin}")
+                except (OSError, ValueError) as error:
+                    claude.failures.append(str(error))
+                    log(str(error))
 
     try:
         after = installed(config)

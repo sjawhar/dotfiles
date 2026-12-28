@@ -49,22 +49,14 @@ What one run does:
      ~/.omp/plugins links to ~/.dotfiles/omp/plugins (installers/omp.sh), so another --repo's omp
      command would write this machine's plugins: it logs that the marketplace plugins are not
      upgraded, runs no omp command, and goes on.
-     The marketplace step starts with the team catalog step (team_catalog_step). The team catalog
-     is the catalog of TEAM_CATALOG_SOURCE, and the step owns four of its plugins,
-     TEAM_CATALOG_PLUGINS (verification, tasks, engineering and dev-infra). It fetches that
-     catalog once in each run of the marketplace step, whatever the installed versions, and takes
-     the catalog's current name from the registration whose fetch succeeded (Oh My Pi names a
-     registration after its catalog). When that name changed, it moves the four: it uninstalls
-     each under the old name and installs it under the new one, and it removes the old
-     registration only when all four are on the new name, so the next run ends a move that failed
-     half way. Follow installs one of the four only to end such a move: bootstrapping stays an
-     install.sh job. With no registration of the repository and none of the four under a catalog
-     name that no registration holds, the step fetches nothing and runs only
-     `plugin marketplace list`. It upgrades each of the four that is below its lock entry, with no
-     second fetch. A manifest-only engineering or dev-infra release is an exception to the lock
-     threshold: the step installs or updates and enables agent-infra first, then upgrades the
-     installed team plugin in place to that release. If agent-infra is not ready, the step
-     leaves the team's installed copies alone. Oh My Pi reads agent-infra as a local catalog, a
+     The team step fetches theorem-labs/verification-skills once and reads its current name
+     from Oh My Pi's registration. It moves verification and tasks after a catalog rename and
+     removes the old registration once no installed plugin uses it. The installer bootstraps
+     verification, tasks and agent-infra. Follow installs verification and tasks to finish a
+     rename and upgrades them when below their lock entries. Existing engineering and dev-infra
+     user installs can upgrade to a manifest-only release. Once the catalog drops an ID, the
+     step removes its user install after it verifies agent-infra is active.
+     Oh My Pi reads agent-infra as a local catalog, a
      clone of theorem-labs/agent-infra at agent-infra-catalog in $XDG_DATA_HOME (default
      ~/.local/share) with .claude-plugin and plugins/agent-infra as its sparse checkout directories.
      On every run where agent-infra is registered, the step fetches main into its registered clone, checks
@@ -74,7 +66,7 @@ What one run does:
      write of Oh My Pi's registry, so the registry always holds one of the two; the old clone then
      moves out of Oh My Pi's download directory by renames, and a systemd user unit deletes it
      outside the run (the next run starts another if one stopped). agent-infra
-     registered from anywhere else fails on its own, and the four still refresh. The marketplace
+     registered from anywhere else fails on its own. The marketplace
      step locks the checkout's omp/plugins, the registry's directory, ~/.omp/plugins and the
      directory that holds the clone. dotfiles-sync and installers/omp.sh run this same step through
      --team-catalog.
@@ -431,7 +423,7 @@ MARKETPLACE_TIMEOUT = 300.0
 # Its name is never written anywhere: team_catalog_step reads it from Oh My Pi's registry after
 # each fetch.
 TEAM_CATALOG_SOURCE = "theorem-labs/verification-skills"
-TEAM_CATALOG_PLUGINS = ("verification", "tasks", "engineering", "dev-infra")
+TEAM_CATALOG_PLUGINS = ("verification", "tasks")
 RETIRED_TEAM_PLUGINS = ("engineering", "dev-infra")
 REPLACEMENT_SOURCE = "theorem-labs/agent-infra"
 REPLACEMENT_NAME = "agent-infra"
@@ -1763,8 +1755,7 @@ class TeamCatalog:
         self.notes: list[str] = []
 
     def owns(self, catalog: str) -> bool:
-        """True when CATALOG, the catalog name of an installed ID, is the name of a registration of
-        the team catalog or of no registration: one of the four installed under it is the step's."""
+        """Whether CATALOG belongs to the team source or has no registration."""
         return catalog in self.registrations or catalog not in self.registered
 
 
@@ -2361,8 +2352,8 @@ def team_catalog_step(
     """The marketplace step of the team catalog of TEAM_CATALOG_SOURCE: fetch it, and move the
     plugins of TEAM_CATALOG_PLUGINS to its current name when that name changed.
 
-    INSTALL installs each of the four that is not installed under the current name
-    (installers/omp.sh's call); without it the step installs one only to end a move. UPGRADE runs
+    INSTALL installs missing team plugins and agent-infra (installers/omp.sh's call).
+    Without it the step installs a team plugin only to end a move. UPGRADE runs
     `plugin upgrade` for one below its lock entry. OMP is the omp command. When CLEAR_PROFILES is
     set, drop OMP_PROFILE, PI_PROFILE and PI_CODING_AGENT_DIR before adding ENVIRONMENT.
     Each command's limit is the smallest of TIMEOUT (when given), its own limit and the time left
@@ -2687,7 +2678,8 @@ def team_catalog_step(
         own, names = record_registrations(listed)
         team_ids = [
             ident for ident in installed
-            if ident.rpartition("@")[0] in TEAM_CATALOG_PLUGINS and ident.rpartition("@")[2]
+            if ident.rpartition("@")[0] in (*TEAM_CATALOG_PLUGINS, *RETIRED_TEAM_PLUGINS)
+            and ident.rpartition("@")[2]
         ]
 
         kind, clone = replacement_registration(listed)
@@ -2712,7 +2704,7 @@ def team_catalog_step(
             for name in own:
                 save_cache(name)
             downloads.save_team_download = save_cache
-        elif kind == "repository" or install or any(
+        elif kind == "repository" or install or (own and kind is None) or any(
             ident.rpartition("@")[0] in RETIRED_TEAM_PLUGINS and result.owns(ident.rpartition("@")[2])
             for ident in team_ids
         ):
@@ -2722,15 +2714,13 @@ def team_catalog_step(
             refresh_replacement(kind, clone)
         refresh_installed = bool(result.replacement and user_install(installed, REPLACEMENT_ID))
 
-        # 3. With no registration of the team catalog, and none of the four installed under a name
-        # that no catalog is registered as, no move can be under way: fetch nothing. The catalog is
-        # private, so an add there fails on a box that cannot read it.
+        # A machine with no team registration or orphaned team plugin may lack access to the private catalog.
         if not install and not own and all(ident.rpartition("@")[2] in names for ident in team_ids):
             if refresh_installed:
                 ensure_replacement(None, activate=False)
             result.notes.append(
-                f"team catalog: no registration of {TEAM_CATALOG_SOURCE} and none of"
-                f" {', '.join(TEAM_CATALOG_PLUGINS)} under an unregistered catalog name; nothing fetched"
+                f"team catalog: no registration of {TEAM_CATALOG_SOURCE} or team plugin"
+                " under an unregistered catalog name; nothing fetched"
             )
             return
 
@@ -2785,15 +2775,22 @@ def team_catalog_step(
         result.current = current
         result.notes.append(f"team catalog: fetched {TEAM_CATALOG_SOURCE}, whose catalog is named {current}")
 
-        # 5. A move is under way while one of the four is installed under another name that is the
-        # team catalog's or no catalog's (a plugin to move), or a registration of the team catalog
-        # under another name remains (left by a move that failed half way).
+        # The old registration keeps a partial rename visible for the next run.
         root, entries = cached_catalog(installed_path.parent, current)
         removed = set(RETIRED_TEAM_PLUGINS) - entries.keys()
-        active = [plugin for plugin in TEAM_CATALOG_PLUGINS if plugin not in removed]
+        legacy = [
+            ident for ident in team_ids
+            if ident.rpartition("@")[0] in RETIRED_TEAM_PLUGINS
+            and result.owns(ident.rpartition("@")[2])
+        ]
+        to_remove = [
+            ident for ident in legacy
+            if ident.rpartition("@")[0] in removed and ident.rpartition("@")[2] in own
+            and user_install(installed, ident)
+        ]
         to_move = [
             ident
-            for plugin in active
+            for plugin in TEAM_CATALOG_PLUGINS
             for ident in team_ids
             if ident.rpartition("@")[0] == plugin
             and ident.rpartition("@")[2] != current
@@ -2802,13 +2799,16 @@ def team_catalog_step(
         old_names = [name for name in own if name != current]
         moving = bool(to_move or old_names)
 
-        # Refreshes only write catalog metadata. A manifest-only release no longer supplies the
-        # skills those installed IDs still own, so get the replacement ready before any move,
-        # install or upgrade can write the legacy payloads.
+        # The fetched catalog can stop carrying installed skills or remove their plugin IDs.
+        # Verify the replacement before either change reaches the installed packages.
         retired = retired_team_versions(root, entries)
         # A retired ID must remain installed for plugins that depend on it. An older catalog
         # name cannot be upgraded through the refreshed registration without deleting the ID.
-        blocked = [ident for ident in to_move if ident.rpartition("@")[0] in retired]
+        blocked = [
+            ident for ident in legacy
+            if ident.rpartition("@")[0] in retired and ident.rpartition("@")[2] != current
+            and user_install(installed, ident)
+        ]
         kept = {ident.rpartition("@")[0] for ident in blocked}
         activate = False
         if any(
@@ -2821,9 +2821,7 @@ def team_catalog_step(
             kept.update(retired)
             result.failures.append(f"the manifest-only release has catalog name {current}; keeping {', '.join(blocked)}")
         else:
-            activate = bool(install and removed) or any(
-                install or user_install(installed, f"{plugin}@{current}") for plugin in retired.keys() - kept
-            )
+            activate = install or bool(retired or removed)
         if activate or refresh_installed:
             try:
                 ensure_replacement(save_cache, activate=activate)
@@ -2831,11 +2829,16 @@ def team_catalog_step(
                 result.current = None
                 raise
 
+        if activate:
+            for ident in to_remove:
+                require(["plugin", "uninstall", ident, "--scope=user"], MARKETPLACE_COMMAND_TIMEOUT)
+                if user_install(read_installed(), ident):
+                    raise TeamCatalogStopped(f"`omp plugin uninstall {ident}` did not remove its user install")
+                result.notes.append(f"team catalog: removed the user install of {ident}")
+
         # 6. Uninstall each plugin to move: Oh My Pi refuses the new ID while the old one is
         # installed, so a plugin whose old ID stays gets no install in this run.
         for ident in to_move:
-            if ident in blocked:
-                continue
             code, out, err = run(["plugin", "uninstall", ident], MARKETPLACE_COMMAND_TIMEOUT)
             if ident in read_installed():
                 plugin = ident.rpartition("@")[0]
@@ -2845,31 +2848,23 @@ def team_catalog_step(
                     f" still holds it, so {plugin} is not installed under {current} in this run:\n{tail(out + err)}"
                 )
 
-        # 7. During a move, and on every run of installers/omp.sh's call: install each of the four
-        # not installed under the current name. Oh My Pi refuses an install whose name the lock
-        # holds, so that entry goes first; the caller puts the lock back after the last install.
-        # Each install is judged by installed_plugins.json, whatever its exit status. holding is that
-        # file as read after the last omp command that can change it.
+        # Oh My Pi refuses installs of names in the lock, so take out the entry first.
+        # Check the installed records because the native command can exit 0 without installing.
         holding = read_installed()
         installed_now: list[str] = []
         if moving or install:
-            for plugin in active:
+            for plugin in TEAM_CATALOG_PLUGINS:
                 ident = f"{plugin}@{current}"
-                if plugin in retired and not install:
-                    continue  # Sync only upgrades existing installations to the manifest-only release.
-                scoped = plugin in retired
-                if plugin in kept or (user_install(holding, ident) if scoped else ident in holding):
+                if plugin in kept or ident in holding:
                     continue
                 try:
                     take_lock_entry(plugin)
                 except (OSError, ValueError, TypeError, AttributeError) as error:
                     result.failures.append(f"{ident}: cannot take {plugin} out of {display_path(lock)} for its install: {error}")
                     continue
-                scope = ["--scope=user"] if scoped else []
-                code, out, err = run(["plugin", "install", ident, *scope], MARKETPLACE_COMMAND_TIMEOUT)
+                code, out, err = run(["plugin", "install", ident], MARKETPLACE_COMMAND_TIMEOUT)
                 holding = read_installed()
-                present = code == 0 and user_install(holding, ident) if scoped else ident in holding
-                if present:
+                if ident in holding:
                     installed_now.append(ident)
                 else:
                     result.failures.append(
@@ -2879,10 +2874,9 @@ def team_catalog_step(
         if installed_now:
             result.notes.append(f"team catalog: installed {', '.join(installed_now)}")
 
-        # 8. Only once each of the four is installed under the current name, remove the team
-        # catalog's other registrations: until then the old one marks a move the next run ends.
+        # Removing an old registration can strand a plugin whose install or move failed.
         if moving and old_names:
-            if all(f"{plugin}@{current}" in holding for plugin in active):
+            if all(f"{plugin}@{current}" in holding for plugin in TEAM_CATALOG_PLUGINS):
                 for name in old_names:
                     if any(ident.rpartition("@")[2] == name for ident in holding):
                         continue
@@ -2898,10 +2892,10 @@ def team_catalog_step(
 
         # 9. Versions against the lock or a newer manifest-only release. The sync-only call
         # upgrades to that release too; the other plugins still follow UPGRADE and the lock.
-        for plugin in active:
+        for plugin in (*TEAM_CATALOG_PLUGINS, *RETIRED_TEAM_PLUGINS):
             ident = f"{plugin}@{current}"
             release = retired.get(plugin)
-            if ident not in holding or plugin in kept:
+            if plugin in removed or ident not in holding or plugin in kept:
                 continue
             try:
                 if release is not None:
@@ -3060,10 +3054,10 @@ def install_marketplace_plugins(
 ) -> str:
     """Return why an installed marketplace pin is missing; restore the managed lock afterward.
 
-    The four plugins of the team catalog are team_catalog_step's: it fetches the catalog, moves
-    them on a change of its name and upgrades one below its entry. The loop gives every other
-    installed lock entry below its entry an update of its catalog and an upgrade, but a plugin of
-    the team catalog outside the four only the upgrade, since the step fetched that catalog."""
+    The team step handles verification, tasks and retirement of legacy user installs. The lock
+    loop upgrades other installed plugins below their pins and refreshes any catalogs the team
+    step has not fetched.
+    """
     if omp_profile_is_legion() and not (target and target.claude):
         return "omp plugin commands are not run because the machine profile is legion."
     plugins = repo / "omp/plugins"
@@ -3128,11 +3122,8 @@ def install_marketplace_plugins_locked(
                 # installing a new marketplace plugin is install.sh's job, not this step's.
                 if not matches:
                     continue
-                # One of the four is the step's when its one installed ID names a catalog of the
-                # team catalog's repository or of none, and every one of them when the step could
-                # not read the registrations (it reported why). One under another repository's
-                # catalog, or installed under two IDs, is the loop's.
-                if name in TEAM_CATALOG_PLUGINS and (
+                # Let the team step handle its own installs. A pin from another catalog still belongs here.
+                if name in (*TEAM_CATALOG_PLUGINS, *RETIRED_TEAM_PLUGINS) and (
                     not team.listed or (len(matches) == 1 and team.owns(matches[0].rpartition("@")[2]))
                 ):
                     continue
@@ -4008,7 +3999,7 @@ def main() -> int:
         action="store_true",
         help=(
             "with --team-catalog, as installers/omp.sh calls it: omp from PATH with the environment as"
-            " given and no stop on a legion profile; install each of the four plugins that is missing"
+            " given and no stop on a legion profile; install verification, tasks and agent-infra"
             " and upgrade one below the lock. Exit 3 if a failure leaves it unable to confirm"
             " that no marketplace cutover is pending"
         ),

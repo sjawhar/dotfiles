@@ -1254,14 +1254,13 @@ TEAM_CATALOG = "dotfiles-follow --team-catalog"
 TEAM_SOURCE = fake_omp.TEAM_SOURCE
 OLD = fake_omp.OLD_NAME
 NEW = fake_omp.NEW_NAME
-FOUR = fake_omp.TEAM_PLUGINS
 
 
 class TeamCatalogTools(ToolsStep):
     """The sync's tools step runs the team catalog step for ~/.dotfiles after Bun (SY1 to SY6 of
     INFRA-5366's plan). Main holds the real scripts/dotfiles-follow (copied as add_registry_render
-    copies the render), fake_omp's fake as shims/omp and fake_omp.TEAM_LOCK; Oh My Pi holds the four
-    under the old name while the catalog is now named anew (ST1's start)."""
+    copies the render), fake_omp's fake as shims/omp and fake_omp.TEAM_LOCK. Oh My Pi starts with
+    verification and tasks installed under the old catalog name."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -1313,14 +1312,14 @@ class TeamCatalogTools(ToolsStep):
             self.jj("log", "-r", "main@origin", "--no-graph", "-T", "commit_id"),
         )
 
-    def test_sy1_a_sync_moves_the_four_after_bun(self) -> None:
+    def test_sy1_a_sync_moves_verification_and_tasks_after_bun(self) -> None:
         result = self.sync("local")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.omp_calls(), fake_omp.move_calls(OLD, NEW), result.stdout + result.stderr)
         self.assertGreater(self.first_record("omp"), self.first_record("bun"), self.records())
         self.assertIn(f"tools: `{TEAM_CATALOG}` passed in {self.checkout}\n", result.stdout)
-        self.assertEqual(self.installed(), {f"{plugin}@{NEW}": "0.2.0" for plugin in FOUR})
+        self.assertEqual(self.installed(), dict.fromkeys(fake_omp.ids(NEW), "0.2.0"))
         self.assertEqual(self.registrations(), [[NEW, TEAM_SOURCE]])
         self.assertEqual((self.checkout / "omp" / "plugins" / "omp-plugins.lock.json").read_text(), fake_omp.TEAM_LOCK)
 
@@ -1328,6 +1327,10 @@ class TeamCatalogTools(ToolsStep):
         initial = self.sync("local")
         self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
         self.omp_log.unlink()
+        fake_omp.write_installed(self.installed_path, {
+            **dict.fromkeys(fake_omp.ids(NEW), "0.2.0"),
+            f"engineering@{NEW}": "0.2.0", f"dev-infra@{NEW}": "0.2.0",
+        })
         producer = "theorem-labs/agent-infra"
         self.write_omp_state(
             registrations=[[NEW, TEAM_SOURCE]],
@@ -1398,7 +1401,7 @@ class TeamCatalogTools(ToolsStep):
         self.assertIn("`bun install --frozen-lockfile`", result.stderr)
         self.assertIn("exited 8", result.stderr)
         self.assertEqual(self.omp_calls(), [])
-        self.assertEqual(self.installed(), {f"{plugin}@{OLD}": "0.2.0" for plugin in FOUR})
+        self.assertEqual(self.installed(), dict.fromkeys(fake_omp.ids(OLD), "0.2.0"))
 
     def test_sy6_without_a_plugin_manifest_the_step_runs_after_mise(self) -> None:
         (self.upstream / "omp" / "plugins" / "package.json").unlink()
@@ -1411,7 +1414,7 @@ class TeamCatalogTools(ToolsStep):
         self.assertEqual(self.omp_calls(), fake_omp.move_calls(OLD, NEW), result.stdout + result.stderr)
         self.assertGreater(self.first_record("omp"), self.first_record("mise"), self.records())
         self.assertIn(f"tools: `{TEAM_CATALOG}` passed in {self.checkout}\n", result.stdout)
-        self.assertEqual(self.installed(), {f"{plugin}@{NEW}": "0.2.0" for plugin in FOUR})
+        self.assertEqual(self.installed(), dict.fromkeys(fake_omp.ids(NEW), "0.2.0"))
 
 
 def tools_functions() -> str:

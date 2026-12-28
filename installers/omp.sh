@@ -235,29 +235,10 @@ install_marketplace_plugin() {
     fi
     exec {lock_fd}<&-
 }
-# theorem-labs/verification-skills: the team catalog. All four of its plugins are installed
-# because the fleet uses skills from each: validation-loop (verification); designing-tasks and
-# running-task-qa (tasks); running-heavy-jobs, which sends heavy work to the cluster
-# (dispatch://INFRA-898), maintaining-prover-forks, using-transcript-store and
-# calling-the-model-gateway (engineering); setting-up-a-dev-box-for-agents (dev-infra). Taking
-# fewer would drop skills in daily use. Four skills of the same daily work are not in this catalog:
-# verification-before-completion is a skill of the superpowers plugin, and opening-a-pr,
-# landing-a-pr and finding-dropped-work are this repository's own skills, in
-# plugins/sjawhar/skills/.
-#
-# team_catalog_step in scripts/dotfiles-follow does the work; follow's own run and dotfiles-sync's
-# tools step run the same step without --installer. With it, the step fetches the catalog once in
-# each run, reads the catalog's name from the registration that fetch leaves (Oh My Pi names it
-# after the catalog), installs each of the four missing under that name and upgrades one below its
-# lock entry. When the name changed, it moves the four: it uninstalls them under the old name,
-# installs them under the new one, and removes the old registration last, only once all four are
-# under the new name, so a run that fails half way leaves that registration to mark the move for
-# the next run. `omp plugin marketplace update` refuses a rename, so the step reads the name from
-# the refreshed registration. Before installing or upgrading a manifest-only engineering or
-# dev-infra release, it installs or updates and enables agent-infra. It retains the old plugin
-# IDs. The machine's skip-marketplaces list can skip the step without changing installed plugins.
-# Stop before the other marketplaces when the follower reports unresolved recovery, a signal
-# interrupts it, or a failed invocation leaves a switch reference that another run must settle.
+# The team step installs verification and tasks from verification-skills and agent-infra from
+# its own catalog. It removes legacy user installs only after the replacement is active.
+# Stop before other marketplace commands if recovery is unresolved, a signal interrupts the step,
+# or a failed invocation leaves a switch reference that another run must settle.
 team_cutover_pending() {
     local config="${PI_CONFIG_DIR-.omp}" root registry dir name suffix
     if [[ -n ${OMP_CONFIG_ROOT:-} ]]; then
@@ -297,7 +278,7 @@ install_team_catalog() {
         return "$rc"
     fi
     if (( rc != 0 )); then
-        (echo "omp: the team catalog step exited $rc; verification, tasks, engineering or dev-infra may be missing or below the lock (the lines above name each step that failed)" >&2) || :
+        (echo "omp: the team catalog step exited $rc; see the lines above for the failed plugin or marketplace command" >&2) || :
     fi
 }
 install_team_catalog

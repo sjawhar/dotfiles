@@ -140,13 +140,7 @@ class MarketplaceFixture(Harness):
 
 
 class MarketplacePlugins(MarketplaceFixture):
-    """The marketplace cases of follow's run. The fake registers the fixture's three catalogs, and
-    the team catalog still has the name it is registered under, verification-skills, so no move is
-    under way. Each run's step lists the registrations, fetches that catalog (`marketplace update
-    verification-skills`) and upgrades dev-infra, one of its four plugins; follow's loop then
-    upgrades verification-skills, a plugin of that catalog outside the four, with no second update,
-    and updates and upgrades core-ops. Each plugin is upgraded only when it is below its lock
-    entry."""
+    """Follow refreshes a registered team catalog once before upgrading packages below their pins."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -847,13 +841,11 @@ class MarketplacePlugins(MarketplaceFixture):
 
     def test_marketplace_budget_stops_launching_commands_and_restores_lock(self) -> None:
         self.take_upstream()
-        # The 2 s budget gives a loaded machine time to start the fake omp and log its calls (the
-        # team catalog step's list, then its update). The delay of the update is far past the
-        # budget, so the step ends early only when the budget stops it.
-        delay = 10
+        # The fake needs time to start before the delayed update exhausts the step budget.
+        delay = 30
         os.environ["FAKE_OMP_DELAY"] = str(delay)
         timeout = self.options().mise_timeout
-        with unittest.mock.patch.object(FOLLOW, "MARKETPLACE_TIMEOUT", 2.0):
+        with unittest.mock.patch.object(FOLLOW, "MARKETPLACE_TIMEOUT", 10.0):
             start = time.monotonic()
             why = FOLLOW.install_marketplace_plugins(self.repo, timeout)
             elapsed = time.monotonic() - start
@@ -868,13 +860,12 @@ class MarketplacePlugins(MarketplaceFixture):
 
 # ------------------------------------------------------------------------------- the team catalog
 
-# The names of INFRA-5366's plan: S the team catalog's source, A and B its name before and after the
-# rename of dispatch://INFRA-4807, O a catalog of another repository, and the four plugins it moves.
+# The synthetic team catalog can use its old or current name. O belongs to another repository.
 S = fake_omp.TEAM_SOURCE
 A = fake_omp.OLD_NAME
 B = fake_omp.NEW_NAME
 O = fake_omp.OTHER_NAME
-FOUR = fake_omp.TEAM_PLUGINS
+FOUR = (*fake_omp.TEAM_PLUGINS, "engineering", "dev-infra")
 # Oh My Pi 18.18.6's stdout of `omp plugin marketplace list`: no registration, one, two, and two in
 # colour. They were captured from the build mise.toml pins, v18.18.6-sami.20261119-162325, with
 # these commands, run in scripts/tests/omp-marketplace-list/:
@@ -928,6 +919,10 @@ def upgrade(ident: str) -> list[str]:
 def at(name: str, version: str = "0.2.0", plugins: tuple[str, ...] = FOUR) -> dict[str, str]:
     """Installed records: each of PLUGINS as <plugin>@NAME at VERSION."""
     return {ident: version for ident in fake_omp.ids(name, plugins)}
+
+
+def retained_at(name: str) -> dict[str, str]:
+    return at(name, plugins=fake_omp.TEAM_PLUGINS)
 
 
 def failure_blocks(text: str, starts) -> list[str]:
@@ -1783,6 +1778,19 @@ class TeamCatalogStep(unittest.TestCase):
         self.assertEqual(run.code, 1 if failures else 0, run.context())
         self.assert_lock_at_head(machine)
 
+    def assert_installer_with_replacement(
+        self, machine: SimpleNamespace, before: list[list[str]], after: list[list[str]],
+        installed: Mapping[str, object], registrations: list[tuple[str, str]],
+        failures: tuple[tuple[str, ...], ...] = (), *, env: dict[str, str] | None = None,
+    ) -> None:
+        self.with_replacement(machine, retired=False)
+        calls = [*before, *fake_omp.replacement_install_calls(machine.clone), *after]
+        self.assert_run(
+            machine, self.mode(machine, "--installer", env=env), calls,
+            {**installed, "agent-infra@agent-infra": "2.0.0"},
+            [*registrations, ("agent-infra", str(machine.clone))], failures,
+        )
+
     def with_replacement(self, machine: SimpleNamespace, *, retired: bool = True) -> None:
         state = fake_omp.read_state(machine.state)
         team = state["catalogs"][S]
@@ -1875,7 +1883,7 @@ class TeamCatalogStep(unittest.TestCase):
             LIST, update("agent-infra"), update(B),
         ], wanted, registered)
 
-    def test_installer_installs_manifest_only_plugin_in_user_scope(self) -> None:
+    def test_installer_does_not_add_user_install_for_legacy_project_plugin(self) -> None:
         machine = self.machine(at(B), [(B, S)], B)
         self.with_replacement(machine)
         path = machine.lock.parent / "installed_plugins.json"
@@ -1888,10 +1896,8 @@ class TeamCatalogStep(unittest.TestCase):
         result = self.mode(machine, "--installer")
 
         self.assertEqual(result.code, 0, result.context())
-        self.assertIn([*install(ident), "--scope=user"], self.calls(machine))
-        project_now, user_now = json.loads(path.read_bytes())["plugins"][ident]
-        self.assertEqual(project_now, project)
-        self.assertEqual((user_now["scope"], user_now["version"]), ("user", "2.0.0"))
+        self.assertNotIn([*install(ident), "--scope=user"], self.calls(machine))
+        self.assertEqual(json.loads(path.read_bytes())["plugins"][ident], [project])
 
     def test_release_with_non_skill_payload_is_not_manifest_only(self) -> None:
         machine = self.machine(at(B), [(B, S)], B)
@@ -2010,6 +2016,32 @@ class TeamCatalogStep(unittest.TestCase):
         self.assertEqual(run.code, 0, run.context())
         self.assertEqual(self.installed(machine), {**at(B, plugins=("verification", "tasks")),
                                                   "agent-infra@agent-infra": "2.0.0"})
+
+    def test_sync_removes_only_missing_legacy_user_installs_from_the_team_catalog(self) -> None:
+        other = f"engineering@{O}"
+        registrations = [(B, S), (O, fake_omp.OTHER_SOURCE)]
+        machine = self.machine({**at(B), other: "4.0.0"}, registrations, B)
+        self.with_replacement(machine, retired=False)
+        state = fake_omp.read_state(machine.state)
+        state["catalogs"][S]["removed"] = ["engineering", "dev-infra"]
+        fake_omp.write_state(machine.state, state)
+        installed_path = machine.lock.parent / "installed_plugins.json"
+        installed = json.loads(installed_path.read_text())
+        project = {"scope": "project", "version": "3.0.0"}
+        installed["plugins"][f"engineering@{B}"].append(project)
+        installed_path.write_text(json.dumps(installed))
+
+        run = self.mode(machine)
+
+        self.assert_run(
+            machine, run, [LIST, update(B), *fake_omp.replacement_install_calls(machine.clone),
+                           ["plugin", "uninstall", f"engineering@{B}", "--scope=user"],
+                           ["plugin", "uninstall", f"dev-infra@{B}", "--scope=user"]],
+            {**retained_at(B), other: "4.0.0", f"engineering@{B}": "3.0.0",
+             "agent-infra@agent-infra": "2.0.0"},
+            [*registrations, ("agent-infra", str(machine.clone))],
+        )
+        self.assertEqual(json.loads(installed_path.read_text())["plugins"][f"engineering@{B}"], [project])
 
     def test_catalog_staging_cleanup_keeps_the_neighbouring_backup(self) -> None:
         machine = self.replacement_machine(None)
@@ -4091,21 +4123,28 @@ printf '%s\\n' "$*" >> "$FAKE_SYSTEMD_RUN_LOG"
             os.close(fd)
         self.assert_run(machine, self.mode(machine), [LIST, update(B)], at(B), [(B, S)])
 
-    def test_st01_a_change_of_name_moves_the_four_to_the_new_name(self) -> None:
+    def test_st01_a_change_of_name_moves_verification_and_tasks(self) -> None:
         for kind in ("F", "I", "follow"):
             with self.subTest(run=kind):
-                machine = self.machine(at(A), [(A, S)], B)
-                self.assert_run(machine, self.run_as(kind, machine), fake_omp.move_calls(A, B), at(B), [(B, S)])
+                machine = self.machine(retained_at(A), [(A, S)], B)
+                calls = fake_omp.move_calls(A, B)
+                if kind == "I":
+                    self.assert_installer_with_replacement(machine, calls[:4], calls[4:], retained_at(B), [(B, S)])
+                else:
+                    self.assert_run(machine, self.run_as(kind, machine), calls, retained_at(B), [(B, S)])
 
     def test_st01b_the_pins_exit_1_for_an_install_the_lock_refuses_moves_the_same(self) -> None:
-        machine = self.machine(at(A), [(A, S)], B, lock_refusal_exit=1)
-        self.assert_run(machine, self.mode(machine), fake_omp.move_calls(A, B), at(B), [(B, S)])
+        machine = self.machine(retained_at(A), [(A, S)], B, lock_refusal_exit=1)
+        self.assert_run(machine, self.mode(machine), fake_omp.move_calls(A, B), retained_at(B), [(B, S)])
 
     def test_st02_no_change_of_name_fetches_once_and_changes_nothing(self) -> None:
         for kind in ("F", "I", "follow"):
             with self.subTest(run=kind):
-                machine = self.machine(at(A), [(A, S)], A)
-                self.assert_run(machine, self.run_as(kind, machine), [LIST, update(A)], at(A), [(A, S)])
+                machine = self.machine(retained_at(A), [(A, S)], A)
+                if kind == "I":
+                    self.assert_installer_with_replacement(machine, [LIST, update(A)], [], retained_at(A), [(A, S)])
+                else:
+                    self.assert_run(machine, self.run_as(kind, machine), [LIST, update(A)], retained_at(A), [(A, S)])
 
     def test_st03_a_failed_add_uninstalls_nothing_and_removes_no_registration(self) -> None:
         machine = self.machine(at(A), [(A, S)], B, fail={"add": True})
@@ -4126,42 +4165,41 @@ printf '%s\\n' "$*" >> "$FAKE_SYSTEMD_RUN_LOG"
         ),))
 
     def test_st04_a_failed_install_keeps_the_old_registration_and_the_other_installs_run(self) -> None:
-        machine = self.machine(at(A), [(A, S)], B, fail={"install": [f"tasks@{B}"]})
+        machine = self.machine(retained_at(A), [(A, S)], B, fail={"install": [f"tasks@{B}"]})
         self.assert_run(
-            machine, self.mode(machine), fake_omp.move_calls(A, B)[:-1], at(B, plugins=("verification", "engineering", "dev-infra")),
+            machine, self.mode(machine), fake_omp.move_calls(A, B)[:-1], at(B, plugins=("verification",)),
             [(A, S), (B, S)], ((f"tasks@{B}", f"plugin install tasks@{B}"),),
         )
 
     def test_st05_the_next_run_ends_the_move_through_the_new_registration(self) -> None:
-        machine = self.machine(at(B, plugins=("verification", "engineering", "dev-infra")), [(A, S), (B, S)], B)
+        machine = self.machine(at(B, plugins=("verification",)), [(A, S), (B, S)], B)
         self.assert_run(
-            machine, self.mode(machine), [LIST, update(A), update(B), install(f"tasks@{B}"), remove(A)], at(B), [(B, S)],
+            machine, self.mode(machine), [LIST, update(A), update(B), install(f"tasks@{B}"), remove(A)], retained_at(B), [(B, S)],
         )
 
-    def test_st06_no_registration_and_none_of_the_four_fetches_nothing(self) -> None:
+    def test_st06_an_unmanaged_home_does_not_fetch_the_catalog(self) -> None:
         machine = self.machine({}, [], B)
         run = self.mode(machine)
         self.assert_run(machine, run, [LIST], {}, [])
         self.assertIn(S, run.out)
         self.assertIn("nothing fetched", run.out)
 
-    def test_st06i_the_installer_installs_the_four_on_a_machine_with_none(self) -> None:
+    def test_st06i_the_installer_bootstraps_the_team_plugins(self) -> None:
         machine = self.machine({}, [], B)
-        self.assert_run(
-            machine, self.mode(machine, "--installer"), [LIST, ADD, LIST, *map(install, fake_omp.ids(B))], at(B), [(B, S)],
+        self.assert_installer_with_replacement(
+            machine, [LIST, ADD, LIST], [*map(install, fake_omp.ids(B))], retained_at(B), [(B, S)],
         )
 
     def test_st07_a_plugin_under_an_unregistered_name_is_moved(self) -> None:
-        machine = self.machine({f"engineering@{A}": "0.2.0"}, [], B)
+        machine = self.machine({f"verification@{A}": "0.2.0"}, [], B)
         self.assert_run(
-            machine, self.mode(machine), [LIST, ADD, LIST, uninstall(f"engineering@{A}"), *map(install, fake_omp.ids(B))],
-            at(B), [(B, S)],
+            machine, self.mode(machine), [LIST, ADD, LIST, uninstall(f"verification@{A}"), *map(install, fake_omp.ids(B))],
+            retained_at(B), [(B, S)],
         )
 
     def other_repository_machine(self, catalog: str) -> SimpleNamespace:
-        """ST8's start: v, t and e of the team catalog A, and dev-infra of O, a catalog of another
-        repository; both registered, A first."""
-        installed = {**at(A, plugins=("verification", "tasks", "engineering")), f"dev-infra@{O}": "0.2.0"}
+        """Tasks was installed from another repository before the team catalog was registered."""
+        installed = {f"verification@{A}": "0.2.0", f"tasks@{O}": "0.2.0"}
         return self.machine(installed, [(A, S), (O, fake_omp.OTHER_SOURCE)], catalog)
 
     def test_st08_a_plugin_of_another_repository_is_not_moved(self) -> None:
@@ -4172,81 +4210,98 @@ printf '%s\\n' "$*" >> "$FAKE_SYSTEMD_RUN_LOG"
     def test_st08i_the_installer_reports_the_install_a_plugin_of_another_repository_blocks(self) -> None:
         machine = self.other_repository_machine(A)
         before = self.installed(machine)
-        self.assert_run(
-            machine, self.mode(machine, "--installer"), [LIST, update(A), install(f"dev-infra@{A}")], before,
-            [(A, S), (O, fake_omp.OTHER_SOURCE)], ((f"dev-infra@{A}", f"plugin install dev-infra@{A}"),),
+        self.assert_installer_with_replacement(
+            machine, [LIST, update(A)], [install(f"tasks@{A}")], before,
+            [(A, S), (O, fake_omp.OTHER_SOURCE)], ((f"tasks@{A}", f"plugin install tasks@{A}"),),
         )
 
     def test_st08b_a_move_keeps_a_plugin_of_another_repository_and_the_old_registration(self) -> None:
         machine = self.other_repository_machine(B)
-        three = ("verification", "tasks", "engineering")
+        expected = {f"verification@{B}": "0.2.0", f"tasks@{O}": "0.2.0"}
         self.assert_run(
             machine, self.mode(machine),
-            [LIST, update(A), ADD, LIST, *map(uninstall, fake_omp.ids(A, three)), *map(install, fake_omp.ids(B))],
-            {**at(B, plugins=three), f"dev-infra@{O}": "0.2.0"}, [(A, S), (O, fake_omp.OTHER_SOURCE), (B, S)],
-            ((f"dev-infra@{B}", f"plugin install dev-infra@{B}"),),
+            [LIST, update(A), ADD, LIST, uninstall(f"verification@{A}"), *map(install, fake_omp.ids(B))],
+            expected, [(A, S), (O, fake_omp.OTHER_SOURCE), (B, S)],
+            ((f"tasks@{B}", f"plugin install tasks@{B}"),),
         )
 
     def test_st09_updates_go_in_list_order_until_one_succeeds(self) -> None:
-        machine = self.machine({f"verification@{A}": "0.2.0", **at(B, plugins=FOUR[1:])}, [(A, S), (B, S)], B)
+        machine = self.machine({f"verification@{A}": "0.2.0", f"tasks@{B}": "0.2.0"}, [(A, S), (B, S)], B)
         self.assert_run(
             machine, self.mode(machine),
             [LIST, update(A), update(B), uninstall(f"verification@{A}"), install(f"verification@{B}"), remove(A)],
-            at(B), [(B, S)],
+            retained_at(B), [(B, S)],
         )
 
     def test_st10_a_plugin_whose_old_registration_is_gone_is_moved(self) -> None:
-        installed = {f"engineering@{A}": "0.2.0", **at(B, plugins=("verification", "tasks", "dev-infra"))}
+        installed = {f"verification@{A}": "0.2.0", f"tasks@{B}": "0.2.0"}
         machine = self.machine(installed, [(B, S)], B)
         self.assert_run(
-            machine, self.mode(machine), [LIST, update(B), uninstall(f"engineering@{A}"), install(f"engineering@{B}")],
-            at(B), [(B, S)],
+            machine, self.mode(machine), [LIST, update(B), uninstall(f"verification@{A}"), install(f"verification@{B}")],
+            retained_at(B), [(B, S)],
         )
 
     def test_st11_a_failed_uninstall_installs_that_plugin_nowhere_and_the_others_go_on(self) -> None:
-        machine = self.machine(at(A), [(A, S)], B, fail={"uninstall": [f"tasks@{A}"]})
+        machine = self.machine(retained_at(A), [(A, S)], B, fail={"uninstall": [f"tasks@{A}"]})
         self.assert_run(
             machine, self.mode(machine),
             [
                 LIST, update(A), ADD, LIST, *map(uninstall, fake_omp.ids(A)),
-                *map(install, fake_omp.ids(B, ("verification", "engineering", "dev-infra"))),
+                install(f"verification@{B}"),
             ],
-            {f"tasks@{A}": "0.2.0", **at(B, plugins=("verification", "engineering", "dev-infra"))},
+            {f"tasks@{A}": "0.2.0", f"verification@{B}": "0.2.0"},
             [(A, S), (B, S)], ((f"tasks@{A}", f"plugin uninstall tasks@{A}"),),
         )
 
     def test_st12_an_install_that_exits_0_and_installs_nothing_is_a_failure(self) -> None:
-        machine = self.machine(at(A), [(A, S)], B, fail={"install_noop": [f"tasks@{B}"]})
+        machine = self.machine(retained_at(A), [(A, S)], B, fail={"install_noop": [f"tasks@{B}"]})
         self.assert_run(
-            machine, self.mode(machine), fake_omp.move_calls(A, B)[:-1], at(B, plugins=("verification", "engineering", "dev-infra")),
+            machine, self.mode(machine), fake_omp.move_calls(A, B)[:-1], at(B, plugins=("verification",)),
             [(A, S), (B, S)], ((f"tasks@{B}", f"plugin install tasks@{B}", "exited 0"),),
         )
 
     def test_st13_a_moved_plugin_below_the_lock_is_a_failure(self) -> None:
-        below = (f"engineering@{B} is 0.0.9, below 0.1.0",)
+        below = (f"verification@{B} is 0.0.9, below 0.1.0",)
         move = fake_omp.move_calls(A, B)
-        for kind, calls in (("F", move), ("I", [*move, upgrade(f"engineering@{B}")])):
+        for kind in ("F", "I"):
             with self.subTest(run=kind):
-                machine = self.machine(at(A), [(A, S)], B, versions={"engineering": "0.0.9"})
-                self.assert_run(
-                    machine, self.run_as(kind, machine), calls, {**at(B), f"engineering@{B}": "0.0.9"}, [(B, S)], (below,),
-                )
+                machine = self.machine(retained_at(A), [(A, S)], B, versions={"verification": "0.0.9"})
+                expected = {**retained_at(B), f"verification@{B}": "0.0.9"}
+                if kind == "I":
+                    self.assert_installer_with_replacement(
+                        machine, move[:4], [*move[4:], upgrade(f"verification@{B}")], expected, [(B, S)], (below,),
+                    )
+                else:
+                    self.assert_run(machine, self.mode(machine), move, expected, [(B, S)], (below,))
 
     def test_st14_a_plugin_below_the_lock_is_upgraded_by_the_installer_and_follow_only(self) -> None:
+        before = {**retained_at(A), f"verification@{A}": "0.0.5"}
         for kind in ("F", "I", "follow"):
             with self.subTest(run=kind):
-                machine = self.machine({**at(A), f"engineering@{A}": "0.0.5"}, [(A, S)], A)
-                run = self.run_as(kind, machine)
+                machine = self.machine(before, [(A, S)], A)
+                fetch = [LIST, update(A)]
+                upgrade_calls = [upgrade(f"verification@{A}")]
                 if kind == "F":
-                    self.assert_run(machine, run, [LIST, update(A)], {**at(A), f"engineering@{A}": "0.0.5"}, [(A, S)])
+                    self.assert_run(machine, self.mode(machine), fetch, before, [(A, S)])
+                elif kind == "I":
+                    self.assert_installer_with_replacement(machine, fetch, upgrade_calls, retained_at(A), [(A, S)])
                 else:
-                    self.assert_run(machine, run, [LIST, update(A), upgrade(f"engineering@{A}")], at(A), [(A, S)])
+                    self.assert_run(machine, self.follow(machine), fetch + upgrade_calls, retained_at(A), [(A, S)])
 
     def test_st15_a_second_run_after_the_move_changes_nothing(self) -> None:
         for kind in ("F", "I"):
             with self.subTest(run=kind):
-                machine = self.machine(at(B), [(B, S)], B)
-                self.assert_run(machine, self.run_as(kind, machine), [LIST, update(B)], at(B), [(B, S)])
+                machine = self.machine(retained_at(B), [(B, S)], B)
+                expected = retained_at(B)
+                registrations = [(B, S)]
+                calls = [LIST, update(B)]
+                if kind == "I":
+                    self.assert_installer_with_replacement(machine, calls, [], expected, registrations)
+                    machine.log.unlink()
+                    expected = {**expected, "agent-infra@agent-infra": "2.0.0"}
+                    registrations = [*registrations, ("agent-infra", str(machine.clone))]
+                    calls = [LIST, update("agent-infra"), update(B)]
+                self.assert_run(machine, self.run_as(kind, machine), calls, expected, registrations)
 
     def test_full_tools_preserves_valid_uncommitted_lock_bytes(self) -> None:
         machine = self.machine(at(A), [(A, S)], A)
@@ -4270,7 +4325,7 @@ printf '%s\\n' "$*" >> "$FAKE_SYSTEMD_RUN_LOG"
     def test_st17_sigterm_kills_the_running_command_and_puts_the_lock_back(self) -> None:
         marker = self.root / "install.pid"
         machine = self.machine(
-            at(A), [(A, S)], B, sleep={"args": install(f"tasks@{B}"), "seconds": 3 * GUARD, "marker": str(marker)},
+            retained_at(A), [(A, S)], B, sleep={"args": install(f"tasks@{B}"), "seconds": 3 * GUARD, "marker": str(marker)},
         )
         proc = subprocess.Popen(
             [sys.executable, str(SCRIPT), "--team-catalog", "--repo", str(machine.repo)],
@@ -4302,12 +4357,12 @@ printf '%s\\n' "$*" >> "$FAKE_SYSTEMD_RUN_LOG"
                 os.killpg(fake, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        self.assertEqual(self.calls(machine), fake_omp.move_calls(A, B)[:10])
+        self.assertEqual(self.calls(machine), fake_omp.move_calls(A, B)[:-1])
         self.assert_lock_at_head(machine)
 
     def test_st18_a_registration_spelled_as_a_url_is_the_team_catalog(self) -> None:
-        machine = self.machine(at(A), [(A, "https://github.com/theorem-labs/verification-skills.git")], B)
-        self.assert_run(machine, self.mode(machine), fake_omp.move_calls(A, B), at(B), [(B, S)])
+        machine = self.machine(retained_at(A), [(A, "https://github.com/theorem-labs/verification-skills.git")], B)
+        self.assert_run(machine, self.mode(machine), fake_omp.move_calls(A, B), retained_at(B), [(B, S)])
 
     def test_st19_a_legion_machine_profile_stops_the_syncs_call_only(self) -> None:
         profile = self.config / "omp" / "profile"
@@ -4317,16 +4372,20 @@ printf '%s\\n' "$*" >> "$FAKE_SYSTEMD_RUN_LOG"
             machine = self.machine(at(A), [(A, S)], A)
             self.assert_run(machine, self.mode(machine), [], at(A), [(A, S)], (("legion",),))
         with self.subTest(run="I"):
-            machine = self.machine(at(A), [(A, S)], A)
-            self.assert_run(machine, self.mode(machine, "--installer"), [LIST, update(A)], at(A), [(A, S)])
+            machine = self.machine(retained_at(A), [(A, S)], A)
+            self.assert_installer_with_replacement(machine, [LIST, update(A)], [], retained_at(A), [(A, S)])
 
     def test_st20_the_syncs_call_clears_the_profile_and_the_installers_keeps_it(self) -> None:
         agent = str(self.root / "pbc-agent")
         profile = {"OMP_PROFILE": "pbc", "PI_PROFILE": "pbc", "PI_CODING_AGENT_DIR": agent}
         for kind, flags in (("F", ()), ("I", ("--installer",))):
             with self.subTest(run=kind):
-                machine = self.machine(at(A), [(A, S)], A)
-                self.assert_run(machine, self.mode(machine, *flags, env={**machine.env, **profile}), [LIST, update(A)], at(A), [(A, S)])
+                machine = self.machine(retained_at(A), [(A, S)], A)
+                env = {**machine.env, **profile}
+                if kind == "I":
+                    self.assert_installer_with_replacement(machine, [LIST, update(A)], [], retained_at(A), [(A, S)], env=env)
+                else:
+                    self.assert_run(machine, self.mode(machine, *flags, env=env), [LIST, update(A)], retained_at(A), [(A, S)])
                 omp = machine.repo / "shims" / "omp" if kind == "F" else self.fakebin / "omp"
                 for record in fake_omp.read_calls(machine.log):
                     self.assertEqual(record["path"], str(omp))
@@ -4351,16 +4410,19 @@ printf '%s\\n' "$*" >> "$FAKE_SYSTEMD_RUN_LOG"
 
     def test_st23_a_spent_budget_starts_no_more_commands_and_the_lock_is_put_back(self) -> None:
         marker = self.root / "install.pid"
-        machine = self.machine(at(A), [(A, S)], B, sleep={"args": install(f"tasks@{B}"), "seconds": 3 * GUARD, "marker": str(marker)})
+        machine = self.machine(
+            retained_at(A), [(A, S)], B,
+            sleep={"args": install(f"verification@{B}"), "seconds": 3 * GUARD, "marker": str(marker)},
+        )
         started = time.monotonic()
-        with unittest.mock.patch.object(FOLLOW, "MARKETPLACE_TIMEOUT", 10.0):
+        with unittest.mock.patch.object(FOLLOW, "MARKETPLACE_TIMEOUT", 30.0):
             run = self.follow(machine)
         # Without the budget, the install that sleeps would run to its own limit.
         self.assertLess(time.monotonic() - started, FOLLOW.MARKETPLACE_COMMAND_TIMEOUT)
-        self.assertEqual(self.calls(machine), fake_omp.move_calls(A, B)[:10], run.context())
+        self.assertEqual(self.calls(machine), fake_omp.move_calls(A, B)[:-2], run.context())
         self.assertTrue([block for block in run.failures if "budget" in block], run.context())
         self.assertEqual(run.code, 1)
-        self.assertEqual(self.installed(machine), at(B, plugins=("verification",)))
+        self.assertEqual(self.installed(machine), {})
         self.assert_lock_at_head(machine)
 
 
@@ -4935,14 +4997,14 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.assertIn("TOOLS NOT INSTALLED cleared", "\n".join(self.run_follow(now=1_001_800.0)))
         self.assertEqual(self.catalog_probe(), 1)
 
-    def test_fi1_follow_moves_the_four_and_its_tools_condition_clears(self) -> None:
-        self.team_machine(at(A), [(A, S)], B, fail={"add": True})
+    def test_fi1_follow_moves_verification_and_tasks_and_its_tools_condition_clears(self) -> None:
+        self.team_machine(retained_at(A), [(A, S)], B, fail={"add": True})
         opened = self.run_follow()
         self.assertEqual(len(opened), 1, opened)
         self.assertIn("TOOLS NOT INSTALLED", opened[0])
         self.assertIn(f"plugin marketplace add {S}", opened[0])
         self.assertEqual(self.calls(), [LIST, update(A), ADD])
-        self.assertEqual(self.installed(), {**at(A), "core-ops@core-ops": "2.0.0"})
+        self.assertEqual(self.installed(), {**retained_at(A), "core-ops@core-ops": "2.0.0"})
         state = fake_omp.read_state(self.fake_state)
         del state["fail"]
         fake_omp.write_state(self.fake_state, state)
@@ -4951,7 +5013,7 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.assertEqual(len(cleared), 1, cleared)
         self.assertIn("TOOLS NOT INSTALLED cleared", cleared[0])
         self.assertEqual(self.calls()[3:], fake_omp.move_calls(A, B))
-        self.assertEqual(self.installed(), {**at(B), "core-ops@core-ops": "2.0.0"})
+        self.assertEqual(self.installed(), {**retained_at(B), "core-ops@core-ops": "2.0.0"})
         self.assertEqual(self.state_data()["tools_ok_head"], self.target)
         self.assert_clean_lock()
 
@@ -4962,10 +5024,7 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.assertEqual(self.state_data()["tools_ok_head"], self.target)
         self.assert_clean_lock()
 
-    def test_fi3_a_plugin_of_the_team_catalog_outside_the_four_gets_no_second_update(self) -> None:
-        # The fixture's catalog of the team source is still named verification-skills, so nothing
-        # moves, and dev-infra (one of the four) is upgraded by the step, verification-skills (not
-        # one of the four) by the loop, with no second update of the catalog the step fetched.
+    def test_fi3_another_plugin_from_the_team_catalog_gets_no_second_fetch(self) -> None:
         self.take_upstream()
         fake_omp.write_state(self.fake_state, {"registrations": [
             ["verification-skills", S],
@@ -4986,7 +5045,7 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.assert_clean_lock()
 
     def test_fi4_a_failed_install_is_follows_tools_condition(self) -> None:
-        self.team_machine(at(A), [(A, S)], B, fail={"install": [f"tasks@{B}"]})
+        self.team_machine(retained_at(A), [(A, S)], B, fail={"install": [f"tasks@{B}"]})
         messages = self.run_follow()
         self.assertEqual(len(messages), 1, messages)
         self.assertIn("TOOLS NOT INSTALLED", messages[0])
@@ -4996,11 +5055,14 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.assert_clean_lock()
 
     def test_fi5_a_plugin_of_another_repository_gets_its_catalogs_update_and_upgrade(self) -> None:
-        installed = {**at(A, plugins=("verification", "tasks", "engineering")), f"dev-infra@{O}": "0.0.5"}
-        self.team_machine(installed, [(A, S), (O, fake_omp.OTHER_SOURCE)], A)
+        installed = {f"verification@{A}": "0.2.0", f"tasks@{O}": "0.0.5"}
+        self.team_machine(installed, [(A, S), (O, fake_omp.OTHER_SOURCE)], A, catalogs={
+            S: {"name": A},
+            fake_omp.OTHER_SOURCE: {"name": O, "versions": {"tasks": "2.0.0"}},
+        })
         self.assertEqual(FOLLOW.install_tools(self.repo, self.options()), "")
-        self.assertEqual(self.calls(), [LIST, update(A), update(O), upgrade(f"dev-infra@{O}")])
-        self.assertEqual(self.installed()[f"dev-infra@{O}"], "2.0.0")
+        self.assertEqual(self.calls(), [LIST, update(A), update(O), upgrade(f"tasks@{O}")])
+        self.assertEqual(self.installed()[f"tasks@{O}"], "2.0.0")
         self.assert_clean_lock()
 
 
