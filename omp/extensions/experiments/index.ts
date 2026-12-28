@@ -169,12 +169,13 @@ export default function experiments(pi: ExtensionAPI): void {
 			...(ctx.model.maxTokens !== undefined ? { maxTokens: ctx.model.maxTokens } : {}),
 		};
 		// Read at each hook, so a run whose tools changed is changed for the tools it has now. Without them the vendor
-		// base leaves out every row about a tool, so a failure is logged rather than hidden.
+		// base's prompt blocks leave out every row about a tool (its request rewrite then takes the request's tools), so
+		// a failure is logged rather than hidden.
 		let tools: string[] | undefined;
 		try {
 			tools = pi.getActiveTools();
 		} catch (error) {
-			pi.logger.error("experiments: getActiveTools failed; the vendor base leaves out its rows about tools", { error: String(error) });
+			pi.logger.error("experiments: getActiveTools failed; the vendor base takes the tools from each request", { error: String(error) });
 		}
 		return { rootId: rootIdFromPath(sm.getSessionFile()) ?? (subagent ? undefined : sm.getSessionId()), agent: ctx.agent?.name, subagent, model, tools, now: Date.now() };
 	};
