@@ -230,6 +230,21 @@ class CrashCleanup(BoundedTestCase):
                 for delivered in self.crash_dir.glob("*.delivered.log"):
                     delivered.rename(record)
 
+    def test_a_long_record_makes_a_short_note(self) -> None:
+        self.crash_dir.mkdir(parents=True)
+        record = self.crash_dir / f"{SESSION}.log"
+        script = "sh -c set -eu\n" + "export LONG=1\n" * 20
+        text = "## x\n" + "".join(f"pid={pid} cwd=/ cmd={script}\n" for pid in range(1, 1307))
+        record.write_text(text, "utf-8")
+        note = Path(self.bash('crash_note "$@"', "-r", SESSION).stdout.strip()).read_text(encoding="utf-8")
+        self.assertLess(len(note), 8000)
+        self.assertIn("pid=1 cwd=/ cmd=sh -c set -eu\n", note)
+        listed = note.count("\npid=")
+        self.assertIn(f"\n{1306 - listed} more are in the full record.\n", note)
+        (delivered,) = self.crash_dir.glob("*.delivered.log")
+        self.assertIn(str(delivered), note)
+        self.assertEqual(delivered.read_text(encoding="utf-8"), text)
+
     def test_no_note_without_a_named_resume_or_with_the_callers_own(self) -> None:
         self.crash_dir.mkdir(parents=True)
         record = self.crash_dir / f"{SESSION}.log"
