@@ -51,13 +51,14 @@ records there.
 `dotfiles-follow --team-catalog [--installer] [--repo DIR]` runs the marketplace part of step 7.
 It returns `0` on success or `1` on ordinary failure. Without `--installer` it runs the personal
 Oh My Pi and Claude Code updates. With `--installer` it runs only Oh My Pi, including fresh
-installs, and returns `3` if cutover recovery is unresolved or lock contention prevents checking it.
+installs. An installer-mode failure returns `3` unless the step confirmed under lock that any
+earlier switch and any switch started by this run have settled.
 
 The step saves the lock's original working bytes for restoration and leaves the Git index alone.
 The next run settles an interrupted cutover under the marketplace locks before starting updates.
 On recovery failure, the step reports why and keeps the saved state for retry. On `SIGTERM` it stops the
-running command, attempts rollback, and exits `143`, or `3` in installer mode if rollback
-leaves an unresolved cutover. `SIGKILL` leaves recovery to the next locked run. The installer
+running command, attempts rollback, and exits `143`, or `3` in installer mode when it cannot
+confirm that the switch has settled. `SIGKILL` leaves recovery to the next locked run. The installer
 stops before other marketplace commands when the team step exits `3` or reports a signal
 status such as `137` for `SIGKILL`.
 
@@ -214,9 +215,10 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    - The replacement plugin is `agent-infra`, whose catalog is in `theorem-labs/agent-infra`, a
      2.8 GB repository. Oh My Pi has no sparse clone, so it reads that catalog from a clone this
      step keeps: `agent-infra-catalog` in `$XDG_DATA_HOME` (default `~/.local/share`), cloned with
-     `--depth 1 --filter=blob:none --sparse` and checking out `.claude-plugin` and
-     `plugins/agent-infra` alone. The step registers that directory as a local catalog, the
-     commands the README of `theorem-labs/verification-skills` gives a person.
+     `--depth 1 --filter=blob:none --sparse`. The sparse checkout includes `.claude-plugin` and
+     `plugins/agent-infra` plus files directly in their parent directories, including the root.
+     The step registers the clone as a local catalog, as described in the
+     `theorem-labs/verification-skills` README.
      - Oh My Pi never fetches a local catalog, so on every run where `agent-infra` is registered the
        step first brings the clone to `main` as published: `fetch` of `main` by name, then
        `checkout --force` and `clean -ffdx`, and it stops unless the clone then matches `main`
@@ -265,8 +267,8 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
 
    `dotfiles-sync`'s tools step and `installers/omp.sh` run the same step through
    `dotfiles-follow --team-catalog` (above).
-   The Oh My Pi installer exits `3` before updating other marketplaces if recovery is unresolved
-   or lock contention prevents the team step from checking it.
+   The Oh My Pi installer exits `3` before updating other marketplaces when the team step cannot
+   confirm that no switch is pending.
    The step does not own the other lock entries: an entry of another catalog, a plugin of the team
    catalog outside the four, and one of the four installed under another repository's catalog or
    under two IDs. When the step's `list` fails, it owns all four and reports why. For each entry it

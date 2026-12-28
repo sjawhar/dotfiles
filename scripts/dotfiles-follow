@@ -66,8 +66,8 @@ What one run does:
      installed team plugin in place to that release. If agent-infra is not ready, the step
      leaves the team's installed copies alone. Oh My Pi reads agent-infra as a local catalog, a
      clone of theorem-labs/agent-infra at agent-infra-catalog in $XDG_DATA_HOME (default
-     ~/.local/share) that checks out only .claude-plugin and plugins/agent-infra. On every run where
-     agent-infra is registered, the step fetches main into the clone it is registered from, checks
+     ~/.local/share) with .claude-plugin and plugins/agent-infra as its sparse checkout directories.
+     On every run where agent-infra is registered, the step fetches main into its registered clone, checks
      it out over any local change and deletes every untracked file before `plugin marketplace
      update agent-infra`; when that fails it says so, and nothing installs from the clone in that
      run. A registration of the repository itself (a 464 MB clone) moves to the clone by one atomic
@@ -428,13 +428,8 @@ RETIRED_TEAM_PLUGINS = ("engineering", "dev-infra")
 REPLACEMENT_SOURCE = "theorem-labs/agent-infra"
 REPLACEMENT_NAME = "agent-infra"
 REPLACEMENT_ID = f"{REPLACEMENT_NAME}@{REPLACEMENT_NAME}"
-# Oh My Pi has no sparse clone, and its clone of the whole of REPLACEMENT_SOURCE is 464 MB, so it
-# reads the replacement as a local catalog: a kept clone that checks out REPLACEMENT_PATHS alone
-# and fetches each blob when it needs it (replacement_clone). Oh My Pi never fetches a local
-# catalog, so the step brings the clone to REPLACEMENT_REF as published before `marketplace
-# update`: it fetches that branch, checks it out over any local change and deletes every file Git
-# does not track. The commands are the ones the README of TEAM_CATALOG_SOURCE gives a person,
-# under "Install and enable Agent Infra" and "Updating".
+# Oh My Pi cannot clone a repository sparsely or fetch a local catalog. Maintain the clone
+# before asking Oh My Pi to read it as a local catalog, as in TEAM_CATALOG_SOURCE's README.
 REPLACEMENT_REMOTE = f"https://github.com/{REPLACEMENT_SOURCE}.git"
 REPLACEMENT_REF = "main"
 REPLACEMENT_PATHS = (".claude-plugin", "plugins/agent-infra")
@@ -1423,8 +1418,8 @@ def replacement_registration(listed: list[tuple[str, str]]) -> tuple[str | None,
 
 
 def require_sparse_clone(clone: Path, git: Callable[..., str]) -> None:
-    """Stop unless CLONE is a clone of REPLACEMENT_REMOTE that checks out REPLACEMENT_PATHS alone
-    and fetches blobs on demand. GIT runs a Git command in a directory."""
+    """Require the configured origin, sparse checkout directories and on-demand blob fetching.
+    GIT runs a Git command in a directory."""
     held = (
         git(["config", "remote.origin.url"], clone, check=False).strip(),
         git(["config", "--bool", "core.sparseCheckout"], clone, check=False).strip(),
@@ -1894,13 +1889,14 @@ class Cutover:
         finally:
             os.close(fd)
 
-    def start(self, clone: Path) -> None:
+    def start(self, clone: Path, downloads: MarketplaceDownloads) -> None:
         if self.download.is_symlink() or (self.download / "marketplace.json").is_symlink():
             raise OSError("the cutover download and catalog must not be symlinks")
         if os.path.lexists(self.backup):
             raise FileExistsError(self.backup)
         # Reserve a new cache name under the registry lock before creating the backup.
         # Until this reference becomes the active anchor nothing can mutate live state.
+        downloads.cutover_unresolved = True
         self.preparing.symlink_to(self.backup)
         self.sync_directory(self.anchor.parent)
         self.backup.mkdir(mode=0o700)
@@ -2210,9 +2206,9 @@ def recover_cutover(downloads: MarketplaceDownloads, plugins: Path) -> None:
     try:
         finished = anchor.with_name(anchor.name + ".settled")
         preparing = anchor.with_name(anchor.name + ".preparing")
-        active = os.path.lexists(anchor)
-        settled = os.path.lexists(finished)
-        reserved = os.path.lexists(preparing)
+        active = cutover_identity(anchor) is not None
+        settled = cutover_identity(finished) is not None
+        reserved = cutover_identity(preparing) is not None
         if sum((active, settled, reserved)) > 1:
             raise OSError("more than one cutover reference exists")
         if not (active or settled or reserved):
@@ -2282,19 +2278,15 @@ def save_cutover(downloads: MarketplaceDownloads, plugins: Path, clone: Path) ->
     backup = cache / f"{Cutover.PREPARING_BACKUP_PREFIX}{os.urandom(16).hex()}"
     state = Cutover(plugins, backup)
     downloads.cutover_state = state
-    try:
-        state.start(clone)
-    except OSError:
-        if os.path.lexists(state.preparing) or os.path.lexists(state.anchor):
-            downloads.cutover_unresolved = True
-        raise
+    state.start(clone, downloads)
 
     def finish() -> None:
         try:
             state.finish(downloads, commit=downloads.committed)
         except (OSError, ValueError) as error:
             downloads.restore_failure = f"cannot settle marketplace cutover backup {display_path(backup)}: {error}"
-            downloads.cutover_unresolved = True
+        else:
+            downloads.cutover_unresolved = False
 
     downloads.stack.callback(finish)
     state.data.mkdir()
@@ -3116,19 +3108,18 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
     of the four only to end a move. With INSTALLER it is installers/omp.sh's call: omp from PATH
     with the environment as given, an install of each of the four that is missing and an upgrade
     of one below the lock. Notes go to stdout and each failure to stderr, its first line starting
-    `dotfiles-follow: team catalog: ` and omp's last lines indented under it. Returns 1 after a
-    failure, else 0. With INSTALLER, returns 3 if cutover recovery is unresolved or lock contention
-    prevents checking it.
+    `dotfiles-follow: team catalog: ` and omp's last lines indented under it. Returns 0 on success.
+    With INSTALLER, a failure returns 3 unless the locked transaction confirmed that no cutover is
+    pending and any cutover started by this run settled. Ordinary failures return 1.
 
     The step puts back the lock's original bytes, including any uncommitted edit. SIGTERM
-    exits 143 after stopping the running command and attempting rollback. If rollback fails,
-    keep the backup for the next locked run and return 3 in installer mode.
+    exits 143 after stopping the running command and attempting rollback, or 3 in installer mode
+    if the cutover state is still unknown.
     """
 
     prefix = "dotfiles-follow: team catalog: "
     lock = repo / MARKETPLACE_LOCK
     downloads = None
-    unresolved = False
     try:
         with marketplace_transaction(lock.parent) as downloads:
             target = None if installer else catalog_target(repo, MARKETPLACE_COMMAND_TIMEOUT)
@@ -3152,14 +3143,13 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
             downloads.committed = code == 0
     except CutoverRecoveryError as error:
         print(f"{prefix}{error}", file=sys.stderr, flush=True)
-        unresolved = True
         code = 1
     except BlockingIOError as error:
         print(f"{prefix}cannot lock the Oh My Pi marketplace step in {display_path(lock.parent)}: {error}", file=sys.stderr, flush=True)
-        # The transaction yields only after acquiring its locks and checking recovery.
-        unresolved = downloads is None
         code = 1
-    except (OSError, ValueError, AttributeError, KeyError, TypeError) as error:
+    except Exception as error:
+        if not installer and not isinstance(error, (OSError, ValueError, AttributeError, KeyError, TypeError)):
+            raise
         print(f"{prefix}marketplace state is UNKNOWN: {error}", file=sys.stderr, flush=True)
         code = 1
     except SystemExit as stopped:
@@ -3170,7 +3160,9 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
         if downloads is not None and downloads.restore_failure:
             print(f"{prefix}{downloads.restore_failure}", file=sys.stderr, flush=True)
             code = 1
-    if installer and (unresolved or (downloads is not None and downloads.cutover_unresolved)):
+    # Entering the transaction proves recovery completed under lock. Starting another switch
+    # invalidates that proof until its own commit or rollback finishes.
+    if installer and (downloads is None or downloads.cutover_unresolved):
         return TEAM_CATALOG_UNRESOLVED_CUTOVER
     return code
 
@@ -3915,8 +3907,8 @@ def main() -> int:
         help=(
             "with --team-catalog, as installers/omp.sh calls it: omp from PATH with the environment as"
             " given and no stop on a legion profile; install each of the four plugins that is missing"
-            " and upgrade one below the lock. Exit 3 if cutover recovery is unresolved or lock"
-            " contention prevents checking it"
+            " and upgrade one below the lock. Exit 3 if a failure leaves it unable to confirm"
+            " that no marketplace cutover is pending"
         ),
     )
     parser.add_argument("--delete-retired-entry", type=Path, help=argparse.SUPPRESS)

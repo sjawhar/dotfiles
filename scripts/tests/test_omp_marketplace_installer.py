@@ -862,6 +862,7 @@ raise SystemExit(runpy.run_path({str(FOLLOW_SCRIPT)!r})["main"]())
         marker = self.root / "follower-checkpoint"
         upgrade = ["plugin", "upgrade", f"engineering@{CATALOG}", "--scope=user"]
         driver = f"""#!/usr/bin/env python3
+import builtins
 from pathlib import Path
 import os
 import runpy
@@ -869,6 +870,7 @@ import signal
 
 main = runpy.run_path({str(FOLLOW_SCRIPT)!r})["main"]
 fault = {fault!r}
+rollback_error = getattr(builtins, fault, OSError)
 real_command = main.__globals__["run_command"]
 real_team_step = main.__globals__["run_team_catalog_locked"]
 
@@ -892,12 +894,12 @@ def fail_after_team_step(*args, **kwargs):
 rename = Path.rename
 def rename_during_rollback(source, target):
     if source == Path({str(install_store)!r}) and target.name.startswith("discard-"):
-        raise OSError(f"fixture refused to rename the install store after {{fault}}")
+        raise rollback_error(f"fixture refused to rename the install store after {{fault}}")
     return rename(source, target)
 
 if fault != "SIGKILL":
     Path.rename = rename_during_rollback
-if fault == "OSError":
+if fault in ("OSError", "TypeError", "RuntimeError"):
     main.__globals__["run_team_catalog_locked"] = fail_after_team_step
 else:
     main.__globals__["run_command"] = interrupt_after_upgrade
@@ -967,6 +969,16 @@ raise SystemExit(main())
 
         self.assertIn("fixture failed after the locked team catalog step", run.stderr)
         self.assertIn("fixture refused to rename the install store after OSError", run.stderr)
+        self.assertEqual((run.returncode, self.late_marketplace_updates()), (3, []), run.stdout + run.stderr)
+
+    def test_entrypoint_stops_when_rollback_raises_type_error(self) -> None:
+        run = self.run_installer_with_follower_fault("TypeError")
+        self.assertIn("fixture refused to rename the install store after TypeError", run.stderr)
+        self.assertEqual((run.returncode, self.late_marketplace_updates()), (3, []), run.stdout + run.stderr)
+
+    def test_entrypoint_stops_when_rollback_raises_runtime_error(self) -> None:
+        run = self.run_installer_with_follower_fault("RuntimeError")
+        self.assertIn("fixture refused to rename the install store after RuntimeError", run.stderr)
         self.assertEqual((run.returncode, self.late_marketplace_updates()), (3, []), run.stdout + run.stderr)
 
     def test_entrypoint_continues_when_the_follower_exits_127(self) -> None:

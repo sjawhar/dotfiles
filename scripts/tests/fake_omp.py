@@ -626,8 +626,8 @@ OUTSIDE_PATHS = "envoy/outside.txt"
 
 def publish_agent_infra(remote: Path, version: str | None = "2.0.0", skill: str = "Synthetic skill\n", branch: str = "main") -> str:
     """Commit theorem-labs/agent-infra's catalog at VERSION (none in the catalog or the plugin's
-    manifest when None), its one skill holding SKILL, and a file outside .claude-plugin and
-    plugins/agent-infra, on BRANCH of REMOTE, a repository the first call makes and that serves
+    manifest when None), a root README, its one skill holding SKILL, and a file outside
+    .claude-plugin and plugins/agent-infra, on BRANCH of REMOTE. The repository serves
     partial clones. REMOTE's HEAD, the branch a clone follows by default, is left on BRANCH. Returns
     the commit."""
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(remote.parent), "GIT_CONFIG_GLOBAL": os.devnull,
@@ -648,6 +648,7 @@ def publish_agent_infra(remote: Path, version: str | None = "2.0.0", skill: str 
         _ = git("checkout", "-q", *([branch] if exists else ["-b", branch]))
     stamp = {} if version is None else {"version": version}
     files = {
+        "README.md": "Synthetic agent-infra repository\n",
         ".claude-plugin/marketplace.json": json.dumps({"name": "agent-infra", "plugins": [
             {"name": "agent-infra", **stamp, "source": "./plugins/agent-infra"}]}),
         "plugins/agent-infra/.claude-plugin/plugin.json": json.dumps({"name": "agent-infra", **stamp}),

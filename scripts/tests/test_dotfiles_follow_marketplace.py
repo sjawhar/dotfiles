@@ -1934,15 +1934,16 @@ class TeamCatalogStep(unittest.TestCase):
         return machine
 
     def assert_sparse_clone(self, machine: SimpleNamespace, commit: str) -> None:
-        """The clone is at COMMIT, checks out .claude-plugin and plugins/agent-infra alone, and
-        fetches blobs on demand."""
+        """Check the sparse partial clone at COMMIT and the files Git put on disk."""
         clone = machine.clone
         self.assertEqual(self.git(clone, "rev-parse", "HEAD").decode().strip(), commit)
         self.assertEqual(self.git(clone, "config", "--bool", "core.sparseCheckout").decode().strip(), "true")
-        self.assertEqual(self.git(clone, "sparse-checkout", "list").decode().split(), [".claude-plugin", "plugins/agent-infra"])
         self.assertEqual(self.git(clone, "config", "remote.origin.partialclonefilter").decode().strip(), "blob:none")
-        self.assertTrue((clone / "plugins/agent-infra/skills/sample/SKILL.md").is_file())
-        self.assertFalse((clone / fake_omp.OUTSIDE_PATHS).exists())
+        for path in ("README.md", ".claude-plugin/marketplace.json", "plugins/agent-infra/skills/sample/SKILL.md"):
+            self.assertEqual((clone / path).read_bytes(), self.git(machine.remote, "show", f"{commit}:{path}"), path)
+        outside = Path(fake_omp.OUTSIDE_PATHS)
+        self.assertTrue((machine.remote / outside).is_file(), outside)
+        self.assertFalse(os.path.lexists(clone / outside.parts[0]), outside)
 
     def registered_row(self, machine: SimpleNamespace) -> dict[str, str]:
         """agent-infra's one row in Oh My Pi's registry."""
@@ -2213,6 +2214,81 @@ with patch.object(os, "fdopen", interrupt_write), patch.object(os, "mkdir", inte
 
     def cutover_backups(self, machine: SimpleNamespace) -> list[Path]:
         return sorted((machine.lock.parent / "cache").glob(".cutover-before-*"))
+
+    def test_installer_stops_when_data_home_hides_an_interrupted_cutover(self) -> None:
+        machine = self.cutover_machine()
+        self.interrupt_cutover(machine, "upgrade")
+        self.assert_registered_from_clone(machine)
+        anchor = machine.registry.with_name(".marketplaces.json.dotfiles-follow-cutover")
+        backup = anchor.readlink()
+        journal = (backup / "state").read_bytes()
+        self.assertEqual(json.loads(journal)["phase"], "active")
+        interrupted = self.cutover_snapshot(machine)
+        calls = self.calls(machine)
+
+        read_only = machine.repo.parent / "read-only"
+        read_only.mkdir(mode=0o555)
+        if os.access(read_only, os.W_OK):
+            self.skipTest("requires a user that cannot create a directory under mode 0555")
+        env = {**machine.env, "XDG_DATA_HOME": str(read_only / "data")}
+        blocked = self.mode(machine, "--installer", env=env)
+        print(f"unwritable data home: installer mode exited {blocked.code}\n{blocked.err}", end="")
+        self.assertIn("Permission denied", blocked.err, blocked.context())
+        self.assertEqual(anchor.readlink(), backup)
+        self.assertEqual((backup / "state").read_bytes(), journal)
+        self.assertEqual(self.cutover_snapshot(machine), interrupted)
+        self.assertEqual(self.calls(machine), calls)
+
+        recovered = self.mode(machine, "--installer")
+        print(f"writable data home: installer mode exited {recovered.code}")
+        self.assertEqual(recovered.code, 0, recovered.context())
+        self.assertFalse(os.path.lexists(anchor))
+        self.assertEqual(self.cutover_backups(machine), [])
+        self.assert_registered_from_clone(machine)
+        self.assert_lock_at_head(machine)
+        self.assertEqual(blocked.code, 3, blocked.context())
+
+    def test_installer_stops_when_recording_a_cutover_reservation_raises(self) -> None:
+        machine = self.cutover_machine()
+        original = self.cutover_snapshot(machine)
+
+        with (
+            unittest.mock.patch.dict(os.environ, machine.env, clear=True),
+            unittest.mock.patch.object(FOLLOW.Cutover, "persist", side_effect=TypeError("cannot encode the cutover journal")),
+        ):
+            code = FOLLOW.run_team_catalog(machine.repo, installer=True)
+
+        preparing = machine.registry.with_name(".marketplaces.json.dotfiles-follow-cutover.preparing")
+        self.assertTrue(preparing.readlink().is_dir())
+        self.assertEqual(self.cutover_snapshot(machine), original)
+        print(f"interrupted reservation: installer mode exited {code}")
+        self.assertEqual(code, 3)
+
+    def test_team_catalog_stops_when_an_active_cutover_marker_cannot_be_read(self) -> None:
+        machine = self.cutover_machine()
+        self.interrupt_cutover(machine, "upgrade")
+        anchor = machine.registry.with_name(".marketplaces.json.dotfiles-follow-cutover")
+        self.assertTrue(anchor.is_symlink())
+        calls = self.calls(machine)
+
+        def deny_marker(check):
+            def lookup(path, *args, **kwargs):
+                if path in (anchor, str(anchor)):
+                    raise PermissionError(f"cannot stat {anchor.name}")
+                return check(path, *args, **kwargs)
+            return lookup
+
+        with (
+            unittest.mock.patch.dict(os.environ, machine.env, clear=True),
+            unittest.mock.patch.object(os, "lstat", deny_marker(os.lstat)),
+            unittest.mock.patch.object(os, "stat", deny_marker(os.stat)),
+        ):
+            installer = FOLLOW.run_team_catalog(machine.repo, installer=True)
+            sync = FOLLOW.run_team_catalog(machine.repo, installer=False)
+
+        print(f"unreadable cutover marker: installer mode exited {installer}, sync mode exited {sync}")
+        self.assertEqual((installer, sync), (3, 1))
+        self.assertEqual(self.calls(machine), calls)
 
     def test_cutover_reclaims_preparing_backup_after_sigkill_before_switch(self) -> None:
         clean = self.cutover_machine()
