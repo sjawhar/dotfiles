@@ -541,7 +541,7 @@ crash_dir="${XDG_STATE_HOME:-$HOME/.local/state}/omp/crash-cleanup"
 # delivered. A caller's own --append-system-prompt wins: the note is not added, and the shim says where
 # the record is.
 crash_note() {
-    local want="" arg next=0 own=0 note prefix
+    local want="" arg next=0 own=0 note prefix delivered
     local -a records=()
     for arg in "$@"; do
         if ((next)); then
@@ -572,14 +572,18 @@ crash_note() {
         return 0
     fi
     note="${records[0]%.log}.note.md"
+    delivered="${records[0]%.log}.$(date +%s).delivered.log"
     {
         echo "# Processes the omp launcher stopped after this session crashed"
         echo
-        echo "This session's previous omp process ended by a signal. The launcher (shims/omp) then stopped the processes it had left in its memory scope, so their memory is free again. Each stopped process is below, with its pid, working directory and command line. Start again the servers and watchers you still need. Test runs and other finished work need nothing. Each \`kept\` line is a process the launcher left running: omp's daemon broker, or a service it runs in persist or detached mode or for another session."
+        echo "This session's previous omp process ended by a signal. The launcher (shims/omp) then stopped the processes it had left in its memory scope, so their memory is free again. Each stopped process is below, with its pid, working directory and command line. Start again the servers and watchers you still need. Test runs and other finished work need nothing. Each \`kept\` line is a process the launcher left running: omp's daemon broker, or a service it runs in persist or detached mode or for another session. The full record is $delivered."
         echo
-        cat "${records[0]}"
+        # Every request carries this note and no compaction removes it, so it stays under about 6 KB.
+        awk '/^(## |pid=|kept )/ { line = substr($0, 1, 200); size += length(line) + 1
+                if (size <= 6000) print line; else more++ }
+            END { if (more) printf "%d more are in the full record.\n", more }' "${records[0]}"
     } >"$note"
-    mv -f "${records[0]}" "${records[0]%.log}.$(date +%s).delivered.log"
+    mv -f "${records[0]}" "$delivered"
     echo "$note"
 }
 if note=$(crash_note "$@") && [[ -n $note ]]; then
