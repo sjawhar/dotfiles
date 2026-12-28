@@ -9291,6 +9291,8 @@ class InProcess(unittest.TestCase):
                     return found
 
                 def staging_for(path: str) -> Any:
+                    if time.monotonic() >= self.m.BUDGET.ends:  # no staging directory is made or looked up past it
+                        after.append(f"staging_for {path}")
                     made = real_staging_for(path)
                     if when == "as its staging directory is made":
                         spend()
@@ -9358,6 +9360,7 @@ class InProcess(unittest.TestCase):
                     self.assertIn("cache-dirs: time budget reached; 1 folders left for the next run", said)
                 else:
                     self.assertIn(f"keep {cache}: the run's time budget is spent", said)
+                    self.assertEqual([a for a in after if a.startswith("staging_for ")], [], said)  # Sol's mutants: K12
 
     def test_cache_dirs_reads_the_pressure_as_it_searches(self) -> None:
         # Sol's review of c553043f: the search opened every tag under its roots before its first read of
@@ -9471,11 +9474,14 @@ class InProcess(unittest.TestCase):
     def test_a_wait_in_one_staged_walk_makes_the_read_stale_for_the_next(self) -> None:
         # Sol's review of 2afe37a9: a wait on the memory pressure in the walk of one staged directory,
         # which was kept, left the next one to the read of /proc taken before the wait, in a run's
-        # judgment and in recovery. A read carries the wait it was handed over with (Scan.waited).
-        for recovery in (False, True):
-            with self.subTest(recovery=recovery):
+        # judgment and in recovery. A read carries the wait it was handed over with (Scan.waited). In
+        # recovery, the read before the wait is not used for the next walk either: a build that held the
+        # second and ended during the wait does not keep it. A run's walk still checks against the read it
+        # was handed, and keeps a directory a holder there held: the safe side, left as it is.
+        for recovery, change in ((False, "began"), (True, "began"), (True, "ended")):
+            with self.subTest(recovery=recovery, change=change):
                 self.fresh_run()
-                root = self.root / f"recovery-{recovery}" / "src"
+                root = self.root / f"recovery-{recovery}-{change}" / "src"
                 paths, keys = [], []
                 for slot in ("first", "second"):
                     p = root / slot / "target"
@@ -9505,8 +9511,8 @@ class InProcess(unittest.TestCase):
                     scan.finish()
                     scan.recovery_stagings = step.recovery_stagings
                     scan.inodes[keys[0]] = "a build"  # the first is held all along
-                    if waited:
-                        scan.inodes[keys[1]] = "a build that began during the wait"
+                    if waited == (change == "began"):
+                        scan.inodes[keys[1]] = f"a build that {change} during the wait"
                     return scan
 
                 def run(args: list[str], **kwargs: Any) -> Any:
@@ -9536,7 +9542,10 @@ class InProcess(unittest.TestCase):
                 said = out.getvalue()
                 self.assertEqual(walked, ["first", "second"], said)
                 self.assertTrue(waited, said)
-                self.assertEqual(rms, [], said)
+                if change == "began":
+                    self.assertEqual(rms, [], said)
+                else:  # the second (its staged name carries 2...2), which nothing held once the wait was over, went
+                    self.assertEqual([Path(r).name.split("~")[0][-5:] for r in rms], ["22222"], said)
 
     def check_discard_stopped_before_rm(self, on_mark: Callable[[Path, Path], None], *patches: Any,
                                         between: Callable[[Path, Path], None] | None = None, rm_starts: bool = True,
