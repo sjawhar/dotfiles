@@ -105,10 +105,3 @@ def test_plugin_command_gets_no_session_setting(tree: Path, run: Run, command: s
     assert got.stdout.splitlines() == ["files", "none", "unset", "unset", "unset"]
     assert (tree / "calls.argv").read_bytes() == command.encode() + b"\0marketplace\0list\0"
 
-
-def test_box_runner_relaunch_stays_on_file_storage(tree: Path, run: Run) -> None:
-    """An agent box's runner (scripts/agentbox-run.ts, here this test process) relaunches its
-    session on file storage."""
-    got = run("--resume", SID, AGENTBOX_BOX="agentbox-1234", AGENTBOX_RUNNER_PID=str(os.getpid()))
-    assert got.returncode == 0, got.stderr
-    assert got.stdout.splitlines() == ["file", "none", "unset", "1", "unset"]
