@@ -390,10 +390,12 @@ is left of it over the steps still to run, the last step all that is left (Budge
 with more work than that stops at its share as at the budget, fails nothing, says so ("session-tmp:
 its share of the run's time budget is spent (...)"), and the run goes on with its next step, which
 also gets what an earlier step left of its own: on sami-devbox on 2026-12-27 18:04Z session-tmp
-spent the whole 4 h, and scratch-mktemp, stale-tmp and bazel-orphans did not run. The git records
-of the worktrees in folders a step removed that its share stopped go after the last step, in what is
-left of the run's own budget (forget_records_left), since nothing finds one again once its folder is
-gone, and a later step keeps its share. Each read
+spent the whole 4 h, and scratch-mktemp, stale-tmp and bazel-orphans did not run. A step with a
+later step to run leaves the git records of the worktrees in the folders it removed for after the
+last step, in what is left of the run's own budget (forget_records_left): an rm as the owner has a
+limit of its own, which would spend a later step's share, and nothing finds a record again once its
+folder is gone. None starts past the budget; a run sent SIGTERM, paused out on memory pressure, or
+with a removal worker it lost or could not reap starts none of them, and says how many stay. Each read
 of /proc runs in a child process of this script, in a process group of its own (scan_processes),
 and has until AGENT_CLEAN_GUARD_SECONDS (600) after it began, or the budget if sooner: then the whole
 group is killed, the namespace readers it started too, and the kernel closes what they held. A read
@@ -767,10 +769,6 @@ class Budget:
         """The run's own budget again, after a step's share (run_steps); a spent run budget stays spent."""
         if self.step:
             self.ends, self.step, self.reached = self.run_ends, "", False
-
-    def share_only(self) -> bool:
-        """Whether what is spent is a step's share, not the run's own budget (Step.leave_records)."""
-        return bool(self.step) and time.monotonic() < self.run_ends
 
     def left(self) -> float:
         """The seconds left (inf with no budget; 0 or less once it is spent)."""
@@ -4055,14 +4053,16 @@ def owner_prefix(repo: str, seconds: int = GIT_SECONDS) -> list[str] | str:
             "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes"]
 
 
-def as_owner(repo: str, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str] | str:
-    """ARGS run on REPO's behalf (owner_prefix), or why it could not start or timed out. It is given no
-    fd of the run's lock: it runs as another user, from a PATH that user controls, and a program holding
-    the run's open lock file could release the run's flock (LOCK_UN) while the run still held it."""
+def as_owner(repo: str, args: list[str], timeout: int = 300,
+             start_by: float | None = None) -> subprocess.CompletedProcess[str] | str:
+    """ARGS run on REPO's behalf (owner_prefix), or why it could not start or timed out; past START_BY
+    it does not start (run's, StartTooLate). It is given no fd of the run's lock: it runs as another
+    user, from a PATH that user controls, and a program holding the run's open lock file could release
+    the run's flock (LOCK_UN) while the run still held it."""
     prefix = owner_prefix(repo, timeout)
     if isinstance(prefix, str):
         return f"cannot run `{args[0]}` in {repo}: {prefix}"
-    return run([*prefix, *args], timeout=timeout + 30 if ROOT else timeout)
+    return run([*prefix, *args], timeout=timeout + 30 if ROOT else timeout, start_by=start_by)
 
 
 # --- removal -----------------------------------------------------------------------------------
@@ -5543,8 +5543,8 @@ class Step:
         # The walks of the directories removed whose worktree records are not yet removed
         # (forget_records).
         self.removed_staged: list[TreeWalk] = []
-        # The walks of removed directories whose git records its share of the run's budget left, for
-        # after the last step (leave_records, forget_records_left).
+        # The walks of the directories it removed while it had a share of the run's budget, whose git
+        # records go after the last step (forget_records, forget_records_left).
         self.records_left: list[TreeWalk] = []
         # What every read since the batch began held by inode: a later read only adds to it (a rename
         # may break the alias a process reached an object by), until the batch is decided.
@@ -5865,26 +5865,27 @@ class Step:
         path cannot be looked up stays too, and fails the step. A worktree that comes back between that
         check and the rm loses its record and keeps its files. No record of a worktree this run did not
         remove is touched, so one another step or run left staged, or one in a box this host cannot see,
-        keeps its record. Records its step's share of the run's budget stops go after the last step, in
-        what is left of the run's own budget (leave_records, forget_records_left): nothing finds one again
-        once its folder is gone, and the later steps keep their shares."""
+        keeps its record. A step with a share of the run's budget (Budget.share), so a later step to
+        run, leaves these records for after the last step (records_left, forget_records_left): an rm as
+        the owner has a limit of its own (as_owner), which would spend a later step's share, and nothing
+        finds a record again once its folder is gone. The last step removes them as it goes. None starts
+        past the budget (the rm's START_BY)."""
         removed, self.removed_staged = self.removed_staged, []
+        if BUDGET.step:
+            self.records_left.extend(removed)
+            return
         self.forget_walks(removed)
 
     def forget_walks(self, removed: list[TreeWalk]) -> None:
         """forget_records' work, on the walks of the directories REMOVED."""
-        for n, walk in enumerate(removed):
+        for walk in removed:
             if walk.records and BUDGET.spent():  # each rm of a record runs as the owner: none starts past the budget
-                if self.leave_records(removed[n:]):
-                    return
                 say(f"{self.name}: the run's time budget is spent; the git records of the worktrees in {walk.path} stay")
                 continue
             if walk.unknown:
                 say(f"{self.name}: {walk.path} held what could not be read whole; the record of any worktree there stays")
             for admin in walk.records:
                 if BUDGET.spent():  # each rm of a record runs as the owner: none starts past the budget
-                    if self.leave_records(removed[n:]):
-                        return
                     say(f"{self.name}: the run's time budget is spent; the git record {admin} stays")
                     break
                 tree = recorded_tree(admin)
@@ -5907,7 +5908,13 @@ class Step:
                     say(f"FAILED: {cause}")
                     self.fail(cause)
                     continue
-                r = as_owner(common, ["rm", "-rf", "--one-file-system", "--", admin])
+                try:  # the checks above take time too: the rm starts before the budget's end, or not at all
+                    r = as_owner(common, ["rm", "-rf", "--one-file-system", "--", admin],
+                                 start_by=BUDGET.ends if math.isfinite(BUDGET.ends) else None)
+                except StartTooLate:
+                    _ = BUDGET.spent()
+                    say(f"{self.name}: the run's time budget is spent; the git record {admin} stays")
+                    break
                 try:
                     left = "the record still exists" if there(admin) else ""
                 except OSError as e:
@@ -5919,17 +5926,6 @@ class Step:
                     self.fail(cause)
                 else:
                     say(f"forgot the git record of {tree} in {common}")
-
-    def leave_records(self, walks: list[TreeWalk]) -> bool:
-        """Whether the git records of WALKS wait for after the last step (records_left): only when its
-        share of the run's budget, not the run's own, is spent, said. One gone by then is passed."""
-        if not BUDGET.share_only():
-            return False
-        left = [walk for walk in walks if walk.records]
-        self.records_left.extend(left)
-        say(f"{self.name}: its share of the run's time budget is spent; the git records of the worktrees in "
-            + f"{len(left)} removed folders go after the last step")
-        return True
 
     def decide(self, pending: list[Staged], cap: bool = True) -> None:
         """flush()'s decisions on PENDING, which each leaves once it is decided (judge; CAP is its).
@@ -8405,15 +8401,22 @@ def main(argv: list[str]) -> int:
         stop_beat()
 
 
-def forget_records_left(steps: list[Step]) -> None:
-    """The git records the steps' shares left (Step.leave_records), after the last step, in what is left
-    of the run's own budget: nothing finds one again once its folder is gone, and every step has had its
-    share. An error here, a SIGTERM too, fails its step, as in the step, and leaves the rest."""
+def forget_records_left(steps: list[Step], stopped: str = "") -> None:
+    """The git records the steps with a share left (Step.forget_records), after the last step, in what is
+    left of the run's own budget: nothing finds one again once its folder is gone, and every step has had
+    its share. A run STOPPED (why: a SIGTERM, a pause on memory pressure, a removal worker it could not
+    reap) starts none, and says how many stay. An error here, a SIGTERM too, fails its step, as in the
+    step, and leaves the rest."""
     for step in steps:
         left, step.records_left = step.records_left, []
         if not left:
             continue
-        DOING.now(f"{step.name}: the git records its share left")
+        count = sum(1 for walk in left if walk.records)
+        if stopped:
+            if count:
+                say(f"{step.name}: the git records of the worktrees in {count} removed folders stay: {stopped}")
+            continue
+        DOING.now(f"{step.name}: the git records of the worktrees in {count} removed folders")
         try:
             step.forget_walks(left)
         except Exception as e:  # noqa: BLE001 - any error must be recorded, then the run fails
@@ -8487,8 +8490,11 @@ def run_steps(names: list[str], apply: bool, steps: list[Step], leftovers_ok: bo
                 say(f"the read of /proc ran past its end: {', '.join(later)} not run")
             break
     BUDGET.whole()
-    if not terminated and not PACER.paused:
-        forget_records_left(steps)
+    forget_records_left(steps, "the run was sent SIGTERM" if terminated else
+                        "the run paused out on memory pressure" if PACER.paused else
+                        "a removal worker exited unexpectedly or could not be reaped"
+                        if any(w is not None and w.failed for w in (workers, removals))
+                        else "")
     retries = map_retry_counts(steps)
     say(f"map_files retries: {sum(retries.values())} processes succeeded "
         f"(second attempt: {retries['second']}, third attempt: {retries['third']})")

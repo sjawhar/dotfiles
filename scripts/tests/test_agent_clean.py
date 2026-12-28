@@ -7794,14 +7794,15 @@ os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
         self.assertIn(f"keep {x}: the removal guard expired", said)
         self.assertIn(f"the removal guard of {x} expired before its rm began", said)
 
-    def gated_workers(self, started: list[subprocess.Popen[bytes]]) -> Callable[..., Any]:
-        """A Popen whose removal workers wait, before anything else, for a file that never comes; each goes
-        on STARTED."""
+    def gated_workers(self, started: list[subprocess.Popen[bytes]], only: str = "") -> Callable[..., Any]:
+        """A Popen whose removal workers (those whose arguments name ONLY, when given) wait, before anything
+        else, for a file that never comes; each goes on STARTED."""
         real_popen = subprocess.Popen
         gate = self.root / "never"
 
         def popen(args: Any, *extra: Any, **kwargs: Any) -> Any:
-            if args[1:3] == ["-I", "-c"] and "remove_guarded_bazel" in args[3]:
+            if (args[1:3] == ["-I", "-c"] and "remove_guarded_bazel" in args[3]
+                    and (not only or any(only in str(a) for a in args[4:]))):
                 wait = f"import time\nfrom pathlib import Path\nwhile not Path({str(gate)!r}).exists(): time.sleep(0.01)\n"
                 args = [*args[:3], wait + args[3], *args[4:]]
                 child = real_popen(args, *extra, **kwargs)
@@ -7852,25 +7853,41 @@ os.execv("/usr/bin/rm", ["/usr/bin/rm", *sys.argv[1:]])
         # Sol's review of 4092fc4b: a removal worker that outlived its SIGKILL at a step's share (its rm in
         # uninterruptible I/O, modelled by a kill that does nothing) was said and forgotten, and the run
         # went on to the next step while it ran. Now no later step runs, as after a worker that failed.
-        root, _ = self.session_folders("x")
+        # Sol's review of fc8004d0: the git records an earlier step left for after the last step were
+        # still removed, as the repository's owner, while that worker ran. They stay now, said.
+        main = self.pushed_clone(self.root / "src" / "repo")
         scratch = self.root / "scratch"
-        (scratch / "job.aB1c2D" / "sub").mkdir(parents=True)
+        folder = scratch / "rev.aB3dE9"
+        self.locked_worktree(main, folder / "mw")
+        root, (x,) = self.session_folders("x")
+        made = self.root / "tmp" / "old"
+        made.parent.mkdir()
+        _ = made.write_text("x", encoding="utf-8")
         log = self.root / "log.jsonl"
         started: list[subprocess.Popen[bytes]] = []
+        self.fresh_guard()
         try:
-            code, said = self.run_main(["session-tmp", "scratch-mktemp", "--apply"],
+            code, said = self.run_main(["scratch-mktemp", "session-tmp", "stale-tmp", "--apply"],
                                        mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root),
                                                                     "AGENT_CLEAN_SCRATCH_ROOTS": str(scratch),
+                                                                    "AGENT_CLEAN_STALE_ROOTS": str(made.parent),
                                                                     "AGENT_CLEAN_LOG": str(log)}),
-                                       mock.patch.object(self.m.subprocess, "Popen", side_effect=self.gated_workers(started)),
+                                       mock.patch.object(self.m.subprocess, "Popen", side_effect=self.gated_workers(started, str(x))),
                                        mock.patch.object(self.m.BazelRemovals, "kill", staticmethod(lambda child: None)),
-                                       REMOVAL_WORKERS=2, BUDGET_SECONDS=4)
+                                       # run_main sets ROOT: the owner's rm, if it ran, would go through runuser,
+                                       # which only root may use; as this user, as a run without ROOT does.
+                                       mock.patch.object(self.m, "owner_prefix", return_value=[]),
+                                       REMOVAL_WORKERS=2, BUDGET_SECONDS=9)
         finally:
             self.stop_gated(started)
         self.assertEqual(code, 1, said)
         self.assertIn("cannot reap removal worker pid", said)
-        self.assertEqual([s["step"] for s in json.loads(log.read_text(encoding="utf-8"))["steps"]], ["session-tmp"], said)
-        self.assertTrue((scratch / "job.aB1c2D" / "sub").is_dir(), said)
+        self.assertEqual([s["step"] for s in json.loads(log.read_text(encoding="utf-8"))["steps"]], ["scratch-mktemp", "session-tmp"], said)
+        self.assertTrue(made.exists(), said)
+        self.assertFalse(folder.exists(), "the premise: scratch-mktemp removed the folder\n" + said)
+        self.assertIn("mw", self.records(main), f"a git record went while a removal worker ran:\n{said}")
+        self.assertIn("scratch-mktemp: the git records of the worktrees in 1 removed folders stay: "
+                      + "a removal worker exited unexpectedly or could not be reaped", said)
 
     def test_an_rm_that_fails_in_a_removal_worker_fails_its_step_and_the_run_goes_on(self) -> None:
         # Sol's review of 4092fc4b: an rm that failed in a removal worker (EPERM, say) exited 1, which the
@@ -13786,57 +13803,86 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
                 self.assertTrue(step.ok, out.getvalue())
                 self.assertNotIn(record, self.records(main), f"the record of {tree} outlived its folder:\n{out.getvalue()}")
 
-    def test_a_removed_folders_worktree_record_goes_after_the_later_steps_when_its_share_is_spent(self) -> None:
-        # Sol's reviews of 4092fc4b and 2b7db801: a folder removed as its step's share of the run's budget
-        # ran out kept its worktree's locked record, which nothing finds again once the folder is gone,
-        # though the run had time left; and the record's removal, given the run's own budget there and
-        # then, could spend the later steps' time (a 50 s rm as the owner in a 100 s run: session-tmp did
-        # not run). The records a share stops now go after the last step, in what is left of the run.
-        main = self.pushed_clone(self.root / "src" / "repo")
-        scratch = self.root / "scratch"
-        folder, tree = scratch / "rev.aB3dE9", scratch / "rev.aB3dE9" / "mw"
+    def record_run(self, case: str, steps: list[str], rm_takes: float, owner_takes: float = 0.0,
+                   check_takes: float = 0.0) -> tuple[int, str, Path, Path, Path, Path]:
+        """main(STEPS) on a 100 s budget, on a clock that moves only as told: the first rm (scratch-mktemp's
+        folder, holding a locked worktree) takes RM_TAKES s, the owner's rm of a git record OWNER_TAKES s,
+        and the check of a record before it (not_a_record) CHECK_TAKES s. Its exit code and what it said,
+        the repository, the worktree, the session folder and the run's log."""
+        main = self.pushed_clone(self.root / case / "src" / f"repo-{case}")
+        scratch, sessions = self.root / case / "scratch", self.root / case / "session-tmp"
+        tree = scratch / "rev.aB3dE9" / "mw"
         self.locked_worktree(main, tree)
         self.assertIn("mw", self.records(main), "the premise: git records the worktree")
-        sessions, (s,) = self.session_folders("s")
-        log = self.root / "log.jsonl"
+        s = sessions / "s"
+        (s / "sub").mkdir(parents=True)
+        _ = (s / "sub" / "f").write_text("x", encoding="utf-8")
+        log = self.root / case / "log.jsonl"
         clock = SkewedClock()
         read, _ = self.skewed_reads(clock, 0)
-        real_run, real_as_owner = self.m.run, self.m.as_owner
-        skewed = False
+        real_run, real_as_owner, real_check = self.m.run, self.m.as_owner, self.m.not_a_record
+        moved: list[str] = []
 
         def run(args: list[str], **kwargs: Any) -> Any:
-            nonlocal skewed
             r = real_run(args, **kwargs)
-            if args[:1] == ["rm"] and not skewed:
-                skewed = True
-                clock.skew += 51  # scratch-mktemp's share (50 s of the run's 100 s) runs out as its rm ends
+            if args[:1] == ["rm"] and "rm" not in moved:
+                moved.append("rm")
+                clock.skew += rm_takes
             return r
 
         def as_owner(*args: Any, **kwargs: Any) -> Any:
-            clock.skew += 50  # a slow rm of the record, as the repository's owner: past the run's budget
-            return real_as_owner(*args, **kwargs)
+            r = real_as_owner(*args, **kwargs)
+            clock.skew += owner_takes  # the rm, once begun, takes this long
+            return r
 
-        code, said = self.run_main(["scratch-mktemp", "session-tmp", "--apply"],
+        def not_a_record(*args: Any) -> Any:
+            clock.skew += check_takes
+            return real_check(*args)
+
+        code, said = self.run_main([*steps, "--apply"],
                                    mock.patch.dict(os.environ, {"AGENT_CLEAN_SCRATCH_ROOTS": str(scratch),
                                                                 "AGENT_CLEAN_SESSION_ROOTS": str(sessions),
                                                                 "AGENT_CLEAN_LOG": str(log)}),
                                    mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "time", clock),
                                    mock.patch.object(self.m, "run", side_effect=run),
                                    mock.patch.object(self.m, "as_owner", side_effect=as_owner),
+                                   mock.patch.object(self.m, "not_a_record", side_effect=not_a_record),
                                    # run_main sets ROOT, so the owner's rm would go through runuser, which
                                    # only root may use: run it as this user, as a run without ROOT does.
                                    mock.patch.object(self.m, "owner_prefix", return_value=[]),
-                                   BUDGET_SECONDS=100)
-        self.assertTrue(skewed, said)
+                                   BUDGET_SECONDS=100, LOCK=str(self.root / case / "lock" / "run.lock"))
+        self.assertEqual(moved, ["rm"], said)
+        self.assertFalse(tree.parent.exists(), said)
+        return code, said, main, tree, s, log
+
+    def test_a_removed_folders_worktree_record_goes_after_the_later_steps(self) -> None:
+        # Sol's reviews of 4092fc4b, 2b7db801 and fc8004d0: a folder removed as its step's share of the
+        # run's budget ran out kept its worktree's locked record, which nothing finds again once the folder
+        # is gone, though the run had time left; and the owner's rm of a record, which has a limit of its
+        # own (as_owner's 300 s), spent the later step's time when it ran in the step, whether the share was
+        # spent as it began or not (a 50 s rm at 51 s, or a 52 s rm at 49 s, of a 100 s run: session-tmp
+        # did not run). A step with a later step to run now leaves its records for after the last step.
+        for case, rm_takes, owner_takes in (("share-spent", 51, 50), ("share-left", 49, 52)):
+            with self.subTest(case=case):
+                code, said, main, tree, s, log = self.record_run(case, ["scratch-mktemp", "session-tmp"], rm_takes, owner_takes)
+                self.assertEqual(code, 0, said)
+                self.assertFalse(s.exists(), said)
+                self.assertNotIn("not run", said)
+                self.assertNotIn("mw", self.records(main), f"the record of {tree} outlived its folder:\n{said}")
+                self.assertLess(said.index("session-tmp: removed 1 of 1"), said.index(f"forgot the git record of {tree}"), said)
+                line = json.loads(log.read_text(encoding="utf-8"))
+                self.assertEqual([(st["step"], st["ok"]) for st in line["steps"]],
+                                 [("scratch-mktemp", True), ("session-tmp", True)], said)
+
+    def test_no_rm_of_a_git_record_starts_past_the_run_s_budget(self) -> None:
+        # Sol's review of fc8004d0: the checks of a record before its rm take time too, and the owner's rm
+        # began at 101 s of a 100 s run, with no deadline for its start. It has the budget's now (START_BY):
+        # past it, the rm does not start, the record stays, said, and the budget's stop fails nothing.
+        code, said, main, tree, _, _ = self.record_run("past-budget", ["scratch-mktemp"], 0, check_takes=101)
         self.assertEqual(code, 0, said)
-        self.assertFalse(folder.exists(), said)
-        self.assertFalse(s.exists(), said)
-        self.assertIn("scratch-mktemp: its share of the run's time budget is spent", said)
-        self.assertNotIn("not run", said)
-        self.assertNotIn("mw", self.records(main), f"the record of {tree} outlived its folder:\n{said}")
-        self.assertLess(said.index("session-tmp: removed 1 of 1"), said.index(f"forgot the git record of {tree}"), said)
-        line = json.loads(log.read_text(encoding="utf-8"))
-        self.assertEqual([(st["step"], st["ok"]) for st in line["steps"]], [("scratch-mktemp", True), ("session-tmp", True)], said)
+        self.assertIn("mw", self.records(main), f"an rm of the git record of {tree} began past the budget:\n{said}")
+        admin = main / ".git" / "worktrees" / "mw"
+        self.assertIn(f"scratch-mktemp: the run's time budget is spent; the git record {admin} stays", said)
 
     def test_a_folder_kept_from_staging_keeps_its_worktree_record(self) -> None:
         # a goes; b, which the read after its move holds, goes back, and its record stays with it.
