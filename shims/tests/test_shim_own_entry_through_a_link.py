@@ -19,7 +19,9 @@ rule above stops that shape, but a search from the top can still take such a sta
 PATH, with no entry of its own on PATH, takes the first copy of its tool from the top, and a stand-in there that runs
 the shim again by that path loops with it. So each shim exports DOTFILES_<TOOL>_SHIM ("<hops> <call> <tool>:<tool>…",
 as shims/ssh-keygen says): a pass given the same call, the same arguments in the same directory, skips each tool that
-call was handed to, and the pass after eight hand-offs in one chain of processes refuses with one line.
+call was handed to, and the pass after eight hand-offs in one chain of processes refuses with one line. shims/claude
+(claude, and codex through a link to it), whose lookup is its own, carries the same guard, and the hand-back cases
+run it too (GUARDED).
 
 Technique: for each of the six, stubs of the real tool in `first/` and `second/` that print their name and arguments,
 a directory of links to the shims (`links/`), and a stand-in that logs each pass and runs the shim as its child,
@@ -53,6 +55,8 @@ TOOLS = {
     "ssh-keygen": ("-l", "-f", "key.pub"),
     "systemd-run": ("--version",),
 }
+# The shims with that guard: the six, and shims/claude under both its names.
+GUARDED = {**TOOLS, "claude": ("--version",), "codex": ("--version",)}
 # A lookup that loops adds a waiting process on each pass and reaches this limit within seconds; one pass of a shim's
 # lookup needs a handful of tasks.
 TASK_LIMIT = 128
@@ -77,7 +81,7 @@ class OwnEntryThroughALink(BoundedTestCase):
         self.links, self.first, self.second, self.stand_in = (
             self.root / name for name in ("links", "first", "second", "stand-in"))
         self.links.mkdir()
-        for tool in TOOLS:
+        for tool in GUARDED:
             for stub in (self.first, self.second):
                 _ = write_executable(stub / tool, f'#!/bin/sh\nprintf "%s {tool} %s\\n" {stub.name} "$*"\n')
             (self.links / tool).symlink_to(SHIMS / tool)
@@ -98,7 +102,7 @@ class OwnEntryThroughALink(BoundedTestCase):
             "AGENTBOX_IDENTITY_FILE": str(self.root / "no-box-identity"),
             **(extra or {}),
         }
-        return self.launch([str(argv0), *(TOOLS[tool] if args is None else args)], cwd=cwd or self.root, env=env,
+        return self.launch([str(argv0), *(GUARDED[tool] if args is None else args)], cwd=cwd or self.root, env=env,
                            input=input, timeout=TIMEOUT)
 
     def write_stand_in(self, tool: str, through: Path) -> Path:
@@ -142,11 +146,11 @@ class OwnEntryThroughALink(BoundedTestCase):
         return result, self.passes(log)
 
     def utilities(self) -> Path:
-        """A dir holding only the utilities the shims and the stand-in call, so a PATH of it alone holds no tool; and a
-        stub of the Cloud SDK's bq under HOME, where shims/bq looks past PATH."""
+        """A dir holding only the utilities the shims and the stand-in call (bash for shims/claude's `env bash`), so a
+        PATH of it alone holds no tool; and a stub of the Cloud SDK's bq under HOME, where shims/bq looks past PATH."""
         tools = self.root / "tools"
         tools.mkdir()
-        for name in ("readlink", "dirname", "basename", "wc"):
+        for name in ("bash", "readlink", "dirname", "basename", "realpath", "wc"):
             found = shutil.which(name, path="/usr/bin:/bin")
             assert found is not None, name
             (tools / name).symlink_to(found)
@@ -157,12 +161,15 @@ class OwnEntryThroughALink(BoundedTestCase):
         """TOOL's shim found no tool on PATH past its own entry: it failed, or bq ran the Cloud SDK stub."""
         if tool == "bq":
             self.assertEqual((result.returncode, result.stdout), (0, "sdk bq version\n"), result.stderr)
+        elif tool in ("claude", "codex"):
+            self.assertEqual(result.returncode, 127, result.stderr)
+            self.assertIn(f"no {tool} on PATH past this shim", result.stderr)
         else:
             self.assertEqual(result.returncode, 1 if tool == "systemd-run" else 127, result.stderr)
             self.assertIn(f"shims/{tool}: no real {tool} on PATH", result.stderr)
 
     def assert_runs(self, stub: Path, result: subprocess.CompletedProcess[str], tool: str, note: str = "") -> None:
-        self.assertEqual((result.returncode, result.stdout), (0, f"{stub.name} {tool} {' '.join(TOOLS[tool])}\n"),
+        self.assertEqual((result.returncode, result.stdout), (0, f"{stub.name} {tool} {' '.join(GUARDED[tool])}\n"),
                          f"{note}stderr: {result.stderr[-2000:]}")
 
     def assert_stand_in_runs_first_once(self, path: list[Path], through: Path) -> None:
@@ -235,7 +242,7 @@ class OwnEntryThroughALink(BoundedTestCase):
         # the same arguments, as its child (the Go test's shape) or in its own pid by exec. That second pass skips the
         # stand-in and hands the call to the stub past it.
         for how, line in (("child", "{shim} \"$@\""), ("exec", "exec {shim} \"$@\"")):
-            for tool in TOOLS:
+            for tool in GUARDED:
                 with self.subTest(how=how, tool=tool):
                     result, passes = self.through_hand_back(tool, line.format(shim=shlex.quote(str(SHIMS / tool))))
                     self.assert_runs(self.first, result, tool, f"stand-in passes: {passes}; ")
@@ -244,7 +251,7 @@ class OwnEntryThroughALink(BoundedTestCase):
     def test_a_stand_in_that_changes_the_call_on_each_pass_is_refused_after_eight_hand_offs(self) -> None:
         # Each pass gets one more argument, so no pass gets the call the last one handed on, and only the count of
         # hand-offs in the chain stops it: the ninth pass refuses, with one line and the shim's no-tool status.
-        for tool in TOOLS:
+        for tool in GUARDED:
             with self.subTest(tool=tool):
                 result, passes = self.through_hand_back(tool, f'{shlex.quote(str(SHIMS / tool))} again "$@"')
                 self.assertEqual(passes, MAX_HOPS + 1, f"stderr: {result.stderr[-2000:]}")
@@ -259,14 +266,14 @@ class OwnEntryThroughALink(BoundedTestCase):
         # real tool, and the pass with the other call must still hand it there.
         for how, run in (("child", ""), ("exec", "exec ")):
             nesting = self.root / f"nesting-{how}"
-            for tool in TOOLS:
+            for tool in GUARDED:
                 _ = write_executable(nesting / tool, (
                     f'#!/bin/sh\n[ "$1" != nested ] || {{ printf "{nesting.name} {tool} %s\\n" "$*"; exit 0; }}\n'
                     f'{run}{tool} nested "$@"\n'))
                 with self.subTest(how=how, tool=tool):
                     result = self.run_tool(self.links / tool, tool, [self.links, nesting])
                     self.assertEqual((result.returncode, result.stdout),
-                                     (0, f"{nesting.name} {tool} nested {' '.join(TOOLS[tool])}\n"),
+                                     (0, f"{nesting.name} {tool} nested {' '.join(GUARDED[tool])}\n"),
                                      f"stderr: {result.stderr[-2000:]}")
 
     def test_a_real_tool_that_runs_the_tool_again_in_another_directory_gets_it(self) -> None:
@@ -275,7 +282,7 @@ class OwnEntryThroughALink(BoundedTestCase):
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir()
         nesting = self.root / "nesting-elsewhere"
-        for tool in TOOLS:
+        for tool in GUARDED:
             _ = write_executable(nesting / tool, (
                 f'#!/bin/sh\n[ "$PWD" != {shlex.quote(str(elsewhere))} ] || '
                 f'{{ printf "{nesting.name} {tool} %s\\n" "$*"; exit 0; }}\n'
@@ -287,10 +294,10 @@ class OwnEntryThroughALink(BoundedTestCase):
     def test_a_marker_whose_count_is_not_a_number_is_ignored_whole(self) -> None:
         # Each marker names this very call and first/'s tool. With a count, the shim skips first/ and takes second/:
         # the control, which shows the call below is the one the shim computes. Without one, it skips nothing.
-        for tool in TOOLS:
+        for tool in GUARDED:
             # The bytes the shim sums: its physical working directory (`pwd -P`) and a newline, then each argument and
             # a NUL, as Popen hands them to it (os.fsencode).
-            data = os.fsencode(f"{self.root.resolve()}\n") + b"".join(os.fsencode(f"{arg}\0") for arg in TOOLS[tool])
+            data = os.fsencode(f"{self.root.resolve()}\n") + b"".join(os.fsencode(f"{arg}\0") for arg in GUARDED[tool])
             call = subprocess.run(["cksum"], input=data, capture_output=True, check=True).stdout.decode().strip()
             variable = f"DOTFILES_{tool.upper().replace('-', '_')}_SHIM"
             for count, stub in (("0", self.second), ("x", self.first)):
@@ -305,7 +312,7 @@ class OwnEntryThroughALink(BoundedTestCase):
         # same call is not recognised: the count of hand-offs is what stops the stand-in.
         bash_env = write_executable(self.root / "no-cksum.bash", (
             'command() { if [ "$1" = -p ] && [ "$2" = cksum ]; then return 127; fi; builtin command "$@"; }\n'))
-        for tool in TOOLS:
+        for tool in GUARDED:
             with self.subTest(tool=tool):
                 result, passes = self.through_hand_back(tool, f'{shlex.quote(str(SHIMS / tool))} "$@"',
                                                         extra={"BASH_ENV": str(bash_env)})
@@ -321,7 +328,7 @@ class OwnEntryThroughALink(BoundedTestCase):
         w1, alias, w2 = (self.root / name for name in ("w1", "alias", "w2"))
         alias.mkdir()
         tools = self.utilities()
-        for tool in TOOLS:
+        for tool in GUARDED:
             log = self.root / f"{tool}.wrappers"
             for wrapper in (w1, w2):
                 _ = write_executable(wrapper / tool, (
@@ -347,11 +354,11 @@ class OwnEntryThroughALink(BoundedTestCase):
         # comes back, and the shim prints nothing of its own.
         exact = self.root / "exact"
         args = ["two words", "", "line\nbreak", "--glob=*"]
-        for tool in TOOLS:
+        for tool in GUARDED:
             _ = write_executable(exact / tool,
                                  '#!/bin/sh\nfor arg in "$@"; do printf "[%s]\\n" "$arg"; done\ncat\nexit 23\n')
         for how, line in (("child", '{shim} "$@"'), ("exec", 'exec {shim} "$@"')):
-            for tool in TOOLS:
+            for tool in GUARDED:
                 with self.subTest(how=how, tool=tool):
                     result, passes = self.through_hand_back(tool, line.format(shim=shlex.quote(str(SHIMS / tool))),
                                                             after=exact, args=args, input="stdin line\n")
@@ -359,19 +366,19 @@ class OwnEntryThroughALink(BoundedTestCase):
                                      (23, "".join(f"[{arg}]\n" for arg in args) + "stdin line\n", "", 2))
 
     def test_a_mise_that_runs_the_tool_while_the_shim_looks_for_it_is_stopped_after_eight_hand_offs(self) -> None:
-        # With no tool on PATH past their own entry, shims/az, shims/pulumi and shims/secrets ask mise (`mise which -C /
+        # With no tool on PATH past their own entry, shims/az, pulumi, secrets and claude ask mise (`mise which -C /
         # <tool>`). A mise that runs the tool through the shim again before it answers starts a pass inside the lookup.
         # The count is exported before the lookup, so the ninth nested pass refuses, each lookup finds nothing, and the
         # first pass fails with the shim's own line. The fake mise stops itself at WRAPPER_PASSES nested runs.
         tools = self.utilities()
         fake = self.root / "fake-mise"
         log = self.root / "mise.depths"
-        for tool in ("az", "pulumi", "secrets"):
+        for tool in ("az", "pulumi", "secrets", "claude", "codex"):
             _ = write_executable(fake / "mise", (
                 '#!/bin/sh\ndepth=$((${FAKE_MISE_DEPTH:-0} + 1)); export FAKE_MISE_DEPTH="$depth"\n'
                 f'echo "$depth" >> {shlex.quote(str(log))}\n'
                 f'[ "$depth" -lt {WRAPPER_PASSES} ] || exit 97\n'
-                f'case " $* " in *" -C / "*) {shlex.quote(str(self.links / tool))} {shlex.join(TOOLS[tool])} '
+                f'case " $* " in *" -C / "*) {shlex.quote(str(self.links / tool))} {shlex.join(GUARDED[tool])} '
                 "> /dev/null 2>&1 ;; esac\nexit 1\n"))
             with self.subTest(tool=tool):
                 log.unlink(missing_ok=True)

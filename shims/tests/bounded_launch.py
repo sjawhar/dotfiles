@@ -56,12 +56,13 @@ LAUNCH_TIMEOUT = 120
 SCOPE_RESULT_DEADLINE = 30
 
 
-# The markers by which shims/git, shims/gh and the six shims with shims/ssh-keygen's lookup count the hand-offs a
-# chain of processes made through them. A suite run under one of those tools (a git hook, `git rebase -x`, a
-# `systemd-run --scope`) would start each case with that tool's count.
+# The markers by which shims/git, shims/gh, shims/claude (claude, codex) and the six shims with shims/ssh-keygen's lookup
+# count the hand-offs a chain of processes made through them. A suite run under one of those tools (a git hook, `git
+# rebase -x`, a `systemd-run --scope`, a claude session) would start each case with that tool's count.
 HOP_MARKERS = (
-    "DOTFILES_GIT_SHIM", "DOTFILES_GH_SHIM", "DOTFILES_AZ_SHIM", "DOTFILES_BQ_SHIM", "DOTFILES_PULUMI_SHIM",
-    "DOTFILES_SECRETS_SHIM", "DOTFILES_SSH_KEYGEN_SHIM", "DOTFILES_SYSTEMD_RUN_SHIM",
+    "DOTFILES_GIT_SHIM", "DOTFILES_GH_SHIM", "DOTFILES_CLAUDE_SHIM", "DOTFILES_CODEX_SHIM", "DOTFILES_AZ_SHIM",
+    "DOTFILES_BQ_SHIM", "DOTFILES_PULUMI_SHIM", "DOTFILES_SECRETS_SHIM", "DOTFILES_SSH_KEYGEN_SHIM",
+    "DOTFILES_SYSTEMD_RUN_SHIM",
 )
 
 
