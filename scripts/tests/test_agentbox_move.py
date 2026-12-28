@@ -3090,6 +3090,48 @@ class AgentboxMove(unittest.TestCase):
         self.assertNotEqual(self.git_out(repo, "rev-parse", "HEAD"), pushed)
         self.assertEqual(self.git_out(there, "rev-parse", "HEAD"), pushed)
 
+    def test_the_later_passes_leave_the_target_s_git_storage_alone(self) -> None:
+        # rsync takes a path that --files-from names although its directory is excluded, so what a
+        # session does in .git during the first copy went over the target's own .git, or out of it.
+        repo, there = self.native_clone_fixture()
+        self.git("branch", "side", cwd=repo)
+        self.shared_clone(there)
+        self.git("branch", "side", cwd=there)
+        side = self.target_commit(there, "side")
+        theirs = self.target_commit(there)
+        write_stub(self.stubs, "rsync", "\n".join([
+            f'if [ ! -e "{self.root}/worked" ]; then touch "{self.root}/worked"',
+            f'  /usr/bin/git -C "{repo}" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m meanwhile',
+            f'  /usr/bin/git -C "{repo}" config agentbox.test source; /usr/bin/git -C "{repo}" pack-refs --all',
+            'fi', 'exec /usr/bin/rsync "$@"']))
+        moved = self.native_clone_run(repo, self.FINAL)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertEqual(self.git_out(there, "rev-parse", "HEAD"), self.git_out(repo, "rev-parse", "HEAD"))
+        self.assertIn("refs/agentbox-replaced/" + theirs, self.git_out(there, "for-each-ref", "--format=%(refname)"))
+        self.assertEqual(self.git_out(there, "for-each-ref", "refs/heads/side", "--format=%(objectname)"), side)
+        self.assertNotIn("agentbox.test", self.git_out(there, "config", "--local", "--list"))
+
+    def test_the_later_passes_leave_out_what_the_first_one_did(self) -> None:
+        """A directory that is another session's own: neither what it writes nor what goes from it."""
+        _repo, _there = self.native_clone_fixture()
+        mine = self.src / "sessions/2026_00000000-0000-0000-0000-000000000001"
+        other = mine / "2026_00000000-0000-0000-0000-000000000002"
+        far = Path(self.env["STUB_TARGET_ROOT"] + str(mine))
+        for root, text in ((mine, "source\n"), (far, "target\n")):
+            (root / other.name).mkdir(parents=True)
+            for name in ("goes", "stays"):
+                _ = (root / other.name / name).write_text(text, encoding="utf-8")
+        moved = self.run_bash("".join([
+            'move_remote() { local s="${2//$STUB_SRC/$STUB_FAR}"; bash -c "$s"; }\nsay() { echo "$*"; }\n',
+            f'MOVE_TO_MIRROR=("{mine}") MOVE_TO_MERGE=() MOVE_TO_EXCLUDE=("{other}")\n',
+            f'move_to_copy devbox first && rm "{other}/goes" && echo more >>"{other}/stays" && echo mine >"{mine}/own"',
+            ' && move_to_copy devbox final',
+        ]))
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertEqual((far / "own").read_text(encoding="utf-8"), "mine\n")
+        self.assertEqual({f.name: f.read_text(encoding="utf-8") for f in (far / other.name).iterdir()},
+                         {"goes": "target\n", "stays": "target\n"})
+
     def test_the_modes_pass_does_not_replace_the_backup_of_a_shared_file(self) -> None:
         repo, there = self.native_clone_fixture()
         self.shared_clone(there)
@@ -4846,6 +4888,25 @@ class AgentboxMove(unittest.TestCase):
             f'move_to_delta_files mirror "$MOVE_TO_DELTA_DIR/stamp" "{tree}" >/dev/null || true\n'
             f'cat "$MOVE_TO_DELTA_DIR/mirror.files" 2>/dev/null')
         self.assertNotIn(str(tree / "sub" / "old.txt"), other.stdout)
+
+    def test_a_git_tree_that_loses_its_commits_brings_its_storage_as_files(self) -> None:
+        """Its .git is left out of the copy while it goes through git, and no longer after that."""
+        repo, there = self.native_clone_fixture()
+        self.shared_clone(there)
+        moved = self.native_clone_run(repo, "\n".join([
+            f'/usr/bin/git -C "{repo}" symbolic-ref HEAD refs/heads/unborn; echo kept >"{repo}/.git/only-here"',
+            f'touch -d "1 hour ago" "{repo}/.git/only-here"; move_to_drop_gone',
+            '(( ${#MOVE_TO_NATIVE[@]} == 0 )) || echo STILL NATIVE; move_to_copy devbox final after\n']))
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertNotIn("STILL NATIVE", moved.stdout)
+        self.assertEqual((there / ".git/only-here").read_text(encoding="utf-8"), "kept\n")
+
+    def test_a_later_pass_whose_list_fails_does_not_pass_for_one_with_no_change(self) -> None:
+        repo, _there = self.native_clone_fixture()
+        write_stub(self.stubs, "awk", 'case "$*" in *mirror.files.excluded*) exit 1 ;; esac; exec /usr/bin/awk "$@"')
+        moved = self.native_clone_run(repo, f'echo late >"{repo}/late"; move_to_copy devbox final after || echo COPY FAILED\n')
+        self.assertIn("COPY FAILED", moved.stdout, moved.stderr)
+        self.assertNotIn("nothing changed since the last pass", moved.stdout)
 
     def test_go_before_the_hold_says_the_move_is_running_not_that_none_exists(self) -> None:
         """A move can be running and not at its hold yet: waiting for a flight slot, cloning, or
