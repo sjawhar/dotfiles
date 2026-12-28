@@ -29,7 +29,7 @@ jobs:
       - uses: ./.github/actions/dev-box-tools
         with:
           tools: >-
-            github:sjawhar/jj github:sjawhar/knives gh github:sjawhar/tmux-builds pulumi pipx:azure-cli
+            github:sjawhar/jj github:sjawhar/knives gh http:tmux pulumi pipx:azure-cli
             github:sjawhar/oh-my-pi secrets github:sjawhar/ctx-memory node npm:@openai/codex npm:basedpyright gitleaks
           binaries: jj knives gh tmux pulumi az omp secrets ctx node codex basedpyright gitleaks
       # shims/tests/bounded_launch.py's BoundedTestCase.launch, which the shim tests that start a command under a task
