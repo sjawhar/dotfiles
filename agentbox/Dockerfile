@@ -6,11 +6,12 @@
 # in a pod: Docker, the `chromium` that omp's browser and agent-browser launch, and
 # mise with the dotfiles' pins, where a pin the image leaves out installs at its
 # first call.
-# Pinned to theorem-labs/sami aa9bf5c (#61, built 2026-12-24 13:26Z by its devpods-image workflow as
-# devpods/1429964253:git-aa9bf5c34f9d), with dotfiles 2109b31c. The image removes the Legion base's
+# Pinned to theorem-labs/sami ec999811 (#82, built 2026-12-28 02:24Z by its devpods-image workflow
+# run 52207735649 as devpods/1429964253:git-ec999811056b), with dotfiles a3e9de5d. It names no shared
+# public leak check (theorem-labs/sami#75). The image removes the Legion base's
 # /opt/legion/bin/agent-secrets, which came first on PATH, so `agent-secrets` is the mise pin. Its tq
 # (theorem-labs/sami#60) reads only the transcript store's proxy, not the store's old tailnet door.
-ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/devpods/1429964253@sha256:b0519dde984519dd5b616098515da25aa02265533d5d7ac256aec017e0a345c6
+ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/devpods/1429964253@sha256:cf82c9ec71a2fd36cb03e883bc5c8a56d2aa8586b7251db153d6fd34def982b8
 FROM ${POD_IMAGE}
 
 USER root
@@ -38,9 +39,9 @@ USER root
 # sibling: the switch of the commit this image was built from (dispatch://INFRA-3905). An image
 # built before that commit holds a hook that predates the switch and reads neither the file nor
 # DOTFILES_LEAK_CHECK, so it still scans; scripts/agentbox's image_tag covers both files, so the
-# next launch builds a new image, and a running box takes it when its session restarts
-# (`agentbox rebuild` lists the boxes still on the old tag). The hook refuses a push when it has
-# neither its sibling file nor the setting, which is what a copy with no switch at all must do.
+# next `agentbox new` builds a new image. A running box keeps its image through `agentbox restart`:
+# its session takes the new one in a new box (`agentbox move --self`), and `agentbox rebuild` lists
+# the boxes still on an older tag. A copy of the hook with no switch beside it keeps the scan.
 RUN --mount=type=bind,from=dotfiles-scripts,source=private-names-pre-push,target=/tmp/private-names-pre-push \
     --mount=type=bind,from=dotfiles-scripts,source=leak-check.sh,target=/tmp/leak-check.sh \
     --mount=type=bind,source=pre-push-with-private-names,target=/tmp/pre-push-with-private-names \
@@ -99,8 +100,7 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 # Boxes read the host's mounted rules, not a rules file inherited from the pod image.
 ENV PRIVATE_NAMES_GITLEAKS_CONFIG=
 
-# The pod image this box is built on (POD_IMAGE) sets PUBLIC_LEAK_CHECK to the shared public leak
-# check, which is deleted (dispatch://OSSV-472/ask/5ac2ffaa-4590-4d8e-aec4-ec2c6b176330), and the
-# hook Legion's base installed would still run it on a push. Empty names none. A pod image built
-# from theorem-labs/sami#75 or later sets no such value; this line goes when POD_IMAGE moves to one.
+# The shared public leak check is deleted (dispatch://OSSV-472/ask/5ac2ffaa-4590-4d8e-aec4-ec2c6b176330).
+# POD_IMAGE (theorem-labs/sami#75 or later) sets no PUBLIC_LEAK_CHECK; empty here keeps a box naming
+# none if an older pod image that still names the check is pinned again.
 ENV PUBLIC_LEAK_CHECK=

@@ -182,12 +182,13 @@ class BoxImageWrapper(unittest.TestCase):
             self.assertEqual(calls.read_bytes().split(b"\0")[:-1], [b"pr", b"view", b"17"])
 
     def test_the_image_environment_names_no_shared_checker_the_pod_image_names(self) -> None:
-        """The pod image a box is built on still names the shared public leak check, which is
+        """A pod image built before theorem-labs/sami#75 names the shared public leak check, which is
         deleted (dispatch://OSSV-472/ask/5ac2ffaa-4590-4d8e-aec4-ec2c6b176330), and the hook Legion's
-        base installed would run it on a push. This case starts a container's environment as docker
-        would, from the pod image's value through every ENV instruction of the Dockerfile, and runs
-        the real hook wrapper in it at each value of the switch. The control runs the same hook with
-        the checker named, so the case can see a checker run."""
+        base installed would run it on a push, so a box must name none even if such an image is pinned
+        again. This case starts a container's environment as docker would, from that image's value
+        through every ENV instruction of the Dockerfile, and runs the real hook wrapper in it at each
+        value of the switch. The control runs the same hook with the checker named, so the case can
+        see a checker run."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             home = root / "home"
