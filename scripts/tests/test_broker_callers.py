@@ -99,6 +99,9 @@ def problems(command: list[str], dotfiles_dir_set: bool = True) -> list[str]:
         reason = args[args.index("--reason") + 1] if "--reason" in args[:-1] else ""
         if not reason.strip() or reason.lower().startswith(PLACEHOLDER):
             found.append(f"the reason is {reason!r}")
+        # agent-secrets exports the grant under the name it asked for, so mailbox __mint must read that name.
+        if "__mint" in command and args and command[command.index("--env") + 1] != args[0]:
+            found.append(f"mailbox __mint --env reads {command[command.index('--env') + 1]}, and the client exports {args[0]}")
         return found
 
 
@@ -129,6 +132,11 @@ class BrokerCallersTest(unittest.TestCase):
         command = next(iter(broker_commands().values()))
         planted = [PLACEHOLDER + " | session: x" if arg == command[command.index("--reason") + 1] else arg for arg in command]
         self.assertTrue(any("the reason is" in problem for problem in problems(planted)))
+
+    def test_a_mailbox_command_that_reads_another_name_is_caught(self) -> None:
+        command = broker_commands()["mailbox personal read_credential_cmd"]
+        planted = command[: command.index("--env") + 1] + ["GWS_PERSONAL_READ_OAUTH"]
+        self.assertTrue(any("mailbox __mint --env reads" in problem for problem in problems(planted)))
 
 
 if __name__ == "__main__":

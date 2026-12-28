@@ -16,10 +16,10 @@ import pytest
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "scripts/slack-mcp-header"
 REASON = "the slack MCP server of Sami's omp sessions (INFRA-9191 task 21)"
-REQUEST = ["request", "SLACK_MCP", "--reason", REASON, "--json"]
+REQUEST = ["request", "SAMI_SLACK_MCP", "--reason", REASON, "--json"]
 STATUS = ["status", "r1", "--json"]
-RELEASE = ["SLACK_MCP", "--reason", REASON, "--wait", "0s", "--", "sh", "-c",
-           'printf "Bearer %s" "$SLACK_MCP"']
+RELEASE = ["SAMI_SLACK_MCP", "--reason", REASON, "--wait", "0s", "--", "sh", "-c",
+           'printf "Bearer %s" "$SAMI_SLACK_MCP"']
 SESSION_ID = "01a27c74-0000-7000-8000-00000000d1f7"
 
 
@@ -70,7 +70,7 @@ else:
     if checks_session and claim.read_text(encoding="utf-8") != session:
         sys.exit(77)
     command = args[args.index("--") + 1:]
-    os.environ["SLACK_MCP"] = "stub-token"
+    os.environ["SAMI_SLACK_MCP"] = "stub-token"
     os.execvp(command[0], command)
 ''', encoding="utf-8")
         stub.chmod(0o755)
