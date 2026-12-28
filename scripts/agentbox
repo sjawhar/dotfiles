@@ -9230,15 +9230,25 @@ for c in $places; do mkdir -p \"\$c\" && : >\"\$c/$MOVE_TO_HALF\" || exit 1; don
     fi
     return 1
 }
-# move_to_lacked_done TARGET: after the second pass, which brings what the sessions wrote during the
-# first, those repositories are whole. From then on one is the target's own, also if this move stops.
-move_to_lacked_done() {
+# move_to_lacked_mark TARGET: a later pass writes in them again, so they are marked while it runs.
+move_to_lacked_mark() {
     (( ${#MOVE_TO_LACKED[@]} )) || return 0
-    if ! move_remote "$1" "rm -f $(printf '%q ' "${MOVE_TO_LACKED[@]/%//$MOVE_TO_HALF}")" </dev/null; then
-        MOVE_TO_WHY="could not finish the copy of ${MOVE_TO_LACKED[*]} on $1 (above)"
-        return 1
-    fi
-    MOVE_TO_LACKED=()
+    move_remote "$1" "for m in $(printf '%q ' "${MOVE_TO_LACKED[@]/%//$MOVE_TO_HALF}"); do : >\"\$m\" || exit 1; done" </dev/null
+}
+# move_to_lacked_done TARGET: after a later pass the mark goes from each repository that is whole, and
+# it is the target's own from then on, also if this move stops. While the sessions work, git there
+# says which one is: a pass lists the files first, so a commit made while it runs comes with its
+# branch file and not with its objects. After the hang-up nothing writes, and the copy is exact.
+move_to_lacked_done() {
+    local target="$1" whole_there="git --git-dir=\"\$c\" fsck --connectivity-only >/dev/null 2>&1" c
+    (( ${#MOVE_TO_LACKED[@]} )) || return 0
+    (( ! MOVE_TO_COMMITTED )) || whole_there=true
+    move_to_fg move_remote "$target" "for c in $(printf '%q ' "${MOVE_TO_LACKED[@]}"); do
+if $whole_there; then rm -f \"\$c/$MOVE_TO_HALF\" || exit 1; else echo \"\$c\"; fi
+done" </dev/null >"$MOVE_TO_DELTA_DIR/not-whole" || return 1
+    while IFS= read -r c; do
+        say "$c on $target is not whole yet (a session can have written in it during the copy); the next pass completes it"
+    done <"$MOVE_TO_DELTA_DIR/not-whole"
 }
 
 move_to_copy() {
@@ -9254,7 +9264,8 @@ move_to_copy() {
     elif [[ -e "$MOVE_TO_DELTA_DIR/stamp" ]]; then
         since="$MOVE_TO_DELTA_DIR/stamp"
     fi
-    [[ -n "$since" ]] || move_to_lacked_claim "$target" || return 1
+    if [[ -z "$since" ]]; then move_to_lacked_claim "$target" || return 1
+    else move_to_lacked_mark "$target" || return 1; fi
     # The stats file lives in the delta directory, which move_exit removes, so a relauncher a
     # signal stops in the middle of a copy leaves neither in its TMPDIR.
     stats="$MOVE_TO_DELTA_DIR/stats"

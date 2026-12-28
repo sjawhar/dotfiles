@@ -3229,6 +3229,7 @@ class AgentboxMove(unittest.TestCase):
 
     def test_a_repository_that_a_refused_move_copied_whole_is_the_target_s_from_then_on(self) -> None:
         repo, there = self.native_clone_fixture()
+        repo, there = repo.rename(repo.with_name("clone me")), there.with_name("clone me")
         self.git("remote", "remove", "origin", cwd=repo)
         first = self.native_clone_run(repo, f'[ -e "{there}/.git/agentbox-copy-incomplete" ] || echo NO MARK; move_to_copy devbox hold')
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
@@ -3238,6 +3239,41 @@ class AgentboxMove(unittest.TestCase):
         moved = self.native_clone_run(repo, self.FINAL)
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
         self.assertEqual(self.git_out(there, "rev-parse", "theirs"), self.git_out(repo, "rev-parse", "HEAD"))
+
+    def test_a_commit_made_while_a_later_pass_runs_does_not_make_the_copy_pass_for_whole(self) -> None:
+        """The pass lists the files first. It then sends the branch file as the commit left it, and
+        not the commit. A move that stops there leaves the repository to the next one."""
+        for late_pass in ("hold", "go"):
+            with self.subTest(late_pass=late_pass):
+                self.tearDown()
+                self.setUp()
+                repo, there = self.native_clone_fixture()
+                self.git("remote", "remove", "origin", cwd=repo)
+                commit = f'/usr/bin/git -C "{repo}" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m'
+                write_stub(self.stubs, "rsync", "\n".join([
+                    f'if [[ "$*" == *--files-from* && -e "{self.root}/COMMIT" ]]; then rm "{self.root}/COMMIT"; {commit} during; fi',
+                    'exec /usr/bin/rsync "$@"']))
+                before = "move_to_copy devbox hold; " if late_pass == "go" else ""
+                stopped = self.native_clone_run(repo, before + f'{commit} listed; : >"{self.root}/COMMIT"; move_to_copy devbox {late_pass}')
+                self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+                self.assertFalse((self.root / "COMMIT").exists())
+                self.assertIn(f"{there}/.git on devbox is not whole yet", stopped.stdout)
+                moved = self.native_clone_run(repo, self.FINAL)
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertEqual(self.git_out(there, "log", "--format=%s"), self.git_out(repo, "log", "--format=%s"))
+                self.git("fsck", "--connectivity-only", cwd=there)
+
+    def test_the_pass_after_the_hang_up_clears_the_mark_of_a_repository_broken_at_the_source(self) -> None:
+        """It is the target's own from then on, and git's check would never pass."""
+        repo, there = self.native_clone_fixture()
+        self.git("remote", "remove", "origin", cwd=repo)
+        _ = (repo / ".git/refs/heads/broken").write_text("1" * 40 + "\n", encoding="utf-8")
+        moved = self.native_clone_run(repo, "\n".join([
+            f'move_to_copy devbox hold; [ -e "{there}/.git/agentbox-copy-incomplete" ] || echo NO MARK',
+            "MOVE_TO_COMMITTED=1; " + self.FINAL]))
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertNotIn("NO MARK", moved.stdout)
+        self.assertFalse((there / ".git/agentbox-copy-incomplete").exists())
 
     def test_a_push_into_a_repository_with_a_hole_in_its_history_is_refused(self) -> None:
         """Earlier versions could leave a new commit there without its parents, and no mark."""
