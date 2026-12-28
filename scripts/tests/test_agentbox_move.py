@@ -2630,12 +2630,12 @@ class AgentboxMove(unittest.TestCase):
         ]))
         return repo, Path(str(far) + str(repo))
 
-    def native_clone_run(self, repo: Path, after: str = "") -> subprocess.CompletedProcess[str]:
+    def native_clone_run(self, repo: Path, after: str = "", planned: str = "true") -> subprocess.CompletedProcess[str]:
         return self.run_bash("".join([
             'move_remote() { local s="${2//$STUB_SRC/$STUB_FAR}"; bash -c "$s"; }\n',
             'say() { echo "$*"; }\n',
             f'move_to_copy_lists < <(printf "mirror\\t%s\\n" "{repo}")\n',
-            'move_to_clone_missing devbox && move_to_git_native_plan devbox && ',
+            f'move_to_clone_missing devbox && move_to_git_native_plan devbox && {{ {planned}; }} && ',
             'move_to_git_native_push devbox preflight && move_to_copy devbox first && ',
             'move_to_git_native_finish devbox preflight || { echo "MOVE FAILED: $MOVE_TO_WHY"; exit 1; }\n',
             after]))
@@ -3151,6 +3151,46 @@ class AgentboxMove(unittest.TestCase):
                 self.assertTrue((there / "file").exists())
                 self.assertEqual(self.git_out(there, "log", "--format=%H"), self.git_out(repo, "log", "--format=%H"))
                 self.assertEqual(self.git_out(there, "status", "--porcelain"), "")
+
+    def test_a_repository_another_session_makes_on_the_target_after_the_plan_is_not_overwritten(self) -> None:
+        """Between the plan and the first copy the branches of other repositories are pushed, for up
+        to 40 minutes. The next try finds the repository there and goes through git."""
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                if linked:
+                    self.tearDown()
+                    self.setUp()
+                repo, there = self.native_clone_fixture()
+                self.git("remote", "remove", "origin", cwd=repo)
+                tree = repo
+                if linked:
+                    tree = self.src / "linked"
+                    self.git("worktree", "add", "-q", "-b", "linked", str(tree), cwd=repo)
+                theirs = f'/usr/bin/git -C "{there}" -c user.name=o -c user.email=o@example.com'
+                moved = self.native_clone_run(tree, self.FINAL, planned="; ".join([
+                    f'mkdir -p "{there.parent}"', f'/usr/bin/git clone -q "{self.root}/origin.git" "{there}"',
+                    f'echo theirs >"{there}/file"', f'{theirs} commit -qam theirs', f'{theirs} branch other-session']))
+                self.assertNotEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertIn(f"MOVE FAILED: devbox got the repository {there}/.git after this move was planned", moved.stdout)
+                self.assertFalse((self.root / "RSYNC").exists(), "a file was copied")
+                commit = self.git_out(there, "rev-parse", "HEAD")
+                self.assertEqual(self.git_out(there, "log", "-1", "--format=%s", "other-session"), "theirs")
+                self.assertEqual(self.git_out(there, "status", "--porcelain"), "")
+                again = self.native_clone_run(tree, self.FINAL)
+                self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+                self.assertEqual(self.git_out(there, "rev-parse", "other-session"), commit)
+
+    def test_no_other_session_clones_into_the_place_of_a_repository_being_copied(self) -> None:
+        """The first copy can take hours and reach the repository last, so its place is taken first."""
+        repo, there = self.native_clone_fixture()
+        self.git("remote", "remove", "origin", cwd=repo)
+        write_stub(self.stubs, "rsync", "\n".join([
+            f'[ -e "{self.root}/CLONE" ] || {{ rc=0; /usr/bin/git clone -q "{self.root}/origin.git" "{there}" 2>/dev/null || rc=$?; echo "$rc" >"{self.root}/CLONE"; }}',
+            'exec /usr/bin/rsync "$@"']))
+        moved = self.native_clone_run(repo, self.FINAL)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertNotEqual((self.root / "CLONE").read_text(encoding="utf-8"), "0\n", "the clone went into it")
+        self.assertEqual(self.git_out(there, "log", "--format=%H"), self.git_out(repo, "log", "--format=%H"))
 
     def test_a_merged_path_inside_a_mirrored_tree_is_copied(self) -> None:
         """The mirror leaves it to the merge, and the merge must not leave it out as well."""
@@ -3708,7 +3748,9 @@ class AgentboxMove(unittest.TestCase):
         [job] = self.jobs()
         (self.remote / "MISSING").write_text(f"{self.src / 'repo/.git'}/objects\n{self.src / 'other/.git'}/objects\n", encoding="utf-8")
         self.set_pids()
-        run = self.run_bash(f'move_to_run "{job}"')
+        # The stub's target is this machine, so a second look finds the repositories that MISSING
+        # hides from the plan. The tests with a second filesystem root cover that look.
+        run = self.run_bash(f'move_to_lacked_claim() {{ :; }}\nmove_to_run "{job}"')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertNotIn("through git:", run.stdout)
         # The calls of the first pass that carry data: walks (no --files-from), and not the modes

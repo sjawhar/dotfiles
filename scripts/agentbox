@@ -9197,6 +9197,26 @@ move_to_exclude_other_sessions() {
     return 0
 }
 
+# move_to_lacked_claim TARGET: right before the first copy, the place of each repository the plan
+# found the target to lack. Pushing other repositories' branches can take 40 minutes in between
+# (move_to_git_native_prepush), and a repository made there meanwhile is another session's: the move
+# is refused, and the next one goes through git. A directory made in each place keeps a `git clone`
+# out of it while the copy runs. All are checked before one is made, so a refusal leaves nothing.
+MOVE_TO_LACKED=()
+move_to_lacked_claim() {
+    local target="$1" places there rc=0
+    (( ${#MOVE_TO_LACKED[@]} )) || return 0
+    places="$(printf '%q ' "${MOVE_TO_LACKED[@]}")"
+    there="$(move_remote "$target" "for c in $places; do if [ -e \"\$c/objects\" ]; then echo \"\$c\"; exit 3; fi; done; mkdir -p $places" </dev/null)" || rc=$?
+    (( rc )) || return 0
+    if (( rc == 3 )); then
+        MOVE_TO_WHY="$target got the repository $there after this move was planned, so another session made it; no file was copied. Ask for the move again: it then goes through git"
+    else
+        MOVE_TO_WHY="could not take the place of ${MOVE_TO_LACKED[*]} on $target before the first copy (above)"
+    fi
+    return 1
+}
+
 move_to_copy() {
     local target="$1" stamp="$2" label="${3:-}" excludes=() p stats start
     local -a MOVE_TO_LEFT_OUT=() merge_excludes=() always=()
@@ -9210,6 +9230,7 @@ move_to_copy() {
     elif [[ -e "$MOVE_TO_DELTA_DIR/stamp" ]]; then
         since="$MOVE_TO_DELTA_DIR/stamp"
     fi
+    [[ -n "$since" ]] || move_to_lacked_claim "$target" || return 1
     # The stats file lives in the delta directory, which move_exit removes, so a relauncher a
     # signal stops in the middle of a copy leaves neither in its TMPDIR.
     stats="$MOVE_TO_DELTA_DIR/stats"
@@ -9453,7 +9474,7 @@ MOVE_TO_PUSH_AGAIN_MIN="${AGENTBOX_MOVE_PUSH_AGAIN_MIN:-60}"
 move_to_git_native_plan() {
     local target="$1" w common keep p n
     local -a merge=()
-    MOVE_TO_NATIVE=() MOVE_TO_UNBORN=()
+    MOVE_TO_NATIVE=() MOVE_TO_UNBORN=() MOVE_TO_LACKED=()
     for w in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}; do
         [[ -d "$w" && -e "$w/.git" ]] || continue
         common="$(git -C "$w" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || continue
@@ -9471,7 +9492,7 @@ move_to_git_native_plan() {
     # An object store merged on its own (a tree's objects linked elsewhere, as
     # /mnt/nvme/<user>/git-objects/machcsl-riscv for ~/src/machcsl-riscv) counts as the checkout
     # whose .git/objects resolves to it: PROCS's job (06:53Z) carried that store alone.
-    local -a held=() lacked=()
+    local -a held=()
     local -A store_of=()
     local c real rc
     for c in "$SRC"/*/.git; do
@@ -9489,12 +9510,13 @@ move_to_git_native_plan() {
         fi
         rc=0
         move_remote "$target" "test -d $(printf '%q' "$c/objects")" </dev/null >/dev/null 2>&1 || rc=$?
-        if (( rc == 0 )); then held+=("$p"); elif (( rc == 1 )) && [[ "$c" == "$p" ]]; then lacked+=("$p"); fi
+        if (( rc == 0 )); then held+=("$p"); elif (( rc == 1 )) && [[ "$c" == "$p" ]]; then MOVE_TO_LACKED+=("$p"); fi
     done
     # A repository the target lacks (1 is its answer; ssh fails with 255) holds no other session's work
     # there, so it goes with the mirror, which also removes what is gone here. The merge does not, and
-    # a branch file that git packed away here would hide the newer commit there.
-    for c in ${lacked[@]+"${lacked[@]}"}; do
+    # a branch file that git packed away here would hide the newer commit there. The first copy asks
+    # again (move_to_lacked_claim).
+    for c in ${MOVE_TO_LACKED[@]+"${MOVE_TO_LACKED[@]}"}; do
         for n in "${!MOVE_TO_MERGE[@]}"; do [[ "${MOVE_TO_MERGE[n]}" != "$c" ]] || unset "MOVE_TO_MERGE[n]"; done
         for n in "${!MOVE_TO_EXCLUDE[@]}"; do [[ "${MOVE_TO_EXCLUDE[n]}" != "$c" ]] || unset "MOVE_TO_EXCLUDE[n]"; done
         for p in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}; do ! move_within "$c" "$p" || continue 2; done
