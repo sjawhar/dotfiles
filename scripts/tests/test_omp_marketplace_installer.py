@@ -36,6 +36,7 @@ FUNCTION_NAMES = (
     "marketplace_lock_version",
     "marketplace_version_at_least",
     "install_marketplace_plugin",
+    "team_cutover_pending",
     "install_team_catalog",
 )
 
@@ -764,7 +765,7 @@ class TeamCatalogCall(unittest.TestCase):
             text=True,
             env=self.env,
             check=False,
-            timeout=120,
+            timeout=360,
         )
 
     def run_installer(self) -> subprocess.CompletedProcess[str]:
@@ -932,11 +933,11 @@ raise SystemExit(main())
     def test_entrypoint_stops_when_sigkill_interrupts_the_follower(self) -> None:
         run = self.run_installer_with_follower_fault(signal.SIGKILL.name)
 
-        self.assertEqual((run.returncode, self.late_marketplace_updates()), (137, []), run.stdout + run.stderr)
+        self.assertEqual((run.returncode, self.late_marketplace_updates()), (3, []), run.stdout + run.stderr)
 
     def test_entrypoint_stops_when_the_registry_lock_hides_an_active_cutover(self) -> None:
         initial = self.run_installer_with_follower_fault(signal.SIGKILL.name)
-        self.assertEqual(initial.returncode, 137, initial.stdout + initial.stderr)
+        self.assertEqual(initial.returncode, 3, initial.stdout + initial.stderr)
         self.assertEqual(self.late_marketplace_updates(), [])
         calls_before_retry = self.calls()
         registry_dir = Path(self.env["HOME"]) / ".omp"
@@ -991,6 +992,70 @@ raise SystemExit(main())
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(self.late_marketplace_updates(),
                          [["plugin", "marketplace", "update", name] for name in ("core-ops", "claude-plugins-official")])
+
+    def test_entrypoint_checks_pending_switch_when_follower_fails_to_launch(self) -> None:
+        follow = self.dotfiles / "scripts/dotfiles-follow"
+        for fault in ("syntax", "unexecutable", "missing", "missing-interpreter", "startup", "startup-full-stderr", "exit-120"):
+            for location in ("none", "active", "dangling", "resolved-preparing", "unsearchable"):
+                if location == "unsearchable" and os.geteuid() == 0:
+                    continue
+                with self.subTest(fault=fault, location=location), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                    config = Path(directory) / "config"
+                    config.mkdir()
+                    self.env["OMP_CONFIG_ROOT"] = str(config)
+                    registry = config / "marketplaces.json"
+                    anchor = config / ".marketplaces.json.dotfiles-follow-cutover"
+                    if location == "active":
+                        anchor.write_bytes(b"present cutover reference")
+                    elif location == "dangling":
+                        anchor.symlink_to(config / "absent-backup")
+                    elif location == "resolved-preparing":
+                        actual = config / "elsewhere"
+                        actual.mkdir()
+                        registry.symlink_to(actual / "registry.json")
+                        (actual / ".registry.json.dotfiles-follow-cutover.preparing").symlink_to(actual / "absent-backup")
+                    elif location == "unsearchable":
+                        config.chmod(0o600)
+                    follow.unlink(missing_ok=True)
+                    if fault == "syntax":
+                        write_executable(follow, "#!/usr/bin/env python3\ndef broken(:\n")
+                    elif fault == "unexecutable":
+                        write_executable(follow, "#!/bin/sh\nexit 99\n")
+                        follow.chmod(0o644)
+                    elif fault == "missing-interpreter":
+                        write_executable(follow, f"#!{config}/no-interpreter\n")
+                    elif fault.startswith("startup"):
+                        stderr = " 2>/dev/full" if fault == "startup-full-stderr" else ""
+                        write_executable(follow, "#!/bin/sh\n"
+                                         f"exec env PYTHONHOME={shlex.quote(str(config / 'no-python-home'))}"
+                                         f" python3 -c pass{stderr}\n")
+                    elif fault == "exit-120":
+                        write_executable(follow, "#!/bin/sh\nexit 120\n")
+                    try:
+                        run = self.install()
+                    finally:
+                        if location == "unsearchable":
+                            config.chmod(0o700)
+                    expected = 0 if location == "none" else 3
+                    self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
+                    self.assertEqual("INSTALLER-STEP-RETURNED" in run.stdout, location == "none", run.stdout + run.stderr)
+
+    def test_entrypoint_continues_when_an_ordinary_warning_cannot_be_written(self) -> None:
+        write_executable(self.dotfiles / "scripts/dotfiles-follow", "#!/bin/sh\nexit 1\n")
+        script = 'set -euo pipefail; source "$1"; install_team_catalog; echo INSTALLER-STEP-RETURNED'
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            with open("/dev/full", "wb") as full:
+                for sink, stderr in (("dev-full", full.fileno()), ("no-readers", writer)):
+                    with self.subTest(sink=sink):
+                        run = subprocess.run(
+                            ["bash", "-c", script, "_", str(self.functions)], env=self.env, text=True,
+                            stdout=subprocess.PIPE, stderr=stderr, timeout=30,
+                        )
+                        self.assertEqual((run.returncode, run.stdout), (0, "INSTALLER-STEP-RETURNED\n"))
+        finally:
+            os.close(writer)
 
     def test_entrypoint_continues_after_an_ordinary_team_failure(self) -> None:
         self.installer_machine()

@@ -896,6 +896,7 @@ FIXTURES = Path(__file__).resolve().with_name("omp-marketplace-list")
 MODE_FAILURE = "dotfiles-follow: team catalog: "
 # The limit on one run of the mode or of a fake: it only stops a stuck run.
 GUARD = 120
+CUTOVER_GUARD = 360
 
 LIST = ["plugin", "marketplace", "list"]
 ADD = ["plugin", "marketplace", "add", S]
@@ -1738,10 +1739,13 @@ class TeamCatalogStep(unittest.TestCase):
     def assert_lock_at_head(self, machine: SimpleNamespace) -> None:
         self.assertEqual(machine.lock.read_bytes(), self.git(machine.repo, "show", f"HEAD:{FOLLOW.MARKETPLACE_LOCK}"))
 
-    def mode(self, machine: SimpleNamespace, *flags: str, env: dict[str, str] | None = None) -> Run:
+    def mode(
+        self, machine: SimpleNamespace, *flags: str, env: dict[str, str] | None = None, timeout: int | None = None,
+    ) -> Run:
         done = subprocess.run(
             [sys.executable, str(SCRIPT), "--team-catalog", *flags, "--repo", str(machine.repo)],
-            env=env or machine.env, capture_output=True, text=True, timeout=GUARD, stdin=subprocess.DEVNULL,
+            env=env or machine.env, capture_output=True, text=True, timeout=GUARD if timeout is None else timeout,
+            stdin=subprocess.DEVNULL,
         )
         return Run(done.returncode, failure_blocks(done.stderr, lambda line: line.startswith(MODE_FAILURE)), done.stdout, done.stderr)
 
@@ -2128,6 +2132,7 @@ class TeamCatalogStep(unittest.TestCase):
     def interrupt_cutover(self, machine: SimpleNamespace, boundary: str) -> Path:
         """Kill the CLI at a specific write, upgrade, restore, or retirement boundary."""
         interrupt = """
+import errno
 import os
 from pathlib import Path
 import runpy
@@ -2144,6 +2149,17 @@ def die(at):
     print(f"SIGKILL at {boundary}: {at}", flush=True)
     os.kill(os.getpid(), signal.SIGKILL)
 
+replace = os.replace
+crossed_mount = False
+
+def replace_on_mount(source, target, *args, **kwargs):
+    global crossed_mount
+    if boundary.startswith("stage-") and Path(target) == Path(registry):
+        if not Path(source).is_relative_to(Path(registry).parent):
+            crossed_mount = True
+            raise OSError(errno.EXDEV, "registry and backup are on different mounts")
+    return replace(source, target, *args, **kwargs)
+
 mkdir = os.mkdir
 def interrupt_allocation(path, *args, **kwargs):
     backup = Path(path).name.startswith(".cutover-before-")
@@ -2152,13 +2168,17 @@ def interrupt_allocation(path, *args, **kwargs):
     mkdir(path, *args, **kwargs)
     if backup and boundary == "after-allocation":
         die(path)
+    if crossed_mount and boundary == "stage-allocation" and Path(path).parent == Path(registry).parent:
+        die(path)
 
 fdopen = os.fdopen
 
 def interrupt_write(fd, *args, **kwargs):
     path = Path(os.readlink(f"/proc/self/fd/{fd}"))
     handle = fdopen(fd, *args, **kwargs)
-    if boundary == "registry" and path.name.startswith(f".{Path(registry).name}.") and path.suffix == ".tmp":
+    registry_temp = path.name.startswith(f".{Path(registry).name}.") and path.suffix == ".tmp"
+    fallback = crossed_mount and path.is_relative_to(Path(registry).parent)
+    if registry_temp and (boundary == "registry" or (boundary == "stage-write" and fallback)):
         write = handle.write
         def partial(data):
             write(data[:23])
@@ -2201,14 +2221,14 @@ main.__globals__["write_whole"] = interrupt_preparing
 main.__globals__["retire"] = interrupt_retirement
 Path.rename = interrupt_restore
 main.__globals__["run_command"] = interrupt_native
-with patch.object(os, "fdopen", interrupt_write), patch.object(os, "mkdir", interrupt_allocation):
+with patch.object(os, "fdopen", interrupt_write), patch.object(os, "mkdir", interrupt_allocation), patch.object(os, "replace", replace_on_mount):
     raise SystemExit(main())
 """
         marker = machine.repo.parent / f"reached-{boundary}"
         killed = subprocess.run(
             [sys.executable, "-B", "-c", interrupt, str(SCRIPT), str(machine.repo), boundary,
              str(marker), str(machine.registry), f"engineering@{B}", S],
-            env=machine.env, capture_output=True, text=True, timeout=GUARD, stdin=subprocess.DEVNULL,
+            env=machine.env, capture_output=True, text=True, timeout=CUTOVER_GUARD, stdin=subprocess.DEVNULL,
         )
         self.assertEqual(killed.returncode, -signal.SIGKILL, killed.stdout + killed.stderr)
         self.assertIn(f"SIGKILL at {boundary}:", killed.stdout)
@@ -2222,7 +2242,6 @@ with patch.object(os, "fdopen", interrupt_write), patch.object(os, "mkdir", inte
         for boundary in ("registry", "upgrade", "committed"):
             with self.subTest(boundary=boundary):
                 machine = self.cutover_machine()
-                machine.env["AGENTBOX_BOX"] = "switching-box"
                 self.interrupt_cutover(machine, boundary)
                 anchor = machine.registry.with_name(".marketplaces.json.dotfiles-follow-cutover")
                 self.assertTrue(anchor.is_symlink())
@@ -2231,8 +2250,7 @@ with patch.object(os, "fdopen", interrupt_write), patch.object(os, "mkdir", inte
                 self.assertFalse(old_data.exists())
 
                 env = {**machine.env, "XDG_DATA_HOME": str(old_data.with_name("host-data"))}
-                del env["AGENTBOX_BOX"]
-                recovered = self.mode(machine, "--installer", env=env)
+                recovered = self.mode(machine, "--installer", env=env, timeout=CUTOVER_GUARD)
 
                 print(f"absent private data home, interrupted at {boundary}: installer exited {recovered.code}")
                 self.assertEqual(recovered.code, 0, recovered.context())
@@ -2243,6 +2261,134 @@ with patch.object(os, "fdopen", interrupt_write), patch.object(os, "mkdir", inte
                 self.assertEqual((row["sourceType"], row["sourceUri"]), ("local", str(clone)))
                 self.assertTrue((clone / "plugins/agent-infra/skills/sample/SKILL.md").is_file())
                 self.assert_lock_at_head(machine)
+
+    def test_recovery_ignores_an_occupied_recorded_clone_path(self) -> None:
+        seed = r"""
+import os
+from pathlib import Path
+import runpy
+import signal
+import sys
+
+script, plugins, clone, point = sys.argv[1:]
+scope = runpy.run_path(script)["main"].__globals__
+cutover = scope["Cutover"]
+tree = Path(plugins) / "cache/plugins"
+persist = cutover.persist
+start = cutover.start
+rename = Path.rename
+
+def kill():
+    os.kill(os.getpid(), signal.SIGKILL)
+
+def after_start(state, *args):
+    start(state, *args)
+    if point == "preparing":
+        kill()
+
+def after_persist(state):
+    persist(state)
+    if (point, state.state["phase"]) in {
+        ("before-switch", "active"), ("committed", "committed"), ("settled", "settled"),
+    }:
+        kill()
+
+def after_rename(path, target):
+    result = rename(path, target)
+    if point == "restoring" and target == tree:
+        kill()
+    return result
+
+cutover.start = after_start
+cutover.persist = after_persist
+Path.rename = after_rename
+with scope["marketplace_transaction"](Path(plugins)) as transaction:
+    state = scope["save_cutover"](transaction, Path(plugins), Path(clone))
+    scope["switch_to_clone"](Path(clone), state.download, state.write)
+    (tree / "payload").write_bytes(b"new package")
+    if point == "after-switch":
+        kill()
+    transaction.committed = point != "restoring"
+raise AssertionError("the cutover did not reach its checkpoint")
+"""
+        for boundary, phase in (
+            ("preparing", "preparing"), ("before-switch", "active"), ("after-switch", "active"),
+            ("restoring", "restoring"), ("committed", "committed"), ("settled", "settled"),
+        ):
+            for occupied in ("file-at-parent", "symlink-at-clone"):
+                with self.subTest(boundary=boundary, occupied=occupied):
+                    machine = self.machine({}, [("agent-infra", "theorem-labs/agent-infra")], B)
+                    machine.clone.mkdir(parents=True)
+                    plugins = machine.lock.parent
+                    download = plugins / "cache/marketplaces/agent-infra"
+                    download.mkdir(parents=True)
+                    (download / "marketplace.json").write_bytes(b'{"name":"agent-infra"}')
+                    (download / "old-clone").touch()
+                    tree = plugins / "cache/plugins"
+                    tree.mkdir()
+                    (tree / "payload").write_bytes(b"old package")
+                    machine.lock.unlink()
+                    fake_omp.write_registry(machine.registry, [("agent-infra", "theorem-labs/agent-infra")], plugins)
+                    (machine.registry.parent / "plugins").symlink_to(plugins)
+                    killed = subprocess.run(
+                        [sys.executable, "-B", "-c", seed, str(SCRIPT), str(plugins), str(machine.clone), boundary],
+                        env=machine.env, capture_output=True, text=True, timeout=CUTOVER_GUARD, stdin=subprocess.DEVNULL,
+                    )
+                    self.assertEqual(killed.returncode, -signal.SIGKILL, killed.stdout + killed.stderr)
+                    anchor = machine.registry.with_name(".marketplaces.json.dotfiles-follow-cutover")
+                    self.assertEqual(json.loads((anchor.readlink() / "state").read_bytes())["phase"], phase)
+                    old_data = machine.clone.parent
+                    old_data.rename(old_data.with_name("earlier-run-data"))
+                    if occupied == "file-at-parent":
+                        old_data.write_bytes(b"keep the file at the old data path")
+                    else:
+                        old_data.mkdir()
+                        unrelated = old_data.with_name("unrelated")
+                        unrelated.mkdir()
+                        machine.clone.symlink_to(unrelated)
+                    env = {**machine.env, "XDG_DATA_HOME": str(old_data.with_name("current-data"))}
+
+                    recovered = self.mode(machine, "--installer", env=env, timeout=CUTOVER_GUARD)
+
+                    self.assertEqual(recovered.code, 0, recovered.context())
+                    self.assertFalse(os.path.lexists(anchor))
+                    self.assertEqual(self.cutover_backups(machine), [])
+                    committed = boundary in ("committed", "settled")
+                    self.assertEqual(self.registered_row(machine)["sourceType"], "local" if committed else "github")
+                    self.assertEqual((tree / "payload").read_bytes(), b"new package" if committed else b"old package")
+                    if occupied == "file-at-parent":
+                        self.assertEqual(old_data.read_bytes(), b"keep the file at the old data path")
+                    else:
+                        self.assertEqual(machine.clone.readlink(), unrelated)
+
+    def test_kill_during_fallback_stage_leaves_the_registry_whole_and_recovers(self) -> None:
+        for restoring in (False, True):
+            for boundary in ("stage-allocation", "stage-write"):
+                with self.subTest(restoring=restoring, boundary=boundary):
+                    machine = self.cutover_machine()
+                    if restoring:
+                        self.interrupt_cutover(machine, "upgrade")
+                    original_registry = machine.registry.read_bytes()
+                    killed_at = self.interrupt_cutover(machine, boundary)
+                    self.assertEqual(machine.registry.read_bytes(), original_registry)
+                    self.assertTrue(killed_at.is_relative_to(machine.registry.parent))
+                    if boundary == "stage-allocation":
+                        stage = killed_at
+                        self.assertEqual(list(stage.iterdir()), [])
+                    else:
+                        stage = killed_at.parent
+                        self.assertEqual(killed_at.stat().st_size, 23)
+                    foreign = stage.with_name(f"{stage.name}-foreign")
+                    foreign.mkdir()
+                    (foreign / "keep").write_bytes(b"unrelated directory")
+
+                    retry = self.mode(machine, "--installer", timeout=CUTOVER_GUARD)
+
+                    self.assertEqual(retry.code, 0, retry.context())
+                    self.assertFalse(stage.exists())
+                    self.assertEqual((foreign / "keep").read_bytes(), b"unrelated directory")
+                    self.assertEqual(self.cutover_backups(machine), [])
+                    self.assert_registered_from_clone(machine)
 
     def test_switch_writes_registry_across_distinct_mounts(self) -> None:
         machine = self.cutover_machine()
@@ -2268,7 +2414,7 @@ raise SystemExit(runpy.run_path(script)["main"]())
 """
         result = subprocess.run(
             [sys.executable, "-B", "-c", driver, str(SCRIPT), str(machine.registry), str(machine.repo)],
-            env=machine.env, capture_output=True, text=True, timeout=GUARD, stdin=subprocess.DEVNULL,
+            env=machine.env, capture_output=True, text=True, timeout=CUTOVER_GUARD, stdin=subprocess.DEVNULL,
         )
         print(f"registry on separate mount: installer exited {result.returncode}")
         self.assertIn("registry rename crossed a mount", result.stdout, result.stdout + result.stderr)
@@ -2276,6 +2422,284 @@ raise SystemExit(runpy.run_path(script)["main"]())
         self.assert_registered_from_clone(machine)
         self.assertEqual(self.cutover_backups(machine), [])
         self.assertEqual(list(machine.registry.parent.glob(".cutover-before-*")), [])
+
+    def installer_with_output_fault(
+        self, machine: SimpleNamespace, sink: str, *, fd: int = 1, pending: bool = False,
+        block: str = "", at: str = "", unbuffered: bool = False, env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        driver = r"""
+import errno
+import os
+from pathlib import Path
+import runpy
+import shutil
+import signal
+import subprocess
+import sys
+
+script, repo, registry, sink, fd, pending, block, at, witness = sys.argv[1:]
+fd = int(fd)
+registry = Path(registry)
+anchor = registry.with_name(f".{registry.name}.dotfiles-follow-cutover")
+receipt = anchor.with_name(anchor.name + ".settled")
+store = Path(repo) / "omp/plugins/cache/plugins"
+download = store.parent / "marketplaces/agent-infra"
+entry = runpy.run_path(script)["main"]
+real_rename = Path.rename
+real_unlink = Path.unlink
+real_write = os.write
+real_run = subprocess.run
+real_rmtree = shutil.rmtree
+armed = False
+sent = False
+launched = False
+
+def arm():
+    global armed
+    if armed:
+        return
+    armed = True
+    if pending == "True":
+        (sys.stdout if fd == 1 else sys.stderr).buffer.write(b"pending output\n")
+    if sink == "dev-full":
+        spare = os.open("/dev/full", os.O_WRONLY)
+        expected = errno.ENOSPC
+    elif sink in ("no-readers", "full-pipe"):
+        reader, spare = os.pipe()
+        if sink == "no-readers":
+            os.close(reader)
+            expected = errno.EPIPE
+        else:
+            os.set_blocking(spare, False)
+            capacity = os.fpathconf(spare, "PC_PIPE_BUF")
+            try:
+                while True:
+                    real_write(spare, b"x" * capacity)
+            except BlockingIOError:
+                pass
+            expected = errno.EAGAIN
+    else:
+        os.close(fd)
+        spare = None
+        expected = errno.EBADF
+    if spare is not None:
+        os.dup2(spare, fd)
+        os.close(spare)
+    try:
+        real_write(fd, b"fault control\n")
+    except OSError as error:
+        assert error.errno == expected
+    else:
+        raise AssertionError("output fault was not applied")
+    if sink == "full-pipe":
+        os.set_blocking(fd, True)
+    Path(witness).write_text(str(expected))
+
+def rename(path, target):
+    if path == store and target.name.startswith("discard-"):
+        if at == "restore":
+            arm()
+        if block == "restore":
+            Path(witness + ".blocked").touch()
+            raise OSError(errno.EIO, "fixture blocks cutover rollback")
+    if block == "receipt" and path == anchor and target == receipt:
+        Path(witness + ".blocked").touch()
+        raise OSError(errno.EIO, "fixture blocks creation of the settlement receipt")
+    moved = real_rename(path, target)
+    if at == "retire" and path.parent == download:
+        arm()
+    return moved
+
+def unlink(path, *args, **kwargs):
+    if block == "receipt-removal" and path == receipt:
+        Path(witness + ".blocked").touch()
+        raise OSError(errno.EIO, "fixture blocks removal of the settlement receipt")
+    return real_unlink(path, *args, **kwargs)
+
+def run(argv, *args, **kwargs):
+    global launched
+    if "--delete-retired-entry" in argv and Path(argv[-1]).parent.name == ".retired-cutover-state":
+        if at == "cleanup":
+            Path(witness + ".queued").write_text(argv[-1])
+            arm()
+            return subprocess.CompletedProcess(argv, 27, "", "")
+        launched = not os.path.lexists(anchor) and not os.path.lexists(receipt)
+    return real_run(argv, *args, **kwargs)
+
+def before_note():
+    if sink == "late-close" and not at and block not in ("term", "int", "backup") and pending != "True":
+        arm()
+
+def after_note():
+    global sent
+    if block in ("term", "int") and launched and not sent:
+        sent = True
+        arm()
+        os.kill(os.getpid(), signal.SIGTERM if block == "term" else signal.SIGINT)
+
+def write(channel, data):
+    if channel == fd:
+        before_note()
+    written = real_write(channel, data)
+    if channel == fd:
+        after_note()
+    return written
+
+stream = sys.stdout if fd == 1 else sys.stderr
+text_write = stream.write
+
+def write_text(data):
+    before_note()
+    written = text_write(data)
+    after_note()
+    return written
+
+def rmtree(path, *args, **kwargs):
+    if block == "backup" and (Path(path) / ".dotfiles-follow-owner").is_file():
+        Path(witness + ".backup").write_text(str(path))
+        arm()
+        raise OSError(errno.EIO, "fixture blocks deletion of the completed download backup")
+    return real_rmtree(path, *args, **kwargs)
+
+Path.rename = rename
+Path.unlink = unlink
+subprocess.run = run
+shutil.rmtree = rmtree
+stream.write = write_text
+os.write = write
+if not at and block not in ("term", "int", "backup") and (sink != "late-close" or pending == "True"):
+    arm()
+sys.argv = [script, "--team-catalog", "--installer", "--repo", repo]
+raise SystemExit(entry())
+"""
+        witness = machine.repo.parent / "output-fault"
+        environment = dict(env or machine.env)
+        environment.pop("PYTHONUNBUFFERED", None)
+        result = subprocess.run(
+            [sys.executable, "-B", *(["-u"] if unbuffered else []), "-c", driver,
+             str(SCRIPT), str(machine.repo), str(machine.registry), sink, str(fd), str(pending), block, at, str(witness)],
+            env=environment, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=CUTOVER_GUARD,
+        )
+        if result.returncode < 0:
+            result.returncode = 128 - result.returncode
+        self.assertTrue(witness.is_file(), result.stdout + result.stderr)
+        if block in ("receipt", "receipt-removal", "restore"):
+            self.assertTrue(witness.with_suffix(".blocked").is_file(), result.stdout + result.stderr)
+        return result
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
+    def test_missing_lock_and_shutdown_preserve_the_installer_status(self) -> None:
+        for sink in ("dev-full", "no-readers", "late-close"):
+            for setup, fd, pending, expected in (
+                ("missing-lock", 1, False, 0),
+                ("missing-lock-unbuffered", 1, False, 0),
+                ("missing-lock", 2, True, 0),
+                ("malformed-lock", 2, True, 1),
+                ("bad-marker", 2, True, 3),
+                ("bad-marker", 1, True, 3),
+            ):
+                with self.subTest(sink=sink, setup=setup, fd=fd):
+                    machine = self.machine({}, [], B)
+                    if setup.startswith("missing-lock"):
+                        machine.lock.unlink()
+                    elif setup == "malformed-lock":
+                        machine.lock.write_bytes(b"{invalid JSON")
+                    else:
+                        machine.registry.parent.mkdir()
+                        machine.registry.with_name(".marketplaces.json.dotfiles-follow-cutover").touch()
+                    run = self.installer_with_output_fault(
+                        machine, sink, fd=fd, pending=pending, unbuffered=setup.endswith("unbuffered"),
+                    )
+                    self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
+                    self.assertEqual(self.calls(machine), [])
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
+    def test_committed_recovery_and_its_notes_are_independent_of_stdout(self) -> None:
+        for sink, at, setup, expected in (
+            ("dev-full", "retire", "", 0), ("no-readers", "retire", "", 0),
+            ("late-close", "retire", "", 0), ("full-pipe", "retire", "", 0),
+            ("dev-full", "retire", "receipt", 3), ("no-readers", "retire", "receipt", 3),
+            ("late-close", "retire", "receipt", 3),
+            ("dev-full", "cleanup", "", 0), ("no-readers", "cleanup", "malformed-lock", 1),
+            ("late-close", "cleanup", "receipt-removal", 3),
+            ("dev-full", "", "term", 143), ("dev-full", "", "int", 130),
+        ):
+            with self.subTest(sink=sink, at=at, setup=setup):
+                machine = self.cutover_machine()
+                self.interrupt_cutover(machine, "committed")
+                anchor = machine.registry.with_name(".marketplaces.json.dotfiles-follow-cutover")
+                receipt = anchor.with_name(anchor.name + ".settled")
+                if setup == "malformed-lock":
+                    machine.lock.write_bytes(b"{invalid JSON")
+                block = "" if setup == "malformed-lock" else setup
+                run = self.installer_with_output_fault(machine, sink, at=at, block=block, pending=setup == "term")
+                self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
+                self.assertEqual(os.path.lexists(anchor), setup == "receipt")
+                self.assertEqual(os.path.lexists(receipt), setup == "receipt-removal")
+                self.assertEqual(sorted(path.name for path in machine.download.iterdir()), ["marketplace.json"])
+                if at == "cleanup":
+                    queued = Path((machine.repo.parent / "output-fault.queued").read_text())
+                    self.assertTrue(queued.is_dir())
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
+    def test_switch_note_fault_preserves_commit_or_rollback(self) -> None:
+        for sink in ("dev-full", "no-readers", "late-close"):
+            for outcome, expected in (("commit", 0), ("commit-cleanup", 0), ("rollback", 1), ("rollback-note", 1), ("blocked", 3)):
+                with self.subTest(sink=sink, outcome=outcome):
+                    machine = self.cutover_machine()
+                    original = self.cutover_snapshot(machine)
+                    anchor = machine.registry.with_name(".marketplaces.json.dotfiles-follow-cutover")
+                    env = dict(machine.env)
+                    if expected:
+                        env["FAKE_OMP_FAIL"] = "dev-infra"
+                    block = "restore" if outcome == "blocked" else ""
+                    at = {"commit-cleanup": "cleanup", "rollback-note": "restore"}.get(outcome, "")
+                    run = self.installer_with_output_fault(machine, sink, at=at, block=block, env=env)
+                    self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
+                    self.assertEqual(anchor.is_symlink(), outcome == "blocked")
+                    if expected == 0:
+                        self.assert_registered_from_clone(machine)
+                        self.assert_lock_at_head(machine)
+                        if at == "cleanup":
+                            queued = Path((machine.repo.parent / "output-fault.queued").read_text())
+                            self.assertTrue(queued.is_dir())
+                    elif outcome != "blocked":
+                        self.assertEqual(self.cutover_snapshot(machine), original)
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
+    def test_stdout_fault_preserves_queue_and_completed_backup_outcomes(self) -> None:
+        for sink in ("dev-full", "no-readers", "late-close"):
+            with self.subTest(sink=sink, outcome="blocked-clone-queue"):
+                machine = self.cutover_machine()
+                stage = machine.clone.parent / ".agent-infra-catalog.staging"
+                stage.mkdir(parents=True)
+                (stage / "owner").write_bytes(b"dotfiles-follow\n")
+                elsewhere = machine.repo.parent / "unowned"
+                elsewhere.mkdir()
+                sentinel = elsewhere / "keep"
+                sentinel.write_bytes(b"unrelated data")
+                queue = stage / "retired"
+                queue.symlink_to(elsewhere)
+
+                run = self.installer_with_output_fault(machine, sink)
+
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertEqual(queue.readlink(), elsewhere)
+                self.assertEqual(sentinel.read_bytes(), b"unrelated data")
+                self.assertEqual(self.calls(machine), [LIST])
+            with self.subTest(sink=sink, outcome="completed-backup"):
+                machine = self.machine(at(B), [(B, S)], B, registry_file=True)
+                fake_omp.write_registry(machine.registry, [(B, S)], machine.lock.parent)
+                original_lock = machine.lock.read_bytes()
+
+                run = self.installer_with_output_fault(machine, sink, block="backup")
+
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                backup = Path((machine.repo.parent / "output-fault.backup").read_text())
+                self.assertTrue(backup.is_dir())
+                self.assertIn(update(B), self.calls(machine))
+                self.assertEqual(machine.lock.read_bytes(), original_lock)
+                self.assertEqual(self.cutover_backups(machine), [])
 
     @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
     def test_installer_exits_three_when_stderr_rejects_the_recovery_diagnostic(self) -> None:
@@ -2701,23 +3125,31 @@ raise SystemExit(runpy.run_path(script)["main"]())
         self.assertEqual(self.cutover_backups(first), [])
 
     def test_cutover_restores_the_native_team_download_after_add_and_sigkill(self) -> None:
-        machine = self.cutover_machine()
-        state = fake_omp.read_state(machine.state)
-        state["catalogs"][S]["name"] = A
-        fake_omp.write_state(machine.state, state)
-        existing = machine.download.parent / A / "marketplace.json"
-        existing.parent.mkdir()
-        existing.write_bytes(b'{"name":"unregistered team download"}\n')
-        original = self.cutover_snapshot(machine)
-        self.interrupt_cutover(machine, "team-add")
-        self.assertIn([A, S], self.registrations(machine))
-        self.assertNotEqual(existing.read_bytes(), original[str(existing.relative_to(machine.repo.parent))])
+        for occupied in (False, True):
+            with self.subTest(occupied=occupied):
+                machine = self.cutover_machine()
+                state = fake_omp.read_state(machine.state)
+                state["catalogs"][S]["name"] = A
+                fake_omp.write_state(machine.state, state)
+                existing = machine.download.parent / A / "marketplace.json"
+                existing.parent.mkdir()
+                existing.write_bytes(b'{"name":"unregistered team download"}\n')
+                original = self.cutover_snapshot(machine)
+                self.interrupt_cutover(machine, "team-add")
+                self.assertIn([A, S], self.registrations(machine))
+                self.assertNotEqual(existing.read_bytes(), original[str(existing.relative_to(machine.repo.parent))])
+                env = {**machine.env, "FAKE_OMP_UPDATE_FAIL": "agent-infra"}
+                if occupied:
+                    old_data = machine.clone.parent
+                    old_data.rename(old_data.with_name("offline-data"))
+                    old_data.write_bytes(b"another user's data")
+                    env["XDG_DATA_HOME"] = str(old_data.with_name("current-data"))
 
-        failed = self.mode(machine, env={**machine.env, "FAKE_OMP_UPDATE_FAIL": "agent-infra"})
+                failed = self.mode(machine, env=env, timeout=CUTOVER_GUARD)
 
-        self.assertEqual(failed.code, 1, failed.context())
-        self.assertEqual(self.cutover_snapshot(machine), original, failed.context())
-        self.assertEqual(self.cutover_backups(machine), [])
+                self.assertEqual(failed.code, 1, failed.context())
+                self.assertEqual(self.cutover_snapshot(machine), original, failed.context())
+                self.assertEqual(self.cutover_backups(machine), [])
 
     def test_cutover_preserves_a_legacy_backup_with_ambiguous_ownership(self) -> None:
         machine = self.cutover_machine()

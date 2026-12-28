@@ -256,17 +256,49 @@ install_marketplace_plugin() {
 # the refreshed registration. Before installing or upgrading a manifest-only engineering or
 # dev-infra release, it installs or updates and enables agent-infra. It retains the old plugin
 # IDs. The machine's skip-marketplaces list can skip the step without changing installed plugins.
-# The step is a python3 program and needs python3 3.9 or newer from the image (install.sh installs
-# none). Without python3 the call exits 127, env's message and the line below say so on stderr, and
-# install.sh goes on after ordinary catalog failures. Stop before any other marketplace command
-# when exit 3 reports unresolved recovery or a signal interrupts the team step (128 + signal).
+# Stop before the other marketplaces when the follower reports unresolved recovery, a signal
+# interrupts it, or a failed invocation leaves a switch reference that another run must settle.
+team_cutover_pending() {
+    local config="${PI_CONFIG_DIR-.omp}" root registry dir name suffix
+    if [[ -n ${OMP_CONFIG_ROOT:-} ]]; then
+        root=$OMP_CONFIG_ROOT
+    elif [[ $config == /* ]]; then
+        root=$config
+    else
+        root="$HOME/$config"
+    fi
+    [[ $root == /* ]] || root="$PWD/$root"
+    if [[ ! -e $root && ! -L $root ]]; then
+        local ancestor=$root
+        while [[ ! -e $ancestor && ! -L $ancestor ]]; do
+            ancestor=${ancestor%/*}
+            ancestor=${ancestor:-/}
+        done
+        [[ -d $ancestor && -x $ancestor ]] || return 0
+        return 1
+    fi
+    registry=$(readlink -f -- "$root/marketplaces.json") || return 0
+    dir=${registry%/*} name=${registry##*/}
+    [[ -r ${dir:-/} && -x ${dir:-/} ]] || return 0
+    for suffix in "" .preparing .settled; do
+        local reference="$dir/.$name.dotfiles-follow-cutover$suffix"
+        [[ ! -L $reference && ! -e $reference ]] || return 0
+    done
+    return 1
+}
 install_team_catalog() {
     local rc=0
     "${DOTFILES_DIR}/scripts/dotfiles-follow" --team-catalog --installer --repo "$DOTFILES_DIR" || rc=$?
+    if (( rc != 0 )) && team_cutover_pending; then
+        (echo "omp: the team catalog step exited $rc and a marketplace switch may still be pending. Stopping before other marketplace commands." >&2) || :
+        return 3
+    fi
     if (( rc == 3 || rc > 128 )); then
         return "$rc"
     fi
-    (( rc == 0 )) || echo "omp: the team catalog step exited $rc; verification, tasks, engineering or dev-infra may be missing or below the lock (the lines above name each step that failed)" >&2
+    if (( rc != 0 )); then
+        (echo "omp: the team catalog step exited $rc; verification, tasks, engineering or dev-infra may be missing or below the lock (the lines above name each step that failed)" >&2) || :
+    fi
 }
 install_team_catalog
 # theorem-labs/core-ops: the company's operations skills, for the documents a customer reads.

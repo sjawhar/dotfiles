@@ -163,7 +163,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from functools import cache
 from io import UnsupportedOperation
 from pathlib import Path
-from typing import Any, Callable, NamedTuple, cast
+from typing import Any, Callable, NamedTuple, TextIO, cast
 
 # Where ~/.dotfiles's state file goes, as the sibling watches place theirs: the big disk where there
 # is one, ~/.local/state elsewhere. Each checkout other than ~/.dotfiles keeps a file of its own
@@ -202,9 +202,13 @@ IN_PROGRESS = {
 LIST_LIMIT = 20
 
 
-def log(message: str) -> None:
+def log(message: str, *, best_effort: bool = False) -> None:
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    print(f"{stamp} {message}", flush=True)
+    line = f"{stamp} {message}"
+    if best_effort:
+        write_marketplace_output(sys.stdout, line)
+    else:
+        print(line, flush=True)
 
 
 def iso(epoch: float | None) -> str:
@@ -1370,7 +1374,7 @@ def discard_staged_clone(clone: Path) -> list[str]:
         # The blocked public queue cannot accept new entries. A previous worker's
         # verified claims in the private sibling can still finish.
         for note in delete_retired(pending):
-            log(note)
+            log(note, best_effort=True)
         raise TeamCatalogStopped(f"cannot use retirement queue {display_path(pending)}")
     if os.path.lexists(staging):
         require_staged_checkout(staging, marker, identity)
@@ -1536,11 +1540,14 @@ def finish_replacement_download(plugins: Path, download: Path) -> None:
         if not leftover:
             return
         target = retire(plugins, REPLACEMENT_NAME, leftover)
-        log(f"team catalog: moved the clone of {REPLACEMENT_SOURCE} out of {display_path(download)} to {display_path(target)}")
+        log(
+            f"team catalog: moved the clone of {REPLACEMENT_SOURCE} out of {display_path(download)} to {display_path(target)}",
+            best_effort=True,
+        )
         # The start of the marketplace step already tried the earlier entries.
-        log(start_deletion(target.parent))
+        log(start_deletion(target.parent), best_effort=True)
     except OSError as error:
-        log(f"cannot retire marketplace download {display_path(download)}: {error}")
+        log(f"cannot retire marketplace download {display_path(download)}: {error}", best_effort=True)
 
 
 def team_backup_identity(backup: Path) -> bytes:
@@ -1808,7 +1815,7 @@ class MarketplaceDownloads:
 
     def queue_deletion(self, entry: Path) -> None:
         self.queued.add(entry)
-        _ = self.cleanup.callback(lambda: log(start_deletion(entry)))
+        _ = self.cleanup.callback(lambda: log(start_deletion(entry), best_effort=True))
 
     def lock_directory(self, directory: Path, *, optional: bool = False) -> None:
         try:
@@ -2092,13 +2099,28 @@ class Cutover:
         stages = self.state["stages"]
         parent = str(target.parent)
         saved, identity = stages.get(parent, (None, None))
-        stage = Path(saved) if saved is not None else None
-        if stage is None or cutover_identity(stage) is None:
-            stage = Path(tempfile.mkdtemp(prefix=f"{self.backup.name}-", dir=target.parent))
-            stages[parent] = [str(stage), directory_identity(stage)]
-            self.persist()
-        elif directory_identity(stage) != identity:
-            raise OSError(f"cutover write directory moved: {display_path(stage)}")
+        if saved is None:
+            stage = target.parent / f"{self.backup.name}-stage"
+            if cutover_identity(stage) is not None:
+                raise FileExistsError(stage)
+        else:
+            stage = Path(saved)
+            if stage.parent != target.parent or not stage.name.startswith(f"{self.backup.name}-"):
+                raise OSError(f"invalid cutover write directory: {display_path(stage)}")
+            if cutover_identity(stage) is not None:
+                if identity is None:
+                    stage.rmdir()
+                elif directory_identity(stage) != identity:
+                    raise OSError(f"cutover write directory moved: {display_path(stage)}")
+                else:
+                    write_whole(path, data, staging=stage, mode=mode)
+                    return
+        # A reservation can only own an empty directory until its inode is recorded.
+        stages[parent] = [str(stage), None]
+        self.persist()
+        stage.mkdir(mode=0o700)
+        stages[parent] = [str(stage), directory_identity(stage)]
+        self.persist()
         write_whole(path, data, staging=stage, mode=mode)
 
     def restore(self) -> None:
@@ -2180,16 +2202,24 @@ class Cutover:
                     leftovers.append(path)
             if leftovers:
                 target = retire(self.plugins, REPLACEMENT_NAME, leftovers)
-                log(f"team catalog: moved the clone of {REPLACEMENT_SOURCE} out of {display_path(self.download)} to {display_path(target)}")
+                log(
+                    f"team catalog: moved the clone of {REPLACEMENT_SOURCE} out of {display_path(self.download)} to {display_path(target)}",
+                    best_effort=True,
+                )
                 downloads.queue_deletion(target.parent)
         if phase != "settled":
             self.state["phase"] = "settled"
             self.persist()
-        for entry, identity in self.state["stages"].values():
+        for parent, (entry, identity) in self.state["stages"].items():
             stage = Path(entry)
             if not os.path.lexists(stage):
                 continue
-            if not stage.name.startswith(f"{self.backup.name}-") or directory_identity(stage) != identity:
+            if stage.parent != Path(parent) or not stage.name.startswith(f"{self.backup.name}-"):
+                raise OSError(f"invalid cutover write directory: {display_path(stage)}")
+            if identity is None:
+                stage.rmdir()
+                continue
+            if directory_identity(stage) != identity:
                 raise OSError(f"cutover write directory moved: {display_path(stage)}")
             for path in stage.iterdir():
                 if not stat.S_ISREG(path.lstat().st_mode):
@@ -2279,12 +2309,6 @@ def recover_cutover(downloads: MarketplaceDownloads, plugins: Path) -> None:
                 raise OSError(f"incomplete cutover recovery scope in {display_path(backup)}")
             if directory_identity(state.data) != state.state["preimage_directory"]:
                 raise OSError(f"cutover preimage directory was replaced: {display_path(state.data)}")
-        clone = Path(state.state["clone"])
-        if registered_clone(str(clone)) is None or ".." in clone.parts or (clone.is_dir() and clone.resolve() != clone):
-            raise OSError(f"invalid cutover clone {display_path(clone)}")
-        # The registry and stores are shared with agent boxes. Their catalog clones are private.
-        downloads.lock_directory(clone.parent, optional=True)
-        downloads.lock_directory(clone, optional=True)
         state.finish(downloads)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         raise CutoverRecoveryError(f"cannot settle marketplace cutover at {display_path(anchor)}: {error}") from error
@@ -2463,7 +2487,7 @@ def team_catalog_step(
             except (OSError, ValueError) as error:
                 why = f"cannot finish team marketplace download backup {display_path(backup)}: {error}"
                 if downloads.committed:
-                    log(why)
+                    log(why, best_effort=True)
                 else:
                     downloads.restore_failure = why
 
@@ -2947,9 +2971,24 @@ def put_back_marketplace_lock(
     return ""
 
 
-def report_marketplace_failure(message: str) -> None:
-    # A failed flush of buffered stderr can otherwise replace the exit status at Python shutdown.
-    stream = sys.stderr
+@contextmanager
+def nonblocking_output(fd: int) -> Iterator[None]:
+    # Keep the original open file description if a signal handler changes the descriptor.
+    saved = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+    try:
+        blocking = os.get_blocking(saved)
+        try:
+            if blocking:
+                os.set_blocking(saved, False)
+            yield
+        finally:
+            if blocking:
+                os.set_blocking(saved, True)
+    finally:
+        os.close(saved)
+
+
+def write_marketplace_output(stream: TextIO | None, message: str) -> None:
     if stream is None:
         return
     with suppress(OSError, ValueError):
@@ -2958,7 +2997,30 @@ def report_marketplace_failure(message: str) -> None:
         except UnsupportedOperation:
             print(message, file=stream, flush=True)
         else:
-            _ = os.write(fd, (message + "\n").encode(stream.encoding or "utf-8", "backslashreplace"))
+            with nonblocking_output(fd):
+                errors = "surrogateescape" if stream is sys.stdout else "backslashreplace"
+                _ = os.write(fd, (message + "\n").encode(stream.encoding or "utf-8", errors))
+
+
+def report_marketplace_failure(message: str) -> None:
+    write_marketplace_output(sys.stderr, message)
+
+
+def finish_marketplace_output() -> None:
+    for name, stream in (("stdout", sys.stdout), ("stderr", sys.stderr)):
+        if stream is None:
+            continue
+        try:
+            try:
+                fd = stream.fileno()
+            except UnsupportedOperation:
+                stream.flush()
+            else:
+                with nonblocking_output(fd):
+                    stream.flush()
+        except (OSError, ValueError):
+            # Python must not retry a failed flush at shutdown and replace the exit status.
+            setattr(sys, name, None)
 
 
 @contextmanager
@@ -3044,7 +3106,7 @@ def install_marketplace_plugins_locked(
         )
         failures.extend(f"team catalog: {line}" for line in team.failures)
         for note in team.notes:
-            log(note)
+            log(note, best_effort=True)
         try:
             # The step can have moved, installed or upgraded plugins.
             installed = installed_plugins(installed_path)
@@ -3167,7 +3229,7 @@ def run_team_catalog(repo: Path, installer: bool) -> int:
                     return 1
                 return 0
             if not lock.is_file():
-                print(f"team catalog: {display_path(lock)} does not exist, so no omp plugin command runs.", flush=True)
+                write_marketplace_output(sys.stdout, f"team catalog: {display_path(lock)} does not exist, so no omp plugin command runs.")
                 why = "" if installer else finish_catalog_tools(repo, None, target, MARKETPLACE_TIMEOUT)
                 if why:
                     report_marketplace_failure(f"{prefix}{why}")
@@ -3229,7 +3291,7 @@ def run_team_catalog_locked(
         )
         failures = team.failures
         for note in team.notes:
-            print(note, flush=True)
+            write_marketplace_output(sys.stdout, note)
     finally:
         with defer_sigterm():
             state = downloads.cutover_state
@@ -3956,7 +4018,7 @@ def main() -> int:
     options.repo = options.repo.absolute()
     # A checkout path that is not UTF-8 goes to the log as its own bytes: a stdout that refuses them
     # (one under a UTF-8 locale) would stop the run at its first line that names the checkout.
-    if hasattr(sys.stdout, "reconfigure"):
+    if not options.team_catalog and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="surrogateescape")
 
     def stop(_signum: int, _frame: object) -> None:
@@ -3971,7 +4033,10 @@ def main() -> int:
             print(f"dotfiles-follow: marketplace freshness is UNKNOWN: {error}", file=sys.stderr, flush=True)
             return 2
     if options.team_catalog:
-        return run_team_catalog(options.repo, options.installer)
+        try:
+            return run_team_catalog(options.repo, options.installer)
+        finally:
+            finish_marketplace_output()
     if options.state is None:
         options.state = default_state(options.repo)
     if options.provision is None:

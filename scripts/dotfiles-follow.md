@@ -227,14 +227,16 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
        loading. After a successful refresh, the user installation must match the fetched files
        even when the catalog has no version or the team catalog has removed its legacy entries.
        The installer skips the removed legacy entries and installs the replacement.
-     - A run locks the registered clone and its parent until the marketplace step finishes, even
-       when another data home points to that clone.
-       Recovery locks the recorded clone and its parent when present. The next run can settle
-       a switch from an agent box even if it cannot see that box's private clone.
+     - A refresh locks the registered clone and its parent until the marketplace step finishes,
+       even when another data home points to that clone.
+       Recovery uses the shared switch record and plugin files without opening the earlier run's
+       private clone path.
      - Before switching a repository registration, the step checks the systemd user launcher and
        saves the registry, catalog file, lock, installed records, package store and runtime links.
-       It changes the registry by one atomic rename. User-scoped plugin commands run outside the
-       project during the switch and on later refreshes, with the checkout's tool pins.
+       It changes the registry by one atomic rename. If the rename from the backup crosses a
+       mount, the step records a stage beside the registry before creating it. User-scoped
+       plugin commands run outside the project during the switch and on later refreshes, with
+       the checkout's tool pins.
        Follow also saves any other marketplace download it refreshes during the switch.
        The old full download stays in place until success. The registry lock protects a
        reservation recorded before allocating the backup. After interruption, the next run
@@ -271,6 +273,9 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    `dotfiles-follow --team-catalog` (above).
    The Oh My Pi installer exits `3` before updating other marketplaces when the team step cannot
    confirm that no switch is pending.
+   When a failed follower invocation leaves a switch reference beside the resolved registry, the
+   installer also exits `3`. A failure restoring the separate team-download backup is an ordinary
+   failure once the Agent Infra switch has settled, since recovery never replays that backup.
    The step does not own the other lock entries: an entry of another catalog, a plugin of the team
    catalog outside the four, and one of the four installed under another repository's catalog or
    under two IDs. When the step's `list` fails, it owns all four and reports why. For each entry it
