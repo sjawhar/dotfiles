@@ -8968,6 +8968,43 @@ move_to_add_link_targets() {
     return 0
 }
 
+# move_to_links_there TARGET: the parents of a listed path that are symlinks on the target. rsync sends
+# the parents as real directories and put one in the place of such a link, so all else below it was out
+# of reach there. Where the link leads to the same place on both machines, the path goes by its real
+# path alone. Where it does not, the move is refused.
+move_to_links_there() {
+    local target="$1" kind p q d real there
+    local -A parents=() leads=()
+    for p in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"} ${MOVE_TO_MERGE[@]+"${MOVE_TO_MERGE[@]}"}; do
+        d="${p%/*}"
+        while [[ -n "$d" && -z "${parents[$d]:-}" ]]; do parents[$d]=1; d="${d%/*}"; done
+    done
+    (( ${#parents[@]} )) || return 0
+    there="$(move_remote "$target" "for d in $(printf '%q ' "${!parents[@]}"); do [ ! -L \"\$d\" ] || printf '%s\\t%s\\n' \"\$d\" \"\$(readlink -f \"\$d\")\"; done" </dev/null)" \
+        || { MOVE_TO_WHY="could not read which directories are symlinks on $target"; return 1; }
+    while IFS=$'\t' read -r d real; do [[ -z "$d" ]] || leads[$d]="$real"; done <<<"$there"
+    (( ${#leads[@]} )) || return 0
+    for kind in MOVE_TO_MIRROR MOVE_TO_MERGE; do
+        local -n list="$kind"
+        local -a go=()
+        for p in ${list[@]+"${list[@]}"}; do
+            d="${p%/*}"
+            while [[ -n "$d" && -z "${leads[$d]:-}" ]]; do d="${d%/*}"; done
+            [[ -n "$d" ]] || { go+=("$p"); continue; }
+            real="$(readlink -f "$d")"
+            if [[ "$real" != "${leads[$d]}" ]]; then
+                MOVE_TO_WHY="$d is a symlink to ${leads[$d]} on $target and not here (it is $real), and the copy of $p would replace the link with a directory; make the two machines alike, or ask for the move without that path"
+                return 1
+            fi
+            real="$(readlink -f "${p%/*}")/${p##*/}"
+            for q in "${list[@]}"; do [[ "$q" == "$p" ]] || ! move_within "$real" "$q" || continue 2; done
+            go+=("$real")
+        done
+        list=(${go[@]+"${go[@]}"})
+        unset -n list
+    done
+}
+
 # move_to_settle_transcripts TRANSCRIPT…: after the hang-up and the last copy, make each member's
 # transcript on the target byte for byte this machine's. The source omp has exited by now (the
 # hang-up waits for its pid), so the file is final here. A mismatch is copied again, resolved
@@ -9084,24 +9121,38 @@ MOVE_TO_DELTA_FULL=()
 move_to_delta_record() {
     local kind="$1"
     shift
-    (( $# )) || { : >"$MOVE_TO_DELTA_DIR/$kind.new"; return 0; }
     # -H: a path NAMED in the copy list is followed when it is a symlink. An offloaded transcript
     # is a symlink into /mnt/durable, and a link's own mtime never changes when its target is
     # appended to, so without this the delta passes carried none of the session's new lines: 29 of
     # 99 sessions moved on 2026-11-03/04 landed with a transcript missing its last 500-2,000 lines.
-    find -H "$@" \( -type f -o -type l \) -print 2>/dev/null | move_to_brought "$kind" | sort >"$MOVE_TO_DELTA_DIR/$kind.new"
-    # find's own 1 says only that a file went while it looked.
-    (( PIPESTATUS[0] < 126 && PIPESTATUS[1] == 0 && PIPESTATUS[2] == 0 ))
+    move_to_find "$@" -- \( -type f -o -type l \) | move_to_brought "$kind" "$@" | sort >"$MOVE_TO_DELTA_DIR/$kind.new"
+    (( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 && PIPESTATUS[2] == 0 ))
+}
+# move_to_find PATH… -- TEST…: what find finds in these paths. Of a path that is a symlink to a directory
+# it is only the link, since the real directory is on the copy lists too (move_to_add_link_targets):
+# rsync sends the parents of each file on a list as real directories, so a file named through the link
+# put a directory with that one file in place of the target's link. find's own 1 says only that a file
+# went while it looked; more is a find that was killed, and its list is not whole.
+move_to_find() {
+    local -a paths=() links=()
+    while [[ "$1" != -- ]]; do
+        if [[ -L "$1" && -d "$1" ]]; then links+=("$1"); elif [[ -e "$1" || -L "$1" ]]; then paths+=("$1"); fi
+        shift
+    done
+    shift
+    (( ${#paths[@]} == 0 )) || find -H "${paths[@]}" "$@" -print 2>/dev/null || (( $? < 126 )) || return 1
+    (( ${#links[@]} == 0 )) || find -P "${links[@]}" "$@" -print 2>/dev/null || (( $? < 126 )) || return 1
 }
 # move_to_entries: MOVE_TO_ENTRIES, the worktrees that this pass lists in the repositories the target
 # lacks. One that does not move stays out. The target has no files of it, and git would refuse a later
 # move of it there: it is listed already, and missing. An entry whose tree is not at the place that it
 # names goes, since a tree that was renamed can still use it. One made while the pass runs waits for
 # the next pass, so this is asked again before each.
-MOVE_TO_ENTRIES=()
+MOVE_TO_ENTRIES=() MOVE_TO_ENTRIES_GONE=()
 move_to_entries() {
     local c entry tree p
-    MOVE_TO_ENTRIES=()
+    local -a before=(${MOVE_TO_ENTRIES[@]+"${MOVE_TO_ENTRIES[@]}"})
+    MOVE_TO_ENTRIES=() MOVE_TO_ENTRIES_GONE=()
     for c in ${MOVE_TO_LACKED[@]+"${MOVE_TO_LACKED[@]}"}; do
         for entry in "$c"/worktrees/*; do
             [[ -e "$entry/gitdir" ]] || continue
@@ -9117,6 +9168,11 @@ move_to_entries() {
             MOVE_TO_ENTRIES+=("$entry")
         done
     done
+    # One that the last pass brought, and whose tree the session has removed or moved away since.
+    for entry in ${before[@]+"${before[@]}"}; do
+        for p in ${MOVE_TO_ENTRIES[@]+"${MOVE_TO_ENTRIES[@]}"}; do [[ "$p" != "$entry" ]] || continue 2; done
+        MOVE_TO_ENTRIES_GONE+=("$entry")
+    done
 }
 # move_to_leave_out KIND: MOVE_TO_LEFT_OUT, what the KIND copy (mirror or merge) leaves out. An entry
 # of MOVE_TO_EXCLUDE can be there to keep the mirror off a path that the merge brings, as a tree's own
@@ -9131,16 +9187,18 @@ move_to_leave_out() {
         MOVE_TO_LEFT_OUT+=("$p")
     done
 }
-# move_to_brought KIND: of the paths on stdin, those that the KIND copy brings. The nearest directory
-# that is named decides: what move_to_leave_out names is out with all below it, and so is the list of
-# worktrees of a repository the target lacks, but for MOVE_TO_ENTRIES.
+# move_to_brought KIND PATH…: of the files on stdin, those that the KIND copy of these paths brings. The
+# nearest directory that is named decides: one of these paths and an entry of MOVE_TO_ENTRIES bring what
+# is in them; what move_to_leave_out names does not, nor the list of worktrees of a repository that the
+# target lacks. A file in none of them is out.
 move_to_brought() {
     local -a MOVE_TO_LEFT_OUT=()
     move_to_leave_out "$1"
+    shift
     awk 'FILENAME == ARGV[1] { if ($0 != "") brought[$0]; next }
         FILENAME == ARGV[2] { if ($0 != "") left[$0]; next }
-        { for (p = $0; !(p in left);) if (p in brought || !sub("/[^/]*$", "", p)) { print; next } }' \
-        <(printf '%s\n' ${MOVE_TO_ENTRIES[@]+"${MOVE_TO_ENTRIES[@]}"}) \
+        { for (p = $0; !(p in left);) { if (p in brought) { print; next } if (!sub("/[^/]*$", "", p)) next } }' \
+        <(printf '%s\n' "$@" ${MOVE_TO_ENTRIES[@]+"${MOVE_TO_ENTRIES[@]}"}) \
         <(printf '%s\n' ${MOVE_TO_LACKED[@]+"${MOVE_TO_LACKED[@]/%//worktrees}"} ${MOVE_TO_LEFT_OUT[@]+"${MOVE_TO_LEFT_OUT[@]}"}) -
 }
 # move_to_delta_files KIND SINCE PATH…: a --files-from list of what changed since SINCE (the
@@ -9152,22 +9210,22 @@ move_to_brought() {
 # so the source's .git went over the target's own. Prints the list's path, or returns 1 when there is
 # nothing to send, and 2 when the list could not be made.
 move_to_delta_files() {
-    local kind="$1" since="$2" p
+    local kind="$1" since="$2" p full
     local out="$MOVE_TO_DELTA_DIR/$kind.files"
+    local -a paths=() whole=()
     shift 2
-    : >"$out"
-    if (( $# )); then
-        find -H "$@" \( -newer "$since" -o -cnewer "$since" \) -print 2>/dev/null >>"$out"
-        # Whole, not changed-only: a path this copy has never carried (move_to_drop_gone turned a
-        # git-native tree into a plain one after the first pass).
-        local full whole=()
-        for full in ${MOVE_TO_DELTA_FULL[@]+"${MOVE_TO_DELTA_FULL[@]}"}; do
-            for p in "$@"; do [[ "$full" == "$p" ]] && whole+=("$full") && break; done
-        done
-        (( ${#whole[@]} == 0 )) || find -H "${whole[@]}" \( -type f -o -type l \) -print 2>/dev/null >>"$out"
-    fi
+    # One that is gone brings nothing, and nothing of it is deleted there: move_to_drop_gone says so.
+    for p in "$@"; do [[ ! -e "$p" && ! -L "$p" ]] || paths+=("$p"); done
+    (( ${#paths[@]} )) || return 1
+    move_to_find "${paths[@]}" -- \( -newer "$since" -o -cnewer "$since" \) >"$out" || return 2
+    # Whole, not changed-only: a path this copy has never carried (move_to_drop_gone turned a
+    # git-native tree into a plain one after the first pass).
+    for full in ${MOVE_TO_DELTA_FULL[@]+"${MOVE_TO_DELTA_FULL[@]}"}; do
+        for p in "${paths[@]}"; do [[ "$full" == "$p" ]] && whole+=("$full") && break; done
+    done
+    (( ${#whole[@]} == 0 )) || move_to_find "${whole[@]}" -- \( -type f -o -type l \) >>"$out" || return 2
     comm -3 "$MOVE_TO_DELTA_DIR/$kind.list" "$MOVE_TO_DELTA_DIR/$kind.new" | sed 's/^\t//' >>"$out" || return 2
-    sort -u "$out" | move_to_brought "$kind" >"$out.brought" && mv "$out.brought" "$out" || return 2
+    sort -u "$out" | move_to_brought "$kind" "${paths[@]}" >"$out.brought" && mv "$out.brought" "$out" || return 2
     [[ -s "$out" ]] || return 1
     printf '%s\n' "$out"
 }
@@ -9476,6 +9534,11 @@ move_to_copy() {
                 "${MOVE_TO_MERGE[@]}" "$MOVE_TO_USER@$target:/" || { rm -f "$stats"; return 1; }
         fi
         [[ -z "$label" ]] || move_to_copy_said "merge" "$label" "$((SECONDS - start))" "$stats"
+    fi
+    if (( ${#MOVE_TO_ENTRIES_GONE[@]} )); then
+        move_remote "$target" "for e in $(printf '%q ' "${MOVE_TO_ENTRIES_GONE[@]}"); do
+[ ! -e \"\$e\" ] || { mkdir -p $(printf '%q' "$backup_dir/worktrees")\"\${e%/*}\" && mv \"\$e\" $(printf '%q' "$backup_dir/worktrees")\"\$e\"; } || exit 1
+done" </dev/null || return 1
     fi
     rm -f "$stats"
     # This pass is now the one the next delta measures against.
@@ -11320,7 +11383,7 @@ move_to_run() {
     move_to_wait_flight "$group"
     MOVE_TO_STATE="checking $target"
     if ! move_to_preflight "$target" "${sids[@]}" || ! move_to_cwds_present "$target" "${cwds[@]}" \
-        || ! move_to_dests_writable "$target" || ! move_to_target_worktrees "$target"; then
+        || ! move_to_links_there "$target" || ! move_to_dests_writable "$target" || ! move_to_target_worktrees "$target"; then
         say "refused, nothing was hung up: $MOVE_TO_WHY"
         move_refused "$MOVE_TO_WHY" "${sids[@]}"
         return 2

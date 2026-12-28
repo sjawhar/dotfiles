@@ -3381,6 +3381,143 @@ class AgentboxMove(unittest.TestCase):
                 self.assertEqual((entry / "index").read_bytes(), (repo / ".git/worktrees/two/index").read_bytes())
                 self.assertEqual((far / "file").read_text(encoding="utf-8"), "staged\n")
 
+    def test_a_later_pass_keeps_a_symlink_that_the_move_names(self) -> None:
+        """~/src/x can be a link to a directory on a data disk: both are copied, the link as a link."""
+        for kind in ("mirror", "merge"):
+            with self.subTest(kind=kind):
+                self.tearDown()
+                self.setUp()
+                _repo, _there = self.native_clone_fixture()
+                real, link = self.src / "disk/work", self.src / "work"
+                real.mkdir(parents=True)
+                for name in ("same", "edited", "gone"):
+                    _ = (real / name).write_text("first\n", encoding="utf-8")
+                link.symlink_to(real)
+                time.sleep(1.2)  # a pass counts what changed up to a second before it as new
+                moved = self.run_bash("".join([
+                    'move_remote() { local s="${2//$STUB_SRC/$STUB_FAR}"; bash -c "$s"; }\nsay() { echo "$*"; }\n',
+                    f'move_to_copy_lists < <(printf "{kind}\\t%s\\n" "{link}")\n',
+                    f'move_to_copy devbox first && echo second >"{link}/edited" && rm "{link}/gone" && move_to_copy devbox final']))
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                far = Path(self.env["STUB_TARGET_ROOT"] + str(link))
+                self.assertTrue(far.is_symlink(), sorted(f.name for f in far.iterdir()))
+                self.assertEqual(os.readlink(far), str(real))
+                there = Path(self.env["STUB_TARGET_ROOT"] + str(real))
+                self.assertEqual({f.name: f.read_text(encoding="utf-8") for f in there.iterdir()},
+                                 {"same": "first\n", "edited": "second\n"} | ({"gone": "first\n"} if kind == "merge" else {}))
+
+    def test_a_named_directory_that_goes_during_the_move_deletes_nothing_on_the_target(self) -> None:
+        """It is off the copy lists from then on, and so are the files that the last pass saw in it."""
+        for case in ("still named", "dropped", "made again by another session"):
+            with self.subTest(case=case):
+                self.tearDown()
+                self.setUp()
+                _repo, _there = self.native_clone_fixture()
+                stays, goes = self.src / "stays", self.src / "goes"
+                for root in (stays, goes):
+                    root.mkdir()
+                    _ = (root / "file").write_text("mine\n", encoding="utf-8")
+                late = {"still named": "", "dropped": "move_to_drop_gone; "}.get(
+                    case, f'move_to_drop_gone; mkdir "{goes}"; echo another >"{goes}/file"; ')
+                moved = self.run_bash("".join([
+                    'move_remote() { local s="${2//$STUB_SRC/$STUB_FAR}"; bash -c "$s"; }\nsay() { echo "$*"; }\n',
+                    f'move_to_copy_lists < <(printf "mirror\\t%s\\n" "{stays}" "{goes}")\n',
+                    f'move_to_copy devbox first; rm -r "{goes}"; {late}move_to_copy devbox final']))
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                far = Path(self.env["STUB_TARGET_ROOT"] + str(goes))
+                self.assertEqual((far / "file").read_text(encoding="utf-8"), "mine\n")
+
+    def test_a_named_path_below_a_symlink_on_the_target_leaves_the_link_there(self) -> None:
+        """~/data can be a link to a disk there. rsync sends the parents of a path as real directories,
+        and put one in the place of the link, so everything else below it was out of reach."""
+        for kind in ("mirror", "merge"):
+            for case in ("the same link", "a link to another place", "a directory here"):
+                with self.subTest(kind=kind, case=case):
+                    self.tearDown()
+                    self.setUp()
+                    _repo, _there = self.native_clone_fixture()
+                    disk, link = self.src / "disk", self.src / "data"
+                    (disk / "work").mkdir(parents=True)
+                    if case == "a directory here":
+                        (link / "work").mkdir(parents=True)
+                    else:
+                        link.symlink_to(disk)
+                    _ = (link / "work/file").write_text("first\n", encoding="utf-8")
+                    root = self.env["STUB_TARGET_ROOT"]
+                    Path(root + str(disk)).mkdir(parents=True)
+                    to = self.src / "elsewhere" if case == "a link to another place" else disk
+                    Path(root + str(link)).symlink_to(to)
+                    moved = self.run_bash("".join([
+                        'move_remote() { local s="${2//$STUB_SRC/$STUB_FAR}"; bash -c "$s"; }\nsay() { echo "$*"; }\n',
+                        f'move_to_copy_lists < <(printf "{kind}\\t%s\\n" "{link}/work")\n',
+                        # The target answers with its own root before each path; a machine has none.
+                        f'move_remote() {{ local s="${{2//$STUB_SRC/$STUB_FAR}}"; bash -c "$s" | sed "s#{root}##g"; }}\n',
+                        'move_to_links_there devbox || { echo "REFUSED: $MOVE_TO_WHY"; exit 3; }\n',
+                        f'move_to_copy devbox first && echo late >"{link}/work/late" && move_to_copy devbox final']))
+                    self.assertEqual(os.readlink(root + str(link)), str(to))
+                    if case != "the same link":
+                        self.assertEqual(moved.returncode, 3, moved.stdout + moved.stderr)
+                        self.assertIn(f"REFUSED: {link} is a symlink to {to} on devbox and not here", moved.stdout)
+                        self.assertFalse((self.root / "RSYNC").exists(), "a file was copied")
+                        continue
+                    self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                    self.assertEqual({f.name: f.read_text(encoding="utf-8") for f in Path(root + str(disk / "work")).iterdir()},
+                                     {"file": "first\n", "late": "late\n"})
+
+    def test_a_link_on_the_target_that_a_copy_would_replace_refuses_the_move(self) -> None:
+        self.moving_session()
+        self.set_pids(999999901)
+        self.set_panes({999999900: ("%81", "agents:4.1")})
+        self.target()
+        self.assertEqual(self.move_to().returncode, 0)
+        [job] = self.jobs()
+        run = self.run_bash(f'move_to_links_there() {{ MOVE_TO_WHY="LINKS $1"; return 1; }}\nmove_to_run "{job}"',
+                            {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn("refused, nothing was hung up: LINKS devbox", run.stdout)
+
+    def test_a_later_pass_whose_search_is_killed_fails(self) -> None:
+        """What a killed find did not come to is neither changed nor gone."""
+        for call in (1, 2):
+            with self.subTest(call=call):
+                self.tearDown()
+                self.setUp()
+                repo, there = self.native_clone_fixture()
+                calls = self.root / "CALLS"
+                write_stub(self.stubs, "find", "\n".join([
+                    f'if [ -e "{calls}" ]; then echo >>"{calls}"; [ "$(wc -l <"{calls}")" != {call} ] || kill -TERM $$; fi',
+                    'exec /usr/bin/find "$@"']))
+                moved = self.native_clone_run(repo, "; ".join([
+                    f'echo edited >"{repo}/file"', f': >"{calls}"', 'move_to_copy devbox final after || echo COPY FAILED',
+                    f'rm "{calls}"', 'move_to_copy devbox again && echo AGAIN\n']))
+                self.assertIn("COPY FAILED", moved.stdout, moved.stderr)
+                self.assertIn("AGAIN", moved.stdout, moved.stderr)
+                self.assertEqual((there / "file").read_text(encoding="utf-8"), "edited\n")
+
+    def test_a_worktree_removed_or_moved_away_during_the_move_leaves_no_entry_on_the_target(self) -> None:
+        """git there would refuse a tree at that place, and take its branch for one in use."""
+        for case, late in (("removed", "remove --force '{two}'"), ("moved away", "move '{two}' '{away}'")):
+            with self.subTest(case=case):
+                self.tearDown()
+                self.setUp()
+                repo, there = self.native_clone_fixture()
+                self.git("remote", "remove", "origin", cwd=repo)
+                two, away = repo / "trees/two", self.src / "away"
+                self.git("worktree", "add", "-q", "-b", "two", str(two), cwd=repo)
+                time.sleep(1.2)  # a pass counts what changed up to a second before it as new
+                moved = self.native_clone_run(repo, "\n".join([
+                    f'[ -e "{there}/.git/worktrees/two/HEAD" ] || echo NOT BROUGHT',
+                    f'/usr/bin/git -C "{repo}" worktree {late.format(two=two, away=away)}', self.FINAL]))
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertNotIn("NOT BROUGHT", moved.stdout)
+                self.assertFalse((there / ".git/worktrees/two").exists())
+                if case == "removed":
+                    self.git("branch", "-D", "two", cwd=there)
+                else:
+                    again = self.native_clone_run(away, self.FINAL)
+                    self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+                    self.assertEqual(self.git_out(there.parent / "away", "symbolic-ref", "--short", "HEAD"), "two")
+
     def test_a_directory_renamed_between_two_passes_arrives(self) -> None:
         """Its files keep their times, so a list of what is newer than the last pass has none of them."""
         for kind in ("mirror", "merge"):
@@ -5246,7 +5383,7 @@ class AgentboxMove(unittest.TestCase):
         run = self.run_bash(
             f'say() {{ :; }}\nMOVE_TO_DELTA_DIR="$(mktemp -d)"\nMOVE_TO_DELTA_FULL=("{tree}")\n'
             f'touch "$MOVE_TO_DELTA_DIR/stamp"\n'
-            f'move_to_delta_record mirror "{tree}"\n'
+            f'move_to_delta_record mirror "{tree}"\ncp "$MOVE_TO_DELTA_DIR/mirror.new" "$MOVE_TO_DELTA_DIR/mirror.list"\n'
             f'move_to_delta_files mirror "$MOVE_TO_DELTA_DIR/stamp" "{tree}" >/dev/null\n'
             f'cat "$MOVE_TO_DELTA_DIR/mirror.files"')
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -5256,7 +5393,7 @@ class AgentboxMove(unittest.TestCase):
         other = self.run_bash(
             f'say() {{ :; }}\nMOVE_TO_DELTA_DIR="$(mktemp -d)"\nMOVE_TO_DELTA_FULL=()\n'
             f'touch "$MOVE_TO_DELTA_DIR/stamp"\n'
-            f'move_to_delta_record mirror "{tree}"\n'
+            f'move_to_delta_record mirror "{tree}"\ncp "$MOVE_TO_DELTA_DIR/mirror.new" "$MOVE_TO_DELTA_DIR/mirror.list"\n'
             f'move_to_delta_files mirror "$MOVE_TO_DELTA_DIR/stamp" "{tree}" >/dev/null || true\n'
             f'cat "$MOVE_TO_DELTA_DIR/mirror.files" 2>/dev/null')
         self.assertNotIn(str(tree / "sub" / "old.txt"), other.stdout)
