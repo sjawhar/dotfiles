@@ -429,33 +429,21 @@ task:
   isolation:
     merge: patch
     enabled: true
-# Compaction is a copy of what each model's own client does by default (Sami, 2026-12-27,
-# dispatch://INFRA-3905/comment/7f1c0e59-150a-4c72-a27b-c09e051a0109). Claude Code 2.1.358 on Anthropic models:
-# a 400K window that compacts at about 367K, or 200K (about 167K) on the 4.6 models, and once at 200K when a
-# session has been idle until its one-hour prompt cache is about to expire
-# (https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds). Codex CLI 0.180.0 on OpenAI
-# models: 90% of `context_window` in its models.json, 272K on most and 500K on the three named below.
+# Shake runs first. With no model call, it swaps old tool output, and fenced or
+# XML blocks of 400+ tokens in any message, for recovery placeholders, so a paid
+# model-written summary runs only when shake cannot free enough. A local method
+# first also turns off speculative background compaction, which speculates only on
+# remote, handoff or soft. AGENTC-1288, Sami, 2026-09-30.
+#
+# No modelThresholds: each model compacts at omp's default for its window. From
+# 2026-12-27 16:21Z to 2026-12-28 this block copied Claude Code's and Codex's lower
+# triggers (167K-450K) with [remote, soft, shake]. `soft` writes its summary at the
+# session's own effort under a 16,384-token output cap that also counts reasoning,
+# so at xhigh it often ended on the cap (100 of 153 failed background summaries on
+# sami-devbox), and the turn then waited while omp tried one model after another:
+# median 19 minutes at the 244,800 trigger, 29 at most, about every 40 minutes.
 compaction:
-  # Both clients replace the window with a summary: `remote` is the provider's own compaction, `soft` a summary
-  # that the session's model writes. `shake` needs no model, for when neither call works.
-  methodOrder: [remote, soft, shake]
-  # "f" is the exact trigger. One at or past a model's window falls back to that window less its reserve.
-  modelThresholds:
-    anthropic/*: f367000
-    anthropic/claude-opus-4-6*: f167000
-    anthropic/claude-sonnet-4-6*: f167000
-    openai/*: f244800
-    openai/gpt-6.2-sol*: f450000
-    openai/gpt-6.1-sol*: f450000
-    openai/gpt-6.1-terra*: f450000
-    openai-codex/*: f244800
-    openai-codex/gpt-6.2-sol*: f450000
-    openai-codex/gpt-6.1-sol*: f450000
-    openai-codex/gpt-6.1-terra*: f450000
-  # omp fires this just before a one-hour cache expires. The timeout is for a model without that cache.
-  idleEnabled: true
-  idleThresholdTokens: 200000
-  idleTimeoutSeconds: 3600
+  methodOrder: [shake, remote, snapcompact, handoff, soft]
 advisor:
   enabled: true
 # omp's own interceptor stays on in this shared file: a session that predates the experiments
