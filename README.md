@@ -64,85 +64,15 @@ name or cannot run the check. Install the deployment's rules at
 `PRIVATE_NAMES_GITLEAKS_CONFIG` to the path of that file. The dotfiles do not
 supply the rules.
 
-## omp session store
+## omp sessions
 
-On a dev box configured for PostgreSQL, a resume without a target imports idle
-file-only sessions from the workspace from the last 14 days. A resume with an
-explicit target (`omp --resume <id-or-prefix>`) imports only that tree, of any age.
-If the named session already has a stored copy, each local transcript must be
-an exact byte prefix of its stored counterpart or match a verified digest for that path.
-This lets omp use the stored copy after it rewrites or shortens a transcript
-without ignoring local-only edits. The launcher ignores `local/`, `btw-history/`,
-`annotation-drafts/` and `url-search/` and allows stored children with no local
-counterpart. It refuses missing SQL counterparts and noncontiguous stored
-parts even for unchanged local files.
-A standalone full session ID is checked as a hint when no explicit target is
-given, even if it is prompt text.
-If an ID or prefix matches more than one local transcript, use the exact path.
-
-Implicit resume has two limits:
-
-- If the newest file-only session still has a writer, `--continue` or
-  `autoResume` can start a new session ID. The old session keeps running.
-  After it exits, use `omp --resume <id-or-prefix>` to resume its conversation.
-- If the only prior session is a file older than 14 days, bare `-c` starts a
-  new ID. The old transcript stays on disk. Use `omp --resume <id-or-prefix>`
-  to import and resume it.
-
-Use `--resume` to select an ID. `--continue <full-id>` can also select a
-session. `--continue=<id>` does not select it: omp ignores the attached value,
-even though the launcher can use it to import or check the local transcript.
+omp keeps its sessions on file storage. A launch through `shims/omp` keeps
+`OMP_SESSION_STORAGE=sql` and `OMP_SESSION_SQL_DSN_FILE` when its caller sets
+them, unless `OMP_SESSION_FILE_STORAGE=1` asks for file storage.
 
 If tmux cannot identify the session for a saved unnamed resume that it would
 otherwise replay, it restores only the shell. Run `omp --resume <id-or-prefix>`
 when you have the session ID.
-
-To import an idle local transcript explicitly, run this on the host:
-
-```sh
-OMP_SESSION_SQL_DSN_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omp-session-sql/dsn" \
-  ~/.dotfiles/scripts/omp-session-adopt.py adopt '<id-or-transcript-path>'
-```
-
-The import never overwrites a stored row. It prepares the transcript in a
-temporary file with no directory entry before opening the database transaction.
-After verification and commit, the importer records each file's size,
-modification time, and SHA-256 digest in a private file under
-`~/.omp/session-adoptions-v1/`. At resume, it checks the local bytes against
-the set of verified digests for that path, not just their timestamps.
-A successful byte-prefix check adds the current digest to the set without
-discarding earlier verified digests. The record contains no transcript text.
-
-If SQL already rewrote local bytes that have no verified digest, stop the session
-and use `record-audited` on the host. It reads each SQL transcript's base content
-and ordered parts and requires every local entry ID and header session ID to be
-present. A rewritten entry body is allowed. The command refuses and names any ID
-found only in a local transcript.
-
-```sh
-OMP_SESSION_SQL_DSN_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omp-session-sql/dsn" \
-  ~/.dotfiles/scripts/omp-session-adopt.py record-audited '<root-transcript-path>' \
-  --audited-digests '<audit-digests.json>'
-```
-
-The JSON object must map each local transcript path (including the root),
-relative to the directory containing the root transcript, to its SHA-256
-digest. These digests guard against changes between the audit and recording;
-they do not substitute for the SQL audit. The command refuses missing or
-invalid SQL counterparts. It adds the audited digests to the same set,
-without changing SQL or the local transcripts. If the launcher cannot save
-an additional digest, it logs the reason without refusing an otherwise
-matching byte-prefix check. It waits at most five seconds for the record lock.
-
-The launcher announces the host liveness checks and gives them one shared,
-load-scaled deadline of 60 to 300 seconds. The checks and importer share a
-systemd user scope with `CPUWeight=1000`; if it cannot start after two attempts,
-both run without it. The omp session does not inherit the scope.
-Transient database read errors are retried. If preparation still fails, the
-launcher does not start the session and prints a retry command with the launch
-arguments and session configuration settings.
-If the import reports a database lock timeout, retry after the competing
-transaction ends.
 
 ## Laptop
 

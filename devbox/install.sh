@@ -11,10 +11,6 @@ DEVBOX_DIR="${DOTFILES_DIR}/devbox"
 # from the legacy SSH bridge to forward, preserving the bridge's unit file.
 bash "${DOTFILES_DIR}/installers/forward.sh" serve
 
-# One embedding server for every omp session on the box (see installers/omp-embed.sh):
-# without it each session loads its own ~1 GB copy of the mnemopi embedding model.
-bash "${DOTFILES_DIR}/installers/omp-embed.sh"
-
 # The secrets broker's host helper (AGENTC-393): agent sessions run here, so this machine
 # registers them and enrolls their boxes (see installers/agent-secrets.sh).
 bash "${DOTFILES_DIR}/installers/agent-secrets.sh"
@@ -25,20 +21,8 @@ bash "${DOTFILES_DIR}/installers/agent-secrets.sh"
 bash "${DOTFILES_DIR}/installers/agent-secrets-signin.sh"
 
 # The Google Cloud SDK where boxes can see it (~/.gcloud), with the GKE auth plugin and the
-# dispatch cluster's context (see installers/gcloud-sdk.sh). Before gcloud-box.sh, which needs it.
+# dispatch cluster's context (see installers/gcloud-sdk.sh).
 bash "${DOTFILES_DIR}/installers/gcloud-sdk.sh"
-
-# gcloud and ADC act as the machine's own identity with no sign-in: the account the metadata
-# server serves on a Google VM, the box-identity account on an enrolled Azure VM (see
-# installers/gcloud-box.sh).
-bash "${DOTFILES_DIR}/installers/gcloud-box.sh"
-
-# Outside Google, serve the box's cached token to keyless Delta readers on loopback.
-bash "${DOTFILES_DIR}/installers/gcloud-metadata.sh"
-
-# On a Google VM, the box-identity paths scripts from sami-rocqperf name (/mnt/nvme/<user>/boxid/
-# gcloud-box and infra-kubeconfig), as the machine's account (see installers/gcloud-boxid.sh).
-bash "${DOTFILES_DIR}/installers/gcloud-boxid.sh"
 
 # On a Google VM, the host's metadata relay and the variables that point every host client at it,
 # when ~/.config/agent-identity/account names an account other than the VM's own; with no such file
@@ -50,32 +34,6 @@ bash "${DOTFILES_DIR}/installers/agent-identity.sh"
 # session gets the GitHub App's token too, and ssh remotes of github.com go over https (see
 # installers/gh-app-host.sh).
 bash "${DOTFILES_DIR}/installers/gh-app-host.sh"
-
-# Swap, reclaim settings, a ceiling on this user's slice and one on each login session scope,
-# so neither the sessions together nor a single unbounded login can wedge the box (see
-# installers/omp-box-memory-guard.sh).
-bash "${DOTFILES_DIR}/installers/omp-box-memory-guard.sh"
-
-# The box's daily temporary-file sweeps run from one timer, box-cleanup.timer (tmp-empty-prune,
-# tmp-stale-reap, session-tmp-reap; devbox/box-cleanup.md). Every 6 hours a root timer,
-# agent-clean.timer, runs devbox/agent-clean's docker-volumes, session-tmp, scratch-mktemp and
-# stale-tmp steps; its installer copies the script and units into /usr/local/sbin and
-# /etc/systemd/system through `sudo -n`, on a box with /mnt/scratch/<user> only. Every other
-# cleaning is an agent's, by hand, as devbox/box-cleanup.md says. A box that still has a cleaner's
-# own timer, or the timer of the removed 15-minute pass, loses it here; scripts/dotfiles-sync does
-# the same after every update (installers/expected-timers.sh), for any timer whose unit file this
-# repository removed, and re-runs the root timer's installer.
-arm_user_timer devbox box-cleanup
-bash "${DOTFILES_DIR}/installers/agent-clean-timer.sh"
-for retired in tmp-empty-prune tmp-stale-reap session-tmp-reap session-scratch-reap gocache-cap \
-    nvme-cache-cap docker-cap box-cleanup-caps; do
-    disarm_user_timer devbox "$retired"
-done
-
-# Every 5 min, post in #fleet-alerts when a timer-driven user unit stops completing
-# its runs, has them killed at its time limit, or its timer stops firing; the units come from the
-# timers themselves (scripts/unit-health-watch.md).
-arm_user_timer devbox unit-health-watch
 
 # dotfiles-follow is NOT armed on this box. Sami's test for a timer on his dev box
 # (dispatch://INFRA-2022/ask/b5ddab54-8ba0-40e8-b4ba-c2dcb291ca5c): a unit living in these dotfiles
@@ -99,8 +57,8 @@ fi
 # Scratch on the big disk for the box's systemd --user services, which read environment.d and
 # not .bashrc (devbox/nvme-tmp.conf). Installed only where /mnt/nvme/<user> exists and is
 # writable, and only once both directories are there, since environment.d has no conditionals.
-# On sami-devbox, where devbox/gce-disks makes /mnt/scratch/<user> on the local SSDs, the scratch
-# goes there instead (devbox/scratch-tmp.conf), and the other file's link is removed.
+# On sami-devbox, which has /mnt/scratch/<user> on its local SSDs, the scratch goes there instead
+# (devbox/scratch-tmp.conf), and the other file's link is removed.
 # A running unit keeps the environment it started with; each picks this up at its next start.
 nvme_home="/mnt/nvme/$(id -un)"
 tmp_home="$nvme_home" tmp_conf=nvme-tmp.conf other_conf=scratch-tmp.conf

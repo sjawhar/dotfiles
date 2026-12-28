@@ -229,9 +229,8 @@ if [[ -z "$_knives" ]]; then
     # gh call (shims/gh execs `knives gh`), failed: 3.2.2 at 04:45Z on sami-leanperf and 3.2.3
     # at ~08:2xZ on sami-rocqperf, 2026-11-03.
     # The install holds <data dir>/.dotfiles-install.lock. oryx/install.sh's op step,
-    # dotfiles-follow, dotfiles-sync, agent-session, installers/mise.sh and
-    # installers/librarian-harness-host.sh hold the same lock around their `mise install`, so two
-    # installs into one data dir never run at the same time.
+    # dotfiles-follow, dotfiles-sync, agent-session and installers/mise.sh hold the same lock
+    # around their `mise install`, so two installs into one data dir never run at the same time.
     # A call that finds the lock held waits for the pin, not for the lock: the other install can
     # put the pin in place minutes before it lets go. A failed install is not tried again for
     # 60 s, so an outage does not make every gh call wait for an install of its own.

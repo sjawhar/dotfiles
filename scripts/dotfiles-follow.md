@@ -164,7 +164,7 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    and goes on to the pin check.
    `mise install` holds `$MISE_DATA_DIR/.dotfiles-install.lock` (waiting for it at most
    `--mise-timeout`), the lock `oryx/install.sh`'s `op` step, `dotfiles-sync`'s tools step,
-   `agent-session`, `shims/knives`, `installers/mise.sh` and `installers/librarian-harness-host.sh`
+   `agent-session`, `shims/knives` and `installers/mise.sh`
    hold too, so installs on one `MISE_DATA_DIR` never run side by side and a launch waits for a
    running install. That `mise install` alone gets `DOTFILES_INSTALL_LOCK_HELD=1`, so a knives
    call under it that lacks its pin exits 127 at once instead of waiting on the lock. mise, Bun,

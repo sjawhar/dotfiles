@@ -170,7 +170,7 @@ class OmpSessionLive(unittest.TestCase):
         how many ms before the database's clock NOW its heartbeat was). Like the server it keeps
         the rows whose id starts with the `key` variable; the script judges each heartbeat. Each
         call's arguments go to PSQL, one line a call, its PG* environment to PSQL-ENV and its
-        lease read to PSQL-IN; any other read (omp-session-adopt's own) gets no rows. PSQL
+        lease read to PSQL-IN; any other read gets no rows. PSQL
         replaces the stub's answer to a lease read; leases.tsv holds the rows as it reads them."""
         _ = self.dsn.write_text(dsn + "\n")
         pg = self.root / "pg"
@@ -194,22 +194,6 @@ class OmpSessionLive(unittest.TestCase):
                    + f'printf "%s\\n" "$q" >"{self.root}/PSQL-IN"\n' + answer)
         return pg
 
-    def test_adopt_refusal_includes_census_stderr(self) -> None:
-        """A census that cannot read the session database's leases is no answer, and
-        omp-session-adopt says why it refused."""
-        self.omp(100, ["omp"])
-        pg = self.lease_db([], psql='echo "psql: error: connection refused" >&2\nexit 2')
-        result = subprocess.run(
-            ["/usr/bin/python3", str(DOTFILES / "scripts/omp-session-adopt.py"), "prepare",
-             "--session-dir", str(self.transcript.parent), "--dry-run"],
-            env={"PATH": f"{pg}:/usr/bin:/bin", "HOME": str(self.root),
-                 "OMP_SESSION_LIVE_PROC": str(self.proc), "OMP_SESSION_SQL_DSN_FILE": str(self.dsn)},
-            capture_output=True, text=True, timeout=15, check=False,
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("cannot enumerate live sessions", result.stderr)
-        self.assertIn("cannot read the SQL session leases", result.stderr)
-        self.assertIn("connection refused", result.stderr)
 
     def test_list_names_all_live_ids_in_one_pass(self) -> None:
         self.omp(100, ["omp", "--continue", SID])
@@ -220,28 +204,11 @@ class OmpSessionLive(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertCountEqual(result.stdout.splitlines(), [SID, OTHER])
 
-    def test_adopt_counts_a_session_the_census_finds_live(self) -> None:
+    def test_the_census_counts_a_session_it_finds_live(self) -> None:
         self.omp(100, ["omp"], holds=self.transcript)
         result = self.live("--list")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), [SID])
-        stubs = self.root / "stubs"
-        stubs.mkdir()
-        _ = self.dsn.write_text("postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable\n")
-        # adopt's own read is recorded; the census's lease read finds no lease.
-        executable(stubs / "psql", 'q="$(cat)"\n'
-                   + 'if [[ "$q" == *omp_session_leases* ]]; then echo E; else printf "%s" "$q" >"$HOME/sql-read"; fi')
-        result = subprocess.run(
-            ["/usr/bin/python3", str(DOTFILES / "scripts/omp-session-adopt.py"), "prepare",
-             "--session-dir", str(self.transcript.parent), "--dry-run"],
-            env={"PATH": f"{stubs}:/usr/bin:/bin", "HOME": str(self.root),
-                 "OMP_SESSION_LIVE_PROC": str(self.proc), "OMP_SESSION_SQL_DSN_FILE": str(self.dsn)},
-            capture_output=True, text=True, timeout=15, check=False,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('"live": 1', result.stdout)
-        self.assertIn('"adopted": 0', result.stdout)
-        self.assertIn("BEGIN READ ONLY", (self.root / "sql-read").read_text())
 
     def test_a_session_is_live_by_its_resume_argument_its_path_or_the_file_it_holds(self) -> None:
         self.omp(100, ["omp", "--resume", SID])
@@ -538,18 +505,17 @@ class OmpSessionLive(unittest.TestCase):
                 result = self.ask("--list", path=pg)
                 self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertFalse((self.root / "PSQL").exists())
-        # Found where the launchers find it: $XDG_RUNTIME_DIR's, with no OMP_SESSION_SQL_DSN_FILE...
+        # Only the file OMP_SESSION_SQL_DSN_FILE names is read: a DSN file in $XDG_RUNTIME_DIR, where
+        # sami-devbox's route writer put one, is not.
         runtime = self.root / "runtime"
         (runtime / "omp-session-sql").mkdir(parents=True)
         _ = (runtime / "omp-session-sql/dsn").write_text("postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable\n")
         result = self.ask(SID, path=pg, env={"OMP_SESSION_SQL_DSN_FILE": None, "XDG_RUNTIME_DIR": str(runtime)})
+        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+        self.assertFalse((self.root / "PSQL").exists())
+        result = self.ask(SID, path=pg, env={"OMP_SESSION_SQL_DSN_FILE": str(runtime / "omp-session-sql/dsn")})
         self.assertEqual((result.returncode, result.stdout),
                          (0, f"800\tit holds the SQL lease of {SID} (renewed 1.0 s ago)\n"), result.stderr)
-        # ...and for a HOME that is not the user's own, with no runtime directory, none, as
-        # agent-session finds none there.
-        result = self.ask(SID, path=pg, env={"OMP_SESSION_SQL_DSN_FILE": None, "XDG_RUNTIME_DIR": None,
-                                             "HOME": str(self.root)})
-        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
 
     def test_a_dsn_under_a_directory_this_user_may_not_search_is_no_answer(self) -> None:
         """A DSN file this user cannot look for is not a DSN file that is not there: whether SQL
@@ -697,10 +663,10 @@ class OmpSessionLive(unittest.TestCase):
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         self.assertIn(f"LAUNCHED --resume {SID}", resumed.stdout)
 
-    def test_both_resume_guards_ask_a_subagents_path_under_its_parents_lease(self) -> None:
+    def test_the_resume_guard_asks_a_subagents_path_under_its_parents_lease(self) -> None:
         """A subagent's transcript sits in its parent's directory and is under its parent's lease
-        (sessionLeaseRoot). omp-session-adopt cut such a path to its own id before it asked, so a
-        resume of it passed while its parent's omp ran. agent-session asks about the path itself."""
+        (sessionLeaseRoot). agent-session asks about the path itself, not an id cut from it, so a
+        resume of it is refused while its parent's omp runs."""
         self.hostname(HOST)
         self.prompt_omp(800)
         child = self.transcript.with_suffix("") / f"2026-11-02T09-20-00-000Z_{OTHER}.jsonl"
@@ -710,14 +676,6 @@ class OmpSessionLive(unittest.TestCase):
         held = f"(800: it holds the SQL lease of {SID} (renewed 1.0 s ago))"
         self.assert_refused(self.resume("--resume", str(child), env={"OMP_SESSION_SQL_DSN_FILE": str(self.dsn)}, path=pg),
                             f"session {child} is running already on this machine {held}")
-        result = subprocess.run(
-            ["/usr/bin/python3", str(DOTFILES / "scripts/omp-session-adopt.py"), "prepare",
-             "--session-dir", str(self.transcript.parent), f"--include={child}", "--", str(self.root)],
-            env={"PATH": f"{pg}:/usr/bin:/bin", "HOME": str(self.root), "OMP_SESSION_LIVE_PROC": str(self.proc),
-                 "OMP_SESSION_SQL_DSN_FILE": str(self.dsn), "OMP_SESSION_IMPORT_SCOPE": "1"},
-            cwd=self.root, capture_output=True, text=True, timeout=60, check=False)
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f"session {child} is running already {held}", result.stderr)
 
     def test_a_lease_names_its_holders_host_pid_only_where_that_is_exact(self) -> None:
         """A caller takes the first field for the omp's pid on this host: that is a lease from this

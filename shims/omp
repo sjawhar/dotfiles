@@ -135,17 +135,6 @@ export PI_SHELL_PREFIX="${PI_SHELL_PREFIX:-set +e +u +o pipefail;}"
 # top, and a nested launch does not add it twice.
 overlay="$DOTFILES_DIR/omp/config.yml"
 
-# installers/omp-embed.sh runs one embedding server per machine and records its URL. Pointed at
-# it, mnemopi spawns no ~1 GB embedding worker per session. Only while it answers: a dead server
-# would leave the session on keyword-only recall, while no URL keeps the in-process worker.
-embed_file="${XDG_CONFIG_HOME:-$HOME/.config}/omp-embed/endpoint"
-if [[ -z "${MNEMOPI_EMBEDDING_API_URL:-}" && -r "$embed_file" ]]; then
-    embed_url="$(<"$embed_file")"
-    if curl -fsS -m 1 "${embed_url%/v1}/health" >/dev/null 2>&1; then
-        export MNEMOPI_EMBEDDING_API_URL="$embed_url"
-    fi
-fi
-
 # A named profile gets the shared setup unless it opts out (below): its symlinks track
 # installers/omp.sh's in ~/.omp and ~/.omp/agent (created, re-pointed, retired), and its real
 # files are its own, as is a link it holds where the default has a real entry (legion's agent.db,
@@ -414,11 +403,6 @@ if [[ ! "${_omp_self%/shims/*}" -ef "$HOME/.dotfiles" || ! "$DOTFILES_DIR" -ef "
     # just the skill overlay: omp and its subagents must read the same private files.
     source_root="$root"
     if [[ "${OMP_CONFIG_ROOT:-}" == /* ]]; then source_root="$OMP_CONFIG_ROOT"; fi
-    if [[ ! -v DOTFILES_OMP_ADOPTION_ROOT ]]; then
-        # The private config must not hide the file-backed sessions this launch can adopt.
-        export DOTFILES_OMP_ADOPTION_ROOT="${OMP_CONFIG_ROOT:-}"
-        export DOTFILES_OMP_ADOPTION_AGENT_DIR="${PI_CODING_AGENT_DIR:-}"
-    fi
     root="$(mktemp -d "${TMPDIR:-/tmp}/omp-checkout-XXXXXXXX")"
     copy_agent_settings() {
         local src="$1" dst="$2" name
