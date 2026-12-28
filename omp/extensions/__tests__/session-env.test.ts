@@ -328,8 +328,7 @@ describe("the Python eval kernel's environment", () => {
 
 	test("admits the metadata relay the bash tool has", async () => {
 		// On a Google VM an agent box gets GCE_METADATA_HOST, GCE_METADATA_ROOT and GCE_METADATA_IP
-		// naming the host's metadata relay (scripts/agentbox), and so does the host once
-		// installers/agent-identity.sh switches it. The broker client's metadata identity reads
+		// naming the host's metadata relay (scripts/agentbox). The broker client's metadata identity reads
 		// GCE_METADATA_HOST, gcloud GCE_METADATA_ROOT and google-auth all three. Without them a client
 		// in an eval cell asks metadata.google.internal directly, for the VM's attached account, while
 		// the bash tool gets the relay's account.

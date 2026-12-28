@@ -7,8 +7,7 @@ MultiKueue manager theorem-multikueue, so the file holds the manager's
 context too. Both come from ~/.kube/config, where installers/gcloud-sdk.sh writes them, and neither
 holds a credential: gke-gcloud-auth-plugin takes its token from gcloud. A ~/.kube/config that an
 earlier gcloud-sdk.sh wrote has no context of the manager: the run then exits 0, says so, and writes
-dispatch's context alone, because installers/agent-identity.sh takes back its account switch when
-this installer fails.
+dispatch's context alone.
 
 Technique: a byte copy of the real installer, in a scratch tree beside two stand-ins, for
 installers/gcloud-box.sh (its gcloud configuration is test_gcloud_box.py's) and for

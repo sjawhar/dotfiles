@@ -40,12 +40,6 @@ bash "${DOTFILES_DIR}/installers/gcloud-metadata.sh"
 # gcloud-box and infra-kubeconfig), as the machine's account (see installers/gcloud-boxid.sh).
 bash "${DOTFILES_DIR}/installers/gcloud-boxid.sh"
 
-# On a Google VM, the host's metadata relay and the variables that point every host client at it,
-# when ~/.config/agent-identity/account names an account other than the VM's own; with no such file
-# it changes nothing. After gcloud-box.sh and gcloud-boxid.sh, which it runs again through the
-# relay (see installers/agent-identity.sh).
-bash "${DOTFILES_DIR}/installers/agent-identity.sh"
-
 # On a machine with no person's GitHub login (the Google VM, sami-devbox), git outside an agent
 # session gets the GitHub App's token too, and ssh remotes of github.com go over https (see
 # installers/gh-app-host.sh).

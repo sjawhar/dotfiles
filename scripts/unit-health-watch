@@ -498,18 +498,12 @@ def dead_session_message(item: dict, registry: str, host: str) -> str:
     inherited by nobody -- so it gets whatever room is left after the facts, and the entry file
     is named for the rest of it and for the resume command.
     """
-    # What actually restarts a session on sami-devbox is devbox-offbox-watch, which runs OFF the
-    # box on sami-rocqperf every five minutes and restarted two sessions on 2026-11-07 alone. The
-    # old text here said nothing restarts them any more, which was true only of the on-box
-    # restarter that INFRA-993 removed, and sent readers looking for a person when the watch was
-    # already handling it.
+    # Nothing restarts a session any more: the off-box watch that restarted an entry saying
+    # auto_restart=yes is retired (INFRA-5867), so the notice names the entry's value and sends
+    # nobody to wait for a restart.
     restart = (
-        "The registry says auto_restart=yes, so devbox-offbox-watch (on sami-rocqperf, every"
-        " 5 min) should bring it back; if it has not within about 10 minutes, its refusal says"
-        " why -- a flap window, the restart rate limit, or a box mid-relaunch"
-        if item["auto_restart"] == "yes"
-        else f"The registry says auto_restart={item['auto_restart']}, so nothing would have"
-        " brought it back in any case"
+        f"The registry says auto_restart={item['auto_restart']}, and nothing restarts a session"
+        " any more"
     )
     who = item["title"]
     if item["role"]:
@@ -537,10 +531,8 @@ def report_dead_sessions(
     said. Each one said is saved in the state file at once, so a pass systemd kills later keeps it
     as said; one not said, or not tried for lack of time, is said by a later pass.
 
-    **It starts nothing.** The restart duty belongs to the off-box watcher's gate list and
-    stays off until box-aware liveness is proved there on three ids (the SRE, 2026-11-04
-    21:58Z: tonight's four twin sessions came from an automatic resume, and a gap is the
-    cheaper failure). This is the reporting that closes that gap.
+    **It starts nothing**, and nothing else does: the off-box watcher that restarted sessions is
+    retired (INFRA-5867). This report is how a person learns that a registered session is gone.
     """
     directory = Path(options.registry)
     if not directory.is_dir():

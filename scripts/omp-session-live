@@ -78,10 +78,9 @@
 # name, which is its hostname) when exactly one omp of that container has that pid in its box and
 # it is an omp session too, not omp's helper. Otherwise it is `lease`, which no caller can take
 # for a pid: agentbox's move hangs up only an omp this names by its pid; agent-session, `agentbox
-# new` and omp-session-adopt print the line and refuse on any exit but 1; devbox-offbox-act says
-# exit 3 as `unknown`, which its watch never restarts. --wait: an omp that exits releases its
-# lease, and one killed keeps it, and this answer, for up to 30 s, as long as omp's own claim
-# waits.
+# new` and omp-session-adopt print the line and refuse on any exit but 1. --wait: an omp that
+# exits releases its lease, and one killed keeps it, and this answer, for up to 30 s, as long as
+# omp's own claim waits.
 set -uo pipefail
 P="${OMP_SESSION_LIVE_PROC:-/proc}"
 wait_for=0

@@ -9,18 +9,17 @@ There is **one** NATS — the AWS Fargate `envoy-nats`, exposed on the tailnet b
 a Tailscale sidecar managed in `~/agent-c/default/meta/infra` (see
 `envoy_nats.py`). On-prem listeners connect to it as `envoy:natsUrl` names.
 
-The project has two stacks, one per place it is applied from:
+The project has one stack, applied from the laptop:
 
 | Stack | Applied from |
 |---|---|
-| `prod` | the devbox |
 | `laptop` | the laptop |
 
-Each stack's machines and `envoy:natsUrl` are in its `Pulumi.<stack>.yaml`, and
-`index.ts` says why the two URLs differ.
+The stack's machines and `envoy:natsUrl` are in `Pulumi.laptop.yaml`, and
+`index.ts` says how its listener reaches the NATS.
 
-Each stack's machine with no `sshHost` uses the Docker socket of the machine
-running Pulumi, so apply a stack only from its own machine.
+A machine with no `sshHost` uses the Docker socket of the machine running
+Pulumi, so apply the stack only from the laptop.
 
 ```
 GitHub/Slack webhook
@@ -127,31 +126,28 @@ under a `host:Listener` must be `same` before you apply.
 ```bash
 cd ~/.dotfiles/envoy
 npm ci
-secrets PULUMI_CONFIG_PASSPHRASE -- pulumi up --stack prod     # on the devbox
 AWS_PROFILE=default secrets PULUMI_CONFIG_PASSPHRASE -- pulumi up --stack laptop   # on the laptop
 ```
 
-The state is in S3 (`Pulumi.yaml`'s `backend`): the devbox reads it with its
-instance role, and the laptop with Sami's AWS SSO login (`aws sso login --sso-session trajectorylabs`).
+The state is in S3 (`Pulumi.yaml`'s `backend`): the laptop reads it with Sami's AWS SSO login
+(`aws sso login --sso-session trajectorylabs`).
 
 oryx's `agent` account holds no Trajectory AWS profile or sign-in (HOME-216), so the `laptop` stack is not applied from oryx.
 
 ## Secrets
 
-Pulumi encrypts secrets in `Pulumi.prod.yaml` using a passphrase it reads from
+Pulumi encrypts secrets in `Pulumi.laptop.yaml` using a passphrase it reads from
 `PULUMI_CONFIG_PASSPHRASE`. The passphrase is in secretsd (`secrets.env`
 holds it), so run every Pulumi command through
 `secrets PULUMI_CONFIG_PASSPHRASE -- pulumi …`.
 
 | Config key | Purpose |
 |---|---|
-| `envoy:githubWebhookSecret` | Validates GitHub webhook payloads (used by Fargate listener; carried here for completeness) |
-| `envoy:slackSigningSecret` | Validates Slack event payloads (same) |
 | `envoy:ghcrToken` | Pulls container images from GHCR |
 
 To rotate:
 ```bash
-pulumi config set --secret envoy:githubWebhookSecret "<value>" --stack prod
+pulumi config set --secret envoy:ghcrToken "<value>" --stack laptop
 ```
 
 ## Stack Configuration
@@ -173,11 +169,11 @@ pulumi config set --secret envoy:githubWebhookSecret "<value>" --stack prod
 2. Confirm Docker works as the SSH user (`docker info`). A fresh devbox often has
    Docker installed but the login user outside the `docker` group —
    `sudo usermod -aG docker <user>` fixes it.
-3. Add a `machines:` entry in `Pulumi.prod.yaml`. For `sshHost`, use the host's
+3. Add a `machines:` entry in `Pulumi.laptop.yaml`. For `sshHost`, use the host's
    MagicDNS FQDN (`ssh://user@host.tailb86685.ts.net`) when a `~/.ssh/config`
    entry of the same bare name carries a `ProxyCommand` — otherwise the deploy
    inherits that proxy's credential requirements (e.g. AWS SSO for SSM).
-4. Run `pulumi up --stack prod`
+4. Run `pulumi up --stack laptop` on the laptop
 
 ### Removing a host that is already gone
 
@@ -186,15 +182,15 @@ host to answer. For a host that no longer exists, drop the resources from state
 instead so the apply never dials it:
 
 ```bash
-pulumi state delete --stack prod --force '<container URN>'
-pulumi state delete --stack prod --force '<remote image URN>'
-pulumi state delete --stack prod --force '<listener URN>'
-pulumi state delete --stack prod --force '<docker provider URN>'
+pulumi state delete --stack laptop --force '<container URN>'
+pulumi state delete --stack laptop --force '<remote image URN>'
+pulumi state delete --stack laptop --force '<listener URN>'
+pulumi state delete --stack laptop --force '<docker provider URN>'
 ```
 
 The container and the image are children of the machine's
 `envoy-infra:host:Listener`, so they go before it. `pulumi stack --show-urns
---stack prod` lists them.
+--stack laptop` lists them.
 
 ## Watchdog (opt-in)
 
@@ -210,14 +206,16 @@ keys); the plugin's README ("The watchdog") has the details. Turning it on creat
 `command` provider and a watchdog resource for each remote host:
 
 ```bash
-ENVOY_DEPLOY_WATCHDOG=1 secrets PULUMI_CONFIG_PASSPHRASE -- pulumi up --stack prod
+ENVOY_DEPLOY_WATCHDOG=1 AWS_PROFILE=default secrets PULUMI_CONFIG_PASSPHRASE -- pulumi up --stack laptop
 ```
 
 ## Commands
 
+On the laptop, with `AWS_PROFILE=default` and the passphrase through `secrets` as in Quick Start:
+
 ```bash
-pulumi preview --stack prod        # Dry-run
-pulumi up --stack prod             # Deploy
-pulumi refresh --stack prod        # Reconcile state with reality
-pulumi destroy --stack prod        # Tear down listeners (does not touch Fargate)
+pulumi preview --stack laptop        # Dry-run
+pulumi up --stack laptop             # Deploy
+pulumi refresh --stack laptop        # Reconcile state with reality
+pulumi destroy --stack laptop        # Tear down listeners (does not touch Fargate)
 ```

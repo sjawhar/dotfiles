@@ -11,9 +11,8 @@ const cfg = new pulumi.Config("envoy");
 const registry = cfg.require("registry");
 const imageTag = cfg.require("imageTag");
 const machines = cfg.requireObject<MachineConfig[]>("machines");
-// The NATS URL each listener of this stack dials. prod's listeners reach the AWS Fargate NATS by
-// its tailnet name (a Tailscale sidecar managed in agent-c's meta/infra); the laptop stack's
-// reaches it by its VPC name, through the laptop's route into Trajectory's VPC, so it works on
+// The NATS URL each listener of this stack dials. The laptop stack's listener reaches the AWS
+// Fargate NATS by its VPC name, through the laptop's route into Trajectory's VPC, so it works on
 // either tailnet. On-prem nodes do not run their own NATS.
 const natsUrl = cfg.require("natsUrl");
 

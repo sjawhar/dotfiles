@@ -7,8 +7,7 @@ set -euo pipefail
 #                                            configuration `box` is the account the metadata
 #                                            server serves, with no stored credential:
 #                                            installers/gcloud-box.sh's Google branch, run against
-#                                            this dir (installers/agent-identity.sh runs it again
-#                                            through the host's relay);
+#                                            this dir;
 #   /mnt/nvme/<user>/boxid/infra-kubeconfig  a kubeconfig (KUBECONFIG) with two contexts, taken
 #                                            from ~/.kube/config (installers/gcloud-sdk.sh writes
 #                                            both): gke_theorem-agent-infra_us-west1_dispatch, its
@@ -49,8 +48,7 @@ CLOUDSDK_CONFIG="$BOXID_DIR/gcloud-box" bash "$here/gcloud-box.sh" | sed 's/^gcl
 # `config view --minify` takes one context, so each context goes into a file of its own, and a merge
 # of the two makes the kubeconfig. In a merge the first file that sets a value wins, so the current
 # context is dispatch's. A ~/.kube/config with no context of the manager is no failure of this
-# installer: installers/agent-identity.sh runs it, and a failure there takes back the account
-# switch. So the file then holds dispatch's context alone, as before the manager, and the boxid
+# installer: the file then holds dispatch's context alone, as before the manager, and the boxid
 # line of devbox/sami-devbox-check fails on the missing context until gcloud-sdk.sh writes it.
 listed="$(kubectl --kubeconfig "$HOME/.kube/config" config get-contexts -o name)"
 new="$(mktemp -d)"

@@ -658,8 +658,7 @@ codexResets:
 # would stop at that line before they ask the broker.
 # GCE_METADATA_HOST, GCE_METADATA_ROOT and GCE_METADATA_IP (same issue) name
 # Google's metadata server through the host's relay: an agent box on a Google
-# VM gets them (scripts/agentbox), and so does the host once
-# installers/agent-identity.sh switches it. The broker client's metadata
+# VM gets them (scripts/agentbox). The broker client's metadata
 # identity reads GCE_METADATA_HOST (outside its BROKER_VARIABLES list), gcloud
 # GCE_METADATA_ROOT and google-auth all three; without them a client in an eval
 # cell asks metadata.google.internal directly, for the VM's attached account,

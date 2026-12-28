@@ -10,9 +10,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 # On a Google Compute Engine VM (scripts/on-google-vm; sami-devbox,
 # dispatch://INFRA-993) the identity is the account the metadata server serves,
 # and every client takes its tokens from it with no file at all. That is the
-# VM's attached service account, or, where the host's relay stands in front of
-# the server (installers/agent-identity.sh, which runs this again with
-# GCE_METADATA_HOST naming the relay), the account the relay serves:
+# VM's attached service account:
 #   - gcloud: configuration `box`, whose account is the metadata server's
 #     default account email and whose auth/credential_file_override and
 #     auth/access_token_file are unset. gcloud checks those two properties and

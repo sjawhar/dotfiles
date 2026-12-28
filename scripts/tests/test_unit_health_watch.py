@@ -2560,6 +2560,18 @@ class DeadSessions(Harness):
                 self.assertEqual(told.envoy, [])
                 self.assertEqual(said, [self.SESSION])
 
+    def test_an_auto_restart_entry_is_promised_no_restart(self) -> None:
+        """The off-box watch that restarted `auto_restart=yes` sessions is retired (INFRA-5867), so a
+        notice names the entry's value and sends nobody to wait for a restart that will not come."""
+        for value in ("yes", "no"):
+            with self.subTest(auto_restart=value):
+                item = {"session": self.SESSION, "title": "SOMEONE", "note": "", "role": "", "lead": "",
+                        "auto_restart": value, "transcript": "/t.jsonl", "written": ELEVEN_Z - 3600}
+                text = str(WATCH.dead_session_message(item, "/registry", "host"))
+                self.assertIn(f"The registry says auto_restart={value}, and nothing restarts a session", text)
+                self.assertNotIn("bring it back", text)
+                self.assertNotIn("rocqperf", text)
+
 
 class SavedState:
     """The watch's State as report_dead_sessions meets it: its data, and a copy of that data at

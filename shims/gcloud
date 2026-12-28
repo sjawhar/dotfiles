@@ -583,8 +583,8 @@ use_session_config() { # ARGV
     origin="${GCLOUD_USER_HOME}/.config/gcloud"
     # A copy of this origin whose active configuration no longer holds what the origin's holds is set
     # aside, and this call copies again: installers/gcloud-box.sh changes configuration box's account
-    # when the box's metadata server serves another account (installers/agent-identity.sh), and a copy
-    # kept from before would ask that server for the old account, which it no longer serves. The copy
+    # when the box's metadata server serves another account, and a copy kept from before would ask
+    # that server for the old account, which it no longer serves. The copy
     # is judged by what it holds, not by its time: the helper copies configurations/ before it writes
     # its marker, so a change in between gives an old copy a newer marker. A copy of another origin is
     # left alone (below). Reads only, with builtins: no process per call.
