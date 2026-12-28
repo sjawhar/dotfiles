@@ -90,8 +90,6 @@ runs:
           # under the checkout root.
           files="$(scripts/pytest-shard "$found" "$WEIGHTS" "$SHARD" "$SHARDS")" || exit 1
           mapfile -t paths <<< "$files"
-          # RED CONTROL, reverted before merge: shard 2 drops the first file of its list.
-          [[ "$SHARD" != 2 ]] || paths=("${paths[@]:1}")
           echo "shard $SHARD of $SHARDS runs ${#paths[@]} of the $(wc -l < "$found") test files:"
           printf '  %s\n' "${paths[@]}"
         fi
