@@ -543,9 +543,10 @@ A run stopped in between (systemd's SIGTERM, an error) tries to restore each und
 A collision leaves the copy in staging for recovery. Before removal the cleaner adds `removing-` to
 the staged name, or `discard-` if a replacement already exists. The serial removal of each step but
 `bazel-orphans` (not a Bazel removal worker's) moves a `removing-` directory back when its `rm` never
-starts (the time budget spent, `rm` that could not start or was killed before its program executed, a
-SIGTERM before it), and keeps the mark of one whose `rm` failed once it had started: `rm` has started
-once its program executes, which the run reads in the child's flags. A SIGTERM's stop is held back
+starts (the time budget spent, `rm` that could not start or was killed before its exec, a SIGTERM
+before it), and keeps the mark of one whose `rm` may have started: its exec got past the kernel's
+point of no return, which the run reads in the child's flags (`PF_FORKNOEXEC`), even if it then failed
+before `rm`'s code ran, as that cannot be told apart. A SIGTERM's stop is held back
 from before the mark until `rm` starts or the directory is back, but not while a Bazel tree's `chmod`
 runs, then raised. A stop held back when the run last looks, right before `rm` starts, starts no `rm`,
 and the step's failure is the stop, with its sender. A stop that comes after that look lets `rm`

@@ -2790,6 +2790,18 @@ class DockerVolumes(unittest.TestCase):
                 self.assertFalse(step.ok)
                 self.assertIn(f"keep volume idle3: docker volume rm failed: {expected}", said)
 
+    def test_a_command_gets_the_runs_signal_mask_with_sigterm_unblocked(self) -> None:
+        # Sol's review of f7f640bf: run() blocks the stop (SIGUSR1) while a command starts, and the
+        # command kept it blocked, so a helper (AGENT_CLEAN_ALERT's) that signals itself never got it.
+        report = [sys.executable, "-I", "-c", "import signal; print(sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, [])))"]
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGUSR2})
+        try:
+            r = self.m.run(report)
+        finally:
+            _ = signal.pthread_sigmask(signal.SIG_SETMASK, before)
+        assert not isinstance(r, str), r
+        self.assertEqual(r.stdout.strip(), str(sorted(int(s) for s in (set(before) | {signal.SIGUSR2}) - {signal.SIGTERM})))
+
     def test_volume_docker_queries_replace_the_file_walk_progress(self) -> None:
         _ = self.volume("idle3", 3)
         real_run = self.m.run

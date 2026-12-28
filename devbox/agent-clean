@@ -228,9 +228,10 @@ newly staged directory is cleared for removal only against a read begun after it
 within the guard age (read again, up to READS times, else kept), with the memory pressure waited
 out first. Before removal the cleaner prefixes its suffix with "removing-"; the serial removal of each
 step but bazel-orphans (not a Bazel removal worker's) moves one whose rm never starts (the budget
-spent, rm that could not start or was killed before it executed, a SIGTERM before it) back, and one
-whose rm failed once it had started keeps its mark: an rm has started once its program executes (run,
-never_executed). A SIGTERM's stop is held back from before the mark until rm starts or the directory is
+spent, rm that could not start or was killed before its exec, a SIGTERM before it) back, and one
+whose rm may have started keeps its mark: one whose exec got past the kernel's point of no return
+(run, never_executed), even if it then failed before rm's code ran, as that cannot be told apart.
+A SIGTERM's stop is held back from before the mark until rm starts or the directory is
 back (StopHold), but not while a Bazel tree's chmod runs (an hour at most), and then raised. A stop
 held back when the run last looks, right before rm's start, starts no rm, and adds no failure of its
 own: the stop, with its sender, is the step's failure. One that comes after that look lets rm start,
@@ -1039,14 +1040,17 @@ class NotStarted(str):
     of it ran."""
 
 
-PF_FORKNOEXEC = 0x40  # set in a process's flags at fork, cleared once it executes a program (exec)
+PF_FORKNOEXEC = 0x40  # set in a process's flags at fork, cleared as its exec passes the point of no return
 
 
 def never_executed(pid: int) -> bool:
-    """Whether child PID, ended and not yet reaped or still running, never executed its program: its
-    flags (/proc/PID/stat) still hold PF_FORKNOEXEC. Popen returns once the child's exec succeeds or
-    the child ends, so a child killed before its exec returns from Popen as one that started. One
-    whose flags cannot be read counts as executed."""
+    """Whether child PID, ended and not yet reaped or still running, never got as far as its program:
+    its flags (/proc/PID/stat) still hold PF_FORKNOEXEC, which the kernel clears where an exec passes
+    its point of no return (the old image is gone). Popen returns once the child's exec succeeds or
+    the child ends, so a child killed before its exec returns from Popen as one that started. A child
+    that ends past that point, before its program's code ran (the kernel's SIGSEGV when the new image
+    cannot be mapped), cannot be told from one that ran, and counts as executed, as does one whose
+    flags cannot be read: for rm, the side that never puts back a tree that may be partly removed."""
     try:
         with open(f"/proc/{pid}/stat", "rb") as f:
             data = f.read()
@@ -1060,15 +1064,17 @@ def run(args: list[str], cwd: str | None = None, timeout: float = 600,
         launched: Callable[[], None] | None = None) -> subprocess.CompletedProcess[str] | str:
     """ARGS' result, with STDIN as its input, or why it could not start (a NotStarted: its program
     never ran), timed out, or failed once it had started (killed then, as subprocess.run does).
-    LAUNCHED is called once its program has started (never_executed), before the run waits on it.
-    With LAUNCHED, a stop held back (StopHold) when the run last looks, right before the start, starts
+    LAUNCHED is called once it has started (never_executed), before the run waits on it. With
+    LAUNCHED, a stop held back (StopHold) when the run last looks, right before the start, starts
     none (STOPPING); one that comes after that look lets it start, and kills it once it has. A stop
     (Terminated) waits while the command starts, so that the run owns the child when the stop is
-    raised, and kills and reaps it. Its program is found on command_env's PATH."""
+    raised, and kills and reaps it. The command gets the signal mask the run had, with SIGTERM
+    unblocked. Its program is found on command_env's PATH."""
     env = command_env()
     if launched is not None and stop_pending():  # the last look before its start: none starts
         return STOPPING
     held: set[int | signal.Signals] | None = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+    child_mask = {s for s in held if s != signal.SIGTERM}
 
     def unhold() -> None:  # a stop that came while it started is raised here
         nonlocal held
@@ -1082,7 +1088,7 @@ def run(args: list[str], cwd: str | None = None, timeout: float = 600,
             process = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=pass_fds,
                                        env=env,
-                                       preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}))
+                                       preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, child_mask))
         except OSError as e:
             return NotStarted(f"could not start: {e}")
         with process:
