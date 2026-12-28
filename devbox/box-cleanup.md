@@ -2,7 +2,7 @@
 
 An agent cleans this box by hand, with `devbox/agent-clean`. This file says what it removes, what it
 keeps, and how to run it, biggest first. Two timers run on their own: `agent-clean.timer`, which
-runs six of its steps as root every 6 hours, and the daily temporary-file sweeps, both at the end
+runs seven of its steps as root every 6 hours, and the daily temporary-file sweeps, both at the end
 of this file. Nothing else cleans the disks.
 
 ## How to run it
@@ -28,8 +28,10 @@ other users, so only root reads them and what is bound into the box.
 
 ## What it keeps
 
-What a directory holds never keeps it: a dead directory goes whole, unpushed commits, uncommitted
-changes, ignored files and `OWNER` files included. Whatever its age, it keeps:
+For the steps that remove dead directories, what a directory holds never keeps it: a dead directory
+goes whole, unpushed commits, uncommitted changes, ignored files and `OWNER` files included
+(`cache-dirs` keeps a cache directory for what is in it: a repository's records, or a recent change).
+Whatever its age, it keeps:
 
 - **anything a running process holds**: a path that is, or is under, the working directory or root
   (of any of its threads), executable, an open file (in any thread's fd table) or a mapped file of a
@@ -242,6 +244,7 @@ the scan incomplete. Failures reading whole processes or file descriptor tables 
 | `bazel` | each Bazel output base under `~/.cache/bazel/_bazel_<user>`; the repository cache (`cache`) and the unpacked releases (`install`) there | its server is not running: its `server/server.pid.txt` is absent or names a process that is gone, and a pid file it cannot read keeps it. For `cache` and `install`, no Bazel server (`A-server.jar`) runs at all. Write access is given back first, since Bazel makes parts read-only |
 | `bazel-orphans` | Bazel output bases only; never `cache` or `install` | the `bazel` guards pass and the absolute workspace path in `DO_NOT_BUILD_HERE` is confirmed missing. An absent, empty or unreadable marker, or a workspace lookup that fails for any reason other than a missing path or non-directory path component, keeps the base (`test_bazel_orphans_keeps_a_base_with_a_missing_or_empty_marker`, `test_bazel_orphans_keeps_a_base_when_workspace_lookup_is_denied`) |
 | `buck2` | each `buck-out` directory, at most four levels below `~/src`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt` | nothing holds it: a running daemon keeps files in it open |
+| `cache-dirs` | each cache directory, whole: a directory holding a `CACHEDIR.TAG` that is a regular file beginning with the [Cache Directory Tagging](https://bford.info/cachedir/) signature, `Signature: 8a477f597d28d172789f06886806bc55` (Cargo's `target/`, uv's `.venv`, `.pytest_cache`, `.ruff_cache`, Buck2's `buck-out`), at most five levels below `~/src`, `~/.worktrees`, `~/Code`, `/mnt/nvme/<user>/{worktrees,omp-worktrees,wt}` and `/mnt/scratch/<user>/wt` (`AGENT_CLEAN_CACHE_ROOTS`). The search never enters `.git`, `.jj`, `node_modules`, a staging directory (`.agent-clean-staging`) or a cache directory it found, and never takes a directory of those names; a cache directory found inside another, through a root inside it, stays, counted as `nested`. A tag without the signature at its start, a symlink or a FIFO marks nothing. A uv `.venv` goes too: `uv run` or `uv sync` makes it again | nothing holds it, and nothing in it changed in the last 7 days (`AGENT_CLEAN_CACHE_DAYS`, at least 1): the mtime and ctime of the directory and of every entry under it, read by `lstat`, since a build writes deep down (`target/debug/...`) and not in the cache directory itself. Never a root, nor a cache directory that holds one; roots and cache directories are told apart by device and inode, so a second spelling through a bind is the same directory, looked at once. A cache directory that holds a repository's records (`.git`, `.jj`, or a git directory as git tells one: `objects` beside a `HEAD` and a `refs`, or a `commondir` beside a `HEAD`, each of any kind, since git follows a symlink for any of them) stays, and a root inside `.git`, `.jj`, `node_modules` or a staging directory is refused. Before staging and at the final guard, the directory at its path must still be the one the step read (device and inode) and still carry its tag; right before staging its own mtime and ctime are read again, and once more through its parent right before the rename, with its device and inode, and the one walk of the staged directory reads every entry's age again, so a change since the first read keeps it. Moving one back sets its ctime, so a cache directory staged and moved back waits `AGENT_CLEAN_CACHE_DAYS` more. A staged copy whose name a new cache directory took meanwhile is discarded by recovery only as the step would take it: still tagged, no repository in it, unchanged for `AGENT_CLEAN_CACHE_DAYS`; a discard whose `rm` began is finished, and one that stops before its `rm` starts (refused, an error, the time budget, `rm` that could not start, a SIGTERM) loses its mark. A dry run of any step that stages counts only what a removing run could stage: a path too long to carry in a staged name, or one whose staging directory cannot be found, could not be made (its parent is not a directory) or is one a removing run would refuse, is kept and fails the step (a dry run takes a staging directory of its caller's as well as root's, as a removing run as root takes root's); after a wait on memory pressure in a directory's walk, or a slow walk, the dry run reads `/proc` again before it counts the directory, as a removing run would: it keeps the directory when the time budget is spent first, held when that read finds a holder, and stops the step when that read, with none, is too slow for the guard age; and it does not count one whose walk ends past the time budget. On 2026-12-27 the 135 clean, pushed clones under `/mnt/nvme/sami/worktrees` took 550,542 MiB, nearly all of it Cargo's `target/` |
 | `worktrees` | each linked git worktree directly under `~/src/<repo>/.worktrees`, `~/.worktrees`, `~/Code` and `/mnt/{nvme,scratch}/<user>/wt`, whole, with `rm -rf --one-file-system`, then its record in its repository (the record's own directory, `<git dir>/worktrees/<name>`, removed as the repository's owner, never the path it names), so its branch can be checked out again; never `git worktree prune`, which passes over a locked record, and every worktree an agent session adds is locked (`shims/git`, AGENTC-431). Remove your own worktree with `agent-workspace rm <path>` or `git worktree remove <path>`, never `rm -rf`, which leaves its locked record for good (on 2026-12-19 two clones held 1,122 such records), and make a temporary worktree under `$TMPDIR`, not `/tmp` | nothing holds it, whatever it holds: a change, an untracked or ignored file and a commit on no branch go with it |
 | `session-tmp` | as root: each top-level directory of `/mnt/{scratch,nvme}/<user>/session-tmp` and of `~/src/.gotmp` (where sessions make scratch folders with `mktemp`), whole, with the record of each linked git worktree in it, as for `worktrees`; anything else there (a file, a symlink) is left and counted | it is dead, below |
 | `scratch-mktemp` | as root: each directory directly under `/mnt/scratch/<user>`, `/mnt/nvme/<user>` or `/mnt/nvme/<user>/scratch` named as `mktemp -d` names one: a name, a dot, then 6 to 10 letters and digits with a lowercase letter, a capital and a digit among them (`review18r3.wL54sS`, `ci5r15.azZ292`), whole, with the record of each linked git worktree in it, as for `worktrees` | it is dead, and, for a folder that is itself a Go build cache (Go's `README` and `trim.txt` in it, as `go-caches` judges one), no Go build runs: Go can name its cache in its configuration file, which no process's arguments, environment or open files need show. Left alone: the folder named exactly `gocache` (the shared `GOCACHE` every session uses), a name the pattern does not match (`infra-6269-sweep`, `cargo-targets`, `agentbox`, `project.backup`, `project.Backup`, `project.backup2026`, `name.20261216`, and the mktemp names whose suffix lacks one of the three, about 4 in 10), and anything not a directory (a swap file). A chosen name that the pattern matches (`project.v1Test`) is a candidate like a mktemp name |
@@ -429,7 +432,7 @@ it can discard reusable outputs of workspaces that still exist, and it can remov
 ## Every 6 hours, as root (`agent-clean.timer`)
 
 `agent-clean.timer`, a system timer, runs `agent-clean docker-volumes gocache-trim session-tmp
-scratch-mktemp stale-tmp bazel-orphans --apply` as root at 00:00, 06:00, 12:00 and 18:00 in the box's time zone, plus up to 10
+scratch-mktemp stale-tmp bazel-orphans cache-dirs --apply` as root at 00:00, 06:00, 12:00 and 18:00 in the box's time zone, plus up to 10
 minutes, and catches up a run missed while the box was down. Each run may take 5 hours
 (`TimeoutStartSec`), and stops itself at 4 (`AGENT_CLEAN_BUDGET_SECONDS=14400`, set in the unit): past
 its budget it starts nothing new (no step, folder, volume, file, walk, read of `/proc`, `chmod`, `rm`
@@ -448,7 +451,8 @@ On 2026-12-19 a run with no budget walked one session-tmp folder of about 217,00
 (`AGENT_CLEAN_PROGRESS_SECONDS`), it says what it is doing and how far it has got ("still session-tmp:
 walking ..., staged, for the inodes processes hold: 600 s, 81234 entries"). `docker-volumes` runs
 first, and `gocache-trim` second: a later step that pauses out on memory pressure, or runs out of
-the budget, would otherwise keep them from running at all.
+the budget, would otherwise keep them from running at all. `cache-dirs` runs last: it walks each
+cache directory it may remove, and what it leaves at the budget waits for the next run.
 
 **One walker at a time, and never at others' expense.** A run's steps go one after another, and an
 `--apply` run takes an flock on `/run/agent-clean/run.lock`, in a directory only root may write: a
@@ -482,9 +486,12 @@ run, `command_env()` supplies that `PATH` to commands started through `run()`, i
 isolated interpreter, using the standard library alone
 (`test_gocache_trim_runs_isolated_and_the_script_imports_only_the_standard_library`). A dry
 run removes nothing and takes no lock. A run reads `full avg10` from `/proc/pressure/memory` before
-removing each staged directory, before walking each Docker volume it considers for removal, every 500
-entries that `stale-tmp` and `docker-volumes` walk, and before each subdirectory `gocache-trim` starts
-in a pass. While pressure is over 10, or the run cannot read it as a finite share from 0 to 100,
+removing each staged directory, before walking each Docker volume it considers for removal, before
+walking each cache directory, before `cache-dirs`' search, every 500 entries that `stale-tmp`, `docker-volumes` and `cache-dirs`
+walk (the walk of a staged cache directory too; a wait makes the read of `/proc` a removal
+would rest on stale, so it is read again and the walk's inodes checked against it), every 500 looks of `cache-dirs`' search
+(two for each entry: as it is listed and as it is looked at), and before each subdirectory `gocache-trim` starts in a pass. While pressure is over 10, or
+the run cannot read it as a finite share from 0 to 100,
 the run sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step
 stops, logs "paused out on memory pressure", and keeps everything it had not yet decided, and the
 run ends: no later step runs, and the run fails and posts in `#fleet-alerts`. The unit runs at
@@ -534,7 +541,18 @@ guard age: 60 s, or the first read's time and half again plus 10 s when that is 
 uses more than one removal worker, each worker also checks the guard age again before `rm`.
 A run stopped in between (systemd's SIGTERM, an error) tries to restore each undecided directory.
 A collision leaves the copy in staging for recovery. Before removal the cleaner adds `removing-` to
-the staged name, or `discard-` if a replacement already exists. A later run checks these entries
+the staged name, or `discard-` if a replacement already exists. The serial removal of each step but
+`bazel-orphans` (not a Bazel removal worker's) moves a `removing-` directory back when its `rm` never
+starts (the time budget spent, `rm` that could not start or was killed before its exec, a SIGTERM
+before it), and keeps the mark of one whose `rm` may have started: its exec got past the kernel's
+point of no return, which the run reads in the child's flags (`PF_FORKNOEXEC`), even if it then failed
+before `rm`'s code ran, as that cannot be told apart. A SIGTERM's stop is held back
+from before the mark until `rm` starts or the directory is back, but not while a Bazel tree's `chmod`
+runs, then raised. A stop held back when the run last looks, right before `rm` starts, starts no `rm`,
+and the step's failure is the stop, with its sender. A stop that comes after that look lets `rm`
+start, then kills it, and the mark stays. A stop that comes while any command starts waits until it
+has started, then kills and reaps it. SIGTERM is taken from before staging recovery: one sent during it stops
+recovery, which takes back a cache directory's `discard-` mark it wrote before its `rm`, and no step runs. A later run checks these entries
 again before resuming removal and never restores a possibly partial tree. For unmarked entries it
 tries a restore and checks any collision as described above. Recovery touches no entry of a run
 still going, marked or not, whatever lock that run holds: a live process other than the recovering
