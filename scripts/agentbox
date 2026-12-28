@@ -2043,8 +2043,10 @@ repos() {
 }
 
 # Image tag is the content hash of what builds it, so an edit to any image
-# input yields a new tag built on the next launch; running boxes on the old
-# tag are listed by `rebuild` and move when their sessions restart.
+# input yields a new tag built on the next launch. Running boxes on the old
+# tag are listed by `rebuild`. They take the new image only in a new box
+# (`agentbox new`, or `agentbox move --self` in the session); `agentbox restart`
+# relaunches omp in the same box, on the old image.
 image_tag() {
     local h
     h="$(cat "$DOTFILES_DIR/agentbox/Dockerfile" "$DOTFILES_DIR/agentbox/entrypoint.sh" \
