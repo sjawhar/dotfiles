@@ -54,8 +54,10 @@ export type LiveRecord = {
 	/** run: sha256 of JSON.stringify of the blocks the run sends (prompt_sha256 in tools/instruction-analysis). */
 	promptSha256?: string;
 };
-export type LiveModel = { provider: string; id: string; api?: string };
-export type LiveRun = { rootId: string | undefined; agent: string | undefined; subagent: boolean; model: LiveModel | undefined; now: number };
+/** `maxTokens`: the model's own output limit, which omp sends as the request's max_tokens. */
+export type LiveModel = { provider: string; id: string; api?: string; maxTokens?: number };
+/** `tools`: the session's active tools when the hook runs (pi.getActiveTools()), absent when omp could not say. */
+export type LiveRun = { rootId: string | undefined; agent: string | undefined; subagent: boolean; model: LiveModel | undefined; tools?: readonly string[]; now: number };
 /** A change whose text lives outside this repository (loaded at run time, so possibly async). Each returns undefined where it does not apply. */
 export type NamedTransform = {
 	blocks(blocks: string[], model: LiveModel | undefined, run: LiveRun): string[] | undefined | Promise<string[] | undefined>;
