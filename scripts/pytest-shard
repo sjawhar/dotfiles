@@ -1,30 +1,31 @@
 #!/usr/bin/env python3
 """Which test files each of the CI jobs that split one test directory between them runs.
 
-Usage: pytest-shard TEST_DIR WEIGHTS SHARD SHARDS
+Usage: pytest-shard FILES WEIGHTS SHARD SHARDS
        pytest-shard --weights JUNIT_XML...
 
-The first form prints, one a line, the test files under TEST_DIR that shard SHARD of SHARDS runs (SHARD from 1). The
-test files are the test_*.py and *_test.py files under TEST_DIR at any depth, pytest's default file patterns, as
-scripts/pytest-expected-skips counts them. Each file lands in exactly one shard, so the shards together run every file
-once, and a new file lands in one with no change here. A shard runs whole files, never part of one.
+The first form prints, one a line, the test files that shard SHARD of SHARDS runs (SHARD from 1). FILES lists the test
+files, one a line from the checkout root, as pytest itself finds them in the test directory:
+`pytest --collect-only -p pytest_collected_ids --collected-files=FILES TEST_DIR`, with .github/actions/pytest-guarded on
+PYTHONPATH. Each file lands in exactly one shard, so the shards together run every file pytest finds, once, and a new
+file lands in one with no change here. A shard runs whole files, never part of one.
 
 WEIGHTS is a JSON object of each file's seconds, by its path from the checkout root, as the second form prints it. The
 files it names go to the shards longest first, each to the shard with the fewest seconds so far (the lower shard on a
 tie, and a tie of seconds in path order), so their shards depend on WEIGHTS and SHARDS alone: a new or deleted test file
-moves none of them. A name that is no file still holds its seconds, until WEIGHTS is made again. The files it does not
-name follow in path order, each to the shard with the fewest seconds so far, as if each took the median of WEIGHTS.
+moves none of them. A name FILES does not list still holds its seconds, until WEIGHTS is made again. The files it does
+not name follow in path order, each to the shard with the fewest seconds so far, as if each took the median of WEIGHTS.
 
 It exits 1 when shard SHARD has no file: pytest with no path runs every test under the checkout root.
 
-The second form prints WEIGHTS from junit reports that `pytest -p pytest_collected_ids` wrote (with
-.github/actions/pytest-guarded on PYTHONPATH): each file's seconds are its tests' seconds in a report, the mean over the
-reports that name it, so the reports of several runs' shards make one WEIGHTS. A test the report does not say where
-pytest collected (a collection error's or skip's record) counts for no file.
+The second form prints WEIGHTS from junit reports that `pytest -p pytest_collected_ids` wrote: each file's seconds are
+its tests' seconds in a report, the mean over the reports that name it, so the reports of several runs' shards make one
+WEIGHTS. A test the report does not say where pytest collected (a collection error's or skip's record) counts for no
+file.
 
-Why it exists: scripts-tests ran scripts/tests one file after another on one runner, 43 minutes at the median and up to
-58 (dispatch://INFRA-586). Its files wait out real deadlines and share paths and a database, so they do not run
-in parallel on one runner; separate runners each run a share of the files.
+Why it exists: scripts-tests ran scripts/tests one file after another on one runner, 43 minutes at the median and 51 at
+the 90th percentile over the seven days to 2026-12-28. Its files wait out real deadlines and share paths and a
+database, so they do not run in parallel on one runner; separate runners each run a share of the files.
 """
 
 from __future__ import annotations
@@ -37,8 +38,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
-def test_files(test_dir: Path) -> list[str]:
-    return sorted({p.as_posix() for pattern in ("test_*.py", "*_test.py") for p in test_dir.rglob(pattern)})
+def read_files(path: Path) -> list[str]:
+    return sorted({line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()})
 
 
 def plan(files: list[str], weights: dict[str, float], shards: int) -> list[list[str]]:
@@ -90,15 +91,17 @@ def main(argv: list[str]) -> int:
     if len(argv) != 4 or not argv[2].isdecimal() or not argv[3].isdecimal() or not 1 <= int(argv[2]) <= int(argv[3]):
         print(usage, file=sys.stderr)
         return 2
-    test_dir, shard, shards = Path(argv[0]), int(argv[2]), int(argv[3])
+    shard, shards = int(argv[2]), int(argv[3])
     try:
+        listed = read_files(Path(argv[0]))
         weights = read_weights(Path(argv[1]))
     except (OSError, ValueError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
-    files = plan(test_files(test_dir), weights, shards)[shard - 1]
+    files = plan(listed, weights, shards)[shard - 1]
     if not files:
-        print(f"FAIL: shard {shard} of {shards} has no test file under {test_dir}", file=sys.stderr)
+        print(f"FAIL: shard {shard} of {shards} has none of the {len(listed)} test files {argv[0]} lists",
+              file=sys.stderr)
         return 1
     print("\n".join(files))
     return 0

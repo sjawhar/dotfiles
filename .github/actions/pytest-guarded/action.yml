@@ -25,9 +25,10 @@ inputs:
   shard:
     description: >-
       This job's shard, from 1, when the job is one of the shards input's jobs that split the test
-      directory between them: pytest runs only the files scripts/pytest-shard gives this shard, the
-      report is uploaded as `<job>-junit-<shard>`, and the skip-list guard does not run here (the
-      skips input is unused).
+      directory between them: pytest runs only the files scripts/pytest-shard gives this shard, of
+      those pytest itself finds in the directory; the report is pytest-junit-<shard>-of-<shards>.xml
+      in the artifact `<job>-junit-<shard>`; and the skip-list guard does not run here (the skips
+      input is unused).
     required: false
     default: ""
   shards:
@@ -64,29 +65,41 @@ runs:
         SHARDS: ${{ inputs.shards }}
         WEIGHTS: ${{ inputs.weights }}
         PLUGINS: ${{ github.action_path }}
-        REPORT: ${{ runner.temp }}/pytest-junit.xml
       run: |
         rc=0
         [[ -z "$PATH_AFTER" ]] || PATH="$PATH:$PATH_AFTER"
+        run_pytest() {
+          PYTHONPATH="$PLUGINS${PYTHONPATH:+:$PYTHONPATH}" uvx pytest@9.2.0 -p no:cacheprovider -p pytest_collected_ids "$@"
+        }
+        report="$RUNNER_TEMP/pytest-junit.xml"
         paths=("$TESTS")
         if [[ -n "$SHARD" ]]; then
+          report="$RUNNER_TEMP/pytest-junit-$SHARD-of-$SHARDS.xml"
+          # The test files pytest itself finds in the directory, alike in every shard: its own file
+          # patterns and directory walk. A file it cannot import is found too, and fails the shard
+          # that runs it. Exit 2 is such a collection error.
+          found="$RUNNER_TEMP/test-files"
+          run_pytest --collect-only -q --collected-files="$found" "$TESTS" > "$found.log" 2>&1 || rc=$?
+          if ((rc != 0 && rc != 2)); then
+            tail -n 40 "$found.log"
+            echo "pytest could not list the test files under $TESTS: exit $rc" >&2
+            exit 1
+          fi
+          rc=0
           # pytest-shard exits 1 on a shard with no file: pytest given no path would run every test
           # under the checkout root.
-          files="$(scripts/pytest-shard "$TESTS" "$WEIGHTS" "$SHARD" "$SHARDS")" || exit 1
+          files="$(scripts/pytest-shard "$found" "$WEIGHTS" "$SHARD" "$SHARDS")" || exit 1
           mapfile -t paths <<< "$files"
-          # RED CONTROL, reverted before merge: shard 2 drops the first file of its list.
-          [[ "$SHARD" != 2 ]] || paths=("${paths[@]:1}")
-          echo "shard $SHARD of $SHARDS runs ${#paths[@]} test files:"
+          echo "shard $SHARD of $SHARDS runs ${#paths[@]} of the $(wc -l < "$found") test files:"
           printf '  %s\n' "${paths[@]}"
         fi
-        PYTHONPATH="$PLUGINS${PYTHONPATH:+:$PYTHONPATH}" uvx pytest@9.2.0 -p no:cacheprovider -p pytest_collected_ids \
-          -rs -o junit_family=xunit1 --junitxml="$REPORT" "${paths[@]}" || rc=$?
-        [[ -n "$SHARD" ]] || scripts/pytest-expected-skips "$REPORT" "$TESTS" || rc=1
+        run_pytest -rs -o junit_family=xunit1 --junitxml="$report" "${paths[@]}" || rc=$?
+        [[ -n "$SHARD" ]] || scripts/pytest-expected-skips "$report" "$TESTS" || rc=1
         exit "$rc"
     # The report names each test and its result, for reading what a run collected and ran.
     - uses: actions/upload-artifact@v7
       if: always()
       with:
         name: ${{ github.job }}-junit${{ inputs.shard && format('-{0}', inputs.shard) || '' }}
-        path: ${{ runner.temp }}/pytest-junit.xml
+        path: ${{ runner.temp }}/pytest-junit*.xml
         if-no-files-found: ignore
