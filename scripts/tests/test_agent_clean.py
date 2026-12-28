@@ -33,6 +33,7 @@ import glob
 import importlib.machinery
 import io
 import json
+import math
 import mmap
 import os
 import pwd
@@ -2375,6 +2376,33 @@ def load_agent_clean() -> Any:
     module.__file__ = str(SCRIPT)
     loader.exec_module(module)
     return module
+
+
+@final
+class SkewedClock:
+    """The time module, with a monotonic clock that stands still but for what a test moves it on
+    (SKEW), so a read of /proc can take minutes in none, and a loaded machine moves no time a test
+    asserts; patched in as a loaded script's `time`. Its sleep moves the clock on and returns at
+    once, then calls WOKEN when a test gave one. Its BASE is now in 1/1024 s, rounded down, so a
+    reading BASE + SKEW, and a difference of two, is exact for each whole SKEW a test moves it by:
+    from a base of any float, (base + 61) - base can come out 60.999999999999886. The wall clock
+    (time.time), which a file's ctime is on, is the real one."""
+
+    def __init__(self, woken: Callable[[], None] | None = None) -> None:
+        self.base = math.floor(time.monotonic() * 1024) / 1024
+        self.skew = 0.0
+        self.woken = woken
+
+    def monotonic(self) -> float:
+        return self.base + self.skew
+
+    def sleep(self, seconds: float) -> None:
+        self.skew += seconds
+        if self.woken is not None:
+            self.woken()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
 
 
 def mapped_line(address: str, target: Path, name: str | Path | None = None) -> str:
@@ -6806,6 +6834,458 @@ class InProcess(unittest.TestCase):
         self.assertIn(f"no read of /proc stayed within the guard age (3 s) until its rm, in {self.m.READS} reads", out.getvalue())
         self.assertEqual((counts[str(candidate)], counts[str(candidate / "sub")]), (1, 1), counts)
         self.assertEqual(self.staged(), [])
+
+    def slow_reads(self, took: Callable[[int], float], during: Callable[[int], None] | None = None,
+                   after: Callable[[int], None] | None = None) -> tuple[SkewedClock, list[bool], Callable[..., Any]]:
+        """A clock (SkewedClock) and a live_read for self.m: the script's own live_read, as root, in a
+        module of its own, over an empty read whose Nth (from 1) takes TOOK(N) s on that clock.
+        DURING(N), when given, runs in that read, and AFTER(N) once it is handed over. Each read made
+        goes on the list, by its QUIET flag."""
+        loaded = load_agent_clean()
+        clock = SkewedClock()
+        loaded.time = clock
+        reads: list[bool] = []
+
+        def processes(**_: Any) -> Any:
+            clock.skew += took(len(reads))
+            if during is not None:
+                during(len(reads))
+            scan = loaded.Scan()
+            scan.finish()
+            return scan
+
+        def read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            reads.append(quiet)
+            with mock.patch.object(loaded, "ROOT", True), mock.patch.object(loaded, "box_uid", return_value=os.getuid() or 1000), \
+                    mock.patch.object(loaded, "MIN_PROCESSES", 0), mock.patch.object(loaded, "MIN_FDS", 0), \
+                    mock.patch.object(loaded, "scan_processes", side_effect=processes):
+                scan = loaded.live_read(step, quiet=quiet)
+            if after is not None:
+                after(len(reads))
+            return scan
+
+        return clock, reads, read
+
+    def test_a_later_read_slower_than_the_step_s_first_has_an_age_of_its_own_and_the_candidate_goes(self) -> None:
+        # sami-devbox, 2026-12-27 13:42:21Z (INFRA-586): session-tmp's first read of /proc took 125.0 s,
+        # which set a guard age of 197 s; a read before a later rm took 239.9 s, older than that as it
+        # was handed over, so the step removed nothing more, failed, and told #fleet-alerts. Such a read
+        # has an age of its own now, its time and half again, plus 10 s, said, and the step's stays; the
+        # rm (remove_judged) checks that age too. AGENT_CLEAN_RECHECK_SECONDS, when set, is still used as
+        # is, and such a read still stops the step. Here the first read takes no time, so the step's age
+        # is 60 s, and the one after the move takes 100 s: 160 s.
+        candidates = {setting: self.root / f"candidate-{setting}" for setting in (False, True)}
+        for candidate in candidates.values():
+            (candidate / "sub").mkdir(parents=True)
+        time.sleep(1.1)  # nothing in them changed in the second before a read began (changed_during)
+        for setting, candidate in candidates.items():
+            with self.subTest(set=setting):
+                clock, reads, read = self.slow_reads(lambda n: 100 if n > 1 else 0)
+                with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "time", clock), \
+                        mock.patch.object(self.m, "RECHECK_SECONDS", 60), mock.patch.object(self.m, "RECHECK_SET", setting), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    step = self.folders(candidate)
+                said = out.getvalue()
+                self.assertEqual(reads, [False, True], said)
+                self.assertEqual(self.staged(), [], said)
+                if setting:
+                    self.assertTrue((candidate / "sub").is_dir(), said)
+                    self.assertEqual((step.removed, step.ok, step.stopped), (0, False, True), said)
+                    self.assertIn("the read of /proc took 100.0 s, longer than the final guard's age of 60 s", said)
+                else:
+                    self.assertFalse(candidate.exists(), said)
+                    self.assertEqual((step.removed, step.ok, step.stopped, step.recheck), (1, True, False, 60), said)
+                    self.assertIn("session-tmp: a read of /proc took 100.0 s; the final guard takes that read at most "
+                                  + "160 s old", said)
+
+    def test_a_read_too_old_as_it_is_handed_over_is_said_against_its_own_age(self) -> None:
+        # Sol's review of 3d3f0ec0 (PR #941, nit 2): a later read of 45 s has an age of its own, 78 s; handed
+        # over 34 s after it ended, it is 79 s old, past that age, and stops the step, failed, as before:
+        # said against that age, not the step's 60 s.
+        candidate = self.root / "candidate"
+        (candidate / "sub").mkdir(parents=True)
+        time.sleep(1.1)  # nothing in it changed in the second before a read began (changed_during)
+        clocks: list[SkewedClock] = []
+
+        def after(n: int) -> None:
+            if n > 1:
+                clocks[0].skew += 34
+
+        clock, reads, read = self.slow_reads(lambda n: 45 if n > 1 else 0, after=after)
+        clocks.append(clock)
+        with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "time", clock), \
+                mock.patch.object(self.m, "RECHECK_SECONDS", 60), mock.patch.object(self.m, "RECHECK_SET", False), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.folders(candidate)
+        said = out.getvalue()
+        self.assertEqual(reads, [False, True], said)
+        self.assertTrue((candidate / "sub").is_dir(), said)
+        self.assertEqual((step.removed, step.ok, step.stopped), (0, False, True), said)
+        self.assertIn("session-tmp: the read of /proc took 79.0 s, longer than the final guard's age of 78 s", said)
+
+    def test_a_read_s_guard_age_is_its_own_when_that_is_longer_and_the_step_s_otherwise(self) -> None:
+        # The step's age is set by its first read (timed). A later read's is its own when that is longer
+        # (240 s and 150 s against a step's 197 s), and the step's otherwise (5 s, 0 s), so no read's age
+        # is shorter than the step's, as before. A read live_read did not time (None) has the step's.
+        # AGENT_CLEAN_RECHECK_SECONDS, when set, is used as is for every read.
+        step = self.m.Step("session-tmp", True)
+        step.recheck = 197  # a first read of 125 s
+        ages: dict[float | None, float] = {}
+        for took in (240.0, 150.0, 5.0, 0.0, None):
+            scan = self.m.Scan()
+            scan.took = took
+            ages[took] = step.age(scan)
+        self.assertEqual((ages, step.recheck), ({240.0: 370, 150.0: 235, 5.0: 197, 0.0: 197, None: 197}, 197))
+        scan = self.m.Scan()
+        scan.took = 240.0
+        with mock.patch.object(self.m, "RECHECK_SET", True):
+            self.assertEqual(step.age(scan), 197)
+
+    def test_a_read_before_a_staging_has_an_age_of_its_own_too(self) -> None:
+        # take()'s reads. STALE: the first read (no time) is 61 s old at the first take, which reads
+        # again, for 100 s: within that read's own age (160 s), the candidate is staged, where the step's
+        # (60 s) stopped the step, failed. BATCH, batches of one: the second candidate's take finds the
+        # step's read the 100 s one the first's judgment made, 100 s old, within its own age: it reads
+        # no more. A dry run walks in place: DRY, its walk takes 61 s, past the first read's age, and the
+        # read after it 100 s, within its own; DRY-STALE, the read after the walk is the 100 s one
+        # take() made, 100 s old, within its own age: no more reads.
+        cases = {"stale": (True, 1, 61, 0, [False, True, True]), "batch": (True, 2, 0, 0, [False, True, True]),
+                 "dry": (False, 1, 0, 61, [False, True]), "dry-stale": (False, 1, 61, 0, [False, True])}
+        candidates = {name: [self.root / name / f"candidate-{i}" for i in range(count)]
+                      for name, (_, count, _, _, _) in cases.items()}
+        for each in candidates.values():
+            for candidate in each:
+                (candidate / "sub").mkdir(parents=True)
+        time.sleep(1.1)  # nothing in them changed in the second before a read began (changed_during)
+        real_go = self.m.TreeWalk.go
+        for name, (apply, _, stale, slow_walk, expected) in cases.items():
+            with self.subTest(case=name):
+                clocks: list[SkewedClock] = []
+
+                def after(n: int, stale: int = stale, clocks: list[SkewedClock] = clocks) -> None:
+                    if n == 1:
+                        clocks[0].skew += stale  # the first read, this many seconds old by the first take
+
+                clock, reads, read = self.slow_reads(lambda n: 100 if n > 1 else 0, after=after)
+                clocks.append(clock)
+
+                def go(walk: Any, held: Any, until: float, slow_walk: int = slow_walk, clock: SkewedClock = clock) -> Any:
+                    if getattr(walk, "ctime_after", None) is None and walk.q == walk.path:  # a dry run's walk, in place
+                        clock.skew += slow_walk
+                    return real_go(walk, held, until)
+
+                step = self.m.Step("session-tmp", apply)
+                step.quarantine_batch = 1
+                with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "time", clock), \
+                        mock.patch.object(self.m, "RECHECK_SECONDS", 60), mock.patch.object(self.m, "RECHECK_SET", False), \
+                        mock.patch.object(self.m.TreeWalk, "go", autospec=True, side_effect=go), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.m.clean_folders(step, [(str(c.parent), str(c)) for c in candidates[name]])
+                said = out.getvalue()
+                self.assertEqual(reads, expected, said)
+                self.assertEqual((step.removed, step.ok, step.stopped), (len(candidates[name]), True, False), said)
+                self.assertEqual([c.exists() for c in candidates[name]], [not apply] * len(candidates[name]), said)
+                self.assertEqual(self.staged(), [], said)
+
+    def test_a_removal_worker_is_given_the_age_of_the_read_that_cleared_its_directory(self) -> None:
+        # A Bazel removal worker checks the guard age again before its rm, against the EXPIRES it is
+        # started with (BazelRemovals.start): a read with an age of its own (100 s, so 160 s against the
+        # step's 60 s) gives it that age, from when that read began. The first read is handed over 20 s
+        # before the second begins (Sol's review of 3d3f0ec0, should-fix 3), so a deadline counted from
+        # the first read's start (160 s) is not the second's (180 s). The rm itself is not this test's.
+        candidate = self.root / "candidate"
+        (candidate / "sub").mkdir(parents=True)
+        time.sleep(1.1)  # nothing in it changed in the second before a read began (changed_during)
+        clocks: list[SkewedClock] = []
+
+        def after(n: int) -> None:
+            if n == 1:
+                clocks[0].skew += 20
+
+        clock, reads, read = self.slow_reads(lambda n: 100 if n > 1 else 0, after=after)
+        clocks.append(clock)
+        started: list[tuple[str, float]] = []
+
+        @final
+        class Workers:  # what judge() uses of BazelRemovals
+            def __init__(self) -> None:
+                self.active: list[Any] = []
+                self.limit = 4
+
+            def start(self, step: Any, staged: str, item: Any, expires: float) -> None:
+                started.append((staged, expires - clock.base))
+
+        step = self.m.Step("session-tmp", True)
+        step.bazel_removals = Workers()
+        with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "time", clock), \
+                mock.patch.object(self.m, "RECHECK_SECONDS", 60), mock.patch.object(self.m, "RECHECK_SET", False), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.m.clean_folders(step, [(str(candidate.parent), str(candidate))])
+        said = out.getvalue()
+        self.assertEqual(reads, [False, True], said)
+        self.assertEqual([expires for _, expires in started], [180], said)
+        self.assertEqual(self.staged(), [Path(staged) for staged, _ in started], said)
+
+    def test_a_directory_a_slower_read_cleared_stays_when_anything_in_it_changed_after_that_read_began(self) -> None:
+        # Sol's reviews of 21213b8e and 3d3f0ec0 (PR #941, blocker 1 of each): a read's own, longer age
+        # lets more time pass between the read and the rm, and an agent may write a file in the tree
+        # through a hard link from outside it after the read has passed the agent, which no read shows.
+        # A directory such a read cleared is walked once more before its rm, and stays, failing nothing,
+        # when anything in it changed (its ctime) after that read began, or a file in it has more than
+        # one link. During the 100 s read after the move: WRITE, the agent writes through its outside
+        # link and removes that link, and the read goes on for more than a second (real time, so a
+        # check that took the read's start from its end would miss the write); UNLINK, it only removes
+        # the link (ctime only). LINKED: the link is there, and nothing changed. AFTER: the agent writes
+        # through its link and removes it once that walk is done, which no walk could see: the link kept
+        # it. NONE: no link, nothing changed: it goes. FAST: a read no slower than the step's first has
+        # the step's age, as before, and is not checked: it goes, and the file stays the agent's through
+        # its link. LATE: the check ends past the read's age (160 s); BUDGET: the run's budget ends 10 s
+        # after that read is handed over, well within its age, and the check stops there.
+        links = {"write": True, "unlink": True, "linked": True, "after": True, "none": False, "fast": True,
+                 "late": False, "budget": False}
+        for change, link in links.items():
+            candidate = self.root / f"candidate-{change}"
+            (candidate / "sub").mkdir(parents=True)
+            _ = (candidate / "sub" / "file").write_text("old", encoding="utf-8")
+            if link:
+                os.link(candidate / "sub" / "file", self.root / f"outside-{change}")
+        time.sleep(1.1)  # nothing in them changed in the second before a read began
+        real_go = self.m.TreeWalk.go
+        for change in links:
+            with self.subTest(change=change):
+                candidate, outside = self.root / f"candidate-{change}", self.root / f"outside-{change}"
+                budget = self.m.Budget()
+                clocks: list[SkewedClock] = []
+
+                def agent_writes(outside: Path = outside, unlink: bool = True) -> None:
+                    with outside.open("a", encoding="utf-8") as f:
+                        _ = f.write(" new")
+                    if unlink:
+                        outside.unlink()
+
+                def during(n: int, change: str = change, outside: Path = outside) -> None:
+                    if n > 1 and change == "write":
+                        agent_writes()
+                        time.sleep(1.1)
+                    if n > 1 and change == "fast":
+                        agent_writes(unlink=False)
+                    if n > 1 and change == "unlink":
+                        outside.unlink()
+
+                def after(n: int, change: str = change, budget: Any = budget, clocks: list[SkewedClock] = clocks) -> None:
+                    if n > 1 and change == "budget":
+                        budget.ends = clocks[0].monotonic() + 10
+
+                clock, reads, read = self.slow_reads(lambda n, change=change: 100 if n > 1 and change != "fast" else 0,
+                                                     during, after)
+                clocks.append(clock)
+
+                done: list[bool] = []  # whether each check for a change ended (TreeWalk.done)
+
+                def go(walk: Any, held: Any, until: float, change: str = change, clock: SkewedClock = clock,
+                       done: list[bool] = done) -> Any:
+                    if getattr(walk, "ctime_after", None) is None:
+                        return real_go(walk, held, until)
+                    clock.skew += {"late": 70, "budget": 15}.get(change, 0)  # past the read's age; past the budget
+                    why = real_go(walk, held, until)
+                    done.append(walk.done)
+                    if change == "after":
+                        agent_writes()
+                    return why
+
+                with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "time", clock), \
+                        mock.patch.object(self.m, "RECHECK_SECONDS", 60), mock.patch.object(self.m, "RECHECK_SET", False), \
+                        mock.patch.object(self.m, "BUDGET", budget), \
+                        mock.patch.object(self.m.TreeWalk, "go", autospec=True, side_effect=go), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    step = self.folders(candidate)
+                said = out.getvalue()
+                self.assertEqual(reads, [False, True], said)
+                self.assertEqual(self.staged(), [], said)
+                self.assertEqual(done, [] if change == "fast" else [change == "none"], said)
+                if change in ("none", "fast"):
+                    self.assertFalse(candidate.exists(), said)
+                    self.assertEqual((step.removed, step.ok), (1, True), said)
+                    if change == "fast":
+                        self.assertEqual(outside.read_text(encoding="utf-8"), "old new", said)
+                    continue
+                text = "old new" if change in ("write", "after") else "old"
+                self.assertEqual((candidate / "sub" / "file").read_text(encoding="utf-8"), text, said)
+                kept = {"budget": "budget", "linked": "held", "after": "held"}.get(change, "recent")
+                self.assertEqual((step.removed, step.kept[kept], step.ok, step.stopped), (0, 1, True, False), said)
+                if change in ("write", "unlink"):
+                    self.assertIn(f"keep {candidate}: {candidate / 'sub' / 'file'} changed after the read of /proc that "
+                                  + "cleared it began", said)
+                if change in ("linked", "after"):
+                    self.assertIn(f"keep {candidate}: {candidate / 'sub' / 'file'} has 2 links, and a process may change "
+                                  + "it through one outside it, which no read of /proc shows", said)
+                if change == "linked":
+                    self.assertTrue(os.path.samefile(candidate / "sub" / "file", outside), said)
+                if change == "late":
+                    self.assertIn(f"keep {candidate}: its check for a change since the read of /proc that cleared it did "
+                                  + "not end within that read's age (160 s)", said)
+
+    def test_a_staged_duplicate_a_slower_read_cleared_stays_when_anything_in_it_changed_after_that_read_began(self) -> None:
+        # The same in staging recovery (recover_removal), whose read is given here: it took 100 s, so its
+        # age is its own, 160 s against the step's 60 s, and it is handed over 100 s after it began,
+        # within that age: no read again, before the walk or after it, and the discard is in time. WRITE:
+        # after that read began, the agent wrote a file in the duplicate through a hard link from outside
+        # it and removed that link (its ctime); LINKED: the link is there, nothing changed. Either way
+        # the duplicate waits, failing nothing. NONE: no link, nothing changed: it is discarded.
+        links = {"write": True, "linked": True, "none": False}
+        duplicates = {change: self.staged_bazel_duplicate(name=f"out-{change}") for change in links}
+        for change, (_, staged) in duplicates.items():
+            if links[change]:
+                os.link(staged / "execroot" / "old", self.root / f"outside-{change}")
+        time.sleep(1.1)  # nothing in them changed in the second before the read began
+        for change, (base, staged) in duplicates.items():
+            with self.subTest(change=change):
+                clock = SkewedClock()
+                step = self.m.Step("staging recovery", True)
+                step.recovery_stagings = (str(self.staging),)
+                step.recheck = 60
+                with mock.patch.object(self.m, "time", clock), \
+                        mock.patch.object(self.m, "live_read", side_effect=AssertionError("no read but the one given")), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    step.scan = self.scoped_recovery_scan(step)
+                    step.scan.took = 100.0
+                    clock.skew += 100
+                    if change == "write":
+                        outside = self.root / f"outside-{change}"
+                        with outside.open("ab") as f:
+                            _ = f.write(b"new")
+                        outside.unlink()
+                    ok = self.m.recover_removal(step, str(staged), str(base), None, duplicate=True)
+                said = out.getvalue()
+                self.assertTrue(ok, said)
+                self.assertTrue((base / "new").is_file(), said)
+                if change == "none":
+                    self.assertFalse(staged.exists(), said)
+                    self.assertIn("removed staged duplicate", said)
+                    continue
+                self.assertTrue((staged / "execroot" / "old").is_file(), said)
+                old = base / "execroot" / "old"
+                why = (f"{old} changed after the read of /proc that cleared it began" if change == "write"
+                       else f"{old} has 2 links, and a process may change it through one outside it, which no read of "
+                       + "/proc shows")
+                self.assertIn(f"keep {base} staged at {staged}: {why}", said)
+
+    def test_a_staged_duplicate_a_slower_read_cleared_fails_nothing_when_its_guard_ends_or_its_replacement_goes(self) -> None:
+        # Sol's review of 3d3f0ec0 (PR #941, blockers 2 and 3): after a read with an age of its own (100
+        # s, so 160 s), recovery's check for a change takes time main's discard does not, so the guard may
+        # end after it, or the agent remove the copy that took the duplicate's place (a Bazel output base,
+        # at its path) where main had discarded the duplicate already. Each is a keep, failing nothing,
+        # and the discard mark this call made comes off, so the next run decides it with checks of its
+        # own. EXPIRED: the mark takes the clock past the read's age; GONE: the agent removes its copy
+        # once that check is done; GONE-MARKED: once the mark is made. At the step's age (a read of no
+        # time, 60 s), as on main, MAIN-EXPIRED and MAIN-GONE still fail, and the mark stays.
+        cases = {"expired": (100, "mark", "late"), "gone": (100, "walk", "gone"), "gone-marked": (100, "mark", "gone"),
+                 "main-expired": (0, "mark", "late"), "main-gone": (0, "mark", "gone")}
+        duplicates = {name: self.staged_bazel_duplicate(name=f"out-{name}") for name in cases}
+        time.sleep(1.1)  # nothing in them changed in the second before the read began
+        real_go, real_mark = self.m.TreeWalk.go, self.m.mark_removal
+        for name, (took, at, event) in cases.items():
+            with self.subTest(case=name):
+                base, staged = duplicates[name]
+                clock = SkewedClock()
+
+                def happens(base: Path = base, clock: SkewedClock = clock, event: str = event) -> None:
+                    if event == "late":
+                        clock.skew += 70
+                    else:
+                        shutil.rmtree(base)
+
+                def go(walk: Any, held: Any, until: float, at: str = at, happens: Callable[[], None] = happens) -> Any:
+                    why = real_go(walk, held, until)
+                    if getattr(walk, "ctime_after", None) is not None and at == "walk":
+                        happens()
+                    return why
+
+                def mark(path: str, prefix: str, at: str = at, happens: Callable[[], None] = happens) -> str:
+                    marked = real_mark(path, prefix)
+                    if at == "mark":
+                        happens()
+                    return marked
+
+                step = self.m.Step("staging recovery", True)
+                step.recovery_stagings = (str(self.staging),)
+                step.recheck = 60
+                with mock.patch.object(self.m, "time", clock), \
+                        mock.patch.object(self.m, "live_read", side_effect=AssertionError("no read but the one given")), \
+                        mock.patch.object(self.m.TreeWalk, "go", autospec=True, side_effect=go), \
+                        mock.patch.object(self.m, "mark_removal", side_effect=mark), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    step.scan = self.scoped_recovery_scan(step)
+                    step.scan.took = float(took)
+                    clock.skew += took
+                    ok = self.m.recover_removal(step, str(staged), str(base), None, duplicate=True)
+                said = out.getvalue()
+                main = name.startswith("main-")
+                marked = Path(self.m.removing_name(str(staged), self.m.DISCARDING))
+                self.assertEqual((ok, marked.is_dir(), staged.is_dir()), (not main, main, not main), said)
+                self.assertEqual((base / "new").is_file(), event == "late", said)
+                if main:
+                    self.assertIn(f"keep {base} staged at {marked}: the removal guard expired" if event == "late"
+                                  else f"FAILED: cannot check {base} staged at {marked}", said)
+                else:
+                    self.assertIn(f"keep {base} staged at {staged}: "
+                                  + ("the removal guard expired" if event == "late" else "what took its place is gone"), said)
+
+    def test_a_candidate_memory_pressure_follows_each_read_for_is_left_for_the_next_run(self) -> None:
+        # sami-devbox, 2026-12-27 07:54:49Z (INFRA-586): scratch-mktemp kept a directory and failed,
+        # saying no read of /proc stayed within the guard age (346 s) until its rm, in 3 reads. Its
+        # re-reads took 135 s and 196 s, well within it: the run waited on memory pressure right after
+        # each read, and a read with a wait since it was handed over clears nothing for removal. Memory
+        # pressure, not the reads, kept it: it goes back, left for the next run, said, and the step does
+        # not fail; AGENT_CLEAN_PRESSURE_WAIT fails the run when the pressure lasts. That holds only for
+        # a read still within its age as the wait began (AT, how old the last read was then): one already
+        # past it (61 s against 60 s, or exactly 60 s, which check_removal_guard takes as past) fails the
+        # step, as before. A wait of two sleeps (SLEEPS) counts from its start (50 s), not from its last
+        # sleep (65 s). Reads that take 100 s (TOOK) have their own age, 160 s, which the failure says.
+        # With no wait, such a candidate fails the step (test_a_candidate_no_read_stays_in_time_for_fails_the_step).
+        real_guarded = self.m.Step.guarded
+        for took, at, sleeps, age, failed in ((0, 0, 1, 60, False), (0, 59, 1, 60, False), (0, 60, 1, 60, True),
+                                              (0, 61, 1, 60, True), (0, 50, 2, 60, False), (100, 100, 1, 160, False),
+                                              (100, 161, 1, 160, True)):
+            with self.subTest(took=took, at=at, sleeps=sleeps):
+                candidate = self.root / f"candidate-{took}-{at}-{sleeps}"
+                (candidate / "sub").mkdir(parents=True)
+                self.pressure(0.0)
+                slept: list[int] = []
+
+                def woken(sleeps: int = sleeps, slept: list[int] = slept) -> None:
+                    slept.append(1)
+                    if len(slept) % sleeps == 0:
+                        self.pressure(0.0)  # down again after this wait's sleeps
+
+                def after(n: int) -> None:
+                    if n > 1:
+                        self.pressure(50.0)  # over the line at the check before the rm this read is for
+
+                clock, reads, read = self.slow_reads(lambda n, took=took: took if n > 1 else 0, after=after)
+                clock.woken = woken
+
+                def guarded(step: Any, path: str, scan: Any, took: int = took, at: int = at,
+                            clock: SkewedClock = clock) -> Any:
+                    if self.staging in Path(path).parents:  # the check of a staged name, before the wait
+                        clock.skew += at - took  # the read was TOOK s old as it was handed over
+                    return real_guarded(step, path, scan)
+
+                with mock.patch.object(self.m, "live_read", side_effect=read), mock.patch.object(self.m, "time", clock), \
+                        mock.patch.object(self.m, "RECHECK_SECONDS", 60), mock.patch.object(self.m, "RECHECK_SET", False), \
+                        mock.patch.object(self.m.Step, "guarded", autospec=True, side_effect=guarded), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    step = self.folders(candidate)
+                said = out.getvalue()
+                self.assertEqual(reads, [False, *[True] * self.m.READS], said)
+                self.assertTrue((candidate / "sub").is_dir(), said)
+                self.assertEqual(self.staged(), [], said)
+                self.assertEqual((step.removed, step.kept["unknown"], step.ok, step.stopped), (0, 1, not failed, False), said)
+                left = (f"keep {candidate}: the run waited on memory pressure after its last read of /proc, in "
+                        + f"{self.m.READS} reads; left for the next run")
+                too_old = f"no read of /proc stayed within the guard age ({age} s) until its rm, in {self.m.READS} reads"
+                self.assertIn(too_old if failed else left, said)
+                self.assertNotIn(left if failed else too_old, said)
 
     def test_what_a_named_path_reaches_is_held_by_its_inode_whatever_the_kernel_names_it(self) -> None:
         # Sol's check of 55585ab7: names_of() trusted any absolute name the kernel gave the handle its

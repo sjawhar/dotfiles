@@ -264,7 +264,8 @@ and mounts, runs the step's own check (such as checking for a Go build or Bazel 
 that the directory resolves under its configured root without following symlinks. After staging,
 it checks the original and staged paths for holds and mounts again, then checks memory pressure
 before removal. If it had to wait or the process scan is older than its guard age (60 s, or one and
-a half times the first scan's duration plus 10 s when that is longer), it scans and checks again.
+a half times the first scan's duration plus 10 s when that is longer; a later scan whose own
+duration, so counted and rounded, is longer still has that as an age of its own), it scans and checks again.
 A read that fails its floors or freshness stops the step. A relative root or a directory that no
 longer resolves under its root fails the step. `--one-file-system` stops `rm` at another filesystem.
 The mount check also keeps a directory that contains a bind mount on the same filesystem.
@@ -537,8 +538,16 @@ decides the rest of the batch and goes on; at the step's end that walk goes on f
 stopped, with what is left of the budget (it holds no handle in the folder while it waits: the
 directory it stopped in is listed again, the names it had looked at passed over). A newly staged
 directory is cleared for removal only against a read begun after its move and still within the
-guard age: 60 s, or the first read's time and half again plus 10 s when that is longer. When Bazel
-uses more than one removal worker, each worker also checks the guard age again before `rm`.
+guard age: 60 s, or the first read's time and half again plus 10 s when that is longer, or a later
+read's own, so counted and rounded, when that is longer still. A directory such a later read cleared
+is walked once more before its `rm`, and is kept, with no failure, when anything in it changed (its
+ctime) after that read began, or when a file in it has more than one link: the longer age gives a
+process more time to take up a file in it through a hard link from outside, which no read shows. In
+staging recovery, a duplicate whose guard ends after that walk, or whose replacement goes, is kept
+too, with no failure, and without its `discard-` mark. A directory the run waited on memory pressure
+for after the last of its reads, while that read was still within its age, is kept for the next
+run, with no failure. When Bazel uses more than one removal worker, each worker also checks the
+guard age again before `rm`.
 A run stopped in between (systemd's SIGTERM, an error) tries to restore each undecided directory.
 A collision leaves the copy in staging for recovery. Before removal the cleaner adds `removing-` to
 the staged name, or `discard-` if a replacement already exists. The serial removal of each step but
