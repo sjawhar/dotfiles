@@ -66,6 +66,8 @@ def machine_install(tool: str, binary: str) -> Path:
 
 
 class MovedHome(BoundedTestCase):
+    bin: Path = Path()
+
     def setUp(self) -> None:
         super().setUp()
         self.home = self.root / "home"
@@ -82,6 +84,9 @@ class MovedHome(BoundedTestCase):
 
 class JjInATestPane(MovedHome):
     """shims/jj under a test pane's HOME and PATH runs the jj mise.toml pins."""
+
+    real: Path = Path()
+    version: str = ""
 
     def setUp(self) -> None:
         super().setUp()
@@ -157,6 +162,9 @@ class GhInATestPane(MovedHome):
 class JjFixtureCheckout(MovedHome):
     """shims/jj in a dotfiles checkout of the test's own: the pin comes from that checkout's mise.toml,
     found from the shim's own path, never from $HOME/.dotfiles."""
+
+    dotfiles: Path = Path()
+    data: Path = Path()
 
     def setUp(self) -> None:
         super().setUp()
@@ -268,9 +276,10 @@ class SiblingShimsInATestPane(MovedHome):
         result = self.launch(argv, cwd=self.root, env=env)
         return result.returncode, (result.stdout.splitlines() or [""])[0], result.stderr
 
-    def assert_runs_the_real(self, shim: str, real: Path, *args: str, path: str | None = None) -> None:
-        env = self.pane(SHIMS / shim, shim, path=path)
-        want = self.first_line([str(real), *args], {"HOME": str(self.home), "PATH": SYSTEM_PATH})
+    def assert_runs_the_real(self, shim: str, real: Path, *args: str, path: str | None = None, **extra: str) -> None:
+        """SHIM run by a pane prints the first line REAL prints, each with ARGS and the variables EXTRA."""
+        env = self.pane(SHIMS / shim, shim, path=path, **extra)
+        want = self.first_line([str(real), *args], {"HOME": str(self.home), "PATH": SYSTEM_PATH, **extra})
         self.assertEqual(want[0], 0, f"{real} itself failed: {want[2]}")
         got = self.first_line([shim, *args], env)
         self.assertEqual(got[:2], want[:2], got[2])
@@ -282,7 +291,13 @@ class SiblingShimsInATestPane(MovedHome):
         self.assert_runs_the_real("knives", machine_install("github:sjawhar/knives", "knives"), "--version")
 
     def test_az(self) -> None:
-        self.assert_runs_the_real("az", mise_which("az"), "--version")
+        # After each command az starts a detached process that uploads its telemetry
+        # (azure/cli/telemetry `_start`) and writes under HOME/.azure after az has returned: the test's
+        # cleanup raced it, "Directory not empty: '.azure'" (dotfiles CI run 52196295958). With its
+        # telemetry off az starts none.
+        self.assert_runs_the_real("az", mise_which("az"), "--version", AZURE_CORE_COLLECT_TELEMETRY="false")
+        self.assertEqual(sorted(p.name for p in (self.home / ".azure").glob("*telemetry*")), [])
+        self.assertFalse((self.home / ".azure" / "logs").exists())
 
     def test_ctx(self) -> None:
         self.assert_runs_the_real("ctx", mise_which("ctx"), "--version")
