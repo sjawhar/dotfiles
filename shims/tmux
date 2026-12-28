@@ -620,9 +620,10 @@ is_mise_shim() {
 }
 
 # mise_pinned BIN TOOL: sets _pinned to BIN in the install of TOOL at the exact
-# version mise's global configuration pins (a [tools] line), from mise's data
-# dirs, whatever HOME and PATH the caller set (mise_paths). Without one, _pinned
-# is empty and _pinned_searched says what was read, for the caller's refusal.
+# version mise's global configuration pins (a [tools] line, or the version line of
+# TOOL's own [tools."TOOL"] table), from mise's data dirs, whatever HOME and PATH
+# the caller set (mise_paths). Without one, _pinned is empty and _pinned_searched
+# says what was read, for the caller's refusal.
 mise_pinned() {
     local bin="$1" tool="$2"
     local IFS=$' \t\n'
@@ -633,9 +634,12 @@ mise_pinned() {
     mise_paths
     if [[ -r "$_mise_config" ]]; then
         while IFS= read -r line || [[ -n "$line" ]]; do
+            # A comment line holds no pin, and bash compiles a regex anew on each =~.
+            [[ "$line" == \#* ]] && continue
             if [[ "$line" =~ $section_re ]]; then
                 section="${BASH_REMATCH[1]}"
-            elif [[ "$section" == tools && "$line" =~ $pin_re && "${BASH_REMATCH[1]}" == "$tool" ]]; then
+            elif [[ ( "$section" == tools && "$line" =~ $pin_re && "${BASH_REMATCH[1]}" == "$tool" ) ||
+                    ( "$section" == "tools.\"$tool\"" && "$line" =~ $pin_re && "${BASH_REMATCH[1]}" == version ) ]]; then
                 pin="${BASH_REMATCH[2]}"
                 break
             fi
@@ -670,13 +674,13 @@ for dir in "${dirs[@]}"; do
     IFS= read -r -n 512 -d '' header < "$candidate" || true
     [[ "$header" == *tmux-guard-shim* ]] && continue
     handed_back "$candidate" && continue
-    if is_mise_shim "$candidate" && mise_pinned tmux github:sjawhar/tmux-builds && ! handed_back "$_pinned"; then
+    if is_mise_shim "$candidate" && mise_pinned tmux http:tmux && ! handed_back "$_pinned"; then
         candidate="$_pinned"
     fi
     export DOTFILES_TMUX_SHIM="$$ ${_handed:+$_handed:}$candidate"
     exec "$candidate" "$@"
 done
-if mise_pinned tmux github:sjawhar/tmux-builds && ! handed_back "$_pinned"; then
+if mise_pinned tmux http:tmux && ! handed_back "$_pinned"; then
     export DOTFILES_TMUX_SHIM="$$ ${_handed:+$_handed:}$_pinned"
     exec "$_pinned" "$@"
 fi

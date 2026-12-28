@@ -37,7 +37,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SHIMS = ROOT / "shims"
 PASSWD_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
-# A tools-section pin, as the shims read one: an exact version, quoted, the key quoted or bare.
+# A pin as the shims read one: a tools-section line, an exact version, quoted, the key quoted or bare; or the version
+# line of the tool's own table, [tools."<tool>"] (mise's http: backend, which names its URLs there).
 PIN = re.compile(r'^\s*"?(?P<key>[^"=\s]+)"?\s*=\s*"(?P<pin>[0-9][0-9A-Za-z.+-]*)"')
 SECTION = re.compile(r"^\s*\[([^]]*)\]")
 
@@ -47,7 +48,8 @@ def pinned_version(tool: str, config: Path = ROOT / "mise.toml") -> str | None:
     for line in config.read_text(encoding="utf-8").splitlines():
         if (header := SECTION.match(line)) is not None:
             section = header.group(1)
-        elif section == "tools" and (pin := PIN.match(line)) is not None and pin.group("key") == tool:
+        elif (pin := PIN.match(line)) is not None and (section, pin.group("key")) in (
+                ("tools", tool), (f'tools."{tool}"', "version")):
             return pin.group("pin")
     return None
 
@@ -206,6 +208,66 @@ class JjFixtureCheckout(MovedHome):
         self.assertEqual(len(lines), 1, result.stderr)
         self.assertIn("jj shim: no real jj found on PATH", lines[0])
         self.assertIn(f"no exact version of github:sjawhar/jj pinned in {self.dotfiles / 'mise.toml'}", lines[0])
+
+
+class TmuxTableFixture(MovedHome):
+    """shims/tmux in a dotfiles checkout of the test's own runs the tmux that checkout's mise.toml pins in a table of
+    its own, [tools."http:tmux"]: mise's http: backend downloads each platform's release asset from the URL the table
+    names and asks api.github.com for nothing. The table's version line names the install; nothing else in it does.
+    The pane's PATH holds only bash, for the shim's own `#!/usr/bin/env bash`, so the tmux that answers is the pinned
+    one past PATH."""
+
+    PLATFORMS = ('platforms.linux-x64   = { url = "https://example.invalid/tmux-linux-x86_64.tar.gz", checksum = "sha256:00" }\n'
+                 'platforms.macos-arm64 = { url = "https://example.invalid/tmux-macos-arm64.tar.gz", checksum = "sha256:00" }\n')
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.dotfiles = self.root / "dotfiles"
+        (self.dotfiles / "shims").mkdir(parents=True)
+        shutil.copy2(SHIMS / "tmux", self.dotfiles / "shims" / "tmux")
+        self.data = self.root / "mise-data"
+        stub = self.data / "installs" / "http-tmux" / "9.9.9-test" / "tmux"
+        stub.parent.mkdir(parents=True)
+        stub.write_text('#!/bin/sh\necho "STUB tmux $*"\n', encoding="utf-8")
+        stub.chmod(0o755)
+        self.bash_only = self.root / "bash-only"
+        self.bash_only.mkdir()
+        (self.bash_only / "bash").symlink_to("/bin/bash")
+        self.env = self.pane(self.dotfiles / "shims" / "tmux", "tmux", path=f"{self.bin}:{self.bash_only}",
+                             MISE_DATA_DIR=str(self.data))
+
+    def run_tmux(self, config: str) -> subprocess.CompletedProcess[str]:
+        (self.dotfiles / "mise.toml").write_text(config, encoding="utf-8")
+        return self.launch(["tmux", "-V"], cwd=self.root, env=self.env)
+
+    def test_the_tables_version_line_runs_from_the_data_dir(self) -> None:
+        result = self.run_tmux(f'[tools]\nbat = "0.26.1"\n\n[tools."http:tmux"]\nversion = "9.9.9-test"\n{self.PLATFORMS}')
+        self.assertEqual((result.returncode, result.stdout), (0, "STUB tmux -V\n"), result.stderr)
+
+    def test_a_version_line_below_the_platforms_counts_too(self) -> None:
+        result = self.run_tmux(f'[tools."http:tmux"]\n{self.PLATFORMS}version = "9.9.9-test"  # test pin\n')
+        self.assertEqual((result.returncode, result.stdout), (0, "STUB tmux -V\n"), result.stderr)
+
+    def test_another_tools_table_and_an_inexact_version_are_no_pin(self) -> None:
+        for config in (f'[tools."http:other"]\nversion = "9.9.9-test"\n{self.PLATFORMS}',
+                       f'[tools."http:tmux"]\nversion = "latest"\n{self.PLATFORMS}',
+                       f'[tools."http:tmux".platforms]\nversion = "9.9.9-test"\n'):
+            with self.subTest(config=config):
+                result = self.run_tmux(config)
+                self.assertEqual(result.returncode, 127, result.stderr)
+                self.assertEqual(result.stdout, "")
+                lines = result.stderr.splitlines()
+                self.assertEqual(len(lines), 1, result.stderr)
+                self.assertIn("tmux shim: no real tmux found on PATH", lines[0])
+                self.assertIn(f"no exact version of http:tmux pinned in {self.dotfiles / 'mise.toml'}", lines[0])
+
+    def test_a_pinned_version_with_no_install_is_refused_naming_where_it_looked(self) -> None:
+        result = self.run_tmux(f'[tools."http:tmux"]\nversion = "9.9.8-test"\n{self.PLATFORMS}')
+        self.assertEqual(result.returncode, 127, result.stderr)
+        lines = result.stderr.splitlines()
+        self.assertEqual(len(lines), 1, result.stderr)
+        self.assertIn(str(self.data / "installs" / "http-tmux" / "9.9.8-test"), lines[0])
+        self.assertIn("mise install", lines[0])
 
 
 class CheckoutWithoutMise(MovedHome):

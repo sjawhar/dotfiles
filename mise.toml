@@ -59,7 +59,8 @@ minimum_release_age = "14d"
 # mise matches these entries EXACTLY -- a "github:sjawhar/*" glob is accepted
 # and then silently ignored -- so a new repo of mine has to be added by hand.
 # Alias short names sit beside their backend ids because either form can be
-# requested (`mise exec -- forward`, `[tools.tt]`).
+# requested (`mise exec -- forward`, `[tools.tt]`). An http: pin (tmux, at the
+# end) has no release list to filter, so it needs no entry.
 minimum_release_age_excludes = [
   "github:cybermonklabs/legion",
   "github:sjawhar/ctx-memory",
@@ -70,7 +71,6 @@ minimum_release_age_excludes = [
   "github:sjawhar/mailbox",
   "github:sjawhar/oh-my-pi",
   "github:sjawhar/secretsd",  # archived; tags predate the forward merge
-  "github:sjawhar/tmux-builds",
   "forward",
   "secrets",
   "agent-secrets",
@@ -529,16 +529,6 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
 # broker asset and gives it its own install dir alongside forward's.
 "github:syncthing/syncthing" = "2.1.7"  # was "latest"; pinned 2026-10-05 after measuring this box exhausting the unauthenticated GitHub API quota (see [settings.github] above) partly from floating resolution checks across this file's several "latest" tools
-# tmux: static build by my fork of tmux/tmux-builds. Its v3.8-fix5776 tag builds
-# upstream's 3.8 tarball with patches/0001-select-layout-E-tiled-child-5776.patch,
-# upstream commit 67d1c4dc (tmux/tmux#5776): 3.8 made select-layout -E (prefix+E)
-# count only pane cells, so it silently does nothing when every sibling is a split
-# cell, and oversizes pane siblings of one until panes land outside the window and
-# draw black (dispatch://INFRA-679). 3.7b and 3.7c hang the server in tty_draw_line
-# when a client narrower than the window draws a pane's border title (tmux/tmux#5664,
-# dispatch://INFRA-169). Back on "github:tmux/tmux-builds", and the patch leaves the
-# fork, once upstream publishes a release that carries 67d1c4dc.
-"github:sjawhar/tmux-builds" = "3.8-fix5776"
 bat = "0.27.0"      # Cat with syntax highlighting
 bun = "1.4.5"
 eza = "0.23.5"
@@ -644,7 +634,6 @@ shfmt = "3.14.1"
 "pipx:pytest" = { version = "9.2.0", uvx = "true" }
 # The version the team session image and the Envoy hubs run.
 "github:nats-io/nats-server" = "2.15.4"
-protoc = "29.5"
 
 # `forward` has one release asset, but its alias supplies the short name used by
 # the installer guard and `mise exec -- forward`.
@@ -808,3 +797,39 @@ platforms.linux-x64   = { asset_pattern = "fleetctl_v4.94.1_linux_amd64.tar.gz" 
 platforms.linux-arm64 = { asset_pattern = "fleetctl_v4.94.1_linux_arm64.tar.gz" }
 platforms.macos-x64   = { asset_pattern = "fleetctl_v4.94.1_macos.tar.gz" }
 platforms.macos-arm64 = { asset_pattern = "fleetctl_v4.94.1_macos.tar.gz" }
+
+# tmux: static build by my fork of tmux/tmux-builds. Its v3.8-fix5776 tag builds
+# upstream's 3.8 tarball with patches/0001-select-layout-E-tiled-child-5776.patch,
+# upstream commit 67d1c4dc (tmux/tmux#5776): 3.8 made select-layout -E (prefix+E)
+# count only pane cells, so it silently does nothing when every sibling is a split
+# cell, and oversizes pane siblings of one until panes land outside the window and
+# draw black (dispatch://INFRA-679). 3.7b and 3.7c hang the server in tty_draw_line
+# when a client narrower than the window draws a pane's border title (tmux/tmux#5664,
+# dispatch://INFRA-169). Back on tmux/tmux-builds' release assets, and the patch leaves
+# the fork, once upstream publishes a release that carries 67d1c4dc.
+# The http: backend downloads each platform's release asset from its URL and checks its
+# sha256, and asks for nothing else. The github: and aqua: backends look the release up
+# before every install, and the github: one checks its attestation, through api.github.com
+# or mise's own copy of that API at mise-versions.jdx.dev. Through api.github.com with no
+# token, as where credential_command mints none, GitHub refused six such calls for this pin
+# and protoc's on 27 Dec 2026 (scripts/tests/test_mise_release_downloads.py says more). A
+# mise.lock does not stop the attestation check. The digests are the ones GitHub recorded at
+# upload; bump them with the version (gh release view v<version> -R sjawhar/tmux-builds --json
+# assets). shims/tmux finds the install from this table's version line.
+[tools."http:tmux"]
+version = "3.8-fix5776"
+platforms.linux-x64   = { url = "https://github.com/sjawhar/tmux-builds/releases/download/v3.8-fix5776/tmux-3.8-fix5776-linux-x86_64.tar.gz", checksum = "sha256:a492115a51bde5f734bc7296b182b472d3369053c1582657aae6c3f335fb3d5d" }
+platforms.linux-arm64 = { url = "https://github.com/sjawhar/tmux-builds/releases/download/v3.8-fix5776/tmux-3.8-fix5776-linux-arm64.tar.gz", checksum = "sha256:c392820821566317a814b1389b406f640119f52d85c64c4d3bfee3e9c1c74a6b" }
+platforms.macos-x64   = { url = "https://github.com/sjawhar/tmux-builds/releases/download/v3.8-fix5776/tmux-3.8-fix5776-macos-x86_64.tar.gz", checksum = "sha256:56bb27924df10520d7a70edf60bda8fe03e074a754f141e5d892afc1a89fe0c9" }
+platforms.macos-arm64 = { url = "https://github.com/sjawhar/tmux-builds/releases/download/v3.8-fix5776/tmux-3.8-fix5776-macos-arm64.tar.gz", checksum = "sha256:eb650e660d50603c43d6a25530b19e286b54104250a228fd1b1755f9d2b9ac37" }
+
+# protoc, one of the tools sessions run outside any project that pins them (with ruff and shfmt
+# above), from protocolbuffers/protobuf's release zips, which hold bin/protoc and include/.
+# Through the http: backend for the reason tmux's table gives. That release records no digests,
+# so each sha256 is the sha256sum of the download; bump them with the version and the URLs.
+[tools."http:protoc"]
+version = "29.5"
+platforms.linux-x64   = { url = "https://github.com/protocolbuffers/protobuf/releases/download/v29.5/protoc-29.5-linux-x86_64.zip", checksum = "sha256:a3f094363cd205c6f7af0d1b9305cb4c8517043f265cdb188f098cae93e8b217" }
+platforms.linux-arm64 = { url = "https://github.com/protocolbuffers/protobuf/releases/download/v29.5/protoc-29.5-linux-aarch_64.zip", checksum = "sha256:25eb0848ff13a90a0b2d2a3b4a9d2babc7fbfe158f596c00d8c26a21028dd6f5" }
+platforms.macos-x64   = { url = "https://github.com/protocolbuffers/protobuf/releases/download/v29.5/protoc-29.5-osx-x86_64.zip", checksum = "sha256:84f05a23c8d5dfc6cc613881f29417421473ff49cddb4c81ea9fb94864df09fb" }
+platforms.macos-arm64 = { url = "https://github.com/protocolbuffers/protobuf/releases/download/v29.5/protoc-29.5-osx-aarch_64.zip", checksum = "sha256:aa477156c4fe72117a5b81618fe09c12f2ff19cc58a99c85c7b5696abfea66a4" }
