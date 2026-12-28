@@ -8,7 +8,7 @@ interruptMode: tool-only
 ---
 # Post and read Slack as Theorem Bot, not as Legion
 
-The Legion Slack app and its token, `LEGION_SLACK_BOT_TOKEN`, serve Legion's own pods only: the controllers and workers in the `legion` namespace (dispatch://INFRA-9191). The `slack_post` tool posts as the Legion app with that token, so do not use it, and do not ask the broker for that token.
+The Legion Slack app and its token, `LEGION_SLACK_BOT_TOKEN`, serve Legion's own pods only: the controllers and workers in the `legion` namespace (dispatch://INFRA-9191). Do not ask the broker for that token. The `slack_post` tool posts with the broker secret that `SLACK_POST_SECRET_NAME` names, which host sessions, box sessions and agent-sessions pods set to `THEOREM_BOT_SLACK_TOKEN`, so there it posts as Theorem Bot; where it refuses because the variable is unset, post with the poster below.
 
 Post, read, and send direct messages as Theorem Bot, with the broker secret `THEOREM_BOT_SLACK_TOKEN`:
 
