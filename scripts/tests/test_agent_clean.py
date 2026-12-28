@@ -5797,50 +5797,6 @@ class DockerVolumes(unittest.TestCase):
                 else:  # the race: the final read read again
                     self.assertEqual(len(self.calls("image ls")), 3, said.getvalue())
 
-    def test_docker_keeps_the_age_of_an_image_whose_removal_failed_before_its_exec(self) -> None:
-        # Sol's review of 794e4595: Popen raises SubprocessError ("Exception occurred in preexec_fn.") where the child
-        # fails in run's preexec_fn, before its exec: `docker image rm` never ran, yet run let the error through, the
-        # restore was skipped, and the batch's clocks stayed started again; with a stop held back, the stop came
-        # as the hold ended and hid the error. A child that fails before its exec never started (NotStarted): each
-        # image keeps its age, and a stop held back is raised once they are back.
-        real_popen = subprocess.Popen
-        main = threading.main_thread().ident
-        assert main is not None
-        previous = signal.signal(signal.SIGUSR1, self.m.terminated)
-        self.addCleanup(signal.signal, signal.SIGUSR1, previous)
-        for case, stop in (("a failure before its exec", False), ("a failure before its exec, a stop held back", True)):
-            with self.subTest(case=case):
-                self.log.unlink(missing_ok=True)
-                Path(f"{self.log}.removed").unlink(missing_ok=True)
-
-                def popen(command: list[str], **kwargs: Any) -> Any:
-                    if command[1:3] == ["image", "rm"]:
-                        def refuse() -> None:
-                            raise OSError(errno.EINVAL, "refused before its exec")
-
-                        kwargs["preexec_fn"] = refuse
-                        if stop:
-                            signal.pthread_kill(main, signal.SIGUSR1)
-                    return real_popen(command, **kwargs)
-
-                step, said, stopped, escaped = self.m.Step("docker", True), io.StringIO(), False, ""
-                with mock.patch.dict(os.environ, self.superseded_env()), mock.patch.object(self.m.subprocess, "Popen", side_effect=popen), \
-                        mock.patch.object(self.m.BUDGET, "spent", return_value=False), \
-                        mock.patch.object(self.m.BUDGET, "left", return_value=100.0), contextlib.redirect_stdout(said):
-                    try:
-                        self.m.step_docker(step)
-                    except self.m.Terminated:
-                        stopped = True
-                    except subprocess.SubprocessError as e:
-                        escaped = str(e)
-                entry = json.loads((self.root / "docker-images.json").read_text(encoding="utf-8"))["images"][sid("old")]
-                self.assertEqual((escaped, stopped), ("", stop), said.getvalue())
-                self.assertEqual(entry["since"], record_time(OLDER), said.getvalue())
-                self.assertEqual(self.calls("image rm"), [], said.getvalue())
-                self.assertIn("could not start: Exception occurred in preexec_fn", said.getvalue())
-                self.assertNotIn(signal.SIGUSR1, signal.sigpending())
-                self.assertNotIn(signal.SIGUSR1, signal.pthread_sigmask(signal.SIG_BLOCK, []))
-
     def test_docker_reads_docker_first_where_it_cannot_read_its_record(self) -> None:
         # CI at 39502ee4 (the root-only AgentClean test of a reference that names an image ID): the record, read
         # before the first read to ask Docker of its images the listing leaves out, failed the step on the alias

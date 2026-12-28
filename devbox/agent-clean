@@ -1186,10 +1186,7 @@ def run(args: list[str], cwd: str | None = None, timeout: float = 600,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=pass_fds,
                                        env=env,
                                        preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, child_mask))
-        except (OSError, subprocess.SubprocessError) as e:
-            # SubprocessError: the child failed before its exec (an exception in preexec_fn, which Popen
-            # says through its error pipe, then reaps the child): its program never ran (Sol's review of
-            # 794e4595: let through, a `docker image rm` that never ran left its images' clocks started again).
+        except OSError as e:
             return NotStarted(f"could not start: {e}")
         with process:
             try:

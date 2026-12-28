@@ -377,7 +377,7 @@ then, their first sightings in their repositories as they were, so a run stopped
 answer (a SIGTERM, the time budget) leaves no age to an image Docker may have taken; one Docker
 refuses keeps that, as Docker checks a container's use before each record it untags, and may have
 untagged one before it refused. A removal that never starts (the time budget spent, `docker` that
-could not start or failed before its exec, as in `run`'s own setup of the child, or the run's SIGTERM) leaves each image the age it had: the SIGTERM is held back
+could not start, or the run's SIGTERM) leaves each image the age it had: the SIGTERM is held back
 from before the clocks start again until `docker image rm` has started, and one held back when the
 run last looks, right before the start, starts none, puts the ages back, and is then the step's
 failure (Sol's review of b6732f6d: one that came in between left an image Docker never touched to
