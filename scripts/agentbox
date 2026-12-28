@@ -9208,6 +9208,31 @@ move_to_target_has() {
     move_remote "$1" "$(declare -f move_to_there_whole); move_to_there_whole $(printf '%q' "$2")" </dev/null >/dev/null 2>&1
 }
 
+# move_to_lacked_alone TARGET: one move at a time brings a repository to a target, from the plan until
+# it ends. A second one would match the target to the source again, over what the first one's session
+# does there by then, or push into a part. It is refused, and the next try goes through git.
+move_to_lacked_alone() {
+    local target="$1" c rc busy=""
+    move_to_brings_lock() { printf '%s/repository-%s.lock' "$MOVE_TO_LOCKS" "$(printf '%s' "$target:$1" | md5sum | cut -c1-32)"; }
+    mkdir -p "$MOVE_TO_LOCKS" || return 1
+    for c in ${MOVE_TO_LACKED[@]+"${MOVE_TO_LACKED[@]}"}; do
+        rc=0
+        move_to_take_lock "$(move_to_brings_lock "$c")" "$c on $target" "" || rc=$?
+        case "$rc" in
+            0) ;;
+            1) busy="$c"; break ;;
+            *) MOVE_TO_WHY="cannot open or take the lock for bringing $c to $target"; return 1 ;;
+        esac
+    done
+    # The target has the repository of these, and this move pushes into it.
+    [[ -n "$busy" ]] || for c in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]#*$'\t'}"} ${MOVE_TO_UNBORN[@]+"${MOVE_TO_UNBORN[@]}"}; do
+        if move_to_lock_held "$(move_to_brings_lock "$c")"; then busy="$c"; break; fi
+    done
+    [[ -n "$busy" ]] || return 0
+    MOVE_TO_WHY="another move (pid $MOVE_TO_LOCK_HOLDER) is bringing the repository $busy to $target; no file was copied. Ask for this move again when that one has ended: it then goes through git"
+    return 1
+}
+
 # move_to_lacked_claim TARGET: right before the first copy, the place of each repository the plan
 # found the target to lack. Pushing other repositories' branches can take 40 minutes in between
 # (move_to_git_native_prepush), and a repository made there meanwhile is another session's: the move
@@ -9221,7 +9246,7 @@ move_to_lacked_claim() {
     places="$(printf '%q ' "${MOVE_TO_LACKED[@]}")"
     there="$(move_remote "$target" "$(declare -f move_to_there_whole)
 for c in $places; do if move_to_there_whole \"\$c\"; then echo \"\$c\"; exit 3; fi; done
-for c in $places; do mkdir -p \"\$c\" && : >\"\$c/$MOVE_TO_HALF\" || exit 1; done" </dev/null)" || rc=$?
+for c in $places; do mkdir -p \"\$c\" && echo $BASHPID-$RANDOM$RANDOM >\"\$c/$MOVE_TO_HALF\" || exit 1; done" </dev/null)" || rc=$?
     (( rc )) || return 0
     if (( rc == 3 )); then
         MOVE_TO_WHY="$target got the repository $there after this move was planned, so another session made it; no file was copied. Ask for the move again: it then goes through git"
@@ -9233,7 +9258,7 @@ for c in $places; do mkdir -p \"\$c\" && : >\"\$c/$MOVE_TO_HALF\" || exit 1; don
 # move_to_lacked_mark TARGET: a later pass writes in them again, so they are marked while it runs.
 move_to_lacked_mark() {
     (( ${#MOVE_TO_LACKED[@]} )) || return 0
-    move_remote "$1" "for m in $(printf '%q ' "${MOVE_TO_LACKED[@]/%//$MOVE_TO_HALF}"); do : >\"\$m\" || exit 1; done" </dev/null
+    move_remote "$1" "for m in $(printf '%q ' "${MOVE_TO_LACKED[@]/%//$MOVE_TO_HALF}"); do echo $BASHPID-$RANDOM$RANDOM >\"\$m\" || exit 1; done" </dev/null
 }
 # move_to_lacked_done TARGET: after a later pass the mark goes from each repository that is whole, and
 # it is the target's own from then on, also if this move stops. While the sessions work, git there
@@ -9243,8 +9268,10 @@ move_to_lacked_done() {
     local target="$1" whole_there="git --git-dir=\"\$c\" fsck --connectivity-only >/dev/null 2>&1" c
     (( ${#MOVE_TO_LACKED[@]} )) || return 0
     (( ! MOVE_TO_COMMITTED )) || whole_there=true
+    # The check can outlive a move that is killed, so it takes away only the mark that it began with.
     move_to_fg move_remote "$target" "for c in $(printf '%q ' "${MOVE_TO_LACKED[@]}"); do
-if $whole_there; then rm -f \"\$c/$MOVE_TO_HALF\" || exit 1; else echo \"\$c\"; fi
+m=\"\$c/$MOVE_TO_HALF\"; mark=\"\$(cat \"\$m\")\" || exit 1
+if ! $whole_there; then echo \"\$c\"; elif [ \"\$(cat \"\$m\")\" = \"\$mark\" ]; then rm -f \"\$m\" || exit 1; fi
 done" </dev/null >"$MOVE_TO_DELTA_DIR/not-whole" || return 1
     while IFS= read -r c; do
         say "$c on $target is not whole yet (a session can have written in it during the copy); the next pass completes it"
@@ -9554,6 +9581,7 @@ move_to_git_native_plan() {
         move_to_target_has "$target" "$c" || rc=$?
         if (( rc == 0 )); then held+=("$p"); elif (( rc == 1 )) && [[ "$c" == "$p" ]]; then MOVE_TO_LACKED+=("$p"); fi
     done
+    move_to_lacked_alone "$target" || return 1
     # A repository the target lacks (1 is its answer; ssh fails with 255) holds no other session's work
     # there, so it goes with the mirror, which also removes what is gone here. The merge does not, and
     # a branch file that git packed away here would hide the newer commit there. The first copy asks
@@ -9830,7 +9858,14 @@ if [ -e \"\$w/.git\" ] && git -C \"\$w\" rev-parse -q --git-dir >/dev/null 2>&1;
     [ -z \"\$(git -C \"\$w\" ls-files -u)\" ] || { echo \"\$w there is in the middle of a merge\" >&2; exit 3; }
 elif [ -e \"\$w\" ] && [ -n \"\$(ls -A \"\$w\")\" ]; then echo \"\$w is on the target already and is not a git tree\" >&2; exit 3
 else
-    git --git-dir=\"\$c\" worktree add --no-checkout --quiet --detach \"\$w\" \"\$head\"
+    # The repository can list this tree with nothing at its path: it was copied whole from here, or
+    # the tree was deleted there. git takes the path again with -f, and not that of a locked tree.
+    old=\"\$(git --git-dir=\"\$c\" worktree list --porcelain | w=\"\$w\" awk '\$0 == \"worktree \" ENVIRON[\"w\"] { f = 1 } \$0 == \"\" { f = 0 } f && \$1 == \"HEAD\" { print \$2 }')\"
+    if [ -n \"\$old\" ] && git --git-dir=\"\$c\" cat-file -e \"\$old^{commit}\" 2>/dev/null && ! git --git-dir=\"\$c\" merge-base --is-ancestor \"\$old\" \"\$head\"; then
+        git --git-dir=\"\$c\" update-ref \"refs/agentbox-replaced/\$old\" \"\$old\"
+        echo \"\$w was deleted there and had a commit that the moved HEAD does not have; it is kept there as refs/agentbox-replaced/\$old\"
+    fi
+    git --git-dir=\"\$c\" worktree add \${old:+-f} --no-checkout --quiet --detach \"\$w\" \"\$head\"
 fi"
         if ! move_remote "$target" "$script" </dev/null; then
             MOVE_TO_WHY="the git tree $w could not be registered in $target:$common"
@@ -10858,6 +10893,34 @@ MOVE_TO_TARGET=""
 MOVE_TO_COMMITTED=0
 MOVE_TO_LOCKS="$MOVE_TO_JOBS/locks"
 MOVE_TO_LOCK_FDS=()
+# move_to_take_lock LOCK OF JOB: hold LOCK for this relauncher's life (the descriptor stays open).
+# Returns 1 when a live relauncher holds it, with its pid in MOVE_TO_LOCK_HOLDER, and 2 on an error.
+MOVE_TO_LOCK_HOLDER=""
+move_to_take_lock() {
+    local lock="$1" of="$2" job="$3" fd
+    exec {fd}>>"$lock" || return 2
+    if ! flock -n "$fd"; then
+        exec {fd}>&-
+        ! move_to_lock_held "$lock" || return 1
+        say "the lock of $of was left by pid ${MOVE_TO_LOCK_HOLDER:-unknown}, which is gone; taking it"
+        rm -f "$lock"
+        exec {fd}>>"$lock" || return 2
+        flock -n "$fd" || return 2
+    fi
+    : >"$lock"
+    printf 'pid=%s\njob=%s\n' "$BASHPID" "$job" >&"$fd"
+    MOVE_TO_LOCK_FDS+=("$fd")
+}
+# move_to_lock_held LOCK: a relauncher that lives holds it. A relauncher's children (rsync, ssh)
+# inherit the open file and hold its lock after it is killed, so a dead relauncher's lock can outlive
+# it: six moves were refused by locks whose pid was gone (00:37-00:40Z, 2026-11-03). The pid in the
+# file decides.
+move_to_lock_held() {
+    MOVE_TO_LOCK_HOLDER=""
+    [[ -e "$1" ]] && ! flock -n "$1" true || return 1
+    MOVE_TO_LOCK_HOLDER="$(sed -n 's/^pid=//p' "$1" | tail -1)"
+    [[ -n "$MOVE_TO_LOCK_HOLDER" ]] && kill -0 "$MOVE_TO_LOCK_HOLDER" 2>/dev/null
+}
 # Jobs a BOX queued because no tmux client there speaks to the host's server (move_to_in_box).
 # Run them manually on the host: `agentbox move --run-queue`.
 MOVE_TO_QUEUE="$MOVE_TO_JOBS/queue"
@@ -11136,27 +11199,15 @@ move_to_run() {
     # Its own directory, not the claims': move_to_in_flight counts every claim with a live
     # relauncher, and a lock held while this one waits for a slot would count as a move in flight.
     mkdir -p "$MOVE_TO_LOCKS"
-    local lock fd holder
+    local lock rc
     for ((i = 0; i < n; i++)); do
-        lock="$MOVE_TO_LOCKS/${sids[i]}.lock"
-        exec {fd}>>"$lock" || die "cannot open $lock, the one-relauncher-per-session lock; nothing was hung up"
-        if ! flock -n "$fd"; then
-            # A relauncher's children (rsync, ssh) inherit the open file and hold its lock after
-            # it is killed, so a dead relauncher's lock can outlive it: six moves were refused by
-            # locks whose pid was gone (00:37-00:40Z, 2026-11-03). The pid in the file decides.
-            holder="$(sed -n 's/^pid=//p' "$lock" | tail -1)"
-            if [[ -n "$holder" ]] && kill -0 "$holder" 2>/dev/null; then
-                die "another move of ${sids[i]} runs (pid $holder); nothing was hung up"
-            fi
-            say "the lock of ${sids[i]} was left by pid ${holder:-unknown}, which is gone; taking it"
-            exec {fd}>&-
-            rm -f "$lock"
-            exec {fd}>>"$lock" || die "cannot open $lock, the one-relauncher-per-session lock; nothing was hung up"
-            flock -n "$fd" || die "another move of ${sids[i]} took its lock just now; nothing was hung up"
-        fi
-        : >"$lock"
-        printf 'pid=%s\njob=%s\n' "$BASHPID" "$job" >&"$fd"
-        MOVE_TO_LOCK_FDS+=("$fd")
+        lock="$MOVE_TO_LOCKS/${sids[i]}.lock" rc=0
+        move_to_take_lock "$lock" "${sids[i]}" "$job" || rc=$?
+        case "$rc" in
+            0) ;;
+            1) die "another move of ${sids[i]} runs (pid $MOVE_TO_LOCK_HOLDER); nothing was hung up" ;;
+            *) die "cannot open or take $lock, the one-relauncher-per-session lock; nothing was hung up" ;;
+        esac
     done
     say "job $job: ${sids[*]} to $target"
     # The active files, and the one exit path that removes them (the EXIT trap of cmd_move, which
@@ -11244,7 +11295,11 @@ move_to_run() {
         move_refused "$MOVE_TO_WHY" "${sids[@]}"
         return 2
     fi
-    move_to_git_native_plan "$target"
+    if ! move_to_git_native_plan "$target"; then
+        say "refused, nothing was hung up: $MOVE_TO_WHY"
+        move_refused "$MOVE_TO_WHY" "${sids[@]}"
+        return 2
+    fi
     (( ${#MOVE_TO_NATIVE[@]} )) && say "through git: $(printf '%s ' "${MOVE_TO_NATIVE[@]%%$'\t'*}")"
     MOVE_TO_STATE="pushing branches to $target, before the hang-up"
     move_to_git_native_prepush "$target" say

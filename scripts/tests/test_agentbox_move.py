@@ -38,6 +38,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from envoy_cli_stub import ENVOY_CLI, NO_CREDENTIAL, NOT_MINTED, Listener, envoy_cli_env
@@ -2655,8 +2656,13 @@ class AgentboxMove(unittest.TestCase):
     def colocate(self, repo: Path) -> tuple[str, str]:
         """Make repo a colocated jj checkout with a commit that only its operation log names, and
         return that commit and the operation that shows it."""
-        resolved = subprocess.run(["mise", "which", "jj"], capture_output=True, text=True, check=True)
-        jj_binary = Path(resolved.stdout.strip())
+        # mise's own jj where mise has one. An image can install it without mise: then the jj on PATH.
+        try:
+            found = subprocess.run(["mise", "which", "jj"], capture_output=True, text=True, check=True).stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            found = shutil.which("jj")
+        self.assertTrue(found, "no jj through mise or on PATH")
+        jj_binary = Path(str(found))
         cfg = self.root / "jj.toml"
         _ = cfg.write_text('[user]\nname = "T"\nemail = "t@example.com"\n[signing]\nbehavior = "drop"\n', encoding="utf-8")
         self.env.update({"JJ_CONFIG": str(cfg), "STUB_JJ_BINARY": str(jj_binary),
@@ -3274,6 +3280,85 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
         self.assertNotIn("NO MARK", moved.stdout)
         self.assertFalse((there / ".git/agentbox-copy-incomplete").exists())
+
+    def test_a_second_move_of_a_repository_that_the_first_still_brings_is_refused(self) -> None:
+        """Two sessions of one repository move at once. The second would match the target to the
+        source again, over what the first session does there by then, so it is refused until the
+        first move has ended, and then goes through git."""
+        for passes in ("", "move_to_copy devbox hold && "):  # marked, and whole but not finished
+            with self.subTest(passes=passes):
+                self.tearDown()
+                self.setUp()
+                repo, there = self.native_clone_fixture()
+                self.git("remote", "remove", "origin", cwd=repo)
+                self.git("worktree", "add", "-q", "-b", "two", str(self.src / "two"), cwd=repo)
+                held, go = self.root / "HELD", self.root / "GO"
+                with ThreadPoolExecutor() as pool:
+                    first = pool.submit(self.native_clone_run, repo,
+                                        f'{passes}: >"{held}"; for _ in {{1..600}}; do [ -e "{go}" ] && break; sleep 0.1; done\n' + self.FINAL)
+                    try:
+                        for _ in range(600):
+                            if held.exists() or first.done():
+                                break
+                            time.sleep(0.1)
+                        copied = (self.root / "RSYNC").read_text(encoding="utf-8")
+                        second = self.native_clone_run(self.src / "two", self.FINAL)
+                        copied_since = (self.root / "RSYNC").read_text(encoding="utf-8")[len(copied):]
+                    finally:
+                        go.touch()
+                    moved = first.result()
+                self.assertNotEqual(second.returncode, 0, second.stdout + second.stderr)
+                self.assertIn(f"is bringing the repository {repo}/.git to devbox", second.stdout)
+                self.assertEqual(copied_since, "")
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                theirs = self.target_commit(there)
+                self.registered_there(there, "two")
+                again = self.native_clone_run(self.src / "two", self.FINAL)
+                self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+                self.assertEqual(self.git_out(there, "rev-parse", "main"), theirs)
+                self.assertEqual(self.git_out(there.parent / "two", "symbolic-ref", "--short", "HEAD"), "two")
+
+    def registered_there(self, there: Path, name: str) -> None:
+        """A copied .git lists the source's worktrees by their paths, which are the same on the other
+        machine. Here the target is under a root of its own, so its list is made to say that."""
+        _ = (there / f".git/worktrees/{name}/gitdir").write_text(f"{there.parent / name}/.git\n", encoding="utf-8")
+
+    def test_a_tree_the_target_lists_and_does_not_have_is_added_again(self) -> None:
+        for case in ("same commit", "a commit of its own", "locked"):
+            with self.subTest(case=case):
+                self.tearDown()
+                self.setUp()
+                repo, there = self.native_clone_fixture()
+                self.shared_clone(there)
+                tree, far = self.src / "two", there.parent / "two"
+                self.git("worktree", "add", "-q", "-b", "two", str(tree), cwd=repo)
+                self.git("worktree", "add", "-q", "--detach", str(far), cwd=there)
+                own = ""
+                if case == "a commit of its own":
+                    self.git("-c", "user.name=o", "-c", "user.email=o@example.com", "commit", "-q", "--allow-empty", "-m", "own", cwd=far)
+                    own = self.git_out(far, "rev-parse", "HEAD")
+                if case == "locked":
+                    self.git("worktree", "lock", str(far), cwd=there)
+                shutil.rmtree(far)
+                moved = self.native_clone_run(tree, self.FINAL)
+                if case == "locked":
+                    self.assertNotEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                    self.assertIn("is a missing but locked worktree", moved.stderr)
+                    continue
+                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertEqual(self.git_out(far, "symbolic-ref", "--short", "HEAD"), "two")
+                kept = self.git_out(there, "for-each-ref", "--format=%(refname)", "refs/agentbox-replaced")
+                self.assertEqual(kept, f"refs/agentbox-replaced/{own}" if own else "")
+                self.assertEqual(f"kept there as {kept}" in moved.stdout, bool(own))
+
+    def test_a_check_that_outlives_its_move_leaves_the_mark_of_the_next_one(self) -> None:
+        repo, there = self.native_clone_fixture()
+        self.git("remote", "remove", "origin", cwd=repo)
+        mark = there / ".git/agentbox-copy-incomplete"
+        write_stub(self.stubs, "git", f'case " $* " in *" fsck "*) echo the next move >"{mark}" ;; esac\nexec /usr/bin/git "$@"')
+        moved = self.native_clone_run(repo, "move_to_copy devbox hold")
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        self.assertEqual(mark.read_text(encoding="utf-8"), "the next move\n")
 
     def test_a_push_into_a_repository_with_a_hole_in_its_history_is_refused(self) -> None:
         """Earlier versions could leave a new commit there without its parents, and no mark."""
