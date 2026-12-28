@@ -6,9 +6,9 @@
 #
 # Each line is `ok` or `FAIL`, with what was expected and what was read; exit 0 only when every
 # line is `ok`. No log file, no marker. DOTFILES_DIR names the checkout whose mise.toml is read
-# (dotfiles-follow sets it to the checkout it runs), else ~/.dotfiles. The two checks are the ones
-# `devbox/sami-devbox-check --pins` ran, moved here unchanged when that file went with the VM
-# sami-devbox (dispatch://INFRA-9191).
+# (dotfiles-follow sets it to the checkout it runs), else ~/.dotfiles. The two checks are the pin
+# lines of the VM sami-devbox's own check script, moved here unchanged when that script went with
+# the VM (dispatch://INFRA-9191).
 set -uo pipefail
 
 if (( $# )); then
