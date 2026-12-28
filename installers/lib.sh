@@ -150,8 +150,16 @@ write_root_file() {
 # cache (NeedRestart::Utils::nr_ptable_pid) is not modelled: review it by hand. needrestart runs
 # as root and its loader skips a conf.d file it cannot open; this check runs as the installing
 # user, so needrestart.conf or a conf.d/*.conf file this user cannot read fails the step (run it as
-# root, or review that file by hand). For UNIT, or UNIT.service when it has no suffix, and every
-# installed .service unit whose name starts with a UNIT without a suffix, it then decides as
+# root, or review that file by hand). A snippet that names a variable of needrestart's own
+# ($opt_m, $debian_noninteractive) that needrestart.conf does not name makes Perl write to freed
+# memory in needrestart's loader, and needrestart then warns, aborts or dies by SIGSEGV at random;
+# so each run first names every variable of needrestart in scope there, in code that never runs,
+# and gives the verdict needrestart's code gives (the comment at the eval says how). A snippet
+# that has that shape itself (a foreach over its own lexical running string evals) can still make
+# Perl write to freed memory, here as in needrestart. A run that fails says how it ended (its exit
+# status, or the signal that killed it) and what it printed on stderr. For UNIT, or UNIT.service
+# when it has no suffix, and every installed .service unit whose name starts with a UNIT without
+# a suffix, it then decides as
 # needrestart does: a unit blacklist_rc matches is not listed and not restarted; otherwise every
 # override_rc entry that matches it must be 0, since needrestart takes the first match in Perl's
 # hash order and any other match makes the result a coin toss. The step fails when a unit would
@@ -258,6 +266,7 @@ ensure_needrestart_keeps() {
     if ! said="$(perl -e '
         use strict;
         use warnings;
+        use Config;
         use File::Glob qw(bsd_glob);
         use File::Temp qw(tempfile);
         my ($program, $main, @units) = @ARGV;
@@ -275,6 +284,26 @@ ensure_needrestart_keeps() {
             or die "cannot find in $program the line where needrestart evaluates its configuration\n";
         $head =~ s/^our \$opt_c = .*;$/our \$opt_c = \$ENV{ENSURE_NEEDRESTART_KEEPS_CONF};/mg == 1
             or die "cannot find in $program the one line that sets the path of its configuration\n";
+        # Perl writes to freed memory when a conf.d snippet names a variable of needrestart (my or
+        # our, such as $opt_m or $debian_noninteractive) that needrestart.conf does not name itself:
+        # compiling the snippet adds that name to the pad of the eval that runs needrestart.conf,
+        # which can move the pad while the foreach of its loader still points into it. The run then
+        # warns "Attempt to free unreferenced scalar", aborts or dies by SIGSEGV, as needrestart
+        # itself can with that snippet; in CI it failed this step at random. So the eval of the
+        # configuration first names, in code that never runs, every variable of needrestart in scope
+        # there: each $, @ or % name in its code that compiles there under strict. A snippet then
+        # finds the name in place, and every value stays as needrestart has it. The probes run with
+        # $@ and the __DIE__ and __WARN__ hooks set aside, so a probe that fails calls no hook a
+        # module or PERL5OPT set. A name the code of needrestart does not hold (a lexical of the
+        # snippet, named from a string eval inside a foreach of that snippet) is not covered.
+        my %nrk_name;
+        my $nrk_names = join " ", grep { !$nrk_name{$_}++ } $head =~ /[\$\@%]\w+/g;
+        my $nrk_eval = q[eval do { local ($@, $SIG{__DIE__}, $SIG{__WARN__});]
+            . q[ my $nrk_seen = join ", ", map { chr(92) . $_ }]
+            . q[ grep { eval "no warnings; sub { " . chr(92) . "$_ }" } qw(] . $nrk_names . q[);]
+            . q[ "{ no warnings; if (0) { ($nrk_seen) } }\n#line 1\n" } . do {];
+        $head =~ s/\A(.*)^eval do \{(?=\n)/$1$nrk_eval/ms
+            or die "cannot find in $program the eval of its configuration\n";
         # Then what needrestart does for each service: a unit blacklist_rc matches is dropped, and
         # otherwise the first override_rc entry that matches it, in hash order, decides.
         my $tail = q{
@@ -349,9 +378,16 @@ BEGIN {
                 alarm 0;
             }
             if (!close $out) {
+                # How the run ended: a run that dies by a signal, such as SIGSEGV, may print nothing.
+                my $how = $? == -1 ? "it could not be waited for ($!)"
+                    : $? & 127 ? "Perl was killed by signal " . ($? & 127) . " (SIG" . (split " ", $Config{sig_name})[$? & 127] . ")"
+                        . ($? & 128 ? " and dumped core" : "")
+                    : "it exited with status " . ($? >> 8);
                 seek($err, 0, 0);
                 my $why = do { local $/; <$err> } // "";
-                die "needrestart could not evaluate its configuration in the $label run: $why";
+                die "needrestart could not evaluate its configuration in the $label run: $how; "
+                    . ($why eq "" ? "it printed nothing on stderr" : $why !~ /\S/ ? "it printed only white space on stderr"
+                        : "its stderr: " . ($why =~ s/\s+\z//r)) . "\n";
             }
             $said{$_} or die "the $label run said nothing of $_\n" for @units;
         }

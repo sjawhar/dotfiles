@@ -419,6 +419,59 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         self.assertIn("did not finish evaluating its configuration in the plain run within 2 s", result.stderr)
         self.assertEqual(m.conf.read_text(), WRITTEN)
 
+    def test_a_run_that_dies_says_how(self) -> None:
+        # CI run 52238083682 on 2026-12-28: a run failed with nothing on stderr (runs reproduced here
+        # that fail so die by SIGSEGV), and the step said only "could not evaluate its configuration
+        # in the plain run:  at -e line 97", with no exit status or signal.
+        m = self.machine()
+        m.needrestart_conf()
+        for snippet, how in (('kill "KILL", $$;\n', "Perl was killed by signal 9 (SIGKILL); it printed nothing on stderr"),
+                             ("exit 3;\n", "it exited with status 3; it printed nothing on stderr"),
+                             ('print STDERR "first\\nsecond\\n"; exit 4;\n', "it exited with status 4; its stderr: first; second"),
+                             ('print STDERR " \\n"; exit 5;\n', "it exited with status 5; it printed only white space on stderr"),
+                             ('print STDERR "log\\n"; kill "KILL", $$;\n', "Perl was killed by signal 9 (SIGKILL); its stderr: log")):
+            m.snippet("99-later.conf", snippet)
+            result = m.keeps()
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn(f"could not evaluate its configuration in the plain run: {how}\n", result.stderr)
+
+    def test_a_snippet_that_names_a_variable_of_needrestarts_gets_its_verdict_every_time(self) -> None:
+        # CI on 2026-12-25 (run 51784059100, "corrupted double-linked list") and 2026-12-28 (run
+        # 52238083682, nothing on stderr): a snippet that names $opt_m or $debian_noninteractive,
+        # which needrestart.conf's own code does not, makes Perl add the name to the pad of the eval
+        # running needrestart.conf while its loader's foreach points into that pad. The run then
+        # wrote to freed memory. With one more snippet after it, every run here died by SIGSEGV
+        # (Perl 5.38.2 and 5.40.1), and the step gave no verdict.
+        m = self.machine()
+        m.needrestart_conf()
+        m.snippet("99-more.conf", "$nrconf{verbosity} = 1;\n")
+        for snippet, runs in (("$nrconf{override_rc}{qr(^sysbox)} = 1 if defined $opt_m && $opt_m eq 'u';\n",
+                               "-m u ((?^:^sysbox)), -m u under unattended-upgrade ((?^:^sysbox))"),
+                              ("$nrconf{override_rc}{qr(^sysbox)} = 1 if $debian_noninteractive;\n",
+                               "-m u under unattended-upgrade ((?^:^sysbox))")):
+            m.snippet("99-later.conf", snippet)
+            for _ in range(3):
+                result = m.keeps()
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(result.stderr,
+                                 f"ensure_needrestart_keeps: cannot show that needrestart never restarts a unit {m.conf}"
+                                 + f" names: containerd.service: listed, not restarted; sysbox.service: would restart in {runs}\n")
+
+    def test_naming_needrestarts_variables_first_leaves_nothing_a_snippet_sees(self) -> None:
+        # NrFlakeReview1 on 1257f352: the step's probes for those names (string evals, which fail
+        # under strict for a name not in scope) called a $SIG{__DIE__} hook set before the
+        # configuration (by a module or PERL5OPT), which needrestart's own run never calls; a snippet
+        # that read what the hook counted then passed where needrestart restarts the unit.
+        m = self.machine()
+        m.needrestart_conf(program=NEEDRESTART_HEAD.replace(
+            "# slurp config file\n",
+            "$SIG{__DIE__} = sub { $main::died++ };\n$SIG{__WARN__} = sub { $main::warned++ };\n# slurp config file\n"))
+        m.snippet("99-later.conf", "$nrconf{override_rc}{qr(^sysbox)} = 1 unless $main::died || $main::warned || $@;\n")
+        result = m.keeps()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("sysbox.service: would restart in plain ((?^:^sysbox)), -m a ((?^:^sysbox)), -m e ((?^:^sysbox)),"
+                      + " -m u ((?^:^sysbox)), -m u under unattended-upgrade ((?^:^sysbox))\n", result.stderr)
+
     @unittest.skipIf(os.getuid() == 0, "root reads every file")
     def test_a_configuration_file_this_user_cannot_read_fails_the_step(self) -> None:
         # NrReview2 on 08be08b9: needrestart's loader skips a conf.d file it cannot open, with a
