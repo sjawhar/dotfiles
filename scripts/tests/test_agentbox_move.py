@@ -3312,19 +3312,15 @@ class AgentboxMove(unittest.TestCase):
                 self.assertEqual(copied_since, "")
                 self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
                 theirs = self.target_commit(there)
-                self.registered_there(there, "two")
+                self.assertFalse((there / ".git/worktrees/two").exists(), "the target lists a tree it does not have")
                 again = self.native_clone_run(self.src / "two", self.FINAL)
                 self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
                 self.assertEqual(self.git_out(there, "rev-parse", "main"), theirs)
                 self.assertEqual(self.git_out(there.parent / "two", "symbolic-ref", "--short", "HEAD"), "two")
 
-    def registered_there(self, there: Path, name: str) -> None:
-        """A copied .git lists the source's worktrees by their paths, which are the same on the other
-        machine. Here the target is under a root of its own, so its list is made to say that."""
-        _ = (there / f".git/worktrees/{name}/gitdir").write_text(f"{there.parent / name}/.git\n", encoding="utf-8")
-
-    def test_a_tree_the_target_lists_and_does_not_have_is_added_again(self) -> None:
-        for case in ("same commit", "a commit of its own", "locked"):
+    def test_a_tree_the_target_lists_at_a_path_with_nothing_there_is_refused(self) -> None:
+        """Its entry has a HEAD and staged files, and a tree that was renamed there still uses it."""
+        for case in ("deleted", "renamed", "locked"):
             with self.subTest(case=case):
                 self.tearDown()
                 self.setUp()
@@ -3333,23 +3329,44 @@ class AgentboxMove(unittest.TestCase):
                 tree, far = self.src / "two", there.parent / "two"
                 self.git("worktree", "add", "-q", "-b", "two", str(tree), cwd=repo)
                 self.git("worktree", "add", "-q", "--detach", str(far), cwd=there)
-                own = ""
-                if case == "a commit of its own":
-                    self.git("-c", "user.name=o", "-c", "user.email=o@example.com", "commit", "-q", "--allow-empty", "-m", "own", cwd=far)
-                    own = self.git_out(far, "rev-parse", "HEAD")
+                _ = (far / "file").write_text("staged there\n", encoding="utf-8")
+                self.git("add", "file", cwd=far)
                 if case == "locked":
                     self.git("worktree", "lock", str(far), cwd=there)
-                shutil.rmtree(far)
+                if case == "renamed":
+                    _ = far.rename(far.with_name("renamed"))
+                else:
+                    shutil.rmtree(far)
+                [entry] = (there / ".git/worktrees").iterdir()
+                before = {f.name: f.read_bytes() for f in entry.iterdir() if f.is_file()}
                 moved = self.native_clone_run(tree, self.FINAL)
-                if case == "locked":
-                    self.assertNotEqual(moved.returncode, 0, moved.stdout + moved.stderr)
-                    self.assertIn("is a missing but locked worktree", moved.stderr)
-                    continue
-                self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
-                self.assertEqual(self.git_out(far, "symbolic-ref", "--short", "HEAD"), "two")
-                kept = self.git_out(there, "for-each-ref", "--format=%(refname)", "refs/agentbox-replaced")
-                self.assertEqual(kept, f"refs/agentbox-replaced/{own}" if own else "")
-                self.assertEqual(f"kept there as {kept}" in moved.stdout, bool(own))
+                self.assertNotEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+                self.assertIn("is a missing but", moved.stderr)
+                self.assertEqual({f.name: f.read_bytes() for f in entry.iterdir() if f.is_file()}, before)
+                self.assertFalse(far.exists())
+                self.assertFalse((self.root / "RSYNC").exists(), "a file was copied")
+
+    def test_a_lock_that_does_not_name_its_holder_yet_is_not_taken_by_another(self) -> None:
+        """A relauncher holds the lock a moment before it writes its pid there."""
+        for left in ("", "pid=999999901\njob=old\n"):
+            with self.subTest(left=left):
+                self.tearDown()
+                self.setUp()
+                lock, held = self.root / "locks/one.lock", self.root / "HELD"
+                lock.parent.mkdir()
+                _ = lock.write_text(left, encoding="utf-8")
+                take = f'say() {{ echo "$*"; }}; rc=0; move_to_take_lock "{lock}" one job || rc=$?; echo "rc $rc"; '
+                slow = f'flock() {{ command flock "$@" || return; [[ "$1" != -n || "$2" == /* ]] || {{ : >"{held}"; sleep 1; }}; }}; '
+                with ThreadPoolExecutor() as pool:
+                    first = pool.submit(self.run_bash, slow + take + "sleep 2")
+                    for _ in range(100):
+                        if held.exists() or first.done():
+                            break
+                        time.sleep(0.1)
+                    second = self.run_bash(take + 'echo "holder $MOVE_TO_LOCK_HOLDER"')
+                self.assertIn("rc 0\n", first.result().stdout)
+                self.assertIn("rc 1\n", second.stdout, second.stderr)
+                self.assertRegex(second.stdout, r"holder \d+")
 
     def test_a_check_that_outlives_its_move_leaves_the_mark_of_the_next_one(self) -> None:
         repo, there = self.native_clone_fixture()

@@ -9226,7 +9226,13 @@ move_to_lacked_alone() {
     done
     # The target has the repository of these, and this move pushes into it.
     [[ -n "$busy" ]] || for c in ${MOVE_TO_NATIVE[@]+"${MOVE_TO_NATIVE[@]#*$'\t'}"} ${MOVE_TO_UNBORN[@]+"${MOVE_TO_UNBORN[@]}"}; do
-        if move_to_lock_held "$(move_to_brings_lock "$c")"; then busy="$c"; break; fi
+        rc=0
+        move_to_lock_held "$(move_to_brings_lock "$c")" || rc=$?
+        case "$rc" in
+            0) busy="$c"; break ;;
+            1) ;;
+            *) MOVE_TO_WHY="cannot read the lock for bringing $c to $target"; return 1 ;;
+        esac
     done
     [[ -n "$busy" ]] || return 0
     MOVE_TO_WHY="another move (pid $MOVE_TO_LOCK_HOLDER) is bringing the repository $busy to $target; no file was copied. Ask for this move again when that one has ended: it then goes through git"
@@ -9563,7 +9569,7 @@ move_to_git_native_plan() {
     # whose .git/objects resolves to it: PROCS's job (06:53Z) carried that store alone.
     local -a held=()
     local -A store_of=()
-    local c real rc
+    local c real rc tree
     for c in "$SRC"/*/.git; do
         [[ -d "$c/objects" ]] || continue
         real="$(readlink -f "$c/objects" 2>/dev/null)" || continue
@@ -9589,6 +9595,16 @@ move_to_git_native_plan() {
     for c in ${MOVE_TO_LACKED[@]+"${MOVE_TO_LACKED[@]}"}; do
         for n in "${!MOVE_TO_MERGE[@]}"; do [[ "${MOVE_TO_MERGE[n]}" != "$c" ]] || unset "MOVE_TO_MERGE[n]"; done
         for n in "${!MOVE_TO_EXCLUDE[@]}"; do [[ "${MOVE_TO_EXCLUDE[n]}" != "$c" ]] || unset "MOVE_TO_EXCLUDE[n]"; done
+        # Its list of worktrees goes for those that move. The target has no files of the others, and
+        # git would refuse a later move of one: it is listed there already, and missing.
+        for n in "$c"/worktrees/*/gitdir; do
+            [[ -e "$n" ]] || continue
+            tree="$(<"$n")"
+            for p in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"} ${MOVE_TO_MERGE[@]+"${MOVE_TO_MERGE[@]}"}; do
+                ! move_within "${tree%/.git}" "$p" || continue 2
+            done
+            MOVE_TO_EXCLUDE+=("${n%/gitdir}")
+        done
         for p in ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}; do ! move_within "$c" "$p" || continue 2; done
         MOVE_TO_MIRROR+=("$c")
     done
@@ -9858,14 +9874,7 @@ if [ -e \"\$w/.git\" ] && git -C \"\$w\" rev-parse -q --git-dir >/dev/null 2>&1;
     [ -z \"\$(git -C \"\$w\" ls-files -u)\" ] || { echo \"\$w there is in the middle of a merge\" >&2; exit 3; }
 elif [ -e \"\$w\" ] && [ -n \"\$(ls -A \"\$w\")\" ]; then echo \"\$w is on the target already and is not a git tree\" >&2; exit 3
 else
-    # The repository can list this tree with nothing at its path: it was copied whole from here, or
-    # the tree was deleted there. git takes the path again with -f, and not that of a locked tree.
-    old=\"\$(git --git-dir=\"\$c\" worktree list --porcelain | w=\"\$w\" awk '\$0 == \"worktree \" ENVIRON[\"w\"] { f = 1 } \$0 == \"\" { f = 0 } f && \$1 == \"HEAD\" { print \$2 }')\"
-    if [ -n \"\$old\" ] && git --git-dir=\"\$c\" cat-file -e \"\$old^{commit}\" 2>/dev/null && ! git --git-dir=\"\$c\" merge-base --is-ancestor \"\$old\" \"\$head\"; then
-        git --git-dir=\"\$c\" update-ref \"refs/agentbox-replaced/\$old\" \"\$old\"
-        echo \"\$w was deleted there and had a commit that the moved HEAD does not have; it is kept there as refs/agentbox-replaced/\$old\"
-    fi
-    git --git-dir=\"\$c\" worktree add \${old:+-f} --no-checkout --quiet --detach \"\$w\" \"\$head\"
+    git --git-dir=\"\$c\" worktree add --no-checkout --quiet --detach \"\$w\" \"\$head\"
 fi"
         if ! move_remote "$target" "$script" </dev/null; then
             MOVE_TO_WHY="the git tree $w could not be registered in $target:$common"
@@ -10896,12 +10905,25 @@ MOVE_TO_LOCK_FDS=()
 # move_to_take_lock LOCK OF JOB: hold LOCK for this relauncher's life (the descriptor stays open).
 # Returns 1 when a live relauncher holds it, with its pid in MOVE_TO_LOCK_HOLDER, and 2 on an error.
 MOVE_TO_LOCK_HOLDER=""
-move_to_take_lock() {
+move_to_take_lock() { move_to_locks_guarded move_to_take_lock_now "$@"; }
+# move_to_lock_held LOCK: a relauncher that lives holds it, with its pid in MOVE_TO_LOCK_HOLDER.
+move_to_lock_held() { move_to_locks_guarded move_to_lock_held_now "$@"; }
+# One relauncher at a time takes or reads a lock: a lock that is held and does not name its holder
+# yet looks like one that a dead relauncher left, and a second one would take it too. The guard is a
+# file beside the locks.
+move_to_locks_guarded() {
+    local guard rc=0
+    exec {guard}>>"${2%/*}/guard" || return 2
+    if flock -w 60 "$guard"; then "$@" || rc=$?; else rc=2; fi
+    exec {guard}>&-
+    return "$rc"
+}
+move_to_take_lock_now() {
     local lock="$1" of="$2" job="$3" fd
     exec {fd}>>"$lock" || return 2
     if ! flock -n "$fd"; then
         exec {fd}>&-
-        ! move_to_lock_held "$lock" || return 1
+        ! move_to_lock_held_now "$lock" || return 1
         say "the lock of $of was left by pid ${MOVE_TO_LOCK_HOLDER:-unknown}, which is gone; taking it"
         rm -f "$lock"
         exec {fd}>>"$lock" || return 2
@@ -10911,11 +10933,10 @@ move_to_take_lock() {
     printf 'pid=%s\njob=%s\n' "$BASHPID" "$job" >&"$fd"
     MOVE_TO_LOCK_FDS+=("$fd")
 }
-# move_to_lock_held LOCK: a relauncher that lives holds it. A relauncher's children (rsync, ssh)
-# inherit the open file and hold its lock after it is killed, so a dead relauncher's lock can outlive
-# it: six moves were refused by locks whose pid was gone (00:37-00:40Z, 2026-11-03). The pid in the
-# file decides.
-move_to_lock_held() {
+# A relauncher's children (rsync, ssh) inherit the open file and hold its lock after it is killed, so
+# a dead relauncher's lock can outlive it: six moves were refused by locks whose pid was gone
+# (00:37-00:40Z, 2026-11-03). The pid in the file decides.
+move_to_lock_held_now() {
     MOVE_TO_LOCK_HOLDER=""
     [[ -e "$1" ]] && ! flock -n "$1" true || return 1
     MOVE_TO_LOCK_HOLDER="$(sed -n 's/^pid=//p' "$1" | tail -1)"
