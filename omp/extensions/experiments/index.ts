@@ -46,7 +46,7 @@ type SessionRecord = ExperimentRecord & { live?: LiveRecord };
 type Handler = (event: unknown, ctx: unknown) => unknown;
 type Ctx = {
 	agent?: { kind: "main" | "sub"; name?: string };
-	model?: { provider: string; id: string; api?: string };
+	model?: { provider: string; id: string; api?: string; maxTokens?: number };
 	sessionManager: {
 		getSessionFile(): string | undefined;
 		getSessionId(): string;
@@ -57,8 +57,10 @@ type Ctx = {
 type VendorBase = {
 	/** Absent before version 2 of the vendor code. */
 	VERSION?: string;
-	vendorBase(blocks: readonly string[], model: LiveModel | undefined, opts: { subagent: boolean }): string[] | undefined;
-	vendorBasePayload(payload: unknown, model: LiveModel | undefined, opts: { subagent: boolean }): unknown;
+	// `tools`: the session's active tools. A row about a tool applies only when the session has it; code before
+	// INFRA-9191 ignores the option.
+	vendorBase(blocks: readonly string[], model: LiveModel | undefined, opts: { subagent: boolean; tools?: readonly string[] }): string[] | undefined;
+	vendorBasePayload(payload: unknown, model: LiveModel | undefined, opts: { subagent: boolean; tools?: readonly string[] }): unknown;
 };
 
 // The agent directory of the running profile: omp's own resolver inside omp, else its override variable.
@@ -94,8 +96,8 @@ function vendorBaseTransform(): NamedTransform {
 		return loaded.module;
 	};
 	return {
-		blocks: async (blocks, model, run) => (await load())?.vendorBase(blocks, model, { subagent: run.subagent }),
-		payload: async (payload, model, run) => (await load())?.vendorBasePayload(payload, model, { subagent: run.subagent }),
+		blocks: async (blocks, model, run) => (await load())?.vendorBase(blocks, model, { subagent: run.subagent, tools: run.tools }),
+		payload: async (payload, model, run) => (await load())?.vendorBasePayload(payload, model, { subagent: run.subagent, tools: run.tools }),
 		version: async () => {
 			const module = await load();
 			return module && (module.VERSION ?? "v1");
@@ -160,8 +162,21 @@ export default function experiments(pi: ExtensionAPI): void {
 	const liveRun = (ctx: Ctx): LiveRun => {
 		const sm = ctx.sessionManager;
 		const subagent = ctx.agent?.kind === "sub";
-		const model = ctx.model && { provider: ctx.model.provider, id: ctx.model.id, ...(ctx.model.api ? { api: ctx.model.api } : {}) };
-		return { rootId: rootIdFromPath(sm.getSessionFile()) ?? (subagent ? undefined : sm.getSessionId()), agent: ctx.agent?.name, subagent, model, now: Date.now() };
+		const model = ctx.model && {
+			provider: ctx.model.provider,
+			id: ctx.model.id,
+			...(ctx.model.api ? { api: ctx.model.api } : {}),
+			...(ctx.model.maxTokens !== undefined ? { maxTokens: ctx.model.maxTokens } : {}),
+		};
+		// Read at each hook, so a run whose tools changed is changed for the tools it has now. Without them the vendor
+		// base leaves out every row about a tool, so a failure is logged rather than hidden.
+		let tools: string[] | undefined;
+		try {
+			tools = pi.getActiveTools();
+		} catch (error) {
+			pi.logger.error("experiments: getActiveTools failed; the vendor base leaves out its rows about tools", { error: String(error) });
+		}
+		return { rootId: rootIdFromPath(sm.getSessionFile()) ?? (subagent ? undefined : sm.getSessionId()), agent: ctx.agent?.name, subagent, model, tools, now: Date.now() };
 	};
 	const journal = (ctx: Ctx, run: LiveRun, record: LiveRecord) => {
 		const sm = ctx.sessionManager;

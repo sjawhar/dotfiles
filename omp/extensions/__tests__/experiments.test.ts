@@ -548,7 +548,7 @@ describe("the extension", () => {
 			expect(await live.request({ system: "omp base" }, run(controlRoot))).toEqual({});
 		});
 
-		test("the vendor-base transform loads <agent dir>/vendor-base/vendor-base.ts, applies it in its arm with the subagent flag, and finds a later install", async () => {
+		test("the vendor-base transform loads <agent dir>/vendor-base/vendor-base.ts, applies it in its arm with the subagent flag and the session's active tools, and finds a later install", async () => {
 			// Outside omp the agent directory comes from PI_CODING_AGENT_DIR (omp-interceptor stubs @oh-my-pi/pi-utils without getAgentDir).
 			const agentDir = join(directory, "agent");
 			process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -564,18 +564,19 @@ describe("the extension", () => {
 			mkdirSync(join(agentDir, "vendor-base"), { recursive: true });
 			writeFileSync(join(agentDir, "vendor-base", "vendor-base.ts"), [
 				"export function vendorBase(blocks, model, opts) {",
-				"\treturn model?.provider === \"anthropic\" ? [`Vendor base for ${opts.subagent ? \"a subagent\" : \"a main agent\"}.`, ...blocks.slice(1)] : undefined;",
+				"\treturn model?.provider === \"anthropic\" ? [`Vendor base for ${opts.subagent ? \"a subagent\" : \"a main agent\"} with ${opts.tools}.`, ...blocks.slice(1)] : undefined;",
 				"}",
 				"export function vendorBasePayload(payload, model, opts) {",
-				"\treturn { ...payload, system: `Vendor base for ${opts.subagent ? \"a subagent\" : \"a main agent\"}.` };",
+				"\treturn { ...payload, system: `Vendor base for ${opts.subagent ? \"a subagent\" : \"a main agent\"} with ${opts.tools}.` };",
 				"}",
 			].join("\n"));
-			expect((await root.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(["Vendor base for a main agent.", PROMPT[1]]);
+			const tools = "bash,read,grep,glob,edit,write";
+			expect((await root.beforeAgentStart(PROMPT))?.systemPrompt).toEqual([`Vendor base for a main agent with ${tools}.`, PROMPT[1]]);
 			expect(lastRun(root)!.experiments.map(({ status, version }) => [status, version])).toEqual([["applied", "v1"], ["excluded", undefined]]);
 			const worker = await bindLive(id(906), { file: childFile(vendorRoot, "Worker"), kind: "sub" });
 			await worker.start();
-			expect((await worker.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(["Vendor base for a subagent.", PROMPT[1]]);
-			expect(await worker.providerRequest({ system: "omp base" })).toEqual({ system: "Vendor base for a subagent." });
+			expect((await worker.beforeAgentStart(PROMPT))?.systemPrompt).toEqual([`Vendor base for a subagent with ${tools}.`, PROMPT[1]]);
+			expect(await worker.providerRequest({ system: "omp base" })).toEqual({ system: `Vendor base for a subagent with ${tools}.` });
 			expect(liveRecords(worker, "request").at(-1)!.experiments).toEqual([{ experiment: "base-v1", arm: "rewrite", status: "applied", version: "v1" }]);
 
 			// A new install, written to a new file renamed over the old, reaches the running session at its next run.
