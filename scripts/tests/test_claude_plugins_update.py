@@ -32,6 +32,16 @@ DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "scripts" / "claude-plugins-update"
 SYNC = DOTFILES / "scripts" / "dotfiles-sync"
 
+
+def test_tracked_settings_keep_claude_rewrite_format() -> None:
+    text = (DOTFILES / ".claude" / "settings.json").read_bytes()
+    settings = cast(dict[str, dict[str, object]], json.loads(text))
+    assert text == (json.dumps(settings, indent=2, ensure_ascii=False) + "\n").encode()
+    assert list(settings["permissions"])[-2:] == ["deny", "defaultMode"]
+    assert list(settings["enabledPlugins"])[-1:] == ["agent-infra@agent-infra"]
+    assert list(settings["extraKnownMarketplaces"])[-1:] == ["agent-infra"]
+
+
 FAKE_CLAUDE = r"""#!/usr/bin/env python3
 import json, os, subprocess, sys
 from datetime import datetime, timezone

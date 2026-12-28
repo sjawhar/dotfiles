@@ -17,6 +17,8 @@ when one of these holds:
     script runs in the place of the update.
   - settings.json declares an inline marketplace. Reconcile it through Claude Code before installing
     or updating an exact npm pin; do not update a plugin from the superseded catalog.
+  - settings.json declares Agent Infra's sparse GitHub catalog and enabled user plugin. Switch a
+    full registration to it, or install it on a home that has no registration yet.
   - its record says it was last fetched more than STALE_AFTER ago, or does not say when: a catalog
     on a branch (claude-plugins-official, this repository's sjawhar) moves without a commit here,
     and a plugin update that failed after its catalog was fetched is tried again then.
@@ -27,18 +29,15 @@ Work is `claude plugin marketplace update <name>`, which fetches its catalog (th
 pinned one), then `claude plugin update <id>` for each user-scope plugin of it. Each fetch and
 update costs a Claude Code process: at a load of 1,500 on sami-devbox, one run over all five
 marketplaces and ten plugins took 5 min 16 s and 20 CPU-minutes, so a run with nothing to do runs
-none. A marketplace declared but not registered is normally left to Claude Code.
+none. Other declared marketplaces with no registration are normally left to Claude Code.
 Before replacing a legacy theorem-skills user install with a manifest-only release, check that
 agent-infra is already installed and enabled at user scope in the same Claude configuration.
 If it is not ready, leave the legacy installs alone and continue the other updates.
 When DOTFILES_TEAM_CATALOG_REVISION names a commit, refresh the canonical team catalog if its
 checkout differs, even if the last fetch was recent. Do not update its plugins from another commit.
 
-The run exits 1 if any command fails, or if `claude` is missing with a legacy user install present.
-The `shims/claude` shim is a `claude` on PATH: wherever .bashrc
-set PATH it comes first, and where it finds no Claude Code each call exits 127, so a run that needs
-a call fails. That is meant: the root install.sh runs installers/claude.sh, which installs Claude
-Code, on every machine it sets up, so a machine without it needs its install fixed.
+The run exits 1 if any command fails, or if Claude Code is missing with a legacy user install
+or an installed Legion plugin that needs a pin change.
 scripts/dotfiles-sync's tools step runs it for ~/.dotfiles alone, so `dotfiles-sync local` and
 dotfiles-publish run it after each move.
 The run leaves tracked .claude/settings.json as it found it (Claude.put_back).
@@ -48,6 +47,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import re
 import shutil
 import subprocess
@@ -104,22 +104,74 @@ def log(text: str) -> None:
     print(f"{NAME}: {text}", flush=True)
 
 
+def find_claude(dotfiles: Path) -> Path | None:
+    """Look past the dotfiles and mise wrappers for the native executable."""
+    home = Path.home()
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
+    mise_data = os.environ.get("MISE_DATA_DIR")
+    mise_dirs = [Path(mise_data) if mise_data else home / ".mise", data_home / "mise"]
+    if not mise_data:
+        passwd_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        mise_dirs.extend((passwd_home / ".mise", passwd_home / ".local/share/mise"))
+    mise_shims = list(dict.fromkeys((directory / "shims").resolve() for directory in mise_dirs))
+
+    def native(path: Path) -> bool:
+        if not path.is_file() or not os.access(path, os.X_OK):
+            return False
+        target = path.resolve()
+        return target.parent.name != "shims" and target.name != "mise" and path.parent.resolve() not in mise_shims
+
+    for directory in [*os.get_exec_path(), str(home / ".local/bin")]:
+        if directory:
+            candidate = Path(directory).absolute() / "claude"
+            if native(candidate):
+                return candidate
+
+    mise = str(Path(shutil.which("mise") or dotfiles / "bin/mise").absolute())
+    if not os.access(mise, os.X_OK):
+        linked = next((path.resolve() for directory in mise_shims for path in directory.glob("*")
+                       if path.is_symlink() and path.resolve().name == "mise" and os.access(path, os.X_OK)), None)
+        if linked is None:
+            return None
+        mise = str(linked)
+    global_config = config_home / "mise/config.toml"
+    env = {
+        **os.environ,
+        "MISE_DATA_DIR": mise_data or str(next((path for path in mise_dirs if path.is_dir()), mise_dirs[0])),
+        "MISE_GLOBAL_CONFIG_FILE": os.environ.get("MISE_GLOBAL_CONFIG_FILE") or str(
+            global_config if os.access(global_config, os.R_OK) else dotfiles / "mise.toml"
+        ),
+    }
+    for scope in ([], ["-C", "/"]):
+        lookup = subprocess.run([mise, "which", *scope, "claude"], cwd=dotfiles, env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+        if lookup.returncode == 0 and lookup.stdout.strip():
+            candidate = dotfiles / lookup.stdout.strip()
+            if native(candidate):
+                return candidate
+    return None
+
+
 class Claude:
     """Runs `claude` on one configuration directory and keeps its settings.json as it found it."""
 
-    def __init__(self, config: Path) -> None:
+    def __init__(self, config: Path, binary: Path) -> None:
+        self.binary: Path = binary
         self.env: dict[str, str] = {**os.environ, "CLAUDE_CONFIG_DIR": str(config)}
         self.settings: Path = config / "settings.json"
         self.held: bytes | None = self.settings.read_bytes() if self.settings.exists() else None
         self.failures: list[str] = []
 
-    def run(self, args: list[str], *, sync_plugins: bool = False) -> str | None:
+    def run(self, args: list[str], *, sync_plugins: bool = False, check_settings: bool = True) -> str | None:
         """Return stdout on success; on failure record the command, status and last output."""
         env = {**self.env, "CLAUDE_CODE_SYNC_PLUGIN_INSTALL": "1"} if sync_plugins else self.env
         result = subprocess.run(
-            ["claude", *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
+            [str(self.binary), *args], cwd="/", env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, check=False,
         )
-        self.put_back()
+        if check_settings:
+            self.put_back()
         shown = "`claude " + " ".join(args) + "`"
         if result.returncode == 0:
             log(f"{shown} passed")
@@ -129,7 +181,7 @@ class Claude:
         log(f"{shown} exited {result.returncode}:\n{tail}")
         return None
 
-    def put_back(self) -> None:
+    def put_back(self, *, interrupted_agent_infra: bool = False) -> None:
         """Undo Claude Code's rewrite of settings.json, which here is the tracked .claude/settings.json.
 
         `claude plugin marketplace add` writes the marketplace it adds into the user settings, and
@@ -148,7 +200,16 @@ class Claude:
         if now == self.held:
             return
         try:
-            same = cast(object, json.loads(now)) == cast(object, json.loads(self.held))
+            old_settings, new_settings = cast(object, json.loads(self.held)), cast(object, json.loads(now))
+            if interrupted_agent_infra:
+                for key, entry in (("extraKnownMarketplaces", PRODUCER_MARKET), ("enabledPlugins", PRODUCER_ID)):
+                    old_entries = as_object(as_object(old_settings).get(key))
+                    current = as_object(new_settings)
+                    if key not in current:
+                        current[key] = {}
+                    if entry in old_entries and isinstance(current.get(key), dict):
+                        as_object(current[key])[entry] = old_entries[entry]
+            same = new_settings == old_settings
         except ValueError:
             same = False
         if not same:
@@ -165,8 +226,32 @@ class Claude:
 
 
 def same_source(declared: JsonObject, registered: JsonObject) -> bool:
-    """True when the registration has every field of the declaration, and the same ref or none."""
+    """Match the declared fields, including sparse paths in order, and require the same ref or none."""
     return all(registered.get(key) == declared.get(key) for key in {*declared, "ref"})
+
+
+def migrate_agent_infra(claude: Claude, config: Path, want: JsonObject, paths: list[str],
+                        *, moved: bool, registered: bool) -> bool:
+    complete = False
+    try:
+        if moved:
+            if registered and claude.run(["plugin", "marketplace", "remove", PRODUCER_MARKET], check_settings=False) is None:
+                return False
+            target = str(want["repo"]) + (f"#{want['ref']}" if want.get("ref") else "")
+            if claude.run(["plugin", "marketplace", "add", target, "--sparse", *paths], check_settings=False) is None:
+                return False
+        if claude.run(["plugin", "install", PRODUCER_ID, *USER_SCOPE], check_settings=False) is None:
+            return False
+        complete = True
+    finally:
+        # Remove and add can change both keys temporarily. Compare to the pre-migration bytes.
+        claude.put_back(interrupted_agent_infra=not complete)
+    known = read_object(config / "plugins/known_marketplaces.json")
+    source = as_object(as_object(known.get(PRODUCER_MARKET)).get("source"))
+    enabled = as_object(read_object(claude.settings).get("enabledPlugins"))
+    if not same_source(want, source) or PRODUCER_ID not in installed(config) or enabled.get(PRODUCER_ID) is not True:
+        raise ValueError(f"Claude Code did not register the sparse catalog and enable {PRODUCER_ID} at user scope")
+    return moved
 
 
 def legion_npm_pins(source: JsonObject) -> dict[str, str]:
@@ -369,15 +454,16 @@ def main() -> int:
     if expected is not None and re.fullmatch(r"[0-9a-f]{40}", expected) is None:
         log("DOTFILES_TEAM_CATALOG_REVISION must be a full lowercase Git commit SHA")
         return 1
-    dotfiles = Path(os.environ.get("DOTFILES_DIR") or Path(__file__).resolve().parents[1])
+    dotfiles = Path(os.environ.get("DOTFILES_DIR") or Path(__file__).resolve().parents[1]).absolute()
     config = dotfiles / ".claude"
-    have_claude = shutil.which("claude") is not None
     try:
         before = installed(config)
-        declared = as_object(read_object(config / "settings.json").get("extraKnownMarketplaces"))
+        settings = read_object(config / "settings.json")
+        declared = as_object(settings.get("extraKnownMarketplaces"))
         legion_source = as_object(as_object(declared.get(LEGION_MARKET)).get("source"))
         legion_pins = legion_npm_pins(legion_source)
-        if not have_claude:
+        binary = find_claude(dotfiles)
+        if binary is None:
             stale = [f"{plugin}: {before[plugin].get('version')} -> {version}"
                      for plugin, version in legion_pins.items()
                      if plugin in before and before[plugin].get("version") != version]
@@ -390,7 +476,7 @@ def main() -> int:
                 return 1
             log("no claude on PATH; Claude Code plugins not updated")
             return 0
-        claude = Claude(config)
+        claude = Claude(config, binary)
         registered = read_object(config / "plugins" / "known_marketplaces.json")
         own = read_object(dotfiles / ".claude-plugin" / "marketplace.json")
     except (OSError, ValueError) as error:
@@ -405,7 +491,32 @@ def main() -> int:
     now = datetime.now(timezone.utc)
     done: set[str] = set()
     inline: set[str] = {LEGION_MARKET} if legion_pins else set()
+    producer = as_object(declared.get(PRODUCER_MARKET))
+    producer_source = as_object(producer.get("source"))
+    producer_record = as_object(registered.get(PRODUCER_MARKET))
+    producer_have = as_object(producer_record.get("source"))
+    moved_producer = not same_source(producer_source, producer_have)
+    sparse_paths = producer_source.get("sparsePaths")
+    paths = cast(list[object], sparse_paths) if isinstance(sparse_paths, list) else []
+    migrate = (
+        producer_source.get("source") == "github" and producer_source.get("repo") == PRODUCER_SOURCE
+        and bool(paths) and all(isinstance(path, str) for path in paths)
+        and as_object(settings.get("enabledPlugins")).get(PRODUCER_ID) is True
+        and (moved_producer or PRODUCER_ID not in before)
+    )
+    markets = registered.keys() | inline
+    if migrate:
+        markets.add(PRODUCER_MARKET)
+        try:
+            if migrate_agent_infra(claude, config, producer_source, cast(list[str], paths),
+                                   moved=moved_producer, registered=PRODUCER_MARKET in registered):
+                done.add(PRODUCER_MARKET)
+        except (OSError, ValueError) as error:
+            claude.failures.append(f"{PRODUCER_MARKET}: {error}")
+            log(f"{PRODUCER_MARKET}: {error}")
     for name in (*registered, *(inline - registered.keys())):
+        if name == PRODUCER_MARKET and migrate:
+            continue
         record = registered.get(name)
         record = as_object(record)
         have = as_object(record.get("source"))
@@ -487,7 +598,7 @@ def main() -> int:
     if claude.failures:
         log(f"{len(claude.failures)} failed")
         return 1
-    log(f"{len(done)} of {len(registered.keys() | inline)} marketplaces fetched; the others needed nothing")
+    log(f"{len(done)} of {len(markets)} marketplaces fetched; the others needed nothing")
     return 0
 
 

@@ -99,9 +99,9 @@ What one run does:
      When a personal client has a managed legacy install, the tools pass also depends on the
      canonical catalog Git HEAD. A success marker is written only after the Oh My Pi and Claude
      steps pass and their native downloads match that commit. Unreadable state is a tools failure.
-     The run judges TOOLS NOT INSTALLED and records a pass at HEAD (tools_ok_head) in the state
-     file it uses (rule B). Its pass line names the tools step's parts, whether or not each
-     had work, and in another --repo the parts it skipped there.
+     The run judges TOOLS NOT INSTALLED and records a pass for HEAD and the running follower
+     (tools_ok_head and tools_ok_code) in the state file it uses (rule B). Its pass line names
+     each part of the tools step and the parts skipped in another --repo.
   8. Log each new condition once, all of one run's in one report, and log when it clears. When HEAD
      is at origin/main and only tools/registry remain open, the report says a post-update step
      failed, not that the checkout failed to follow. Any open follow failure keeps the
@@ -129,9 +129,9 @@ and DOTFILES_DIR names the default one):
       into the shared MISE_DATA_DIR, under the install lock (step 7); and Bun's cache (step 7).
   (B) Judgments and records go to the state file the run uses. On a file other than DEFAULT_STATE
       (its own, by default) another checkout opens and clears its conditions and records its
-      tools pass (tools_ok_head) as ~/.dotfiles does on DEFAULT_STATE, so after a pass it skips
-      its tools step at that HEAD. It never renders, so it never judges KNIVES REGISTRY NOT
-      WRITTEN. A run of another checkout on DEFAULT_STATE, named by --state, takes that file's
+      tools pass as ~/.dotfiles does on DEFAULT_STATE, so after a pass it skips its tools step at
+      that HEAD while the follower is unchanged. It never renders, so it never judges KNIVES REGISTRY
+      NOT WRITTEN. A run of another checkout on DEFAULT_STATE, named by --state, takes that file's
       lock and reads it, and commits nothing to it (a State that is not writable): ~/.dotfiles's
       conditions and records stay byte for byte as they were, each problem the run found is
       logged as not recorded, and it runs its tools step on every run until ~/.dotfiles passes at
@@ -164,6 +164,9 @@ from functools import cache
 from io import UnsupportedOperation
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, TextIO, cast
+
+# A fast-forward can replace this file while the old Python code is still running.
+RUNNING_CODE = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 # Where ~/.dotfiles's state file goes, as the sibling watches place theirs: the big disk where there
 # is one, ~/.local/state elsewhere. Each checkout other than ~/.dotfiles keeps a file of its own
@@ -3518,8 +3521,8 @@ def run_tools_step(
 ) -> None:
     """The post-update tools step at HEAD, shared by git mode and jj mode.
 
-    The run judges TOOLS NOT INSTALLED and records a pass (tools_ok_head) in the state file it uses
-    (rule B): a State that is not writable commits neither."""
+    The run judges TOOLS NOT INSTALLED and records a pass for HEAD and the running code in the state
+    file it uses (rule B): a State that is not writable commits neither."""
     data = state.data
     try:
         target = catalog_target(repo, options.fetch_timeout)
@@ -3528,9 +3531,8 @@ def run_tools_step(
         judged.add("tools")
         found["tools"] = f"marketplace freshness is UNKNOWN: {error}"
         return
-    if not moved and not stale and data.get("tools_ok_head") == head and not (
-        is_home_dotfiles(repo) and "tools" in data.get("incidents", {})
-    ):
+    passed = data.get("tools_ok_head") == head and data.get("tools_ok_code") == RUNNING_CODE
+    if passed and not moved and not stale and not (is_home_dotfiles(repo) and "tools" in data.get("incidents", {})):
         return
     judged.add("tools")
     why = install_tools(repo, options, target) if target is not None else install_tools(repo, options)
@@ -3538,6 +3540,7 @@ def run_tools_step(
         found["tools"] = why + f"\n  {display_path(repo)} is at {short(head)}. The next run tries again."
     else:
         data["tools_ok_head"] = head
+        data["tools_ok_code"] = RUNNING_CODE
 
 
 def path_identity(path: Path) -> tuple[int, int] | None:

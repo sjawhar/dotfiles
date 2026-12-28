@@ -255,10 +255,6 @@ class Harness(unittest.TestCase):
 
         return json.loads(self.state.read_text())
 
-    def tools_passed(self) -> None:
-        """A state whose tools step already passed at HEAD, so a run skips that step."""
-        self.state.write_text(json.dumps({"tools_ok_head": self.head()}))
-
     def show(self, case: str, messages: list[str], before: dict, after: dict) -> None:
         print(f"\n===== {case}: {len(messages)} report(s) in the run's log", file=sys.stderr)
         for text in messages:
@@ -1222,20 +1218,20 @@ class KnivesRegistry(RegistryCopy, Harness):
         self.assertIn("\n    +# a hand edit\n", messages[0])
         self.assertIn("~/.config/knives/repos.toml keeps what it held.", messages[0])
 
-    def test_the_first_run_of_this_code_at_head_renders_once_and_skips_the_tools_step(self) -> None:
-        # The timer run that pulled this change was the old dotfiles-follow: the checkout is at
-        # HEAD, its tools passed there, and the copy holds what install.sh wrote, with no record.
-        self.tools_passed()
+    def test_the_first_run_at_head_renders_once_and_retries_a_head_only_tools_pass(self) -> None:
+        # The released follower recorded success after moving to this head.
+        self.state.write_text(json.dumps({"tools_ok_head": self.head()}))
         self.copy.parent.mkdir(parents=True)
         self.copy.write_text("# what install.sh wrote from an older knives/repos.toml\n")
         self.assertFalse(self.render_record.exists())
         self.assertEqual(self.run_follow(), [])
         self.assert_copy_renders(REGISTRY_V1)
-        self.assertEqual(self.installs(), 0)
+        self.assertEqual(self.installs(), 1)
+        self.assertEqual(self.state_data()["tools_ok_code"], hashlib.sha256(SCRIPT.read_bytes()).hexdigest())
         written = (self.identity(self.copy), self.identity(self.render_record))
         self.assertEqual(self.run_follow(now=1_000_600.0), [])
         self.assertEqual((self.identity(self.copy), self.identity(self.render_record)), written)
-        self.assertEqual(self.installs(), 0)
+        self.assertEqual(self.installs(), 1)
 
     @unittest.skipIf(os.geteuid() == 0, "root writes into a read-only directory")
     def test_a_render_that_cannot_write_stops_nothing_is_said_once_and_clears(self) -> None:
