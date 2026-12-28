@@ -547,7 +547,7 @@ jq = "1.8.2"
 ripgrep = "16.0.0"
 rust = "1.98.0"
 starship = "1.28.0"
-uv = "0.12.24"
+uv = "0.13.15"  # was 0.12.24; theorem-labs/binary-equivalence-taiga's pyproject files require uv >=0.13 (`required-version`)
 yq = "4.54.3"
 zoxide = "0.10.0"
 
