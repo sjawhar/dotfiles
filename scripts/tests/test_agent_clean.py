@@ -11888,10 +11888,16 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
     def test_a_notice_shortens_the_path_of_a_long_recovery_cause_and_keeps_its_pid_and_error_whole(self) -> None:
         # Re-proof of 722da0b8: with a 159-byte path, which a staged name carries, the recovery cause passed
         # its 240 characters and the notice ended in "Permission de…". The path gives way in its middle.
+        # The cause holds the pid, so a 159-byte path passed LEFTOVERS_CAUSE only with a pid of five digits or
+        # more, which a fresh CI runner's first tests do not get (pid 9143 in run 52206228314). The path is now
+        # as long as takes the cause past it with a pid of one digit.
         sessions = self.root / "session-tmp"
-        folder = sessions / ("p" * (159 - len(str(sessions)) - 1))
-        self.assertEqual(len(str(folder)), 159)
+        cause = "cannot tell whether the run that staged {}, pid {}, still runs: Permission denied"
+        length = self.m.LEFTOVERS_CAUSE - len(cause.format("", ""))
+        folder = sessions / ("p" * (length - len(str(sessions)) - 1))
+        self.assertEqual(len(str(folder)), length)
         later, unreadable = self.unreadable_owner(folder)
+        self.assertGreater(len(cause.format(folder, later.pid)), self.m.LEFTOVERS_CAUSE)
 
         def quiet(_step: object) -> None:
             return None

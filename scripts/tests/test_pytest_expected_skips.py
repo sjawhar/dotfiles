@@ -249,3 +249,127 @@ def test_no_report_is_no_pass(tmp_path):
 def test_an_entry_under_no_reason_is_refused(tmp_path):
     r = run(tmp_path, SUITE, "t/test_a.py::A::test_skips\n")
     assert (r.returncode, r.stdout.strip()) == (1, "FAIL: the skip list names t/test_a.py::A::test_skips under no reason")
+
+
+# Shards: each runs some of the files into a report of its own, and the guard holds the reports together as one run's.
+def run_shards(tmp: Path, files: dict[str, str], listed: str, shards: list[list[str]],
+               missing: int | None = None) -> subprocess.CompletedProcess[str]:
+    for name, text in files.items():
+        (tmp / "t" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp / "t" / name).write_text(text, encoding="utf-8")
+    path = os.pathsep.join(filter(None, (str(PLUGINS), os.environ.get("PYTHONPATH"))))
+    reports = [f"report-{i}.xml" for i in range(1, len(shards) + 1)]
+    for report, shard in zip(reports, shards):
+        if report != f"report-{missing}.xml":
+            subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "pytest_collected_ids",
+                            "-o", "junit_family=xunit1", f"--junitxml={report}", *shard], cwd=tmp, capture_output=True,
+                           text=True, env={**os.environ, "PYTHONPATH": path})
+    return subprocess.run([sys.executable, str(SCRIPT), *reports, "t"], cwd=tmp, capture_output=True, text=True,
+                          env={**os.environ, "EXPECTED_SKIPS": listed})
+
+
+def fails(r: subprocess.CompletedProcess[str]) -> list[str]:
+    return [line for line in r.stdout.splitlines() if line.startswith("FAIL")]
+
+
+def test_the_shards_that_ran_every_file_once_pass_together(tmp_path):
+    # Each shard's report holds a listed skip of its own, and neither holds the other's file.
+    r = run_shards(tmp_path, SUITE, LISTED, [["t/test_a.py"], ["t/test_b.py", "t/sub/test_c.py"]])
+    assert r.returncode == 0, r.stdout
+    assert "7 collected, 4 ran, 3 skipped, in 3 files, from 2 reports" in r.stdout
+
+
+def test_a_file_no_shard_ran_fails(tmp_path):
+    r = run_shards(tmp_path, SUITE, LISTED, [["t/test_a.py"], ["t/test_b.py"]])
+    assert r.returncode == 1
+    assert fails(r) == [f"FAIL: t/sub/test_c.py {RAN_NONE}"]
+
+
+def test_a_test_two_shards_ran_fails(tmp_path):
+    r = run_shards(tmp_path, SUITE, LISTED, [["t/test_a.py", "t/sub/test_c.py"], ["t/test_b.py", "t/sub/test_c.py"]])
+    assert r.returncode == 1
+    assert fails(r) == ["FAIL: t/sub/test_c.py::test_runs is in 2 reports: the shards that wrote them overlap"]
+
+
+def test_a_missing_shard_report_is_no_pass(tmp_path):
+    r = run_shards(tmp_path, SUITE, LISTED, [["t/test_a.py"], ["t/test_b.py", "t/sub/test_c.py"]], missing=2)
+    assert r.returncode == 1
+    assert fails(r) == ["FAIL: cannot tell what ran: 3 test files under t, and the report report-1.xml is there, "
+                        "the report report-2.xml is missing"]
+
+
+# With --files, the guard also expects to run the files the list names (pytest's own list, in scripts-tests): a doctest
+# text file it names is held to a test that ran like any other, and a .py file of its walk that pytest left out is still
+# expected.
+def guard_files(tmp: Path, names: list[str] | None, listed: str = LISTED) -> subprocess.CompletedProcess[str]:
+    if names is not None:
+        _ = (tmp / "files.txt").write_text("".join(f"{name}\n" for name in names), encoding="utf-8")
+    return subprocess.run([sys.executable, str(SCRIPT), "--files", "files.txt", "report.xml", "t"], cwd=tmp,
+                          capture_output=True, text=True, env={**os.environ, "EXPECTED_SKIPS": listed})
+
+
+NOTES = {**SUITE, "test_notes.txt": ">>> 1 + 1\n2\n"}
+FOUND = ["t/sub/test_c.py", "t/test_a.py", "t/test_b.py", "t/test_notes.txt"]
+
+
+def test_the_files_a_list_names_are_the_files_it_expects_to_run(tmp_path):
+    assert run(tmp_path, NOTES, LISTED).returncode == 0
+    r = guard_files(tmp_path, FOUND)
+    assert r.returncode == 0, r.stdout
+    assert "    1 ran  t/test_notes.txt" in r.stdout.splitlines()
+    assert "8 collected, 5 ran, 3 skipped, in 4 files" in r.stdout
+
+
+def test_a_file_the_list_names_that_ran_no_test_fails(tmp_path):
+    assert run(tmp_path, NOTES, LISTED, "--deselect=t/test_notes.txt::").returncode == 0
+    r = guard_files(tmp_path, FOUND)
+    assert r.returncode == 1
+    assert fails(r) == [f"FAIL: t/test_notes.txt {RAN_NONE}"]
+
+
+@pytest.mark.parametrize("files,args", [
+    ({**NOTES, "conftest.py": "collect_ignore = ['sub/test_c.py']\n"}, ()),
+    (NOTES, ("--ignore=t/sub/test_c.py",)),
+])
+def test_a_file_the_walk_finds_and_pytest_left_out_is_still_expected(tmp_path, files, args):
+    assert run(tmp_path, files, LISTED, *args).returncode == 1
+    r = guard_files(tmp_path, [f for f in FOUND if f != "t/sub/test_c.py"])
+    assert r.returncode == 1
+    assert fails(r) == [f"FAIL: t/sub/test_c.py {RAN_NONE}"]
+
+
+@pytest.mark.parametrize("names", [None, []])
+def test_a_list_that_cannot_be_read_or_names_no_file_is_no_pass(tmp_path, names):
+    assert run(tmp_path, NOTES, LISTED).returncode == 0
+    r = guard_files(tmp_path, names)
+    assert r.returncode == 1
+    assert fails(r) == ["FAIL: cannot tell what ran: 0 test files under t and listed in files.txt, and the report "
+                        + "report.xml is there"]
+
+
+def collected_files(tmp: Path) -> list[str]:
+    """pytest's own list of the test files under t, written to files.txt as scripts-tests' shards write it."""
+    path = os.pathsep.join(filter(None, (str(PLUGINS), os.environ.get("PYTHONPATH"))))
+    _ = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "pytest_collected_ids",
+                        "--collect-only", "--collected-files=files.txt", "t"], cwd=tmp, capture_output=True, text=True,
+                       env={**os.environ, "PYTHONPATH": path})
+    return (tmp / "files.txt").read_text(encoding="utf-8").splitlines()
+
+
+# The guard's own scan does not go through a link to a directory (Path.rglob). pytest's list holds the files pytest
+# collects through one, and only those: pytest does not walk a link named for a directory it skips (norecursedirs).
+@pytest.mark.parametrize("name,collected", [("linked", True), ("build", False)])
+def test_a_file_behind_a_link_is_expected_where_pytest_collects_it(tmp_path, name, collected):
+    (tmp_path / "elsewhere").mkdir()
+    _ = (tmp_path / "elsewhere" / "test_l.py").write_text("def test_l():\n    pass\n", encoding="utf-8")
+    (tmp_path / "t").mkdir()
+    (tmp_path / "t" / name).symlink_to("../elsewhere", target_is_directory=True)
+    assert run(tmp_path, SUITE, LISTED, f"--deselect=t/{name}/test_l.py::").returncode == 0
+    assert (f"t/{name}/test_l.py" in collected_files(tmp_path)) == collected
+    r = guard_files(tmp_path, None)
+    if collected:
+        assert r.returncode == 1
+        assert fails(r) == [f"FAIL: t/{name}/test_l.py {RAN_NONE}"]
+    else:
+        assert r.returncode == 0, r.stdout
+        assert "7 collected, 4 ran, 3 skipped, in 3 files" in r.stdout

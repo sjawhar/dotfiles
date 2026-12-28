@@ -1,12 +1,22 @@
 name: scripts-tests
 
 # The tests under scripts/tests, run as the root AGENTS.md documents: `PYTHONPATH=. uvx pytest
-# scripts/tests` from the root, on an ubuntu-24.04 runner given sami-devbox's tools and layout where
+# scripts/tests` from the root, on ubuntu-24.04 runners given sami-devbox's tools and layout where
 # the tests look for them. They read files all over the repository (shims/, installers/, devbox/,
 # agentbox/, agent-secrets/, .claude/, .bashrc and more), so every change runs them, not only a
 # change under scripts/. The push trigger checks main as merged, since a squash merge can land on a
 # main that moved under its pull request. scripts/dotfiles-publish merges without waiting for this
-# job, and no rule makes it required.
+# workflow, and no rule makes it required.
+#
+# One after another the files took 43 minutes at the median and 51 at the 90th percentile (the
+# successful scripts-tests jobs of the seven days to 2026-12-28), so shard jobs split them, each
+# running whole files one after another on a runner of its own: the files wait out real deadlines
+# and share paths and a database, so they do not run in parallel on one runner. Each shard lists the
+# test files pytest finds, and scripts/pytest-shard gives each file to one shard by the seconds it
+# took, as .github/scripts-tests-weights.json records them; `scripts/pytest-shard --weights` makes
+# that file again from the scripts-tests-shard-junit-* reports of runs on main. The scripts-tests
+# job then checks the shards: every test file pytest found ran in exactly one shard
+# (`scripts/pytest-shard --check`), and their reports together hold no skip the list does not name.
 on:
   push:
     branches: [main]
@@ -16,12 +26,17 @@ permissions:
   contents: read
 
 jobs:
-  scripts-tests:
+  scripts-tests-shard:
+    name: shard ${{ matrix.shard }} of ${{ strategy.job-total }}
+    strategy:
+      # Every shard runs to its end, so one failure leaves the others' results to read.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
     runs-on: ubuntu-24.04
-    # A whole run took 37 minutes (run 44955611146, 2026-11-21: 3113 tests), 36 of them in pytest
-    # and 13 in test_agentbox_move.py, whose relauncher tests wait out real deadlines. A hung test
-    # stops here.
-    timeout-minutes: 60
+    # The weights put 13.5 minutes of tests in the longest shard, test_agentbox_move.py alone, whose
+    # relauncher tests wait out real deadlines; the four others hold 9.5 each. A hung test stops here.
+    timeout-minutes: 40
     services:
       postgres:
         image: postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
@@ -112,7 +127,34 @@ jobs:
           DISK_GATE_TEST_OTHER_DISK: /mnt/nvme/scratch
         with:
           tests: scripts/tests
-          skips: |
+          shard: ${{ matrix.shard }}
+          shards: ${{ strategy.job-total }}
+          weights: .github/scripts-tests-weights.json
+
+  # The run's result: every shard passed, every test file pytest found was collected in exactly one
+  # shard and ran a test there, and the reports together hold no skip the list does not name.
+  scripts-tests:
+    needs: scripts-tests-shard
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      # One directory for every shard's files, however many artifacts there are: with
+      # merge-multiple off, a lone artifact is unpacked into the path itself, and several each into
+      # a directory of its own.
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: scripts-tests-shard-junit-*
+          path: ${{ runner.temp }}/shards
+          merge-multiple: true
+      - name: every shard passed, every test file ran in one shard, and the skip-list guard
+        env:
+          RESULT: ${{ needs.scripts-tests-shard.result }}
+          SHARDS: ${{ runner.temp }}/shards
+          EXPECTED_SKIPS: |
             # A live test of this machine's own identity, which a runner does not have: it mints a
             # token as dev-sjawhar through the Azure box identity (box_credential_config.json, which
             # installers/gcloud-box.sh writes only on an Azure VM enrolled in box-identity).
@@ -127,3 +169,19 @@ jobs:
             scripts/tests/test_agent_session_sql_limits.py::test_named_resume_never_opens_an_older_sql_copy
             scripts/tests/test_agent_session_sql_limits.py::test_resume_compares_local_bytes_with_sql_prefix
             scripts/tests/test_agent_session_sql_limits.py::test_batched_part_verification_rolls_back_the_tree
+        run: |
+          rc=0
+          [[ "$RESULT" == success ]] || { echo "FAIL: the shards' result is $RESULT, not success"; rc=1; }
+          scripts/pytest-shard --check "$SHARDS" || rc=1
+          shopt -s nullglob
+          reports=("$SHARDS"/pytest-junit-*-of-*.xml)
+          found=("$SHARDS"/found-1-of-*.txt)
+          # The guard holds each test file pytest found (shard 1's list: --check holds every shard's
+          # to it) to a test that ran, and every report to the skip list. --check has said what is
+          # missing when there is no report or list.
+          if ((${#reports[@]} && ${#found[@]} == 1)); then
+            scripts/pytest-expected-skips --files "${found[0]}" "${reports[@]}" scripts/tests || rc=1
+          else
+            rc=1
+          fi
+          exit "$rc"
