@@ -230,7 +230,8 @@ out first. Before removal the cleaner prefixes its suffix with "removing-"; the 
 step but bazel-orphans (not a Bazel removal worker's) moves one whose rm never starts (the budget
 spent, rm that could not start, a SIGTERM before it) back, and one whose rm failed once it had started
 keeps its mark. A SIGTERM's stop is held back from before the mark until rm starts or the directory is
-back (StopHold), and then raised; a stop held back starts no rm.
+back (StopHold), but not while a Bazel tree's chmod runs (an hour at most), and then raised; a stop held
+back starts no rm, and adds no failure of its own: the stop, with its sender, is the step's failure.
 A run stopped in between (a SIGTERM, an error) moves back each directory it has not decided before it
 ends. SIGTERM is taken from before staging recovery: one sent during it stops recovery, which takes
 back a cache directory's discard mark it wrote before its rm, and no step runs. The
@@ -1039,13 +1040,16 @@ def run(args: list[str], cwd: str | None = None, timeout: float = 600,
         launched: Callable[[], None] | None = None) -> subprocess.CompletedProcess[str] | str:
     """ARGS' result, with STDIN as its input, or why it could not start (a NotStarted: no process of it
     ran), timed out, or failed once it had started (killed then, as subprocess.run does). LAUNCHED is
-    called once its process has started, before the run waits on it. Its program is found on
-    command_env's PATH."""
+    called once its process has started, before the run waits on it; with it, a stop held back
+    (StopHold) by then starts none (STOPPING). Its program is found on command_env's PATH."""
+    env = command_env()
+    if launched is not None and stop_pending():  # the last look before its start: none starts
+        return STOPPING
     try:
         # SIGTERM unblocked (take_sigterm): a command stops with the run when systemd stops it.
         process = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=pass_fds,
-                                   env=command_env(),
+                                   env=env,
                                    preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}))
     except OSError as e:
         return NotStarted(f"could not start: {e}")
@@ -4022,7 +4026,9 @@ class StopHold:
     from just before a removal's mark until its rm has started (release, which remove passes to run as
     LAUNCHED) or the mark is taken back, so no stop falls in between and leaves a mark that says an rm
     began when none did. A stop held back makes remove start no rm (stop_pending); release, at most
-    once, lets it through, and Terminated is raised there."""
+    once, lets it through, and Terminated is raised there. Paused (remove, while a Bazel tree's chmod
+    runs, which can take an hour), a stop goes through at once, and the caller puts the directory back.
+    """
 
     def __init__(self) -> None:
         self.mask: set[int | signal.Signals] | None = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
@@ -4032,20 +4038,35 @@ class StopHold:
         if mask is not None:
             _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
+    def pause(self) -> None:
+        if self.mask is not None:
+            _ = signal.pthread_sigmask(signal.SIG_SETMASK, self.mask)
+
+    def resume(self) -> None:
+        if self.mask is not None:
+            _ = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+
 
 def stop_pending() -> bool:
     """Whether a SIGTERM's stop waits, held back (StopHold)."""
     return signal.SIGUSR1 in signal.sigpending()
 
 
+# Why remove() started no rm while a stop was held back: no failure of its own, as the stop (Terminated,
+# raised as the hold ends) is the step's failure, with its sender.
+STOPPING = NotStarted("the run is stopping")
+
+
 def remove(path: str, apply: bool, writable: bool = False, name: str = "", *, lock_fd: int | None = None,
-           before_rm: Callable[[], str | None] | None = None, launched: Callable[[], None] | None = None) -> str | None:
+           before_rm: Callable[[], str | None] | None = None, launched: Callable[[], None] | None = None,
+           hold: StopHold | None = None) -> str | None:
     """Remove PATH whole, in place: `rm -rf --one-file-system`, which never descends into another
     filesystem mounted inside it, said as NAME (its name before its quarantine). WRITABLE gives
     directories write access first (Bazel makes parts read-only). Neither command starts once the run's time
     budget is spent (Budget), or a stop is held back (StopHold), checked before each, and one under way
     stops at the budget: what is left stays where it is, said, for the next run to finish. BEFORE_RM can
-    return the marked path to remove; LAUNCHED is called once rm has started (run).
+    return the marked path to remove; LAUNCHED is called once rm has started (run). HOLD, a stop held
+    back since the mark, is paused while the chmod runs.
     Return the reason on failure, a NotStarted when no rm ran (the budget, a stop held back, or rm
     could not start), otherwise None."""
     if not apply:
@@ -4068,23 +4089,30 @@ def remove(path: str, apply: bool, writable: bool = False, name: str = "", *, lo
     if spent():
         return NotStarted("the run's time budget is spent")
     if stopping():
-        return NotStarted("the run is stopping")
+        return STOPPING
     # A worker can be killed while its rm is still in uninterruptible I/O.
     # Keep the lock open in that subprocess as well as in the worker itself.
     run_removal = run if lock_fd is None else partial(run, pass_fds=(lock_fd,))
     if writable:
-        chmod = run_removal([sys.executable, "-I", "-c", WRITABLE_DIRECTORIES, path],
-                            timeout=min(3600.0, max(1.0, BUDGET.left())))
+        if hold is not None:
+            hold.pause()
+        try:
+            chmod = run_removal([sys.executable, "-I", "-c", WRITABLE_DIRECTORIES, path],
+                                timeout=min(3600.0, max(1.0, BUDGET.left())))
+        finally:
+            if hold is not None:
+                hold.resume()
         if isinstance(chmod, str):
             say(f"chmod {path}: {chmod}")
         if spent():
             return NotStarted("the run's time budget is spent")
     if before_rm is not None:
         path = before_rm() or path
-    timeout = min(36000.0, max(1.0, BUDGET.left()))
-    if stopping():  # held back since before the mark, or arrived since: no rm starts
-        return NotStarted("the run is stopping")
-    r = run_removal(["rm", "-rf", "--one-file-system", "--", path], timeout=timeout, launched=launched)
+    r = run_removal(["rm", "-rf", "--one-file-system", "--", path], timeout=min(36000.0, max(1.0, BUDGET.left())),
+                    launched=launched)
+    if r is STOPPING:  # a stop held back since the mark, or come since, as rm was to start (run): none started
+        say(f"the run is stopping: {name or path} is not removed")
+        return STOPPING
     if isinstance(r, NotStarted):  # no rm ran: all of it is still there
         say(f"FAILED to remove {path}: rm {r}")
         return NotStarted(f"cannot remove {name or path}: rm {r}")
@@ -5982,7 +6010,7 @@ class Step:
 
             try:
                 cause = remove(staged, True, item.writable, name=item.path, lock_fd=self.lock_fd, before_rm=rm_starts,
-                               launched=launched)
+                               launched=launched, hold=hold)
             except RemovalRefused:
                 raise
             except BaseException:
@@ -5990,7 +6018,7 @@ class Step:
                     self.restore_refused(item, staged, ("unknown", "the run stopped before its rm began"), stopping=True)
                 raise
             if isinstance(cause, NotStarted):
-                if not BUDGET.reached:
+                if not BUDGET.reached and cause != STOPPING:
                     self.fail(cause)
                 raise RemovalRefused(BUDGET_KEEP if BUDGET.reached else ("unknown", cause))
             return cause

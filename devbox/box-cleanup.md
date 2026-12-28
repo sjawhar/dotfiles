@@ -545,7 +545,8 @@ the staged name, or `discard-` if a replacement already exists. The serial remov
 `bazel-orphans` (not a Bazel removal worker's) moves a `removing-` directory back when its `rm` never
 starts (the time budget spent, `rm` that could not start, a SIGTERM before it), and keeps the mark of
 one whose `rm` failed once it had started. A SIGTERM's stop is held back from before the mark until
-`rm` starts or the directory is back, then raised; a stop held back starts no `rm`. SIGTERM is taken from before staging recovery: one sent during it stops
+`rm` starts or the directory is back, but not while a Bazel tree's `chmod` runs, then raised; a stop
+held back starts no `rm`, and the step's failure is the stop, with its sender. SIGTERM is taken from before staging recovery: one sent during it stops
 recovery, which takes back a cache directory's `discard-` mark it wrote before its `rm`, and no step runs. A later run checks these entries
 again before resuming removal and never restores a possibly partial tree. For unmarked entries it
 tries a restore and checks any collision as described above. Recovery touches no entry of a run
