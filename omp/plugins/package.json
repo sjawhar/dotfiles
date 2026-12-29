@@ -10,5 +10,8 @@
     "gws-accounts": "github:sjawhar/gws-accounts#v0.2.1",
     "secretsd": "github:sjawhar/forward#v3.8.9",
     "superpowers": "github:obra/superpowers#v7.1.0"
+  },
+  "patchedDependencies": {
+    "superpowers@github:obra/superpowers#c14dfd8": "patches/superpowers@github%3Aobra%2Fsuperpowers#c14dfd8.patch"
   }
 }
