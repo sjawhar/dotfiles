@@ -13,6 +13,7 @@ import { cuts, resumed } from "./resumed-session";
 mock.module("@oh-my-pi/pi-ai", () => ({ completeSimple: async () => undefined, retryTransientCompletion: (run: () => unknown) => run() }));
 // The bash gate's binding imports omp's interceptor modules, which resolve only inside omp: these are the same modules by path, and the rules omp would read.
 mock.module("@oh-my-pi/pi-coding-agent/exec/settings", () => ({ cfgBashInterceptorEnabled: { override() {} }, cfgBashInterceptorPatterns: { get: () => DEFAULT_RULES } }));
+mock.module("@oh-my-pi/pi-coding-agent/tools/settings", () => ({ cfgLaunchPersist: undefined }));
 mock.module("@oh-my-pi/pi-coding-agent/tools/bash-interceptor", () => ompModules.interceptor);
 mock.module("@oh-my-pi/pi-coding-agent/tools/shell-tokenize", () => ompModules.tokenize);
 
@@ -645,6 +646,28 @@ describe("the extension", () => {
 			expect(await control.beforeAgentStart([BASE_PROMPT])).toBeUndefined();
 			expect(lastRun(control)!.experiments[0]).toEqual({ experiment: "base-v1", arm: "current", status: "control", version: "v2-test" });
 			expect(await control.providerRequest({ system: "omp base" })).toBeUndefined();
+		});
+
+		test("the vendor-base transform says once that omp's base prompt was not found, for a model the module has a text for", async () => {
+			const agentDir = join(directory, "agent");
+			process.env.PI_CODING_AGENT_DIR = agentDir;
+			mkdirSync(join(agentDir, "vendor-base"), { recursive: true });
+			const module = (known: string) => writeFileSync(join(agentDir, "vendor-base", "vendor-base.ts"), [
+				"export function vendorBase() { return undefined; }",
+				"export function vendorBasePayload() { return undefined; }",
+				`export function resolveVariant(model) { return model?.provider === "${known}" ? {} : undefined; }`,
+			].join("\n"));
+			const base = { name: "base-v1", startsAt, current: "current", arms, transform: "vendor-base" };
+			declare(base);
+			module("another provider");
+			const root = await bindLive(rootIn({ ...base, transform: "vendor" }, "rewrite"));
+			await root.start();
+			await root.beforeAgentStart(PROMPT);
+			expect(root.warnings).toEqual([]);
+			module("anthropic");
+			await root.beforeAgentStart(PROMPT);
+			await root.beforeAgentStart(PROMPT);
+			expect(root.warnings).toEqual(["vendor base: omp's base prompt was not found, so the model gets omp's own prompt"]);
 		});
 
 		describe("the default transform", () => {
