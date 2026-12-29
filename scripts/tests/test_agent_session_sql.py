@@ -487,7 +487,7 @@ def test_obsolete_storage_list_does_not_override_the_runtime_dsn(launch: Fixture
 def test_adopt_ignores_jsonl_in_artifact_directories(launch: Fixture) -> None:
     run, _, transcript, child, rows, _ = launch
     tree = transcript.with_suffix("")
-    for directory in ("LoCaL/nested", "sub/BTW-History", "annotation-drafts", "sub/URL-SEARCH"):
+    for directory in ("LoCaL/nested", "sub/BTW-History", "annotation-drafts", "sub/URL-SEARCH", "CaRrY"):
         artifact = tree / directory / "event.jsonl"
         artifact.parent.mkdir(parents=True)
         artifact.touch()

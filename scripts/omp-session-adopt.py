@@ -55,7 +55,9 @@ NAME = re.compile(rf"^.+_({UUID})\.jsonl$")
 # packages/coding-agent/src/session/session-storage.ts:392-415 at ecd0e610).
 STEM = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_([^./\\]+)(?:\.[^/\\]*)?")
 ID_TEMPLATE = "00000000-0000-0000-0000-000000000000"
-ARTIFACT_DIRS = frozenset({"local", "btw-history", "annotation-drafts", "url-search"})
+# Folders in a session tree whose .jsonl files are not the session's own: omp's artifact folders,
+# and `carry`, where agents keep copies of other transcripts with the originals' old mtimes.
+ARTIFACT_DIRS = frozenset({"local", "btw-history", "annotation-drafts", "url-search", "carry"})
 
 
 def is_id_prefix(key: str) -> bool:
