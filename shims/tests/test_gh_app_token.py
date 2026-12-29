@@ -2214,7 +2214,9 @@ class ConfigAboveThisCheckout(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
-        self.root = Path(self.temp_dir.name)
+        # Resolved: mise reports the directory it runs in with every link resolved, and a TMPDIR
+        # that is a link would make every path below read as another one.
+        self.root = Path(self.temp_dir.name).resolve()
         self.checkout = self.root / "opt" / "sami" / "dotfiles"
         (self.checkout / "shims").mkdir(parents=True)
         shutil.copy2(MODULE_PATH, self.checkout / "shims" / "gh-app-token")
@@ -2226,6 +2228,12 @@ class ConfigAboveThisCheckout(unittest.TestCase):
         self.above.write_text('[settings]\nparanoid = true\ntrusted_config_paths = ["/nowhere"]\n')
         self.home = self.root / "home"
         (self.home / ".config").mkdir(parents=True)
+        # An empty system config dir in place of /etc/mise, so what this machine trusts by path, and
+        # whether it is paranoid, decide nothing here: with the machine's own, a system
+        # trusted_config_paths entry covering the fixture turns the first case's control from the
+        # refusal it tests for into a pass.
+        self.system = self.root / "system"
+        self.system.mkdir()
 
     @contextmanager
     def caller(self, **extra: str) -> Iterator[ModuleType]:
@@ -2238,6 +2246,7 @@ class ConfigAboveThisCheckout(unittest.TestCase):
             "MISE_DATA_DIR": str(self.root / "mise-data"),
             "MISE_CACHE_DIR": str(self.root / "mise-cache"),
             "MISE_STATE_DIR": str(self.root / "mise-state"),
+            "MISE_SYSTEM_CONFIG_DIR": str(self.system),
             **extra,
         }
         with patch.dict(os.environ, environment, clear=True):
@@ -2276,23 +2285,28 @@ class ConfigAboveThisCheckout(unittest.TestCase):
         self.assertIn(f"Config files in {self.above} are not trusted", control.stderr)
 
     def test_the_config_of_this_checkout_is_read_and_nothing_above_it_is(self):
-        # A caller that names its own global config, and CI=true, as omp's bash tool sets it: mise
-        # then trusts every config file it reads, so `mise config ls` lists them all, and what the
-        # ceiling takes out of the list is what it took out of the mint. This checkout's own
-        # mise.toml stays, since the ceiling is the directory above it and mise does not read the
-        # ceiling's own config.
+        # A caller that names its own global config, and CI=true, as omp's bash tool sets it: outside
+        # paranoid mise then trusts every config file it reads, so `mise config ls` lists them all,
+        # and what the ceiling takes out of the list is what it took out of the mint. This checkout's
+        # own mise.toml stays, and the config of the directory above it goes, which is the ceiling
+        # itself: a ceiling one directory higher would keep that one, and one on the checkout would
+        # drop the checkout's own.
         machine_mise()
         global_config = self.root / "global" / "config.toml"
         global_config.parent.mkdir()
-        global_config.write_text("[settings]\nparanoid = true\n")
+        global_config.write_text("[settings]\nparanoid = false\n")
+        beside = self.checkout.parent / "mise.toml"
+        beside.write_text('[tools]\nbat = "0.26.2"  # the directory above the checkout\n')
         with self.caller(CI="true", MISE_GLOBAL_CONFIG_FILE=str(global_config)) as module:
             _, environment = module.client_command()
         result = self.mise_run(environment, "config", "ls")
         self.assertEqual(result.returncode, 0, f"{result.stdout}{result.stderr}")
         self.assertIn(str(self.checkout / "mise.toml"), result.stdout)
+        self.assertNotIn(str(beside), f"{result.stdout}{result.stderr}")
         self.assertNotIn(str(self.above), f"{result.stdout}{result.stderr}")
         control = self.mise_run(self.without_the_ceiling(environment), "config", "ls")
         self.assertEqual(control.returncode, 0, f"{control.stdout}{control.stderr}")
+        self.assertIn(str(beside), control.stdout)
         self.assertIn(str(self.above), control.stdout)
 
 

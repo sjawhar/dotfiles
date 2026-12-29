@@ -721,15 +721,22 @@ def mise_tool_environment() -> dict[str, str]:
     own config it does not read (mise's ceiling_paths, after git's GIT_CEILING_DIRECTORIES); so this
     checkout's mise.toml is still read, and the directories it happens to sit under are not. They
     belong to the image or the machine, and this shim chose them no more than it chose the caller's
-    checkout, which it runs these tools in OWN_CHECKOUT to leave. In a pod of Sami's image before
-    theorem-labs/sami 267ca9f2, with the dotfiles at /opt/sami/dotfiles, mise read the image's own
-    /opt/mise/config.toml as the project config mise/config.toml of /opt and refused it untrusted
-    under paranoid: the agent-secrets shim exited 1 and every mint by a caller with no
-    MISE_GLOBAL_CONFIG_FILE failed with "error parsing config file: /opt/mise/config.toml", which
-    stopped a merge train's App merges on 2026-12-29 at 12:34Z (dispatch://INFRA-9191). Where mise
-    trusts such a config instead (CI=true, which omp's bash tool sets), its [env] _.source script
-    and PYTHONPATH run inside the mint. A caller's own MISE_CEILING_PATHS is replaced, not kept: it
-    is the ceiling for the directory the caller runs in, and these tools run in this checkout."""
+    checkout, which it runs these tools in OWN_CHECKOUT to leave. It bounds that search alone: the
+    system config, and the global config whichever variable names it, are read by name and stay.
+    In a pod of Sami's image before theorem-labs/sami 267ca9f2, with the dotfiles at
+    /opt/sami/dotfiles, mise read the image's own /opt/mise/config.toml as the project config
+    mise/config.toml of /opt and refused it untrusted under paranoid: the agent-secrets shim exited
+    1 and every mint by a caller with no MISE_GLOBAL_CONFIG_FILE failed with "error parsing config
+    file: /opt/mise/config.toml", which stopped a merge train's App merges on 2026-12-29 at 12:34Z
+    (dispatch://INFRA-9191). An ancestor's config that mise trusts instead is worse than one it
+    refuses: mise runs the [env] _.source script and the PYTHONPATH of a trusted config, so that
+    directory's owner would run code inside the mint.
+
+    Two limits. mise reads this variable as a path list, split on the path separator, so a checkout
+    under a directory whose name holds a colon has no ceiling; and a mise older than the setting
+    (jdx/mise#6041) ignores it and reads the ancestors as before, which is what this shim did until
+    2026-12-29. A caller's own MISE_CEILING_PATHS is replaced, not kept: a ceiling belongs to the
+    directory the process runs in, and these tools run in this checkout."""
     refuse_under_own_client()
     return {
         **os.environ,
