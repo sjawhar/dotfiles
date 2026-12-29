@@ -200,7 +200,20 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    - It runs `plugin upgrade <plugin>@<current name>` for each of the four that is below its lock
      entry, with no second fetch.
    - A manifest-only release requires the replacement plugin to be installed and active before
-     either legacy plugin upgrades. If the marketplace step fails, it restores the saved Oh My Pi
+     either legacy plugin upgrades. agent-infra is current when its copy is in Oh My Pi's own
+     directory of copies (`omp/plugins/cache/plugins`) and holds exactly the files of the fetched
+     catalog's package, each with the same bytes and executable bit, so an extra file or a symbolic
+     link makes the copy stale; and when, where its catalog entry states a version, the copy is at
+     or above it. An entry may state none, by leaving the key out or by `null`. Oh My Pi 18.18.6
+     records the version that the package's `.claude-plugin/plugin.json` states, else the entry's,
+     else the package's `package.json`'s, and `0.0.0` only when none states one, as for agent-infra;
+     so only the files say whether the
+     copy is the catalog's. The step installs, upgrades and enables nothing for agent-infra, after
+     the catalog's own fetch, when the entry states a version that the plugin.json contradicts,
+     when the fetched package holds or is reached through a link, or when agent-infra's user
+     record has no installPath, which Oh My Pi does not load. A relative installPath, or one
+     naming a link, is not a copy of Oh My Pi's own, so one upgrade replaces it.
+     If the marketplace step fails, it restores the saved Oh My Pi
      downloads and their registrations. If it cannot confirm or restore a download, it keeps the
      backup and reports its path. It does not undo installed package changes: if one upgrade
      succeeded before another failed, the next run retries with that progress intact.
@@ -217,6 +230,12 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    requires gets `shims/omp plugin marketplace update <source>` and
    `shims/omp plugin upgrade <name>@<source>`. A plugin of the team catalog outside the four gets
    the upgrade alone, since the step fetched its catalog, and nothing when that fetch failed.
+   `agent-infra@agent-infra` gets nothing here: the step above keeps it at the fetched catalog's
+   package. With no version in its catalog entry, plugin.json or package.json, as agent-infra
+   publishes them, Oh My Pi records that copy as `0.0.0`, so a lock entry for agent-infra above
+   `0.0.0` (none is committed; an install by hand writes one) is never met. An upgrade here would
+   leave another copy and still not meet the entry, a failure on every run. Follow logs such an
+   entry when the record does not meet it.
    Each below-entry plugin is attempted even if another fails. Each omp command has a 60 s cap
    (120 s for a fetch of the team catalog), and the marketplace step has a 300 s budget. Follow
    saves the working lock before plugin commands and restores those bytes after the commands.

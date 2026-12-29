@@ -17,10 +17,21 @@ It models what Oh My Pi 18.18.6 (the pin of mise.toml) does, as measured on that
 - `plugin install <plugin>@<catalog>` exits 1 for an unregistered catalog, for a plugin of the same
   name installed under another ID, and for a marked failure. It installs nothing when the lock
   holds the plugin's name, and exits 0 there by default (see the comment in the script).
-  Otherwise it installs the catalog's version and writes the lock entry.
+  Otherwise it installs and writes the lock entry. It records the version the package's
+  plugin.json states, else the catalog entry's, else 0.0.0, as the pin does. It writes the package
+  to a copy of its own, cache/plugins/<catalog>___<plugin>___<version>, with an @<six characters>
+  suffix while that name is taken, copies the executable bit of its script, and records the copy's
+  absolute path. With --scope=user it adds a user record beside the ID's others; without, the
+  record replaces them.
 - `plugin uninstall <id>` removes the ID and its lock entry, and exits 1 for an ID that is not
   installed or a marked failure (which leaves it installed).
-- `plugin upgrade <id>` sets the catalog's version and writes the lock entry.
+- `plugin upgrade <id>` records the version as install does and writes the lock entry. Where the
+  record has an installPath it writes a new copy as install does and points the record at it,
+  removing the old copy only when its version differs: a copy at the same version stays. It keeps
+  `"enabled": false` and drops any other enabled value, since the pin counts a record with no
+  enabled as enabled. With --scope=user it exits 1, as the pin does, for a record whose
+  installPath is not a string. Without a scope it upgrades such a record in place, which the pin
+  refuses too; some fixtures (test_dotfiles_follow_jj.py's) write records with no installPath.
 - Any other command exits 99, so a command the code should not run fails its test.
 
 The plugins are $DOTFILES_DIR/omp/plugins/installed_plugins.json and the lock is
@@ -31,12 +42,25 @@ Its state is the JSON file FAKE_OMP_STATE (none: no registration and no catalog)
 
     registrations     [[name, source], ...], in the order they were added
     catalogs          {source: {"name": the catalog's current name,
-                                "versions": {plugin: version}}}; a source with no entry keeps the
-                      name it is registered under
+                                "versions": {plugin: version, or null for none},
+                                "manifest_versions": {plugin: the version its plugin.json states,
+                                                      or null for none},
+                                "explicit_null": [plugins whose entry holds "version": null],
+                                "executables": [plugins whose package holds an executable script],
+                                "links": [plugins whose package holds a committed link,
+                                          skills/sample/linked.md to SKILL.md],
+                                "linked_sources": [plugins whose package directory is a committed
+                                                   link to plugins/<plugin>-tree],
+                                "skills": {plugin: the text of its skills/sample/SKILL.md}}};
+                      a source with no entry keeps the name it is registered under. A plugin
+                      whose version is null has no version in its catalog entry or, unless
+                      manifest_versions names it, in its .claude-plugin/plugin.json, as
+                      theorem-labs/agent-infra states none.
     version           a plugin's version where its catalog names none (default "0.2.0")
     fail              {"update": [names], "add": true, "remove": [names],
                        "install": [IDs], "install_noop": [IDs] (exit 0 and install nothing),
-                       "uninstall": [IDs]}
+                       "uninstall": [IDs], "upgrade_extra": [IDs] (exit 0 with an extra file,
+                       extra.txt, in the new copy)}
     lock_refusal_exit the status of the install that the lock refuses (default 0; the pin's is 1)
     list_output       the text `list` prints in place of the registrations
     sleep             {"args": [...], "seconds": n, "marker": path}: the call with exactly these
@@ -91,6 +115,7 @@ SCRIPT = r'''#!/usr/bin/env python3
 # The fake omp of scripts/tests/fake_omp.py, whose docstring says what it models.
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -163,6 +188,9 @@ def bare(source):
 
 
 def catalog(source):
+    """The state's catalog of SOURCE, or None for no catalog or no source (an unregistered name)."""
+    if source is None:
+        return None
     for key, value in state.get("catalogs", {}).items():
         if bare(key) == bare(source):
             return value
@@ -195,10 +223,38 @@ def read_json(path, empty):
 def write_json(path, data):
     path.write_text(json.dumps(data, indent=2) + "\n")
 
-def write_payload(package, plugin, version, retired):
+def recorded(version):
+    """The version the pin records for a plugin whose package states VERSION (None: none)."""
+    return "0.0.0" if version is None else version
+
+
+def manifest_version(source, plugin):
+    """The version the plugin.json of PLUGIN's package states: the catalog's manifest_versions
+    entry where it has one, else its catalog entry's (None: none)."""
+    declared = (catalog(source) or {}).get("manifest_versions", {})
+    return declared[plugin] if plugin in declared else catalog_version(source, plugin)
+
+
+def installed_version(source, plugin):
+    """The version the pin records for PLUGIN: its plugin.json's, else its catalog entry's, else
+    0.0.0, the order Oh My Pi 18.18.6 reads them in for a package in the catalog's own checkout.
+    Oh My Pi reads a package.json's version before 0.0.0; no fixture package holds one."""
+    declared = manifest_version(source, plugin)
+    return recorded(declared if declared is not None else catalog_version(source, plugin))
+
+
+def skill_text(source, plugin):
+    return (catalog(source) or {}).get("skills", {}).get(plugin, "Synthetic skill\n")
+
+
+def executable(source, plugin):
+    return plugin in (catalog(source) or {}).get("executables", [])
+
+
+def write_payload(package, plugin, version, retired, text="Synthetic skill\n", script=False, link=False):
     manifest = package / ".claude-plugin/plugin.json"
     manifest.parent.mkdir(parents=True, exist_ok=True)
-    write_json(manifest, {"name": plugin, "version": version})
+    write_json(manifest, {"name": plugin} if version is None else {"name": plugin, "version": version})
     skill = package / "skills/sample/SKILL.md"
     if retired:
         skill.unlink(missing_ok=True)
@@ -207,7 +263,36 @@ def write_payload(package, plugin, version, retired):
             skill.parent.parent.rmdir()
     else:
         skill.parent.mkdir(parents=True, exist_ok=True)
-        skill.write_text("Synthetic skill\n")
+        skill.write_text(text)
+        if script:
+            run = skill.parent / "scripts/run.sh"
+            run.parent.mkdir(exist_ok=True)
+            run.write_text("#!/bin/sh\necho synthetic\n")
+            run.chmod(0o755)
+        linked = skill.parent / "linked.md"
+        if link and not linked.is_symlink():
+            linked.symlink_to("SKILL.md")
+        elif not link and linked.is_symlink():
+            linked.unlink()
+
+
+def copy_dir(name, plugin, version, previous):
+    """The directory of a new copy of PLUGIN of the catalog NAME, recorded at VERSION, as Oh My Pi
+    18.18.6 names it: cache/plugins/<name>___<plugin>___<version>, with an @<six characters>
+    suffix while that name is taken. It removes PREVIOUS, the installPath of the record the copy
+    replaces, when that is a directory directly in cache/plugins at another version; a copy at the
+    same version stays, as the pin keeps it."""
+    cache = plugins_dir() / "cache/plugins"
+    base = cache / f"{name}___{plugin}___{version}"
+    package, taken = base, 0
+    while package.exists():
+        taken += 1
+        package = base.with_name(f"{base.name}@{taken:06d}")
+    if previous:
+        old = Path(previous)
+        if old.parent == cache and old.is_dir() and old.name.partition("@")[0] != base.name:
+            shutil.rmtree(old)
+    return package
 
 
 def cache_catalog(source, name):
@@ -227,8 +312,24 @@ def cache_catalog(source, name):
     entries = []
     for plugin in names:
         version = catalog_version(source, plugin)
-        write_payload(root / "plugins" / plugin, plugin, version, plugin in found.get("manifest_only", []))
-        entries.append({"name": plugin, "version": version, "source": f"./plugins/{plugin}"})
+        package = root / "plugins" / plugin
+        if plugin in found.get("linked_sources", []) and not package.is_symlink():
+            # The catalog commits its package directory as a link to a sibling directory.
+            target = package.with_name(f"{plugin}-tree")
+            if package.is_dir():
+                package.rename(target)
+            target.mkdir(parents=True, exist_ok=True)
+            package.symlink_to(target.name)
+        write_payload(
+            package, plugin, manifest_version(source, plugin),
+            plugin in found.get("manifest_only", []), skill_text(source, plugin), executable(source, plugin),
+            plugin in found.get("links", []),
+        )
+        if version is not None or plugin in found.get("explicit_null", []):
+            entry = {"name": plugin, "version": version}
+        else:
+            entry = {"name": plugin}
+        entries.append({**entry, "source": f"./plugins/{plugin}"})
     write_json(root / "marketplace.json", {"name": name, "plugins": entries})
 
 
@@ -321,17 +422,19 @@ if args[:2] in (["plugin", "install"], ["plugin", "uninstall"]) and len(args) ==
         refuse(f'Runtime package name "{plugin}" conflicts with installed package "{plugin}"', state.get("lock_refusal_exit", 0))
     if ident in fail.get("install_noop", []):
         sys.exit(0)
-    version = catalog_version(source, plugin)
-    record = {"scope": "user", "version": version}
+    have = installed_version(source, plugin)
+    package = copy_dir(name, plugin, have, None)
+    write_payload(
+        package, plugin, manifest_version(source, plugin), plugin in (catalog(source) or {}).get("manifest_only", []),
+        skill_text(source, plugin), executable(source, plugin),
+    )
+    record = {"scope": "user", "version": have, "installPath": str(package)}
     if explicit_user:
-        package = plugins_dir() / "cache/plugins" / ident
-        write_payload(package, plugin, version, plugin in (catalog(source) or {}).get("manifest_only", []))
-        record["installPath"] = str(package)
         plugins.setdefault(ident, []).append(record)
     else:
         plugins[ident] = [record]
     write_json(installed_path, installed)
-    lock.setdefault("plugins", {})[plugin] = {"version": version, "enabledFeatures": None, "enabled": True}
+    lock.setdefault("plugins", {})[plugin] = {"version": have, "enabledFeatures": None, "enabled": True}
     write_json(lock_path(), lock)
     print(f"\u2714 Installed {ident}")
     sys.exit(0)
@@ -382,22 +485,32 @@ if args[:2] == ["plugin", "upgrade"] and len(args) == 3:
         marker.write_text(json.dumps({"pid": child.pid, "deadline": time.monotonic() + 2}))
         time.sleep(30)
     versions = json.loads(env["FAKE_OMP_VERSIONS"]) if env.get("FAKE_OMP_VERSIONS") else {}
+    source = registered(name)
     if plugin in versions:
-        version = versions[plugin]
+        manifest = versions[plugin]
+        have = recorded(manifest)
     else:
-        source = registered(name)
         if source is None:
             refuse(f'Marketplace "{name}" not found')
-        version = catalog_version(source, plugin)
-    record["version"] = version
-    if explicit_user:
-        package = plugins_dir() / "cache/plugins" / ident
-        retired = plugin in (catalog(registered(name)) or {}).get("manifest_only", [])
-        write_payload(package, plugin, version, retired)
+        manifest = manifest_version(source, plugin)
+        have = installed_version(source, plugin)
+    previous = record.get("installPath")
+    if explicit_user and not isinstance(previous, str):
+        refuse('The "paths[0]" property must be of type string, got undefined')
+    record["version"] = have
+    if record.get("enabled") is not False:
+        # The pin writes enabled into the new record only when it was false.
+        record.pop("enabled", None)
+    if isinstance(previous, str):
+        package = copy_dir(name, plugin, have, previous)
+        retired = plugin in (catalog(source) or {}).get("manifest_only", [])
+        write_payload(package, plugin, manifest, retired, skill_text(source, plugin), executable(source, plugin))
+        if ident in fail.get("upgrade_extra", []):
+            (package / "extra.txt").write_text("written by the upgrade\n")
         record["installPath"] = str(package)
     installed_path.write_text(json.dumps(installed))
     lock = read_json(lock_path(), {"plugins": {}})
-    lock.setdefault("plugins", {}).setdefault(plugin, {})["version"] = version
+    lock.setdefault("plugins", {}).setdefault(plugin, {})["version"] = have
     write_json(lock_path(), lock)
     if plugin == env.get("FAKE_OMP_INVALID_BYTES"):
         os.write(1, b"\xff\n")
@@ -442,10 +555,20 @@ def read_registrations(state_path: Path) -> list[list[str]]:
 
 def write_installed(path: Path, installed: dict[str, str]) -> None:
     """Write an installed_plugins.json at PATH that holds each ID of INSTALLED ({ID: version}) with
-    one record at its version."""
+    one record at its version. Its installPath names the copy Oh My Pi would have made,
+    cache/plugins/<catalog>___<plugin>___<version> beside PATH, which is not there: Oh My Pi
+    18.18.6 refuses a record whose installPath is not an absolute path, and upgrades one whose copy
+    is gone."""
+    copies = path.parent / "cache/plugins"
     path.write_text(json.dumps({
         "version": 2,
-        "plugins": {ident: [{"scope": "user", "version": version}] for ident, version in installed.items()},
+        "plugins": {
+            ident: [{
+                "scope": "user", "version": version,
+                "installPath": str(copies / "___".join((ident.rpartition("@")[2], ident.rpartition("@")[0], version))),
+            }]
+            for ident, version in installed.items()
+        },
     }))
 
 

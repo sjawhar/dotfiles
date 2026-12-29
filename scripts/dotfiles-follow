@@ -63,12 +63,20 @@ What one run does:
      `plugin marketplace list`. It upgrades each of the four that is below its lock entry, with no
      second fetch. A manifest-only engineering or dev-infra release is an exception to the lock
      threshold: the step installs or updates and enables agent-infra first, then upgrades the
-     installed team plugin in place to that release. If agent-infra is not ready, the step
-     leaves the team's installed copies alone. dotfiles-sync and installers/omp.sh run this
-     same step through --team-catalog.
+     installed team plugin in place to that release. agent-infra is current when its installed
+     copy, in Oh My Pi's own directory of copies, holds exactly the files of the fetched catalog's
+     package, each with the same bytes and executable bit, so an extra file or a link makes it
+     stale; and when it is at or above the catalog entry's version where the entry states one. An
+     entry may state none; one that states a version its plugin.json contradicts, or a package that
+    holds or is reached through a link, or a user record with no installPath, stops it before any
+    install, upgrade or enable of agent-infra. If agent-infra is not ready, the step leaves
+     the team's installed copies alone. dotfiles-sync and installers/omp.sh run this same step
+     through --team-catalog.
      Every other lock entry with one installed marketplace record gets, below its entry, a refresh
-     of its catalog (`plugin marketplace update`) and `plugin upgrade`; a plugin of the team
-     catalog outside the four gets the upgrade alone, since the step fetched that catalog. A plugin
+     of its catalog (`plugin marketplace update`) and `plugin upgrade`. agent-infra@agent-infra is
+     the step's, so an entry for agent-infra gets no upgrade there, and is only logged when that
+     record does not meet it. A plugin of the team catalog outside the four gets the upgrade
+     alone, since the step fetched that catalog. A plugin
      at or above its entry gets no upgrade or version failure; one below is a version failure only
      if it is still below after its upgrade, and a failed omp command is a failure whatever the
      version. Dotted-number strings compare numerically; any other pair must be equal JSON values
@@ -608,20 +616,70 @@ def plugin_manifest(package: Path, name: str) -> dict:
     return data
 
 
-def installed_package(record: dict, name: str) -> Path | None:
+def installed_package(record: dict, name: str, cache: Path | None = None) -> Path | None:
+    """The package RECORD, one install record, holds, when it holds a package of NAME; else None.
+
+    With CACHE, Oh My Pi's own directory of installed copies (`<plugins>/cache/plugins`), only a
+    copy in a directory of its own under CACHE counts. Oh My Pi 18.18.6 installs each copy there,
+    named `<catalog>___<plugin>___<version>` with a `@<six characters>` suffix where that name is
+    taken, and records its absolute path. A record pointing anywhere else, a fetched catalog's own
+    checkout included, is then not an installed copy: its files are not Oh My Pi's to replace. Nor
+    is a relative installPath, which Oh My Pi's upgrade rewrites as absolute, nor a copy directory
+    that is itself a link, though the links to CACHE's parents on a real machine (~/.omp/plugins to
+    the checkout's omp/plugins, or a profile's plugins directory) are followed."""
     path = record.get("installPath")
-    if not isinstance(path, str) or not path:
+    if not isinstance(path, str) or not path or (cache is not None and not os.path.isabs(path)):
         return None
     package = Path(path)
     try:
+        if cache is not None and (package.is_symlink() or not package.resolve().is_relative_to(cache.resolve())):
+            return None
+        if not stat.S_ISREG((package / ".claude-plugin/plugin.json").lstat().st_mode):
+            return None
         plugin_manifest(package, name)
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return None
     return package
 
 
-def skill_files(package: Path) -> list[Path]:
-    return [path.relative_to(package) for path in (package / "skills").rglob("SKILL.md") if path.is_file()]
+def package_files(package: Path) -> dict[Path, object]:
+    """Each entry under PACKAGE that is not a directory, by its path relative to PACKAGE.
+
+    A regular file maps to its execute bits (owner, group, other) and its bytes, since Oh My Pi
+    18.18.6 copies a package's file modes and a skill's script that lost an execute bit is not the
+    catalog's package. Every other entry, a symbolic link included, maps to a description of its kind, so a
+    copy that holds a link to the catalog's bytes never equals the file the catalog holds; the
+    producer's own archive refuses links the same way. The walk never follows a link, a link to a
+    directory included, and an unreadable directory raises OSError. Empty directories are not
+    compared: Oh My Pi installs a package's files."""
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    found: dict[Path, object] = {}
+    for root, directories, files in os.walk(package, onerror=unreadable):
+        for name in (*directories, *files):
+            path = Path(root, name)
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                continue
+            found[path.relative_to(package)] = (
+                (mode & 0o111, path.read_bytes()) if stat.S_ISREG(mode) else stat.filemode(mode)
+            )
+    return found
+
+
+def stated_version(ident: str, entry: dict[str, object]) -> str | None:
+    """The version ENTRY, IDENT's catalog entry, states, or None when it states none (no key, or
+    null). Oh My Pi 18.18.6 then records the version the package's plugin.json states, or 0.0.0
+    when that states none too. A stated version that is not a non-empty string raises
+    TeamCatalogStopped."""
+    version = entry.get("version")
+    if version is None:
+        return None
+    if not isinstance(version, str) or not version:
+        raise TeamCatalogStopped(f"{ident} has an invalid catalog version: {json.dumps(version)}")
+    return version
 
 
 def user_install(installed: dict, ident: str) -> dict:
@@ -1052,24 +1110,57 @@ def team_catalog_step(
                 raise TeamCatalogStopped(f"the replacement marketplace could not be confirmed after add: {why}")
         root, entries = cached_catalog(installed_path.parent, REPLACEMENT_NAME)
         entry = entries[REPLACEMENT_NAME]
-        version = entry.get("version")
-        if not isinstance(version, str) or not version:
-            raise TeamCatalogStopped(f"{REPLACEMENT_ID} has no catalog version")
+        version = stated_version(REPLACEMENT_ID, entry)
         source = catalog_package(root, entry)
-        plugin_manifest(source, REPLACEMENT_NAME)
-        skills = skill_files(source)
-        if not skills:
+        reached = root
+        for part in Path(os.path.normpath(entry["source"])).parts:
+            reached = reached / part
+            if reached.is_symlink():
+                raise TeamCatalogStopped(
+                    f"{REPLACEMENT_ID}'s package in the fetched catalog is reached through a link:"
+                    f" {reached.relative_to(root)}"
+                )
+        files = package_files(source)
+        special = sorted(str(path) for path, content in files.items() if not isinstance(content, tuple))
+        if special:
+            raise TeamCatalogStopped(
+                f"{REPLACEMENT_ID}'s package in the fetched catalog holds a link or special file: {special[0]}"
+            )
+        declared = plugin_manifest(source, REPLACEMENT_NAME).get("version")
+        if version is not None and declared is not None and declared != version:
+            raise TeamCatalogStopped(
+                f"{REPLACEMENT_ID}'s catalog entry states version {version} and its plugin.json states"
+                f" {json.dumps(declared)}; Oh My Pi records the plugin.json's, so the catalog does not say"
+                " which version it publishes"
+            )
+        if not any(path.parts[0] == "skills" and path.name == "SKILL.md" for path in files):
             raise TeamCatalogStopped(f"{REPLACEMENT_ID} has no skills in the fetched catalog")
+        copies = installed_path.parent / "cache/plugins"
 
         def is_current(record: dict) -> bool:
-            package = installed_package(record, REPLACEMENT_NAME)
-            return (
-                version_at_least(record.get("version"), version)
-                and package is not None
-                and all((package / skill).is_file() for skill in skills)
-            )
+            """The installed copy, under Oh My Pi's own directory of copies, holds the catalog
+            package's files and no others, each with the same bytes and execute bits, and is at
+            or above the catalog's version where it states one. With no version, the files are the
+            only test, and the version alone never said whether a copy held a change that kept its
+            version. A copy that another omp command removes or changes while it is read is not
+            current."""
+            package = installed_package(record, REPLACEMENT_NAME, copies)
+            if package is None or not (version is None or version_at_least(record.get("version"), version)):
+                return False
+            try:
+                return package_files(package) == files
+            except OSError:
+                return False
 
         record = user_install(read_installed(), REPLACEMENT_ID)
+        path = record.get("installPath")
+        if record and (not isinstance(path, str) or not path):
+            raise TeamCatalogStopped(
+                f"{display_path(installed_path)} holds a user record of {REPLACEMENT_ID} whose installPath"
+                f" is {json.dumps(path)}; Oh My Pi 18.18.6 neither loads that record nor upgrades,"
+                " uninstalls or reinstalls it, so follow installs, upgrades and enables nothing for"
+                " agent-infra. Remove the record from that file, then run follow again"
+            )
         if not is_current(record):
             action = "upgrade" if record else "install"
             if not record:
@@ -1077,7 +1168,10 @@ def team_catalog_step(
             require(["plugin", action, REPLACEMENT_ID, "--scope=user"], MARKETPLACE_COMMAND_TIMEOUT)
             record = user_install(read_installed(), REPLACEMENT_ID)
             if not is_current(record):
-                raise TeamCatalogStopped(f"`omp plugin {action} {REPLACEMENT_ID}` did not install version {version} with its skills")
+                stated = f"version {version} of " if version is not None else ""
+                raise TeamCatalogStopped(
+                    f"`omp plugin {action} {REPLACEMENT_ID}` did not install {stated}the fetched catalog's package"
+                )
         if record.get("enabled") is not True:
             require(["plugin", "enable", REPLACEMENT_ID, "--scope=user"], MARKETPLACE_COMMAND_TIMEOUT)
             record = user_install(read_installed(), REPLACEMENT_ID)
@@ -1264,7 +1358,7 @@ def team_catalog_step(
                     package = installed_package(updated, plugin)
                     if not version_at_least(updated.get("version"), release) or not package or not manifest_only(package):
                         raise TeamCatalogStopped(f"`omp plugin upgrade {ident}` did not install its manifest-only release")
-                    if updated.get("enabled", True) != record.get("enabled", True):
+                    if (updated.get("enabled") is False) != (record.get("enabled") is False):
                         raise TeamCatalogStopped(f"`omp plugin upgrade {ident}` changed its enabled state")
                     continue
                 if plugin not in wanted or not (upgrade or ident in installed_now):
@@ -1347,9 +1441,13 @@ def install_marketplace_plugins(
     """Return why an installed marketplace pin is missing; restore the managed lock afterward.
 
     The four plugins of the team catalog are team_catalog_step's: it fetches the catalog, moves
-    them on a change of its name and upgrades one below its entry. The loop gives every other
-    installed lock entry below its entry an update of its catalog and an upgrade, but a plugin of
-    the team catalog outside the four only the upgrade, since the step fetched that catalog."""
+    them on a change of its name and upgrades one below its entry. agent-infra@agent-infra is that
+    step's too: it keeps the copy at the fetched catalog's package. With no version in its catalog
+    entry, plugin.json or package.json, as agent-infra publishes them, Oh My Pi records that copy as
+    0.0.0, so an entry for agent-infra above 0.0.0 is never met: an upgrade here would make another
+    copy and still fail the entry, on every run. The loop gives every other installed lock
+    entry below its entry an update of its catalog and an upgrade, but a plugin of the team catalog
+    outside the four only the upgrade, since the step fetched that catalog."""
     if omp_profile_is_legion() and not (target and target.claude):
         return "omp plugin commands are not run because the machine profile is legion."
     plugins = repo / "omp/plugins"
@@ -1412,6 +1510,20 @@ def install_marketplace_plugins_locked(
                 if name in TEAM_CATALOG_PLUGINS and (
                     not team.listed or (len(matches) == 1 and team.owns(matches[0].rpartition("@")[2]))
                 ):
+                    continue
+                if matches == [REPLACEMENT_ID]:
+                    want = pin.get("version")
+                    have = next(
+                        (row.get("version") for row in installed[REPLACEMENT_ID] if row.get("scope") == "user"),
+                        installed_version(installed[REPLACEMENT_ID]),
+                    )
+                    if not want or not version_at_least(have, want):
+                        log(
+                            f"{display_path(lock)} has an entry for {REPLACEMENT_NAME}, {json.dumps(pin)}, and"
+                            f" {REPLACEMENT_ID} is installed at {json.dumps(have)}: the team catalog step keeps"
+                            " it at the fetched catalog's package, so this step neither upgrades it nor checks"
+                            " it against that entry"
+                        )
                     continue
                 if len(matches) > 1:
                     failures.append(

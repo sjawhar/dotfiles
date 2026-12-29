@@ -8,6 +8,7 @@ network access.
 """
 
 import fcntl
+import io
 import json
 import os
 import signal
@@ -18,7 +19,7 @@ import time
 import unittest
 import unittest.mock
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -957,6 +958,15 @@ class TeamCatalogStep(unittest.TestCase):
     this process. A row asserts the exact Oh My Pi calls, the installed records and registrations
     after the run, its failures and exit status, and that the lock holds HEAD's bytes after it."""
 
+    # The version agent-infra's catalog entry and plugin manifest state in with_replacement; None
+    # states none, as theorem-labs/agent-infra#21861 publishes them.
+    REPLACEMENT_VERSION: str | None = "2.0.0"
+
+    @property
+    def replacement_record(self) -> str:
+        """The version Oh My Pi records for agent-infra installed from with_replacement's catalog."""
+        return self.REPLACEMENT_VERSION or "0.0.0"
+
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -1037,9 +1047,10 @@ class TeamCatalogStep(unittest.TestCase):
         return Run(done.returncode, failure_blocks(done.stderr, lambda line: line.startswith(MODE_FAILURE)), done.stdout, done.stderr)
 
     def follow(self, machine: SimpleNamespace) -> Run:
-        with unittest.mock.patch.dict(os.environ, machine.env, clear=True):
+        out = io.StringIO()
+        with unittest.mock.patch.dict(os.environ, machine.env, clear=True), redirect_stdout(out):
             why = FOLLOW.install_marketplace_plugins(machine.repo, 60.0)
-        return Run(1 if why else 0, failure_blocks(why, lambda line: not line[:1].isspace()), "", why)
+        return Run(1 if why else 0, failure_blocks(why, lambda line: not line[:1].isspace()), out.getvalue(), why)
 
     def run_as(self, kind: str, machine: SimpleNamespace) -> Run:
         if kind == "F":
@@ -1077,7 +1088,7 @@ class TeamCatalogStep(unittest.TestCase):
         if retired:
             team["manifest_only"] = ["engineering", "dev-infra"]
         state["catalogs"]["theorem-labs/agent-infra"] = {
-            "name": "agent-infra", "versions": {"agent-infra": "2.0.0"},
+            "name": "agent-infra", "versions": {"agent-infra": self.REPLACEMENT_VERSION},
         }
         fake_omp.write_state(machine.state, state)
 
@@ -1140,7 +1151,7 @@ class TeamCatalogStep(unittest.TestCase):
             project, {"scope": "user", "version": "2.0.0", "installPath": str(legacy), "enabled": False},
         ]
         records_path.write_text(json.dumps(records))
-        wanted = {**existing, producer: "2.0.0", f"engineering@{B}": "3.0.0", f"dev-infra@{B}": "2.0.0"}
+        wanted = {**existing, producer: self.replacement_record, f"engineering@{B}": "3.0.0", f"dev-infra@{B}": "2.0.0"}
         registered = [*registrations, ("agent-infra", "theorem-labs/agent-infra")]
 
         self.assert_run(machine, self.mode(machine), [
@@ -1158,6 +1169,50 @@ class TeamCatalogStep(unittest.TestCase):
         self.assert_run(machine, self.mode(machine), [
             LIST, update(B), update("agent-infra"),
         ], wanted, registered)
+
+    def test_a_manifest_only_legacy_copy_outside_the_cache_is_not_upgraded(self) -> None:
+        """A user record of engineering at its manifest-only release whose installPath is an
+        absolute directory outside Oh My Pi's cache of copies, holding no skill: it is current, as
+        before agent-infra's copies had to be in that cache, and gets no upgrade."""
+        producer = "agent-infra@agent-infra"
+        machine = self.machine(at(B), [(B, S)], B)
+        self.with_replacement(machine)
+        records_path = machine.lock.parent / "installed_plugins.json"
+        records = json.loads(records_path.read_text())
+        legacy = machine.repo / "legacy"
+        manifest = legacy / ".claude-plugin/plugin.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('{"name":"engineering","version":"2.0.0"}')
+        records["plugins"][f"engineering@{B}"] = [
+            {"scope": "user", "version": "2.0.0", "installPath": str(legacy), "enabled": False},
+        ]
+        records_path.write_text(json.dumps(records))
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 0, run.context())
+        self.assertIn([*install(producer), "--scope=user"], self.calls(machine))
+        self.assertNotIn([*upgrade(f"engineering@{B}"), "--scope=user"], self.calls(machine))
+        user_now, = json.loads(records_path.read_text())["plugins"][f"engineering@{B}"]
+        self.assertEqual(user_now["installPath"], str(legacy))
+
+    def test_a_legacy_record_whose_enabled_is_null_stays_on_after_its_upgrade(self) -> None:
+        """A user record of engineering holding "enabled": null, which Oh My Pi 18.18.6's loader
+        counts as on: its upgrade drops the key, which is still on, so the step does not report a
+        changed enabled state."""
+        machine = self.machine(at(B), [(B, S)], B)
+        self.with_replacement(machine)
+        records_path = machine.lock.parent / "installed_plugins.json"
+        records = json.loads(records_path.read_text())
+        records["plugins"][f"engineering@{B}"][0]["enabled"] = None
+        records_path.write_text(json.dumps(records))
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 0, run.context())
+        self.assertIn([*upgrade(f"engineering@{B}"), "--scope=user"], self.calls(machine))
+        user_now, = json.loads(records_path.read_text())["plugins"][f"engineering@{B}"]
+        self.assertNotIn("enabled", user_now)
 
     def test_installer_installs_manifest_only_plugin_in_user_scope(self) -> None:
         machine = self.machine(at(B), [(B, S)], B)
@@ -1200,6 +1255,431 @@ class TeamCatalogStep(unittest.TestCase):
         self.assertEqual(self.calls(machine)[-1], ["plugin", "upgrade", producer, "--scope=user"])
         self.assertEqual(self.installed(machine), {**installed, producer: "partial"})
         self.assert_lock_at_head(machine)
+
+    def test_replacement_whose_package_changed_at_the_same_version_is_upgraded_once(self) -> None:
+        """agent-infra's catalog package changes and its version does not, as at each agent-infra
+        commit once the catalog states none: the run upgrades it into a new copy, keeps the old
+        one, as Oh My Pi does at an unchanged version, and enables the new record, from which Oh
+        My Pi's upgrade dropped `"enabled": true`. The next run, with nothing changed, runs no
+        plugin command, since each upgrade at an unchanged version leaves another copy."""
+        producer = "agent-infra@agent-infra"
+        registered = [(B, S), ("agent-infra", "theorem-labs/agent-infra")]
+        machine = self.machine(at(B), [(B, S)], B)
+        self.with_replacement(machine)
+        first = self.mode(machine)
+        self.assertEqual(first.code, 0, first.context())
+        records_path = machine.lock.parent / "installed_plugins.json"
+        old = Path(json.loads(records_path.read_text())["plugins"][producer][0]["installPath"])
+        state = fake_omp.read_state(machine.state)
+        state["catalogs"]["theorem-labs/agent-infra"]["skills"] = {"agent-infra": "Changed skill\n"}
+        fake_omp.write_state(machine.state, state)
+        wanted = {**at(B), producer: self.replacement_record, f"engineering@{B}": "2.0.0", f"dev-infra@{B}": "2.0.0"}
+
+        machine.log.unlink()
+        self.assert_run(machine, self.mode(machine), [
+            LIST, update(B), update("agent-infra"), [*upgrade(producer), "--scope=user"],
+            ["plugin", "enable", producer, "--scope=user"],
+        ], wanted, registered)
+        record = json.loads(records_path.read_text())["plugins"][producer][0]
+        self.assertEqual(Path(record["installPath"], "skills/sample/SKILL.md").read_text(), "Changed skill\n")
+        fresh = Path(record["installPath"])
+        self.assertNotEqual(fresh, old)
+        self.assertEqual((fresh.parent, fresh.name.partition("@")[0]), (old.parent, old.name))
+        self.assertEqual((old / "skills/sample/SKILL.md").read_text(), "Synthetic skill\n")
+        self.assertIs(record["enabled"], True)
+        machine.log.unlink()
+        self.assert_run(machine, self.mode(machine), [LIST, update(B), update("agent-infra")], wanted, registered)
+
+    def test_warm_replacement_below_the_catalog_takes_its_package_and_then_stays(self) -> None:
+        """A box warm at agent-infra 1.0.20, whose copy holds every skill the catalog's package
+        holds, gets that package; with no catalog version Oh My Pi then records 0.0.0. A second run
+        changes nothing."""
+        producer = "agent-infra@agent-infra"
+        registered = [(B, S), ("agent-infra", "theorem-labs/agent-infra")]
+        machine = self.machine({**at(B), producer: "1.0.20"}, registered, B)
+        self.with_replacement(machine)
+        warm = machine.lock.parent / "cache/plugins/agent-infra___agent-infra___1.0.20"
+        (warm / "skills/sample").mkdir(parents=True)
+        (warm / "skills/sample/SKILL.md").write_text("Synthetic skill\n")
+        (warm / ".claude-plugin").mkdir()
+        (warm / ".claude-plugin/plugin.json").write_text('{"name": "agent-infra", "version": "1.0.20"}\n')
+        records_path = machine.lock.parent / "installed_plugins.json"
+        records = json.loads(records_path.read_text())
+        records["plugins"][producer] = [{"scope": "user", "version": "1.0.20", "installPath": str(warm), "enabled": True}]
+        records_path.write_text(json.dumps(records))
+        wanted = {**at(B), producer: self.replacement_record, f"engineering@{B}": "2.0.0", f"dev-infra@{B}": "2.0.0"}
+
+        self.assert_run(machine, self.mode(machine), [
+            LIST, update(B), update("agent-infra"), [*upgrade(producer), "--scope=user"],
+            ["plugin", "enable", producer, "--scope=user"],
+            [*upgrade(f"engineering@{B}"), "--scope=user"], [*upgrade(f"dev-infra@{B}"), "--scope=user"],
+        ], wanted, registered)
+        self.assertFalse(warm.exists(), "Oh My Pi removes the copy of the version it replaced")
+        machine.log.unlink()
+        self.assert_run(machine, self.mode(machine), [LIST, update(B), update("agent-infra")], wanted, registered)
+
+    def test_replacement_catalog_version_that_is_empty_is_refused(self) -> None:
+        producer = "agent-infra@agent-infra"
+        machine = self.machine(at(B), [(B, S)], B)
+        self.with_replacement(machine)
+        state = fake_omp.read_state(machine.state)
+        state["catalogs"]["theorem-labs/agent-infra"]["versions"] = {"agent-infra": ""}
+        fake_omp.write_state(machine.state, state)
+        records = machine.lock.parent / "installed_plugins.json"
+        before = records.read_bytes()
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 1, run.context())
+        self.assertEqual(len(run.failures), 1, run.context())
+        self.assertIn(f'{producer} has an invalid catalog version: ""', run.failures[0])
+        self.assertEqual(self.calls(machine)[-1], LIST)
+        self.assertEqual(records.read_bytes(), before)
+        self.assert_lock_at_head(machine)
+
+    def test_a_local_lock_pin_for_the_replacement_never_upgrades_it(self) -> None:
+        """A lock entry for agent-infra that the installed record does not meet, as an uncommitted
+        local edit leaves (1.0.20 on a box whose catalog states no version, so Oh My Pi records
+        0.0.0; 9.9.9 over this class's catalog version): the generic loop of
+        install_marketplace_plugins does not upgrade agent-infra@agent-infra, which the team catalog
+        step owns, on this run or any after it. That upgrade exits 1, since no install meets the
+        entry, and leaves another copy in Oh My Pi's cache on every run. The run logs the entry and
+        exits 0."""
+        producer = "agent-infra@agent-infra"
+        pin = "1.0.20" if self.REPLACEMENT_VERSION is None else "9.9.9"
+        machine = self.machine(at(B), [(B, S)], B)
+        self.with_replacement(machine)
+        self.assertEqual(self.mode(machine).code, 0)
+        local = json.loads(machine.lock.read_text())
+        local["plugins"]["agent-infra"] = {"version": pin, "enabledFeatures": None, "enabled": True}
+        edited = (json.dumps(local, indent=2) + "\n").encode()
+        machine.lock.write_bytes(edited)
+        copies = machine.lock.parent / "cache/plugins"
+        before = sorted(path.name for path in copies.iterdir())
+        wanted = {**at(B), producer: self.replacement_record, f"engineering@{B}": "2.0.0", f"dev-infra@{B}": "2.0.0"}
+
+        for run_number in (1, 2):
+            with self.subTest(run=run_number):
+                machine.log.unlink()
+                run = self.follow(machine)
+                self.assertEqual(run.code, 0, run.context())
+                self.assertEqual(self.calls(machine), [LIST, update(B), update("agent-infra")], run.context())
+                self.assertEqual(self.installed(machine), wanted, run.context())
+                self.assertEqual(sorted(path.name for path in copies.iterdir()), before, run.context())
+                self.assertIn("has an entry for agent-infra", run.out)
+                self.assertIn(f'"version": "{pin}"', run.out)
+                self.assertEqual(machine.lock.read_bytes(), edited, run.context())
+
+    def test_a_local_lock_pin_is_logged_against_the_user_record_after_a_project_record(self) -> None:
+        """agent-infra's records list a project record at 10.0.0 before the user record the team
+        catalog step keeps: the pin above the user record is logged, though the project record
+        meets it, and nothing is upgraded."""
+        producer = "agent-infra@agent-infra"
+        pin = "1.0.20" if self.REPLACEMENT_VERSION is None else "9.9.9"
+        machine = self.machine(at(B), [(B, S)], B)
+        self.with_replacement(machine)
+        self.assertEqual(self.mode(machine).code, 0)
+        records_path = machine.lock.parent / "installed_plugins.json"
+        records = json.loads(records_path.read_text())
+        records["plugins"][producer].insert(0, {"scope": "project", "version": "10.0.0"})
+        records_path.write_text(json.dumps(records))
+        local = json.loads(machine.lock.read_text())
+        local["plugins"]["agent-infra"] = {"version": pin, "enabledFeatures": None, "enabled": True}
+        machine.lock.write_text(json.dumps(local, indent=2) + "\n")
+
+        machine.log.unlink()
+        run = self.follow(machine)
+
+        self.assertEqual(run.code, 0, run.context())
+        self.assertEqual(self.calls(machine), [LIST, update(B), update("agent-infra")], run.context())
+        self.assertIn("has an entry for agent-infra", run.out)
+        self.assertIn(f'"version": "{pin}"', run.out)
+
+    def test_a_catalog_version_the_manifest_contradicts_is_refused_before_any_install(self) -> None:
+        """A catalog entry stating 10.0.0 over a plugin.json stating 9.8.7: Oh My Pi installs
+        9.8.7, so no install can meet the entry. The step says which two versions disagree and
+        runs no plugin command, instead of installing a copy it then refuses on every run."""
+        producer = "agent-infra@agent-infra"
+        machine = self.machine(at(B), [(B, S)], B)
+        self.with_replacement(machine)
+        state = fake_omp.read_state(machine.state)
+        state["catalogs"]["theorem-labs/agent-infra"]["versions"] = {"agent-infra": "10.0.0"}
+        state["catalogs"]["theorem-labs/agent-infra"]["manifest_versions"] = {"agent-infra": "9.8.7"}
+        fake_omp.write_state(machine.state, state)
+        records = machine.lock.parent / "installed_plugins.json"
+        before = records.read_bytes()
+
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 1, run.context())
+        self.assertEqual(len(run.failures), 1, run.context())
+        self.assertIn(f"{producer}'s catalog entry states version 10.0.0", run.failures[0])
+        self.assertIn('plugin.json states "9.8.7"', run.failures[0])
+        self.assertEqual(self.calls(machine)[-2:], [["plugin", "marketplace", "add", "theorem-labs/agent-infra"], LIST])
+        self.assertEqual(records.read_bytes(), before)
+        self.assert_lock_at_head(machine)
+
+    def test_an_installed_copy_that_lost_an_executable_bit_is_not_current(self) -> None:
+        """A copy whose script lost every execute bit, or only its owner's (0655, which the owner
+        cannot run), holds every byte of the catalog's package and is still stale: Oh My Pi copies
+        a package's modes, and a skill that runs a script needs it. The run upgrades it once and
+        then stays."""
+        producer = "agent-infra@agent-infra"
+        registered = [(B, S), ("agent-infra", "theorem-labs/agent-infra")]
+        for mode in (0o644, 0o655):
+            with self.subTest(mode=oct(mode)):
+                machine = self.machine(at(B), [(B, S)], B)
+                self.with_replacement(machine)
+                state = fake_omp.read_state(machine.state)
+                state["catalogs"]["theorem-labs/agent-infra"]["executables"] = ["agent-infra"]
+                fake_omp.write_state(machine.state, state)
+                self.assertEqual(self.mode(machine).code, 0)
+                records_path = machine.lock.parent / "installed_plugins.json"
+                script = Path(json.loads(records_path.read_text())["plugins"][producer][0]["installPath"], "skills/sample/scripts/run.sh")
+                self.assertTrue(os.access(script, os.X_OK))
+                script.chmod(mode)
+                self.assertFalse(os.access(script, os.X_OK))
+                wanted = {**at(B), producer: self.replacement_record, f"engineering@{B}": "2.0.0", f"dev-infra@{B}": "2.0.0"}
+
+                machine.log.unlink()
+                self.assert_run(machine, self.mode(machine), [
+                    LIST, update(B), update("agent-infra"), [*upgrade(producer), "--scope=user"],
+                    ["plugin", "enable", producer, "--scope=user"],
+                ], wanted, registered)
+                fresh = Path(json.loads(records_path.read_text())["plugins"][producer][0]["installPath"], "skills/sample/scripts/run.sh")
+                self.assertTrue(os.access(fresh, os.X_OK))
+                machine.log.unlink()
+                self.assert_run(machine, self.mode(machine), [LIST, update(B), update("agent-infra")], wanted, registered)
+
+    def test_an_installed_copy_whose_manifest_is_not_a_file_is_not_current(self) -> None:
+        """A copy whose .claude-plugin/plugin.json is a named pipe: reading it would block the run.
+        The step does not open it, takes the copy as not current, upgrades it once and then stays."""
+        producer = "agent-infra@agent-infra"
+        registered = [(B, S), ("agent-infra", "theorem-labs/agent-infra")]
+        machine = self.machine(at(B), [(B, S)], B)
+        self.with_replacement(machine)
+        self.assertEqual(self.mode(machine).code, 0)
+        records_path = machine.lock.parent / "installed_plugins.json"
+        manifest = Path(json.loads(records_path.read_text())["plugins"][producer][0]["installPath"], ".claude-plugin/plugin.json")
+        manifest.unlink()
+        os.mkfifo(manifest)
+        wanted = {**at(B), producer: self.replacement_record, f"engineering@{B}": "2.0.0", f"dev-infra@{B}": "2.0.0"}
+
+        machine.log.unlink()
+        self.assert_run(machine, self.mode(machine), [
+            LIST, update(B), update("agent-infra"), [*upgrade(producer), "--scope=user"],
+            ["plugin", "enable", producer, "--scope=user"],
+        ], wanted, registered)
+        fresh = Path(json.loads(records_path.read_text())["plugins"][producer][0]["installPath"], ".claude-plugin/plugin.json")
+        self.assertTrue(fresh.is_file())
+        machine.log.unlink()
+        self.assert_run(machine, self.mode(machine), [LIST, update(B), update("agent-infra")], wanted, registered)
+
+    def test_an_installed_copy_holding_a_link_to_the_catalog_is_not_current(self) -> None:
+        """A copy whose skill is a symbolic link to the catalog's own file reads the same bytes
+        and is not the package: Oh My Pi installs files, and the catalog's checkout is replaced on
+        every fetch. The run upgrades it once and then stays."""
+        producer = "agent-infra@agent-infra"
+        registered = [(B, S), ("agent-infra", "theorem-labs/agent-infra")]
+        machine = self.machine(at(B), [(B, S)], B)
+        self.with_replacement(machine)
+        self.assertEqual(self.mode(machine).code, 0)
+        records_path = machine.lock.parent / "installed_plugins.json"
+        copy = Path(json.loads(records_path.read_text())["plugins"][producer][0]["installPath"])
+        skill = copy / "skills/sample/SKILL.md"
+        catalog_file = machine.lock.parent / "cache/marketplaces/agent-infra/plugins/agent-infra/skills/sample/SKILL.md"
+        self.assertEqual(skill.read_bytes(), catalog_file.read_bytes())
+        skill.unlink()
+        skill.symlink_to(catalog_file)
+        wanted = {**at(B), producer: self.replacement_record, f"engineering@{B}": "2.0.0", f"dev-infra@{B}": "2.0.0"}
+
+        machine.log.unlink()
+        self.assert_run(machine, self.mode(machine), [
+            LIST, update(B), update("agent-infra"), [*upgrade(producer), "--scope=user"],
+            ["plugin", "enable", producer, "--scope=user"],
+        ], wanted, registered)
+        fresh = Path(json.loads(records_path.read_text())["plugins"][producer][0]["installPath"], "skills/sample/SKILL.md")
+        self.assertFalse(fresh.is_symlink())
+        machine.log.unlink()
+        self.assert_run(machine, self.mode(machine), [LIST, update(B), update("agent-infra")], wanted, registered)
+
+    def test_a_catalog_package_holding_or_reached_through_a_link_is_refused(self) -> None:
+        """The fetched agent-infra package holds a committed symbolic link, which the producer's
+        own archive refuses, or the catalog commits the package directory itself as a link: the
+        step names the link, after the catalog's fetch runs no plugin command for agent-infra, and
+        the installed copy and the legacy records stay as they were."""
+        producer = "agent-infra@agent-infra"
+        for knob, named in (
+            ("links", "holds a link or special file: skills/sample/linked.md"),
+            ("linked_sources", "is reached through a link: plugins/agent-infra"),
+        ):
+            with self.subTest(catalog=knob):
+                machine = self.machine(at(B), [(B, S)], B)
+                self.with_replacement(machine)
+                self.assertEqual(self.mode(machine).code, 0)
+                state = fake_omp.read_state(machine.state)
+                state["catalogs"]["theorem-labs/agent-infra"][knob] = ["agent-infra"]
+                fake_omp.write_state(machine.state, state)
+                records = machine.lock.parent / "installed_plugins.json"
+                before = records.read_bytes()
+
+                machine.log.unlink()
+                run = self.mode(machine)
+
+                self.assertEqual(run.code, 1, run.context())
+                self.assertEqual(len(run.failures), 1, run.context())
+                self.assertIn(f"{producer}'s package in the fetched catalog {named}", run.failures[0])
+                self.assertEqual(self.calls(machine), [LIST, update(B), update("agent-infra")], run.context())
+                self.assertEqual(records.read_bytes(), before)
+                self.assert_lock_at_head(machine)
+
+    def test_a_record_pointing_at_the_catalog_checkout_is_not_an_installed_copy(self) -> None:
+        """A record whose installPath is the fetched catalog's own package, not a copy under Oh My
+        Pi's cache of plugins: its files equal the catalog's, and it is still not installed. The
+        run upgrades it into a copy of Oh My Pi's own."""
+        producer = "agent-infra@agent-infra"
+        registered = [(B, S), ("agent-infra", "theorem-labs/agent-infra")]
+        machine = self.machine(at(B), [(B, S)], B)
+        self.with_replacement(machine)
+        self.assertEqual(self.mode(machine).code, 0)
+        records_path = machine.lock.parent / "installed_plugins.json"
+        records = json.loads(records_path.read_text())
+        checkout = machine.lock.parent / "cache/marketplaces/agent-infra/plugins/agent-infra"
+        records["plugins"][producer][0]["installPath"] = str(checkout)
+        records_path.write_text(json.dumps(records))
+        wanted = {**at(B), producer: self.replacement_record, f"engineering@{B}": "2.0.0", f"dev-infra@{B}": "2.0.0"}
+
+        machine.log.unlink()
+        self.assert_run(machine, self.mode(machine), [
+            LIST, update(B), update("agent-infra"), [*upgrade(producer), "--scope=user"],
+            ["plugin", "enable", producer, "--scope=user"],
+        ], wanted, registered)
+        copy = Path(json.loads(records_path.read_text())["plugins"][producer][0]["installPath"])
+        self.assertEqual(copy.parent, machine.lock.parent / "cache/plugins")
+        self.assertTrue(checkout.is_dir(), "the fetched catalog's package stays as it is")
+
+    def test_an_upgrade_that_leaves_the_wrong_files_stops_before_the_legacy_upgrades(self) -> None:
+        """`omp plugin upgrade` exits 0 and its new copy holds a file the catalog's package does
+        not: the step refuses the copy, upgrades no legacy plugin and changes no legacy record."""
+        producer = "agent-infra@agent-infra"
+        machine = self.machine(at(B), [(B, S)], B, fail={"upgrade_extra": [producer]})
+        self.with_replacement(machine)
+        self.assertEqual(self.mode(machine).code, 0)
+        records_path = machine.lock.parent / "installed_plugins.json"
+        state = fake_omp.read_state(machine.state)
+        state["catalogs"]["theorem-labs/agent-infra"]["skills"] = {"agent-infra": "Changed skill\n"}
+        fake_omp.write_state(machine.state, state)
+        before = {key: rows for key, rows in json.loads(records_path.read_text())["plugins"].items() if key != producer}
+
+        machine.log.unlink()
+        run = self.mode(machine)
+
+        self.assertEqual(run.code, 1, run.context())
+        self.assertEqual(len(run.failures), 1, run.context())
+        self.assertIn(f"`omp plugin upgrade {producer}` did not install", run.failures[0])
+        self.assertIn("the fetched catalog's package", run.failures[0])
+        self.assertEqual(self.calls(machine)[-1], [*upgrade(producer), "--scope=user"])
+        after = {key: rows for key, rows in json.loads(records_path.read_text())["plugins"].items() if key != producer}
+        self.assertEqual(after, before)
+        self.assert_lock_at_head(machine)
+
+    def test_a_replacement_record_with_no_install_path_is_reported_and_not_upgraded(self) -> None:
+        """A user record of agent-infra with no installPath, or an empty one: Oh My Pi 18.18.6 does
+        not load it, and its upgrade, its exact uninstall and a forced reinstall all fail on a
+        record with none. The step names the record and runs no plugin command for it. Removing
+        the record, as the failure says, lets the next run install it."""
+        producer = "agent-infra@agent-infra"
+        for case, path in (("missing", None), ("empty", "")):
+            with self.subTest(installPath=case):
+                machine = self.machine({**at(B), producer: "1.0.20"}, [(B, S)], B)
+                self.with_replacement(machine)
+                records_path = machine.lock.parent / "installed_plugins.json"
+                records = json.loads(records_path.read_text())
+                record = {"scope": "user", "version": "1.0.20", "enabled": True}
+                if path is not None:
+                    record["installPath"] = path
+                records["plugins"][producer] = [record]
+                records_path.write_text(json.dumps(records))
+                before = records_path.read_bytes()
+
+                run = self.mode(machine)
+
+                self.assertEqual(run.code, 1, run.context())
+                self.assertEqual(len(run.failures), 1, run.context())
+                self.assertIn(f"holds a user record of {producer} whose installPath is {json.dumps(path)}", run.failures[0])
+                self.assertIn("Remove the record from that file", run.failures[0])
+                self.assertEqual(self.calls(machine)[-2:], [["plugin", "marketplace", "add", "theorem-labs/agent-infra"], LIST])
+                self.assertEqual(records_path.read_bytes(), before)
+                self.assert_lock_at_head(machine)
+
+                del records["plugins"][producer]
+                records_path.write_text(json.dumps(records))
+                machine.log.unlink()
+                again = self.mode(machine)
+                self.assertEqual(again.code, 0, again.context())
+                self.assertIn([*install(producer), "--scope=user"], self.calls(machine))
+                self.assertEqual(self.installed(machine)[producer], self.replacement_record)
+
+    def test_a_relative_or_linked_install_path_is_upgraded_into_a_copy(self) -> None:
+        """A record whose installPath is relative, which Oh My Pi 18.18.6's upgrade rewrites as
+        absolute, or names a copy directory that is itself a link to a copy with the same files:
+        neither is a copy of Oh My Pi's own, so the run upgrades it once into one, and the next run
+        changes nothing."""
+        producer = "agent-infra@agent-infra"
+        registered = [(B, S), ("agent-infra", "theorem-labs/agent-infra")]
+        for case in ("relative", "linked"):
+            with self.subTest(installPath=case):
+                machine = self.machine(at(B), [(B, S)], B)
+                self.with_replacement(machine)
+                self.assertEqual(self.mode(machine).code, 0)
+                records_path = machine.lock.parent / "installed_plugins.json"
+                records = json.loads(records_path.read_text())
+                copy = Path(records["plugins"][producer][0]["installPath"])
+                if case == "relative":
+                    records["plugins"][producer][0]["installPath"] = str(copy.relative_to(machine.lock.parent))
+                else:
+                    linked = copy.with_name(f"{copy.name}@link01")
+                    linked.symlink_to(copy)
+                    records["plugins"][producer][0]["installPath"] = str(linked)
+                records_path.write_text(json.dumps(records))
+                wanted = {**at(B), producer: self.replacement_record, f"engineering@{B}": "2.0.0", f"dev-infra@{B}": "2.0.0"}
+
+                machine.log.unlink()
+                self.assert_run(machine, self.mode(machine), [
+                    LIST, update(B), update("agent-infra"), [*upgrade(producer), "--scope=user"],
+                    ["plugin", "enable", producer, "--scope=user"],
+                ], wanted, registered)
+                fresh = Path(json.loads(records_path.read_text())["plugins"][producer][0]["installPath"])
+                self.assertTrue(fresh.is_absolute())
+                self.assertFalse(fresh.is_symlink())
+                self.assertEqual(fresh.parent, machine.lock.parent / "cache/plugins")
+                machine.log.unlink()
+                self.assert_run(machine, self.mode(machine), [LIST, update(B), update("agent-infra")], wanted, registered)
+
+    def test_a_catalog_entry_whose_version_is_null_states_none(self) -> None:
+        """An entry that holds "version": null, not an entry with no version key: the step takes it
+        as stating none, and Oh My Pi records the copy at the plugin.json's version where it has
+        one, else 0.0.0."""
+        producer = "agent-infra@agent-infra"
+        registered = [(B, S), ("agent-infra", "theorem-labs/agent-infra")]
+        machine = self.machine(at(B), [(B, S)], B)
+        self.with_replacement(machine)
+        state = fake_omp.read_state(machine.state)
+        state["catalogs"]["theorem-labs/agent-infra"]["versions"] = {"agent-infra": None}
+        state["catalogs"]["theorem-labs/agent-infra"]["explicit_null"] = ["agent-infra"]
+        state["catalogs"]["theorem-labs/agent-infra"]["manifest_versions"] = {"agent-infra": "9.8.7"}
+        fake_omp.write_state(machine.state, state)
+        entry = machine.lock.parent / "cache/marketplaces/agent-infra/marketplace.json"
+        wanted = {**at(B), producer: "9.8.7", f"engineering@{B}": "2.0.0", f"dev-infra@{B}": "2.0.0"}
+
+        self.assert_run(machine, self.mode(machine), [
+            LIST, update(B), ["plugin", "marketplace", "add", "theorem-labs/agent-infra"], LIST,
+            [*install(producer), "--scope=user"], ["plugin", "enable", producer, "--scope=user"],
+            [*upgrade(f"engineering@{B}"), "--scope=user"], [*upgrade(f"dev-infra@{B}"), "--scope=user"],
+        ], wanted, registered)
+        self.assertIsNone(json.loads(entry.read_text())["plugins"][0]["version"])
+        machine.log.unlink()
+        self.assert_run(machine, self.mode(machine), [LIST, update(B), update("agent-infra")], wanted, registered)
 
     def test_replacement_preserves_uncommitted_lock_bytes(self) -> None:
         machine = self.machine(at(B), [(B, S)], B)
@@ -1499,6 +1979,30 @@ class TeamCatalogStep(unittest.TestCase):
         self.assertEqual(run.code, 1)
         self.assertEqual(self.installed(machine), at(B, plugins=("verification",)))
         self.assert_lock_at_head(machine)
+
+
+class TeamCatalogStepWithNoReplacementVersion(TeamCatalogStep):
+    """Every row of TeamCatalogStep again, with agent-infra's catalog entry and plugin manifest
+    stating no version, as theorem-labs/agent-infra#21861 publishes them. Oh My Pi 18.18.6 records
+    such a plugin as 0.0.0."""
+
+    REPLACEMENT_VERSION = None
+
+
+class StatedVersion(unittest.TestCase):
+    """stated_version: the version a catalog entry states, or None when it states none."""
+
+    def test_an_entry_with_no_version_or_null_states_none(self) -> None:
+        for entry in ({"name": "agent-infra"}, {"name": "agent-infra", "version": None}):
+            with self.subTest(entry=entry):
+                self.assertIsNone(FOLLOW.stated_version("agent-infra@agent-infra", entry))
+        self.assertEqual(FOLLOW.stated_version("agent-infra@agent-infra", {"version": "1.0.25"}), "1.0.25")
+
+    def test_a_version_that_is_not_a_non_empty_string_is_refused(self) -> None:
+        for version in ("", 2, ["1.0.25"], {"major": 1}):
+            with self.subTest(version=version):
+                with self.assertRaisesRegex(FOLLOW.TeamCatalogStopped, "agent-infra@agent-infra has an invalid catalog version"):
+                    FOLLOW.stated_version("agent-infra@agent-infra", {"version": version})
 
 
 class TeamCatalogFollow(MarketplaceFixture):
