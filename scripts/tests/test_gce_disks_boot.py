@@ -322,7 +322,8 @@ class ReadyUnitsTest(unittest.TestCase):
         self.assertEqual(sorted(enabled), ["gce-disks-trash.service", "gce-disks.service"])
 
     def test_the_target_wants_every_unit_that_asserts_the_ready_file(self) -> None:
-        drop_in = re.compile(re.escape(f"install -m 644 {DEVBOX}/gce-disks-ready.conf /etc/systemd/system/")
+        # -C keeps a byte-identical reinstall from moving docker.service.d's change time (gce-host.sh).
+        drop_in = re.compile(re.escape(f"install -C -m 644 {DEVBOX}/gce-disks-ready.conf /etc/systemd/system/")
                              + r"(\S+)\.d/50-gce-disks-ready\.conf")
         asserting = [m[1] for call in self.install_calls() if (m := drop_in.fullmatch(call))]
         # An empty list would pass the subset check below with nothing checked.
@@ -357,7 +358,7 @@ class ReadyUnitsTest(unittest.TestCase):
         """The units as gce-host.sh installs them, in a unit directory searched before the host's:
         a start of multi-user.target and of gce-disks-ready.target has no ordering cycle. verify
         exits 0 when it breaks a cycle by deleting a job, so its output is what is checked."""
-        drop_in = re.compile(re.escape(f"install -m 644 {DEVBOX}/gce-disks-ready.conf /etc/systemd/system/")
+        drop_in = re.compile(re.escape(f"install -C -m 644 {DEVBOX}/gce-disks-ready.conf /etc/systemd/system/")
                              + r"(\S+)\.d/50-gce-disks-ready\.conf")
         asserting = [m[1] for call in self.install_calls() if (m := drop_in.fullmatch(call))]
         self.assertIn("user@1000.service", asserting)
