@@ -681,7 +681,9 @@ mautrix-instagram = "github:mautrix/meta"
 
 [tools.forward]
 # 3.8.4 or later: a pane's browser grant needs it under the hardened secretsd (sjawhar/forward#79)
-version = "3.8.6"  # no forward or proto source change; Cargo.lock moves four yanked crates (sjawhar/forward#82)
+# 3.8.12 (2026-12-29) raises tiny_http to 0.12.2 for RUSTSEC-2026-0729, header values with CR or LF
+# (sjawhar/forward#89); `forward serve` uses tiny_http, and no other forward source changed since 3.8.6.
+version = "3.8.12"
 # Public releases are verified with GitHub build attestations during installation.
 platforms.linux-x64   = { asset_pattern = "forward-x86_64-unknown-linux-musl.tar.gz" }
 platforms.linux-arm64 = { asset_pattern = "forward-aarch64-unknown-linux-musl.tar.gz" }
