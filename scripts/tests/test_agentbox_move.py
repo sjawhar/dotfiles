@@ -1734,6 +1734,11 @@ class AgentboxMove(unittest.TestCase):
                               {**env, "AGENTBOX_DIRS": f"{self.home}/.omp/agent"})
         self.assertEqual(above.returncode, 1, above.stdout)
         self.assertIn("this box's own session store", above.stderr)
+        # One the move adds inside the store is the host's directory, not the box's own file.
+        added_inside = self.run_bash(f'move_own_omp() {{ return 1; }}\ncmd_move_self --dry-run --dir "{inside.parent}"',
+                                     {**env, "AGENTBOX_DIRS": f"{self.home}/.omp/agent"})
+        self.assertEqual(added_inside.returncode, 1, added_inside.stdout)
+        self.assertIn("this box's own session store", added_inside.stderr)
         # A --dir inside the store is bound over it from the host, so a transcript there moves.
         bound = self.run_bash('move_own_omp() { return 1; }\ncmd_move_self --dry-run',
                               {**env, "AGENTBOX_DIRS": str(inside.parent)})
