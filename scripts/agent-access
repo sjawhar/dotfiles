@@ -157,7 +157,7 @@ check_gcloud() {
 }
 
 check_gws() {
-    local accounts_file="$HOME/.config/gws/accounts.json" accounts account out rc email err detail
+    local accounts_file="$HOME/.config/gws/accounts.json" accounts account out rc email err detail probe cmd
     if [[ ! -f "$accounts_file" ]]; then
         row google_workspace missing - - "jq keys $accounts_file" "no $accounts_file"
         return
@@ -173,14 +173,21 @@ check_gws() {
     while IFS= read -r account; do
         (
             err="$tmp/gws_${account}.stderr"
-            out="$(GWS_ACCOUNT="$account" timeout "$TIMEOUT_S" gws gmail users getProfile --params '{"userId":"me"}' 2>"$err")"
+            if [[ "$(jq -r --arg a "$account" '.[$a].cli // empty' "$accounts_file" 2>/dev/null)" == gwscli ]]; then
+                probe="GWS_ACCOUNT=${account} gwscli gmail list_labels"
+                cmd=(gwscli gmail list_labels)
+            else
+                probe="GWS_ACCOUNT=${account} gws gmail users getProfile"
+                cmd=(gws gmail users getProfile --params '{"userId":"me"}')
+            fi
+            out="$(GWS_ACCOUNT="$account" timeout "$TIMEOUT_S" "${cmd[@]}" 2>"$err")"
             rc=$?
             if ((rc == 0)); then
                 email="$(jq -r '.emailAddress // empty' <<<"$out" 2>/dev/null)"
-                row "google_workspace_${account}" live "${email:-unknown}" "n/a" "GWS_ACCOUNT=${account} gws gmail users getProfile"
+                row "google_workspace_${account}" live "${email:-unknown}" "n/a" "$probe"
             else
                 detail="$(last_line "$(<"$err")")"
-                row "google_workspace_${account}" missing - - "GWS_ACCOUNT=${account} gws gmail users getProfile" \
+                row "google_workspace_${account}" missing - - "$probe" \
                     "$(failure_detail "$rc" "${detail:-$(first_line "$out")}")"
             fi
         ) &
