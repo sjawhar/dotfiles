@@ -3,7 +3,7 @@
 # checkout made for it.
 #
 #   agentbox new [-e NAME[=VALUE]]… [--memory SIZE] [--cpus N] [--pids N] [--disk SIZE]
-#                [--dir PATH]… [--drop-gone-dirs] [<repo>…] -- <cmd> [args…]
+#                [--dir PATH]… [--no-host-writes] [--drop-gone-dirs] [<repo>…] -- <cmd> [args…]
 #                                       run a command in a fresh box holding a
 #                                       checkout of each repo, working in the
 #                                       first; each --dir gives the box one
@@ -16,7 +16,16 @@
 #                                       raise or lower this box's limits
 #                                       (defaults below); --drop-gone-dirs,
 #                                       for a resume, leaves out a --dir after
-#                                       the first that is no longer a directory
+#                                       the first that is no longer a directory;
+#                                       --no-host-writes binds every other host
+#                                       path read-only, so the box can write
+#                                       only its --dir paths, its own runtime
+#                                       directory and ~/.cache/omp/agentbox.
+#                                       It stops a write BY MISTAKE, and is not
+#                                       a boundary against a session that sets
+#                                       out to write the host: see the note at
+#                                       NO_HOST_WRITES below for the three
+#                                       routes it leaves open
 #   agentbox sh <box|session-id> [cmd…] exec into a running session's box
 #   agentbox grow <box|session-id> SIZE grow a running box's filesystem without restarting it
 #   agentbox finish [--reason TEXT] [--dry-run]
@@ -139,24 +148,43 @@ if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == relaunch && "${2:-}" != --host-
     exec /usr/bin/python3 -B "$DOTFILES_DIR/scripts/agentbox-relaunch.py" "$@"
 fi
 SRC="${AGENTBOX_SRC:-$HOME/src}"
-# `agentbox new --no-host-writes`: the box can write no host path but the ones its caller names
-# with --dir. For a harness that runs untrusted or replayed sessions with their tools on, where
-# a write escaping into a lane's tree, or into the checkout every host script runs, is the
-# hazard, not a bug to find afterwards. mount_args does it: no durable bind, $SRC redirected to
-# an empty per-box directory, the session store and the shared state (disk gate, N6 work root)
-# not given at all, and then one pass that makes every other host bind read-only, ~/.dotfiles
-# and $DOTFILES_DIR among them. A --dir is the way back to one writable host path, and works for
-# a path the flag takes away (box_dir_bound_why, and the allow-list loop in mount_args).
+# `agentbox new --no-host-writes`: the box can write no host path but the ones named below. For
+# a harness that runs untrusted or replayed sessions with their tools on, where a write
+# escaping into a lane's tree, or into the checkout every host script runs, is the hazard, not a
+# bug to find afterwards. mount_args does it: no durable bind, $SRC redirected to an empty
+# per-box directory, the session store and the shared state (disk gate, N6 work root) not given
+# at all, and then one pass that makes every other host bind read-only, ~/.dotfiles and
+# $DOTFILES_DIR among them. A --dir is the way back to one writable host path, and works for a
+# path the flag takes away (box_dir_bound_why, and the pass itself, which judges a bind by its
+# resolved SOURCE, so a named path is writable however it is bound).
+#
+# WHAT IT IS: a guard against a write BY MISTAKE - a tool with the wrong path, a script that
+# cleans a tree, a replayed session that repeats an old write. It is NOT a boundary against a
+# session that sets out to write the host. Three routes are open by construction, and closing
+# any of them needs its own decision, not this flag:
+#   - the session bus is bound (/run/user/<uid>/bus, through agentbox-bus-relay, which refuses
+#     only the calls that name pids: StartTransientUnit of a .scope and AttachProcessesToUnit).
+#     A `systemd-run --user` of a SERVICE still reaches the host's systemd, which runs it as the
+#     host user;
+#   - the box writes its own relaunch request (~/.cache/omp/agentbox below), and the host runs
+#     what it reads there, so the box chooses its next box's spec;
+#   - the git directories of a named tree are writable with it, and a hook or a config in one
+#     runs on the host at its next git command.
+#
 # Writable host paths left, by name, and why:
-#   - each --dir, and the git object store of a tree in one (add_box_dir_storage);
-#   - $RUN_BASE/<box>: the box's own runtime, key and tmux directories on the host, made for this
-#     box and removed with it.
+#   - each --dir, and the git object store of a tree in one (add_box_dir_storage), without which
+#     git in that tree answers `not a git repository`;
+#   - $RUN_BASE/<box>: the box's own runtime, key and tmux directories on the host, made for
+#     this box and removed with it, which no other box can see;
+#   - ~/.cache/omp/agentbox: the move channel, where a box that moves writes the job the host's
+#     relauncher reads and the waker's log. Without it a sandboxed box cannot move at all.
 # A read-only bind still lets the box connect to a unix socket on it, so the session bus,
 # secretsd, forward, the Envoy seed cache and the omp collaboration sockets keep working; what
 # the box can no longer do is create or change a file there (a fresh Envoy seed fetch, a new
 # collab-hosts entry, a verified-grader key refresh, a compute-ledger or grading-farm write).
-# A box started with the flag carries it into every box it moves into
-# (move_adds_no_host_writes), and tells the box through AGENTBOX_NO_HOST_WRITES (session_env).
+# A box started with the flag carries it into every box it moves into: the spec of a relaunch
+# holds it, written from the moved session's own environment (move_session_no_host_writes,
+# move_self_in_box), and session_env tells the box through AGENTBOX_NO_HOST_WRITES.
 NO_HOST_WRITES=false
 [[ "${AGENTBOX_NO_HOST_WRITES:-}" == 1 ]] && NO_HOST_WRITES=true
 # A box's checkouts, and the template clone per repo every one of them is copied from
@@ -896,10 +924,16 @@ box_dir_bound_why() {
     if [[ -n "$FARM_PKG" ]] && move_within "$path" "$FARM_PKG"; then
         echo "every box has the grading farm's package $FARM_PKG READ-ONLY"; return 0
     fi
-    if [[ -n "$FARM_ROOT" ]] && move_within "$path" "$FARM_ROOT"; then
+    # The farm's two WRITABLE paths. Under --no-host-writes their binds are read-only unless the
+    # caller named them, and a bind is kept writable by its own source, so a claim here for a
+    # path UNDER one of them would leave `--dir $FARM_ROOT/<run>` silently read-only: the parent
+    # bind covers the destination and nothing makes it writable. Exactly the named path is
+    # claimed then, and a subdirectory gets a bind of its own, which the flag's pass keeps
+    # writable. FARM_PKG above is read-only for every box, flag or not, so it claims as before.
+    if [[ -n "$FARM_ROOT" ]] && { [[ "$path" == "$FARM_ROOT" ]] || { ! $NO_HOST_WRITES && move_within "$path" "$FARM_ROOT"; }; }; then
         echo "every box has the grading farm's root $FARM_ROOT"; return 0
     fi
-    if [[ -n "$FARM_BOXID" ]] && move_within "$path" "$FARM_BOXID"; then
+    if [[ -n "$FARM_BOXID" ]] && { [[ "$path" == "$FARM_BOXID" ]] || { ! $NO_HOST_WRITES && move_within "$path" "$FARM_BOXID"; }; }; then
         echo "every box has the grading farm's box identity $FARM_BOXID"; return 0
     fi
     if ! $NO_HOST_WRITES; then
@@ -980,8 +1014,14 @@ add_box_dir() {
     path="$(readlink -f "$raw")" || die "--dir '$raw' cannot be resolved"
     case "$path" in
         /) die "--dir / would replace the box root filesystem with the whole host filesystem" ;;
-        "$HOME") die "--dir $HOME would shadow the box's own home and its allow-list ($MOUNTS_FILE); name the directory you work in" ;;
     esac
+    # $HOME and every directory ABOVE it (/home, and a home under a disk root): each would mount
+    # over the box's own home, so its private home, its allow-list binds and its session store
+    # are shadowed by the host's and the box writes the host's home instead of its own.
+    # move_dir_too_broad refuses these for a move already; `new` tested $HOME alone.
+    if move_within "$HOME" "$path"; then
+        die "--dir $path would shadow the box's own home ($HOME) and its allow-list ($MOUNTS_FILE); name the directory you work in"
+    fi
     why="$(box_dir_private_why "$path")" \
         && die "--dir '$path' cannot be given to a box: $why; name the directory you work in instead"
     BOX_DIRS+=("$path")
@@ -2530,6 +2570,44 @@ ensure_forwarders() {
     ensure_tailnet_serve
 }
 
+# read_only_host_binds KEEP_ROOT…: make every bind in mount_args' own argument list `a` that
+# docker would mount read-write read-only, unless its SOURCE is at or under one of KEEP_ROOT.
+# It reads and rewrites `a` where mount_args declares it (bash scoping), as the one place that
+# sees the FINISHED list; see the note at its call for why the pass is there and not at the
+# fifteen places that add a bind.
+#
+# A bind is the word after a `-v` and nothing else. `--device /dev/kvm:/dev/kvm`, an anonymous
+# volume (`-v /var/lib/docker`), a named volume and a `--mount type=bind,…` string each read as
+# `src:dst` to a plain pattern, and `/dev/kvm:/dev/kvm:ro` or `src:dst:rw:ro` is a value docker
+# refuses. A value that already carries options (`:z`, `:rslave`) gets `,ro` in that field, and
+# one that already says `ro` is left as it is.
+#
+# `--mount` is not handled: nothing here writes one, and a silent miss is the failure this pass
+# exists to prevent, so one is refused rather than passed over.
+read_only_host_binds() {
+    local keep_root keep_bind i src rest opts
+    local -a keep_roots=("$@")
+    for i in "${!a[@]}"; do
+        [[ "${a[i]}" == --mount || "${a[i]}" == --volume ]] \
+            && die "internal: --no-host-writes cannot read a ${a[i]} argument; write binds as -v SRC:DST"
+        [[ "${a[i]}" == -v ]] || continue
+        i=$((i + 1))
+        [[ -n "${a[i]+set}" && "${a[i]}" == /*:/* ]] || continue
+        src="${a[i]%%:*}"
+        rest="${a[i]#*:}"
+        opts="${rest#*:}"
+        [[ "$opts" == "$rest" ]] && opts=""
+        [[ ",$opts," == *,ro,* ]] && continue
+        keep_bind=false
+        for keep_root in ${keep_roots[@]+"${keep_roots[@]}"}; do
+            [[ -n "$keep_root" ]] || continue
+            move_within "$src" "$keep_root" && { keep_bind=true; break; }
+        done
+        $keep_bind && continue
+        if [[ -n "$opts" ]]; then a[i]+=",ro"; else a[i]+=":ro"; fi
+    done
+}
+
 # The allow-list, as docker -v arguments. rw dirs are created on the host
 # first so docker never creates them root-owned; symlinked entries (the
 # dotfiles' config files) are bound by target so the box sees content, not a
@@ -2702,10 +2780,13 @@ mount_args() {
     a+=(-v "$image_omp:/opt/sami/dotfiles/shims/omp:ro")
     # The home allow-list is the surface a lane does not think of: about fifty rw entries bound
     # from the host home into every box, ~/.omp (every session's transcripts) and ~/.ssh among
-    # them. Under --no-host-writes each is read-only, so the box still READS the logins and
-    # settings it needs to work and can change none of them.
-    local home_mode="" link
-    $NO_HOST_WRITES && home_mode=":ro"
+    # them. Under --no-host-writes the flag's own pass below makes each of them read-only, so the
+    # box still READS the logins and settings it needs to work and can change none of them. The
+    # pass, and not a mode decided here, because it judges a bind by its RESOLVED SOURCE: an
+    # entry that is a symlink (~/.aws -> /mnt/x/aws) and an entry nested under a named one
+    # (--dir ~/.cache with ~/.cache/omp in the list) are then writable when the caller named the
+    # path, which a per-entry `box_dir_named "$HOME/$p"` test here answered wrongly for both.
+    local link
     while read -r p; do
         if [[ ! -e "$HOME/$p" ]]; then
             case "$p" in .npmrc|.gitconfig) continue ;; esac
@@ -2722,21 +2803,23 @@ mount_args() {
             ln -sfn "$link" "$BOXES/$box/home/$p"
             continue
         fi
-        # A --dir naming this entry is the caller asking for this one host path back, writable,
-        # which is the way the flag leaves to one (NO_HOST_WRITES at the top of this file, and
-        # the private session store below, which sends a run whose record must survive to a
-        # --dir). box_dir_bound_why answers for the allow-list whether the flag is on or not, so
-        # the path is not in BOX_MOUNTS and this is its only bind.
-        if $NO_HOST_WRITES && box_dir_named "$HOME/$p"; then
-            a+=(-v "$(readlink -f "$HOME/$p"):$HOME/$p")
-        else
-            a+=(-v "$(readlink -f "$HOME/$p"):$HOME/$p$home_mode")
-        fi
+        a+=(-v "$(readlink -f "$HOME/$p"):$HOME/$p")
     done < <(mounts_of rw)
     while read -r p; do
         [[ -e "$HOME/$p" ]] || continue
         a+=(-v "$(readlink -f "$HOME/$p"):$HOME/$p:ro")
     done < <(mounts_of ro)
+    # The move channel, writable under --no-host-writes on top of the read-only ~/.cache/omp
+    # above (docker mounts by destination depth). A box that moves writes the job file the
+    # HOST's relauncher reads (move_to_in_box, $MOVE_TO_JOBS), the pane script it runs and the
+    # waker's log (move_pane_command), all under ~/.cache/omp/agentbox; with that directory
+    # read-only a sandboxed box could not move at all, and the flag's own promise is that such a
+    # box moves into another of the same kind. This is also the plainest form of what the flag
+    # does not stop: what a box writes here, the host runs.
+    if $NO_HOST_WRITES; then
+        mkdir -p "$HOME/.cache/omp/agentbox"
+        a+=(-v "$HOME/.cache/omp/agentbox:$HOME/.cache/omp/agentbox")
+    fi
     # omp's runtime state under ~/.omp/run (daemon brokers, their sockets,
     # tokens and leases) holds for one PID and network namespace only: a
     # broker that starts deletes every sibling scope older than 5 minutes whose
@@ -2835,13 +2918,15 @@ mount_args() {
     # The inner dockerd's image store: anonymous, dies with the box.
     a+=(-v /var/lib/docker)
     # --no-host-writes, one pass over the whole list: every bind above whose SOURCE is a host
-    # path becomes read-only, except the two sets a box must be able to write.
+    # path becomes read-only, except the three sets a box must be able to write.
     #
     #   - the paths --dir brought: the directories the caller named (BOX_DIRS) and the git
     #     object stores the trees in them borrow (BOX_MOUNTS, add_box_dir_storage), without
     #     which git in a named tree answers `not a git repository`;
     #   - $RUN_BASE/<box>, the box's own runtime directory on the host (its run-user, key and
-    #     tmux dirs), made for this box and removed with it, which no other lane can see.
+    #     tmux dirs), made for this box and removed with it, which no other lane can see;
+    #   - $HOME/.cache/omp/agentbox, the move channel below, where a box that moves writes the
+    #     job and the log the HOST's relauncher then reads (move_to_in_box, move_pane_command).
     #
     # Everything else is read-only here, ~/.dotfiles and $DOTFILES_DIR among them: that checkout
     # is what every host script and systemd user unit on this machine runs, so a box able to
@@ -2853,22 +2938,8 @@ mount_args() {
     # secretsd's socket, forward's sockets): a read-only mount refuses writes to regular files,
     # directories and symlinks, not to a socket node.
     if $NO_HOST_WRITES; then
-        local keep_root keep_bind bind_index bind_text bind_src
-        local -a keep_roots=("$BOXES/$box" "$RUN_BASE/$box" "$storage")
-        keep_roots+=(${BOX_DIRS[@]+"${BOX_DIRS[@]}"} ${BOX_MOUNTS[@]+"${BOX_MOUNTS[@]}"})
-        for bind_index in "${!a[@]}"; do
-            bind_text="${a[bind_index]}"
-            # The `-v` words themselves, and `-v /var/lib/docker`, which has no host source.
-            [[ "$bind_text" == /*:/* ]] || continue
-            [[ "$bind_text" == *:ro ]] && continue
-            bind_src="${bind_text%%:*}"
-            keep_bind=false
-            for keep_root in ${keep_roots[@]+"${keep_roots[@]}"}; do
-                [[ -n "$keep_root" ]] || continue
-                move_within "$bind_src" "$keep_root" && { keep_bind=true; break; }
-            done
-            $keep_bind || a[bind_index]="$bind_text:ro"
-        done
+        read_only_host_binds "$BOXES/$box" "$RUN_BASE/$box" "$storage" "$HOME/.cache/omp/agentbox" \
+            ${BOX_DIRS[@]+"${BOX_DIRS[@]}"} ${BOX_MOUNTS[@]+"${BOX_MOUNTS[@]}"}
     fi
     # Check resolved sources even for binds that did not come from --dir (for example
     # a home allow-list symlink). Only this box's own disk may supply its private paths.
@@ -6123,6 +6194,24 @@ move_session_env() {
     done < <(cat "$PROC/$1/environ" 2>/dev/null || true)
 }
 
+# move_session_no_host_writes PID: true when the session PID runs in a box started with
+# --no-host-writes. session_env puts AGENTBOX_NO_HOST_WRITES=1 in such a box's environment, so
+# its omp carries it and the host reads it here, from the process being moved.
+#
+# The flag of a rebuilt `agentbox new` line comes from THE BOX BEING MOVED and never from the
+# shell that runs the move. The two ways round are both wrong and neither announces itself:
+# `agentbox move <id> --now` on the host runs with the flag unset, so a sandboxed session came
+# back with ~/src, the durable disk and every home allow-list entry writable; the same command
+# in a sandboxed shell would sandbox an ordinary session, which would then lose the host paths
+# its work is in. Carrying it in the spec also means `move --plan` shows it.
+move_session_no_host_writes() {
+    local kv
+    while IFS= read -r -d '' kv; do
+        [[ "$kv" == AGENTBOX_NO_HOST_WRITES=1 ]] && return 0
+    done < <(cat "$PROC/$1/environ" 2>/dev/null || true)
+    return 1
+}
+
 # move_agent_dir PID: the agent directory that omp's environment selects, as omp's dirs.ts does:
 # a named profile's own (OMP_PROFILE, else PI_PROFILE), else PI_CODING_AGENT_DIR, else the
 # default, under $HOME/${PI_CONFIG_DIR:-.omp}.
@@ -6413,6 +6502,8 @@ move_session_spec() {
     local pid="$1" sid="$2" d
     shift 2
     mapfile -t MOVE_SPEC < <(move_session_env "$pid")
+    # From the session's own environment, never from this shell's (move_session_no_host_writes).
+    move_session_no_host_writes "$pid" && MOVE_SPEC+=(--no-host-writes)
     for d in "$@"; do MOVE_SPEC+=(--dir "$d"); done
     move_resume_check "$pid" "$sid" "${MOVE_SPEC[@]}" || return 1
     move_omp_flags "$pid" || { MOVE_RESUME_WHY="$MOVE_OMP_FLAGS_WHY"; return 1; }
@@ -7248,20 +7339,12 @@ move_spec_usable() {
     printf '%s\n' ${out[@]+"${out[@]}"}
 }
 
-# move_adds_no_host_writes SPEC…: true when an `agentbox new` line rebuilt from SPEC… must be
-# given --no-host-writes. A box started with that flag has it in its own environment
-# (AGENTBOX_NO_HOST_WRITES, session_env), so an `agentbox` run inside the box reads it exactly as
-# the host launcher reads the flag, and a box that cannot write host paths cannot be rebuilt into
-# one that can. The flag is not a --dir and not part of the session environment a move carries, so
-# before this a re-box, a `move <id> --now` and a rolled-back `move --to` each handed the session
-# back ~/src, the durable disk and every home allow-list entry, writable. A spec that already
-# names the flag is left as it is: the answer is no, and the caller's word is used once.
-move_adds_no_host_writes() {
-    $NO_HOST_WRITES || return 1
-    local w
-    for w in "$@"; do [[ "$w" == --no-host-writes ]] && return 1; done
-    return 0
-}
+# Every `agentbox new` line a relaunch rebuilds carries --no-host-writes when, and only when,
+# the SPEC it was given holds it. The spec is written by the one that knows the session: the
+# host's move_session_spec, from the moved session's own environment
+# (move_session_no_host_writes), and in a box move_self_in_box and move_to_in_box from the box's
+# own. A relauncher, a waker and a rollback each run in a shell of their own, whose
+# AGENTBOX_NO_HOST_WRITES says nothing about the session they are putting back.
 
 # move_split_flags SPEC… [-- FLAG…]: the `agentbox new` options before the first `--` in
 # MOVE_SPLIT_SPEC and the omp launch flags after it (move_omp_flags) in MOVE_SPLIT_FLAGS. A spec
@@ -7284,7 +7367,7 @@ move_pane_command() {
     flags=(${MOVE_SPLIT_FLAGS[@]+"${MOVE_SPLIT_FLAGS[@]}"})
     mapfile -t usable < <(move_spec_usable ${MOVE_SPLIT_SPEC[@]+"${MOVE_SPLIT_SPEC[@]}"})
     set -- ${usable[@]+"${usable[@]}"}
-    move_adds_no_host_writes "$@" && set -- --no-host-writes "$@"
+    # --no-host-writes comes only from the spec (the note above move_split_flags).
     # The waker runs on the host after this box closes. XDG_CACHE_HOME belongs to the old box
     # and close_box removes it; ~/.cache/omp is a shared mount that survives the move. Make its
     # parent now: a failed shell redirection prevents the waker from starting at all.
@@ -7546,8 +7629,22 @@ move_self_in_box() {
     [[ -n "$resume" || "${PI_SESSION_FILE:-}" != *_"$sid".jsonl ]] || resume="$PI_SESSION_FILE"
     [[ -n "$resume" ]] || die "no transcript of session $sid can be read here, so a new box could not resume it; nothing was hung up"
     # A box that cannot write host paths moves into another of the same kind, and the line
-    # printed below says so (move_adds_no_host_writes names what carried it here).
-    $NO_HOST_WRITES && spec+=(--no-host-writes)
+    # printed below says so. From this box's own environment: a host relaunch takes it from the
+    # moved session's (move_session_no_host_writes), never from the shell that runs the move.
+    if $NO_HOST_WRITES; then
+        spec+=(--no-host-writes)
+        # Such a box keeps the session store inside itself (mount_args: ~/.omp/agent/sessions is
+        # a directory under the box, since a shared ~/.omp is read-only here), and the box dies
+        # at the respawn. A transcript there is gone before the new box reads it, and the new
+        # omp would start on nothing with the pane already taken: refuse while this session is
+        # still up. Under a --dir the file is on a host path both boxes have, so the resume
+        # finds it.
+        local kept=false kept_dir
+        for kept_dir in ${dirs[@]+"${dirs[@]}"}; do
+            move_within "$resume" "$kept_dir" && { kept=true; break; }
+        done
+        $kept || die "session $sid cannot move into a new box: its transcript $resume is in this box's own session store, which dies with the box, so the new box would find nothing to resume. Nothing was hung up. Give the session a transcript on a host path this box may write - start it with PI_CODING_AGENT_SESSION_DIR under one of this box's --dir paths${dirs[0]+" (this box has: ${dirs[*]})"} - or move with \`agentbox move --self --dir <that path>\` after copying $resume there and resuming from the copy"
+    fi
     # A session on file storage stays on it in the new box, as an in-place restart keeps it there:
     # with this `agentbox new` makes the box without the session database route (cmd_new).
     [[ "${OMP_SESSION_STORAGE:-}" == sql ]] || spec+=(-e OMP_SESSION_STORAGE=file)
@@ -7581,7 +7678,11 @@ move_self_in_box() {
     # exactly the new one ("a box may not be given it": LINUX-1301 and
     # /mnt/nvme/sami/linuxadapt/deploy-ossvtls1 at 05:05Z, 2026-11-04). The host's launcher
     # judges each path instead, with --drop-gone-dirs.
-    inner="$(MOVE_SPEC_KEEP_GONE=1 move_pane_command "$sid" "$resume" "${spec[@]}" -- ${flags[@]+"${flags[@]}"})"
+    # The waker's log directory is a host path (~/.cache/omp/agentbox, writable in every box,
+    # named in the flag's own list). A failure to make it is a refusal here, while the session
+    # is still up, and not an empty command for the pane the respawn below takes.
+    inner="$(MOVE_SPEC_KEEP_GONE=1 move_pane_command "$sid" "$resume" "${spec[@]}" -- ${flags[@]+"${flags[@]}"})" \
+        || die "the line for the new box could not be written: $HOME/.cache/omp/agentbox, where the waker's log goes, could not be made. Nothing was hung up"
     # The host's tmux server, through the relay every box has. respawn-pane -k kills what the
     # pane runs - the `agentbox new` of THIS box, so this box and this process end with it - and
     # starts the new launcher in its place. tmux has the command before anything dies.

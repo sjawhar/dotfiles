@@ -251,10 +251,14 @@ class AgentboxNoHostWrites(unittest.TestCase):
 
     def test_the_flag_is_read_before_the_dirs_it_changes(self) -> None:
         """`new --dir PATH… --no-host-writes` is the order the usage line gives, and each --dir
-        was judged as it was read, so the same launch kept or dropped a path by flag order."""
-        aws = self.home / ".aws"
-        aws.mkdir()
-        after = self.dest_binds(self.binds("--dir", str(aws), "--no-host-writes"), str(aws))
+        was judged as it was read, so the same launch kept or dropped a path by flag order. The
+        path is on the durable disk, whose answer the flag changes: an allow-list entry is
+        answered the same either way and could not fail."""
+        lane = self.durable / "lane"
+        lane.mkdir()
+        self.assertEqual(self.dest_binds(self.binds("--dir", str(lane)), str(lane)), [],
+                         "without the flag the whole durable disk is bound and covers it")
+        after = self.dest_binds(self.binds("--dir", str(lane), "--no-host-writes"), str(lane))
         self.assertEqual(len(after), 1, after)
         self.assertFalse(any(b.endswith(":ro") for b in after), after)
 
@@ -302,7 +306,7 @@ class AgentboxNoHostWrites(unittest.TestCase):
             parts = bind.split(":")
             if len(parts) < 2 or not parts[0].startswith("/"):
                 continue  # `-v /var/lib/docker`, an anonymous volume with no host source
-            if parts[2:3] == ["ro"]:
+            if len(parts) > 2 and "ro" in parts[2].split(","):
                 continue
             if any(parts[0] == root or parts[0].startswith(root + "/") for root in private):
                 continue
@@ -311,20 +315,127 @@ class AgentboxNoHostWrites(unittest.TestCase):
 
     def test_no_host_path_is_writable_but_the_ones_the_flag_names(self) -> None:
         """The holes this closes were each a bind nobody thought of, so the test is a sweep of
-        the whole list and not a sample of the paths someone remembered."""
+        the whole list and not a sample of the paths someone remembered. The list it is read
+        against is the one the flag's own description names."""
         self.assertTrue(self.writable_host_binds(self.binds()),
                         "by default a box writes host paths, which is what the flag is about")
         lane = self.durable / "lane"
         lane.mkdir()
         binds = self.binds("--no-host-writes", "--dir", str(self.work), "--dir", str(lane))
-        named = [str(self.work), str(lane)]
+        named = [str(self.work), str(lane), f"{self.home}/.cache/omp/agentbox"]
         left = [b for b in self.writable_host_binds(binds)
                 if not any(b.split(":")[0] == p or b.split(":")[0].startswith(p + "/") for p in named)]
         self.assertEqual(left, [], f"writable host binds the flag names nowhere: {left}")
         for path in named:
             got = self.dest_binds(binds, path)
-            self.assertEqual(len(got), 1, f"--dir {path}: {got}")
+            self.assertEqual(len(got), 1, f"{path}: {got}")
             self.assertFalse(got[0].endswith(":ro"), got)
+
+    def test_the_move_channel_stays_writable_so_such_a_box_can_move(self) -> None:
+        """A box that cannot write ~/.cache/omp/agentbox cannot move at all: the job its host's
+        relauncher reads and the waker's log are written there (move_to_in_box,
+        move_pane_command). It is the one shared host directory the flag leaves writable, and
+        the rest of ~/.cache/omp is read-only under it."""
+        binds = self.binds("--no-host-writes")
+        channel = self.dest_binds(binds, f"{self.home}/.cache/omp/agentbox")
+        self.assertEqual(len(channel), 1, f"the move channel must be bound: {binds}")
+        self.assertFalse(channel[0].endswith(":ro"), channel)
+        rest = self.dest_binds(binds, f"{self.home}/.cache/omp")
+        self.assertTrue(rest and all(b.endswith(":ro") for b in rest), rest)
+        self.assertEqual(self.dest_binds(self.binds(), f"{self.home}/.cache/omp/agentbox"), [],
+                         "an ordinary box needs no bind of its own: ~/.cache/omp is writable there")
+
+    def test_no_bind_is_made_malformed_and_no_other_argument_is_touched(self) -> None:
+        """The pass walks the finished argument list, where a word is not always a bind: a
+        `--device /dev/kvm:/dev/kvm` value, an anonymous volume and a bind that already carries
+        options (`:rslave`, `:z`) all read as `src:dst` to a plain pattern, and
+        `/dev/kvm:/dev/kvm:ro` or `src:dst:rw:ro` is a value docker refuses. The real launch
+        first, then the pass itself with the words a later change could add."""
+        args = self.run_args_of("--no-host-writes")
+        self.assertIn("/var/lib/docker", args, "the anonymous volume is left as it is")
+        for i, word in enumerate(args):
+            if (args[i - 1] if i else "") != "-v":
+                self.assertFalse(word.endswith(":ro") or word.endswith(",ro"),
+                                 f"a word that is not a bind was given a mode: {word}")
+                continue
+            parts = word.split(":")
+            self.assertLessEqual(len(parts), 3, f"a bind with four fields: {word}")
+            if len(parts) == 3:
+                self.assertEqual(parts[2].split(",").count("ro"), 1, f"ro not once: {word}")
+                for option in parts[2].split(","):
+                    self.assertRegex(option, r"^[a-z]+$", f"a mangled option field: {word}")
+        script = (f'source "{AGENTBOX}"\n'
+                  'a=(--device /dev/kvm:/dev/kvm -v /h/keep:/h/keep -v /h/other:/h/other'
+                  ' -v /h/opt:/h/opt:rslave -v /h/already:/h/already:ro -v /var/lib/docker'
+                  ' --hostname agentbox-0123456789ab)\n'
+                  'read_only_host_binds /h/keep\nprintf "%s\\n" "${a[@]}"\n')
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                env=self.env, check=False, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertEqual(result.stdout.split("\n")[:11], [
+            "--device", "/dev/kvm:/dev/kvm",
+            "-v", "/h/keep:/h/keep",
+            "-v", "/h/other:/h/other:ro",
+            "-v", "/h/opt:/h/opt:rslave,ro",
+            "-v", "/h/already:/h/already:ro",
+            "-v",
+        ], result.stdout)
+        self.assertIn("/var/lib/docker\n--hostname\nagentbox-0123456789ab", result.stdout)
+
+    def test_a_named_dir_that_is_a_symlinked_allow_list_entry_is_writable(self) -> None:
+        """~/.aws may be a link to a directory elsewhere, as several entries are on a machine
+        with a big disk. The bind is of the RESOLVED source at the entry's own path, so a
+        per-entry test of the name made `--dir ~/.aws` writable at the resolved path and
+        read-only at the path the caller named and the box uses."""
+        store = self.root / "aws-store"
+        store.mkdir()
+        (self.home / ".aws").symlink_to(store)
+        got = self.binds("--no-host-writes", "--dir", f"{self.home}/.aws")
+        for destination in (f"{self.home}/.aws", str(store)):
+            bound = self.dest_binds(got, destination)
+            if bound:
+                self.assertFalse(any(b.endswith(":ro") for b in bound), f"{destination}: {bound}")
+        self.assertTrue(self.dest_binds(got, f"{self.home}/.aws") or self.dest_binds(got, str(store)),
+                        f"the named path must be bound somewhere: {got}")
+
+    def test_a_named_dir_above_an_allow_list_entry_is_writable_with_it(self) -> None:
+        """`--dir ~/.cache` is one host path by name, and ~/.cache/omp is an allow-list entry
+        nested in it. A per-entry test of the name left that nested bind read-only on top of
+        the writable one, so the box could write the directory except where it works."""
+        (self.home / ".cache").mkdir(exist_ok=True)
+        binds = self.binds("--no-host-writes", "--dir", f"{self.home}/.cache")
+        for destination in (f"{self.home}/.cache", f"{self.home}/.cache/omp"):
+            got = self.dest_binds(binds, destination)
+            self.assertTrue(got, f"{destination} is bound: {binds}")
+            self.assertFalse(any(b.endswith(":ro") for b in got), f"{destination}: {got}")
+
+    def test_a_named_dir_under_the_grading_farms_root_is_writable(self) -> None:
+        """box_dir_bound_why answered "every box has the grading farm's root" for a path under
+        it, so no bind of its own was made; under the flag the parent's bind is read-only, and
+        `--dir <farm root>/<run>` was silently read-only with nothing said."""
+        farm = self.root / "grade-farm"
+        (farm / "run1").mkdir(parents=True)
+        self.env["AGENTBOX_FARM_ROOT"] = str(farm)
+        plain = self.dest_binds(self.binds("--dir", f"{farm}/run1"), f"{farm}/run1")
+        self.assertEqual(plain, [], "by default the farm root is bound read-write and covers it")
+        got = self.dest_binds(self.binds("--no-host-writes", "--dir", f"{farm}/run1"), f"{farm}/run1")
+        self.assertEqual(len(got), 1, f"--dir under the farm root must be bound: {got}")
+        self.assertFalse(got[0].endswith(":ro"), got)
+        farm_root = self.dest_binds(self.binds("--no-host-writes"), str(farm))
+        self.assertTrue(farm_root and all(b.endswith(":ro") for b in farm_root), farm_root)
+
+    def test_a_dir_holding_the_boxs_own_home_is_refused(self) -> None:
+        """`--dir $HOME` was refused by name, and nothing refused a directory ABOVE it: /home,
+        or a home on a disk root. Such a bind mounts the host's home over the box's own, so its
+        private home, its allow-list binds and its session store are the host's."""
+        script = (f'source "{AGENTBOX}"\nSECRETSD_SOCK="{self.secretsd}"\n{NO_HOST}'
+                  f'cmd_new --dir "{self.root}" repo1 -- omp\n')
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                env=self.env, check=False, timeout=120)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("would shadow the box's own home", result.stderr)
+        # The control: the directory the session works in, inside that home, is taken.
+        self.assertTrue(self.dest_binds(self.binds("--dir", str(self.work)), str(self.work)))
 
 
 if __name__ == "__main__":
