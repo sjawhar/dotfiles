@@ -1734,10 +1734,25 @@ class AgentboxMove(unittest.TestCase):
                               {**env, "AGENTBOX_DIRS": f"{self.home}/.omp/agent"})
         self.assertEqual(above.returncode, 1, above.stdout)
         self.assertIn("this box's own session store", above.stderr)
+        # A --dir inside the store is bound over it from the host, so a transcript there moves.
+        bound = self.run_bash('move_own_omp() { return 1; }\ncmd_move_self --dry-run',
+                              {**env, "AGENTBOX_DIRS": str(inside.parent)})
+        self.assertEqual(bound.returncode, 0, bound.stdout + bound.stderr)
         # And an ordinary box, whose ~/.omp is the host's, moves with the same transcript.
         plain_env = {k: v for k, v in env.items() if k != "AGENTBOX_NO_HOST_WRITES"}
         plain = self.run_bash('move_own_omp() { return 1; }\ncmd_move_self --dry-run', plain_env)
         self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+
+    def test_the_boxs_label_holds_when_the_process_dropped_the_variable(self) -> None:
+        """A session can start omp without AGENTBOX_NO_HOST_WRITES; its box's label stays."""
+        environ = self.home / "proc" / "4242"
+        environ.mkdir(parents=True, exist_ok=True)
+        (environ / "environ").write_bytes(b"HOME=/x\0")
+        for label, status in (("1", 0), ("", 1)):
+            with self.subTest(label=label):
+                write_stub(self.stubs, "docker", f'echo "{label}"')
+                got = self.run_bash(f'PROC="{self.home}/proc"\nmove_session_no_host_writes 4242 agentbox-0123456789ab')
+                self.assertEqual(got.returncode, status, got.stdout + got.stderr)
 
     def test_a_host_move_takes_the_flag_from_the_session_it_moves(self) -> None:
         """`agentbox move <id> --now` and `--plan` build the spec on the host, where the shell's

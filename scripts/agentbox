@@ -6233,8 +6233,8 @@ move_session_env() {
 #
 # Two records say the same thing. session_env puts AGENTBOX_NO_HOST_WRITES=1 in such a box's
 # environment, so its omp carries it and the host reads it from the process being moved; and
-# cmd_new labels the container `agentbox.no-host-writes=1`, which the host reads without
-# entering the box, for a process whose environment it cannot read. A box started BEFORE either
+# cmd_new labels the container `agentbox.no-host-writes=1`, which the host reads first, without
+# entering the box. A box started BEFORE either
 # record existed has neither, and nothing on the host says what it was started with: a move
 # treats its session as an ordinary one, and `agentbox restart` relaunches omp in the same
 # container, so neither adds a record. Do not move such a session: its box keeps the transcript
@@ -6250,6 +6250,12 @@ MOVE_NO_HOST_WRITES_WHY=""
 move_session_no_host_writes() {
     local pid="$1" box="${2:-}" kv label
     MOVE_NO_HOST_WRITES_WHY=""
+    # The label first: a process can drop the variable from its environment, not its box's label.
+    label=""
+    [[ -z "$box" ]] \
+        || label="$(docker inspect --format '{{index .Config.Labels "agentbox.no-host-writes"}}' "$box" 2>/dev/null)" \
+        || label=""
+    [[ "$label" == 1 ]] && return 0
     # A read that SUCCEEDS answers, an empty environment included (a process with none still
     # has no such variable); only a read that FAILS - a process that ended, or one this user may
     # not read - is unknown. Not a size test: every /proc file has size 0.
@@ -6258,12 +6264,7 @@ move_session_no_host_writes() {
         [[ $'\n'"$env_text"$'\n' == *$'\n'AGENTBOX_NO_HOST_WRITES=1$'\n'* ]] && return 0
         return 1
     fi
-    if [[ -n "$box" ]]; then
-        label="$(docker inspect --format '{{index .Config.Labels "agentbox.no-host-writes"}}' "$box" 2>/dev/null)" \
-            || label=""
-        [[ "$label" == 1 ]] && return 0
-        [[ -n "$label" ]] && return 1
-    fi
+    [[ -n "$label" ]] && return 1
     MOVE_NO_HOST_WRITES_WHY="the environment of pid $pid cannot be read${box:+, and container $box has no agentbox.no-host-writes label}, so whether this session runs in a box that cannot write host paths is unknown and a new box could be given back every host path it was started without"
     return 2
 }
@@ -7650,13 +7651,19 @@ move_orphans_gate() {
 # this box already writes (its own --dir list, AGENTBOX_DIRS) that the new box is given too.
 # The box's own session store is private whatever --dir names it or a directory above it.
 move_nhw_transcript_kept() {
-    local file="$1" own_dirs=() own new
+    local file="$1" own_dirs=() own new store="$HOME/.omp/agent/sessions"
     shift
-    move_within "$file" "$HOME/.omp/agent/sessions" && return 1
     [[ -n "${AGENTBOX_DIRS:-}" ]] && IFS=: read -r -a own_dirs <<<"$AGENTBOX_DIRS"
     for own in ${own_dirs[@]+"${own_dirs[@]}"}; do
         move_within "$file" "$own" || continue
-        for new in "$@"; do move_within "$file" "$new" && return 0; done
+        # A --dir inside the store is bound over it from the host; the store, or a directory
+        # above it, leaves the store on top.
+        move_within "$file" "$store" && move_within "$store" "$own" && continue
+        for new in "$@"; do
+            move_within "$file" "$new" || continue
+            move_within "$file" "$store" && move_within "$store" "$new" && continue
+            return 0
+        done
     done
     return 1
 }
