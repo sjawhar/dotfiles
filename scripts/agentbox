@@ -6233,9 +6233,10 @@ move_session_env() {
 # environment, so its omp carries it and the host reads it from the process being moved; and
 # cmd_new labels the container `agentbox.no-host-writes=1`, which the host reads without
 # entering the box, for a process whose environment it cannot read. A box started BEFORE either
-# record existed has neither, and a move of its session rebuilds an ordinary box: there is
-# nothing on the host that says what that box was started with. Such a box is from before this
-# change, and `agentbox restart` or one move puts the record in place.
+# record existed has neither, and nothing on the host says what it was started with: a move
+# treats its session as an ordinary one, and `agentbox restart` relaunches omp in the same
+# container, so neither adds a record. Do not move such a session: its box keeps the transcript
+# to itself, and the rebuilt box would be an ordinary one without it.
 #
 # The flag of a rebuilt `agentbox new` line comes from THE BOX BEING MOVED and never from the
 # shell that runs the move. The two ways round are both wrong and neither announces itself:
