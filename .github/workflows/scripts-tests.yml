@@ -69,12 +69,13 @@ jobs:
             github:sjawhar/jj github:sjawhar/knives yq bun http:tmux
             github:colbymchenry/codegraph age github:sjawhar/oh-my-pi
           binaries: jj knives yq bun tmux codegraph age
-      # sami-devbox's layout, where the tests read it:
-      #   - Unprivileged user namespaces, which Ubuntu 24.04's AppArmor restricts and sami-devbox
-      #     allows (kernel.apparmor_restrict_unprivileged_userns reads 0 there): the mount tests of
-      #     the reapers run in `unshare -rm`, and test_commit_identity.py's lock
-      #     test in a pid namespace of its own. The probe is the command
-      #     test_session_scratch_reap.py runs.
+      # The layout the tests need, mostly sami-devbox's, where the tests read it:
+      #   - Unprivileged user namespaces. Ubuntu 24.04's AppArmor restricts them
+      #     (kernel.apparmor_restrict_unprivileged_userns=1), and sami-devbox keeps that default,
+      #     which its bwrap profile (devbox/apparmor-bwrap) is made for, so these tests skip there.
+      #     The runner turns the restriction off so that they run: the mount tests of the reapers and
+      #     of gce-disks' bind_tmp in `unshare -rm`, and test_commit_identity.py's lock test in a pid
+      #     namespace of its own. The probe is the command test_session_scratch_reap.py runs.
       #   - /mnt/nvme, a file system of its own, as sami-devbox's NVMe disk is:
       #     test_session_tmp_reap.py's device gate, and test_disk_gate.py's second disk
       #     (DISK_GATE_TEST_OTHER_DISK, below).
