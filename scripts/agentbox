@@ -1015,15 +1015,17 @@ add_box_dir() {
     case "$path" in
         /) die "--dir / would replace the box root filesystem with the whole host filesystem" ;;
     esac
+    why="$(box_dir_private_why "$path")" \
+        && die "--dir '$path' cannot be given to a box: $why; name the directory you work in instead"
     # $HOME and every directory ABOVE it (/home, and a home under a disk root): each would mount
     # over the box's own home, so its private home, its allow-list binds and its session store
     # are shadowed by the host's and the box writes the host's home instead of its own.
-    # move_dir_too_broad refuses these for a move already; `new` tested $HOME alone.
+    # move_dir_too_broad refuses these for a move already; `new` tested $HOME alone. After
+    # box_dir_private_why, which has the one reason that fits a path it names (/tmp, /work), and
+    # is an ancestor of $HOME wherever a home is under one of them.
     if move_within "$HOME" "$path"; then
         die "--dir $path would shadow the box's own home ($HOME) and its allow-list ($MOUNTS_FILE); name the directory you work in"
     fi
-    why="$(box_dir_private_why "$path")" \
-        && die "--dir '$path' cannot be given to a box: $why; name the directory you work in instead"
     BOX_DIRS+=("$path")
     if why="$(box_dir_bound_why "$path")"; then
         echo "agentbox: --dir '$path' is not mounted again: $why" >&2

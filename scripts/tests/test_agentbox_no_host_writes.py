@@ -428,14 +428,20 @@ class AgentboxNoHostWrites(unittest.TestCase):
         """`--dir $HOME` was refused by name, and nothing refused a directory ABOVE it: /home,
         or a home on a disk root. Such a bind mounts the host's home over the box's own, so its
         private home, its allow-list binds and its session store are the host's."""
-        script = (f'source "{AGENTBOX}"\nSECRETSD_SOCK="{self.secretsd}"\n{NO_HOST}'
-                  f'cmd_new --dir "{self.root}" repo1 -- omp\n')
+        home = self.home / "u"
+        home.mkdir()
+        script = (f'source "{AGENTBOX}"\nHOME="{home}"\n'
+                  f'add_box_dir "{self.home}"\n')
         result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
-                                env=self.env, check=False, timeout=120)
+                                env={**self.env, "HOME": str(home)}, check=False, timeout=120)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("would shadow the box's own home", result.stderr)
         # The control: the directory the session works in, inside that home, is taken.
-        self.assertTrue(self.dest_binds(self.binds("--dir", str(self.work)), str(self.work)))
+        taken = subprocess.run(["bash", "-c", f'source "{AGENTBOX}"\nHOME="{home}"\n'
+                                              f'add_box_dir "{self.work}" && echo TAKEN'],
+                               capture_output=True, text=True,
+                               env={**self.env, "HOME": str(home)}, check=False, timeout=120)
+        self.assertIn("TAKEN", taken.stdout, taken.stderr)
 
 
 if __name__ == "__main__":
