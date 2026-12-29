@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import extension from "../compaction-reminder";
+import extension, { assignment, branchTail } from "../compaction-reminder";
+import { cuts, type Resumed, resumed } from "./resumed-session";
 import sddSkill from "../../../plugins/sjawhar/skills/sdd/SKILL.md" with { type: "text" };
 
 type Pi = Parameters<typeof extension>[0];
@@ -59,17 +60,19 @@ const yieldReminder: Entry = {
 	type: "message",
 	message: { role: "user", content: "You must call yield.", attribution: "agent", synthetic: true },
 };
-const context = (kind: Kind, branch: Entry[], idle: boolean, tokens?: number) => ({
+/** What a binding's session manager is: every entry loaded (`getBranch`), or one resumed at a cut. */
+type Manager = (branch: Entry[]) => Partial<Resumed["manager"]>;
+const context = (kind: Kind, branch: Entry[], idle: boolean, tokens?: number, manager?: Manager) => ({
 	agent: { kind, parentId: kind === "sub" ? PARENT : undefined },
-	sessionManager: { getBranch: () => branch, getSessionId: () => SESSION_ID },
+	sessionManager: { getBranch: () => branch, getSessionId: () => SESSION_ID, ...manager?.(branch) },
 	isIdle: () => idle,
 	getContextUsage: () => (tokens === undefined ? undefined : { tokens, contextWindow: 1_000_000, percent: 0 }),
 });
 
 const SESSION_ID = "01a00000-0000-7000-8000-000000000001";
 
-/** One session binding of the extension, driven through a fake `pi`. */
-function bind() {
+/** One session binding of the extension, driven through a fake `pi`; `extra` adds members to it. */
+function bind(manager?: Manager, extra: Record<string, unknown> = {}) {
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const sent: Sent[] = [];
 	const entries: Array<[string, unknown]> = [];
@@ -77,6 +80,7 @@ function bind() {
 		on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, handler),
 		sendMessage: (message: Sent["message"], options: Sent["options"]) => sent.push({ message, options }),
 		appendEntry: (customType: string, data: unknown) => entries.push([customType, data]),
+		...extra,
 	} as unknown as Pi;
 	extension(pi);
 	const emit = (event: string, payload: unknown, ctx?: unknown) => handlers.get(event)?.(payload, ctx);
@@ -84,21 +88,25 @@ function bind() {
 		sent,
 		entries,
 		compact: (kind: Kind, branch: Entry[], idle: boolean) =>
-			emit("session_compact", { compactionEntry: branch.findLast(entry => entry.type === "compaction") ?? compaction }, context(kind, branch, idle)),
+			emit("session_compact", { compactionEntry: branch.findLast(entry => entry.type === "compaction") ?? compaction }, context(kind, branch, idle, undefined, manager)),
 		request: async (kind: Kind, branch: Entry[], messages: unknown[]) => {
-			const result = await emit("context", { type: "context", messages }, context(kind, branch, false));
+			const result = await emit("context", { type: "context", messages }, context(kind, branch, false, undefined, manager));
 			return (result as { messages?: unknown[] } | undefined)?.messages ?? messages;
 		},
+		start: (kind: Kind, branch: Entry[]) => emit("session_start", { type: "session_start" }, context(kind, branch, true, undefined, manager)),
 		shakeStart: (kind: Kind, tokens: number) =>
-			emit("auto_compaction_start", { reason: "threshold", action: "shake" }, context(kind, [], false, tokens)),
+			emit("auto_compaction_start", { reason: "threshold", action: "shake" }, context(kind, [], false, tokens, manager)),
 		shakeEnd: (kind: Kind, branch: Entry[], idle: boolean, outcome: Record<string, unknown>, tokens?: number) =>
 			emit(
 				"auto_compaction_end",
 				{ action: "shake", result: undefined, aborted: false, willRetry: false, ...outcome },
-				context(kind, branch, idle, tokens)
+				context(kind, branch, idle, tokens, manager)
 			),
 	};
 }
+
+/** What a binding sent, without the fields each send draws afresh. */
+const sentShape = (sent: Sent[]) => sent.map(({ message: { customType, content, display }, options }) => ({ customType, content, display, options }));
 
 const subagentLead = async () =>
 	(await Bun.file(new URL("../compaction-reminder-subagent.md", import.meta.url)).text()).trim();
@@ -485,5 +493,121 @@ describe("compaction-reminder", () => {
 			["post-compaction-reminder", sddText, "aside"],
 			["post-compaction-reminder", sddText, "aside"],
 		]);
+	});
+});
+
+/** A manager resumed at `cut` over the branch of each call, shared by every call of one binding. */
+function resumedAt(cut: number, options: { fenceReads?: boolean } = {}) {
+	let session: Resumed | undefined;
+	let branch: Entry[] = [];
+	const manager: Manager = current => {
+		branch = current;
+		session ??= resumed(() => branch, cut, options);
+		return session.manager;
+	};
+	return { manager, loads: () => session?.loads ?? [] };
+}
+
+describe("compaction-reminder on a session resumed from a compaction's record", () => {
+	const scenarios: Array<[name: string, kind: Kind, branch: Entry[], idle: boolean]> = [
+		["a subagent's assignment, its parent's IRC and steer, another agent's IRC", "sub", [
+			sessionInit(ASSIGNMENT), user(ASSIGNMENT), assistant("working"), ircIncoming(PARENT, "first follow-up"),
+			parentSteer("stop at the tests"), ircIncoming("Other", "not the parent"), compaction,
+		], true],
+		["a clone's own session_init after its parent's", "sub", [
+			user("the parent's prompt"), sessionInit("the parent's task"), user("the parent's task"), ircIncoming(PARENT, "to the parent"),
+			sessionInit(ASSIGNMENT), user(ASSIGNMENT), compaction,
+		], true],
+		["a follow-up turn before the parent's latest IRC", "sub", [
+			sessionInit(ASSIGNMENT), user(ASSIGNMENT), user("now the docs"), ircIncoming(PARENT, "and the changelog"), compaction,
+		], true],
+		["the parent's IRC before the latest follow-up turn", "sub", [
+			sessionInit(ASSIGNMENT), user(ASSIGNMENT), ircIncoming(PARENT, "and the changelog"), yieldReminder, user("now the docs"), compaction,
+		], true],
+		["a subagent compacting mid-run", "sub", [sessionInit(ASSIGNMENT), ...waitEntries, compaction], false],
+		["a subagent with no session_init", "sub", [user(ASSIGNMENT), ircIncoming(PARENT, "a follow-up"), compaction], true],
+		["sdd by its pasted body", "main", [user(ASSIGNMENT), sddInvocation, ...waitEntries, compaction], false],
+		["sdd by /skill:sdd", "main", [user(ASSIGNMENT), sddSkillPrompt, compaction, assistant("done"), compaction], true],
+		["sdd by read skill://sdd", "main", [sddSkillRead, ...waitEntries, compaction], false],
+		["a top-level session that never invoked sdd", "main", [sessionInit(ASSIGNMENT), user(`Look at this:\n${SDD_INVOCATION}`), compaction], true],
+	];
+
+	test.each(scenarios)("%s: every cut sends what a fully loaded session sends, and loads no older entry", (_name, kind, branch, idle) => {
+		const full = bind();
+		full.compact(kind, branch, idle);
+		expect(full.sent.length).toBeLessThanOrEqual(1);
+		for (const cut of cuts(branch.length)) {
+			const at = resumedAt(cut);
+			const session = bind(at.manager);
+			expect(session.compact(kind, branch, idle)).not.toBeInstanceOf(Promise);
+			expect({ cut, sent: sentShape(session.sent) }).toEqual({ cut, sent: sentShape(full.sent) });
+			expect(at.loads()).toEqual([]);
+		}
+	});
+
+	test("a resumed session's requests remind of a compaction after the start, not of one before it", async () => {
+		const branch = [sessionInit(ASSIGNMENT), user(ASSIGNMENT), { ...compaction, id: "cut-1" }, assistant("working")];
+		for (const cut of cuts(branch.length)) {
+			const at = resumedAt(cut);
+			const session = bind(at.manager);
+			const current = [...branch];
+			await session.start("sub", current);
+			expect(await session.request("sub", current, [])).toEqual([]);
+			current.push({ ...compaction, id: "cut-2" });
+			const next = await session.request("sub", current, []);
+			expect(next).toEqual([expect.objectContaining({ customType: "post-compaction-subagent-reminder", content: expect.stringContaining(ASSIGNMENT) })]);
+			expect(session.sent).toHaveLength(1);
+			expect(at.loads()).toEqual([]);
+		}
+	});
+
+	test("a record omp cannot read loads the older entries once, and the reminder is sent once", async () => {
+		const branch = [sessionInit(ASSIGNMENT), user(ASSIGNMENT), ircIncoming(PARENT, "a follow-up"), compaction];
+		const full = bind();
+		full.compact("sub", branch, true);
+		const at = resumedAt(2, { fenceReads: true });
+		const session = bind(at.manager);
+		await session.compact("sub", branch, true);
+		await session.compact("sub", [...branch, compaction], true);
+		expect(sentShape(session.sent)).toEqual(sentShape(full.sent));
+		expect(at.loads()).toEqual(["compaction-reminder: what the branch says to restate"]);
+
+		const started = resumedAt(2, { fenceReads: true });
+		await bind(started.manager).start("main", branch);
+		expect(started.loads()).toEqual(["compaction-reminder: the branch's newest compaction"]);
+	});
+
+	test("a shake whose reminder waits for the older entries still leaves its marker and lets the next request through", async () => {
+		const branch = [sddSkillPrompt, user(SHAKEN), ...waitEntries];
+		const at = resumedAt(1, { fenceReads: true });
+		const session = bind(at.manager);
+		session.shakeStart("main", 64_235);
+		const request = session.request("main", branch, waitHistory);
+		await session.shakeEnd("main", branch, false, { skipped: false }, 41_020);
+		expect(await request).toEqual([...waitHistory, expect.objectContaining({ customType: "post-compaction-reminder" })]);
+		expect(session.entries).toEqual([["compaction-marker", { action: "shake", tokensBefore: 64_235, tokensAfter: 41_020 }]]);
+		expect(session.sent.map(s => s.options.deliverAs)).toEqual(["aside"]);
+		expect(at.loads()).toHaveLength(1);
+	});
+
+	test("it registers its two reducers with the sdd head, and copies no reminder or marker into a record", () => {
+		const reducers: Array<[string, unknown]> = [];
+		const rules: Array<[string, unknown]> = [];
+		bind(undefined, {
+			registerSessionReducer: (reducer: { id: string }, settings: unknown) => reducers.push([reducer.id, settings]),
+			registerCarryRule: (name: string, rule: unknown) => rules.push([name, rule]),
+		});
+		const sddHead = sddSkill.replace(/^---\n[\s\S]*?\n---\n/, "").trim().split("\n")[0];
+		expect(reducers).toEqual([[branchTail.id, { sddHead }], [assignment.id, { sddHead }]]);
+		expect(rules).toEqual([["post-compaction-reminder", "none"], ["post-compaction-subagent-reminder", "none"], ["compaction-marker", "none"]]);
+	});
+
+	test("a host that refuses a reducer or a carry rule still binds the extension, and says so", () => {
+		const warnings: string[] = [];
+		const refuse = () => { throw new Error("refused"); };
+		const session = bind(undefined, { registerSessionReducer: refuse, registerCarryRule: refuse, logger: { warn: (message: string) => warnings.push(message) } });
+		session.compact("sub", [sessionInit(ASSIGNMENT), compaction], true);
+		expect(session.sent).toHaveLength(1);
+		expect(warnings).toHaveLength(5);
 	});
 });

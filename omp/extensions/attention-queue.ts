@@ -30,6 +30,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { declareReducers, readsNoHistory } from "./session-reads";
 
 // TMUX_ATTENTION_SCRIPT exists so a workspace copy of the script can be smoked before it lands in ~/.dotfiles.
 const SCRIPT = process.env.TMUX_ATTENTION_SCRIPT ?? path.join(os.homedir(), ".dotfiles", "scripts", "tmux-attention");
@@ -54,9 +55,12 @@ type Ctx = {
 type Assistant = { role: string; stopReason?: string };
 
 const answerable = (ctx: Ctx): boolean => ctx.agent.kind === "main" && ctx.mode === "tui" && ctx.hasUI;
+// Its handlers read no entry, so a resumed session need not load its older ones for them (session-reads.ts).
+const NO_HISTORY = readsNoHistory("attention-queue");
 
 export default function (pi: ExtensionAPI) {
 	if (!PANE || !SERVER || !/^\d+$/.test(SERVER)) return;
+	declareReducers(pi, [NO_HISTORY]);
 
 	// True between a push and the drop that answers it, so a prompt being typed
 	// costs one drop, not one per keystroke. The cockpit's `next` also removes

@@ -127,11 +127,22 @@
 // in pi-agent-core 18.13.1's `shake.ts`), so an uppercase name never matches. A
 // large fenced or lowercase-XML block *inside* the restated text is still a
 // region of its own.
+//
+// Everything above that reads the branch reads it through two session reducers
+// (session-reads.ts), so a session resumed from its newest compaction's record
+// reads no entry before that compaction: `branchTail` keeps the newest
+// compaction's id and the role of the newest message, read at every session
+// change and request; `assignment` keeps whether the branch shows the sdd skill
+// loaded, and the newest `session_init`'s task with the follow-ups after it,
+// read only when a reminder is due. On an omp without reducers the same steps
+// run over `getBranch()`. Neither the reminders nor the markers are read back,
+// so a compaction's record copies none of them (carry rule `none`).
 import { randomUUID } from "node:crypto";
 import type { ContextEvent, ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import sddReminder from "./compaction-reminder.md" with { type: "text" };
 import subagentReminder from "./compaction-reminder-subagent.md" with { type: "text" };
 import sddSkill from "../../plugins/sjawhar/skills/sdd/SKILL.md" with { type: "text" };
+import { declareCarryRules, declareReducers, type Reducer, type ReducerManager, readReducer, withHistory } from "./session-reads";
 
 const SDD_REMINDER = sddReminder.trim();
 const SUBAGENT_REMINDER = subagentReminder.trim();
@@ -161,7 +172,7 @@ type IrcEntry = { type: "custom_message"; customType: string; content?: string; 
 type ShakeEndEvent = { action: string; aborted: boolean; skipped?: boolean; errorMessage?: string };
 type CompactCtx = {
 	agent: { kind: "main" | "sub"; parentId?: string };
-	sessionManager: { getBranch: () => BranchEntry[]; getSessionId: () => string };
+	sessionManager: ReducerManager & { getBranch: () => BranchEntry[]; getSessionId: () => string };
 	isIdle: () => boolean;
 	getContextUsage: () => { tokens: number } | undefined;
 };
@@ -174,25 +185,26 @@ type Reminder = {
 	timestamp: number;
 };
 
-function latestCompactionId(ctx: CompactCtx): string | undefined {
-	const entry = ctx.sessionManager.getBranch().findLast(entry => entry.type === "compaction");
-	return entry && "id" in entry && typeof entry.id === "string" ? entry.id : undefined;
+/** The newest compaction on the branch and the role of its newest message. */
+type BranchTail = { compactionId: string | null; lastMessageRole: string | null };
+
+function stepTail(state: BranchTail, entry: BranchEntry): void {
+	if (entry.type === "compaction") state.compactionId = "id" in entry && typeof entry.id === "string" ? entry.id : null;
+	else if (entry.type === "message") state.lastMessageRole = (entry as Partial<MessageEntry>).message?.role ?? null;
 }
 
-/** True when the branch shows this session loaded the sdd skill, in any of its three forms. */
-function sddInvoked(ctx: CompactCtx): boolean {
-	return ctx.sessionManager.getBranch().some(entry => {
-		if (entry.type === "custom_message") {
-			const { customType, content } = entry as IrcEntry;
-			return customType === "skill-prompt" && (content ?? "").includes(SDD_SKILL_PROMPT);
-		}
-		if (entry.type !== "message") return false;
-		const { message } = entry as MessageEntry;
-		if (message.role === "user" && !message.synthetic) {
-			return messageText(message).trimStart().startsWith(SDD_HEAD);
-		}
-		return Array.isArray(message.content) && message.content.some(part => part.type === "toolCall" && part.name === "read" && (part.arguments?.path ?? "").startsWith(SDD_SKILL_URI));
-	});
+/** True when `entry` shows this session loaded the sdd skill, in any of its three forms. */
+function loadsSdd(entry: BranchEntry): boolean {
+	if (entry.type === "custom_message") {
+		const { customType, content } = entry as IrcEntry;
+		return customType === "skill-prompt" && (content ?? "").includes(SDD_SKILL_PROMPT);
+	}
+	if (entry.type !== "message") return false;
+	const { message } = entry as MessageEntry;
+	if (message.role === "user" && !message.synthetic) {
+		return messageText(message).trimStart().startsWith(SDD_HEAD);
+	}
+	return Array.isArray(message.content) && message.content.some(part => part.type === "toolCall" && part.name === "read" && (part.arguments?.path ?? "").startsWith(SDD_SKILL_URI));
 }
 
 /** Text parts of a message, joined. */
@@ -204,44 +216,98 @@ function messageText(message: BranchMessage): string {
 		.join("\n");
 }
 
-/** The latest instruction received after the assignment, as the branch now holds it. */
-function latestFollowUp(entries: BranchEntry[], parentId: string | undefined): string | undefined {
-	let latest: string | undefined;
-	let assignmentPrompt = true;
-	for (const entry of entries) {
-		if (entry.type === "custom_message") {
-			const { customType, details } = entry as IrcEntry;
-			if (customType === "irc:incoming" && details?.from === parentId) latest = details.message ?? latest;
-			continue;
-		}
-		if (entry.type !== "message") continue;
-		const { message } = entry as MessageEntry;
-		if (message.role !== "user" || message.synthetic) continue;
-		if (assignmentPrompt && !message.steering) {
-			// The first plain user message after `session_init` is the prompt that carried the assignment.
-			assignmentPrompt = false;
-			continue;
-		}
-		const text = messageText(message);
-		// A reworded notice only gets restated, as before; no instruction is ever dropped.
-		if (message.steering && text.startsWith(BUDGET_NOTICE_PREFIX)) continue;
-		const rest = text.startsWith(PARENT_STEER_PREFIX) ? text.slice(PARENT_STEER_PREFIX.length) : text;
-		latest = PARENT_STEER_BODY.exec(rest)?.[1] ?? rest;
+/**
+ * The instructions received after the newest `session_init`, as the branch holds them: the latest
+ * follow-up turn and the latest IRC message of each sender, each with its place among the entries
+ * after that `session_init`, so that the latest from the parent can be told once its name is known.
+ */
+type FollowUps = { assignmentPrompt: boolean; seen: number; user: [number, string] | null; irc: Record<string, [number, string]> };
+/** What the subagent reminder restates: the newest `session_init`'s task and the follow-ups after it. */
+type Assignment = { sdd: boolean; init: null | { task: string; followUps: FollowUps } };
+
+/** The key of an IRC sender: `details.from` as `===` compares the parent's name with it. */
+const senderKey = (from: unknown) => (from === undefined ? "u" : typeof from === "string" ? `s${from}` : `j${JSON.stringify(from)}`);
+
+function stepFollowUps(state: FollowUps, entry: BranchEntry): void {
+	const at = state.seen++;
+	if (entry.type === "custom_message") {
+		const { customType, details } = entry as IrcEntry;
+		if (customType === "irc:incoming" && details?.message != null) state.irc[senderKey(details.from)] = [at, details.message];
+		return;
 	}
-	return latest;
+	if (entry.type !== "message") return;
+	const { message } = entry as MessageEntry;
+	if (message.role !== "user" || message.synthetic) return;
+	if (state.assignmentPrompt && !message.steering) {
+		// The first plain user message after `session_init` is the prompt that carried the assignment.
+		state.assignmentPrompt = false;
+		return;
+	}
+	const text = messageText(message);
+	// A reworded notice only gets restated, as before; no instruction is ever dropped.
+	if (message.steering && text.startsWith(BUDGET_NOTICE_PREFIX)) return;
+	const rest = text.startsWith(PARENT_STEER_PREFIX) ? text.slice(PARENT_STEER_PREFIX.length) : text;
+	state.user = [at, PARENT_STEER_BODY.exec(rest)?.[1] ?? rest];
+}
+
+function stepAssignment(state: Assignment, entry: BranchEntry): void {
+	if (!state.sdd && loadsSdd(entry)) state.sdd = true;
+	if (entry.type === "session_init") {
+		state.init = { task: (entry as InitEntry).task, followUps: { assignmentPrompt: true, seen: 0, user: null, irc: {} } };
+	} else if (state.init) {
+		stepFollowUps(state.init.followUps, entry);
+	}
+}
+
+/** The latest instruction received after the assignment: a follow-up turn, or an IRC message from `parentId`. */
+function latestFollowUp(followUps: FollowUps, parentId: string | undefined): string | undefined {
+	const fromParent = followUps.irc[senderKey(parentId)];
+	const latest = followUps.user && (!fromParent || followUps.user[0] > fromParent[0]) ? followUps.user : fromParent;
+	return latest?.[1];
 }
 
 /** The subagent reminder: the lead, then the assignment and the latest follow-up when on record. */
-function subagentRestatement(ctx: CompactCtx): string {
-	const branch = ctx.sessionManager.getBranch();
-	const initIndex = branch.findLastIndex(entry => entry.type === "session_init");
-	if (initIndex < 0) return SUBAGENT_REMINDER;
-	const { task } = branch[initIndex] as InitEntry;
-	const followUp = latestFollowUp(branch.slice(initIndex + 1), ctx.agent.parentId);
+function subagentRestatement(assignment: Assignment, parentId: string | undefined): string {
+	if (!assignment.init) return SUBAGENT_REMINDER;
+	const { task, followUps } = assignment.init;
+	const followUp = latestFollowUp(followUps, parentId);
 	const blocks = [SUBAGENT_REMINDER];
 	if (task) blocks.push(`<ORIGINAL_ASSIGNMENT>\n${task}\n</ORIGINAL_ASSIGNMENT>`);
 	if (followUp) blocks.push(`<LATEST_FOLLOW_UP>\n${followUp}\n</LATEST_FOLLOW_UP>`);
 	return blocks.join("\n\n");
+}
+
+const isObject = (state: unknown): state is Record<string, unknown> => typeof state === "object" && state !== null && !Array.isArray(state);
+
+export const branchTail: Reducer<BranchTail, BranchTail> = {
+	id: "compaction-reminder.branch-tail",
+	version: 1,
+	scope: "path",
+	retains: "the id of the newest compaction on the branch and the role of the newest message",
+	init: () => ({ compactionId: null, lastMessageRole: null }),
+	step: stepTail,
+	read: state => state,
+	validate: (state: unknown): state is BranchTail => isObject(state) && "compactionId" in state && "lastMessageRole" in state,
+};
+
+export const assignment: Reducer<Assignment, Assignment> = {
+	id: "compaction-reminder.assignment",
+	version: 1,
+	scope: "path",
+	retains: "whether the branch loaded the sdd skill; the newest session_init's task, its latest follow-up turn and each sender's latest IRC message after it",
+	init: () => ({ sdd: false, init: null }),
+	step: stepAssignment,
+	read: state => state,
+	validate: (state: unknown): state is Assignment => isObject(state) && typeof state.sdd === "boolean" && "init" in state,
+};
+
+/** `reducer`'s answer, or on an omp without reducers its steps over `getBranch()`. */
+function readBranch<State>(ctx: CompactCtx, reducer: Reducer<State, State>): State {
+	return readReducer(ctx.sessionManager, reducer, undefined, () => {
+		const state = reducer.init();
+		for (const entry of ctx.sessionManager.getBranch()) reducer.step(state, entry, { onPath: true });
+		return state;
+	});
 }
 
 export default function (pi: ExtensionAPI) {
@@ -254,38 +320,46 @@ export default function (pi: ExtensionAPI) {
 	let pending: Reminder[] = [];
 	let pendingSlot: { index: number; role: string | undefined; timestamp: number | undefined } | undefined;
 
+	// The skill's first line joins the digest: a state folded under another head is not read.
+	declareReducers(pi, [branchTail, assignment], { sddHead: SDD_HEAD });
+	declareCarryRules(pi, ["post-compaction-reminder", "post-compaction-subagent-reminder", "compaction-marker"].map(name => [name, "none"]));
+
 	const resetSession = (_event: unknown, ctx: CompactCtx) => {
 		sessionId = ctx.sessionManager.getSessionId();
-		lastCompactionId = latestCompactionId(ctx);
 		pending = [];
 		pendingSlot = undefined;
 		shakeDone?.resolve();
 		shakeDone = undefined;
 		shakeStartTokens = undefined;
+		return withHistory(ctx.sessionManager, "compaction-reminder: the branch's newest compaction", () => {
+			lastCompactionId = readBranch(ctx, branchTail).compactionId ?? undefined;
+		});
 	};
 	const remind = (ctx: CompactCtx) => {
 		sessionId = ctx.sessionManager.getSessionId();
 		pending = [];
 		pendingSlot = undefined;
 		const idle = ctx.isIdle();
-		const lastMessage = idle ? undefined
-			: ctx.sessionManager.getBranch().findLast((entry): entry is MessageEntry => entry.type === "message");
-		const deliverAs = lastMessage?.message.role === "toolResult" ? "aside" : "nextTurn";
-		const deliver = (customType: string, content: string) => {
-			const message: Reminder = {
-				role: "custom", customType, content, display: true, timestamp: Date.now(),
-				details: { compactionReminderId: randomUUID() },
-			};
-			if (!idle) pending.push(message);
-			void pi.sendMessage(message, { deliverAs });
-		};
-		if (ctx.agent.kind === "main") {
-			if (sddInvoked(ctx)) deliver("post-compaction-reminder", SDD_REMINDER);
-			return;
+		const main = ctx.agent.kind === "main";
+		if (!main) {
+			if (subagentReminded) return;
+			subagentReminded = true;
 		}
-		if (subagentReminded) return;
-		subagentReminded = true;
-		deliver("post-compaction-subagent-reminder", subagentRestatement(ctx));
+		return withHistory(ctx.sessionManager, "compaction-reminder: what the branch says to restate", () => {
+			const lastMessageRole = idle ? undefined : readBranch(ctx, branchTail).lastMessageRole;
+			const said = readBranch(ctx, assignment);
+			const deliverAs = lastMessageRole === "toolResult" ? "aside" : "nextTurn";
+			const deliver = (customType: string, content: string) => {
+				const message: Reminder = {
+					role: "custom", customType, content, display: true, timestamp: Date.now(),
+					details: { compactionReminderId: randomUUID() },
+				};
+				if (!idle) pending.push(message);
+				void pi.sendMessage(message, { deliverAs });
+			};
+			if (!main) deliver("post-compaction-subagent-reminder", subagentRestatement(said, ctx.agent.parentId));
+			else if (said.sdd) deliver("post-compaction-reminder", SDD_REMINDER);
+		});
 	};
 
 	pi.on("session_start", resetSession);
@@ -295,18 +369,19 @@ export default function (pi: ExtensionAPI) {
 		const id = event.compactionEntry.id;
 		if (id === lastCompactionId && id !== undefined) return;
 		lastCompactionId = id;
-		remind(ctx);
+		return remind(ctx);
 	});
 	pi.on("context", async (event: ContextEvent, ctx) => {
 		// Shake itself makes no provider call. Its end notification can still
 		// be running when the loop reaches this request.
 		if (shakeDone) await shakeDone.promise;
-		if (sessionId !== undefined && sessionId !== ctx.sessionManager.getSessionId()) resetSession(event, ctx);
-		const id = latestCompactionId(ctx);
+		if (sessionId !== undefined && sessionId !== ctx.sessionManager.getSessionId()) await resetSession(event, ctx);
+		const id = await withHistory(ctx.sessionManager, "compaction-reminder: the branch's newest compaction", () =>
+			readBranch(ctx, branchTail).compactionId ?? undefined);
 		if (id !== undefined && id !== lastCompactionId) {
 			// A committed compaction can resume the loop before its notification.
 			lastCompactionId = id;
-			remind(ctx);
+			await remind(ctx);
 		}
 		if (pending.length === 0) return;
 		const missing = pending.filter(reminder => !event.messages.some(message => {
@@ -340,7 +415,13 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("auto_compaction_end", (event: ShakeEndEvent, ctx: CompactCtx) => {
 		if (event.action !== "shake") return;
+		const settle = () => {
+			shakeStartTokens = undefined;
+			shakeDone?.resolve();
+			shakeDone = undefined;
+		};
 		// A shake that fell through carries an errorMessage; the method after it commits and reminds.
+		let reminding: Promise<void> | undefined;
 		try {
 			if (event.aborted || event.skipped || event.errorMessage !== undefined) return;
 			pi.appendEntry("compaction-marker", {
@@ -348,11 +429,12 @@ export default function (pi: ExtensionAPI) {
 				tokensBefore: shakeStartTokens,
 				tokensAfter: ctx.getContextUsage()?.tokens,
 			});
-			remind(ctx);
+			const result = remind(ctx);
+			if (result instanceof Promise) reminding = result;
 		} finally {
-			shakeStartTokens = undefined;
-			shakeDone?.resolve();
-			shakeDone = undefined;
+			// A remind that waits for the session's older entries settles the shake once it has sent.
+			if (!reminding) settle();
 		}
+		return reminding?.finally(settle);
 	});
 }
