@@ -139,19 +139,22 @@ if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == relaunch && "${2:-}" != --host-
     exec /usr/bin/python3 -B "$DOTFILES_DIR/scripts/agentbox-relaunch.py" "$@"
 fi
 SRC="${AGENTBOX_SRC:-$HOME/src}"
-# `agentbox new --no-host-writes`: the box loses the three sets of writable host paths every box
-# has otherwise. For a harness that runs untrusted or replayed sessions with their tools on,
-# where a write escaping into a lane's tree is the hazard, not a bug to find afterwards.
-# mount_args does the three parts: no durable bind, $SRC redirected to an empty per-box
-# directory, and every home allow-list entry read-only. A --dir is the way back to one writable
-# host path, and it works for a path in any of the three (box_dir_bound_why, and the allow-list
-# loop in mount_args, which binds a NAMED entry read-write).
-# What it does NOT take away: ~/.dotfiles and $DOTFILES_DIR, which every box binds read-write by
-# design, so a box with the flag can still write the checkout every session on the machine reads.
-# The flag also leaves the shared host paths a box is given for a purpose of its own: the compute
-# ledger, the grading farm's root, the disk gate's state, and the runtime directories under
-# /run/user/<uid> (forward, envoy, verified-grader) -- those are here for what they do, and a
-# caller who needs them closed should say so rather than read this flag as closing them.
+# `agentbox new --no-host-writes`: the box can write no host path but the ones its caller names
+# with --dir. For a harness that runs untrusted or replayed sessions with their tools on, where
+# a write escaping into a lane's tree, or into the checkout every host script runs, is the
+# hazard, not a bug to find afterwards. mount_args does it: no durable bind, $SRC redirected to
+# an empty per-box directory, the session store and the shared state (disk gate, N6 work root)
+# not given at all, and then one pass that makes every other host bind read-only, ~/.dotfiles
+# and $DOTFILES_DIR among them. A --dir is the way back to one writable host path, and works for
+# a path the flag takes away (box_dir_bound_why, and the allow-list loop in mount_args).
+# Writable host paths left, by name, and why:
+#   - each --dir, and the git object store of a tree in one (add_box_dir_storage);
+#   - $RUN_BASE/<box>: the box's own runtime, key and tmux directories on the host, made for this
+#     box and removed with it.
+# A read-only bind still lets the box connect to a unix socket on it, so the session bus,
+# secretsd, forward, the Envoy seed cache and the omp collaboration sockets keep working; what
+# the box can no longer do is create or change a file there (a fresh Envoy seed fetch, a new
+# collab-hosts entry, a verified-grader key refresh, a compute-ledger or grading-farm write).
 # A box started with the flag carries it into every box it moves into
 # (move_adds_no_host_writes), and tells the box through AGENTBOX_NO_HOST_WRITES (session_env).
 NO_HOST_WRITES=false
@@ -2831,6 +2834,42 @@ mount_args() {
     a+=(-v "$(box_tmux_dir "$box"):/run/user/$UID_/tmux")
     # The inner dockerd's image store: anonymous, dies with the box.
     a+=(-v /var/lib/docker)
+    # --no-host-writes, one pass over the whole list: every bind above whose SOURCE is a host
+    # path becomes read-only, except the two sets a box must be able to write.
+    #
+    #   - the paths --dir brought: the directories the caller named (BOX_DIRS) and the git
+    #     object stores the trees in them borrow (BOX_MOUNTS, add_box_dir_storage), without
+    #     which git in a named tree answers `not a git repository`;
+    #   - $RUN_BASE/<box>, the box's own runtime directory on the host (its run-user, key and
+    #     tmux dirs), made for this box and removed with it, which no other lane can see.
+    #
+    # Everything else is read-only here, ~/.dotfiles and $DOTFILES_DIR among them: that checkout
+    # is what every host script and systemd user unit on this machine runs, so a box able to
+    # write it has code execution on the host. The pass is over the list and not over the places
+    # that build it, because each hole this closes was a bind nobody thought of: a bind added
+    # above, or in a later change, is read-only until someone names it here.
+    #
+    # A read-only bind still lets the box CONNECT to a unix socket on it (the session bus,
+    # secretsd's socket, forward's sockets): a read-only mount refuses writes to regular files,
+    # directories and symlinks, not to a socket node.
+    if $NO_HOST_WRITES; then
+        local keep_root keep_bind bind_index bind_text bind_src
+        local -a keep_roots=("$BOXES/$box" "$RUN_BASE/$box" "$storage")
+        keep_roots+=(${BOX_DIRS[@]+"${BOX_DIRS[@]}"} ${BOX_MOUNTS[@]+"${BOX_MOUNTS[@]}"})
+        for bind_index in "${!a[@]}"; do
+            bind_text="${a[bind_index]}"
+            # The `-v` words themselves, and `-v /var/lib/docker`, which has no host source.
+            [[ "$bind_text" == /*:/* ]] || continue
+            [[ "$bind_text" == *:ro ]] && continue
+            bind_src="${bind_text%%:*}"
+            keep_bind=false
+            for keep_root in ${keep_roots[@]+"${keep_roots[@]}"}; do
+                [[ -n "$keep_root" ]] || continue
+                move_within "$bind_src" "$keep_root" && { keep_bind=true; break; }
+            done
+            $keep_bind || a[bind_index]="$bind_text:ro"
+        done
+    fi
     # Check resolved sources even for binds that did not come from --dir (for example
     # a home allow-list symlink). Only this box's own disk may supply its private paths.
     local bind disk_root storage_root expected bind_sources=() binds=() resolved=() i
@@ -4335,7 +4374,11 @@ cmd_new() {
     # makes each rw allow-list path, so docker never creates it root-owned.
     local gate_state
     gate_state="/mnt/nvme/$(id -un)/scratch/disk-gate"
-    if [[ -d "${gate_state%/*}" ]]; then
+    # Not under --no-host-writes: both are shared host state a box writes, and they reach
+    # mount_args through BOX_MOUNTS, which that flag's pass keeps writable because that list is
+    # also where a --dir and its git object store are. A sandboxed box gets neither path, and
+    # writes its own copy inside its disk, as it does for $SRC.
+    if ! $NO_HOST_WRITES && [[ -d "${gate_state%/*}" ]]; then
         mkdir -p "$gate_state"
         box_dir_have "$gate_state" || box_add_mount "$gate_state"
     fi
@@ -4346,7 +4389,7 @@ cmd_new() {
     # (.cache/ossv-n6-runs). Made here when absent, as the gate's state is.
     local n6_work
     n6_work="/mnt/nvme/$(id -un)/ossv-n6"
-    if [[ -d "${n6_work%/*}" ]]; then
+    if ! $NO_HOST_WRITES && [[ -d "${n6_work%/*}" ]]; then
         mkdir -p "$n6_work"
         box_dir_have "$n6_work" || box_add_mount "$n6_work"
     fi

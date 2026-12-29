@@ -276,6 +276,56 @@ class AgentboxNoHostWrites(unittest.TestCase):
         self.assertNotIn("AGENTBOX_NO_HOST_WRITES", self.box_env())
         self.assertEqual(self.box_env("--no-host-writes").get("AGENTBOX_NO_HOST_WRITES"), "1")
 
+    # --- no host path is writable but the ones the flag names ---
+
+    def test_the_dotfiles_checkout_is_read_only(self) -> None:
+        """~/.dotfiles is what every host script and systemd user unit on this machine runs, so
+        a box that can write it has code execution on the host, which is the hazard the flag
+        exists for. Every box binds it read-write; under the flag it is read-only, and nothing
+        in a box writes there."""
+        for destination in (f"{self.home}/.dotfiles", str(self.root / "dotfiles")):
+            with self.subTest(destination=destination):
+                plain = self.dest_binds(self.binds(), destination)
+                self.assertTrue(plain, f"bound by default: {destination}")
+                self.assertFalse(any(b.endswith(":ro") for b in plain), plain)
+                got = self.dest_binds(self.binds("--no-host-writes"), destination)
+                self.assertTrue(got, f"still bound, to read: {destination}")
+                self.assertTrue(all(b.endswith(":ro") for b in got), got)
+
+    def writable_host_binds(self, binds: list[str]) -> list[str]:
+        """Every bind the box can write whose SOURCE is a host path outside this box's own
+        tree. The source is what decides: a destination says where the box sees a path, the
+        source says whose file a write there lands in."""
+        private = [str(self.root / "boxes"), str(self.root / "disks"), str(self.root / "run")]
+        writable = []
+        for bind in binds:
+            parts = bind.split(":")
+            if len(parts) < 2 or not parts[0].startswith("/"):
+                continue  # `-v /var/lib/docker`, an anonymous volume with no host source
+            if parts[2:3] == ["ro"]:
+                continue
+            if any(parts[0] == root or parts[0].startswith(root + "/") for root in private):
+                continue
+            writable.append(bind)
+        return writable
+
+    def test_no_host_path_is_writable_but_the_ones_the_flag_names(self) -> None:
+        """The holes this closes were each a bind nobody thought of, so the test is a sweep of
+        the whole list and not a sample of the paths someone remembered."""
+        self.assertTrue(self.writable_host_binds(self.binds()),
+                        "by default a box writes host paths, which is what the flag is about")
+        lane = self.durable / "lane"
+        lane.mkdir()
+        binds = self.binds("--no-host-writes", "--dir", str(self.work), "--dir", str(lane))
+        named = [str(self.work), str(lane)]
+        left = [b for b in self.writable_host_binds(binds)
+                if not any(b.split(":")[0] == p or b.split(":")[0].startswith(p + "/") for p in named)]
+        self.assertEqual(left, [], f"writable host binds the flag names nowhere: {left}")
+        for path in named:
+            got = self.dest_binds(binds, path)
+            self.assertEqual(len(got), 1, f"--dir {path}: {got}")
+            self.assertFalse(got[0].endswith(":ro"), got)
+
 
 if __name__ == "__main__":
     unittest.main()
