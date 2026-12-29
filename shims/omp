@@ -612,11 +612,15 @@ fi
 # (their docker scopes are OOMPolicy=continue). If omp itself is the one killed, the wrapper says so.
 # The default ceiling (dispatch://INFRA-898, answered on its ask on 2026-10-31): 24 GiB per session,
 # above every session measured that day (the largest of 44 held 17.8 GiB at 17:07Z). It scales
-# with the host (dispatch://INFRA-993): the larger of 24 GiB and MemTotal/20, in whole GiB, read
-# from /proc/meminfo when the scope is made. On sami-rocqperf (251 GiB) that is 24G; on
-# sami-devbox (2.1 TiB) it is 109G, where Rust and TypeScript builds reached 24 GiB every few
-# minutes on 2026-11-02. A caller's own value stays, clamped at four times the default (96G at the
-# floor). A session already inside a ceiling's scope (OMP_MEMORY_SCOPE, set below) takes no
+# with the host (dispatch://INFRA-993): the larger of 24 GiB and a share of MemTotal, in whole GiB,
+# read from /proc/meminfo when the scope is made. The share was MemTotal/20 until 2026-12-29, when
+# Sami raised it to MemTotal/10 (dispatch://INFRA-9191/ask/0e12c36a-2cab-484d-a3a3-c0e8f1973738):
+# /20 was below what a working session uses, and three readings that day said so. One session
+# peaked at 222.37 GiB, 204% of the 109 GiB /20 gave here; another was killed at 108.57 GiB; and an
+# interactive resume puts a session back under the default, so a runtime raise is silently undone.
+# On sami-rocqperf (251 GiB) the default is 25G; on sami-devbox (2.1 TiB) it is 219G. A caller's own
+# value stays, clamped at four times the default (96G at the floor). A session already inside a
+# ceiling's scope (OMP_MEMORY_SCOPE, set below) takes no
 # default of its own: an omp it starts shares its scope and counts against it.
 # OMP_MEMINFO names another meminfo file, for the tests.
 #
@@ -638,7 +642,7 @@ if [[ -z "${OMP_MEMORY_SCOPE:-}" ]]; then
         export OMP_MEMORY_SCOPE=off
     else
         mem_total_kb=$(awk '$1 == "MemTotal:" { print $2; exit }' "${OMP_MEMINFO:-/proc/meminfo}" 2>/dev/null || true)
-        mem_default_g=$(( ${mem_total_kb:-0} / 20 >> 20 ))
+        mem_default_g=$(( ${mem_total_kb:-0} / 10 >> 20 ))
         ((mem_default_g >= 24)) || mem_default_g=24
         mem_clamp_g=$((mem_default_g * 4))
         : "${OMP_MEMORY_MAX:=${mem_default_g}G}"
