@@ -42,6 +42,7 @@ import { ENTRY_TYPE, type ExperimentRecord, type Feature, resolve, resolveGates,
 import { foldJournal, JOURNAL_CARRY_RULE, type Journal, journalReducer } from "./journal";
 import judgeLog from "./judge-log";
 import { type LiveModel, type LiveRecord, type LiveRun, liveExperiments, type NamedTransform } from "./live";
+import serviceLifetime from "../service-lifetime";
 import { declareCarryRules, declareReducers, type ReducerManager, readReducer, withHistory } from "../session-reads";
 
 const REGISTRATIONS: ReadonlyArray<[Feature, (pi: ExtensionAPI) => void]> = [["judge_log", judgeLog]];
@@ -146,6 +147,7 @@ export default function experiments(pi: ExtensionAPI): void {
 	pi.on("session_branch", resolveSession);
 	// Before the first resolution a call gets the off arm, which is omp's own behavior.
 	bashGate(pi, () => current?.features.bash_gate_leading.on === true);
+	serviceLifetime(pi);
 
 	const fail = (feature: Feature, event: string, error: unknown) => {
 		stopped.add(feature);
