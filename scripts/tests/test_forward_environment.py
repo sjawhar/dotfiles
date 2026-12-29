@@ -376,6 +376,17 @@ class ForwardInstaller(ForwardInstallerHarness):
         self.assertEqual(log.read_text().splitlines()[-2:],
                          ["--dir", str(self.home / ".omp/browser-relay/extension")])
 
+    def test_daemon_without_omp_installs_the_pinned_release(self) -> None:
+        log = self.root / "mise-installs"
+        write_executable(self.dotfiles / "bin/mise", f'''case "$*" in
+            "which omp") exit 1 ;;
+            install*) printf '%s\\n' "$*" >> "{log}" ;;
+        esac''')
+        install = self.install("daemon")
+        self.assertEqual(install.returncode, 0, install.stderr)
+        self.assertEqual([line for line in log.read_text().splitlines() if "oh-my-pi" in line],
+                         ["install github:sjawhar/oh-my-pi"])
+
     def test_daemon_generates_one_literal_peer_set_and_installs_one_daemon(self) -> None:
         install = self.install("daemon", STUB_HOSTNAME="sami")
         self.assertEqual(install.returncode, 0, install.stderr)
