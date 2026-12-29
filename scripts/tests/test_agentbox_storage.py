@@ -71,7 +71,8 @@ class BoxStorage(unittest.TestCase):
         self.assertEqual(path[0], f"{dotfiles}/shims")
         for image_dir in ("/opt/legion/bin", "/opt/omp/bin", "/opt/codegraph/bin", "/opt/mise/shims"):
             self.assertIn(image_dir, path)
-        self.assertEqual(path[path.index("/bin") + 1:], ["/opt/sami/bin", f"{home}/.local/bin", f"{home}/.pulumi/bin"])
+        self.assertEqual(path[path.index("/bin") + 1:],
+                         ["/opt/sami/bin", "/opt/sami/dotfiles/bin", f"{home}/.local/bin", f"{home}/.pulumi/bin"])
         self.assertFalse([d for d in path if "mise" in d and not d.startswith("/opt/")], path)
         self.assertFalse([d for d in path if d.endswith("/.dotfiles/bin") or d == f"{dotfiles}/bin"], path)
         self.assertFalse([x for x in args if x.startswith("MISE_")], args)

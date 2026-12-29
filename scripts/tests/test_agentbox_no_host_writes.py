@@ -16,8 +16,10 @@ The flag closes all three:
   - every home allow-list entry read-only, so the box still READS the logins it needs.
 
 ~/.omp read-only would leave omp unable to write its own transcript, so the session store
-becomes a private directory under the box, as ~/.omp/run already is. A --dir is the explicit
-way back to one writable host path, and still works.
+becomes a private directory under the box, as ~/.omp/run already is. ~/.config/gws read-only
+would leave gwscli unable to count its requests, which gws-accounts refuses a call for, so that
+entry is a private copy of the host's directory. A --dir is the explicit way back to one
+writable host path, and still works.
 
 Technique, as test_agentbox_limits.py: source scripts/agentbox with the host tools stubbed and
 run cmd_new with the host steps replaced -- but keeping mount_args REAL, since it is what this
@@ -26,6 +28,8 @@ flag changes.
 
 from __future__ import annotations
 
+import os
+import shutil
 import socket
 import stat
 import subprocess
@@ -36,6 +40,9 @@ from pathlib import Path
 DOTFILES = Path(__file__).resolve().parents[2]
 AGENTBOX = DOTFILES / "scripts" / "agentbox"
 GATEWAY = "172.31.0.1"
+ACCOUNTS_JSON = '{"work": {"cli": "gwscli", "tiers": {"read": {"command": ["true"]}}}}\n'
+TOKENS = '{"token": "stand-in"}\n'
+COUNTS = "2027-02-02\tgmail\t3\n"
 
 DOCKER_STUB = r"""
 [[ "$1" == run ]] && { shift; printf '%s\n' "$@" >"$STUB_RUN_ARGS"; }
@@ -64,6 +71,14 @@ class AgentboxNoHostWrites(unittest.TestCase):
         self.root = Path(self.temp_dir.name)
         self.home = self.root / "home"
         (self.home / ".config").mkdir(parents=True)
+        self.gws = self.home / ".config" / "gws"
+        (self.gws / "work").mkdir(parents=True)
+        self.registry = self.root / "dotfiles" / "gws" / "accounts.json"
+        self.registry.parent.mkdir(parents=True)
+        self.registry.write_text(ACCOUNTS_JSON, encoding="utf-8")
+        (self.gws / "accounts.json").symlink_to(self.registry)
+        (self.gws / "work" / "tokens.json").write_text(TOKENS, encoding="utf-8")
+        (self.gws / "work" / "gwscli-requests").write_text(COUNTS, encoding="utf-8")
         (self.home / ".omp" / "agent" / "sessions").mkdir(parents=True)
         (self.root / "src" / "repo1").mkdir(parents=True)
         self.durable = self.root / "durable"
@@ -110,18 +125,26 @@ class AgentboxNoHostWrites(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def run_args_of(self, *options: str) -> list[str]:
-        """Every argument of the docker run this launch would make."""
+    def run_args_and_said(self, *options: str) -> tuple[list[str], str]:
+        """Every argument of the docker run this launch would make, and what it said."""
         script = f'source "{AGENTBOX}"\nSECRETSD_SOCK="{self.secretsd}"\n{NO_HOST}cmd_new {" ".join(options)} repo1 -- omp\n'
         result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                                 env=self.env, check=False, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr[-3000:])
-        return self.run_args.read_text(encoding="utf-8").splitlines()
+        return self.run_args.read_text(encoding="utf-8").splitlines(), result.stderr
+
+    def run_args_of(self, *options: str) -> list[str]:
+        """Every argument of the docker run this launch would make."""
+        return self.run_args_and_said(*options)[0]
+
+    def launch(self, *options: str) -> tuple[list[str], str]:
+        """The -v arguments of the docker run this launch would make, and what it said."""
+        args, said = self.run_args_and_said(*options)
+        return [args[i + 1] for i, a in enumerate(args) if a == "-v" and i + 1 < len(args)], said
 
     def binds(self, *options: str) -> list[str]:
-        """The -v arguments of the docker run this launch would make."""
-        args = self.run_args_of(*options)
-        return [args[i + 1] for i, a in enumerate(args) if a == "-v" and i + 1 < len(args)]
+        """The -v arguments alone, for a test that does not read what the launch said."""
+        return self.launch(*options)[0]
 
     def box_env(self, *options: str) -> dict[str, str]:
         """The variables the box is started with (-e NAME=VALUE)."""
@@ -149,6 +172,12 @@ class AgentboxNoHostWrites(unittest.TestCase):
         self.assertFalse(any(b.endswith(":ro") for b in omp),
                          f"and writable, which is the hazard: {omp}")
 
+    def test_by_default_the_gws_stores_are_the_hosts_own_writable_directory(self) -> None:
+        """So the box and the host share one request count, and the private copy below is a change."""
+        got = self.dest_binds(self.binds(), str(self.gws))
+        self.assertEqual([b.split(":")[0] for b in got], [str(self.gws)], got)
+        self.assertFalse(any(b.endswith(":ro") for b in got), got)
+
     def test_durable_is_not_bound(self) -> None:
         self.assertEqual(self.dest_binds(self.binds("--no-host-writes"), str(self.durable)), [])
 
@@ -163,13 +192,21 @@ class AgentboxNoHostWrites(unittest.TestCase):
             self.assertNotIn(":" + ":", f":{b}:", b)
             self.assertTrue(b.split(":")[0], f"a bind with no source: {b!r}")
 
-    def test_every_allow_list_entry_is_read_only(self) -> None:
-        """The surface nobody names: ~/.omp, ~/.ssh, ~/.local/bin and the rest."""
+    def test_every_allow_list_entry_but_the_gws_stores_is_read_only(self) -> None:
+        """The surface nobody names: ~/.omp, ~/.ssh, ~/.local/bin and the rest. The whole list is
+        read here, not a sample, so the one writable exception stays one."""
         binds = self.binds("--no-host-writes")
         for path in (".omp", ".ssh", ".local/bin", ".config/gh", ".aws"):
             got = self.dest_binds(binds, f"{self.home}/{path}")
             self.assertTrue(got, f"~/{path} should still be bound, to read: {binds}")
             self.assertTrue(all(b.endswith(":ro") for b in got), f"~/{path} must be ro: {got}")
+        entries = [line.split()[1] for line in
+                   (DOTFILES / "agentbox" / "mounts").read_text(encoding="utf-8").splitlines()
+                   if line.startswith("rw ")]
+        self.assertGreater(len(entries), 20, entries)
+        writable = [b for entry in entries
+                    for b in self.dest_binds(binds, f"{self.home}/{entry}") if not b.endswith(":ro")]
+        self.assertEqual([self.dest(b) for b in writable], [str(self.gws)], writable)
 
     def test_the_session_can_still_write_its_own_transcript(self) -> None:
         """A read-only ~/.omp would stop omp recording; the store is private instead."""
@@ -179,6 +216,102 @@ class AgentboxNoHostWrites(unittest.TestCase):
         self.assertFalse(any(b.endswith(":ro") for b in store), store)
         self.assertNotIn(str(self.home) + "/.omp/agent/sessions:", store[0].split(":")[0] + ":",
                          f"the store must not be the host's own: {store}")
+
+    def test_gwscli_can_still_count_its_requests(self) -> None:
+        """gws-accounts adds every gwscli call to ~/.config/gws/<account>/gwscli-requests before
+        it runs the call and refuses the call when that write fails, so a read-only ~/.config/gws
+        takes every Google account away from the box. The entry is a private copy instead: the
+        same registry and stores to read, and counts of the box's own."""
+        binds = self.binds("--no-host-writes")
+        got = self.dest_binds(binds, str(self.gws))
+        self.assertEqual(len(got), 1, f"~/.config/gws must be bound once: {binds}")
+        source, _, *mode = got[0].split(":")
+        self.assertEqual(mode, [], f"the box must be able to write its request counts: {got}")
+        self.assertNotEqual(source, str(self.gws), f"the copy must not be the host's own: {got}")
+        self.assertTrue(source.startswith(f"{self.root}/boxes/"), f"not under the box: {got}")
+        copy = Path(source)
+        self.assertTrue((copy / "accounts.json").is_symlink(), f"{copy}/accounts.json is no link")
+        self.assertEqual(os.readlink(copy / "accounts.json"), str(self.registry))
+        self.assertEqual((copy / "accounts.json").read_text(encoding="utf-8"), ACCOUNTS_JSON)
+        self.assertEqual((copy / "work" / "tokens.json").read_text(encoding="utf-8"), TOKENS)
+        (copy / "work" / "tokens.json").write_text("the box's own\n", encoding="utf-8")
+        self.assertEqual((self.gws / "work" / "tokens.json").read_text(encoding="utf-8"), TOKENS)
+        self.assertFalse((copy / "work" / "gwscli-requests").exists(),
+                         f"the host's counts must not be copied: {list((copy / 'work').iterdir())}")
+        self.assertEqual((self.gws / "work" / "gwscli-requests").read_text(encoding="utf-8"), COUNTS)
+
+    def test_a_gws_store_kept_elsewhere_keeps_its_link_and_its_host_counter(self) -> None:
+        """`cp -a` copies an account directory the host keeps elsewhere as the link it is, so a
+        glob through the copy would delete the HOST's counter. The link is left as it is and
+        said: the box reaches that account only where its target is bound in the box."""
+        store = self.root / "elsewhere" / "work"
+        store.mkdir(parents=True)
+        (store / "gwscli-requests").write_text(COUNTS, encoding="utf-8")
+        (store / "tokens.json").write_text(TOKENS, encoding="utf-8")
+        linked = self.gws / "linked"
+        linked.symlink_to(store)
+        binds, said = self.launch("--no-host-writes")
+        copy = Path(self.dest_binds(binds, str(self.gws))[0].split(":")[0])
+        self.assertTrue((copy / "linked").is_symlink(), f"the link must be kept: {copy}")
+        self.assertEqual(os.readlink(copy / "linked"), str(store))
+        self.assertEqual((store / "gwscli-requests").read_text(encoding="utf-8"), COUNTS)
+        self.assertIn("~/.config/gws/linked is a link to", said)
+        self.assertEqual((copy / "work" / "tokens.json").read_text(encoding="utf-8"), TOKENS)
+        self.assertFalse((copy / "work" / "gwscli-requests").exists(), said)
+
+    def test_a_gws_store_linked_by_a_relative_path_is_said_too(self) -> None:
+        """A relative link does not resolve from where the copy sits, so the names are read
+        from the host's directory, where it does."""
+        store = self.gws.parent / "gws-elsewhere"
+        store.mkdir(parents=True)
+        (store / "gwscli-requests").write_text(COUNTS, encoding="utf-8")
+        (self.gws / "relative").symlink_to("../gws-elsewhere")
+        _, said = self.launch("--no-host-writes")
+        self.assertIn("~/.config/gws/relative is a link to", said)
+        self.assertEqual((store / "gwscli-requests").read_text(encoding="utf-8"), COUNTS)
+
+    def test_a_symlinked_gws_directory_is_resolved_before_it_is_copied(self) -> None:
+        """~/.config/gws itself may be a link (a store the host keeps on another disk). The copy
+        is of the target, so the box writes its counts in the box and not through the link."""
+        elsewhere = self.root / "gws-elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "work").mkdir()
+        (elsewhere / "work" / "gwscli-requests").write_text(COUNTS, encoding="utf-8")
+        (elsewhere / "accounts.json").write_text(ACCOUNTS_JSON, encoding="utf-8")
+        shutil.rmtree(self.gws)
+        self.gws.symlink_to(elsewhere)
+        binds = self.binds("--no-host-writes")
+        got = self.dest_binds(binds, str(self.gws))
+        self.assertEqual(len(got), 1, binds)
+        source, _, *mode = got[0].split(":")
+        self.assertEqual(mode, [], f"the box must be able to write its counts: {got}")
+        self.assertTrue(source.startswith(f"{self.root}/boxes/"), f"not under the box: {got}")
+        copy = Path(source)
+        self.assertFalse(copy.is_symlink(), f"{copy} must be a directory of the box's own")
+        self.assertEqual((copy / "accounts.json").read_text(encoding="utf-8"), ACCOUNTS_JSON)
+        self.assertFalse((copy / "work" / "gwscli-requests").exists(), source)
+        self.assertEqual((elsewhere / "work" / "gwscli-requests").read_text(encoding="utf-8"), COUNTS)
+
+    def test_the_copy_is_private_and_goes_with_the_box(self) -> None:
+        """It holds the host's account stores, so its directories are 0700 and it dies with the
+        box: cmd_new arms close_box before mount_args runs ("its directory never outlives the
+        launcher"), and close_box_dir removes the whole box tree."""
+        binds = self.binds("--no-host-writes")
+        copy = Path(self.dest_binds(binds, str(self.gws))[0].split(":")[0])
+        home_private = copy.parents[1]
+        self.assertEqual(home_private.name, "home-private", copy)
+        for directory in (home_private, copy.parent):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700, str(directory))
+        self.assertEqual(sorted(path.name for path in home_private.rglob("*.partial")), [],
+                         f"a staged copy was left in {home_private}")
+        box = home_private.parent.name
+        script = (f'source "{AGENTBOX}"\ndocker() {{ :; }}; systemctl() {{ :; }}\n'
+                  f'mountpoint() {{ return 1; }}\nclose_box_dir {box}\n')
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                env=self.env, check=False, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertFalse(copy.exists(), f"{copy} outlived the box")
+        self.assertFalse(home_private.parent.exists(), result.stderr[-2000:])
 
     def test_a_named_dir_is_still_writable(self) -> None:
         """--dir is the explicit way back to one writable host path."""
