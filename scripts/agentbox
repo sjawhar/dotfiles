@@ -7645,17 +7645,6 @@ move_orphans_gate() {
     return 1
 }
 
-# A box is not a one-way door. Every box defect found so far is fixed by moving again with one
-# more --dir, and a session INSIDE a box could do neither: `--dir <host path>` was checked in the
-# box's own view, where an unmounted host path does not exist ("--dir '<path>' is not an existing
-# directory"), and `--self` then refused outright. So in a box the paths are NOT checked here -
-# the `agentbox new` that the host pane runs checks every one of them with the same add_box_dir -
-# and `--self` relaunches the pane into a new box holding this box's paths plus the new ones.
-# AGENTBOX_DIRS (session_env) is what this box was given; the pane is the host's, reached through
-# the relayed tmux server.
-# MOVE_ONLY_DIRS=true: the caller named the WHOLE list, so this box's own --dir paths are not
-# carried. A box cannot otherwise shed a bind it inherited (SQLPAGE's whole /mnt/nvme/sami/wt,
-# 2026-11-04), since every re-box adds to AGENTBOX_DIRS.
 # move_nhw_transcript_kept FILE NEW_DIR…: whether FILE, the transcript of a session in a
 # --no-host-writes box, is still there for the box it moves into. It has to be on a host path
 # this box already writes (its own --dir list, AGENTBOX_DIRS) that the new box is given too.
@@ -7672,6 +7661,17 @@ move_nhw_transcript_kept() {
     return 1
 }
 
+# A box is not a one-way door. Every box defect found so far is fixed by moving again with one
+# more --dir, and a session INSIDE a box could do neither: `--dir <host path>` was checked in the
+# box's own view, where an unmounted host path does not exist ("--dir '<path>' is not an existing
+# directory"), and `--self` then refused outright. So in a box the paths are NOT checked here -
+# the `agentbox new` that the host pane runs checks every one of them with the same add_box_dir -
+# and `--self` relaunches the pane into a new box holding this box's paths plus the new ones.
+# AGENTBOX_DIRS (session_env) is what this box was given; the pane is the host's, reached through
+# the relayed tmux server.
+# MOVE_ONLY_DIRS=true: the caller named the WHOLE list, so this box's own --dir paths are not
+# carried. A box cannot otherwise shed a bind it inherited (SQLPAGE's whole /mnt/nvme/sami/wt,
+# 2026-11-04), since every re-box adds to AGENTBOX_DIRS.
 MOVE_ONLY_DIRS=false
 move_self_in_box() {
     local dry="$1" sid cwd pane dirs=() d inner
