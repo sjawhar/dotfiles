@@ -8032,11 +8032,27 @@ move_to_running() {
 # The background services a session left running on THIS machine. omp's worker broker is parented
 # to init and outlives the omp, so a moved session's services keep running on the source: the
 # chief's six loops ran twice for five hours after its move (two sweeps, two ticks, two pilot
-# schedulers, cursor files advancing apart; 2026-11-03). scripts/omp_services.py reads which services a
-# session has, in the stores of both generations of omp, and which program runs each: the `omp` on PATH
-# can be of the other generation, whose `omp ps` does not know the service. A session's own processes
-# are also in its systemd user scopes, run-c<sid>*.scope.
+# schedulers, cursor files advancing apart; 2026-11-03). Each broker keeps its services under
+# <omp run>/daemons/<broker>/daemons/<name>/meta.json, with the session that started one in
+# .daemon.owner, and the broker's project directory in <broker>/scope.json; `omp ps --dir <dir>
+# stop <name>` is how a service is stopped. A session's own processes are also in its systemd user
+# scopes, run-c<sid>*.scope.
 MOVE_OMP_RUN="${OMP_RUN_DIR:-$HOME/.omp/run}"
+# move_to_session_services SID: "<project dir>\t<name>" for each service of SID still running here.
+move_to_session_services() {
+    local sid="$1" meta dir name state owner
+    for meta in "$MOVE_OMP_RUN"/daemons/*/daemons/*/meta.json; do
+        [[ -r "$meta" ]] || continue
+        owner="$(jq -r '.daemon.owner // empty' "$meta" 2>/dev/null)" || continue
+        [[ "$owner" == "$sid" ]] || continue
+        state="$(jq -r '.daemon.state // empty' "$meta" 2>/dev/null)"
+        case "$state" in exited|stopped|failed|"") continue ;; esac
+        name="$(jq -r '.daemon.name // empty' "$meta" 2>/dev/null)"
+        [[ -n "$name" ]] || continue
+        dir="$(jq -r '.projectDir // empty' "${meta%/daemons/*/meta.json}/scope.json" 2>/dev/null)"
+        printf '%s\t%s\n' "$dir" "$name"
+    done
+}
 # move_to_session_scopes SID: this session's systemd user scopes, which hold what its tools started.
 move_to_session_scopes() {
     systemctl --user list-units --type=scope --no-legend --plain 2>/dev/null \
@@ -8047,24 +8063,18 @@ move_to_session_scopes() {
 # #fleet-alerts, since a service that runs twice writes twice.
 MOVE_TO_STOP_SERVICES="${AGENTBOX_MOVE_STOP_SERVICES:-1}"
 move_to_stop_services() {
-    local sid="$1" listed dir name ref program scope left=() found=0
+    local sid="$1" dir name scope left=() found=0
     (( MOVE_TO_STOP_SERVICES )) || return 0
-    if ! listed="$(/usr/bin/python3 -B "$DOTFILES_DIR/scripts/omp_services.py" "$MOVE_OMP_RUN" "$sid" 2>&1)"; then
-        found=1
-        left+=("services that could not be read")
-        say "$sid: which services it has here could not be read: ${listed##*$'\n'}"
-        listed=""
-    fi
-    while IFS="$SEP" read -r dir name ref program; do
+    while IFS=$'\t' read -r dir name; do
         [[ -n "$name" ]] || continue
         found=1
-        if "${program:-omp}" ps ${dir:+--dir "$dir"} stop "$ref" --timeout 10 >/dev/null 2>&1; then
+        if omp ps ${dir:+--dir "$dir"} stop "$name" --timeout 10 >/dev/null 2>&1; then
             say "$sid: service $name (${dir:-this machine}) stopped here; it moved with the session"
         else
             left+=("$name (${dir:-this machine})")
             say "$sid: service $name (${dir:-this machine}) would NOT stop here"
         fi
-    done <<<"$listed"
+    done < <(move_to_session_services "$sid")
     while IFS= read -r scope; do
         [[ -n "$scope" ]] || continue
         found=1

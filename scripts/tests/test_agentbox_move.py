@@ -43,7 +43,6 @@ from pathlib import Path
 
 from envoy_cli_stub import ENVOY_CLI, NO_CREDENTIAL, NOT_MINTED, Listener, envoy_cli_env
 from gcloud_stub import gcloud_env, published
-from omp_daemon_store import add
 
 DOTFILES = Path(__file__).resolve().parents[2]
 AGENTBOX = DOTFILES / "scripts" / "agentbox"
@@ -4952,10 +4951,6 @@ class AgentboxMove(unittest.TestCase):
         other.mkdir()
         (other / "meta.json").write_text(
             json.dumps({"daemon": {"name": "SomeoneElse", "owner": self.TO2, "state": "running"}}), encoding="utf-8")
-        # omp 19 keeps every service of the user in one store, and `omp ps` takes a service's id.
-        for name, owner, state in (("Loop", self.TO, "running"), ("Over", self.TO, "exited"),
-                                   ("Theirs", self.TO2, "running")):
-            add(run / "daemon", name, owner, state=state, project=str(self.lane))
         calls = self.root / "OMP_PS"
         write_stub(self.stubs, "omp", f'printf "%s\\n" "$*" >>"{calls}"; case "$*" in *Ticks*) exit 1 ;; esac; exit 0')
         write_stub(self.stubs, "systemctl", "\n".join([
@@ -4974,14 +4969,10 @@ class AgentboxMove(unittest.TestCase):
         asked = calls.read_text(encoding="utf-8")
         self.assertIn(f"ps --dir {self.lane} stop Sweep --timeout 10", asked)
         self.assertIn(f"ps --dir {self.lane} stop Ticks --timeout 10", asked)
-        self.assertIn(f"ps --dir {self.lane} stop Loop-id --timeout 10", asked)
-        for name in ("Gone", "Over"):
-            self.assertNotIn(name, asked, "a service that has exited is not stopped again")
-        for name in ("SomeoneElse", "Theirs"):
-            self.assertNotIn(name, asked, "another session's service is left alone")
+        self.assertNotIn("Gone", asked, "a service that has exited is not stopped again")
+        self.assertNotIn("SomeoneElse", asked, "another session's service is left alone")
         self.assertIn(f"stop run-c{self.TO}.scope", (self.root / "SYSTEMCTL").read_text(encoding="utf-8"))
         self.assertIn(f"{self.TO}: service Sweep ({self.lane}) stopped here", run_out.stdout)
-        self.assertIn(f"{self.TO}: service Loop ({self.lane}) stopped here", run_out.stdout)
         self.assertIn(f"{self.TO}: service Ticks ({self.lane}) would NOT stop here", run_out.stdout)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
         self.assertIn("these background services stay on oldbox", sent)

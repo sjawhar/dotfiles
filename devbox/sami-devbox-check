@@ -1281,9 +1281,6 @@ host() {
     # reasoning field: without a declared row omp sends no reasoning effort (omp/models.local.yml).
     missing="$(yq '[.providers.openai.models[] | select(.id == "gpt-6.2-sol-daybreak" or .id == "gpt-6.3-astra-daybreak") | select(.reasoning == true)] | length' "$HOME/.omp/agent/models.yml" 2>&1)"
     [[ "$missing" == 2 ]] && ok "omp models.yml: openai declares the gateway's Daybreak GPT-6.2 Sol and GPT-6.3 Astra, with reasoning" || fail "omp models.yml: openai's Daybreak rows with reasoning: want 2, got: $missing"
-    # omp 19 lacks these four and would take them from the gateway's list with no price (dispatch://INFRA-8499).
-    missing="$(yq '[(.providers.anthropic.models[], .providers.openai.models[]) | select(.id == "claude-opus-4-6" or .id == "claude-opus-4-7" or .id == "gpt-5.6-terra" or .id == "gpt-6.3-astra") | select(.cost.output > 0)] | length' "$HOME/.omp/agent/models.yml" 2>&1)"
-    [[ "$missing" == 4 ]] && ok "omp models.yml: declares the four models that omp 19's catalog lacks" || fail "omp models.yml: models that omp 19's catalog lacks: want 4, got: $missing (devbox/sami-devbox-model-routes adds them)"
     # The login-file walk runs with --mark-ready (the marker says no person's login is on any disk) and
     # alone with --logins. Its last measured run took 4,926 s (2026-11-23 04:12-05:34Z, at a load of 82
     # to 131 on 288 CPUs), which made every default run take hours (dispatch://INFRA-5287).

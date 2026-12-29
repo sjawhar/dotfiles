@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import cast, final
 
 import pytest
-from omp_daemon_store import add
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SID = "01daaaaa-0000-7000-8000-000000000001"
@@ -508,17 +507,6 @@ def test_dry_run_refuses_an_owned_detached_service(h: Harness) -> None:
     assert not h.record()
 
 
-def test_dry_run_refuses_an_owned_service_of_omp_19(h: Harness) -> None:
-    h.start("idle")
-    folder = h.home / ".omp/run/daemon"
-    _ = add(folder, "ended", SID, state="exited")
-    _ = add(folder, "another session's", "01a00000-0000-7000-8000-0000000041e5")
-    _ = add(folder, "language server", SID, kind="lsp")
-    assert "jobs (owned service)" not in h.launch(SID, "--dry-run")
-    _ = add(folder, "server", SID)
-    assert "jobs (owned service)" in h.launch(SID, "--dry-run")
-
-
 def test_already_idle_relaunches_without_an_attention_event(h: Harness) -> None:
     h.start("idle")
     _ = h.launch(SID)
@@ -558,7 +546,6 @@ import importlib.util, sys
 from pathlib import Path
 
 source, sid, path = sys.argv[1:]
-sys.path.insert(0, str(Path(source).parent))
 spec = importlib.util.spec_from_file_location("relaunch", source)
 r = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = r
@@ -1244,8 +1231,7 @@ def test_check_vacated_waits_out_a_launcher_that_has_ended_but_is_not_reaped() -
 
 
 REUSED_GROUP = r"""
-import importlib.util, os.path, sys
-sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import importlib.util, sys
 spec = importlib.util.spec_from_file_location("relaunch", sys.argv[1])
 r = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = r
