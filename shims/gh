@@ -84,6 +84,36 @@ gh_shim_private_helper() {
     _private_helper="${src%/*}/../scripts/gh-private-names"
 }
 
+gh_shim_caller_credential() {
+    local line key host="" protocol="" name=GITHUB_TOKEN
+    _cred_request=""
+    _cred_read=0
+    [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]] || return 1
+    [[ -z "${GH_TOKEN:-}" ]] || name=GH_TOKEN
+    _cred_read=1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] || break
+        _cred_request+="$line"$'\n'
+        key="${line%%=*}"
+        case "$key" in
+            host) host="${line#*=}" ;;
+            protocol) protocol="${line#*=}" ;;
+        esac
+    done
+    [[ "${host,,}" == github.com ]] || return 1
+    printf 'protocol=%s\nhost=%s\nusername=x-access-token\npassword=%s\n' \
+        "${protocol:-https}" "$host" "${!name}"
+    echo "gh shim: github.com credential answered with the caller's $name, not an App token of this session" >&2
+    return 0
+}
+
+gh_shim_app_credential() {
+    if ((${_cred_read:-0})); then
+        exec gh-app-token "$1" get <<< "$_cred_request"
+    fi
+    exec gh-app-token "$1" get
+}
+
 _gh_agent=0
 if agent_context; then
     _gh_src="${BASH_SOURCE[0]}"
@@ -121,7 +151,10 @@ fi
 if ((_gh_agent)); then
     if [[ "${1:-}" == auth && "${2:-}" != status ]]; then
         if [[ "${2:-}" == git-credential ]]; then
-            [[ "${3:-}" == get ]] && exec gh-app-token agent get
+            if [[ "${3:-}" == get ]]; then
+                if gh_shim_caller_credential; then exit 0; fi
+                gh_shim_app_credential agent
+            fi
             exit 0
         fi
         {
@@ -145,7 +178,10 @@ fi
 if [[ "${1:-}" == auth && "${2:-}" == git-credential ]] &&
     _host_profile="$(git config --file "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" --get gh-app.host-profile 2> /dev/null)" &&
     [[ -n "$_host_profile" ]]; then
-    [[ "${3:-}" == get ]] && exec gh-app-token "$_host_profile" get
+    if [[ "${3:-}" == get ]]; then
+        if gh_shim_caller_credential; then exit 0; fi
+        gh_shim_app_credential "$_host_profile"
+    fi
     exit 0
 fi
 

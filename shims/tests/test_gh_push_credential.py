@@ -20,11 +20,18 @@ SHIMS = Path(__file__).resolve().parents[1]
 DOTFILES = Path(__file__).resolve().parents[2]
 SESSION = "019af3d2-6c41-7e58-a0b3-5f1d2c7e9a64"
 REQUEST = "protocol=https\nhost=github.com\npath=METR/hawk.git\n\n"
+GIST_REQUEST = "protocol=https\nhost=gist.github.com\npath=METR/hawk.git\n\n"
+CALLER_TOKEN = "ghs_exported_by_the_caller"
+OTHER_TOKEN = "ghs_the_other_variable"
 GITCONFIG = """[gh-app "agent"]
     app-id = 123
     broker-secret = GITHUB_APP_SJAWHAR
     fallback-secret = SAMI_GH_PUBLIC_REPO_PAT
 """
+USER_HELPER = (
+    '[credential "https://github.com"]\n\thelper =\n\thelper = !gh auth git-credential\n'
+    "[credential]\n\tuseHttpPath = true\n"
+)
 
 
 class GhPushCredential(BoundedTestCase):
@@ -81,6 +88,66 @@ class GhPushCredential(BoundedTestCase):
             self.calls(self.client_log),
             ["GITHUB_APP_SJAWHAR", "--reason", "gh-app-token metr", "--", "printenv", "GITHUB_APP_SJAWHAR"],
         )
+
+    def fill(self, **exported: str) -> subprocess.CompletedProcess[str]:
+        """git itself, through the helper ~/.gitconfig names, with EXPORTED added to the session's environment."""
+        (self.home / ".gitconfig").write_text(GITCONFIG + USER_HELPER, encoding="utf-8")
+        env = {**self.agent, "GIT_TERMINAL_PROMPT": "0", **exported}
+        return self.launch(["git", "credential", "fill"], cwd=self.root, env=env, input=REQUEST, timeout=60)
+
+    def forget_the_stub_calls(self) -> None:
+        self.secrets_log.unlink(missing_ok=True)
+        self.client_log.unlink(missing_ok=True)
+
+    def test_a_fill_with_no_token_exported_still_gets_the_app_helpers_answer(self) -> None:
+        """The control for the two cases below: with nothing exported the App helper answers, as it always has."""
+        result = self.fill()
+        self.assertEqual(result.returncode, 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}")
+        self.assertIn("password=ghp_stub_upstream_token", result.stdout.splitlines())
+        self.assertEqual(self.calls(self.secrets_log), ["get SAMI_GH_PUBLIC_REPO_PAT --value"])
+        self.assertEqual(
+            self.calls(self.client_log),
+            ["GITHUB_APP_SJAWHAR", "--reason", "gh-app-token metr", "--", "printenv", "GITHUB_APP_SJAWHAR"],
+        )
+
+    def test_a_fill_with_an_exported_token_returns_that_token(self) -> None:
+        """A caller that exported a token chose an identity: the push must go out as that one, and the App helper
+        must not run. On 2026-12-29 it did run, and GitHub recorded the push as the session's own App."""
+        for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+            with self.subTest(variable=name):
+                self.forget_the_stub_calls()
+                result = self.fill(**{name: CALLER_TOKEN})
+                self.assertEqual(result.returncode, 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}")
+                self.assertIn(f"password={CALLER_TOKEN}", result.stdout.splitlines())
+                self.assertIn("username=x-access-token", result.stdout.splitlines())
+                self.assertNotIn("ghp_stub_upstream_token", result.stdout)
+                self.assertEqual((self.calls(self.secrets_log), self.calls(self.client_log)), ([], []))
+                self.assertIn(f"answered with the caller's {name}", result.stderr)
+
+    def test_gh_token_is_read_before_github_token_as_gh_reads_it(self) -> None:
+        result = self.fill(GH_TOKEN=CALLER_TOKEN, GITHUB_TOKEN=OTHER_TOKEN)
+        self.assertEqual(result.returncode, 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}")
+        self.assertIn(f"password={CALLER_TOKEN}", result.stdout.splitlines())
+        self.assertNotIn(OTHER_TOKEN, result.stdout)
+
+    def test_an_exported_token_is_not_given_to_another_host(self) -> None:
+        """~/.gitconfig names this helper for gist.github.com too, and the App helper answers nothing for any host
+        but github.com. The request still reaches it whole: a truncated one makes it say it read no request."""
+        result: subprocess.CompletedProcess[str] = self.launch(
+            ["gh", "auth", "git-credential", "get"], cwd=self.root, env={**self.agent, "GH_TOKEN": CALLER_TOKEN},
+            input=GIST_REQUEST, timeout=60)
+        self.assertEqual(result.returncode, 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}")
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("read no request", result.stderr)
+
+    def test_store_and_erase_answer_nothing_with_a_token_exported(self) -> None:
+        for verb in ("store", "erase"):
+            with self.subTest(verb=verb):
+                result: subprocess.CompletedProcess[str] = self.launch(
+                    ["gh", "auth", "git-credential", verb], cwd=self.root,
+                    env={**self.agent, "GH_TOKEN": CALLER_TOKEN}, input=REQUEST, timeout=60)
+                self.assertEqual(result.returncode, 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}")
+                self.assertEqual(result.stdout, "")
 
 
 if __name__ == "__main__":
