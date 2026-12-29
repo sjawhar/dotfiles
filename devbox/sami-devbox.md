@@ -8,7 +8,7 @@ moves a session (step 5).
 
 | File | Runs where | What |
 | --- | --- | --- |
-| `devbox/gce-disks`, `gce-disks.service`, `gce-disks-ready.conf` | sami-devbox, root, every boot | the disks and their binds (`devbox/gce-disks`' header; "The boot disk holds the OS only" below) |
+| `devbox/gce-disks`, `gce-disks.service`, `gce-disks-ready.conf`, `gce-disks-ready.target`, `gce-disks-trash.service` | sami-devbox, root, every boot | the disks and their binds, the units that wait for them, and the deletion of the old scratch `/tmp` after a boot (`devbox/gce-disks`' header; each unit's comment; "The boot disk holds the OS only" below) |
 | `devbox/gce-host.sh` | sami-devbox, sudo, once | the root layer (its header lists each part) |
 | `devbox/sami-devbox-provision` | sami-rocqperf, or sami-devbox itself (its header says which steps) | the whole provisioning run, step by step (its header lists the steps) |
 | `devbox/sami-devbox-model-routes` | sami-devbox, by `sami-devbox-provision` step install | the gateway's Flex tiers in omp's models, and no OpenAI route in the box's omp overlay, so `omp/config.yml`'s Codex-then-API-credits order holds (its header says why) |
@@ -156,7 +156,9 @@ At that boot:
   keeps in `/tmp` is lost at a reset with or without the bind: before the reset, copy what must
   stay to `/mnt/nvme/<user>/`.
 - `gce-disks` prepares the scratch copies and binds both (the comment above `bind_tmp` in
-  `devbox/gce-disks` says how); `/var/tmp` keeps its files across the reset as before.
+  `devbox/gce-disks` says how); `/var/tmp` keeps its files across the reset as before. What it
+  clears from the scratch copies it moves to `/mnt/scratch/.gce-disks-trash`, and
+  `gce-disks-trash.service` deletes that after the boot.
 - A stop of the VM empties both, with the rest of `/mnt/scratch`.
 
 ### The local-SSD scratch
