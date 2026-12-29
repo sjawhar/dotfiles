@@ -8,7 +8,7 @@
     "@sjawhar/pi-legion": "https://github.com/cybermonklabs/legion/releases/download/pi-legion-v35.13.4/sjawhar-pi-legion-35.13.4.tgz",
     "ctx-memory": "github:sjawhar/ctx-memory#v0.4.26",
     "gws-accounts": "github:sjawhar/gws-accounts#v0.2.1",
-    "secretsd": "github:sjawhar/forward#v3.8.12",
+    "secretsd": "github:sjawhar/forward#v3.8.15",
     "superpowers": "github:obra/superpowers#v7.1.0"
   }
 }
