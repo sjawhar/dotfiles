@@ -14,12 +14,6 @@
 // last two close two holes: an advisor event that follows a session fallback onto the same model
 // finds the entry claimed, and one that lands between omp appending the entry and emitting the
 // session's event (an awaited prompt rebuild sits between them) names the wrong `from`.
-//
-// The branch is read through the session reducer `modelChanges`, which keeps the two newest
-// `model_change` entries and the effort before the newest, so a session resumed from its newest
-// compaction's record need not load the entries before it; on an omp without reducers the same
-// step runs over `getBranch()` (session-reads.ts).
-import { type Reducer, type ReducerManager, readReducer } from "./session-reads";
 
 type Model = { provider: string; id: string };
 type BranchEntry = {
@@ -34,7 +28,7 @@ type BranchEntry = {
 export type FallbackCtx = {
 	agent: { id: string };
 	models: { resolve(spec: string): Model | undefined };
-	sessionManager: ReducerManager & { getBranch(): ReadonlyArray<BranchEntry> };
+	sessionManager: { getBranch(): ReadonlyArray<BranchEntry> };
 };
 
 /** The session's own fallback: its `model_change` entry, and the entry before it on the branch. */
@@ -46,46 +40,9 @@ export interface OwnFallback {
 	autoEffort: boolean;
 }
 
-type Effort = { thinkingLevel?: string | null; configured?: string | null };
-/** The branch's newest `model_change`, the one before it, and the newest effort set before the newest. */
-type ModelChanges = {
-	last?: { id: string; model?: string; role?: string; resolvedModelIsFallback?: boolean };
-	before?: { id: string; model?: string };
-	effort?: Effort;
-	effortBeforeLast?: Effort;
-};
-
-export const modelChanges: Reducer<ModelChanges, ModelChanges> = {
-	id: "fallback-event.model-changes",
-	version: 1,
-	scope: "path",
-	retains: "the two newest model_change entries on the branch and the newest thinking_level_change before the newest",
-	init: () => ({}),
-	step: (state, raw) => {
-		const entry = raw as BranchEntry;
-		if (entry.type === "thinking_level_change") {
-			state.effort = { thinkingLevel: entry.thinkingLevel, configured: entry.configured };
-		} else if (entry.type === "model_change") {
-			state.before = state.last && { id: state.last.id, model: state.last.model };
-			state.last = { id: entry.id, model: entry.model, role: entry.role, resolvedModelIsFallback: entry.resolvedModelIsFallback };
-			state.effortBeforeLast = state.effort;
-		}
-	},
-	read: state => state,
-	validate: (state: unknown): state is ModelChanges => typeof state === "object" && state !== null && !Array.isArray(state),
-};
-
-function readModelChanges(ctx: FallbackCtx): ModelChanges {
-	return readReducer(ctx.sessionManager, modelChanges, undefined, () => {
-		const state = modelChanges.init();
-		for (const entry of ctx.sessionManager.getBranch()) modelChanges.step(state, entry, { onPath: true });
-		return state;
-	});
-}
-
 /** The newest `model_change` on the branch, the one a later model switch would supersede. */
 export function newestModelChangeId(ctx: FallbackCtx): string | undefined {
-	return readModelChanges(ctx).last?.id;
+	return ctx.sessionManager.getBranch().findLast(e => e.type === "model_change")?.id;
 }
 
 /**
@@ -96,16 +53,21 @@ export function ownFallbackClaims(): (event: { from: string; to: string }, ctx: 
 	const claimed = new Set<string>();
 	const same = (a: Model | undefined, b: Model | undefined) => !!a && !!b && a.provider === b.provider && a.id === b.id;
 	return (event, ctx) => {
-		const { last: entry, before, effortBeforeLast: effort } = readModelChanges(ctx);
+		const branch = ctx.sessionManager.getBranch();
+		const at = branch.findLastIndex(e => e.type === "model_change");
+		const entry = branch[at];
 		if (!entry?.model || entry.role !== "fallback" || entry.resolvedModelIsFallback !== true) return undefined;
 		const key = `${ctx.agent.id}:${entry.id}`;
 		if (claimed.has(key)) return undefined;
 		if (!same(ctx.models.resolve(event.to), ctx.models.resolve(entry.model))) return undefined;
+		const earlier = branch.slice(0, at);
+		const before = earlier.findLast(e => e.type === "model_change");
 		const beforeModel = before?.model ? ctx.models.resolve(before.model) : undefined;
 		const fromModel = ctx.models.resolve(event.from);
 		// Lenient when either side does not resolve: a missed fallback costs more than this rare race.
 		if (beforeModel && fromModel && !same(beforeModel, fromModel)) return undefined;
 		claimed.add(key);
+		const effort = earlier.findLast(e => e.type === "thinking_level_change");
 		return {
 			entryId: entry.id,
 			previousEntryId: before?.id,

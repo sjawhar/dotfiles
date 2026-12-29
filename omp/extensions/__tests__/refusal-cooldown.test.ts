@@ -392,6 +392,22 @@ describe("refusal-cooldown", () => {
 		expect(s.set).toEqual([["main", key(OPUS_55)]]);
 	});
 
+	test("a second event on a fallback entry already claimed does not restart the cooldown", async () => {
+		setSystemTime(T0);
+		const s = bind();
+		s.on("main", OPUS_55);
+		await s.fallback("main", OPUS_55, OPUS_5, "anthropic/claude-opus-5-5:xhigh");
+		// Half an hour on, the event comes again with no new entry: an advisor on the session's own model
+		// fails over the same way, so its `from` and `to` match the session's fallback.
+		setSystemTime(new Date(T0.getTime() + HOUR / 2));
+		await s.advisorFallback("main", "anthropic/claude-opus-5-5:xhigh", OPUS_5);
+
+		setSystemTime(new Date(T0.getTime() + HOUR));
+		await s.request("main");
+
+		expect(s.set).toEqual([["main", key(OPUS_55)]]);
+	});
+
 	test("a model chosen by hand, with no fallback, is never changed", async () => {
 		setSystemTime(T0);
 		const s = bind();
@@ -495,11 +511,5 @@ describe("refusal-cooldown", () => {
 			["a", key(OPUS_55)],
 			["b", key(OPUS_55)],
 		]);
-	});
-
-	test("it registers the reducer it reads the branch's model changes through (fallback-event.test.ts covers its reads)", () => {
-		const ids: string[] = [];
-		extension({ on: () => {}, registerSessionReducer: (reducer: { id: string }) => ids.push(reducer.id) } as unknown as Pi);
-		expect(ids).toEqual(["fallback-event.model-changes"]);
 	});
 });

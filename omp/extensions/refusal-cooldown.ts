@@ -52,8 +52,7 @@
 //     while the preflight would move the session off again.
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { cfgRetryUsageReservePct } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { type FallbackCtx, modelChanges, newestModelChangeId, ownFallbackClaims } from "./fallback-event";
-import { declareReducers, withHistory } from "./session-reads";
+import { type FallbackCtx, newestModelChangeId, ownFallbackClaims } from "./fallback-event";
 
 /** The effort suffix omp writes on `retry_fallback_applied`'s `from` (`anthropic/claude-opus-5-5:xhigh`). */
 const EFFORT_SUFFIX = /:(off|minimal|low|medium|high|xhigh|max)$/;
@@ -123,7 +122,6 @@ export default function (pi: ExtensionAPI) {
 	// Keyed by agent registry id: a subagent walks its own chain and must not read the parent's.
 	const armed = new Map<string, Armed>();
 	const own = ownFallbackClaims();
-	declareReducers(pi, [modelChanges]);
 
 	pi.on("retry_fallback_applied", async (event, ctx) => {
 		if (event.role === "fireworks-fast") return undefined;
@@ -141,8 +139,7 @@ export default function (pi: ExtensionAPI) {
 		// Measured: one 401, then 0 gateway requests and 31 direct over ten minutes, nine and a half
 		// of them with the gateway already healthy.
 		if (/(^|\/)[a-z0-9-]*gateway[a-z0-9-]*\//i.test(event.from)) return undefined;
-		const fallbackCtx = ctx as unknown as FallbackCtx;
-		const fallback = await withHistory(fallbackCtx.sessionManager, "refusal-cooldown: the session's newest model changes", () => own(event, fallbackCtx));
+		const fallback = own(event, ctx as unknown as FallbackCtx);
 		if (!fallback) return undefined;
 		const previous = armed.get(ctx.agent.id);
 		// A step that continues the same walk keeps the model the session started on; a fallback after
@@ -168,9 +165,7 @@ export default function (pi: ExtensionAPI) {
 		const target = ctx.models.resolve(pending.restoreTo);
 		const current = ctx.models.current();
 		// Any model switch since the fallback (omp's own restore, /model, another session): not ours to undo.
-		const fallbackCtx = ctx as unknown as FallbackCtx;
-		const newest = await withHistory(fallbackCtx.sessionManager, "refusal-cooldown: the session's newest model change", () => newestModelChangeId(fallbackCtx));
-		const superseded = newest !== pending.entryId;
+		const superseded = newestModelChangeId(ctx as unknown as FallbackCtx) !== pending.entryId;
 		if (!target || !current || superseded || sameModel(current, target)) {
 			armed.delete(ctx.agent.id);
 			return undefined;

@@ -130,7 +130,6 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { declareReducers, readsNoHistory } from "./session-reads";
 
 const UUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 export const TOP_LEVEL_TRANSCRIPT = new RegExp(`^\\d{4}-\\d{2}-\\d{2}T[\\d-]+Z_(${UUID})\\.jsonl$`);
@@ -428,11 +427,7 @@ async function reportBox(ctx: SessionContext, always: boolean): Promise<void> {
 	await reportBoxSession(ctx.sessionManager, always);
 }
 
-// Its handlers read no entry, so a resumed session need not load its older ones for them (session-reads.ts).
-const NO_HISTORY = readsNoHistory("session-env");
-
 export default function (pi: ExtensionAPI) {
-	declareReducers(pi, [NO_HISTORY]);
 	const ghConfigDir = agentGhConfigDir();
 	if (ghConfigDir) process.env.GH_CONFIG_DIR = ghConfigDir;
 	const googleCredentials = agentGoogleCredentials();
