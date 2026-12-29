@@ -691,7 +691,8 @@ if ! "$MISE" which forward >/dev/null 2>&1; then
     "$MISE" install forward
 fi
 if [[ "$role" = daemon ]] && ! "$MISE" which omp >/dev/null 2>&1; then
-    "$MISE" install "github:sjawhar/oh-my-pi@latest"
+    # No version: mise installs the one mise.toml pins.
+    "$MISE" install "github:sjawhar/oh-my-pi"
 fi
 
 mkdir -p "${HOME}/.config/systemd/user"

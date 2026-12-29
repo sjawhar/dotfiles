@@ -547,6 +547,19 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 # from 66a77c47 to c0944ab1 (`git diff --name-only` lists no file; its control, b40fd3c3 to
 # 34021711, lists 11), so the "npm:@oh-my-pi/pi-mnemopi" pin below stays.
 # Roll back these three changes to 18.18.6-sami.20261226-071350.
+#
+# DO NOT PIN 19.x HERE YET (dispatch://INFRA-8499). Any 18.18.6 release is fine. This line alone moves
+# every machine, and sessions still running the old omp start the new one from bash. omp 19 raises cost
+# through new defaults, runs the background services of all of a user's sessions under one process
+# (`omp __omp_worker_daemon`), and has no `omp browser-relay --port`. Pin it only when all of these hold;
+# the pull request that pins it deletes this note.
+# 1. omp/config.yml keeps today's defaults: it sets `task.pendingJobs: block` and `secrets.enabled`.
+# 2. scripts/omp-scope-leftovers, scripts/agentbox and scripts/agentbox-relaunch.py name
+#    `__omp_worker_daemon`. Without it, the end of one session stops every session's services.
+# 3. forward/omp-browser-relay names an 18.18.6 release of its own.
+# 4. The agent-secrets release below supports that process (its changelog names it), and every machine's
+#    agent-secrets-helper was restarted on it.
+# 5. The machine's vendor-base extension and model routes are from after INFRA-8499's changes to them.
 "github:sjawhar/oh-my-pi" = "18.18.6-sami.20261226-233647"
 # secrets moved into sjawhar/forward (consolidation): see the `secrets` entry
 # in [tool_alias] and [tools.secrets] below — the alias is what selects the
