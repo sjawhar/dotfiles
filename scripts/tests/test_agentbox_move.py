@@ -1773,11 +1773,23 @@ class AgentboxMove(unittest.TestCase):
         what it could not read."""
         nested = self.nested_transcript()
         self.nested_session(nested, environ={"OMP_PROFILE": "pbc"})
-        unreadable = self.run_bash('move_image_bytes() { echo 280000000; }\n'
-                                   'move_hand_off() { echo HANDED-OFF; }\n'
-                                   f'PROC="{self.root}/no-proc"\n'
-                                   f"cmd_move_notify {self.METARQ} --now")
+        # The pid is found by the census, which reads other files, and its environment cannot be
+        # read: the shape of a process that ended between the two reads, or one this user may
+        # not read.
+        (self.proc / "1101" / "environ").unlink()
+        unreadable = self.run_bash(
+            'move_image_bytes() { echo 280000000; }\n'
+            'move_hand_off() { echo HANDED-OFF; }\n'
+            f"cmd_move_notify {self.METARQ} --now")
         self.assertNotIn("HANDED-OFF", unreadable.stdout)
+        self.assertIn("cannot be read", unreadable.stderr)
+        self.assertIn("could be given back every host path it was started without", unreadable.stderr)
+        # The control: the same session, with an environment that reads, is moved.
+        (self.proc / "1101" / "environ").write_bytes(b"OMP_PROFILE=pbc\0")
+        read = self.run_bash('move_image_bytes() { echo 280000000; }\n'
+                             'move_hand_off() { echo HANDED-OFF; }\n'
+                             f"cmd_move_notify {self.METARQ} --now")
+        self.assertIn("HANDED-OFF", read.stdout, read.stderr)
 
     def test_only_dirs_drops_the_binds_a_box_inherited(self) -> None:
         """A re-box adds to the box's own --dir list, so a session could not shed a bind it had

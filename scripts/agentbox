@@ -6247,13 +6247,13 @@ MOVE_NO_HOST_WRITES_WHY=""
 move_session_no_host_writes() {
     local pid="$1" box="${2:-}" kv label
     MOVE_NO_HOST_WRITES_WHY=""
-    if [[ -r "$PROC/$pid/environ" ]]; then
-        while IFS= read -r -d '' kv; do
-            [[ "$kv" == AGENTBOX_NO_HOST_WRITES=1 ]] && return 0
-        done < <(cat "$PROC/$pid/environ" 2>/dev/null || true)
-        # An environment that reads as empty is a process that ended or one this user may not
-        # read: it is not the same answer as "no such variable".
-        [[ -s "$PROC/$pid/environ" ]] && return 1
+    # A read that SUCCEEDS answers, an empty environment included (a process with none still
+    # has no such variable); only a read that FAILS - a process that ended, or one this user may
+    # not read - is unknown. Not a size test: every /proc file has size 0.
+    local env_text
+    if env_text="$({ tr '\0' '\n' <"$PROC/$pid/environ"; } 2>/dev/null)"; then
+        [[ $'\n'"$env_text"$'\n' == *$'\n'AGENTBOX_NO_HOST_WRITES=1$'\n'* ]] && return 0
+        return 1
     fi
     if [[ -n "$box" ]]; then
         label="$(docker inspect --format '{{index .Config.Labels "agentbox.no-host-writes"}}' "$box" 2>/dev/null)" \
