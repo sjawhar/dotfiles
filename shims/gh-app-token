@@ -606,11 +606,11 @@ def mise_environment() -> dict[str, str]:
     /opt/mise/config.toml, named only by MISE_GLOBAL_CONFIG_FILE. With this mise.toml as the global
     config, mise run in this checkout (/opt/sami/dotfiles, OWN_CHECKOUT) read that file as the
     project config mise/config.toml of /opt and refused it under paranoid ("error parsing config
-    file: /opt/mise/config.toml"); with no global config at all it refused this checkout's
-    mise.toml, which the image's system config, a copy of it, does not trust. So a caller in such a
-    pod has to pass MISE_GLOBAL_CONFIG_FILE on, as omp/config.yml does for the eval kernel
-    (2026-12-25). This function does not infer the image's file for a caller that dropped the
-    variable: where the image keeps it is the image's layout, which mise does not define."""
+    file: /opt/mise/config.toml"), until mise_tool_environment put a ceiling on that search
+    (2026-12-29); with no global config at all mise refuses this checkout's mise.toml, which the
+    image's system config, a copy of it, does not trust. This function does not infer the image's
+    file for a caller that dropped the variable: where the image keeps it is the image's layout,
+    which mise does not define."""
     import pwd
 
     environment: dict[str, str] = {}
@@ -712,11 +712,38 @@ def refuse_under_own_client() -> None:
 
 def mise_tool_environment() -> dict[str, str]:
     """The environment to run the agent-secrets client or secrets in, each of which can be mise's
-    shim: the caller's, with mise's data dir and configuration (mise_environment), and
-    CLIENT_PARENT_VARIABLE set to this process. Raises AppTokenError where refuse_under_own_client
-    refuses."""
+    shim: the caller's, with mise's data dir and configuration (mise_environment), a ceiling on
+    mise's search for config files, and CLIENT_PARENT_VARIABLE set to this process. Raises
+    AppTokenError where refuse_under_own_client refuses.
+
+    MISE_CEILING_PATHS is the directory this checkout is in. mise reads the config file of every
+    directory from the one it runs in up to the filesystem root, and stops below the ceiling, whose
+    own config it does not read (mise's ceiling_paths, after git's GIT_CEILING_DIRECTORIES); so this
+    checkout's mise.toml is still read, and the directories it happens to sit under are not. They
+    belong to the image or the machine, and this shim chose them no more than it chose the caller's
+    checkout, which it runs these tools in OWN_CHECKOUT to leave. It bounds that search alone: the
+    system config, and the global config whichever variable names it, are read by name and stay.
+    In a pod of Sami's image before theorem-labs/sami 267ca9f2, with the dotfiles at
+    /opt/sami/dotfiles, mise read the image's own /opt/mise/config.toml as the project config
+    mise/config.toml of /opt and refused it untrusted under paranoid: the agent-secrets shim exited
+    1 and every mint by a caller with no MISE_GLOBAL_CONFIG_FILE failed with "error parsing config
+    file: /opt/mise/config.toml", which stopped a merge train's App merges on 2026-12-29 at 12:34Z
+    (dispatch://INFRA-9191). An ancestor's config that mise trusts instead is worse than one it
+    refuses: mise runs the [env] _.source script and the PYTHONPATH of a trusted config, so that
+    directory's owner would run code inside the mint.
+
+    Two limits. mise reads this variable as a path list, split on the path separator, so a checkout
+    under a directory whose name holds a colon has no ceiling; and a mise older than the setting
+    (jdx/mise#6041) ignores it and reads the ancestors as before, which is what this shim did until
+    2026-12-29. A caller's own MISE_CEILING_PATHS is replaced, not kept: a ceiling belongs to the
+    directory the process runs in, and these tools run in this checkout."""
     refuse_under_own_client()
-    return {**os.environ, **mise_environment(), CLIENT_PARENT_VARIABLE: str(os.getpid())}
+    return {
+        **os.environ,
+        **mise_environment(),
+        "MISE_CEILING_PATHS": str(OWN_CHECKOUT.parent),
+        CLIENT_PARENT_VARIABLE: str(os.getpid()),
+    }
 
 
 # How long `mise which` may take to name a tool (tool_path). Offline, in a pod of Sami's image, it

@@ -17,6 +17,7 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import patch
 
 MODULE_PATH = Path(__file__).parents[1] / "gh-app-token"
@@ -2171,6 +2172,143 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
                     )
         self.assertEqual(self.calls(self.secrets_log), [])
         self.assertEqual(self.calls(self.client_log), [])
+
+
+def machine_mise():
+    """The mise this machine runs, as a test finds it: on PATH, else bin/mise of this checkout,
+    where installers/mise.sh puts it. A case that needs it is skipped where there is none."""
+    found = shutil.which("mise")
+    if not found:
+        own = Path(__file__).resolve().parents[2] / "bin" / "mise"
+        found = str(own) if os.access(own, os.X_OK) else None
+    if not found:
+        raise unittest.SkipTest("no mise on PATH or at bin/mise, so what mise reads here cannot be measured")
+    return found
+
+
+class ConfigAboveThisCheckout(unittest.TestCase):
+    """mise reads the config file of every directory from the one it runs in up to the filesystem
+    root, and the client and secrets run in this checkout (OWN_CHECKOUT): the directories above it
+    belong to the image or the machine, and this shim chose them no more than it chose the caller's
+    checkout. A pod of Sami's image before theorem-labs/sami 267ca9f2 keeps the dotfiles at
+    /opt/sami/dotfiles and the image's own mise config at /opt/mise/config.toml, which mise there
+    read as the project config mise/config.toml of /opt and refused as untrusted: the agent-secrets
+    shim exited 1 and every mint by a caller with no MISE_GLOBAL_CONFIG_FILE (an eval cell, a unit)
+    failed with "error parsing config file: /opt/mise/config.toml". A merge train's App merges
+    stopped on it on 2026-12-29 at 12:34Z (dispatch://INFRA-9191), and the token cache hid it until
+    a mint was due.
+
+    Each case builds that layout around a copy of this shim and asks the machine's own mise what it
+    reads there, with the environment client_command() returns. The control is the same run with
+    MISE_CEILING_PATHS taken out of that environment, which is this shim before the ceiling.
+    """
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.temp_dir: tempfile.TemporaryDirectory[str]
+        self.root: Path
+        self.checkout: Path
+        self.above: Path
+        self.home: Path
+        self.system: Path
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        # Resolved: mise reports the directory it runs in with every link resolved, and a TMPDIR
+        # that is a link would make every path below read as another one.
+        self.root = Path(self.temp_dir.name).resolve()
+        self.checkout = self.root / "opt" / "sami" / "dotfiles"
+        (self.checkout / "shims").mkdir(parents=True)
+        shutil.copy2(MODULE_PATH, self.checkout / "shims" / "gh-app-token")
+        (self.checkout / "mise.toml").write_text('[tools]\nbat = "0.26.1"  # this checkout\'s own pin\n')
+        self.above = self.root / "opt" / "mise" / "config.toml"
+        self.above.parent.mkdir(parents=True)
+        # The image's own mise config, as a pod of Sami's image keeps it: settings, which mise reads
+        # from a trusted config alone, in the directory mise finds as `mise/config.toml` of /opt.
+        self.above.write_text('[settings]\nparanoid = true\ntrusted_config_paths = ["/nowhere"]\n')
+        self.home = self.root / "home"
+        (self.home / ".config").mkdir(parents=True)
+        # An empty system config dir in place of /etc/mise, so what this machine trusts by path, and
+        # whether it is paranoid, decide nothing here: with the machine's own, a system
+        # trusted_config_paths entry covering the fixture turns the first case's control from the
+        # refusal it tests for into a pass.
+        self.system = self.root / "system"
+        self.system.mkdir()
+
+    @contextmanager
+    def caller(self, **extra: str) -> Iterator[ModuleType]:
+        """The copy of this shim in the fixture checkout, loaded under a caller's environment: HOME
+        and mise's directories in the fixture, PATH as the test has it, and nothing else but EXTRA,
+        so no mise variable of the machine running the test reaches the environment under test."""
+        environment = {
+            "HOME": str(self.home),
+            "PATH": os.environ["PATH"],
+            "MISE_DATA_DIR": str(self.root / "mise-data"),
+            "MISE_CACHE_DIR": str(self.root / "mise-cache"),
+            "MISE_STATE_DIR": str(self.root / "mise-state"),
+            "MISE_SYSTEM_CONFIG_DIR": str(self.system),
+            **extra,
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            spec = importlib.util.spec_from_loader(
+                "gh_app_token_copy", SourceFileLoader("gh_app_token_copy", str(self.checkout / "shims" / "gh-app-token"))
+            )
+            assert spec and spec.loader
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            yield module
+
+    def mise_run(self, environment: dict[str, str], *arguments: str) -> subprocess.CompletedProcess[str]:
+        """The machine's mise, run in the fixture checkout with ENVIRONMENT, as the client is."""
+        return subprocess.run(
+            [machine_mise(), *arguments], capture_output=True, text=True, cwd=self.checkout, env=environment
+        )
+
+    @staticmethod
+    def without_the_ceiling(environment: dict[str, str]) -> dict[str, str]:
+        return {name: value for name, value in environment.items() if name != "MISE_CEILING_PATHS"}
+
+    def test_a_config_above_this_checkout_refuses_no_mint(self):
+        # The pod's own failure. The caller has no MISE_GLOBAL_CONFIG_FILE, so this checkout's
+        # mise.toml is the global config (mise_environment), and the config above the checkout is a
+        # project config that nothing trusts. Under paranoid, which a pod's image sets, mise refuses
+        # it, and the agent-secrets shim run for the mint exits 1 without asking the broker.
+        machine_mise()
+        with self.caller(MISE_PARANOID="1") as module:
+            _, environment = module.client_command()
+        self.assertEqual(environment.get("MISE_GLOBAL_CONFIG_FILE"), str(self.checkout / "mise.toml"))
+        result = self.mise_run(environment, "config", "ls")
+        self.assertEqual(result.returncode, 0, f"{result.stdout}{result.stderr}")
+        self.assertNotIn(str(self.above), f"{result.stdout}{result.stderr}")
+        control = self.mise_run(self.without_the_ceiling(environment), "config", "ls")
+        self.assertEqual(control.returncode, 1, control.stdout)
+        self.assertIn(f"Config files in {self.above} are not trusted", control.stderr)
+
+    def test_the_config_of_this_checkout_is_read_and_nothing_above_it_is(self):
+        # A caller that names its own global config, and CI=true, as omp's bash tool sets it: outside
+        # paranoid mise then trusts every config file it reads, so `mise config ls` lists them all,
+        # and what the ceiling takes out of the list is what it took out of the mint. This checkout's
+        # own mise.toml stays, and the config of the directory above it goes, which is the ceiling
+        # itself: a ceiling one directory higher would keep that one, and one on the checkout would
+        # drop the checkout's own.
+        machine_mise()
+        global_config = self.root / "global" / "config.toml"
+        global_config.parent.mkdir()
+        global_config.write_text("[settings]\nparanoid = false\n")
+        beside = self.checkout.parent / "mise.toml"
+        beside.write_text('[tools]\nbat = "0.26.2"  # the directory above the checkout\n')
+        with self.caller(CI="true", MISE_GLOBAL_CONFIG_FILE=str(global_config)) as module:
+            _, environment = module.client_command()
+        result = self.mise_run(environment, "config", "ls")
+        self.assertEqual(result.returncode, 0, f"{result.stdout}{result.stderr}")
+        self.assertIn(str(self.checkout / "mise.toml"), result.stdout)
+        self.assertNotIn(str(beside), f"{result.stdout}{result.stderr}")
+        self.assertNotIn(str(self.above), f"{result.stdout}{result.stderr}")
+        control = self.mise_run(self.without_the_ceiling(environment), "config", "ls")
+        self.assertEqual(control.returncode, 0, f"{control.stdout}{control.stderr}")
+        self.assertIn(str(beside), control.stdout)
+        self.assertIn(str(self.above), control.stdout)
 
 
 class RepositoryFallbackSecretIsStored(unittest.TestCase):
