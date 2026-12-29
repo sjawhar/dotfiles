@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Tests for what a sami-devbox boot does after devbox/gce-disks: bind_tmp's set-aside of the
-scratch /tmp and /var/tmp of earlier boots, the unit that deletes them later, and the units that
-start what waits for the disks once the script wrote its ready file.
+scratch /tmp and /var/tmp of earlier boots, the unit that deletes them later, and the target that
+starts what waits for the disks after each run of gce-disks.service that succeeds.
 
 At the 2026-12-28 boot bind_tmp deleted the earlier boots' scratch /tmp before the bind, ran past
 gce-disks.service's 15-minute start limit twice, and every unit that asserts the ready file
 (devbox/gce-disks-ready.conf) failed that assertion and was not started again. Now bind_tmp moves
 those entries into /mnt/scratch/.gce-disks-trash (one rename each), gce-disks-trash.service deletes
-them after the boot, and gce-disks-ready.path starts gce-disks-ready.target, which wants each of
-those units, when the ready file appears.
+them after the boot, and gce-disks.service starts gce-disks-ready.target after each run that
+succeeds, which starts each of those units that is not running.
 
 BindTmpTest runs the real bind_tmp, sourced from the script up to its root-only main part, in a
 user and mount namespace of its own (`unshare -rm`): tmpfs file systems there stand for
@@ -35,7 +35,7 @@ GCE_HOST = DEVBOX / "gce-host.sh"
 # The first line of the script's main part, which needs root and acts on the machine's disks. The
 # tests source every line before it, which sets constants and defines functions only.
 MAIN = '((EUID == 0)) || die "run as root (devbox/gce-disks.service)"\n'
-UNITS = ("gce-disks-ready.path", "gce-disks-ready.target", "gce-disks-trash.service")
+UNITS = ("gce-disks-ready.target", "gce-disks-trash.service")
 
 
 def unshare_works() -> bool:
@@ -252,41 +252,43 @@ class BindTmpTest(unittest.TestCase):
 
 @final
 class TrashUnitTest(unittest.TestCase):
-    """gce-disks-trash.service deletes what bind_tmp set aside and keeps the trash directory."""
+    """gce-disks-trash.service deletes what bind_tmp set aside, and only that."""
 
     UNIT = DEVBOX / "gce-disks-trash.service"
 
-    def test_it_names_the_scripts_trash(self) -> None:
+    def test_it_names_the_scripts_trash_on_the_scratch_disk(self) -> None:
         trash = script_constant("TRASH")
         self.assertEqual(setting(self.UNIT, "ConditionPathIsDirectory"), trash)
-        self.assertIn(trash, shlex.split(setting(self.UNIT, "ExecStart")))
+        self.assertEqual(setting(self.UNIT, "ConditionPathIsMountPoint"), str(Path(trash).parent))
+        self.assertEqual(shlex.split(setting(self.UNIT, "ExecStart"))[-1], trash)
 
-    def test_it_runs_after_the_boot_at_the_lowest_priority(self) -> None:
-        self.assertEqual(setting(self.UNIT, "After"), "multi-user.target")
+    def test_it_runs_after_the_boot_and_gce_disks_at_the_lowest_priority(self) -> None:
+        self.assertEqual(setting(self.UNIT, "After").split(), ["multi-user.target", "gce-disks.service"])
         self.assertEqual(setting(self.UNIT, "WantedBy"), "multi-user.target")
         self.assertEqual(setting(self.UNIT, "Nice"), "19")
         self.assertEqual(setting(self.UNIT, "IOSchedulingClass"), "idle")
 
-    def test_its_command_empties_the_trash(self) -> None:
+    def test_its_command_deletes_the_trash_and_nothing_beside_it(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             trash = Path(tmp) / "trash"
             lay_out(trash / "AbCdEfGh" / "tmp", OLD_TMP)
             lay_out(trash / "AbCdEfGh" / "var-tmp", OLD_PRIVATE)
             lay_out(trash / "IjKlMnOp" / "tmp", {"other": "x\n"})
             lay_out(trash, {".a-dot-entry": "x\n"})
+            lay_out(Path(tmp) / "tmp", {"live-file": "the scratch /tmp of this boot\n"})
             command = [trash.as_posix() if word == script_constant("TRASH") else word
                        for word in shlex.split(setting(self.UNIT, "ExecStart"))]
             self.assertIn(trash.as_posix(), command)
             done = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertTrue(trash.is_dir())
-            self.assertEqual(tree(trash), {})
+            self.assertFalse(trash.exists())
+            self.assertEqual(tree(Path(tmp)), {"tmp": "dir", "tmp/live-file": "the scratch /tmp of this boot\n"})
 
 
 @final
 class ReadyUnitsTest(unittest.TestCase):
-    """gce-host.sh installs the ready path unit and target, and the target wants every unit that
-    asserts the ready file."""
+    """gce-host.sh installs the target and the trash unit; gce-disks.service starts the target after
+    each run that succeeds, and the target wants every unit that asserts the ready file."""
 
     def install_calls(self) -> list[str]:
         """The install and systemctl calls of gce-host.sh's gce-disks step, from the script's install
@@ -309,16 +311,15 @@ class ReadyUnitsTest(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             return calls.read_text(encoding="utf-8").splitlines()
 
-    def test_gce_host_installs_the_units_and_starts_the_path(self) -> None:
+    def test_gce_host_installs_and_enables_the_units(self) -> None:
         calls = self.install_calls()
         reload = calls.index("systemctl daemon-reload")
-        for unit in UNITS:
+        for unit in ("gce-disks.service", *UNITS):
             install = f"install -m 644 {DEVBOX / unit} /etc/systemd/system/{unit}"
             self.assertIn(install, calls)
             self.assertLess(calls.index(install), reload, install)
-        enabled = [call.split()[2:] for call in calls[reload:] if call.startswith("systemctl enable ")]
-        self.assertIn(["--now", "gce-disks-ready.path"], enabled)
-        self.assertIn("gce-disks-trash.service", [unit for args in enabled for unit in args])
+        enabled = [unit for call in calls[reload:] if call.startswith("systemctl enable ") for unit in call.split()[2:]]
+        self.assertEqual(sorted(enabled), ["gce-disks-trash.service", "gce-disks.service"])
 
     def test_the_target_wants_every_unit_that_asserts_the_ready_file(self) -> None:
         drop_in = re.compile(re.escape(f"install -m 644 {DEVBOX}/gce-disks-ready.conf /etc/systemd/system/")
@@ -331,14 +332,14 @@ class ReadyUnitsTest(unittest.TestCase):
         # sysbox.service asserts nothing, but requires sysbox-mgr.service and fails with it.
         self.assertIn("sysbox.service", wants)
 
-    def test_the_path_starts_the_target_when_the_ready_file_appears(self) -> None:
-        path = DEVBOX / "gce-disks-ready.path"
-        ready = script_constant("READY")
-        self.assertEqual(setting(path, "PathExists"), ready)
-        self.assertEqual(setting(DEVBOX / "gce-disks-ready.conf", "AssertPathExists"), ready)
-        self.assertEqual(setting(path, "Unit"), "gce-disks-ready.target")
-        self.assertTrue((DEVBOX / setting(path, "Unit")).is_file())
-        self.assertEqual(setting(path, "WantedBy"), "paths.target")
+    def test_each_run_that_succeeds_starts_the_target(self) -> None:
+        service = DEVBOX / "gce-disks.service"
+        # Not blocking: the target's units are ordered after gce-disks.service, which is still
+        # starting while ExecStartPost runs, so a blocking start would wait for itself.
+        self.assertEqual(shlex.split(setting(service, "ExecStartPost")),
+                         ["/usr/bin/systemctl", "--no-block", "start", "gce-disks-ready.target"])
+        self.assertTrue((DEVBOX / "gce-disks-ready.target").is_file())
+        self.assertEqual(setting(DEVBOX / "gce-disks-ready.conf", "AssertPathExists"), script_constant("READY"))
 
     @unittest.skipUnless(shutil.which("systemd-analyze"), "needs systemd-analyze")
     def test_systemd_accepts_the_units(self) -> None:
@@ -350,6 +351,37 @@ class ReadyUnitsTest(unittest.TestCase):
         # theirs to answer for.
         ours = [line for line in (done.stdout + done.stderr).splitlines() if any(unit in line for unit in UNITS)]
         self.assertEqual(ours, [])
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "needs systemd-analyze")
+    def test_the_boot_and_the_target_start_without_an_ordering_cycle(self) -> None:
+        """The units as gce-host.sh installs them, in a unit directory searched before the host's:
+        a start of multi-user.target and of gce-disks-ready.target has no ordering cycle. verify
+        exits 0 when it breaks a cycle by deleting a job, so its output is what is checked."""
+        drop_in = re.compile(re.escape(f"install -m 644 {DEVBOX}/gce-disks-ready.conf /etc/systemd/system/")
+                             + r"(\S+)\.d/50-gce-disks-ready\.conf")
+        asserting = [m[1] for call in self.install_calls() if (m := drop_in.fullmatch(call))]
+        self.assertIn("user@1000.service", asserting)
+        with tempfile.TemporaryDirectory() as tmp:
+            units = Path(tmp)
+            # The script is not installed here; ordering does not depend on what ExecStart runs.
+            service = (DEVBOX / "gce-disks.service").read_text(encoding="utf-8")
+            self.assertEqual(service.count("\nExecStart=/usr/local/sbin/gce-disks\n"), 1)
+            _ = (units / "gce-disks.service").write_text(
+                service.replace("\nExecStart=/usr/local/sbin/gce-disks\n", "\nExecStart=/usr/bin/true\n"), encoding="utf-8")
+            for unit in UNITS:
+                _ = shutil.copy2(DEVBOX / unit, units / unit)
+            for unit in asserting:
+                (units / f"{unit}.d").mkdir()
+                _ = shutil.copy2(DEVBOX / "gce-disks-ready.conf", units / f"{unit}.d" / "50-gce-disks-ready.conf")
+            (units / "multi-user.target.wants").mkdir()
+            for unit in ("gce-disks.service", "gce-disks-trash.service"):
+                (units / "multi-user.target.wants" / unit).symlink_to(f"../{unit}")
+            done = subprocess.run(["systemd-analyze", "verify", "multi-user.target", "gce-disks-ready.target"],
+                                  capture_output=True, text=True, timeout=120, check=False,
+                                  env={**os.environ, "SYSTEMD_UNIT_PATH": f"{units}:"})
+        said = done.stdout + done.stderr
+        self.assertNotIn("ordering cycle", said)
+        self.assertNotIn("deleted to break", said)
 
 
 if __name__ == "__main__":

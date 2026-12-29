@@ -1,7 +1,12 @@
 [Unit]
 Description=sami-devbox's disks are up: devbox/gce-disks wrote /run/gce-disks/ready
-# Started by gce-disks-ready.path when the ready file appears (that unit says why). It wants every
-# unit that devbox/gce-host.sh gives the ready assertion (devbox/gce-disks-ready.conf), and
-# sysbox.service, which requires sysbox-mgr and fails with it. A unit that already runs is left as
-# it is.
+# devbox/gce-host.sh copies this unit to /etc/systemd/system. gce-disks.service starts it after each
+# run that succeeds. Each unit that must not start on the boot disk's empty directories asserts
+# the ready file (devbox/gce-disks-ready.conf), so a start before gce-disks succeeds fails, and
+# nothing else starts it again: logind starts the lingering user manager once at boot, and so does
+# multi-user.target for Sysbox. At the 2026-12-28 boot gce-disks.service timed out twice and wrote
+# the file at 23:02:34Z on its third run; the user manager stayed down until a login at 00:18:41Z,
+# and Sysbox until it was started by hand at 01:02Z. This target wants every unit that gce-host.sh
+# gives the assertion, and sysbox.service, which requires sysbox-mgr and fails with it. A start of
+# the target leaves a running unit as it is and starts one that is not running.
 Wants=user@1000.service docker.service containerd.service sysbox-mgr.service sysbox.service

@@ -36,8 +36,8 @@
 # mounted for whoever logs in to repair it), but the script then exits non-zero and does not write
 # /run/gce-disks/ready, so the unit is red and the units whose drop-in asserts that file
 # (devbox/gce-disks-ready.conf: user@1000, docker, containerd, sysbox-mgr) refuse to start on the
-# boot disk's empty directories. When a later run writes the file, gce-disks-ready.path starts
-# them.
+# boot disk's empty directories. After a run that succeeds, gce-disks.service starts
+# gce-disks-ready.target, which starts those of them that are not running.
 #
 # GCE_DISKS_SWAP_SIZE (default 256G) and GCE_METADATA_HOST (default 169.254.169.254, an address,
 # since DNS may not be up this early) override the defaults, so a test can run it on loop devices.
@@ -420,23 +420,21 @@ bind_tmp() {
     fi
 }
 
-# set_aside NAME SRC TRASH: what the boot's cleanup removes from the scratch directory SRC (all of
-# tmp; earlier boots' PrivateTmp directories, systemd-private-*, of var-tmp) goes into a new
-# directory under TRASH as <dir>/NAME, by rename, and SRC stays with mode 1777.
-# gce-disks-trash.service deletes it after the boot. bind_tmp used to delete it here: at the
+# set_aside NAME SRC TRASH: what the boot's cleanup removes from the scratch directory SRC (every
+# entry of tmp; earlier boots' PrivateTmp directories, systemd-private-*, of var-tmp) goes into a
+# new directory under TRASH as <dir>/NAME, one rename per entry: --no-copy fails rather than copy
+# an entry that cannot be renamed. SRC itself stays, so no failure leaves it missing.
+# gce-disks-trash.service deletes the trash after the boot. bind_tmp used to delete it here: at the
 # 2026-12-28 boot that deletion ran past this unit's 15-minute start limit twice, and every unit
 # that waits for the disks waited with it.
 set_aside() {
     local name="$1" src="$2" trash="$3" old
+    local -a only=()
+    [[ "$name" == tmp ]] || only=(-name 'systemd-private-*')
     install -d -m 700 "$trash"
     old="$(mktemp -d "$trash/XXXXXXXX")"
-    if [[ "$name" == tmp ]]; then
-        mv -T -- "$src" "$old/$name"
-        install -d -m 1777 "$src"
-    else
-        mkdir "$old/$name"
-        find "$src" -mindepth 1 -maxdepth 1 -name 'systemd-private-*' -exec mv -t "$old/$name" -- {} +
-    fi
+    mkdir "$old/$name"
+    find "$src" -mindepth 1 -maxdepth 1 "${only[@]}" -exec mv --no-copy -t "$old/$name" -- {} +
     log "$src: moved what the boot's cleanup removes to $old/$name"
 }
 
