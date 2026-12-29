@@ -719,7 +719,7 @@ class Publish(DotfilesCheckout):
         self.assertEqual(self.jj("log", "-r", "conflicts()", "--no-graph", "-T", "change_id"), "")
 
     def with_codeowners(self) -> str:
-        """origin's main gives every AGENTS.md and every skills/ file to @sjawhar, as the real one does."""
+        """origin's main gives every AGENTS.md and every skills/ file to @sjawhar."""
         (self.upstream / ".github").mkdir(exist_ok=True)
         (self.upstream / ".github" / "CODEOWNERS").write_text(
             "# Agent instruction files and skills\n**/AGENTS.md @sjawhar\n**/SKILL.md @sjawhar\nskills/ @sjawhar\n"
