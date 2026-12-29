@@ -15,9 +15,11 @@
 // for the current session; the gates resolve at session_start, and again at session_switch and
 // session_branch, which move this binding to another session file. Each resolution appends one
 // `experiments` custom entry naming every feature's gate, draw and outcome, unless the session's
-// latest such entry already says the same (a resumed session). A handler that throws or rejects
-// is logged through omp's logger and its feature stays off until the next resolution; the others
-// keep running. The installer links only this file; its imports resolve from its real path.
+// latest such entry already says the same (a resumed session). That latest entry, and the latest
+// live record of each layer, are read through a session reducer (journal.ts), so a resumed
+// session reads them without its entries before the newest compaction. A handler that throws or
+// rejects is logged through omp's logger and its feature stays off until the next resolution; the
+// others keep running. The installer links only this file; its imports resolve from its real path.
 //
 // Live instruction experiments (live.ts) change system prompt text for a share of root session trees,
 // declared in the machine-local ~/.omp/live-experiment.json (OMP_LIVE_EXPERIMENT_FILE names another
@@ -37,17 +39,18 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import bashGate from "./bash-gate";
 import gateFile from "./gates.json" with { type: "json" };
 import { ENTRY_TYPE, type ExperimentRecord, type Feature, resolve, resolveGates, rootIdFromPath, rootSessionId } from "./gates";
+import { foldJournal, JOURNAL_CARRY_RULE, type Journal, journalReducer } from "./journal";
 import judgeLog from "./judge-log";
 import { type LiveModel, type LiveRecord, type LiveRun, liveExperiments, type NamedTransform } from "./live";
+import { declareCarryRules, declareReducers, type ReducerManager, readReducer, withHistory } from "../session-reads";
 
 const REGISTRATIONS: ReadonlyArray<[Feature, (pi: ExtensionAPI) => void]> = [["judge_log", judgeLog]];
 
-type SessionRecord = ExperimentRecord & { live?: LiveRecord };
 type Handler = (event: unknown, ctx: unknown) => unknown;
 type Ctx = {
 	agent?: { kind: "main" | "sub"; name?: string };
 	model?: { provider: string; id: string; api?: string; maxTokens?: number };
-	sessionManager: {
+	sessionManager: ReducerManager & {
 		getSessionFile(): string | undefined;
 		getSessionId(): string;
 		getEntries(): ReadonlyArray<{ type: string; customType?: string; data?: unknown }>;
@@ -112,18 +115,19 @@ export default function experiments(pi: ExtensionAPI): void {
 	});
 	let current: ExperimentRecord | undefined;
 	const stopped = new Set<Feature>();
-	const records = (sm: Ctx["sessionManager"]) =>
-		sm.getEntries().filter(entry => entry.type === "custom" && entry.customType === ENTRY_TYPE).map(entry => entry.data as SessionRecord | undefined);
-	const lastLive = (sm: Ctx["sessionManager"], layer: LiveRecord["layer"]) =>
-		(sm.getEntries().findLast(entry => entry.type === "custom" && entry.customType === ENTRY_TYPE && (entry.data as SessionRecord | undefined)?.live?.layer === layer)?.data as SessionRecord | undefined)?.live;
+	declareReducers(pi, [journalReducer]);
+	declareCarryRules(pi, [[ENTRY_TYPE, JOURNAL_CARRY_RULE]]);
+	const readJournal = (sm: Ctx["sessionManager"]): Journal => readReducer(sm, journalReducer, undefined, () => foldJournal(sm.getEntries()));
 
+	// The arm depends on the root id alone; the journal read only decides whether to append.
 	const resolveSession = (_event: unknown, ctx: Ctx) => {
 		const sm = ctx.sessionManager;
-		current = resolve(gates, rootSessionId(sm.getSessionFile(), sm.getSessionId()));
+		const resolved = resolve(gates, rootSessionId(sm.getSessionFile(), sm.getSessionId()));
+		current = resolved;
 		stopped.clear();
-		const last = records(sm).at(-1);
-		const previous = last && { v: last.v, rootSessionId: last.rootSessionId, features: last.features };
-		if (!Bun.deepEquals(previous, current)) pi.appendEntry(ENTRY_TYPE, current);
+		return withHistory(sm, "experiments: the latest gates the session recorded", () => {
+			if (!Bun.deepEquals(readJournal(sm).gates, resolved)) pi.appendEntry(ENTRY_TYPE, resolved);
+		});
 	};
 	pi.on("session_start", resolveSession);
 	pi.on("session_switch", resolveSession);
@@ -181,19 +185,21 @@ export default function experiments(pi: ExtensionAPI): void {
 	};
 	const journal = (ctx: Ctx, run: LiveRun, record: LiveRecord) => {
 		const sm = ctx.sessionManager;
-		const previous = lastLive(sm, record.layer);
-		// A session that never had an experiment and has none now records nothing.
-		if (!previous && record.experiments.length === 0 && record.configError === undefined) return;
-		if (Bun.deepEquals(previous, record)) return;
-		const root = run.rootId ?? sm.getSessionId();
-		pi.appendEntry(ENTRY_TYPE, { ...(current?.rootSessionId === root ? current : resolve(gates, root)), live: record });
+		return withHistory(sm, "experiments: the latest live record the session recorded", () => {
+			const previous = readJournal(sm).live[record.layer];
+			// A session that never had an experiment and has none now records nothing.
+			if (!previous && record.experiments.length === 0 && record.configError === undefined) return;
+			if (Bun.deepEquals(previous, record)) return;
+			const root = run.rootId ?? sm.getSessionId();
+			pi.appendEntry(ENTRY_TYPE, { ...(current?.rootSessionId === root ? current : resolve(gates, root)), live: record });
+		});
 	};
 	pi.on("before_agent_start", async ({ reason, systemPrompt }, ctx) => {
 		if (reason === "revive") return;
 		try {
 			const run = liveRun(ctx);
 			const { blocks, record } = await live.prepare(systemPrompt, run);
-			journal(ctx, run, record);
+			await journal(ctx, run, record);
 			return blocks ? { systemPrompt: blocks, replaceSystemPromptPrefix: true } : undefined;
 		} catch (error) {
 			pi.logger.error("experiments: live experiment preparation failed; the run keeps omp's prompt", { error: String(error) });
@@ -204,7 +210,7 @@ export default function experiments(pi: ExtensionAPI): void {
 		try {
 			const run = liveRun(ctx);
 			const { payload: corrected, record } = await live.request(payload, run);
-			if (record) journal(ctx, run, record);
+			if (record) await journal(ctx, run, record);
 			return corrected;
 		} catch (error) {
 			pi.logger.error("experiments: live experiment request check failed; the request goes as omp built it", { error: String(error) });

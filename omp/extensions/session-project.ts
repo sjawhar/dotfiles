@@ -22,6 +22,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { TOP_LEVEL_TRANSCRIPT } from "./session-env";
+import { declareReducers, readsNoHistory } from "./session-reads";
 
 const TIMEOUT_MS = 5_000;
 const VALUE = /^[A-Za-z0-9._-]+$/;
@@ -104,7 +105,11 @@ export async function recordSessionProjectBounded(
 	}
 }
 
+// Its handlers read no entry, so a resumed session need not load its older ones for them (session-reads.ts).
+const NO_HISTORY = readsNoHistory("session-project");
+
 export default function (pi: ExtensionAPI) {
+	declareReducers(pi, [NO_HISTORY]);
 	const record = async (
 		_event: unknown,
 		ctx: { sessionManager?: { getSessionFile?: () => string | undefined } },

@@ -496,4 +496,10 @@ describe("refusal-cooldown", () => {
 			["b", key(OPUS_55)],
 		]);
 	});
+
+	test("it registers the reducer it reads the branch's model changes through (fallback-event.test.ts covers its reads)", () => {
+		const ids: string[] = [];
+		extension({ on: () => {}, registerSessionReducer: (reducer: { id: string }) => ids.push(reducer.id) } as unknown as Pi);
+		expect(ids).toEqual(["fallback-event.model-changes"]);
+	});
 });
