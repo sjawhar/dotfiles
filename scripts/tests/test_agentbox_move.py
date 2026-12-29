@@ -1718,6 +1718,22 @@ class AgentboxMove(unittest.TestCase):
         ok = self.run_bash('move_own_omp() { return 1; }\ncmd_move_self --dry-run',
                            {**env, "PI_SESSION_FILE": str(kept)})
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        # A --dir the move adds is not on the host yet, so a copy under it dies with this box
+        # too; and a --dir above the session store does not make the store the host's.
+        elsewhere = self.home / "elsewhere" / f"2026-10-25T02-17-36-102Z_{sid}.jsonl"
+        elsewhere.parent.mkdir(parents=True, exist_ok=True)
+        elsewhere.write_text("{}\n", encoding="utf-8")
+        for added, transcript in ((elsewhere.parent, elsewhere), (self.home / ".omp/agent", inside)):
+            with self.subTest(added=str(added)):
+                lost = self.run_bash(f'move_own_omp() {{ return 1; }}\ncmd_move_self --dry-run --dir "{added}"',
+                                     {**env, "PI_SESSION_FILE": str(transcript)})
+                self.assertEqual(lost.returncode, 1, lost.stdout)
+                self.assertIn("this box's own session store", lost.stderr)
+        # Nor does such a --dir among the box's own: the store inside it is still the box's.
+        above = self.run_bash('move_own_omp() { return 1; }\ncmd_move_self --dry-run',
+                              {**env, "AGENTBOX_DIRS": f"{self.home}/.omp/agent"})
+        self.assertEqual(above.returncode, 1, above.stdout)
+        self.assertIn("this box's own session store", above.stderr)
         # And an ordinary box, whose ~/.omp is the host's, moves with the same transcript.
         plain_env = {k: v for k, v in env.items() if k != "AGENTBOX_NO_HOST_WRITES"}
         plain = self.run_bash('move_own_omp() { return 1; }\ncmd_move_self --dry-run', plain_env)

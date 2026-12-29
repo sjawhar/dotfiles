@@ -366,6 +366,14 @@ class AgentboxNoHostWrites(unittest.TestCase):
         self.assertEqual(self.dest_binds(self.binds(), f"{self.home}/.cache/omp/agentbox"), [],
                          "an ordinary box needs no bind of its own: ~/.cache/omp is writable there")
 
+    def test_naming_the_move_channel_as_a_dir_binds_it_once(self) -> None:
+        """Two binds of one destination are refused by docker, so the box never started."""
+        channel = f"{self.home}/.cache/omp/agentbox"
+        Path(channel).mkdir(parents=True, exist_ok=True)
+        bound = self.dest_binds(self.binds("--no-host-writes", "--dir", channel), channel)
+        self.assertEqual(len(bound), 1, bound)
+        self.assertFalse(bound[0].endswith(":ro"), bound)
+
     def test_no_bind_is_made_malformed_and_no_other_argument_is_touched(self) -> None:
         """The pass walks the finished argument list, where a word is not always a bind: a
         `--device /dev/kvm:/dev/kvm` value, an anonymous volume and a bind that already carries

@@ -2838,7 +2838,9 @@ mount_args() {
     # does not stop: what a box writes here, the host runs.
     if $NO_HOST_WRITES; then
         mkdir -p "$HOME/.cache/omp/agentbox"
-        a+=(-v "$HOME/.cache/omp/agentbox:$HOME/.cache/omp/agentbox")
+        # Unless a --dir named it: docker refuses two binds of one destination.
+        printf '%s\n' ${BOX_MOUNTS[@]+"${BOX_MOUNTS[@]}"} | grep -qxF "$HOME/.cache/omp/agentbox" \
+            || a+=(-v "$HOME/.cache/omp/agentbox:$HOME/.cache/omp/agentbox")
     fi
     # omp's runtime state under ~/.omp/run (daemon brokers, their sockets,
     # tokens and leases) holds for one PID and network namespace only: a
@@ -7654,6 +7656,22 @@ move_orphans_gate() {
 # MOVE_ONLY_DIRS=true: the caller named the WHOLE list, so this box's own --dir paths are not
 # carried. A box cannot otherwise shed a bind it inherited (SQLPAGE's whole /mnt/nvme/sami/wt,
 # 2026-11-04), since every re-box adds to AGENTBOX_DIRS.
+# move_nhw_transcript_kept FILE NEW_DIR…: whether FILE, the transcript of a session in a
+# --no-host-writes box, is still there for the box it moves into. It has to be on a host path
+# this box already writes (its own --dir list, AGENTBOX_DIRS) that the new box is given too.
+# The box's own session store is private whatever --dir names it or a directory above it.
+move_nhw_transcript_kept() {
+    local file="$1" own_dirs=() own new
+    shift
+    move_within "$file" "$HOME/.omp/agent/sessions" && return 1
+    [[ -n "${AGENTBOX_DIRS:-}" ]] && IFS=: read -r -a own_dirs <<<"$AGENTBOX_DIRS"
+    for own in ${own_dirs[@]+"${own_dirs[@]}"}; do
+        move_within "$file" "$own" || continue
+        for new in "$@"; do move_within "$file" "$new" && return 0; done
+    done
+    return 1
+}
+
 MOVE_ONLY_DIRS=false
 move_self_in_box() {
     local dry="$1" sid cwd pane dirs=() d inner
@@ -7700,13 +7718,8 @@ move_self_in_box() {
         # a directory under the box, since a shared ~/.omp is read-only here), and the box dies
         # at the respawn. A transcript there is gone before the new box reads it, and the new
         # omp would start on nothing with the pane already taken: refuse while this session is
-        # still up. Under a --dir the file is on a host path both boxes have, so the resume
-        # finds it.
-        local kept=false kept_dir
-        for kept_dir in ${dirs[@]+"${dirs[@]}"}; do
-            move_within "$resume" "$kept_dir" && { kept=true; break; }
-        done
-        $kept || die "session $sid cannot move into a new box: its transcript $resume is in this box's own session store, which dies with the box, so the new box would find nothing to resume. Nothing was hung up. Give the session a transcript on a host path this box may write - start it with PI_CODING_AGENT_SESSION_DIR under one of this box's --dir paths${dirs[0]+" (this box has: ${dirs[*]})"} - or move with \`agentbox move --self --dir <that path>\` after copying $resume there and resuming from the copy"
+        # still up.
+        move_nhw_transcript_kept "$resume" ${dirs[@]+"${dirs[@]}"} || die "session $sid cannot move into a new box: its transcript $resume is in this box's own session store, which dies with the box, so the new box would find nothing to resume. Nothing was hung up. Give the session a transcript on a host path this box may write - start it with PI_CODING_AGENT_SESSION_DIR under one of this box's --dir paths${AGENTBOX_DIRS:+" (this box has: ${AGENTBOX_DIRS//:/ })"}, or copy $resume there and resume from the copy. A --dir the move adds is no help: this box does not share that path with the host."
     fi
     # A session on file storage stays on it in the new box, as an in-place restart keeps it there:
     # with this `agentbox new` makes the box without the session database route (cmd_new).
@@ -11182,11 +11195,7 @@ move_to_in_box() {
         # on the host, so the copy would take the host's or nothing, and the session would
         # resume on another machine with a record that is not its own. Refused here, before any
         # job is written and long before the hang-up.
-        local nhw_kept=false nhw_dir
-        for nhw_dir in ${dirs[@]+"${dirs[@]}"}; do
-            move_within "$resume" "$nhw_dir" && { nhw_kept=true; break; }
-        done
-        $nhw_kept || die "session $sid cannot move to $target: its transcript $resume is in this box's own session store, which no host and no other machine can read, so $target would resume a file that is not this session's. Nothing was hung up. A session whose record must survive runs with its transcript under one of this box's --dir paths${dirs[0]+" (this box has: ${dirs[*]})"}"
+        move_nhw_transcript_kept "$resume" ${dirs[@]+"${dirs[@]}"} || die "session $sid cannot move to $target: its transcript $resume is in this box's own session store, which no host and no other machine can read, so $target would resume a file that is not this session's. Nothing was hung up. A session whose record must survive runs with its transcript under one of this box's --dir paths${AGENTBOX_DIRS:+" (this box has: ${AGENTBOX_DIRS//:/ })"}"
     fi
     # Where omp will resume: the transcript header's cwd, not this shell's (move_to_member).
     local hc
