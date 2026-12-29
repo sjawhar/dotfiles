@@ -15,6 +15,8 @@ send_label           = "broker grant on Dispatch"
 credential_env_passthrough = ["SECRETSD_SESSION_TOKEN_FILE"]
 
 [accounts.theorem]
+backend   = "mcp"
+addresses = ["sami@theorem.dev"]
 read_credential_cmd  = ["sh", "-c", '. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh" && exec agent-secrets "$@"', "agent-secrets", "SAMI_GWS_THEOREM_READ_OAUTH", "--reason", "mailbox theorem read", "--", "mailbox", "__mint", "--env", "SAMI_GWS_THEOREM_READ_OAUTH"]
 write_credential_cmd = ["sh", "-c", '. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh" && exec agent-secrets "$@"', "agent-secrets", "SAMI_GWS_THEOREM_MODIFY_OAUTH", "--reason", "mailbox theorem write", "--wait", "4m", "--", "mailbox", "__mint", "--env", "SAMI_GWS_THEOREM_MODIFY_OAUTH"]
 write_label          = "broker grant on Dispatch"

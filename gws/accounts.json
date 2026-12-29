@@ -22,7 +22,8 @@
     }
   },
   "theorem": {
-    "description": "sami@theorem.dev, Theorem's Workspace. OAuth client: the Internal Desktop client \"gws CLI\" in Theorem's theorem-gws-cli project.",
+    "description": "sami@theorem.dev, Theorem's Workspace. OAuth client: the Internal Desktop client \"gws CLI\" in Theorem's theorem-gws-cli project. Held to gwscli (Google's terms for AI agents from 2027-02-01, dispatch://INFRA-10247): run each call as GWS_ACCOUNT=theorem gwscli <service> <tool>. gwscli cannot download a Gmail attachment or read Gmail history, and fails a call that Google holds for a person's approval: every move to the trash, Gmail or Drive, and a Gmail filter that trashes, archives or keeps mail out of spam. mailbox reaches it through Google's Gmail MCP server (backend = \"mcp\" in mailbox.toml): mailbox attachment, trash, the TUI and send --draft --send refuse it, a listing reads at most the 5 newest messages of each thread and a list filter rule never matches, a reply carries no In-Reply-To or References header, and a forward or an attached .eml goes as application/octet-stream.",
+    "cli": "gwscli",
     "tiers": {
       "read": {
         "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_THEOREM_READ_OAUTH", "--reason", "gws theorem read", "--"],
@@ -30,15 +31,15 @@
       },
       "modify": {
         "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_THEOREM_MODIFY_OAUTH", "--reason", "gws theorem modify", "--wait", "4m", "--"],
-        "description": "gmail.modify and gmail.settings.basic: labels, archive, trash, drafts, +reply, +forward, and Gmail filters; one approval per session: a Dispatch grant from the credential broker"
+        "description": "gmail.modify and gmail.settings.basic: labels, archive (unlabel_thread INBOX), drafts, reply, forward, and Gmail filters (create_filter). Google asks a person before each move to the trash and before a filter that trashes, archives or keeps mail out of spam, so those fail. One approval per session: a Dispatch grant from the credential broker"
       },
       "send": {
         "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_THEOREM_SEND_OAUTH", "--reason", "gws theorem send", "--wait", "4m", "--"],
-        "description": "gmail.send, chat.messages.create and chat.spaces.readonly: +send, post Google Chat messages and list Chat spaces (cannot read mail or Chat messages); one approval per session: a Dispatch grant from the credential broker"
+        "description": "gmail.send, chat.messages.create and chat.spaces.readonly: gmail send_message and reply, chat send_message, and chat search_conversations for named spaces (cannot read mail or Chat messages; Google recommends chat.memberships.readonly, which this tier lacks, for finding a direct message by participant, and that search is untested); one approval per session: a Dispatch grant from the credential broker"
       },
       "admin": {
         "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_THEOREM_ADMIN_OAUTH", "--reason", "gws theorem admin", "--wait", "4m", "--ttl", "1h", "--"],
-        "description": "Admin SDK Directory (users, groups, org units, roles) and Groups Settings, consented by sami@theorem.dev. gws cannot call it: use the google-workspace skill's recipe for APIs gws lacks. One approval per hour at most: a Dispatch grant from the credential broker that ends after one hour (--ttl 1h)"
+        "description": "Admin SDK Directory (users, groups, org units, roles) and Groups Settings, consented by sami@theorem.dev. Google gives no MCP tool for the Admin SDK, so gwscli cannot use it, and the google-workspace skill forbids an agent the REST call on an account held to gwscli. One approval per hour at most: a Dispatch grant from the credential broker that ends after one hour (--ttl 1h)"
       }
     }
   },
