@@ -12,8 +12,8 @@ import threading
 import time
 import tempfile
 import unittest
-from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -92,6 +92,20 @@ printf x >> "$LOOP_LOG.entries"
 "$LOOP_PYTHON" "$LOOP_SHIM" agent --owner sjawhar > "$LOOP_LOG.stdout" 2> "$LOOP_LOG.stderr"
 printf '%s\\n' "$?" > "$LOOP_LOG.status"
 printf '%s' "$CLIENT_STUB_RESPONSE"
+"""
+# mise as `mise which NAME` answers it: the path MISE_STUB_<NAME> names (agent-secrets and secrets),
+# else exit 1 as mise does for a bin no tool provides. Each call is recorded with the directory it
+# ran in and its MISE_OFFLINE.
+MISE_STUB = """#!/bin/sh
+printf '%s %s %s\\n' "$(pwd -P)" "${MISE_OFFLINE:-}" "$*" >> "$MISE_STUB_LOG"
+[ "$1" = which ] || exit 2
+case "$2" in
+  agent-secrets) found="${MISE_STUB_AGENT_SECRETS:-}" ;;
+  secrets) found="${MISE_STUB_SECRETS:-}" ;;
+  *) found="" ;;
+esac
+[ -n "$found" ] || { printf 'mise ERROR %s is not a mise bin\\n' "$2" >&2; exit 1; }
+printf '%s\\n' "$found"
 """
 # The repository root: broker-url.sh loads its broker.env through DOTFILES_DIR.
 DOTFILES = MODULE_PATH.resolve().parents[1]
@@ -273,7 +287,7 @@ class GhAppTokenTests(unittest.TestCase):
         (mise_data / "shims").mkdir(parents=True)
         (mise_data / "shims" / "secrets").write_text(SECRETS_STUB)
         (mise_data / "shims" / "secrets").chmod(0o700)
-        with patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "MISE_DATA_DIR": str(mise_data)}):
+        with self.mise_layout(PATH="/usr/bin:/bin", MISE_DATA_DIR=str(mise_data)):
             self.assertEqual(
                 gh_app_token.resolve_secret("SAMI_GH_PUBLIC_REPO_PAT"), "ghp_stub_upstream_token"
             )
@@ -285,13 +299,91 @@ class GhAppTokenTests(unittest.TestCase):
         (mise_data / "shims").mkdir(parents=True)
         (mise_data / "shims" / "agent-secrets").write_text(CLIENT_STUB)
         (mise_data / "shims" / "agent-secrets").chmod(0o700)
-        with patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "MISE_DATA_DIR": str(mise_data)}):
+        with self.mise_layout(PATH="/usr/bin:/bin", MISE_DATA_DIR=str(mise_data)):
             rc, stdout, _ = self.run_main(["agent", "--owner", "sjawhar"])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"))
         self.assertEqual(
             Path(f"{self.client_log}.path").read_text().strip(),
             str(mise_data / "shims" / "agent-secrets"),
         )
+
+    @contextmanager
+    def mise_layout(self, **values: str) -> Iterator[None]:
+        """os.environ with values set and, unless values name it, no MISE_SHIMS_DIR: a case that
+        sets where mise keeps its data and shims runs the same in a pod whose image sets both."""
+        with patch.dict(os.environ, values):
+            if "MISE_SHIMS_DIR" not in values:
+                os.environ.pop("MISE_SHIMS_DIR", None)
+            yield
+
+    def mise_stub(self) -> Path:
+        """The directory of a `mise` stub (MISE_STUB), with its log at mise.log."""
+        directory = Path(self.temp_dir.name) / "mise-bin"
+        directory.mkdir()
+        (directory / "mise").write_text(MISE_STUB)
+        (directory / "mise").chmod(0o700)
+        os.environ["MISE_STUB_LOG"] = str(Path(self.temp_dir.name) / "mise.log")
+        return directory
+
+    def mise_calls(self) -> list[str]:
+        log = Path(self.temp_dir.name) / "mise.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def installed(self, name: str, contents: str) -> Path:
+        """name as mise installs it, in a tool's bin dir outside every shims dir."""
+        path = Path(self.temp_dir.name) / "installs" / name / "bin" / name
+        path.parent.mkdir(parents=True)
+        path.write_text(contents)
+        path.chmod(0o700)
+        return path
+
+    def test_the_broker_is_asked_through_mise_which_when_mise_s_data_dir_holds_no_shims(self):
+        # A pod of Sami's image from theorem-labs/sami INFRA-9191 on keeps mise's data dir on the work
+        # disk and its shims in MISE_SHIMS_DIR (/opt/mise/shims), which mise takes off PATH when it runs
+        # [settings.github] credential_command. $MISE_DATA_DIR/shims does not exist there, and every
+        # mint from mise failed: "exec: agent-secrets: not found" (2026-12-28).
+        client = self.installed("agent-secrets", CLIENT_STUB)
+        mise = self.mise_stub()
+        data = Path(self.temp_dir.name) / "mise-data"
+        with self.mise_layout(
+            PATH=f"{mise}{os.pathsep}/usr/bin:/bin", MISE_DATA_DIR=str(data), MISE_STUB_AGENT_SECRETS=str(client)
+        ):
+            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+        self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
+        self.assertEqual(Path(f"{self.client_log}.path").read_text().strip(), str(client))
+        # Asked offline, in this checkout, where the client runs: the pin it names is the one run.
+        self.assertEqual(self.mise_calls(), [f"{DOTFILES} 1 which agent-secrets"])
+
+    def test_a_secret_resolves_through_mise_which_when_mise_s_data_dir_holds_no_shims(self):
+        secrets = self.installed("secrets", SECRETS_STUB)
+        mise = self.mise_stub()
+        data = Path(self.temp_dir.name) / "mise-data"
+        with self.mise_layout(PATH=f"{mise}{os.pathsep}/usr/bin:/bin", MISE_DATA_DIR=str(data), MISE_STUB_SECRETS=str(secrets)):
+            self.assertEqual(gh_app_token.resolve_secret("SAMI_GH_PUBLIC_REPO_PAT"), "ghp_stub_upstream_token")
+        self.assertEqual(self.mise_calls(), [f"{DOTFILES} 1 which secrets"])
+
+    def test_the_broker_is_asked_through_mise_s_shims_dir_where_mise_which_names_nothing(self):
+        # mise's shims dir is MISE_SHIMS_DIR where it is set, as mise reads it, not its data dir's shims.
+        shims = Path(self.temp_dir.name) / "shims"
+        shims.mkdir()
+        (shims / "agent-secrets").write_text(CLIENT_STUB)
+        (shims / "agent-secrets").chmod(0o700)
+        mise = self.mise_stub()
+        data = Path(self.temp_dir.name) / "mise-data"
+        with self.mise_layout(PATH=f"{mise}{os.pathsep}/usr/bin:/bin", MISE_DATA_DIR=str(data), MISE_SHIMS_DIR=str(shims)):
+            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+        self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
+        self.assertEqual(Path(f"{self.client_log}.path").read_text().strip(), str(shims / "agent-secrets"))
+
+    def test_the_caller_s_path_is_used_before_mise_is_asked(self):
+        # The stubs in setUp are on PATH; mise, ahead of them, would name another client.
+        mise = self.mise_stub()
+        other = self.installed("agent-secrets", CLIENT_STUB)
+        with self.mise_layout(PATH=f"{mise}{os.pathsep}{os.environ['PATH']}", MISE_STUB_AGENT_SECRETS=str(other)):
+            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+        self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
+        self.assertEqual(Path(f"{self.client_log}.path").read_text().strip(), str(self.stub_dir / "agent-secrets"))
+        self.assertEqual(self.mise_calls(), [])
 
     def test_the_client_runs_after_this_checkout_s_broker_url_file(self):
         client, _ = gh_app_token.client_command()

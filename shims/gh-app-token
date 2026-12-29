@@ -631,19 +631,18 @@ def mise_environment() -> dict[str, str]:
 
 
 def mise_shims() -> Path:
-    """mise's shims dir (mise_environment).
-
-    mise runs [settings.github] credential_command with its own shims dir taken off PATH,
-    and outside an interactive shell (where `mise activate` adds the install dirs) that dir
-    is the only place `secrets` and `agent-secrets` are found: every mint then failed
-    (2026-10-24, INFRA-219).
-    """
-    return Path(mise_environment()["MISE_DATA_DIR"]) / "shims"
+    """mise's shims dir, as mise reads it: MISE_SHIMS_DIR, else shims in its data dir
+    (mise_environment). A pod of Sami's image from theorem-labs/sami INFRA-9191 on keeps its data
+    dir on the work disk and its shims in MISE_SHIMS_DIR, /opt/mise/shims, with nothing at the data
+    dir's shims; tool_path looks here last."""
+    shims = os.environ.get("MISE_SHIMS_DIR")
+    return Path(shims) if shims else Path(mise_environment()["MISE_DATA_DIR"]) / "shims"
 
 
-def secrets_executable() -> str:
-    """`secrets` on PATH, else mise's shim for it (mise_shims)."""
-    return shutil.which("secrets") or str(mise_shims() / "secrets")
+def secrets_executable(environment: dict[str, str]) -> str:
+    """`secrets` where tool_path finds it, else mise's shim for it (mise_shims), the path the
+    failure then names."""
+    return tool_path("secrets", environment) or str(mise_shims() / "secrets")
 
 
 # The directory the client and secrets run in: this shim's own dotfiles tree, never the caller's checkout. Each can be
@@ -720,16 +719,62 @@ def mise_tool_environment() -> dict[str, str]:
     return {**os.environ, **mise_environment(), CLIENT_PARENT_VARIABLE: str(os.getpid())}
 
 
+# How long `mise which` may take to name a tool (tool_path). Offline, in a pod of Sami's image, it
+# answered in 0.09 s (2026-12-28).
+MISE_WHICH_TIMEOUT = 30
+
+
+def tool_path(name: str, environment: dict[str, str]) -> str | None:
+    """Where name runs from, found the way a session finds any tool: on the caller's PATH, else
+    where `mise which` names it, run offline in this checkout (OWN_CHECKOUT) with environment
+    (mise_tool_environment), as the client and secrets run, else mise's shim for it (mise_shims).
+    None where none of the three has it.
+
+    mise runs [settings.github] credential_command with its own shims dir taken off PATH, and
+    outside an interactive shell (where `mise activate` adds the install dirs) PATH then holds
+    neither `secrets` nor `agent-secrets`: every mint failed (2026-10-24, INFRA-219). Their shims
+    were looked up at $MISE_DATA_DIR/shims alone until a pod of Sami's image moved mise's data dir
+    to the work disk and kept the shims in MISE_SHIMS_DIR: from then on every mint mise asked for
+    there exited 127, "exec: agent-secrets: not found" (2026-12-28, INFRA-9191). Offline, `mise
+    which` asks GitHub nothing, so it runs no credential_command; a gh-app-token it ran anyway
+    would refuse (refuse_under_own_client)."""
+    found = shutil.which(name, path=environment.get("PATH"))
+    if found:
+        return found
+    mise = shutil.which("mise", path=environment.get("PATH"))
+    if mise:
+        try:
+            result = subprocess.run(
+                [mise, "which", name],
+                capture_output=True,
+                text=True,
+                check=False,
+                env={**environment, "MISE_OFFLINE": "1"},
+                cwd=OWN_CHECKOUT,
+                timeout=MISE_WHICH_TIMEOUT,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            result = None
+        lines = result.stdout.splitlines() if result is not None and result.returncode == 0 else []
+        if lines and os.path.isabs(lines[-1]) and os.access(lines[-1], os.X_OK):
+            return lines[-1]
+    shim = mise_shims() / name
+    return str(shim) if os.access(shim, os.X_OK) else None
+
+
 def client_command() -> tuple[list[str], dict[str, str]]:
     """The agent-secrets client, run by sh after BROKER_URL_SH, and the environment to run it in
-    (mise_tool_environment), with mise's shims dir after the caller's PATH, so the client and
-    secrets resolve where the caller's PATH lacks them (mise_shims). DOTFILES_DIR is this checkout
+    (mise_tool_environment), with the directory tool_path finds the client in and mise's shims
+    dir (mise_shims) after the caller's PATH, so the client, and secrets under it, resolve where
+    the caller's PATH lacks them. DOTFILES_DIR is this checkout
     where the caller names none, so BROKER_URL_SH loads the broker.env beside it: without it the
     file reads $HOME/.dotfiles, which a pod of Sami's image does not have (its dotfiles are at
     /opt/sami/dotfiles), and omp's eval kernel passed neither DOTFILES_DIR nor AGENT_SECRETS_URL on
     before omp/config.yml admitted them, so a git push from an eval cell there got no token."""
     environment = mise_tool_environment()
-    environment["PATH"] = os.pathsep.join(part for part in (environment.get("PATH", ""), str(mise_shims())) if part)
+    client = tool_path("agent-secrets", environment)
+    directories = (environment.get("PATH", ""), os.path.dirname(client or ""), str(mise_shims()))
+    environment["PATH"] = os.pathsep.join(part for part in directories if part)
     if not environment.get("DOTFILES_DIR"):
         environment["DOTFILES_DIR"] = str(OWN_CHECKOUT)
     return ["sh", "-c", '. "$0" && exec agent-secrets "$@"', str(BROKER_URL_SH)], environment
@@ -741,7 +786,7 @@ def resolve_secret(name: str) -> str:
     environment = mise_tool_environment()
     try:
         result = subprocess.run(
-            [secrets_executable(), "get", name, "--value"],
+            [secrets_executable(environment), "get", name, "--value"],
             capture_output=True,
             text=True,
             check=True,
