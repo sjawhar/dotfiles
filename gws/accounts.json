@@ -16,7 +16,7 @@
       },
       "admin": {
         "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_PERSONAL_ADMIN_OAUTH", "--reason", "gws personal admin", "--wait", "4m", "--ttl", "1h", "--"],
-        "description": "Admin SDK Directory read-only (users, groups, org units, domains) for thecybermonk.com, consented by sami@thecybermonk.com (a super admin); no Groups Settings or Licensing. gws cannot call it: use the google-workspace skill's recipe for APIs gws lacks. One approval per hour at most: a Dispatch grant from the credential broker that ends after one hour (--ttl 1h)"
+        "description": "Admin SDK Directory read-only (users, groups, org units, domains) for thecybermonk.com, consented by sami@thecybermonk.com (a super admin), plus openid, which only names the account so the seed could prove it was his; no Groups Settings or Licensing. gws cannot call it: use the google-workspace skill's recipe for APIs gws lacks. Each grant needs Sami's approval in Dispatch and ends after one hour (--ttl 1h)"
       }
     }
   },
