@@ -72,7 +72,7 @@ explicit target (`omp --resume <id-or-prefix>`) imports only that tree, of any a
 If the named session already has a stored copy, each local transcript must be
 an exact byte prefix of its stored counterpart or match a verified digest for that path.
 This lets omp use the stored copy after it rewrites or shortens a transcript
-without ignoring local-only edits. The launcher ignores `local/`, `btw-history/`,
+without ignoring local-only edits. The launcher ignores `local/`, `carry/`, `btw-history/`,
 `annotation-drafts/` and `url-search/` and allows stored children with no local
 counterpart. It refuses missing SQL counterparts and noncontiguous stored
 parts even for unchanged local files.
