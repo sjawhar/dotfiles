@@ -7,7 +7,6 @@ import gateFile from "../experiments/gates.json" with { type: "json" };
 import { draw, ENTRY_TYPE, type ExperimentRecord, FEATURES, resolve, resolveGates, rootSessionId } from "../experiments/gates";
 import { assign, type LiveRecord, liveExperiments, parseConfig } from "../experiments/live";
 import { DEFAULT_RULES, ompModules } from "./omp-interceptor";
-import { cuts, resumed } from "./resumed-session";
 
 // The entry imports the judge log's binding, which imports @oh-my-pi/pi-ai; that resolves only inside omp.
 mock.module("@oh-my-pi/pi-ai", () => ({ completeSimple: async () => undefined, retryTransientCompletion: (run: () => unknown) => run() }));
@@ -97,8 +96,7 @@ describe("the extension", () => {
 		Object.assign(process.env, saved);
 	});
 
-	/** `resume`: the session is opened from a compaction's record at that cut (resumed-session.ts), not loaded whole. */
-	async function bind(env: Record<string, string>, sessionFile = ROOT_FILE, seed: Entry[] = [], sessionId = ROOT, kind: Session["kind"] = "main", agent?: string, resume?: { cut: number; fenceReads?: boolean }, extra: Record<string, unknown> = {}) {
+	async function bind(env: Record<string, string>, sessionFile = ROOT_FILE, seed: Entry[] = [], sessionId = ROOT, kind: Session["kind"] = "main", agent?: string) {
 		Object.assign(process.env, env);
 		const { default: experiments } = await import("../experiments/index");
 		const handlers = new Map<string, Handler[]>();
@@ -115,11 +113,9 @@ describe("the extension", () => {
 			typebox: { Type: {} },
 			pi: { settings: {} },
 			getActiveTools: () => ["bash", "read", "grep", "glob", "edit", "write"],
-			...extra,
 		};
 		experiments(pi as never);
 		let branch: () => unknown[] = () => [];
-		const opened = resume && resumed(() => session.entries, resume.cut, resume);
 		const ctx = {
 			get agent() { return { kind: session.kind, name: session.agent ?? (session.kind === "main" ? "main" : "task") }; },
 			model: { provider: "anthropic", id: "claude-opus-5-5", api: "anthropic-messages" },
@@ -129,7 +125,6 @@ describe("the extension", () => {
 				getSessionName: () => "Working on DEMO-1",
 				getEntries: () => session.entries,
 				getBranch: () => branch(),
-				...opened?.manager,
 			},
 		};
 		const emit = async (event: string, payload: unknown) => {
@@ -158,8 +153,6 @@ describe("the extension", () => {
 			task: (args: unknown) => emit("tool_execution_start", { toolName: "task", toolCallId: "t1", args }),
 			bash: (command: string) => emit("tool_call", { toolName: "bash", toolCallId: "c2", input: { command } }) as Promise<{ block?: boolean; reason?: string } | undefined>,
 			setBranch: (fn: typeof branch) => (branch = fn),
-			/** The reasons a resumed session loaded its older entries for. */
-			loads: () => opened?.loads ?? [],
 		};
 	}
 	test("a bad variable stops the load, naming it", async () => {
@@ -176,49 +169,6 @@ describe("the extension", () => {
 		const relaunched = await bind({ OMP_EXPERIMENT_JUDGE_LOG: "off" }, ROOT_FILE, b.entries);
 		await relaunched.start();
 		expect(relaunched.records().map(r => r.features.judge_log.gate)).toEqual(["on", "off"]);
-	});
-	test("a session resumed from a compaction's record at any cut appends what a fully loaded one does, reading no older entry", async () => {
-		const first = await bind({ OMP_EXPERIMENT_JUDGE_LOG: "on" });
-		await first.start();
-		// Another writer's entry of the same kind (pi-legion's trial) and some of the session's own turns.
-		const history: Entry[] = [{ type: "message" }, ...first.entries, { type: "message" }, { type: "custom", customType: "other", data: {} }];
-		const legion: Entry = { type: "custom", customType: ENTRY_TYPE, data: { v: 1, rootSessionId: ROOT, trial: "legion" } };
-		for (const seed of [history, [...history, legion]]) {
-			for (const env of [{ OMP_EXPERIMENT_JUDGE_LOG: "on" }, { OMP_EXPERIMENT_JUDGE_LOG: "off" }]) {
-				const full = await bind(env, ROOT_FILE, seed);
-				await full.start();
-				for (const cut of cuts(seed.length)) {
-					const opened = await bind(env, ROOT_FILE, seed, ROOT, "main", undefined, { cut });
-					await opened.start();
-					expect({ cut, entries: opened.entries }).toEqual({ cut, entries: full.entries });
-					expect(opened.loads()).toEqual([]);
-				}
-			}
-		}
-	});
-	test("a record omp cannot read loads the older entries once, and the start appends what a fully loaded one does", async () => {
-		const first = await bind({ OMP_EXPERIMENT_JUDGE_LOG: "on" });
-		await first.start();
-		const opened = await bind({ OMP_EXPERIMENT_JUDGE_LOG: "on" }, ROOT_FILE, first.entries, ROOT, "main", undefined, { cut: 0, fenceReads: true });
-		await opened.start();
-		await opened.start();
-		expect(opened.records()).toEqual(first.records());
-		expect(opened.loads()).toEqual(["experiments: the latest gates the session recorded"]);
-	});
-	test("it registers its journal and keeps the newest entry, and the newest of each live layer, in a record", async () => {
-		const reducers: string[] = [];
-		const rules: Array<[string, { rule: string; key: (entry: unknown) => string[] }]> = [];
-		await bind({}, ROOT_FILE, [], ROOT, "main", undefined, undefined, {
-			registerSessionReducer: (reducer: { id: string }) => reducers.push(reducer.id),
-			registerCarryRule: (name: string, rule: { rule: string; key: (entry: unknown) => string[] }) => rules.push([name, rule]),
-		});
-		expect(reducers).toEqual(["experiments.journal"]);
-		expect(rules.map(([name, { rule }]) => [name, rule])).toEqual([[ENTRY_TYPE, "newest"]]);
-		const [[, { key }]] = rules;
-		expect(key({ data: resolve(resolveGates(gateFile, {}), ROOT) })).toEqual(["gates"]);
-		expect(key({ data: { live: { layer: "run" } } })).toEqual(["gates", "live:run"]);
-		expect(key({ data: { live: { layer: "request" } } })).toEqual(["gates", "live:request"]);
-		expect(key({ data: null })).toEqual(["gates"]);
 	});
 	test("a subagent records the same draws as its root", async () => {
 		const root = await bind({});
@@ -291,9 +241,9 @@ describe("the extension", () => {
 			writeFileSync(`${file}.next`, JSON.stringify({ experiments }));
 			renameSync(`${file}.next`, file);
 		};
-		const bindLive = (sessionId: string, options: { file?: string; kind?: Session["kind"]; agent?: string; seed?: Entry[]; resume?: { cut: number } } = {}) => bind(
+		const bindLive = (sessionId: string, options: { file?: string; kind?: Session["kind"]; agent?: string; seed?: Entry[] } = {}) => bind(
 			{ OMP_EXPERIMENT_JUDGE_LOG: "off", OMP_EXPERIMENT_BASH_GATE_LEADING: "off", OMP_LIVE_EXPERIMENT_FILE: file },
-			options.file ?? rootFile(sessionId), options.seed, sessionId, options.kind ?? "main", options.agent, options.resume,
+			options.file ?? rootFile(sessionId), options.seed, sessionId, options.kind ?? "main", options.agent,
 		);
 		const liveRecords = (binding: { entries: readonly Entry[] }, layer: LiveRecord["layer"]) => binding.entries.flatMap(entry => {
 			const live = entry.customType === ENTRY_TYPE ? (entry.data as { live?: LiveRecord } | undefined)?.live : undefined;
@@ -534,6 +484,29 @@ describe("the extension", () => {
 			expect(liveRecords(resumed, "run")).toHaveLength(1);
 		});
 
+		test("a root opened or switched onto its own branch adds no request record that branch already holds", async () => {
+			declare(report());
+			const rootId = rootIn(report(), "rewrite");
+			const root = await bindLive(rootId);
+			await root.start();
+			await root.beforeAgentStart(PROMPT);
+			// A turn omp starts without a preparation carries today's text; its correction is recorded once.
+			expect(((await root.providerRequest(anthropic(PROMPT))) as AnthropicPayload).system.map(block => block.text)).toEqual(REWRITTEN);
+			expect(liveRecords(root, "request")).toHaveLength(1);
+			const seed = [...root.entries, { type: "message" }];
+
+			const opened = await bindLive(rootId, { seed });
+			await opened.start();
+			const switched = await bindLive(rootIn(report(), "current"));
+			await switched.start();
+			await switched.switchTo({ id: rootId, file: rootFile(rootId), entries: [...seed], kind: "main" });
+			for (const [name, binding] of [["opened", opened], ["switched", switched]] as const) {
+				const woken = await binding.providerRequest(anthropic(PROMPT)) as AnthropicPayload;
+				expect({ name, system: woken.system.map(block => block.text) }).toEqual({ name, system: REWRITTEN });
+				expect({ name, records: liveRecords(binding, "request") }).toEqual({ name, records: liveRecords(root, "request") });
+			}
+		});
+
 		test("a subagent whose file names no root is excluded; a root with no file uses its own id", async () => {
 			declare(report());
 			const orphan = await bindLive(id(905), { file: "/tmp/no-root-here.jsonl", kind: "sub" });
@@ -684,34 +657,6 @@ describe("the extension", () => {
 				expect(await root.providerRequest({ system: "omp base" })).toEqual({ system: "[vendor] omp base" });
 				expect(liveRecords(root, "request")).toEqual([expect.objectContaining({ experiments: [APPLIED] })]);
 				expect(await root.providerRequest({ system: "[vendor] omp base" })).toBeUndefined();
-			});
-
-			test("a root resumed from a compaction's record at any cut keeps its arm and records what a fully loaded one does, reading no older entry", async () => {
-				declareWithDefault(report());
-				const rootId = rootIn(report(), "rewrite");
-				const root = await bindLive(rootId);
-				await root.start();
-				await root.beforeAgentStart(PROMPT);
-				await root.providerRequest({ system: "omp base" });
-				expect(liveRecords(root, "run")).toHaveLength(1);
-				expect(liveRecords(root, "request")).toHaveLength(1);
-				const seed = [...root.entries, { type: "message" }];
-				// The same session's next turns, fully loaded, and then the same turns after a later declaration.
-				const turns = async (binding: Awaited<ReturnType<typeof bindLive>>) => [
-					await binding.start(),
-					await binding.beforeAgentStart(PROMPT),
-					await binding.providerRequest({ system: "omp base" }),
-					await binding.beforeAgentStart([BASE_PROMPT]),
-				];
-				const full = await bindLive(rootId, { seed });
-				const answers = await turns(full);
-				expect(answers[1]?.systemPrompt).toEqual([`[vendor] ${BASE_PROMPT}`, REWRITTEN[1]]);
-				for (const cut of cuts(seed.length)) {
-					const opened = await bindLive(rootId, { seed, resume: { cut } });
-					expect({ cut, answers: await turns(opened) }).toEqual({ cut, answers });
-					expect({ cut, entries: opened.entries }).toEqual({ cut, entries: full.entries });
-					expect(opened.loads()).toEqual([]);
-				}
 			});
 
 			test("the default acts after the experiments, on the text the rule edits left", async () => {

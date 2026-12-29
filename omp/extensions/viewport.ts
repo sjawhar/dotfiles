@@ -139,7 +139,6 @@ import {
 	type TextOps,
 	unitFor,
 } from "./viewport-selection";
-import { declareReducers, readsNoHistory } from "./session-reads";
 import {
 	type Blocks,
 	isTop,
@@ -639,11 +638,7 @@ function toggle(ctx: ExtensionContext): void {
 	else open(ctx);
 }
 
-// Its session_start handler reads no entry, so a resumed session need not load its older ones for it (session-reads.ts).
-const NO_HISTORY = readsNoHistory("viewport");
-
 export default function viewport(pi: ExtensionAPI): void {
-	declareReducers(pi, [NO_HISTORY]);
 	pi.registerCommand("viewport", {
 		description: "Toggle the transcript viewport (alternate screen, composer pinned)",
 		handler: async (_args, ctx) => toggle(ctx),
