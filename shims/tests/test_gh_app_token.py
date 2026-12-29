@@ -159,6 +159,7 @@ class GhAppTokenTests(unittest.TestCase):
         self.stub_dir: Path
         self.secrets_log: Path
         self.client_log: Path
+        self.secretsd_config: Path
         self.github: GitHubStandIn
 
     def setUp(self):
@@ -198,6 +199,11 @@ class GhAppTokenTests(unittest.TestCase):
                 },
             )
         )
+        # A get answers with an exported GH_TOKEN or GITHUB_TOKEN, and GH_APP_OWNER names the owner of a request with
+        # no path, so a runner that exports one would change the credential-mode cases here. patch.dict above puts
+        # them back after the test.
+        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_APP_OWNER"):
+            os.environ.pop(name, None)
 
     def tearDown(self):
         self.github.close()
@@ -1131,6 +1137,144 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertIn("username=x-access-token", stdout)
         self.assertIn("password=broker-token-sjawhar", stdout)
 
+    def test_an_exported_token_answers_get_and_the_log_names_its_variable_not_its_value(self):
+        """The caller's GH_TOKEN, else GITHUB_TOKEN (an empty one counts as unset), answers git with no broker or
+        secretsd call, whatever the host's case and whatever the token holds; one line on stderr and the decision in
+        decisions.log name the variable, and the log keeps four characters of the token, as for every decision."""
+        request = "protocol=https\nhost=GitHub.COM\npath=sjawhar/repo.git\n\n"
+        token = "ghs_exported=by_the_caller"
+        cases = (
+            ("GH_TOKEN", {"GH_TOKEN": token, "GITHUB_TOKEN": "ghs_other"}),
+            ("GITHUB_TOKEN", {"GITHUB_TOKEN": token}),
+            ("GITHUB_TOKEN", {"GH_TOKEN": "", "GITHUB_TOKEN": token}),
+        )
+        for name, exported in cases:
+            with self.subTest(exported=exported), patch.dict(os.environ, exported):
+                (self.cache_dir / "decisions.log").unlink(missing_ok=True)
+                rc, stdout, stderr = self.run_main(["agent", "get"], stdin=request)
+                self.assertEqual(rc, 0)
+                self.assertEqual(
+                    stdout.splitlines(),
+                    ["protocol=https", "host=GitHub.COM", "username=x-access-token", f"password={token}"],
+                )
+                self.assertEqual(
+                    stderr,
+                    f"gh-app-token: github.com credential answered with the caller's {name}, not an App token of this "
+                    "session\n",
+                )
+                log = (self.cache_dir / "decisions.log").read_text()
+                self.assertNotIn("exported=by_the_caller", log)
+                decision = json.loads(log)
+                self.assertEqual(
+                    (decision["owner"], decision["path"], decision["decision"], decision["detail"]),
+                    ("sjawhar", "sjawhar/repo.git", f"caller-{name}", "token=ghs_…"),
+                )
+        self.assertEqual((self.client_calls(), self.secrets_calls()), ([], []))
+
+    def test_direct_mode_mints_whatever_the_caller_exported(self):
+        """Run directly, gh-app-token was asked for the App's token (shims/gh, knives and mise's credential_command put
+        it in GH_TOKEN), so an exported token changes nothing there."""
+        with patch.dict(os.environ, {"GH_TOKEN": "ghs_exported_by_the_caller", "GITHUB_TOKEN": "ghs_other"}):
+            rc, stdout, _ = self.run_main(["agent", "--owner", "sjawhar"])
+        self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"))
+        self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
+
+    def test_a_narrowed_get_never_answers_with_the_callers_token(self):
+        """--repo and --read-only ask for a narrowed App token, which a caller's token cannot be: the request goes to
+        the broker as before, and with no installation it refuses rather than fall back to any other token."""
+        with patch.dict(os.environ, {"GH_TOKEN": "ghs_exported_by_the_caller", "CLIENT_STUB_EXIT": "1"}):
+            for narrowing in (["--read-only"], ["--repo", "hawk"]):
+                with self.subTest(narrowing=narrowing):
+                    self.client_log.unlink(missing_ok=True)
+                    rc, stdout, stderr = self.run_main(
+                        ["agent", "get", *narrowing], stdin="protocol=https\nhost=github.com\npath=METR/hawk.git\n\n"
+                    )
+                    self.assertEqual((rc, stdout), (1, "quit=1\n"))
+                    self.assertIn("a --repo/--read-only token has no fallback", stderr)
+                    self.assertNotIn("exported_by_the_caller", stdout + stderr)
+                    calls = self.client_calls()
+                    self.assertTrue(calls and calls[0].startswith("GITHUB_APP_SJAWHAR"), calls)
+                    self.assertIn("--target", calls, "the broker was not asked for a narrowed token")
+
+    def test_a_request_with_no_path_or_an_empty_protocol_is_answered_as_the_gh_shim_answers_it(self):
+        """No owner is needed to answer with the caller's token, and an empty protocol is answered as https, which is
+        what shims/gh prints for the same request (sjawhar/dotfiles#1015)."""
+        with patch.dict(os.environ, {"GH_TOKEN": "ghs_exported_by_the_caller"}):
+            for request in ("protocol=https\nhost=github.com\n\n", "protocol=\nhost=github.com\n\n"):
+                with self.subTest(request=request):
+                    rc, stdout, _ = self.run_main(["agent", "get"], stdin=request)
+                    self.assertEqual(
+                        (rc, stdout.splitlines()),
+                        (0, ["protocol=https", "host=github.com", "username=x-access-token",
+                             "password=ghs_exported_by_the_caller"]),
+                    )
+        self.assertEqual(json.loads((self.cache_dir / "decisions.log").read_text().splitlines()[-1])["owner"], "")
+
+    def test_the_cache_move_runs_in_the_detached_writer_before_its_line(self):
+        """A mint moves the old cache before it answers. An answer with the caller's token needs no cache, so the move
+        is left to the decision's detached writer: git waits for this process and never for the copy. The writer
+        moves the cache before it writes its own line, so the line's mkdir does not come first."""
+        # The writer forks for real here, and a fork beside a live thread can deadlock the child: stop the GitHub
+        # stand-in's server thread first (this case asks GitHub nothing; tearDown's close is then a no-op).
+        self.github.close()
+        deadline = time.monotonic() + 10
+        while threading.active_count() > 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        old = Path(self.temp_dir.name) / "old"
+        old.mkdir()
+        (old / "covered-3202636.json").write_text('{"sjawhar": 111}')
+        seeded_by = Path(self.temp_dir.name) / "seeded-by"
+        real_seed = gh_app_token.seed_cache_dir
+
+        def seed(new, previous):
+            seeded_by.write_text(f"{os.getpid()} {int(new.exists())}")
+            real_seed(new, previous)
+
+        with patch.object(gh_app_token, "DETACH_DECISION_LOG", True), \
+                patch.object(gh_app_token, "DEFAULT_CACHE_DIR", self.cache_dir), \
+                patch.object(gh_app_token, "OLD_CACHE_DIR", old), \
+                patch.object(gh_app_token, "seed_cache_dir", side_effect=seed), \
+                patch.dict(os.environ, {"GH_TOKEN": "ghs_exported_by_the_caller"}):
+            rc, stdout, _ = self.run_main(["agent", "get"], stdin="protocol=https\nhost=github.com\npath=a/b.git\n\n")
+        self.assertEqual(rc, 0)
+        self.assertIn("password=ghs_exported_by_the_caller", stdout)
+        log = self.cache_dir / "decisions.log"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not (log.exists() and log.read_text().endswith("\n")):
+            time.sleep(0.05)
+        writer, existed = seeded_by.read_text().split()
+        self.assertNotEqual(int(writer), os.getpid(), "the cache moved in the process git waits for")
+        self.assertEqual(existed, "0", "the cache dir was made before the move")
+        self.assertEqual((self.cache_dir / "covered-3202636.json").read_text(), '{"sjawhar": 111}')
+        self.assertTrue((old / gh_app_token.MOVED_NOTE).exists())
+        self.assertEqual(json.loads(log.read_text())["decision"], "caller-GH_TOKEN")
+
+    def test_a_cache_dir_made_before_the_move_still_gets_the_old_files(self):
+        """Anything that writes the cache creates its directory: a refusal's decision line, or the writer of an answer
+        that needed no cache. A move that stopped at an existing directory left the covered-owner files behind for
+        good, and an owner the App covers read as uncovered. So the note, not the directory, says the move is done; a
+        failed copy writes no note, so the next run tries again; and a file already in the new directory is newer
+        than the old one and stays."""
+        old = Path(self.temp_dir.name) / "old"
+        new = Path(self.temp_dir.name) / "new"
+        old.mkdir()
+        (old / "covered-1.json").write_text('{"acme": 1}')
+        (old / "token-agent--app-1--acme.json").write_text('{"token": "old"}')
+        new.mkdir(mode=0o700)
+        (new / "decisions.log").write_text("a refusal\n")
+        (new / "token-agent--app-1--acme.json").write_text('{"token": "newer"}')
+        with patch.object(gh_app_token.shutil, "copy2", side_effect=OSError("No space left on device")):
+            gh_app_token.seed_cache_dir(new, old)
+        self.assertFalse((old / gh_app_token.MOVED_NOTE).exists(), "a failed move wrote the note")
+        self.assertEqual(sorted(p.name for p in new.iterdir()), ["decisions.log", "token-agent--app-1--acme.json"])
+        gh_app_token.seed_cache_dir(new, old)
+        self.assertEqual((new / "covered-1.json").read_text(), '{"acme": 1}')
+        self.assertEqual((new / "token-agent--app-1--acme.json").read_text(), '{"token": "newer"}')
+        self.assertEqual(
+            sorted(p.name for p in new.iterdir()), ["covered-1.json", "decisions.log", "token-agent--app-1--acme.json"]
+        )
+        self.assertIn(str(new), (old / gh_app_token.MOVED_NOTE).read_text())
+
     def test_token_cache_is_partitioned_by_profile_and_owner(self):
         token_data = {
             "token": "cached-token",
@@ -1600,18 +1744,25 @@ class CacheOffTheRootDisk(unittest.TestCase):
                                     capture_output=True, text=True, timeout=60, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("password=ghs_cached", result.stdout)
+            result = subprocess.run([sys.executable, str(MODULE_PATH), "agent", "get"],
+                                    env={**env, "GH_TOKEN": "ghs_exported_by_the_caller"}, input=request,
+                                    capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("password=ghs_exported_by_the_caller", result.stdout)
         finally:
             reader = os.open(log, os.O_RDONLY | os.O_NONBLOCK)
             deadline = time.monotonic() + 30
             lines = b""
-            while time.monotonic() < deadline and lines.count(b"\n") < 2:
+            while time.monotonic() < deadline and lines.count(b"\n") < 3:
                 try:
                     lines += os.read(reader, 65536)
                 except BlockingIOError:
                     pass
                 time.sleep(0.05)
             os.close(reader)
-        self.assertEqual(lines.count(b"\n"), 2, "the decision lines were not written once the log could be")
+        self.assertEqual(lines.count(b"\n"), 3, "the decision lines were not written once the log could be")
+        self.assertIn(b'"decision": "caller-GH_TOKEN"', lines)
+        self.assertNotIn(b"exported_by_the_caller", lines)
 
     def test_the_decision_log_writer_does_not_keep_a_lock_its_caller_passed_down(self):
         import fcntl
