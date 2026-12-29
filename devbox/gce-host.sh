@@ -208,10 +208,14 @@ systemctl show tailscaled.service ssh.service -p Id -p LimitNOFILESoft
 ensure_sysctl_conf "$DEVBOX_DIR/sysctl-pipes.conf" /etc/sysctl.d/90-pipe-user-pages.conf \
     fs.pipe-user-pages-soft
 
-# The per-user inotify watch limit: 8388608, not the kernel's 1048576 (the file says why). The same
-# helper writes and applies it only when the file or the kernel differs.
-ensure_sysctl_conf "$DEVBOX_DIR/sysctl-inotify.conf" /etc/sysctl.d/90-inotify-watches.conf \
+# The per-user inotify watch limit: 8388608, not the kernel's 1048576 (the file says why, and why its
+# name sorts after Sysbox's sysctl.d file). The same helper writes and applies it only when the file
+# or the kernel differs.
+ensure_sysctl_conf "$DEVBOX_DIR/sysctl-inotify.conf" /etc/sysctl.d/99-zz-inotify-watches.conf \
     fs.inotify.max_user_watches
+# The file's old name, which sorted before Sysbox's file and lost at each boot; it goes only once the
+# new file is in place and applied.
+rm -f /etc/sysctl.d/90-inotify-watches.conf
 
 # --- 3. Docker, then Sysbox -----------------------------------------------------------------------
 # docker-ce and docker-ce-cli at exactly this version, with dockerd's live-restore on
