@@ -9,7 +9,9 @@
 #      /mnt/durable, /home, Docker's, containerd's and Sysbox's data and /theorem, /theorem-ext4
 #      and /theorem-xfs bound from the state disk, the local-SSD RAID with its swap at
 #      /mnt/scratch, and /tmp and /var/tmp bound from it at the next boot; the drop-in that keeps
-#      the user manager and Docker from starting before it (devbox/gce-disks-ready.conf); and
+#      the user manager and Docker from starting before it (devbox/gce-disks-ready.conf), the path
+#      unit that starts them once it is done (devbox/gce-disks-ready.path), and the unit that
+#      empties the old scratch /tmp it moved aside after a boot (devbox/gce-disks-trash.service); and
 #      journald's cap on the boot disk (devbox/journald-cap.conf), and rsyslog's rotation there,
 #      with logrotate run hourly (devbox/logrotate-rsyslog, devbox/logrotate-hourly.conf); root's perf
 #      build-id cache on the state disk (devbox/perfconfig); the open-file limit of tailscaled's and
@@ -145,12 +147,20 @@ home_was_bound=""
 mountpoint -q /home && home_was_bound=1
 install -m 755 "$DEVBOX_DIR/gce-disks" /usr/local/sbin/gce-disks
 install -m 644 "$DEVBOX_DIR/gce-disks.service" /etc/systemd/system/gce-disks.service
+# What starts the units that wait for the disks when the ready file appears, and what empties the
+# scratch /tmp and /var/tmp that gce-disks moved aside at a boot (each file says why).
+for unit in gce-disks-ready.path gce-disks-ready.target gce-disks-trash.service; do
+    install -m 644 "$DEVBOX_DIR/$unit" "/etc/systemd/system/$unit"
+done
 for unit in "user@${DEVBOX_UID}.service" docker.service containerd.service sysbox-mgr.service; do
     install -d -m 755 "/etc/systemd/system/${unit}.d"
     install -m 644 "$DEVBOX_DIR/gce-disks-ready.conf" "/etc/systemd/system/${unit}.d/50-gce-disks-ready.conf"
 done
 systemctl daemon-reload
-systemctl enable gce-disks.service
+systemctl enable gce-disks.service gce-disks-trash.service
+# Started now: when the ready file is there already, it starts at once whichever of those units is
+# not running.
+systemctl enable --now gce-disks-ready.path
 # restart, not start: it re-runs the script, which changes only what is missing, so an updated
 # script applies now. No unit Requires= it, so nothing else restarts with it.
 systemctl restart gce-disks.service || {

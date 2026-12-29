@@ -28,14 +28,16 @@
 # Every step looks first and changes only what is missing, so it runs at every boot and by hand
 # (`systemctl start gce-disks` after a failure). It never unmounts, stops an array, formats a
 # state or cold disk, creates the scratch array or its XFS over a disk not shown blank, or removes
-# a file other than a swap file of the wrong size, an entry of the boot disk's /var/tmp that it
-# moves to the scratch one, and at a boot, before the bind, what the boot's cleanup removes from
-# the scratch /tmp and /var/tmp (bind_tmp). A failed step
+# a file other than a swap file of the wrong size and an entry of the boot disk's /var/tmp that it
+# moves to the scratch one. At a boot, before the bind, it moves what the boot's cleanup removes
+# from the scratch /tmp and /var/tmp into TRASH, which gce-disks-trash.service empties after the
+# boot (bind_tmp, set_aside). A failed step
 # does not stop the steps that do not depend on it (a broken scratch array still leaves /home
 # mounted for whoever logs in to repair it), but the script then exits non-zero and does not write
 # /run/gce-disks/ready, so the unit is red and the units whose drop-in asserts that file
 # (devbox/gce-disks-ready.conf: user@1000, docker, containerd, sysbox-mgr) refuse to start on the
-# boot disk's empty directories.
+# boot disk's empty directories. When a later run writes the file, gce-disks-ready.path starts
+# them.
 #
 # GCE_DISKS_SWAP_SIZE (default 256G) and GCE_METADATA_HOST (default 169.254.169.254, an address,
 # since DNS may not be up this early) override the defaults, so a test can run it on loop devices.
@@ -50,6 +52,8 @@ readonly BY_ID=/dev/disk/by-id
 readonly DEVBOX_UID=1000
 readonly READY=/run/gce-disks/ready
 readonly SWAPFILE=/mnt/scratch/swapfile
+# Where bind_tmp moves the scratch /tmp and /var/tmp of earlier boots (devbox/gce-disks-trash.service).
+readonly TRASH=/mnt/scratch/.gce-disks-trash
 swap_size="${GCE_DISKS_SWAP_SIZE:-256G}"
 
 log() { echo "gce-disks: $*"; }
@@ -369,7 +373,8 @@ mount_scratch() {
 # cleanup. That cleanup ran on the boot disk, not on the scratch, so this step does the scratch's
 # part of it, before the bind, while no unit can see these directories: /tmp starts each boot
 # empty, and /var/tmp loses only earlier boots' PrivateTmp directories (`R!
-# /var/tmp/systemd-private-*`). After the bind, systemd-tmpfiles makes the boot entries (the X11
+# /var/tmp/systemd-private-*`). It moves them aside (set_aside) rather than deleting them. After
+# the bind, systemd-tmpfiles makes the boot entries (the X11
 # directories), with --create only: with --remove it also deleted a PrivateTmp directory of the
 # running boot in a test (2026-11-03), which a unit that started after the bind would hold. The
 # boot disk's /var/tmp entries move to the scratch one, so a reboot keeps them as it did.
@@ -391,10 +396,8 @@ bind_tmp() {
             log "$target: still the boot disk's; it is bound from $src at the next boot, never over a live $target"
             continue
         fi
-        if [[ "$target" == /tmp ]]; then
-            find "$src" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-        else
-            find "$src" -mindepth 1 -maxdepth 1 -name 'systemd-private-*' -exec rm -rf -- {} +
+        set_aside "$name" "$src" "$TRASH"
+        if [[ "$target" == /var/tmp ]]; then
             shopt -s nullglob dotglob
             for entry in /var/tmp/*; do
                 [[ "${entry##*/}" == systemd-private-* ]] && continue
@@ -415,6 +418,26 @@ bind_tmp() {
         # Not a failure of the step: tmpfiles exits non-zero for a single entry it could not make.
         systemd-tmpfiles --create --boot "${bound[@]}" || log "tmp: systemd-tmpfiles --create --boot ${bound[*]} exited $?"
     fi
+}
+
+# set_aside NAME SRC TRASH: what the boot's cleanup removes from the scratch directory SRC (all of
+# tmp; earlier boots' PrivateTmp directories, systemd-private-*, of var-tmp) goes into a new
+# directory under TRASH as <dir>/NAME, by rename, and SRC stays with mode 1777.
+# gce-disks-trash.service deletes it after the boot. bind_tmp used to delete it here: at the
+# 2026-12-28 boot that deletion ran past this unit's 15-minute start limit twice, and every unit
+# that waits for the disks waited with it.
+set_aside() {
+    local name="$1" src="$2" trash="$3" old
+    install -d -m 700 "$trash"
+    old="$(mktemp -d "$trash/XXXXXXXX")"
+    if [[ "$name" == tmp ]]; then
+        mv -T -- "$src" "$old/$name"
+        install -d -m 1777 "$src"
+    else
+        mkdir "$old/$name"
+        find "$src" -mindepth 1 -maxdepth 1 -name 'systemd-private-*' -exec mv -t "$old/$name" -- {} +
+    fi
+    log "$src: moved what the boot's cleanup removes to $old/$name"
 }
 
 swap() {

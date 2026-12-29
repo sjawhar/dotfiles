@@ -1,0 +1,7 @@
+[Unit]
+Description=sami-devbox's disks are up: devbox/gce-disks wrote /run/gce-disks/ready
+# Started by gce-disks-ready.path when the ready file appears (that unit says why). It wants every
+# unit that devbox/gce-host.sh gives the ready assertion (devbox/gce-disks-ready.conf), and
+# sysbox.service, which requires sysbox-mgr and fails with it. A unit that already runs is left as
+# it is.
+Wants=user@1000.service docker.service containerd.service sysbox-mgr.service sysbox.service

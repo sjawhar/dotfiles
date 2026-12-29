@@ -7,8 +7,9 @@ Description=sami-devbox disks: state and cold disks; /home, Docker data and /the
 #
 # Before= is ordering only. Every unit that must not start on the boot disk's empty directories
 # also asserts /run/gce-disks/ready (devbox/gce-disks-ready.conf), so it fails while this unit is
-# red; Requires= would do that too, but it would also restart the user manager and Docker each
-# time someone re-runs this unit by hand.
+# red, and gce-disks-ready.path starts it once a run of this unit writes the file; Requires= would
+# stop it too, but it would also restart the user manager and Docker each time someone re-runs
+# this unit by hand.
 #
 #   user@1000.service      the user manager and every lingering user service live in /home;
 #   ssh.service, cron      a login or a crontab job before the bind would see an empty home;
