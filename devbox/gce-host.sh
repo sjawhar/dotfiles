@@ -155,9 +155,11 @@ install -m 644 "$DEVBOX_DIR/gce-disks.service" /etc/systemd/system/gce-disks.ser
 for unit in gce-disks-ready.target gce-disks-trash.service; do
     install -m 644 "$DEVBOX_DIR/$unit" "/etc/systemd/system/$unit"
 done
+# -C: a byte-identical copy leaves the drop-in and its directory as they are, so a rerun does not
+# move docker.service.d's change time, which installers/docker.sh's DOCKER_IP_FORWARD record holds.
 for unit in "user@${DEVBOX_UID}.service" docker.service containerd.service sysbox-mgr.service; do
     install -d -m 755 "/etc/systemd/system/${unit}.d"
-    install -m 644 "$DEVBOX_DIR/gce-disks-ready.conf" "/etc/systemd/system/${unit}.d/50-gce-disks-ready.conf"
+    install -C -m 644 "$DEVBOX_DIR/gce-disks-ready.conf" "/etc/systemd/system/${unit}.d/50-gce-disks-ready.conf"
 done
 systemctl daemon-reload
 systemctl enable gce-disks.service gce-disks-trash.service

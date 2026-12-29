@@ -39,14 +39,16 @@
 #                                start of dockerd it writes /run/sysctl.d/90-docker-ip-forward.conf,
 #                                so a later run of systemd-sysctl or `sysctl --system` keeps IPv4
 #                                forwarding on, where an image's sysctl.d file turns it off (the file
-#                                says why). Written only when it differs from the repository's;
-#                                `systemctl daemon-reload` after a write, and unless systemd says
-#                                docker.service's files are unchanged since its last load (a run
-#                                that failed before its reload leaves them changed). dockerd is never
-#                                restarted for it. While dockerd runs, the /run file is written now
-#                                too, as its next start would. A docker.service that is disabled and
-#                                inactive is left alone; when systemd cannot say its state, the step
-#                                fails.
+#                                says why). Written only when it differs from the repository's or is
+#                                a symlink; `systemctl daemon-reload` unless
+#                                /run/docker-ip-forward.loaded, this step's record of the drop-in
+#                                and its directory (inode and change time of each, and the drop-in's
+#                                bytes) after a reload that succeeded, still matches them, and on
+#                                each run when docker.service.d is a symlink.
+#                                dockerd is never restarted for it. While dockerd runs, the /run
+#                                file is written now too, as its next start would. A docker.service
+#                                that is disabled and inactive is left alone; when systemd cannot
+#                                say its state, the step fails.
 #
 # live-restore goes first, so a version change restarts a dockerd that has it on already; the
 # sysctl steps go last. Paths these steps write or read are under INSTALL_ROOT, which is empty
@@ -198,30 +200,59 @@ docker_unit_property() {
     printf '%s\n' "$value"
 }
 
+# The device, inode and change time of the ip-forward drop-in's directory (of the directory entry
+# itself: of a symlink, not of the directory it names) and of the drop-in, then the drop-in's bytes.
+# A rename or a restore of either, or a symlinked directory pointed elsewhere and back, changes a
+# line, also when it puts back the bytes and modification time the drop-in had. The directories above
+# docker.service.d are not in it: a swap of /etc/systemd/system, a reload and a swap back go unseen.
+ip_forward_drop_in_state() {
+    stat -c '%d %i %.9Z' -- "${1%/*}" "$1" && printf '%s\n' "$(<"$1")"
+}
+
 # DOCKER_IP_FORWARD (header). The line the /run file holds is the one the drop-in's ExecStartPost
 # writes; scripts/tests/test_docker_ip_forward.py holds the two to the same bytes.
 docker_ip_forward() {
     local src="$DOTFILES_DIR/devbox/docker-ip-forward.conf"
     local conf="${INSTALL_ROOT:-}/etc/systemd/system/docker.service.d/50-ip-forward.conf"
     local now="${INSTALL_ROOT:-}/run/sysctl.d/90-docker-ip-forward.conf" line="net.ipv4.ip_forward = 1"
-    local written=0 state file_state need_reload
+    local state file_state seen
+    # The drop-in's state (ip_forward_drop_in_state) at this step's last daemon-reload that
+    # succeeded. /run is empty at each boot, and a boot loads every unit, so a missing record only
+    # costs one more reload.
+    local loaded="${INSTALL_ROOT:-}/run/docker-ip-forward.loaded"
     state="$(docker_unit_property ActiveState)" || return 1
     file_state="$(docker_unit_property UnitFileState)" || return 1
     if [[ "$state" =~ ^(inactive|failed)$ && "$file_state" =~ ^(disabled|masked|masked-runtime)$ ]]; then
         echo "docker.sh: docker.service is $file_state and $state, so it was stopped on purpose; left it without $conf"
         return 0
     fi
-    if cmp -s -- "$src" "$conf"; then
+    # A symlink is replaced by a file, so the record always describes a file this step wrote: a link
+    # can be pointed elsewhere and back with no change to the file it names.
+    if [[ ! -L "$conf" ]] && cmp -s -- "$src" "$conf"; then
         echo "docker.sh: $conf is in place already"
     else
+        # The record goes first: one left by a rollback must not stand for this write before a
+        # reload of it has succeeded.
+        sudo rm -f -- "$loaded" || return 1
         write_root_file "$conf" 0644 "$(<"$src")" || return 1
-        written=1
         echo "docker.sh: wrote $conf"
     fi
-    # Only systemd's own "no" skips the reload: a query that fails or answers anything else reloads.
-    need_reload="$(systemctl show docker.service -p NeedDaemonReload --value)" || need_reload=unknown
-    if ((written)) || [[ "$need_reload" != no ]]; then
+    # A reload unless the record shows that a reload that succeeded read the drop-in as it is now.
+    # Not systemd's NeedDaemonReload or DropInPaths: systemd 255 answers "no", or names the drop-in,
+    # for a drop-in it has not loaded when the drop-in's .d directory is newer than its last load,
+    # or when another drop-in of the unit has a newer modification time.
+    # A symlinked docker.service.d gets a reload on each run: the directory behind the link, or a
+    # link in its chain, can be swapped, loaded and put back with no change to anything in the record.
+    seen="$(ip_forward_drop_in_state "$conf")" || return 1
+    if [[ -L "${conf%/*}" ]] || ! [[ -f "$loaded" && "$(<"$loaded")" == "$seen" ]]; then
         sudo systemctl daemon-reload || return 1
+        # Recorded only when the drop-in is as it was before the reload, so the reload read it:
+        # another run can change it meanwhile.
+        if [[ "$(ip_forward_drop_in_state "$conf")" == "$seen" ]]; then
+            write_root_file "$loaded" 0644 "$seen" || return 1
+        else
+            echo "docker.sh: $conf changed during the daemon-reload; the next run reloads again"
+        fi
         echo "docker.sh: systemctl daemon-reload; dockerd runs $conf from its next start"
     fi
     # Asked again after the reload: a dockerd started before it ran without the drop-in. Only a

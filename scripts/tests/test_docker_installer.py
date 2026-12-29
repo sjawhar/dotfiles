@@ -75,7 +75,7 @@ SYSBOX_DAEMON_JSON = """{
 # so the machine's own docker, dockerd and systemctl are never reached.
 REAL_TOOLS = (
     "bash", "sh", "env", "jq", "mktemp", "install", "tee", "chmod", "mv", "rm", "cp", "ln", "cat",
-    "cmp", "date", "dirname", "grep", "readlink", "sleep", "timeout",
+    "cmp", "date", "dirname", "grep", "readlink", "sleep", "stat", "timeout",
 )
 
 FAKES = {
@@ -159,10 +159,12 @@ fi
 echo "configuration OK"''',
     # A reload applies daemon.json's live-restore to the running dockerd, unless RELOAD_IGNORED
     # (dockerd took the SIGHUP and did not apply the file) or RELOAD_FAILS. daemon-reload loads the
-    # ip-forward drop-in as systemd does, into a copy beside INSTALL_ROOT, unless
-    # DAEMON_RELOAD_FAILS; NeedDaemonReload is yes while the drop-in differs from that copy, and
-    # the query fails on NEED_RELOAD_QUERY_FAILS. DOCKER_STARTS_BEFORE_RELOAD: something starts
-    # dockerd just before the daemon-reload, so it runs without the drop-in, and it stays active.
+    # ip-forward drop-in as systemd does, into a copy beside INSTALL_ROOT (Machine.systemd_loaded),
+    # unless DAEMON_RELOAD_FAILS. DOCKER_STARTS_BEFORE_RELOAD: something starts dockerd just before
+    # the daemon-reload, so it runs without the drop-in, and it stays active.
+    # DROP_IN_CHANGES_DURING_RELOAD: another run appends a line to the drop-in after systemd read it.
+    # DROP_IN_RESTORED_DURING_RELOAD: another run changes the drop-in just before systemd reads it,
+    # and a third renames the old bytes back into place after.
     # UNIT_QUERY_FAILS: ActiveState and UnitFileState get no answer, as with no system bus;
     # ACTIVE_STATE_FAILS_AFTER_RELOAD: ActiveState gets none once a daemon-reload has succeeded.
     # DOCKER_UNIT_MISSING: no docker.service; systemd then answers an empty UnitFileState.
@@ -183,13 +185,15 @@ case "$*" in
     "show docker.service -p UnitFileState --value")
         [[ "${UNIT_QUERY_FAILS:-}" != 1 ]] || no_bus
         if [[ "${DOCKER_UNIT_MISSING:-}" == 1 ]]; then echo; elif [[ "${DOCKER_DISABLED:-}" == 1 ]]; then echo disabled; else echo enabled; fi ;;
-    "show docker.service -p NeedDaemonReload --value")
-        [[ "${NEED_RELOAD_QUERY_FAILS:-}" != 1 ]] || no_bus
-        if [[ -e "$drop_in" || -e "$loaded" ]] && ! cmp -s "$drop_in" "$loaded"; then echo yes; else echo no; fi ;;
     "daemon-reload")
         [[ "${DOCKER_STARTS_BEFORE_RELOAD:-}" != 1 ]] || : > "$started"
         [[ "${DAEMON_RELOAD_FAILS:-}" != 1 ]] || exit 1
+        if [[ "${DROP_IN_RESTORED_DURING_RELOAD:-}" == 1 ]]; then
+            cp "$drop_in" "$drop_in.old" && echo "# another run" >> "$drop_in"
+        fi
         if [[ -e "$drop_in" ]]; then cp "$drop_in" "$loaded"; else rm -f "$loaded"; fi
+        [[ "${DROP_IN_RESTORED_DURING_RELOAD:-}" != 1 ]] || mv -f "$drop_in.old" "$drop_in"
+        [[ "${DROP_IN_CHANGES_DURING_RELOAD:-}" != 1 ]] || echo "# another run" >> "$drop_in"
         : > "$reloaded"
         ;;
     "reload docker.service")
@@ -302,6 +306,10 @@ class Machine:
         self.conntrack_conf = self.sysctl_dir / "90-conntrack-time-wait.conf"
         self.ip_forward_drop_in = self.install_root / "etc/systemd/system/docker.service.d/50-ip-forward.conf"
         self.ip_forward_run_conf = self.install_root / "run/sysctl.d/90-docker-ip-forward.conf"
+        # The step's copy of the drop-in at its last daemon-reload that succeeded, and the fake
+        # systemd's own copy of what it loaded.
+        self.ip_forward_loaded = self.install_root / "run/docker-ip-forward.loaded"
+        self.systemd_loaded = self.root / "install-root.loaded-50-ip-forward.conf"
         # The kernel's value, at its default until a test or the fake sysctl changes it.
         self.time_wait = self.install_root / "proc/sys/net/netfilter/nf_conntrack_tcp_timeout_time_wait"
         self.time_wait.parent.mkdir(parents=True)

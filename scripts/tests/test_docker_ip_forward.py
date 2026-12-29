@@ -11,7 +11,8 @@ leaves forwarding off for dockerd to turn on.
 
 The installer runs in test_docker_installer.py's Machine: fakes for sudo and systemctl, every path
 under INSTALL_ROOT. The fake systemctl's daemon-reload keeps a copy of the drop-in as systemd's
-loaded one, and reports NeedDaemonReload while the two differ. The boot order is systemd's own,
+loaded one, so a test reads what systemd has. The step decides on a reload from its own record in
+/run, written after each reload that succeeds, and asks systemd nothing for it. The boot order is systemd's own,
 `systemd-analyze cat-config --root=INSTALL_ROOT sysctl.d` (test_ensure_sysctl_conf.boot_setters).
 The drop-in's command is run as systemd would run it, with /run/sysctl.d moved into the test's
 directory, and `systemd-analyze verify` reads the drop-in on a stand-in docker.service.
@@ -116,11 +117,141 @@ class IpForward(InstallerCase):
         self.assertEqual((m.ip_forward_run_conf.stat().st_ino, m.ip_forward_run_conf.stat().st_mtime_ns),
                          (run_conf.st_ino, run_conf.st_mtime_ns))
 
+    def change_drop_in_after_a_failed_reload(self, m: Machine) -> None:
+        """systemd has the drop-in loaded; then the repository's file changes, and the run that
+        writes the new one fails at its daemon-reload."""
+        self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+        _ = m.ip_forward_source.write_text(IP_FORWARD_DROP_IN.read_text(encoding="utf-8") + "# changed\n", encoding="utf-8")
+        self.assert_failed(m.install(DOCKER_IP_FORWARD="1", DAEMON_RELOAD_FAILS="1"))
+        self.assertEqual(m.ip_forward_drop_in.read_bytes(), m.ip_forward_source.read_bytes())
+        self.assertNotEqual(m.systemd_loaded.read_bytes(), m.ip_forward_drop_in.read_bytes())
+
+    @staticmethod
+    def state_line(path: Path) -> str:
+        """`stat -c '%d %i %.9Z'` of the path itself, not of what a symlink names."""
+        st = path.lstat()
+        return f"{st.st_dev} {st.st_ino} {st.st_ctime_ns // 10**9}.{st.st_ctime_ns % 10**9:09d}\n"
+
+    def assert_systemd_has_the_drop_in(self, m: Machine) -> None:
+        """systemd's copy is the drop-in, and the step's record is the drop-in's state now."""
+        self.assertEqual(m.systemd_loaded.read_bytes(), m.ip_forward_drop_in.read_bytes())
+        self.assertEqual(m.ip_forward_loaded.read_text(encoding="utf-8"),
+                         self.state_line(m.ip_forward_drop_in.parent) + self.state_line(m.ip_forward_drop_in)
+                         + m.ip_forward_drop_in.read_text(encoding="utf-8"))
+        self.assert_mode(m.ip_forward_loaded, 0o644)
+
     def test_a_run_after_a_failed_daemon_reload_reloads(self) -> None:
         """The first run writes the drop-in and its daemon-reload fails: the next run finds the file in
-        place, and reloads because systemd has not loaded it."""
+        place, and reloads because the step has no record of a reload of it. (systemd 255 answers
+        NeedDaemonReload=no here when docker.service.d is newer than its last load.)"""
         m = self.machine()
         self.assert_failed(m.install(DOCKER_IP_FORWARD="1", DAEMON_RELOAD_FAILS="1"))
+        self.assertEqual(m.ip_forward_drop_in.read_bytes(), IP_FORWARD_DROP_IN.read_bytes())
+        self.assertFalse(m.systemd_loaded.exists())
+
+        result = m.install(DOCKER_IP_FORWARD="1")
+
+        self.assert_ok(result)
+        self.assertIn("in place already", result.stdout)
+        self.assert_changes_only_by_daemon_reload(m, 1)
+        self.assert_systemd_has_the_drop_in(m)
+        self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+        self.assert_changes_only_by_daemon_reload(m, 0)
+
+    def test_a_changed_drop_in_after_a_failed_reload_reloads(self) -> None:
+        """systemd holds the old drop-in: the run reloads. (systemd 255 can answer
+        NeedDaemonReload=no here when another drop-in of the unit is newer.)"""
+        m = self.machine()
+        self.change_drop_in_after_a_failed_reload(m)
+
+        result = m.install(DOCKER_IP_FORWARD="1")
+
+        self.assert_ok(result)
+        self.assert_changes_only_by_daemon_reload(m, 1)
+        self.assert_systemd_has_the_drop_in(m)
+        self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+        self.assert_changes_only_by_daemon_reload(m, 0)
+
+    def test_the_first_run_after_a_boot_reloads_once(self) -> None:
+        """A boot empties /run, so the step's record is gone: one reload, then none."""
+        m = self.machine()
+        self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+        m.ip_forward_loaded.unlink()
+
+        result = m.install(DOCKER_IP_FORWARD="1")
+
+        self.assert_ok(result)
+        self.assertIn("in place already", result.stdout)
+        self.assert_changes_only_by_daemon_reload(m, 1)
+        self.assert_systemd_has_the_drop_in(m)
+        self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+        self.assert_changes_only_by_daemon_reload(m, 0)
+
+    def test_a_reinstall_after_a_rollback_that_left_the_record_reloads(self) -> None:
+        """The drop-in is deleted and systemd reloaded without it, but the step's record stays. The
+        run that writes the drop-in again deletes the record before the write, so when its reload
+        fails, the next run reloads."""
+        m = self.machine()
+        self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+        m.ip_forward_drop_in.unlink()
+        m.systemd_loaded.unlink()
+        self.assertTrue(m.ip_forward_loaded.exists())
+
+        failed = m.install(DOCKER_IP_FORWARD="1", DAEMON_RELOAD_FAILS="1")
+
+        self.assert_failed(failed)
+        self.assertIn(f"docker.sh: wrote {m.ip_forward_drop_in}\n", failed.stdout)
+        self.assertFalse(m.ip_forward_loaded.exists())
+        self.assertFalse(m.systemd_loaded.exists())
+        result = m.install(DOCKER_IP_FORWARD="1")
+        self.assert_ok(result)
+        self.assert_changes_only_by_daemon_reload(m, 1)
+        self.assert_systemd_has_the_drop_in(m)
+
+    def test_a_drop_in_changed_during_the_reload_gets_no_record(self) -> None:
+        """Another run changes the drop-in after systemd read it: the step records nothing, so the
+        next run reloads."""
+        for hook in ("DROP_IN_CHANGES_DURING_RELOAD", "DROP_IN_RESTORED_DURING_RELOAD"):
+            with self.subTest(hook):
+                m = self.machine()
+
+                result = m.install(DOCKER_IP_FORWARD="1", **{hook: "1"})
+
+                self.assert_ok(result)
+                self.assertIn("changed during the daemon-reload; the next run reloads again", result.stdout)
+                self.assertNotEqual(m.systemd_loaded.read_bytes(), m.ip_forward_drop_in.read_bytes())
+                self.assertFalse(m.ip_forward_loaded.exists())
+                self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+                self.assert_changes_only_by_daemon_reload(m, 1)
+                self.assert_systemd_has_the_drop_in(m)
+
+    def test_a_drop_in_replaced_outside_the_step_reloads(self) -> None:
+        """Someone copies the repository's new drop-in into place by hand: the step writes nothing,
+        and reloads because its record holds the old bytes."""
+        m = self.machine()
+        self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+        _ = m.ip_forward_source.write_text(IP_FORWARD_DROP_IN.read_text(encoding="utf-8") + "# changed\n", encoding="utf-8")
+        _ = shutil.copyfile(m.ip_forward_source, m.ip_forward_drop_in)
+
+        result = m.install(DOCKER_IP_FORWARD="1")
+
+        self.assert_ok(result)
+        self.assertIn("in place already", result.stdout)
+        self.assert_changes_only_by_daemon_reload(m, 1)
+        self.assert_systemd_has_the_drop_in(m)
+
+    def test_a_drop_in_changed_reloaded_and_restored_by_hand_reloads(self) -> None:
+        """Someone changes the drop-in, reloads systemd, then renames the old bytes back into place
+        with their old modification time: the bytes match the record, the inode does not."""
+        m = self.machine()
+        self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+        old = m.ip_forward_drop_in.stat()
+        staged = m.ip_forward_drop_in.with_name(".50-ip-forward.conf.old")
+        _ = shutil.copyfile(m.ip_forward_drop_in, staged)
+        _ = m.ip_forward_drop_in.write_text(IP_FORWARD_DROP_IN.read_text(encoding="utf-8") + "# by hand\n", encoding="utf-8")
+        _ = shutil.copyfile(m.ip_forward_drop_in, m.systemd_loaded)
+        os.utime(staged, ns=(old.st_atime_ns, old.st_mtime_ns))
+        os.replace(staged, m.ip_forward_drop_in)
         self.assertEqual(m.ip_forward_drop_in.read_bytes(), IP_FORWARD_DROP_IN.read_bytes())
 
         result = m.install(DOCKER_IP_FORWARD="1")
@@ -128,19 +259,112 @@ class IpForward(InstallerCase):
         self.assert_ok(result)
         self.assertIn("in place already", result.stdout)
         self.assert_changes_only_by_daemon_reload(m, 1)
+        self.assert_systemd_has_the_drop_in(m)
+
+    def test_a_symlinked_drop_in_is_written_as_a_file(self) -> None:
+        """Someone puts a symlink to the repository's bytes in place of the drop-in, after a link to
+        other bytes was loaded: the step writes the file and reloads. A link can be pointed
+        elsewhere and back with no change to the file it names, so no record can stand for it."""
+        m = self.machine()
+        self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+        target = m.install_root / "srv/50-ip-forward.conf"
+        target.parent.mkdir(parents=True)
+        _ = shutil.copyfile(m.ip_forward_drop_in, target)
+        _ = m.systemd_loaded.write_text(IP_FORWARD_DROP_IN.read_text(encoding="utf-8") + "# by hand\n", encoding="utf-8")
+        link = m.ip_forward_drop_in.with_name(".50-ip-forward.conf.link")
+        link.symlink_to(target)
+        os.replace(link, m.ip_forward_drop_in)
+
+        result = m.install(DOCKER_IP_FORWARD="1")
+
+        self.assert_ok(result)
+        self.assertIn(f"docker.sh: wrote {m.ip_forward_drop_in}\n", result.stdout)
+        self.assertFalse(m.ip_forward_drop_in.is_symlink())
+        self.assert_mode(m.ip_forward_drop_in, 0o644)
+        self.assertEqual(target.read_bytes(), IP_FORWARD_DROP_IN.read_bytes())
+        self.assert_changes_only_by_daemon_reload(m, 1)
+        self.assert_systemd_has_the_drop_in(m)
         self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
         self.assert_changes_only_by_daemon_reload(m, 0)
 
-    def test_a_failed_reload_query_reloads(self) -> None:
-        """After a failed daemon-reload, a run whose NeedDaemonReload query fails reloads: only
-        systemd's own "no" skips it."""
+    def test_a_drop_in_directory_swapped_reloaded_and_put_back_reloads(self) -> None:
+        """Someone renames docker.service.d aside, renames another one into its place, reloads
+        systemd, then puts the first one back. The drop-in in the first directory never changed, so
+        only the directory's identity shows it."""
         m = self.machine()
-        self.assert_failed(m.install(DOCKER_IP_FORWARD="1", DAEMON_RELOAD_FAILS="1"))
+        self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+        self.assert_systemd_has_the_drop_in(m)
+        d = m.ip_forward_drop_in.parent
+        other = m.install_root / "srv/other.service.d"
+        other.mkdir(parents=True)
+        _ = (other / m.ip_forward_drop_in.name).write_text(
+            IP_FORWARD_DROP_IN.read_text(encoding="utf-8") + "# by hand\n", encoding="utf-8")
+        kept = d.with_name("docker.service.d.kept")
+        _ = d.rename(kept)
+        _ = other.rename(d)
+        _ = shutil.copyfile(m.ip_forward_drop_in, m.systemd_loaded)
+        _ = d.rename(other)
+        _ = kept.rename(d)
+        self.assertEqual(m.ip_forward_drop_in.read_bytes(), IP_FORWARD_DROP_IN.read_bytes())
 
-        result = m.install(DOCKER_IP_FORWARD="1", NEED_RELOAD_QUERY_FAILS="1")
+        result = m.install(DOCKER_IP_FORWARD="1")
 
         self.assert_ok(result)
+        self.assertIn("in place already", result.stdout)
         self.assert_changes_only_by_daemon_reload(m, 1)
+        self.assert_systemd_has_the_drop_in(m)
+        self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+        self.assert_changes_only_by_daemon_reload(m, 0)
+
+    def test_a_symlinked_drop_in_directory_reloads_on_each_run(self) -> None:
+        """docker.service.d is a symlink. The directory behind it, or a link in its chain, can be
+        swapped, loaded and put back with no change the record can hold, so each run reloads: also
+        after the directory behind the link was swapped and put back."""
+        m = self.machine()
+        d = m.ip_forward_drop_in.parent
+        real = m.install_root / "srv/docker.service.d"
+        real.mkdir(parents=True)
+        d.parent.mkdir(parents=True, exist_ok=True)
+        d.symlink_to(real, target_is_directory=True)
+        self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+        self.assert_systemd_has_the_drop_in(m)
+        self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+        self.assert_changes_only_by_daemon_reload(m, 1)
+        other = m.install_root / "srv/other.service.d"
+        other.mkdir()
+        _ = (other / m.ip_forward_drop_in.name).write_text(
+            IP_FORWARD_DROP_IN.read_text(encoding="utf-8") + "# by hand\n", encoding="utf-8")
+        kept = real.with_name("docker.service.d.kept")
+        _ = real.rename(kept)
+        _ = other.rename(real)
+        _ = shutil.copyfile(m.ip_forward_drop_in, m.systemd_loaded)
+        _ = real.rename(other)
+        _ = kept.rename(real)
+        self.assertEqual(m.ip_forward_drop_in.read_bytes(), IP_FORWARD_DROP_IN.read_bytes())
+
+        result = m.install(DOCKER_IP_FORWARD="1")
+
+        self.assert_ok(result)
+        self.assertIn("in place already", result.stdout)
+        self.assert_changes_only_by_daemon_reload(m, 1)
+        self.assert_systemd_has_the_drop_in(m)
+
+    def test_a_byte_identical_sibling_reinstall_changes_nothing(self) -> None:
+        """devbox/gce-host.sh copies 50-gce-disks-ready.conf into docker.service.d with `install -C`
+        on each run. A byte-identical copy then leaves the directory as it is, so the step does not
+        reload. A plain `install` replaces the file, which moves the directory's change time: the
+        control, which reloads."""
+        tool = real_tool("install")
+        m = self.machine()
+        self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+        sibling = m.ip_forward_drop_in.with_name("50-gce-disks-ready.conf")
+        src = IP_FORWARD_DROP_IN.with_name("gce-disks-ready.conf")
+        for argv, reloads in (([tool, "-C", "-m", "644"], 1), ([tool, "-C", "-m", "644"], 0), ([tool, "-m", "644"], 1)):
+            with self.subTest(argv=argv[1:], reloads=reloads):
+                _ = subprocess.run([*argv, str(src), str(sibling)], check=True, timeout=60)
+                self.assert_ok(m.install(DOCKER_IP_FORWARD="1"))
+                self.assert_changes_only_by_daemon_reload(m, reloads)
+                self.assert_systemd_has_the_drop_in(m)
 
     def test_a_dockerd_started_during_the_run_gets_the_file(self) -> None:
         """dockerd is inactive when the step starts and active after its daemon-reload: it started
