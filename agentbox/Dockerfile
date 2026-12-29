@@ -6,12 +6,16 @@
 # in a pod: Docker, the `chromium` that omp's browser and agent-browser launch, and
 # mise with the dotfiles' pins, where a pin the image leaves out installs at its
 # first call.
-# Pinned to theorem-labs/sami ec999811 (#82, built 2026-12-28 02:24Z by its devpods-image workflow
-# run 52207735649 as devpods/1429964253:git-ec999811056b), with dotfiles a3e9de5d. It names no shared
-# public leak check (theorem-labs/sami#75). The image removes the Legion base's
-# /opt/legion/bin/agent-secrets, which came first on PATH, so `agent-secrets` is the mise pin. Its tq
-# (theorem-labs/sami#60) reads only the transcript store's proxy, not the store's old tailnet door.
-ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/devpods/1429964253@sha256:cf82c9ec71a2fd36cb03e883bc5c8a56d2aa8586b7251db153d6fd34def982b8
+# Pinned to theorem-labs/sami 53e9a0f (#114, built 2026-12-29 06:36Z by its devpods-image workflow
+# run 52465780724 as devpods/1429964253:git-53e9a0f321b7), with dotfiles 132a5b51. It holds the real
+# gwscli (theorem-labs/sami#113) at /opt/sami/dotfiles/bin/gwscli, a link to the image user's
+# ~/.local/share/gwscli/<version>/, which the box's own HOME does not hide: an account held to
+# gwscli in gws/accounts.json is reachable in a box only from that binary, and the pin before this
+# one was built without it. It names no shared public leak check (theorem-labs/sami#75). The image
+# removes the Legion base's /opt/legion/bin/agent-secrets, which came first on PATH, so
+# `agent-secrets` is the mise pin. Its tq (theorem-labs/sami#60) reads only the transcript store's
+# proxy, not the store's old tailnet door.
+ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/devpods/1429964253@sha256:13cb2cd7bc73093407bdf4cae29191b0761a9036006a925805c5cf8d8c1ae083
 FROM ${POD_IMAGE}
 
 USER root
