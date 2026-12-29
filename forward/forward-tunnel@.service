@@ -1,25 +1,10 @@
 [Unit]
 Description=SSH tunnel carrying forward's channels to the %i pair
-# Legacy devbox pairs only. One per pair whose laptop daemon listens on
-# loopback. The forwards live in Host %i-tunnel (~/.ssh/config.local for a
-# devbox), which signs in with its own key so a reconnect never waits on
-# 1Password. It stops and starts with the graphical session, as
-# forward-daemon@.service does. StartLimitIntervalSec=0: systemd never stops
-# restarting it, however often the link drops.
 After=graphical-session.target
 PartOf=graphical-session.target
 StartLimitIntervalSec=0
 
 [Service]
-# ssh exits when the server sends no greeting within 30 s (ConnectTimeout), a
-# forward cannot bind (ExitOnForwardFailure) or the link goes quiet
-# (ServerAlive), and systemd reconnects. Without ConnectTimeout, an sshd that
-# accepts TCP but never sends its greeting holds ssh with no time limit, so the
-# tunnel never reconnects. A reconnect after a dead link fails until the far
-# sshd reaps the old session's ports, then succeeds. That needs the far side's
-# OpenSSH (ClientAlive): a devbox's Host %i-tunnel names port 443, because on
-# port 22 the tailnet answers with Tailscale's own ssh server, which kept a dead
-# session's ports for over an hour on 2026-10-21 (dispatch://INFRA-103).
 ExecStart=/usr/bin/ssh -o ConnectTimeout=30 -N %i-tunnel
 Restart=always
 RestartSec=10

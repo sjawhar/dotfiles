@@ -26,13 +26,11 @@ import { type Blocks, type Position, top, trimBlankEdges, windowWithPositions } 
 import { generatedRows, referenceText, standInOps as ops } from "./selection-stand-in";
 import { type Block, blocksOf, compose, random, transcript } from "./transcript-fixtures";
 
-/** Seeded property tests: bun's default 5 s per test is too short for them on a loaded box. */
 const PROPERTY_TIMEOUT_MS = 30_000;
 
 const WIDTH = 40;
 const ROWS = generatedRows(7919, 160, WIDTH);
 
-/** Seeded inclusive column pairs, `from <= to`, inside the width. */
 function pairs(seed: number, count: number): Array<[number, number]> {
 	const next = random(seed);
 	return Array.from({ length: count }, () => {
@@ -42,19 +40,16 @@ function pairs(seed: number, count: number): Array<[number, number]> {
 	});
 }
 
-/** The text between a highlight's reverse-video markers; undefined when the line has none. */
 function reversed(line: string): string | undefined {
 	const open = line.indexOf("\x1b[7m");
 	return open < 0 ? undefined : line.slice(open + 4, line.indexOf("\x1b[27m", open));
 }
 
-/** Fixture transcripts whose rows are the stand-in's styled rows: SGR, OSC 8, CJK, delimiters. */
 function styledTranscript(count: number, seed: number, emptyRate: number): Block[] {
 	const pool = generatedRows(seed, 64, WIDTH).filter(row => row !== "");
 	return transcript(count, seed, emptyRate, (id, r) => pool[(id * 5 + r) % pool.length]!);
 }
 
-/** The composed rows of `list` and the position of each, top to bottom. */
 function drawnTranscript(list: Block[], blocks: Blocks<Block> = blocksOf(list)) {
 	const ref = compose(list);
 	const first = top(blocks);
@@ -62,7 +57,6 @@ function drawnTranscript(list: Block[], blocks: Blocks<Block> = blocksOf(list)) 
 	return { blocks, ref, positions };
 }
 
-/** The `unit` under column `col` of composed row `row`. */
 function spanOn(ref: readonly string[], positions: readonly Position<Block>[], row: number, col: number, unit: Unit = "char"): UnitSpan<Block> {
 	return { pos: positions[row]!, ...unitColumns(ops, ref[row]!, col, unit, WIDTH) };
 }
@@ -374,7 +368,6 @@ describe("viewport-selection over transcript positions", () => {
 		expect(snapshotChanged(whole(), snapshot)).toBe(false);
 		list[2]!.rows[0] = "c0 changed";
 		expect(snapshotChanged(whole(), snapshot)).toBe(false);
-		// Mutated in place, as a renderer that reuses its row array would: the snapshot is a copy.
 		list[1]!.rows[1] = "b1 changed";
 		expect(snapshotChanged(frameAt(blocks, top(blocks), 2), snapshot)).toBe(false);
 		expect(snapshotChanged(whole(), snapshot)).toBe(true);
@@ -389,9 +382,6 @@ describe("viewport-selection over transcript positions", () => {
 	});
 
 	test("image rows are neither highlighted nor copied, and still count as copied lines", () => {
-		// omp's Kitty image rows under tmux, as pi-tui renders them: a placeholder
-		// grid whose first row carries the virtual placement wrapped in a tmux DCS,
-		// and a direct placement's last row.
 		const cells = (row: number) =>
 			[0x0305, 0x030d, 0x030e, 0x0310].map(col => `\u{10eeee}${String.fromCodePoint([0x0305, 0x030d][row]!)}${String.fromCodePoint(col)}`).join("");
 		const placeholderFirst = `  \x1bPtmux;\x1b\x1b_Ga=p,U=1,q=2,i=5,c=4,r=2\x1b\x1b\\\x1b\\\x1b[38;2;0;0;5m${cells(0)}\x1b[39;59m`;

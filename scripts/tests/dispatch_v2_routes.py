@@ -175,10 +175,6 @@ def check(method: str, url: str, body=None) -> dict:
     return route
 
 
-# --- what the fakes of the moved programs' tests share ---
-
-# The default and the largest `limit` of each list route the moved programs read, as production's GET /api/v2 names
-# them (2026-11-30).
 BOUNDS = {
     "/api/v2/projects": (50, 200),
     "/api/v2/issues": (50, 250),

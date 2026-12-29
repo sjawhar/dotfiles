@@ -46,8 +46,6 @@ NAMES = (
     "GOTMPDIR",
     "GOMODCACHE",
 )
-# The machine's own agent-session/env on sami-devbox since 2026-12-17: every session, a box's
-# included, trades the VM's identity and presents the token to the Envoy hub.
 SESSION_ENV = (
     'export AGENT_SECRETS_MACHINE_IDENTITY="${AGENT_SECRETS_MACHINE_IDENTITY:-metadata}"\n'
     'export AGENT_SECRETS_MACHINE_AUDIENCE="${AGENT_SECRETS_MACHINE_AUDIENCE:-agent-secrets-vm}"\n'
@@ -78,9 +76,6 @@ class RouteFixture(unittest.TestCase):
         (dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets", target_is_directory=True)
         self.profile = self.root / "profile.d-agent-secrets.sh"
         self.env_local = self.root / "env.local"
-        # No AGENT_SECRETS_ variable and no session marker of the session running the tests: this
-        # is the environment of a shell that never read the route file, which is the case the
-        # launcher must cover.
         self.base = {
             "PATH": os.environ["PATH"],
             "HOME": str(self.root),
@@ -119,9 +114,6 @@ class AgentSessionBrokerRoute(RouteFixture):
         self.assertEqual(given["AGENT_SECRETS_MACHINE_IDENTITY"], "metadata")
         self.assertEqual(given["AGENT_SECRETS_MACHINE_AUDIENCE"], "agent-secrets-vm")
         self.assertEqual(given["AGENT_SECRETS_SIGNIN_CLIENT_ID"], "signin-client")
-        # The broker's URL is not set here: scripts/agent-secrets-session sources
-        # agent-secrets/broker-url.sh, which owns that rule and records DOTFILES_AGENT_SECRETS_URL
-        # so a changed broker.env still reaches the session. The stub here does not source it.
         self.assertEqual(given["AGENT_SECRETS_URL"], "<unset>")
 
     def test_the_machines_own_file_is_read_before_the_provisioned_one(self) -> None:

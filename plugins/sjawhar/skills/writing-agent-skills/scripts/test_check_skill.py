@@ -43,7 +43,6 @@ def uv(*args: str) -> str:
 @functools.cache
 def script_python() -> str:
     """The interpreter uv builds for SCRIPT from its `# /// script` block."""
-    # `find` only locates the environment; with none built it names a bare interpreter.
     _ = uv("sync", "--quiet", "--script", str(SCRIPT))
     return uv("python", "find", "--script", str(SCRIPT)).strip()
 
@@ -120,21 +119,16 @@ def test_a_description_that_starts_use_whenever_fails(tmp_path: Path) -> None:
 
 
 def test_a_double_quoted_description_on_two_lines_passes(tmp_path: Path) -> None:
-    # YAML reads this value as "Use when a test needs a skill whose description wraps."
     desc = '"Use when a test needs a skill\n  whose description wraps."'
     assert_passes(tmp_path, {"SKILL.md": head(desc) + "x\n"})
 
 
 def test_a_double_quoted_description_counts_the_characters_yaml_reads(tmp_path: Path) -> None:
-    # As yaml.safe_dump writes a description with an em dash: \u2014 is one character, and a
-    # backslash at a line's end joins the next line, whose "\ " is one space. YAML reads 300.
     desc = '"Use when ' + "x" * 60 + " \\u2014\\\n  \\ " + "y" * 228 + '"'
     assert_passes(tmp_path, {"SKILL.md": head(desc) + "x\n"})
 
 
 def test_frontmatter_that_is_not_valid_yaml_fails(tmp_path: Path) -> None:
-    # No YAML reader accepts this frontmatter, so no host reads the skill's description.
-    # check_skill.py names the SKILL.md line; PyYAML writes the text after the line number.
     skill_md = f'---\nname: {NAME}\ndescription: "Use when a test needs a skill\nargument-hint: "<file>"\n---\n\nx\n'
     code, fails, out = run(tmp_path, {"SKILL.md": skill_md})
     assert code == 1 and len(fails) == 1, out
@@ -305,12 +299,10 @@ def test_40_rules_as_paragraphs_do_not_warn(tmp_path: Path) -> None:
 
 
 def test_41_rules_as_plus_list_items_warn(tmp_path: Path) -> None:
-    # Markdown makes a list item of "+ " as of "- ".
     assert warns(tmp_path, as_items(41, "+")) == [WARN_41]
 
 
 def test_41_rules_as_list_items_numbered_with_a_parenthesis_warn(tmp_path: Path) -> None:
-    # Markdown makes a numbered list item of "1) " as of "1. ".
     assert warns(tmp_path, as_items(41, "1)")) == [WARN_41]
 
 
@@ -348,7 +340,6 @@ def test_a_nested_list_item_is_a_rule(tmp_path: Path) -> None:
 
 
 def test_a_table_and_a_fenced_block_are_not_rules(tmp_path: Path) -> None:
-    # Each would be over 40 rules if it were counted: the table as a paragraph, the fenced block as list items.
     rows = "".join(f"| {i} | Rule {i} is one sentence. Rule {i} has a second. |\n" for i in range(1, 46))
     table = "| Rule | Text |\n| --- | --- |\n" + rows
     fenced = "```text\n" + "".join(f"- Rule {i} is one sentence.\n" for i in range(1, 46)) + "```\n"
@@ -356,7 +347,6 @@ def test_a_table_and_a_fenced_block_are_not_rules(tmp_path: Path) -> None:
 
 
 def test_a_paragraph_indented_less_than_its_item_after_a_blank_line_is_a_rule(tmp_path: Path) -> None:
-    # After a blank line an item holds only lines indented to its text; this one ends the list.
     assert warns(tmp_path, forty_items_and("\n A paragraph after the list.\n")) == [WARN_41]
 
 
@@ -373,7 +363,6 @@ def test_a_setext_heading_is_not_a_rule(tmp_path: Path) -> None:
 
 
 def test_indented_code_is_not_a_rule(tmp_path: Path) -> None:
-    # Above the list: below it, an indented line is the last item's text.
     assert warns(tmp_path, "    Indented code. It has two sentences.\n\n" + as_items(40)) == []
 
 

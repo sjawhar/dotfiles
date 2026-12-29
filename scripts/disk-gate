@@ -1,57 +1,4 @@
 #!/usr/bin/env bash
-# disk-gate: one reader of a shared disk, for every lane on this box.
-#
-# A lane that is about to write a lot asks here first. The gate takes a lock, so
-# concurrent askers are answered one at a time, and it counts the space other
-# lanes have already been promised but not yet written. Without it each lane
-# reads `df` for itself, twenty lanes see the same free space at the same
-# instant, and they all start: /mnt/nvme fell 18 GiB in two minutes that way on
-# 2026-11-01, and crossed its floor four times in eight hours.
-#
-#   disk-gate reserve <gib> <name> [--written <gib>] [--mount /mnt/nvme]   # 0 = go, 1 = wait
-#   disk-gate renew <name> [<gib>] [--written <gib>] [--mount PATH]        # 0 = kept, 1 = not
-#   disk-gate release <name>                                               # when the work ends
-#   disk-gate status [--mount /mnt/nvme]
-#   disk-gate attach <name> <pid> [--mount PATH]   # measure <pid>'s tree for a held name
-#
-# A reservation expires after RESERVE_TTL_S (default 2 h), so a lane that dies
-# does not hold space for ever. `reserve` prints why it refused, with numbers.
-# With no --mount the mount is DISK_GATE_MOUNT, else /mnt/nvme; the ledgers are in
-# DISK_GATE_STATE. A machine whose disk is elsewhere sets both (Sami's pods: /work).
-#
-# What a reservation costs. `df` already shows the bytes a lane has written, so
-# the gate counts only the part of a reservation not yet written: <gib> minus
-# what the holder has written on this mount. Counting the full <gib> would
-# subtract written bytes twice, once in `df` and once in the reservation.
-#
-# The gate measures what a holder wrote, so a lane changes nothing to get this.
-# `reserve` records its caller (the gate's parent process: the `bash -c` or the
-# agent that ran it) with its start time and cgroup scope, and a baseline for
-# each process in the caller's tree from /proc/<pid>/io (write_bytes minus
-# cancelled_write_bytes). Each later call adds up the growth over the tree as it
-# is then. /proc/<pid>/io counts writes to every file system, so a process
-# counts only when its writes are bound to this mount, by a strict st_dev test:
-# its cwd is on the mount, and it holds no directory and no file open for
-# writing on another disk-backed file system. That test sees only what a
-# process has open when it is read, so the measured figure is also capped by how
-# far free space on the mount has fallen: one holder's by the fall since it
-# reserved, all holders' together by the fall since the oldest of them reserved.
-# A holder whose process is gone, or that the gate cannot read, is counted at
-# its full size, so a wrong guess makes the gate stricter, never looser.
-#
-# `--written <gib>` overrides the measurement with the bytes the reserved work
-# now holds on this mount (for example `du -s --block-size=1G` of its output
-# tree); a later call without it keeps that figure. Use it when the work runs
-# outside the caller's tree (a docker build writes from dockerd), or when the
-# caller exits before the work ends; or point the gate at the process that does
-# the work with `disk-gate attach <name> <pid>`.
-#
-# A renewal (`renew`, or `reserve` again under a held name) that does not raise
-# what the holder costs is never refused, so a lane can renew downward, or
-# report what it wrote, at any time. A renewal that raises it is checked as a
-# new reservation; when refused, the holder keeps its old reservation, because
-# dropping it would offer other lanes the bytes it is still about to write. A
-# renewal keeps measuring the process it first recorded while that one lives.
 set -uo pipefail
 
 MOUNT="${DISK_GATE_MOUNT:-/mnt/nvme}"
@@ -60,19 +7,6 @@ WRITTEN=
 STATE_DIR="${DISK_GATE_STATE:-/mnt/nvme/sami/scratch/disk-gate}"
 RESERVE_TTL_S="${DISK_GATE_TTL:-7200}"
 
-# The floor each mount keeps free after every reservation is honoured. These are
-# the fleet's own numbers: /mnt/nvme's 78 GiB floor is the one disk-fill-watch
-# alerted on until it was retired on 2026-11-09, and / needs more headroom than
-# its 18 GiB floor because a full root stops every session on the box at once
-# (2026-10-27T00:00:31Z: rsyslog, journald and dockerd's exec went together).
-#
-# The floor is room for the writes no reservation covers: every session's
-# transcripts, worktrees and caches on the disk. Those grow with what the disk
-# holds, so on a disk larger than sami-rocqperf's 3,464 GiB array /mnt/nvme keeps
-# the same share of itself that 78 GiB is there, 2.25%, rounded up. On sami-devbox
-# that is 369 GiB of its 16,383 GiB state disk, which is also /home there, so a
-# full disk stops every session at once, as a full root does. sami-rocqperf keeps
-# 78 GiB.
 floor_gib() {
 	case "$1" in
 	/mnt/nvme) df -B1 --output=size "$1" | tail -1 | awk '{f = $1 / 1073741824 * 0.0225; f = (f == int(f)) ? f : int(f) + 1; print (f > 78) ? f : 78}' ;;
@@ -92,25 +26,6 @@ free_gib() { df -B1 --output=avail "$1" | tail -1 | awk '{printf "%.1f", $1/1073
 
 state_file() { echo "$STATE_DIR/$(echo "$1" | tr / _).tsv"; }
 
-# A row is: name, GiB reserved, epoch seconds, GiB reported with --written
-# (empty when none), then the measured holder: pid, its start time in clock
-# ticks, its cgroup scope, GiB free on the mount when it reserved, the uptime in
-# clock ticks then, its tree's baseline as pid:start:bytes,... ("-" for a
-# process whose /proc/<pid>/io could not be read), and the agent id
-# (PI_SESSION_ID) it ran under, if any. An older gate wrote only the first three
-# or four fields; such a row is counted from what it reported.
-#
-# An agent harness runs every agent's commands as children of one process: omp
-# runs a session's subagents in its own process, so the gate's parent is that
-# process, and its tree holds the commands of agents that reserved nothing.
-# When the caller has an agent id, only processes started under the same id
-# count. The harness process itself has none, so its own writes (session logs)
-# never count, and neither do the bytes a finished command leaves in its
-# counter when the harness reaps it: a holder whose writing command has ended is
-# counted in full again, until it renews with --written or releases.
-#
-# The measurement is in Python because it reads /proc for every process, once
-# per call: `measure LEDGER MOUNT FREE SKIP [ROOT AGENT]` (see measure() below).
 read -r -d '' PROBE_PY <<'PY'
 import math, os, stat, sys
 
@@ -364,11 +279,6 @@ PY
 
 probe() { python3 -I -S -c "$PROBE_PY" "$@" 2>/dev/null; }
 
-# measure FILE FREE [PID AGENT]: set MEASURED to one line per row of FILE: name,
-# GiB reserved, epoch, GiB written, how (reported, measured, gone or none) and
-# the measured pid; and IDENT to the holder fields for PID's tree from now, when
-# PID is given (AGENT "@" takes PID's own agent id). Without the probe only
-# reported figures count. Callers hold the lock.
 measure() {
 	local f="$1" free="$2" out
 	MEASURED="" IDENT=""
@@ -381,16 +291,13 @@ measure() {
 	MEASURED=$(awk -F'\t' 'BEGIN {OFS = "\t"} {print $1, $2, $3, ($4 == "" ? 0 : $4), ($4 == "" ? "none" : "reported"), "-"}' "$f")
 }
 
-# What a measured line costs: reserved minus written, never below 0.
-# shellcheck disable=SC2016 # awk fields, not shell expansions
+# shellcheck disable=SC2016
 AWK_COST='function cost(    c) { c = $2 - $4; return (c > 0 ? c : 0) }'
 
-# cost_of GIB WRITTEN: what a reservation of GIB with WRITTEN written costs.
 cost_of() {
 	awk -v g="$1" -v w="$2" 'BEGIN { c = g - w; printf "%g", (c > 0 ? c : 0) }'
 }
 
-# Drop expired rows, print the rest. Callers hold the lock.
 live_rows() {
 	local f="$1" now
 	now=$(date +%s)
@@ -398,7 +305,6 @@ live_rows() {
 	awk -v now="$now" -v ttl="$RESERVE_TTL_S" -F'\t' '($3 + ttl) > now' "$f"
 }
 
-# Holder lines for status and refusals, from measure's lines.
 print_holders() {
 	[[ -n "$1" ]] || return 0
 	awk -F'\t' -v mount="$MOUNT" "$AWK_COST"'
@@ -411,7 +317,6 @@ print_holders() {
 	}' <<<"$1"
 }
 
-# Sum of what every measured line but NAME costs.
 held_except() {
 	[[ -n "$1" ]] || { echo 0; return; }
 	DG_NAME="$2" awk -F'\t' "$AWK_COST"'
@@ -419,8 +324,6 @@ held_except() {
 	END { printf "%g", s + 0 }' <<<"$1"
 }
 
-# grant MODE NAME GIB: reserve or renew NAME on $MOUNT. Empty GIB (renew only)
-# keeps the held size; empty $WRITTEN keeps the last reported figure.
 grant() {
 	local mode="$1" name="$2" gib="$3" f lock old line oldgib oldreported oldhow oldwritten reported written held free floor cost oldcost total ident measured
 	mkdir -p "$STATE_DIR"
@@ -447,8 +350,6 @@ grant() {
 	oldwritten=$(awk -F'\t' 'NR == 1 {print $4}' <<<"$line")
 	[[ -n "$gib" ]] || gib="$oldgib"
 	reported="${WRITTEN:-$oldreported}"
-	# Keep measuring the process the reservation first recorded while it lives;
-	# otherwise measure this caller from now.
 	if [[ "$oldhow" == measured ]]; then
 		ident=$(awk -F'\t' 'NR == 1 {OFS = "\t"; print $5, $6, $7, $8, $9, $10, $11}' <<<"$old")
 	else
@@ -469,8 +370,6 @@ grant() {
 	if [[ -n "$old" ]]; then
 		oldcost=$(cost_of "$oldgib" "${oldwritten:-0}")
 	fi
-	# A new reservation, or a renewal that raises the cost, must fit above the
-	# floor. A renewal that does not raise it adds nothing, so it always holds.
 	if { [[ -z "$old" ]] || awk -v c="$cost" -v o="$oldcost" 'BEGIN {exit !(c > o)}'; } &&
 		awk -v t="$total" 'BEGIN {exit !(t < 0)}'; then
 		echo "disk-gate: NO. $MOUNT has ${free} GiB free; ${held} GiB is reserved by other lanes and not yet written; your ${cost} GiB${written_note} would leave $(awk -v f="$free" -v h="$held" -v c="$cost" 'BEGIN {printf "%.1f", f - h - c}') GiB, under the ${floor} GiB floor."
@@ -486,8 +385,6 @@ grant() {
 		printf '\n'
 	} >"$f.new"
 	mv -f "$f.new" "$f"
-	# The file's name encodes the mount lossily (`/` becomes `_`), so keep the
-	# real path beside it for `release`, which finds a name across mounts.
 	printf '%s\n' "$MOUNT" >"$f.mount"
 	local margin
 	margin=$(awk -v t="$total" -v fl="$floor" 'BEGIN {if (t < 0) printf "%.1f GiB under", -t; else printf "%.1f GiB over", t; printf " the %s GiB floor", fl}')
@@ -507,9 +404,6 @@ cmd_reserve() {
 	grant reserve "$name" "$gib"
 }
 
-# Renew a held reservation: refresh its expiry, and change its size or the
-# bytes it has written. Without --mount it finds the name on any mount, as
-# release does.
 cmd_renew() {
 	local name="$1" gib="$2" f m rc=0 mounts=()
 	[[ -n "$name" && "$name" != *$'\t'* ]] || usage
@@ -535,10 +429,6 @@ cmd_renew() {
 	return "$rc"
 }
 
-# Point a held reservation's measurement at PID's tree, from now: for work that
-# runs under another process than the one that reserved (a lane that reserved
-# in one shell and builds in another). It changes neither the size nor the
-# expiry.
 cmd_attach() {
 	local name="$1" pid="$2" f lock ident
 	[[ -n "$name" && "$name" != *$'\t'* && "$pid" =~ ^[0-9]+$ ]] || usage
@@ -567,11 +457,6 @@ cmd_attach() {
 	echo "disk-gate: ATTACHED. $name on $MOUNT now counts what pid $pid's tree writes there from now."
 }
 
-# Release a reservation by name. Without --mount it looks in every mount's
-# state file, because a lane that reserved with `--mount /mnt/durable` and
-# releases the usual way must not be told it freed a claim the gate still
-# counts (found 2026-11-02 01:4xZ: the claim stayed held until it expired).
-# A name held nowhere is an error, exit 1, never a reported success.
 cmd_release() {
 	local name="$1" f lock found=0 where=() files=()
 	[[ -n "$name" ]] || usage
@@ -605,12 +490,6 @@ cmd_release() {
 	done
 }
 
-# status prunes expired rows, so it writes the state file: it takes the same lock
-# as reserve and release. Without it, a status that ran while a reserve held the
-# lock rewrote the file from a copy made in the middle of that reserve, and both
-# used "$f.tmp", so other lanes' reservations were lost: 2026-11-02, 40 statuses
-# against 40 reserves of one name in a private ledger left 1 holder of 3.
-# "Reserved" here is what holders have not yet written.
 cmd_status() {
 	local f lock held free floor measured
 	f="$(state_file "$MOUNT")"

@@ -33,7 +33,6 @@ from unittest import mock
 SHIM = Path(__file__).resolve().parents[1] / "systemd-run"
 CGROUPS = Path("/sys/fs/cgroup")
 TIMEOUT = 60
-# Every file a delegated cgroup v2 directory offers that this shim writes.
 CGROUP_FILES = {
     "memory.max": "max",
     "memory.high": "max",
@@ -58,7 +57,6 @@ def write_stub(directory: Path, name: str, body: str) -> Path:
     return path
 
 
-# A hook on the first run's PATH prints this line and then waits for one line on its stdin.
 HOOK_HOLDS = ["echo made", "read -r _"]
 
 
@@ -98,8 +96,6 @@ class FakeTree(unittest.TestCase):
         (self.cgroup / "cgroup.procs").write_text("", encoding="utf-8")
         self.stubs = self.root / "stubs"
         self.stubs.mkdir()
-        # A mkdir in this tree makes the files a real delegated cgroup directory would have, so
-        # the shim's writes land where they would on a box.
         write_stub(self.stubs, "sudo", "\n".join([
             '[ "${1-}" = -n ] && shift',
             'exec "$@"',
@@ -111,7 +107,6 @@ class FakeTree(unittest.TestCase):
             '    [ -e "$dir/$f" ] || printf "%s" "$(default_of "$f")" > "$dir/$f"',
             "done",
         ]).replace('"$(default_of "$f")"', '"${DEFAULTS[$f]-}"'))
-        # bash associative array of the defaults, written into the stub itself.
         body = self.mkdir_hook.read_text(encoding="utf-8").splitlines()
         body.insert(1, "declare -A DEFAULTS=(" + " ".join(
             f'[{name}]="{value}"' for name, value in CGROUP_FILES.items()) + ")")
@@ -119,10 +114,6 @@ class FakeTree(unittest.TestCase):
         self.real_calls = self.root / "REAL_SYSTEMD_RUN"
         self.after = self.root / "after"
         write_stub(self.after, "systemd-run", f'printf "%s\\n" "$*" >>"{self.real_calls}"')
-        # Two differences between a directory of files and a cgroup: cgroupfs removes a cgroup
-        # with `rmdir` although its control files are "in" it, and it REFUSES (EBUSY) while a
-        # process is in it. The stub closes both, reading cgroup.procs as the kernel does: a pid
-        # that no longer runs is in no cgroup.
         write_stub(self.stubs, "rmdir", "\n".join([
             'dir="${!#}"',
             'while read -r pid; do',
@@ -151,7 +142,6 @@ class FakeTree(unittest.TestCase):
     def scopes(self) -> list[Path]:
         return [p for p in self.cgroup.iterdir() if p.is_dir()]
 
-    # ── the capped run ──────────────────────────────────────────────────────────────────────
     def test_a_capped_run_happens_and_its_limits_are_written_into_a_cgroup(self) -> None:
         seen = self.root / "SEEN"
         run = self.run_shim(
@@ -162,9 +152,6 @@ class FakeTree(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("ran", run.stdout)
         self.assertTrue(seen.is_file(), "the command did not run")
-        # The limits, as the kernel takes them: the written values are read back from the
-        # directory the run was given, which the shim removes at the end. A copy is kept by the
-        # command itself below; here the proof is that the directory existed with them in it.
         self.assertEqual(self.scopes(), [], "the cgroup was left behind")
         written = run.stderr
         self.assertIn("lane-build.scope", written, written)
@@ -211,7 +198,6 @@ class FakeTree(unittest.TestCase):
                                     "bash", "-c", f'cat "{self.cgroup}/u.scope/{file}" >"{out}"')
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 got = out.read_text(encoding="utf-8").strip()
-                # A percentage of this machine's RAM is rounded by the kernel to a page.
                 if prop.endswith("%") and file == "memory.max":
                     self.assertLess(abs(int(got) - int(want)), 1 << 20, f"{prop}: {got}")
                 else:
@@ -237,12 +223,12 @@ class FakeTree(unittest.TestCase):
         held.mkdir()
         for name, value in CGROUP_FILES.items():
             (held / name).write_text(value, encoding="utf-8")
-        (held / "cgroup.procs").write_text("4242\n", encoding="utf-8")  # still running
+        (held / "cgroup.procs").write_text("4242\n", encoding="utf-8")
         empty = self.cgroup / f"agentbox-run-{ended.pid}-2.scope"
         empty.mkdir()
         for name, value in CGROUP_FILES.items():
             (empty / name).write_text(value, encoding="utf-8")
-        named = self.cgroup / "someone-elses.scope"  # not this shim's to remove
+        named = self.cgroup / "someone-elses.scope"
         named.mkdir()
         run = self.run_shim("--user", "--scope", "-q", "-p", "MemoryMax=1G", "--", "true")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -275,7 +261,6 @@ class FakeTree(unittest.TestCase):
         loud = self.run_shim("--user", "--scope", "-p", "MemoryMax=1G", "--", "true")
         self.assertIn("agent box", loud.stderr)
 
-    # ── what it refuses, and what it hands on ───────────────────────────────────────────────
     def test_a_resource_limit_it_cannot_apply_is_refused_before_anything_runs(self) -> None:
         """A capped run that silently loses its cap is the failure this exists to prevent."""
         marker = self.root / "RAN"
@@ -356,8 +341,8 @@ class FakeTree(unittest.TestCase):
 
     def test_every_call_that_is_not_a_user_scope_goes_to_the_real_systemd_run(self) -> None:
         for argv in (
-            ["--user", "--on-active=5s", "echo", "hi"],   # a timer, not a scope
-            ["--scope", "echo", "hi"],                    # the system manager's
+            ["--user", "--on-active=5s", "echo", "hi"],
+            ["--scope", "echo", "hi"],
             ["--version"],
             ["--help"],
         ):
@@ -414,7 +399,7 @@ def remove_cgroup(cgroup: Path) -> bool:
             return False
         for child in [p for p in cgroup.iterdir() if p.is_dir()]:
             sudo("rmdir", str(child))
-    except FileNotFoundError:  # gone already: another case's setup swept it
+    except FileNotFoundError:
         pass
     sudo("rmdir", str(cgroup))
     return not cgroup.exists()
@@ -444,7 +429,7 @@ def sweep_ended_cases() -> None:
             runs = [p for p in case.iterdir() if p.is_dir()]
             if any(maker_runs(run, "agentbox-run-") or holds_a_process(run) for run in runs):
                 continue
-        except FileNotFoundError:  # another case's setup, under `pytest -n`, removed it meanwhile
+        except FileNotFoundError:
             continue
         for run in runs:
             sudo("rmdir", str(run))
@@ -481,7 +466,6 @@ class RealCgroup(unittest.TestCase):
     def scopes(self) -> list[Path]:
         return [p for p in self.root.iterdir() if p.is_dir()]
 
-    # ── the cgroups of cases that died ──────────────────────────────────────────────────────
     def process(self) -> subprocess.Popen:
         """A process of this case's own, which ends at end(). It stands in for a case or a run
         while its cgroup is built, so no other case's setup sweeps that cgroup half built."""
@@ -492,7 +476,7 @@ class RealCgroup(unittest.TestCase):
     @staticmethod
     def end(proc: subprocess.Popen) -> None:
         if proc.stdin is not None and not proc.stdin.closed:
-            proc.stdin.close()  # cat ends at EOF: no signal
+            proc.stdin.close()
         proc.wait(timeout=TIMEOUT)
 
     def plant(self, maker: int, *runs: int) -> Path:
@@ -536,7 +520,7 @@ class RealCgroup(unittest.TestCase):
         its command is moved in): either keeps it, and nothing in it is touched."""
         killed = self.process()
         held = self.plant(killed.pid)
-        holder = self.process()  # ended before its cgroup is removed: cleanups run last first
+        holder = self.process()
         moved = sudo("sh", "-c", f"printf %s {holder.pid} > '{held}/cgroup.procs'")
         self.assertEqual(moved.returncode, 0, moved.stderr)
         going = self.plant(killed.pid, os.getpid())
@@ -564,7 +548,7 @@ class RealCgroup(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         gated = write_stub(Path(tmp.name), "sudo", "\n".join([
             f'"{shutil.which("sudo")}" "$@" || exit $?',
-            '[ "${2-}" = mkdir ] || exit 0',  # the shim runs `sudo -n mkdir <its cgroup>`
+            '[ "${2-}" = mkdir ] || exit 0',
             *HOOK_HOLDS,
         ]))
         race_a_sweep(self, self.environ({"PATH": f"{gated.parent}:{os.environ.get('PATH', '')}"}),
@@ -575,11 +559,9 @@ class RealCgroup(unittest.TestCase):
         run = self.run_shim("--user", "--scope", "-q", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0",
                             "--", sys.executable, "-c",
                             "x=bytearray()\nfor _ in range(400): x += bytearray(1024*1024)\nprint('NOT KILLED')")
-        # Ended by the kernel's SIGKILL, which the shim then ends by too, as the exec'd command of a host scope does.
         self.assertEqual(run.returncode, -signal.SIGKILL, run.stdout + run.stderr)
         self.assertNotIn("NOT KILLED", run.stdout)
         self.assertIn("shims/systemd-run: oom_kill=", run.stderr)
-        # The shim's own plumbing is not reported to the caller as the failure.
         self.assertNotIn("read -r _ <", run.stderr)
 
     def test_an_oom_kill_takes_the_whole_command_under_oom_policy_kill(self) -> None:
@@ -606,7 +588,6 @@ class RealCgroup(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         release = Path(tmp.name) / "release"
         os.mkfifo(release)
-        # Its stdio is not the run's pipes, so the run's output ends when the shim does.
         run = self.run_shim("--user", "--scope", "-p", "MemoryMax=256M", "--",
                             "bash", "-c", f'(read -r _ < "{release}" &) >/dev/null 2>&1; echo parent done')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -624,8 +605,7 @@ class RealCgroup(unittest.TestCase):
         said = calls.read_text(encoding="utf-8")
         self.assertIn(f"mkdir {self.root}/agentbox-run-", said, "the run's sudo calls were not seen")
         self.assertNotIn(f"rmdir {left[0]}", said, "the sweep tried to remove a cgroup still holding a process")
-        # The detached process ends when it reads a line; its cgroup is then empty and sweepable.
-        writer = os.open(release, os.O_WRONLY | os.O_NONBLOCK)  # ENXIO: the process is gone already
+        writer = os.open(release, os.O_WRONLY | os.O_NONBLOCK)
         os.write(writer, b"go\n")
         os.close(writer)
         self.assertTrue(wait_until_empty(left[0]), "the detached process never ended")

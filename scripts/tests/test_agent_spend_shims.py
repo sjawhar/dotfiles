@@ -32,7 +32,7 @@ from pathlib import Path
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SHIMS = DOTFILES / "shims"
-ENDPOINT = "http://100.64.0.1"  # as the spend setup writes it: svc:spend's tailnet address
+ENDPOINT = "http://100.64.0.1"
 PARENT = "01a14b36-227b-7141-acdb-b5397251a0b1"
 KEYS = (
     "THEOREM_PROJECT",
@@ -136,7 +136,6 @@ class AgentSpendShimTest(unittest.TestCase):
         self.assertEqual(out["OTEL_TRACES_EXPORTER"], "otlp")
         self.assertEqual((out["OTEL_LOG_TOOL_DETAILS"], out["OTEL_LOG_TOOL_CONTENT"]), ("1", "1"))
         self.assertEqual(out["OTEL_RESOURCE_INCLUDE_HOST"], "1")
-        # Its own content limit: a raised one made one export request big enough for the collector to refuse.
         self.assertEqual(out["CLAUDE_CODE_OTEL_CONTENT_MAX_LENGTH"], "<unset>")
         self.assertEqual(out["OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"], "<unset>")
         self.assertEqual(out["OTEL_METRICS_EXPORTER"], "none")
@@ -149,10 +148,8 @@ class AgentSpendShimTest(unittest.TestCase):
         self.assertEqual(out["OTEL_RESOURCE_ATTRIBUTES"], "theorem.project=oss-verify,theorem.person=sami@theorem.dev,host.name=box-7")
 
     def test_claude_names_its_machine_once_by_a_name_that_survives_as_a_tag(self) -> None:
-        # The setup's shell line gives every shell host.name: Claude Code keeps that one and gets no second.
         out = self.run_shim("claude", {"OTEL_RESOURCE_ATTRIBUTES": "host.name=box-7"})
         self.assertEqual(out["OTEL_RESOURCE_ATTRIBUTES"], "host.name=box-7,theorem.project=shared,theorem.person=sami@theorem.dev")
-        # A name that is not 1 to 255 of A-Z a-z 0-9 . _ @ + - is left out, never cut or escaped.
         out = self.run_shim("claude", {"HOSTNAME": "bôx", "LC_ALL": "C.UTF-8"})
         self.assertEqual(out["OTEL_RESOURCE_ATTRIBUTES"], "theorem.project=shared,theorem.person=sami@theorem.dev")
 
@@ -176,7 +173,6 @@ class AgentSpendShimTest(unittest.TestCase):
         self.assertEqual(out["CLAUDE_CODE_ENABLE_TELEMETRY"], "<unset>")
 
     def test_codex_skips_mises_shims_dir_and_gets_the_tags(self) -> None:
-        # Codex keeps the host.name its shell had (the setup's shell line gives one) and gets none of its own.
         out = self.run_shim(
             "codex",
             {"OMP_SESSION_ID": PARENT, "OTEL_LOGS_EXPORTER": "none", "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer x",
@@ -250,7 +246,7 @@ class TrackedClaudeSettingsTest(unittest.TestCase):
         for k in ("OTEL_LOG_TOOL_DETAILS", "OTEL_LOG_TOOL_CONTENT", "OTEL_RESOURCE_INCLUDE_HOST"):
             self.assertEqual(env[k], "1", k)
         self.assertNotIn("CLAUDE_CODE_OTEL_CONTENT_MAX_LENGTH", env)
-        self.assertNotIn("OTEL_RESOURCE_ATTRIBUTES", env)  # a settings env would override every launcher's tags
+        self.assertNotIn("OTEL_RESOURCE_ATTRIBUTES", env)
         self.assertNotIn("Bearer", text)
         self.assertNotIn("agent-spend", text)
         self.assertNotRegex(text, r"/home/|/Users/|/tmp/")

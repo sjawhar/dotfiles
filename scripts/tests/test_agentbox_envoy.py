@@ -38,7 +38,6 @@ def write_stub(directory: Path, name: str, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-# `docker run` records its arguments, one per line; every other docker call answers nothing.
 DOCKER_STUB = r"""
 [[ "$1" == run ]] && { shift; printf '%s\n' "$@" >"$STUB_RUN_ARGS"; }
 exit 0
@@ -49,7 +48,6 @@ NO_HOST = (
     "check_box_disk_space() { :; };\n"
     f'ensure_network() {{ NETWORK_GATEWAY={GATEWAY} NETWORK_SUBNET=172.31.0.0/16; }}\n'
     "mount_args() { :; }; clone_checkout() { :; }; close_box() { :; }\n"
-    # The collector every launch starts would walk this host's own run dir: never from a test.
     "collect_start() { :; }\n"
 )
 
@@ -66,7 +64,6 @@ class AgentboxEnvoy(unittest.TestCase):
         write_stub(stubs, "git", "exit 0")
         write_stub(stubs, "curl", "exit 7")
         write_stub(stubs, "sleep", "exit 0")
-        # No launcher credential: the box gets no broker identity, and nothing else changes.
         write_stub(stubs, "agent-secrets", 'echo none; exit 1')
         self.seed = self.root / "run" / "envoy" / "nats-nkey-seed-omp-session"
         write_stub(self.root / "dotfiles" / "scripts", "envoy-nats-seed", f'echo "{self.seed}"')
@@ -78,12 +75,8 @@ class AgentboxEnvoy(unittest.TestCase):
             "PATH": f"{stubs}:/usr/bin:/bin",
             "DOTFILES_DIR": str(self.root / "dotfiles"),
             "AGENTBOX_SRC": str(self.root / "src"),
-            # Envoy, not the limits: the box tree goes in the temp directory and the box gets no
-            # filesystem of its own (scripts/tests/test_agentbox_limits.py covers that one).
             "AGENTBOX_BOXES": str(self.root / "boxes"),
             "AGENTBOX_DISK": "0",
-            # The box's record and its exit row, in the fixture and not in this host's
-            # /mnt/scratch/<user>/agentbox/disks and /mnt/durable/<user>/agentbox-exits.tsv.
             "AGENTBOX_DISKS": str(self.root / "disks"),
             "AGENTBOX_EXITS": str(self.root / "agentbox-exits.tsv"),
             "AGENT_SECRETS_URL": "https://broker.example",

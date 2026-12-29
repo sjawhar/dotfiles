@@ -18,9 +18,6 @@ from test_jj_lock_shim import real_binary, real_jj, run_bounded  # noqa: E402
 
 DOTFILES = Path(__file__).resolve().parents[2]
 
-# Each call is recorded (the tool, then each argument, tab-separated) and goes to the real git. A push
-# that carries --dry-run, as the guard's read of the remote does, first sleeps STUB_SLEEP_READ seconds
-# when that is set, and exits 128 when STUB_FAIL_READ=1.
 STUB_GIT = r"""#!/bin/bash
 { printf git; for a in "$@"; do printf '\t%s' "$a"; done; printf '\n'; } >> "$STUB_LOG"
 push=0 dry=0
@@ -43,24 +40,11 @@ STUB_JJ = r"""#!/bin/bash
 { printf jj; for a in "$@"; do printf '\t%s' "$a"; done; printf '\n'; } >> "$STUB_LOG"
 exec @REAL@ "$@"
 """
-# The commit identity of every fixture commit, given on the commit command alone, so a case can run with
-# no user.* in its git configuration.
 FIXTURE_IDENTITY = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com")
 GITCONFIG = "[push]\n\tautoSetupRemote = true\n[init]\n\tdefaultBranch = main\n"
 IDENTITY = "[user]\n\tname = Stub Person\n\temail = stub@example.invalid\n"
 JJ_CONFIG = '[user]\nname = "Stub Person"\nemail = "stub@example.com"\n\n[signing]\nbehavior = "drop"\n'
-# A line of `git push -h` for an option that requires a value, with its short form when it has one:
-# `--[no-]repo <repository>`, `--[no-]recurse-submodules (check|on-demand|no)`, `-o, --[no-]push-option
-# <server-specific>`. An optional value follows the name with no space (`--[no-]signed[=...]`) and does
-# not match.
 VALUE_OPTION = re.compile(r"^ +(?:-(\w), )?--(?:\[no-\])?([a-z][a-z0-9-]*) [<(]")
-# What a push with such an option left open does, in both shapes, as measured with git 2.47.3.
-# "refused": git takes the read's spare --dry-run as the value, the read answers, and the guard refuses.
-# "git fails": git fails the read by itself (--recurse-submodules takes only check, on-demand or no; a
-# receive-pack program named `--dry-run` cannot run on the local remote this test uses), so the push
-# goes on, and git fails the caller's command by itself too (an option with no value; `--` as the
-# submodule mode or the program). A remote-helper transport such as HTTPS runs no receive-pack
-# program, so there --receive-pack and --exec take the spare --dry-run and the guard refuses.
 OPEN_OPTION_OUTCOMES = {
     "--repo": "refused",
     "--push-option": "refused",
@@ -93,8 +77,6 @@ class PersonBranchGuardTest(unittest.TestCase):
         cls.git_bin = real_binary("git")
         cls.jj_bin = real_jj()
         cls.bullet = workspace_bullet()
-        # Three copies of shims/ and scripts/: as they are; with an empty shims/person-names; with a
-        # scripts/person-branch-guard that exits 2. The shims run from a copy, never from this tree.
         cls.root = Path(tempfile.mkdtemp(prefix="person-branch-guard-"))
         try:
             for copy in ("full", "empty-list", "failing-check"):
@@ -128,7 +110,6 @@ class PersonBranchGuardTest(unittest.TestCase):
         self.jjconfig.write_text(JJ_CONFIG, encoding="utf-8")
         self.origin = self.bare("remote.git")
 
-    # The environment, built from nothing: no marker, pin or identity of whoever runs the suite decides a case.
     def env(self, agent: bool = True, copy: str = "full", user: str | None = "stub", gitconfig: Path | None = None,
             **extra: str) -> dict[str, str]:
         env = {
@@ -234,8 +215,6 @@ class PersonBranchGuardTest(unittest.TestCase):
                            "push.autoSetupRemote")
         self.assertEqual(out.strip(), "true")
 
-    # Refused, git.
-
     def test_git_push_with_no_refspec_on_a_token_branch_is_refused(self):
         w = self.git_repo("stub/slug")
         self.assert_refused(self.git(w, "push"), "stub/slug")
@@ -298,12 +277,7 @@ class PersonBranchGuardTest(unittest.TestCase):
         w = self.git_repo()
         self.assert_refused(self.git(w, "push", "--end-of-options", "origin", "HEAD:refs/heads/sami-e"), "sami-e")
 
-    # Each option `git push -h` lists with a required value, left without one: at the end, or with `--` as its
-    # value, which git takes while the guard splits there. The option takes the read's spare --dry-run, so the
-    # read stays a dry run, and the remote never holds the branch.
     def test_a_push_option_left_without_a_value_pushes_nothing(self):
-        # git's exit code for `-h` depends on its version (129 for Ubuntu's 2.43.0, 0 for git-core's PPA 2.56.1): the
-        # option list is what is read.
         result = run_bounded([str(self.git_bin), "push", "-h"], self.tmp, self.env(agent=False))
         self.assertIn("usage: git push", result.stdout, result.stderr)
         options = []
@@ -330,7 +304,6 @@ class PersonBranchGuardTest(unittest.TestCase):
                     if outcome == "refused":
                         self.assert_refused(result, "stub-v")
                     elif outcome == "git fails":
-                        # The one push the stub git ran without --dry-run is the caller's own, and git failed it.
                         self.assertEqual([c[c.index("push"):] for c in self.pushes("git")], [["push", *args]])
                         self.assertNotEqual(result.returncode, 0, result.stderr)
                         self.assert_no_refusal(result)
@@ -345,8 +318,6 @@ class PersonBranchGuardTest(unittest.TestCase):
         w = self.git_repo("fix/a")
         self.fixture(w, "git", "config", "remote.origin.push", "refs/heads/fix/*:refs/heads/sami/*")
         self.assert_refused(self.git(w, "push"), "sami/a")
-
-    # One case per token source; the other sources are set and cannot match the name.
 
     def test_a_token_from_user_alone_is_refused(self):
         w = self.git_repo()
@@ -380,7 +351,6 @@ class PersonBranchGuardTest(unittest.TestCase):
         w = self.git_repo("release-1.1")
         self.fixture(w, "git", "config", "user.email", "release@example.com")
         self.fixture(w, "git", "config", "user.name", "Test Release Manager")
-        # Git selects SSH and gets a real receive-pack advertisement, without a network connection.
         ssh = self.stubs / "ssh"
         write_executable(ssh, f"#!/bin/bash\nexec {shlex.quote(str(self.git_bin))} receive-pack "
                          f"{shlex.quote(str(self.origin))}\n")
@@ -408,8 +378,6 @@ class PersonBranchGuardTest(unittest.TestCase):
         self.assert_refused(result, "sami-x")
         self.assertIn('starts with "sami" (shims/person-names)', result.stderr)
 
-    # The length rule: an identity token counts from three characters.
-
     def test_user_of_three_characters_is_a_token_and_of_two_is_not(self):
         w = self.git_repo()
         self.assert_refused(self.git(w, "push", "origin", "HEAD:refs/heads/abc/x", user="abc"), "abc/x")
@@ -427,8 +395,6 @@ class PersonBranchGuardTest(unittest.TestCase):
         self.fixture(w, "git", "config", "user.name", "Jo Person")
         self.assert_refused(self.git(w, "push", "origin", "HEAD:refs/heads/person-y"), "person-y")
         self.assert_passed(self.git(w, "push", "origin", "HEAD:refs/heads/jo-x"), "jo-x")
-
-    # Refused, jj through shims/jj: shims/jj refuses before the real jj pushes.
 
     def assert_refused_by_jj_shim(self, result: subprocess.CompletedProcess[str], name: str) -> None:
         """assert_refused, and the stub jj ran no push without --dry-run."""
@@ -466,9 +432,6 @@ class PersonBranchGuardTest(unittest.TestCase):
         self.fixture(w, "jj", "bookmark", "create", "stub/x", "-r", "@-")
         self.assert_refused_by_jj_shim(self.jj(w, "git", "push"), "stub/x")
 
-    # The guard reads the bookmarks of jj's own dry run of the push, so each way of spelling it is refused alike. jj
-    # runs the real git here, past shims/git, so the refusal is shims/jj's alone.
-
     def jj_past_shims_git(self, cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
         return self.jj(cwd, "--config", f"git.executable-path={self.git_bin}", *args)
 
@@ -482,7 +445,6 @@ class PersonBranchGuardTest(unittest.TestCase):
                 self.assert_refused_by_jj_shim(self.jj_past_shims_git(cwd, *argv), "stub/x")
 
     def test_jj_push_through_a_push_alias_is_refused(self):
-        # `ci` replaces jj's default alias of that name, as jj lets a user's alias do.
         w = self.jj_repo()
         self.fixture(w, "jj", "bookmark", "create", "stub/x", "-r", "@-")
         aliases = (("pub", '["git", "push"]'), ("send", '["pub"]'), ("nc", '["--color", "never", "git", "push"]'),
@@ -500,12 +462,9 @@ class PersonBranchGuardTest(unittest.TestCase):
         self.assert_refused_by_jj_shim(self.jj_past_shims_git(w, "git", "push", "-r", "@-"), "stub/x")
 
     def test_jj_push_quiet_is_refused(self):
-        # --quiet hides jj's plan, so the shim reads it from a second dry run without the flag.
         w = self.jj_repo()
         self.fixture(w, "jj", "bookmark", "create", "stub/x", "-r", "@-")
         self.assert_refused_by_jj_shim(self.jj_past_shims_git(w, "--quiet", "git", "push", "-b", "stub/x"), "stub/x")
-
-    # Refused by shims/git alone.
 
     def test_the_jj_binary_run_by_its_path_is_refused_by_shims_git(self):
         w = self.jj_repo()
@@ -515,8 +474,6 @@ class PersonBranchGuardTest(unittest.TestCase):
         self.assertIn("error: jj shim: Push the same revision under a name that names the work", result.stderr)
 
     def test_a_jj_binary_replaced_while_it_runs_is_still_jj(self):
-        # mise replacing jj under a running jj leaves /proc/<pid>/exe reading "…/jj (deleted)": shims/git still takes
-        # the push for jj's, and gives the refusal jj's prefix and hint.
         w = self.jj_repo()
         copy = self.tmp / "jjcopy"
         copy.mkdir()
@@ -530,8 +487,6 @@ class PersonBranchGuardTest(unittest.TestCase):
         self.assertEqual(self.calls("jj"), [])
         self.assert_refused(result, "stub-j")
         self.assertIn("error: jj shim: Push the same revision under a name that names the work", result.stderr)
-
-    # Passed; each with its refused twin, which differs in the one thing the case is about.
 
     def test_a_git_push_to_a_branch_the_remote_holds_passes(self):
         w = self.git_repo("stub/held")
@@ -577,9 +532,6 @@ class PersonBranchGuardTest(unittest.TestCase):
         self.assert_refused(self.git(w, "push"), "stub-born/x")
 
     def test_a_name_that_starts_with_an_issue_key_passes(self):
-        # An issue key names the work even where its project's key is a token: `sami` is one (shims/person-names), and
-        # every key of the SAMI project starts with it. The key is a capital, capitals or digits, `-` and digits, at
-        # the start of the name and ended by the name's end, `/`, `-` or `_`.
         w = self.git_repo()
         for name in ("SAMI-12-codex-first", "SAMI-12", "SAMI-13/x", "STUB-7_y", "INFRA-9191-z"):
             with self.subTest(name=name):
@@ -727,10 +679,6 @@ class PersonBranchGuardTest(unittest.TestCase):
         result = self.git(w, "push", "origin", "HEAD", copy="failing-check")
         self.assert_passed(result, "stub/slug")
         self.assertIn("error: git shim: the branch-name check failed (exit 2); the push goes on.", result.stderr)
-
-    # A request for help gets git's own output, and a push git fails by itself is not refused. git's own exit code for
-    # `-h` depends on its version (129 for Ubuntu's 2.43.0, 0 for git-core's PPA 2.56.1), so the agent's push is
-    # compared with the person's, which no guard reads, whole.
 
     def test_git_push_help_on_a_token_branch_is_not_a_push(self):
         w = self.git_repo("stub/slug")

@@ -60,8 +60,6 @@ def s2_paper(arxiv_id: str) -> dict | None:
 
 
 def openalex_paper(arxiv_id: str) -> dict | None:
-    # Exact lookup by the arXiv-assigned DOI (10.48550/arXiv.<id>), NOT a fuzzy
-    # text search — a search would return a wrong best-match and inject bad data.
     bare = arxiv_id.split("v")[0]
     try:
         w = _get(f"{OA}/works/doi:10.48550/arXiv.{bare}")
@@ -91,7 +89,6 @@ def reception(arxiv_id: str, limit: int) -> dict:
             out.append({"citing_title": cp.get("title"), "year": cp.get("year"),
                         "influential": c.get("isInfluential"), "intents": c.get("intents"),
                         "contexts": (c.get("contexts") or [])[:2]})
-        # influential citations first
         out.sort(key=lambda x: (not x["influential"]))
         return {"id": arxiv_id, "citing": out}
     except (HTTPError, URLError, ValueError) as e:

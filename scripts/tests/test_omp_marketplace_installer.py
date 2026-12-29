@@ -665,10 +665,6 @@ class OmpMarketplaceInstaller(unittest.TestCase):
         "needs the en_US.UTF-8 locale, where bash's [0-9] also matches digits that are not ASCII",
     )
     def test_digits_that_are_not_ascii_need_equality_in_a_utf8_locale(self) -> None:
-        # A person runs the installer in a UTF-8 locale. There bash's regex [0-9] also matches
-        # digits such as U+0661 and U+FF11, while dotfiles-follow's Python [0-9] matches ASCII
-        # alone, so the two read the same lock differently. Such a version is not dotted numbers,
-        # and must equal the entry.
         cases = (
             ("\u0663.0", "2.0"),
             ("2", "\u0661"),
@@ -697,8 +693,6 @@ class OmpMarketplaceInstaller(unittest.TestCase):
                 self.assertEqual(result.stdout, "no\n", result.stderr)
 
 
-# The team catalog's name after the rename of dispatch://INFRA-4807, as fake_omp names it.
-# MARKETPLACE is the catalog's source and CATALOG its name before.
 NEW = fake_omp.NEW_NAME
 
 

@@ -34,8 +34,6 @@ GCE_HOST = DOTFILES / "devbox" / "gce-host.sh"
 LIBRARY = DOTFILES / "installers" / "lib.sh"
 PIPES_CONF = DOTFILES / "devbox" / "sysctl-pipes.conf"
 SETTING = "fs.pipe-user-pages-soft = 262144\n"
-# sami-devbox's /etc/sysctl.d/90-pipe-user-pages.conf, byte for byte (591 bytes, sha256 85261f2c...),
-# as it was written by hand on 2026-11-22, before devbox/gce-host.sh wrote that file.
 HAND_PIPES_CONF = (
     "# Per-user pipe buffer soft limit on sami-devbox (pages; 16 pages = one 64 KiB pipe).\n"
     "# Over the soft limit, every new pipe a user opens gets 8 KiB instead of 64 KiB, and a program that\n"
@@ -46,9 +44,7 @@ HAND_PIPES_CONF = (
     "fs.pipe-user-pages-soft = 262144\n"
 )
 INOTIFY_CONF = DOTFILES / "devbox" / "sysctl-inotify.conf"
-# Where gce-host.sh installed devbox/sysctl-inotify.conf until its name sorted after Sysbox's.
 OLD_INOTIFY_PATH = "/etc/sysctl.d/90-inotify-watches.conf"
-# Sysbox's package file and its line for the inotify watch limit (sysbox-ce on sami-devbox).
 SYSBOX_SYSCTL = "/usr/lib/sysctl.d/99-sysbox-sysctl.conf"
 SYSBOX_WATCHES = "fs.inotify.max_user_watches = 1048576\n"
 
@@ -81,12 +77,7 @@ INOTIFY = Step(
     value="8388608",
     old=OLD_INOTIFY_PATH,
 )
-# The real tools lib.sh and the helper call. Only these and the three fakes are on PATH.
 REAL_TOOLS = ("bash", "cat", "cmp", "install", "mktemp", "mv", "rm")
-# `sysctl -q -p FILE` writes each setting of FILE, in order, to its entry under INSTALL_ROOT/proc/sys
-# and, as procps sysctl does, fails with status 1 when that entry does not exist. SYSCTL_IGNORED: it
-# exits 0 and writes nothing; SYSCTL_FAILS: it exits 1 and writes nothing; SYSCTL_SKIPS=<key>: it
-# writes every setting but that key's and exits 0.
 SYSCTL_FAKE = r'''echo "sysctl $*" >> "$CALL_LOG"
 [[ $# == 3 && "$1" == -q && "$2" == -p ]] || { echo "fake sysctl: unexpected call: $*" >&2; exit 2; }
 [[ "${SYSCTL_IGNORED:-}" != 1 ]] || exit 0
@@ -101,8 +92,6 @@ while read -r line || [[ -n "$line" ]]; do
     printf '%s\n' "${BASH_REMATCH[2]}" > "$entry"
 done < "$3"'''
 
-# rm as the real one, with each argument under /etc/ moved under INSTALL_ROOT, as lib.sh moves its
-# own paths: gce-host.sh removes a file of /etc/sysctl.d itself, as root.
 RM_FAKE = r'''args=()
 for arg in "$@"; do
     [[ "$arg" != /etc/* ]] || arg="$INSTALL_ROOT$arg"
@@ -181,7 +170,6 @@ class Host:
     INSTALL_ROOT, the kernel's entry for the step's key at its default."""
 
     def __init__(self, step: Step) -> None:
-        # First: a gce-host.sh that does not call the helper fails here, before any directory exists.
         self.call = gce_host_step(step)
         tools_found = {name: real_tool(name) for name in REAL_TOOLS}
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -343,9 +331,7 @@ class PipeUserPages(StepCase):
 
     def test_differing_bytes_are_replaced_and_applied(self) -> None:
         cases = {
-            # sami-devbox now: the hand-written file, which sets the same value, and the kernel at it.
             "the hand-written file": (HAND_PIPES_CONF, "262144\n"),
-            # A file at the kernel's default, and the kernel at it.
             "a file at 16384": (
                 PIPES_CONF.read_text(encoding="utf-8").replace(SETTING, "fs.pipe-user-pages-soft = 16384\n"),
                 "16384\n",

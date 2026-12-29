@@ -14,7 +14,6 @@ from pathlib import Path
 
 from bounded_launch import BoundedTestCase, write_executable
 
-# Only constants: a TestCase class imported here would run a second time from this file.
 from test_gh_app_token import BROKER_RESPONSE, CLIENT_STUB, SECRETS_STUB
 
 SHIMS = Path(__file__).resolve().parents[1]
@@ -43,15 +42,9 @@ class GhPushCredential(BoundedTestCase):
         write_executable(self.root / "bin" / "agent-secrets", CLIENT_STUB)
         self.secrets_log = self.root / "secrets.log"
         self.client_log = self.root / "agent-secrets.log"
-        # secretsd's config, which a sami-devbox session has: gh-app-token reads the fallback token through
-        # secretsd where that config exists, and from the broker where it does not, as in a pod (7c157d56;
-        # test_gh_app_token covers the pod's way). This case is the box's push, so the config is there.
         secretsd_config = self.root / "secretsd" / "config.toml"
         secretsd_config.parent.mkdir()
         secretsd_config.write_text('[source.dotfiles]\npath = "~/.dotfiles"\n', encoding="utf-8")
-        # An agent session's environment, and nothing else. shims/gh execs gh-app-token by name, and gh-app-token's
-        # git is then shims/git, as in an agent session; the stubs come first. USER names no user, so gh-app-token
-        # keeps its cache under this HOME and off /mnt/nvme/<user>.
         self.agent = {
             "PATH": os.pathsep.join([str(self.root / "bin"), str(SHIMS), "/usr/bin", "/bin"]),
             "HOME": str(self.home),

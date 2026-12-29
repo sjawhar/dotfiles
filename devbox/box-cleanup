@@ -1,101 +1,27 @@
 #!/bin/bash
-# box-cleanup: the box's daily temporary-file sweeps, run one after another from one systemd timer
-# (box-cleanup.timer), with one log: tmp-empty-prune, tmp-stale-reap and session-tmp-reap (the
-# report-only --tmp run of devbox/session-scratch-reap). Caches, worktrees, build outputs and Docker
-# are an agent's to clean, by hand, as devbox/box-cleanup.md says.
-#
-# THIS IS A SCHEDULE AND A LOG, NOT A DELETION POLICY. Each cleaner is run as it stands, with its own
-# ages and its own refusals. Nothing here decides what to delete; the only judgements are when the
-# cleaners run, what the run records, and when it speaks.
-#
-# What one run does:
-#   1. reads the free bytes of the filesystems its cleaners work on;
-#   2. runs the cleaners one after another, re-reading those filesystems after each one, so the log
-#      says what each cleaner gave back. It records as skipped, with the reason, a step whose
-#      target is not on this machine;
-#   3. writes one human line to the journal and one JSON object to the log;
-#   4. posts in Slack's #fleet-alerts when a cleaner has failed three runs in a row, and when the
-#      run freed nothing at all on three days running, which is what a cleaner that has quietly
-#      stopped working looks like from outside; in no other case.
-#
-# A step that fails is counted, said, and does not stop the rest: a broken tmp-empty-prune must
-# not keep /tmp from being swept. unit-health-watch reports the unit itself if a run never ends.
-#
-# The free-bytes figures are what the filesystem gained across that step, not a measurement of what
-# the cleaner deleted: agent sessions write to these disks throughout. A step can therefore read as
-# negative, which the log prints as it is.
-#
-#   box-cleanup                 run the sweeps
-#   box-cleanup --dry-run       print the steps and the filesystems, run nothing
-#   box-cleanup --only NAME     select one cleaner (repeatable)
-#   box-cleanup --no-alert      run and log, post nothing
-#   box-cleanup --report        print the state and the log's last runs, run nothing
-#
-# Overrides, for a test against a scratch tree: BOX_CLEANUP_STATE (the state file, by default
-# $XDG_STATE_HOME/box-cleanup/state.json), BOX_CLEANUP_LOG, BOX_CLEANUP_STEP_TIMEOUT, BOX_CLEANUP_DF
-# (a command printing df's output, so a test can feed it filesystems that are not this machine's),
-# BOX_CLEANUP_STEPS (newline-separated step lines replacing STEPS, so a test can run stand-in
-# cleaners), BOX_CLEANUP_NOW (the run's clock in epoch seconds, so a test can run days apart).
-# scripts/fleet-alert reads its own: FLEET_ALERT_TOPIC, FLEET_ALERT_PUBLISHER and FLEET_ALERT_REFUSALS.
 set -uo pipefail
 
 here="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/box-cleanup"
 log_file="${BOX_CLEANUP_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/box-cleanup/log.jsonl}"
-# Where a notice goes: Slack's #fleet-alerts, through scripts/fleet-alert beside this script, as
-# program box-cleanup (ALERT_PROGRAM), under a key that names what is wrong (tell's callers):
-# box-cleanup/<host>/step-<step> for a cleaner that has stopped working, and
-# box-cleanup/<host>/freed-nothing for the cleaning that freed nothing. The alert sink posts one
-# line per key and UTC day, and superfans/alert-areas.yaml in theorem-labs/agent-infra gives the
-# program its fan: dispatch://INFRA-7300's approved R2 has alerts reach each fan through Slack, and
-# no alert route names a fan's role. The helper publishes to its default route, the alert sink's
-# topic as the account the sink lets publish, the two values theorem-labs/agent-infra's
-# omp-session-sql/failed.sh names (FLEET_ALERT_TOPIC and FLEET_ALERT_PUBLISHER override them), and
-# counts each notice it could not post in this user's refusal log. A notice that cannot be posted is
-# said as COULD NOT POST on stderr: a notifier that cannot notify looks healthy until it is made to
-# fire once (scripts/AGENTS.md). Until this change the notices went over Envoy, to the retired
-# box-health lead's role and then to a fixed session, and reached nobody (dispatch://INFRA-2397).
 fleet_alert="$here/../scripts/fleet-alert"
 ALERT_PROGRAM="box-cleanup"
-# fleet-alert defaults: 60 s for the publisher mint + 20 s for the fallback mint + 20 s to
-# publish + 6 s of kill grace (2 s per call) + 14 s for startup and reporting.
 ALERT_SECONDS=120
-# Each step is killed at this.
 step_timeout="${BOX_CLEANUP_STEP_TIMEOUT:-30m}"
 
-# One notice, and the detail is in the log this names: the sink posts the first 600 characters.
 MESSAGE_LIMIT=600
-# Days of freeing nothing before the second rule speaks. Three, not one: a box whose temporary
-# directories are all young frees nothing on a quiet day, and that is not a fault. Three such
-# days in a row is.
 ZERO_DAYS=3
-# Runs in a row one cleaner may fail before it is said. The same three, for the same reason: a
-# single failure is a busy box or a lock held, three is a cleaner that has stopped working.
 STEP_FAIL_RUNS=3
 
 GB=1000000000
 
-# The cleaners, run in this order:
-#
-#   <name>|<paths one of which must exist>|<command>
-#
-# The paths are what each cleaner works on: a step whose target is not on this machine is recorded
-# as skipped, not run and not failed. tmp-stale-reap carries TMP_REAP_RUN_SECONDS, the budget it
-# stops its walk at.
 user="$(id -un)"
 STEPS=(
-    # Empty tmp* directories at the top of the big disk's TMPDIR, unchanged for two days.
     "tmp-empty-prune|/mnt/nvme/$user/tmp /mnt/scratch/$user/tmp|$here/tmp-empty-prune"
-    # The root-resident /tmp, with a 1680-second budget.
     "tmp-stale-reap|/tmp|TMP_REAP_RUN_SECONDS=1680 $here/tmp-stale-reap --apply"
-    # The report-only census of the hand-made working directories. Its own walk budget defaults to
-    # 7200s, longer than the step it runs inside, so it gets one that fits: the script keeps every
-    # entry whose walk it could not finish, so a cut walk reports less and removes nothing extra,
-    # while a kill at the step's limit reports nothing.
     "session-tmp-reap|/mnt/nvme/$user/tmp /mnt/scratch/$user/tmp|TMP_REAP_WALK_SECONDS=1500 $here/session-scratch-reap --tmp"
 )
 
-# A test supplies its own cleaners; see the overrides above.
 if [[ -n "${BOX_CLEANUP_STEPS:-}" ]]; then
     mapfile -t STEPS <<<"$BOX_CLEANUP_STEPS"
 fi
@@ -131,8 +57,6 @@ state_file="${BOX_CLEANUP_STATE:-$state_dir/state.json}"
 stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 say() { echo "$(stamp) box-cleanup: $*"; }
 
-# join_with SEP ITEM...: "a, b, c". `${array[*]}` with IFS joins on one character only, and
-# these separators are two.
 join_with() {
     local sep="$1" out=""
     shift
@@ -141,7 +65,6 @@ join_with() {
     printf '%s' "$out"
 }
 
-# human BYTES: the size a reader can hold in their head, signed.
 human() {
     local bytes="$1" sign=""
     if ((bytes < 0)); then
@@ -157,14 +80,6 @@ human() {
     fi
 }
 
-# filesystems: one line per filesystem a cleaner here can free, "<mount> <avail> <total>".
-#
-# The filesystems are found from the cleaners' own paths, not from a list of every local
-# filesystem: this host has hundreds of agentbox loop mounts under /mnt/nvme/<user>/agentbox/boxes,
-# and a box's own disk is not freed by anything here. Each path's filesystem is read once, however
-# many paths land on it: / is tmp-stale-reap's /tmp, and the two tmp roots are tmp-empty-prune's
-# and session-tmp-reap's TMPDIR, which is /mnt/scratch/<user>/tmp where devbox/gce-disks made it
-# and /mnt/nvme/<user>/tmp otherwise.
 cleaner_paths() {
     local user
     user="$(id -un)"
@@ -175,9 +90,6 @@ cleaner_paths() {
     return 0
 }
 
-# One disk, one line. Two paths can be mount points of one device, so a df by path would count
-# that disk twice and double every byte it frees. The lines are therefore keyed by device, and the
-# name kept is / or /mnt/nvme where one of them is that device's, or the shortest otherwise.
 filesystems() {
     if [[ -n "${BOX_CLEANUP_DF:-}" ]]; then
         eval "$BOX_CLEANUP_DF"
@@ -198,7 +110,6 @@ filesystems() {
         sort
 }
 
-# read_free: fills the associative arrays AVAIL and TOTAL from one df.
 declare -A AVAIL TOTAL
 read_free() {
     local mount avail total
@@ -211,14 +122,12 @@ read_free() {
     done < <(filesystems)
 }
 
-# mounts_sorted: the mount points read_free found, in order, and nothing at all when it found
-# none (an unquoted `${!AVAIL[@]}` of an empty array still prints one empty line).
 mounts_sorted() {
     ((${#AVAIL[@]})) || return 0
     printf '%s\n' "${!AVAIL[@]}" | sort
 }
 
-json_string() { # minimal JSON escaping for the strings this writes
+json_string() {
     local text="$1"
     text="${text//\\/\\\\}"
     text="${text//\"/\\\"}"
@@ -227,21 +136,12 @@ json_string() { # minimal JSON escaping for the strings this writes
     printf '%s' "$text"
 }
 
-# The state kept between runs, in one small JSON file:
-#   zero_days          consecutive eligible daily observations that gained nothing anywhere
-#   zero_checked_at    epoch seconds of the last observation or gain; one observation per UTC day
-#   alerted_at_days    the zero_days the second alert last went out at, so it says it once
-#   step_fails         per step, how many attempted runs in a row it has failed
-#   step_last_exit     per step, the exit of its last attempted run, for the message
-#   step_alerted       per step, the streak its alert last went out at
 declare -A STEP_FAILS STEP_LAST_EXIT STEP_ALERTED
 zero_days=0 alerted_at=0 zero_checked_at=0
 
 load_state() {
     [[ -r "$state_file" ]] || return 0
     local kind name value steps=()
-    # Only the steps this script has keep their state: a step it no longer has would stay in every
-    # failing-step alert with its old streak, and so keep the zero-reclaim alert from ever going out.
     steps=("${STEPS[@]%%|*}")
     while read -r kind name value; do
         case "$kind" in
@@ -280,8 +180,6 @@ PY
     )
 }
 
-# The steps go in a file, not down a pipe: `python3 -` takes its PROGRAM from stdin, so a heredoc
-# program and piped data cannot both be there.
 write_state() {
     mkdir -p "$(dirname "$state_file")" 2>/dev/null
     local name steps
@@ -316,11 +214,6 @@ json.dump({
 open(path, "a").write("\n")
 PY
 
-# alerted MESSAGE ARG...: scripts/fleet-alert run with ARGs and MESSAGE on its stdin, under
-# `timeout`. Exit 0 only when the helper did, which it does only when Pub/Sub took the notice. On a
-# failure, alert_failure holds `fleet-alert exited <status>` and the last line of the helper's stderr
-# (its `fleet-alert: NOT POSTED: <why>`). The stderr of a run that posted (a note that it fell back to
-# the Application Default Credentials' token) is said. The helper never prints a token.
 alert_failure=""
 alerted() {
     local message="$1" err line last="" status=0
@@ -338,10 +231,6 @@ alerted() {
     return 1
 }
 
-# tell KEY MESSAGE: MESSAGE posted in #fleet-alerts as ALERT_PROGRAM under KEY, and nowhere else.
-# What came of it is said, and the status says it too: 0 when it was posted; 1 when it was not, said
-# as COULD NOT POST, which does not count as said, so a later run says it again: an alert nobody got
-# is the thing this job exists to prevent.
 tell() {
     local key="$1" message="$2"
     message="${message:0:$MESSAGE_LIMIT}"
@@ -361,8 +250,6 @@ if [[ "$report" == yes ]]; then
     exit 0
 fi
 
-# What runs. A step named twice with --only runs once: two runs of one step would share its output
-# files and count its bytes twice.
 declare -A wanted_names=()
 for wanted in "${only[@]}"; do wanted_names["$wanted"]=1; done
 run_steps=()
@@ -378,8 +265,7 @@ if ((${#only[@]})) && ((${#run_steps[@]} != ${#wanted_names[@]})); then
     exit 2
 fi
 
-# Same decision for a preview and a real run: a step runs unless none of its paths is on this machine.
-step_skip_reason() { # NEEDS; sets skip_reason
+step_skip_reason() {
     local needs="$1" path present=no
     skip_reason=""
     for path in $needs; do [[ -e "$path" ]] && present=yes; done
@@ -389,7 +275,6 @@ step_skip_reason() { # NEEDS; sets skip_reason
 }
 
 load_state
-# The clock of this run; BOX_CLEANUP_NOW (epoch seconds) sets it for a test.
 started_epoch="${BOX_CLEANUP_NOW:-$(date -u +%s)}"
 if [[ ! "$started_epoch" =~ ^[0-9]{1,12}$ ]]; then
     echo "box-cleanup: BOX_CLEANUP_NOW must be epoch seconds, not '$started_epoch'" >&2
@@ -423,27 +308,13 @@ fi
 
 read_free
 
-# The walks share the temporary directories and the disk's IO, and take up to 28 minutes each, so
-# they run one after another. Each is killed at BOX_CLEANUP_STEP_TIMEOUT, and the filesystems are
-# read again after each one, so the log says what each gave back.
 if ! step_dir="$(mktemp -d "${TMPDIR:-/tmp}/box-cleanup.XXXXXX")"; then
     echo "box-cleanup: could not make a directory for the steps' output" >&2
     exit 1
 fi
 trap 'rm -rf "$step_dir"' EXIT
 
-# run_step NAME LIMIT COMMAND: COMMAND in a session of its own, killed at LIMIT (with KILL 10 s
-# later), its output to $step_dir/NAME.out, then "<exit> <seconds>" to $step_dir/NAME.rc. A cleaner
-# that runs its own `timeout` puts that command in a process group of its own, which a kill of the
-# step's group misses. So once the step has ended, whatever is left of its session gets TERM, and
-# KILL 10 s later (end_session).
-#
-# The session is named by its leader's pid, and a pid is free for reuse once its process is gone,
-# so the leader (STEP_LEADER) outlives the step: it runs the step as its child, writes the step's
-# exit status to NAME.exit, and waits on the FIFO NAME.release, starting no process, until the run
-# has ended the rest of its session and writes to it, so no other session can take its id
-# meanwhile. It leaves by itself 60 s after the step if the run never releases it.
-# shellcheck disable=SC2016 # the leader's own $$, $!, $? and arguments
+# shellcheck disable=SC2016
 STEP_LEADER='
 exec 3<>"$3"
 echo "$$" >"$1"
@@ -460,7 +331,6 @@ run_step() {
     setsid bash -c "$STEP_LEADER" step-leader "$base.sid" "$base.exit" "$base.release" "$limit" "$command" \
         >"$base.out" 2>&1 &
     leader=$!
-    # Until the step's exit status is written, or its leader is gone without writing one.
     until [[ -e "$base.exit" ]]; do
         [[ -n "$sid" ]] || read -r sid 2>/dev/null <"$base.sid" || sid=""
         kill -0 "${sid:-$leader}" 2>/dev/null || break
@@ -469,14 +339,11 @@ run_step() {
     read -r rc 2>/dev/null <"$base.exit" || rc=1
     [[ -n "$sid" ]] || read -r sid 2>/dev/null <"$base.sid" || sid=""
     end_session "$sid"
-    # Opened read-write, so the release never waits for a reader, even a leader already gone.
     echo release 1<>"$base.release"
     wait "$leader" 2>/dev/null
     echo "$rc $(($(date -u +%s) - start))" >"$base.rc"
 }
 
-# end_session SID: TERM to every process of session SID but its leader, which holds the id until it is
-# released, then KILL to any still there 10 s later.
 end_session() {
     local sid="$1" i
     local -a others=()
@@ -492,9 +359,6 @@ end_session() {
     kill -KILL "${others[@]}" 2>/dev/null || true
 }
 
-# collect_step NAME LIMIT MOVED GAINED WHERE: what step NAME did, from its files, into the journal,
-# the state, the run's totals, STEP_SUMMARY and STEP_JSON. MOVED and GAINED are the filesystems'
-# movement across the step, which WHERE says.
 declare -A STEP_SUMMARY=() STEP_JSON=()
 collect_step() {
     local name="$1" limit="$2" moved="$3" gained="$4" where="$5"
@@ -505,11 +369,6 @@ collect_step() {
     fi
     [[ -n "$output" ]] && printf '%s\n' "$output" | sed "s/^/  $name: /"
 
-    # What this step REMOVED is what the step says it removed. A df delta measured around it is
-    # what the FILESYSTEM did while it ran, which on this box is every other lane's writes too. A
-    # cleaner that prints `reclaimed-bytes: N` is believed about its own work; one that does not is
-    # reported as unmeasured rather than given the filesystem's number. Summed, not taken once: a
-    # cleaner that walks several roots reports one line per root.
     reclaimed="$(printf '%s\n' "$output" |
         sed -n 's/.*reclaimed-bytes:[[:space:]]*\([0-9][0-9]*\).*/\1/p' |
         awk 'BEGIN { n = 0 } { n += $1; seen = 1 } END { if (seen) print n }')"
@@ -532,7 +391,6 @@ collect_step() {
         failed_steps+=("$name")
         STEP_FAILS["$name"]=$((${STEP_FAILS[$name]:-0} + 1))
     else
-        # The first run that works clears both the streak and the fact that it was said.
         STEP_FAILS["$name"]=0
         STEP_ALERTED["$name"]=0
     fi
@@ -577,7 +435,6 @@ for entry in "${run_steps[@]}"; do
     total_gained=$((total_gained + gained_here))
     collect_step "$name" "$step_timeout" "$moved" "$gained_here" "$where"
 done
-# The journal's summary and the log's steps in the steps' order.
 summary=() json_steps=()
 for entry in "${run_steps[@]}"; do
     name="${entry%%|*}"
@@ -590,17 +447,6 @@ for mount in $(mounts_sorted); do
     json_fs+=("{\"mount\": \"$(json_string "$mount")\", \"free\": ${AVAIL[$mount]}, \"total\": ${TOTAL[$mount]}}")
 done
 
-# "Freed nothing" is judged on what the CLEANERS SAY they removed, never on what the disks did: the
-# disks are the same shared mounts every other lane writes to, so a df figure measures the box, not
-# the cleaners.
-#
-# A run where NOTHING reported is not evidence either way, so it does not count: that is a gap in
-# the cleaners' instrumentation, not a day the cleaning failed. Skipped steps are not evidence: a
-# run must attempt work. Observations are counted once per UTC calendar day, not 86400 s apart:
-# the timer's jitter moves each run by up to ten minutes, and a 24-hour spacing would skip every
-# other day. A second run on the same day, by hand, does not count again. The first run that
-# reclaims anything clears the streak. That errs towards silence, so the failing-step rule below
-# carries the sharper signal.
 zero_counted=no
 if ((total_freed > 0)); then
     zero_days=0
@@ -613,19 +459,11 @@ elif ((attempted > 0 && attempted > ${#unmeasured[@]})) &&
     zero_counted=yes
 fi
 
-# A cleaner that fails every run has stopped working, whatever the disks do. Counted per step,
-# reset by the first run of that step that succeeds.
-#
-# Both rules below are said ONCE and repeated only when the streak has DOUBLED since it was
-# last said, which was the retired load-swap-watch's rule, for its reason: a longer streak is time
-# passing, not a new fact, and an alert that repeats daily while nobody acts teaches the reader
-# to skip it. A run that works clears the count and the fact that it was said.
 streak_said=() said_now=()
 for name in "${!STEP_FAILS[@]}"; do
     ((STEP_FAILS[$name] >= STEP_FAIL_RUNS)) || continue
     streak_said+=("$name (${STEP_FAILS[$name]} runs, last exit ${STEP_LAST_EXIT[$name]})")
     said="${STEP_ALERTED[$name]:-0}"
-    # A skip preserves the streak but must not send a new failure notice about that step.
     for failed_name in "${failed_steps[@]}"; do
         [[ "$failed_name" == "$name" ]] || continue
         ((said == 0 || STEP_FAILS[$name] >= said * 2)) && said_now+=("$name")
@@ -637,15 +475,10 @@ free_line=""
 for mount in $(mounts_sorted); do
     free_line+="${free_line:+, }$mount $(human "${AVAIL[$mount]}") free"
 done
-# The total is the sum of what the cleaners themselves reported removing. Steps that report
-# nothing are named rather than folded in at the filesystem's number, so a run that measured
-# little cannot read as a run that cleaned little.
 unmeasured_line=""
 ((${#unmeasured[@]})) && unmeasured_line="; no reclaim reported by $(join_with ', ' "${unmeasured[@]}")"
 say "daily pass: $line; reclaimed $(human "$total_freed")${unmeasured_line}; $free_line; $failed failed; $(($(date -u +%s) - started_epoch))s"
 
-# One line per run, appended under a lock on the log itself, so a run by hand that ends with the
-# timer's never interleaves with it.
 mkdir -p "$(dirname "$log_file")" 2>/dev/null
 json_line="$(
     printf '{"at": "%s", "seconds": %d, "freed": %d, "gained": %d, "failed": %d, "zero_days": %d, "steps": [' \
@@ -666,10 +499,6 @@ json_line="$(
     printf '%s\n' "$json_line" >&9
 } 9>>"$log_file"
 
-# The cleaning has stopped working. A failing cleaner is named first and on its own: it also
-# makes the run gain nothing, and two messages for one fault is how a channel stops being read.
-# Each key names what is wrong on this host: a cleaner said now (step-<step>, joined with + when
-# several are), or the cleaning that freed nothing.
 short_host="$(hostname -s)"
 if [[ "$no_alert" == no ]] && ((${#said_now[@]})); then
     mapfile -t step_keys < <(printf 'step-%s\n' "${said_now[@]}" | sort)
@@ -678,9 +507,6 @@ if [[ "$no_alert" == no ]] && ((${#said_now[@]})); then
     fi
 elif [[ "$no_alert" == no && "$zero_counted" == yes ]] && ((${#streak_said[@]} == 0)) && ((zero_days >= ZERO_DAYS)) &&
     ((alerted_at == 0 || zero_days >= alerted_at * 2)); then
-    # Name the filesystems the cleaners actually watch, with how full each is. Without this the
-    # alert reads as "the cleaning has stopped working" when every step is right to free nothing,
-    # because the disk that fills is one these cleaners do not work on.
     watched=""
     for mount in $(mounts_sorted); do
         pct="?"

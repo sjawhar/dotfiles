@@ -15,7 +15,6 @@ from typing import override
 from bounded_launch import LAUNCH_TIMEOUT, ROOT, BoundedTestCase, write_executable
 from test_jj_lock_shim import real_binary, real_jj
 
-# Every spelling of the guarded repository's URL the scanner guards.
 LEGION_URLS = (
     *(f"{scheme}{owner}/legion{suffix}" for scheme, owner, suffix in
       product(("https://github.com/", "git@github.com:", "ssh://git@github.com/", "ssh://git@ssh.github.com:443/"),
@@ -57,7 +56,7 @@ def pushes(log: Path) -> list[list[str]]:
 
 
 class PrivateNamesPushTest(BoundedTestCase):
-    env: dict[str, str]  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns these fixtures.
+    env: dict[str, str]  # pyright: ignore[reportUninitializedInstanceVariable]
     remote: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     repo: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     rules: Path  # pyright: ignore[reportUninitializedInstanceVariable]
@@ -82,9 +81,6 @@ class PrivateNamesPushTest(BoundedTestCase):
             "GIT_COMMITTER_NAME": "Fixture",
             "GIT_COMMITTER_EMAIL": "fixture@example.com",
             "JJ_CONFIG": str(jj_config),
-            # The check is off by default (scripts/leak-check.sh, dispatch://INFRA-3905). These
-            # cases are about what it does when it runs, so each names it on; its off cases are in
-            # test_leak_check_off.py.
             "DOTFILES_LEAK_CHECK": "on",
         }
         self.remote = self.root / "github.com" / "cybermonklabs" / "legion.git"
@@ -100,7 +96,7 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.rules = self.xdg / "gitleaks" / "private-names.toml"
 
     def run_command(self, *args: str, timeout: float = LAUNCH_TIMEOUT) -> subprocess.CompletedProcess[str]:
-        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             list(args), cwd=self.repo if self.repo.exists() else self.root, env=self.env, text=True, timeout=timeout
         )
         return result
@@ -133,7 +129,6 @@ class PrivateNamesPushTest(BoundedTestCase):
 
     def test_the_registered_hook_guards_all_legion_url_forms(self) -> None:
         self.assertIn("private-names", self.ok("git", "hook", "list", "pre-push").splitlines())
-        # Probe the registered hook directly so no URL opens a network connection.
         _ = self.ok(
             "bash", "-ec",
             'rules=$1; shift\n'
@@ -192,7 +187,6 @@ class PrivateNamesPushTest(BoundedTestCase):
             "old-git-legion-urls", refusal, str(self.remote), *LEGION_URLS,
         )
         _ = self.ok("git", "remote", "set-url", "--push", "origin", str(self.remote))
-        # Git pushes to origin by default, and to the one remote when there is no origin and nothing else names one.
         refused = self.run_command("git", "push")
         self.assertEqual((refused.returncode, refused.stdout, refused.stderr), (1, "", refusal + "\n"))
         _ = self.ok("git", "remote", "rename", "origin", "publish")
@@ -200,7 +194,6 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.assertEqual(self.run_command("git", "config", "--get", "branch.main.remote").returncode, 1)
         refused = self.run_command("git", "push", "--all")
         self.assertEqual((refused.returncode, refused.stdout, refused.stderr), (1, "", refusal + "\n"))
-        # Beside a second remote, the branch's remote decides, also when a tag has the branch's name.
         other = self.root / "other.git"
         _ = self.ok("git", "init", "--bare", str(other))
         _ = self.ok("git", "remote", "add", "other", str(other))
@@ -208,22 +201,18 @@ class PrivateNamesPushTest(BoundedTestCase):
         _ = self.ok("git", "update-ref", "refs/tags/main", "HEAD")
         refused = self.run_command("git", "push")
         self.assertEqual((refused.returncode, refused.stdout, refused.stderr), (1, "", refusal + "\n"))
-        # remote.pushDefault outranks the branch's remote, so each refusal below comes from what the push names.
         _ = self.ok("git", "config", "remote.pushDefault", "other")
         _ = self.ok("git", "config", f"url.{self.remote}.pushInsteadOf", "upstream-alias")
         for arguments in (("push", "--repo=publish"), ("push", "--repo", "publish"),
                           ("push", "--no-verify", "--verify", "publish"), ("push", "--no-verify", "publish", "main", "--verify"),
                           ("push", "--no-verify", "--no-no-verify", "publish", "main"), ("push", "--no-verify", "--no-n", "publish"),
                           ("push", "upstream-alias", "main"),
-                          # A remote of `-c` alone, which git remote get-url does not know; its push URL counts.
                           ("-c", f"remote.lg.url={self.remote}", "push", "lg", "main"),
                           ("-c", f"remote.lg.url={other}", "-c", f"remote.lg.pushurl={self.remote}", "push", "lg", "main"),
-                          # An empty pushInsteadOf is a prefix of every URL.
                           ("-c", f"url.{self.remote}.pushInsteadOf=", "push", str(other), "main")):
             with self.subTest(arguments=arguments):
                 refused = self.run_command("git", *arguments)
                 self.assertEqual((refused.returncode, refused.stdout, refused.stderr), (1, "", refusal + "\n"))
-        # An agent's push, and one the SSH rule makes an agent's, get the one line too.
         for marker in ("AGENT_SHIM_AGENT", "1"), ("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22"):
             with self.subTest(marker=marker):
                 self.env[marker[0]] = marker[1]
@@ -232,18 +221,14 @@ class PrivateNamesPushTest(BoundedTestCase):
                 self.assertEqual((refused.returncode, refused.stderr), (1, refusal + "\n"))
         self.assert_remote_absent()
         self.assertEqual(pushes(log), [])
-        # A request for help pushes nothing, so it reaches git.
         for arguments in (("-h", "publish"), ("-uh", "publish"), ("publish", "-h")):
             with self.subTest(arguments=arguments):
                 help_request = self.run_command("git", "push", *arguments)
                 self.assertIn("usage: git push", help_request.stdout + help_request.stderr)
                 self.assertNotIn("git shim:", help_request.stdout + help_request.stderr)
-        # The hook may name another event after pre-push.
         _ = self.ok("git", "config", "--add", "hook.private-names.event", "pre-merge-commit")
         refused = self.run_command("git", "push", "publish", "main")
         self.assertEqual((refused.returncode, refused.stderr), (1, refusal + "\n"))
-        # A last empty event unregisters the hook, so nothing is refused (git, which has no hook either, pushes);
-        # pre-push named again after it registers the hook again.
         _ = self.ok("git", "config", "--add", "hook.private-names.event", "")
         _ = self.ok("git", "push", "publish", "refs/heads/main:refs/heads/main")
         self.assert_remote_tip(self.ok("git", "rev-parse", "HEAD"))
@@ -266,7 +251,6 @@ class PrivateNamesPushTest(BoundedTestCase):
                 refused = self.run_command("git", "push", "origin", "main")
                 self.assertEqual(refused.returncode, 1, refused.stderr)
                 if release == "":
-                    # The real git ran the push and the registered check, which finds no rules here.
                     self.assertNotIn("git shim:", refused.stderr)
                     self.assertIn(f"no rules file at {self.rules}", refused.stderr)
                 else:
@@ -286,19 +270,15 @@ class PrivateNamesPushTest(BoundedTestCase):
         tip = self.commit("clean again", amend=True)
         _ = self.ok("git", "push", "--force")
         self.assertEqual(self.ok("git", f"--git-dir={other}", "rev-parse", "refs/heads/main"), tip)
-        # A name that looks like Legion's but that url.<base>.insteadOf sends elsewhere.
         _ = self.ok("git", "config", f"url.{other}.insteadOf", "legion-lookalike")
         _ = self.ok("git", "push", "legion-lookalike", "main:refs/heads/lookalike")
         self.assertEqual(self.ok("git", f"--git-dir={other}", "rev-parse", "refs/heads/lookalike"), tip)
-        # A remote of `-c` alone whose fetch URL is Legion's and whose push URL is not.
         _ = self.ok("git", "-c", f"remote.lg.url={self.remote}", "-c", f"remote.lg.pushurl={other}",
                     "push", "lg", "main:refs/heads/crossed")
         self.assertEqual(self.ok("git", f"--git-dir={other}", "rev-parse", "refs/heads/crossed"), tip)
-        # The longest pushInsteadOf prefix wins over an empty one that would send the push to Legion.
         _ = self.ok("git", "-c", f"url.{self.remote}.pushInsteadOf=", "-c", f"url.{other}.pushInsteadOf=up",
                     "push", "up", "main:refs/heads/longest")
         self.assertEqual(self.ok("git", f"--git-dir={other}", "rev-parse", "refs/heads/longest"), tip)
-        # Of a `-c` remote's two URLs, only the one pushInsteadOf rewrites is a push URL.
         _ = self.ok("git", "-c", f"url.{other}.pushInsteadOf=mixed-alias", "-c", "remote.lg.url=mixed-alias",
                     "-c", f"remote.lg.url={self.remote}", "push", "lg", "main:refs/heads/mixed")
         self.assertEqual(self.ok("git", f"--git-dir={other}", "rev-parse", "refs/heads/mixed"), tip)
@@ -321,7 +301,6 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.assertNotEqual(refused.returncode, 0, refused.stdout)
         self.assertEqual(refused.stderr.count(self.old_git_refusal(git, "2.43.0")), 1, refused.stderr)
         self.assert_remote_absent()
-        # A push jj starts that is not its own is a plain push.
         refused = self.run_command("jj", "util", "exec", "--", "git", "push", "origin", "main")
         self.assertEqual((refused.returncode, refused.stderr), (1, self.old_git_refusal(git, "2.43.0") + "\n"))
         self.assertEqual(pushes(log), [])
@@ -375,7 +354,6 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
         self.assert_remote_absent()
         self.assert_remote_absent("another")
-        # Only the destination's live tips can show a finding is public; the other remote proves nothing.
         self.assertNotIn("already public", refused.stderr)
         self.assertEqual(self.wide_remote_queries(trace.read_text(encoding="utf-8")), 1)
 
@@ -452,7 +430,6 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.assert_remote_tip(tip, "topic")
         events = trace.read_text(encoding="utf-8")
         self.assertEqual(self.patch_scan_commits(events), {tip})
-        # The fetch reads the destination main's history and nothing else: one object per commit, no trees or blobs.
         history = int(self.ok("git", f"--git-dir={self.remote}", "rev-list", "--count", "main"))
         self.assertEqual(history, 42)
         self.assertEqual(self.fetched_objects(events), history)
@@ -461,7 +438,6 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.install_rules()
         _ = self.behind_the_live_default_branch()
         ahead = self.ok("git", f"--git-dir={self.remote}", "rev-parse", "main")
-        # The destination can list its branches but cannot send the newer commit.
         loose = self.remote / "objects" / ahead[:2] / ahead[2:]
         self.assertTrue(loose.is_file(), loose)
         loose.chmod(0)
@@ -488,7 +464,6 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.assert_remote_tip(tip, "topic")
         for commit in findings:
             self.assertIn(f"finding in {commit} is already public in the history of a live branch", pushed.stderr)
-        # The finding check's walks; round thirteen ran one `rev-list --stdin -n 1` per finding.
         walk = re.compile(r'"event":"start".*,"rev-list","--stdin"(,"-n","1")?\]')
         walks = [line for line in trace.read_text(encoding="utf-8").splitlines() if walk.search(line)]
         self.assertEqual(len(walks), 1, walks)
@@ -497,7 +472,6 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.install_rules()
         public = self.commit("zebracorn-fixture")
         _ = self.ok("git", "push", "--no-verify", "origin", "main")
-        # The lookup's branch pattern also matches this tag.
         _ = self.ok("git", f"--git-dir={self.remote}", "update-ref", "refs/tags/refs/heads/unrelated", public)
         child = self.commit("clean child")
         for form, destination in (("remote", "origin"), ("url", str(self.remote))):
@@ -517,7 +491,6 @@ class PrivateNamesPushTest(BoundedTestCase):
         _ = self.destination_moves_ahead()
         _ = self.ok("git", "switch", "-qc", "topic")
         _ = self.commit("clean child")
-        # The destination rewinds main to the public base after the hook's lookup and before its fetch.
         timeout = write_executable(
             self.root / "bin" / "timeout",
             '#!/bin/sh\n'
@@ -541,7 +514,6 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.install_rules()
         public = self.commit("zebracorn-fixture")
         _ = self.ok("git", "push", "--no-verify", "origin", "main")
-        # `git symbolic-ref` refuses to point HEAD outside refs/heads/, so write it directly.
         _ = self.ok("git", f"--git-dir={self.remote}", "update-ref", "refs/tags/head-target", public)
         _ = (self.remote / "HEAD").write_text("ref: refs/tags/head-target\n", encoding="utf-8")
         child = self.commit("clean child")
@@ -556,7 +528,6 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.install_rules()
         public = self.commit("zebracorn-fixture")
         _ = self.ok("git", "push", "--no-verify", "origin", "main")
-        # The destination's HEAD names no branch, only a commit this clone does not hold.
         detached = self.ok("bash", "-ec", 'tree=$(git --git-dir="$1" rev-parse "$2^{tree}")\n'
                            + 'git --git-dir="$1" commit-tree "$tree" -p "$2" -m "Detached"', "detached-head",
                            str(self.remote), public)
@@ -584,7 +555,6 @@ class PrivateNamesPushTest(BoundedTestCase):
         _ = self.ok("git", "switch", "-qc", "topic")
         _ = self.commit("clean child")
         self.assertEqual(self.ok("git", "rev-list", "--count", "topic"), "3")
-        # The destination can list its branches but cannot send the newer commit.
         loose = self.remote / "objects" / ahead[:2] / ahead[2:]
         self.assertTrue(loose.is_file(), loose)
         loose.chmod(0)
@@ -596,9 +566,6 @@ class PrivateNamesPushTest(BoundedTestCase):
         self.assert_remote_absent("topic")
 
     def test_a_name_after_an_allowlisted_line_is_refused(self) -> None:
-        # The allowlisted line ends with the name, so the rule's trailing boundary takes the newline
-        # that a name at the start of the next line needs as its leading boundary. Gitleaks drops
-        # the allowlisted match, and without an empty line between the two it never finds the next.
         self.rules.parent.mkdir()
         _ = self.rules.write_text(
             '[[rules]]\nid = "fixture-boundary"\nregex = \'[^[:alnum:]]zebracorn-fixture[^[:alnum:]]\'\n'
@@ -630,8 +597,6 @@ class PrivateNamesPushTest(BoundedTestCase):
                     self.assertEqual(stored.returncode, 0, stored.stderr)
 
     def test_a_name_that_starts_an_edited_line_is_refused(self) -> None:
-        # `gitleaks git` scans a hunk's added lines as a fragment that starts at the changed line's first
-        # byte, with no newline before it, so a rule that needs a character before the name must allow `^`.
         self.rules.parent.mkdir()
         _ = self.rules.write_text(
             '[[rules]]\nid = "fixture-line-start"\nregex = \'(^|[^[:alnum:]])zebracorn-fixture\'\n',
@@ -658,7 +623,6 @@ class PrivateNamesPushTest(BoundedTestCase):
         _ = self.ok("git", "push", "origin", "main")
         side = self.ok("bash", "-ec", 'git switch -qc side\nprintf "side\\n" > side\ngit add side\n'
                        + 'git -c commit.gpgSign=false commit -qm "Side change"\ngit rev-parse HEAD', "side-commit")
-        # A tree entry for an empty directory, made with plumbing: it has no file, so no patch line shows it.
         make = ('empty=$(git mktree < /dev/null)\n'
                 + 'tree=$({ git ls-tree "$1"; printf "040000 tree %s\\tzebracorn-fixture\\n" "$empty"; } | git mktree)\n'
                 + 'shift\ncommit=$(git commit-tree "$tree" -m "Add a directory" "$@")\n'
@@ -701,7 +665,6 @@ class PrivateNamesPushTest(BoundedTestCase):
         _ = self.ok("git", "push", "origin", "main")
         blob = self.ok("bash", "-ec", 'printf "zebracorn-fixture\\n" | git hash-object -w --stdin', "blob-fixture")
         tree = self.ok("bash", "-ec", 'printf "100644 blob %s\\tcanary\\n" "$1" | git mktree', "tree-fixture", blob)
-        # Lightweight tags name the object itself; the annotated one names it through a tag object.
         _ = self.ok("git", "update-ref", "refs/tags/light-blob", blob)
         _ = self.ok("git", "-c", "tag.gpgSign=false", "tag", "-a", "-m", "Public annotation", "annotated-blob", blob)
         _ = self.ok("git", "update-ref", "refs/tags/light-tree", tree)
@@ -725,7 +688,6 @@ class PrivateNamesPushTest(BoundedTestCase):
                           "GIT_COMMITTER_EMAIL=zebracorn-fixture@example.com " + commit),
             "encoding": ("refs/heads/header-encoding",
                          commit.replace("git -c", "git -c i18n.commitEncoding=zebracorn-fixture -c", 1)),
-            # A merge of a signed tag copies the tag, annotation included, into a mergetag header.
             "mergetag": ("refs/heads/header-mergetag",
                          'key="$TMPDIR/header-tag-key"\n'
                          + 'ssh-keygen -q -t ed25519 -N "" -f "$key"\n'
@@ -778,9 +740,6 @@ fi
 ''')
         _ = self.ok("git", "push", "origin", "main", "refs/tags/signed-tag")
         inputs = "".join(path.read_text(encoding="utf-8") for path in self.tmpdir.glob("metadata-input.*"))
-        # Whole objects reach Gitleaks: the tag with its annotation and signature, the merge's
-        # mergetag header with the same, and each commit's own signature header. Every line is
-        # followed by an empty line.
         for kept in ("\ntag signed-tag\ntagger ", "\n\nSigned annotation\n-----BEGIN SSH SIGNATURE-----\n",
                      "\nmergetag object ", "\n \n Signed annotation\n -----BEGIN SSH SIGNATURE-----\n",
                      "\ngpgsig -----BEGIN SSH SIGNATURE-----\n", "\nauthor "):
@@ -790,8 +749,6 @@ fi
         self.install_rules()
         base = self.commit("public base")
         _ = self.ok("git", "push", "origin", "main")
-        # Ordinary annotations: a line that starts like a commit's signature header, and signature
-        # openers with no closing line, at the start of a line and indented.
         annotations = {
             "gpgsig line": "Release notes\ngpgsig zebracorn-fixture\n",
             "opener": "Release notes\n-----BEGIN PGP SIGNATURE-----\nzebracorn-fixture\n",
@@ -809,7 +766,6 @@ fi
                 self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
                 absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists", f"refs/tags/{tag}")
                 self.assertEqual(absent.returncode, 2, absent.stderr)
-        # The opener inside a signed tag, which a merge copies into its mergetag header.
         with self.subTest(shape="mergetag"):
             _ = annotation_file.write_text(annotations["opener"], encoding="utf-8")
             _ = self.ok(
@@ -850,8 +806,6 @@ fi
         runs = [path.read_bytes() for path in sorted(self.tmpdir.glob("metadata-run.*"))]
         self.assertTrue(runs, "the hook gave gitleaks no metadata input")
         for run in runs:
-            # The lead-in fills Gitleaks' first 100,000-byte read; the second read must take the rest whole,
-            # with room to spare: at most a newline and 75,000 bytes of lines.
             self.assertEqual(run[:100_000], b"\n" * 100_000)
             self.assertLessEqual(len(run) - 100_000, 75_001)
         return runs
@@ -866,13 +820,11 @@ fi
         self.install_rules()
         _ = self.commit("public base")
         message = self.tmpdir / "message"
-        # A public parent whose 99,000-byte message fills the first run and more.
         _ = message.write_text(self.padding(99_000), encoding="utf-8")
         parent = self.ok("bash", "-ec", 'git -c commit.gpgSign=false commit -q --allow-empty --cleanup=verbatim -F "$1"\n'
                          + 'git rev-parse HEAD', "long-parent", str(message))
         _ = self.ok("git", "push", "origin", "main")
         _ = self.ok("git", "switch", "-qc", "topic")
-        # The child's only finding is its author line, in a later run than the parent's lines.
         child = self.ok("bash", "-ec", 'git -c commit.gpgSign=false commit -q --allow-empty -m "Clean message" '
                         + '--author="zebracorn-fixture <author@example.com>"\ngit rev-parse HEAD', "author-child")
         _ = self.capture_metadata_input()
@@ -895,7 +847,6 @@ fi
         _ = self.ok("git", "push", "origin", "main")
         captured = self.capture_metadata_input()
         message = self.tmpdir / "message"
-        # An empty top-level file: its name appears in no patch line, only as a path line of the metadata.
         make = ('git switch -qC topic "$1"\n: > zebracorn-fixture\ngit add zebracorn-fixture\n'
                 + 'GIT_AUTHOR_DATE="1700000000 +0000" GIT_COMMITTER_DATE="1700000000 +0000" '
                 + 'git -c commit.gpgSign=false commit -q --cleanup=verbatim -F "$2"')
@@ -907,9 +858,6 @@ fi
         data = captured.read_bytes()
         body = data.lstrip(b"\n")
         before = body.index(b"\nzebracorn-fixture\n") + 1
-        # The path line opens the second run when the run's lines before it, with the empty lines between
-        # them, leave less than its 18 bytes and one empty line of the 75,000. The message is one line, so each
-        # byte of it adds two: one in the message, one in the raw commit object.
         target = 74_990 + (74_990 - before) % 2
         _ = message.write_text("p" * (1_000 + (target - before) // 2) + "\n", encoding="utf-8")
         _ = self.ok("bash", "-ec", make, "run-opening-name", base, str(message))
@@ -924,7 +872,7 @@ fi
         self.assert_remote_absent("topic")
 
     def raw_tag(self, name: str) -> bytes:
-        result: subprocess.CompletedProcess[bytes] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=False returns bytes.
+        result: subprocess.CompletedProcess[bytes] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             ["git", "cat-file", "tag", name], cwd=self.repo, env=self.env, text=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -935,8 +883,6 @@ fi
         _ = self.rules.write_text('[[rules]]\nid = "fixture-word"\nregex = \'\\bzebracorn-fixture\\b\'\n', encoding="utf-8")
         base = self.commit("public base")
         _ = self.ok("git", "push", "origin", "main")
-        # A NUL byte just before the name, and empty lines at the end: a Bash variable drops both.
-        # The hook passes every line as it is.
         annotation = self.tmpdir / "annotation"
         _ = annotation.write_bytes(b"Release notes x\0zebracorn-fixture end\n\n\n")
         _ = self.ok("git", "-c", "tag.gpgSign=false", "tag", "--cleanup=verbatim", "-F", str(annotation), "verbatim", base)
@@ -946,7 +892,6 @@ fi
         refused = self.run_command("git", "push", "origin", "refs/tags/verbatim")
         self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
         self.assertIn("fixture-word", refused.stdout + refused.stderr)
-        # Each line reaches gitleaks with an empty line after it.
         self.assertIn(raw.replace(b"\n", b"\n\n"), captured.read_bytes())
         absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists", "refs/tags/verbatim")
         self.assertEqual(absent.returncode, 2, absent.stderr)
@@ -961,8 +906,6 @@ fi
         _ = annotation.write_text("probe\n", encoding="utf-8")
         _ = self.ok("bash", "-ec", make_tag, "look-ahead-tag", str(annotation), base)
         header = self.raw_tag("look-ahead").index(b"\n\nprobe\n") + 2
-        # A pushed tag starts the metadata. After the 100,000-byte lead-in in one stream, this name would
-        # start at byte 224,992, where Gitleaks cuts at the end of its 25,000-byte look-ahead (the next test).
         start = 124_992
         pad = start - header
         _ = annotation.write_text(("p" * 98 + "\n") * (pad // 99) + "p" * (pad % 99) + "zebracorn-fixture\n"
@@ -979,9 +922,6 @@ fi
         self.assertEqual(absent.returncode, 2, absent.stderr)
 
     def test_gitleaks_misses_a_name_at_its_look_ahead_end(self) -> None:
-        # Why the hook never lets Gitleaks cut its input: one stream with no empty line, the lead-in, then
-        # 99-byte lines. Gitleaks reads to byte 200,000, looks 25,000 bytes further for an empty line, finds
-        # none and cuts there. A name across byte 225,000 is missed; one before it is found.
         rules = self.tmpdir / "look-ahead.toml"
         _ = rules.write_text('[[rules]]\nid = "fixture-private-name"\nregex = "zebracorn-fixture"\n', encoding="utf-8")
         for start, found in ((224_970, True), (224_992, False)):
@@ -1016,8 +956,6 @@ fi
         _ = self.ok("git", "push", "origin", "main")
         _ = self.capture_metadata_input()
         message = self.tmpdir / "message"
-        # 30,000 bytes of short lines and one 74,999-byte line pass, and Gitleaks reads a name at the end of
-        # such a line; a 75,000-byte line is refused, and never reaches Gitleaks.
         cases = (("short", ("a" * 99 + "\n") * 300), ("74999", "a" * 74_999 + "\n"),
                  ("named", "c" * 74_982 + "zebracorn-fixture\n"), ("75000", "b" * 75_000 + "\n"))
         for case, text in cases:
@@ -1059,7 +997,6 @@ fi
         self.assertEqual(pushed.returncode, 0, pushed.stdout + pushed.stderr)
         self.assertIn(f"finding in {public} is already public on refs/heads/published", pushed.stderr)
         self.assert_remote_tip(child, "child")
-        # The same kind of commit, not yet public, is refused.
         _ = message.write_text("b" * 75_000 + "\n", encoding="utf-8")
         private = self.ok("bash", "-ec", commit, "long-commit", "unpublished", base, str(message))
         refused = self.run_command("git", "push", "origin", "unpublished")
@@ -1099,8 +1036,6 @@ fi
             + 'git tag -d long-signed > /dev/null',
             "long-signed-tag", base, str(annotation),
         )
-        # The merge copies the tag into its mergetag header and indents every line, the empty one too:
-        # two paragraphs of 13,068 bytes, separated by a line holding one space.
         self.assertIn("\n \n p", self.ok("git", "cat-file", "commit", "long-merge"))
         pushed = self.run_command("git", "push", "origin", "long-merge")
         self.assertEqual(pushed.returncode, 0, pushed.stderr)
@@ -1112,8 +1047,6 @@ fi
         _ = self.ok("git", "push", "origin", "main")
         config = self.xdg / "git" / "config"
         config.parent.mkdir()
-        # log.showRoot=false hides a root commit's patch. core.bigFileThreshold=1 makes every file big,
-        # which git diffs as binary unless told otherwise.
         for section, key, value in (("log", "showRoot", "false"), ("core", "bigFileThreshold", "1")):
             with self.subTest(setting=f"{section}.{key}"):
                 branch = f"root-{key.lower()}"
@@ -1131,9 +1064,6 @@ fi
         self.install_rules()
         base = self.commit("public base")
         _ = self.ok("git", "push", "origin", "main")
-        # pruned: the destination had the branch, then deleted it and collected its objects; the
-        # tracking ref stays. forged: a tracking ref for the pushed branch. default: a tracking ref for
-        # the default branch. Each names a commit the destination does not have.
         for size, case in product(("small", "wide"), ("pruned", "forged", "default")):
             with self.subTest(case=case, size=size):
                 branch = f"{case}-{size}"
@@ -1209,15 +1139,12 @@ fi
             _ = self.ok("bash", "-ec", 'git switch -qC "$1" "$2"\ngit -c commit.gpgSign=false commit -q --allow-empty -F "$3"',
                         "type-commit", branch, base, str(message))
 
-        # Where the commit message starts in the metadata input. Branch names are all 13 bytes long.
         commit_on("sniff-probe00", "Probe\n")
         self.env["FIXTURE_PROBE"] = "yes"
         _ = self.run_command("git", "push", "origin", "sniff-probe00")
         del self.env["FIXTURE_PROBE"]
         start = captured.read_bytes().find(b"Probe\n")
         self.assertGreaterEqual(start, 0)
-        # Gitleaks takes "ustar" at byte 257 for a tar header and skips the whole input. Put the signature
-        # there when pushed text can reach that byte; "ketchup" is the control.
         pad = max(256 - start, 0)
         for n, word in enumerate(("ketchup", "mustard"), start=1):
             with self.subTest(word=word):
@@ -1233,7 +1160,6 @@ fi
         self.install_rules()
         base = self.commit("public base")
         _ = self.ok("git", "push", "origin", "main")
-        # Minified files are one long line. `gitleaks git` reads each added hunk whole.
         _ = (self.repo / "bundle.min.js").write_text("p" * 124_992 + "zebracorn-fixture" + "p" * 5_000 + "\n",
                                                      encoding="utf-8")
         _ = self.ok("git", "add", "bundle.min.js")
@@ -1284,7 +1210,6 @@ fi
         absent = self.run_command("git", f"--git-dir={self.remote}", "show-ref", "--exists", "refs/tags/tagged")
         self.assertEqual(absent.returncode, 2, absent.stderr)
 
-        # Once the destination has dropped both branches, nothing shows the commit is public.
         _ = self.ok("git", f"--git-dir={self.remote}", "update-ref", "-d", "refs/heads/prior")
         _ = self.ok("git", f"--git-dir={self.remote}", "update-ref", "-d", "refs/heads/reuse")
         refused = self.run_command("git", "push", "origin", "HEAD:refs/heads/unproven")
@@ -1368,7 +1293,6 @@ fi
         self.assertIn("already public on refs/heads/zz-current", reused.stderr)
         self.assert_remote_tip(planted, "reused")
         events = trace.read_text(encoding="utf-8")
-        # A new branch of two commits: both are scanned, and the finding is shown to be public.
         self.assertEqual(self.patch_scan_commits(events), {base, planted})
         self.assertEqual(self.wide_remote_queries(events), 1, "the finding needs one live lookup")
 
@@ -1454,7 +1378,6 @@ if [ "$1" = git ]; then
     exit "$status"
 fi
 ''')
-        # A last row without its newline, and a finding exit with no row at all.
         for case in ("partial", "empty"):
             with self.subTest(report=case):
                 self.env["FIXTURE_REPORT"] = case
@@ -1585,7 +1508,6 @@ env() {
         refused = self.run_command("git", "push", "origin", "main")
         output = refused.stdout + refused.stderr
         self.assertRegex(output, f"ERR .*{blob}")
-        # Gitleaks exits 0 here, so only the hook's diagnostic check can refuse.
         self.assertEqual((self.tmpdir / "gitleaks-git-status").read_text(encoding="utf-8"), "0\n", output)
         self.assertNotEqual(refused.returncode, 0, output)
         self.assert_remote_tip(base)
@@ -1610,7 +1532,6 @@ gitleaks() {
         refused = self.run_command("git", "push", "origin", "main")
         output = refused.stdout + refused.stderr
         self.assertRegex(output, r"ERR .*could not read file")
-        # Gitleaks exits 0 here, so only the hook's diagnostic check can refuse.
         self.assertEqual((self.tmpdir / "gitleaks-stdin-status").read_text(encoding="utf-8"), "0\n", output)
         self.assertNotEqual(refused.returncode, 0, output)
         self.assert_remote_tip(base)
@@ -1687,7 +1608,6 @@ read() {
         _ = self.ok("git", "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-qm", "Shallow boundary")
         tip = self.ok("git", "rev-parse", "HEAD")
         _ = self.ok("git", "push", "--no-verify", "origin", "HEAD:refs/heads/preloaded")
-        # The destination drops the branch again, so no live tip shows the shallow commit is public.
         _ = self.ok("git", f"--git-dir={self.remote}", "update-ref", "-d", "refs/heads/preloaded")
         _ = self.ok("git", "update-ref", "-d", "refs/remotes/origin/preloaded")
         _ = (self.repo / ".git" / "shallow").write_text(f"{tip}\n", encoding="utf-8")
@@ -1718,7 +1638,6 @@ git() {
         self.assertEqual(pushed.returncode, 0, pushed.stdout + pushed.stderr)
         self.assertNotIn("reference does not exist", pushed.stderr)
         self.assert_remote_tip(tip, "topic")
-        # The same missing target, reached through a second symbolic ref.
         _ = self.ok("git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/link")
         _ = self.ok("git", "symbolic-ref", "refs/remotes/origin/link", "refs/remotes/origin/untracked")
         tip = self.commit("second clean change")
@@ -1737,7 +1656,6 @@ git() {
         )
         _ = self.ok("git", "symbolic-ref", "refs/remotes/origin/link", "refs/remotes/origin/broken")
         tip = self.commit("clean change")
-        # The hook never reads the local default ref: HEAD names the broken ref directly, then through a link.
         for target in ("broken", "link"):
             with self.subTest(target=target):
                 _ = self.ok("git", "symbolic-ref", "refs/remotes/origin/HEAD", f"refs/remotes/origin/{target}")
@@ -1800,7 +1718,6 @@ read() {
     builtin read "$@"
 }
 ''')
-        # The update list, the commit list (whose rows end in the name _) and the patch report.
         for n, (target, message) in enumerate((("update", "could not read the push updates"),
                                                 ("_", "could not read the commits"),
                                                 ("classify_patch_findings", "could not classify the patch findings"))):
@@ -2070,11 +1987,7 @@ read() {
         trace = self.tmpdir / "packets"
         self.env["GIT_TRACE_PACKET"] = str(trace)
         old = self.ok("git", "rev-parse", "refs/remotes/guarded/main")
-        # As the topic commit's patch, the note's base version.
         base_note = self.ok("git", "rev-parse", "refs/remotes/guarded/topic^:note")
-        # Trace the hook, not the pack negotiation and generation that `git push` runs after it. As a push
-        # to main, git's update line names main's tip, which excludes main's own five commits; the topic
-        # commit is in the range.
         scanned = self.scan_partial_tip(tip, destination="refs/heads/main", old_tip=old)
         self.assertEqual(scanned.returncode, 0, scanned.stderr)
         packets = trace.read_text(encoding="utf-8").splitlines()
@@ -2131,7 +2044,6 @@ read() {
         _ = self.ok("git", "push", "origin", "topic")
         self.assert_remote_tip(merge, "topic")
         events = trace.read_text(encoding="utf-8")
-        # The destination's live side branch is held here, so its history is excluded without a tracking ref.
         self.assertEqual(self.patch_scan_commits(events), {merge})
         self.assertEqual(self.wide_remote_queries(events), 1)
 
@@ -2160,10 +2072,7 @@ read() {
         tip = self.commit("new work")
         self.assertEqual(self.ok("git", "rev-list", "--count", "topic", "^origin/main"), "10000")
         trace = self.tmpdir / "git-trace.json"
-        # Use a UTF-8 locale, where Bash's old full-list substitution was slow.
         self.env.update(GIT_TRACE2_EVENT=str(trace), LC_ALL="C.UTF-8")
-        # The destination already holds the side branch, so only one commit needs scanning.
-        # Allow 30 seconds for the entire local push, including the hook and pack transfer.
         result = self.run_command("git", "push", "origin", "topic", timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_remote_tip(tip, "topic")
@@ -2178,7 +2087,6 @@ read() {
         for commits, queries in ((32, 0), (33, 1)):
             with self.subTest(commits=commits):
                 branch = f"push-{commits}"
-                # The destination already has the branch, so git's update line names its tip.
                 _ = self.ok("git", "push", "--no-verify", "origin", f"main:refs/heads/{branch}")
                 self.append_wide_history(branch, commits)
                 self.assertEqual(self.ok("git", "rev-list", "--count", branch, "^origin/main"), str(commits))
@@ -2248,7 +2156,6 @@ read() {
         _ = self.ok("git", "push", "--no-verify", "origin", "prior")
         advanced = self.commit("public change")
         _ = self.ok("git", "push", "--no-verify", "origin", "prior")
-        # Keep the object the push transferred, but simulate a tracker that has not caught up.
         _ = self.ok("git", "update-ref", "refs/remotes/origin/prior", planted, advanced)
         self.assertEqual(self.ok("git", "rev-parse", "refs/remotes/origin/prior"), planted)
         self.assert_remote_tip(advanced, "prior")
@@ -2269,7 +2176,6 @@ read() {
         _ = self.merge_with_published_side_history()
         planted = self.commit("zebracorn-fixture")
         self.assertGreaterEqual(int(self.ok("git", "rev-list", "--count", "topic")), 33)
-        # The live lookup fails as GitHub's anonymous reads sometimes do, with a 401, or times out.
         _ = write_executable(
             self.root / "bin" / "timeout",
             '#!/bin/sh\n'
@@ -2301,15 +2207,12 @@ read() {
                 self.assertIn("Try the push again.", refused.stderr)
                 self.assert_remote_absent("topic")
                 self.assertTrue(used.is_file(), "the hook did not make the live lookup")
-                # Refused before any scan: gitleaks never ran, and git never listed a patch.
                 self.assertFalse(scans.exists(), scans.read_text(encoding="utf-8") if scans.exists() else "")
                 self.assertNotIn("fixture-private-name", output)
                 self.assertNotIn(planted, output)
                 patch_scans = [line for line in trace.read_text(encoding="utf-8").splitlines()
                                if '"event":"start"' in line and ',"log","-p",' in line]
                 self.assertEqual(patch_scans, [])
-        # Control: a small push with the same failing lookup is still scanned, and its finding, which
-        # nothing can prove public, refuses it.
         _ = self.ok("git", "switch", "-qc", "small", "origin/main")
         small = self.commit("zebracorn-fixture small")
         self.assertEqual(self.ok("git", "rev-list", "--count", "small", "^origin/main"), "1")
@@ -2331,7 +2234,6 @@ read() {
         planted = self.commit("zebracorn-fixture")
         everything = set(self.ok("git", "rev-list", "topic").splitlines())
         self.assertIn(planted, everything)
-        # The live lookup succeeds, but the walk that narrows the range times out with a short answer.
         timeout = write_executable(
             self.root / "bin" / "timeout",
             '#!/bin/sh\n'
@@ -2349,7 +2251,6 @@ read() {
         self.assertIn("fixture-private-name", refused.stdout + refused.stderr)
         self.assert_remote_absent("topic")
         self.assertTrue(used.is_file(), "the wide walk did not reach rev-list")
-        # A walk that did not finish narrows nothing: the original range is scanned whole.
         self.assertEqual(self.patch_scan_commits(trace.read_text(encoding="utf-8")), everything)
 
     def test_a_push_does_not_walk_thousands_of_other_remote_tracking_refs(self) -> None:
@@ -2369,8 +2270,6 @@ read() {
         _ = self.ok("git", "push", "origin", "topic")
         self.assert_remote_tip(tip, "topic")
         events = trace.read_text(encoding="utf-8")
-        # The small range needs no narrowing, but main's finding needs the destination's live tips: one
-        # lookup of all its branches, with no pattern per tracking ref and no walk over tracking refs.
         live = [line for line in events.splitlines() if '"event":"start"' in line and ',"ls-remote",' in line
                 and dumps(str(self.remote)) in line]
         self.assertEqual(len(live), 1, live)
@@ -2404,7 +2303,6 @@ read() {
                 _ = file.write("zebracorn-fixture\n")
             _ = self.ok("git", "add", path)
             _ = self.ok("git", "-c", "commit.gpgSign=false", "commit", "-q", "--amend", "--no-edit")
-            # The same tree with two parents is already scanned by --remerge-diff.
             control = self.ok("git", "commit-tree", "HEAD^{tree}", "-p", "a", "-p", "b", "-m", "Two parents")
             refused = self.run_command("git", "push", "origin", f"{control}:refs/heads/control")
             self.assertNotEqual(refused.returncode, 0, refused.stdout)
@@ -2422,8 +2320,6 @@ read() {
         self.assert_remote_tip(clean, "clean")
 
     def partial_conflicted_merge(self, resolution: str, *, one_sided: bool = False) -> str:
-        # Populate many loose-object cache shards so remerge writes into a shard Git has
-        # already checked while prefetching the three input trees (Git 2.56's stale cache bug).
         def write_conflicts(side: str) -> None:
             for i in range(50):
                 _ = (self.repo / f"conflict-{i}").write_text(f"{side} {i}\n", encoding="utf-8")
@@ -2466,7 +2362,6 @@ read() {
         trace_path = self.tmpdir / "packets"
         self.env["GIT_TRACE_PACKET"] = str(trace_path)
         _ = self.ok("git", "push", "guarded", "merge-probe:main")
-        # Committed blobs must be fetched, but every request must be for a real blob.
         wants = self.ok(
             "bash", "-o", "pipefail", "-ec",
             'awk \'/fetch> want / { print $NF }\' "$1" | sort -u | '
@@ -2489,7 +2384,6 @@ read() {
         _ = self.partial_conflicted_merge("clean resolution")
         _ = self.ok("git", "remote", "set-url", "origin", (self.root / "unreachable.git").as_uri())
 
-        # Both parents are already held by the destination. Isolate the failure in merge prep.
         old = self.ok("git", "rev-parse", "refs/remotes/guarded/topic")
         refused = self.run_command("git", "push", "guarded", "merge-probe:topic")
         self.assertNotEqual(refused.returncode, 0, refused.stdout)
@@ -2504,7 +2398,6 @@ read() {
         parent = self.commit("public base")
         tip = self.commit("public child")
         self.partial_clone("--no-checkout", "--depth=1", known=())
-        # Expose the missing parent instead of telling Git to treat the child as a shallow root.
         (self.repo / ".git" / "shallow").unlink()
         missing = self.run_command("git", "--no-lazy-fetch", "cat-file", "-e", parent)
         self.assertNotEqual(missing.returncode, 0, missing.stdout)

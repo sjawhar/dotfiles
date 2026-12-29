@@ -108,7 +108,7 @@ def rows(root: Path, start: str, end: str, actor: re.Pattern) -> list[dict]:
                 continue
             did = field(env, "id")
             key = (sid, did)
-            if key in seen:  # the same file copied from two pods
+            if key in seen:
                 continue
             seen.add(key)
             out.append({

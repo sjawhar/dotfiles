@@ -1,17 +1,10 @@
 #!/usr/bin/env bash
-# Run one rocqperf -> sami-devbox delta pass from a plan (delta-plan.py), tree by tree
-# (dispatch://INFRA-993 step 3). Run on sami-rocqperf, as sami (sudo for the reads).
-# rsync -aHAX --numeric-ids --update, no --delete, no --inplace; the receiver runs as root under
-# cgroup-guard. EXCLUDE and the scope files become rsync excludes. Before each tree it waits while
-# the copy monitor holds the disks (durable trees: nvme0n2 busy; others: md127 read wait or floors).
-# Usage: delta-run.sh PLAN.tsv DEST_ROOT_MAP   e.g. delta-run.sh plan.tsv /mnt/nvme/sami=/mnt/nvme/sami
 set -u
 PLAN=$1 MAP=$2
 D=/mnt/durable/sami/devbox-copy
 SRC_ROOT=${MAP%%=*} DST_ROOT=${MAP#*=}
 LOG=$D/delta-$(date -u +%Y%m%dT%H%MZ)-$(basename "$SRC_ROOT").log
 EXF=$(mktemp)
-# Rule files -> rsync filters, anchored at SRC_ROOT.
 for f in $D/EXCLUDE $D/SCOPE-base-nvme-sami $D/SCOPE-nvme-sami; do
   [[ -f $f ]] || continue
   while read -r kind arg; do
@@ -33,7 +26,6 @@ while IFS=$'\t' read -r act path why; do
   while held; do sleep 60; done
   rel=${path#"$SRC_ROOT"/}
   echo "start $rel $(date -u +%FT%TZ)" >>"$LOG"
-  # A directory copies as dir/ into dir/; a single file (e.g. /mnt/durable/README.md) as itself.
   if [[ -d $path && ! -L $path ]]; then s="$path/" t="$DST_ROOT/$rel/"; else s="$path" t="$DST_ROOT/$rel"; fi
   out=$(sudo -n nice -n 19 ionice -c3 rsync -aHAX --numeric-ids --update --mkpath --stats ${BWLIMIT:+--bwlimit=$BWLIMIT} --filter="merge $EXF" \
     -e "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -l sami" \

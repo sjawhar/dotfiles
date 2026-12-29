@@ -19,7 +19,6 @@ from pathlib import Path
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SHIM = DOTFILES / "shims" / "omp"
-# The real yq, found through mise before a test moves HOME and PATH: the shim uses it for model overlays.
 REAL_YQ = subprocess.run(
     [str(DOTFILES / "bin" / "mise") if (DOTFILES / "bin" / "mise").exists() else "mise", "which", "yq"],
     capture_output=True, text=True, check=True,
@@ -28,7 +27,6 @@ REAL_YQ = subprocess.run(
 
 def write_stub(directory: Path, name: str, body: str) -> None:
     path = directory / name
-    # A link here may point at a real tool (yq): replace the link, never write through it.
     path.unlink(missing_ok=True)
     path.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
@@ -94,11 +92,8 @@ def default_layout(root: Path, config_dir: str = ".omp") -> Scratch:
     stubs = root / "bin"
     stubs.mkdir()
     (stubs / "yq").symlink_to(REAL_YQ)
-    # `mise env -s bash` puts the pinned release's install dir on PATH.
     tool = home / ".mise" / "installs" / "github-sjawhar-oh-my-pi" / "1.0.0" / "bin"
     tool.mkdir(parents=True)
-    # The stub omp prints its arguments and the profile, overlay, Claude and context variables it was
-    # started with.
     write_stub(
         tool,
         "omp",
@@ -121,12 +116,7 @@ def default_layout(root: Path, config_dir: str = ".omp") -> Scratch:
         "PATH": f"{stubs}:/usr/bin:/bin",
         "TMPDIR": str(root),
         "XDG_CONFIG_HOME": str(home / ".config"),
-        # No memory scope: with no user manager here each launch would wait out the shim's
-        # 10 s scope retry, and the memory ceiling has its own test.
         "OMP_MEMORY_SCOPE": "off",
-        # scripts/agent-session makes directories under /mnt/nvme/<user> (or /mnt/scratch/<user>)
-        # and /mnt/durable/<user> where they exist. A big-disk home that does not exist and no
-        # durable disk keep every launch's writes inside ROOT.
         "AGENT_SESSION_NVME_HOME": str(root / "no-nvme"),
         "AGENTBOX_DURABLE": "none",
     }
@@ -135,7 +125,6 @@ def default_layout(root: Path, config_dir: str = ".omp") -> Scratch:
     return Scratch(home, targets, omp, stubs, dotfiles, env)
 
 
-# The ways a launch names its profile; the machine file is $XDG_CONFIG_HOME/omp/profile.
 NAMINGS = ("--profile NAME", "--profile=NAME", "OMP_PROFILE=NAME", "PI_PROFILE=NAME", "machine file")
 
 
@@ -145,14 +134,10 @@ def mark(scratch: Scratch, overlay: bool) -> Path:
     agent = profile / "agent"
     (agent / ".mirror-src").mkdir(parents=True)
     (profile / ".no-shared-setup").touch()
-    # The overlay setup opens the lock for writing, which empties it.
     (profile / ".share.lock").write_text("held", encoding="utf-8")
-    # The mirror prunes a link the default lacks and re-points one the default holds.
     (agent / "retired").symlink_to(scratch.targets / "retired")
     (agent / "agents").symlink_to(scratch.targets / "old-agents")
-    # The overlay setup moves a real file into the default and links to it there.
     (agent / "own.txt").write_text("the profile's own", encoding="utf-8")
-    # The shim refreshes a copy that still matches its recorded source.
     for path in (agent / "mcp.json", agent / ".mirror-src" / "mcp.json"):
         path.write_text("old copy", encoding="utf-8")
     if overlay:
@@ -198,8 +183,6 @@ def calls(log: Path) -> list[str]:
     return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
 
 
-# The tools the overlay setup runs, each a logging stub in logging_home's tree. Its yq logs only the
-# models merge (`yq eval-all`); every other call runs the real yq.
 OVERLAY_TOOLS = {"omp-models-check", "flock", "yq"}
 
 
@@ -240,13 +223,11 @@ class OmpProfileLinks(unittest.TestCase):
         self.assertEqual(link_target(profile / "plugins"), str(targets / "plugins"))
         for name in ("agents", "hooks", "prompts"):
             self.assertEqual(link_target(profile / "agent" / name), str(targets / name))
-        # A shared config file is a copy, so a write to the profile's file cannot reach the shared one.
         self.assertFalse(os.path.islink(profile / "agent" / "lsp.json"))
         self.assertEqual((profile / "agent" / "lsp.json").read_bytes(), (targets / "lsp.json").read_bytes())
         self.assertFalse(os.path.islink(profile / "agent" / "mcp.json"))
         self.assertEqual(read_json(profile / "agent" / "mcp.json"),
                          read_json(scratch.dotfiles / "omp" / "mcp.theorem.json"))
-        # Extension code stays linked: a copy would resolve its imports from the profile.
         self.assertEqual(link_target(profile / "agent/extensions/viewport.ts"), str(targets / "viewport.ts"))
 
     def logging_home(self, config_dir: str = ".omp") -> tuple[Scratch, Path]:
@@ -261,7 +242,6 @@ class OmpProfileLinks(unittest.TestCase):
         scripts = scratch.dotfiles / "scripts"
         scripts.unlink()
         scripts.mkdir()
-        # A link per entry, not one into the repository's scripts/, where the stub would replace the checker.
         for entry in (DOTFILES / "scripts").iterdir():
             if entry.name != "omp-models-check":
                 (scripts / entry.name).symlink_to(entry)
@@ -285,7 +265,6 @@ class OmpProfileLinks(unittest.TestCase):
         elif how == "machine file":
             (scratch.home / ".config" / "omp").mkdir(exist_ok=True)
             (scratch.home / ".config" / "omp" / "profile").write_text(f"{name}\n", encoding="utf-8")
-            # The shim exports the file's name as OMP_PROFILE.
             started = f"PROFILE {name} unset"
         else:
             raise ValueError(f"unknown naming: {how!r}")
@@ -297,7 +276,6 @@ class OmpProfileLinks(unittest.TestCase):
         """The marked PROFILE, launched HOW: the shim writes nothing in it and runs none of the
         overlay's tools."""
         before = record(profile)
-        # The launch first, so a shim that ignores the marker fails on what it did.
         self.launch(scratch, how, profile.name)
         self.assertEqual(record(profile), before, "the shim wrote in a marked profile")
         self.assertEqual(calls(log), [], "the shim ran the overlay's tools for a marked profile")
@@ -381,7 +359,6 @@ class OmpProfileLinks(unittest.TestCase):
             with self.subTest(name=name):
                 shared, (v1, _, _), parse = self.shared_versions(name)
                 shared.write_text(v1, encoding="utf-8")
-                # The mcp.json case's launch already gave the profile its own lsp.json.
                 (agent / name).unlink(missing_ok=True)
                 (agent / name).symlink_to(shared)
                 self.assert_launched(self.omp_run("--profile", "theorem"))
@@ -519,7 +496,6 @@ class OmpProfileLinks(unittest.TestCase):
         (self.home / ".config" / "omp" / "profile").write_text("theorem\n", encoding="utf-8")
         self.assertEqual(self.launched_env(), ("theorem", "unset"))
         self.assert_mirrors_canonical(self.omp / "profiles" / "theorem")
-        # A flag or a defined variable still wins over the file.
         self.assertEqual(self.launched_env("--profile", "other"), ("unset", "unset"))
         self.assertEqual(self.launched_env(OMP_PROFILE="other"), ("other", "unset"))
         self.assertEqual(self.launched_env(PI_PROFILE="other"), ("unset", "unset"))
@@ -528,8 +504,6 @@ class OmpProfileLinks(unittest.TestCase):
     def test_the_default_profile_stays_reachable_beside_a_machine_file(self) -> None:
         (self.home / ".config" / "omp").mkdir()
         (self.home / ".config" / "omp" / "profile").write_text("theorem\n", encoding="utf-8")
-        # omp drops OMP_PROFILE in a default-profile session, so the marker is what keeps an omp
-        # that session starts with no profile named in the default.
         for args, extra in ((("--profile", "default"), {}), (("--profile=default",), {}), ((), {"OMP_PROFILE": ""}),
                             ((), {"OMP_PROFILE": "default"}), ((), {"OMP_IN_DEFAULT_PROFILE": "1"})):
             with self.subTest(args=args, env=extra):
@@ -537,7 +511,6 @@ class OmpProfileLinks(unittest.TestCase):
                 self.assertEqual(in_default, "1")
                 self.assertNotEqual(omp_profile, "theorem")
         self.assertFalse((self.omp / "profiles").exists())
-        # Naming a profile clears the marker for that session's own children.
         self.assertEqual(self.launched_env("--profile", "theorem", OMP_IN_DEFAULT_PROFILE="1"), ("unset", "unset"))
 
     def test_a_machine_without_the_file_exports_nothing_new(self) -> None:

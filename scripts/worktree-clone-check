@@ -51,7 +51,7 @@ from pathlib import Path
 
 try:
     import numpy as np
-except ImportError:  # the listing and the gate still work; the duplication number needs it
+except ImportError:
     np = None
 
 GIT_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
@@ -215,7 +215,7 @@ class Clone:
         self.gitdir = child / ".git"
         self.total = self.git = self.git_shared = 0
         self.duplicated = 0
-        self.packs: list[tuple[Path, int, tuple[int, int]]] = []  # path, bytes, (dev, inode)
+        self.packs: list[tuple[Path, int, tuple[int, int]]] = []
 
     def measure(self, seen: set[tuple[int, int]]) -> None:
         self.git, self.git_shared = tree_bytes(self.gitdir, seen)
@@ -287,8 +287,6 @@ def duplication(ordered: list[Clone]) -> tuple[int, int]:
                 continue
             ids, sizes = parsed
             ids_parts.append(ids)
-            # A pack reached through a second hardlink is the same bytes on disk, and the store
-            # that met it first is charged for them: here its objects exist and cost nothing.
             size_parts.append(np.zeros_like(sizes) if inode in inodes else sizes)
             inodes.add(inode)
         if not ids_parts:
@@ -298,7 +296,7 @@ def duplication(ordered: list[Clone]) -> tuple[int, int]:
         order = np.argsort(ids, kind="stable")
         ids, sizes = ids[order], sizes[order]
         keep = np.ones(len(ids), dtype=bool)
-        keep[1:] = ids[1:] != ids[:-1]  # one object counted once, even if two packs hold it
+        keep[1:] = ids[1:] != ids[:-1]
         ids, sizes = ids[keep], sizes[keep]
         if union.size:
             at = np.searchsorted(union, ids)

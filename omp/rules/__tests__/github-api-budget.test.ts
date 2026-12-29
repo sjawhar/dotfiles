@@ -9,7 +9,6 @@ import {
 	loopDensityWorkloads,
 } from "./github-api-budget.workloads";
 
-// Run with an installed Omp: bun test omp/rules/__tests__/github-api-budget.test.ts
 const omp = Bun.which(process.env.OMP_BIN ?? "omp");
 if (!omp) throw new Error("Install Omp or set OMP_BIN to the Omp executable");
 
@@ -18,12 +17,10 @@ const ruleName = basename(rule, extname(rule));
 const home = mkdtempSync(join(tmpdir(), "omp-budget-test-"));
 afterAll(() => rmSync(home, { recursive: true, force: true }));
 
-// Omp scans serialized arguments for bash and eval, and unescaped file content for write.
 const bash = (command: string) => ({ tool: "bash", snippet: JSON.stringify({ command }) });
 const python = (code: string) => ({ tool: "eval", snippet: JSON.stringify({ language: "py", code }) });
 const write = (file: string, snippet: string) => ({ tool: "write", file, snippet });
 
-// The gateway watcher paged through a workflow's runs, then paged each run's jobs, every 120 seconds.
 const listWorkflowRuns = `for pg in 1 2 3; do ./ghr.sh api "repos/x/y/actions/workflows/ci.yaml/runs?per_page=100&page=$pg&created=>=$since" --jq '.workflow_runs[].id'; done`;
 const denseShell = 'for a in x; do for b in y; do echo "actions/unrelated/$b"; done; done; '.repeat(1_500);
 const queuedCompare = `repo=repos/x/y
@@ -469,7 +466,6 @@ done
 ./ghr.sh api "repos/x/y/actions/workflows/ci.yaml/runs"`),
 		fires: false,
 	},
-	// Known quota-heavy endpoints also trigger the advisory on a single read.
 	{
 		name: "single literal job-log read",
 		input: write("collect.py", `requests.get("https://api.github.com/repos/x/y/actions/jobs/123/logs")`),

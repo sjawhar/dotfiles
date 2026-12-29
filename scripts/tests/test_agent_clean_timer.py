@@ -55,7 +55,6 @@ INSTALLED = {"devbox/agent-clean": "usr/local/sbin/agent-clean",
              "devbox/agent-clean.service": "etc/systemd/system/agent-clean.service",
              "devbox/agent-clean.timer": "etc/systemd/system/agent-clean.timer"}
 DROPIN = "etc/systemd/system/agent-clean.service.d/50-user.conf"
-# The timer as a run that armed it leaves it: the stub answers from these, not from what it did.
 ARMED = {"STUB_STATE": "enabled", "STUB_ACTIVE": "active"}
 
 
@@ -80,7 +79,6 @@ class AgentCleanTimer(unittest.TestCase):
         write_stub(stubs, "systemctl", SYSTEMCTL_STUB)
         write_stub(stubs, "systemd-detect-virt", "echo none")
         self.log = self.root / "calls.log"
-        # As this user the stub sudo cannot make a file root's, so INSTALL_OWNER is this user here.
         self.env = {"PATH": f"{stubs}:/usr/bin:/bin", "HOME": str(self.root / "home"), "STUB_LOG": str(self.log),
                     "INSTALL_ROOT": str(self.install_root), "INSTALL_OWNER": f"{os.getuid()}:{os.getgid()}"}
 
@@ -129,12 +127,10 @@ class AgentCleanTimer(unittest.TestCase):
         calls = self.calls()
         enable = calls.index("sudo systemctl enable --now agent-clean.timer")
         self.assertEqual(calls[enable + 1], "systemctl enable --now agent-clean.timer")
-        # The files, then needrestart's file, then the timer.
         needrestart = min(i for i, c in enumerate(calls) if c.startswith("sudo mktemp "))
         self.assertLess(calls.index("systemctl daemon-reload"), needrestart)
         self.assertLess(needrestart, enable)
         self.assertIn("agent-clean.timer: armed (Thu 2026-12-17 00:00:00 UTC)", r.stdout)
-        # A second run finds every file in place: nothing written, no reload, the timer enabled again.
         self.log.unlink()
         r = self.install(armed=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -143,7 +139,6 @@ class AgentCleanTimer(unittest.TestCase):
         self.assertIn("systemctl enable --now agent-clean.timer", self.calls())
 
     def test_a_copy_with_the_right_bytes_but_an_unsafe_mode_is_installed_again(self) -> None:
-        # Sol's review of 7792a501: a user-owned 0777 script with matching bytes stayed, and root runs it.
         self.on_the_box()
         _ = self.install()
         script = self.install_root / INSTALLED["devbox/agent-clean"]
@@ -159,8 +154,6 @@ class AgentCleanTimer(unittest.TestCase):
         self.assertIn(f"{script} differs from", r.stdout)
 
     def test_needrestart_lists_agent_clean_and_never_restarts_it(self) -> None:
-        # 2026-12-25 06:09Z: needrestart, run by unattended-upgrades after a libexpat1 update,
-        # restarted agent-clean.service in the middle of its session-tmp step.
         self.on_the_box()
         units = self.install_root / "usr" / "lib" / "systemd" / "system"
         units.mkdir(parents=True)
@@ -169,7 +162,6 @@ class AgentCleanTimer(unittest.TestCase):
         conf = self.needrestart_conf()
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        # The check read needrestart's configuration, and for agent-clean.service alone.
         self.assertIn("\nensure_needrestart_keeps: agent-clean.service: listed, not restarted\n", r.stdout)
         self.assertEqual(conf.read_text(encoding="utf-8"),
                          "# Written by installers/lib.sh (ensure_needrestart_keeps): needrestart lists these"
@@ -180,7 +172,6 @@ class AgentCleanTimer(unittest.TestCase):
         self.assertIn(f"ensure_needrestart_keeps: {conf} is in place already", r.stdout)
 
     def test_every_sudo_call_is_sudo_n_the_needrestart_files_too(self) -> None:
-        # The stub refuses `sudo` without -n, as sudo does where it would ask for a password.
         self.on_the_box()
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -189,8 +180,6 @@ class AgentCleanTimer(unittest.TestCase):
         self.assertEqual([c for c in self.calls() if c.startswith("sudo without -n")], [])
 
     def test_every_sudo_call_finds_the_same_sudo(self) -> None:
-        # installers/lib.sh puts ~/.local/bin first on PATH: sourced after the first sudo, it would
-        # send later calls to another sudo than the first.
         self.on_the_box()
         home_bin = self.root / "home" / ".local" / "bin"
         home_bin.mkdir(parents=True)
@@ -223,7 +212,6 @@ class AgentCleanTimer(unittest.TestCase):
         self.assertIn("agent-clean.timer: did not register", r.stderr)
 
     def test_a_timer_that_does_not_register_still_gets_needrestarts_file(self) -> None:
-        # NrReview2: the timer step ran before needrestart's, so its failure left no protection.
         self.on_the_box()
         conf = self.needrestart_conf()
         r = self.install(STUB_UNLISTED="1")
@@ -233,8 +221,6 @@ class AgentCleanTimer(unittest.TestCase):
         self.assertIn("agent-clean.service: listed, not restarted", r.stdout)
 
     def test_a_disabled_timer_after_a_failed_first_enable_is_armed_on_the_next_run(self) -> None:
-        # NrReview2 on f77701d6: with disabled, inactive timers left alone, a first `enable --now`
-        # that failed left a timer the next run never armed. Only a masked timer is left alone.
         self.on_the_box()
         r = self.install(STUB_ENABLE_FAIL="1")
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -257,8 +243,6 @@ class AgentCleanTimer(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_a_needrestart_conflict_fails_the_run_after_agent_clean_is_installed(self) -> None:
-        # Another snippet still restarts agent-clean.service: the run fails, but only after
-        # agent-clean's files and timer are in place, so a conflict never leaves it uninstalled.
         self.on_the_box()
         _ = self.needrestart_conf("$nrconf{override_rc}{qr(^agent-clean)} = 1;\n")
         r = self.install()
@@ -291,9 +275,6 @@ class AgentCleanTimer(unittest.TestCase):
         self.assertEqual([c for c in self.calls() if c.startswith("sudo")], [])
 
     def test_check_fails_for_each_snippet_that_would_still_restart_it(self) -> None:
-        # NrProof2 and NrReview2: snippets that read needrestart's own defaults or unattended-upgrade's
-        # environment restarted agent-clean in the real apt hook while --check passed; a snippet that
-        # blacklists the unit keeps it from restarting, and --check says it is not listed.
         self.on_the_box()
         conf = self.needrestart_conf()
         _ = self.install()
@@ -313,7 +294,6 @@ class AgentCleanTimer(unittest.TestCase):
         self.assertIn("agent-clean.service: not listed (blacklist_rc), not restarted", r.stdout)
 
     def test_a_fifo_in_needrestarts_files_place_fails_check_and_is_replaced(self) -> None:
-        # NrProof2: --check read a FIFO at the path and waited for a writer that never came.
         self.on_the_box()
         conf = self.needrestart_conf()
         _ = self.install()
@@ -327,7 +307,6 @@ class AgentCleanTimer(unittest.TestCase):
         self.assertTrue(stat.S_ISREG(conf.lstat().st_mode))
 
     def test_a_fifo_in_a_copys_place_fails_check_and_is_replaced(self) -> None:
-        # The same hang in the installer's own comparison of each copy, which cmp read.
         self.on_the_box()
         _ = self.install()
         dropin = self.install_root / DROPIN
@@ -354,17 +333,12 @@ class AgentCleanTimer(unittest.TestCase):
     def test_the_unit_runs_the_seven_root_steps_every_6_hours(self) -> None:
         service = (DOTFILES / "devbox" / "agent-clean.service").read_text(encoding="utf-8")
         timer = (DOTFILES / "devbox" / "agent-clean.timer").read_text(encoding="utf-8")
-        # gocache-trim, so the shared GOCACHE stops growing between Go's own 5-day trims; second, as it
-        # takes minutes, and a step after a long one may not run before the budget ends the run.
-        # cache-dirs last: it walks every cache directory it may remove, and what it leaves at the
-        # budget waits for the next run.
         self.assertEqual(re.findall(r"(?m)^ExecStart=(.*)$", service),
                          ["/usr/local/sbin/agent-clean docker-volumes gocache-trim session-tmp scratch-mktemp stale-tmp "
                           + "bazel-orphans cache-dirs --apply"])
         self.assertIn("AGENT_CLEAN_LOG=/var/lib/agent-clean/log.jsonl AGENT_CLEAN_NOTIFY=1", service)
         self.assertIn("StateDirectory=agent-clean", service)
         self.assertIn("Environment=AGENT_CLEAN_BUDGET_SECONDS=14400", service)
-        # The lowest priority, and its own caches reclaimed first.
         for line in ("Nice=19", "IOSchedulingClass=idle", "CPUSchedulingPolicy=idle", "MemoryHigh=8G"):
             self.assertIn(f"\n{line}\n", service)
         self.assertEqual(re.findall(r"(?m)^OnCalendar=(.*)$", timer), ["00/6:00"])

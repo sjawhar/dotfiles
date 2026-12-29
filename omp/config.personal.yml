@@ -1,5 +1,4 @@
 skills:
-  # See config.theorem.yml for the shared ignored skills and why they are hidden.
   ignoredSkills:
     - ce-commit-push-pr
     - ce-work
@@ -38,7 +37,6 @@ skills:
     - sentry-svelte-sdk
     - sentry-workflow
     - ctx-memory-ingest
-    # Theorem skills
     - making-explainer-videos
     - outside-message
     - skill-librarian

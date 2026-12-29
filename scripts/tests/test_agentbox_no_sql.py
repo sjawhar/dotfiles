@@ -24,7 +24,6 @@ AGENTBOX = DOTFILES / "scripts" / "agentbox"
 GATEWAY = "172.31.0.1"
 SID = "01a1f00d-0000-7000-8000-00000000a001"
 
-# Everything that needs a real host, EXCEPT mount_args and session_env, which are under test.
 NO_HOST = (
     "image_tag() { echo agentbox:test; }; build_image() { :; }; ensure_forwarders() { :; }\n"
     f"ensure_network() {{ NETWORK_GATEWAY={GATEWAY} NETWORK_SUBNET=172.31.0.0/16; }}\n"
@@ -41,7 +40,6 @@ def write_stub(directory: Path, name: str, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-# unittest constructs tests before it initializes their fixtures in setUp().
 # pyright: reportUninitializedInstanceVariable=false, reportImplicitOverride=false
 @final
 class SessionStoreInAgentbox(unittest.TestCase):
@@ -64,23 +62,17 @@ class SessionStoreInAgentbox(unittest.TestCase):
         write_stub(self.stubs, "sudo", "exit 0")
         write_stub(self.stubs, "df", "printf 'Avail\\n%s\\n' 1099511627776")
         write_stub(self.stubs, "mountpoint", "exit 1")
-        # One listener is the session database proxy; another exercises the ordinary relay.
         write_stub(self.stubs, "ss", "printf 'LISTEN 0 4096 127.0.0.1:5432 0.0.0.0:*\\nLISTEN 0 4096 127.0.0.1:5005 0.0.0.0:*\\n'")
         self.sqlite = self.root / "SQLITE"
         write_stub(self.stubs, "sqlite3", f'echo "$*" >>"{self.sqlite}"; exit 0')
         dot = self.root / "dotfiles"
         write_stub(dot / "scripts", "envoy-nats-seed", "exit 1")
-        # The real snapshot, which writes the box's private Docker config and its (empty) bind
-        # list into the fixture's box tree: mount_args reads that list, and a stub that writes
-        # nothing made this test depend on the host's own ~/.docker.
         (dot / "scripts" / "agentbox-docker-snapshot").symlink_to(DOTFILES / "scripts" / "agentbox-docker-snapshot")
         write_stub(dot / "scripts", "on-google-vm", "exit 1")
         write_stub(dot / "scripts", "omp-session-live", "exit 1")
         write_stub(dot / "scripts", "agent-session", '[[ "${AGENT_SESSION_PREPARE_ONLY:-}" == 1 ]]')
         (dot / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
         (dot / "agentbox").symlink_to(DOTFILES / "agentbox")
-        # mount_args refuses a box with no secretsd socket to bind. The fixture's own socket, so the
-        # test does not depend on the host running secretsd (a Legion pod does not).
         self.secretsd = self.root / "secretsd.sock"
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(self.secretsd))
@@ -96,8 +88,6 @@ class SessionStoreInAgentbox(unittest.TestCase):
             "AGENTBOX_RUN_BASE": str(self.root / "run"),
             "AGENTBOX_BOXES": str(self.root / "boxes"),
             "AGENTBOX_DISKS": str(self.root / "disks"),
-            # The box's exit row, in the fixture and not in this host's
-            # /mnt/durable/<user>/agentbox-exits.tsv.
             "AGENTBOX_EXITS": str(self.root / "agentbox-exits.tsv"),
             "AGENTBOX_DISK": "0",
             "AGENT_SECRETS_URL": "https://broker.example",
@@ -128,8 +118,6 @@ class SessionStoreInAgentbox(unittest.TestCase):
         _ = overlay.write_text("skills: {customDirectories: [installed]}\n")
         rules.symlink_to(live / ".claude/CLAUDE.md")
         before = (overlay.read_bytes(), rules.readlink())
-        # Use the executable's real dispatch and self-copy; keep the actual launch
-        # off the machine by replacing only the image/host and container boundary.
         bootstrap = self.root / "bootstrap"
         _ = bootstrap.write_text(
             f"""before_new() {{
@@ -209,7 +197,6 @@ trap before_new DEBUG
         self.assertEqual(argv[:2], ["agentbox", "new"])
         self.dsn.parent.mkdir(parents=True)
         _ = self.dsn.write_text("postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable\n")
-        # Run the printed command's actual host launcher through its Docker boundary.
         launch = self.run_bash(f"SECRETSD_SOCK={self.secretsd}\n{NO_HOST}cmd_new {shlex.join(argv[2:])}")
         self.assertEqual(launch.returncode, 0, launch.stderr)
         docker_argv = self.run_args.read_text().splitlines()
@@ -303,7 +290,6 @@ trap before_new DEBUG
         _ = (proc / "environ").write_bytes(b"OMP_PROFILE=pbc\0OMP_SESSION_STORAGE=sql\0OMP_SESSION_SQL_DSN_FILE=/run/dsn\0")
         got = self.run_bash("move_session_env 1101", {"AGENTBOX_PROC": str(self.root / "proc")})
         self.assertEqual(got.stdout, "-e\nOMP_PROFILE=pbc\n", got.stderr)
-        # A file-mode move does not consult the sweep's deleted-file records.
         _ = (proc / "environ").write_bytes(b"OMP_PROFILE=pbc\0")
         record = self.root / "deleted.tsv"
         swept = self.home / ".omp/agent/sessions/-lane" / f"2026-10-25T02-17-36-102Z_{SID}.jsonl"

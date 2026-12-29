@@ -81,8 +81,6 @@ minimum_release_age_excludes = [
 "github:sjawhar/knives" = "{version}"  # keep equal to the plugin tag
 """
 
-# A knives build. `gh` without the depth marker re-enters through the shim in this pid, as a
-# direct `knives gh` does through shims/gh; `--nested` starts knives again as a child process.
 KNIVES = r"""
 if [[ "${{1:-}}" == gh && -z "${{STUB_GH_DEPTH:-}}" ]]; then
     STUB_GH_DEPTH=1 exec "$STUB_SHIM" "$@"
@@ -117,9 +115,6 @@ class ShimFixture(unittest.TestCase):
         self.stale_dir = installs / "1.0.0" / "bin"
         write_stub(self.stale_dir, "knives", KNIVES.format(label="STALE"))
         write_stub(installs / "2.0.0" / "bin", "knives", KNIVES.format(label="PINNED"))
-        # DOTFILES_DIR names a checkout with no mise.toml: under this HOME, which holds no mise
-        # configuration until a case writes one, the shim would otherwise read the pin of the
-        # checkout it is in (shims/tests/test_shim_moved_home.py) and run this machine's knives.
         (self.root / ".git").mkdir()
         self.env = {
             "HOME": str(self.root),

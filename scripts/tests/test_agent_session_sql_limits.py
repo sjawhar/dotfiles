@@ -56,7 +56,6 @@ async def rpc_snapshot(command: list[str], cwd: Path, env: dict[str, str]) -> tu
         proc.stdin.close()
         try:
             async with asyncio.timeout(45):
-                # Drain late RPC events so the child can exit even if its pipe fills.
                 _ = await proc.stdout.read()
                 status = await proc.wait()
         except TimeoutError:
@@ -129,7 +128,6 @@ def runtime(tmp_path: Path) -> Runtime:
     for name, body in {
         "agent-secrets-session": 'exec "$@"',
         "gh-agent-config": "echo /nonexistent",
-        # The census boundary is injected; a separate test exercises real host and box writers.
         "omp-session-live": '[[ "${1:-}" == --list ]] || exit 1; cat >/dev/null\n'
                             + 'if [[ -n ${LIVE_ID:-} ]]; then printf "%s\\n" "$LIVE_ID"; fi',
     }.items():
@@ -187,8 +185,6 @@ def test_implicit_resume_leaves_skipped_transcript_recoverable(runtime: Runtime,
 def test_named_resume_never_opens_an_older_sql_copy(runtime: Runtime, case: str) -> None:
     launch, work, env, dsn, transcript, sid, turn = runtime
     explicit_resume = launch + ["--model", "fixture/fixture", "--resume", sid]
-    # Seed PostgreSQL through the real adopter. A byte-identical named resume
-    # is the positive control for both the launcher and the pinned runtime.
     assert asyncio.run(rpc_snapshot(explicit_resume, work, env))[0] == sid
     stored_id, history = asyncio.run(rpc_snapshot(explicit_resume, work, env))
     assert stored_id == sid and turn in json.dumps(history)
@@ -239,7 +235,6 @@ def test_resume_compares_local_bytes_with_sql_prefix(runtime: Runtime, case: str
     if case == "root-and-child-prefixes":
         child.parent.mkdir()
         _ = child.write_bytes(child_prefix + b'{"type":"message"}\n')
-    # Adopt the full SQL history, then set the local files to the state at resume.
     adopter = ["/usr/bin/python3", str(Path(env["DOTFILES_DIR"]) / "scripts/omp-session-adopt.py")]
     adopt_env = env | {"OMP_SESSION_SQL_DSN_FILE": str(dsn), "OMP_SESSION_IMPORT_SCOPE": "1"}
     seeded = subprocess.run(adopter + ["adopt", str(transcript)], cwd=work, env=adopt_env,
@@ -340,7 +335,6 @@ INSERT INTO public.omp_session_files_parts (path, start_offset, content) VALUES 
 COMMIT;
 """, text=True, timeout=15, check=True,
     )
-    # Append once, after the byte_len read and before the parts read, by the session's own route.
     appended = tmp_path / "appended"
     shim = tmp_path / "psql-shim"
     shim.mkdir()
@@ -369,7 +363,6 @@ sys.exit(subprocess.run([{real!r}] + sys.argv[1:], input=sent, text=True).return
         cwd=work, env=env | {"OMP_SESSION_SQL_DSN_FILE": str(dsn), "PATH": f"{shim}:{env['PATH']}"},
         capture_output=True, text=True, timeout=30, check=False,
     )
-    # Control: without this the check would pass on a row that never moved, proving nothing.
     assert appended.is_file(), f"the parts read never ran, so nothing appended: {result.stderr}"
     assert "noncontiguous" not in result.stderr, result.stderr
     assert result.returncode == 0, result.stderr
@@ -438,7 +431,6 @@ ON CONFLICT (path) DO UPDATE SET content = excluded.content, byte_len = excluded
     def check() -> subprocess.CompletedProcess[str]:
         return subprocess.run(adopter, cwd=work, env=adopt_env, capture_output=True, text=True, timeout=30, check=False)
 
-    # Seed the state of an exact import without requiring the private importer in CI.
     store(original)
     first = check()
     assert first.returncode == 0, first.stderr

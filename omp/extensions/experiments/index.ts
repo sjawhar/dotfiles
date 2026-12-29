@@ -1,35 +1,3 @@
-// The experiments extension: one extension holding the gates of experimental session features
-// (gates.ts says how a gate is read and drawn), all run from here.
-//
-//   judge_log         rates every subagent dispatch with the `@judgeLog` model role and appends the
-//                     rating to ~/.omp/judge/ratings.jsonl, routing on nothing (judge-log-core.ts)
-//   bash_gate_leading omp's bash interceptor, run from here in both arms: on, a read, grep or glob
-//                     rule blocks only the command's leading segment; off, every segment, as omp
-//                     does (bash-gate-core.ts). Its handler is not gated: the arm is read per call
-//
-// selfcompact, proactive_memory, skill_gate and rules_refresh were gated off from October and
-// November 2026 and deleted on 2026-12-24.
-//
-// A bad gate throws here, so omp loads none of it and says why. Each feature registers its
-// handlers once, through a view of `pi` whose `on` runs a handler only while that feature is on
-// for the current session; the gates resolve at session_start, and again at session_switch and
-// session_branch, which move this binding to another session file. Each resolution appends one
-// `experiments` custom entry naming every feature's gate, draw and outcome, unless the session's
-// latest such entry already says the same (a resumed session). A handler that throws or rejects
-// is logged through omp's logger and its feature stays off until the next resolution; the others
-// keep running. The installer links only this file; its imports resolve from its real path.
-//
-// Live instruction experiments (live.ts) change system prompt text for a share of root session trees,
-// declared in the machine-local ~/.omp/live-experiment.json (OMP_LIVE_EXPERIMENT_FILE names another
-// path). Each run's assignment and the sha256 of its blocks go into the same `experiments` entry,
-// under `live`, whenever they differ from the last one the session recorded.
-//
-// The transform `vendor-base` puts the vendor's system prompt (Claude Code's on Anthropic models,
-// Codex's on OpenAI models) in place of omp's base sections, in an experiment's arm or, as the
-// configuration's `default`, for every tree no active transform experiment decides. Its code and
-// the vendors' texts are installed from internal theorem-labs/agent-infra into
-// <agent dir>/vendor-base/vendor-base.ts and never enter this public repository; with no installed
-// file the transform does not apply.
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -55,26 +23,19 @@ type Ctx = {
 };
 
 type VendorBase = {
-	/** Absent before version 2 of the vendor code. */
 	VERSION?: string;
-	// `tools`: the session's active tools. A row about a tool applies only when the session has it; code before
-	// INFRA-9191 ignores the option.
 	vendorBase(blocks: readonly string[], model: LiveModel | undefined, opts: { subagent: boolean; tools?: readonly string[] }): string[] | undefined;
 	vendorBasePayload(payload: unknown, model: LiveModel | undefined, opts: { subagent: boolean; tools?: readonly string[] }): unknown;
 };
 
-// The agent directory of the running profile: omp's own resolver inside omp, else its override variable.
 async function agentDir(): Promise<string> {
 	try {
-		// A runtime module of omp, absent outside it (in the tests).
 		return (await import("@oh-my-pi/pi-utils")).getAgentDir();
 	} catch {
 		return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".omp", "agent");
 	}
 }
 
-// The file is checked at every use and imported again when it changed (a new install renames a new
-// directory over the old), so running sessions take an install at their next run or request.
 function vendorBaseTransform(): NamedTransform {
 	let loaded: { key: string; module: Promise<VendorBase> } | undefined;
 	const load = async (): Promise<VendorBase | undefined> => {
@@ -86,7 +47,6 @@ function vendorBaseTransform(): NamedTransform {
 		}
 		const key = `${info.dev}-${info.ino}-${info.size}-${info.mtimeMs}`;
 		if (loaded?.key !== key) {
-			// The query names a new module for a changed file; Bun would return the cached one otherwise.
 			const module = import(`${path}?v=${key}`) as Promise<VendorBase>;
 			loaded = { key, module };
 			module.catch(() => {
@@ -128,7 +88,6 @@ export default function experiments(pi: ExtensionAPI): void {
 	pi.on("session_start", resolveSession);
 	pi.on("session_switch", resolveSession);
 	pi.on("session_branch", resolveSession);
-	// Before the first resolution a call gets the off arm, which is omp's own behavior.
 	bashGate(pi, () => current?.features.bash_gate_leading.on === true);
 
 	const fail = (feature: Feature, event: string, error: unknown) => {
@@ -158,7 +117,6 @@ export default function experiments(pi: ExtensionAPI): void {
 		register(view);
 	}
 
-	// A subagent whose file names no root gets no arm: its own id would split it from its root.
 	const liveRun = (ctx: Ctx): LiveRun => {
 		const sm = ctx.sessionManager;
 		const subagent = ctx.agent?.kind === "sub";
@@ -168,9 +126,6 @@ export default function experiments(pi: ExtensionAPI): void {
 			...(ctx.model.api ? { api: ctx.model.api } : {}),
 			...(ctx.model.maxTokens !== undefined ? { maxTokens: ctx.model.maxTokens } : {}),
 		};
-		// Read at each hook, so a run whose tools changed is changed for the tools it has now. Without them the vendor
-		// base's prompt blocks leave out every row about a tool (its request rewrite then takes the request's tools), so
-		// a failure is logged rather than hidden.
 		let tools: string[] | undefined;
 		try {
 			tools = pi.getActiveTools();
@@ -182,7 +137,6 @@ export default function experiments(pi: ExtensionAPI): void {
 	const journal = (ctx: Ctx, run: LiveRun, record: LiveRecord) => {
 		const sm = ctx.sessionManager;
 		const previous = lastLive(sm, record.layer);
-		// A session that never had an experiment and has none now records nothing.
 		if (!previous && record.experiments.length === 0 && record.configError === undefined) return;
 		if (Bun.deepEquals(previous, record)) return;
 		const root = run.rootId ?? sm.getSessionId();

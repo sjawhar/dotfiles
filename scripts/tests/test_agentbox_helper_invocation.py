@@ -12,7 +12,6 @@ from pathlib import Path
 import test_agentbox_dirs as directory_tests
 
 
-# A helper payload that answers only under the name that selects it, as a multi-call binary does.
 PAYLOAD = (
     '[ "${0##*/}" = docker-credential-named ] || exit 41\n'
     '[ "$1" = get ] || exit 42\n'
@@ -41,7 +40,6 @@ class HelperInvocation(unittest.TestCase):
         self.assertIn(f"{target}:{boxed}", binds,
                       "the helper payload is bound under its selecting name inside the box")
         self.assertIn(boxed, (aliases / "docker-credential-named").read_text())
-        # Outside a box, run the bound payload under the same basename the box gives it.
         stand_in = self.fixture.root / "boxed-helper"
         stand_in.mkdir()
         (stand_in / "docker-credential-named").symlink_to(target)

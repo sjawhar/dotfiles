@@ -50,7 +50,6 @@ NO_HOST = (
     "check_box_disk_space() { :; };\n"
     f"ensure_network() {{ NETWORK_GATEWAY={GATEWAY} NETWORK_SUBNET=172.31.0.0/16; }}\n"
     "mount_args() { :; }; clone_checkout() { :; }; close_box() { :; }\n"
-    # The collector every launch starts would walk this host's own run dir: never from a test.
     "collect_start() { :; }\n"
 )
 
@@ -80,8 +79,6 @@ class AgentboxGceMetadata(unittest.TestCase):
             "AGENTBOX_SRC": str(self.root / "src"),
             "AGENTBOX_BOXES": str(self.root / "boxes"),
             "AGENTBOX_DISK": "0",
-            # The box's record and its exit row, in the fixture and not in this host's
-            # /mnt/scratch/<user>/agentbox/disks and /mnt/durable/<user>/agentbox-exits.tsv.
             "AGENTBOX_DISKS": str(self.root / "disks"),
             "AGENTBOX_EXITS": str(self.root / "agentbox-exits.tsv"),
             "AGENT_SECRETS_URL": "https://broker.example",

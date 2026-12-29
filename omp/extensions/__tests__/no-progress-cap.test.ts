@@ -4,17 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DEFAULT_RULES, ompModules } from "./omp-interceptor";
 
-// The running-script guard imports pi-natives, and the experiments entry imports pi-ai and omp's
-// interceptor modules; none resolves outside omp. These are the stand-ins the guard's and the
-// entry's own tests use.
 mock.module("@oh-my-pi/pi-natives", () => ({ editInspect: () => ({ paths: [] }) }));
 mock.module("@oh-my-pi/pi-ai", () => ({ completeSimple: async () => undefined, retryTransientCompletion: (run: () => unknown) => run() }));
 mock.module("@oh-my-pi/pi-coding-agent/exec/settings", () => ({ cfgBashInterceptorEnabled: { override() {} }, cfgBashInterceptorPatterns: { get: () => DEFAULT_RULES } }));
 mock.module("@oh-my-pi/pi-coding-agent/tools/bash-interceptor", () => ompModules.interceptor);
 mock.module("@oh-my-pi/pi-coding-agent/tools/shell-tokenize", () => ompModules.tokenize);
-// The bound on a wait for a /proc walk; this box's walks can take seconds under load.
 process.env.OMP_RUNNING_SCRIPT_GUARD_MS = "60000";
-// Imported after the mocks and the bound, which must be in place before these modules load.
 const { default: runningScriptGuard } = await import("../running-script-guard");
 const { default: experiments } = await import("../experiments/index");
 const { NO_PROGRESS_LIMIT, NO_PROGRESS_MESSAGE } = await import("../no-progress-cap");
@@ -22,7 +17,6 @@ const { NO_PROGRESS_LIMIT, NO_PROGRESS_MESSAGE } = await import("../no-progress-
 type Handler = (event: unknown, ctx: unknown) => unknown;
 type Extension = (pi: never) => void;
 type Call = { toolName: string; input: Record<string, unknown> };
-/** One model reply; `steer` puts a message from outside the session after its results, before the next request. */
 type Reply = { text?: string; calls: Call[]; steer?: boolean };
 type Message = { role: string; content: unknown; toolCallId?: string; steering?: boolean };
 
@@ -33,14 +27,6 @@ afterEach(() => {
 
 let sessions = 0;
 
-/**
- * One omp session with `extensions` bound to it as omp binds them, each to its own `pi`, every
- * handler kept in registration order. `run` plays scripted replies through the order of omp's agent
- * loop (agent-loop.ts at the pinned release, 10ddcaea): the `context` hook before each request,
- * which ends the run when a handler aborted it; then the reply; every call's `tool_call` handlers,
- * where the first block wins and the call's result is the reason; then each call that was not
- * blocked runs and gets its `tool_result`. A reply with no call ends the run, as a final answer does.
- */
 async function session(extensions: Extension[], opts: { id?: string; file?: string; cwd?: string } = {}) {
 	const id = opts.id ?? `session-${++sessions}`;
 	const handlers = new Map<string, Handler[]>();
@@ -123,21 +109,18 @@ async function session(extensions: Extension[], opts: { id?: string; file?: stri
 
 const repeat = (n: number, reply: (place: number) => Reply): Reply[] => Array.from({ length: n }, (_, place) => reply(place));
 
-/** A fresh directory, removed after the test. */
 function scratch(): string {
 	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "no-progress-cap-")));
 	cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
 	return dir;
 }
 
-/** A bash process running `victim.sh` in `dir`, held on a fifo until the test ends. */
 async function runningScript(dir: string): Promise<string> {
 	const script = path.join(dir, "victim.sh");
 	fs.writeFileSync(script, `#!/bin/bash\necho started\nread -r _ < "$1"\necho done\n`);
 	const fifo = path.join(dir, "go.fifo");
 	expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
 	const env: Record<string, string | undefined> = { ...process.env };
-	// The guards of omp sessions this box started before 2026-11-01 act on shells that carry it.
 	delete env.OMPCODE;
 	const proc = Bun.spawn(["bash", "victim.sh", fifo], { cwd: dir, env, stdout: "pipe" });
 	cleanups.push(() => proc.kill());
@@ -151,10 +134,6 @@ async function runningScript(dir: string): Promise<string> {
 	return script;
 }
 
-/**
- * The experiments entry with judge_log off, its gates read at binding: its bash gate (the `off` arm,
- * omp's rules) refuses `cat` and runs `echo`.
- */
 function bashGate(): Extension {
 	const saved = { ...process.env };
 	return pi => {

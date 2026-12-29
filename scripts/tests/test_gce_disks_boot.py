@@ -32,8 +32,6 @@ DOTFILES = Path(__file__).resolve().parents[2]
 DEVBOX = DOTFILES / "devbox"
 SCRIPT = DEVBOX / "gce-disks"
 GCE_HOST = DEVBOX / "gce-host.sh"
-# The first line of the script's main part, which needs root and acts on the machine's disks. The
-# tests source every line before it, which sets constants and defines functions only.
 MAIN = '((EUID == 0)) || die "run as root (devbox/gce-disks.service)"\n'
 UNITS = ("gce-disks-ready.target", "gce-disks-trash.service")
 
@@ -93,11 +91,6 @@ def lay_out(root: Path, files: dict[str, str]) -> None:
         _ = path.write_text(text, encoding="utf-8")
 
 
-# Run inside `unshare -rm`, with the layout the test made under $ROOT/before. It stops before
-# bind_tmp unless /mnt/scratch and /var/tmp are this namespace's tmpfs file systems, so a run that
-# could not make them changes nothing of the machine's. Each boot then runs bind_tmp, after the
-# first with $ROOT/boot<N>/tmp's entries put in the scratch /tmp as that boot's leftovers; the
-# result is copied to $ROOT/after, as the namespace and its mounts end with this shell.
 IN_NAMESPACE = r"""
 set -euo pipefail
 mount -t tmpfs none /mnt
@@ -137,7 +130,6 @@ cp -a /mnt/scratch/. "$ROOT/after/scratch/"
 cp -a /var/tmp/. "$ROOT/after/boot-var-tmp/"
 """
 
-# What an earlier boot left on the scratch disk, and what this boot's boot disk holds in /var/tmp.
 OLD_TMP = {
     "old-file": "left by the earlier boot\n",
     ".hidden": "a dot file\n",
@@ -230,7 +222,6 @@ class BindTmpTest(unittest.TestCase):
                          with_dirs({**KEPT_VAR_TMP, "made-on-the-boot-disk": BOOT_VAR_TMP["made-on-the-boot-disk"]}))
         self.assertEqual(tree(self.root / "after" / "boot-var-tmp"),
                          with_dirs({"systemd-private-4567-resolved.service-EfGh/tmp/": ""}))
-        # Every entry the boot's cleanup removes is in the trash, whole, for the trash unit.
         self.assertEqual(self.set_aside(), sorted([aside("tmp", OLD_TMP), aside("var-tmp", OLD_PRIVATE)]))
 
     def test_a_second_boot_before_the_trash_is_emptied_keeps_both(self) -> None:
@@ -322,21 +313,16 @@ class ReadyUnitsTest(unittest.TestCase):
         self.assertEqual(sorted(enabled), ["gce-disks-trash.service", "gce-disks.service"])
 
     def test_the_target_wants_every_unit_that_asserts_the_ready_file(self) -> None:
-        # -C keeps a byte-identical reinstall from moving docker.service.d's change time (gce-host.sh).
         drop_in = re.compile(re.escape(f"install -C -m 644 {DEVBOX}/gce-disks-ready.conf /etc/systemd/system/")
                              + r"(\S+)\.d/50-gce-disks-ready\.conf")
         asserting = [m[1] for call in self.install_calls() if (m := drop_in.fullmatch(call))]
-        # An empty list would pass the subset check below with nothing checked.
         self.assertIn("user@1000.service", asserting)
         wants = setting(DEVBOX / "gce-disks-ready.target", "Wants").split()
         self.assertEqual(sorted(set(asserting) - set(wants)), [])
-        # sysbox.service asserts nothing, but requires sysbox-mgr.service and fails with it.
         self.assertIn("sysbox.service", wants)
 
     def test_each_run_that_succeeds_starts_the_target(self) -> None:
         service = DEVBOX / "gce-disks.service"
-        # Not blocking: the target's units are ordered after gce-disks.service, which is still
-        # starting while ExecStartPost runs, so a blocking start would wait for itself.
         self.assertEqual(shlex.split(setting(service, "ExecStartPost")),
                          ["/usr/bin/systemctl", "--no-block", "start", "gce-disks-ready.target"])
         self.assertTrue((DEVBOX / "gce-disks-ready.target").is_file())
@@ -347,9 +333,6 @@ class ReadyUnitsTest(unittest.TestCase):
         done = subprocess.run(["systemd-analyze", "verify", *(str(DEVBOX / unit) for unit in UNITS)],
                               capture_output=True, text=True, timeout=120, check=False)
         self.assertEqual(done.returncode, 0, done.stderr)
-        # verify exits 0 after a warning such as an unknown key or a value it cannot parse, so its
-        # output about these units must be empty too; what it says of other units on the host is not
-        # theirs to answer for.
         ours = [line for line in (done.stdout + done.stderr).splitlines() if any(unit in line for unit in UNITS)]
         self.assertEqual(ours, [])
 
@@ -364,7 +347,6 @@ class ReadyUnitsTest(unittest.TestCase):
         self.assertIn("user@1000.service", asserting)
         with tempfile.TemporaryDirectory() as tmp:
             units = Path(tmp)
-            # The script is not installed here; ordering does not depend on what ExecStart runs.
             service = (DEVBOX / "gce-disks.service").read_text(encoding="utf-8")
             self.assertEqual(service.count("\nExecStart=/usr/local/sbin/gce-disks\n"), 1)
             _ = (units / "gce-disks.service").write_text(

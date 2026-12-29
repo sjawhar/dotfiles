@@ -10,10 +10,10 @@ import os
 import sys
 
 args = [x for x in sys.argv[1:] if x != "--records"]
-records = "--records" in sys.argv  # input is a find listing of `KIND SIZE PATH` records
+records = "--records" in sys.argv
 root, rule_files = args[0], args[1:]
 paths, comps, names = set(), set(), []
-for rules in rule_files:  # EXCLUDE, then optional extra rule files (e.g. a scope cut list)
+for rules in rule_files:
     with open(rules) as fh:
         for ln in fh:
             ln = ln.strip()
@@ -37,7 +37,6 @@ def excluded(rel):
     parts = rel.split(b"/")
     if comps.intersection(parts):
         return True
-    # A path rule matches the entry or any directory above it: test each ancestor in the set.
     full = rootb
     if full in paths:
         return True

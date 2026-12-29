@@ -1,22 +1,5 @@
 name: scripts-tests
 
-# The tests under scripts/tests, run as the root AGENTS.md documents: `PYTHONPATH=. uvx pytest
-# scripts/tests` from the root, on ubuntu-24.04 runners given sami-devbox's tools and layout where
-# the tests look for them. They read files all over the repository (shims/, installers/, devbox/,
-# agentbox/, agent-secrets/, .claude/, .bashrc and more), so every change runs them, not only a
-# change under scripts/. The push trigger checks main as merged, since a squash merge can land on a
-# main that moved under its pull request. scripts/dotfiles-publish merges without waiting for this
-# workflow, and no rule makes it required.
-#
-# One after another the files took 43 minutes at the median and 51 at the 90th percentile (the
-# successful scripts-tests jobs of the seven days to 2026-12-28), so shard jobs split them, each
-# running whole files one after another on a runner of its own: the files wait out real deadlines
-# and share paths and a database, so they do not run in parallel on one runner. Each shard lists the
-# test files pytest finds, and scripts/pytest-shard gives each file to one shard by the seconds it
-# took, as .github/scripts-tests-weights.json records them; `scripts/pytest-shard --weights` makes
-# that file again from the scripts-tests-shard-junit-* reports of runs on main. The scripts-tests
-# job then checks the shards: every test file pytest found ran in exactly one shard
-# (`scripts/pytest-shard --check`), and their reports together hold no skip the list does not name.
 on:
   push:
     branches: [main]
@@ -29,13 +12,10 @@ jobs:
   scripts-tests-shard:
     name: shard ${{ matrix.shard }} of ${{ strategy.job-total }}
     strategy:
-      # Every shard runs to its end, so one failure leaves the others' results to read.
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4, 5]
     runs-on: ubuntu-24.04
-    # The weights put 13.5 minutes of tests in the longest shard, test_agentbox_move.py alone, whose
-    # relauncher tests wait out real deadlines; the four others hold 9.5 each. A hung test stops here.
     timeout-minutes: 40
     services:
       postgres:
@@ -49,19 +29,9 @@ jobs:
           --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d omp_sessions"
           --health-interval 2s --health-timeout 5s --health-retries 15
     steps:
-      # No credential stays in .git/config: no test fetches from GitHub.
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      # sami-devbox's tools (.github/actions/dev-box-tools says which, and how), and these the tests
-      # call besides:
-      #   - zsh: test_agent_identity.py runs .bashrc in bash and zsh.
-      #   - socat and inotify-tools, from Ubuntu as on sami-devbox: test_agentbox_tmux_guard.py, and
-      #     test_tmux_attention.py's cockpit view.
-      #   - The pins the tests resolve through mise or find on PATH: jj, knives, yq, bun (which
-      #     `agentbox move` runs to read an omp's launch flags), tmux, codegraph, and
-      #     age (test_secretsd_installer_config.py runs the pinned age-keygen, which `mise which`
-      #     finds).
       - uses: ./.github/actions/dev-box-tools
         with:
           apt: zsh socat inotify-tools postgresql-client
@@ -69,18 +39,6 @@ jobs:
             github:sjawhar/jj github:sjawhar/knives yq bun http:tmux
             github:colbymchenry/codegraph age github:sjawhar/oh-my-pi
           binaries: jj knives yq bun tmux codegraph age
-      # The layout the tests need, mostly sami-devbox's, where the tests read it:
-      #   - Unprivileged user namespaces. Ubuntu 24.04's AppArmor restricts them
-      #     (kernel.apparmor_restrict_unprivileged_userns=1), and sami-devbox keeps that default,
-      #     which its bwrap profile (devbox/apparmor-bwrap) is made for, so these tests skip there.
-      #     The runner turns the restriction off so that they run: the mount tests of the reapers and
-      #     of gce-disks' bind_tmp in `unshare -rm`, and test_commit_identity.py's lock test in a pid
-      #     namespace of its own. The probe is the command test_session_scratch_reap.py runs.
-      #   - /mnt/nvme, a file system of its own, as sami-devbox's NVMe disk is:
-      #     test_session_tmp_reap.py's device gate, and test_disk_gate.py's second disk
-      #     (DISK_GATE_TEST_OTHER_DISK, below).
-      #   - The snap's gcloud at /snap/bin/gcloud, as sami-devbox has it:
-      #     test_agent_session_gcloud_file_logging.py runs a gcloud outside ~/.gcloud.
       - name: the dev box's layout
         run: |
           set -euo pipefail
@@ -95,10 +53,8 @@ jobs:
           mkdir /mnt/nvme/scratch
           sudo snap install google-cloud-cli --classic
           [[ -x /snap/bin/gcloud ]] || { echo "the snap installed no /snap/bin/gcloud" >&2; exit 1; }
-      # The cleaner and reaper tests use BoundedTestCase to run commands in a transient user scope.
       - name: a scope of the user manager
         run: systemd-run --user --scope --quiet --collect -p TasksMax=64 -- true
-      # Let the pinned runtime create its own schema; no private importer or copied schema.
       - name: create the session tables in the test database
         run: |
           set -euo pipefail
@@ -132,8 +88,6 @@ jobs:
           shards: ${{ strategy.job-total }}
           weights: .github/scripts-tests-weights.json
 
-  # The run's result: every shard passed, every test file pytest found was collected in exactly one
-  # shard and ran a test there, and the reports together hold no skip the list does not name.
   scripts-tests:
     needs: scripts-tests-shard
     if: always()
@@ -143,9 +97,6 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      # One directory for every shard's files, however many artifacts there are: with
-      # merge-multiple off, a lone artifact is unpacked into the path itself, and several each into
-      # a directory of its own.
       - uses: actions/download-artifact@v8
         with:
           pattern: scripts-tests-shard-junit-*

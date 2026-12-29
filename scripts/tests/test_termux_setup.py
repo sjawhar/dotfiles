@@ -185,8 +185,6 @@ exit "${PKG_EXIT:-0}"''',
         self.assertEqual(self.pkg_calls(), ["install -y openssh cloudflared", "install -y openssh cloudflared"])
 
     def test_older_host_entries_do_not_decide_ssh_oryx(self) -> None:
-        # ssh takes the first value it reads, so an older Host oryx or a Host * earlier in the
-        # phone's config must not win over the managed block.
         self.ssh_dir.mkdir(mode=0o700, exist_ok=True)
         older = (
             "Host oryx\n  HostName oryx.example-tailnet.invalid\n  User someone\n"
@@ -207,8 +205,6 @@ exit "${PKG_EXIT:-0}"''',
                 self.assertIn(older, self.config.read_text(encoding="utf-8"))
 
     def test_options_before_the_first_host_line_still_apply_to_other_hosts(self) -> None:
-        # Lines before a config's first Host line apply to every host. Once the managed block is
-        # written above them, they would sit inside Host oryx and stop applying to other hosts.
         self.ssh_dir.mkdir(mode=0o700, exist_ok=True)
         self.config.write_text(
             "ServerAliveInterval 42\nIdentityFile ~/.ssh/github\n\nHost other\n  HostName other.example\n",
@@ -233,8 +229,6 @@ exit "${PKG_EXIT:-0}"''',
         self.assertEqual(self.config.read_bytes(), first)
 
     def test_a_line_above_every_host_that_changes_ssh_oryx_fails_the_run(self) -> None:
-        # A User above the first Host line applies to oryx too and comes before the managed block,
-        # so ssh oryx would log in as someone else: the command says so and prints no key.
         self.ssh_dir.mkdir(mode=0o700, exist_ok=True)
         self.config.write_text("User someone\n\nHost other\n  HostName other.example\n", encoding="utf-8")
 

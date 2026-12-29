@@ -42,8 +42,6 @@ class AgentSessionMovedTest(unittest.TestCase):
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
         executable(dotfiles / "scripts" / "gh-agent-config", "echo /nonexistent")
         (dotfiles / "scripts" / "agent-spend-env.sh").write_text("agent_spend_env() { :; }\n", encoding="utf-8")
-        # No omp runs any session here. agent-session resumes only on that answer (exit 1): a
-        # liveness check that is missing, or exits otherwise, refuses the resume.
         executable(dotfiles / "scripts" / "omp-session-live", "exit 1")
         self.agent = self.root / "bin" / "omp"
         self.agent.parent.mkdir()
@@ -93,7 +91,6 @@ class AgentSessionMovedTest(unittest.TestCase):
             self.assertIn("LAUNCHED", result.stdout)
 
     def test_a_session_whose_move_was_rolled_back_resumes(self) -> None:
-        # The rollback removes both files; nothing else is needed for the session to resume here.
         result = self.launch("--resume", str(self.transcript))
         self.assertEqual(result.returncode, 0, result.stderr)
 

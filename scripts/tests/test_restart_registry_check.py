@@ -43,7 +43,6 @@ def test_a_child_of_a_bound_parent_is_covered():
 def test_an_unrelated_path_is_not_covered():
     mod = load()
     assert not mod.covered_by("/mnt/nvme/sami/cutover", {"/mnt/nvme/sami/wt"})
-    # A shared prefix in the NAME is not a parent directory.
     assert not mod.covered_by("/mnt/nvme/sami/wt-other", {"/mnt/nvme/sami/wt"})
 
 

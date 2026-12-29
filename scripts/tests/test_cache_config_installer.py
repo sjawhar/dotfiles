@@ -102,7 +102,6 @@ class CacheConfigInstaller(unittest.TestCase):
         self.scratch.mkdir()
         work = self.root / "work"
         work.mkdir()
-        # What omp's Python eval kernel passes on (runtime.ts's allow-list): none of the cache variables.
         kernel_env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "TMPDIR": str(self.root)}
         probes: list[tuple[str, list[str], Path, Path]] = []
         uv, bun = installed("uv"), installed("bun")
@@ -121,7 +120,6 @@ class CacheConfigInstaller(unittest.TestCase):
             return {name: subprocess.run(cmd, capture_output=True, text=True, env=kernel_env, cwd=work, check=True,
                                          timeout=60).stdout.strip() for name, cmd, _, _ in probes}
 
-        # Without the files each tool uses its home default, which nothing caps.
         self.assertEqual(cache_dirs(), {name: str(default) for name, _, default, _ in probes})
         self.install()
         self.assertEqual(cache_dirs(), {name: str(box) for name, _, _, box in probes})

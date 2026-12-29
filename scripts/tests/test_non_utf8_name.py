@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from non_utf8_name import NAME, process_named  # noqa: E402 - found through the path above
+from non_utf8_name import NAME, process_named  # noqa: E402
 
 
 class ProcessNamed(unittest.TestCase):

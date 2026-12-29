@@ -20,19 +20,10 @@ import signal
 import subprocess
 import sys
 
-# A plausible `SSH_CONNECTION`: client address and port, server address and port.
 SSH_CONNECTION = "10.0.0.1 54321 10.0.0.2 22"
-# A plausible `SSH_TTY`: the terminal sshd gave the person's session.
 SSH_TTY = "/dev/pts/7"
-# The environment of a person's own interactive SSH session, whatever that session's command
-# reads on stdin.
 SSH_PERSON = {"SSH_CONNECTION": SSH_CONNECTION, "SSH_TTY": SSH_TTY}
 
-# subprocess can start a session (start_new_session) but cannot give it a controlling terminal,
-# and a preexec_fn is not safe in a test that runs threads. So the command starts under this
-# trampoline: a session leader with no terminal yet, it takes the pty open on the fd it is given
-# (TIOCSCTTY), as sshd does for `ssh -t` and tmux for a pane, closes that fd unless it is stdin,
-# and execs the command.
 _TAKE_TERMINAL = (
     "import fcntl, os, sys, termios\n"
     "fd = int(sys.argv[1])\n"
@@ -42,10 +33,6 @@ _TAKE_TERMINAL = (
     "os.execvp(sys.argv[2], sys.argv[2:])\n"
 )
 
-# The other way round: a pty on stdin that the session does NOT control. bash started as a
-# session leader with no terminal opens the pty on its stdin by name (openat "/dev/pts/N",
-# O_RDWR|O_NONBLOCK, strace on 2026-11-17) and so takes it as its controlling terminal; the
-# command therefore runs as the child of the session leader, which can take none.
 _NOT_LEADER = (
     "import os, sys\n"
     "pid = os.fork()\n"

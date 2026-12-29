@@ -693,7 +693,6 @@ class ForwardOryxInstaller(ForwardInstallerHarness):
     def clear_call_log(self) -> None:
         self.call_log.write_text("", encoding="utf-8")
         self.systemctl_log.unlink(missing_ok=True)
-        # A later run's enrolment must leave its own stdin, not the earlier run's.
         self.enrol_stdin.unlink(missing_ok=True)
 
     def reset_oryx_service_state(self) -> None:
@@ -842,10 +841,6 @@ class ForwardOryxInstaller(ForwardInstallerHarness):
         self.assertEqual(list(self.token_file().parent.glob(".tunnel-oryx-*")), [])
 
     def test_run_after_the_old_units_are_gone_succeeds(self) -> None:
-        # systemd 255 prints nothing and exits 1 when list-unit-files matches no
-        # unit file, by exact name or by glob. forward-daemon@oryx and
-        # forward-tunnel@oryx have no unit file once the first run disabled them,
-        # and a new laptop never had one.
         no_old_unit_files = (
             "--user list-unit-files --no-legend --no-pager "
             "forward-daemon@oryx.service forward-tunnel@oryx.service"
@@ -996,7 +991,6 @@ class ForwardOryxInstaller(ForwardInstallerHarness):
                 self.assertIn("forward.sh daemon: oryx: start failed:", start.stderr)
                 self.assertIn(foreign, start.stderr)
 
-        # Another pair's loopback address on the same port does not block oryx's.
         self.reset_oryx_service_state()
         other_pair = "LISTEN 0 4096 127.0.0.2:12802 0.0.0.0:* users:((\"ssh\",pid=999,fd=3))"
         not_blocked = self.install("daemon", SS_ALWAYS="1", SS_LINES=other_pair)
@@ -1151,8 +1145,6 @@ def load(name: str) -> dict:
     return tomllib.loads((FORWARD / name).read_text(encoding="utf-8"))
 
 
-# forward's defaults for the ports a config may move. The URL channel (12800) and
-# file preview (12802) are constants, not config keys.
 DEFAULT_PORTS = {"bridge_port": 12801, "relay_port": 12803, "pcsc_port": 12804, "grant_port": 12805, "pulse_port": 12806}
 
 
@@ -1183,7 +1175,6 @@ class CommittedLegacyForwardPairs(unittest.TestCase):
                 self.assertTrue((FORWARD / daemon_name).is_file(), f"{serve_name} has no laptop side {daemon_name}")
                 serve, daemon = load(serve_name), load(daemon_name)
                 if is_tunnel(daemon):
-                    # sshd and ssh open the tunnelled connections from 127.0.0.1 at both ends.
                     self.assertEqual((serve["peer"], daemon["peer"]), ("127.0.0.1", "127.0.0.1"))
                     self.assertEqual(serve["listen"], daemon["listen"])
                 else:

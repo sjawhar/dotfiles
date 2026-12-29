@@ -27,7 +27,6 @@ class QueueFile(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name) / "attention"
-        # A drop names no server; the script takes it from TMUX, as inside a session's pane.
         self.env = {**os.environ, "OMP_ATTENTION_DIR": str(self.dir), "TMUX": "/tmp/tmux-test/default,1,0"}
 
     def tearDown(self) -> None:
@@ -73,7 +72,6 @@ class QueueFile(unittest.TestCase):
         self.assertEqual(sorted(q["pane"] for q in self.queue()), sorted(f"%{i}" for i in range(12)))
 
     def test_a_call_without_a_stamp_is_stamped_when_it_starts(self) -> None:
-        # omp sessions still on an extension that sends no stamp depend on this.
         before = int(time.time() * 1000)
         self.run_cmd("drop", "%1")
         after = int(time.time() * 1000)
@@ -82,8 +80,6 @@ class QueueFile(unittest.TestCase):
         self.run_cmd("push", line("%1", "later"), str(after + 1))
         self.assertEqual([q["title"] for q in self.queue()], ["later"])
 
-    # omp stamps each push and drop with its event's time; the script orders them by
-    # the stamp, whichever process takes the lock first.
     def test_a_push_stamped_at_or_before_its_panes_latest_stamp_is_ignored(self) -> None:
         self.run_cmd("drop", "%1", "2000")
         self.run_cmd("push", line("%1"), "1999")
@@ -93,7 +89,6 @@ class QueueFile(unittest.TestCase):
         self.assertEqual([q["pane"] for q in self.queue()], ["%1"])
 
     def test_a_drop_not_newer_than_the_queued_line_leaves_it(self) -> None:
-        # That drop answered an earlier push; the line came from a later one.
         self.run_cmd("push", line("%1"), "2000")
         self.run_cmd("drop", "%1", "1999")
         self.run_cmd("drop", "%1", "2000")
@@ -102,7 +97,6 @@ class QueueFile(unittest.TestCase):
         self.assertEqual(self.queue(), [])
 
     def test_every_arrival_order_ends_with_the_latest_event(self) -> None:
-        # An ask opens (push@100), closes (drop@150), and the turn ends (push@200).
         events = {
             "push@100": ("push", line("%1", "ask"), "100"),
             "drop@150": ("drop", "%1", "150"),
@@ -116,14 +110,12 @@ class QueueFile(unittest.TestCase):
                 self.assertEqual([(q["pane"], q["title"]) for q in self.queue()], [("%1", "turn")])
 
     def test_an_earlier_drop_does_not_lower_the_panes_latest_stamp(self) -> None:
-        # A keystroke drop and the shutdown drop can reach the lock in either order.
         self.run_cmd("drop", "%1", "3000")
         self.run_cmd("drop", "%1", "1000")
         self.run_cmd("push", line("%1"), "2000")
         self.assertEqual(self.queue(), [])
 
     def test_stamps_are_kept_per_server(self) -> None:
-        # The same pane id on two tmux servers is two sessions.
         self.run_cmd("push", line("%1", server="1"), "1000")
         self.run_cmd("push", line("%1", server="2"), "1000")
         self.run_cmd("drop", "%1", "2000", "2")
@@ -141,7 +133,6 @@ class QueueFile(unittest.TestCase):
         self.assertEqual([q["pane"] for q in self.queue()], ["%8"])
 
     def test_a_stamp_that_is_not_a_number_is_refused(self) -> None:
-        # A leading zero would make bash read the stamp as octal.
         for args in (("push", line("%1"), "soon"), ("drop", "%1", "-5"), ("push", line("%1"), "08"), ("drop", "%1", "08")):
             with self.subTest(args=args):
                 result = subprocess.run([str(SCRIPT), *args], env=self.env, capture_output=True, text=True, check=False)
@@ -149,7 +140,6 @@ class QueueFile(unittest.TestCase):
         self.assertEqual(self.queue(), [])
 
     def test_push_and_drop_refuse_what_is_not_a_pane_id_or_server_pid(self) -> None:
-        # tmux issues %<number> and a server pid; anything else would split a stamps record.
         self.run_cmd("drop", "%1", "2000")
         stamps = (self.dir / "stamps").read_text()
         refused = [
@@ -182,7 +172,6 @@ class QueueFile(unittest.TestCase):
         self.assertEqual([q["pane"] for q in self.queue()], ["%2", "%3"])
 
     def test_a_drop_whose_stderr_is_gone_leaves_the_other_lines(self) -> None:
-        # A shutdown drop outlives omp, so nothing reads its stderr when it reports an invalid line.
         for sigpipe in (signal.SIG_DFL, signal.SIG_IGN):
             with self.subTest(sigpipe=sigpipe):
                 shutil.rmtree(self.dir, ignore_errors=True)
@@ -260,7 +249,6 @@ class QueueFile(unittest.TestCase):
 class PaneSwapping(unittest.TestCase):
     """Runs against a scratch tmux server: window one has three panes, window two has two."""
 
-    # One socket per test: tearDown's kill-server must not race the next setUp's new-session.
     sockets = itertools.count()
 
     def setUp(self) -> None:
@@ -367,7 +355,6 @@ class PaneSwapping(unittest.TestCase):
     def test_status_counts_waiting_lines(self) -> None:
         self.assertEqual(self.run_cmd("status", check=True).stdout, "")
         (self.dir / "queue.jsonl").write_text(self.line("%1") + "\n" + self.line("%2") + "\n")
-        # The trailing space separates the segment from the next one in status-right.
         self.assertEqual(self.run_cmd("status", check=True).stdout, "⧗ 2 ")
 
     def test_recover_sends_stale_visitor_home_and_takes_over(self) -> None:
@@ -375,7 +362,6 @@ class PaneSwapping(unittest.TestCase):
         (self.dir / "queue.jsonl").write_text(self.line(agent) + "\n")
         before = self.geometry()
         self.run_cmd("next", check=True)
-        # The cockpit process died mid-visit: `cockpit` still names its pane, `visiting` names the agent.
         new_cockpit = self.panes("w:two")[0]
         self.run_cmd("recover", new_cockpit, check=True)
         self.assertEqual(self.geometry(), before)
@@ -387,8 +373,6 @@ class PaneSwapping(unittest.TestCase):
         self.assertNotEqual(self.run_cmd("recover", other).returncode, 0)
         self.assertEqual((self.dir / "cockpit").read_text().strip(), f"{self.server} {self.cockpit}")
 
-    # The bound only keeps a hang from stalling the suite: a passing test returns as
-    # soon as its condition holds, and a loaded machine can take several seconds.
     def wait_for(self, condition, what: str, timeout: float = 30.0) -> None:
         deadline = time.monotonic() + timeout
         while not condition():
@@ -413,9 +397,6 @@ class PaneSwapping(unittest.TestCase):
         self.assertEqual(self.geometry(), before, "the visitor went home and nobody replaced it")
         self.assertFalse((self.dir / "visiting").exists())
 
-    # The cockpit view watches its directory with inotifywait (inotify-tools),
-    # which installers/tmux.sh puts on the host; the agent-box image has none,
-    # so inside a box these two tests skip rather than time out.
     @unittest.skipUnless(shutil.which("inotifywait"), "inotifywait (inotify-tools) is not installed; the cockpit view needs it")
     def test_cockpit_exit_sends_visitor_home(self) -> None:
         (self.dir / "cockpit").unlink()
@@ -424,7 +405,6 @@ class PaneSwapping(unittest.TestCase):
             [*self.tmux, "split-window", "-d", "-P", "-F", "#{pane_id}", "-t", "w:two", f"{env} {shlex.quote(str(SCRIPT))}"],
             capture_output=True, text=True, check=True,
         ).stdout.strip()
-        # Keep the cell after the cockpit exits, so geometry can be compared whole.
         subprocess.run([*self.tmux, "set-option", "-p", "-t", cockpit, "remain-on-exit", "on"], check=True)
         self.wait_for(lambda: (self.dir / "cockpit").exists() and (self.dir / "cockpit").read_text().strip() == f"{self.server} {cockpit}", "the cockpit to start")
         agent = self.panes("w:one")[0]
@@ -433,11 +413,9 @@ class PaneSwapping(unittest.TestCase):
         self.run_cmd("next", check=True)
         self.assertEqual(self.geometry()[self.cell_of(before, cockpit)], agent)
         pane_pid = subprocess.run([*self.tmux, "display", "-p", "-t", cockpit, "#{pane_pid}"], capture_output=True, text=True, check=True).stdout.strip()
-        # Ctrl-C: INT to the pane's whole process group, as the terminal would send it.
         os.killpg(int(pane_pid), signal.SIGINT)
         self.wait_for(lambda: not (self.dir / "visiting").exists(), "the visitor to be sent home")
         self.assertEqual(self.geometry(), before)
-        # The record goes after the visitor, so poll for it too.
         self.wait_for(lambda: not (self.dir / "cockpit").exists(), "the cockpit record to be removed")
 
     def start_cockpit_directly(self) -> tuple[str, int]:
@@ -470,7 +448,6 @@ class PaneSwapping(unittest.TestCase):
         self.assertEqual(dead, "1", "the script itself exited, not just its watcher")
 
     def test_next_with_cockpit_record_from_another_server_changes_nothing(self) -> None:
-        # `bind a` runs on every server that loads .tmux.conf: the record may be another server's live cockpit.
         (self.dir / "cockpit").write_text(f"999999 {self.cockpit}\n")
         agent = self.panes("w:one")[0]
         (self.dir / "queue.jsonl").write_text(self.line(agent) + "\n")
@@ -494,8 +471,6 @@ class PaneSwapping(unittest.TestCase):
         self.assertFalse((self.dir / "cockpit").exists(), "the dead record is cleared")
 
     def test_recover_refuses_while_a_visitor_has_no_cockpit_record(self) -> None:
-        # The visitor is away from home and the record naming the pane in its home cell is gone:
-        # swapping with the new cockpit could land it in the wrong cell, deleting the record would strand it.
         agent = self.panes("w:one")[0]
         (self.dir / "queue.jsonl").write_text(self.line(agent) + "\n")
         self.run_cmd("next", check=True)
@@ -522,7 +497,6 @@ class PaneSwapping(unittest.TestCase):
         self.assertEqual((self.dir / "cockpit").read_text().strip(), f"{self.server} {new_cockpit}")
 
     def test_recover_with_visiting_from_another_server_swaps_nothing(self) -> None:
-        # Records left by a previous server: its pane ids are meaningless here, even when they collide with live ones.
         (self.dir / "visiting").write_text(line(self.panes("w:one")[1], server="999999") + "\n")
         (self.dir / "cockpit").write_text(f"999999 {self.cockpit}\n")
         new_cockpit = self.panes("w:two")[0]

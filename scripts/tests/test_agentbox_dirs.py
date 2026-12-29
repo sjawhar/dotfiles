@@ -42,14 +42,11 @@ DOCKER_STUB = r"""
 exit 0
 """
 
-# mount_args is the function under test here, so it is NOT stubbed; everything that needs a real
-# host is.
 NO_HOST = (
     "image_tag() { echo agentbox:test; }; build_image() { :; }; ensure_forwarders() { :; }\n"
     "check_box_disk_space() { :; };\n"
     f"ensure_network() {{ NETWORK_GATEWAY={GATEWAY} NETWORK_SUBNET=172.31.0.0/16; }}\n"
     "clone_checkout() { mkdir -p \"$2/.git\"; }; close_box() { :; }\n"
-    # The collector every launch starts would walk this host's own run dir: never from a test.
     "collect_start() { :; }\n"
 )
 
@@ -80,17 +77,11 @@ class AgentboxDirs(unittest.TestCase):
         (self.root / "dotfiles" / "agentbox" / "mounts").symlink_to(DOTFILES / "agentbox" / "mounts")
         (self.root / "dotfiles" / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
         self.run_args = self.root / "run-args"
-        # A stand-in secretsd socket, which every launch names through SECRETSD_SOCK (launch): the
-        # script binds secretsd's socket into a box and stops when it is missing, and without this
-        # a test passed only on a host that runs secretsd.
         self.secretsd = self.root / "secretsd.sock"
         with socket.socket(socket.AF_UNIX) as sock:
             sock.bind(str(self.secretsd))
         self.boxes = self.root / "boxes"
         self.env = {
-            # These tests run INSIDE a box themselves (every session does now), and the script
-            # takes its in-box paths when it finds the box identity file. Pointed at a path that
-            # does not exist, so each test exercises the host's own behaviour.
             "AGENTBOX_IDENTITY_FILE": str(self.root / "not-a-box"),
             "AGENTBOX_BOX": "",
             "HOME": str(self.home),
@@ -100,27 +91,13 @@ class AgentboxDirs(unittest.TestCase):
             "AGENT_SECRETS_URL": "https://broker.example",
             "STUB_RUN_ARGS": str(self.run_args),
             "AGENTBOX_BOXES": str(self.boxes),
-            # Each box's run dir, which holds its key dir, in the fixture and not in this host's
-            # /run/user/<uid>/agentbox.
             "AGENTBOX_RUN_BASE": str(self.root / "run"),
             "AGENTBOX_CACHE_ROOT": str(self.root / "box-cache"),
-            # The box's record and its exit row, in the fixture and not in this host's
-            # /mnt/scratch/<user>/agentbox/disks and /mnt/durable/<user>/agentbox-exits.tsv.
             "AGENTBOX_DISKS": str(self.root / "disks"),
             "AGENTBOX_EXITS": str(self.root / "agentbox-exits.tsv"),
-            # The limits are tested in scripts/tests/test_agentbox_limits.py; a box here needs no
-            # filesystem of its own, which would want root.
             "AGENTBOX_DISK": "0",
-            # The user's directory on the durable disk, which every box binds whole when the
-            # host has it. Absent unless a test makes it, so no answer here depends on whether
-            # this host has /mnt/durable/<user>.
             "AGENTBOX_DURABLE": str(self.root / "durable"),
-            # The compute ledger every box binds, pinned to the fixture: by default it is this
-            # host's real /mnt/nvme/<user>/compute-inventory.
             "AGENTBOX_COMPUTE_INVENTORY": str(self.root / "compute-inventory"),
-            # The grading farm's three paths, pinned to the fixture for the same reason: by
-            # default they are this host's real /mnt/nvme/<user>/{farm-pkg,grade-farm,boxid}.
-            # Absent unless a test makes them.
             "AGENTBOX_FARM_PKG": str(self.root / "farm-pkg"),
             "AGENTBOX_FARM_ROOT": str(self.root / "grade-farm"),
             "AGENTBOX_FARM_BOXID": str(self.root / "boxid"),
@@ -156,8 +133,6 @@ class AgentboxDirs(unittest.TestCase):
 
     def launch_with_disk(self, command: tuple[str, ...] = ("omp",),
                          repo: str = "repo1") -> tuple[list[str], Path]:
-        # The fixture represents the loop filesystem with a directory. Record the mount
-        # request, but never call sudo, mkfs or Docker on the host.
         stubs = self.root / "bin"
         write_stub(stubs, "truncate", 'touch "${@: -1}"')
         write_stub(stubs, "mkfs.ext4", "exit 0")
@@ -217,8 +192,6 @@ class AgentboxDirs(unittest.TestCase):
         for host_path in ("/mnt", "/mnt/scratch", scratch, f"{scratch}/session-tmp", "/work", "/work/project"):
             with self.subTest(host_path=host_path):
                 self.run_args.unlink(missing_ok=True)
-                # Resolve an existing fixture directory to the protected destination
-                # without creating that directory on the host.
                 result = self.launch(
                     "--dir", str(self.lane),
                     prelude=f'readlink() {{ printf "%s\\n" {shlex.quote(host_path)}; }}\n',
@@ -278,7 +251,6 @@ class AgentboxDirs(unittest.TestCase):
     def test_a_named_directory_is_bound_read_write_and_is_the_working_directory(self) -> None:
         args = self.run_args_of("--dir", str(self.lane))
         self.assertIn(f"{self.lane}:{self.lane}", self.binds_of(args))
-        # No `:ro`: the session works in it.
         self.assertNotIn(f"{self.lane}:{self.lane}:ro", self.binds_of(args))
         self.assertEqual(self.workdir_of(args), str(self.lane))
 
@@ -435,8 +407,6 @@ class AgentboxDirs(unittest.TestCase):
         durable = self.root / "durable"
         for sub in ("omp-sessions-moved", "nvme-cold", "src-cold"):
             (durable / sub).mkdir(parents=True)
-        # A checkout moved cold stays behind a symlink in $SRC; its target is on the durable
-        # disk and must not be bound a second time on top of it.
         (durable / "src-cold" / "old-tree").mkdir()
         (self.src / "old-tree").symlink_to(durable / "src-cold" / "old-tree")
         args = self.run_args_of("--dir", str(self.lane))
@@ -446,8 +416,6 @@ class AgentboxDirs(unittest.TestCase):
         self.assertEqual([b for b in binds if b.startswith(f"{durable}/")], [], binds)
         env = self.env_of(args)
         self.assertEqual(env.get("AGENTBOX_DURABLE"), str(durable))
-        # The host's figures for the filesystem, which `agentbox doctor --here` compares with
-        # its own: device number, total blocks, block size, available blocks.
         self.assertEqual(len(env.get("AGENTBOX_DURABLE_FS", "").split()), 4, env)
 
     def test_a_directory_on_the_durable_disk_is_the_working_directory_and_not_bound_twice(self) -> None:
@@ -602,7 +570,6 @@ class AgentboxDirs(unittest.TestCase):
         (sessions / "2026-11-01T00-00-00-000Z_01a19999-0000-7000-8000-000000000000.jsonl").write_text(
             "{}\n", encoding="utf-8"
         )
-        # The docker stub answers nothing, as a box with no omp holding a file open does.
         script = f'source "{AGENTBOX}"\nbox_session_id agentbox-1\n'
         result = subprocess.run(
             ["bash", "-c", script], capture_output=True, text=True, env=self.env, check=False, timeout=60
@@ -610,7 +577,6 @@ class AgentboxDirs(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "")
 
-    # ── a resume of a spec recorded earlier ──────────────────────────────────────────────────
     def incident_spec(self) -> tuple[list[str], Path]:
         """01a1798a's box spec of its 2026-11-02T10:42Z move, under the fixture root: its
         working tree, the git object store and two lane trees, which still exist, and its old
@@ -694,7 +660,6 @@ class AgentboxDirs(unittest.TestCase):
     def test_a_named_checkout_carries_its_borrowed_store_and_gateway_ssh_identity(self) -> None:
         """Storage follows the selected checkout; unrelated workspace roots stay private."""
         store = self.root / "oss-verifier" / "oss-verify-proofs-internal"
-        # $SRC of this fixture is self.src, whose repo1 is the checkout that borrows the store.
         (store / "objects").mkdir(parents=True)
         alternates = self.src / "repo1" / ".git" / "objects" / "info"
         alternates.mkdir(parents=True)

@@ -1,25 +1,18 @@
 #!/bin/bash
-# Wrapper around voxtype record commands that also captures audio via PipeWire.
-# Audio files are saved to $XDG_DATA_HOME/voxtype/recordings/ as 16kHz mono WAV,
-# compatible with `voxtype transcribe <file>` for re-transcription.
-#
-# On stop, spawns a background check that notifies if transcription failed.
-# Checks for empty recordings after stop and warns if no audio was captured.
 set -euo pipefail
 
 RECORDINGS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/voxtype/recordings"
 HISTORY_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/voxtype/history.jsonl"
 RUNTIME_DIR="/run/user/$(id -u)/voxtype"
 PID_FILE="$RUNTIME_DIR/pw-record.pid"
-WAV_FILE="$RUNTIME_DIR/pw-record.wav"  # Tracks current recording path across invocations
+WAV_FILE="$RUNTIME_DIR/pw-record.wav"
 STATE_FILE="$RUNTIME_DIR/state"
-WAV_HEADER_SIZE=44  # Bare WAV header with zero audio data
+WAV_HEADER_SIZE=44
 
 mkdir -p "$RECORDINGS_DIR"
 
 stop_pw_record() {
     if [ -f "$PID_FILE" ]; then
-        # One pid per line (a pid file from an older version can hold two).
         while read -r pid; do
             [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
         done < "$PID_FILE"
@@ -28,7 +21,6 @@ stop_pw_record() {
 }
 
 
-# Check recording file size after stop. Notify if empty.
 check_recording_empty() {
     local wav_file="$1"
     if [ -f "$wav_file" ]; then
@@ -42,14 +34,10 @@ check_recording_empty() {
     fi
 }
 
-# Wait for transcription to finish, notify on failure.
-# Runs in background so the keyboard shortcut returns immediately.
 check_transcription_result() {
-    # Snapshot history mtime before transcription
     local history_mtime
     history_mtime=$(stat -c %Y "$HISTORY_FILE" 2>/dev/null || echo 0)
 
-    # Wait for state to leave "transcribing" (max 60s)
     for _ in $(seq 1 120); do
         sleep 0.5
         local state
@@ -57,15 +45,12 @@ check_transcription_result() {
         [ "$state" != "transcribing" ] && break
     done
 
-    # Small grace period for post-process to finish writing history
     sleep 1
 
-    # If history file was updated, transcription succeeded
     local new_mtime
     new_mtime=$(stat -c %Y "$HISTORY_FILE" 2>/dev/null || echo 0)
     [ "$new_mtime" -gt "$history_mtime" ] && return 0
 
-    # Transcription failed — notify with retry hint
     notify-send --app-name=Voxtype --expire-time=10000 \
         "Transcription Failed" \
         "Recording saved. Press Ctrl+Shift+. to retranscribe"
@@ -75,9 +60,7 @@ case "${1:-}" in
     toggle)
         state=$(cat "$STATE_FILE" 2>/dev/null || echo "idle")
         if [ "$state" = "idle" ]; then
-            # Clean up any orphaned pw-record from previous sessions
             stop_pw_record
-            # Begin independent audio capture
             timestamp=$(date +%Y-%m-%dT%H-%M-%S)
             recording_file="$RECORDINGS_DIR/$timestamp.wav"
             pw-record --rate=16000 --channels=1 --format=s16 \
@@ -85,9 +68,7 @@ case "${1:-}" in
             echo $! > "$PID_FILE"
             echo "$recording_file" > "$WAV_FILE"
         else
-            # About to stop — kill pw-record (before voxtype toggle so file is finalized)
             stop_pw_record
-            # Check if recording captured any audio
             if [ -f "$WAV_FILE" ]; then
                 recording_file=$(cat "$WAV_FILE")
                 rm -f "$WAV_FILE"
@@ -95,7 +76,6 @@ case "${1:-}" in
             fi
         fi
         voxtype record toggle
-        # On stop, check if transcription succeeds in the background
         if [ "$state" != "idle" ]; then
             check_transcription_result &
         fi
@@ -106,7 +86,6 @@ case "${1:-}" in
         voxtype record cancel
         ;;
     *)
-        # Pass through any other subcommands unchanged
         voxtype record "$@"
         ;;
 esac

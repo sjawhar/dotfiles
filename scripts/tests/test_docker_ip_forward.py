@@ -33,15 +33,12 @@ from scripts.tests.test_ensure_sysctl_conf import boot_setters, gce_host_parsed,
 
 KEY = "net.ipv4.ip_forward"
 GCE_FILE = "/etc/sysctl.d/60-gce-network-security.conf"
-# The lines of sami-devbox's /etc/sysctl.d/60-gce-network-security.conf (google-compute-engine)
-# around its forwarding setting.
 GCE_LINES = (
     "# Don't pass traffic between networks or act as a router\n"
     + "net.ipv4.ip_forward = 0\n"
     + "net.ipv4.conf.all.send_redirects = 0\n"
 )
 RUN_FILE = "/run/sysctl.d/90-docker-ip-forward.conf"
-# systemctl calls that change nothing; every other one the step makes must be daemon-reload.
 QUERIES = {"is-active", "is-enabled", "show"}
 
 
@@ -98,7 +95,6 @@ class IpForward(InstallerCase):
         self.assertEqual(m.ip_forward_drop_in.read_bytes(), IP_FORWARD_DROP_IN.read_bytes())
         self.assert_mode(m.ip_forward_drop_in, 0o644)
         self.assert_changes_only_by_daemon_reload(m, 1)
-        # dockerd is not running: its next start writes the /run file.
         self.assertFalse(m.ip_forward_run_conf.exists())
         self.assertFalse(m.sysctl_dir.exists())
 

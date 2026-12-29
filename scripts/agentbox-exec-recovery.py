@@ -239,7 +239,6 @@ def inspect_until_deadline(cid: str, deadline: float) -> DockerContainer | None:
 
 
 def docker_probe(cid: str, *, deadline: float | None = None) -> Literal["healthy", "broken", "unknown"]:
-    # Sysbox can still start the unprivileged variant while root exec is broken.
     result = command("docker", "exec", cid, "/bin/true", timeout=docker_timeout(deadline))
     if result.returncode == 0:
         return "healthy"
@@ -280,15 +279,13 @@ def namespace_pid(proc: Path, pid: int) -> int:
 
 
 def transcript_header(root: Path, file: str) -> str | None:
-    # Absolute links in a box resolve from its root. Host-side Path.resolve would
-    # follow them into the host's filesystem instead.
     root_fd = os.open(root, os.O_PATH | os.O_DIRECTORY)
     try:
         flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
-        how = (ctypes.c_uint64 * 3)(flags, 0, 0x10 | 0x02)  # RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS
+        how = (ctypes.c_uint64 * 3)(flags, 0, 0x10 | 0x02)
         libc = ctypes.CDLL(None, use_errno=True)
         syscall = cast(Callable[..., int], libc.syscall)
-        fd = syscall(437, root_fd, os.fsencode(file), ctypes.byref(how), ctypes.sizeof(how))  # openat2
+        fd = syscall(437, root_fd, os.fsencode(file), ctypes.byref(how), ctypes.sizeof(how))
         if fd < 0:
             raise OSError(ctypes.get_errno(), "could not open the transcript within the box")
         with os.fdopen(fd, "rb") as stream:
@@ -354,8 +351,6 @@ def verified_session(
     require(len(roots) == 1, f"cannot recover {box}: found {len(roots)} root omp processes")
     main, parent, main_start = roots[0]
     require(parent == runner and namespace_pid(proc, main) == report["pid"], "stale agentbox session report")
-    # The runner replaces its marker before every container generation's first omp. A
-    # namespace PID can repeat on the next start, or be reused by a later child.
     tick_ns = 1_000_000_000 // os.sysconf("SC_CLK_TCK")
     boot = time.time_ns() - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     require(report["inode"][2] > max(runner_report.st_ctime_ns, boot + (main_start + 1) * tick_ns),
@@ -469,7 +464,6 @@ def launcher_client(args: RecoveryArgs, box: str) -> ProcessIdentity | None:
     try:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode), "the box's launcher record is not a regular file")
-        # The command between these fields can contain the user's whole prompt.
         name = os.pread(fd, 512, 0).split(b"\n", 1)[0]
         end = os.pread(fd, 512, max(0, info.st_size - 512)).splitlines()[-2:]
     finally:
@@ -648,7 +642,6 @@ def settle_missing_container_waiter(args: RecoveryArgs, box: str, saved: Recover
     if client is None or saved["boot"] != boot:
         return
     pid, start = client
-    # The old launcher still attaches and cleans up by name.
     try:
         state, _, waiter_start = proc_stat(args.proc, pid)
     except FileNotFoundError:
@@ -674,7 +667,6 @@ def retire_missing_container(args: RecoveryArgs, pending: Path, saved: RecoveryR
 
 
 def preserve_for_recovery(args: RecoveryArgs, pending: Path, saved: RecoveryRecord) -> None:
-    # The collector has no reason to keep a stopped container until this receipt is visible.
     args.collector.mkdir(parents=True, exist_ok=True)
     with (args.collector / "collect.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -711,12 +703,10 @@ def observe_shutdown(
             current = process_probe(args, container, box, run_user, saved["storage"], deadline=deadline)
         except (Refusal, OSError, ValueError, subprocess.TimeoutExpired):
             current = None
-        # The runner can have a relaunch queued before its main receives the hang-up.
         if current is not None and same_runner(current, original) and current["main"] != original["main"]:
             try:
                 rechecked = docker_json(cid, deadline=deadline)
             except subprocess.TimeoutExpired:
-                # A later inspect must confirm a fresh process census before release.
                 pass
             else:
                 if rechecked is None or original_exited(rechecked, saved):
@@ -799,7 +789,6 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
                     current_container = docker_json(cid)
                     if current_container is None:
                         return retire_missing_container(args, pending, saved, boot)
-                    # A retry can only clear earlier intent with proof the original omp has switched sessions.
                     if original_running(current_container, saved) and (
                         not previous_shutdown or error.reason == "session-changed"
                     ):
@@ -836,8 +825,6 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
         else:
             require(state["Status"] == "running" and state["StartedAt"] != saved["started"],
                     "Docker did not confirm the old box stopped or the replacement started")
-        # A reused namespace PID is normal after docker start. Success needs a new report
-        # and a new Docker generation before the original launcher can attach again.
         deadline = time.monotonic() + REPORT_TIMEOUT
         while time.monotonic() < deadline:
             container = inspect_until_deadline(cid, deadline)
@@ -849,7 +836,6 @@ def recover(args: RecoveryArgs, box: str, match: Matcher) -> int:
             try:
                 verified = process_probe(args, container, box, run_user, storage, deadline=deadline)
             except (Refusal, OSError, ValueError, subprocess.TimeoutExpired):
-                # The entrypoint starts services before the runner replaces the previous report.
                 time.sleep(min(0.25, max(0, deadline - time.monotonic())))
                 continue
             require(same_session(verified["report"], report), "the replacement box reported a different session")

@@ -1,23 +1,9 @@
 #!/bin/bash
-# ssh-keygen with no ssh agent for -Y, the operations git and jj sign and verify commits with.
-# The signing key is a file (.gitconfig user.signingkey, .jjconfig.toml signing.key), so signing
-# never needs the agent, and ssh-keygen asks the agent before it reads the key file: a stuck
-# SSH_AUTH_SOCK hung every signed commit. Every other ssh-keygen call passes through unchanged.
-# A process without this directory on PATH runs the real ssh-keygen, agent and all.
 set -euo pipefail
 
 self="$(readlink -f "${BASH_SOURCE[0]}")"
 run_from="$(dirname "${BASH_SOURCE[0]}")"
 
-# The first ssh-keygen on PATH past this shim's own entry, skipping every entry whose ssh-keygen
-# is this file (`-ef`: through a link too). Its own entry is the one it was run through; when it
-# was run by a path outside PATH, the first entry whose ssh-keygen is this file; with none, the
-# search starts at the top. An empty entry, a final one too (read drops the field after a final
-# colon, so the split adds one), is the current directory here, as it is to the shell that found
-# the shim, but never a candidate. Until 2026-12-27 only shims/ itself counted as its own entry,
-# so a shim run through a link in another directory (an agent pod's /opt/sami/bin) searched from
-# the top, took a stand-in ahead of the link that runs the shim as its child for the real tool,
-# and ran it again on each pass: the pod filled with 6,215 processes.
 real=""
 own=-1
 IFS=: read -ra path_dirs <<< "${PATH:-}:"

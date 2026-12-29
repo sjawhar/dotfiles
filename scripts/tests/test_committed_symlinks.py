@@ -27,7 +27,6 @@ class CommittedSymlinks(unittest.TestCase):
             if line.startswith("120000 "):
                 meta, path = line.split("\t", 1)
                 links[path] = meta.split()[1]
-        # An enumeration that found no link has checked nothing: the hook links in shims/ are always there.
         self.assertGreater(len(links), 0, "git ls-files -s listed no symlink; the check could not see any")
 
         tracked = set(git("ls-files", "-z").split("\0")) - {""}

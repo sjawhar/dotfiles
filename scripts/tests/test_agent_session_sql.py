@@ -576,7 +576,7 @@ def test_named_restart_imports_nothing_from_its_workspace(
 
     assert resumed.returncode == 0, resumed.stderr
     assert resumed.stdout.splitlines() == ["sql", str(dsn), "0", "1"]
-    assert events.read_bytes() == before  # No new payload or COPY.
+    assert events.read_bytes() == before
     assert rows.read_bytes() == original
 
 
@@ -633,7 +633,7 @@ def test_filename_prefix_searches_only_configured_scope(launch: Fixture, selecto
         session_dir = str(custom) if selector == "env" else ""
         result = run("--resume", prefix, PI_CODING_AGENT_SESSION_DIR=session_dir)
 
-    assert result.returncode == 0, result.stderr  # The fixture omp does not resolve the selector.
+    assert result.returncode == 0, result.stderr
     expected = {str(transcript), str(child)} if selector == "default" else set()
     assert set(cast(dict[str, int], json.loads(rows.read_text()))) == expected
 
@@ -908,7 +908,6 @@ def test_named_resume_requires_matching_stored_tree(launch: Fixture, selector: s
             assert "larger than" in got.stderr
         elif change == "local-only-empty":
             assert "missing from the stored session tree" in got.stderr
-        # An unnamed launch still leaves all choices to omp.
         assert run("--continue").returncode == 0
     assert rows.read_text() == original
     assert {path: path.read_bytes() for path in local} == local
@@ -1006,7 +1005,6 @@ def test_legacy_divergence_requires_matching_audit(launch: Fixture, case: str, t
 
 def test_stored_backfills_a_legacy_prefix_then_accepts_sql_rewrites(launch: Fixture) -> None:
     run, _, transcript, child, rows, _ = launch
-    # Seed rows as the old importer left them: matching bytes and no adoption record.
     _ = rows.write_text(json.dumps({str(path): 1 for path in (transcript, child)}))
     checked = run("stored", str(transcript))
     assert checked.returncode == 0, checked.stderr
@@ -1016,8 +1014,6 @@ def test_stored_backfills_a_legacy_prefix_then_accepts_sql_rewrites(launch: Fixt
     rewrote = run("stored", str(transcript), ROW_CONTENTS=json.dumps(sql),
                   ROW_LENGTHS=json.dumps({path: len(body.encode()) for path, body in sql.items()}))
     assert rewrote.returncode == 0, rewrote.stderr
-    # A later SQL child can be recorded, but even an edited file that now matches
-    # SQL must not displace a previously recorded copy.
     original_child = child.read_text()
     sql[str(child)] = original_child.replace('"child"', '"Child"')
     _ = child.write_text(sql[str(child)])
@@ -1261,7 +1257,6 @@ def test_pre_rollout_box_prints_host_command_that_resumes_same_session(launch: F
     assert shlex.split(hint) == [
         "agentbox", "new", "--drop-gone-dirs", "--dir", str(work), "--", "omp", "--resume", str(transcript),
     ]
-    # Continue at the container boundary with the route that agentbox new mounts.
     _ = dsn.write_bytes(route)
     resumed = run("--resume", str(transcript))
     assert resumed.returncode == 0 and resumed.stdout.splitlines()[0] == "sql", resumed.stderr

@@ -60,10 +60,9 @@ def records(path):
         yield rest
 
 
-# Shards follow the listing's order (find's directory order), so memory stays small.
 expected = collections.defaultdict(lambda: [0, 0])
 manifest = [(r[0], int(r[1]), int(r[2])) for r in old_manifest]
-n = max((int(r[0][1:]) for r in manifest), default=0)  # kept shards may have gaps
+n = max((int(r[0][1:]) for r in manifest), default=0)
 cur, cur_bytes, n_items, n_dirs = [], 0, 0, 0
 
 
@@ -88,7 +87,7 @@ for rec in records(a.listing):
     if not path or (a.include and not under(spath, a.include)) or under(spath, a.exclude):
         continue
     parts = spath.split("/")
-    if kind != b"d" or len(parts) >= a.depth:  # a directory above the group depth is no group
+    if kind != b"d" or len(parts) >= a.depth:
         e = expected["/".join(parts[: a.depth])]
     if kind == b"d":
         n_dirs += 1

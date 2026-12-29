@@ -54,7 +54,6 @@ class Fixture(unittest.TestCase):
             path.mkdir(parents=True)
         self.log.write_text("", encoding="utf-8")
         self.stubs = self.root / "bin"
-        # `ps` says the box runs; every call is logged, so a hang-up or removal would show.
         write_stub(self.stubs, "docker", 'echo "docker $*" >>"$STUB_LOG"\n'
                    'case "$1" in ps) echo "${STUB_STATE:-running}" ;; esac\nexit 0')
         write_stub(self.stubs, "tmux", '{ printf "tmux"; printf " [%s]" "$@"; echo; } >>"$STUB_LOG"; exit 0')
@@ -189,8 +188,6 @@ class Adopt(Fixture):
         self.assertEqual(args[:9], ["-S", str(self.sock), "respawn-pane", "-k", "-t", "%7", "-c", str(self.root), "bash"], said)
         self.assertEqual(args[9:10], ["-i"], said)
         inner = args[11]
-        # DOTFILES_DIR too: without it the new launcher reads ~/.dotfiles' files beside a checkout
-        # elsewhere, which ended it on the test VM (2026-11-21, no broker-url.sh there).
         self.assertIn(f"env DOTFILES_DIR={DOTFILES} AGENTBOX_BOXES=/boxes/of/that/launcher AGENTBOX_RUN_BASE={self.run_base}"
                       f" AGENTBOX_DISKS={self.disks} {DOTFILES}/scripts/agentbox adopt --pane {BOX};", inner)
         self.assertNotIn("AGENTBOX_SELF_COPY", inner)
@@ -300,7 +297,6 @@ class AdoptPane(Fixture):
         (skd / "thumbprint").write_text(TP + "\n", encoding="utf-8")
         (skd / "key.pem").write_text("key\n", encoding="utf-8")
         (self.root / "boxes" / BOX).mkdir()
-        # The box ends 1 s after the attach; `ps` then says exited. Enroll writes the new id.
         write_stub(self.stubs, "docker", 'echo "docker $*" >>"$STUB_LOG"\n'
                    'case "$1" in\n'
                    '    attach) /bin/sleep 1; echo exited >"$STUB_STATE_FILE"; exit 0 ;;\n'
@@ -327,8 +323,6 @@ class AdoptPane(Fixture):
         self.assertEqual(enrolls, [f"agent-secrets enroll --helper --runtime-id session-{SID} --thumbprint {TP} --session-id {SID}"], said)
         self.assertEqual(result.returncode, 0, said)
         self.assertFalse((self.root / "boxes" / BOX).exists(), said)
-        # The close hands the session's enrollment to a detached waiter (unenroll_box), which
-        # writes in this tree; it ends once it has revoked the enrollment.
         end = time.monotonic() + 60
         while not self.calls("agent-secrets unenroll") and time.monotonic() < end:
             time.sleep(0.1)

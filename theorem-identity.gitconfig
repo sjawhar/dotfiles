@@ -1,6 +1,3 @@
-# The sami@theorem.dev identity, included by .gitconfig for every clone of a
-# theorem-labs repository. jj takes the identity git resolves, through
-# shims/jj.
 [user]
 	email = sami@theorem.dev
 	name = Sami Jawhar

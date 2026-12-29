@@ -29,7 +29,6 @@ class Refusal(Exception):
     pass
 
 Part = tuple[int, int, str]
-# The row's byte_len as the parts read saw it, and the parts, or None when the layout is broken.
 StoredPrefix = tuple[int, list[Part] | None]
 PrefixParts = dict[Path, StoredPrefix]
 
@@ -51,15 +50,12 @@ class Importer(Protocol):
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 NAME = re.compile(rf"^.+_({UUID})\.jsonl$")
-# A session file's stem, `<time stamp>_<id>`, as omp's sessionLeaseRoot reads it (oh-my-pi
-# packages/coding-agent/src/session/session-storage.ts:392-415 at ecd0e610).
 STEM = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_([^./\\]+)(?:\.[^/\\]*)?")
 ID_TEMPLATE = "00000000-0000-0000-0000-000000000000"
 ARTIFACT_DIRS = frozenset({"local", "btw-history", "annotation-drafts", "url-search"})
 
 
 def is_id_prefix(key: str) -> bool:
-    # As in omp session-storage.ts:1484-1489, complete the canonical ID shape.
     return 0 < len(key) <= len(ID_TEMPLATE) and bool(re.fullmatch(UUID, key + ID_TEMPLATE[len(key):]))
 
 
@@ -99,7 +95,6 @@ def session_root(profile_flag: str | None) -> Path:
 
 def find_local(target: str, custom_dir: Path | None, profile: str | None) -> Path | None:
     if is_transcript_path(target):
-        # Keep the path omp opens, not the target of an archive symlink: SQL keys are paths.
         path = Path(os.path.abspath(target))
         return path if path.is_file() else None
     if not re.fullmatch(r"[0-9a-fA-F-]+", target):
@@ -107,7 +102,6 @@ def find_local(target: str, custom_dir: Path | None, profile: str | None) -> Pat
     key = target.lower()
     root = custom_dir or session_root(profile)
     try:
-        # Only list project buckets, not their subagent trees. Test the name before stat.
         buckets = [root] if custom_dir else [p for p in root.iterdir() if p.is_dir()]
     except FileNotFoundError:
         return None
@@ -119,7 +113,7 @@ def find_local(target: str, custom_dir: Path | None, profile: str | None) -> Pat
                 if match and match[1].startswith(key) and candidate.is_file():
                     matches.append(candidate)
         except FileNotFoundError:
-            continue  # A bucket may have been archived between the two listings.
+            continue
     if len(matches) > 1:
         raise Refusal(f"{target} names more than one local transcript; run omp --resume with the full transcript path")
     return Path(os.path.abspath(matches[0])) if matches else None
@@ -134,7 +128,6 @@ def lock_sql(key: str) -> str:
 
 
 def transient_read_failure(stderr: str) -> bool:
-    # Startup failures from libpq or the pooler do not always carry a SQLSTATE.
     if re.search(r"(?m)\b(?:ERROR|FATAL):[ \t]+(?:08[A-Z0-9]{3}|53300|57P0[123])[ \t]*$", stderr):
         return True
     text = stderr.lower()
@@ -167,7 +160,7 @@ def sql(dsn: str, query: str, *, prefix_bytes: int = 0, output: TextIO | None = 
                 text=True, timeout=budget + prefix_bytes / (1 << 20), check=False,
             )
         except subprocess.TimeoutExpired:
-            continue  # These transactions are read-only; a lost response can be retried.
+            continue
         if result.returncode == 0:
             if output is not None:
                 _ = output.seek(0)
@@ -223,7 +216,6 @@ def load_importer() -> Importer:
 
 
 def stored_prefix_parts(length: str) -> str:
-    # Check the entire layout, but hash only the ranges the local file can compare.
     return f"""(
         SELECT CASE WHEN bool_and(start_offset = end_offset - size AND (kind = 0 OR size > 0))
                          AND max(end_offset) = coalesce(f.byte_len, octet_length(f.content))
@@ -250,10 +242,6 @@ def store_prefix_parts(dsn: str, lengths: dict[Path, tuple[int, int]]) -> Prefix
     if not lengths:
         return {}
     values = ", ".join(f"({quote(str(path))}, {local}::bigint)" for path, (local, _) in lengths.items())
-    # Read the layout and the length the layout is measured against in one transaction, and leave
-    # the caller to compare. Pinning the read to a byte_len from the earlier store_rows() dropped
-    # the row of every transcript its own session was still appending to, which reached the caller
-    # as a missing key and was reported as noncontiguous parts.
     query = (
         f"SELECT json_build_array(f.path, coalesce(f.byte_len, octet_length(f.content)), "
         + f"{stored_prefix_parts('wanted.prefix_len')}) "
@@ -267,7 +255,6 @@ def store_prefix_parts(dsn: str, lengths: dict[Path, tuple[int, int]]) -> Prefix
 
 def ensure_local_prefix(path: Path, st: os.stat_result, stored: tuple[int, int], prefix: StoredPrefix | None, *,
                         unchanged: bool = False, remember: bool = False) -> str | None:
-    # An append-only transcript can grow between the two reads; measure against what the parts read saw.
     byte_len, parts = prefix if prefix is not None else (stored[1], None)
     if not unchanged and st.st_size > byte_len:
         raise Refusal(f"{path} is larger than its SQL row; reconcile the transcripts before running omp --resume")
@@ -379,7 +366,6 @@ def resolve_imports(dsn: str, dsn_file: str, root: Path, dirs: list[Path],
                 matches = [(path, sid) for path, sid in index.items() if sid.startswith(prefix)]
             else:
                 matches = [(path, sid) for path, sid in index.items() if path.name.lower().startswith(prefix)]
-                # omp looks in the launch directory before falling back to other projects.
                 scoped = [(path, sid) for path, sid in matches if path.parent == dirs[0]]
                 matches = scoped if scoped or custom_session_dir else matches
             if len(matches) > 1:
@@ -391,9 +377,9 @@ def resolve_imports(dsn: str, dsn_file: str, root: Path, dirs: list[Path],
                 selected[path] = sid
                 continue
             if prefix in filename_prefixes or indexed_paths(dsn, prefix, prefix=not re.fullmatch(UUID, prefix)):
-                continue  # With no local match, omp can still resolve a stored selector.
+                continue
         else:
-            continue  # A continue argument can also be a prompt.
+            continue
         print(f"omp-session-adopt: local transcript {key} not found; "
               + f"to import it when available run {import_hint(dsn_file, key)}", file=sys.stderr)
     return selected
@@ -436,7 +422,6 @@ def require_root_bytes(root: Path, info: os.stat_result) -> None:
 
 
 def adopted_path(root: Path) -> Path:
-    # The host and its boxes share ~/.omp even when a launch overrides the agent or session directory.
     key = hashlib.sha256(os.fsencode(root)).hexdigest()
     return Path.home() / ".omp" / "session-adoptions-v1" / f"{key}.json"
 
@@ -501,7 +486,6 @@ def check_stored_tree(dsn: str, local: Path, remote: Path, rows: dict[Path, tupl
     for path, stored in local_to_remote.items():
         if stored not in rows:
             raise Refusal(f"{path} is missing from the stored session tree")
-    # A matching record replaces the byte comparison, not the SQL layout check.
     prefixes = store_prefix_parts(dsn, {
         stored: (0 if path in unchanged else stats[path].st_size, rows[stored][1])
         for path, stored in local_to_remote.items()
@@ -557,7 +541,6 @@ def check_named_trees(dsn: str, named: dict[Path, str], *, backfill: bool = True
 
 
 def host_check_timeout() -> float:
-    # Load includes blocked as well as runnable tasks. Keep the grace period bounded.
     cpus = len(os.sched_getaffinity(0))
     return min(300, 60 * max(1, os.getloadavg()[0] / max(1, cpus)))
 
@@ -588,11 +571,6 @@ class Census:
 
 
 def refuse_live_named_resume(selectors: list[str], named: dict[Path, str], census: Census, cwd: Path) -> None:
-    # A legacy writer has no SQL lease, even when a sweep already stored its row. omp keys an SQL
-    # lease by the outermost `<stamp>_<id>` part of a transcript's path (lease_key), so a
-    # subagent's transcript, under its parent's directory, is under its parent's lease, which its
-    # own id does not name: such a path is asked about as a path too, which omp-session-live reads
-    # by the same rule. A renamed transcript also needs a path probe for its inode and resume argument.
     targets = set(named.values())
     paths = {str(path) for path, sid in named.items()
              if not NAME.fullmatch(path.name) or lease_key(str(path)) not in (None, sid)}
@@ -654,8 +632,6 @@ def prepare(dsn: str, roots: dict[Path, str], marker_index: Path, dry_run: bool,
     if not roots:
         return counts
 
-    # Sweep-era rows may not have an ID index entry. Check the path as well as the ID,
-    # and do not read transcript bytes or visit child directories for a stored root.
     paths = ", ".join(quote(str(path)) for path in roots)
     ids = ", ".join(quote(sid) for sid in set(roots.values()))
     known = {cast(str, json.loads(line)) for line in sql(
@@ -674,7 +650,7 @@ def prepare(dsn: str, roots: dict[Path, str], marker_index: Path, dry_run: bool,
             elif has_moved(path, sid, marker_index, machine):
                 counts["moved"] += 1
             elif len(local[sid]) != 1:
-                counts["conflicts"] += 1  # Do not pick an arbitrary copy of a duplicated ID.
+                counts["conflicts"] += 1
             else:
                 candidates[path] = sid
         except (Refusal, OSError, ValueError) as error:
@@ -686,8 +662,6 @@ def prepare(dsn: str, roots: dict[Path, str], marker_index: Path, dry_run: bool,
             raise Refusal("run the adoption report on the host so it can see every file writer")
         raise host_resume(next(iter(candidates)))
     live = live_ids(set(candidates.values()), census)
-    # The retired importer could store a differently located transcript without an
-    # ID index entry. Only unresolved idle IDs need this extra legacy name lookup.
     suffixes = ", ".join(quote(f"_{sid}.jsonl") for sid in candidates.values() if sid not in live)
     legacy = {cast(str, json.loads(line)) for line in sql(
         dsn, "SELECT to_json(substr(right(f.path, 43), 2, 36)) FROM public.omp_session_files f "
@@ -760,7 +734,6 @@ class CopyRows:
             self.copying = False
         else:
             content = text.split("\t", 2)[-1].removesuffix("\n")
-            # The importer escapes backslashes, tabs and line breaks as two-character pairs.
             size = len(content.encode("utf-8")) - content.count("\\") + content.count("\\\\")
             if size > COPY_BATCH_BYTES:
                 raise ValueError("a transcript part exceeds the COPY batch limit")
@@ -778,7 +751,6 @@ class CopyRows:
 
 @contextmanager
 def lock_copy() -> Generator[tuple[int, bool]]:
-    # Profiles and custom session directories must share the host's COPY rate.
     directory = Path.home() / ".omp"
     directory.mkdir(mode=0o700, exist_ok=True)
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
@@ -792,12 +764,10 @@ def lock_copy() -> Generator[tuple[int, bool]]:
             queued = False
         yield fd, queued
     finally:
-        # Closing this fd lets a surviving psql keep the lock after Python exits.
         os.close(fd)
 
 
 def import_timeout(size: int) -> float:
-    # Allow load-sensitive connection/setup overhead plus one second per MiB of source.
     return host_check_timeout() + size / (1 << 20)
 
 
@@ -806,7 +776,6 @@ def import_signals() -> Generator[None]:
     def interrupt(signum: int, _frame: object) -> None:
         if signum == signal.SIGALRM:
             raise Refusal("session import exceeded its size-scaled deadline")
-        # Unwind subprocess.run too, so a signal during SQL closes the connection.
         raise SystemExit(128 + signum)
 
     signals = (signal.SIGALRM, signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
@@ -909,7 +878,6 @@ FROM public.omp_session_files f JOIN public.omp_session_files_parts p USING (pat
 )
 SELECT json_build_array(path, start_offset, total_bytes, content)
 FROM pieces ORDER BY path COLLATE "C", kind, start_offset;"""
-    # Spool the read-only snapshot so a large history never becomes one transcript-sized string.
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as output:
         _ = sql(dsn, query, prefix_bytes=sum(row[1] for row in rows.values()), output=output)
         current: Path | None = None
@@ -1056,7 +1024,6 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
         copy_after = time.monotonic() + COPY_PAUSE
         if queued or refresh_snapshot:
             refuse_live_named_resume([], {root: sid}, Census(), root.parent)
-            # A previous import can outlast the local and SQL snapshots used to select this tree.
             stats = tree_stats(root)
             if importer.header_session_id(str(root)) != sid:
                 raise Refusal(f"{root} changed its session ID during adoption; check the original transcript before resuming")
@@ -1067,20 +1034,14 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
         timeout = import_timeout(sum(st.st_size for path, st in stats.items() if path not in stored))
         deadline = time.monotonic() + timeout
         _ = signal.setitimer(signal.ITIMER_REAL, timeout)
-        # TemporaryFile uses an unnamed inode (or unlinks it on open). No path
-        # can retain transcript data even if this process cannot run cleanup.
         with (tempfile.TemporaryFile(mode="w+", encoding="utf-8", buffering=1 << 20) as payload,
               tempfile.TemporaryFile(mode="w+", encoding="utf-8") as begin,
               tempfile.TemporaryFile(mode="w+", encoding="utf-8") as verify):
-            # A regular file feeds psql directly. The transaction cannot begin while
-            # Python reads, hashes or escapes a transcript.
             stream = CopyRows(payload)
             manifest: list[str] = []
             for path, before in stats.items():
                 quoted = quote(str(path))
                 if path in stored:
-                    # The byte_len that the parts were measured against, so the import's own
-                    # verification still refuses a row that moved after this read.
                     stored_bytes, stored_parts = prefixes[path]
                     manifest.append(f"({quoted}, true, 0, NULL, NULL, {stored_bytes}, "
                                     + f"{quote(json.dumps(stored_parts))}, {before.st_size})")
@@ -1102,7 +1063,6 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
                                 + f"{nullable(title)}, {nullable(updated)}, {size}, {quote(json.dumps(parts))}, NULL)")
             stream.finish()
             _ = payload.seek(0)
-            # Waiting on entry also covers a prior COPY failure or abrupt client exit.
             cooldown = max(0, copy_after - time.monotonic())
             deadline += (stream.batches - 1) * COPY_PAUSE + cooldown
             _ = signal.setitimer(signal.ITIMER_REAL, remaining_time(deadline))
@@ -1112,8 +1072,6 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
                 if snapshot(path.stat()) != snapshot(before):
                     raise Refusal(f"{path} changed during adoption; close its writer and run omp --resume again")
             values = ",\n".join(manifest)
-            # A disconnected client may leave a server backend waiting for a
-            # relation lock. Bound server waits independently of our timer.
             budget_ms = min(2_147_483_647, max(1, int(remaining_time(deadline) * 1_000)))
             _ = begin.write(importer.PINNED_BEGIN + f"""
 SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
@@ -1171,7 +1129,6 @@ COMMIT;
                 env={**os.environ, "PGCONNECT_TIMEOUT": str(int(host_check_timeout()))}, check=False,
             )
     if result.returncode != 0:
-        # Never print server error text: PostgreSQL can quote transcript bytes.
         codes = re.findall(r"(?m)\b(?:ERROR|FATAL):[ \t]+([A-Z0-9]{5})[ \t]*$", result.stderr)
         if "55P03" in codes:
             raise Refusal(f"SQL session store lock timed out while importing {root}; retry after the competing writer exits")
@@ -1219,8 +1176,6 @@ def try_import_scope() -> int | None:
         with proc:
             worker.close()
             ready.settimeout(3)
-            # Until the parent acknowledges readiness, the worker cannot read
-            # or write the store. A timed-out scope can be replaced safely.
             try:
                 if ready.recv(1) == b"1":
                     ready.sendall(b"1")
@@ -1301,7 +1256,6 @@ def main() -> int:
             elif not args.named_only:
                 local_roots = recent_roots(collect_roots(dirs)) | named
             elif named:
-                # Keep the duplicate-ID check without importing unrelated workspace trees.
                 local_roots = recent_roots(collect_roots(dirs, tuple(named.values()))) | named
             else:
                 local_roots = {}
@@ -1342,5 +1296,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.dont_write_bytecode = True  # The installed importer can be on a read-only bind mount.
+    sys.dont_write_bytecode = True
     raise SystemExit(main())

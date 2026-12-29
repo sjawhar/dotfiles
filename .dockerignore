@@ -1,4 +1,3 @@
-# Exclude build artifacts and local state
 *
 
 !install.sh
@@ -23,7 +22,6 @@
 !.claude/mcp.json
 !.claude/settings.json
 
-# Re-exclude build artifacts from un-ignored directories
 **/.venv/
 **/.mypy_cache/
 **/__pycache__/

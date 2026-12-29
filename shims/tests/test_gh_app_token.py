@@ -50,8 +50,6 @@ BROKER_RESPONSE = release(
 BROKER_RESPONSE_WITHOUT_TRAJECTORY = release(sjawhar=(111, "broker-token-sjawhar"))
 NARROWED_RESPONSE = release(sjawhar=(111, "broker-token-sjawhar-narrowed"))
 
-# A `secrets` stand-in serves only the upstream fallback and records every
-# request. The App key must never be requested from this command.
 SECRETS_STUB = """#!/bin/sh
 printf '%s\\n' "$*" >> "$SECRETS_STUB_LOG"
 printf '%s\\n' "${GH_APP_TOKEN_CLIENT_PID:-}" > "$SECRETS_STUB_LOG.parent"
@@ -61,11 +59,6 @@ case "$2" in
 esac
 """
 
-# This is a controlled boundary double for the agent-secrets client. It receives the
-# real argv issued by the shim, returns a complete broker release, and records
-# every argument separately so argument boundaries and command-line token leaks
-# cannot pass unnoticed. It also records the path it was run as, the broker URL
-# it was given and the gh-app-token it was run under (refuse_under_own_client).
 CLIENT_STUB = """#!/bin/sh
 for arg do
   printf '%s\\n' "$arg" >> "$CLIENT_STUB_LOG"
@@ -83,9 +76,6 @@ if [ "$1" = SAMI_GH_PUBLIC_REPO_PAT ]; then
 fi
 printf '%s' "$CLIENT_STUB_RESPONSE"
 """
-# The client as mise in the dotfiles checkout ran it on 2026-12-27: before it answers, mise runs its
-# [settings.github] credential_command, this shim, as a process of its own. It counts its entries
-# and stops past three, so a nested mint that is not refused fails a case and forks no further.
 LOOP_CLIENT_STUB = """#!/bin/sh
 printf x >> "$LOOP_LOG.entries"
 [ "$(wc -c < "$LOOP_LOG.entries")" -le 3 ] || exit 99
@@ -93,9 +83,6 @@ printf x >> "$LOOP_LOG.entries"
 printf '%s\\n' "$?" > "$LOOP_LOG.status"
 printf '%s' "$CLIENT_STUB_RESPONSE"
 """
-# mise as `mise which NAME` answers it: the path MISE_STUB_<NAME> names (agent-secrets and secrets),
-# else exit 1 as mise does for a bin no tool provides. Each call is recorded with the directory it
-# ran in and its MISE_OFFLINE.
 MISE_STUB = """#!/bin/sh
 printf '%s %s %s\\n' "$(pwd -P)" "${MISE_OFFLINE:-}" "$*" >> "$MISE_STUB_LOG"
 [ "$1" = which ] || exit 2
@@ -107,7 +94,6 @@ esac
 [ -n "$found" ] || { printf 'mise ERROR %s is not a mise bin\\n' "$2" >&2; exit 1; }
 printf '%s\\n' "$found"
 """
-# The repository root: broker-url.sh loads its broker.env through DOTFILES_DIR.
 DOTFILES = MODULE_PATH.resolve().parents[1]
 
 
@@ -148,11 +134,11 @@ class GitHubStandIn:
                 self.wfile.write(body)
 
             def log_message(self, format: str, *args: object) -> None:
-                pass  # a line here would land in the stderr a case captures
+                pass
 
         class Server(http.server.ThreadingHTTPServer):
             def handle_error(self, request, client_address):
-                pass  # a reply to a shim that stopped waiting fails; its traceback would land there too
+                pass
 
         self.server = Server(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
@@ -188,7 +174,6 @@ class GhAppTokenTests(unittest.TestCase):
             stub.chmod(0o700)
         self.secrets_log = Path(self.temp_dir.name) / "secrets.log"
         self.client_log = Path(self.temp_dir.name) / "agent-secrets.log"
-        # secretsd's config, which the fallback is read through when it exists: present unless a case removes it.
         self.secretsd_config = Path(self.temp_dir.name) / "secretsd" / "config.toml"
         self.secretsd_config.parent.mkdir()
         self.secretsd_config.write_text('[source.dotfiles]\npath = "~/.dotfiles"\n')
@@ -279,10 +264,6 @@ class GhAppTokenTests(unittest.TestCase):
         return rc, stdout.getvalue(), stderr.getvalue()
 
     def test_a_secret_resolves_through_mise_shims_when_the_caller_removed_them_from_path(self):
-        # 2026-10-24 (INFRA-219): mise runs [settings.github] credential_command with its
-        # shims dir taken off PATH, and outside an interactive shell that dir is the only
-        # place `secrets` is found. Every mint there failed, and mise fell back to a dead
-        # gh login that GitHub refused with 401.
         mise_data = Path(self.temp_dir.name) / "mise"
         (mise_data / "shims").mkdir(parents=True)
         (mise_data / "shims" / "secrets").write_text(SECRETS_STUB)
@@ -293,8 +274,6 @@ class GhAppTokenTests(unittest.TestCase):
             )
 
     def test_the_broker_is_asked_through_mise_shims_when_the_caller_removed_them_from_path(self):
-        # The same INFRA-219 PATH reaches the agent-secrets client, a mise tool, so it runs with
-        # mise's shims dir after the caller's PATH.
         mise_data = Path(self.temp_dir.name) / "mise"
         (mise_data / "shims").mkdir(parents=True)
         (mise_data / "shims" / "agent-secrets").write_text(CLIENT_STUB)
@@ -338,10 +317,6 @@ class GhAppTokenTests(unittest.TestCase):
         return path
 
     def test_the_broker_is_asked_through_mise_which_when_mise_s_data_dir_holds_no_shims(self):
-        # A pod of Sami's image from theorem-labs/sami INFRA-9191 on keeps mise's data dir on the work
-        # disk and its shims in MISE_SHIMS_DIR (/opt/mise/shims), which mise takes off PATH when it runs
-        # [settings.github] credential_command. $MISE_DATA_DIR/shims does not exist there, and every
-        # mint from mise failed: "exec: agent-secrets: not found" (2026-12-28).
         client = self.installed("agent-secrets", CLIENT_STUB)
         mise = self.mise_stub()
         data = Path(self.temp_dir.name) / "mise-data"
@@ -351,7 +326,6 @@ class GhAppTokenTests(unittest.TestCase):
             rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
         self.assertEqual(Path(f"{self.client_log}.path").read_text().strip(), str(client))
-        # Asked offline, in this checkout, where the client runs: the pin it names is the one run.
         self.assertEqual(self.mise_calls(), [f"{DOTFILES} 1 which agent-secrets"])
 
     def test_a_secret_resolves_through_mise_which_when_mise_s_data_dir_holds_no_shims(self):
@@ -363,7 +337,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.mise_calls(), [f"{DOTFILES} 1 which secrets"])
 
     def test_the_broker_is_asked_through_mise_s_shims_dir_where_mise_which_names_nothing(self):
-        # mise's shims dir is MISE_SHIMS_DIR where it is set, as mise reads it, not its data dir's shims.
         shims = Path(self.temp_dir.name) / "shims"
         shims.mkdir()
         (shims / "agent-secrets").write_text(CLIENT_STUB)
@@ -376,7 +349,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(Path(f"{self.client_log}.path").read_text().strip(), str(shims / "agent-secrets"))
 
     def test_the_caller_s_path_is_used_before_mise_is_asked(self):
-        # The stubs in setUp are on PATH; mise, ahead of them, would name another client.
         mise = self.mise_stub()
         other = self.installed("agent-secrets", CLIENT_STUB)
         with self.mise_layout(PATH=f"{mise}{os.pathsep}{os.environ['PATH']}", MISE_STUB_AGENT_SECRETS=str(other)):
@@ -403,7 +375,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(Path(f"{self.secrets_log}.parent").read_text().strip(), str(os.getpid()))
 
     def test_a_gh_app_token_under_another_s_client_runs_neither_the_client_nor_secrets(self):
-        # Given: the variable names this process, as it would name a gh-app-token above it.
         with patch.dict(os.environ, {"GH_APP_TOKEN_CLIENT_PID": str(os.getpid())}):
             rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
             with self.assertRaises(gh_app_token.AppTokenError) as secrets:
@@ -423,8 +394,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.client_calls(), [])
 
     def test_a_variable_inherited_from_a_gh_app_token_not_above_this_one_does_not_refuse(self):
-        # A process the client left running outlives its gh-app-token with the variable inherited:
-        # a gh-app-token it starts is no nested mint.
         other = subprocess.Popen(["sleep", "30"])
         try:
             self.assertEqual(
@@ -440,11 +409,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(Path(f"{self.client_log}.parent").read_text().strip(), str(os.getpid()))
 
     def test_mise_s_credential_command_under_the_client_refuses_and_the_mint_goes_on(self):
-        # 2026-12-27 (INFRA-9191): in a session pod, mise run in this checkout for the client asked
-        # GitHub for a pin and first ran its credential_command, this shim, which ran the same mise
-        # again, without end. This client does what that mise did: before it answers, it runs this
-        # shim as a process of its own. Past three entries it stops, so a refusal that fails fails
-        # this case rather than forking without end.
         loop_bin = Path(self.temp_dir.name) / "loop-bin"
         loop_bin.mkdir()
         (loop_bin / "agent-secrets").write_text(LOOP_CLIENT_STUB)
@@ -472,7 +436,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(Path(f"{loop}.status").read_text().strip(), "1")
         refusal = self.refusal_under_client(os.getpid())
         self.assertIn(f"gh-app-token: {refusal}", Path(f"{loop}.stderr").read_text())
-        # The nested shim's decisions.log line, written by a detached child after it exits.
         log = home / ".cache" / "gh-app-token" / "decisions.log"
         deadline = time.monotonic() + 10
         while not (log.exists() and log.read_text().endswith("\n")) and time.monotonic() < deadline:
@@ -481,8 +444,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual((decision["decision"], decision["detail"]), ("refused", refusal))
 
     def test_the_client_gets_broker_env_s_url_when_the_caller_has_none(self):
-        # A unit may lack AGENT_SECRETS_URL, an eval kernel has it only if its omp had it, and the client refuses without one.
-        # HOME is a fresh directory, so a machine's own ~/.config/agent-secrets/env.local cannot stand in for broker.env.
         committed = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
         without = {name: value for name, value in os.environ.items() if not name.startswith(("AGENT_SECRETS_", "DOTFILES_AGENT_SECRETS"))}
         without["HOME"] = self.temp_dir.name
@@ -498,10 +459,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(Path(f"{self.client_log}.url").read_text().strip(), "https://broker.example.test")
 
     def test_the_client_gets_broker_env_s_url_with_no_dotfiles_dir_and_no_dotfiles_in_home(self):
-        # A pod of Sami's image keeps the dotfiles at /opt/sami/dotfiles and has no ~/.dotfiles, and omp's eval kernel
-        # dropped DOTFILES_DIR and every AGENT_SECRETS_ variable before omp/config.yml passed them on:
-        # broker-url.sh then read $HOME/.dotfiles/agent-secrets/broker.env, failed, and the client never ran. The
-        # broker.env beside this checkout's broker-url.sh is the one read.
         committed = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
         without = {name: value for name, value in os.environ.items()
                    if not name.startswith(("AGENT_SECRETS_", "DOTFILES_AGENT_SECRETS")) and name != "DOTFILES_DIR"}
@@ -521,8 +478,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertIsNone(gh_app_token.select_owner(None, {}))
 
     def test_broker_response_returns_requested_token_caches_every_owner_and_never_logs_it(self):
-        # This catches a return-to-JWT implementation, parsing just the requested
-        # owner, or passing a broker token to another process as an argument.
         rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
 
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"))
@@ -549,7 +504,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
 
     def test_cached_owner_does_not_call_broker_again(self):
-        # This catches refreshing a valid cache entry and unnecessarily asking the broker.
         rc, _, _ = self.run_main(["agent", "--owner", "sjawhar"])
         self.assertEqual(rc, 0)
         self.set_broker_response(BROKER_RESPONSE_WITHOUT_TRAJECTORY)
@@ -560,8 +514,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
 
     def test_an_agents_push_to_an_uncovered_owner_gets_the_fallback(self):
-        # This catches treating a missing installation as an App failure or
-        # consulting secretsd for the broker-only App key.
         with self.as_agent():
             rc, stdout, stderr = self.run_main(
                 ["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
@@ -571,8 +523,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertIn("username=x-access-token", stdout)
         self.assertIn("password=ghp_stub_upstream_token", stdout)
         self.assertNotIn("quit=1", stdout)
-        # An uncovered owner gets the personal token, but never silently: the caller must
-        # see that the identity about to act is the human's and not the App's.
         self.assertIn("METR", stderr)
         self.assertIn("SAMI_GH_PUBLIC_REPO_PAT", stderr)
         self.assertIn("personal", stderr)
@@ -586,13 +536,9 @@ class GhAppTokenTests(unittest.TestCase):
             gh_app_token.covered_owners("3202636"),
             {"sjawhar": 111, "trajectory-labs-pbc": 222},
         )
-        # The fallback is static: no token-cache entry is written for it.
         self.assertFalse(gh_app_token.token_cache_file("agent", "metr").exists())
 
     def test_with_no_secretsd_config_the_fallback_comes_from_the_broker(self):
-        # A pod of Sami's image has no secretsd: `secrets get` failed "no secretsd config at
-        # /home/legion/.config/secretsd/config.toml", so every gh call on an upstream repository there was
-        # refused (INFRA-9191, 2026-12-24). The broker serves the same personal token under the same name.
         self.secretsd_config.unlink()
         with self.as_agent():
             rc, stdout, stderr = self.run_main(
@@ -632,9 +578,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.secrets_calls(), [])
 
     def test_a_relative_secretsd_config_is_looked_for_where_secrets_runs(self):
-        # secrets runs in this shim's own checkout (OWN_CHECKOUT), so a relative SECRETSD_CONFIG names a file
-        # there. Looked for from the caller's directory, a config secrets reads was taken for none, and the
-        # personal token came from the broker in place of secretsd (Sol's review of ec63ce98).
         own = Path(self.temp_dir.name) / "own"
         (own / "cfg").mkdir(parents=True)
         (own / "cfg" / "config.toml").write_text('[source.dotfiles]\npath = "~/.dotfiles"\n')
@@ -662,9 +605,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertIn("broker-token-sjawhar", stdout)
 
     def test_covered_owner_missing_from_later_broker_release_refuses_without_fallback(self):
-        # 2026-09-17: two review verdicts on trajectory-labs-pbc/agent-c posted as the
-        # human. A release that omits an owner it listed before is a contradiction, not a
-        # routing decision: shrinking the historical coverage map would act as the human.
         rc, _, _ = self.run_main(["agent", "--owner", "sjawhar"])
         self.assertEqual(rc, 0)
         gh_app_token.token_cache_file("agent", "trajectory-labs-pbc").unlink()
@@ -688,9 +628,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.secrets_calls(), [])
 
     def test_concurrent_cache_misses_never_drop_historical_coverage(self):
-        # Two cache misses that each receive a different release must serialize
-        # their coverage read-merge-write. The barriers make an unlocked merge
-        # perform both reads before either write.
         first_owner, second_owner = "first-owner", "second-owner"
         releases = {
             first_owner: {
@@ -776,8 +713,6 @@ class GhAppTokenTests(unittest.TestCase):
         )
 
     def test_corrupt_coverage_file_refuses_without_reading_the_fallback_pat(self):
-        # A damaged permanent record is unknown coverage, not proof an owner was
-        # never covered. Treating it as an empty mapping re-enables human identity.
         rc, _, _ = self.run_main(["agent", "--owner", "sjawhar"])
         self.assertEqual(rc, 0)
         gh_app_token.token_cache_file("agent", "trajectory-labs-pbc").unlink()
@@ -793,8 +728,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.secrets_calls(), [])
 
     def test_broker_parse_failure_never_reads_or_logs_a_fallback_token(self):
-        # This catches treating corrupt broker output as an uncovered owner or
-        # including its captured stdout in an error message.
         sentinel = "broker-token-malformed-output"
         self.set_broker_response(f'{{"installations": {{"sjawhar": "{sentinel}"')
 
@@ -810,8 +743,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.secrets_calls(), [])
 
     def test_owner_matching_is_case_insensitive_before_the_broker_request(self):
-        # This catches handing an uppercase owner to the broker and falling back
-        # despite a lowercased installed owner in the release.
         rc, stdout, stderr = self.run_main(
             ["agent", "get"], stdin="host=github.com\npath=SJAWHAR/dotfiles.git\n\n"
         )
@@ -887,8 +818,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.client_calls(), [])
 
     def test_an_owner_wide_release_caches_no_token_for_a_refused_owner(self):
-        # A mint for sjawhar gets the owner-wide release, which holds the refused owner's token
-        # too; caching every owner of it would leave a token for the refused owner on this machine.
         self.refuse_owner("trajectory-labs-pbc")
         self.set_broker_response(BROKER_RESPONSE)
 
@@ -907,8 +836,6 @@ class GhAppTokenTests(unittest.TestCase):
         )
 
     def test_refuse_owner_matching_is_case_insensitive(self):
-        # git hands back the owner as the machine config spells it, here in lowercase; a remote URL or
-        # a person may spell it in mixed case. Matching the owner as requested would mint its token.
         self.refuse_owner("trajectory-labs-pbc")
         requested = "Trajectory-Labs-PBC"
         detail = self.refusal_detail("agent", requested)
@@ -936,9 +863,6 @@ class GhAppTokenTests(unittest.TestCase):
         )
 
     def test_broker_pending_or_denied_names_machine_login_and_the_brokers_cause(self):
-        # This catches propagating a broker refusal without the actionable
-        # machine-login remedy, swapping identity to the personal token, or dropping what the
-        # broker said: a request waiting for a person and a denial read alike without it.
         for exit_code, cause in (
             ("75", "agent-secrets: request 1 is waiting for approval"),
             ("77", "agent-secrets: request 2 was denied: requester-not-listed"),
@@ -955,8 +879,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.secrets_calls(), [])
 
     def test_broker_unreachable_quits_naming_the_cause_and_never_reads_secretsd(self):
-        # A broker outage must stop git with the reason agent-secrets gave, never fall back
-        # to the personal token or to an App key in secretsd.
         cause = "agent-secrets: nothing answered at 127.0.0.1:9: the connection was refused"
         with patch.dict(os.environ, {"CLIENT_STUB_EXIT": "1", "CLIENT_STUB_STDERR": cause}):
             rc, stdout, stderr = self.run_main(
@@ -967,9 +889,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.secrets_calls(), [])
 
     def test_the_clients_enrollment_wait_notices_are_never_the_cause(self):
-        # The client says it waits for a launcher still enrolling the box before its own
-        # refusal; the cause is the refusal, whether the launcher finished in that wait and a
-        # later step failed, or the wait ran out.
         notices = (
             "agent-secrets: the launcher is still enrolling this process (/run/user/1/agent-secrets/enrollment.pending is there); waiting up to 20s for its key.pem and enrollment\n"
             "agent-secrets: still waiting for the launcher's enrollment\n"
@@ -989,11 +908,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.secrets_calls(), [])
 
     def test_the_cause_is_the_clients_last_line_after_its_notices(self):
-        # The client writes its notices (a request that waits for a person, a sign-in it cannot keep
-        # renewed, a TLS handshake timeout record and the status poll that failed on it) and then the
-        # line that ends the command, which holds the poll notice's words: the cause is that last
-        # line. main's broker_failure_cause, which took the first line that is not a launcher
-        # enrollment notice, names the first notice, so it fails here.
         request = "0b5c6f1e-2d3a-4c5b-9e8f-7a6b5c4d3e2f"
         cause = (
             f"agent-secrets: request {request} to the broker AGENT_SECRETS_URL names (GCP Secret Manager) is in "
@@ -1028,10 +942,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(gh_app_token.broker_failure_cause(output), cause)
 
     def test_the_cause_is_the_clients_last_line_when_it_exits_2(self):
-        # A read-only request passes --target, which this end line needs. The client writes the
-        # sign-in source it passed over for the helper, and the request that waits for a person, then
-        # refuses a release that dropped the target and exits 2: the cause is that last line. main's
-        # broker_failure_cause names the first notice, so it fails here.
         cause = (
             "agent-secrets: the broker AGENT_SECRETS_URL names (GCP Secret Manager) released GITHUB_APP_SJAWHAR_READ "
             "without its --target, as a broker from before --target does; nothing was run: the broker is too old "
@@ -1057,10 +967,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(gh_app_token.broker_failure_cause(output), cause)
 
     def test_a_flag_parse_error_is_the_cause_before_its_usage_text(self):
-        # A flag-parse error: the legion-envoy-v35.99.0 client writes its error line, then the usage
-        # text, and exits 2 (below, the first 46 of the 50 lines it wrote for --wait nope). No line
-        # has the prefix, so the cause is the first line that is not empty. main's
-        # broker_failure_cause also names the first line, so it passes here.
         cause = "invalid value for flag -wait"
         output = (
             "invalid value for flag -wait\n"
@@ -1120,11 +1026,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(gh_app_token.broker_failure_cause(output), cause)
 
     def test_the_release_line_is_the_cause_when_the_command_fails(self):
-        # The command ran after the release and failed: the client wrote what a GitHub profile's
-        # token leaves out, a relative trust setting and the line that names the released secrets,
-        # and then the command wrote its own line, which has no prefix. The cause is the release
-        # line, the last with the prefix. main's broker_failure_cause names the first notice, so it
-        # fails here.
         cause = "agent-secrets: GITHUB_APP_SJAWHAR from the broker AGENT_SECRETS_URL names (GCP Secret Manager)"
         output = (
             "agent-secrets: the profile GITHUB_APP_SJAWHAR left out checks:write for acme-org, since the installation "
@@ -1144,8 +1045,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(gh_app_token.broker_failure_cause(output), cause)
 
     def test_an_empty_stderr_is_no_message(self):
-        # When the client writes nothing on stderr, or only blank lines, the cause is "no message".
-        # main's broker_failure_cause gives the same, so it passes there too.
         for stderr in ("", "\n  \n"):
             with self.subTest(stderr=stderr):
                 self.assertEqual(gh_app_token.broker_failure_cause(stderr), "no message")
@@ -1165,10 +1064,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.secrets_calls(), [])
 
     def test_the_client_and_secrets_run_in_the_shims_own_checkout(self):
-        # The agent-secrets client and secrets can be mise's shims, and mise trusts the project config of the
-        # directory it runs in under CI=true; so each runs in this shim's own dotfiles tree, never in the caller's
-        # checkout. Until 2026-11-23 each ran in the caller's, and a checkout's `.mise.toml` ran while the token was
-        # minted.
         log = Path(self.temp_dir.name) / "cwd.log"
         for name in ("secrets", "agent-secrets"):
             stub = self.stub_dir / name
@@ -1247,24 +1142,17 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertIsNone(gh_app_token.get_cached_token("other-profile", "sjawhar"))
 
     def test_a_profile_whose_app_id_changes_never_gets_the_old_apps_token(self):
-        # Given: a token cached for the profile while it named one App. On 2026-10-26 the
-        # review profile was first declared with the wrong App id, then corrected; the cache
-        # kept answering with the first App's token for any later id, nonsense ones included.
         token_data = {
             "token": "old-app-token",
             "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
         }
         gh_app_token.write_cache_file(gh_app_token.token_cache_file("agent", "sjawhar"), token_data)
-        # When: the profile's app-id changes, and a caller asks for a token.
         self.git_config["gh-app.agent.app-id"] = "9999999"
         rc, stdout, _ = self.run_main(["agent", "--owner", "sjawhar"])
-        # Then: the old App's token is not reused; the broker is asked for a fresh release.
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"))
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
 
     def test_a_cached_token_is_reused_only_with_the_life_the_caller_asks_for(self):
-        # Given: a cached token with twelve minutes left, the way a long `gh run watch`
-        # was handed one and failed with 401 twelve minutes in (2026-10-22).
         token_data = {
             "token": "cached-token",
             "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=12)).isoformat(),
@@ -1272,20 +1160,16 @@ class GhAppTokenTests(unittest.TestCase):
         gh_app_token.write_cache_file(gh_app_token.token_cache_file("agent", "sjawhar"), token_data)
         request = "host=github.com\npath=sjawhar/repo.git\n\n"
 
-        # When: a caller asks with no lifetime, then for half an hour.
         _, default_answer, _ = self.run_main(["agent", "get"], stdin=request)
         with patch.dict(os.environ, {gh_app_token.MIN_LIFETIME_ENV: "1800"}):
             _, long_answer, _ = self.run_main(["agent", "get"], stdin=request)
 
-        # Then: the default keeps the five-minute margin and reuses the cache; the
-        # half-hour caller gets a fresh release, which replaces the cached token.
         self.assertIn("password=cached-token", default_answer)
         self.assertIn("password=broker-token-sjawhar", long_answer)
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
         self.assertEqual(gh_app_token.get_cached_token("agent", "sjawhar"), "broker-token-sjawhar")
 
     def test_a_fresh_broker_release_is_returned_when_the_request_exceeds_an_hour(self):
-        # A caller asking for more than GitHub's hour gets the fresh token, not a loop.
         with redirect_stderr(io.StringIO()):
             self.assertEqual(
                 gh_app_token.get_token("agent", "sjawhar", 10**9, refused=frozenset()),
@@ -1307,10 +1191,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(gh_app_token.CACHE_DIR.stat().st_mode & 0o777, 0o700)
 
     def test_a_narrowed_token_asks_for_its_profile_with_a_target(self):
-        # 2026-10-25 (INFRA-322): the Lean VMs get a token that can only read one repository. The
-        # broker serves named profiles: --read-only asks for the profile's read secret
-        # (broker-secret with _READ appended), else broker-secret itself, and the narrowing is
-        # one --target, the owner alone or owner/repo for each --repo.
         cases = {
             "a repository, read-only": (
                 ["--owner", "sjawhar", "--repo", "sjawhar/proofs-internal", "--read-only"],
@@ -1364,8 +1244,6 @@ class GhAppTokenTests(unittest.TestCase):
         wide = self.run_main(["agent", "--owner", "sjawhar"])
         again = self.run_main(narrowed)
 
-        # The narrowed request asked the broker once and cached its token apart; the
-        # owner-wide cache was neither used for it nor replaced by it.
         self.assertEqual(scoped[:2], (0, "broker-token-sjawhar-narrowed\n"))
         self.assertEqual(wide[:2], (0, "owner-wide-token\n"))
         self.assertEqual(again[:2], (0, "broker-token-sjawhar-narrowed\n"))
@@ -1373,9 +1251,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(gh_app_token.get_cached_token("agent", "sjawhar"), "owner-wide-token")
 
     def test_a_narrowed_request_never_falls_back_to_the_personal_token(self):
-        # The personal token cannot be narrowed: an owner the broker will not narrow a
-        # token for (it refuses one github-owners does not list) and a release that
-        # names no installation for the owner both refuse, never reading the PAT.
         with patch.dict(os.environ, {"CLIENT_STUB_EXIT": "1"}):
             rc, stdout, stderr = self.run_main(
                 ["agent", "get", "--read-only"], stdin="host=github.com\npath=METR/hawk.git\n\n"
@@ -1411,9 +1286,6 @@ class GhAppTokenTests(unittest.TestCase):
         return len([arg for arg in self.client_calls() if arg == "--reason"])
 
     def test_a_cached_token_github_revoked_is_dropped_and_minted_once_afresh(self):
-        # Given: a cached token GitHub has revoked since (2026-11-22: a leaked token's revoke left
-        # every call for its repository with the dead token and a 401 until it lapsed), its last
-        # check 61 s back, past the 60 s interval; never checked; or checked "in the future".
         cases = (
             ("narrowed", ["agent", "--owner", "sjawhar", "--repo", "oh-my-pi"], {"repositories": ["oh-my-pi"]},
              NARROWED_RESPONSE, "broker-token-sjawhar-narrowed"),
@@ -1430,30 +1302,22 @@ class GhAppTokenTests(unittest.TestCase):
 
                     rc, stdout, stderr = self.run_main(argv)
 
-                    # Then: GitHub is asked once, the dead token is not served, and one fresh
-                    # token is minted and cached in its place.
                     self.assertEqual((rc, stdout), (0, fresh + "\n"), stderr)
                     self.assertEqual(self.github.requests, [("/rate_limit", "revoked-token")])
                     self.assertIn("GitHub answered 401 for the cached token", stderr)
                     self.assertNotIn("revoked-token", stderr)
                     self.assertEqual(self.broker_mints(), 1)
                     self.assertEqual(json.loads(cache_file.read_text())["token"], fresh)
-                    # And the next call is served the fresh token from the cache: it was checked
-                    # when minted, so neither GitHub nor the broker is asked again.
                     self.assertEqual(self.run_main(argv), (0, fresh + "\n", ""))
                     self.assertEqual(len(self.github.requests), 1)
                     self.assertEqual(self.broker_mints(), 1)
 
     def test_a_cached_token_checked_inside_the_interval_is_served_without_asking_github(self):
-        # Given: a cached token last checked 30 s back, inside the 60 s interval, that GitHub
-        # would answer 401 for if asked.
         self.cache_entry("sjawhar", "revoked-token", 30)
         self.github.revoked.add("revoked-token")
 
         rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
 
-        # Then: it is served as cached, and neither GitHub nor the broker is asked: a revoke is
-        # seen at the next check, at most a minute late, and a call in between costs nothing.
         self.assertEqual((rc, stdout, stderr), (0, "revoked-token\n", ""))
         self.assertEqual(self.github.requests, [])
         self.assertEqual(self.client_calls(), [])
@@ -1474,9 +1338,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assert_checked_between(cache_file, before, after)
 
     def test_any_answer_but_401_or_none_serves_the_cached_token_and_records_the_check(self):
-        # GitHub refusing for another reason (a rate limit, an outage), a reply that is not HTTP,
-        # or no answer at all says nothing about the token: it is served as before, and the check
-        # is not repeated inside the interval, so an outage costs one wait a minute, not one a call.
         with socket.socket() as closed:
             closed.bind(("127.0.0.1", 0))
             nothing_listens = f"http://127.0.0.1:{closed.getsockname()[1]}"
@@ -1501,8 +1362,6 @@ class GhAppTokenTests(unittest.TestCase):
                 self.assert_checked_between(cache_file, before, after)
 
     def test_a_github_that_does_not_answer_holds_the_call_only_for_the_timeout(self):
-        # GitHub accepts the connection and says nothing for 3 s; the shim waits LIVENESS_TIMEOUT
-        # (here 0.5 s) for it, then serves the cached token and records the check.
         cache_file = self.cache_entry("sjawhar", "cached-token", 61)
         self.github.during = lambda: time.sleep(3)
 
@@ -1517,22 +1376,16 @@ class GhAppTokenTests(unittest.TestCase):
         self.assert_checked_between(cache_file, before, after)
 
     def test_a_check_never_replaces_an_entry_another_call_wrote_while_it_was_out(self):
-        # Given: a stale entry whose check is out when another call caches a fresh token there
-        # (its mint after a 401, or a GH_APP_TOKEN_MIN_LIFETIME caller's).
         cache_file = self.cache_entry("sjawhar", "cached-token", 61)
         fresh = {"token": "fresh-token", "expires_at": "2099-01-01T00:00:00Z", "checked_at": checked_now()}
         self.github.during = lambda: gh_app_token.write_cache_file(cache_file, fresh)
 
         answer = self.run_main(["agent", "--owner", "sjawhar"])
 
-        # Then: the checked token is served, and the record of its check does not put the older
-        # token back over the fresh one.
         self.assertEqual(answer, (0, "cached-token\n", ""))
         self.assertEqual(json.loads(cache_file.read_text()), fresh)
 
     def test_a_drop_waits_for_the_token_cache_lock_and_keeps_what_was_written_under_it(self):
-        # A drop's compare and remove run under the lock every cache write of a mint takes, so a
-        # fresh token written between the compare and the remove is never removed.
         cache_file = self.cache_entry("sjawhar", "revoked-token", 61)
         fresh = {"token": "fresh-token", "expires_at": "2099-01-01T00:00:00Z", "checked_at": checked_now()}
         drop = threading.Thread(target=gh_app_token.settle_checked_entry, args=(cache_file, "revoked-token", None))
@@ -1546,8 +1399,6 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(json.loads(cache_file.read_text()), fresh)
 
     def test_a_cached_token_whose_check_outlasts_the_life_asked_for_is_not_served(self):
-        # Given: a cached token with about 1810 s left, a caller that needs 1800 s, and a check
-        # during which the shim's clock moves on 20 s.
         class Clock(datetime):
             offset = timedelta(0)
 
@@ -1562,8 +1413,6 @@ class GhAppTokenTests(unittest.TestCase):
                 patch.dict(os.environ, {gh_app_token.MIN_LIFETIME_ENV: "1800"}):
             rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
 
-        # Then: the token was checked, and, now short of the life asked for, is not served; a
-        # fresh one is.
         self.assertEqual(self.github.requests, [("/rate_limit", "cached-token")])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
         self.assertEqual(self.broker_mints(), 1)
@@ -1632,11 +1481,10 @@ class BoxEnrollmentWait(unittest.TestCase):
         def sleep(seconds):
             slept.append(seconds)
             if len(slept) == 3:
-                self.marker.unlink()  # The launcher enrolled the box, or gave up.
+                self.marker.unlink()
 
         stderr = self.wait(sleep)
         self.assertEqual(len(slept), 3)
-        # Said once, not once per second.
         self.assertEqual(stderr.count("still being enrolled"), 1)
 
     def test_the_wait_is_bounded_even_while_the_marker_stays_fresh(self):
@@ -1645,12 +1493,11 @@ class BoxEnrollmentWait(unittest.TestCase):
 
         def sleep(seconds):
             clock[0] += seconds
-            os.utime(self.marker, None)  # A launcher that never finishes keeps it fresh.
+            os.utime(self.marker, None)
 
         with patch.object(gh_app_token.time, "monotonic", lambda: clock[0]):
             self.wait(sleep)
         self.assertEqual(clock[0], gh_app_token.ENROLLMENT_WAIT_SECONDS)
-        # Long enough for the 116 s a box took to enroll on 2026-11-01.
         self.assertGreaterEqual(gh_app_token.ENROLLMENT_WAIT_SECONDS, 160)
 
     def test_an_environment_without_the_key_dir_variable_waits_on_the_clients_default(self):
@@ -1718,8 +1565,6 @@ class CacheOffTheRootDisk(unittest.TestCase):
         self.assertEqual((new / "covered-1.json").read_text(), "{}", "a published cache was replaced")
 
     def test_the_cache_is_on_nvme_only_when_that_directory_is_writable(self):
-        # Inside an agent box that does not bind /mnt/nvme/<user>, the path exists as an empty
-        # root-owned directory; choosing it failed every push from the box (LINUX-1274, 2026-11-04).
         from unittest import mock
         home_cache = Path.home() / ".cache" / "gh-app-token"
         with mock.patch.dict(os.environ, {"USER": "someone"}), \
@@ -1743,7 +1588,7 @@ class CacheOffTheRootDisk(unittest.TestCase):
         gitconfig = self.root / "gitconfig"
         gitconfig.write_text('[gh-app "agent"]\n\tapp-id = 123\n')
         log = cache / "decisions.log"
-        os.mkfifo(log)  # opening it to append blocks until a reader comes: a log write that cannot finish
+        os.mkfifo(log)
         env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "USER": "no-such-user-gh-app-token-test",
                "GIT_CONFIG_GLOBAL": str(gitconfig), "GIT_CONFIG_NOSYSTEM": "1"}
         try:
@@ -1756,7 +1601,6 @@ class CacheOffTheRootDisk(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("password=ghs_cached", result.stdout)
         finally:
-            # Unblock the detached log writers: each opens the FIFO, writes its line and exits.
             reader = os.open(log, os.O_RDONLY | os.O_NONBLOCK)
             deadline = time.monotonic() + 30
             lines = b""
@@ -1770,11 +1614,6 @@ class CacheOffTheRootDisk(unittest.TestCase):
         self.assertEqual(lines.count(b"\n"), 2, "the decision lines were not written once the log could be")
 
     def test_the_decision_log_writer_does_not_keep_a_lock_its_caller_passed_down(self):
-        # A mise that holds .dotfiles-install.lock on an inherited descriptor runs this command as
-        # its GitHub credential command; the detached log writer must not keep that lock while its
-        # write waits (dispatch://INFRA-4798). The pipe behind decisions.log is full and nobody
-        # reads it, so the writer waits in its write with the log open: the lock is probed then,
-        # and only after that is the pipe read, so the writer still writes its line.
         import fcntl
         home = self.root / "home"
         cache = home / ".cache" / "gh-app-token"
@@ -1787,7 +1626,6 @@ class CacheOffTheRootDisk(unittest.TestCase):
         gitconfig.write_text('[gh-app "agent"]\n\tapp-id = 123\n')
         log = cache / "decisions.log"
         os.mkfifo(log)
-        # The test's own end, read-write so its open does not wait; filled, so a write waits.
         pipe = os.open(log, os.O_RDWR | os.O_NONBLOCK)
         self.addCleanup(os.close, pipe)
         try:
@@ -1846,7 +1684,6 @@ class CacheOffTheRootDisk(unittest.TestCase):
                 os.close(probe)
             self.assertTrue(free, f"the decision-log writer (pid {pid}), waiting on decisions.log, still holds the lock its caller passed down")
         finally:
-            # Drain the pipe: the writer's write ends, it writes its line and exits.
             deadline = time.monotonic() + 60
             while time.monotonic() < deadline and lines.count(b"\n") < 1:
                 try:
@@ -1883,15 +1720,12 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
         self.cache.mkdir(parents=True, mode=0o700)
         self.machine_config = self.home / ".config" / "git" / "config"
         self.machine_config.parent.mkdir(parents=True)
-        # The profile where the dotfiles put it, in ~/.gitconfig. A plain `git config` reads that
-        # file whatever XDG_CONFIG_HOME is, and does not read ~/.config/git/config while it is set.
         (self.home / ".gitconfig").write_text(
             '[gh-app "agent"]\n'
             "\tapp-id = 123\n"
             "\tbroker-secret = GITHUB_APP_SJAWHAR\n"
             "\tfallback-secret = SAMI_GH_PUBLIC_REPO_PAT\n"
         )
-        # A Legion pane's XDG_CONFIG_HOME: a directory with no git/config in it.
         self.legion_xdg_config_home = self.root / "legion-xdg-config"
         self.legion_xdg_config_home.mkdir()
         stubs = self.root / "bin"
@@ -1966,8 +1800,6 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
         self.assertEqual(self.calls(self.client_log), [])
 
     def test_a_refuse_owner_only_the_global_config_holds_does_not_refuse(self):
-        # GIT_CONFIG_GLOBAL stands in for ~/.gitconfig, which every machine with the dotfiles reads;
-        # this machine has no ~/.config/git/config, so nothing refuses the owner.
         global_config = self.root / "global-gitconfig"
         global_config.write_text(
             '[gh-app "agent"]\n'
@@ -1982,9 +1814,6 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
         )
 
     def test_a_machine_config_git_cannot_read_refuses_every_owner(self):
-        # The section header never closes, so git exits 128 on the file. XDG_CONFIG_HOME is set, as
-        # in a Legion pane, so the profile's other keys still come from ~/.gitconfig: reading the
-        # broken file as "nothing refused" would go on to the broker for sjawhar.
         self.machine_config.write_text('[gh-app "agent"\n\trefuse-owner = trajectory-labs-pbc\n')
         env = {**self.env, "XDG_CONFIG_HOME": str(self.legion_xdg_config_home)}
         failure = (
@@ -2005,11 +1834,6 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
 
     @unittest.skipIf(os.geteuid() == 0, "root reads a file whatever its mode")
     def test_a_machine_config_the_agent_cannot_read_refuses_every_owner(self):
-        # A well-formed file that names the refused owner, but that this user may not read. git
-        # warns "unable to access … Permission denied" and exits 1 with no output, the same status
-        # as a missing file or key, so reading that status as "nothing refused" served the refused
-        # owner's cached token. The docstring promises that a ~/.config/git/config git cannot read
-        # refuses every owner (HOME-216 test round 2).
         self.machine_config.write_text('[gh-app "agent"]\n\trefuse-owner = trajectory-labs-pbc\n')
         self.machine_config.chmod(0)
         self.addCleanup(self.machine_config.chmod, 0o600)
@@ -2031,11 +1855,6 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
         self.assertEqual(self.calls(self.client_log), [])
 
     def test_a_machine_config_this_process_cannot_see_refuses_every_owner(self):
-        # git exits 1 with nothing on stdout for a dangling link at the path, and for a file or a
-        # directory it may not open (with only a warning on stderr): the same status as no file at
-        # all. So each is decided before git runs. A file git cannot parse is its exit 128. In each
-        # case the config names the refused owner and that owner's token is cached, so reading the
-        # case as "nothing refused" serves it.
         refusing = '[gh-app "agent"]\n\trefuse-owner = trajectory-labs-pbc\n'
         git_dir = self.machine_config.parent
 
@@ -2048,7 +1867,6 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
             git_dir.chmod(0)
 
         def dangling_link():
-            # The file the link named, which held the refusal, is gone.
             self.machine_config.symlink_to(self.root / "removed-config")
 
         def parse_error():
@@ -2097,11 +1915,6 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
         self.assertEqual(self.calls(self.client_log), [])
 
     def test_without_a_refuse_owner_for_the_profile_no_owner_is_refused(self):
-        # Two machine configs refuse no owner: none at all, which is decided before git runs, and one
-        # that refuses an owner for another profile only, for which git exits 1 with nothing on stdout.
-        # What git writes on stderr then says nothing about the file: GIT_TRACE traces every call
-        # there, and a git wrapper on PATH may write there too. A repository the caller stands in is
-        # not the machine, so a refuse-owner in its config refuses nothing.
         key = "gh-app.agent.refuse-owner"
         self.cache_token("trajectory-labs-pbc", "ghs_cached_trajectory")
         self.cache_token("allowed-owner", "ghs_cached_allowed")
@@ -2123,7 +1936,6 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
             capture_output=True,
             check=True,
         )
-        # A plain `git config` in the repository reads the refusal: the repository is valid.
         in_repository = subprocess.run(
             [real_git, "config", "--get-all", key], env=self.env, cwd=repository, capture_output=True, text=True
         )
@@ -2149,7 +1961,6 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
                 self.machine_config.write_text(contents)
             for name, (env, cwd, git_writes_stderr) in cases.items():
                 with self.subTest(config=config, case=name):
-                    # The lookup the shim makes, by the git the shim finds: it writes on stderr or not.
                     lookup = subprocess.run(
                         ["git", "config", "--file", str(self.machine_config), "--get-all", key],
                         env=env,

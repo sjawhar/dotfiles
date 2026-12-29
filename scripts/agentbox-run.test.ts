@@ -5,7 +5,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { dispatchEnv, movedRefusal, OOM_BIAS_ADJ, oomBiasPass, pendingRequests, relaunchArgv } from "./agentbox-run.ts";
 
-// A restart resumes the session's transcript by its path (dispatch://INFRA-1720).
 const resumed = "/home/u/.omp/agent/sessions/-x/2026-11-15T00-00-00-000Z_01a1e000-0000-7000-8000-000000000001.jsonl";
 
 describe("relaunchArgv", () => {
@@ -55,7 +54,6 @@ describe("relaunchArgv", () => {
 	});
 });
 
-// A fake /proc: each process has an oom_score_adj and, per thread, the children that thread forked.
 function fakeProc(procs: Record<number, { adj: number; threads: Record<number, number[]> }>): string {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "agentbox-run-proc-"));
 	for (const [pid, { adj, threads }] of Object.entries(procs)) {
@@ -76,10 +74,10 @@ describe("oomBiasPass", () => {
 	const omp = 20;
 	const tree = () =>
 		fakeProc({
-			[runner]: { adj: 0, threads: { 10: [omp, 30] } }, // 30: the box's dockerd
-			[omp]: { adj: 0, threads: { 20: [40], 21: [41] } }, // 41 was forked by another omp thread
+			[runner]: { adj: 0, threads: { 10: [omp, 30] } },
+			[omp]: { adj: 0, threads: { 20: [40], 21: [41] } },
 			30: { adj: 0, threads: { 30: [] } },
-			40: { adj: 0, threads: { 40: [50] } }, // 50: forked before the first pass
+			40: { adj: 0, threads: { 40: [50] } },
 			41: { adj: 0, threads: { 41: [] } },
 			50: { adj: 0, threads: { 50: [] } },
 		});
@@ -117,8 +115,6 @@ describe("pendingRequests", () => {
 
 describe("movedRefusal", () => {
 	const sid = "01a19700-0000-7000-8000-00000000c001";
-	// A home with one session `agentbox move --to` moved from `oldbox` to `sami-devbox`: the
-	// marker in the session's own directory and its copy in the id index.
 	function moved(from = "oldbox"): { home: string; transcript: string } {
 		const home = fs.mkdtempSync(path.join(os.tmpdir(), "agentbox-moved-"));
 		const transcript = path.join(home, ".omp/agent/sessions/-lane", `2026-11-02T10-00-00-000Z_${sid}.jsonl`);
@@ -158,12 +154,10 @@ describe("movedRefusal", () => {
 
 	test("the runner refuses to start a moved session, says why in the box's log, and starts no omp", () => {
 		const { home, transcript } = moved();
-		// An `omp` first on PATH that leaves a trace: it must never run.
 		const bin = path.join(home, "bin");
 		fs.mkdirSync(bin);
 		fs.writeFileSync(path.join(bin, "omp"), `#!/bin/sh\ntouch "${home}/OMP-RAN"\n`, { mode: 0o755 });
 		const run = Bun.spawnSync(["bun", path.join(import.meta.dir, "agentbox-run.ts"), "omp", "--resume", transcript], {
-			// A runtime directory of its own: the real one is the host's.
 			env: { ...process.env, HOME: home, XDG_RUNTIME_DIR: home, AGENTBOX_HOST: "oldbox", AGENTBOX_BOX: "agentbox-test", PATH: `${bin}:${process.env.PATH}` },
 		});
 		expect(run.exitCode).toBe(3);
@@ -207,10 +201,6 @@ describe("dispatchEnv", () => {
 	});
 });
 
-// The runner itself, run as a process in a scratch home and runtime directory, with an `omp` first
-// on PATH that records its argv, its session store, the Envoy registration proof it would read and
-// the box key directory it would register under, and its pid, keeps running until it is hung up,
-// and records on SIGHUP what the box held then; and an `agentbox` that records the waker's argv.
 const RUNNER = path.join(import.meta.dir, "agentbox-run.ts");
 const SID = "01a1e000-0000-7000-8000-0000000000e1";
 const FAKE_OMP = `#!/bin/sh
@@ -235,7 +225,7 @@ type Box = { home: string; runtime: string; rec: string; runner: Subprocess };
 const boxes: Box[] = [];
 afterEach(async () => {
 	for (const box of boxes.splice(0)) {
-		box.runner.kill("SIGTERM"); // forwarded to the omp it runs
+		box.runner.kill("SIGTERM");
 		await Promise.race([box.runner.exited, Bun.sleep(5_000)]);
 		box.runner.kill("SIGKILL");
 		for (const pid of ompPids(box)) {
@@ -247,10 +237,6 @@ afterEach(async () => {
 	}
 });
 
-// Another process's progress shows only in files, so these waits poll them: up to 30 s each, and
-// 60 s a test, for a loaded host. With 10 s and 20 s, restartResumesTheReportedSession failed a
-// clean run while three suites ran beside it on sami-devbox (2026-11-16, load near 300); alone it
-// takes under a second.
 const TEST_LIMIT_MS = 60_000;
 async function until(what: string, ready: () => boolean): Promise<void> {
 	for (const deadline = Date.now() + 30_000; !ready(); await Bun.sleep(20)) {
@@ -266,7 +252,6 @@ function ompPids(box: Box): number[] {
 }
 const recorded = (box: Box, name: string) => fs.readFileSync(path.join(box.rec, name), "utf8");
 const words = (text: string) => text.split("\0").slice(0, -1);
-/** The answer file's lines, as `<word> <text>`, each checked for its ISO-8601 UTC time first. */
 function answersIn(text: string): string[] {
 	return text
 		.split("\n")
@@ -281,15 +266,12 @@ function answers(box: Box): string[] {
 	}
 }
 
-/** A session's transcript under `home`, created empty. */
 function transcript(home: string, dir = "-work"): string {
 	const file = path.join(home, ".omp/agent/sessions", dir, `2026-11-15T10-00-00-000Z_${SID}.jsonl`);
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	fs.writeFileSync(file, "");
 	return file;
 }
-/** A runner started on `launch`, once its omp runs (at once with `untilOmp` false). `prepare` sets
- * up the home and returns env. */
 async function startBox(
 	launch: string[],
 	prepare: (home: string) => Record<string, string> = () => ({}),
@@ -321,16 +303,9 @@ async function startBox(
 	if (untilOmp) await until("the first omp", () => ompPids(box).length === 1);
 	return box;
 }
-/** What session-env writes in the omp of a box. */
 function report(box: Box, pid: number, file: string, sid = SID): void {
 	fs.writeFileSync(path.join(box.runtime, "agentbox-session"), `version=1\npid=${pid}\nsession=${sid}\nfile=${file}\n`);
 }
-/**
- * The signals the kernel holds for PID, delivered to none of its threads yet: `SigPnd` (this
- * thread's) and `ShdPnd` (the process's) of /proc/<pid>/status, as one mask whose bit N-1 is
- * signal N. A signal that was sent and not yet handled is in it, so a check of "it has not been
- * signalled" needs no wait.
- */
 function pendingSignals(pid: number): bigint {
 	let mask = 0n;
 	for (const line of fs.readFileSync(`/proc/${pid}/status`, "utf8").split("\n")) {
@@ -339,10 +314,6 @@ function pendingSignals(pid: number): bigint {
 	}
 	return mask;
 }
-/**
- * The first omp got no SIGHUP so far: a good report now restarts it, and the one SIGHUP it gets
- * finds every answer before it already in the file, the last one `started`.
- */
 async function expectOmpUntouched(box: Box): Promise<void> {
 	const [omp] = ompPids(box);
 	expect(ompPids(box)).toEqual([omp]);
@@ -462,10 +433,6 @@ describe("the runner's restart", () => {
 	}, TEST_LIMIT_MS);
 });
 
-// A box whose omp the runner starts through the real launcher: a shim first on PATH that execs
-// scripts/agent-session, which runs the real scripts/omp-session-dsn and then execs the fake omp
-// (agent-session passes over the shim, a wrapper in a shims/ directory). The box has no session
-// database route: no DSN in its runtime directory, as in a box made before its host opted in.
 function throughTheLauncher(home: string): Record<string, string> {
 	const scripts = path.join(home, "dotfiles/scripts");
 	const shims = path.join(home, "shims");
@@ -474,7 +441,6 @@ function throughTheLauncher(home: string): Record<string, string> {
 		fs.symlinkSync(path.join(import.meta.dir, name), path.join(scripts, name));
 	}
 	fs.writeFileSync(path.join(scripts, "agent-secrets-session"), '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
-	// No other omp runs the session (scripts/omp-session-live answers 1).
 	fs.writeFileSync(path.join(scripts, "omp-session-live"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
 	fs.writeFileSync(path.join(shims, "omp"), `#!/bin/sh\nexec '${path.join(import.meta.dir, "agent-session")}' omp "$@"\n`, { mode: 0o755 });
 	return {
@@ -484,7 +450,6 @@ function throughTheLauncher(home: string): Record<string, string> {
 		AGENT_SESSION_SCRATCH_HOME: path.join(home, "scratch"),
 	};
 }
-/** The host opts in to the session database after the box started, as sami-devbox did at 01:48Z on 2026-12-22. */
 function optInToSql(home: string): void {
 	fs.mkdirSync(path.join(home, ".omp"), { recursive: true });
 	fs.writeFileSync(path.join(home, ".omp/session-sql-enabled"), "");
@@ -501,15 +466,11 @@ function boxLog(box: Box): string {
 }
 
 describe("a box without the session database route, on a host that opted in to it", () => {
-	// On 2026-12-22 and 2026-12-24 an in-box `agentbox restart` hung up four such boxes' omp, the
-	// relaunch exited 3 ("omp-session-dsn: agentbox-… has no SQL route"), and each box ended with its session.
 	test("restartKeepsTheSession: the box's restart resumes its session on file storage, through the real launcher", async () => {
 		const keys = (home: string) => path.join(home, "box-keys");
 		const box = await startBox(["omp"], (home) => ({ ...throughTheLauncher(home), AGENT_SECRETS_KEY_DIR: keys(home) }));
 		const [omp] = ompPids(box);
 		expect(recorded(box, `storage.${omp}`)).not.toBe("sql");
-		// The proof the listener gave the session, where pi-envoy keeps it (registrationProofStore):
-		// ~/.omp/agent/envoy-proofs/<session id>, under the ~/.omp every box binds from the host.
 		const proof = "p".repeat(43);
 		fs.mkdirSync(path.join(box.home, ".omp/agent/envoy-proofs"), { recursive: true, mode: 0o700 });
 		fs.writeFileSync(path.join(box.home, ".omp/agent/envoy-proofs", SID), proof, { mode: 0o600 });
@@ -523,8 +484,6 @@ describe("a box without the session database route, on a host that opted in to i
 		const relaunched = ompPids(box)[1];
 		expect(words(recorded(box, `argv.${relaunched}`))).toEqual(["--resume", file]);
 		expect(recorded(box, `storage.${relaunched}`)).toBe("file");
-		// It can register again by itself: it reads the proof, and registers under the box key the
-		// listener holds for the session (I9378, moved off its box, had neither, 2026-12-24).
 		expect(recorded(box, `proof.${relaunched}`)).toBe(proof);
 		expect(recorded(box, `keydir.${relaunched}`)).toBe(keys(box.home));
 		expect(recorded(box, `keydir.${omp}`)).toBe(keys(box.home));
@@ -532,10 +491,6 @@ describe("a box without the session database route, on a host that opted in to i
 	}, TEST_LIMIT_MS);
 
 	test("a DSN file in the box's own runtime directory gives the box no route: its restart stays on file storage", async () => {
-		// agentbox-ffcfd86bfcac (INFRA-9366, no route) held $XDG_RUNTIME_DIR/omp-session-sql/dsn,
-		// written in the box at 2026-12-22 21:25; its relaunch at 11:24:47Z on 2026-12-24 took the
-		// SQL branch, psql had no proxy to reach ("omp-session-adopt: cannot read omp_sessions"),
-		// and the box ended. Here psql fails as it does in such a box.
 		const box = await startBox(["omp"], (home) => {
 			fs.writeFileSync(path.join(home, "bin/psql"), "#!/bin/sh\necho 'psql: error: connection refused' >&2\nexit 2\n", { mode: 0o755 });
 			return throughTheLauncher(home);
@@ -571,8 +526,6 @@ describe("a box without the session database route, on a host that opted in to i
 	}, TEST_LIMIT_MS);
 
 	test("launcherAskedBeforeTheHangUp: a session the launcher would refuse is refused before omp is hung up", async () => {
-		// The runner's own check passes (the box says SQL and the store has the row), but the
-		// launcher has no route for a SQL session in this box: it refuses, as it refused the four.
 		const box = await startBox(["omp"], (home) => {
 			const dsn = path.join(home, "dsn");
 			fs.writeFileSync(dsn, "postgres://test@127.0.0.1:5432/omp_sessions?sslmode=disable");
@@ -603,11 +556,6 @@ describe("restartAnswersInTheSignalHandler", () => {
 	}, TEST_LIMIT_MS);
 
 	test("a request the moment the version file names the runner is answered, and the runner lives", async () => {
-		// The host signals a box once `agentbox-runner` names its runner. The runner wrote that file,
-		// and started omp, before its SIGUSR1 handler was in place, and a signal in that gap took
-		// SIGUSR1's default action: it ended the runner, and the box with it (seen on sami-devbox
-		// under load, 2026-11-16, as a request that never got its answer). Ten boxes, each signalled
-		// as soon as the file is there.
 		for (let i = 0; i < 10; i++) {
 			const box = await startBox(["omp"], () => ({}), false);
 			const version = path.join(box.runtime, "agentbox-runner");
@@ -621,12 +569,6 @@ describe("restartAnswersInTheSignalHandler", () => {
 		}
 	}, TEST_LIMIT_MS);
 
-	// An answer file nobody reads yet (a FIFO) holds the runner in its append: with the line in
-	// the handler before the hang-up, the runner cannot reach the hang-up until this test reads
-	// the FIFO. The barrier is the runner's own log line, which `answer` writes as it starts, and
-	// the kernel's pending-signal mask for omp, so a hang-up that was sent but not yet handled is
-	// seen too (`SigPnd`/`ShdPnd` in /proc/<pid>/status, bit 0 for SIGHUP). Nothing here waits on
-	// a clock.
 	test("the started line is written before omp is hung up", async () => {
 		const box = await startBox(["omp"]);
 		const [omp] = ompPids(box);
@@ -635,7 +577,6 @@ describe("restartAnswersInTheSignalHandler", () => {
 		const fifo = path.join(box.runtime, "agentbox-restart");
 		expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
 		box.runner.kill("SIGUSR1");
-		// The runner notes each answer before it writes it, so it is now in that write.
 		const log = path.join(box.home, ".cache/omp/agentbox", "agentbox-test.log");
 		await until("the runner's note of the answer", () => fs.readFileSync(log, "utf8").includes("restart request: started"));
 		expect(pendingSignals(omp) & 1n).toBe(0n);
@@ -665,7 +606,6 @@ describe("restartAnswersInTheSignalHandler", () => {
 	}, TEST_LIMIT_MS);
 
 	test("a second request while a restart is in progress gets one busy line and no second restart", async () => {
-		// The first omp takes a second to go, so the second request lands in the middle of the restart.
 		const box = await startBox(["omp"], () => ({ FAKE_OMP_HUP_DELAY: "1" }));
 		const [omp] = ompPids(box);
 		const file = transcript(box.home);
@@ -685,9 +625,6 @@ describe("restartAnswersInTheSignalHandler", () => {
 	}, TEST_LIMIT_MS);
 
 	test("each request is answered under its own id: of two at once the second is busy, and so is one during the restart", async () => {
-		// Two callers that each left a request before one signal reached the runner (two signals can
-		// arrive as one), then a third that signals while the restart runs. The runner hangs omp up a
-		// second after it is asked, so the third lands in the middle of the restart.
 		const box = await startBox(["omp"], () => ({ FAKE_OMP_HUP_DELAY: "1" }));
 		const [omp] = ompPids(box);
 		const file = transcript(box.home);
@@ -711,8 +648,6 @@ describe("restartAnswersInTheSignalHandler", () => {
 		expect(ompPids(box)).toHaveLength(2);
 	}, TEST_LIMIT_MS);
 
-	// The routes the runner took before the session reported itself, each set up so that it alone
-	// would have found this session. With no report, every one is refused.
 	test.each([
 		["the transcript omp holds open", ["omp"], (home: string) => ({ FAKE_OMP_HOLD: transcript(home) })],
 		[

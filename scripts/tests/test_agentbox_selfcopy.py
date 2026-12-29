@@ -123,7 +123,6 @@ def test_the_private_copy_is_gone_while_the_launch_still_runs(tmp_path):
             env={**os.environ, "TMPDIR": str(tmp_path)},
         )
     try:
-        # Wait for TAIL's first line, which it prints once the preamble is done.
         deadline = time.monotonic() + 30
         while "\n" not in out.read_text() and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -131,7 +130,6 @@ def test_the_private_copy_is_gone_while_the_launch_still_runs(tmp_path):
         assert "agentbox-self-" in ran_from, "the launch did not run from a copy: %r" % ran_from
         copy_exists = Path(ran_from).exists()
         copies = sorted(p.name for p in tmp_path.glob("agentbox-self-*"))
-        # Still running after the look, so the look came while the launch ran.
         assert launch.poll() is None, "the launch ended before the test looked: %r" % out.read_text()
         assert not copy_exists and copies == [], (
             "the copy is not gone while the launch runs: %s exists=%s, TMPDIR holds %r"

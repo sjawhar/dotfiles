@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Wake the copy's owner (dispatch://INFRA-993 step 3): exits with one line naming the first event.
-# Checks every 5 minutes; gives up after 2 hours. Run on sami-rocqperf.
 D=/mnt/durable/sami/devbox-copy
 end=$(( $(date +%s) + 7200 ))
 pulled() { timeout 60 ssh -o BatchMode=yes sami@sami-devbox "grep -cE '$1' /mnt/nvme/sami/cutover/bulk-copy.log" 2>/dev/null || true; }

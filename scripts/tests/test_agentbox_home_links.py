@@ -33,7 +33,6 @@ DOCKER_STUB = r"""
 exit 0
 """
 
-# `docker exec -u root <box> sh -c SCRIPT sh ARGS…` runs SCRIPT here, with the box's environment.
 DOCKER_EXEC_STUB = r"""
 [[ "$1" == exec ]] || exit 1
 shift
@@ -68,7 +67,6 @@ class HomeLinks(unittest.TestCase):
         (self.home / ".config").mkdir(parents=True)
         (self.home / ".omp" / "agent" / "sessions").mkdir(parents=True)
         (self.root / "src" / "repo1").mkdir(parents=True)
-        # ~/.dotfiles as an installed machine has it: a checkout, ~/.gitconfig a link into it.
         self.checkout = self.home / ".dotfiles"
         self.checkout.mkdir()
         (self.checkout / ".gitconfig").write_text("[core]\n\texcludesFile = ~/.dotfiles/global.gitignore\n")
@@ -86,14 +84,10 @@ class HomeLinks(unittest.TestCase):
         write_stub(dot / "scripts", "envoy-nats-seed", "exit 1")
         write_stub(dot / "scripts", "agentbox-docker-snapshot", "exit 0")
         (dot / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
-        # The real allow-list, so the test binds what production binds.
         (dot / "agentbox").symlink_to(DOTFILES / "agentbox")
         self.run_args = self.root / "run-args"
         self.exec_log = self.root / "exec-log"
         self.boxes = self.root / "boxes"
-        # A stand-in secretsd socket, named through SECRETSD_SOCK at each launch: the script binds
-        # secretsd's socket into a box and stops when it is missing, so without this a test passed
-        # only on a host that runs secretsd.
         self.secretsd = self.root / "secretsd.sock"
         with socket.socket(socket.AF_UNIX) as sock:
             sock.bind(str(self.secretsd))
@@ -111,8 +105,6 @@ class HomeLinks(unittest.TestCase):
             "STUB_EXEC_LOG": str(self.exec_log),
             "AGENTBOX_BOXES": str(self.boxes),
             "AGENTBOX_DISKS": str(self.root / "disks"),
-            # The box's exit row, in the fixture and not in this host's
-            # /mnt/durable/<user>/agentbox-exits.tsv.
             "AGENTBOX_EXITS": str(self.root / "agentbox-exits.tsv"),
             "AGENTBOX_DISK": "0",
             "AGENTBOX_RUN_BASE": str(self.root / "run"),
@@ -139,11 +131,9 @@ class HomeLinks(unittest.TestCase):
         link = home / ".gitconfig"
         self.assertTrue(link.is_symlink(), list(home.iterdir()))
         self.assertEqual(os.readlink(link), str(self.checkout / ".gitconfig"))
-        # The link resolves through the ~/.dotfiles directory bind, which every box has.
         self.assertTrue(self.binds_at(binds, self.checkout), binds)
 
     def test_a_plain_file_and_a_link_outside_the_dotfiles_are_still_bound(self) -> None:
-        # The control of the case above: only a link into ~/.dotfiles changes.
         (self.home / ".gitconfig").unlink()
         (self.home / ".gitconfig").write_text("[user]\n\tname = T\n")
         elsewhere = self.root / "npmrc"
@@ -183,7 +173,6 @@ class HomeLinks(unittest.TestCase):
         self.assertEqual(umounts.read_text().split(), ["-l", f"{box_home}/.gitconfig"])
         self.assertEqual(os.readlink(box_home / ".gitconfig"), str(self.checkout / ".gitconfig"))
         self.assertIn(f"{box_home}/.gitconfig is now a link to {self.checkout}/.gitconfig", result.stdout)
-        # Run again: the link is in place, so nothing is unmounted or said.
         again = self.link_home(box_home)
         self.assertEqual(again.stdout, "", again.stderr)
         self.assertEqual(len(umounts.read_text().splitlines()), 1)

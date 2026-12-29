@@ -32,9 +32,6 @@ DOTFILES = Path(__file__).resolve().parents[2]
 SYNC = DOTFILES / "scripts" / "dotfiles-sync"
 IN_AGENTBOX = Path("/.dockerenv").exists()
 
-# systemctl --user, for what installers/lib.sh and installers/expected-timers.sh ask: a unit is enabled
-# and active once `enable --now` named it, or when STUB_PRE_ARMED lists it, until `stop` or
-# `disable --now` names it.
 SYSTEMCTL_STUB = r"""#!/bin/bash
 echo "$*" >>"$STUB_LOG"
 unit="${*: -1}"
@@ -53,7 +50,6 @@ esac
 exit 0
 """
 
-# The timer this head deleted, armed on the box before the update.
 RETIRED = "box-cleanup-caps"
 PRE_ARMED = f"box-cleanup.timer {RETIRED}.timer unit-health-watch.timer launchpadlib-cache-clean.timer"
 
@@ -135,7 +131,6 @@ class SyncArmsDeclaredTimers(unittest.TestCase):
         for link in (self.user_units / f"{RETIRED}.timer", self.user_units / f"{RETIRED}.service",
                      self.user_units / "timers.target.wants" / f"{RETIRED}.timer"):
             self.assertFalse(link.is_symlink(), link)
-        # What is still declared stays armed: reloaded, not enabled again.
         self.assertEqual(self.systemctl("is-active", "box-cleanup.timer").stdout.strip(), "active")
         self.assertNotIn("--user enable --now box-cleanup.timer", calls)
 
@@ -149,8 +144,6 @@ class SyncArmsDeclaredTimers(unittest.TestCase):
         self.assertFalse((self.user_units / f"{RETIRED}.timer").is_symlink())
 
     def test_a_unit_link_through_another_name_of_the_checkout_marks_a_dev_box(self) -> None:
-        # ~/.dotfiles is a symlink to the real checkout, and the units link to the real path. The step
-        # is given ~/.dotfiles, then the real path.
         real = self.root / "src" / "dotfiles"
         real.parent.mkdir()
         _ = self.checkout.rename(real)
@@ -173,9 +166,6 @@ class SyncArmsDeclaredTimers(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
 
-# The line of the tools step that runs installers/expected-timers.sh. A checkout whose step lacks it
-# stands for the commit before #474, which sami-devbox ran when `dotfiles-sync local` moved it onto #474
-# at 08:06Z on 2026-12-16 and armed nothing.
 TIMERS_LINE = 'tools_run "expected-timers.sh" "$dir" "$limit" bash "$dir/installers/expected-timers.sh" || timers_status=$?'
 
 
@@ -289,8 +279,6 @@ class LocalSyncArmsTheMovedCheckoutsTimers(unittest.TestCase):
         self.assert_timers_settled(self.sync_local())
 
     def test_a_move_onto_a_script_without_the_tools_mode_runs_the_running_scripts_step(self) -> None:
-        # Main goes back to a dotfiles-sync from before its --tools mode (#56), which would take --tools for
-        # a host name and sync over ssh. The script that made the move runs its own step instead.
         self.box_on(self.new)
         calls = self.root / "old-sync-calls"
         _ = (self.work / "scripts" / "dotfiles-sync").write_text(f'#!/bin/bash\necho "$*" >>{calls}\nexit 1\n',

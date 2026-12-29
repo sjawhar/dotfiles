@@ -2,8 +2,6 @@
 Description=Daily: box-cleanup's temporary-file sweeps (box-cleanup.service)
 
 [Timer]
-# The daily pass's schedule. The walks are costly (the TMPDIR census took 409-828 s), so once a
-# day; catch a missed day after downtime, and spread the start over ten minutes.
 OnCalendar=daily
 Persistent=true
 RandomizedDelaySec=10min

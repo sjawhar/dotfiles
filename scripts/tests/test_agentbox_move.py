@@ -47,9 +47,6 @@ from gcloud_stub import gcloud_env, published
 DOTFILES = Path(__file__).resolve().parents[2]
 AGENTBOX = DOTFILES / "scripts" / "agentbox"
 
-# agentbox sends every Envoy body on stdin (`envoy send --message-file -`), since `envoy send`
-# refuses a body given as a command-line word in an agent session. The stub records the argv and,
-# when the call reads stdin, the body after it, so a test reads both from one file.
 ENVOY_RECORD = (
     'printf "%s\\n" "$@" >>"$STUB_ENVOY"; '
     'if [[ " $* " == *" --message-file - "* ]]; then cat >>"$STUB_ENVOY"; fi'
@@ -107,8 +104,6 @@ def process_group_listing(pgid: int) -> str:
     return "\n".join(line for line in ps.stdout.splitlines() if line.split()[1] == str(pgid))
 
 
-# The script refuses every path under these as too broad for a box (move_dir_too_broad), so a
-# fixture tree there is in no spec a test expects. Inside a box TMPDIR is outside them.
 REFUSED_ROOTS = ("/tmp", "/var", "/run", "/dev", "/mnt/scratch")
 
 
@@ -123,81 +118,59 @@ def fixture_parent() -> str | None:
 
 class AgentboxMove(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory(dir=fixture_parent())  # pyright: ignore[reportUninitializedInstanceVariable] # unittest calls setUp before each test.
-        self.tmpdir = Path(self.temp_dir.name) / "tmpdir"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+        self.temp_dir = tempfile.TemporaryDirectory(dir=fixture_parent())  # pyright: ignore[reportUninitializedInstanceVariable]
+        self.tmpdir = Path(self.temp_dir.name) / "tmpdir"  # pyright: ignore[reportUninitializedInstanceVariable]
         self.tmpdir.mkdir()
-        self.root = Path(self.temp_dir.name)  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
-        self.home = self.root / "home"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+        self.root = Path(self.temp_dir.name)  # pyright: ignore[reportUninitializedInstanceVariable]
+        self.home = self.root / "home"  # pyright: ignore[reportUninitializedInstanceVariable]
         self.home.mkdir()
-        self.src = self.root / "src"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+        self.src = self.root / "src"  # pyright: ignore[reportUninitializedInstanceVariable]
         self.src.mkdir()
-        self.boxes = self.root / "boxes"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+        self.boxes = self.root / "boxes"  # pyright: ignore[reportUninitializedInstanceVariable]
         self.boxes.mkdir(parents=True)
-        self.proc = self.root / "proc"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+        self.proc = self.root / "proc"  # pyright: ignore[reportUninitializedInstanceVariable]
         self.proc.mkdir()
-        self.sessions = self.root / "sessions"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+        self.sessions = self.root / "sessions"  # pyright: ignore[reportUninitializedInstanceVariable]
         self.sessions.mkdir()
-        self.plan_dir = self.root / "plan"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
-        self.stubs = self.root / "bin"  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+        self.plan_dir = self.root / "plan"  # pyright: ignore[reportUninitializedInstanceVariable]
+        self.stubs = self.root / "bin"  # pyright: ignore[reportUninitializedInstanceVariable]
         self.stubs.mkdir()
-        # Nothing in these tests may reach a real host: every census input is a stub.
         write_stub(self.stubs, "pgrep", 'cat "$STUB_PGREP" 2>/dev/null; exit 0')
         write_stub(self.stubs, "tmux", 'cat "$STUB_TMUX" 2>/dev/null; exit 0')
         write_stub(self.stubs, "docker", 'cat "$STUB_DOCKER" 2>/dev/null; exit 0')
         write_stub(self.stubs, "envoy", f'{ENVOY_RECORD}; exit 0')
         for name in ("STUB_PGREP", "STUB_TMUX", "STUB_DOCKER", "STUB_ENVOY"):
             (self.root / name).write_text("", encoding="utf-8")
-        self.env = {  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
-            # These tests run INSIDE a box themselves (every session does now), and the script
-            # takes its in-box paths when it finds the box identity file. Pointed at a path that
-            # does not exist, so each test exercises the host's own behaviour.
+        self.env = {  # pyright: ignore[reportUninitializedInstanceVariable]
             "AGENTBOX_IDENTITY_FILE": str(self.root / "not-a-box"),
             "AGENTBOX_BOX": "",
             "HOME": str(self.home),
-            # bun, which reads an omp's launch flags (move_omp_flags, through agentbox-run.ts),
-            # and nothing else of the caller's PATH.
             "PATH": ":".join([str(self.stubs), *BUN_DIRS, "/usr/bin", "/bin"]),
             "DOTFILES_DIR": str(DOTFILES),
             "AGENTBOX_SRC": str(self.src),
             "AGENTBOX_BOXES": str(self.boxes),
             "AGENTBOX_PROC": str(self.proc),
             "AGENTBOX_DISK": "0",
-            # The device of `/` that move_to_box_only_paths compares with: one no fixture path is
-            # on, so a fixture tree on the root filesystem is not read as a path of a box only.
             "AGENTBOX_ROOT_DEV": str(os.stat("/proc").st_dev),
-            # The session transcripts the record reader walks, the window it reads, and where
-            # `move --plan` leaves what it inferred for `move --self` to union with.
             "AGENTBOX_SESSION_ROOTS": str(self.sessions),
             "AGENTBOX_MOVE_SINCE": "2026-01-01T00:00:00Z",
             "AGENTBOX_PLAN_DIR": str(self.plan_dir),
-            # The roots that hold many sessions' trees, pinned to the fixture's own home: this
-            # host's TMPDIR is itself under /mnt/nvme/<user>, one of the real ones, so without
-            # this the suite's answers would depend on where the temporary tree happens to be.
             "AGENTBOX_MOVE_ROOTS": ":".join(
                 str(self.home / p) for p in ("Code", "Code/personal", ".worktrees", "tmp")
             ),
-            # The per-session TMPDIR root (scripts/agent-session), pinned to the fixture: this
-            # host's real root holds the suite's own temporary tree.
             "AGENTBOX_SESSION_TMP": str(self.root / "session-tmp"),
-            # The durable disk every box binds whole, pinned to the fixture for the same reason.
             "AGENTBOX_DURABLE": str(self.root / "durable"),
             "STUB_PGREP": str(self.root / "STUB_PGREP"),
             "STUB_TMUX": str(self.root / "STUB_TMUX"),
             "STUB_DOCKER": str(self.root / "STUB_DOCKER"),
             "STUB_ENVOY": str(self.root / "STUB_ENVOY"),
-            # The script's own temporary files, inside the fixture tree that tearDown removes,
-            # not in this host's /tmp.
             "TMPDIR": str(self.tmpdir),
         }
-        # A notice about the box goes through this checkout's scripts/fleet-alert to a stand-in gcloud,
-        # which gcloud_env writes into self.root/bin: the stubs directory, already first on PATH. No
-        # test may reach the real gcloud, whose default route would post in #fleet-alerts.
         self.env.update({name: value for name, value in gcloud_env(self.root).items() if name != "PATH"})
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    # ── fixtures ────────────────────────────────────────────────────────────────────────────
     @staticmethod
     def end_relauncher(proc: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:
         """A move_to_run a test started, and everything it started, ended by its own process group:
@@ -243,7 +216,6 @@ class AgentboxMove(unittest.TestCase):
         directory = self.proc / str(pid)
         (directory / "fd").mkdir(parents=True)
         (directory / "fdinfo").mkdir(parents=True)
-        # Field 4 after the state is the session id; its own pid means `setsid`-detached.
         (directory / "stat").write_text(
             f"{pid} ({comm}) S {ppid} {ppid} {pid if session_leader else 0} 0 -1 0\n", encoding="utf-8")
         (directory / "comm").write_text(comm + "\n", encoding="utf-8")
@@ -261,8 +233,6 @@ class AgentboxMove(unittest.TestCase):
             transcript.parent.mkdir(parents=True, exist_ok=True)
             transcript.write_text("", encoding="utf-8")
             os.symlink(str(transcript), directory / "fd" / "21")
-            # omp holds its own transcript open for writing; ~/.omp is in the home allow-list,
-            # so the inference must leave it out of every spec.
             (directory / "fdinfo" / "21").write_text("pos:\t0\nflags:\t0100002\n", encoding="utf-8")
 
     def set_pids(self, *pids: int) -> None:
@@ -300,13 +270,9 @@ class AgentboxMove(unittest.TestCase):
         self.git("config", "user.name", "T", cwd=path)
         (path / "file").write_text("x\n", encoding="utf-8")
         self.git("add", "file", cwd=path)
-        # The fixture moves this object store as soon as commit returns.
         self.git("-c", "maintenance.auto=false", "commit", "-qm", "one", cwd=path)
         return path
 
-    # A run of the script under test. The cap is generous because this host carries ~100 agent
-    # sessions: at load 300 a move that takes 20 s idle takes minutes, and a cap that fits an
-    # idle host fails tests for the load alone (AGENTBOX_TEST_TIMEOUT to change it).
     TIMEOUT = float(os.environ.get("AGENTBOX_TEST_TIMEOUT", "900"))
 
     def test_a_notice_to_the_box_owner_is_posted_once_through_fleet_alert(self) -> None:
@@ -328,11 +294,9 @@ class AgentboxMove(unittest.TestCase):
                       "the stand-in refused the publish (refusal 1 on this machine, counted in ", r.stderr)
         self.assertIn("refusals.log): a notice", r.stderr)
         self.assertNotIn("told #fleet-alerts", r.stderr)
-        self.assertEqual(len(published(self.root)), 1)  # the one publish gcloud refused
+        self.assertEqual(len(published(self.root)), 1)
 
     def test_whatever_envoy_would_answer_a_notice_to_the_box_owner_goes_to_no_envoy_route(self) -> None:
-        # The control for the old route, `envoy notify` to the box owner's role: whether the CLI
-        # would take it, or say the hub kept it for a role nobody holds, nothing runs `envoy`.
         kept = ("error: Envoy at http://127.0.0.1:1 answered POST /v1/messages/publish with HTTP 202, not 200, "
                 "so no session took the message: {}")
         for answer in ("exit 0", f"echo '{kept}' >&2; exit 1"):
@@ -353,7 +317,6 @@ class AgentboxMove(unittest.TestCase):
             try:
                 out, err = proc.communicate(timeout=self.TIMEOUT)
             except subprocess.TimeoutExpired:
-                # Nothing of a test outlives it: a move_to_run and its children die with it.
                 self.end_relauncher(proc)
                 raise
         return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
@@ -361,11 +324,8 @@ class AgentboxMove(unittest.TestCase):
     def census(self) -> list[list[str]]:
         result = self.run_bash("move_census")
         self.assertEqual(result.returncode, 0, result.stderr)
-        # A census row's fields are unit-separated: a tab is IFS whitespace, which folds two
-        # separators into one and shifts every field after an empty one.
         return [line.split("\x1f") for line in result.stdout.splitlines()]
 
-    # ── the git a move pushes with ──────────────────────────────────────────────────────────
     def test_a_move_pushes_with_the_git_past_the_dotfiles_shim(self) -> None:
         """A move's push goes to the same tree on another box over ssh, never to GitHub, and takes the first git past
         shims/git (a stub here), as shims/git's real_git does. So an agent's move skips the shim's person-branch
@@ -375,7 +335,6 @@ class AgentboxMove(unittest.TestCase):
         shimmed = {"PATH": ":".join([str(DOTFILES / "shims"), str(self.stubs), "/usr/bin", "/bin"])}
         result = self.run_bash("move_real_git", shimmed)
         self.assertEqual((result.returncode, result.stdout.strip()), (0, str(self.stubs / "git")), result.stderr)
-        # The control: the shim itself is the first git on that PATH, and a plain lookup finds it.
         found = self.run_bash("command -v git", shimmed)
         self.assertEqual(found.stdout.strip(), str(DOTFILES / "shims" / "git"))
 
@@ -422,7 +381,6 @@ class AgentboxMove(unittest.TestCase):
                 self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
                 self.assertIn(str(copied), gate_args.read_text(encoding="utf-8").splitlines())
 
-    # ── the spec a working directory gets ───────────────────────────────────────────────────
     def test_a_canonical_checkout_is_named_as_its_own_directory_and_nothing_else(self) -> None:
         """$SRC is in every box already, so a checkout under it needs only its own path."""
         path = self.checkout("repo1")
@@ -445,10 +403,8 @@ class AgentboxMove(unittest.TestCase):
         owner = self.checkout("repo2", parent=self.root / "elsewhere")
         outside = self.root / "elsewhere" / "wt"
         self.git("worktree", "add", "-q", "-b", "feature", str(outside), cwd=owner)
-        # A worktree of a checkout under $SRC: only its own path, since $SRC carries the owner.
         result = self.run_bash(f'move_dirs "{tree}"')
         self.assertEqual(result.stdout.split(), [str(tree)])
-        # A worktree of a checkout outside $SRC: its own path first, then the owning checkout.
         result = self.run_bash(f'move_dirs "{outside}"')
         self.assertEqual(result.stdout.split(), [str(outside), str(owner)])
 
@@ -513,7 +469,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("nothing was hung up", result.stderr)
         self.assertNotIn("RESPAWN", result.stdout)
 
-    # ── the paths inferred from the session's own processes ─────────────────────────────────
     def test_a_live_child_s_working_directory_is_in_the_spec_with_its_reason(self) -> None:
         """The cwd of the omp is not the tree a lane works in: 20 sessions whose cwd was
         ~/src/oss-verifier worked in /mnt/nvme/sami/oss-verifier/... A path a box is not given is
@@ -554,8 +509,6 @@ class AgentboxMove(unittest.TestCase):
         rows = [line.split("\t") for line in result.stdout.splitlines()]
         self.assertEqual([row[0] for row in rows], [str(lane), str(written)])
         self.assertIn("cargo (pid 411) holds out.log open for writing", rows[1][1])
-        # A file only READ is in no spec: reading it inside the box is the box's problem, and
-        # mounting every library and config a tool opens would mount the host.
         self.assertNotIn(str(only_read), result.stdout)
 
     def test_a_path_every_box_has_already_is_never_named(self) -> None:
@@ -598,8 +551,6 @@ class AgentboxMove(unittest.TestCase):
         durable = self.root / "mnt-durable" / "sami"
         durable.mkdir(parents=True)
         self.env["AGENTBOX_DURABLE"] = str(durable)
-        # Inside a git working tree (a TMPDIR under a home that is one) every fixture path
-        # resolves to that tree, and these tests would pass on the unchanged script for that alone.
         enclosing = subprocess.run(["git", "-C", str(self.root), "rev-parse", "--show-toplevel"],
                                    capture_output=True, text=True)
         self.assertNotEqual(enclosing.returncode, 0, f"TMPDIR is inside the git tree {enclosing.stdout.strip()}")
@@ -672,8 +623,6 @@ class AgentboxMove(unittest.TestCase):
         Without it in the real root list every path below it collapsed into the root, so a session
         that touched one worktree there got all of them. This is the one test of the unoverridden
         list, so it names no fixture path: the resolution is string work, not a stat."""
-        # The empty value takes the real list (move_shared_roots reads it only when non-empty);
-        # the fixture otherwise replaces the list with its own, so nothing else tests this one.
         script = ('wt="/mnt/nvme/$(id -un)/wt"\n'
                   'r="$(move_resolve_dir "$wt/AgentboxAncestorRule/sub")"\n'
                   '[[ "$r" == "$wt/AgentboxAncestorRule" ]] && echo bounded-to-one-worktree || echo "bounded to $r"\n'
@@ -719,11 +668,8 @@ class AgentboxMove(unittest.TestCase):
         result = self.run_bash(f'move_dirs_why "{cwd}" 440')
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = [line.split("\t") for line in result.stdout.splitlines()]
-        # The cwd stays first (a box works in its first --dir); the worktree under $SRC is in the
-        # box already; the one outside arrives as its own tree root, not as the file's directory.
         self.assertEqual([row[0] for row in rows], [str(cwd), str(outside)])
         self.assertIn("rustc (pid 442) holds wip.rs open for writing", rows[1][1])
-        # $HOME itself is the writer's cwd and is never a path a box is given.
         self.assertNotIn(f"{self.home}\t", result.stdout)
 
     def test_a_path_the_caller_names_is_added_after_the_inferred_ones(self) -> None:
@@ -844,11 +790,9 @@ class AgentboxMove(unittest.TestCase):
         result = self.run_bash(f'move_dirs_why "{checkout}" 495')
         self.assertEqual(result.returncode, 0, result.stderr)
         paths = [line.split("\t")[0] for line in result.stdout.splitlines()]
-        # The store itself and the pool it borrows from, each at its own path.
         self.assertIn(str(store), paths)
         self.assertIn(str(borrowed), paths)
         self.assertIn("the git object store of", result.stdout)
-        # git agrees the tree depends on that store: it is where its objects are.
         proof = subprocess.run(
             ["git", "-C", str(checkout), "rev-parse", "--git-path", "objects"],
             capture_output=True,
@@ -857,7 +801,6 @@ class AgentboxMove(unittest.TestCase):
         )
         self.assertEqual(proof.returncode, 0, proof.stderr)
 
-    # ── the paths the session's own record names ────────────────────────────────────────────
     def transcript(self, session: str, calls: Sequence[tuple[str, Mapping[str, object]]], slug: str = "-lane") -> Path:
         """A session transcript holding those tool calls, where the record reader looks."""
         path = self.sessions / slug / f"2026-11-01T09:00:00Z_{session}.jsonl"
@@ -888,7 +831,6 @@ class AgentboxMove(unittest.TestCase):
         lane.mkdir()
         pool = self.home / ".worktrees" / "agent-orchestration-owner" / "s1-pool"
         pool.mkdir(parents=True)
-        # A real tree, so its own root is the boundary and not the shared root above it.
         (pool / ".git").mkdir()
         verified = self.home / "tmp" / "verified-linux"
         verified.mkdir(parents=True)
@@ -899,13 +841,9 @@ class AgentboxMove(unittest.TestCase):
         self.transcript(
             session,
             [
-                # a one-shot `cd <path> && …`: at no instant is a process there (01a16640)
                 ("bash", {"command": f"cd {pool} && git status --short"}),
-                # a file its own call named
                 ("read", {"path": f"{verified}/state.json:1-20"}),
-                # `git -C <path>`, inside a command
                 ("bash", {"command": f"git -C {infra} log --oneline -1"}),
-                # a file only mentioned in prose is not a tool call and names nothing
             ],
         )
         self.make_proc(470, comm="omp", ppid=1, cwd=lane, session=session)
@@ -915,7 +853,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(
             sorted(row[0] for row in rows), sorted([str(lane), str(pool), str(verified), str(infra)])
         )
-        # Each came from the record: directly, or through the git tree a recorded path is in.
         whys = {row[0]: row[1] for row in rows}
         self.assertIn("its own record today", whys[str(verified)])
         self.assertIn("its own record today", whys[str(infra)])
@@ -923,7 +860,6 @@ class AgentboxMove(unittest.TestCase):
             "its own record today" in whys[str(pool)] or "git object store" in whys[str(pool)],
             whys[str(pool)],
         )
-        # The session's own state directory is one of them, so a move keeps it.
         self.assertIn(str(verified), result.stdout)
 
     def test_a_session_with_no_live_child_process_is_told_so(self) -> None:
@@ -957,13 +893,11 @@ class AgentboxMove(unittest.TestCase):
         self.set_pids(491)
         self.set_panes({490: ("%2", "agents:11.1")})
         write_stub(self.stubs, "df", 'if [[ "$*" == *target* ]]; then echo target; echo /; else echo avail; echo 214748364800; fi')
-        # The plan ran while a process of the session held a file open in the state directory.
         self.make_proc(492, comm="cargo", ppid=491, cwd=state)
         plan = self.run_bash("move_image_bytes() { echo 280000000; }\ncmd_move_plan")
         self.assertEqual(plan.returncode, 0, plan.stderr)
         self.assertIn(str(state), plan.stdout)
         self.assertTrue((self.plan_dir / session).is_file())
-        # That process has since exited, so a live scan now sees nothing there.
         for name in ("cwd",):
             (self.proc / "492" / name).unlink()
         (self.proc / "492" / "stat").unlink()
@@ -974,19 +908,16 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(f"--dir {state}", moved.stdout)
         self.assertIn("the last `agentbox move --plan` gave it", moved.stdout)
 
-    # ── the usage text ──────────────────────────────────────────────────────────────────────
     def test_move_help_prints_a_usage_that_names_every_form(self) -> None:
         result = self.run_bash("cmd_move --help")
         self.assertEqual(result.returncode, 0, result.stderr)
         for part in ("move --plan", "move --self", "--dir PATH", "--all"):
             self.assertIn(part, result.stdout)
-        # A flag of another form is refused by name, not with a stale usage line.
         wrong = self.run_bash("cmd_move --plan --self")
         self.assertEqual(wrong.returncode, 1)
         self.assertIn("belongs to another form", wrong.stderr)
         self.assertIn("move --self", wrong.stderr)
 
-    # ── what each omp process is ────────────────────────────────────────────────────────────
     def test_every_class_of_omp_process_is_told_apart(self) -> None:
         lane = self.root / "lane"
         lane.mkdir()
@@ -1061,14 +992,12 @@ class AgentboxMove(unittest.TestCase):
         self.pane_behind_another_socket("%70")
         result = self.run_bash("move_census")
         self.assertEqual(result.returncode, 0, result.stderr)
-        # The failed list-panes is said, not hidden.
         self.assertIn("list-panes -a` failed (exit 1): error connecting to /tmp/tmux-1000/default", result.stderr)
         rows = [line.split("\x1f") for line in result.stdout.splitlines()]
         self.assertEqual([r[:5] for r in rows],
                          [["host", "925946", "01a170c2-69f0-7542-a611-195ce0c4a111", "%70", "lane:1.0"]])
 
     def test_a_pane_whose_process_is_not_the_walks_is_not_taken(self) -> None:
-        # The environment can be inherited from elsewhere; the server must confirm the pane.
         self.pane_behind_another_socket("%71")
         rows = {row[1]: row for row in self.census()}
         self.assertEqual(rows["925946"][0], "no-pane")
@@ -1082,7 +1011,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertTrue(args[0].startswith("-S /sock/tmux-1000/default list-panes -a"), args)
 
     def unreachable_tmux(self) -> None:
-        # What LANE-E's tool shell got on the right socket: its tmux 3.4 against the 3.8 server.
         write_stub(self.stubs, "tmux", 'echo "server exited unexpectedly" >&2; exit 1')
 
     def test_a_server_no_tmux_can_reach_is_confirmed_from_proc_alone(self) -> None:
@@ -1102,7 +1030,7 @@ class AgentboxMove(unittest.TestCase):
         own.mkdir()
         write_stub(own, "tmux", '[ "$1 $2 $3 $6" = "-S /sock/tmux-1000/default display-message %70" ] && printf "42507\\tlane:1.0\\n"')
         os.symlink(own / "tmux", self.proc / "28813" / "exe")
-        self.unreachable_tmux()  # the tmux on PATH is another version
+        self.unreachable_tmux()
         rows = [r[:5] for r in self.census()]
         self.assertEqual(rows, [["host", "925946", "01a170c2-69f0-7542-a611-195ce0c4a111", "%70", "lane:1.0"]])
 
@@ -1134,7 +1062,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(refused.returncode, 1)
         self.assertIn("--dir names paths of ONE session", refused.stderr)
 
-    # ── where the session lives ─────────────────────────────────────────────────────────────
     def nested_session(self, holds: Path | None, environ: dict[str, str] | None = None,
                        cmdline: str = "omp") -> None:
         """METARQ's shape (2026-11-02): a session started from another session's turn, whose
@@ -1168,13 +1095,10 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(moved.returncode, 0, moved.stderr)
         self.assertIn(f"agentbox new -e OMP_PROFILE=pbc --dir {self.root / 'lane'} -- omp --resume {nested}\n",
                       moved.stdout)
-        # Only the variables that decide where the session lives go into the box.
         self.assertNotIn("TMUX_PANE=", moved.stdout)
         self.assertNotIn("HOME=/x", moved.stdout)
 
     def test_an_idle_omp_s_nested_transcript_is_found_under_its_profile(self) -> None:
-        # Idle after a resume: no open transcript, its --resume names only the id. The profile's
-        # agent directory is searched; omp's profile dirs link sessions to the default's.
         nested = self.nested_transcript(self.home / ".omp/profiles/pbc/agent/sessions")
         self.nested_session(None, environ={"OMP_PROFILE": "pbc"}, cmdline=f"omp --resume {self.METARQ}")
         moved = self.run_bash('move_image_bytes() { echo 280000000; }\n'
@@ -1190,14 +1114,11 @@ class AgentboxMove(unittest.TestCase):
         self.assertNotIn("HANDED-OFF", refused.stdout)
         self.assertIn(f"no transcript of session {self.METARQ} can be read", refused.stderr)
         self.assertIn("nothing was hung up", refused.stderr)
-        # From outside too: no notice and no hand-off.
         outside = self.run_bash(f'move_hand_off() {{ echo HANDED-OFF; }}\ncmd_move_notify {self.METARQ} --now')
         self.assertNotIn("HANDED-OFF", outside.stdout)
         self.assertIn("cannot be moved", outside.stderr)
 
     def test_a_transcript_the_box_would_not_see_is_refused_before_the_hang_up(self) -> None:
-        # Outside every path the box gets: not under the home allow-list, not a --dir. The omp is
-        # idle after a resume by that path, so no open file makes the path an inferred --dir.
         nested = self.nested_transcript(self.root / "elsewhere/sessions")
         self.nested_session(None, cmdline=f"omp --resume {nested}")
         refused = self.run_bash('move_own_omp() { echo 1101; }\nmove_image_bytes() { echo 280000000; }\n'
@@ -1205,7 +1126,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(refused.returncode, 1, refused.stdout)
         self.assertNotIn("HANDED-OFF", refused.stdout)
         self.assertIn("is not in any path the box gets", refused.stderr)
-        # Naming its directory with --dir makes it reachable.
         allowed = self.run_bash('move_own_omp() { echo 1101; }\nmove_image_bytes() { echo 280000000; }\n'
                                 f'cmd_move_self --dry-run --dir "{self.root / "elsewhere"}"')
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
@@ -1237,7 +1157,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("is not in any path the box gets", by["01a19700-0000-7000-8000-00000000f001"]["resume_refused"])
         self.assertEqual(doc["summary"]["resume_refused"], 1)
 
-    # ── the omp's own launch flags ──────────────────────────────────────────────────────────
     S2 = "01a170e0-e386-7223-9afa-1de32c879230"
 
     def flagged_session(self, argv: list[str]) -> Path:
@@ -1266,7 +1185,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
         pane = [line[5:] for line in moved.stdout.splitlines() if line.startswith("PANE:")]
         self.assertEqual(len(pane), 1, moved.stdout)
-        # The waker half (`( setsid … move --wake … & )`) is left out: it would wait for Envoy.
         launcher = pane[0].split("); ", 1)[1]
         argv_file = self.root / "AGENTBOX_ARGV"
         subprocess.run(["bash", "-c", launcher], env={**self.env, "STUB_AGENTBOX_ARGV": str(argv_file)},
@@ -1299,7 +1217,6 @@ class AgentboxMove(unittest.TestCase):
                 "--no-title", "--thinking=high", "--some-future-flag", "its value"]
         moved, argv = self.respawned_argv()
         self.assertEqual(argv[argv.index("--") + 1:], ["omp", *kept, "--resume", str(nested)])
-        # The line the move prints is the same command, quoted so a person can paste it.
         dry = self.run_bash('move_own_omp() { echo 1101; }\nmove_image_bytes() { echo 280000000; }\n'
                             'cmd_move_self --dry-run')
         line = next(l for l in dry.stdout.splitlines() if l.startswith("  agentbox new "))
@@ -1318,7 +1235,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("launch flags", refused.stderr)
         self.assertIn("nothing was hung up", refused.stderr)
 
-    # ── a nested session's record, and a set that looks short ───────────────────────────────
     def timed_transcript(self, path: Path, calls: Sequence[tuple[str, str, Mapping[str, object]]]) -> Path:
         """A transcript at `path` holding those (timestamp, tool, arguments) calls."""
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1380,15 +1296,12 @@ class AgentboxMove(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return result.stdout
 
-        # Two trees named, the box gets neither: it says so, naming both.
         out = dry_run("ab", "")
         self.assertIn("WARNING: the inferred set looks short", out)
         self.assertIn("names 2 trees", out)
         self.assertIn(f"  {trees['a']}\n", out)
         self.assertIn(f"  {trees['b']}\n", out)
-        # One tree left out is a file read elsewhere as often as a lost tree: quiet.
         self.assertNotIn("WARNING", dry_run("a", ""))
-        # Two left out but the box gets three of five: the inference worked; quiet.
         self.assertNotIn("WARNING", dry_run("ab", "cde"))
 
     def relaunch(self, environ: dict[str, str], respawn_fails: bool = False,
@@ -1418,7 +1331,6 @@ class AgentboxMove(unittest.TestCase):
         return args.read_text(encoding="utf-8").splitlines()
 
     def test_the_relauncher_drives_the_pane_on_the_target_omps_own_server(self) -> None:
-        # The caller's TMUX names another server; the target omp's own wins.
         calls = self.relaunch({"TMUX": "/sock/tmux-1000/default,28813,1", "TMUX_PANE": "%70"},
                               caller={"TMUX": "/other/server,1,1"})
         self.assertTrue(calls)
@@ -1540,7 +1452,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(rows["621"][2], shared)
         self.assertEqual(rows["622"][2], "")
         self.assertIn("must never resume one session twice", rows["622"][6])
-        # An id only one process claims is its own, and a move may use it.
         self.assertEqual(rows["623"][2], lone)
 
     def test_a_session_whose_id_cannot_be_read_is_never_moved(self) -> None:
@@ -1554,12 +1465,10 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(plan.returncode, 0, plan.stderr)
         self.assertIn("holds no session file open", plan.stdout)
         self.assertIn("0 with a spec, 1 that need a decision", plan.stdout)
-        # --self refuses for the same reason rather than resuming a session it has guessed.
         selfrun = self.run_bash('move_own_omp() { echo 701; }\ncmd_move_self --dry-run')
         self.assertEqual(selfrun.returncode, 1)
         self.assertIn("cannot name its session in full", selfrun.stderr)
 
-    # ── the two refusals ────────────────────────────────────────────────────────────────────
     def test_a_box_that_would_take_the_disk_under_its_reserve_is_refused(self) -> None:
         lane = self.root / "lane"
         lane.mkdir()
@@ -1567,8 +1476,6 @@ class AgentboxMove(unittest.TestCase):
         self.make_proc(801, cwd=lane, ppid=800, session="01a19700-0000-7000-8000-00000000c001")
         self.set_pids(801)
         self.set_panes({800: ("%5", "agents:4.1")})
-        # 18.6 GiB free on /mnt/nvme, whose reserve is 20 GiB: the box is refused, and the refusal
-        # comes before anything is touched, so the dry run never prints its launch.
         write_stub(self.stubs, "df", 'if [[ "$*" == *target* ]]; then echo target; echo /mnt/nvme; else echo avail; echo 20000000000; fi')
         refused = self.run_bash(
             'move_own_omp() { echo 801; }\nmove_image_bytes() { echo 280000000; }\ncmd_move_self --dry-run'
@@ -1576,8 +1483,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(refused.returncode, 2)
         self.assertIn("under its 20.0 GiB reserve", refused.stderr)
         self.assertEqual(refused.stdout, "")
-        # 74.5 GiB free is under the retired disk-fill-watch's 84 GB alert floor, but an alert floor is
-        # not a reason to refuse: the same box is allowed through to its dry run.
         write_stub(self.stubs, "df", 'if [[ "$*" == *target* ]]; then echo target; echo /mnt/nvme; else echo avail; echo 80000000000; fi')
         allowed = self.run_bash(
             'move_own_omp() { echo 801; }\nmove_image_bytes() { echo 280000000; }\ncmd_move_self --dry-run'
@@ -1607,12 +1512,10 @@ class AgentboxMove(unittest.TestCase):
         result = self.run_bash(f'cmd_move_self --dry-run --dir "{host_only}"', env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("already in box agentbox-aaaaaaaaaaaa", result.stdout)
-        # This box's own paths, then the new one, and the session resumed by its transcript.
         self.assertIn(
             f"--dir {self.home}/lane --dir {self.home}/evidence --dir {host_only} -- omp --resume {nested}\n",
             result.stdout,
         )
-        # A box started with no --dir has nothing to carry, and says so instead of guessing.
         bare = self.run_bash("cmd_move_self --dry-run", {"AGENTBOX_BOX": "agentbox-aaaaaaaaaaaa"})
         self.assertEqual(bare.returncode, 1)
         self.assertIn("no --dir", bare.stderr)
@@ -1636,7 +1539,6 @@ class AgentboxMove(unittest.TestCase):
                 self.assertEqual(dry.returncode, 0, dry.stderr)
                 words = shlex.split(next(l for l in dry.stdout.splitlines() if l.startswith("  agentbox new ")))
                 self.assertEqual("OMP_SESSION_STORAGE=file" in words[:words.index("--")], kept, words)
-        # The pane's own command, not only the line the move prints.
         self.target()
         envoy = self.home / ".config/legion/envoy.json"
         envoy.parent.mkdir(parents=True, exist_ok=True)
@@ -1666,8 +1568,6 @@ class AgentboxMove(unittest.TestCase):
         (dispatch://BET-831). The box reads AGENTBOX_NO_HOST_WRITES (session_env)."""
         sid = "01a19700-0000-7000-8000-000000000d11"
         lane = self.home / "lane"
-        # Under a --dir of this box: a transcript in the box's own store would not survive the
-        # move, and the move refuses that before it hangs anything up (the test below).
         nested = lane / "sessions" / f"2026-10-25T02-17-36-102Z_{sid}.jsonl"
         nested.parent.mkdir(parents=True, exist_ok=True)
         nested.write_text("{}\n", encoding="utf-8")
@@ -1678,11 +1578,9 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
         words = shlex.split(next(l for l in dry.stdout.splitlines() if l.startswith("  agentbox new ")))
         self.assertIn("--no-host-writes", words[:words.index("--")], words)
-        # The control: an ordinary box names no flag, so the line above is this box's own.
         plain = self.run_bash("cmd_move_self --dry-run", env)
         self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
         self.assertNotIn("--no-host-writes", plain.stdout)
-        # The pane's own command, not only the line the move prints.
         self.target()
         self.local_tmux.write_text("", encoding="utf-8")
         moved = self.run_bash('move_own_omp() { return 1; }\ncmd_move_self', sandboxed)
@@ -1711,15 +1609,12 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("nothing was hung up", refused.stderr.lower())
         self.assertIn("--dir", refused.stderr)
         self.assertEqual(self.local_tmux.read_text(encoding="utf-8"), "", "nothing was respawned")
-        # The control, same box: a transcript under one of its --dir paths moves.
         kept = self.home / "lane" / "sessions" / f"2026-10-25T02-17-36-102Z_{sid}.jsonl"
         kept.parent.mkdir(parents=True, exist_ok=True)
         kept.write_text("{}\n", encoding="utf-8")
         ok = self.run_bash('move_own_omp() { return 1; }\ncmd_move_self --dry-run',
                            {**env, "PI_SESSION_FILE": str(kept)})
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-        # A --dir the move adds is not on the host yet, so a copy under it dies with this box
-        # too; and a --dir above the session store does not make the store the host's.
         elsewhere = self.home / "elsewhere" / f"2026-10-25T02-17-36-102Z_{sid}.jsonl"
         elsewhere.parent.mkdir(parents=True, exist_ok=True)
         elsewhere.write_text("{}\n", encoding="utf-8")
@@ -1729,21 +1624,17 @@ class AgentboxMove(unittest.TestCase):
                                      {**env, "PI_SESSION_FILE": str(transcript)})
                 self.assertEqual(lost.returncode, 1, lost.stdout)
                 self.assertIn("this box's own session store", lost.stderr)
-        # Nor does such a --dir among the box's own: the store inside it is still the box's.
         above = self.run_bash('move_own_omp() { return 1; }\ncmd_move_self --dry-run',
                               {**env, "AGENTBOX_DIRS": f"{self.home}/.omp/agent"})
         self.assertEqual(above.returncode, 1, above.stdout)
         self.assertIn("this box's own session store", above.stderr)
-        # One the move adds inside the store is the host's directory, not the box's own file.
         added_inside = self.run_bash(f'move_own_omp() {{ return 1; }}\ncmd_move_self --dry-run --dir "{inside.parent}"',
                                      {**env, "AGENTBOX_DIRS": f"{self.home}/.omp/agent"})
         self.assertEqual(added_inside.returncode, 1, added_inside.stdout)
         self.assertIn("this box's own session store", added_inside.stderr)
-        # A --dir inside the store is bound over it from the host, so a transcript there moves.
         bound = self.run_bash('move_own_omp() { return 1; }\ncmd_move_self --dry-run',
                               {**env, "AGENTBOX_DIRS": str(inside.parent)})
         self.assertEqual(bound.returncode, 0, bound.stdout + bound.stderr)
-        # And an ordinary box, whose ~/.omp is the host's, moves with the same transcript.
         plain_env = {k: v for k, v in env.items() if k != "AGENTBOX_NO_HOST_WRITES"}
         plain = self.run_bash('move_own_omp() { return 1; }\ncmd_move_self --dry-run', plain_env)
         self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
@@ -1773,8 +1664,6 @@ class AgentboxMove(unittest.TestCase):
         line = next(l for l in moved.stdout.splitlines() if "agentbox new " in l)
         words = shlex.split(line[line.index("agentbox new "):])
         self.assertIn("--no-host-writes", words[:words.index("--")], line)
-        # The spec the hand-off is given, and the pane line built from it: the flag is an
-        # `agentbox new` option in both, and named once.
         handed = self.run_bash('move_image_bytes() { echo 280000000; }\n'
                                'move_hand_off() { echo "HANDOFF ${*}"; }\n'
                                f"cmd_move_notify {self.METARQ} --now")
@@ -1787,8 +1676,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(pane.stdout.count("--no-host-writes"), 1, pane.stdout)
         pane_words = shlex.split(pane.stdout[pane.stdout.index("agentbox new "):])
         self.assertIn("--no-host-writes", pane_words[:pane_words.index("--")], pane.stdout)
-        # The control: the same move, from a shell that has the variable, for a session that
-        # does not. The caller's sandbox is not the session's, in the spec or in the pane line.
         for pid in (1100, 1101):
             shutil.rmtree(self.proc / str(pid))
         self.nested_session(nested, environ={"OMP_PROFILE": "pbc"})
@@ -1809,9 +1696,6 @@ class AgentboxMove(unittest.TestCase):
         what it could not read."""
         nested = self.nested_transcript()
         self.nested_session(nested, environ={"OMP_PROFILE": "pbc"})
-        # The pid is found by the census, which reads other files, and its environment cannot be
-        # read: the shape of a process that ended between the two reads, or one this user may
-        # not read.
         (self.proc / "1101" / "environ").unlink()
         unreadable = self.run_bash(
             'move_image_bytes() { echo 280000000; }\n'
@@ -1820,7 +1704,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertNotIn("HANDED-OFF", unreadable.stdout)
         self.assertIn("cannot be read", unreadable.stderr)
         self.assertIn("could be given back every host path it was started without", unreadable.stderr)
-        # The control: the same session, with an environment that reads, is moved.
         (self.proc / "1101" / "environ").write_bytes(b"OMP_PROFILE=pbc\0")
         read = self.run_bash('move_image_bytes() { echo 280000000; }\n'
                              'move_hand_off() { echo HANDED-OFF; }\n'
@@ -1844,7 +1727,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(kept.returncode, 0, kept.stderr)
         self.assertIn(f"--dir {self.home}/lane -- omp --resume {nested}\n", kept.stdout)
         self.assertNotIn("shared-root", kept.stdout, "an inherited bind survived --only-dirs")
-        # The same for a move to another machine, from inside a box.
         self.moving_session()
         self.target()
         to_env = {**env, "OMP_SESSION_ID": self.TO, "TMUX_PANE": "%81"}
@@ -1853,7 +1735,6 @@ class AgentboxMove(unittest.TestCase):
             f'cmd_move_to --to devbox --accept-orphans --dry-run --only-dirs --dir "{self.lane}"', to_env)
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
         self.assertNotIn("shared-root", moved.stdout)
-        # Named with no --dir, and on the host, it is refused rather than guessed at.
         empty = self.run_bash("cmd_move_self --dry-run --only-dirs", env)
         self.assertEqual(empty.returncode, 1)
         self.assertIn("name at least one --dir", empty.stderr)
@@ -1869,13 +1750,10 @@ class AgentboxMove(unittest.TestCase):
         2026-11-04. The host's launcher judges it instead (--drop-gone-dirs)."""
         host_only = "/mnt/nvme/sami/tmp/a-path-this-box-does-not-have"
         self.assertFalse(Path(host_only).exists(), "the fixture needs a path this host lacks")
-        self.target()  # for its tmux stub, which records what the pane is respawned with
-        # The box's omp, which move_own_omp names below: its launch flags go into the new box.
+        self.target()
         self.make_proc(999999901)
         nested = self.home / ".omp/agent/sessions/-lane/2026-10-14T17-14-49-559Z_01a13b68-d957-74b8-ad2b-b642fd17bfd9" \
             / "2026-10-25T02-17-36-102Z_01a19700-0000-7000-8000-000000000d09.jsonl"
-        # A real re-box resumes this transcript, and refuses before the respawn when it is not a
-        # regular file (dispatch://INFRA-1720): the session's transcript is there.
         nested.parent.mkdir(parents=True, exist_ok=True)
         nested.write_text("{}\n", encoding="utf-8")
         env = {
@@ -1917,9 +1795,6 @@ class AgentboxMove(unittest.TestCase):
         subprocess.run([tmux, "-S", sock, "-f", "/dev/null", "new-session", "-d", "-s", "move", "sleep 600"],
                        env=env, check=True, capture_output=True, timeout=30)
         self.addCleanup(subprocess.run, [tmux, "-S", sock, "kill-server"], env=env, capture_output=True, timeout=30)
-        # tearDown removes the fixture tree, the socket with it, before any cleanup runs, so the
-        # kill-server above reaches nothing: every run left this server and its respawned pane's
-        # `bash -i` (30 of them on sami-devbox on 2026-11-16, the oldest 9 days old). By pid it goes.
         server = int(subprocess.check_output([tmux, "-S", sock, "display-message", "-p", "#{pid}"],
                                              env=env, text=True, timeout=30).strip())
         self.addCleanup(lambda: os.path.exists(f"/proc/{server}") and os.kill(server, signal.SIGTERM))
@@ -1941,7 +1816,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(f"send\n--source\nenvoy\n--message-file\n-\n{sid}\n", (self.root / "STUB_ENVOY").read_text(),
                       "the resumed session got no wake after the old box cache disappeared")
 
-    # ── notifying other sessions ────────────────────────────────────────────────────────────
     def test_each_named_session_gets_the_notice_with_its_own_launch_line(self) -> None:
         lane = self.root / "lane"
         lane.mkdir()
@@ -1968,7 +1842,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(
             f"agentbox new --dir {lane} -- omp --resume {self.session_file('01a19700-0000-7000-8000-00000000d001')}`", notice
         )
-        # The sandboxed omp is not a session on this host and is never notified.
         self.assertNotIn("01a19700-0000-7000-8000-00000000d002", notice)
 
     def test_a_dry_run_notifies_nobody(self) -> None:
@@ -2031,8 +1904,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(plan["sessions"][0]["spec"], f"--dir {lane}")
 
     def test_a_moved_pane_resumes_with_no_prompt_and_starts_the_waker(self) -> None:
-        # A positional after --resume is a user message to omp, which the transcript store counts
-        # as text the person typed; the pane resumes bare and the waker wakes it over Envoy.
         sid = "01a19700-0000-7000-8000-000000020001"
         result = self.run_bash(f"move_pane_command {sid} /t/{sid}.jsonl --dir /lane")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -2049,9 +1920,6 @@ class AgentboxMove(unittest.TestCase):
             f'else {ENVOY_RECORD}; fi; exit 0',
         )
         write_stub(self.stubs, "sleep", "exit 0")
-        # The notice goes only when an omp of this session runs on THIS machine: a registration
-        # says the session is up somewhere, and R3A's rolled-back copy on its old machine made
-        # its move say "the move is done" with nothing hung up (01:39Z, 2026-11-04).
         nowhere = self.run_bash(f"MOVE_WAKE_WAIT=0\nMOVE_WAKE_TOTAL=0\nmove_wake {sid}")
         self.assertEqual(nowhere.returncode, 1, nowhere.stdout)
         self.assertEqual((self.root / "STUB_ENVOY").read_text(encoding="utf-8"), "")
@@ -2081,7 +1949,6 @@ class AgentboxMove(unittest.TestCase):
             f'else {ENVOY_RECORD}; fi; exit 0',
         )
         write_stub(self.stubs, "sleep", "exit 0")
-        # The omp of the session runs here: the census of that is the test above's.
         wake = f"move_wake_landed() {{ return 0; }}\nMOVE_WAKE_WAIT=10\nMOVE_WAKE_TOTAL=10\nmove_wake {sid}"
         box = {"AGENTBOX_BOX": "agentbox-0123456789ab", "STUB_ENVOY_SESSION": str(seen)}
         cases = [
@@ -2096,7 +1963,6 @@ class AgentboxMove(unittest.TestCase):
                 result = self.run_bash(wake, env)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), [f"ps {expected}", f"send {expected}"])
-                # The name is the credential's alone: the notice still speaks for the platform.
                 sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8").splitlines()
                 self.assertEqual(sent[:6], ["send", "--source", "envoy", "--message-file", "-", sid])
 
@@ -2111,8 +1977,6 @@ class AgentboxMove(unittest.TestCase):
         sid = "01a19700-0000-7000-8000-000000020006"
         plan = self.root / "STUB_PS_PLAN"
         count = self.root / "STUB_PS_COUNT"
-        # One line a poll: a reason makes `envoy ps` print it on stderr (printf %b, so \n is a
-        # second line) and exit 1; past the plan, `envoy ps` lists the session as registered.
         write_stub(
             self.stubs,
             "envoy",
@@ -2127,9 +1991,6 @@ class AgentboxMove(unittest.TestCase):
         wake = f"move_wake_landed() {{ return 0; }}\nMOVE_WAKE_WAIT=200\nMOVE_WAKE_TOTAL=200\nmove_wake {sid}"
         env = {"STUB_PS_PLAN": str(plan), "STUB_PS_COUNT": str(count)}
         said = "Envoy's session list could not be read, so this waker cannot see the session register: "
-        # A 503 whose body quotes scripts/envoy's line for a credential that could not be minted,
-        # as `envoy ps` would report it if curl wrote its own error after the body. The real curl
-        # writes it before a short body, the order the real-curl test below covers.
         quoted = ("error: Envoy at http://x failed GET /v1/sessions: envoy: the credential for GET "
                   "http://x/v1/sessions could not be minted: dispatch envoy-credential exited 1, with its "
                   "reason on stderr; nothing was sent\\ncurl: (22) The requested URL returned error: 503")
@@ -2143,11 +2004,6 @@ class AgentboxMove(unittest.TestCase):
                 "envoy ps --json exited 1: the listener did not answer: reason B its second line",
             ], {}),
             ("read at once", [], [], {}),
-            # A listener's error answer that quotes the line is not that line: curl's own error
-            # comes with it, here after it (before it with the real curl, in
-            # test_a_listener_answer_that_quotes_the_unminted_line_does_not_end_the_wake). Five
-            # in a row, as many as the refusals that stop the waker: it logs the answer once and
-            # polls on.
             ("a listener answer that quotes the unminted line, five times", [quoted] * 5, [
                 "envoy ps --json exited 1: " + quoted.replace("\\n", " "),
             ], {}),
@@ -2164,14 +2020,11 @@ class AgentboxMove(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 why = [line.split(said, 1)[1] for line in result.stdout.splitlines() if said in line]
                 self.assertEqual(why, logged, result.stdout)
-                # The session registered on the last poll, and the notice went.
                 self.assertEqual(count.read_text(encoding="utf-8").strip(), str(len(steps) + 1))
                 sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8").splitlines()
                 self.assertEqual(sent[:6], ["send", "--source", "envoy", "--message-file", "-", sid])
 
     def test_the_waker_never_notifies_the_old_registration(self) -> None:
-        # An Envoy row last updated before the waker started is the old process's; a notice to it
-        # would be lost, so the waker waits for a newer one and, without it, sends nothing.
         sid = "01a19700-0000-7000-8000-000000020003"
         write_stub(
             self.stubs,
@@ -2207,8 +2060,6 @@ class AgentboxMove(unittest.TestCase):
             {"STUB_SLEEPS": str(sleeps)},
         )
         self.assertEqual(result.returncode, 1, result.stderr)
-        # Polls at 0, 5, 15, 35 and 75 s, one at MOVE_WAKE_WAIT (100 s), then one every 60 s, and
-        # the last wait ends at the total.
         self.assertEqual(sleeps.read_text(encoding="utf-8").split(),
                          ["5", "10", "20", "40", "25", "60", "60", "60", "20"])
         slowed = [line for line in result.stdout.splitlines() if "slow to come up" in line]
@@ -2267,11 +2118,6 @@ class AgentboxMove(unittest.TestCase):
         its sleeps, so MOVE_WAKE_WAIT, MOVE_WAKE_SLOW and MOVE_WAKE_TOTAL keep their defaults, and
         the waker runs until it stops on the refusals."""
         sid = "01a19700-0000-7000-8000-000000020007"
-        # Polls at 0, 5, 15, 35, 75 s, every 60 s to 555 s, at MOVE_WAKE_WAIT (600 s) and every
-        # 60 s after: the 15th to 19th polls, at 660 to 900 s, are in the slow phase.
-        # Each case: the reads that list no session, the credential plan, the trades the waker
-        # makes, the reads that reach the listener (a refused one sends nothing), the sleeps, and
-        # whether the slow phase began.
         cases = (
             ("refused from the first read on", 10**6, "", ["GET"] * 5, 0, 4, 0),
             ("refused from a read in the slow phase on", 10**6, "0 " * 14, ["GET"] * 19, 14, 18, 1),
@@ -2286,7 +2132,6 @@ class AgentboxMove(unittest.TestCase):
                     trades, [f"{method} {sid}" for method in methods],
                     f"{len(trades)} trades over {polled[-1]} s, {sum(t < 600 for t in polled)} of them in the first 600 s",
                 )
-                # No sleep after the last refusal, and no refused request reached the listener.
                 self.assertEqual(len(sleeps), slept, result.stdout)
                 self.assertEqual((listener.gets, listener.posts), (["/v1/sessions"] * reads, []))
                 stopped = [line for line in result.stdout.splitlines() if "Stopped polling" in line]
@@ -2329,8 +2174,6 @@ class AgentboxMove(unittest.TestCase):
         nothing, and four more."""
         sid = "01a19700-0000-7000-8000-000000020009"
         get, post = f"GET {sid}", f"POST {sid}"
-        # Each case: the reads that list no session, the credential plan, the trades the waker
-        # makes, the reads that reach the listener, and the sleeps.
         cases = (
             ("could not mint once", 0, "1", [get] * 2 + [post], 1, 1),
             ("could not mint four times", 0, "1 1 1 1", [get] * 5 + [post], 1, 4),
@@ -2408,7 +2251,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(len(sleeps), 2)
 
 
-    # ── move --to another machine (dispatch://INFRA-993) ────────────────────────────────────
     TO = "01a19700-0000-7000-8000-0000000e0001"
     TO2 = "01a19700-0000-7000-8000-0000000e0002"
 
@@ -2419,7 +2261,7 @@ class AgentboxMove(unittest.TestCase):
         fixture omp whose command line is that window's `--resume <path>` (unless `resume` is off:
         the omp that cannot load the session, which exits at once), and ends it on kill-window.
         rsync, setsid and this machine's tmux record their arguments; nothing reaches a real host."""
-        self.remote = self.root / "remote"  # pyright: ignore[reportUninitializedInstanceVariable] # target() owns this optional fixture.
+        self.remote = self.root / "remote"  # pyright: ignore[reportUninitializedInstanceVariable]
         (self.remote / "proc").mkdir(parents=True)
         (self.remote / "PGREP").write_text("", encoding="utf-8")
         (self.remote / "TMUX").write_text("", encoding="utf-8")
@@ -2431,8 +2273,6 @@ class AgentboxMove(unittest.TestCase):
             "  has-session) exit 1 ;;",
             "  new-window|new-session)",
             '    if [[ ! -e "$STUB_REMOTE/FAIL" ]]; then',
-            # The launcher line reaches the target as a FILE (tmux takes a pane's command as
-            # arguments, and a long spec made it "command too long"), so the stub reads it.
             '      line="$*"; f="${line##* }"; [ -r "$f" ] && line="$(cat "$f")"',
             '      r="$(printf "%s" "$line" | grep -o -- "--resume [^ ;]*" | tail -1)"',
             '      pid=$((4000000001 + $(wc -l <"$STUB_REMOTE/PGREP")))',
@@ -2451,13 +2291,9 @@ class AgentboxMove(unittest.TestCase):
             'host="$1"; shift',
             'printf "%s\\t%s\\n" "$host" "$*" >>"$STUB_REMOTE/SSH"',
             '[[ -e "$STUB_REMOTE/DOWN" ]] && exit 255',
-            # A rollback's cancel of the pending box start, refused on its own.
             '[[ -e "$STUB_REMOTE/CANCEL_FAIL" && "$*" == *"/starting/"* ]] && exit 255',
-            # git push runs `git-receive-pack '<dir>'` over ssh: run it as it is.
             '[[ "$*" == "bash -lc "* ]] || { export PATH="$STUB_REMOTE/bin:$PATH"; exec bash -c "$*"; }',
             'cmd="$*"; cmd="${cmd#bash -lc }"',
-            # A path listed in MISSING is not on the target (the check of the working directory,
-            # and of the target's own clone, by its common dir).
             'eval "script=$cmd"',
             'if [[ "$script" == "test -d "* || "$script" == *"; move_to_there_whole "* ]] && grep -qxF -- "${script##* }" "$STUB_REMOTE/MISSING" 2>/dev/null; then exit 1; fi',
             'export PATH="$STUB_REMOTE/bin:$PATH" STUB_PGREP="$STUB_REMOTE/PGREP" AGENTBOX_PROC="$STUB_REMOTE/proc"',
@@ -2465,7 +2301,7 @@ class AgentboxMove(unittest.TestCase):
         ]))
         write_stub(self.stubs, "rsync", 'printf "%s\\n" "$*" >>"$STUB_RSYNC"; exit "${STUB_RSYNC_RC:-0}"')
         write_stub(self.stubs, "setsid", 'printf "%s\\n" "$*" >>"$STUB_SETSID"; exit 0')
-        self.local_tmux = self.root / "TMUX_ARGS"  # pyright: ignore[reportUninitializedInstanceVariable] # target() owns this optional fixture.
+        self.local_tmux = self.root / "TMUX_ARGS"  # pyright: ignore[reportUninitializedInstanceVariable]
         write_stub(self.stubs, "tmux", "\n".join([
             'case " $* " in',
             '  *" list-panes "*) cat "$STUB_TMUX" 2>/dev/null; exit 0 ;;',
@@ -2474,7 +2310,7 @@ class AgentboxMove(unittest.TestCase):
             'case " $* " in *" display-message "*) printf "42507\\n" ;; esac',
             "exit 0",
         ]))
-        self.cutover = self.root / "cutover"  # pyright: ignore[reportUninitializedInstanceVariable] # target() owns this optional fixture.
+        self.cutover = self.root / "cutover"  # pyright: ignore[reportUninitializedInstanceVariable]
         self.cutover.mkdir()
         (self.cutover / "target-ready").write_text("2026-11-02T12:00:00Z\n", encoding="utf-8")
         self.env.update({
@@ -2484,9 +2320,7 @@ class AgentboxMove(unittest.TestCase):
             "AGENTBOX_HOST": "oldbox",
             "AGENTBOX_MOVE_CUTOVER": str(self.cutover),
             "AGENTBOX_MOVE_TARGET_AGENTBOX": "/target/agentbox",
-            # No test waits for the target's health check unless it asks to.
             "AGENTBOX_MOVE_READY_WAIT": "0",
-            # Nor holds before the hang-up for `agentbox move --go`, unless it asks to.
             "AGENTBOX_MOVE_HOLD_WAIT": "0",
             "AGENTBOX_MOVE_SETTLE": "0",
             "AGENTBOX_MOVE_POLL": "0",
@@ -2505,11 +2339,11 @@ class AgentboxMove(unittest.TestCase):
         outside $SRC, OMP_PROFILE set, and METARQ's nested transcript, whose own directory holds a
         subagent's transcript and one archived behind a symlink to another disk. Returns the path."""
         repo = self.src / "repo" if (self.src / "repo").exists() else self.checkout("repo")
-        self.worktree = repo / ".worktrees" / "wt"  # pyright: ignore[reportUninitializedInstanceVariable] # moving_session() owns this optional fixture.
+        self.worktree = repo / ".worktrees" / "wt"  # pyright: ignore[reportUninitializedInstanceVariable]
         if not self.worktree.exists():
             self.git("worktree", "add", "-q", "-b", "wt", str(self.worktree), cwd=repo)
             (self.worktree / "file").write_text("uncommitted\n", encoding="utf-8")
-        self.lane = self.root / "lane"  # pyright: ignore[reportUninitializedInstanceVariable] # moving_session() owns this optional fixture.
+        self.lane = self.root / "lane"  # pyright: ignore[reportUninitializedInstanceVariable]
         self.lane.mkdir(exist_ok=True)
         transcript = self.home / ".omp/agent/sessions/-lane" \
             / "2026-10-14T17-14-49-559Z_01a13b68-d957-74b8-ad2b-b642fd17bfd9" \
@@ -2518,16 +2352,14 @@ class AgentboxMove(unittest.TestCase):
         own.mkdir(parents=True)
         transcript.write_text("{}\n", encoding="utf-8")
         (own / "Sub.jsonl").write_text("{}\n", encoding="utf-8")
-        self.durable = self.root / "durable" / f"old-{sid}.jsonl"  # pyright: ignore[reportUninitializedInstanceVariable] # moving_session() owns this optional fixture.
+        self.durable = self.root / "durable" / f"old-{sid}.jsonl"  # pyright: ignore[reportUninitializedInstanceVariable]
         self.durable.parent.mkdir(exist_ok=True)
         self.durable.write_text("{}\n", encoding="utf-8")
         os.symlink(self.durable, own / "Old.jsonl")
         self.make_proc(pid - 1, comm="bash", ppid=1, cwd=self.worktree)
         self.make_proc(pid, ppid=pid - 1, cwd=self.worktree, writes=(transcript,), environ={"OMP_PROFILE": "pbc"})
         self.make_proc(pid + 5, comm="bash", ppid=pid, cwd=self.lane, writes=(self.lane / "out.log",))
-        # A child working in a second checkout under $SRC: a tree every box here has, and the
-        # other machine has not.
-        self.other = self.src / "other" if (self.src / "other").exists() else self.checkout("other")  # pyright: ignore[reportUninitializedInstanceVariable] # moving_session() owns this optional fixture.
+        self.other = self.src / "other" if (self.src / "other").exists() else self.checkout("other")  # pyright: ignore[reportUninitializedInstanceVariable]
         self.make_proc(pid + 6, comm="bash", ppid=pid, cwd=self.other)
         return transcript
 
@@ -2537,11 +2369,7 @@ class AgentboxMove(unittest.TestCase):
         test_a_move_lists_and_refuses_what_dies_with_the_hang_up tests the refusal."""
         if accept:
             args += " --accept-orphans"
-        # Through cmd_move, as `agentbox move --to` runs: its EXIT trap (move_exit) is what removes
-        # the run's progress file, which cmd_move_to alone left in TMPDIR.
         result = self.run_bash(f"move_own_omp() {{ echo {own}; }}\ncmd_move {args}")
-        # The hand-off is a background `setsid` (a stub here): wait for it, so it writes nothing
-        # into the fixture after the test.
         if "handed to a detached relauncher" in result.stdout:
             for _ in range(100):
                 if (self.root / "SETSID").exists():
@@ -2624,8 +2452,6 @@ class AgentboxMove(unittest.TestCase):
             says=f"omp-session-live could not tell whether {self.TO} runs here (exit 3); nothing was hung up")
 
     def test_a_move_hangs_up_no_pid_from_an_answer_that_ended_unknown(self) -> None:
-        # omp-session-live can print an omp's pid and still end in 3 when a later read fails (a
-        # second report's box could not be inspected); the move took that first pid and hung it up.
         self.hangs_up_nothing_without_a_named_pid(
             None, live_stub='printf "999999901\\tthe session file of a box names it\\n"\nexit 3',
             says=f"omp-session-live could not tell whether {self.TO} runs here (exit 3); nothing was hung up")
@@ -2643,23 +2469,14 @@ class AgentboxMove(unittest.TestCase):
         [member] = doc["members"]
         self.assertEqual((doc["to"], doc["from"], member["sid"], member["resume"]), ("devbox", "oldbox", self.TO, str(transcript)))
         self.assertEqual(member["spec"], ["-e", "OMP_PROFILE=pbc", "--dir", str(self.worktree), "--dir", str(self.lane)])
-        # The transcript tree whole - the file, its own directory with the subagent, the archived
-        # file behind the symlink - the worktree under $SRC with its uncommitted change, and the lane.
         for path in (transcript, transcript.with_suffix(""), self.durable, self.worktree, self.other):
             self.assertIn(str(path), doc["mirror"])
-        # Git storage merges, and so does the lane, a directory in no git tree; the mirror of a
-        # checkout leaves its own .git to the merge.
         self.assertEqual(doc["merge"], [str(self.lane), str(self.src / "other/.git"), str(self.src / "repo/.git")])
         self.assertEqual(doc["exclude"], [str(self.src / "other/.git")])
-        # The relauncher, once the old omp has left this machine's process list.
         self.set_pids()
         run = self.run_bash(f'move_to_run "{job}"')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         lines = (self.root / "RSYNC").read_text(encoding="utf-8").splitlines()
-        # Read by what each rsync IS, not by its position: the first pass walks (a mirror of this
-        # session's own paths with --delete, a mirror of the shared ones without it, a merge), a
-        # modes-only run follows each (--existing, no data, no --chmod), and every pass after the
-        # first is a delta of the one before (--files-from), never a fresh walk.
         walks = [l for l in lines if "--existing" not in l and "--files-from" not in l]
         modes = [l for l in lines if "--existing" in l]
         deltas = [l for l in lines if "--files-from" in l]
@@ -2672,15 +2489,10 @@ class AgentboxMove(unittest.TestCase):
         shared = [l for l in walks if l not in (mirror, merge)]
         for line in shared:
             self.assertNotIn("--delete", line, "a shared tree is mirrored without --delete")
-        # The backup dir is ABSOLUTE: with --relative and the destination `/`, a relative one is
-        # resolved against `/`, and every mirror failed with rsync code 11 (dotfiles 5d7988d6).
         self.assertIn(f"--delete --backup --backup-dir={self.cutover}/replaced/", mirror)
         self.assertIn("--exclude=agentbox-moved", mirror)
         self.assertTrue(mirror.endswith(" sami@devbox:/"), mirror)
         self.assertIn(f" {transcript} ", mirror)
-        # The target has a clone of both repositories (the stub's target is this machine), so
-        # their storage is not copied: the trees go through git and their .git stays out of the
-        # mirror.
         self.assertIn(f"--exclude={self.src / 'other/.git'}/ ", mirror)
         self.assertIn(f"--exclude={self.worktree}/.git ", mirror)
         self.assertIn("--update --stats --chmod=Du+w --exclude=agentbox-moved", merge)
@@ -2691,17 +2503,12 @@ class AgentboxMove(unittest.TestCase):
             self.assertIn("from=oldbox\nto=devbox\n", body)
             self.assertIn(f"transcript={transcript}\n", body)
         [started] = [c for c in (self.remote / "TMUX").read_text(encoding="utf-8").splitlines() if c.startswith("new-")]
-        # tmux is given a FILE, never the launcher line itself (a long spec was "command too
-        # long" and no window opened, 2026-11-03); the line is in that file.
         self.assertRegex(started, r" bash -i \S+/start/\S+\.sh$")
         launcher = Path(started.rsplit(" ", 1)[1]).read_text(encoding="utf-8")
         self.assertIn("new-session -d -P -F #{window_id} -s moved -n 01a19700", started)
-        # A --dir the target lacks is left out at launch there, as on a resume here.
         self.assertIn("/target/agentbox new --drop-gone-dirs -e AGENTBOX_MOVED_FROM_WINDOW=", launcher)
         self.assertIn(f"-e OMP_PROFILE=pbc --dir {self.worktree} --dir {self.lane} -- omp --resume {transcript}", launcher)
         [line] = self.move_log()
-        # The last column is the window the session came from on this machine (<tmux session>:<name>),
-        # which the target keeps as the window's @stream option.
         self.assertEqual(line[1:], [self.TO, "g-01a19700", "oldbox", "devbox", "moved", str(transcript), "42507"])
         respawn = [c for c in self.local_tmux.read_text(encoding="utf-8").splitlines() if "respawn-pane" in c]
         self.assertEqual(len(respawn), 1, respawn)
@@ -2759,8 +2566,6 @@ class AgentboxMove(unittest.TestCase):
         root: move_remote is replaced in the test shell by one that maps the first root onto the
         second and runs the script here, since the stub's target machine is this one."""
         origin = self.root / "origin.git"
-        # HEAD names main, the branch pushed below: with git's own default (master, where no
-        # init.defaultBranch says main) a clone warns that HEAD refers to a nonexistent ref.
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
         repo = self.checkout("cloneme")
         self.git("remote", "add", "origin", "https://github.com/x/cloneme", cwd=repo)
@@ -2826,7 +2631,6 @@ class AgentboxMove(unittest.TestCase):
     def colocate(self, repo: Path) -> tuple[str, str]:
         """Make repo a colocated jj checkout with a commit that only its operation log names, and
         return that commit and the operation that shows it."""
-        # mise's own jj where mise has one. An image can install it without mise: then the jj on PATH.
         try:
             found = subprocess.run(["mise", "which", "jj"], capture_output=True, text=True, check=True).stdout.strip()
         except (OSError, subprocess.CalledProcessError):
@@ -2865,7 +2669,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
         self.assertEqual((there / "file").read_text(encoding="utf-8"), "y\n")
         (repo / "file").unlink()
-        # A second fresh clone also starts with the committed file.
         shutil.rmtree(there)
         moved = self.native_clone_run(repo)
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
@@ -2943,8 +2746,6 @@ class AgentboxMove(unittest.TestCase):
         self.drop_object(repo, commit + (":history-only" if how == "file content" else ""))
 
     def test_a_git_move_that_cannot_carry_the_jj_history_stops_before_the_copy(self) -> None:
-        # The commit is the tip of a jj keep ref; the file's content only its tree names. With its
-        # refs gone too, or an older operation, only the operation log leads to what is missing.
         cases = [(how, shared) for how in ("commit", "file content", "commit and its refs", "operation")
                  for shared in (False, True)]
         for i, (how, shared) in enumerate(cases):
@@ -3047,8 +2848,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(self.git_out(there, "status", "--porcelain"), "")
 
     def test_a_refused_move_of_a_new_worktree_leaves_the_target_s_branch_where_it_was(self) -> None:
-        # The target has the repository and the branch, and not this worktree of it. A branch that
-        # is checked out in another tree there refuses the move; else the failed copy does.
         for i, checked_out in enumerate((False, True)):
             with self.subTest(checked_out_elsewhere=checked_out):
                 if i:
@@ -3127,7 +2926,6 @@ class AgentboxMove(unittest.TestCase):
         for lines, code in (
             ([gone], 0),
             (['file has vanished: "/w/gone"', gone], 0),
-            # rsync before 3.2.4 or so names no role: the path decides.
             ([f'rsync: link_stat "{self.root}/not-here" {enoent}'], 0),
             ([f'rsync: mkstemp "{here}" {enoent}'], 23),
             ([f'rsync: [receiver] mkstemp "/w/.f.Ab12" {enoent}'], 23),
@@ -3268,8 +3066,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(self.git_out(there, "rev-parse", "HEAD"), pushed)
 
     def test_the_later_passes_leave_the_target_s_git_storage_alone(self) -> None:
-        # rsync takes a path that --files-from names although its directory is excluded, so what a
-        # session does in .git during the first copy went over the target's own .git, or out of it.
         repo, there = self.native_clone_fixture()
         self.git("branch", "side", cwd=repo)
         self.shared_clone(there)
@@ -3310,9 +3106,6 @@ class AgentboxMove(unittest.TestCase):
                          {"goes": "target\n", "stays": "target\n"})
 
     def test_a_tree_whose_repository_the_target_cannot_clone_brings_its_commits(self) -> None:
-        # Its .git is no other session's there, so it is mirrored with the tree. The merge took it
-        # before: rsync copied nothing of it, since the exclude that kept the mirror off it was given
-        # to the merge too, and a merge leaves an old branch file that git has packed away here.
         for i, late in enumerate(("nothing", "a commit", "a commit and gc")):
             with self.subTest(after_the_first_copy=late):
                 if i:
@@ -3390,7 +3183,7 @@ class AgentboxMove(unittest.TestCase):
                 self.assertNotEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
                 self.assertTrue((there / ".git/objects").is_dir())
                 self.assertFalse((there / f".git{left_out}").exists())
-                if then == "no mark":  # as a version before the mark left it
+                if then == "no mark":
                     (there / ".git/agentbox-copy-incomplete").unlink(missing_ok=True)
                 elif then:
                     self.git("commit", "-q", "--allow-empty", "-m", "late", cwd=repo)
@@ -3455,7 +3248,7 @@ class AgentboxMove(unittest.TestCase):
         """Two sessions of one repository move at once. The second would match the target to the
         source again, over what the first session does there by then, so it is refused until the
         first move has ended, and then goes through git."""
-        for passes in ("", "move_to_copy devbox hold && "):  # marked, and whole but not finished
+        for passes in ("", "move_to_copy devbox hold && "):
             with self.subTest(passes=passes):
                 self.tearDown()
                 self.setUp()
@@ -3490,7 +3283,7 @@ class AgentboxMove(unittest.TestCase):
 
     def test_a_repository_brings_no_entry_of_a_worktree_that_does_not_move(self) -> None:
         """The target has no files of that one, and git refuses to add a tree that is listed and missing."""
-        for added in ("before", "relative", "planned", "copied", "left"):  # left: listed by what a stopped copy left
+        for added in ("before", "relative", "planned", "copied", "left"):
             with self.subTest(added=added):
                 self.tearDown()
                 self.setUp()
@@ -3524,15 +3317,15 @@ class AgentboxMove(unittest.TestCase):
                 tree = moves = self.src / "two"
                 staged = f'echo staged >"{tree}/file"; /usr/bin/git -C "{tree}" add file'
                 late = ""
-                if case == "inside":  # a session's own worktree in its checkout, made while the first copy ran
+                if case == "inside":
                     tree, moves = repo / "trees/two", repo
                     late = f'/usr/bin/git -C "{repo}" worktree add -q -b two "{tree}"; {staged.replace(str(self.src / "two"), str(tree))}\n'
                 else:
                     self.git("worktree", "add", "-q", "-b", "two", str(tree), cwd=repo)
                     _ = subprocess.run(["bash", "-c", staged], env=self.env, check=True)
-                if case in ("renamed", "replaced"):  # git writes the new path into the entry later, or on `git worktree repair`
+                if case in ("renamed", "replaced"):
                     tree = moves = tree.rename(tree.with_name("renamed"))
-                if case == "replaced":  # a worktree of another repository is in its old place
+                if case == "replaced":
                     _ = shutil.copytree(repo, self.src / "other")
                     self.git("worktree", "prune", "--expire=now", cwd=self.src / "other")
                     self.git("worktree", "add", "-q", "--detach", str(self.src / "two"), cwd=self.src / "other")
@@ -3541,11 +3334,10 @@ class AgentboxMove(unittest.TestCase):
                 if case == "moved in":
                     tree, moves = repo / "trees/two", repo
                     late = f'mkdir "{repo}/trees"; /usr/bin/git -C "{repo}" worktree move "{self.src}/two" "{tree}"\n'
-                time.sleep(1.2)  # a pass counts what changed up to a second before it as new
+                time.sleep(1.2)
                 moved = self.native_clone_run(moves, late + self.FINAL)
                 self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
                 far = Path(self.env["STUB_TARGET_ROOT"] + str(tree))
-                # Its .git file names the source's path, which the target has at its own root here.
                 entry = there / ".git/worktrees/two"
                 self.assertEqual((entry / "HEAD").read_text(encoding="utf-8"), "ref: refs/heads/two\n")
                 self.assertEqual((entry / "index").read_bytes(), (repo / ".git/worktrees/two/index").read_bytes())
@@ -3563,7 +3355,7 @@ class AgentboxMove(unittest.TestCase):
                 for name in ("same", "edited", "gone"):
                     _ = (real / name).write_text("first\n", encoding="utf-8")
                 link.symlink_to(real)
-                time.sleep(1.2)  # a pass counts what changed up to a second before it as new
+                time.sleep(1.2)
                 moved = self.run_bash("".join([
                     'move_remote() { local s="${2//$STUB_SRC/$STUB_FAR}"; bash -c "$s"; }\nsay() { echo "$*"; }\n',
                     f'move_to_copy_lists < <(printf "{kind}\\t%s\\n" "{link}")\n',
@@ -3620,7 +3412,6 @@ class AgentboxMove(unittest.TestCase):
                     moved = self.run_bash("".join([
                         'move_remote() { local s="${2//$STUB_SRC/$STUB_FAR}"; bash -c "$s"; }\nsay() { echo "$*"; }\n',
                         f'move_to_copy_lists < <(printf "{kind}\\t%s\\n" "{link}/work")\n',
-                        # The target answers with its own root before each path; a machine has none.
                         f'move_remote() {{ local s="${{2//$STUB_SRC/$STUB_FAR}}"; bash -c "$s" | sed "s#{root}##g"; }}\n',
                         'move_to_links_there devbox || { echo "REFUSED: $MOVE_TO_WHY"; exit 3; }\n',
                         f'move_to_copy devbox first && echo late >"{link}/work/late" && move_to_copy devbox final']))
@@ -3693,7 +3484,7 @@ class AgentboxMove(unittest.TestCase):
                 self.git("remote", "remove", "origin", cwd=repo)
                 two, away = repo / "trees/two", self.src / "away"
                 self.git("worktree", "add", "-q", "-b", "two", str(two), cwd=repo)
-                time.sleep(1.2)  # a pass counts what changed up to a second before it as new
+                time.sleep(1.2)
                 moved = self.native_clone_run(repo, "\n".join([
                     f'[ -e "{there}/.git/worktrees/two/HEAD" ] || echo NOT BROUGHT',
                     f'/usr/bin/git -C "{repo}" worktree {late.format(two=two, away=away)}', self.FINAL]))
@@ -3718,14 +3509,14 @@ class AgentboxMove(unittest.TestCase):
                 far = Path(self.env["STUB_TARGET_ROOT"] + str(mine))
                 (mine / "old/deep").mkdir(parents=True)
                 _ = (mine / "old/deep/file").write_text("work\n", encoding="utf-8")
-                time.sleep(1.2)  # a pass counts what changed up to a second before it as new
+                time.sleep(1.2)
                 moved = self.run_bash("".join([
                     'move_remote() { local s="${2//$STUB_SRC/$STUB_FAR}"; bash -c "$s"; }\nsay() { echo "$*"; }\n',
                     f'move_to_copy_lists < <(printf "{kind}\\t%s\\n" "{mine}")\n',
                     f'move_to_copy devbox first && mv "{mine}/old" "{mine}/new" && move_to_copy devbox final']))
                 self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
                 self.assertEqual((far / "new/deep/file").read_text(encoding="utf-8"), "work\n")
-                self.assertEqual((far / "old/deep/file").exists(), kind == "merge")  # which deletes nothing
+                self.assertEqual((far / "old/deep/file").exists(), kind == "merge")
 
     def test_a_tree_the_target_lists_at_a_path_with_nothing_there_is_refused(self) -> None:
         """Its entry has a HEAD and staged files, and a tree that was renamed there still uses it."""
@@ -3841,7 +3632,6 @@ class AgentboxMove(unittest.TestCase):
             self.git_out(tree, "for-each-ref", "refs/heads"), self.git_out(tree, "ls-files", "-s"))]
 
     def test_a_branch_that_another_tree_of_the_target_uses_refuses_the_move(self) -> None:
-        # The target's tree is there already, detached: of its own, or left by a refused move.
         for i, left_by in enumerate(("another session", "a refused move")):
             with self.subTest(left_by=left_by):
                 if i:
@@ -3895,7 +3685,6 @@ class AgentboxMove(unittest.TestCase):
             self.assertEqual(self.git_out(there / name, "status", "--porcelain"), "")
 
     def test_an_attach_that_fails_puts_every_tree_back(self) -> None:
-        # A lock is seen before a change. A reset that fails, or a TERM, comes in the middle of them.
         for i, how in enumerate(("index.lock", "reset fails", "TERM")):
             with self.subTest(how=how):
                 if i:
@@ -3925,8 +3714,6 @@ class AgentboxMove(unittest.TestCase):
                                  [str(there / ".git/worktrees/two/index.lock")] if how == "index.lock" else [])
 
     def test_another_session_s_git_during_the_attach_loses_nothing(self) -> None:
-        # Tree one is changed, then the reset of tree two fails. Meanwhile somebody works in one: with
-        # git, which the lock turns away; or as jj does, which moves the branch or HEAD without it.
         commit = 'c="$(/usr/bin/git -C "$ONE" commit-tree -p "$AT" -m theirs "HEAD^{tree}")"; echo "$c" >"$HIT"'
         cases = {
             "git add": ("*/two reset -q", 'env -u GIT_INDEX_FILE /usr/bin/git -C "$ONE" add file 2>"$HIT"; exit 1'),
@@ -4069,7 +3856,6 @@ class AgentboxMove(unittest.TestCase):
             f"move_to_fg bash -c 'echo $$ >\"{self.root}/pid\"; exec sleep 300'"]))
         self.assertEqual(run.returncode, 143, run.stdout + run.stderr)
         self.assertIn("in-the-gap", run.stdout)
-        # The child is ended before it writes its pid, or after: no sleep of this test may be left.
         time.sleep(0.5)
         pid = self.root / "pid"
         if pid.exists() and pid.read_text(encoding="utf-8").strip():
@@ -4127,7 +3913,6 @@ class AgentboxMove(unittest.TestCase):
         moved = self.native_clone_run(repo, "move_to_git_native_finish devbox final\n")
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
         self.assertTrue((there / ".git/agentbox-move-incomplete").is_file())
-        # A linked tree must clear the common clone's marker, not look for a .git directory.
         completed = self.native_clone_run(repo, "".join([
             f'MOVE_TO_NATIVE=("{repo}/linked"$\'\\t\'"{repo}/.git")\n',
             'move_to_git_native_complete devbox\n']))
@@ -4287,10 +4072,8 @@ class AgentboxMove(unittest.TestCase):
         _origin, repo, far = self.clone_fixture()
         cloned = self.clone_run(repo, far)
         self.assertEqual(cloned.returncode, 0, cloned.stderr)
-        # The message names the path as the TARGET has it; the fixture maps that under far.
         self.assertRegex(cloned.stdout, rf"cloned https://github.com/x/cloneme into {repo} on devbox \(\d+s")
         self.assertTrue((far / "cloneme" / ".git" / "objects").is_dir())
-        # Run again: the path is there now, so nothing is cloned over it.
         again = self.clone_run(repo, far)
         self.assertEqual(again.stdout, "", again.stdout)
 
@@ -4311,7 +4094,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(failed.returncode, 0, failed.stderr)
         self.assertIn("git clone failed", failed.stdout)
         self.assertIn(f"{repo} is copied with rsync", failed.stdout)
-        # And one with no usable origin.
         self.git("remote", "set-url", "origin", "/some/local/path", cwd=repo)
         local = self.clone_run(repo, far)
         self.assertIn("which the target may not be able to clone", local.stdout)
@@ -4322,7 +4104,7 @@ class AgentboxMove(unittest.TestCase):
         failed AFTER the hang-up and the move rolled back. Such a tree is mirrored instead; its
         .git is neither pushed nor merged over the target's clone, and a worktree of the same
         repository still goes through git."""
-        self.target()  # the stub target has the repository (it is this machine)
+        self.target()
         repo = self.checkout("unborn")
         self.git("checkout", "-q", "--orphan", "fresh", cwd=repo)
         (repo / "staged.txt").write_text("work\n", encoding="utf-8")
@@ -4357,19 +4139,13 @@ class AgentboxMove(unittest.TestCase):
         [job] = self.jobs()
         (self.remote / "MISSING").write_text(f"{self.src / 'repo/.git'}\n{self.src / 'other/.git'}\n", encoding="utf-8")
         self.set_pids()
-        # The stub's target is this machine, so a second look finds the repositories that MISSING
-        # hides from the plan. The tests with a second filesystem root cover that look.
         run = self.run_bash(f'move_to_lacked_claim() {{ :; }}\nmove_to_run "{job}"')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertNotIn("through git:", run.stdout)
-        # The calls of the first pass that carry data: walks (no --files-from), and not the modes
-        # passes (--size-only). The merge is the one that only updates.
         calls = [l for l in (self.root / "RSYNC").read_text(encoding="utf-8").splitlines()
                  if "--files-from" not in l and "--size-only" not in l]
         [merge] = [l for l in calls if "--update" in l]
         self.assertIn(f"{self.lane} sami@devbox:/", merge)
-        # other is mirrored whole, its .git with it; of repo only a worktree is, so its .git is named.
-        # Before it, the storage alone matches the source: what a stopped copy left goes.
         [storage] = [l for l in calls if f" {self.src / 'other/.git'} " in l]
         self.assertIn("--delete ", storage)
         self.assertNotIn(f" {self.src / 'other'} ", storage)
@@ -4409,7 +4185,6 @@ class AgentboxMove(unittest.TestCase):
         self.target()
         active = self.root / "cache/omp/agentbox/move-to/active" / self.TO
         seen = self.root / "ACTIVE_DURING_COPY"
-        # rsync, which runs after the hang-up, records the active file as it finds it.
         write_stub(self.stubs, "rsync", f'cat "{active}" >>"{seen}" 2>/dev/null || echo MISSING >>"{seen}"; printf "%s\\n" "$*" >>"$STUB_RSYNC"')
         self.assertEqual(self.move_to().returncode, 0)
         [job] = self.jobs()
@@ -4419,16 +4194,12 @@ class AgentboxMove(unittest.TestCase):
         during = seen.read_text(encoding="utf-8")
         self.assertRegex(during, r"^pid=\d+\ntarget=devbox\nstart=\d+\n")
         self.assertFalse(active.exists())
-        # Refused, before any hang-up: nothing left behind either.
         (self.cutover / "target-ready").unlink()
         refused = self.run_bash(f'move_to_run "{job}"')
         self.assertEqual(refused.returncode, 2)
         self.assertFalse(active.exists())
 
     def test_a_relauncher_stopped_by_a_signal_says_where_and_leaves_no_active_file(self) -> None:
-        # One run for each signal the relauncher traps, each in a fixture of its own. Each run's
-        # cleanups (its end_relauncher) run before the next fixture replaces its files, also
-        # when the run fails.
         for i, (name, number) in enumerate((("TERM", signal.SIGTERM), ("INT", signal.SIGINT), ("HUP", signal.SIGHUP))):
             with self.subTest(signal=name):
                 if i:
@@ -4445,18 +4216,11 @@ class AgentboxMove(unittest.TestCase):
         self.set_panes({999999900: ("%81", "agents:4.1")})
         self.target()
         active = self.root / "cache/omp/agentbox/move-to/active" / self.TO
-        # The pass AFTER the hang-up is the one whose backup directory carries the bare stamp;
-        # every pass before it has a suffix (-before, -hold, -go). Only that one waits here.
-        # The FIRST copy, before the hang-up: a signal there refuses the move with nothing hung
-        # up, and that is still what a stop must do. (After the hang-up the relauncher no longer
-        # stops; test_a_signal_after_the_hang_up_does_not_stop_the_relauncher covers that.)
-        # `exec`: the TERM the relauncher sends its rsync reaches the sleep.
         write_stub(self.stubs, "rsync",
                    'case "$*" in *-before\\ *) ;; *) exit 0 ;; esac\n'
                    f'touch "{self.root}/IN_RSYNC"; exec sleep 60')
         changing = self.worktree / "written-during-the-hold.txt"
         self.assertEqual(self.move_to().returncode, 0)
-        # What the plan run (`move --to`) left in TMPDIR; the relauncher must add nothing to it.
         before_relauncher = set(self.tmpdir.rglob("*"))
         [job] = self.jobs()
         self.set_pids()
@@ -4465,10 +4229,7 @@ class AgentboxMove(unittest.TestCase):
                                  f'move_to_hold() {{ printf x >"{changing}"; }}\n'
                                  f'move_to_run "{job}"'],
                                 env=self.env, stdout=log.open("w"), stderr=subprocess.STDOUT, start_new_session=True)
-        # A relauncher this test leaves behind runs on the real host (two of them waited in their
-        # hold for an hour on 2026-11-03), so it dies with the test whatever happens here.
         self.addCleanup(self.end_relauncher, proc)
-        # The first pass of the copy, which on a loaded host is minutes in, not seconds.
         for _ in range(int(self.TIMEOUT * 10)):
             if (self.root / "IN_RSYNC").exists():
                 break
@@ -4482,12 +4243,8 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(f"stopped by signal {name}; state: copying to devbox, before the hang-up", text)
         self.assertNotIn("hung up after", text)
         self.assertFalse(active.exists())
-        # The rsync's error file, which holds the signal line, goes with the relauncher.
         self.assertEqual([p.name for p in self.tmpdir.rglob("*") if p.is_file()
                           and "stopped by signal" in p.read_text(encoding="utf-8", errors="replace")], [])
-        # Nothing else the relauncher made in its TMPDIR either: the rsync stats file and the
-        # directory with merge.new, mirror.new and stamp.new. A stop by signal left both, for each
-        # of TERM, INT and HUP (HOME-211 tester, at 25b90855).
         self.assertEqual(sorted(str(p.relative_to(self.tmpdir)) for p in set(self.tmpdir.rglob("*")) - before_relauncher),
                          [], f"left in the relauncher's TMPDIR after signal {name}")
 
@@ -4521,9 +4278,6 @@ class AgentboxMove(unittest.TestCase):
                    'case "$*" in *-before\\ *) ;; *) exit 0 ;; esac\n'
                    f'touch "{copying}"; exec sleep 60')
         self.assertEqual(self.move_to().returncode, 0)
-        # Written after the plan run, so only the relauncher's tee meets it: the gate holds tee
-        # until the test has seen the relauncher exit. A fixed delay let a late TERM come after
-        # tee had opened its output, and then a writer given the path passed too.
         write_stub(self.stubs, "tee",
                    f'touch "{tee_waiting}"\n'
                    'for _ in {1..300}; do\n'
@@ -4639,8 +4393,6 @@ class AgentboxMove(unittest.TestCase):
         self.set_pids()
         run = self.run_bash(f'move_to_run "{job}"')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        # The stub's target is this machine, so its branches are there already: once per
-        # repository, before the hang-up. Two worktrees of repo/.git (wt) and other/.git: two lines.
         lines = [l for l in run.stdout.splitlines() if "branch" in l and ".git" in l]
         self.assertEqual(len(lines), 2, run.stdout)
         self.assertTrue(all("are on devbox already" in l or "before the hang-up" in l for l in lines), lines)
@@ -4689,7 +4441,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("1 file(s) vanished while they were copied; the move goes on (rsync exit 24)", run.stdout)
         self.assertNotIn("refused, nothing was hung up", run.stdout)
         self.assertEqual(self.move_log()[0][5], "moved")
-        # Transient files are left out of both passes, so most of them never raise the warning.
         sent = (self.root / "RSYNC").read_text(encoding="utf-8")
         for pattern in ("--exclude=*.gstmp", "--exclude=.#*", "--exclude=*.tmp.*"):
             self.assertEqual(sent.count(pattern), len(sent.splitlines()),
@@ -4733,7 +4484,6 @@ class AgentboxMove(unittest.TestCase):
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
         self.assertIn("did NOT start and these sessions were not hung up", sent)
         sends, topics = envoy_targets(sent)
-        # The session itself over Envoy, the box's owner in #fleet-alerts, and no Envoy role.
         self.assertEqual(topics, [], sent)
         self.assertEqual(set(sends), {self.TO}, sent)
         [post] = published(self.root)
@@ -4764,7 +4514,6 @@ class AgentboxMove(unittest.TestCase):
         the target alone hid that day's halt from the box's owner. A halt has a key of its own."""
         job = self.refused_job()
         self.run_refused(job, "refused, nothing was hung up")
-        # Later that day the last two moves to the target have failed, so moves there are halted.
         (self.cutover / "move-log.tsv").write_text(
             "2026-11-02T10:10:00Z\ts2\tg-2\toldbox\tdevbox\tfailed: the copy to devbox\t/t2\n"
             "2026-11-02T10:20:00Z\ts4\tg-3\toldbox\tdevbox\tfailed: not resumed on devbox\t/t4\n",
@@ -4819,11 +4568,11 @@ class AgentboxMove(unittest.TestCase):
         lasts is the same notice; once the box's owner clears it, the same session found on both
         machines again that day is a new hazard, and a key without the halt's episode hid it."""
         job = self.refused_job()
-        self.set_pids(999999901)  # the session runs here
+        self.set_pids(999999901)
         proc = self.remote / "proc/4000000099"
         (proc / "fd").mkdir(parents=True)
         (proc / "cmdline").write_text(f"omp\0--resume\0{self.TO}\0", encoding="utf-8")
-        (self.remote / "PGREP").write_text("4000000099\n", encoding="utf-8")  # and on the target
+        (self.remote / "PGREP").write_text("4000000099\n", encoding="utf-8")
         self.run_refused(job, "one session is running on both machines")
         self.assertEqual(self.move_log()[-1][5], "both-machines")
         self.run_refused(job, f"moves to devbox are halted: session {self.TO}")
@@ -4832,7 +4581,6 @@ class AgentboxMove(unittest.TestCase):
         self.run_refused(job, "one session is running on both machines")
         found, retry, again = [post["notification"]["key"] for post in published(self.root)]
         self.assertNotEqual(again, found)
-        # The control: the retry in the same halt is the same notice.
         self.assertEqual(retry, found)
         self.assertEqual((found, again), ("agentbox/oldbox/move-halted/devbox/halt-0",
                                           "agentbox/oldbox/move-halted/devbox/halt-1"))
@@ -4848,7 +4596,6 @@ class AgentboxMove(unittest.TestCase):
         both = key("", self.TO, self.TO2)
         self.assertTrue(both.startswith("move-refused/devbox/2-sessions-"), both)
         self.assertEqual(key("", self.TO2, self.TO), both)
-        # A halt is one notice per episode, whichever way it started and whichever sessions retry.
         self.assertEqual(key("halted", self.TO, episode="2"), "move-halted/devbox/halt-2")
         self.assertEqual(key("both-machines", self.TO2, episode="2"), "move-halted/devbox/halt-2")
         self.assertEqual(key("halted", self.TO, episode="3"), "move-halted/devbox/halt-3")
@@ -4876,7 +4623,6 @@ class AgentboxMove(unittest.TestCase):
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
         self.target()
-        # This machine's tmux answers the window query with the stream's name.
         write_stub(self.stubs, "tmux", "\n".join([
             'case " $* " in',
             '  *" list-panes "*) cat "$STUB_TMUX" 2>/dev/null; exit 0 ;;',
@@ -4894,10 +4640,7 @@ class AgentboxMove(unittest.TestCase):
         self.set_pids()
         run = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        # The target: the box's environment carries it, and the window it runs in keeps it.
         started = (self.remote / "TMUX").read_text(encoding="utf-8")
-        # The launcher line is in the file tmux is given, not in the tmux command (a long spec
-        # was "command too long", 2026-11-03).
         [window_line] = [c for c in started.splitlines() if c.startswith("new-")]
         launcher = Path(window_line.rsplit(" ", 1)[1]).read_text(encoding="utf-8")
         self.assertIn("-e AGENTBOX_MOVED_FROM_WINDOW=agents:lane-c", launcher)
@@ -4912,8 +4655,6 @@ class AgentboxMove(unittest.TestCase):
         (rsync 23, 16:19Z and 16:30Z on 2026-11-03). Real rsync here, over the stub ssh, with the
         target's root under the fixture: both passes land and the modes end as the source's."""
         self.target()
-        # Real rsync on this side; on the "target" side the stub puts every absolute path under
-        # one root, so the copy is observable and nothing outside the fixture is written.
         write_stub(self.stubs, "rsync", 'exec /usr/bin/rsync "$@"')
         far = self.remote / "root"
         far.mkdir()
@@ -4927,8 +4668,6 @@ class AgentboxMove(unittest.TestCase):
         (frozen / "repro" / "evidence.txt").write_text("one\n", encoding="utf-8")
         for path, mode in ((frozen / "repro" / "evidence.txt", 0o444), (frozen / "repro", 0o555), (frozen, 0o555)):
             path.chmod(mode)
-        # The fixture's tearDown removes the root, so a frozen directory must be writable again
-        # whatever the test does.
         def thaw() -> None:
             for p in (frozen, frozen / "repro", frozen / "repro" / "gr17"):
                 if p.exists():
@@ -4941,8 +4680,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual((there / "repro/evidence.txt").read_text(encoding="utf-8"), "one\n")
         self.assertEqual(oct((there / "repro").stat().st_mode)[-3:], "555")
         self.assertEqual(oct((there / "repro/evidence.txt").stat().st_mode)[-3:], "444")
-        # A second pass, as every move runs one after the hang-up, with a directory and a file
-        # the first lacked: the target must mkdir inside a 0555 directory of the first pass.
         (frozen / "repro").chmod(0o755)
         (frozen / "repro" / "gr17").mkdir()
         (frozen / "repro" / "gr17" / "evidence.txt").write_text("two\n", encoding="utf-8")
@@ -4980,8 +4717,6 @@ class AgentboxMove(unittest.TestCase):
         old = time.time() - 7200
         for name in ("same-size.txt", "other-size.txt"):
             os.utime(shared / name, (old, old))
-        # What the OTHER session has on the target: both files newer, one of the same size and
-        # one of another.
         there = Path(str(far) + str(shared))
         there.mkdir(parents=True)
         (there / "same-size.txt").write_text("new\n", encoding="utf-8")
@@ -5012,13 +4747,11 @@ class AgentboxMove(unittest.TestCase):
         doc = json.loads(job.read_text(encoding="utf-8"))
         gone = doc["mirror"][0]
         self.set_pids()
-        # The session removes it between the job and the hang-up, as a lane does during the hold.
         run = self.run_bash(f'orig_move_to_hold() {{ :; }}\nmove_to_hold() {{ rm -rf "{gone}"; }}\nmove_to_run "{job}"',
                             {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn(f"gone since the job: not copied: {gone}", run.stdout)
         self.assertEqual(self.move_log()[0][5], "moved")
-        # Every pass AFTER the hang-up: the dropped path is in none of them.
         after = run.stdout.index("hung up after")
         for line in (self.root / "RSYNC").read_text(encoding="utf-8").splitlines():
             if "--files-from" not in line:
@@ -5047,15 +4780,12 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
         self.assertIn(f"another move of {self.TO} runs (pid {os.getpid()}); nothing was hung up", refused.stderr)
         self.assertFalse((self.root / "RSYNC").exists(), "the second relauncher copies nothing")
-        # A lock whose holder is GONE is taken, not obeyed: a killed relauncher's children keep
-        # its open file, and six moves were refused by such locks (00:37-00:40Z, 2026-11-03).
         with lock.open("a") as held:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
             lock.write_text("pid=999999999\n", encoding="utf-8")
             stale = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
         self.assertIn("which is gone; taking it", stale.stdout + stale.stderr)
         self.assertNotIn("another move of", stale.stderr)
-        # The lock is gone with the run that took it, so the next move of this session takes it.
         self.assertFalse([line for line in stale.stderr.splitlines() if "another move of" in line])
 
     def test_after_the_first_pass_only_what_changed_is_copied(self) -> None:
@@ -5074,25 +4804,19 @@ class AgentboxMove(unittest.TestCase):
         gone = tree / "removed-during-the-move.txt"
         gone.write_text("old\n", encoding="utf-8")
         self.set_pids()
-        # The session works while the move holds: it writes one file and removes another.
         run = self.run_bash(
             f'move_to_hold() {{ printf x >"{tree}/written-during-the-move.txt"; rm -f "{gone}"; }}\n'
             f'move_to_run "{job}"', {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         passes = [line for line in (self.root / "RSYNC").read_text(encoding="utf-8").splitlines()
                   if "--files-from" not in line and "--existing" not in line]
-        # The first pass walks: the mirror of this session's own paths, the mirror of the shared
-        # ones (no --delete), and the merge. Every pass after it is a delta.
         self.assertLessEqual(len(passes), 3, f"only the first pass walks everything: {passes}")
         deltas = [line for line in (self.root / "RSYNC").read_text(encoding="utf-8").splitlines()
                   if "--files-from" in line]
         self.assertTrue(deltas, "every later pass is a delta")
         for line in deltas:
             self.assertNotIn(f"{tree} ", line, "a delta names no whole tree, only its list")
-        # The mirror delta deletes on the target what the session removed here.
         self.assertTrue([line for line in deltas if "--delete-missing-args" in line], deltas)
-        # Three delta rounds while the session works or stops: before the hold, at the go, after
-        # the hang-up.
         for label in ("before the hold", "at the go", "after the hang-up"):
             self.assertIn(label, run.stdout, run.stdout)
 
@@ -5106,7 +4830,6 @@ class AgentboxMove(unittest.TestCase):
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
         self.target()
-        # The broker's layout: <omp run>/daemons/<broker>/daemons/<name>/meta.json.
         run = self.root / "omp-run"
         broker = run / "daemons" / "22b63d2a564ee63e"
         (broker / "daemons" / "Sweep").mkdir(parents=True)
@@ -5147,7 +4870,6 @@ class AgentboxMove(unittest.TestCase):
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
         self.assertIn("these background services stay on oldbox", sent)
         sends, topics = envoy_targets(sent)
-        # The session itself over Envoy, the box's owner in #fleet-alerts, and no Envoy role.
         self.assertEqual(topics, [], sent)
         self.assertEqual(set(sends), {self.TO}, sent)
         [post] = published(self.root)
@@ -5171,10 +4893,6 @@ class AgentboxMove(unittest.TestCase):
             (f"/x/bin/omp -p Review the work of session {sid} and report", "", False),
             (f"/x/bin/omp --resume {other}", f"/w/2026-11-03T00-00-00-000Z_{other}.jsonl", False),
             (f"/x/bin/omp --model gpt --resume {other} --dir /mnt/nvme/{sid}-lane", "", False),
-            # A subagent's transcript lives UNDER its parent's directory, so the parent's id is in
-            # the path of every child: only the file's own name says whose it is. agentbox halted
-            # FRAC's move for a pid that was BET-64's session in a transcript under FRAC's
-            # directory (22:57Z, 2026-11-03).
             (f"/x/bin/omp --resume /home/sami/.omp/agent/sessions/-w/2026-10-14T17-14-49-559Z_{sid}/"
              f"2026-10-25T02-17-36-102Z_{other}.jsonl", "", False),
             (f"/x/bin/omp -p", f"/home/sami/.omp/agent/sessions/-w/2026-10-14T17-14-49-559Z_{sid}/"
@@ -5195,7 +4913,6 @@ class AgentboxMove(unittest.TestCase):
         repo = self.checkout("fetchme")
         self.git("worktree", "add", "-q", "-b", "w1", str(self.root / "w1"), cwd=repo)
         log = self.root / "GITLOG"
-        # `git branch -r --contains` says the commit is on origin; everything else is the real git.
         write_stub(self.stubs, "git", f'echo "$*" >>"{log}"\n'
                    'case " $* " in\n'
                    '  *" branch -r --contains "*) echo "  origin/main"; exit 0 ;;\n'
@@ -5223,8 +4940,6 @@ class AgentboxMove(unittest.TestCase):
         carried = self.root / "carried-tree"
         (carried / "work").mkdir(parents=True)
         inside = self.src / "repo"
-        # The scan fills MT_ROW, MT_DIRS and MT_COPY; this test adds carried paths to the member's
-        # copy list and asks for the member the relauncher's job would hold.
         result = self.run_bash(
             "move_to_scan_processes\n"
             f'MT_ROW[{self.TO}]="${{MT_ROW_OF[{self.TO}]}}"\n'
@@ -5246,16 +4961,11 @@ class AgentboxMove(unittest.TestCase):
         hold = self.root / "cache/omp/agentbox/move-to/hold"
         hold.mkdir(parents=True, exist_ok=True)
         (hold / self.TO).write_text("target=devbox\ndeadline=99999999999\npid=999999999\n", encoding="utf-8")
-        # The hold's own heartbeat decides, never `kill -0`: a boxed session cannot see the
-        # host's pids (every boxed --go answered "GONE", LANE-E 03:38Z 2026-11-04) and a
-        # SIGSTOPped relauncher passes `kill -0` while it touches nothing.
         os.utime(hold / self.TO, (time.time() - 600, time.time() - 600))
         gone = self.run_bash("cmd_move --go", {"OMP_SESSION_ID": self.TO})
         self.assertEqual(gone.returncode, 1, gone.stdout + gone.stderr)
         self.assertIn("has not touched its hold for", gone.stderr)
         self.assertIn("agentbox move --to devbox", gone.stderr)
-        # A hold the relauncher is still touching goes through, and the file is spent. The pid is
-        # one no process has, to show the heartbeat alone decides.
         (hold / self.TO).write_text("target=devbox\ndeadline=99999999999\npid=999999999\n", encoding="utf-8")
         ok = self.run_bash("cmd_move --go", {"OMP_SESSION_ID": self.TO})
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
@@ -5306,7 +5016,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(str(transcript.with_suffix("") / other), excluded)
         self.assertFalse([e for e in excluded if e.endswith("Sub.jsonl")],
                          "this session's own subagent transcript still goes")
-        # And the session directory itself is never mirrored with --delete.
         shared = self.run_bash(f'move_path_shared "{transcript.with_suffix("")}" && echo SHARED || echo own')
         self.assertEqual(shared.stdout.strip(), "SHARED")
 
@@ -5346,11 +5055,7 @@ class AgentboxMove(unittest.TestCase):
             f'move_to_delta_files mirror "$MOVE_TO_DELTA_DIR/stamp" "{link}" >/dev/null\n'
             f'cat "$MOVE_TO_DELTA_DIR/mirror.files"')
         self.assertEqual(run.returncode, 0, run.stderr)
-        # The link is selected because its TARGET changed: `find -H` follows a path named on the
-        # command line, so -newer reads the target's mtime, not the link's own (which never
-        # changes when the target is appended to).
         self.assertIn(str(link), run.stdout.splitlines()[-1], run.stdout)
-        # And the move lists the real file as a mirror path of its own, so rsync carries bytes.
         paths = self.run_bash(f'move_to_transcript_paths "{link}"')
         self.assertIn(f"mirror\t{real}", paths.stdout, paths.stdout)
 
@@ -5362,9 +5067,6 @@ class AgentboxMove(unittest.TestCase):
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
         self.target()
-        # The target's sha256 answers for another file, so every try mismatches.
-        # On the TARGET only (the ssh stub repoints AGENTBOX_PROC at the remote fixture), the
-        # digest answers for another file, so every try mismatches.
         write_stub(self.stubs, "sha256sum",
                    'if [ "${AGENTBOX_PROC:-}" = "$STUB_REMOTE/proc" ]; then echo "deadbeef  $1"; else exec /usr/bin/sha256sum "$@"; fi')
         self.assertEqual(self.move_to().returncode, 0)
@@ -5399,7 +5101,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(self.move_to().returncode, 0)
         [job] = self.jobs()
         self.set_pids()
-        # The start on the target waits, so the TERM lands after the hang-up.
         log = self.root / "relauncher.log"
         proc = subprocess.Popen(
             ["bash", "-c", f'source "{AGENTBOX}"\n'
@@ -5418,8 +5119,6 @@ class AgentboxMove(unittest.TestCase):
         text = log.read_text(encoding="utf-8")
         self.assertIn("NOT stopping: the move finishes or rolls the group back", text)
         self.assertNotIn("The relauncher is gone", text)
-        # It ran to an end that leaves the session somewhere: on the target, or back here. Never
-        # stopped in the middle with the session down on both machines.
         self.assertTrue("moved:" in text or "rolled back:" in text, text)
         self.assertNotIn("DOWN:", text)
 
@@ -5458,8 +5157,6 @@ class AgentboxMove(unittest.TestCase):
         tmp_like = self.root / "x" / "tmp-like-path"
         for d in (keep, tmp_like):
             d.mkdir(parents=True)
-        # --dir /tmp and a path that only LOOKS like tmp; an odd number of path words between two
-        # --dir words; a trailing --dir with no value.
         run = self.run_bash(
             f'move_spec_usable --dir "{self.lane}" --dir /tmp --dir "{tmp_like}" '
             f'"{keep}" /stray/one /stray/two --dir "{keep}" -e K=v --dir')
@@ -5467,14 +5164,12 @@ class AgentboxMove(unittest.TestCase):
         words = run.stdout.split()
         self.assertEqual(words, ["--dir", str(self.lane), "--dir", str(tmp_like),
                                  "--dir", str(keep), "-e", "K=v"], run.stdout)
-        # Every path in the output is the value of a --dir.
         for k, word in enumerate(words):
             if word.startswith("/"):
                 self.assertEqual(words[k - 1], "--dir", f"bare path {word}: {words}")
         self.assertIn("--dir /tmp is left out", run.stderr)
         self.assertIn("/stray/one is left out of this resume: it is not a flag", run.stderr)
         self.assertIn("a --dir with no path is left out", run.stderr)
-        # The same through the pane command a rollback writes.
         pane = self.run_bash(f'move_pane_command {self.TO} /t.jsonl --dir "{self.lane}" /stray/one --dir "{keep}"')
         self.assertNotIn("/stray/one", pane.stdout)
         self.assertIn(f"--dir {self.lane} --dir {keep} -- omp --resume /t.jsonl", pane.stdout)
@@ -5503,25 +5198,19 @@ class AgentboxMove(unittest.TestCase):
         on 2026-11-04 by a ROLLBACK, which had resumed it on the machine it started on. The
         notice names the machine, and a rollback says it rolled back."""
         self.moving_session()
-        # The waker fills in the machine it runs on.
         self.assertIn("%HOST%", self.run_bash('printf %s "$MOVE_WAKE_NOTICE"').stdout)
-        # A rollback hands its own notice to the pane command, which passes it to the waker.
         pane = self.run_bash(f'MOVE_PANE_WAKE_NOTICE="rolled back still on oldbox" '
                              f'move_pane_command {self.TO} /t.jsonl --dir "{self.lane}"')
         self.assertEqual(pane.returncode, 0, pane.stderr)
         self.assertIn(f"move --wake {self.TO} " + r"rolled\ back\ still\ on\ oldbox </dev/null", pane.stdout)
-        # Without one, the waker's own notice (with the host) is used.
         plain = self.run_bash(f'move_pane_command {self.TO} /t.jsonl --dir "{self.lane}"')
         self.assertIn(f"move --wake {self.TO} </dev/null", plain.stdout)
-        # And a real rollback writes "ROLLED BACK" with this machine's name into the pane.
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
         self.target()
         self.assertEqual(self.move_to().returncode, 0)
         [job] = self.jobs()
         self.set_pids()
-        # A start that never opens a window on the target, so the group is rolled back AFTER the
-        # hang-up and each member is resumed here.
         run = self.run_bash(f'move_to_start() {{ return 1; }}\nmove_to_run "{job}"',
                             {"AGENTBOX_MOVE_RSYNC_TICK": "0", "AGENTBOX_MOVE_RETRY_WAIT": "0"})
         self.assertIn("rolled back", run.stdout, run.stdout[-1500:])
@@ -5538,7 +5227,6 @@ class AgentboxMove(unittest.TestCase):
         box's filesystem die with the container and reach no other machine. SPEC-skills' move
         carried /var/tmp/sc-head and sc-ablate and lost both (2026-11-04). The test is the device:
         a bind of a host path has its own, a box-only path shares the device of `/`."""
-        # The script's own read of the device of `/`, not the fixture's stand-in.
         del self.env["AGENTBOX_ROOT_DEV"]
         self.moving_session()
         own = self.root / "box-only"
@@ -5551,9 +5239,7 @@ class AgentboxMove(unittest.TestCase):
             self.assertIn(str(own), run.stderr)
             self.assertIn("Nothing was hung up", run.stderr)
         else:
-            # The fixture root is on another filesystem here, which is the passing case.
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        # A path on a device of its own is never refused, whatever the box holds.
         root_only = self.run_bash('MOVE_TO_MIRROR=(/proc/self)\nMOVE_TO_MERGE=()\nmove_to_box_only_paths')
         self.assertEqual(root_only.returncode, 0, root_only.stderr)
 
@@ -5567,8 +5253,6 @@ class AgentboxMove(unittest.TestCase):
         (tree / "sub").mkdir(parents=True)
         (tree / "sub" / "old.txt").write_text("written long ago\n", encoding="utf-8")
         os.utime(tree / "sub" / "old.txt", (1000, 1000))
-        # The stamp is NEWER than every file, so nothing has "changed": the only reason this
-        # tree's files travel is that no pass has carried it.
         run = self.run_bash(
             f'say() {{ :; }}\nMOVE_TO_DELTA_DIR="$(mktemp -d)"\nMOVE_TO_DELTA_FULL=("{tree}")\n'
             f'touch "$MOVE_TO_DELTA_DIR/stamp"\n'
@@ -5578,7 +5262,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn(str(tree / "sub" / "old.txt"), run.stdout,
                       "a file older than the stamp still goes, because this tree was never copied")
-        # A tree that is NOT in that list keeps the normal delta: only what changed.
         other = self.run_bash(
             f'say() {{ :; }}\nMOVE_TO_DELTA_DIR="$(mktemp -d)"\nMOVE_TO_DELTA_FULL=()\n'
             f'touch "$MOVE_TO_DELTA_DIR/stamp"\n'
@@ -5665,9 +5348,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("--go is not needed yet", running.stderr)
         self.assertNotIn("run `agentbox move --to", running.stderr)
         (active / self.TO).unlink()
-        # A job a box left in the QUEUE for the host to start reads as queued, not as "no move".
-        # Only the queue counts: a finished move's job file stays in the jobs directory, and
-        # reading those would call every ended move queued.
         jobs = self.root / "cache/omp/agentbox/move-to"
         (jobs / "g-old-and-done.json").write_text(
             json.dumps({"to": "devbox", "members": [{"sid": self.TO}]}), encoding="utf-8")
@@ -5679,7 +5359,6 @@ class AgentboxMove(unittest.TestCase):
         queued = self.run_bash("cmd_move --go", {"OMP_SESSION_ID": self.TO})
         self.assertEqual(queued.returncode, 1, queued.stdout + queued.stderr)
         self.assertIn("is QUEUED", queued.stderr)
-        # With neither, the old message stands.
         (jobs / "queue" / "g-queued.json").unlink()
         none = self.run_bash("cmd_move --go", {"OMP_SESSION_ID": self.TO})
         self.assertIn("run `agentbox move --to <machine>` first", none.stderr)
@@ -5698,13 +5377,9 @@ class AgentboxMove(unittest.TestCase):
         (self.root / "lane").mkdir()
         held = self.run_bash(plan)
         self.assertEqual(held.stdout.splitlines(), [f"merge {self.root}/lane"], held.stderr)
-        # The store merged on its own, without its checkout's .git (PROCS, 06:53Z): it counts as
-        # the checkout under $SRC whose .git/objects resolves to it.
         alone = self.run_bash(f'MOVE_TO_MIRROR=()\nMOVE_TO_MERGE=("{store}" "{self.root}/lane")\n'
                               'move_to_git_native_plan devbox\nprintf "merge %s\\n" "${MOVE_TO_MERGE[@]}"')
         self.assertEqual(alone.stdout.splitlines(), [f"merge {self.root}/lane"], alone.stderr)
-        # A repository the target lacks is no other session's there: it is mirrored. With no answer
-        # from the target it stays in the merge, which deletes nothing.
         plan += '\nprintf "mirror %s\\n" ${MOVE_TO_MIRROR[@]+"${MOVE_TO_MIRROR[@]}"}'
         for answer, kind in ((1, "mirror"), (255, "merge")):
             with self.subTest(answer=answer):
@@ -5778,8 +5453,6 @@ class AgentboxMove(unittest.TestCase):
                              'move_to_find_group() { sleep 30; orig_move_to_find_group "$@"; }\n'
                              'cmd_move --to devbox --dry-run --accept-orphans')
         self.assertNotEqual(slow.returncode, 0)
-        # The step it names is whichever one the bound caught, which under load may be an
-        # earlier one than the group; what matters is a line a second and a named step.
         self.assertRegex(slow.stderr, r"agentbox: \d+s: \S")
         self.assertRegex(slow.stderr, r"move --to gave up after \d+s \(AGENTBOX_MOVE_SCAN_LIMIT\) in: \S")
         self.assertNotIn("no message of its own", slow.stderr)
@@ -5804,12 +5477,8 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(len(pushes), 1, pushes)
         self.assertIn("refs/heads/w1:refs/heads/w1", pushes[0])
         self.assertIn("refs/heads/w2:refs/heads/w2", pushes[0])
-        # Only the two branches these worktrees have checked out: the repository's other branches
-        # belong to other sessions and other machines, and pushing them all took 55+ min of two
-        # moves of oss-verify-proofs-internal-src (17:05-18:05Z, 2026-11-03).
         self.assertNotIn("refs/heads/main", pushes[0], pushes[0])
         self.assertIn(f"pushed 2 branch(es) of {repo}/.git before the hang-up", result.stdout)
-        # And a second move of the same repository to the same target within the hour makes none.
         again = self.run_bash(
             f'MOVE_TO_NATIVE=("{self.root}/w1\t{repo}/.git")\n'
             'move_to_git_native_prepush devbox')
@@ -5869,7 +5538,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertNotIn("hung up after", run.stdout)
         self.assertFalse((self.root / "cache/omp/agentbox/move-to/hold" / self.TO).exists())
         self.assertFalse((self.root / "cache/omp/agentbox/move-to/active" / self.TO).exists())
-        # Nothing was moved, so the move log counts no failed attempt toward a halt.
         self.assertFalse(any("refused" in line[5] for line in self.move_log()), self.move_log())
         no_hold = self.run_bash("cmd_move --go", {"OMP_SESSION_ID": self.TO})
         self.assertEqual(no_hold.returncode, 1)
@@ -5915,7 +5583,6 @@ class AgentboxMove(unittest.TestCase):
         for k, h in enumerate(holders):
             (active / f"01a1aaaa-0000-7000-8000-00000000000{k}").write_text(
                 f"pid={h.pid}\ntarget=devbox\nstart=0\njob=/x/g-other{k}-20261103T070000Z-1.json\n", encoding="utf-8")
-        # A claim of the mover's own group never counts.
         (active / "01a1aaaa-0000-7000-8000-000000000009").write_text(
             f"pid={os.getpid()}\ntarget=devbox\nstart=0\njob=/x/g-mine-20261103T070000Z-1.json\n", encoding="utf-8")
         proc = subprocess.Popen(["bash", "-c", f'source "{AGENTBOX}"\nsay() {{ echo "$*"; }}\nmove_to_wait_flight g-mine\necho DONE'],
@@ -5943,12 +5610,10 @@ class AgentboxMove(unittest.TestCase):
         self.target(resume=False)
         lead = "01a1aaaa-0000-7000-8000-00000000a001"
         self.env["AGENTBOX_MOVE_LEAD"] = lead
-        # The real budget, to show a gone pane is tried once and not 40 times.
         self.env["AGENTBOX_RESPAWN_TRIES"] = "40"
         self.assertEqual(self.move_to().returncode, 0)
         [job] = self.jobs()
         self.set_pids()
-        # Its pane is gone from the server, and no window can be opened either.
         tries = self.root / "RESPAWN_TRIES"
         write_stub(self.stubs, "tmux", "\n".join([
             'case " $* " in',
@@ -5972,8 +5637,6 @@ class AgentboxMove(unittest.TestCase):
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
         self.assertIn("the session is DOWN on", sent)
         sends, topics = envoy_targets(sent)
-        # The session and the lead the job names over Envoy, the box's owner in #fleet-alerts, and
-        # no Envoy role.
         self.assertEqual(topics, [], sent)
         self.assertEqual(set(sends), {self.TO, lead}, sent)
         [post] = published(self.root)
@@ -5994,16 +5657,12 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(self.move_to().returncode, 0)
         [job] = self.jobs()
         self.set_pids()
-        # The launcher the start left behind on the target, and the box it made.
         starting = self.cutover / "starting"
         starting.mkdir(parents=True, exist_ok=True)
         launcher = subprocess.Popen(["sleep", "600"], start_new_session=True)
         self.addCleanup(launcher.kill)
         (starting / self.TO).write_text(f"pid={launcher.pid}\nbox=agentbox-stuck\nwindow=%7\n", encoding="utf-8")
         docker = self.root / "DOCKER"
-        # The box whose command names the session and the box the launcher recorded are two
-        # names, so each of the two removals is seen on its own (one name for both let either one
-        # lose its `-v` unseen).
         write_stub(self.stubs, "docker", f'echo "$*" >>"{docker}"; case "$1" in ps) echo agentbox-made ;; inspect) echo "[\\"omp\\",\\"--resume\\",\\"{self.TO}\\"]" ;; esac; exit 0')
         run = self.run_bash(f'move_to_run "{job}"')
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
@@ -6024,7 +5683,6 @@ class AgentboxMove(unittest.TestCase):
         self.set_pids()
         starting = self.cutover / "starting"
         starting.mkdir(parents=True, exist_ok=True)
-        # The target stops answering while the rollback tries to cancel the start.
         (starting / self.TO).write_text("pid=999999999\nbox=\nwindow=%7\n", encoding="utf-8")
         (self.remote / "CANCEL_FAIL").write_text("", encoding="utf-8")
         run = self.run_bash(f'move_to_run "{job}"')
@@ -6044,7 +5702,6 @@ class AgentboxMove(unittest.TestCase):
         self.target(resume=False)
         self.assertEqual(self.move_to().returncode, 0)
         [job] = self.jobs()
-        # The old omp outlives the respawn: two of them hold the session while the rollback runs.
         self.make_proc(999999902, ppid=1, cwd=self.worktree, session=self.TO)
         self.set_pids(999999901, 999999902)
         run = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_ONE_OMP_WAIT": "1"})
@@ -6073,7 +5730,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(f"agentbox new --drop-gone-dirs -e OMP_PROFILE=pbc --dir {self.worktree} --dir {self.lane} -- omp --resume {transcript}",
                       self.pane_command(respawn[0]))
         [line] = self.move_log()
-        # "twice": a start that fails is tried once more before the group rolls back.
         self.assertTrue(line[5].startswith("failed: not resumed on devbox within 0s"), line)
         self.assertIn(self.TO, line[5])
 
@@ -6169,9 +5825,6 @@ class AgentboxMove(unittest.TestCase):
         self.target()
         ready = self.cutover / "target-ready"
         ready.unlink()
-        # It comes back while the move waits. The writer waits for the move's first check of the
-        # marker to reach the target (the ssh stub logs every remote command), not for a fixed
-        # time: under load the session scan alone can outlast any fixed sleep.
         ssh_log = self.remote / "SSH"
         writer = subprocess.Popen(["bash", "-c", (
             f'for i in $(seq 1 1200); do grep -q "test.*target-ready" "{ssh_log}" 2>/dev/null && break; sleep 0.1; done; '
@@ -6184,20 +5837,17 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("its health check deletes it while it runs (about 6 min), so this waits up to", waited.stderr)
         self.assertIn(f"{ready} is back on devbox after", waited.stderr)
         self.assertEqual(len(self.jobs()), 1)
-        # Still missing when the wait runs out: the refusal says what to do.
         ready.unlink()
         self.env["AGENTBOX_MOVE_READY_WAIT"] = "2"
         gone = self.move_to()
         self.assertEqual(gone.returncode, 1)
         self.assertIn("has written no log there", gone.stderr)
-        # With the check's log: when it started, and whether its last run failed.
         (self.cutover / "a2-20261103T082250Z.log").write_text("ok   one\nok   two\n", encoding="utf-8")
         running = self.move_to()
         self.assertIn("started at 2026-11-03 08:22:50Z deletes it while it runs and writes it again when it passes, usually 8-13 min", running.stderr)
         (self.cutover / "a2-20261103T091000Z.log").write_text("ok   one\nFAIL two\n", encoding="utf-8")
         failed = self.move_to()
         self.assertIn("started 2026-11-03 09:10:00Z) FAILED", failed.stderr)
-        # A dry run never waits.
         self.env["AGENTBOX_MOVE_READY_WAIT"] = "600"
         start = time.time()
         dry = self.move_to("--to devbox --dry-run")
@@ -6265,7 +5915,6 @@ class AgentboxMove(unittest.TestCase):
 
     def test_a_group_moves_once_every_session_sharing_its_tree_is_at_its_safe_point(self) -> None:
         transcript = self.moving_session()
-        # A second session works in the same worktree: one group.
         self.make_proc(999999910, comm="bash", ppid=1, cwd=self.worktree)
         self.make_proc(999999911, ppid=999999910, cwd=self.worktree, session=self.TO2)
         self.set_pids(999999901, 999999911)
@@ -6278,7 +5927,6 @@ class AgentboxMove(unittest.TestCase):
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8").splitlines()
         self.assertEqual(sent[:4], ["send", "--message-file", "-", self.TO2])
         self.assertIn("run `agentbox move --to devbox` from your bash tool", sent[4])
-        # The second session says it is ready (its own `move --to`); the first one's run moves both.
         self.run_bash(f"move_to_ready_mark {self.TO2} devbox")
         both = self.move_to()
         self.assertEqual(both.returncode, 0, both.stderr)
@@ -6359,13 +6007,8 @@ class AgentboxMove(unittest.TestCase):
         self.make_proc(1103, ppid=1101, cwd=lane, cmdline="/x/bin/omp __omp_worker_daemon_broker")
         self.make_proc(1104, comm="python3", ppid=1101, cwd=lane,
                        cmdline="/usr/bin/python3 -u /t/omp-python-runner-1000/runner-ab12.py")
-        # A subagent's own tool call: its environment says which session started it, so the lead
-        # that must stop it is named, not left to be found by hand (sami-rocqperf, 2026-11-03).
         self.make_proc(1105, comm="python3", ppid=1104, cwd=lane, cmdline="python3 serve.py",
                        environ={"OMP_SESSION_ID": "01a19700-0000-7000-8000-0000000f0009"})
-        # A watcher the session started with plain `setsid`, and what that watcher started: its
-        # own session leader, but the omp is still its parent, so omp's hang-up teardown reaches
-        # both. One row, with its child counted under it.
         self.make_proc(1106, comm="python3", ppid=1101, cwd=lane, cmdline="python3 watch.py", session_leader=True)
         self.make_proc(1107, comm="python3", ppid=1106, cwd=lane, cmdline="python3 watch-child.py")
         self.set_pids(1101)
@@ -6381,16 +6024,11 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("sleep 1000 (pid 1102)", refused.stderr)
         self.assertIn("python3 serve.py (pid 1105, of session 01a19700-0000-7000-8000-0000000f0009)",
                       refused.stderr)
-        self.assertIn("sleep 1000 (pid 1102)", refused.stderr)  # no environment of its own, no session named
+        self.assertIn("sleep 1000 (pid 1102)", refused.stderr)
         self.assertNotIn("__omp_worker", refused.stderr)
         self.assertNotIn("runner-ab12", refused.stderr)
         self.assertIn("python3 watch.py (pid 1106, 1 under it)", refused.stderr)
         self.assertNotIn("watch-child.py", refused.stderr)
-        # The advice must not send the reader back to plain `setsid`: omp's hang-up teardown
-        # signals what is reachable from it by parent link, and setsid changes the session and
-        # the process group but not the parent, so such a child dies within about 2 s of the
-        # hang-up (measured 2026-11-05; scripts/agentbox, move_orphans_gate). A message that
-        # recommends the failing move is worse than no message.
         self.assertIn("Plain `setsid` does NOT save them", refused.stderr)
         self.assertNotIn("which outlives the pane", refused.stderr)
         self.assertIn("a systemd user unit", refused.stderr)
@@ -6403,7 +6041,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         self.assertIn("HANDED-OFF", accepted.stdout)
         self.assertIn("--accept-orphans: the hang-up of the move ends sleep 1000 (pid 1102)", accepted.stderr)
-        # From outside too, and the plan lists them for the session's row.
         now = self.run_bash(env + "cmd_move_notify 01a19700-0000-7000-8000-0000000f0001 --now")
         self.assertNotIn("HANDED-OFF", now.stdout)
         self.assertIn("cannot be moved now, nothing hung up: these processes", now.stderr)
@@ -6426,11 +6063,8 @@ class AgentboxMove(unittest.TestCase):
         sid = "01a19700-0000-7000-8000-0000000f0001"
         self.make_proc(1100, comm="bash", ppid=1, cwd=lane)
         self.make_proc(1101, ppid=1100, cwd=lane, session=sid)
-        # `setsid python3 watch.py` from a tool call: a session of its own, the omp its parent.
         self.make_proc(1106, comm="python3", ppid=1101, cwd=lane, cmdline="python3 watch.py", session_leader=True)
         self.make_proc(1107, comm="python3", ppid=1106, cwd=lane, cmdline="python3 watch-child.py")
-        # `setsid --fork python3 forked.py` from the same session: a session of its own, init its
-        # parent. Its environment and directory are the session's, so only its parent decides.
         self.make_proc(1108, comm="python3", ppid=1, cwd=lane, cmdline="python3 forked.py", session_leader=True,
                        environ={"OMP_SESSION_ID": sid})
         self.make_proc(1109, comm="python3", ppid=1108, cwd=lane, cmdline="python3 forked-child.py")
@@ -6449,8 +6083,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         self.assertIn("HANDED-OFF", accepted.stdout)
         self.assertIn("--accept-orphans: the hang-up of the move ends python3 watch.py (pid 1106", accepted.stderr)
-        # The notice a lead sends gives the advice the gate accepts: `setsid --fork`, never plain
-        # `setsid`, and not an omp background job, which is a child of the omp too.
         notice = self.run_bash(env + f"cmd_move_notify {sid} --dry-run")
         self.assertEqual(notice.returncode, 0, notice.stderr)
         self.assertIn("python3 watch.py (pid 1106, 1 under it)", notice.stdout)
@@ -6504,7 +6136,7 @@ class AgentboxMove(unittest.TestCase):
         transcript.write_text("{}\n", encoding="utf-8")
         self.make_proc(999999960, comm="bash", ppid=1, cwd=shared)
         self.make_proc(999999961, ppid=999999960, cwd=shared, writes=(transcript,))
-        self.make_proc(999999962, comm="bash", ppid=999999961, cwd=shared)  # its tool shell
+        self.make_proc(999999962, comm="bash", ppid=999999961, cwd=shared)
         self.make_proc(999999970, comm="bash", ppid=1, cwd=shared)
         self.make_proc(999999971, ppid=999999970, cwd=shared, session=self.TO2)
         self.set_pids(999999961, 999999971)
@@ -6521,9 +6153,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(member["spec"][:2], ["--dir", str(own)])
         self.assertIn(str(own), doc["mirror"])
         self.assertNotIn(str(shared), doc["mirror"])
-        # The worktree's git storage still travels (merged), or the tree would have no repository.
         self.assertTrue(any(p.startswith(str(shared / ".git")) for p in doc["merge"]), doc["merge"])
-        # A process of its own still writing in the left tree refuses the move.
         (self.root / "cache/omp/agentbox/move-to").mkdir(parents=True, exist_ok=True)
         for j in self.jobs():
             j.unlink()
@@ -6585,7 +6215,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertFalse([line for line in run.stdout.splitlines() if str(store) in line],
                          f"the left tree's object store is not copied either: {run.stdout}")
         self.assertIn(f"{shared} is not copied: it is in a tree this session --leave's", run.stderr)
-        # A worktree of the left checkout that the session keeps needs that store, so it goes.
         own = self.root / "wt" / "mine9b"
         self.git("worktree", "add", "-q", "-b", "mine9b", str(own), cwd=shared)
         self.make_proc(999999962, comm="python3", ppid=999999961, cwd=own, writes=(own / "log",))
@@ -6654,7 +6283,6 @@ class AgentboxMove(unittest.TestCase):
         brief.parent.mkdir()
         brief.write_text("brief\n", encoding="utf-8")
         (brief.parent / "someone-elses.md").write_text("x\n", encoding="utf-8")
-        # The omp holds its own transcript open, as a live omp does; the record is read from it.
         record = self.transcript(self.TO, [("read", {"path": str(brief)})], slug="-work")
         self.make_proc(999999996, comm="bash", ppid=1, cwd=mine)
         self.make_proc(999999997, ppid=999999996, cwd=mine, writes=(record,))
@@ -6674,7 +6302,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(spec[:2], ["--dir", str(mine)])
         self.assertIn(str(brief.parent), spec)
         self.assertNotIn(str(verified), spec)
-        # A box on THIS host is still given the bounded directory.
         here = self.run_bash(f'move_dirs_why "{mine}" 999999997 {self.TO}')
         self.assertIn(f"{verified}\t", here.stdout)
 
@@ -6775,7 +6402,6 @@ class AgentboxMove(unittest.TestCase):
         self.target()
         env = {"AGENTBOX_BOX": "agentbox-0123456789ab", "AGENTBOX_DIRS": str(self.lane),
                "OMP_SESSION_ID": self.TO, "TMUX_PANE": "%81", "AGENTBOX_HOST": "fixture-host"}
-        # Every tmux here refuses the server, as a client of the wrong version does.
         write_stub(self.stubs, "tmux", 'echo "server exited unexpectedly" >&2; exit 1')
         queued = self.run_bash(f'move_own_omp() {{ echo 999999901; }}\ncd "{self.lane}"\ncmd_move_to --to devbox --accept-orphans', env)
         self.assertEqual(queued.returncode, 0, queued.stdout + queued.stderr)
@@ -6787,13 +6413,11 @@ class AgentboxMove(unittest.TestCase):
         [link] = list(queue.glob("*.json"))
         [job] = self.jobs()
         self.assertEqual(link.resolve(), job.resolve())
-        # The host runs it: the job starts and the queue is emptied.
         write_stub(self.stubs, "setsid", 'printf "%s\\n" "$*" >>"$STUB_SETSID"; exit 0')
         ran = self.run_bash("move_to_run_queue")
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertIn(f"started the queued move of group g-01a19700", ran.stdout)
         self.assertEqual(list(queue.glob("*.json")), [])
-        # The queue runner starts each job in the background; wait for the stub's record.
         record = Path(self.env["STUB_SETSID"])
         for _ in range(300):
             if record.exists():
@@ -6820,7 +6444,7 @@ class AgentboxMove(unittest.TestCase):
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
         env = {"AGENTBOX_HAND_OFF_WAIT": "2"}
-        write_stub(self.stubs, "setsid", 'exit 0')  # a relauncher that never runs
+        write_stub(self.stubs, "setsid", 'exit 0')
         quiet = self.run_bash(f'move_hand_off 999999901 {self.TO} %81 "{self.worktree}" /t/x.jsonl --dir "{self.lane}"', env)
         self.assertEqual(quiet.returncode, 1, quiet.stdout)
         self.assertIn("wrote nothing to", quiet.stderr)
@@ -6869,7 +6493,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(bad.returncode, 0, bad.stderr)
         self.assertIn(f"WHY devbox keeps a git clone at {plain}", bad.stdout)
         self.assertIn("would leave untracked files in the clone", bad.stdout)
-        # A source that is its own work tree is this repository's, and is fine.
         (plain / ".git").mkdir()
         self.assertEqual(self.run_bash(check, env).stdout.strip(), "")
 
@@ -6959,8 +6582,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("nothing is changed, copied or sent", plan.stdout)
         self.assertIn("group g-01a19700: 1 session(s)", plan.stdout)
         self.assertIn(f"resume on devbox: /target/agentbox new -e OMP_PROFILE=pbc --dir {self.worktree} --dir {self.lane} -- omp --resume {transcript}", plan.stdout)
-        # The mirrored paths are measured; the merged ones are listed unmeasured, since rsync sends
-        # only what is newer than the target's copy.
         for path in (transcript, self.durable, self.worktree, self.other):
             self.assertRegex(plan.stdout, rf"\s\d[\d.]*[KMG]?\s+{path}\n")
         for path in (self.lane, self.src / "repo/.git"):
@@ -6968,7 +6589,6 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("1 group(s), 1 session(s), 0 refused", plan.stdout)
         self.assertFalse((self.remote / "SSH").exists())
         self.assertFalse(self.plan_dir.exists())
-        # The plan writes no job and leaves no index behind (it makes one under the move cache).
         self.assertEqual(list((self.root / "cache/omp/agentbox/move-to").glob("*.json")), [])
         self.assertEqual(list((self.root / "cache/omp/agentbox/move-to/index").glob("run.*")), [])
 
@@ -6984,10 +6604,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual((member["box"], member["pid"], member["resume"]), ("agentbox-0123456789ab", 0, str(transcript)))
         self.assertEqual(member["spec"], ["-e", "OMP_PROFILE=pbc", "--dir", str(self.lane)])
         [call] = [c for c in self.local_tmux.read_text(encoding="utf-8").splitlines() if "run-shell" in c]
-        # setsid --fork, not setsid: without the fork the relauncher stays a child of the
-        # run-shell job and dies with it as soon as it waits (LANE-E, 2026-11-03).
         self.assertIn(f"run-shell -b -t %81 setsid --fork {AGENTBOX} move --to-run {job}", call)
-        # The host's relauncher hangs the box up with docker and moves it as any other.
         write_stub(self.stubs, "docker", '[[ "$1" == inspect ]] && exit 1; printf "%s\\n" "$*" >>"$STUB_DOCKER"; exit 0')
         run = self.run_bash(f'move_to_run "{job}"')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -7002,14 +6619,11 @@ class AgentboxMove(unittest.TestCase):
         self.target()
         env = {"AGENTBOX_BOX": "agentbox-0123456789ab", "AGENTBOX_DIRS": str(self.lane),
                "OMP_SESSION_ID": self.TO, "TMUX_PANE": "%81", "AGENTBOX_NO_HOST_WRITES": "1"}
-        # The copy to the other machine is made by a HOST process, which reads the transcript at
-        # the name this box uses, so a record in the box's own session store is refused here.
         refused = self.run_bash(f'move_own_omp() {{ echo 999999901; }}\ncd "{self.worktree}"\n'
                                 'cmd_move_to --to devbox --accept-orphans', env)
         self.assertEqual(refused.returncode, 1, refused.stdout)
         self.assertIn("this box's own session store", refused.stderr)
         self.assertEqual(self.jobs(), [], "no job was written")
-        # Under one of the box's --dir paths it moves, and the spec carries the flag.
         kept = self.lane / "sessions" / transcript.name
         kept.parent.mkdir(parents=True, exist_ok=True)
         kept.write_text(transcript.read_text(encoding="utf-8"), encoding="utf-8")
@@ -7024,9 +6638,6 @@ class AgentboxMove(unittest.TestCase):
         spec = member["spec"]
         self.assertIn("--no-host-writes", spec, spec)
         self.assertNotIn("--", spec, "the spec holds no separator: the flag cannot land after it")
-        # The target's launcher line, which the host's relauncher writes from that spec. The
-        # flag must be an `agentbox new` option: after the `--` it would go to omp, which does
-        # not know it, and the box would be an ordinary one.
         write_stub(self.stubs, "docker", '[[ "$1" == inspect ]] && exit 1; printf "%s\\n" "$*" >>"$STUB_DOCKER"; exit 0')
         run = self.run_bash(f'move_to_run "{job}"')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -7111,7 +6722,6 @@ class AgentboxMove(unittest.TestCase):
                 self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
                 self.assertIn("not a regular file", refused.stderr)
                 self.assertEqual(self.jobs(), [])
-        # The control: the same in-box move with the file there respawns the pane.
         good = in_box / f"2026-10-25T02-17-36-102Z_{sid}.jsonl"
         shutil.rmtree(good, ignore_errors=True) if good.is_dir() else good.unlink(missing_ok=True)
         good.write_text("{}\n", encoding="utf-8")

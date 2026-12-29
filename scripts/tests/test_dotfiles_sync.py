@@ -54,7 +54,6 @@ class DotfilesCheckout(unittest.TestCase):
             stand_in = bin_dir / name
             stand_in.write_text("#!/bin/sh\nexit 0\n")
             stand_in.chmod(0o755)
-        # gh is the pull-request side of GitHub over the bare origin below (fake_gh.py).
         (bin_dir / "gh").symlink_to(FAKE_GH)
         self.gh_state = root / "gh-state.json"
         self.home = root / "home"
@@ -168,7 +167,6 @@ class SyncHere(DotfilesCheckout):
         )
 
     def test_an_unpublished_commit_under_the_working_copy_is_refused_and_no_file_moves(self) -> None:
-        # Moving the working copy alone onto main would drop this commit's change from disk.
         (self.checkout / "other.txt").write_text("their edit\n")
         self.jj("commit", "--quiet", "-m", "theirs", "other.txt")
         (self.checkout / "wip.txt").write_text("local edit\n")
@@ -187,7 +185,6 @@ class SyncHere(DotfilesCheckout):
         self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), parent)
 
     def test_a_commit_under_the_working_copy_that_main_already_has_is_dropped(self) -> None:
-        # dotfiles-publish pushes a copy and leaves the original under the working copy.
         (self.checkout / "other.txt").write_text("published edit\n")
         self.jj("commit", "--quiet", "-m", "published as a copy", "other.txt")
         (self.checkout / "wip.txt").write_text("local edit\n")
@@ -233,8 +230,6 @@ class SyncHere(DotfilesCheckout):
         return self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id")
 
     def test_a_published_commit_whose_lines_main_changed_again_is_dropped(self) -> None:
-        # 2026-11-03: four such originals under sami-rocqperf's working copy stopped every sync
-        # there as UNPUBLISHED although their copies were on main.
         self.published_then_edited_on_main({})
 
         result = self.sync()
@@ -264,8 +259,6 @@ class SyncHere(DotfilesCheckout):
         self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), parent)
 
     def test_a_published_commit_another_commit_builds_on_stays_and_that_commit_is_not_rewritten(self) -> None:
-        # On 2026-11-02 at 20:29Z the abandon rebased eight commits that sat on published
-        # originals off the working copy's line, three of them into conflicts.
         (self.checkout / "other.txt").write_text("published edit\n")
         self.jj("commit", "--quiet", "-m", "published as a copy", "other.txt")
         published = self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id")
@@ -286,8 +279,6 @@ class SyncHere(DotfilesCheckout):
         self.assertEqual(self.jj("log", "-r", "visible_heads() & description(exact:'a side branch\n')", "--no-graph", "-T", "commit_id"), side)
 
     def test_after_a_squash_an_old_commit_a_side_branch_builds_on_stays_and_the_side_branch_is_not_rewritten(self) -> None:
-        # The shape of 2026-11-02 05:04:54Z: `--old` abandoned the old week (524 commits) and
-        # rebased the 165 commits built on them, most into conflicts.
         base = self.run_ok("git", "rev-parse", "HEAD", cwd=self.upstream).strip()
         for path, text in (("shared.txt", "a1\n"), ("other.txt", "a2\n"), ("wip.txt", "a3\n")):
             (self.upstream / path).write_text(text)
@@ -312,7 +303,6 @@ class SyncHere(DotfilesCheckout):
         )
         self.assertEqual(self.jj("log", "-r", "visible_heads() & description(exact:'a side branch\n')", "--no-graph", "-T", "commit_id"), side)
         self.assertEqual(self.jj("log", "-r", "conflicts()", "--no-graph", "-T", "commit_id"), "")
-        # The old commit nothing builds on is gone; the ones under the side branch stay.
         self.assertEqual(self.jj("log", "-r", f"{old} & ::visible_heads()", "--no-graph", "-T", "commit_id"), "")
         self.assertEqual(self.jj("log", "-r", f"{a2} & ::visible_heads()", "--no-graph", "-T", "commit_id"), a2)
 
@@ -401,7 +391,6 @@ class SystemPython(unittest.TestCase):
                 result = self.check(stub)
                 self.assertEqual((result.returncode, result.stdout, result.stderr),
                                  (0, f"tools: {stub} is Python {version}\n", ""))
-        # This machine's own: the check can pass on a real interpreter, not only on a stub.
         if Path("/usr/bin/python3").exists():
             result = self.check("/usr/bin/python3")
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -553,10 +542,6 @@ class Publish(DotfilesCheckout):
         self.assertEqual(self.origin_main(), upstream_head)
 
     def test_a_working_copy_that_would_conflict_stays_and_the_commit_goes_alone(self) -> None:
-        # The working copy descends from the commit and would move with it, so its conflict would
-        # reach disk: it stays on its old base, and a copy of the commit alone goes to main. The
-        # first real run met this (2026-11-02): another session's uncommitted line beside one main
-        # already had.
         change = self.my_commit("other.txt", "my edit\n")
         (self.upstream / "wip.txt").write_text("upstream edit\n")
         self.commit_upstream("upstream")
@@ -573,7 +558,6 @@ class Publish(DotfilesCheckout):
         self.assertEqual(self.run_ok("git", "rev-parse", f"{main}^", cwd=self.origin).strip(), upstream_head)
         self.assertEqual(self.run_ok("git", "show", f"{main}:other.txt", cwd=self.origin), "my edit\n")
         self.assertEqual(self.run_ok("git", "show", f"{main}:wip.txt", cwd=self.origin), "upstream edit\n")
-        # Nothing local moved, and no file on disk changed.
         self.assertEqual(self.jj("log", "-r", change, "--no-graph", "-T", "commit_id"), mine)
         self.assertEqual(self.jj("log", "-r", "@", "--no-graph", "-T", "commit_id"), wc)
         self.assertEqual((self.checkout / "wip.txt").read_text(), "another session's edit\n")
@@ -590,8 +574,6 @@ class Publish(DotfilesCheckout):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         main = self.assert_squash_merged(upstream_head, "other.txt", "my edit\n")
         self.assertIn(f"main is {main}", result.stdout)
-        # The squash is the commit's tree on its parent, so the commit is abandoned and the working
-        # copy sits on main, with every file as it was.
         self.assertEqual(self.visible(change), "")
         self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), main)
         self.assertEqual((self.checkout / "other.txt").read_text(), "my edit\n")
@@ -605,9 +587,6 @@ class Publish(DotfilesCheckout):
         self.assertIn("--match-head-commit", merge)
 
     def test_a_commit_named_by_its_commit_id_is_rebased_and_the_rebased_commit_merged(self) -> None:
-        # The rebase gives the change a new commit id, and the old id still names the commit from
-        # before it. On 2026-11-02 at 16:19Z a run given a commit id pushed that old commit, was
-        # refused 3 times, and left a duplicate of the change.
         change = self.my_commit("other.txt", "my edit\n")
         (self.upstream / "shared.txt").write_text("upstream edit\n")
         self.commit_upstream("upstream")
@@ -633,7 +612,6 @@ class Publish(DotfilesCheckout):
         (self.upstream / "shared.txt").write_text("upstream edit\n")
         self.commit_upstream("upstream")
         upstream_head = self.origin_main()
-        # Origin refuses the first push, as when another session pushes first.
         hook = self.origin / "hooks" / "pre-receive"
         hook.write_text('#!/bin/sh\n[ -e refused-once ] && exit 0\ntouch refused-once\necho "refused once" >&2\nexit 1\n')
         hook.chmod(0o755)
@@ -648,11 +626,6 @@ class Publish(DotfilesCheckout):
         self.assertEqual((self.checkout / "wip.txt").read_text(), "another session's edit\n")
 
     def test_main_moving_under_the_pull_request_lands_the_squash_on_it_and_the_checkout_follows(self) -> None:
-        # Another session's publish merges while this pull request is open, with no conflict: GitHub
-        # squashes onto the newer main, whose files the checkout does not have yet. The run moves the
-        # checkout with dotfiles-sync, which abandons the original, whose change main holds under
-        # another commit id. No file moves backwards: the other session's uncommitted line stays,
-        # and the newer main's file arrives.
         change = self.my_commit("other.txt", "my edit\n")
         upstream_head = self.origin_main()
         (self.upstream / "new.txt").write_text("their publish\n")
@@ -678,9 +651,6 @@ class Publish(DotfilesCheckout):
         self.assertEqual(self.jj("log", "-r", "conflicts()", "--no-graph", "-T", "change_id"), "")
 
     def test_main_moving_under_the_pull_request_where_the_working_copy_would_conflict_leaves_every_file(self) -> None:
-        # The other session's publish changes the line another session holds uncommitted here: the
-        # squash still lands (it touches neither), and dotfiles-sync refuses to move the working
-        # copy, so no file on disk changes and no conflict marker is written.
         change = self.my_commit("other.txt", "my edit\n")
         (self.upstream / "wip.txt").write_text("their publish\n")
         self.run_ok("git", "add", "-A", cwd=self.upstream)
@@ -773,7 +743,6 @@ class Publish(DotfilesCheckout):
         self.assertEqual(len([c for c in self.gh()["calls"] if c[:2] == ["pr", "create"]]), 1)
 
     def test_a_commit_that_changes_no_code_owned_file_merges_with_no_review(self) -> None:
-        # The control of the case above: the same CODEOWNERS on main, a file it gives nobody.
         base = self.with_codeowners()
         change = self.my_commit("other.txt", "my edit\n")
 
@@ -797,7 +766,6 @@ class Publish(DotfilesCheckout):
         self.assertEqual(len([c for c in self.gh()["calls"] if c[:2] == ["pr", "merge"]]), 1)
 
     def test_a_change_main_already_has_under_another_commit_id_is_dropped(self) -> None:
-        # Its pull request was merged by hand after the run that opened it stopped for a review.
         self.with_codeowners()
         change = self.my_commit("AGENTS.md", "a rule\n")
         self.assertEqual(self.publish(change).returncode, 3)
@@ -882,7 +850,6 @@ class PublishUnderSessionGuard(Publish):
         main = self.origin_main()
         self.assertEqual(self.run_ok("git", "show", f"{main}:other.txt", cwd=self.origin), "my edit\n")
         self.assertEqual(self.run_ok("git", "show", f"{main}:shared.txt", cwd=self.origin), "base\n")
-        # Their commit and the working copy did not move, and no copy of anything is left.
         self.assertEqual(self.commits(), before)
         self.assertEqual(self.jj("log", "-r", f"{theirs}-", "--no-graph", "-T", "change_id"), change)
         self.assertEqual((self.checkout / "shared.txt").read_text(), "their edit\n")
@@ -904,8 +871,6 @@ class PublishUnderSessionGuard(Publish):
         self.assertEqual(self.origin_main(), upstream_head)
 
     def test_a_copy_that_keeps_losing_the_race_leaves_only_my_commit(self) -> None:
-        # Their unpublished commit sits under mine, so a copy of mine goes alone; every push is
-        # refused. Each try's copy is abandoned, so no try adds a commit.
         self.their_commit("shared.txt", "their edit\n")
         change = self.my_commit("other.txt", "my edit\n")
         (self.upstream / "new.txt").write_text("upstream\n")
@@ -944,8 +909,6 @@ class PublishUnderSessionGuard(Publish):
         self.assertEqual(self.commits(), before)
 
     def test_another_sessions_commit_published_for_it_leaves_no_copy_when_every_push_is_refused(self) -> None:
-        # This session's jj may not rewrite their commit, so a copy of it goes; the copy carries
-        # their trailer, which once made its abandon after a lost race fail.
         change = self.their_commit("other.txt", "their edit\n")
         (self.upstream / "new.txt").write_text("upstream\n")
         self.commit_upstream("upstream")
@@ -963,8 +926,6 @@ class PublishUnderSessionGuard(Publish):
         self.assertEqual(self.origin_main(), upstream_head)
 
     def test_commits_below_that_main_already_has_do_not_read_as_a_sync_blocker(self) -> None:
-        # On 2026-11-02 a publish called 16 commits under its own "unpublished" and said their
-        # owners must publish them first; most were originals of copies main already had.
         self.their_commit("shared.txt", "their edit\n")
         (self.upstream / "shared.txt").write_text("their edit\n")
         self.commit_upstream("their copy")

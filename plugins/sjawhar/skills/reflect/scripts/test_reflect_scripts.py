@@ -227,7 +227,7 @@ class EnumerateMessages(unittest.TestCase):
             {"session_id": "s-sami", "host": "sami-devbox", "ts": "2026-11-06 15:03:00", "raw_file": "f",
              "raw_line": 9, "text": "why is the lander taking so long?", "cwd": None, "title": None},
         ]
-        life = {r["session_id"]: (2, 1) for r in rows}  # none is its session's only typed row
+        life = {r["session_id"]: (2, 1) for r in rows}
         with unittest.mock.patch.object(enumerate_messages, "typed_rows", lambda *a: rows), \
                 unittest.mock.patch.object(enumerate_messages, "first_typed_line", lambda *a: life), \
                 unittest.mock.patch.object(enumerate_messages, "agent_sent", lambda *a: set()), \
@@ -321,7 +321,6 @@ class ExperimentsReadout(unittest.TestCase):
                      also_in=[self.OTHER, "01a1aaaa-0000-7000-8000-000000000000"]),
             self.row(id="M0006", ts="2026-11-06 15:04:00.000", session_id="01a1bbbb-0000-7000-8000-000000000000",
                      text="a session with no draw"),
-            # A second message of the same session at the same time is a turn of its own.
             self.row(id="M0007", ts="2026-11-06 15:01:00.698", session_id=self.OLD, text="and the docs too"),
         ]
         with tempfile.TemporaryDirectory() as tmp:

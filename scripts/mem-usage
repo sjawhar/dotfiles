@@ -1,7 +1,4 @@
 #!/bin/sh
-# Cross-platform memory usage for starship prompt.
-# Works in: K8s pods, Docker containers (cgroup v2), host Linux, macOS.
-# Prints "PCT% USED/TOTALG" when usage exceeds threshold, nothing otherwise.
 
 THRESHOLD=${MEM_WARN_PERCENT:-80}
 
@@ -11,7 +8,6 @@ esac
 [ "$THRESHOLD" -gt 100 ] && THRESHOLD=100
 [ "$THRESHOLD" -lt 1 ] && THRESHOLD=1
 
-# --- Containerized Linux (cgroup v2: modern K8s / Docker) ---
 if [ -f /sys/fs/cgroup/memory.max ]; then
   read max < /sys/fs/cgroup/memory.max
   case $max in
@@ -25,7 +21,6 @@ if [ -f /sys/fs/cgroup/memory.max ]; then
   fi
 fi
 
-# --- Host Linux (no container memory limit) ---
 if [ -f /proc/meminfo ]; then
   total=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
   avail=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
@@ -35,7 +30,6 @@ if [ -f /proc/meminfo ]; then
   exit 0
 fi
 
-# --- macOS ---
 if command -v sysctl >/dev/null 2>&1 && sysctl -n hw.memsize >/dev/null 2>&1; then
   total=$(sysctl -n hw.memsize)
   pagesize=$(sysctl -n hw.pagesize)

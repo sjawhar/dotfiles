@@ -4,9 +4,6 @@ Documentation=https://dispatch.tail12ec1c.ts.net/issues/INFRA-1192
 After=network-online.target
 
 [Service]
-# agents-postgres has no public IP. The box reaches its private address through
-# the tailnet subnet routers with route acceptance enabled.
-# This listener is for host sessions; scripts/agentbox does not relay it.
 ExecStart=%h/.local/bin/cloud-sql-proxy --private-ip --auto-iam-authn --address 127.0.0.1 --port 5432 theorem-agent-infra:us-west1:agents-postgres
 Restart=always
 RestartSec=5

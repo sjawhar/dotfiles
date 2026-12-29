@@ -57,7 +57,6 @@ class GhAppHostInstallerTest(unittest.TestCase):
         return self.git("config", "--file", str(self.config), "--get-all", "url.https://github.com/.insteadOf").splitlines()
 
     def test_on_a_google_vm_ssh_remotes_go_to_https_through_the_included_file(self) -> None:
-        # The control: before the run, git keeps each SSH form.
         self.assertEqual(self.urls(), ["git@github.com:o/r.git", "ssh://git@github.com/o/r.git"])
         self.install()
         self.assertEqual(self.urls(), ["https://github.com/o/r.git"] * 2)
@@ -74,7 +73,6 @@ class GhAppHostInstallerTest(unittest.TestCase):
         self.assertIn("drops its own url git@github.com:", result.stdout)
         self.assertEqual(self.literal_rewrites(), [])
         self.assertEqual(self.urls(), ["https://github.com/o/r.git"] * 2)
-        # A rewrite of another URL is not this installer's and stays.
         self.assertEqual(self.git("config", "--file", str(self.config), "--get", "url.https://mirror.example/.insteadOf"),
                          "https://example.org/")
         before = self.config.read_bytes()

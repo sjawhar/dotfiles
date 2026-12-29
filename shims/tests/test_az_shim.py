@@ -25,7 +25,7 @@ from pathlib import Path
 SHIMS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SHIMS.parent / "scripts" / "tests"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gce_metadata_stub import MetadataStub, id_token  # noqa: E402 - found through the path above
+from gce_metadata_stub import MetadataStub, id_token  # noqa: E402
 from stdin_cases import SSH_CONNECTION, SSH_TTY, run_with_tty, run_without_tty  # noqa: E402
 
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
@@ -35,7 +35,6 @@ AGENT_MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGE
 TIMEOUT = 20
 
 STUB = 'echo "config=${AZURE_CONFIG_DIR-unset} args=$*"'
-# A machine whose managed identity signs in: `az login --identity` writes the profile.
 LOGIN_STUB = """
 if [ "${1-}" = login ]; then
     printf '%s' "$BOX_PROFILE" > "$AZURE_CONFIG_DIR/azureProfile.json"
@@ -46,10 +45,8 @@ echo "config=${AZURE_CONFIG_DIR-unset} args=$*"
 
 USER_PROFILE = '{"subscriptions": [{"user": {"name": "Sami@Theorem.dev", "type": "user"}}]}'
 BOX_PROFILE = '{"subscriptions": [{"user": {"name": "systemAssignedIdentity", "type": "servicePrincipal"}}]}'
-# The agents' own Azure identity (theorem-labs/agent-infra#1146): a made-up client id, the real tenant.
 CLIENT_ID = "00000000-1111-2222-3333-444444444444"
 TENANT = "aaa6ad34-51af-41e7-891f-f16f5c53c396"
-# `az login --service-principal --federated-token @/dev/stdin`: record argv and stdin, write the profile.
 FEDERATED_STUB = """
 if [ "${1-}" = login ]; then
     { printf '%s\\n' "$@"; printf 'STDIN=%s\\n' "$(cat)"; } >> "$LOGIN_LOG"
@@ -87,7 +84,6 @@ class AzShim(unittest.TestCase):
             "PATH": f"{SHIMS}{os.pathsep}{self.stub_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
         }
         self.agent = {**self.plain, "OMP_SESSION_ID": SESSION}
-        # Not a Google VM unless a case says so: a closed port (scripts/on-google-vm).
         self.plain["GCE_METADATA_HOST"] = self.agent["GCE_METADATA_HOST"] = "127.0.0.1:9"
 
     def tearDown(self) -> None:
@@ -287,8 +283,6 @@ class AzShimNonInteractiveSsh(unittest.TestCase):
         result = self.az(self.ssh(), "account", "show")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, f"config={self.box} args=account show\n")
-        # The notice names the directory the call ended on, not a machine identity it has not
-        # selected (review of INFRA-1538).
         self.assertIn(f"{self.NOTICE}{self.box}", result.stderr)
         self.assertIn("AGENT_SHIM_PERSON=1", result.stderr)
 
@@ -301,8 +295,6 @@ class AzShimNonInteractiveSsh(unittest.TestCase):
                 self.assertNotIn(self.NOTICE, result.stderr)
 
     def test_a_persons_pane_with_no_ssh_tty_is_the_person(self) -> None:
-        # dispatch://INFRA-4089: a pane of a tmux server that never carried SSH_TTY holds
-        # SSH_CONNECTION and no SSH_TTY; its terminal makes it the person's, piped stdin or not.
         for stdin in (None, ""):
             with self.subTest(piped=stdin is not None):
                 result = run_with_tty([str(SHIMS / "az"), "account", "show"], input=stdin, cwd=self.root,

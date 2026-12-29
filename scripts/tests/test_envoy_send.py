@@ -45,11 +45,6 @@ for arg in "$@"; do
 done
 """
 
-# With no bearer the script asks the Dispatch CLI for the request's credential. These fixtures
-# are a machine that holds none — no bearer and no broker route — so the stub answers as that
-# machine's CLI does (exit 3) and the script sends the request as it always did. Without the
-# stub the script would ask the real shims/dispatch, whose CLI a checkout does not install.
-# scripts/tests/test_envoy_broker_credential.py covers the machine that does hold one.
 CREDENTIAL_STUB = r"""
 echo "this machine holds no Envoy credential" >&2
 exit 3
@@ -78,7 +73,6 @@ class EnvoySend(unittest.TestCase):
         write_stub(stub_dir, "credential", CREDENTIAL_STUB)
         link_bun(stub_dir)
         self.curl_log = root / "curl.argv"
-        # Built from scratch, so no session marker of the session running the tests leaks in.
         self.env = {
             "PATH": f"{stub_dir}:/usr/bin:/bin",
             "HOME": str(root),
@@ -156,8 +150,6 @@ class EnvoySend(unittest.TestCase):
         self.assertEqual(url, f"{ENVOY_URL}/v1/messages/publish")
         self.assertEqual(body, {"topic": TOPIC, "message": "daily notice", "source": "envoy"})
 
-    # The body an agent types is a shell word first: on 2026-11-05 a backquoted command inside
-    # one ran `omp --resume <another session>` in the sending session before envoy saw the text.
     def test_an_agent_session_may_not_give_the_body_on_the_command_line(self) -> None:
         for marker in ("OMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "OMPCODE", "CLAUDECODE"):
             for args in (
@@ -205,9 +197,6 @@ class EnvoySend(unittest.TestCase):
                 self.assertIn("Usage: envoy notify <topic> <message>", result.stderr)
                 self.assertFalse(self.curl_log.exists(), "nothing may be posted")
 
-    # A listener answers 202 for a role message it keeps because no live session holds the
-    # role (cybermonklabs/legion#4079): nobody has the message, so the sender must not read it
-    # as delivered. curl -f passes any 2xx, which is how a caller's fallback was skipped.
     def test_a_role_message_the_listener_kept_fails_as_undelivered(self) -> None:
         kept = '{"event_id":"e1","kept":true,"kept_reason":"holder_lapsed","kept_until":1}'
         for args in (("send", "--source", "envoy"), ("notify",)):
@@ -236,7 +225,6 @@ class EnvoyStall(unittest.TestCase):
         bin_dir.mkdir()
         link_bun(bin_dir)
         write_stub(bin_dir, "credential", CREDENTIAL_STUB)
-        # The kernel completes the handshake from the backlog; nothing ever reads or replies.
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen()

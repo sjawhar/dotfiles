@@ -131,7 +131,6 @@ class TheMeasuredDiskKill(unittest.TestCase):
         self.assertIn("8503Mi (8.30 GiB) limit (23%)", self.text)
 
     def test_it_advises_disk_and_never_a_memory_raise(self) -> None:
-        # 1.3 x 19.66 GiB = 25.6 GiB -> 26Gi
         self.assertIn("--disk 26Gi", self.text)
         self.assertIn("Do not raise memory", self.text)
         self.assertNotIn("--memory", self.text)
@@ -140,7 +139,7 @@ class TheMeasuredDiskKill(unittest.TestCase):
     def test_a_measured_size_carries_the_store_warning(self) -> None:
         self.assertIn("size.mode=measured", self.text)
         self.assertIn("build store", self.text)
-        self.assertIn("1.60 GiB", self.text)   # the store-backed history it was sized from
+        self.assertIn("1.60 GiB", self.text)
         self.assertIn("Pass --disk explicitly", self.text)
 
     def test_a_size_the_caller_gave_carries_no_store_warning(self) -> None:
@@ -166,9 +165,9 @@ class AMemoryKill(unittest.TestCase):
             job_record(), result_record(8.2 * GIB, 1.2 * GIB), pod(memory="8Gi", disk="10Gi"))
         self.assertEqual(call["resource"], "memory")
         self.assertIn("MEMORY was at its bound", text)
-        self.assertIn("--memory 11Gi", text)        # 1.3 x 8.2 GiB = 10.66 -> 11Gi
+        self.assertIn("--memory 11Gi", text)
         self.assertNotIn("--disk", text)
-        self.assertNotIn("size.mode=measured", text)  # the store warning is the disk case's
+        self.assertNotIn("size.mode=measured", text)
 
     def test_the_kernels_oom_kill_counter_names_memory_on_its_own(self) -> None:
         """oom_kill rises only when the memcg OOM killer runs, so it settles the question
@@ -243,7 +242,7 @@ class TheCoresFallbackWhenTheLogHasNoProcesses(unittest.TestCase):
 
     def test_one_process_alone_is_the_case_a_bigger_pod_fixes(self) -> None:
         _, _, text = self.curl(cpu_peak=1.02, cpu_last_cores=1.02)
-        self.assertIn("RAISE MEMORY to --memory 74Gi", text)   # 1.3 x 56.8 GiB
+        self.assertIn("RAISE MEMORY to --memory 74Gi", text)
         self.assertIn("this looks like one process alone", text)
         self.assertNotIn("SERIALISE", text)
 
@@ -277,7 +276,6 @@ class BothNearTheirBound(unittest.TestCase):
     """Both peaks close to their own bound: say both, and which was closer."""
 
     def setUp(self) -> None:
-        # memory 7.8 of 8 GiB (97.5%), disk 9.9 of 10 GiB (99.0%): disk is closer.
         self.found, self.call, self.text = read(
             job_record(), result_record(7.8 * GIB, 9.9 * GIB), pod(memory="8Gi", disk="10Gi"))
 
@@ -292,8 +290,8 @@ class BothNearTheirBound(unittest.TestCase):
         self.assertIn("DISK was closer to its own bound", self.text)
 
     def test_both_sizes_are_advised_and_neither_is_forbidden(self) -> None:
-        self.assertIn("--memory 11Gi", self.text)   # 1.3 x 7.8 = 10.14 -> 11Gi
-        self.assertIn("--disk 13Gi", self.text)     # 1.3 x 9.9 = 12.87 -> 13Gi
+        self.assertIn("--memory 11Gi", self.text)
+        self.assertIn("--disk 13Gi", self.text)
         self.assertNotIn("Do not raise memory", self.text)
 
     def test_memory_closer_reads_the_other_way_round(self) -> None:
@@ -516,7 +514,7 @@ class AJobWhoseMemoryIsUnboundedIsNotToldToBuyMore(unittest.TestCase):
 
     def test_a_plateau_is_checked_and_keeps_sizing_from_the_farm_peak(self) -> None:
         _, text = self.with_series(self.series_text([2, 4, 6, 8, 10] + [10] * 9))
-        self.assertIn("--memory 82Gi", text)  # 1.3 x the farm's 63 GiB, not the series
+        self.assertIn("--memory 82Gi", text)
         self.assertIn("Series checked", text)
         self.assertNotIn("shape unknown", text)
         self.assertIn("short spike", text)
@@ -533,8 +531,8 @@ class AJobWhoseMemoryIsUnboundedIsNotToldToBuyMore(unittest.TestCase):
             with self.subTest(values=values[:3]):
                 found, text = self.with_series(self.series_text(values))
                 self.assertEqual(found["memory_peak_bytes"], 63 * GIB)
-                self.assertNotIn("--memory 148Gi", text)  # 1.3 x 113.52 is NOT a size
-                self.assertNotIn("--memory 1299Gi", text)  # nor the helper's peak summary
+                self.assertNotIn("--memory 148Gi", text)
+                self.assertNotIn("--memory 1299Gi", text)
                 if expected_size:
                     self.assertIn(expected_size, text)
                 else:
@@ -588,7 +586,7 @@ class AJobWhoseMemoryIsUnboundedIsNotToldToBuyMore(unittest.TestCase):
 
         def commands(args, timeout=90):
             calls.append(args)
-            if args[0] == "gcloud":  # the job.log read, which collect makes for a memory kill
+            if args[0] == "gcloud":
                 self.assertEqual(args[1:3], ["storage", "cat"])
                 self.assertTrue(args[3].endswith("/out/ossv/test-run/job.log"))
                 return "all good\n"
@@ -970,8 +968,6 @@ class APodNamedDirectly(unittest.TestCase):
         self.assertNotIn("still running", text)
 
     def test_a_pod_with_no_kill_says_there_is_nothing_to_explain(self) -> None:
-        # Not "FARM JOB KILLED: None (None, None) at None": a template filled with None reads
-        # as a failed read rather than an absent failure, which is the opposite of the truth.
         live = {"metadata": {"name": "live"},
                 "status": {"containerStatuses": [{"name": "job", "state": {"running": {}}}]}}
         text = self.main(["--pod", "builds-bet/live"], live)

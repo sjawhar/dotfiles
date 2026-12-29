@@ -1,26 +1,9 @@
 #!/usr/bin/env bash
-# omp-models-build -- write the models.yml omp reads: omp/models.yml with the machine's gitignored
-# omp/models.local.yml merged over it (omp/models.yml, its header). installers/omp.sh runs it, and so does
-# every writer of a key file named below. Usage: omp-models-build [OUT], OUT ~/.omp/agent/models.yml by default.
-# No provider uses `apiKeyFile` today: the gateway entries (the built-in `anthropic`, `openai` and `google`) mint an
-# identity token per call (scripts/gateway-token), so there is no key file to write into this output.
-#
-# A provider in models.local.yml may give `apiKeyFile: <path>` in place of `apiKey`. The output then holds that
-# file's contents as a literal `apiKey`, so omp gets the key without starting a process. omp starts a Bun
-# child-subreaper process and `/bin/sh` for every `!command` apiKey, with a fixed 10 s limit
-# (resolve-config-value.ts). On sami-rocqperf at load 350-450 that start failed in 46 omp processes on 2026-11-02
-# and 2026-11-03 ("The apiKey command for provider ... produced no key"). It failed also when the command was only a
-# shell builtin `read`. Each failure sent the turn to its fallback model.
-# Use `apiKeyFile` only for a key that changes rarely and is costly to fetch, because a running omp keeps the value
-# it read at start, and its writer must run this script after each change. When the file is missing
-# or empty, the provider gets a `!` command that reads the file, so omp can still get the key after the writer runs.
-# The output holds keys, so it is written mode 0600.
 set -euo pipefail
 dot="${DOTFILES_DIR:-$HOME/.dotfiles}"
 out="${1:-${OMP_AGENT_DIR:-$HOME/.omp/agent}/models.yml}"
 sources=("$dot/omp/models.yml")
 if [ -f "$dot/omp/models.local.yml" ]; then sources+=("$dot/omp/models.local.yml"); fi
-# Refuse before replacing the last output; source files give useful line numbers.
 "$dot/scripts/omp-models-check" "${sources[@]}"
 umask 077
 tmp="$out.new.$$"
@@ -30,7 +13,6 @@ if [ -f "$dot/omp/models.local.yml" ]; then
 else
     cp "$dot/omp/models.yml" "$tmp"
 fi
-# The key reaches yq through load_str, so it is never on a command line or in this shell.
 yq '(.providers // {}) | to_entries | .[] | select(.value.apiKeyFile != null) | .key + "\t" + .value.apiKeyFile' "$tmp" |
     while IFS=$'\t' read -r provider file; do
         if [ -s "$file" ]; then
@@ -38,19 +20,12 @@ yq '(.providers // {}) | to_entries | .[] | select(.value.apiKeyFile != null) | 
                 '.providers[strenv(P)].apiKey = (load_str(strenv(F)) | trim) | del(.providers[strenv(P)].apiKeyFile)' "$tmp"
         else
             quoted_file=${file//\'/\'\\\'\'}
-            # shellcheck disable=SC2016 # the command is for omp's /bin/sh, not this one
+            # shellcheck disable=SC2016
             P="$provider" C="!/bin/sh -c 'IFS= read -r k < \"\$1\" || [ -n \"\$k\" ]; printf %s \"\$k\"' sh '$quoted_file'" yq -i \
                 '.providers[strenv(P)].apiKey = strenv(C) | del(.providers[strenv(P)].apiKeyFile)' "$tmp"
             echo "omp-models-build: $file is missing or empty; provider $provider reads it with a command" >&2
         fi
     done
-# Every Anthropic-format provider a machine points at its own address (Theorem's model gateway, as `anthropic` with a
-# gateway baseUrl) gets the 1-hour prompt-cache marker. omp sends `ttl: 1h` only to
-# Anthropic's own address unless `compat.supportsLongCacheRetention` is set, so `providers.cacheRetention: long`
-# (omp/config.yml) gave these routes 5-minute entries (dispatch://INFRA-1058). The gateway honours the marker:
-# probes on sami-rocqperf and sami-devbox on 2026-11-03 wrote ephemeral_1h tokens. Only providers the merged file
-# already declares with a baseUrl are touched, so no machine gains a provider; an explicit value in
-# models.local.yml wins.
 yq -i '((.providers[] | select(.baseUrl != null and .api == "anthropic-messages") | .compat.supportsLongCacheRetention | select(. == null)) = true)
   | ((.providers.anthropic | select(.baseUrl != null and .api == null) | .compat.supportsLongCacheRetention | select(. == null)) = true)' "$tmp"
 "$dot/scripts/omp-models-check" "$tmp"

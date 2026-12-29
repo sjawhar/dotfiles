@@ -30,14 +30,6 @@ import os
 import pathlib
 import re
 
-# The machine paths this registry lives at, as devbox-offbox-watch holds its own: a default
-# here, and a flag for a test or another machine. Nothing in this file is one person's path.
-#
-# The durable directory is found on the disk, not built from the current user: inside an agent
-# box the session runs as `ubuntu` while the host's /mnt/durable/<host user> is bound in at its
-# own path, so getpass.getuser() there names a directory that does not exist. Run inside a box
-# on 2026-11-05 that gave /mnt/durable/ubuntu and a reading of 0 entries, which looks exactly
-# like an empty registry.
 HOME = os.path.expanduser('~')
 
 
@@ -102,12 +94,6 @@ def faults(kv):
     return []
 
 
-# Flags that only `agentbox new` takes. After the `--` they reach the agent instead, which does
-# not know them, so the launch dies at once and leaves nothing behind: no box, no omp, nothing
-# but one "unknown flag" line in a window nobody is watching. ROCQ (01a13bca) failed exactly
-# that way at 04:24:58Z on 2026-11-05 and was the one session of 76 the reboot did not restore;
-# its entry ended `-- omp --resume <id> --dir /mnt/nvme/sami/handover/rocq-22380-enum`. The
-# check is pure text and the cheapest of the three sections, so it is a FAULT, not a drift.
 AGENTBOX_ONLY_FLAGS = ('--dir', '--memory', '--cpus', '--disk', '--drop-gone-dirs',
                        '--force-floor', '--no-clone')
 
@@ -155,8 +141,6 @@ def drift(kv, good):
 
 
 ALWAYS_IN_A_BOX = [f'{HOME}/src', str(DURABLE), f'{HOME}/.dotfiles']
-# An absolute path under a real root, starting at a word boundary (so `scripts/ci/x`, `gs://b/x` and
-# `dispatch://KEY/x` do not match), and deep enough to name something rather than a root in prose.
 PATH_RE = re.compile(r'(?<![\w:/.-])(?:~|\$HOME|/home|/mnt|/tmp|/theorem-ext4|/theorem-xfs|/var|/opt)/[^\s\'"`),;<>]+')
 MIN_DEPTH = {'home': 3, 'mnt': 4, 'tmp': 2}
 

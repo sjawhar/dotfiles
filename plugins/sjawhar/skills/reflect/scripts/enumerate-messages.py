@@ -54,19 +54,10 @@ TQ = "tq"
 DISPATCH_USER = "\n  dispatch:\n(?:    [^\n]*\n)*?    actor:\n(?:      [^\n]*\n)*?      kind: user(?:\n|$)"
 WORD_FIELDS = re.compile(r"\n(?:    (?:answer|reply)|      (?:body|reason)): ([^\n]*)")
 NEEDLE_LEN = 48
-BATCH = 200          # needles per search; the whole query is one argv word, which has a size limit
-WORKERS = 4          # searches in flight; the store is shared, so keep it small
-# Legion runs its sessions on hosts named legion-*, where every typed row is the daemon's own
-# phase prompt ("Continue <issue> … Phase: …", a production check, a round-cap notice): Sami's
-# words reach a Legion pod as Dispatch rows, never as typed ones.
+BATCH = 200
+WORKERS = 4
 LEGION_HOST = re.compile(r"^legion-")
-# machcsl-gcp-*: no typed row of Sami's in the 14 days to 2026-11-07 (every transcript is under
-# /home/nickolai, and the one human voice there names Sami in the third person); recheck if he
-# starts working there.
 OTHER_PEOPLE_HOST = re.compile(r"^machcsl-gcp-")
-# A proof scheduler keeps one session per owner and resumes it for each item, sending the item
-# file, the owner's standing brief, or a notice naming the item it resumed. Matched on that text,
-# not on a host or a path: the scheduler runs on the same hosts Sami types on.
 SCHEDULER_ITEM = re.compile(
     r"\A\s*(?:<file name=\"[^\"]*\">\s*\n)?#+ (?:Item \d+ for owner |Standing brief of owner )"
     r"|\A\s*Your item is \S+: read it again if your context no longer holds its header\."
@@ -225,7 +216,6 @@ def build(start: str, end: str, actor: str) -> tuple[list[dict], dict[str, dict]
     """Rows in window order, and the Dispatch rows by event id (so Legion rows dedupe against them)."""
     out: list[dict] = []
     typed = typed_rows(start, end)
-    # Restart copies: keep the lowest session id (the original) for each (ts, text).
     first: dict[tuple, int] = {}
     for i, r in sorted(enumerate(typed), key=lambda x: x[1]["session_id"]):
         first.setdefault((r["ts"], r["text"]), i)

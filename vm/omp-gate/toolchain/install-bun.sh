@@ -1,13 +1,4 @@
 #!/usr/bin/env bash
-# Rebuild (or add) a bun version inside /data/toolchain, from the official
-# release, checksum-verified against the release's own SHASUMS256.txt.
-#
-# Usage: install-bun.sh <version> [--make-default]
-#   install-bun.sh 1.4.4
-#   install-bun.sh 1.4.5 --make-default   # also repoints /data/toolchain/bin/bun
-#
-# Raising the floor is this one command with --make-default; nothing else in the
-# toolchain names a version.
 set -euo pipefail
 
 TOOLCHAIN=${TOOLCHAIN:-/data/toolchain}
@@ -22,7 +13,6 @@ while [ $# -gt 0 ]; do
 	shift
 done
 
-# bun-linux-x64 is the AVX2 ("modern") build; this VM has avx2 (see MANIFEST.md).
 ASSET=bun-linux-x64
 BASE="https://github.com/oven-sh/bun/releases/download/bun-v${VERSION}"
 TMP=$(mktemp -d "${TMPDIR:-/data/tmp}/bun-install-XXXXXX")

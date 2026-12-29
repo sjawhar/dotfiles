@@ -47,7 +47,6 @@ def recent(n):
     with f:
         pos = f.seek(0, os.SEEK_END)
         buf = b""
-        # n + 1 newlines guarantee n whole lines after the partial first one.
         while pos > 0 and buf.count(b"\n") <= n:
             step = min(_TAIL_BLOCK, pos)
             pos -= step

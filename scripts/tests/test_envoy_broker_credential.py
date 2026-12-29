@@ -32,8 +32,6 @@ DOTFILES = Path(__file__).resolve().parents[2]
 ENVOY = DOTFILES / "scripts" / "envoy"
 TARGET = "01a220d7-7e15-7561-b708-2cfe79bb2c60"
 SESSION = "01a24497-6c2d-7bb3-9f3a-5f5b2d4a1c77"
-# The name a box's restart waker hands the Dispatch CLI in AGENT_SECRETS_SESSION: the session it
-# wakes (scripts/agentbox move_wake).
 WOKEN = "01a2b0c5-0000-7000-8000-00000000b0c5"
 ROUTE = (
     "export AGENT_SECRETS_URL=https://broker.example\n"
@@ -41,10 +39,6 @@ ROUTE = (
     "export AGENT_SECRETS_MACHINE_AUDIENCE=agent-secrets-vm\n"
 )
 
-# The Dispatch CLI the script asks for a request's credential. It records its arguments and what
-# the broker route in its environment says, then answers as the contract says: exit 0 with the
-# header lines on stdout, exit 3 for a machine that holds no credential, any other exit for a
-# credential that exists and could not be minted.
 CREDENTIAL_STUB = r"""
 printf '%s\0' "$@" >>"$STUB_ARGV"
 printf 'AGENT_SECRETS_MACHINE_IDENTITY=%s\n' "${AGENT_SECRETS_MACHINE_IDENTITY-<unset>}" >>"$STUB_ENV"
@@ -59,8 +53,6 @@ esac
 exit "${STUB_EXIT:-0}"
 """
 
-# curl, for the one class that reads the argv the script built. It appends every header file it
-# is handed with `-H @<file>`, which is how a credential reaches curl.
 CURL_STUB = r"""
 printf '%s\0' "$@" >>"$CURL_LOG"
 prev=""
@@ -120,10 +112,10 @@ class Listener:
                 self.end_headers()
                 _ = self.wfile.write(body)
 
-            def do_GET(self) -> None:  # noqa: N802 (the http.server name)
+            def do_GET(self) -> None:  # noqa: N802
                 self.record("GET")
 
-            def do_POST(self) -> None:  # noqa: N802 (the http.server name)
+            def do_POST(self) -> None:  # noqa: N802
                 self.record("POST")
 
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -153,8 +145,6 @@ class CredentialCase(unittest.TestCase):
         self.seen = self.root / "credential.env"
         self.profile = self.root / "profile.d-agent-secrets.sh"
         _ = self.profile.write_text(ROUTE, encoding="utf-8")
-        # The timer's own environment: PATH and HOME, and nothing else. The two route files are
-        # pointed at this tree, so the test reads this machine's files and never its own.
         self.env: dict[str, str] = {
             "PATH": f"{self.stubs}:/usr/bin:/bin",
             "HOME": str(self.home),
@@ -215,19 +205,13 @@ class TimerSend(CredentialCase):
         self.assertEqual((method, path), ("POST", "/v1/messages/send"))
         self.assertEqual(headers.get("authorization"), "DPoP tok")
         self.assertEqual(headers.get("dpop"), "proof")
-        # The proof is bound to this method and this URL, so the command is asked for them.
         self.assertEqual(self.credential_argv(), [
             "envoy-credential", "--method", "POST", "--url", f"{self.listener.url}/v1/messages/send",
         ])
-        # A timer's notice speaks for the platform, so the trade names no session.
         self.assertNotIn("--session", self.credential_argv())
-        # The identity came from the profile file: this environment holds PATH and HOME alone.
         self.assertEqual(self.credential_saw()["AGENT_SECRETS_MACHINE_IDENTITY"], "metadata")
         self.assertEqual(self.credential_saw()["AGENT_SECRETS_MACHINE_AUDIENCE"], "agent-secrets-vm")
-        # The broker's address comes from agent-secrets/broker-url.sh, which owns that rule: the
-        # committed broker.env, not the profile file's line (https://broker.example here).
         self.assertEqual(self.credential_saw()["AGENT_SECRETS_URL"], broker_env_url())
-        # The host timer's case: nothing names the machine's trade, so it stays sessionless.
         self.assertEqual(self.credential_saw()["AGENT_SECRETS_SESSION"], "<unset>")
 
     def test_a_machine_with_no_credential_sends_as_before_and_says_why(self) -> None:

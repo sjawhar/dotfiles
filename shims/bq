@@ -1,26 +1,9 @@
 #!/bin/bash
-# bq wrapper: put BigQuery's CLI on PATH, with the same file-logging protection the gcloud shim
-# gives gcloud. The Cloud SDK installs bq beside gcloud in its own bin directory, and that
-# directory is on nobody's PATH here, so every caller hard-coded the SDK's full path instead
-# (agent-infra's spend loaders, 2026-10-29). A command is called by name; a path is for data.
-#
-# Resolution: the first bq past this shim's own PATH entry (below), else the SDK's documented
-# install location under the home gcloud itself uses, then under the uid's passwd home, which a
-# moved HOME (a test's temporary one) does not move (shims/tests/test_shim_moved_home.py). It never
-# execs itself.
-#
-# bq shares gcloud's config directory and its per-call log files, which gcloud never prunes
-# (8,356 files in one day on sami-rocqperf, dispatch://INFRA-6), so file logging is off unless
-# the caller set it either way.
 set -u
 
 self="$(readlink -f "${BASH_SOURCE[0]}")"
 run_from="$(dirname "${BASH_SOURCE[0]}")"
 
-# The first bq on PATH past this shim's own entry, skipping every entry whose bq is this file, so a
-# pass-through wrapper above the shim is never found again (from the top, a stand-in bq first on
-# PATH looped with this shim: agent-infra #849's test-copy.sh, 2026-10-29). This is
-# shims/ssh-keygen's lookup, which says which entry is its own.
 real=""
 own=-1
 IFS=: read -ra path_dirs <<< "${PATH:-}:"
@@ -45,7 +28,6 @@ done
 
 if [[ -z "$real" ]]; then
 	tried=()
-	# With HOME unset, ~ is the uid's home in the passwd database.
 	for home in "${HOME:-}" "$(unset HOME; printf '%s' ~)"; do
 		[[ "$home" == /?* ]] || continue
 		candidate="${home}/.gcloud/google-cloud-sdk/bin/bq"

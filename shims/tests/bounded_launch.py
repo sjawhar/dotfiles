@@ -16,43 +16,17 @@ from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-# Every variable that makes a shim read its caller as an agent. Each test environment starts without them (and
-# without PI_*, LEGION_* and GIT_CONFIG_* variables), so the test alone decides who runs a case.
 AGENT_MARKERS = (
     "OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGENTBOX_SESSION", "CLAUDECODE",
     "ENVOY_SESSION_ID", "AGENT_SHIM_AGENT", "LEGION_ROLE", "LEGION_TREE", "LEGION_CONTROLLER",
     "LEGION_DAEMON_URL", "SSH_CONNECTION", "SSH_TTY", "TMUX", "AGENT_SHIM_PERSON",
 )
-# Every command a test starts runs in a cgroup of its own, whose task limit (pids.max) counts that command's own
-# processes and threads and nothing else. A shim that finds itself and forks without end fails to fork at the limit
-# and is killed at its timeout, while every other process of this uid forks as before. The limit leaves room for a
-# jj, whose thread pool holds a thread per CPU (measured 2026-11-16 on 288 CPUs: 294 tasks at its peak). Until
-# 2026-11-16 the cap was RLIMIT_NPROC at this uid's live tasks plus 1000, which counts every session of the uid: other
-# sessions grew by up to 9,543 tasks in 10 s, and jj's thread pool and git's forks failed with EAGAIN in about two of
-# three runs of a test.
 TASK_LIMIT = 1024 + 4 * (os.cpu_count() or 1)
-# Its memory limit (MemoryMax, no swap) holds that command alone too, with OOMPolicy=kill: when a process of it runs
-# past the limit, systemd on the host and shims/systemd-run in a box (memory.oom.group) kill the whole command, not the
-# kernel's one victim (INFRA-4943). A command killed so fails its test (launch) rather than the host.
 MEMORY_LIMIT = "4G"
-# The systemd-run of an agent box (scope_runner), and the line it writes when the kernel OOM-killed in its cgroup.
 BOX_SCOPE_RUNNER = str(ROOT / "shims" / "systemd-run")
 BOX_OOM_REPORT = re.compile(r"^shims/systemd-run: oom_kill=[1-9][0-9]* in ", re.MULTILINE)
-# Each host scope launch makes is named test-shims-<pid>-<n>.
 SCOPE_NUMBERS = itertools.count()
 LAUNCH_TIMEOUT = 120
-# How long scope_result waits for the user manager to record how a host scope ended, once its command ended by a signal
-# or was killed at its timeout. The manager records Result=oom-kill when it handles the kernel's notice that the
-# cgroup's memory events changed or that the cgroup emptied, whichever it handles first, reading the cgroup's oom_kill
-# count on either (systemd 255, src/core/cgroup.c, on_cgroup_oom_event and on_cgroup_empty_event), and either notice can
-# reach it after the command ended. Until then a read shows the scope active with Result=success. A single read named
-# an OOM kill a plain SIGKILL in 5 of 320 shims-tests runs from 2026-11-23 to 2026-11-30 (INFRA-6922). The first read
-# that shows the scope ended (inactive or failed) ends the wait, so only a scope that does not end, or reads that keep
-# failing, wait this long; each read keeps its own 60 s timeout. On ubuntu-24.04 runners, with the timeout test before
-# the OOM test as the suite runs them, the first read showed an OOM-killed scope still active in 35 of 640 runs, and the
-# read that showed its end returned at most 0.103 s after the first read began; with 32 runs of the OOM test alone at a
-# time, at most 0.32 s (INFRA-2397). 30 s, as long as launch gives a killed command to close its pipes, leaves room for
-# a much busier box.
 SCOPE_RESULT_DEADLINE = 30
 
 
@@ -153,19 +127,7 @@ class BoundedTestCase(unittest.TestCase):
         if "=" in os.fspath(argv[0]):
             raise ValueError(f"env would read {argv[0]!r} as a variable, not a command")
         environment = os.environ if env is None else env
-        # knives gh, which shims/gh hands an agent's call to, records each call under KNIVES_GH_CALL_LOG_DIR, else on
-        # the durable disk: a test's call goes to its own directory unless the test names the place itself ("" for the
-        # default places).
         environment = {"KNIVES_GH_CALL_LOG_DIR": str(self.root / "gh-call-records"), **environment}
-        # systemd-run runs with this process's environment, which reaches the user manager and, in a box, finds the
-        # shim's tools; env -i then gives ARGV exactly ENVIRONMENT and finds ARGV[0] on its PATH, as Popen would.
-        # The description replaces the unit's default one, the whole command line: with the environment in it each
-        # "Started run-u….scope" journal line was about 15 KB, 99% of the user journal's bytes while the suite ran,
-        # and the journal kept only about 18 hours (sami-devbox, 2026-11-17). shims/systemd-run ignores it in a box.
-        # On the host the scope is named and not collected: an OOM kill leaves it failed, with Result=oom-kill for
-        # scope_result to read before it resets it; a scope that ends any other way is gone at once, as with --collect.
-        # In a box shims/systemd-run reports an OOM kill on stderr itself, and a --unit would keep its cgroup from the
-        # sweep of ended runs' cgroups.
         runner = scope_runner()
         unit = None if runner == BOX_SCOPE_RUNNER else f"test-shims-{os.getpid()}-{next(SCOPE_NUMBERS)}"
         command = [
@@ -186,8 +148,6 @@ class BoundedTestCase(unittest.TestCase):
         try:
             stdout, stderr = process.communicate(input, timeout=timeout)
         except subprocess.TimeoutExpired:
-            # The leader is not reaped yet, so its pid still names its cgroup and its group. In a box the leader is
-            # shims/systemd-run, which stays in the box's own cgroup, so only the group kill applies there.
             cgroup = command_cgroup(process.pid)
             if cgroup is not None and (cgroup / "cgroup.kill").exists():
                 (cgroup / "cgroup.kill").write_text("1", encoding="ascii")

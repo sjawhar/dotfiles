@@ -52,10 +52,7 @@ API_SHORT = dict(X="method", F="field", f="raw-field", H="header", p="preview", 
 MAX_STREAM_BYTES = 64 * 1024 * 1024
 FD_PATH = re.compile(r"(?:/dev/fd/|/proc/self/fd/)(\d+)\Z")
 API_PLACEHOLDER = re.compile(r":(?:owner|repo|branch)\b|\{(?:owner|repo|branch)\}", re.ASCII)
-GITLEAKS_VERSION = "8.30.1"  # mise.toml
-# The one switch for every leak check this repository runs, scripts/leak-check.sh, whose header
-# says why it is off (dispatch://INFRA-3905). That file is shell, which the other programs source;
-# this one asks it, below, since it is the only reader that cannot.
+GITLEAKS_VERSION = "8.30.1"
 LEAK_CHECK_SWITCH = Path(__file__).resolve().parent / "leak-check.sh"
 
 
@@ -211,7 +208,7 @@ def slug(value: str, host: str = "github.com", *, preserve_case: bool = False, r
             return ""
         host, value = url.hostname or "", unquote(url.path).strip("/")
         if remote and (not host or value.count("/") != 1):
-            return ""  # ghrepo.FromURL accepts only /owner/repo.
+            return ""
         value = "/".join(value.split("/")[:2])
     elif match := re.fullmatch(r"(?:[^/@:]+@)?([^/:]+):/?([^/]+/[^/]+)/?", value):
         host, value = match.groups()
@@ -237,8 +234,6 @@ def git_output(*args: str) -> str:
 def default_repo(*, api: bool = False) -> str:
     if repo := os.getenv("GH_REPO"):
         return slug(repo, os.getenv("GH_HOST") or "github.com", preserve_case=api)
-    # Like gh's context.Remote, prefer fetch URLs and honor a saved `gh repo
-    # set-default` before sorting upstream, github, origin, then other names.
     remotes: dict[str, str] = {}
     host = os.getenv("GH_HOST", "").lower()
     for line in git_output("remote", "-v").splitlines():
@@ -249,8 +244,6 @@ def default_repo(*, api: bool = False) -> str:
     order = {"upstream": 0, "github": 1, "origin": 2}
     names = sorted(remotes, key=lambda name: order.get(name.lower(), 3))
     if api and names:
-        # gh api uses BaseRepoFunc, not SmartBaseRepoFunc. It ignores
-        # gh-resolved, and the winning host can depend on credential config.
         hosts = {repo.split("/", 1)[0] for repo in remotes.values()}
         best = order.get(names[0].lower(), 3)
         choices = {remotes[name] for name in names if order.get(name.lower(), 3) == best}
@@ -269,7 +262,6 @@ def default_repo(*, api: bool = False) -> str:
 class APIPlaceholders:
     @cached_property
     def branch(self) -> str:
-        # gh does not use --short: a tag with the same name changes that result.
         if os.getenv("GH_REPO"):
             raise Refusal("Cannot resolve the gh branch placeholder with GH_REPO set.")
         refs = git_output("symbolic-ref", "--quiet", "HEAD").splitlines()
@@ -305,7 +297,6 @@ def read_stream(fd: int) -> bytes:
 def read_file(path: str, descriptor: int | None) -> bytes:
     if descriptor is not None and not stat.S_ISREG(os.fstat(descriptor).st_mode):
         return read_stream(descriptor)
-    # Do not wait for a writer to open a named pipe.
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -330,7 +321,6 @@ def replay_file(value: Value, prefix: str, data: bytes, argv: list[str]) -> None
 
 
 def typed_options(args: list[str]) -> tuple[str, Options] | None:
-    # Short options are command-specific: -a/-r on review, -m/-t on merge.
     for form in ("ordinary", "review", "merge"):
         shorts = TYPED_SHORT | {"c": "comment", "h": "help"}
         values = TYPED_VALUES
@@ -355,8 +345,6 @@ def typed_payload(args: list[str]) -> Payload | None:
     action, cmd = match
     if cmd.on("help") or (action == "comment" and cmd.on("delete-last")):
         return None
-    # The issue/PR selector URL wins over the repo override. Metadata such as
-    # --parent can also be a URL, but is not the command's destination.
     selectors = ([slug(arg) for arg in cmd.args[2:] if re.match(r"https?://", arg, re.I)]
                  if action not in {"create", "new"} else [])
     override = cmd.last("repo")
@@ -378,15 +366,12 @@ def typed_payload(args: list[str]) -> Payload | None:
         raise Refusal("Supply an edit flag such as --title, --body, or --body-file.")
     if action == "review" and not any(cmd.on(name) for name in ("approve", "comment", "request-changes")):
         raise Refusal("Select --approve, --comment, or --request-changes before submitting a review.")
-    # Alt text can be appended to the body by gh along with the upload URL.
     text = [os.fsencode(value.text) for name, values in cmd.flags.items()
             if name in TYPED_VALUES - {"repo", "body-file", "attach", "recover", "template"} for value in values]
     for attachment in cmd.flags.get("attach", []):
         name, _, alt_text = attachment.text.partition("#")
         text.extend((os.fsencode(posixpath.basename(name)), os.fsencode(alt_text)))
     if body_path and cmd.last("attach") and body_path not in {"-", "/dev/stdin"} and not FD_PATH.fullmatch(body_path):
-        # An anonymous file has no original directory for gh to resolve
-        # Markdown links against. The CLI also resolves links from cwd.
         if os.path.abspath(os.path.dirname(body_path)) != os.getcwd():
             raise Refusal("Run gh from the body file's directory when using --attach with --body-file.")
     return Payload(text, [FileInput(cmd.flags["body-file"][-1])] if body_path else [])
@@ -406,7 +391,7 @@ def safe_urlsplit(value: str) -> SplitResult | None:
     try:
         return urlsplit(value)
     except ValueError:
-        return None  # Leave malformed URLs to gh.
+        return None
 
 
 def mapping(data: object) -> dict[str, object]:
@@ -414,7 +399,6 @@ def mapping(data: object) -> dict[str, object]:
 
 
 def lookup(command: list[str], *args: str) -> dict[str, object]:
-    # The checked text is never included in this read.
     try:
         result = subprocess.run(command + ["api", *args], stdin=subprocess.DEVNULL, capture_output=True,
                                 env={**os.environ, "GH_HOST": "github.com"}, timeout=30, check=False)
@@ -438,7 +422,6 @@ def api_payload(argv: list[str], command: list[str]) -> Payload | None:
     if endpoint != original_endpoint:
         if API_PLACEHOLDER.search(endpoint):
             raise Refusal("Cannot replay an API endpoint whose expansion contains another placeholder.")
-        # Freeze the classified target even when this call does not need scanning.
         argv[cmd.positions[1]] = endpoint
     url = safe_urlsplit(endpoint)
     if url is None:
@@ -452,7 +435,6 @@ def api_payload(argv: list[str], command: list[str]) -> Payload | None:
         if not value.startswith("@") and API_PLACEHOLDER.search(value):
             expanded = placeholders.expand(value)
             expanded_fields[field] = expanded
-            # gh reads @file as a string without expanding it again.
             replay_file(field, key + sep + "@", os.fsencode(expanded), argv)
     path = posixpath.normpath("/" + unquote(url.path).lstrip("/")).strip("/")
     graphql = path == "graphql"
@@ -482,9 +464,7 @@ def api_payload(argv: list[str], command: list[str]) -> Payload | None:
                 if isinstance(name, str) and (repo := slug(name)) and repo not in PUBLIC_REPOS:
                     return None
             else:
-                unresolved_id = numbered[1]  # Scan it locally. Never send it to the metadata lookup.
-    # gh sends --input verbatim and puts the field flags in the URL. Only
-    # the JSON body controls a GraphQL POST. Still scan every URL value.
+                unresolved_id = numbered[1]
     query_fields = parse_qsl(url.query)
     graph = GraphQLBody(native_fields=endpoint == "graphql") if graphql else None
     payload = Payload([os.fsencode(value) for _, value in query_fields], [], graph)
@@ -545,7 +525,6 @@ def graphql_tokens(query: str) -> Iterator[str]:
     while token := GRAPHQL_TOKEN.search(query, end):
         end = token.end()
         if token[0].startswith("#"):
-            # GitHub and newer graphql-ruby versions can disagree about a lone CR.
             if query.startswith("\r", end):
                 tail = COMMENT_CR_TAIL.match(query, end)
                 if tail is None:
@@ -553,8 +532,6 @@ def graphql_tokens(query: str) -> Iterator[str]:
                 end = tail.end()
             continue
         if token[0] == '"""':
-            # GitHub closes on the first three quotes of a run of three or four,
-            # or on quotes 3 to 5 of a longer run. A backslash escapes exactly three.
             escaped_end = None
             while closing := BLOCK_QUOTE_RUN.search(query, end):
                 start = closing.start()
@@ -567,10 +544,8 @@ def graphql_tokens(query: str) -> Iterator[str]:
                 break
             else:
                 if escaped_end is not None:
-                    # Without a later close, GitHub closes on the last escaped triple.
                     end = escaped_end
                 else:
-                    # GitHub tries ordinary quoted strings when no block matches.
                     end = token.start() + 2
                     quoted = GRAPHQL_TOKEN.match(query, end)
                     if quoted is None or quoted[0] == '"':
@@ -602,7 +577,7 @@ def graphql_definitions(query: str) -> list[list[str]]:
                 definitions.append(current)
                 current = []
     if current:
-        definitions.append(current)  # An incomplete mutation never passes as a read.
+        definitions.append(current)
     return definitions
 
 
@@ -620,7 +595,6 @@ def reachable_definitions(defs: list[list[str]], roots: list[list[str]]) -> list
 
 
 def graphql_block_value(raw: str) -> str:
-    # graphql-ruby splits on LF and counts only spaces toward common indent.
     if "\n" not in raw and not raw.startswith(" "):
         return raw
     lines = raw.split("\n")
@@ -658,7 +632,6 @@ def selected_mutations(body: GraphQLBody) -> Iterator[tuple[list[list[str]], lis
         defs = graphql_definitions(query)
         named = {part[1] for part in defs if part[0] in {"query", "mutation", "subscription"}
                  and len(part) > 1 and re.fullmatch(r"[A-Za-z_]\w*", part[1])}
-        # An unknown operation name cannot establish that the request is a read.
         chosen: set[str] = body.operations if body.operations <= named else set()
         writes = [part for part in defs if part[0] == "mutation" and
                   (not chosen or (len(part) > 1 and part[1] in chosen))]
@@ -710,7 +683,6 @@ def variable_fields(name: str, data: object) -> list[tuple[str, str]]:
     if isinstance(data, list):
         return [field for i, value in enumerate(cast("list[object]", data))
                 for field in variable_fields(f"{name}[{i}]", value)] or [(name, "")]
-    # Retain presence: an explicit null must not activate a variable default.
     return [(name, str(data) if isinstance(data, (int, float)) and not isinstance(data, bool) else "")]
 
 
@@ -779,7 +751,7 @@ def mutation_roots(defs: list[list[str]], writes: list[list[str]]) -> Iterator[t
                     i = end
                 continue
             if i < len(tokens) and tokens[i] == ":":
-                name = tokens[i + 1]  # A response alias is not the mutation field.
+                name = tokens[i + 1]
                 i += 2
             arguments: list[str] = []
             if i < len(tokens) and tokens[i] == "(":
@@ -799,7 +771,6 @@ def argument_value(tokens: list[str], i: int, path: str, bindings: Bindings) -> 
     token = tokens[i]
     if token == "$":
         name = tokens[i + 1]
-        # A missing binding cannot be covered by another argument's ID.
         values = bindings.get(name)
         if not values:
             raise ValueError("missing GraphQL argument variable")
@@ -939,7 +910,6 @@ def outside_legion(command: list[str], ids: set[str]) -> bool:
     return True
 
 def scanner() -> tuple[str, Path] | None:
-    # Keep this path and the install command in step with private-names-pre-push.
     xdg = os.getenv("XDG_CONFIG_HOME") or os.path.join(os.environ["HOME"], ".config")
     rules = Path(os.getenv("PRIVATE_NAMES_GITLEAKS_CONFIG") or os.path.join(xdg, "gitleaks/private-names.toml"))
     if not rules.is_file() or not os.access(rules, os.R_OK):
@@ -978,7 +948,7 @@ def scan(payload: Payload, argv: list[str], command: list[str]) -> bool:
             try:
                 decoded = cast(object, json.loads(data))
             except ValueError:
-                pass  # gh accepts non-JSON request bodies too.
+                pass
             else:
                 payload.text.extend(json_strings(decoded))
                 if payload.graphql_body is not None:
@@ -997,7 +967,6 @@ def scan(payload: Payload, argv: list[str], command: list[str]) -> bool:
         rules_hit = findings(reader, payload.text)
         if rules_hit:
             ids = graphql_targets(graph) if graph is not None else None
-            # IDs come from the caller too. Do not send a matching ID as a lookup parameter.
             if ids is None or (ids and (findings(reader, [os.fsencode(node) for node in ids]) or not outside_legion(command, ids))):
                 for rule in rules_hit:
                     print(f"private-names: finding from rule {rule.decode()}: [redacted]", file=sys.stderr)
@@ -1012,7 +981,6 @@ def scan(payload: Payload, argv: list[str], command: list[str]) -> bool:
 
 def findings(reader: tuple[str, Path], text: list[bytes]) -> list[bytes]:
     gitleaks, rules = reader
-    # Do not load a working tree's .gitleaksignore or print scan input on error.
     run = subprocess.run(
         [gitleaks, "stdin", "--config", str(rules.absolute()), "--gitleaks-ignore-path=/dev/null", "--ignore-gitleaks-allow",
          "--exit-code=42", "--redact=100", "--verbose", "--no-banner", "--no-color", "--log-level=warn"],
@@ -1061,7 +1029,6 @@ def expand_alias(args: list[str]) -> list[str]:
     aliases = alias_config()
     names = sorted(aliases, key=lambda name: len(name.split()), reverse=True)
     for _ in range(16):
-        # Keep leading repository flags, which gh accepts before command words.
         positions: list[int] = []
         it = iter(enumerate(args))
         for i, arg in it:
@@ -1074,7 +1041,7 @@ def expand_alias(args: list[str]) -> list[str]:
             if not parts or (len(parts) == 1 and parts[0] in BUILTINS):
                 continue
             if len(parts) > 1 and parts[1] in PR_ISSUE_BUILTINS.get(parts[0], set()):
-                continue  # gh does not let a configured alias shadow a built-in.
+                continue
             indices = positions[:len(parts)]
             if [args[i] for i in indices] != parts:
                 continue
@@ -1101,8 +1068,6 @@ def expand_alias(args: list[str]) -> list[str]:
 
 def launch(command: list[str], argv: list[str], original: list[str]) -> None:
     if argv != original and (marker := os.getenv("DOTFILES_GH_SHIM")):
-        # The shell uses this digest to identify the same call if a wrapper
-        # hands it back. Update it for the snapshot arguments it will see.
         pid, hops, digest, handed = marker.split(" ", 3)
         if digest != "-":
             digest = hashlib.sha256(b"".join(os.fsencode(arg) + b"\0" for arg in argv)).hexdigest()
@@ -1110,10 +1075,6 @@ def launch(command: list[str], argv: list[str], original: list[str]) -> None:
     os.execvp(command[0], command + argv)
 
 
-# The one reader of the switch is the shell file itself. This program is Python, so it ASKS that
-# file rather than parse it: a regex that read `DOTFILES_LEAK_CHECK_DEFAULT="off"` as the word
-# `"off"` would make two readers of one declaration disagree. The same ask says the line where one
-# is due, so no copy of the text lives here either.
 LEAK_CHECK_ASK = """[ -r "$1" ] || exit 1
 . "$1" || exit 1
 dotfiles_leak_check_off || exit 1
@@ -1144,9 +1105,6 @@ def main(command_size: str, *tokens: str) -> int:
         split = int(command_size)
         command, original = list(tokens[:split]), list(tokens[split:])
         argv = original.copy()
-        # Nothing is read, scanned or looked up while the switch is off: the call goes to gh as the
-        # caller wrote it. scripts/leak-check.sh marks the environment when it says its line, so a
-        # person sees the one line once.
         if leak_check_off():
             launch(command, argv, original)
         first = original[0] if original else ""

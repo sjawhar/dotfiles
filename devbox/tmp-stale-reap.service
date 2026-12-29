@@ -1,11 +1,5 @@
 [Unit]
 Description=Remove the stale top-level entries of the root-resident /tmp
-# /tmp is on the root filesystem and held 26,457 MB when root reached 0 bytes free on
-# 2026-10-30 (dispatch://INFRA-6). TMPDIR is already redirected to /mnt/nvme/<user>, so none of
-# that arrived through the environment: it is the /tmp/<name> paths tools and agents write by
-# hand. The box's own cleaner, systemd-tmpfiles-clean.timer, ages /tmp at 30 days
-# (/usr/lib/tmpfiles.d/tmp.conf) and nothing in there reaches five, so it never fires.
-# The decision is process liveness first and age only as a backstop: devbox/tmp-stale-reap.md.
 ConditionPathIsDirectory=/tmp
 
 [Service]
@@ -13,12 +7,6 @@ Type=oneshot
 Nice=19
 IOSchedulingClass=idle
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
-# --apply, because a hand run of this script reports and removes nothing.
 ExecStart=%h/.dotfiles/devbox/tmp-stale-reap --apply
-# The script stops itself at TMP_REAP_RUN_SECONDS (28 min) and the next hourly pass carries on
-# from its cursor; TimeoutStartSec is only the backstop. At load 500 on 2026-11-03 a pass ran
-# 08:16:48Z to its kill at 08:46:48Z, 7 min of listing and /proc scan and then ~5 s per removal.
-# The 2 min between the two covers a step the deadline cuts (its child is abandoned at once),
-# renaming the rest of a cut removal (10 s), writing the cursor (10 s), and the unit's start.
 Environment=TMP_REAP_RUN_SECONDS=1680
 TimeoutStartSec=30min

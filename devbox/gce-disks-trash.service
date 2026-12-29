@@ -1,14 +1,5 @@
 [Unit]
 Description=Delete the scratch /tmp and /var/tmp of earlier boots, which devbox/gce-disks moved aside
-# devbox/gce-host.sh copies this unit to /etc/systemd/system and enables it. At a boot, gce-disks'
-# bind_tmp moves what the boot's cleanup removes from /mnt/scratch/tmp and /mnt/scratch/var-tmp
-# into /mnt/scratch/.gce-disks-trash, by rename, and binds the emptied directories. It once
-# deleted them itself: at the 2026-12-28 boot that deletion ran past gce-disks.service's 15-minute
-# start limit twice, and every unit that waits for the disks waited with it. This unit deletes
-# them after the boot, at the lowest CPU and I/O priority, for as long as that takes.
-# After gce-disks.service too, so that a run of it that is still moving entries in is not deleted
-# under it. Only on the scratch file system, and rm's --one-file-system leaves alone anything under
-# the trash directory that is on another one.
 After=multi-user.target gce-disks.service
 ConditionPathIsMountPoint=/mnt/scratch
 ConditionPathIsDirectory=/mnt/scratch/.gce-disks-trash

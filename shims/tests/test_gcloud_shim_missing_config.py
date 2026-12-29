@@ -18,7 +18,7 @@ from pathlib import Path
 
 SHIMS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from stdin_cases import run_without_tty  # noqa: E402 - found through the path above
+from stdin_cases import run_without_tty  # noqa: E402
 
 
 class MissingConfigurationFile(unittest.TestCase):
@@ -33,11 +33,9 @@ class MissingConfigurationFile(unittest.TestCase):
         self.config = root / "empty-config"
         self.config.mkdir()
         self.env = {
-            # The shim is run by its path, so it takes the stub past PATH as the real gcloud.
             "PATH": f"{self.bin}:/usr/bin:/bin",
             "HOME": str(root / "home"),
             "CLOUDSDK_CONFIG": str(self.config),
-            # A closed port: scripts/on-google-vm says no, so no metadata server is asked.
             "GCE_METADATA_HOST": "127.0.0.1:9",
             "OMP_SESSION_ID": "01a00000-0000-7000-8000-000000000000",
         }

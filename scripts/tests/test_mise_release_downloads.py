@@ -35,11 +35,7 @@ from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[2]
 MISE_TOML = ROOT / "mise.toml"
-# Each command, with the arguments that make it print its version. Its pin is the [tools] entry whose name,
-# after the backend and the repository owner, is the command or starts with it and a dash
-# ("github:sjawhar/tmux-builds" and "http:tmux" for tmux).
 COMMANDS = {"tmux": ["-V"], "protoc": ["--version"]}
-# The platforms the dev boxes, the pod image and the laptops run.
 PLATFORMS = ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
 REQUEST = re.compile(r"\b(GET|HEAD|POST|PUT|PATCH|DELETE) (https?://\S+)")
 ESCAPE = re.compile(r"\x1b\[[0-9;]*m")

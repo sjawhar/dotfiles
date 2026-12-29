@@ -61,16 +61,11 @@ class LegacyIsKeylessTest(unittest.TestCase):
         return d
 
     def keyless(self, d: Path) -> bool:
-        # From the temp directory, not the checkout: jq is a mise shim on a devbox, and mise refuses
-        # to run in a dotfiles clone whose mise.toml is not trusted (any clone but ~/.dotfiles), so
-        # jq failed there, the type read as empty and every case read as "not keyless" (sami-devbox,
-        # 2026-11-03). The failing cases then passed for the wrong reason.
         body = f'source <(sed \'/^case "${{1:-}}" in/,$d\' {SCRIPT}); legacy_is_keyless "$1"'
         return subprocess.run(["bash", "-c", body, "test", str(d)], env=self.env, cwd=self.root,
                               timeout=30).returncode == 0
 
     def test_jq_runs_where_the_check_runs(self) -> None:
-        # The failing cases below prove nothing unless jq answers here.
         out = subprocess.run(["jq", "-r", ".type"], input='{"type": "t"}', env=self.env, cwd=self.root,
                              capture_output=True, text=True, timeout=30)
         self.assertEqual(out.stdout.strip(), "t", out.stderr)
@@ -147,9 +142,6 @@ class HostLoginsTest(unittest.TestCase):
         return [line.split()[0] for line in self.lines() if line.startswith(("ok", "FAIL"))]
 
     def seed_harmless(self) -> None:
-        # What a box holds and must pass: a Go test's leftover, a moved session's keyless Azure identity, an empty
-        # gcloud store, a gh test fixture, a Go test fixture with a made-up refresh token (TestRequesterRuleEndToEnd,
-        # 2026-11-23), and a person's login inside a pruned tree.
         self.put("gotmp/TestCreateSignalHelper1/001/.config/gcloud/application_default_credentials.json",
                  '{"type": "authorized_user"}')
         self.put("tmp/moved/gcloud/box_credential_config.json", json.dumps(EXTERNAL))
@@ -227,8 +219,6 @@ class LoginWalkGate(unittest.TestCase):
         self.assertNotIn("is skipped in a default run", out)
 
     def test_the_logins_flag_runs_the_login_lines_alone(self) -> None:
-        # A sudo that answers every walk with nothing, so the four walks end at once; the run must still be the
-        # login lines, and only those.
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         (bin_dir / "sudo").write_text("#!/bin/sh\nexit 0\n")

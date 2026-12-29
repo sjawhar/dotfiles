@@ -1,30 +1,4 @@
 #!/bin/bash
-# Names the box's uv, pip and bun caches in each tool's own user config file, on a machine with the
-# big disk (devbox/install.sh runs this): ~/.config/uv/uv.toml, ~/.config/pip/pip.conf and
-# ~/.bunfig.toml (the first two under $XDG_CONFIG_HOME, and the third in it, when that is set).
-#
-# .bashrc and scripts/agent-session export UV_CACHE_DIR, PIP_CACHE_DIR and BUN_INSTALL_CACHE_DIR,
-# and a tool that does not inherit them falls back to its home default (~/.cache/uv,
-# ~/.cache/pip, ~/.bun/install/cache), which nothing caps. omp's Python eval kernel passes its
-# tools only an allow-list of variables without them (packages/coding-agent/src/eval/py/runtime.ts
-# in oh-my-pi), and a systemd user unit gets neither file's variables. Each tool reads its config
-# file for a setting its environment does not give, so those runs now use the shared caches on the
-# big disk. A variable a process has still wins, so the shells, the agent
-# sessions and an agent box (whose home has none of these files) keep theirs. installers/go-env.sh
-# does the same for Go. CARGO_HOME and HF_HOME have no config file to name them in.
-#
-# The values are the ones .bashrc and scripts/agent-session set: uv's and pip's caches in
-# <scratch>/cache/uv and <scratch>/cache/pip, where <scratch> is /mnt/scratch/<user> when
-# devbox/gce-disks made it and /mnt/nvme/<user> otherwise, with uv's link-mode = "copy" on the
-# scratch disk (a venv on another disk cannot hardlink from it), and bun's in
-# /mnt/nvme/<user>/cache/bun.
-#
-# Each file this writes starts with a marker line, and only a file that starts with it is rewritten.
-# A file someone else wrote is left as it is, with a warning naming the lines to add by hand. A
-# machine without /mnt/nvme/<user> is left alone.
-#
-# CACHE_CONFIG_NVME_HOME and CACHE_CONFIG_SCRATCH_HOME replace /mnt/nvme/<user> and
-# /mnt/scratch/<user>, so a test can run this against a scratch tree.
 set -euo pipefail
 # shellcheck source=installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -45,9 +19,6 @@ if [ -d "$scratch_home" ]; then
 fi
 config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
 
-# write_config FILE CONTENT: put CONTENT, after the marker line, in FILE, unless FILE is someone
-# else's (it exists and does not start with the marker). A second run with the same CONTENT changes
-# nothing.
 write_config() {
     local file="$1" want="$marker"$'\n'"$2" have="" first="" tmp
     if [ -e "$file" ] || [ -L "$file" ]; then

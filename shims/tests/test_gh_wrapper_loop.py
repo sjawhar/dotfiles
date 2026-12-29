@@ -31,11 +31,8 @@ from bounded_launch import BoundedTestCase
 
 SHIMS = Path(__file__).resolve().parents[1]
 GH = SHIMS / "gh"
-# The most hand-offs to a gh one chain of processes may make through the shim, as the shim sets it. A shim with no
-# such bound fails the cases that need it, not this import.
 _BOUND = re.search(r"^_max_hops=(\d+)$", GH.read_text(encoding="utf-8"), re.MULTILINE)
 MAX_HOPS = int(_BOUND.group(1)) if _BOUND else 8
-# A loop of these shell scripts stays far below this; the shim's own lookup needs a handful of tasks.
 TASK_LIMIT = 128
 TIMEOUT = 20
 STAND_IN = """#!/bin/bash
@@ -73,7 +70,6 @@ class GhWrapperLoop(BoundedTestCase):
         self.wrap_log = self.root / "wrap.log"
         self.real_log = self.root / "real.log"
         self.stand_in = executable(self.root / "legion-gh", STAND_IN)
-        # The pane's wrapper: it hands every call to `legion gh`, and logs each pass, one line per process in the chain.
         self.wrapper(f'exec {self.stand_in} gh "$@"')
         executable(self.real / "gh", f'#!/bin/bash\nprintf "%s\\n" "$*" >> {self.real_log}\n')
         (self.root / "mise-data").mkdir()

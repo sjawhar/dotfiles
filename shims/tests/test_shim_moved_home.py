@@ -37,8 +37,6 @@ ROOT = Path(__file__).resolve().parents[2]
 SHIMS = ROOT / "shims"
 PASSWD_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
-# A pin as the shims read one: a tools-section line, an exact version, quoted, the key quoted or bare; or the version
-# line of the tool's own table, [tools."<tool>"] (mise's http: backend, which names its URLs there).
 PIN = re.compile(r'^\s*"?(?P<key>[^"=\s]+)"?\s*=\s*"(?P<pin>[0-9][0-9A-Za-z.+-]*)"')
 SECTION = re.compile(r"^\s*\[([^]]*)\]")
 
@@ -103,8 +101,6 @@ class JjInATestPane(MovedHome):
         self.assertEqual((result.returncode, result.stdout), (0, self.version), result.stderr)
 
     def test_mises_own_shim_on_path_is_passed_for_the_pinned_jj(self) -> None:
-        # mise's shim reads mise's config and its trust list under HOME: under a temporary one it
-        # refuses ("Config files in ~/.config/mise/config.toml are not trusted") or hands the call back.
         mise_shims = PASSWD_HOME / ".mise" / "shims"
         if not (mise_shims / "jj").exists():
             self.skipTest(f"no jj in {mise_shims}")
@@ -132,8 +128,6 @@ class GitInATestPane(MovedHome):
                         GIT_CONFIG_NOSYSTEM="1", OMP_SESSION_ID=session)
         repo = self.root / "repo"
         repo.mkdir()
-        # A remote, so the repository is no throwaway one (scripts/throwaway-repository.sh), where
-        # scripts/omp-session-trailer adds no trailer.
         for argv in (["git", "init", "-q", "-b", "main"], ["git", "remote", "add", "origin", "https://example.invalid/moved-home.git"],
                      ["git", "commit", "-q", "--allow-empty", "-m", "first"], ["git", "switch", "-q", "-c", "side"],
                      ["git", "commit", "-q", "--allow-empty", "-m", "side"], ["git", "switch", "-q", "main"],
@@ -149,8 +143,6 @@ class GhInATestPane(MovedHome):
     2026-11-17 it looked for scripts/gh-agent-config under $HOME/.dotfiles and gave no answer at all."""
 
     def test_auth_status_names_the_placeholder_login_of_the_agent_config(self) -> None:
-        # The real gh reads the agent config directory, whose only login is the placeholder (scripts/gh-agent-config).
-        # GitHub refuses that placeholder, so the exit is not 0; a gh that never got the directory names no login.
         result = self.launch(["gh", "auth", "status"], cwd=self.root, env=self.pane(SHIMS / "gh", "gh", LEGION_ROLE="worker"))
         self.assertIn("no-user-login-in-agent-sessions", f"{result.stdout}{result.stderr}")
 
@@ -373,7 +365,6 @@ class SiblingShimsInATestPane(MovedHome):
         self.assert_runs_the_real("gcloud", sdk_binary("gcloud"), "--version")
 
     def test_bq_from_the_sdk_when_the_pane_has_none(self) -> None:
-        # The fallback, whatever the machine's system dirs hold.
         path = f"{self.bin}:{self.system_dirs_without_the_sdk()}"
         self.assert_runs_the_real("bq", passwd_home_sdk("bq"), "version", path=path)
 
@@ -382,8 +373,6 @@ class SiblingShimsInATestPane(MovedHome):
         self.assert_runs_the_real("gcloud", passwd_home_sdk("gcloud"), "--version", path=path)
 
     def test_tmux_past_a_path_with_no_tmux_on_it(self) -> None:
-        # The pane's PATH holds the system tmux; this one holds only bash, for the shim's own
-        # `#!/usr/bin/env bash`, so the tmux that answers is the pinned one past PATH.
         bash_only = self.root / "bash-only"
         bash_only.mkdir()
         (bash_only / "bash").symlink_to("/bin/bash")
@@ -398,8 +387,6 @@ class SiblingShimsInATestPane(MovedHome):
                 (self.bin / shim).unlink()
 
     def test_omp(self) -> None:
-        # shims/omp execs scripts/agent-session from the checkout it is in, which runs the omp mise.toml pins;
-        # OMP_MEMORY_SCOPE=off keeps the launch out of a systemd scope of its own.
         real = mise_which("omp")
         want = self.first_line([str(real), "--version"], {"HOME": str(self.home), "PATH": SYSTEM_PATH})
         env = {**self.pane(SHIMS / "omp", "omp"), "OMP_MEMORY_SCOPE": "off"}
@@ -407,8 +394,6 @@ class SiblingShimsInATestPane(MovedHome):
         self.assertEqual(got[:2], want[:2], got[2])
 
     def test_codex_is_resolved(self) -> None:
-        # codex is an npm package: its own launcher then needs node, which the pane's PATH lacks and
-        # the shim passes on unchanged, so only the lookup is checked.
         mise_which("codex")
         result = self.launch(["codex", "--version"], cwd=self.root, env=self.pane(SHIMS / "claude", "codex"))
         self.assertNotIn("no codex on PATH past this shim", result.stderr)

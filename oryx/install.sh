@@ -1,11 +1,4 @@
 #!/bin/bash
-# oryx's entry point: its op step links the oryx-only mise pin and installs the
-# pinned 1Password CLI. `bash ~/.dotfiles/oryx/install.sh op` runs that step
-# alone. A full run executes it first, then arms the dotfiles-follow timer, so
-# oryx's ~/.dotfiles follows origin's main. Run it once on oryx:
-# bash ~/.dotfiles/oryx/install.sh
-# It needs no Tailscale and runs no forward installer: oryx-edge-cutover writes
-# oryx's forward configuration.
 set -euo pipefail
 # shellcheck source=oryx/../installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../installers/lib.sh"
@@ -25,7 +18,6 @@ if [[ "$(hostname -s)" != oryx ]]; then
 fi
 
 install_op() {
-    # Absolute before cd, so the lock and mise process use the invoking directory's data dir.
     export MISE_DATA_DIR="${MISE_DATA_DIR:-$HOME/.mise}"
     [[ "$MISE_DATA_DIR" = /* ]] || MISE_DATA_DIR="$PWD/$MISE_DATA_DIR"
 
@@ -34,16 +26,11 @@ install_op() {
     mkdir -p "$MISE_DATA_DIR"
 
     local lock="$MISE_DATA_DIR/.dotfiles-install.lock" rc=0
-    # From $HOME, with the configuration directory this step links into and no
-    # MISE_GLOBAL_CONFIG_FILE, so mise reads conf.d/op.toml rather than a checkout's own mise.toml:
-    # without conf.d, `mise install op` installs op@latest and still exits 0. Under the install
-    # lock that installers/mise.sh takes, or under a caller that holds it and set the marker.
     (
-        cd "$HOME" || exit 1  # set -e does not hold in a subshell left of ||
+        cd "$HOME" || exit 1
         unset MISE_GLOBAL_CONFIG_FILE
         export MISE_CONFIG_DIR="$HOME/.config/mise"
-        # mise's own 75 becomes 1, so 75 means only that the 600 s wait ran out.
-        # shellcheck disable=SC2016  # the inner bash expands $? and $rc; this shell must not
+        # shellcheck disable=SC2016
         install='rc=0; mise install op || rc=$?; [ "$rc" != 75 ] || rc=1; exit "$rc"'
         if [ -n "${DOTFILES_INSTALL_LOCK_HELD:-}" ]; then
             bash -c "$install"

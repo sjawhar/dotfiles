@@ -419,7 +419,6 @@ class RealAptKeepsThePin(InstallerHarness, unittest.TestCase):
                 )
             )
         )
-        # dpkg needs the sbin directories in PATH for ldconfig and start-stop-daemon.
         self.env["PATH"] = (
             f"{self.bin_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:"
             "/usr/bin:/sbin:/bin"
@@ -549,9 +548,6 @@ class RealAptKeepsThePin(InstallerHarness, unittest.TestCase):
 
     def _write_repository(self) -> None:
         repository_digest = hashlib.sha256(self.repository_deb.read_bytes()).hexdigest()
-        # The same-version entry lists the checked .deb's Size: apt takes an index entry with the
-        # same control fields and Size as the command-line file's package and fetches it from the
-        # repository. A hostile repository would pad its file to that size.
         (self.repo / "Packages").write_text(
             "Package: cloudflared\n"
             "Version: 2027.1.0\n"

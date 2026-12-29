@@ -25,13 +25,11 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import dispatch_v2_routes  # noqa: E402 - found through the path above
+import dispatch_v2_routes  # noqa: E402
 
 SERVER = "http://127.0.0.1:8766"
-# Values of the shape each program sends for each path parameter; any other parameter gets "sample-<name>".
 SAMPLES = {"key": "DEMO-3", "id": "00000000-0000-4000-8000-000000000003", "number": "3"}
 
-# Fixed server contract for the refusal controls, independent of a production catalogue refresh.
 OLD_ISSUES_ROUTE = {"method": "GET", "path": "/api/v2/issues", "query": ["limit", "offset", "updated_from"]}
 OLD_TABLE = {"routes": [
     OLD_ISSUES_ROUTE,
@@ -39,13 +37,11 @@ OLD_TABLE = {"routes": [
 ]}
 
 
-# The two migrated calls that still send old query keys if only the path prefix changes.
 PREFIX_ONLY = [
     ("/api/v2/issues?updated_since=T", "GET /api/v2/issues declares no query key updated_since"),
     ("/api/v2/issues/K/events?order=desc&limit=1", "GET /api/v2/issues/{key}/events declares no query key order"),
 ]
-CUT = "2026-12-01T05:06:07.123456+00:00"  # an instant a first page's Dispatch-As-Of can name, sent as `as_of`
-# The members by which api_list and list_rows keep each row once in an issues or projects list read at one cut.
+CUT = "2026-12-01T05:06:07.123456+00:00"
 READ_KEYS = {
     "/api/v2/projects": {"key"},
     "/api/v2/issues": {"key"},
@@ -141,7 +137,7 @@ class RouteTable(unittest.TestCase):
         without_cut = [{**r, "query": [k for k in r["query"] if k != "as_of"]} if route_of(r) in at_cut else r
                        for r in table["routes"]]
         want = [{**r, "query": sorted([*r["query"], "as_of"])} if route_of(r) in at_cut else r for r in without_cut]
-        self.assertEqual(len(at_cut), 2)  # projects (E2), issues (SS1, E3)
+        self.assertEqual(len(at_cut), 2)
         for name, routes in (("undeclared", without_cut), ("already declared", want)):
             with self.subTest(table=name), mock.patch.object(dispatch_v2_routes, "routes",
                                                              return_value={**table, "routes": routes}):
@@ -157,16 +153,13 @@ class RouteTable(unittest.TestCase):
         rows = [r for r in dispatch_v2_routes.calls() if r.get("at_cut")]
         self.assertEqual({r["path"] for r in rows}, set(READ_KEYS))
         self.assertEqual(lacking(rows), [])
-        # The control: a row whose `uses` loses a member of its key is named.
         e2, ss1 = (next(r for r in rows if r["id"] == i) for i in ("E2", "SS1"))
         self.assertEqual(lacking([{**e2, "uses": []}, {**ss1, "uses": [m for m in ss1["uses"] if m != "key"]}]),
                          ["E2 lacks ['key']", "SS1 lacks ['key']"])
 
     def test_missing_names_each_call_a_document_does_not_serve(self) -> None:
-        # Start with a document that does not serve reads at one cut, regardless of what production now declares.
         table = [{**r, "query": [k for k in r["query"] if k != "as_of"]} for r in dispatch_v2_routes.routes()["routes"]]
         rows = dispatch_v2_routes.calls()
-        # The document loses E2's projects route and the updated_from key of SS1's issues route.
         gone = route_of(next(r for r in rows if r["id"] == "E2"))
         cut, key = route_of(next(r for r in rows if r["id"] == "SS1")), "updated_from"
         self.assertNotEqual(gone, cut)
@@ -179,16 +172,12 @@ class RouteTable(unittest.TestCase):
                 route = {**route, "query": [k for k in route["query"] if k != key]}
             part.append(route)
         self.assertEqual(len(part), len(table) - 1)
-        # What `missing` must print: each row of the lost route, and each row of the other route that sends the key.
         want = {r["id"]: f"{r['method']} {r['path']}: no operation" for r in rows if route_of(r) == gone}
         want |= {r["id"]: f"declares no query key {key}" for r in rows if route_of(r) == cut and key in r["query"]}
-        # A third document serves every row and declares `as_of` on SS1's route.
         ss1_route = route_of(next(r for r in rows if r["id"] == "SS1"))
         added = {ss1_route: "as_of"}
         declares = [{**r, "query": sorted([*r["query"], added[route_of(r)]])} if route_of(r) in added else r
                     for r in table]
-        # After those lines, whatever the document serves, `missing` prints whether it declares `as_of` on the route
-        # of each read by offset (SS1, E2, E3). These lines do not change its exit status.
         by_offset = [r for r in rows if "offset" in r["query"]]
         self.assertEqual(len(by_offset), 3)
         self.assertEqual([r["id"] for r in rows if r.get("at_cut") == ["as_of"]], [r["id"] for r in by_offset])
@@ -262,13 +251,12 @@ class Capture(unittest.TestCase):
                 {"method": "POST", "path": "/api/v2/issues/{key}/comments", "query": ["session"]}]
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeProduction)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        # no_proxy: a proxy of the environment would carry the reads off the machine.
         env = {"DISPATCH_URL": f"http://127.0.0.1:{server.server_port}/", "no_proxy": "127.0.0.1"}
         try:
             with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env), \
                     mock.patch.object(dispatch_v2_routes, "ROUTES", Path(tmp, "routes.json")) as routes:
                 path = Path(tmp, "dispatch-openapi-v2.json")
-                path.write_text(json.dumps(given, indent=2))  # not as capture would print it: the sha256 is the file's
+                path.write_text(json.dumps(given, indent=2))
                 sha = hashlib.sha256(path.read_bytes()).hexdigest()
                 with contextlib.redirect_stdout(io.StringIO()), \
                         mock.patch("subprocess.run", side_effect=AssertionError("capture ran a command")) as run:

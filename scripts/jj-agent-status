@@ -63,7 +63,6 @@ def gather(args, deep=False):
         except json.JSONDecodeError:
             continue
 
-    # Workspace name -> change_id
     ws_list = run(["jj", "workspace", "list"])
     workspaces = {}
     for line in ws_list.splitlines():
@@ -71,14 +70,12 @@ def gather(args, deep=False):
         if len(parts) >= 2:
             workspaces[parts[0].rstrip(":")] = parts[1]
 
-    # Workspace name -> directory path
     ws_paths = {}
     for name in workspaces:
         path = run(["jj", "workspace", "root", "--name", name])
         if path:
             ws_paths[path] = name
 
-    # Live sessions on this machine from Envoy (omp and Claude Code register there)
     ps = run([str(ENVOY), "ps", "--json", "--local"])
     sessions = []
     if ps:
@@ -87,7 +84,6 @@ def gather(args, deep=False):
         except json.JSONDecodeError:
             pass
 
-    # Map sessions -> workspaces
     active = {}
     for s in sessions:
         ws = ws_paths.get(s.get("dir", ""))
@@ -97,7 +93,6 @@ def gather(args, deep=False):
                 "title": s.get("title") or s.get("session_id", ""),
             })
 
-    # Ancestor tracking
     affects = {}
     for ws, cid in workspaces.items():
         if ws not in active:
@@ -110,7 +105,6 @@ def gather(args, deep=False):
             if aid:
                 affects.setdefault(aid, set()).add(ws)
 
-    # Enrich changes
     for c in changes:
         ws = None
         if "workspace" in c and c["workspace"]:
@@ -121,7 +115,6 @@ def gather(args, deep=False):
         if hit:
             c["rebase_affects"] = sorted(hit)
 
-    # File counts for undescribed non-empty changes
     for c in changes:
         if not c["immutable"] and not c["empty"] and not has_desc(c) and c["change"] != "zzzz":
             stat = run(["jj", "diff", "--stat", "-r", c["change"]])
@@ -168,7 +161,6 @@ def summary_action(changes, active, affects):
     mutable = [c for c in changes if not c["immutable"] and c["change"] != "zzzz"]
     trunk = next((c for c in changes if bm_name(c) in ("dev", "main")), None)
 
-    # Categorize
     recovery = [c for c in mutable if "RECOVERY" in (c.get("desc") or "")]
     undescribed = [c for c in mutable if not c["empty"] and not has_desc(c)]
     has_agents = [c for c in changes if c.get("agents")]
@@ -178,7 +170,6 @@ def summary_action(changes, active, affects):
     bookmarked = [c for c in mutable if bm_name(c) and not c["empty"] and "RECOVERY" not in (c.get("desc") or "")]
     real_work = [c for c in mutable if not c["empty"] and has_desc(c) and "RECOVERY" not in c["desc"]]
 
-    # --- HEADER: where am I? ---
     if current:
         files = current.get("files")
         f = f" — {files} files" if files else ""
@@ -219,7 +210,6 @@ def summary_action(changes, active, affects):
                         print(f"    {line.strip()}")
     print()
 
-    # --- AGENTS: who else is here? ---
     if has_agents:
         print("\U0001f916 AGENTS:")
         for c in has_agents:
@@ -231,7 +221,6 @@ def summary_action(changes, active, affects):
                 print(f"  {ws}@ \u2192 {branch}: {a['title']}{warn}")
         print()
 
-    # --- NEEDS ATTENTION: what's broken or needs action? ---
     actions = []
     if undescribed:
         total_files = sum(c.get("files", 0) for c in undescribed)
@@ -259,7 +248,6 @@ def summary_action(changes, active, affects):
         print("\u2705 ALL CLEAN")
         print()
 
-    # --- BRANCHES: what work exists? ---
     print(f"\U0001f4e6 {len(bookmarked)} BRANCHES ({len(real_work)} changes with work)")
     for c in sorted(bookmarked, key=lambda x: x.get("timestamp", ""), reverse=True)[:10]:
         sync = "*" if bm_synced(c) is False else ""
@@ -275,12 +263,10 @@ def summary_action(changes, active, affects):
         print(f"  ... and {remaining} more")
     print()
 
-    # --- STALE: what's garbage? ---
     if recovery:
         print(f"\U0001f5d1\ufe0f  STALE: {len(recovery)} recovery commits (workspace debris)")
         print()
 
-    # --- TRUNK ---
     if trunk:
         print(f"TRUNK: {trunk['change']} [{bm_name(trunk)}] — {trunk.get('desc', '')[:50]}")
 
@@ -296,7 +282,6 @@ def summary_branches(changes, active, affects, full=False, deep=False):
     conflicts = [c for c in changes if c["conflict"]]
     trunk = next((c for c in changes if bm_name(c) in ("dev", "main")), None)
 
-    # Header
     if current:
         print(f'CURRENT: {current["change"]} — {current.get("desc") or "(no description)"}')
     if current:
@@ -327,7 +312,6 @@ def summary_branches(changes, active, affects, full=False, deep=False):
             print(f'FILES: {", ".join(shown)}{"..." if len(file_lines) > 5 else ""}')
     print()
 
-    # Branch grouping
     groups = {}
     def find_group(c, visited=None):
         if visited is None:
@@ -422,7 +406,6 @@ def summary_branches(changes, active, affects, full=False, deep=False):
             show_group(key, lin_groups[key])
     print()
 
-    # Agents
     lineage_agents = []
     other_agents = []
     if current:
@@ -455,7 +438,6 @@ def summary_branches(changes, active, affects, full=False, deep=False):
         print("AGENTS: none active")
     print()
 
-    # Problems
     def fmt_change(c):
         bm = f' [{bm_name(c)}]' if bm_name(c) else ""
         return f'{c["change"]}{bm}'

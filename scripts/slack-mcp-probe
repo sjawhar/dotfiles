@@ -1,5 +1,4 @@
 #!/usr/bin/python3 -I
-# Compare Slack MCP and auth.test identities without logging the credential.
 import hashlib
 import json
 import os
@@ -35,7 +34,6 @@ class NoRedirect(HTTPRedirectHandler):
     def redirect_request(
         self, req: Request, fp: IO[bytes], code: int, msg: str, headers: Message, newurl: str,
     ) -> None:
-        # An Authorization header applies only to the two fixed endpoints.
         return None
 
 
@@ -71,7 +69,6 @@ def post(url: str, payload: Mapping[str, object], headers: Mapping[str, str]) ->
         headers={**headers, "Content-Type": "application/json"}, method="POST",
     )
     try:
-        # A stream that keeps sending data need not hit the socket's idle timeout.
         previous = signal.signal(signal.SIGALRM, http_deadline)
         try:
             _ = signal.setitimer(signal.ITIMER_REAL, HTTP_TIMEOUT)
@@ -100,7 +97,6 @@ def rpc_result(headers: Message, body: bytes, call_id: int) -> dict[str, object]
     messages: Iterable[dict[str, object]]
     content_type = headers.get("content-type", "").partition(";")[0].strip().lower()
     if content_type == "text/event-stream":
-        # A response event may follow heartbeats or notifications and span several data lines.
         messages = (
             object_json(b"\n".join(line[5:].removeprefix(b" ") for line in event.splitlines()
                                    if line.startswith(b"data:")))
@@ -222,7 +218,6 @@ def main() -> int:
     except ProbeError as exc:
         error = str(exc)
     except (ValueError, UnicodeError):
-        # A malformed HTTP or JSON reply can echo the credential; never print its exception.
         error = "invalid_response"
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     ok = error == "-"

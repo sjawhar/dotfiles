@@ -52,11 +52,8 @@ def box(tmp_path: Path) -> dict[str, str]:
     shims = home / ".dotfiles" / "shims"
     scripts.mkdir(parents=True)
     shims.mkdir(parents=True)
-    # Every session is dead, so only the process scan can print anything.
     _executable(scripts / "omp-session-live", "#!/bin/sh\nexit 1\n")
-    # No containers, so the box half prints `boxscan ok 0 containers` and nothing else.
     _executable(shims / "docker", "#!/bin/sh\nexit 0\n")
-    # No process runs a session by its command line; `run_live` replaces this.
     _executable(shims / "ps", "#!/bin/sh\nexit 0\n")
 
     env = dict(os.environ)
@@ -126,9 +123,6 @@ def test_each_id_is_judged_on_its_own(box):
     assert [l.split()[1] for l in found] == [COACH]
 
 
-# -- `live` and `await`: what omp-session-live says ----------------------------------------------
-
-
 def session_live_says(box: dict[str, str], status: int, said: str = "") -> None:
     """The stub omp-session-live, beside the fixture's shims, exits STATUS with SAID on stderr."""
     _executable(Path(box["stubs"]).parent / "scripts" / "omp-session-live",
@@ -157,18 +151,12 @@ def test_await_says_unknown_when_its_last_answer_was_none(box):
         assert (done.returncode, done.stdout) == (code, f"{answer}\n"), done.stderr
 
 
-# -- `holder`: an omp on the host holding a session's transcript open for writing --------------
-
-# A descriptor's access mode, as the octal `flags:` of /proc/<pid>/fdinfo/<fd> shows it.
-WRITER = "02102001"  # O_WRONLY|O_APPEND|O_CLOEXEC|O_LARGEFILE: omp's own session writer
-READER = "02100000"  # O_RDONLY|O_CLOEXEC|O_LARGEFILE: a tool reading another session's file
-READ_WRITE = "0100002"  # O_RDWR|O_LARGEFILE
+WRITER = "02102001"
+READER = "02100000"
+READ_WRITE = "0100002"
 OTHER = "01a170e0-e386-7223-9afa-1de32c879230"
 SESSIONS = "/work/.omp/agent/sessions/-src"
 
-# How long `live` may take with ps, docker and omp-session-live stubbed, which leaves the host scan
-# and little else. On sami-devbox on 2026-11-17 it took 37.6 s at load 438 before the scan was one
-# pass, and about 1 s after it.
 BUDGET_SECONDS = 10
 
 
@@ -182,7 +170,6 @@ class FakeProc:
     def __init__(self, root: Path) -> None:
         self.root = root
         root.mkdir()
-        # A real /proc holds entries that are no process.
         (root / "self").mkdir()
         (root / "sys").mkdir()
 
@@ -343,7 +330,6 @@ def test_live_answers_inside_its_budget_on_this_host(box):
     omps = descriptors = 0
     for entry in Path("/proc").iterdir():
         try:
-            # Bytes: a comm is whatever a process set, and another test's is not UTF-8.
             if not entry.name.isdigit() or (entry / "comm").read_bytes().strip() != b"omp":
                 continue
             descriptors += len(os.listdir(entry / "fd"))

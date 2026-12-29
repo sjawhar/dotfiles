@@ -59,8 +59,6 @@ PREFERENCES_TEXT = (
     "Pin: release o=LP-PPA-git-core\n"
     "Pin-Priority: -1\n"
 )
-# The real tools the installer, lib.sh and the fakes call. Only these and the fakes are on PATH,
-# so the machine's own apt-get, dpkg-query and git are never reached.
 REAL_TOOLS = (
     "bash", "sh", "env", "mktemp", "install", "tee", "chmod", "mv", "rm", "cat", "grep", "awk",
     "dirname", "gpg", "dpkg", "ln", "readlink", "mkdir", "cmp", "true",
@@ -76,10 +74,6 @@ if [[ "${1:-}" == -n ]]; then
     fi
 fi
 exec "$@"''',
-    # mise's conda backend: `latest conda:git@LINE` prints CONDA_LATEST, `install [--force] conda:git@V`
-    # puts a git that prints CONDA_GIT_VERSION (V unless set) under MISE_DATA_DIR (an install already
-    # there stays unless --force, as mise's does), and `where conda:git@V` names that directory. Each
-    # call logs its directory too.
     "mise": r'''echo "mise $* MISE_DATA_DIR=${MISE_DATA_DIR:-} PWD=$PWD" >> "$CALL_LOG"
 [[ "${MISE_FAILS:-}" != 1 ]] || { echo "mise ERROR fake failure" >&2; exit 1; }
 command="$1" force=0 tool=""
@@ -110,7 +104,6 @@ case "${!#}" in
     https://keyserver.ubuntu.com/pks/lookup*) cat "$SERVED_KEY" ;;
     *) exit 22 ;;
 esac''',
-    # Answers the one query the installer makes, from one file per installed package.
     "dpkg-query": r'''echo "dpkg-query $*" >> "$CALL_LOG"
 [[ "$1 $2" == "-W -f=\${db:Status-Status} \${Version}" ]] || { echo "fake dpkg-query: unexpected call: $*" >&2; exit 2; }
 if [[ ! -f "$PKG_STATE/$3" ]]; then
@@ -118,7 +111,6 @@ if [[ ! -f "$PKG_STATE/$3" ]]; then
     exit 1
 fi
 printf 'installed %s' "$(<"$PKG_STATE/$3")"''',
-    # apt's refusal of a downgrade without --allow-downgrades, by dpkg's own comparison.
     "apt-get": r'''echo "apt-get $*" >> "$CALL_LOG"
 [[ "${1:-}" == update && $# == 2 && "$2" == -qq ]] && exit 0
 [[ "${1:-}" == install ]] || { echo "fake apt-get: unexpected call: $*" >&2; exit 100; }
@@ -150,7 +142,6 @@ exit 0''',
 printf 'git:\n  Installed: %s\n  Candidate: %s\n  Version table:\n' "$(cat "$PKG_STATE/git" 2>/dev/null || echo '(none)')" "$APT_CANDIDATE"''',
 }
 
-# The installed git, as Ubuntu and the PPA print it: the upstream version alone.
 GIT = r'''version="$(<"$PKG_STATE/git")"
 version="${version#*:}"
 echo "git version ${version%%-*}"'''

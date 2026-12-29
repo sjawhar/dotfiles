@@ -24,15 +24,9 @@ import sqlite3
 import sys
 import tempfile
 
-#: Not copied: gcloud's caches and per-call logs, the gcloud shim's retry slots (each directory makes its own), and the
-#: access-token cache, which the copy refills on its first call.
 NOT_COPIED = frozenset({"cache", "cli", "logs", "surface_data", ".gcloud-shim-retry-slots", "access_tokens.db"})
-#: Nor sqlite's sidecars: each store is copied whole through sqlite's backup.
 SQLITE_SIDECARS = ("-journal", "-wal", "-shm")
-#: Written into a finished copy before it is published, so a published directory is always a whole one.
 COMPLETE = ".gcloud-session-copied"
-#: How long the copy of one store waits for another gcloud that holds it. Past it the shim uses ORIGIN for this call
-#: and the next call tries again.
 STORE_WAIT_SECONDS = 30
 
 
@@ -63,7 +57,6 @@ def copy(origin: pathlib.Path, target: pathlib.Path) -> pathlib.Path:
                 shutil.copy2(entry, dest, follow_symlinks=False)
         (partial / COMPLETE).write_text(f"{origin}\n")
         try:
-            # rename(2) of a directory onto an existing non-empty one fails: a published copy is never replaced.
             os.rename(partial, target)
         except OSError:
             if not (target / COMPLETE).is_file():

@@ -47,12 +47,6 @@ def write_stub(directory: Path, name: str, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-# Every call is logged. `ps` without -a lists the running boxes ($STUB_RUNNING); `ps -a --filter
-# name=^<box>$` names a box that has a container ($STUB_CONTAINERS). `exec <box> sh -c …` is
-# box_runner_pid's probe: it answers a pid for a box in $STUB_RUNNER_BOXES and, for the old
-# session routes, the `pgrep -x omp` scan answers $STUB_OLD_SID. `exec --user ubuntu <box> CMD…`
-# runs CMD here, where the box's paths are the host's. `kill -s USR1 <box>` runs $STUB_ON_USR1, a
-# script that stands for the runner's answer. `inspect -f '{{.Id}}'` answers $STUB_CID.
 DOCKER_STUB = r"""
 echo "docker $*" >>"$STUB_CALLS"
 case "$1" in
@@ -245,7 +239,6 @@ class SessionWaiterTest2(SessionFileFixture):
         self.set_lines("containers", enrolling)
         got = self.run_bash(f"session_live_box {SID} {closing}")
         self.assertEqual((got.returncode, got.stdout), (0, f"{enrolling}\n"), got.stderr)
-        # A session file of another session, or of a box with no container, is not it.
         self.session_file(enrolling, OTHER_SID)
         got = self.run_bash(f"session_live_box {SID} {closing}")
         self.assertEqual((got.returncode, got.stdout), (1, "none\n"), got.stderr)
@@ -255,10 +248,6 @@ class SessionWaiterTest2(SessionFileFixture):
         self.assertEqual((got.returncode, got.stdout), (1, "none\n"), got.stderr)
 
 
-# The runner's answer to every restart request waiting in RUN_USER/agentbox-restart.d, as
-# agentbox-run.ts appends it: the line ends ` [request <id>]` and the request file goes. A shell
-# snippet for a stand-in runner; `other` first appends an answer under another caller's id, as when
-# two callers' requests reach the runner together.
 def reply(run_user: str, word: str, text: str, other: str = "") -> str:
     first = (f'printf "2026-11-15T22:00:00.000Z {other} [request another-caller]\\n" >>"{run_user}/agentbox-restart"\n'
              if other else "")
@@ -469,7 +458,6 @@ class RestartReasons(SessionFileFixture):
 
     def test_the_in_box_restart_says_why_for_each_reason(self) -> None:
         def runner(word: str, text: str, other: str = "") -> str:
-            # The trap's script, where $R is the box's runtime dir.
             return reply("$R", word, text, other).replace("\n", "; ")
 
         started = runner("started", f"session {SID}: hanging up omp (pid 77) to resume x")

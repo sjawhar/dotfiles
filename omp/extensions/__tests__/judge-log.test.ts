@@ -21,8 +21,6 @@ function harness(complete: (req: CompleteRequest) => Promise<Completion>, append
 		sessionManager: { getSessionFile: (): string | undefined => SESSION, getSessionId: () => "sid" },
 	};
 	const start = (toolCallId: string, args: unknown, toolName = "task") => handler({ toolCallId, toolName, args }, ctx);
-	// The fakes resolve at once, so every detached rating finishes inside the microtask queue; one macrotask turn
-	// (setImmediate) runs only after that queue has drained. No wall-clock wait.
 	const settle = () => {
 		const { promise, resolve } = Promise.withResolvers<void>();
 		setImmediate(resolve);

@@ -57,7 +57,6 @@ class MetadataStub(http.server.ThreadingHTTPServer):
     def answer(self, path: str, query: dict[str, list[str]]) -> tuple[int, str, str]:
         """(status, content type, body) for one GET."""
         text = "application/text"
-        # google-auth's ping (compute_engine/_metadata.py) GETs the bare root and wants a 200.
         if path in ("/", "/computeMetadata/"):
             return 200, text, "computeMetadata/\n"
         prefix = "/computeMetadata/v1"
@@ -77,7 +76,7 @@ class MetadataStub(http.server.ThreadingHTTPServer):
             return 200, text, f"projects/{NUMERIC_PROJECT}/zones/us-west4-a"
         if path == "/instance/service-accounts/":
             return 200, text, f"default/\n{self.account}/\n"
-        parts = path.split("/")  # ['', 'instance', 'service-accounts', who, leaf]
+        parts = path.split("/")
         if len(parts) == 5 and parts[1:3] == ["instance", "service-accounts"] and parts[3] in accounts:
             leaf = parts[4]
             if leaf == "" and query.get("recursive") == ["true"]:
@@ -98,7 +97,7 @@ class MetadataStub(http.server.ThreadingHTTPServer):
 class _Handler(http.server.BaseHTTPRequestHandler):
     server: MetadataStub
 
-    def do_GET(self) -> None:  # noqa: N802 - http.server's name
+    def do_GET(self) -> None:  # noqa: N802
         url = urllib.parse.urlsplit(self.path)
         self.server.requests.append(self.path)
         if self.headers.get("Metadata-Flavor") != "Google":

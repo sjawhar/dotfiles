@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# sami-rocqperf /mnt/nvme/sami, then /home/sami (to the stage), second run with the approved scope
-# cut (dispatch://INFRA-993 step 3, Main 2026-11-03). Each tree: a fresh listing (list-tree.sh,
-# pruning the cut trees), filtered and sharded on sami-devbox (EXCLUDE + SCOPE files), shard lists
-# streamed from the bucket, upload.sh. Tree names nvme-sami-2 and home-2: the 19 nvme-sami shards
-# of the first run are already on sami-devbox. The monitor freezes this unit while the read wait of
-# the disks in nv_devs is above 20 ms, and on any floor alert.
-# Run in $DEVBOX_COPY_DIR on /mnt/durable; nothing is written on rocqperf's /mnt/nvme or /.
 set -euo pipefail
 export DEVBOX_COPY_DIR=${DEVBOX_COPY_DIR:-/mnt/durable/sami/devbox-copy}
 cd "$DEVBOX_COPY_DIR"
@@ -14,7 +7,7 @@ BKT=gs://sami-devbox-copy-usw4
 DEV=sami@sami-devbox
 log() { echo "$(date -u +%FT%TZ) $*" >>driver.log; }
 
-tree() {  # NAME ROOT TARGET DEVS RULEFILE... -- MKSHARDS_ARG...
+tree() {
   local name=$1 root=$2 target=$3 devs=$4; shift 4
   local rules=() mk=() rb=() r
   while [[ $1 != -- ]]; do rules+=("$1"); shift; done; shift; mk=("$@")

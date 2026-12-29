@@ -7,27 +7,6 @@
 # Cloud project (default theorem-agent-infra).
 #
 # `pod-memory-peak` gives the value. This gives the SHAPE, and the shape answers two questions a
-# value cannot.
-#
-# 1. "Was the kill work, or teardown?" On 2026-11-05 a lane argued that an OOM kill landing
-#    straight after "Build completed successfully" was an artifact of teardown rather than a
-#    real need, and that raising the kind 64Gi -> 80Gi would be paying for nothing. Reasonable,
-#    and checkable: the series was a 48-minute monotonic climb -- 0.83 GiB, 0.94, 41.39, … 97.03,
-#    98.31, 99.62, 100.76, 101.78, then the pod gone. A teardown artifact is a flat profile with
-#    one sample at the end. This was work.
-#
-# 2. "Can this number be the container's charge at all?" That same pod had a 64Gi memory limit,
-#    so a reading of 101.78 GiB cannot be what the cgroup was charged -- it would have been
-#    killed at 64. Under gVisor the node accounts the sandbox's memory with the container, and
-#    here that inflated the figure by 59%. Compare any reading against the pod's own limit:
-#      kubectl get pod <pod> -n <ns> -o jsonpath='{.spec.containers[*].resources.limits.memory}'
-#    A reading at or above the limit means the series is inflated for that pod, NOT that the pod
-#    needed more.
-#
-# non-evictable only: anonymous pages plus unreclaimable slab, the memory that gets a pod killed.
-# One point every 60 s, measured over 575 gaps on five pods (median and mean 60.0 s,
-# longest 120 s where a sample was missed), so a spike shorter than that is invisible
-# in the shape too.
 set -uo pipefail
 
 pod="${1:-}"

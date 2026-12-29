@@ -51,7 +51,6 @@ class AgentboxFinish(unittest.TestCase):
         self.ssh_call = self.root / "ssh.json"
         self.at_stop = self.root / "entry-at-stop"
         self.kill_call = self.root / "kill-called"
-        # Record the registry at the irreversible boundary, not only after cmd_finish returns.
         write_stub(self.stubs, "tmux", '''python3 - "$@" <<'PY'
 import json, os, pathlib, sys
 pathlib.Path(os.environ["STUB_TMUX"]).write_text(json.dumps(sys.argv[1:]))
@@ -87,7 +86,6 @@ exit "${STUB_SSH_EXIT:-0}"''')
         }
 
     def run_finish(self, *args: str, extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        # kill is a shell builtin, so a PATH stub alone would NOT make an accidental kill safe.
         script = f'''source {shlex.quote(str(AGENTBOX))}
 kill() {{ printf '%s\\n' "$*" >>"$STUB_KILL"; return 90; }}
 cmd_finish "$@"
@@ -127,7 +125,6 @@ cmd_finish "$@"
         call = json.loads(self.tmux_call.read_text(encoding="utf-8"))
         self.assertEqual(call[:6], ["respawn-pane", "-k", "-t", "%7", "-c", str(self.home)])
         self.assertEqual(call[6:8], ["bash", "-c"])
-        # Execute the replacement shell's command safely: the stub bash reports its arguments.
         write_stub(self.stubs, "bash", 'printf "SHELL:%s\\n" "$*"')
         shell = subprocess.run(["/bin/bash", "-c", call[8]], env=self.env,
                                check=False, capture_output=True, text=True, timeout=10)

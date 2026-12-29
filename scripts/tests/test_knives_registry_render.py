@@ -26,7 +26,6 @@ from pathlib import Path
 from scripts.tests.test_dotfiles_follow import REGISTRY_V1, REGISTRY_V2, RegistryCopy
 
 DOTFILES = Path(__file__).resolve().parents[2]
-# The entry a person pastes into the copy: what `knives register` prints for a fork.
 HAND_EDIT = '\n[repos.pulumi]\nupstream = "https://github.com/pulumi/pulumi.git"\n'
 
 
@@ -36,7 +35,6 @@ class KnivesRegistryRender(RegistryCopy, unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.home = self.root / "home"
         self.home.mkdir()
-        # No big local disk: the render writes ~/.worktrees/oh-my-pi.
         self.nvme_root = self.root / "nvme"
         self.checkout = self.home / ".dotfiles"
         for name in ("scripts/knives-registry-render", "installers/lib.sh"):
@@ -81,7 +79,6 @@ class KnivesRegistryRender(RegistryCopy, unittest.TestCase):
         self.assertIn(f"{self.checkout}/knives/repos.toml", result.stderr)
         self.assertEqual(list(self.copy.parent.glob("repos.toml.*.*")), [], "no temporary file left behind")
 
-    # Red: the case that lost [repos.pulumi].
     def test_a_registry_change_refuses_to_replace_a_hand_edited_copy(self) -> None:
         self.first_render()
         edited = self.hand_edit()
@@ -99,7 +96,6 @@ class KnivesRegistryRender(RegistryCopy, unittest.TestCase):
         script.write_text(script.read_text() + "# one more comment line\n")
         self.assert_refused(self.render("--if-changed"), edited, record)
 
-    # Control: the same steps without the hand edit render as before.
     def test_an_unedited_copy_is_replaced_by_the_new_render(self) -> None:
         self.first_render()
         self.write_source(REGISTRY_V2)
@@ -116,15 +112,11 @@ class KnivesRegistryRender(RegistryCopy, unittest.TestCase):
         self.assertIn(f"copy {written}", self.render_record.read_text().splitlines())
 
     def test_the_record_names_the_real_path_of_the_file_it_rendered(self) -> None:
-        # `knives register` reads this line and tells a person to paste an entry there, not into
-        # the copy, which the render will not let stand.
         self.first_render()
         source = (self.checkout / "knives/repos.toml").resolve()
         self.assertIn(f"source {source}", self.render_record.read_text().splitlines())
 
     def test_the_record_names_the_target_of_a_symlinked_source(self) -> None:
-        # The real path, not the name the render was given: a source reached through a link
-        # records the file the link points at.
         target = self.checkout / "knives/registry-target.toml"
         target.write_text(REGISTRY_V1, encoding="utf-8")
         (self.checkout / "knives/repos.toml").unlink()
@@ -136,10 +128,6 @@ class KnivesRegistryRender(RegistryCopy, unittest.TestCase):
         self.assertNotIn(f"source {self.checkout / 'knives/repos.toml'}", lines)
 
     def test_a_source_whose_real_path_holds_a_line_break_records_no_source(self) -> None:
-        # A name with a line break cannot be one record line. Read the plain way, a name ending
-        # in one is cut to a shorter name that may be another file, and one inside a name adds
-        # record lines (here a second `copy` line, which made the next render refuse an
-        # unedited copy). The record names no source then, and stays five lines.
         for name in ("shared.toml\n", "a\ncopy 0000.toml"):
             with self.subTest(name=name):
                 (self.checkout / "knives/shared.toml").write_text("# another file\n", encoding="utf-8")
@@ -153,7 +141,6 @@ class KnivesRegistryRender(RegistryCopy, unittest.TestCase):
                 lines = self.render_record.read_text().splitlines()
                 self.assertEqual([line.split(" ")[0] for line in lines], ["sha256", "workspaces", "render", "copy", "source"])
                 self.assertEqual(lines[-1], "source ")
-                # The next change to the registry renders: nothing reads the copy as edited.
                 target.write_text(REGISTRY_V2, encoding="utf-8")
                 result = self.render("--if-changed")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -180,7 +167,6 @@ class KnivesRegistryRender(RegistryCopy, unittest.TestCase):
         self.assert_copy_renders(REGISTRY_V1 + HAND_EDIT)
 
     def test_removing_the_refused_copy_lets_the_next_run_render(self) -> None:
-        # The way out the refusal names: the entry goes into the source, the copy is removed.
         self.first_render()
         edited = self.hand_edit()
         record = self.render_record.read_text()
@@ -199,8 +185,6 @@ class KnivesRegistryRender(RegistryCopy, unittest.TestCase):
         self.render_record.write_text("".join(lines[:3]))
 
     def test_an_older_record_still_protects_a_hand_edit_when_the_source_is_the_one_it_names(self) -> None:
-        # The first run of this script on a machine: the record has no copy line, the source is
-        # the one the record names, and only the render script changed.
         self.first_render()
         self.legacy_record()
         edited = self.hand_edit()
@@ -219,8 +203,6 @@ class KnivesRegistryRender(RegistryCopy, unittest.TestCase):
         self.assert_copy_renders(REGISTRY_V1)
 
     def test_a_copy_with_no_record_is_rendered(self) -> None:
-        # Nothing says what the render last wrote (a copy install.sh wrote before the record
-        # existed), so there is nothing to protect it against.
         self.copy.parent.mkdir(parents=True)
         self.copy.write_text("# what install.sh wrote from an older knives/repos.toml\n")
         result = self.render("--if-changed")

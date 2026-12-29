@@ -83,8 +83,6 @@ class RestartWhenIdle(unittest.TestCase):
         return sum(call == STATUS for call in self.calls())
 
     def test_waits_for_dictations_meetings_and_unreadable_state_before_restarting(self) -> None:
-        # A restart during a dictation or a meeting loses it. During a meeting the dictation state
-        # reads idle, so the meeting state must be asked too.
         result = self.run_script("recording idle", "idle recording", "unreadable", "transcribing idle",
                                  "idle idle")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -98,7 +96,6 @@ class RestartWhenIdle(unittest.TestCase):
         self.assertEqual(self.calls().count(RESTART), 1)
 
     def test_a_file_that_is_not_one_json_array_of_strings_restarts_nothing(self) -> None:
-        # The daemon would start with no vocabulary at all. jq alone accepts a stream of documents.
         for content in ('["agent-c",', '{"terms": ["agent-c"]}', '["agent-c", 1]',
                         '["agent-c"]\n["Voxtype"]\n', "", "null"):
             with self.subTest(content=content):
@@ -136,7 +133,6 @@ class RestartWhenIdle(unittest.TestCase):
         self.assertEqual(self.calls(), ["systemctl --user is-active --quiet voxtype.service"])
 
     def test_finds_the_pinned_jq_when_the_path_has_only_mise_shims(self) -> None:
-        # mise shims hang in daemon context, so the script skips them and asks mise where jq is.
         root = Path(self.temp_dir.name)
         binaries = root / "isolated-bin"
         binaries.mkdir()

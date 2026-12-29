@@ -40,8 +40,6 @@ class Metadata(BaseHTTPRequestHandler):
                 if not value or value == "(unset)":
                     raise ValueError("missing credential")
                 if path.endswith("/token"):
-                    # gcloud-token-fast refreshes at 2400 s of a token's 3600 s life.
-                    # This TTL is below the cache's remaining life, including margin.
                     data = json.dumps({"access_token": value, "expires_in": 600, "token_type": "Bearer"}).encode()
                     self.reply(200, data, "application/json")
                 else:
@@ -49,7 +47,6 @@ class Metadata(BaseHTTPRequestHandler):
             except (OSError, subprocess.SubprocessError, ValueError):
                 self.reply(503, b"Box credential unavailable\n")
         else:
-            # In particular, no instance/id: this service does not make a box a Google VM.
             self.reply(404, b"Not found\n")
 
     def log_message(self, *_args) -> None:
