@@ -121,14 +121,24 @@ class AgentboxNoHostWrites(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def binds(self, *options: str) -> list[str]:
-        """The -v arguments of the docker run this launch would make."""
+    def run_args_of(self, *options: str) -> list[str]:
+        """Every argument of the docker run this launch would make."""
         script = f'source "{AGENTBOX}"\nSECRETSD_SOCK="{self.secretsd}"\n{NO_HOST}cmd_new {" ".join(options)} repo1 -- omp\n'
         result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                                 env=self.env, check=False, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr[-3000:])
-        args = self.run_args.read_text(encoding="utf-8").splitlines()
+        return self.run_args.read_text(encoding="utf-8").splitlines()
+
+    def binds(self, *options: str) -> list[str]:
+        """The -v arguments of the docker run this launch would make."""
+        args = self.run_args_of(*options)
         return [args[i + 1] for i, a in enumerate(args) if a == "-v" and i + 1 < len(args)]
+
+    def box_env(self, *options: str) -> dict[str, str]:
+        """The variables the box is started with (-e NAME=VALUE)."""
+        args = self.run_args_of(*options)
+        pairs = [v.split("=", 1) for f, v in zip(args, args[1:]) if f == "-e" and "=" in v]
+        return dict(pairs)
 
     @staticmethod
     def dest(bind: str) -> str:
@@ -195,6 +205,76 @@ class AgentboxNoHostWrites(unittest.TestCase):
     def test_the_environment_variable_does_the_same(self) -> None:
         self.env["AGENTBOX_NO_HOST_WRITES"] = "1"
         self.assertEqual(self.dest_binds(self.binds(), str(self.durable)), [])
+
+    # --- the way back: --dir, for the paths the flag takes away ---
+
+    def test_a_named_dir_the_allow_list_also_gives_is_writable(self) -> None:
+        """`--dir ~/.aws` asks for one writable host path by name. Without the flag the
+        allow-list's own bind is read-write and `new` says it needs no second mount; with the
+        flag that same bind is read-only, so the box got the path it asked for and could not
+        write it, and nothing said so."""
+        aws = self.home / ".aws"
+        aws.mkdir()
+        plain = self.dest_binds(self.binds("--dir", str(aws)), str(aws))
+        self.assertEqual(len(plain), 1, f"~/.aws is bound once by default: {plain}")
+        self.assertFalse(any(b.endswith(":ro") for b in plain), plain)
+        got = self.dest_binds(self.binds("--no-host-writes", "--dir", str(aws)), str(aws))
+        self.assertEqual(len(got), 1, f"~/.aws must still be bound once: {got}")
+        self.assertFalse(any(b.endswith(":ro") for b in got),
+                         f"a named --dir must be writable: {got}")
+
+    def test_a_named_dir_on_the_durable_disk_is_bound(self) -> None:
+        """The flag's own comment sends a run whose record must survive to --dir. The durable
+        disk is not bound under the flag, and `new` still answered "every box has the durable
+        disk" and bound nothing, so that record went to an empty lookalike in the box."""
+        lane = self.durable / "lane"
+        lane.mkdir()
+        self.assertEqual(self.dest_binds(self.binds("--dir", str(lane)), str(lane)), [],
+                         "by default the whole durable disk is bound and covers it")
+        got = self.dest_binds(self.binds("--no-host-writes", "--dir", str(lane)), str(lane))
+        self.assertEqual(len(got), 1, f"--dir on the durable disk must be bound: {got}")
+        self.assertFalse(any(b.endswith(":ro") for b in got), got)
+
+    def test_a_named_tree_src_only_reaches_through_a_symlink_is_bound(self) -> None:
+        """$SRC is redirected to an empty per-box directory under the flag, so neither ~/src nor
+        the trees its symlinks name is in the box; both were answered "every box has it"."""
+        tree = self.root / "trees" / "lane"
+        tree.mkdir(parents=True)
+        (self.root / "src" / "to-lane").symlink_to(tree)
+        self.assertTrue(self.dest_binds(self.binds("--dir", str(tree)), str(tree)),
+                        "by default the symlink in $SRC binds the tree at its own path")
+        for named in (tree, self.root / "src"):
+            with self.subTest(named=str(named)):
+                got = self.dest_binds(self.binds("--no-host-writes", "--dir", str(named)), str(named))
+                self.assertEqual(len(got), 1, f"--dir {named} must be bound: {got}")
+                self.assertFalse(any(b.endswith(":ro") for b in got), got)
+
+    def test_the_flag_is_read_before_the_dirs_it_changes(self) -> None:
+        """`new --dir PATH… --no-host-writes` is the order the usage line gives, and each --dir
+        was judged as it was read, so the same launch kept or dropped a path by flag order."""
+        aws = self.home / ".aws"
+        aws.mkdir()
+        after = self.dest_binds(self.binds("--dir", str(aws), "--no-host-writes"), str(aws))
+        self.assertEqual(len(after), 1, after)
+        self.assertFalse(any(b.endswith(":ro") for b in after), after)
+
+    # --- what the box is told about itself ---
+
+    def test_the_box_is_told_there_is_no_durable_disk(self) -> None:
+        """mount_args runs in a command substitution, so emptying DURABLE_DIR there never
+        reached session_env: the box was given the host's durable path, which it does not have,
+        and `agentbox doctor --here` compared the box's own disk with the host's figures for a
+        filesystem that is not bound."""
+        self.assertEqual(self.box_env().get("AGENTBOX_DURABLE"), str(self.durable))
+        box_env = self.box_env("--no-host-writes")
+        self.assertEqual(box_env.get("AGENTBOX_DURABLE"), "none", box_env)
+        self.assertNotIn("AGENTBOX_DURABLE_FS", box_env)
+
+    def test_the_box_is_told_it_cannot_write_the_host(self) -> None:
+        """A session in the box reads this to move again into a box with the same sandbox
+        (move_self_in_box); without it a re-box handed back every path the flag took away."""
+        self.assertNotIn("AGENTBOX_NO_HOST_WRITES", self.box_env())
+        self.assertEqual(self.box_env("--no-host-writes").get("AGENTBOX_NO_HOST_WRITES"), "1")
 
 
 if __name__ == "__main__":

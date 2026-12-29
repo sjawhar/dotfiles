@@ -1657,6 +1657,58 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("respawn-pane", respawn)
         self.assertIn("agentbox new --drop-gone-dirs -e OMP_SESSION_STORAGE=file --dir", respawn)
 
+    def test_a_box_that_cannot_write_host_paths_moves_again_into_one(self) -> None:
+        """`agentbox new --no-host-writes` is a box with no writable host path but the ones its
+        caller named, for a harness running replayed or untrusted sessions. The flag is in
+        neither the session environment nor the --dir list, so a re-box rebuilt the launcher
+        without it and the session came back with ~/src, the durable disk and every home
+        allow-list entry writable again -- the surface the flag was added to close
+        (dispatch://BET-831). The box reads AGENTBOX_NO_HOST_WRITES (session_env)."""
+        sid = "01a19700-0000-7000-8000-000000000d11"
+        nested = self.home / ".omp/agent/sessions/-lane" / f"2026-10-25T02-17-36-102Z_{sid}.jsonl"
+        nested.parent.mkdir(parents=True, exist_ok=True)
+        nested.write_text("{}\n", encoding="utf-8")
+        env = {"AGENTBOX_BOX": "agentbox-aaaaaaaaaaaa", "AGENTBOX_DIRS": f"{self.home}/lane",
+               "OMP_SESSION_ID": sid, "PI_SESSION_FILE": str(nested), "TMUX_PANE": "%7"}
+        sandboxed = {**env, "AGENTBOX_NO_HOST_WRITES": "1"}
+        dry = self.run_bash("cmd_move_self --dry-run", sandboxed)
+        self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+        words = shlex.split(next(l for l in dry.stdout.splitlines() if l.startswith("  agentbox new ")))
+        self.assertIn("--no-host-writes", words[:words.index("--")], words)
+        # The control: an ordinary box names no flag, so the line above is this box's own.
+        plain = self.run_bash("cmd_move_self --dry-run", env)
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        self.assertNotIn("--no-host-writes", plain.stdout)
+        # The pane's own command, not only the line the move prints.
+        self.target()
+        self.local_tmux.write_text("", encoding="utf-8")
+        moved = self.run_bash('move_own_omp() { return 1; }\ncmd_move_self', sandboxed)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        [respawn] = [c for c in self.local_tmux.read_text(encoding="utf-8").splitlines() if "respawn-pane" in c]
+        self.assertIn("agentbox new --drop-gone-dirs --no-host-writes", self.pane_command(respawn))
+
+    def test_a_launcher_rebuilt_in_such_a_box_names_the_flag_once(self) -> None:
+        """move_pane_command writes the `agentbox new` line of every same-host relaunch: a
+        re-box, a `move <id> --now` and a rolled-back `move --to`. In a box it adds the flag
+        whatever spec it is handed, so no future caller can lose the sandbox; a spec that
+        already names it is left as it is."""
+        sid = "01a19700-0000-7000-8000-000000020003"
+        sandboxed = {"AGENTBOX_NO_HOST_WRITES": "1"}
+        got = self.run_bash(f"move_pane_command {sid} /t/{sid}.jsonl --dir /lane", sandboxed)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertTrue(got.stdout.rstrip().endswith(
+            f"agentbox new --drop-gone-dirs --no-host-writes --dir /lane -- omp --resume /t/{sid}.jsonl"), got.stdout)
+        again = self.run_bash(f"move_pane_command {sid} /t/{sid}.jsonl --no-host-writes --dir /lane", sandboxed)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(again.stdout.count("--no-host-writes"), 1, again.stdout)
+        # On the host the recorded spec decides, as it does for every other option: a rollback
+        # respawns the pane of a box that had the flag, and that spec still carries it.
+        host = self.run_bash(f"move_pane_command {sid} /t/{sid}.jsonl --no-host-writes --dir /lane")
+        self.assertEqual(host.returncode, 0, host.stderr)
+        self.assertIn("--no-host-writes --dir /lane", host.stdout)
+        plain = self.run_bash(f"move_pane_command {sid} /t/{sid}.jsonl --dir /lane")
+        self.assertNotIn("--no-host-writes", plain.stdout)
+
     def test_only_dirs_drops_the_binds_a_box_inherited(self) -> None:
         """A re-box adds to the box's own --dir list, so a session could not shed a bind it had
         been given: SQLPAGE's box carried the whole shared /mnt/nvme/sami/wt into every new box
@@ -6823,6 +6875,28 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("kill -s SIGHUP agentbox-0123456789ab", (self.root / "STUB_DOCKER").read_text(encoding="utf-8"))
         self.assertEqual(self.move_log()[0][5], "moved")
+
+    def test_a_box_that_cannot_write_host_paths_moves_to_another_machine_into_one(self) -> None:
+        """`move --to` from a --no-host-writes box writes the spec the target's launcher and a
+        rollback here each run as `agentbox new <spec>`; without the flag in it the session came
+        back with writable host paths on either machine."""
+        transcript = self.moving_session()
+        self.target()
+        env = {"AGENTBOX_BOX": "agentbox-0123456789ab", "AGENTBOX_DIRS": str(self.lane),
+               "OMP_SESSION_ID": self.TO, "TMUX_PANE": "%81", "AGENTBOX_NO_HOST_WRITES": "1"}
+        moved = self.run_bash(f'move_own_omp() {{ echo 999999901; }}\ncd "{self.worktree}"\ncmd_move_to --to devbox --accept-orphans', env)
+        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
+        [job] = self.jobs()
+        [member] = json.loads(job.read_text(encoding="utf-8"))["members"]
+        self.assertEqual(member["resume"], str(transcript))
+        self.assertIn("--no-host-writes", member["spec"], member["spec"])
+        # The target's launcher line, which the host's relauncher writes from that spec.
+        write_stub(self.stubs, "docker", '[[ "$1" == inspect ]] && exit 1; printf "%s\\n" "$*" >>"$STUB_DOCKER"; exit 0')
+        run = self.run_bash(f'move_to_run "{job}"')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        [started] = [c for c in (self.remote / "TMUX").read_text(encoding="utf-8").splitlines() if c.startswith("new-")]
+        launcher = Path(started.rsplit(" ", 1)[1]).read_text(encoding="utf-8")
+        self.assertIn("--no-host-writes", launcher)
 
     def test_each_move_form_refuses_a_path_that_is_not_a_file(self) -> None:
         """A relaunch of a transcript path that is gone ends the new box, and the end of a box now

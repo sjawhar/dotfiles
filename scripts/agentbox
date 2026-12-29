@@ -139,11 +139,21 @@ if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == relaunch && "${2:-}" != --host-
     exec /usr/bin/python3 -B "$DOTFILES_DIR/scripts/agentbox-relaunch.py" "$@"
 fi
 SRC="${AGENTBOX_SRC:-$HOME/src}"
-# `agentbox new --no-host-writes`: the box gets no writable host path at all except the ones
-# its caller names with --dir. For a harness that runs untrusted or replayed sessions with
-# their tools on, where a write escaping into a lane's tree is the hazard, not a bug to find
-# afterwards. mount_args does the three parts: no durable bind, $SRC redirected to an empty
-# per-box directory, and every home allow-list entry read-only.
+# `agentbox new --no-host-writes`: the box loses the three sets of writable host paths every box
+# has otherwise. For a harness that runs untrusted or replayed sessions with their tools on,
+# where a write escaping into a lane's tree is the hazard, not a bug to find afterwards.
+# mount_args does the three parts: no durable bind, $SRC redirected to an empty per-box
+# directory, and every home allow-list entry read-only. A --dir is the way back to one writable
+# host path, and it works for a path in any of the three (box_dir_bound_why, and the allow-list
+# loop in mount_args, which binds a NAMED entry read-write).
+# What it does NOT take away: ~/.dotfiles and $DOTFILES_DIR, which every box binds read-write by
+# design, so a box with the flag can still write the checkout every session on the machine reads.
+# The flag also leaves the shared host paths a box is given for a purpose of its own: the compute
+# ledger, the grading farm's root, the disk gate's state, and the runtime directories under
+# /run/user/<uid> (forward, envoy, verified-grader) -- those are here for what they do, and a
+# caller who needs them closed should say so rather than read this flag as closing them.
+# A box started with the flag carries it into every box it moves into
+# (move_adds_no_host_writes), and tells the box through AGENTBOX_NO_HOST_WRITES (session_env).
 NO_HOST_WRITES=false
 [[ "${AGENTBOX_NO_HOST_WRITES:-}" == 1 ]] && NO_HOST_WRITES=true
 # A box's checkouts, and the template clone per repo every one of them is copied from
@@ -861,12 +871,23 @@ box_dir_private_why() {
 # A path that only LOOKS covered - typed under a root but leading out of it through a symlink or
 # `..` - is resolved out of it first and gets a bind of its own, so a wrong answer here costs at
 # most a redundant bind, never a path the box silently lacks.
+#
+# UNDER --no-host-writes three of these answers stop being true, and this function is where the
+# flag's one documented way back to a writable host path was lost: $SRC is redirected to an empty
+# per-box directory, so neither it nor a tree one of its symlinks names is in the box, and the
+# durable disk is not bound at all. A --dir naming one of those is the caller asking for that path
+# back, so nothing here covers it and mount_args binds it. The home allow-list is still answered
+# for, because mount_args binds a NAMED entry read-write (box_dir_named) rather than read-only,
+# which keeps the answer true and the destination bound once. The dotfiles, the Docker snapshot
+# and the grading farm's paths are bound under the flag exactly as without it.
 box_dir_bound_why() {
     local path="$1" p
-    [[ "$path" == "$SRC" ]] && { echo "every box has $SRC"; return 0; }
+    if ! $NO_HOST_WRITES; then
+        [[ "$path" == "$SRC" ]] && { echo "every box has $SRC"; return 0; }
+    fi
     [[ "$path" == "$HOME/.docker" ]] && { echo "every box has a private snapshot of the host Docker config at this path"; return 0; }
     [[ "$path" == "$HOME/.dotfiles" || "$path" == "$DOTFILES_DIR" ]] && { echo "every box has the dotfiles"; return 0; }
-    if [[ -n "$DURABLE_DIR" ]] && move_within "$path" "$DURABLE_DIR"; then
+    if ! $NO_HOST_WRITES && [[ -n "$DURABLE_DIR" ]] && move_within "$path" "$DURABLE_DIR"; then
         echo "every box has the durable disk $DURABLE_DIR"; return 0
     fi
     if [[ -n "$FARM_PKG" ]] && move_within "$path" "$FARM_PKG"; then
@@ -878,10 +899,12 @@ box_dir_bound_why() {
     if [[ -n "$FARM_BOXID" ]] && move_within "$path" "$FARM_BOXID"; then
         echo "every box has the grading farm's box identity $FARM_BOXID"; return 0
     fi
-    for p in "$SRC"/*; do
-        [[ -L "$p" ]] || continue
-        [[ "$(readlink -f "$p")" == "$path" ]] && { echo "every box has it already: $p links to it and $SRC is mounted"; return 0; }
-    done
+    if ! $NO_HOST_WRITES; then
+        for p in "$SRC"/*; do
+            [[ -L "$p" ]] || continue
+            [[ "$(readlink -f "$p")" == "$path" ]] && { echo "every box has it already: $p links to it and $SRC is mounted"; return 0; }
+        done
+    fi
     while read -r p; do
         [[ "$HOME/$p" == "$path" ]] && { echo "the box allow-list ($MOUNTS_FILE or its private part) gives every box this path read-write"; return 0; }
     done < <(mounts_of rw)
@@ -2696,7 +2719,16 @@ mount_args() {
             ln -sfn "$link" "$BOXES/$box/home/$p"
             continue
         fi
-        a+=(-v "$(readlink -f "$HOME/$p"):$HOME/$p$home_mode")
+        # A --dir naming this entry is the caller asking for this one host path back, writable,
+        # which is the way the flag leaves to one (NO_HOST_WRITES at the top of this file, and
+        # the private session store below, which sends a run whose record must survive to a
+        # --dir). box_dir_bound_why answers for the allow-list whether the flag is on or not, so
+        # the path is not in BOX_MOUNTS and this is its only bind.
+        if $NO_HOST_WRITES && box_dir_named "$HOME/$p"; then
+            a+=(-v "$(readlink -f "$HOME/$p"):$HOME/$p")
+        else
+            a+=(-v "$(readlink -f "$HOME/$p"):$HOME/$p$home_mode")
+        fi
     done < <(mounts_of rw)
     while read -r p; do
         [[ -e "$HOME/$p" ]] || continue
@@ -3038,12 +3070,23 @@ session_env() {
     local envoy_machine="${AGENTBOX_HOST:-$(hostname -s)}"
     e+=(-e "ENVOY_MACHINE_ID=${envoy_machine%%.*}")
     # The durable disk and the host's figures for it, which `agentbox doctor --here` compares
-    # with its own (DURABLE_CHECK); "none" on a host that has no durable directory.
-    if [[ -n "$DURABLE_DIR" ]]; then
+    # with its own (DURABLE_CHECK); "none" on a host that has no durable directory, and on a box
+    # that is not given one. --no-host-writes binds no durable disk, and mount_args empties
+    # DURABLE_DIR inside the command substitution that reads its binds, so this function, which
+    # the launcher runs after it in its own shell, still held the host's path: the box was told
+    # to use a directory it does not have, and the doctor compared its own disk with the host's
+    # figures for a filesystem that is not bound.
+    if [[ -n "$DURABLE_DIR" ]] && ! $NO_HOST_WRITES; then
         e+=(-e "AGENTBOX_DURABLE=$DURABLE_DIR" -e "AGENTBOX_DURABLE_FS=$(durable_fs)")
     else
         e+=(-e AGENTBOX_DURABLE=none)
     fi
+    # The sandbox itself, so that a session can read what its own box is: `agentbox move --self`
+    # and `move --to` in this box rebuild their `agentbox new` line from here (move_self_in_box,
+    # move_to_in_box), and a re-box without the flag would hand the session back ~/src, the
+    # durable disk and every home allow-list entry writable again. An `agentbox` run in the box
+    # reads this variable exactly as the launcher on the host does.
+    $NO_HOST_WRITES && e+=(-e AGENTBOX_NO_HOST_WRITES=1)
     e+=(-e "AGENTBOX_COMPUTE_INVENTORY=${COMPUTE_INVENTORY:-none}")
     # The box's disk limit, so a session and `agentbox doctor --here` can name the ceiling their
     # ENOSPC came from; 0 for a box started with --disk 0, which has no filesystem of its own.
@@ -4209,9 +4252,13 @@ cmd_new() {
     # given (/, $HOME, the box's private /tmp, runtime dir or ~/.omp/run), which a recorded spec
     # never holds (move_spec_usable leaves those out) and so means a broken spec, not a stale one.
     # Read before the loop, since add_box_dir refuses a non-directory as each --dir is read.
+    # --no-host-writes is read here for the same reason, one the usage line makes easy to meet:
+    # it changes which paths a box has, so box_dir_bound_why answers for a --dir by it, and a
+    # launch that named its dirs first judged them as an unsandboxed box's.
     for a in "$@"; do
         [[ "$a" == -- ]] && break
         [[ "$a" == --drop-gone-dirs ]] && drop_gone=true
+        [[ "$a" == --no-host-writes ]] && NO_HOST_WRITES=true
     done
     # session_env passes this to the box as AGENTBOX_DROP_GONE_DIRS, so the entrypoint's bind
     # check knows this launch is a resume and says an unbound --dir after the first instead of
@@ -7158,6 +7205,21 @@ move_spec_usable() {
     printf '%s\n' ${out[@]+"${out[@]}"}
 }
 
+# move_adds_no_host_writes SPEC…: true when an `agentbox new` line rebuilt from SPEC… must be
+# given --no-host-writes. A box started with that flag has it in its own environment
+# (AGENTBOX_NO_HOST_WRITES, session_env), so an `agentbox` run inside the box reads it exactly as
+# the host launcher reads the flag, and a box that cannot write host paths cannot be rebuilt into
+# one that can. The flag is not a --dir and not part of the session environment a move carries, so
+# before this a re-box, a `move <id> --now` and a rolled-back `move --to` each handed the session
+# back ~/src, the durable disk and every home allow-list entry, writable. A spec that already
+# names the flag is left as it is: the answer is no, and the caller's word is used once.
+move_adds_no_host_writes() {
+    $NO_HOST_WRITES || return 1
+    local w
+    for w in "$@"; do [[ "$w" == --no-host-writes ]] && return 1; done
+    return 0
+}
+
 # move_split_flags SPEC… [-- FLAG…]: the `agentbox new` options before the first `--` in
 # MOVE_SPLIT_SPEC and the omp launch flags after it (move_omp_flags) in MOVE_SPLIT_FLAGS. A spec
 # word is never `--` itself: it holds -e NAME=VALUE, --dir PATH and launcher flags.
@@ -7179,6 +7241,7 @@ move_pane_command() {
     flags=(${MOVE_SPLIT_FLAGS[@]+"${MOVE_SPLIT_FLAGS[@]}"})
     mapfile -t usable < <(move_spec_usable ${MOVE_SPLIT_SPEC[@]+"${MOVE_SPLIT_SPEC[@]}"})
     set -- ${usable[@]+"${usable[@]}"}
+    move_adds_no_host_writes "$@" && set -- --no-host-writes "$@"
     # The waker runs on the host after this box closes. XDG_CACHE_HOME belongs to the old box
     # and close_box removes it; ~/.cache/omp is a shared mount that survives the move. Make its
     # parent now: a failed shell redirection prevents the waker from starting at all.
@@ -7439,6 +7502,9 @@ move_self_in_box() {
     fi
     [[ -n "$resume" || "${PI_SESSION_FILE:-}" != *_"$sid".jsonl ]] || resume="$PI_SESSION_FILE"
     [[ -n "$resume" ]] || die "no transcript of session $sid can be read here, so a new box could not resume it; nothing was hung up"
+    # A box that cannot write host paths moves into another of the same kind, and the line
+    # printed below says so (move_adds_no_host_writes names what carried it here).
+    $NO_HOST_WRITES && spec+=(--no-host-writes)
     # A session on file storage stays on it in the new box, as an in-place restart keeps it there:
     # with this `agentbox new` makes the box without the session database route (cmd_new).
     [[ "${OMP_SESSION_STORAGE:-}" == sql ]] || spec+=(-e OMP_SESSION_STORAGE=file)
@@ -10898,6 +10964,10 @@ move_to_in_box() {
     [[ -n "$resume" || "${PI_SESSION_FILE:-}" != *_"$sid".jsonl ]] || resume="$PI_SESSION_FILE"
     [[ -n "$resume" ]] || die "no transcript of session $sid can be read here; nothing was hung up"
     [[ -f "$resume" ]] || die "the transcript of session $sid, $resume, is not a regular file, so $target could not resume it; nothing was hung up"
+    # The spec the TARGET's launcher runs, and a rollback here runs too. The relauncher that
+    # writes both lines is a host process, where NO_HOST_WRITES is the host's own, so only the
+    # spec can carry this box's sandbox to either of them.
+    $NO_HOST_WRITES && spec+=(--no-host-writes)
     # Where omp will resume: the transcript header's cwd, not this shell's (move_to_member).
     local hc
     hc="$(move_transcript_cwd "$resume")" && cwd="$hc"
