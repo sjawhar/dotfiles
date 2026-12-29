@@ -90,6 +90,8 @@ class OmpMemoryCeiling(unittest.TestCase):
         self.assertEqual(self.ceiling(ROCQPERF_KB, OMP_MEMINFO="/nonexistent")[0], "24G")
 
     def test_a_callers_value_is_clamped_at_four_times_the_default(self) -> None:
+        # A host whose share is under the floor is clamped at four times the floored default.
+        self.assertEqual(self.ceiling(BOUNDARY_KB - 1, OMP_MEMORY_MAX="200G")[0], "96G")
         self.assertEqual(self.ceiling(ROCQPERF_KB, OMP_MEMORY_MAX="200G")[0], "100G")
         value, stderr = self.ceiling(DEVBOX_KB, OMP_MEMORY_MAX="200G")
         self.assertEqual(value, "200G")
