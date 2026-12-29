@@ -64,6 +64,8 @@ type VendorBase = {
 	// INFRA-9191 ignores the option.
 	vendorBase(blocks: readonly string[], model: LiveModel | undefined, opts: { subagent: boolean; tools?: readonly string[] }): string[] | undefined;
 	vendorBasePayload(payload: unknown, model: LiveModel | undefined, opts: { subagent: boolean; tools?: readonly string[] }): unknown;
+	/** Defined when the module has a text for the model. */
+	resolveVariant?(model: LiveModel | undefined, opts: { subagent: boolean }): unknown;
 };
 
 // The agent directory of the running profile: omp's own resolver inside omp, else its override variable.
@@ -78,7 +80,8 @@ async function agentDir(): Promise<string> {
 
 // The file is checked at every use and imported again when it changed (a new install renames a new
 // directory over the old), so running sessions take an install at their next run or request.
-function vendorBaseTransform(): NamedTransform {
+function vendorBaseTransform(logger: ExtensionAPI["logger"]): NamedTransform {
+	let warned = false;
 	let loaded: { key: string; module: Promise<VendorBase> } | undefined;
 	const load = async (): Promise<VendorBase | undefined> => {
 		const path = join(await agentDir(), "vendor-base", "vendor-base.ts");
@@ -99,7 +102,16 @@ function vendorBaseTransform(): NamedTransform {
 		return loaded.module;
 	};
 	return {
-		blocks: async (blocks, model, run) => (await load())?.vendorBase(blocks, model, { subagent: run.subagent, tools: run.tools }),
+		blocks: async (blocks, model, run) => {
+			const module = await load();
+			const replaced = module?.vendorBase(blocks, model, { subagent: run.subagent, tools: run.tools });
+			// The module has a text for this model and did not find omp's base prompt: an omp whose headings changed.
+			if (!replaced && !warned && module?.resolveVariant?.(model, { subagent: run.subagent })) {
+				warned = true;
+				logger.warn("vendor base: omp's base prompt was not found, so the model gets omp's own prompt", { model: `${model?.provider}/${model?.id}`, version: module.VERSION });
+			}
+			return replaced;
+		},
 		payload: async (payload, model, run) => (await load())?.vendorBasePayload(payload, model, { subagent: run.subagent, tools: run.tools }),
 		version: async () => {
 			const module = await load();
@@ -111,7 +123,7 @@ function vendorBaseTransform(): NamedTransform {
 export default function experiments(pi: ExtensionAPI): void {
 	const gates = resolveGates(gateFile, process.env);
 	const live = liveExperiments(process.env.OMP_LIVE_EXPERIMENT_FILE || join(homedir(), ".omp", "live-experiment.json"), {
-		"vendor-base": vendorBaseTransform(),
+		"vendor-base": vendorBaseTransform(pi.logger),
 	});
 	let current: ExperimentRecord | undefined;
 	const stopped = new Set<Feature>();

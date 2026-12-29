@@ -690,9 +690,9 @@ PY
 if ! "$MISE" which forward >/dev/null 2>&1; then
     "$MISE" install forward
 fi
-if [[ "$role" = daemon ]] && ! "$MISE" which omp >/dev/null 2>&1; then
-    # No version: mise installs the one mise.toml pins.
-    "$MISE" install "github:sjawhar/oh-my-pi"
+if [[ "$role" = daemon ]]; then
+    # The relay's own omp release, before its service starts, and the extension that belongs to that release.
+    "$DOTFILES_DIR/forward/omp-browser-relay" install
 fi
 
 mkdir -p "${HOME}/.config/systemd/user"
@@ -770,7 +770,6 @@ for unit in "${units[@]}"; do
 done
 
 if [ "${1:-}" = daemon ]; then
-    "$MISE" exec "github:sjawhar/oh-my-pi" -- omp browser-relay install --dir "$HOME/.omp/browser-relay/extension"
     # A Flatpak Chrome cannot see ~/.omp by default, so "Load unpacked" below
     # would not even be able to open the directory. Grant read-only access to
     # exactly that path; the sandbox already shares the network namespace, so

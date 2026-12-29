@@ -4,20 +4,20 @@ signal into the ones shims/omp stops and the ones it leaves running, and name th
 
 shims/omp runs each session in a scope of its own and, when omp ends by a signal, stops what the session left there
 (scope_cleanup). Not everything in the scope is the session's. omp's daemon broker (`omp __omp_worker_daemon_broker`)
-serves every session in one project directory and is meant to outlive the omp that started it, yet it runs in that
-omp's scope, and so do the services it starts. At 09:24Z on 2026-12-24 one broker ran in session 01a280fc's scope with
-35 services of about 15 other sessions; at 09:02:10Z that day a planned restart of session 01a29a1d stopped its
-scope's broker and the detached service sb77-restored-resume-quota with it (dispatch://INFRA-9191).
+serves every session in one project directory, and from omp 19 on every session of the user (`omp
+__omp_worker_daemon`). It is meant to outlive the omp that started it, yet it runs in that omp's scope, and so do the
+services it starts. At 09:24Z on 2026-12-24 one broker ran in session 01a280fc's scope with 35 services of about 15
+other sessions; at 09:02:10Z that day a planned restart of session 01a29a1d stopped its scope's broker and the
+detached service sb77-restored-resume-quota with it (dispatch://INFRA-9191).
 
 Left running (keep):
   - each broker;
   - a detached service, wherever its broker is: a process whose stdout or stderr is the output.log of a broker record
-    (<runtime dir>/daemons/<name>/), where the broker sends a detached service's output;
+    (<folder>/daemons/<name>/, or <folder>/units/<id>/ of omp 19), where the broker sends a detached service's output;
   - a process that carries another session's OMP_SESSION_ID: only the broker brings one into this scope, and what it
     started can outlive its service (a bazel server a service's build forked, in the readings of 2026-12-24);
   - a process the broker started (its child) that the session started in persist mode, that has no record found,
-    or that is one of omp's own daemons (a record with no owner). The record is the meta.json the broker writes
-    beside output.log;
+    or that is one of omp's own daemons (a record with no owner). scripts/omp_services.py reads the records;
   - what each of those started: its children, the members of the process sessions they lead and, for a service, every
     process with the service's OMP_SESSION_ID and PI_TOOL_CALL_ID (the bash tool call that started it). The last
     catches a daemon a service starts the way `ssh -f` does: a second fork into a session of its own, its parent
@@ -32,19 +32,18 @@ Output, tab-separated, one line each: `session <id or empty>`, then `keep <pid> 
 """
 
 import collections
-import json
 import os
 import re
 import sys
+from pathlib import Path
 
-BROKER = b"__omp_worker_daemon_broker"
-DETACHED_LOG = re.compile(r"^(/.+/daemons/([^/]+))/output(?:\.previous)?\.log(?: \(deleted\))?$")
+from omp_services import RUNNERS, Service, services
+
+DETACHED_LOG = re.compile(r"^/.+/(?:daemons|units)/([^/]+)/output(?:\.previous)?\.log(?: \(deleted\))?$")
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-WANTED = ("OMP_SESSION_ID", "PI_TOOL_CALL_ID", "OMP_DAEMON_RUNTIME_DIR")
+WANTED = ("OMP_SESSION_ID", "PI_TOOL_CALL_ID", *RUNNERS.values())
 # A record is written after its process starts; this much earlier still counts, for the rounding of btime.
 RECORD_SLACK_S = 60
-# A broker record's `daemon` snapshot (meta.json): name, pid, processStart, persist, detached, owner, …
-Record = dict[str, object]
 
 
 class Proc:
@@ -76,8 +75,13 @@ class Proc:
             except OSError:
                 continue
             if found:
-                self.log = found.group(2)
+                self.log = found.group(1)
                 break
+
+    @property
+    def folder(self) -> str:
+        """Where this process, a broker, keeps its records; empty for any other process."""
+        return next((self.env.get(name, "") for arg, name in RUNNERS.items() if arg in self.argv), "")
 
     @property
     def session(self) -> str:
@@ -109,35 +113,20 @@ def boot() -> tuple[str, int]:
     return boot_id, btime
 
 
-def records(runtime: str, wanted: dict[int, Proc]) -> dict[int, Record]:
-    """The broker's record of each process in WANTED, from RUNTIME/daemons/*/meta.json, matched by pid and start
-    (processStart is `<boot id>:<start time>`). A runtime directory can hold thousands of records (26,237 for
-    ~/src/legion on 2026-12-24), so only those written since the oldest of these processes started are read."""
+def records(folder: str, wanted: dict[int, Proc]) -> dict[int, Service]:
+    """The broker's record of each process in WANTED, matched by pid and start. A broker's folder can hold thousands of
+    records (26,237 for ~/src/legion on 2026-12-24), so only those written since the oldest of these processes started
+    are read. A folder that cannot be read gives none, and its processes stay."""
     boot_id, btime = boot()
-    hz = os.sysconf("SC_CLK_TCK")
-    since = btime + min(proc.start for proc in wanted.values()) / hz - RECORD_SLACK_S
-    found: dict[int, Record] = {}
+    since = btime + min(proc.start for proc in wanted.values()) / os.sysconf("SC_CLK_TCK") - RECORD_SLACK_S
+    found: dict[int, Service] = {}
     try:
-        entries = list(os.scandir(os.path.join(runtime, "daemons")))
-    except OSError:
-        return found
-    for entry in entries:
-        meta = os.path.join(entry.path, "meta.json")
-        try:
-            if os.stat(meta).st_mtime < since:
-                continue
-            with open(meta, encoding="utf-8") as f:
-                loaded: object = json.load(f)
-        except (OSError, ValueError):
-            continue
-        daemon = loaded.get("daemon") if isinstance(loaded, dict) else None
-        if not isinstance(daemon, dict):
-            continue
-        record: Record = {str(key): value for key, value in daemon.items()}
-        pid = record.get("pid")
-        proc = wanted.get(pid) if isinstance(pid, int) else None
-        if proc and record.get("processStart") in (None, f"{boot_id}:{proc.start}"):
-            found[proc.pid] = record
+        for service in services(Path(folder), since):
+            proc = wanted.get(service.pid)
+            if proc and service.started in ("", f"{boot_id}:{proc.start}"):
+                found[proc.pid] = service
+    except (OSError, ValueError):
+        return {}
     return found
 
 
@@ -160,7 +149,7 @@ def main() -> int:
             led[proc.sid].append(proc.pid)
         if proc.call:
             calls[proc.call].append(proc.pid)
-    brokers = {pid for pid, proc in procs.items() if BROKER in proc.argv}
+    brokers = {pid for pid, proc in procs.items() if any(arg in proc.argv for arg in RUNNERS)}
 
     def family(seed: int, by_call: bool) -> set[int]:
         out, todo = {seed}, [seed]
@@ -198,25 +187,24 @@ def main() -> int:
 
     own: dict[str, dict[int, Proc]] = collections.defaultdict(dict)
     for root in roots:
-        runtime = procs[procs[root].ppid].env.get("OMP_DAEMON_RUNTIME_DIR", "")
-        if session and runtime:
-            own[runtime][root] = procs[root]
-    found: dict[int, Record] = {}
-    for runtime, wanted in own.items():
-        found.update(records(runtime, wanted))
+        folder = procs[procs[root].ppid].folder
+        if session and folder:
+            own[folder][root] = procs[root]
+    found: dict[int, Service] = {}
+    for folder, wanted in own.items():
+        found.update(records(folder, wanted))
 
     for root in roots:
         record = found.get(root)
-        name = str(record.get("name", "?")) if record else ""
         by_call = True
         if not session:
             reason, by_call = "a process omp's broker runs, for a session not known", False
         elif record is None:
             reason, by_call = "a process omp's broker runs, with no record found", False
-        elif record.get("detached") or record.get("persist"):
-            reason = f"{'detached' if record.get('detached') else 'persist'} service {name}"
-        elif not record.get("owner"):
-            reason, by_call = f"omp's daemon {name}", False
+        elif record.outlives:
+            reason = f"{record.outlives} service {record.name}"
+        elif not record.owner:
+            reason, by_call = f"omp's daemon {record.name}", False
         else:
             continue  # a session-mode service of this session: it ends with the session
         hold(family(root, by_call), reason)

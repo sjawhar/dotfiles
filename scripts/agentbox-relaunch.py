@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import unquote, urlsplit
 
+from omp_services import folders, services
+
 ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 FILE_ID = re.compile(r"_(" + ID.pattern + r")\.jsonl$")
 PROC = Path("/proc")
@@ -266,18 +268,11 @@ def ledger_pending(path: Path, start: int) -> bool:
 
 
 def owned_service(s: Session) -> bool:
-    # The same registry that agentbox move reads. Broker-managed services can
+    # The same records that agentbox move reads. Broker-managed services can
     # already be reparented outside the pane even though they belong to this session.
     env = environment(PROC / str(s.proc.pid))
     run = Path(env.get("OMP_RUN_DIR") or Path(s.home) / ".omp/run")
-    for meta in run.glob("daemons/*/daemons/*/meta.json"):
-        try:
-            daemon = message(entry(meta.read_bytes()).get("daemon"))
-        except FileNotFoundError:
-            continue
-        if daemon.get("owner") == s.sid and daemon.get("state") not in (None, "", "exited", "stopped", "failed"):
-            return True
-    return False
+    return any(service.live and service.owner == s.sid for folder in folders(run) for service in services(folder))
 
 
 def pane_pid(s: Session) -> int:
