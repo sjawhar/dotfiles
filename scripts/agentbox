@@ -12035,7 +12035,16 @@ check_durable() {
     d="${AGENTBOX_DURABLE:-}"
     case "$d" in
         "") fail "durable disk: this box predates the durable-disk bind (no AGENTBOX_DURABLE), so /mnt/durable/<user> here is not the durable disk; relaunch it at a safe point with: agentbox move --self"; return 0;;
-        none) echo "note box: no durable disk (the host has no /mnt/durable/<user>)"; return 0;;
+        none)
+            # "none" has two reasons and they send a reader to different places: the host has no
+            # such directory, or this box was started with --no-host-writes, which binds none
+            # although the host has one.
+            if [ "${AGENTBOX_NO_HOST_WRITES:-}" = 1 ]; then
+                echo "note box: no durable disk: this box was started with --no-host-writes, which binds none; a path it must keep is a --dir of its own"
+            else
+                echo "note box: no durable disk (the host has no /mnt/durable/<user>)"
+            fi
+            return 0;;
     esac
     gib() { awk -v b="$1" "BEGIN { printf \"%.0f\", b / 1073741824 }"; }
     read -r hdev hblocks hbsize havail <<<"${AGENTBOX_DURABLE_FS:-}"
