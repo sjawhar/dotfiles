@@ -11160,7 +11160,9 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         step = self.m.Step("staging recovery", True)
         step.recovery_stagings = (str(self.staging),)
         step.recheck = 10
-        now = time.monotonic()
+        # A whole number of seconds: then started + 10 - started is exactly 10. Near a power of
+        # two (a clock of 502.3 s, say) the sum loses its last bit and gives 9.999999999999943.
+        now = float(int(time.monotonic()))
         reads = []
 
         def read(recovery: Any, quiet: bool = False) -> Any:
