@@ -666,13 +666,15 @@ codexResets:
 # the routed gh with no MISE_* variable. Images before it named their paranoid
 # global config, /opt/mise/config.toml, only through MISE_GLOBAL_CONFIG_FILE,
 # and pods of them still run. Without it, mise in an eval cell there refuses a
-# /work checkout's mise config ("Config files in ... are not trusted"), and
-# shims/gh-app-token's agent-secrets client, run in /opt/sami/dotfiles, reads
-# /opt/mise/config.toml as the project config mise/config.toml of /opt and
-# refuses it ("error parsing config file: /opt/mise/config.toml"): 131
-# refused App token mints in one pod's decisions.log on 2026-12-25. Names, not
-# a MISE_ prefix: under that prefix mise also reads credentials, such as
-# MISE_GITHUB_TOKEN and MISE_SOPS_AGE_KEY.
+# /work checkout's mise config ("Config files in ... are not trusted"), which
+# is why the name stays here; shims/gh-app-token's agent-secrets client, run in
+# /opt/sami/dotfiles, read /opt/mise/config.toml as the project config
+# mise/config.toml of /opt and refused it there too ("error parsing config
+# file: /opt/mise/config.toml": 131 refused App token mints in one pod's
+# decisions.log on 2026-12-25), until the shim gave mise a ceiling on that
+# search (mise_tool_environment, 2026-12-29), so a mint no longer waits on this
+# name. Names, not a MISE_ prefix: under that prefix mise also reads
+# credentials, such as MISE_GITHUB_TOKEN and MISE_SOPS_AGE_KEY.
 eval:
   envPassthrough:
     names:
