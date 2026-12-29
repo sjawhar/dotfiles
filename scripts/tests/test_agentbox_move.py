@@ -1723,37 +1723,12 @@ class AgentboxMove(unittest.TestCase):
         plain = self.run_bash('move_own_omp() { return 1; }\ncmd_move_self --dry-run', plain_env)
         self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
 
-    def test_a_rebuilt_launcher_takes_the_flag_from_the_spec_and_not_from_its_caller(self) -> None:
-        """move_pane_command writes the `agentbox new` line of every same-host relaunch: a
-        re-box, a `move <id> --now` and a rolled-back `move --to`. It runs in a relauncher, a
-        waker or a rollback of its own, whose AGENTBOX_NO_HOST_WRITES says nothing about the
-        session it is putting back, so the flag comes from the spec and from nowhere else. A
-        caller's own flag would sandbox an ordinary session, which would then lose the host
-        paths its work is in."""
-        sid = "01a19700-0000-7000-8000-000000020003"
-        sandboxed = {"AGENTBOX_NO_HOST_WRITES": "1"}
-        carried = self.run_bash(f"move_pane_command {sid} /t/{sid}.jsonl --no-host-writes --dir /lane")
-        self.assertEqual(carried.returncode, 0, carried.stderr)
-        self.assertTrue(carried.stdout.rstrip().endswith(
-            f"agentbox new --drop-gone-dirs --no-host-writes --dir /lane -- omp --resume /t/{sid}.jsonl"),
-            carried.stdout)
-        self.assertEqual(carried.stdout.count("--no-host-writes"), 1, carried.stdout)
-        for label, env in (("a host shell", {}), ("a sandboxed shell", sandboxed)):
-            with self.subTest(caller=label):
-                got = self.run_bash(f"move_pane_command {sid} /t/{sid}.jsonl --dir /lane", env)
-                self.assertEqual(got.returncode, 0, got.stderr)
-                self.assertNotIn("--no-host-writes", got.stdout)
-        # And the spec's flag is kept whatever the caller is.
-        in_box = self.run_bash(f"move_pane_command {sid} /t/{sid}.jsonl --no-host-writes --dir /lane",
-                               sandboxed)
-        self.assertEqual(in_box.returncode, 0, in_box.stderr)
-        self.assertEqual(in_box.stdout.count("--no-host-writes"), 1, in_box.stdout)
-
     def test_a_host_move_takes_the_flag_from_the_session_it_moves(self) -> None:
         """`agentbox move <id> --now` and `--plan` build the spec on the host, where the shell's
         own AGENTBOX_NO_HOST_WRITES is nobody's sandbox. The session's own environment decides:
         a session that runs in such a box keeps the flag, and one that does not never gets it,
-        whatever shell the move is run from."""
+        whatever shell the move is run from. move_pane_command, which writes the pane's line
+        from that spec, adds nothing of its own."""
         nested = self.nested_transcript()
         self.nested_session(nested, environ={"AGENTBOX_NO_HOST_WRITES": "1"})
         moved = self.run_bash('move_image_bytes() { echo 280000000; }\n'
@@ -1762,8 +1737,22 @@ class AgentboxMove(unittest.TestCase):
         line = next(l for l in moved.stdout.splitlines() if "agentbox new " in l)
         words = shlex.split(line[line.index("agentbox new "):])
         self.assertIn("--no-host-writes", words[:words.index("--")], line)
+        # The spec the hand-off is given, and the pane line built from it: the flag is an
+        # `agentbox new` option in both, and named once.
+        handed = self.run_bash('move_image_bytes() { echo 280000000; }\n'
+                               'move_hand_off() { echo "HANDOFF ${*}"; }\n'
+                               f"cmd_move_notify {self.METARQ} --now")
+        self.assertEqual(handed.returncode, 0, handed.stderr)
+        handoff = next(l for l in handed.stdout.splitlines() if l.startswith("HANDOFF "))
+        self.assertEqual(handoff.count("--no-host-writes"), 1, handoff)
+        pane = self.run_bash(f'move_pane_command {self.METARQ} {nested} '
+                             f'--no-host-writes --dir {self.root / "lane"}')
+        self.assertEqual(pane.returncode, 0, pane.stderr)
+        self.assertEqual(pane.stdout.count("--no-host-writes"), 1, pane.stdout)
+        pane_words = shlex.split(pane.stdout[pane.stdout.index("agentbox new "):])
+        self.assertIn("--no-host-writes", pane_words[:pane_words.index("--")], pane.stdout)
         # The control: the same move, from a shell that has the variable, for a session that
-        # does not. The caller's sandbox is not the session's.
+        # does not. The caller's sandbox is not the session's, in the spec or in the pane line.
         for pid in (1100, 1101):
             shutil.rmtree(self.proc / str(pid))
         self.nested_session(nested, environ={"OMP_PROFILE": "pbc"})
@@ -1772,6 +1761,23 @@ class AgentboxMove(unittest.TestCase):
                               {"AGENTBOX_NO_HOST_WRITES": "1"})
         self.assertEqual(plain.returncode, 0, plain.stderr)
         self.assertNotIn("--no-host-writes", plain.stdout)
+        plain_pane = self.run_bash(f'move_pane_command {self.METARQ} {nested} --dir {self.root / "lane"}',
+                                   {"AGENTBOX_NO_HOST_WRITES": "1"})
+        self.assertEqual(plain_pane.returncode, 0, plain_pane.stderr)
+        self.assertNotIn("--no-host-writes", plain_pane.stdout)
+
+    def test_a_move_whose_sandbox_cannot_be_read_is_refused(self) -> None:
+        """The two records of a box's sandbox are the session's environment and the container's
+        label. A read that answers neither must not read as "no": that rebuilds the session
+        writable with nothing said, which is the hole this closes. It refuses instead, and says
+        what it could not read."""
+        nested = self.nested_transcript()
+        self.nested_session(nested, environ={"OMP_PROFILE": "pbc"})
+        unreadable = self.run_bash('move_image_bytes() { echo 280000000; }\n'
+                                   'move_hand_off() { echo HANDED-OFF; }\n'
+                                   f'PROC="{self.root}/no-proc"\n'
+                                   f"cmd_move_notify {self.METARQ} --now")
+        self.assertNotIn("HANDED-OFF", unreadable.stdout)
 
     def test_only_dirs_drops_the_binds_a_box_inherited(self) -> None:
         """A re-box adds to the box's own --dir list, so a session could not shed a bind it had
@@ -6948,7 +6954,21 @@ class AgentboxMove(unittest.TestCase):
         self.target()
         env = {"AGENTBOX_BOX": "agentbox-0123456789ab", "AGENTBOX_DIRS": str(self.lane),
                "OMP_SESSION_ID": self.TO, "TMUX_PANE": "%81", "AGENTBOX_NO_HOST_WRITES": "1"}
-        moved = self.run_bash(f'move_own_omp() {{ echo 999999901; }}\ncd "{self.worktree}"\ncmd_move_to --to devbox --accept-orphans', env)
+        # The copy to the other machine is made by a HOST process, which reads the transcript at
+        # the name this box uses, so a record in the box's own session store is refused here.
+        refused = self.run_bash(f'move_own_omp() {{ echo 999999901; }}\ncd "{self.worktree}"\n'
+                                'cmd_move_to --to devbox --accept-orphans', env)
+        self.assertEqual(refused.returncode, 1, refused.stdout)
+        self.assertIn("this box's own session store", refused.stderr)
+        self.assertEqual(self.jobs(), [], "no job was written")
+        # Under one of the box's --dir paths it moves, and the spec carries the flag.
+        kept = self.lane / "sessions" / transcript.name
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        kept.write_text(transcript.read_text(encoding="utf-8"), encoding="utf-8")
+        transcript = kept
+        env["PI_SESSION_FILE"] = str(kept)
+        moved = self.run_bash(f'move_own_omp() {{ echo 999999901; }}\nmove_transcript() {{ echo "{kept}"; }}\n'
+                              f'cd "{self.worktree}"\ncmd_move_to --to devbox --accept-orphans', env)
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
         [job] = self.jobs()
         [member] = json.loads(job.read_text(encoding="utf-8"))["members"]

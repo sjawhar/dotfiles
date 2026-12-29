@@ -296,13 +296,27 @@ class AgentboxNoHostWrites(unittest.TestCase):
                 self.assertTrue(got, f"still bound, to read: {destination}")
                 self.assertTrue(all(b.endswith(":ro") for b in got), got)
 
-    def writable_host_binds(self, binds: list[str]) -> list[str]:
-        """Every bind the box can write whose SOURCE is a host path outside this box's own
-        tree. The source is what decides: a destination says where the box sees a path, the
-        source says whose file a write there lands in."""
-        private = [str(self.root / "boxes"), str(self.root / "disks"), str(self.root / "run")]
+    def box_name(self, args: list[str]) -> str:
+        """The name docker is given for this box: the one directory under boxes/, disks/ and
+        run/ that is this box's own."""
+        name = args[args.index("--name") + 1]
+        self.assertRegex(name, r"^agentbox-[0-9a-f]{12}$", name)
+        return name
+
+    def writable_host_binds(self, args: list[str]) -> list[str]:
+        """Every bind the box can write whose SOURCE is a host path outside THIS box's own
+        directories. The source is what decides: a destination says where the box sees a path,
+        the source says whose file a write there lands in. Another box's directory under the
+        same roots is a host path like any other, so only this box's own name is exempt."""
+        box = self.box_name(args)
+        # The box's own: boxes/<box>, run/<box>, disks/<box> and the storage image
+        # disks/<box>.storage, which is this box's private disk and no other's.
+        private = [str(self.root / "boxes" / box), str(self.root / "run" / box),
+                   str(self.root / "disks" / box), str(self.root / "disks" / f"{box}.storage")]
         writable = []
-        for bind in binds:
+        for i, bind in enumerate(args):
+            if (args[i - 1] if i else "") != "-v":
+                continue
             parts = bind.split(":")
             if len(parts) < 2 or not parts[0].startswith("/"):
                 continue  # `-v /var/lib/docker`, an anonymous volume with no host source
@@ -317,19 +331,26 @@ class AgentboxNoHostWrites(unittest.TestCase):
         """The holes this closes were each a bind nobody thought of, so the test is a sweep of
         the whole list and not a sample of the paths someone remembered. The list it is read
         against is the one the flag's own description names."""
-        self.assertTrue(self.writable_host_binds(self.binds()),
+        self.assertTrue(self.writable_host_binds(self.run_args_of()),
                         "by default a box writes host paths, which is what the flag is about")
         lane = self.durable / "lane"
         lane.mkdir()
-        binds = self.binds("--no-host-writes", "--dir", str(self.work), "--dir", str(lane))
+        args = self.run_args_of("--no-host-writes", "--dir", str(self.work), "--dir", str(lane))
         named = [str(self.work), str(lane), f"{self.home}/.cache/omp/agentbox"]
-        left = [b for b in self.writable_host_binds(binds)
+        left = [b for b in self.writable_host_binds(args)
                 if not any(b.split(":")[0] == p or b.split(":")[0].startswith(p + "/") for p in named)]
         self.assertEqual(left, [], f"writable host binds the flag names nowhere: {left}")
+        binds = [b for i, b in enumerate(args) if (args[i - 1] if i else "") == "-v"]
         for path in named:
             got = self.dest_binds(binds, path)
             self.assertEqual(len(got), 1, f"{path}: {got}")
             self.assertFalse(got[0].endswith(":ro"), got)
+        # The disks the box's own name does not cover: another box's directory under the same
+        # roots is a host path, and the sweep above must be able to see one.
+        other = self.root / "boxes" / "agentbox-ffffffffffff"
+        other.mkdir(parents=True, exist_ok=True)
+        control = ["--name", self.box_name(args), "-v", f"{other}:{other}"]
+        self.assertEqual(self.writable_host_binds(control), [f"{other}:{other}"])
 
     def test_the_move_channel_stays_writable_so_such_a_box_can_move(self) -> None:
         """A box that cannot write ~/.cache/omp/agentbox cannot move at all: the job its host's
@@ -361,26 +382,75 @@ class AgentboxNoHostWrites(unittest.TestCase):
             parts = word.split(":")
             self.assertLessEqual(len(parts), 3, f"a bind with four fields: {word}")
             if len(parts) == 3:
-                self.assertEqual(parts[2].split(",").count("ro"), 1, f"ro not once: {word}")
-                for option in parts[2].split(","):
+                options = parts[2].split(",")
+                self.assertEqual(options.count("ro"), 1, f"ro not once: {word}")
+                self.assertNotIn("rw", options, f"rw beside ro is a mode docker refuses: {word}")
+                for option in options:
                     self.assertRegex(option, r"^[a-z]+$", f"a mangled option field: {word}")
         script = (f'source "{AGENTBOX}"\n'
                   'a=(--device /dev/kvm:/dev/kvm -v /h/keep:/h/keep -v /h/other:/h/other'
-                  ' -v /h/opt:/h/opt:rslave -v /h/already:/h/already:ro -v /var/lib/docker'
+                  ' -v /h/opt:/h/opt:rslave -v /h/already:/h/already:ro -v /h/rw:/h/rw:rw'
+                  ' -v /h/rwz:/h/rwz:rw,z -v /var/lib/docker'
                   ' --hostname agentbox-0123456789ab)\n'
                   'read_only_host_binds /h/keep\nprintf "%s\\n" "${a[@]}"\n')
         result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                                 env=self.env, check=False, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
-        self.assertEqual(result.stdout.split("\n")[:11], [
+        self.assertEqual(result.stdout.split("\n")[:15], [
             "--device", "/dev/kvm:/dev/kvm",
             "-v", "/h/keep:/h/keep",
             "-v", "/h/other:/h/other:ro",
             "-v", "/h/opt:/h/opt:rslave,ro",
             "-v", "/h/already:/h/already:ro",
+            "-v", "/h/rw:/h/rw:ro",
+            "-v", "/h/rwz:/h/rwz:z,ro",
             "-v",
         ], result.stdout)
         self.assertIn("/var/lib/docker\n--hostname\nagentbox-0123456789ab", result.stdout)
+        # A --mount the pass cannot read is refused, not passed over writable.
+        refused = subprocess.run(
+            ["bash", "-c", f'source "{AGENTBOX}"\n'
+                           'a=(--mount type=bind,source=/h/m,target=/h/m)\nread_only_host_binds /h/keep\n'],
+            capture_output=True, text=True, env=self.env, check=False, timeout=120)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("cannot read a --mount argument", refused.stderr)
+
+    def test_a_mount_added_for_another_reason_is_read_only(self) -> None:
+        """The pass kept every BOX_MOUNTS entry writable, and that list is not only what --dir
+        brought: a later box_add_mount of shared host state would then be writable in such a
+        box, which is the claim the pass exists to make false. Only the --dir mounts are kept."""
+        shared = self.root / "shared-state"
+        shared.mkdir()
+        hook = ('eval "$(declare -f set_disk_bytes | sed \'1s/set_disk_bytes/nhw_orig_set_disk_bytes/\')"\n'
+                f'set_disk_bytes() {{ box_add_mount "{shared}"; nhw_orig_set_disk_bytes "$@"; }}\n')
+        for opts, ro in (("", False), ("--no-host-writes", True)):
+            with self.subTest(opts=opts):
+                script = (f'source "{AGENTBOX}"\nSECRETSD_SOCK="{self.secretsd}"\n{NO_HOST}{hook}'
+                          f'cmd_new {opts} repo1 -- omp\n')
+                result = subprocess.run(["bash", "-c", script], capture_output=True,
+                                        text=True, env=self.env, check=False, timeout=120)
+                self.assertEqual(result.returncode, 0, result.stderr[-3000:])
+                args = self.run_args.read_text(encoding="utf-8").splitlines()
+                binds = [b for i, b in enumerate(args) if (args[i - 1] if i else "") == "-v"]
+                got = self.dest_binds(binds, str(shared))
+                self.assertEqual(len(got), 1, got)
+                self.assertEqual(got[0].endswith(":ro"), ro, got)
+
+    def test_shared_state_a_box_writes_is_not_given_to_such_a_box(self) -> None:
+        """disk-gate's state and the N6 farm's work root are shared host state a box WRITES;
+        read-only, the gate fails on its lock and a farm run at its first write. A sandboxed box
+        gets neither, and writes its own copy inside its disk."""
+        gate = self.root / "nvme" / "scratch" / "disk-gate"
+        n6 = self.root / "nvme" / "ossv-n6"
+        gate.parent.mkdir(parents=True)
+        self.env["AGENTBOX_GATE_STATE"] = str(gate)
+        self.env["AGENTBOX_N6_WORK"] = str(n6)
+        for path in (gate, n6):
+            with self.subTest(path=str(path)):
+                plain = self.dest_binds(self.binds(), str(path))
+                self.assertEqual(len(plain), 1, f"an ordinary box gets it: {plain}")
+                self.assertFalse(plain[0].endswith(":ro"), plain)
+                self.assertEqual(self.dest_binds(self.binds("--no-host-writes"), str(path)), [])
 
     def test_a_named_dir_that_is_a_symlinked_allow_list_entry_is_writable(self) -> None:
         """~/.aws may be a link to a directory elsewhere, as several entries are on a machine
