@@ -23,10 +23,7 @@ from pathlib import Path
 DOTFILES = Path(__file__).resolve().parents[2]
 AGENTBOX = DOTFILES / "scripts" / "agentbox"
 DOCKERFILE = DOTFILES / "agentbox" / "Dockerfile"
-# Where theorem-labs/sami's devpods/omp-real runs the wrapper: "$DOTFILES_DIR/scripts/agent-secrets-session"
-# with DOTFILES_DIR=/opt/sami/dotfiles.
 IMAGE_WRAPPER = "/opt/sami/dotfiles/scripts/agent-secrets-session"
-# The files image_tag reads, by their path in the tree.
 IMAGE_INPUTS = (
     "agentbox/Dockerfile",
     "agentbox/entrypoint.sh",
@@ -36,14 +33,10 @@ IMAGE_INPUTS = (
     "scripts/private-names-pre-push",
     "scripts/leak-check.sh",
     "scripts/agent-secrets-session",
-    # The baked gh path this image replaces, so a call that reaches it reads the same switch
-    # (dispatch://INFRA-3905).
     "shims/gh",
     "scripts/gh-private-names",
 )
-# Where the pod image keeps its own copy of these dotfiles, which /opt/sami/session-gh execs.
 IMAGE_DOTFILES = "/opt/sami/dotfiles"
-# What a program of this tree says when it skips its check (scripts/leak-check.sh).
 NOTE = "leak check off (INFRA-3905)"
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
 
@@ -169,9 +162,6 @@ class BoxImageWrapper(unittest.TestCase):
                 return subprocess.run([str(staged), "pr", "view", "17"], capture_output=True, text=True,
                                       check=False, timeout=60, cwd=root, env={**base, **extra})
 
-            # The committed value decides for the staged copy, through the switch staged beside it.
-            # The case reads that value rather than assuming it, so a later commit that puts the
-            # checks back on does not fail a case about where the staged copy reads its setting.
             committed = "off" if "DOTFILES_LEAK_CHECK_DEFAULT=off" in \
                 (DOTFILES / "scripts" / "leak-check.sh").read_text(encoding="utf-8") else "on"
             default = run()
@@ -197,7 +187,6 @@ class BoxImageWrapper(unittest.TestCase):
             _ = checker.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CHECKED"\n'
                                    + 'echo "shared check: refusing $*" >&2\nexit 1\n', encoding="utf-8")
             checker.chmod(0o755)
-            # What the pod image gives a container, then this Dockerfile's own instructions.
             inherited = image_environment(DOCKERFILE, {"PUBLIC_LEAK_CHECK": str(checker)})
             self.assertEqual(inherited.get("PUBLIC_LEAK_CHECK"), "",
                              "this image keeps the shared checker the pod image names")

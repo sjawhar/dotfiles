@@ -31,9 +31,6 @@ SHIM = Path(__file__).resolve().parents[1] / "omp"
 DOTFILES = SHIM.parents[1]
 SESSION = "01a00000-0000-7000-8000-00000000c0de"
 OTHER = "01a00000-0000-7000-8000-0000000041e5"
-# The scope's main process: two children that carry the session's id, as omp's tool processes do, and would run for
-# ten minutes; their pids written to $1, then its own end, $2. Their stdio is not the launch's pipes, which they would
-# otherwise hold open for those ten minutes.
 MAIN = """\
 export OMP_SESSION_ID=%s
 sleep 600 </dev/null >/dev/null 2>&1 &
@@ -42,9 +39,6 @@ jobs -p >"$1"
 sleep 1
 eval "$2"
 """ % SESSION
-# The scope's main process for the broker case: one ordinary tool process, then a broker (BROKER, $3) in a session of
-# its own, as omp starts it. Each pid goes to $1 as "<label> <pid>"; the broker writes "ready" when its services run.
-# Then it lives a second more, as MAIN does, so that child_scope sees it in its scope before it ends.
 BROKER_MAIN = """\
 export OMP_SESSION_ID=%s
 sleep 600 </dev/null >/dev/null 2>&1 &
@@ -55,14 +49,6 @@ for _ in $(seq 100); do grep -qx ready "$1" && break; sleep 0.1; done
 sleep 1
 eval "$2"
 """ % SESSION
-# The broker's services, each in a session of its own and each with the record omp's broker writes:
-#   det     detached: its output goes to its record's output.log. It starts a daemon of its own the way `ssh -f` does
-#           (a second fork, a new session, its parent gone, its output elsewhere), which only shares its environment.
-#   keep    persist mode, started by the session that ends.
-#   mine    session mode, started by the session that ends: stopped with it.
-#   theirs  session mode, started by another session.
-# and orphan, a daemon another session's service left when it ended (as a build leaves its bazel server), and old, a
-# detached service an earlier broker started before it ended, so that it is no child of this one.
 BROKER = """\
 pids=$1 rt=$OMP_DAEMON_RUNTIME_DIR
 boot=$(cat /proc/sys/kernel/random/boot_id)
@@ -115,7 +101,6 @@ class CrashCleanup(BoundedTestCase):
         self.fns.write_text(functions(), encoding="utf-8")
         self.state = self.root / "state"
         self.crash_dir = self.state / "omp" / "crash-cleanup"
-        # The session id comes from the scope's processes alone, never from the one running this test.
         self.env = {**{k: v for k, v in os.environ.items() if k != "OMP_SESSION_ID"}, "XDG_STATE_HOME": str(self.state)}
 
     def bash(self, script: str, *args: str) -> subprocess.CompletedProcess:

@@ -57,7 +57,6 @@ class StoppedOnPurposePath(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
 
     def test_a_masked_unit_was_stopped_and_the_remedy_unmasks_it(self) -> None:
-        # An installer that links over the mask's /dev/null link undoes the mask.
         for state in ("masked", "masked-runtime"):
             with self.subTest(state=state):
                 result = self.stopped(STUB_ENABLED=state, STUB_ACTIVE="inactive")

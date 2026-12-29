@@ -1,73 +1,4 @@
 #!/usr/bin/env bash
-# gcloud-reader: run one Google read as an agent reader account, through the secrets broker as
-# Sami's session, with no person's login and nobody to approve it (dispatch://INFRA-4748).
-#
-#   GCLOUD_READER_REASON='<key>: <each object read>' gcloud-reader [--as metadata|legion|root-state] [--id-token AUDIENCE | --aws-role ARN] [--] <command...>
-#
-#   --as metadata  (the default) the broker secret METADATA_READ, a token of
-#                  metadata-reader@theorem-agent-infra: Google metadata, IAM policies, a bucket's
-#                  object list and metric time series in the projects of folder theorem, quotas
-#                  (--billing-project=theorem-agent-root), billing accounts, the job list of
-#                  theorem-agent-infra.
-#   --as legion    the broker secret LEGION_READ, a token of legion-reader@theorem-agent-infra: the
-#                  organization's IAM policy and policies, Admin Activity logs, agent_spend rows,
-#                  insights, Policy Troubleshooter, Support cases.
-#   --as root-state
-#                  the broker secret ROOT_STATE_READ, a token of root-state-reader@theorem-agent-root:
-#                  the objects of gs://theorem-agent-root-pulumi-state, Root's Pulumi state, and
-#                  nothing else (roles/storage.objectViewer on that bucket alone; agent-infra root/,
-#                  dispatch://INFRA-5373). It decrypts nothing, so the Pulumi secrets in a checkpoint
-#                  stay ciphertext: `gcloud-reader --as root-state -- gcloud storage cat
-#                  gs://theorem-agent-root-pulumi-state/<object>`.
-#   --id-token AUDIENCE
-#                  with --as legion only: also an ID token of legion-reader@ for AUDIENCE, with its
-#                  email. The LEGION_READ token asks iamcredentials generateIdToken for it, which
-#                  answers only while legion-reader@ holds roles/iam.serviceAccountOpenIdTokenCreator
-#                  on itself (agent-infra bootstrap/, dispatch://INFRA-4518); curl reads the header
-#                  from stdin, with -q so that a caller's ~/.curlrc cannot trace it to a file. The ID
-#                  token goes to a 0600 file of the same directory, never to an argument list or
-#                  the output, and the command gets GCLOUD_READER_ID_TOKEN_FILE naming it. Azure:
-#                  --id-token api://AzureADTokenExchange -- sh -c '... az login --service-principal
-#                  -u <client id> -t <tenant> --federated-token "@$GCLOUD_READER_ID_TOKEN_FILE" ...',
-#                  with a mktemp -d AZURE_CONFIG_DIR that the sh -c removes.
-#   --aws-role ARN with --as legion only, not with --id-token: the same mint for the audience
-#                  sts.amazonaws.com, and the AWS CLI assumes the role ARN from that token alone:
-#                  `--as legion --aws-role arn:aws:iam::390625802916:role/legion-reader -- aws sts
-#                  get-caller-identity`. The command gets GCLOUD_READER_ID_TOKEN_FILE as above, and
-#                  AWS_ROLE_ARN=ARN, AWS_WEB_IDENTITY_TOKEN_FILE naming the ID token's file,
-#                  AWS_ROLE_SESSION_NAME (the reason up to its first ':', kept to the characters
-#                  [A-Za-z0-9+=,.@_-] AWS takes and cut to 64; gcloud-reader when that leaves fewer
-#                  than 2 or the reason has no ':'), AWS_REGION (the caller's, else us-west-2), HOME of
-#                  the directory (the AWS CLI's ~/.aws/cli/cache goes with it), empty AWS_CONFIG_FILE
-#                  and AWS_SHARED_CREDENTIALS_FILE of the directory, and none of AWS_ACCESS_KEY_ID,
-#                  AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, AWS_PROFILE and AWS_DEFAULT_PROFILE.
-#
-# The broker serves each of these secrets to Sami's sessions alone, at once, for an hour at most, and
-# refuses a request that names no lifetime, so the request asks for --ttl 1h. Every --as needs
-# GCLOUD_READER_REASON, which the request carries as --reason; the broker records it with the request
-# and with each release (cybermonklabs/legion packages/envoy/internal/cipher/requests/release.go). A
-# process outside a registered session still gets its identity from the client (sign-in, then the
-# machine). The broker releases a bare access token (agent-infra
-# bootstrap/internal/metadata/metadataread.go). It goes to a 0600 file of a mktemp -d directory,
-# removed on exit, never to an argument list; the command runs with CLOUDSDK_AUTH_ACCESS_TOKEN_FILE
-# set to that file, a fresh CLOUDSDK_CONFIG, prompts off and file logging off, whatever the caller
-# set: gcloud copies a command's output into a log file under CLOUDSDK_CONFIG/logs, so a printed
-# token would land on disk (dispatch://INFRA-4824). On a Google VM the SDK's bq wrapper takes the
-# metadata server's account for the active one and hands bq --use_gce_service_account, and bq reads
-# the token file only through its own call to gcloud, which fails under the gcloud shim when the
-# SDK is the snap: bq ran as the box. So the token also goes, as bq's oauth_access_token, to a 0600
-# bigqueryrc in the same directory (BIGQUERYRC; it replaces the caller's), and core/check_gce_metadata
-# is off: the metadata server names no account and no default project (name the project: --project,
-# bq's --project_id), and a bq left with no token fails rather than run as the box. gsutil cannot
-# use the token file and took the box's account from /etc/boto.cfg ([GoogleCompute]); it gets an
-# empty BOTO_CONFIG of that directory instead, so it runs anonymous: use `gcloud storage`. A first
-# word that is no command on PATH is gcloud's: `gcloud-reader storage buckets get-iam-policy gs://b`
-# runs gcloud. Give `gcloud`, `bq` or `sh -c '...'` to choose; a REST call reads the header from stdin:
-#   sh -c 'printf "header = \"Authorization: Bearer %s\"\n" "$(cat "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE")" | curl -sS -f -K - URL'
-#
-# Exit 2 for a usage error, before anything reaches the broker; the agent-secrets client's own status
-# when the broker gives no token (75 pending, 77 denied, 1 refused); 1 when generateIdToken refuses or
-# answers with no ID token, before the command runs; the command's status otherwise.
 set -euo pipefail
 
 usage="usage: GCLOUD_READER_REASON='<key>: <read>' gcloud-reader [--as metadata|legion|root-state] [--id-token AUDIENCE | --aws-role ARN] [--] <command...>"
@@ -104,10 +35,6 @@ if [ "${GCLOUD_READER_INNER:-}" != 1 ]; then
     echo "gcloud-reader: set GCLOUD_READER_REASON to the issue key and each object the command reads ('INFRA-1234: the IAM policy of gs://theorem-build-io')" >&2
     exit 2
   }
-  # The client needs AGENT_SECRETS_URL, which a unit may lack, and an eval kernel has only if its omp had it.
-  # broker-url.sh and its broker.env come from DOTFILES_DIR, else from this script's own checkout, not
-  # ~/.dotfiles: a pod of Sami's image keeps its dotfiles at /opt/sami/dotfiles and has no ~/.dotfiles,
-  # and an eval kernel has DOTFILES_DIR only if its omp has it. Not exported: only broker-url.sh reads it.
   if [ -z "${DOTFILES_DIR:-}" ]; then
     DOTFILES_DIR="$(readlink -f -- "${BASH_SOURCE[0]}")"
     DOTFILES_DIR="${DOTFILES_DIR%/scripts/*}"

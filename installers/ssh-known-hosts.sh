@@ -1,21 +1,4 @@
 #!/bin/bash
-# Makes ~/.ssh/known_hosts append-only on a machine that runs agent sessions (devbox/install.sh
-# runs this).
-#
-# Every session on the machine shares ~/.ssh/known_hosts. A program that writes over the file,
-# instead of adding to it, removes the host keys of every other session, and their ssh then
-# refuses each of those hosts. The kernel's append-only attribute (chattr +a) lets ssh,
-# `ssh-keyscan >>` and every other appender add a key, and refuses every non-root process that
-# truncates the file, renames another file over it, or removes it.
-#
-# The attribute also refuses ssh's UpdateHostKeys, which rewrites the file to add a host's other
-# keys, and ssh then prints two error lines on each connection to such a host. So a drop-in in
-# /etc/ssh/ssh_config.d turns UpdateHostKeys off for this user; it is installed first.
-#
-# To remove a stale key (a host rebuilt with a new key):
-#   sudo chattr -a ~/.ssh/known_hosts && ssh-keygen -R <host> && sudo chattr +a ~/.ssh/known_hosts
-# ssh-keygen -R puts a new file in place, which has no attribute until the last command (or a new
-# run of this installer) sets it.
 set -euo pipefail
 # shellcheck source=installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"

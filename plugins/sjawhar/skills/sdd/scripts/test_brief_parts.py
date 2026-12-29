@@ -72,7 +72,6 @@ def test_a_stray_comment_in_a_common_part_stops(tmp_path: Path) -> None:
 
 @pytest.fixture
 def legion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ServeLegion:
-    # Unknown URLs return 404, including a wrong commit.
     curl = tmp_path / "curl"
     _ = curl.write_text("""#!/usr/bin/env bash
 fixture="${0%/*}/${6#https://}"

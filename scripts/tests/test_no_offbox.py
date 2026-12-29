@@ -30,11 +30,6 @@ def stub(directory: Path, name: str, body: str) -> None:
     p.chmod(0o755)
 
 
-# Runs no-offbox with os.scandir wrapped: right after the walk lists PARENT, and before it reaches
-# VICTIM, an entry of PARENT, MODE acts on VICTIM. "remove" deletes it, as another session's
-# `git worktree remove` did, so the walk's own read of it meets a real ENOENT. "eacces" makes the
-# check of its type fail with EACCES, as lstat does on a file system without d_type when PARENT may
-# be listed but not searched.
 RACE = r'''
 import errno, os, runpy, shutil, sys
 script, parent, victim, mode, *args = sys.argv[1:]
@@ -134,7 +129,6 @@ class NoOffbox(unittest.TestCase):
         r = self.run_check(str(self.data / "durable"))
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"REFUSED {self.data / 'durable'}: holds marker {m}", r.stdout)
-        # --excludes names the subtree to leave out, and the rest may go.
         ex = self.run_check("--excludes", str(self.data / "durable"))
         self.assertEqual((ex.returncode, ex.stdout), (1, f"{marked}\n"))
         self.assertIn("holds marker", ex.stderr)
@@ -147,7 +141,6 @@ class NoOffbox(unittest.TestCase):
         r = self.run_check(str(deep))
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"REFUSED {deep}: marker {m}", r.stdout)
-        # A single file under it too.
         r = self.run_check(str(deep / "result.json"))
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"marker {m}", r.stdout)
@@ -182,12 +175,10 @@ class NoOffbox(unittest.TestCase):
         r = self.run_check(str(t))
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"pattern 'bet357' (from {self.home}/.config/no-offbox/patterns) matches {self.data}/lanes/BET357-reruns", r.stdout)
-        # A pattern for an absolute path refuses what is under it.
         t = self.tree("tmp/lanec/t51/runs")
         r = self.run_check(str(t))
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"pattern '{self.data}/tmp/lanec'", r.stdout)
-        # A glob, and a match below the tree handed over.
         self.tree("big/vmcast-3/out")
         r = self.run_check("--excludes", str(self.data / "big"))
         self.assertEqual((r.returncode, r.stdout), (1, f"{self.data}/big/vmcast-3/out\n"))
@@ -230,12 +221,10 @@ class NoOffbox(unittest.TestCase):
         r = self.run_check(str(replays))
         self.assertEqual((r.returncode, r.stdout), (0, ""))
         self.assertEqual(self.run_check(str(fixtures[0])).returncode, 0)
-        # The parent holds the allowed subtree and a marked sibling: still refused, for the sibling.
         parent = self.run_check(str(self.data / "review"))
         self.assertEqual(parent.returncode, 1)
         self.assertIn(f"holds marker {sibling / '.no-offbox'}", parent.stdout)
         self.assertNotIn("replays", parent.stdout)
-        # A marker ABOVE the allowed subtree still refuses it.
         self.mark(self.data / "review")
         self.assertEqual(self.run_check(str(replays)).returncode, 1)
 
@@ -449,7 +438,6 @@ class NoOffbox(unittest.TestCase):
             self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
             self.assertFalse(wt69.exists())
             self.assertIn(f"no-offbox: {git}: skipped 1 path gone when read", r.stderr)
-        # The walk goes on past it: a marker in a sibling still refuses the tree.
         m = self.mark(self.tree("repo/.git/worktrees/wt70"))
         self.tree("repo/.git/worktrees/wt69/logs")
         r = self.run_race(git / "worktrees", wt69, "remove", "--", str(git))
@@ -500,7 +488,6 @@ class NoOffbox(unittest.TestCase):
         self.assertNotIn("skipped", r.stderr)
 
 
-    # ── the movers that call it ──────────────────────────────────────────────────────────────
     def stubbed_env(self, *names: str) -> dict[str, str]:
         """PATH with each named tool replaced by one that logs its arguments to CALLS."""
         bin_ = self.root / "bin"
@@ -529,7 +516,6 @@ class NoOffbox(unittest.TestCase):
     def test_backup_shared_state_skips_a_marked_source_and_fails(self) -> None:
         env = self.stubbed_env("gcloud")
         env["TMPDIR"] = str(self.root)
-        # Its sources are fixed paths; run a copy whose paths are this fixture's.
         text = BACKUP.read_text(encoding="utf-8")
         scrum = self.tree("scrum")
         m = self.mark(scrum)

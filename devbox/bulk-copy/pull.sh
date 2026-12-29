@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# sami-devbox side of the GCS relay (dispatch://INFRA-993 step 3). Restartable.
-# Reads $TREES (lines: BOX TREE TARGET). For each finished shard object: stream-extract it into
-# TARGET as root (owners kept by number), log it in $LOG, delete the object after a clean extract.
-# A tree's zdirs shard (directory owners, modes, mtimes) is extracted after all its file shards.
-# Usage: pull.sh PARALLEL TREES_FILE   (one puller per source box)
 set -u
 PAR=$1
 BUCKET=${DEVBOX_COPY_BUCKET:-gs://sami-devbox-copy-usw4}
@@ -24,15 +19,13 @@ floors_ok() {
 }
 export -f floors_ok
 
-process() {  # BOX TREE TARGET SHARD
+process() {
   local box=$1 tree=$2 target=$3 shard=$4 obj=$BUCKET/$1/$2/$4.tar
   grep -q "^$box $tree $shard ok " "$LOG" 2>/dev/null && return 0
   while ! floors_ok >/dev/null; do sleep 60; done
   local bytes=$(gcloud storage ls -l "$obj" 2>/dev/null | awk 'NR==1{print $1}')
   local t0=$(date +%s)
   sudo mkdir -p "$target"
-  # tar -v names go to fix-parents.py, which gives directories tar made without a shard entry
-  # (root-owned) the owner of their nearest real parent; the zdirs shard sets the rest at the end.
   gcloud storage cp "$obj" - 2>"$ERR/$tree.$shard.gcs" \
     | sudo tar -C "$target" -xpvf - --numeric-owner 2>"$ERR/$tree.$shard.err" \
     | sudo python3 "$CUT/fix-parents.py" "$target" "$t0" >"$ERR/$tree.$shard.parents"
@@ -47,9 +40,6 @@ process() {  # BOX TREE TARGET SHARD
 export -f process
 
 while :; do
-  # One-shot jobs that must run inside this unit (no new unit, no ssh scope): when owner-fix.go
-  # exists, apply owner-fix.z (apply-owners.py) once, between shards. Main, 2026-11-03.
-  # Its chowns dirty ~1 M inodes; inside this unit, cgroup-guard (pull-unit.sh) bounds them.
   if [[ -e $CUT/owner-fix.go && -s $CUT/owner-fix.z ]] && mv "$CUT/owner-fix.z" "$CUT/owner-fix.running" 2>/dev/null; then
     echo "owner-fix start $(date -u +%FT%TZ)" >>"$CUT/owner-fix.log"
     sudo python3 "$CUT/apply-owners.py" "$CUT/owner-fix.running" >>"$CUT/owner-fix.log" 2>&1

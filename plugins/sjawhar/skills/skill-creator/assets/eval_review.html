@@ -68,7 +68,6 @@
       const tbody = document.getElementById('eval-body');
       tbody.innerHTML = '';
 
-      // Sort: should-trigger first, then should-not-trigger
       const sorted = evalItems
         .map((item, origIdx) => ({ ...item, origIdx }))
         .sort((a, b) => (b.should_trigger ? 1 : 0) - (a.should_trigger ? 1 : 0));

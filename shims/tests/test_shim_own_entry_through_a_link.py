@@ -36,7 +36,6 @@ from typing import override
 from bounded_launch import BoundedTestCase, write_executable
 
 SHIMS = Path(__file__).resolve().parents[1]
-# Each shim with this lookup, and arguments it hands to the real tool unchanged outside an agent session and a box.
 TOOLS = {
     "az": ("version",),
     "bq": ("version",),
@@ -45,8 +44,6 @@ TOOLS = {
     "ssh-keygen": ("-l", "-f", "key.pub"),
     "systemd-run": ("--version",),
 }
-# A lookup that loops adds a waiting process on each pass and reaches this limit within seconds; one pass of a shim's
-# lookup needs a handful of tasks.
 TASK_LIMIT = 128
 TIMEOUT = 30
 
@@ -151,7 +148,6 @@ class OwnEntryThroughALink(BoundedTestCase):
         for path, through in (([self.stand_in, self.links, self.first, SHIMS, self.second], self.links),
                               ([self.stand_in, self.links, SHIMS, self.first], self.links),
                               ([self.stand_in, SHIMS, self.links, self.first], SHIMS),
-                              # An earlier link is not its own entry when it was run through a later one.
                               ([self.links, self.stand_in, SHIMS, self.first], SHIMS)):
             with self.subTest(path=[p.name for p in path], through=through.name):
                 self.assert_stand_in_runs_first_once(path, through)
@@ -166,16 +162,12 @@ class OwnEntryThroughALink(BoundedTestCase):
                 self.assert_found_no_tool(result, tool)
 
     def test_an_empty_entry_it_was_run_through_is_its_own(self) -> None:
-        # The shell takes an empty entry for the current directory: here shims/, so `tool` by name runs the shim from
-        # the first entry, and the first stub past it is the real tool, not one past the later link.
         for tool in TOOLS:
             with self.subTest(tool=tool):
                 result = self.run_tool(tool, tool, ["", self.first, self.links, self.second], cwd=SHIMS)
                 self.assert_runs(self.first, result, tool)
 
     def test_a_final_empty_entry_it_was_run_through_is_its_own(self) -> None:
-        # `./tool` in shims/ with PATH ending in an empty entry: that entry is its own, nothing comes past it, and the
-        # stand-in past the earlier link is not taken.
         tools = self.utilities()
         for tool in TOOLS:
             with self.subTest(tool=tool):

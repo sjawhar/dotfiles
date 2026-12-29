@@ -91,7 +91,7 @@ class Listener:
         listener = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802 (the http.server name)
+            def do_GET(self) -> None:  # noqa: N802
                 listener.gets.append(self.path)
                 answer = listener.sessions(len(listener.gets))
                 if isinstance(answer, str):
@@ -104,7 +104,7 @@ class Listener:
                 self.end_headers()
                 _ = self.wfile.write(body)
 
-            def do_POST(self) -> None:  # noqa: N802 (the http.server name)
+            def do_POST(self) -> None:  # noqa: N802
                 body: dict[str, str] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 listener.posts.append((self.path, body))
                 listener.auth.append(self.headers.get("Authorization", ""))
@@ -114,7 +114,7 @@ class Listener:
                 self.end_headers()
 
             @override
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002 (the http.server name)
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 pass
 
         self.server: http.server.ThreadingHTTPServer = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)

@@ -2,7 +2,6 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-# A Google VM uses its real metadata server. No environment variable is changed.
 if "${DOTFILES_DIR}/scripts/on-google-vm"; then
     echo "gcloud-metadata: Google VM. No local service needed."
     exit 0

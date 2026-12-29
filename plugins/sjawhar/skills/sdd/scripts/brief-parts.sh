@@ -1,28 +1,4 @@
 #!/usr/bin/env bash
-# brief-parts.sh PURPOSE prints the role prompt parts of one sdd worker brief, joined with blank
-# lines, for PURPOSE implement, acceptance, review or research. It reads Legion's main once
-# (`git ls-remote`) and takes each of Legion's parts from that one commit, so a merge on main
-# between two fetches cannot mix two layouts in one brief.
-#
-# Legion keeps its role prompts in packages/daemon/internal/prompts/roles/ in one of two layouts:
-# - core/: core/common.md and core/<role>.md hold no daemon mechanics.
-# - whole role files: common.md and the text of <role>.md above "## Working with Legion".
-# After Legion's parts the script appends the interactive mechanics that this skill keeps in
-# assets/interactive.md, in both layouts.
-# The split layout's common file is probed directly. Only HTTP 404 selects the older layout.
-# Every part, the mechanics included, passes the marker filter Legion
-# applies to every part for a project at `review_on_github: approve`: a line marked `approve` is
-# kept without its marker, a line marked `comment` is left out.
-#
-# brief-parts.sh PURPOSE COMMIT reads the full commit COMMIT of Legion in place of main's, to check
-# the script against a layout. brief-parts.sh --cut FILE prints the text that the script keeps of
-# the whole role file FILE, and brief-parts.sh --approve FILE what it keeps of any other part, such
-# as common.md.
-#
-# Each failure stops with `role prompt unavailable: <why>` and exit 1, and prints no part: a
-# failed fetch, an empty or blank body, a missing assets/interactive.md or one with no text for
-# approve, a role file without exactly one "## Working with Legion" heading and text above it, a
-# review_on_github marker that names neither approve nor comment, or a brief that still holds `<!--`.
 set -euo pipefail
 
 repo=cybermonklabs/legion
@@ -34,7 +10,6 @@ die() {
   exit 1
 }
 
-# A layout probe may return 44 on HTTP 404. Every other failed read stops.
 fetch_part() {
   local out code body
   out=$(mktemp)
@@ -51,7 +26,6 @@ fetch_part() {
   printf '%s\n' "$body"
 }
 
-# cut_role prints the whole role file on stdin above its one "## Working with Legion".
 cut_role() {
   awk '
     $0 == "## Working with Legion" { heads++; cut = 1; next }
@@ -64,10 +38,6 @@ cut_role() {
     }' || die "the role file does not cut as this script reads it"
 }
 
-# for_approve prints the text on stdin with each line that ends in
-# " <!-- review_on_github: approve -->" kept without that marker and each that ends in
-# " <!-- review_on_github: comment -->" left out, as Legion's prompts.forReview composes every part
-# for a project at approve. A marker that names neither, or any other `<!--`, stops.
 for_approve() {
   awk '
     index($0, "<!-- review_on_github:") {
@@ -117,7 +87,6 @@ fi
 [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "no full commit of $repo: '$sha'"
 raw=https://raw.githubusercontent.com/$repo/$sha/$roles
 
-# part ARG... appends the output of ARG... to parts; its failure stops the script.
 part() {
   local text
   text=$("$@")
@@ -136,7 +105,6 @@ else
     part cut_role <<<"$whole"
   fi
 fi
-# join prints parts separated by blank lines, ending with one newline.
 join() {
   local first=1 text
   for text in "${parts[@]}"; do
@@ -147,7 +115,6 @@ join() {
   printf '\n'
 }
 
-# Finish every read and filter before printing any part of the brief.
 brief=$(join | for_approve)
 [[ -f $mechanics && -r $mechanics ]] || die "$mechanics is missing or unreadable"
 mechanics_text=$(for_approve <"$mechanics")

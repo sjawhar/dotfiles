@@ -38,11 +38,6 @@ GCLOUD = f"""#!/bin/bash
 exit 1
 """
 APPLIER = "infra-applier@theorem-agent-infra.iam.gserviceaccount.com"
-# The one IAM request identity_limits_check makes: a JSON POST to testIamPermissions on infra-applier@ asking for
-# iam.serviceAccounts.getAccessToken, with the box's token in a config curl reads from stdin (-K -). Any other IAM
-# request gets curl's HTTP-error exit, so a check that asks something else, or puts the token elsewhere, cannot pass.
-# tokeninfo answers from a file named for the token; 169.254.169.254 is the VM stand-in at STUB_VM; a loopback
-# server is asked for real; every other host is unreachable.
 CURL = r"""#!/bin/bash
 args=("$@") url="" config=no post=no json=no body="" access=""
 for ((i = 0; i < ${#args[@]}; i++)); do
@@ -84,12 +79,9 @@ case "$*" in
     *) echo "unexpected kubectl $*" >&2; exit 2 ;;
 esac
 """
-# The refusal with its reason that GKE gave sami-devbox on 2026-11-22 at 12:07Z.
 NO_WITH_REASON = (
     'no - requires one of ["container.secrets.get"] permission(s) in Cloud IAM or a Kubernetes RBAC role with verb "get" '
     'for resource "secrets". (Error ID: CiQwMWEyMDMyNy05MmNhLTc3OGQtYTZhYS1lY2IzZWVjYzAyZDISAA==)')
-# Each answer of `kubectl auth can-i` and what it makes of a line that wants a refusal: `no`, bare or with GKE's reason
-# (NO_WITH_REASON), passes; a grant, nothing, an error, and a word that only begins with "no" fail.
 CAN_I_ANSWERS = (
     ("no", "ok"),
     (NO_WITH_REASON, "ok"),
@@ -98,7 +90,6 @@ CAN_I_ANSWERS = (
     ("error: You must be logged in to the server", "FAIL"),
     ("nope", "FAIL"),
 )
-# Each answer of `kubectl auth can-i` and what it makes of a line that wants a grant: `yes` alone passes.
 CAN_I_GRANT_ANSWERS = (
     ("yes", "ok"),
     ("no", "FAIL"),
@@ -125,7 +116,6 @@ class CheckCase(unittest.TestCase):
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", STUB_DIR=str(self.root))
 
     def run_function(self, call: str, **extra: str) -> list[str]:
-        # From the temp directory, as test_sami_devbox_check_logins.py does: jq is a mise shim there.
         body = f'source <(sed \'/^case "${{1:-}}" in/,$d\' {SCRIPT}); {call}'
         result = subprocess.run(["bash", "-c", body], env={**self.env, **extra}, cwd=self.root, capture_output=True,
                                 text=True, timeout=60, check=False)
@@ -174,7 +164,6 @@ class IdentityLimits(CheckCase):
 
     def test_the_plain_dev_box_passes_all_three(self) -> None:
         self.assertEqual(self.lines(), {"infra-applier closed": "ok", "no envoy secrets": "ok", "no envoy exec": "ok"})
-        # The token went to curl on stdin, in a config line, and never in its arguments.
         self.assertIn(f'header = "Authorization: Bearer {TOKEN}"', (self.root / "curl.stdin").read_text(encoding="utf-8"))
         argv = (self.root / "curl.argv").read_text(encoding="utf-8")
         self.assertNotIn(TOKEN, argv)
@@ -204,8 +193,6 @@ class IdentityLimits(CheckCase):
 
 
 
-# Each stub answers only the exact target it is asked about, from a file named for that target, so a
-# check that asks about the wrong cluster, namespace, account or bucket gets "unexpected" and fails.
 ROUTED_KUBECTL = r"""#!/bin/bash
 ctx="" ns="" args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
@@ -237,7 +224,6 @@ esac
 """
 DISPATCH = "gke_theorem-agent-infra_us-west1_dispatch"
 GRADE = "gke_theorem-agent-infra_us-west1-b_grade-us-west1"
-# The Kueue MultiKueue manager: each check of a right to create Jobs asks it.
 MANAGER = "gke_theorem-agent-infra_us-central1_theorem-multikueue"
 FARM_SIGNER = "ossv-runs-signer@theorem-agent-infra.iam.gserviceaccount.com"
 BOX_SIGNER = "build-io-signer@theorem-agent-infra.iam.gserviceaccount.com"
@@ -344,7 +330,6 @@ class RoutedOffTheBox(CheckCase):
         passes them on. It lists Jobs on the MultiKueue manager, where a box creates them, in builds, which the team
         set reads (census row U07), not in builds-ossv: one request for one Job, whose answer counts the rest
         (`--chunk-size 1` paged 1,910 Jobs on 2026-11-22 until its continue token expired)."""
-        # env -i drops STUB_DIR, so the stub writes to a path baked into it.
         write_stub(self.bin, "kubectl", '#!/bin/bash\nprintf "%s\\n" "$*" "HOST=${GCE_METADATA_HOST:-}" '
                    f'"ROOT=${{GCE_METADATA_ROOT:-}}" "IP=${{GCE_METADATA_IP:-}}" >"{self.root}/kubectl.seen"\n'
                    """echo '{"kind":"JobList","items":[{}],"metadata":{"remainingItemCount":1909}}'\n""")
@@ -366,8 +351,6 @@ class RoutedOffTheBox(CheckCase):
                 self.assertTrue(line.startswith("FAIL "), line)
 
 
-# Stubs for whole runs of host() and in_box(), and for boxid_check and host_identity alone. Each answers only the exact
-# target it is asked about, from a file named for it; anything else is "unexpected" and fails its line.
 BOXID_TOKEN = "ya29.stub-boxid-token"
 BOX_GCLOUD = r"""#!/bin/bash
 case "$*|${CLOUDSDK_CONFIG:-}" in
@@ -401,7 +384,6 @@ got="$(cat "$STUB_DIR/kubectl.$answer")"
 echo "$got"
 [[ "$got" == yes ]]
 """.replace("@DISPATCH@", DISPATCH).replace("@MANAGER@", MANAGER)
-# timeout [-k N] DURATION CMD...: the command alone; a raw TCP probe of a tailnet name fails, as with no network.
 TIMEOUT = r"""#!/bin/bash
 [[ "$1" == -k ]] && shift 2
 shift

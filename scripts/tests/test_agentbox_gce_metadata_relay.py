@@ -44,9 +44,7 @@ OTHER = "ossv-box@theorem-agent-infra.iam.gserviceaccount.com"
 SQL_SCOPE = "https://www.googleapis.com/auth/sqlservice.login"
 ACCOUNTS = "/computeMetadata/v1/instance/service-accounts/"
 FLAVOR = {"Metadata-Flavor": "Google"}
-# A box network the test's loopback client is not in, so every request here is admitted as loopback.
 SUBNET = "172.31.0.0/24"
-# The token a cut-short IAM or metadata answer starts with: a stand-in, never a credential.
 PARTIAL_TOKEN = "stub-private-partial-token"
 
 
@@ -72,13 +70,7 @@ class Relay:
         self.bind = bind
         env = {**os.environ, "HOME": str(home), "AGENTBOX_GCE_METADATA_UPSTREAM": upstream,
                "AGENTBOX_IAM_CREDENTIALS_URL": iam_url}
-        # On the host, after the switch, every user unit gets GCE_METADATA_HOST naming the relay: the
-        # relay must not read it. Set it to a dead address so a relay that does fails here.
         env.update(GCE_METADATA_HOST="127.0.0.1:9", GCE_METADATA_ROOT="127.0.0.1:9", GCE_METADATA_IP="127.0.0.1:9")
-        # Another process on this shared machine can take the port between free_port and the relay's
-        # bind: the relay then exits, and a bare connect would reach that other server. So the relay
-        # is ready only once a request through it gets the metadata server's own header, and a relay
-        # that exited is started again on a new port.
         exits: list[str] = []
         for _ in range(5):
             self.port = free_port(bind)
@@ -220,7 +212,6 @@ class TheRelayServesTheTarget(RelayCase):
         self.assertEqual(sent, {"audience": audience, "includeEmail": True})
         claims = payload(body)
         self.assertEqual({k: v for k, v in claims.items() if k != "exp"}, {"aud": audience, "email": TARGET})
-        # The stub mints an ID token for an hour, as IAM Credentials does.
         self.assertTrue(before + 3600 <= expiry(claims) <= after + 3600, claims)
         status, _, _ = self.relay.get(ACCOUNTS + "default/identity")
         self.assertEqual(status, 400)
@@ -453,7 +444,6 @@ class TheRelayServesTheTarget(RelayCase):
                 pass
 
         self.assertEqual(self.relay.get(ACCOUNTS + "default/email")[0], 200)
-        # A list, not a tuple: the element type stays the common base, so `original` fits either server.
         upstreams: list[http.server.ThreadingHTTPServer] = [self.iam, self.metadata]
         for upstream in upstreams:
             original = upstream.RequestHandlerClass

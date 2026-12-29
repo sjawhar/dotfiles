@@ -430,8 +430,6 @@ class OryxTunnelKeyCleanup(unittest.TestCase):
     def test_each_case_leaves_nothing_and_keeps_mains_exit_status(self) -> None:
         cases = tuple(_EXPECTED_STATUS["python3"])
         jobs = [(case, runner) for case in cases for runner in ("python3", "pytest")]
-        # One run at a time: with three at once on oryx, the file under test missed its own
-        # 10 s forward deadline ("local forward did not listen") in 6 of 240 runs on 2026-11-14.
         runs = [self._run_reaper(case, runner) for case, runner in jobs]
 
         for run in runs:
@@ -464,7 +462,6 @@ class OryxTunnelKeyCleanup(unittest.TestCase):
                 f"child subreaper changed from {previous_subreaper} to {current_subreaper}"
             )
 
-        # A new zombie is a child the test failed to reap, so it counts as a leftover too.
         new_children = {
             child: details
             for child, details in _own_children().items()
@@ -533,8 +530,6 @@ class OryxTunnelKeyCleanup(unittest.TestCase):
                             f"expected one failure and no errors, got failures={result.failures!r} errors={result.errors!r}"
                         )
                     elif "added.returncode" not in result.failures[0][1]:
-                        # The run failed before the ssh-add it was given to fail: say where, or the
-                        # line names no cause (one full run on sami-devbox, 2026-11-16, passed alone).
                         failures.append("in-process failure did not contain added.returncode; it was:\n"
                                         + result.failures[0][1][-1500:])
                 failures.extend(
@@ -610,7 +605,6 @@ class OryxTunnelKeyCleanup(unittest.TestCase):
         finally:
             for signum, handler in saved.items():
                 real_signal(signum, handler)
-            # Record, then stop, what the run left, so a failing run (main's file) leaves nothing.
             new_children = [child for child in _own_children() if child not in initial_children]
             for pid, _ in new_children:
                 _stop_and_reap(pid)

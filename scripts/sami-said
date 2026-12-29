@@ -147,55 +147,44 @@ from pathlib import Path
 UTC = timezone.utc
 DEFAULT_SINCE = "24h"
 DEFAULT_DISPATCH_USER = "sami@theorem.dev"
-DEFAULT_DISPATCH_URL = "http://localhost:8766"  # the dispatch CLI's default (envoy-client dispatch-config.ts)
-SEEK_MARGIN = timedelta(minutes=30)  # omp appends some entries minutes after their timestamp
-SEEK_MIN_BYTES = 1 << 20  # files smaller than this are read whole
-DRAFT_WINDOW = timedelta(minutes=15)  # rule T2
+DEFAULT_DISPATCH_URL = "http://localhost:8766"
+SEEK_MARGIN = timedelta(minutes=30)
+SEEK_MIN_BYTES = 1 << 20
+DRAFT_WINDOW = timedelta(minutes=15)
 DRAFT_PREFIX = 60
-FALLBACK_MIN = 20  # rule 6, containment match: the shorter text's least length
-LIVE_IDLE_S = 3.0  # Dispatch's event feed sends no event once it has caught up, and nothing that says so
-LIVE_TAIL_S = 1.0  # the same wait once the feed has passed the newest event known at the start
-LIVE_STALL_S = (3.0, 10.0, 30.0)  # how long a subscription may go without an event, after 0, 1, 2 that brought none
-LIVE_ATTEMPTS = 3  # subscriptions in a row that bring nothing before the read is called failed
-LIVE_REPLAY_SAFE = 200  # events back from the head to resume the events feed at. /ws/live replays
-# (resume, head] only when it is at most 256 events and 1 MiB, else nothing (dispatch
-# api/live_events.go maxLiveReplay/maxLiveReplayBytes); kept under 256 so the head advancing between
-# recent_event and the subscription cannot push the range over the bound.
-LIVE_SUB = "sami-said"  # the subscription's name on its socket
-LIVE_FRAME_MAX = 64 << 20  # a larger frame from the server is a fault, not an event
-WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"  # RFC 6455's handshake constant
+FALLBACK_MIN = 20
+LIVE_IDLE_S = 3.0
+LIVE_TAIL_S = 1.0
+LIVE_STALL_S = (3.0, 10.0, 30.0)
+LIVE_ATTEMPTS = 3
+LIVE_REPLAY_SAFE = 200
+LIVE_SUB = "sami-said"
+LIVE_FRAME_MAX = 64 << 20
+WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 DISPATCH_MARGIN = timedelta(minutes=10)
-ISSUES_LIMIT = 250  # the largest limit of GET /api/v2/issues, as production's GET /api/v2 names it (2026-11-30)
-LIST_READS = 3  # the reads of a whole list, at most, when it changes during each (api_list)
-# Dispatch's HTTP 400 codes for an `as_of` that a list cannot answer.
+ISSUES_LIMIT = 250
+LIST_READS = 3
 CUT_REFUSED = ("AS_OF_NOT_SERVED", "INVALID_AS_OF")
-# The members recent_event uses from the issues list's rows (SS1; scripts/tests/dispatch_v2/calls.json's `uses`):
-# api_list keeps a page at a cut that leaves out only other members.
 ISSUE_USES = ("key", "updated_at")
-TYPED_BEFORE = timedelta(minutes=30)  # rule 9: how long before a message an agent's send-keys call can be
-TYPED_AFTER = timedelta(seconds=30)  # ... and after it, for clock and write skew
-OWN_TYPED_AFTER = timedelta(seconds=1)  # a session's own call: history.db stores whole seconds, and no forward is that fast
-TYPING_TOOLS = ("bash", "eval", "write")  # write: a script that types, as it was written
-TYPED_KEY = 48  # rule 9: letters and digits of a message's start that must appear in the call
-TYPED_KEY_MIN = 16  # a shorter message must fill a quoted argument of the call exactly
-TYPED_CHUNK = 32  # rule 9, templates: pieces of this many letters and digits, every 16
-TYPED_CHUNKS_MIN = 4  # a text this many pieces long or more may match as a filled-in template
-NAMED_FILE_MAX = 256 << 10  # rule 9 reads a file a typing call names only up to this size
+TYPED_BEFORE = timedelta(minutes=30)
+TYPED_AFTER = timedelta(seconds=30)
+OWN_TYPED_AFTER = timedelta(seconds=1)
+TYPING_TOOLS = ("bash", "eval", "write")
+TYPED_KEY = 48
+TYPED_KEY_MIN = 16
+TYPED_CHUNK = 32
+TYPED_CHUNKS_MIN = 4
+NAMED_FILE_MAX = 256 << 10
 TYPING_VERBS = re.compile(r"send-keys|paste-buffer|load-buffer")
-# Rule 10: send-keys pressing Escape, as a shell word or a quoted list item (["send-keys", "-t", p, "Escape"]).
 TYPED_ESCAPE = re.compile(r"send-keys[^\n]{0,200}?[\s\"',](?:Escape|Esc|C-\[)(?=[\s\"',)\];\\]|$)")
 PAUSE_SOURCE = "PAUSE-TOGGLE (person or scripted Escape; history.db records the resume time)"
 TYPING_VERB_BYTES = (b"send-keys", b"paste-buffer", b"load-buffer")
 NAMED_PATH = re.compile(r"(?<![\w.~/-])(?:~/|/)[\w.@%+~/-]*\w")
-# A script a call runs: a .sh, .bash or .py file, or any file in a bin/ or scripts/ directory.
 SCRIPT_PATH = re.compile(r"(?:\.(?:sh|bash|py)|/(?:bin|scripts)/[\w.@%+-]+)$")
 SCRIPT_PATH_BYTES = re.compile(rb"(?<![\w.~/-])(?:~/|/)[\w.@%+~/-]*(?:\.(?:sh|bash|py)|/(?:bin|scripts)/[\w.@%+-]+)(?![\w.~/-])")
 SCRIPT_HINTS = (b".sh", b".bash", b".py", b"/bin/", b"/scripts/")
-# Files and directories read at once. Under load the disk answers each read late but many reads together: on
-# 2026-11-02 (load 400, io pressure 70%) walking the session tree took 957 s one directory at a time, 86 s 64 at once.
-# More threads lose to each other for the interpreter lock: a walk from kept listings took 29-34 s on 64, 4-10 s on 16.
 IO_WORKERS = 16
-WALK_RACY_NS = 2 * 10**9  # walk_jsonl keeps no listing of a directory changed this recently (timestamps move in ticks)
+WALK_RACY_NS = 2 * 10**9
 
 MESSAGE_LINE = b'{"type":"message"'
 ENTRY_TS = re.compile(rb'"timestamp":"(\d{4}-\d\d-\d\dT[\d:.]+Z)"')
@@ -215,7 +204,7 @@ class Session:
     path: Path | None = None
     title: str = ""
     cwd: str = ""
-    forked: datetime | None = None  # a fork's start: its entries stamped before it are its parent's, copied
+    forked: datetime | None = None
 
 
 @dataclass
@@ -225,13 +214,13 @@ class Message:
     text: str
     session: Session | None = None
     steering: bool = False
-    dispatch_id: str | None = None  # the Dispatch message id of a dispatch-turn, or the event's item id
+    dispatch_id: str | None = None
     ref: str | None = None
-    context: str | None = None  # what a Dispatch answer or comment replies to
-    author: str | None = None  # a dispatch-turn's author, once Dispatch confirms it
+    context: str | None = None
+    author: str | None = None
     agent_dir: Path | None = None
     history_ids: list[int] = field(default_factory=list)
-    beyond: bool = False  # read past --until only to match prompt history and Dispatch messages
+    beyond: bool = False
 
 
 @dataclass
@@ -246,7 +235,7 @@ class HistoryRow:
 @dataclass
 class AgentDir:
     root: Path
-    history: list[HistoryRow] | None  # None when history.db is missing or unreadable
+    history: list[HistoryRow] | None
     by_text: dict[str, list[int]] = field(default_factory=dict)
     rows: dict[int, HistoryRow] = field(default_factory=dict)
 
@@ -287,9 +276,6 @@ def parse_ts(value: str | None) -> datetime | None:
 
 def norm(text: str) -> str:
     return WHITESPACE.sub(" ", text).strip()
-
-
-# ---------------------------------------------------------------- omp agent directories
 
 
 def agent_dirs(given: list[str]) -> list[Path]:
@@ -357,9 +343,6 @@ def history_match(ad: AgentDir, text: str, sid: str) -> list[int]:
     return hits
 
 
-# ---------------------------------------------------------------- session files
-
-
 def pmap(fn, items) -> list:
     """fn over items on IO_WORKERS threads, results in the order of items. The box's disks answer
     one read at a time slowly under load but many at once nearly as fast (see IO_WORKERS)."""
@@ -400,8 +383,8 @@ def list_sessions(root: Path) -> list[tuple[Path, float, str]]:
 @dataclass
 class JsonlFile:
     path: Path
-    mtime: float | None  # None when it cannot be stat'ed (a broken symlink)
-    depth: int  # 1: in sessions/, 2: a top-level session file in sessions/<cwd>/, 3 and more: nested
+    mtime: float | None
+    depth: int
 
 
 _walks: dict[Path, Future] = {}
@@ -466,7 +449,7 @@ def _walk_jsonl(sessions: Path) -> list[JsonlFile]:
     old: dict = load_cache(cache_file, 2).get("dirs") or {}
     new: dict = {}
     found: list[JsonlFile] = []
-    seen: set[tuple[int, int]] = set()  # directories entered, by device and inode
+    seen: set[tuple[int, int]] = set()
     lock = threading.Lock()
 
     def listing(real: str) -> list[list]:
@@ -528,8 +511,6 @@ def _walk_jsonl(sessions: Path) -> list[JsonlFile]:
                 new[path] = sig + [entries]
         return subs
 
-    # Each worker queues the subdirectories it finds. (A loop of concurrent.futures.wait over the
-    # pending set costs time in its size per finished directory, thousands of times over.)
     left, done, failed = [0], threading.Event(), []
 
     def run(pool: ThreadPoolExecutor, path: str, real: str, depth: int) -> None:
@@ -569,7 +550,7 @@ def find_nested(root: Path, wanted: set[str], since: float) -> dict[str, Path]:
     unnamed: list[Path] = []
     for j in walk_jsonl(root / "sessions"):
         if j.depth < 3:
-            continue  # the top-level files list_sessions already holds
+            continue
         m = SESSION_NAME.fullmatch(j.path.name)
         if m:
             named[j.path] = m.group(1)
@@ -597,7 +578,7 @@ def read_header(path: Path, sid: str) -> Session:
                 except ValueError:
                     continue
                 if not isinstance(e, dict):
-                    continue  # a line that is valid JSON but not an entry, such as a list
+                    continue
                 if e.get("type") == "title" and e.get("title"):
                     s.title = str(e["title"])
                 elif e.get("type") == "session":
@@ -723,7 +704,7 @@ def scan_file(path: Path, sid: str, since: datetime, until: datetime, shakes: di
                 if not d.get("name"):
                     continue
                 text = f"/skill:{d['name']} {d.get('args') or ''}".strip()
-                m, tag = {}, e.get("tag")  # omp puts a Dispatch-typed /skill:'s tag on the entry
+                m, tag = {}, e.get("tag")
             else:
                 continue
             tag = tag if isinstance(tag, str) and tag else None
@@ -737,16 +718,13 @@ def agent_typed(text: str) -> bool:
     return AGENT_TYPED.match(text.lstrip()) is not None
 
 
-# ---------------------------------------------------------------- rule 9: agents typing into a pane
-
-
 @dataclass
 class TypingCall:
     time: datetime
-    raw: str  # the call's arguments as recorded: JSON text
-    key: str  # typing_key of the arguments and of the files they name
-    sid: str  # the session id of the agent that made the call
-    escapes: bool = False  # it sends Escape with send-keys (rule 10)
+    raw: str
+    key: str
+    sid: str
+    escapes: bool = False
 
 
 def typing_key(text: str) -> str:
@@ -848,7 +826,7 @@ def agent_typing_calls(roots: list[Path], start: datetime, end: datetime) -> lis
             fh.seek(pos)
             for line in fh:
                 if not line.endswith(b"\n"):
-                    break  # an entry being written: the next run reads it whole
+                    break
                 if line.startswith(MESSAGE_LINE):
                     m = ENTRY_TS.search(line, 0, 300)
                     stamp = m.group(1).decode() if m else None
@@ -864,7 +842,6 @@ def agent_typing_calls(roots: list[Path], start: datetime, end: datetime) -> lis
                 pos += len(line)
             fh.seek(max(0, pos - 32))
             tail = fh.read(pos - max(0, pos - 32))
-            # Every candidate stamped from this window's start on is now held, wherever reading began.
             new[str(path)] = {"id": [st.st_dev, st.st_ino], "from": target, "to": pos, "tail": tail.hex(),
                               "upto": upto, "ents": ents, "head": head}
             for off, length, stamp, newest, verb, scripts in ents:
@@ -883,14 +860,14 @@ def agent_typing_calls(roots: list[Path], start: datetime, end: datetime) -> lis
                     continue
                 t = parse_ts(e.get("timestamp"))
                 if t is None or t < start:
-                    continue  # out of the window
-                if head is None:  # read only for a file that holds a typing call: most hold none
+                    continue
+                if head is None:
                     h = read_header(path, "")
                     head = [h.sid, h.forked.isoformat() if h.forked else None]
                     new[str(path)]["head"] = head
                 sid, forked = head[0], parse_ts(head[1])
                 if forked is not None and t < forked:
-                    continue  # a fork's copy of its parent's call
+                    continue
                 for part in (e.get("message") or {}).get("content") or ():
                     call = typing_call(part, t, sid, files) if isinstance(part, dict) else None
                     if call is not None:
@@ -934,14 +911,14 @@ def typing_calls_for(m: Message, calls: list[TypingCall]) -> list[TypingCall]:
         if not (m.time - TYPED_BEFORE <= c.time <= m.time + TYPED_AFTER):
             continue
         if m.session is not None and m.session.sid == c.sid and c.time >= m.time + OWN_TYPED_AFTER:
-            continue  # the session forwarding what it was sent; what it typed into its own pane came before
+            continue
         if pattern is not None:
             if pattern.search(c.raw):
                 found.append(c)
         elif key[:TYPED_KEY] in c.key:
-            found.append(c)  # the start of the text, as typed
+            found.append(c)
         elif len(chunks) >= TYPED_CHUNKS_MIN and sum(ch in c.key for ch in chunks) * 2 >= len(chunks):
-            found.append(c)  # half of it, as a template with its variables filled in
+            found.append(c)
     return found
 
 
@@ -951,9 +928,6 @@ def resumed_by_agent(m: Message, calls: list[TypingCall], typed_into: set[tuple[
     sid = m.session.sid if m.session else None
     return any(c.escapes and c.sid != sid and (sid, id(c)) in typed_into
                and m.time - TYPED_BEFORE <= c.time <= m.time + TYPED_AFTER for c in calls)
-
-
-# ---------------------------------------------------------------- Dispatch
 
 
 @dataclass
@@ -1295,7 +1269,7 @@ def stream_once(cfg: DispatchConfig, after: int, idle: float, head: int | None):
                     continue
                 if isinstance(event.get("id"), int):
                     if event["id"] <= after:
-                        continue  # a resume above the head of a log reset under it starts at its head
+                        continue
                     if head is not None and event["id"] >= head:
                         reached = True
                 deadline = time.monotonic() + (LIVE_TAIL_S if reached else idle)
@@ -1380,10 +1354,10 @@ def dispatch_rows(cfg: DispatchConfig, user: str, since: datetime, until: dateti
     """User-authored Dispatch events in [since, until), and every message.created author in it."""
     rows: list[Message] = []
     authors: dict[str, str] = {}
-    titles: dict[str, str] = {}  # message id -> the title of the session it was delivered to
+    titles: dict[str, str] = {}
     after, head = start_id(cfg, now)
-    backlog_seen = 0     # events delivered in (after, head]: the recent tail the socket replays
-    earliest_t = None    # oldest created_at the replay delivered; how far back the read reached
+    backlog_seen = 0
+    earliest_t = None
     for e in stream_events(cfg, after, head):
         eid = e.get("id")
         t = parse_ts(e.get("created_at"))
@@ -1409,16 +1383,11 @@ def dispatch_rows(cfg: DispatchConfig, user: str, since: datetime, until: dateti
         if row is not None:
             rows.append(row)
     if head is not None and head > after:
-        # The /ws/live events view replays only its recent tail (~256 events, 1 MiB; dispatch
-        # api/live_events.go). When the window reaches before that tail the rows would be incomplete,
-        # so fail loudly rather than report a short window as the whole of it (dispatch://INFRA-26).
         if backlog_seen == 0:
             raise RuntimeError(f"the Dispatch live socket replayed none of its recent events: the window "
                                f"spans more than its recent tail (~{LIVE_REPLAY_SAFE} events), so its Dispatch "
                                f"rows would be incomplete -- narrow the window to the last few minutes, or "
                                f"read older Dispatch history another way")
-        # A read that began at the log's start (after 0: a log no longer than the tail) reached
-        # everything there is, so its oldest event being inside the window leaves nothing out.
         if after > 0 and (earliest_t is None or earliest_t > since):
             reached = iso(earliest_t) if earliest_t is not None else "nothing"
             raise RuntimeError(f"the Dispatch live socket's replay reached back only to {reached}, after the "
@@ -1482,9 +1451,6 @@ def dispatch_row(e: dict, t: datetime) -> Message | None:
     return None
 
 
-# ---------------------------------------------------------------- output
-
-
 def render_text(m: Message, max_chars: int) -> str:
     s = m.session
     head = [iso(m.time), m.source]
@@ -1526,9 +1492,6 @@ def render_json(m: Message, max_chars: int) -> str:
     return json.dumps(obj, ensure_ascii=False)
 
 
-# ---------------------------------------------------------------- main
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(prog="sami-said", usage=argparse.SUPPRESS, description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1564,18 +1527,15 @@ def main() -> int:
         cfg = dispatch_config()
         return (cfg, *dispatch_rows(cfg, args.dispatch_user, since, until, now))
 
-    # The Dispatch feed is read beside the session files, which it does not depend on.
     dispatch_read = ThreadPoolExecutor(1).submit(read_dispatch) if args.dispatch else None
 
     typed: list[Message] = []
     sessions: dict[str, Session] = {}
     paths: dict[str, Path] = {}
     stats = {"files": 0, "read": 0, "launch": 0, "agent": 0, "resumed": 0}
-    consumed: set[tuple[Path, int]] = set()  # history rows a transcript message in the window was sent as
+    consumed: set[tuple[Path, int]] = set()
     dirs = [load_history(d) for d in agent_dirs(args.agent_dir)]
     if any(since <= row.created < until for ad in dirs for row in ad.history or ()):
-        # Someone typed in a terminal in the window, so rules 1 and 9 will almost surely need the
-        # session tree: walk it while the session files are scanned and Dispatch is read.
         for ad in dirs:
             start_walk(ad.root / "sessions")
     shakes: dict = {}
@@ -1610,15 +1570,12 @@ def main() -> int:
             if mtime >= since.timestamp() and wanted(sid):
                 top.append((path, sid))
         take(ad, top)
-        # Rule 1's exception: a session below another one's directory that the prompt history says
-        # someone typed into during the window.
         nested = {row.sid for row in ad.history or () if since <= row.created < until and row.sid
                   and row.sid not in paths and wanted(row.sid)}
         below = find_nested(ad.root, nested, since.timestamp()) if nested else {}
         paths.update(below)
         take(ad, [(path, sid) for sid, path in below.items()])
 
-    # Prompt history with no transcript copy in the window.
     for ad in dirs:
         for row in ad.history or ():
             if row.created < since or row.created >= until or (ad.root, row.hid) in consumed or not wanted(row.sid):
@@ -1626,7 +1583,7 @@ def main() -> int:
             if agent_typed(row.prompt):
                 stats["agent"] += 1
                 continue
-            pause = row.prompt.split()[:1] == ["/pause"]  # rule 10
+            pause = row.prompt.split()[:1] == ["/pause"]
             draft = norm(row.prompt)
             if not pause and any(
                     m.session and m.session.sid == row.sid and m.source == "terminal" and abs(m.time - row.created) <= DRAFT_WINDOW
@@ -1640,14 +1597,13 @@ def main() -> int:
             typed.append(Message(time=row.created, source=PAUSE_SOURCE if pause else "terminal-history", text=row.prompt,
                                  session=session, agent_dir=ad.root, history_ids=[row.hid]))
 
-    # Rule 9: text an agent typed into the pane with tmux send-keys. Rule 10: a resume it pressed.
     suspects = [m for m in typed if m.source in ("terminal", "terminal-history") and not m.beyond]
     pauses = [m for m in typed if m.source == PAUSE_SOURCE]
-    if suspects:  # a resume is attributed only through a text the same call typed into that session
+    if suspects:
         times = [m.time for m in suspects + pauses]
         calls = agent_typing_calls([ad.root for ad in dirs], min(times) - TYPED_BEFORE, max(times) + TYPED_AFTER)
         dropped: set[int] = set()
-        typed_into: set[tuple[str, int]] = set()  # (session id, id of a call that typed into it)
+        typed_into: set[tuple[str, int]] = set()
         for m in suspects:
             found = typing_calls_for(m, calls)
             if found:
@@ -1683,7 +1639,7 @@ def main() -> int:
             typed = kept
             for m in extra:
                 if m.source == "DISPATCH message" and m.dispatch_id in turns:
-                    continue  # already shown as the dispatch-turn it became
+                    continue
                 if m.session is not None:
                     known = sessions.get(m.session.sid)
                     if known is None and m.session.sid in paths:

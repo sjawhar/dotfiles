@@ -1,21 +1,7 @@
 #!/bin/bash
-# The ssh entries a box needs for the other machines of this tailnet, written at box start
-# (agentbox/entrypoint.sh). A box has the key and the pinned known_hosts for sami-rocqperf
-# (agentbox/mounts) but no entry that names the user, the port and those files, so `ssh
-# sami-rocqperf` from a box connected as the box user on port 22 and was refused (the cost
-# tracking lead's box on sami-devbox, 2026-11-03 15:04Z); and `ssh sami-devbox` from a box was
-# refused on its host key, since a box has no known_hosts of its own (VERIFY, 19:26Z).
-#
-#   box-ssh-config <home> [owner]
-#
-# With AGENTBOX_SSH_SHARED=1, write defaults only under the box's system SSH
-# directory. Read host keys and pins without changing host files. Unpinned
-# first-contact keys use the box's private runtime directory. Otherwise write
-# defaults under the private home too. Existing entries are not replaced.
 set -uo pipefail
 home="${1:-$HOME}"
 owner="${2:-}"
-# <machine>:<port>. sami-rocqperf and sami-leanperf answer on 443 (dispatch://INFRA-734).
 hosts=("sami-rocqperf:${AGENTBOX_SSH_PORT:-443}" "sami-leanperf:${AGENTBOX_SSH_PORT:-443}" "sami-devbox:22")
 user="${AGENTBOX_SSH_USER:-sami}"
 system="${AGENTBOX_SSH_SYSTEM_DIR:-/etc/ssh/ssh_config.d}"
@@ -25,7 +11,6 @@ prefix=""
 config_mode=600
 fallback="$home/.ssh/known_hosts.agentbox"
 if [[ "$shared" == 1 ]]; then
-    # Host SSH state is available to the session, but startup must not rewrite it.
     config_dir="$system"
     prefix=50-agentbox-
     config_mode=644
@@ -60,7 +45,6 @@ done
 touch "$fallback" || exit 1
 [[ -z "$owner" ]] || chown "$owner:$owner" "$fallback" 2>/dev/null || true
 [[ "$shared" == 1 ]] && exit 0
-# Private-home mode also supplies system defaults without replacing user entries.
 if [[ -d "$system" ]] || mkdir -p "$system" 2>/dev/null; then
     for entry in "${hosts[@]}"; do
         h="${entry%%:*}"

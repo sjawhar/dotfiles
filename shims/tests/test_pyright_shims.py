@@ -30,8 +30,6 @@ program="$(PATH="$lookup" command -v "$4")"
 PATH="$lookup" exec "$program" "${@:5}"
 """
 
-# mise.toml's [env] `_.path` puts the dotfiles shims dir first in every PATH mise builds, ahead of the
-# tool dir `mise exec` adds (@SHIMS@ is replaced with that dir).
 MISE_EXEC_SHIMS_FIRST = r"""
 [[ "$1" == exec && "$3" == -- ]] || { echo "unexpected mise $*" >&2; exit 99; }
 lookup="@SHIMS@:$MISE_DATA_DIR/installs/npm-basedpyright/1.0.0/bin:$PATH"
@@ -89,8 +87,6 @@ class PyrightShims(unittest.TestCase):
                 self.assertEqual(result.stdout, "RELEASE basedpyright --version\n")
 
     def test_mises_shims_first_path_still_reaches_the_release(self) -> None:
-        # From 2026-11-02 mise.toml's `_.path` put shims/ ahead of the tool dir in the PATH `mise exec` builds, so
-        # it found shims/basedpyright again, and shim and mise exec'd each other in one process until killed.
         write_stub(self.stub_dir, "mise", MISE_EXEC_SHIMS_FIRST.replace("@SHIMS@", str(SHIMS)))
         for shim in ("basedpyright", "pyright"):
             with self.subTest(shim=shim):

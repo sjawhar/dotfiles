@@ -19,9 +19,7 @@ from bounded_launch import ROOT, BoundedTestCase, write_executable
 
 SOURCE_SHIM = ROOT / "shims" / "gws"
 SOURCE_LINK = ROOT / "shims" / "gwscli"
-# The package wrappers print which one ran and the arguments they got, one bracketed word each.
 PACKAGE_STUB = '#!/bin/bash\n# gws-accounts-wrapper\nprintf "%s" "{name}"; printf " [%s]" "$@"; printf "\\n"\n'
-# A package gws wrapper that fails as gws-accounts does with no account, after it checks the loop guard arrived as set.
 PACKAGE_GWS_GUARD_STUB = """#!/bin/bash
 # gws-accounts-wrapper
 if [[ "${GWS_ACCOUNTS_HANDED:-}" != "1234 /tmp/real-gws" ]]; then
@@ -62,7 +60,7 @@ class GwsShim(BoundedTestCase):
         self.env = {"PATH": f"{self.shims}:{self.real_gws_dir}:/usr/bin:/bin"}
 
     def run_shim(self, argv: list[str], extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             argv, cwd=self.root, env={**self.env, **(extra_env or {})}
         )
         return result
@@ -101,7 +99,6 @@ class GwsShim(BoundedTestCase):
         self.assert_missing_package_failure(self.run_gws())
 
     def test_gwscli_executes_the_packages_gwscli_wrapper_with_its_arguments_unchanged(self) -> None:
-        # Both package wrappers are there, so a shim that ran bin/gws for gwscli fails too.
         for name in ("gws", "gwscli"):
             _ = write_executable(self.package_bin / name, PACKAGE_STUB.format(name=f"PACKAGE-{name.upper()}-STUB"))
 

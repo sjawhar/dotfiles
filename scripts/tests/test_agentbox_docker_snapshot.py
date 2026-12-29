@@ -14,7 +14,6 @@ import test_agentbox_dirs as directory_tests
 class DockerSnapshot(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = directory_tests.AgentboxDirs(methodName="runTest")
-        # The fixture must not put fake box disks under the host /tmp bound by the snapshot test.
         self.fixture.setUp(fixture_parent="/var/tmp")
         self.addCleanup(self.fixture.tearDown)
         self.source = self.fixture.home / ".docker"

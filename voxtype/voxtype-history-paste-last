@@ -1,5 +1,4 @@
 #!/bin/bash
-# Paste the last voxtype transcription into the focused window.
 set -euo pipefail
 
 HISTORY_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/voxtype/history.jsonl"
@@ -10,7 +9,6 @@ if [ ! -f "$HISTORY_FILE" ]; then
     exit 0
 fi
 
-# Extract text from last JSONL entry
 last=$(tail -n1 "$HISTORY_FILE" | jq -r '.text // empty')
 
 if [ -z "$last" ]; then

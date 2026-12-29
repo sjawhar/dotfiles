@@ -35,7 +35,6 @@ WRITTEN = (
     + "$nrconf{override_rc}{qr(^containerd)} = 0;\n"
 )
 KEPT = "containerd.service: listed, not restarted; sysbox.service: listed, not restarted"
-# needrestart.conf's own defaults that matter here, and its loader, word for word but for the path.
 DEFAULTS = "$nrconf{override_rc} = {\n    qr(^dbus) => 0,\n    qr(^docker) => 0,\n};\n"
 LOADER = """
 # Read additional config snippets.
@@ -47,11 +46,6 @@ if(-d q(/etc/needrestart/conf.d)) {
       }
 }
 """
-# /usr/sbin/needrestart of needrestart 3.6-7ubuntu4.6 from its start through the line where it
-# evaluates its configuration, cut to the lines that set what the configuration can read: its
-# defaults (lines 161-191), its options and the change Ubuntu makes for -m u (193-225), the debconf
-# frontend (227-231) and its own evaluation (242-251). The helper runs that part of the installed
-# needrestart; the tests that copy /usr/sbin/needrestart run the real one.
 NEEDRESTART_HEAD = r"""#!/usr/bin/perl
 use Getopt::Std;
 
@@ -136,14 +130,10 @@ eval do {
 };
 die "Error parsing $opt_c: $@" if($@);
 """
-# The snippet DISK's proof of 93119a9a (NrProof2) put in conf.d: it restarts agent-clean.service in
-# the run apt's hook makes, where needrestart has set its own `restart` default to undef.
 DEFAULTS_SNIPPET = (
     "$nrconf{override_rc}{qr(^agent-clean\\.service)} = 1"
     + " if exists($nrconf{restart}) && !defined($nrconf{restart});\n"
 )
-# NrProof2's snippets on f77701d6 and ec779736: the real apt hook restarted agent-clean.service with
-# each, since needrestart's own modules are loaded when it reads its configuration.
 INTERNALS_SNIPPETS = (
     "$nrconf{override_rc}{qr(^agent-clean\\.service$)} = 1 if defined($NeedRestart::VERSION);\n",
     "$nrconf{override_rc}{qr(^agent-clean\\.service$)} = 1 if defined(NeedRestart->VERSION);\n",
@@ -214,9 +204,6 @@ class Machine:
 
     def run(self, flags: tuple[str, ...], units: tuple[str, ...], env: dict[str, str], sudo_n: bool,
             timeout: float) -> subprocess.CompletedProcess[str]:
-        # As sysbox.sh calls it: source lib.sh, then call it. With sudo_n, the caller opts in to
-        # `sudo -n` after sourcing, as agent-clean-timer.sh does. The fake sudo writes as the test
-        # user, so that is the owner a file the step wrote has.
         script = ('set -euo pipefail; source "$1"; if [[ "$2" == yes ]]; then SUDO_NONINTERACTIVE=yes; fi;'
                   + ' shift 2; ensure_needrestart_keeps "$@"')
         return run_in_own_group(
@@ -240,7 +227,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         result = m.checks()
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn(f"ensure_needrestart_keeps: {m.conf} is missing;", result.stdout)
-        # A file not in place fails the check at once: needrestart's configuration is not read.
         self.assertNotIn("restart", result.stderr)
         self.assertFalse(m.conf.exists())
         self.assertEqual(m.sudo_calls(), [])
@@ -251,7 +237,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("in place already", result.stdout)
         self.assertIn(KEPT, result.stdout)
-        # The right text with an unsafe mode, then a different text: each fails and stays as it is.
         m.conf.chmod(0o666)
         result = m.checks()
         self.assertEqual(result.returncode, 1, result.stdout)
@@ -268,8 +253,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         self.assertEqual(m.sudo_calls(), written)
 
     def test_check_runs_no_configuration_once_the_file_is_not_in_place(self) -> None:
-        # The cross-family review of 93119a9a (NrReview2): --check ran a mode-0666 file it had judged
-        # unsafe, and its Perl wrote a marker.
         m = self.machine()
         m.needrestart_conf()
         marker = m.root / "marker"
@@ -325,15 +308,12 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         for unit in SYSBOX_UNITS:
             self.assertIn(f"{unit}: listed, not restarted", result.stdout)
-        # Another snippet, read after ours, turns sysbox-fs's restart back on: needrestart takes the
-        # first match in Perl's hash order, so this is a coin toss, and the step must fail.
         m.snippet("99-later.conf", "$nrconf{override_rc}{qr(^sysbox-fs\\.service$)} = 1;\n")
         result = m.keeps()
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("sysbox-fs.service: would restart in plain ((?^:^sysbox-fs\\.service$))", result.stderr)
 
     def test_a_full_unit_name_covers_that_unit_alone(self) -> None:
-        # NrReview2: qr(^agent-clean\.service) also matched agent-clean.service-shadow.service.
         m = self.machine()
         m.needrestart_conf()
         m.units("agent-clean.service", "agent-clean.service-shadow.service")
@@ -344,8 +324,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
                         result.stdout)
 
     def test_a_snippet_sees_needrestarts_own_arguments(self) -> None:
-        # needrestart puts its own arguments back in @ARGV before it reads its configuration: `-m u`
-        # from apt's hook, none for a plain run. The units the check reads must not be among them.
         m = self.machine()
         m.needrestart_conf()
         m.snippet("99-later.conf", "$nrconf{override_rc}{qr(^sysbox)} = 1 if grep { $_ eq '-m' } @ARGV;\n")
@@ -359,8 +337,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         self.assertIn("sysbox.service: would restart in plain ((?^:^sysbox))\n", result.stderr)
 
     def test_a_snippet_sees_needrestarts_own_defaults(self) -> None:
-        # NrProof2: for -m u needrestart sets its `restart` default to undef before it reads its
-        # configuration; the check seeded no defaults and passed what the real apt hook restarted.
         m = self.machine()
         m.needrestart_conf()
         m.snippet("99-proof.conf", DEFAULTS_SNIPPET)
@@ -370,9 +346,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         self.assertNotIn("plain (", result.stderr)
 
     def test_a_snippet_sees_unattended_upgrades_environment(self) -> None:
-        # NrReview2: unattended-upgrade sets DEBIAN_FRONTEND=noninteractive (/usr/bin/unattended-upgrade
-        # line 2456) before apt runs the hook; a person's apt run has it unset. The caller's own value
-        # is not used.
         m = self.machine()
         m.needrestart_conf()
         m.snippet("99-later.conf", '$nrconf{override_rc}{qr(^agent-clean\\.service)} = 1'
@@ -383,8 +356,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
                       + " ((?^:^agent-clean\\.service))\n", result.stderr)
 
     def test_a_unit_needrestart_blacklists_is_said_to_be_neither_listed_nor_restarted(self) -> None:
-        # NrProof2: needrestart drops a unit blacklist_rc matches before it reads override_rc, and
-        # lists nothing for it.
         m = self.machine()
         m.needrestart_conf()
         m.snippet("99-later.conf", "push @{$nrconf{blacklist_rc}}, qr(^agent-clean\\.service$);\n")
@@ -398,8 +369,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
                       + " in -m u, -m u under unattended-upgrade\n", result.stdout)
 
     def test_a_module_needrestart_cannot_load_fails_the_step(self) -> None:
-        # needrestart's own modules load as needrestart loads them; one that cannot load fails the
-        # check, as it fails needrestart.
         m = self.machine()
         m.needrestart_conf(program=NEEDRESTART_HEAD.replace("use Getopt::Std;\n", "use Getopt::Std;\nuse NeedRestart::NoSuchModule;\n"))
         result = m.keeps("agent-clean.service")
@@ -407,9 +376,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         self.assertIn("Can't locate NeedRestart/NoSuchModule.pm", result.stderr)
 
     def test_a_conf_d_entry_that_blocks_fails_the_step_in_time(self) -> None:
-        # NrReview2 on f77701d6: needrestart's loader opens every conf.d/*.conf, and a FIFO there
-        # blocks it; the check gives each run ENSURE_NEEDRESTART_KEEPS_SECONDS (60 unless a test sets
-        # it) and fails when one takes longer.
         m = self.machine()
         m.needrestart_conf()
         m.conf.parent.mkdir()
@@ -420,9 +386,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         self.assertEqual(m.conf.read_text(), WRITTEN)
 
     def test_a_run_that_dies_says_how(self) -> None:
-        # CI run 52238083682 on 2026-12-28: a run failed with nothing on stderr (runs reproduced here
-        # that fail so die by SIGSEGV), and the step said only "could not evaluate its configuration
-        # in the plain run:  at -e line 97", with no exit status or signal.
         m = self.machine()
         m.needrestart_conf()
         for snippet, how in (('kill "KILL", $$;\n', "Perl was killed by signal 9 (SIGKILL); it printed nothing on stderr"),
@@ -436,12 +399,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
             self.assertIn(f"could not evaluate its configuration in the plain run: {how}\n", result.stderr)
 
     def test_a_snippet_that_names_a_variable_of_needrestarts_gets_its_verdict_every_time(self) -> None:
-        # CI on 2026-12-25 (run 51784059100, "corrupted double-linked list") and 2026-12-28 (run
-        # 52238083682, nothing on stderr): a snippet that names $opt_m or $debian_noninteractive,
-        # which needrestart.conf's own code does not, makes Perl add the name to the pad of the eval
-        # running needrestart.conf while its loader's foreach points into that pad. The run then
-        # wrote to freed memory. With one more snippet after it, every run here died by SIGSEGV
-        # (Perl 5.38.2 and 5.40.1), and the step gave no verdict.
         m = self.machine()
         m.needrestart_conf()
         m.snippet("99-more.conf", "$nrconf{verbosity} = 1;\n")
@@ -458,10 +415,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
                                  + f" names: containerd.service: listed, not restarted; sysbox.service: would restart in {runs}\n")
 
     def test_naming_needrestarts_variables_first_leaves_nothing_a_snippet_sees(self) -> None:
-        # NrFlakeReview1 on 1257f352: the step's probes for those names (string evals, which fail
-        # under strict for a name not in scope) called a $SIG{__DIE__} hook set before the
-        # configuration (by a module or PERL5OPT), which needrestart's own run never calls; a snippet
-        # that read what the hook counted then passed where needrestart restarts the unit.
         m = self.machine()
         m.needrestart_conf(program=NEEDRESTART_HEAD.replace(
             "# slurp config file\n",
@@ -474,9 +427,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
 
     @unittest.skipIf(os.getuid() == 0, "root reads every file")
     def test_a_configuration_file_this_user_cannot_read_fails_the_step(self) -> None:
-        # NrReview2 on 08be08b9: needrestart's loader skips a conf.d file it cannot open, with a
-        # warning, and the check runs as the installing user, so a root-only snippet that restarts
-        # the unit was skipped here and read by the real needrestart, which runs as root.
         m = self.machine()
         m.needrestart_conf()
         secret = m.conf.parent / "99-secret.conf"
@@ -487,7 +437,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         self.assertIn(f"{secret} cannot be read by this user; run this check as root, or review it by hand", result.stderr)
 
     def test_a_snippet_that_prints_does_not_hide_the_verdict(self) -> None:
-        # NrProof2 on 08be08b9: output with no newline at its end ran into the check's own first line.
         m = self.machine()
         m.needrestart_conf()
         m.snippet("99-later.conf", 'print "x";\n')
@@ -496,8 +445,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         self.assertIn("agent-clean.service: listed, not restarted\n", result.stdout)
 
     def test_a_kept_configuration_without_needrestart_waits_for_it(self) -> None:
-        # NrReview2 on f77701d6: a package removed without --purge keeps needrestart.conf; with no
-        # /usr/sbin/needrestart the step failed where 93119a9a wrote the file and said it waits.
         m = self.machine()
         m.needrestart_conf()
         (m.root / "usr" / "sbin" / "needrestart").unlink()
@@ -520,7 +467,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         result = m.keeps("agent-clean.service")
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("agent-clean.service: would restart in -m u ((?^:^agent-clean\\.service))", result.stderr)
-        # needrestart's own lexical, set from DEBIAN_FRONTEND before it reads its configuration.
         m.snippet("99-proof.conf", "$nrconf{override_rc}{qr(^agent-clean)} = 1 if $debian_noninteractive;\n")
         result = m.keeps("agent-clean.service")
         self.assertEqual(result.returncode, 1, result.stdout)
@@ -533,9 +479,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
 
     @unittest.skipUnless(SYSTEM_NEEDRESTART.is_file(), "this machine has no /usr/sbin/needrestart")
     def test_the_installed_needrestarts_modules_are_loaded_as_it_loads_them(self) -> None:
-        # NrProof2 and NrReview2 on ec779736: with its modules loaded empty, the check passed
-        # snippets that read them while the real apt hook restarted the unit; a scan for
-        # NeedRestart:: then missed NeedRestart->VERSION and refused the packaged ui setting.
         m = self.machine()
         m.needrestart_conf(DEFAULTS + "$nrconf{ui} = 'NeedRestart::UI::stdio';\n" + LOADER, SYSTEM_NEEDRESTART.read_text())
         result = m.keeps("agent-clean.service")
@@ -551,7 +494,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
             self.assertIn("agent-clean.service: would restart in plain ((?^:^agent-clean\\.service$))", result.stderr)
 
     def test_every_mode_needrestart_runs_in_is_checked(self) -> None:
-        # apt's hook runs needrestart with -m u, and a snippet can read $opt_m.
         m = self.machine()
         m.needrestart_conf()
         m.snippet("99-later.conf", "$nrconf{override_rc}{qr(^sysbox)} = 1 if defined $opt_m && $opt_m eq 'u';\n")
@@ -566,7 +508,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         result = m.keeps()
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("99-later.conf", result.stderr)
-        # needrestart runs under `use strict`, and so does the check: an undeclared array fails it.
         m.snippet("99-later.conf", "$nrconf{override_rc}{qr(^getty@tty3)} = 0;\n")
         result = m.keeps()
         self.assertEqual(result.returncode, 1, result.stdout)
@@ -590,8 +531,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         self.assertEqual(m.conf.read_text(), WRITTEN)
 
     def test_this_text_in_a_file_not_root_s_0644_regular_file_is_replaced(self) -> None:
-        # needrestart runs the file as root, so a file anyone may write, a link to another file, or a
-        # file another owner may change is replaced even when it holds this text.
         m = self.machine()
         m.needrestart_conf()
         _ = m.keeps()
@@ -615,8 +554,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         self.assertNotIn("in place already", result.stdout)
 
     def test_an_entry_that_cannot_be_read_is_replaced_without_reading_it(self) -> None:
-        # NrReview2: under `set -euo pipefail` (sysbox.sh's), reading a dangling link at the path
-        # failed the step before it wrote, so the file was never repaired.
         m = self.machine()
         m.needrestart_conf()
         m.conf.parent.mkdir()
@@ -633,7 +570,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         self.assertFalse(m.conf.is_symlink())
         self.assertEqual(m.conf.read_text(), WRITTEN)
         if os.getuid() != 0:
-            # A file this user cannot read: its old text cannot be said, and it is replaced.
             m.conf.chmod(0)
             result = m.keeps()
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -641,7 +577,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
             self.assertEqual(m.conf.read_text(), WRITTEN)
 
     def test_a_fifo_in_the_files_place_is_never_opened(self) -> None:
-        # NrProof2: --check read a FIFO at the path and waited for a writer that never came.
         m = self.machine()
         m.needrestart_conf()
         m.conf.parent.mkdir()
@@ -665,8 +600,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         self.assertEqual([p.name for p in m.conf.parent.iterdir()], ["50-sysbox.conf"])
 
     def test_sudo_is_sudo_n_only_for_a_caller_that_asks_for_it(self) -> None:
-        # installers/agent-clean-timer.sh promises that every write it makes goes through `sudo -n`,
-        # which fails rather than ask for a password. sysbox.sh and every other caller keep plain sudo.
         m = self.machine()
         result = m.keeps()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -680,7 +613,6 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         self.assertEqual([c for c in m.sudo_calls() if not c.startswith("sudo -n ")], [])
 
     def test_an_opt_in_in_the_environment_changes_no_callers_sudo(self) -> None:
-        # NrReview2: an exported SUDO_NONINTERACTIVE reached sysbox.sh's writes through lib.sh.
         m = self.machine()
         result = m.keeps(SUDO_NONINTERACTIVE="yes")
         self.assertEqual(result.returncode, 0, result.stderr)

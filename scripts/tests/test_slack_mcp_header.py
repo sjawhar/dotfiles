@@ -303,8 +303,6 @@ def test_a_held_lock_makes_the_call_give_up_without_asking(tmp_path: Path) -> No
 
 
 def test_the_theorem_profile_reads_slack_through_the_broker(tmp_path: Path) -> None:
-    # SLACK_MCP holds the one Slack sign-in, and Slack revokes a refresh token once it is redeemed, so
-    # an omp that also refreshed its own copy in agent.db would break the broker's chain.
     slack = json.loads((DOTFILES / "omp/mcp.theorem.json").read_text(encoding="utf-8"))["mcpServers"]["slack"]
     assert "oauth" not in slack and "auth" not in slack
     command = slack.get("headers", {}).get("Authorization", "")

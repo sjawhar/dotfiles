@@ -56,7 +56,6 @@ class RegistryAuth(unittest.TestCase):
             body = "    # Artifact Registry:" + self.source.split("    # Artifact Registry:", 1)[1]
             body = body.split("    moved_gcloud_config_check", 1)[0]
         else:
-            # The GHCR block ends where tools_check's first real model turn starts.
             end = '    got="$(timeout 200 omp '
             tools = self.source.split("tools_check() {", 1)[1]
             self.assertIn(end, tools)

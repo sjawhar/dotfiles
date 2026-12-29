@@ -28,9 +28,6 @@ STE = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(STE)
 
 FRAGMENT = "dispatch://INFRA-3839/artifact/level-two-final-level-two-md#"
-# The eight lines ste-lint flagged in statement-notes-01.md and statement-notes-02.md
-# (lanes/level-two-v2/work/lead3/language-debug-3.json), each after a sentence that uses the
-# word of its group that came first in its file.
 REPRO = (
     ("Start the job.", "daemon-refused-registration-costs-no-launch-attempt"),
     ("Show the result.", "display-views-use-the-servers-reading-of-stored-text"),
@@ -80,7 +77,6 @@ class SteLintTest(unittest.TestCase):
         text = ("Start the job.\n"
                 "Read [the guide](https://example.test/launch-guide) first; then stop.\n")
         self.assertEqual(self.findings(text), [(2, 58, "semicolon", ";")])
-        # A destination with no scheme: a path in this repository.
         text = ("Start the job.\n"
                 "Read [the notes](./launch-notes.md) first; then stop.\n")
         self.assertEqual(self.findings(text), [(2, 42, "semicolon", ";")])
@@ -138,7 +134,6 @@ class SteLintTest(unittest.TestCase):
     def test_a_url_followed_by_a_full_stop(self):
         text = "Start the job.\nRead https://example.test/launch-notes.\n"
         self.assertEqual(self.findings(text), [])
-        # The full stop still ends the sentence: 21 and 15 words, not one of 36.
         text = f"{terms(1, 19)} at https://example.test/notes. {terms(20, 34)}.\n"
         self.assertEqual(self.findings(text), [])
 
@@ -147,7 +142,6 @@ class SteLintTest(unittest.TestCase):
         self.assertEqual(self.findings(text), [(1, 54, "semicolon", ";")])
         text = "Start the job (see [the notes](https://example.test/launch-notes)); then stop.\n"
         self.assertEqual(self.findings(text), [(1, 67, "semicolon", ";")])
-        # A bracket pair inside the address is the address's own.
         text = "Start the job.\nRead https://example.test/wiki/Rocket_(launch) now; then stop.\n"
         self.assertEqual(self.findings(text), [(2, 51, "semicolon", ";")])
 
@@ -170,22 +164,16 @@ class SteLintTest(unittest.TestCase):
                 self.assertEqual([text[column] for column in columns], list(kept))
 
     def test_an_address_is_no_word_of_a_sentence(self):
-        # The linter counts no code span as a word, and an address is a name in the same way:
-        # 25 words and an address are 25 words.
         text = f"{terms(1, 12)} https://example.test/notes {terms(13, 25)}.\n"
         self.assertEqual(self.findings(text), [])
         self.assertEqual(STE.lint(text)[1], 25)
-        # The words in a link's brackets are prose and count.
         text = f"{terms(1, 24)} [two words](https://example.test/notes).\n"
         self.assertEqual(self.findings(text), [(1, 1, "long-sentence", "26 words")])
 
     def test_a_list_item_that_ends_with_an_address(self):
         self.assertEqual(self.findings("- Read the notes at https://example.test/notes-and\n"), [])
         self.assertEqual(self.findings("- Read the notes\n  at https://example.test/stand-or\n"), [])
-        # The address is an operand: the conjunction before it does not dangle.
         self.assertEqual(self.findings("- Compare this and https://example.test/b\n"), [])
-        # A conjunction after a link dangles, at its own column; the match shows the address
-        # as an operand, as it shows a code span.
         self.assertEqual(
             self.findings("- Read the notes at\n  [the page](https://example.test/a) and\n"),
             [(2, 38, "dangling-conjunction", "[the page]( CODE ) and")])
@@ -202,7 +190,6 @@ class SteLintTest(unittest.TestCase):
                 "\n"
                 '[launch-notes]: ./initiate-notes.md "The notes"\n')
         self.assertEqual(self.findings(text), [])
-        # A footnote's text is prose.
         text = "Start the job.\nRead the notes.[^1]\n\n[^1]: Launch it after the check.\n"
         self.assertEqual(self.findings(text), [(4, 7, "synonym-rotation", "Launch")])
 

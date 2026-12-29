@@ -1,8 +1,4 @@
 #!/bin/bash
-# pr-snapshot: ce-babysit-pr's PR snapshot and watch helper, on PATH by name (landing-a-pr and
-# using-subagents run `pr-snapshot watch`). The script ships in the compound-engineering clone that
-# installers/omp.sh makes in vendor/. vendor/ is gitignored, so this is a script that runs the clone's
-# copy, not a link to it: a link into vendor/ dangles in a fresh clone.
 set -euo pipefail
 
 root="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"

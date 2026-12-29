@@ -40,9 +40,7 @@ class ModelsCheck(unittest.TestCase):
                 shutil.copy2(source, self.dot / "scripts" / name)
         shutil.copy2(DOTFILES / "shims" / "omp", self.dot / "shims" / "omp")
         write(self.home / "bin" / "mise", '#!/bin/sh\n[ "$*" = "env -s bash" ]\n', True)
-        # Stop at the exec boundary: no model calls, registration or shared-state writes.
         write(self.dot / "scripts" / "agent-session", '#!/bin/sh\nprintf "launched\\n"\n', True)
-        # Resolve tools before changing HOME, so mise shims do not read an empty config.
         tools = [str(Path(sys.executable).parent), str(Path(shutil.which("yq")).parent)]
         self.env = dict(os.environ, HOME=str(self.home), DOTFILES_DIR=str(self.dot),
                         PATH=":".join([str(self.home / "bin"), *tools, os.environ["PATH"]]),

@@ -1,12 +1,4 @@
 #!/usr/bin/env bash
-# Copy rocqperf's /mnt/durable from the downloaded snapshot image to sami-devbox /mnt/durable
-# (dispatch://INFRA-993 step 3). Run as root on sami-devbox, after snapshot-download.sh ended.
-#   mount  attach the image read-only, put a copy-on-write overlay (dm-snapshot, COW file on
-#          /mnt/scratch) over it, and mount that, so ext4 replays its journal without touching
-#          the image (crash-consistent snapshot; `noload` left 15 entries unreadable, "Bad message")
-#   copy   list, filter (EXCLUDE + scope rules), rsync into /mnt/durable
-#   verify per-group file counts and bytes, list vs target, and an rsync dry run
-#   umount detach
 set -euo pipefail
 C=/mnt/nvme/sami/cutover
 IMG=${IMG:-/mnt/scratch/durable-snapshot/durable.vhd}
@@ -16,30 +8,26 @@ mkdir -p "$L"
 case ${1:-} in
 mount)
   size=$(stat -c %s "$IMG")
-  base=$(losetup -r --sizelimit $((size - 512)) -f --show "$IMG")   # a fixed VHD ends in a 512-byte footer
+  base=$(losetup -r --sizelimit $((size - 512)) -f --show "$IMG")
   truncate -s 64G "$(dirname "$IMG")/cow.img"
   cow=$(losetup -f --show "$(dirname "$IMG")/cow.img")
   dmsetup create durable-snap --table "0 $(blockdev --getsz "$base") snapshot $base $cow N 8"
   printf '%s\n%s\n' "$base" "$cow" >"$L/loopdev"
   blkid /dev/mapper/durable-snap | tee "$L/blkid"
   mkdir -p "$MNT"
-  mount -o ro /dev/mapper/durable-snap "$MNT"   # a writable device: ext4 replays the journal into the COW
+  mount -o ro /dev/mapper/durable-snap "$MNT"
   dmesg | tail -3 | tee -a "$L/blkid"
   df -h "$MNT" | tee -a "$L/blkid" ;;
 copy)
   cd "$MNT"
-  # Unreadable entries are recorded, not fatal.
   find . -xdev \( -path ./lost+found -o -path ./swapfile-overflow -o -path ./sami/devbox-copy -o -path ./sami/gocache \) -prune \
     -o -mindepth 1 -printf '%y %s %P\0' >"$L/all.find" 2>"$L/find.err" || echo "find rc=$? ($(wc -l <"$L/find.err") errors)" >>"$L/find.err"
   python3 "$C/exclude-filter.py" /mnt/durable "$C/EXCLUDE" --records <"$L/all.find" >"$L/kept.find" 2>"$L/excluded.txt"
   python3 -c 'import sys; d=sys.stdin.buffer.read().split(b"\0"); sys.stdout.buffer.write(b"".join(r.split(b" ",2)[2]+b"\0" for r in d if r))' \
     <"$L/kept.find" >"$L/kept.list"
-  # Under cgroup-guard: rsync dirties millions of inodes in this cgroup, which must not die holding
-  # them (see cgroup-guard.sh). The guard drains it when rsync ends, by itself or on a signal.
   "$C/cgroup-guard.sh" run -- rsync -aHAX --numeric-ids --inplace --from0 --files-from="$L/kept.list" "$MNT/" /mnt/durable/ \
     --info=stats2 >"$L/rsync.txt" 2>"$L/rsync.err" || echo "rsync rc=$?" >>"$L/rsync.err" ;;
 verify)
-  # Expected: from the kept listing, per depth-2 group (files = non-directories, bytes = regular files).
   python3 - "$L/kept.find" "$L/kept.list" "$L/expected.tsv" <<'PY'
 import collections, sys
 keep = set(x for x in open(sys.argv[2], "rb").read().split(b"\0") if x)

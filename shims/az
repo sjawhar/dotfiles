@@ -1,50 +1,10 @@
 #!/bin/bash
-# az with this machine's own Azure identity in an agent session.
-#
-# The default az config dir (~/.azure) holds Sami's own `az login`, so every az call an agent
-# makes without AZURE_CONFIG_DIR acts as Sami@Theorem.dev: on 2026-11-01 at 16:55Z three
-# `az vm run-command invoke` calls on sami-leanperf ran under his account
-# (dispatch://INFRA-6/ask/6c7b1e80-176f-40e3-967e-e5d642d501ec). The box has its own identity
-# logged in at ~/.azure-box-identity (the VM's system-assigned managed identity, Contributor on
-# resource group `sami`), which does the same work.
-#
-# So in an agent session with no AZURE_CONFIG_DIR of its own, the shim points az at that dir.
-# An explicit AZURE_CONFIG_DIR (empty included) is kept: a caller that named a config dir chose
-# one. Outside an agent session nothing changes, so Sami's interactive shell still runs as
-# himself. The shim prints nothing of its own and passes argv, stdin, stdout and the exit code
-# through.
-#
-# A machine whose box identity dir does not exist yet gets one on the first such call: the shim
-# runs `az login --identity` into that dir, which signs the VM's own managed identity in and
-# needs no person. Where that does not work either (no managed identity on the machine), the
-# call goes through unchanged, unless the default dir holds a user login: that is the case this
-# shim exists to stop, and it is reported instead of run.
-#
-# A Google VM (scripts/on-google-vm; sami-devbox, dispatch://INFRA-993) has no Azure managed
-# identity. There the box dir holds the agents' own Azure identity `agent-azure` (a user-assigned
-# managed identity, Virtual Machine Contributor on resource group SAMI; agent-infra
-# box-identity/agentazure.go, theorem-labs/agent-infra#1146), whose federated credential trusts the
-# Google ID tokens of the VM's account dev-sjawhar@ (subject its unique id, audience
-# api://AzureADTokenExchange). The shim signs in with `az login --service-principal
-# --federated-token`, the token straight from the metadata server, no secret anywhere. Once the
-# host's relay serves dev-box@theorem-agent-infra (installers/agent-identity.sh), that server's
-# ID token is dev-box@'s, which the credential does not trust, so the sign-in is refused: these
-# dotfiles then give no Azure read, and a write goes through a one-hour AZURE_ADMIN grant. az
-# keeps the token as the client assertion it trades for access tokens (azure/cli/core/auth/identity.py,
-# client_assertion), and Google issues it for one hour, so the shim signs in again whenever the
-# last sign-in is 20 minutes old or more, under a lock, so concurrent calls neither race nor ever
-# hold an assertion near its expiry. The client id is Azure's, known once #1146 is applied (its
-# output agentAzureClientId): AGENT_AZURE_CLIENT_ID, else the file
-# ${XDG_CONFIG_HOME:-~/.config}/agent-azure/client-id that provisioning writes; without either the
-# call stops and says so.
 set -euo pipefail
 
 self="$(readlink -f "${BASH_SOURCE[0]}")"
 self_dir="$(dirname "$self")"
 run_from="$(dirname "${BASH_SOURCE[0]}")"
 
-# The first az on PATH past this shim's own entry, skipping every entry whose az is this file or
-# another shims/ copy: shims/ssh-keygen's lookup, which says which entry is its own.
 real=""
 own=-1
 IFS=: read -ra path_dirs <<< "${PATH:-}:"
@@ -68,21 +28,6 @@ for i in "${!path_dirs[@]}"; do
         break
     fi
 done
-# mise_paths: mise as this machine runs it, whatever HOME and PATH the caller set
-# (shims/tests/test_shim_moved_home.py). A Legion test pane runs a shim with a
-# temporary HOME and the PATH <bin>:/usr/local/bin:/usr/bin:/bin, where every
-# path under HOME names nothing. Sets, once per process:
-#   _mise_bin     mise on PATH, else the dotfiles checkout's bin/mise, else the
-#                 mise the shims in a data dir link to (a copy or a worktree of
-#                 the checkout has no bin/, which is not committed)
-#   _mise_config  mise's global configuration: MISE_GLOBAL_CONFIG_FILE, else the
-#                 file under HOME when it is readable, else the checkout's
-#                 mise.toml, which installers link that file to
-#   _mise_datas   the data dirs a tool may be installed in: MISE_DATA_DIR and mise's
-#                 default ~/.local/share/mise under HOME; with no MISE_DATA_DIR,
-#                 ~/.mise (.bashrc's) and that default, under HOME, then the passwd home's
-#   _mise_data    the one to give mise: MISE_DATA_DIR, else the first that exists
-# The checkout is DOTFILES_DIR, else the one this file's own path is in.
 mise_paths() {
     local IFS=$' \t\n'
     local self dotfiles home dir data seen=""
@@ -111,7 +56,6 @@ mise_paths() {
         all=("$MISE_DATA_DIR" "${XDG_DATA_HOME:-${HOME:-}/.local/share}/mise")
     else
         all=("${HOME:-}/.mise" "${XDG_DATA_HOME:-${HOME:-}/.local/share}/mise")
-        # With HOME unset, ~ is the uid's home in the passwd database, which HOME does not move.
         local HOME
         unset HOME
         home=~
@@ -138,9 +82,6 @@ mise_paths() {
     : "${_mise_data:=${_mise_datas[0]:-}}"
 }
 
-# is_mise_shim FILE: whether FILE is mise's own shim, a file in the shims dir of
-# one of mise's data dirs or a link to mise. It reaches its tool only where mise
-# reads its config and trust list under HOME, which a moved HOME hides.
 is_mise_shim() {
     local IFS=$' \t\n'
     local data
@@ -151,9 +92,6 @@ is_mise_shim() {
     [[ -L "$1" && "$(command -p readlink -f -- "$1")" == */mise ]]
 }
 
-# mise off PATH: az is a mise-managed tool ("pipx:azure-cli" in mise.toml), and a unit's or a
-# test harness's PATH can hold this dir without mise's shims dir. mise's own shim on PATH under a
-# HOME that holds no mise configuration (a moved HOME) would refuse, so mise is asked here too.
 if [ -z "$real" ] || { is_mise_shim "$real" && [ "$_mise_config" != "${XDG_CONFIG_HOME:-${HOME:-}/.config}/mise/config.toml" ]; }; then
     mise_paths
     found="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which -C / az --tool pipx:azure-cli 2>/dev/null)" || found=""
@@ -163,11 +101,6 @@ if [ -z "$real" ] || { is_mise_shim "$real" && [ "$_mise_config" != "${XDG_CONFI
 fi
 [ -n "$real" ] || { echo "shims/az: no real az on PATH ($PATH), and $_mise_bin, given $_mise_config and the data dir $_mise_data, names none" >&2; exit 127; }
 
-# The one test every identity shim makes, copied into each of them
-# (shims/tests/test_shim_agent_context.py): a session marker of any harness — omp, a pi tool
-# bridge, Claude Code, an envoy session, an agent box, a Legion pane (LEGION_ROLE and the rest of
-# its runtime-owned set, packages/daemon/internal/runtime/tmux/spawn.go) — or the gh-app routing
-# include, or a command over SSH in a session with no terminal.
 agent_context() {
     [[ -n "${OMP_SESSION_ID:-}${PI_SESSION_FILE:-}${PI_TOOL_BRIDGE_URL:-}${AGENTBOX_SESSION:-}${CLAUDECODE:-}${ENVOY_SESSION_ID:-}${AGENT_SHIM_AGENT:-}${LEGION_ROLE:-}${LEGION_TREE:-}${LEGION_CONTROLLER:-}${LEGION_DAEMON_URL:-}" ]] && return 0
     local i v
@@ -175,23 +108,6 @@ agent_context() {
         v="GIT_CONFIG_VALUE_$i"
         [[ "${!v:-}" == *gh-app-routes.gitconfig ]] && return 0
     done
-    # There is no exception for tmux. A pane takes the SERVER's environment, not the environment
-    # of whoever asked for the pane, so "inside tmux means the person" let an agent's own
-    # `tmux new-window` under the person's server produce a pane with no marker that then ran as
-    # the person (round 3 of INFRA-1538). The fix is the other way round: shims/tmux and
-    # scripts/agentbox-tmux-guard pass the caller's markers to the new pane with tmux's -e, so an
-    # agent's pane carries them and is caught above.
-    # A command that arrives over SSH in a session with no controlling terminal (`ssh host az
-    # account show`) is an agent's, not a person's. The session's terminal decides, not this
-    # command's stdin and not SSH_TTY alone: a person's session has one (sshd's for an interactive
-    # login, tmux's for every pane) and every process of it shares it, so a pipe into one command of
-    # it (`echo x | az …`, git handing its credential helper the request) is still the person's,
-    # where testing this command's own stdin made it an agent's. A tmux server started before
-    # .tmux.conf carried SSH_TTY gives its panes SSH_CONNECTION without SSH_TTY, and on that alone
-    # Sami's own pane was taken for an agent's (INFRA-4089). /dev/tty opens only in a session with
-    # a terminal; `true`, not `:`, since a failed redirection of a special builtin ends a
-    # POSIX-mode bash. AGENT_SHIM_PERSON=1 is the person's escape for a deliberate
-    # non-interactive SSH command of their own (INFRA-1538).
     if [[ -n "${SSH_CONNECTION:-}" && -z "${SSH_TTY:-}" && "${AGENT_SHIM_PERSON:-}" != 1 ]] &&
         ! { true < /dev/tty; } 2> /dev/null; then
         AGENT_CONTEXT_VIA_SSH=1
@@ -200,9 +116,6 @@ agent_context() {
     return 1
 }
 
-# Whether the SSH rule, and not a session marker, made this an agent's call: asked before
-# anything is chosen, named after (the notice must report the config dir this call ends on, not a
-# machine identity it has not selected; review of INFRA-1538).
 _via_ssh=""
 if agent_context; then _via_ssh="${AGENT_CONTEXT_VIA_SSH:-}"; fi
 
@@ -231,8 +144,6 @@ if [ -z "${AZURE_CONFIG_DIR+set}" ] && agent_context; then
                 echo "shims/az: no Google ID token for audience api://AzureADTokenExchange from the metadata server ($metadata)." >&2
                 exit 1
             fi
-            # The token goes in on stdin, never on a command line. az's `@file` expansion opens the
-            # named file and has no `-` for stdin, so the file is /dev/stdin.
             if ! out="$(printf '%s' "$token" | AZURE_CONFIG_DIR="$box" timeout 120 "$real" login --service-principal \
                 --username "$client_id" --tenant "$tenant" --federated-token @/dev/stdin --only-show-errors --output none 2>&1)"; then
                 rm -f "$stamp"
@@ -249,8 +160,6 @@ if [ -z "${AZURE_CONFIG_DIR+set}" ] && agent_context; then
     elif mkdir -p "$box" 2> /dev/null \
         && AZURE_CONFIG_DIR="$box" timeout 60 "$real" login --identity --only-show-errors > /dev/null 2>&1 \
         && [ -f "$box/azureProfile.json" ]; then
-        # First call on a machine whose box identity was never logged in: the VM's own
-        # managed identity, signed in to its own profile, needs no person and no human step.
         export AZURE_CONFIG_DIR="$box"
     elif grep -q '"type"[[:space:]]*:[[:space:]]*"user"' "$HOME/.azure/azureProfile.json" 2> /dev/null; then
         echo "shims/az: $box holds no box identity, \`az login --identity\` there did not make one," >&2

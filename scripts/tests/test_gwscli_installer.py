@@ -36,13 +36,9 @@ from shims.tests.bounded_launch import ROOT, BoundedTestCase, write_executable
 
 INSTALLER = ROOT / "installers" / "gwscli.sh"
 LIB = ROOT / "installers" / "lib.sh"
-# Only Linux x86_64 has a pinned gwscli; elsewhere the installer installs nothing.
 PINNED_PLATFORM = platform.system() == "Linux" and platform.machine() == "x86_64"
-# A version no pin will name, for a binary that passes the SHA-256 check and prints the wrong version.
 ANOTHER_VERSION = "0.0.0"
-# What a refusal says only when the binary ran and printed another version: then the two pins name different binaries.
 PIN_ADVICE = "change them together"
-# A curl that records its arguments and writes $DOWNLOAD to its -o file.
 CURL_STUB = r"""#!/bin/bash
 printf '%s\n' "$*" >> "$CURL_CALLS"
 while (( $# )); do
@@ -105,7 +101,6 @@ class GwscliInstaller(BoundedTestCase):
         self.installer = self.dotfiles / "installers" / INSTALLER.name
         self.kept = self.home / ".local/share/gwscli" / self.version / "gwscli"
         self.link = self.dotfiles / "bin" / "gwscli"
-        # It prints the pinned version, so it passes every check but the SHA-256 one until a test pins its SHA-256.
         self.binary = version_script(self.version)
         self.curl_calls = self.root / "curl-calls"
         stubs = self.root / "stubs"
@@ -134,7 +129,7 @@ class GwscliInstaller(BoundedTestCase):
         _ = self.installer.write_text(text, encoding="utf-8")
 
     def run_installer(self) -> subprocess.CompletedProcess[str]:
-        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             ["bash", "installers/gwscli.sh"], cwd=self.dotfiles, env=self.env
         )
         return result
@@ -289,7 +284,6 @@ class GwscliInstaller(BoundedTestCase):
         self.assertEqual(self.tmpdir_entries(), [], said)
 
     def test_a_download_whose_version_exits_non_zero_is_refused_without_the_pin_advice(self) -> None:
-        # It prints the pinned version, so only its exit status refuses it: it may be the pinned binary, unable to run.
         self.serve(version_script(self.version) + "exit 3\n")
 
         result = self.run_installer()

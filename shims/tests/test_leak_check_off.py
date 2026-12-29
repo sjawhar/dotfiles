@@ -21,35 +21,12 @@ from typing import override
 from bounded_launch import ROOT, BoundedTestCase, write_executable
 from test_jj_lock_shim import real_binary
 
-# The leak-check SURFACE, and the five searches that derive it. Six review rounds each found a
-# program the round before had not listed, so the list below is not remembered: the case in
-# TheSurfaceIsDerived re-runs these searches over the committed tree and fails when what they
-# find differs from what is declared, by either a file nobody declared or a declaration for a
-# file that left. Regenerate it with:
-#   git grep -l -E '<PRINTS>|<NAMES>|<EXECS>|<REGISTERS>|<CARRIES>' -- . ':!*/tests/*' ':!tests/*'
-PRINTS = r"leak check (off|on)[^\"']*INFRA-3905"      # can print either notice line
-NAMES = r"public-leak-check|PUBLIC_LEAK_CHECK|gitleaks|pre-push\.base"   # names a checker
-EXECS = r"private-names-pre-push|private-names-hook"  # execs a leak-check entrypoint
-# Names a file already in the set, which is how a configuration edge reaches one: ~/.gitconfig
-# names no checker and execs nothing, and git reads it to register the pre-push dispatcher
-# (sol-6-2 review of #920 at 1f8e635b, which found that edge missing).
+PRINTS = r"leak check (off|on)[^\"']*INFRA-3905"
+NAMES = r"public-leak-check|PUBLIC_LEAK_CHECK|gitleaks|pre-push\.base"
+EXECS = r"private-names-pre-push|private-names-hook"
 REGISTERS = (r"private-names\.gitconfig|gh-private-names|leak-check\.sh"
              r"|pre-push-with-private-names")
-CARRIES = r"DOTFILES_LEAK_CHECK|dotfiles_leak_check"  # reads or exports the switch
-# Where the closure stops and what it cannot see. EXECS and REGISTERS are the transitive steps:
-# the entrypoints they name ARE the push-time checker, or register it, so a file that reaches
-# one can cause a check. Both are taken one degree, deliberately. Two measurements of the
-# alternative, on 2026-12-25: following every member's basename reaches 615 of the 1,102
-# committed files in six rounds by the probe used here (a basename after a slash, a quote or a
-# space, following only members that are programs), and 702 to 761 by a reviewer's variants,
-# because names like `gh` and `git` are everywhere. A list that size asserts nothing. The 103
-# files that invoke `gh` as a command, scripts/dotfiles-publish among them, are CALLERS of a
-# member rather than members: each reaches shims/gh, which is where the rule lives. Outside the
-# reach of all five: a program invoked under a name built at run time, and every file outside
-# this repository, of which /opt/legion/githooks/pre-push.base, the hook Legion's base image
-# installs, runs Legion's own guard.
-# Each file below carries the rule it must follow and the cases that hold it to it. "no test"
-# names a gap rather than leaving it silent.
+CARRIES = r"DOTFILES_LEAK_CHECK|dotfiles_leak_check"
 SURFACE: dict[str, str] = {
     "scripts/leak-check.sh":
         "decides and says, runs no checker: TheOnePlaceThatDecides",
@@ -99,15 +76,11 @@ SURFACE: dict[str, str] = {
         "documentation: no test",
 }
 
-# A token-shaped string, built here, and a rules file that matches it: what a check would find.
 FAKE_TOKEN = "gh" + "p_" + "A" * 36
 RULES = '[[rules]]\nid = "fixture-token"\nregex = "gh[ps]_[A-Za-z0-9]{36}"\n'
 NOTE = "leak check off (INFRA-3905)"
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
 SETTINGS: tuple[dict[str, str], dict[str, str]] = ({}, {"DOTFILES_LEAK_CHECK": "off"})
-# `dotfiles_leak_check_say`, run by /bin/sh as the hook wrapper an image bakes runs it. The standard
-# output is the marker as a CHILD process sees it, so a marker this sets and does not export fails
-# the case.
 SAY = """. "$1"
 dotfiles_leak_check_say
 sh -c 'printf "%s" "${DOTFILES_LEAK_CHECK_NOTED:-no}"'
@@ -170,21 +143,16 @@ class LeakCheckSwitch(BoundedTestCase):
 
     def ran(self, command: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
         """COMMAND run with ENVIRONMENT and nothing else, as a person's shell would run it."""
-        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             command, cwd=self.root, env=environment, text=True)
 
     def test_the_python_reader_acts_on_the_committed_value(self) -> None:
-        # scripts/gh-private-names is Python and asks the shell file the other programs source.
-        # Comparing READINGS would pass with the program ignoring the value, so each case runs the
-        # program at each value and checks what it DOES (proxy question of the sol-6-2 review of
-        # #920).
         calls = self.root / "calls"
         gh = write_executable(self.root / "bin" / "gh",
                               '#!/bin/bash\nprintf "%s\\0" "$@" >> "$CALLS"\nexit 0\n')
         self.private_home()
         environment = {"PATH": os.defpath, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg),
                        "TMPDIR": str(self.tmpdir), "CALLS": str(calls),
-                       # The write the Python check scans is one to the repository it guards.
                        "GH_REPO": "cybermonklabs/legion"}
         for value in ("off", "on"):
             with self.subTest(committed=value):
@@ -193,26 +161,17 @@ class LeakCheckSwitch(BoundedTestCase):
                 write = ["pr", "comment", "17", "--body", FAKE_TOKEN]
                 python = self.ran([str(tree / "gh-private-names"), "1", str(gh), *write], environment)
                 if value == "off":
-                    # It lets the call through, says the one line, and does not scan.
                     self.assertEqual(python.returncode, 0, python.stderr)
                     self.assertEqual(notes(python.stderr), [NOTE], python.stderr)
                     self.assertEqual(calls.read_bytes().split(b"\0")[:-1],
                                      [word.encode() for word in write])
                 else:
-                    # It runs its check again and stops the write before gh. Its reason depends on
-                    # what this fixture's PATH holds, so the case tests that it refused and sent
-                    # nothing.
                     self.assertNotEqual(python.returncode, 0, python.stderr)
                     self.assertEqual(notes(python.stderr), [], python.stderr)
                     self.assertIn("Nothing was sent.", python.stderr)
                     self.assertFalse(calls.exists(), "gh ran although the check refused the call")
 
     def test_a_python_copy_with_no_switch_beside_it_keeps_the_check(self) -> None:
-        # The Python reader's own no-switch state. The shell programs keep the check where
-        # they find no scripts/leak-check.sh, and a caller's DOTFILES_LEAK_CHECK does not stand in
-        # for one: a copy that trusted the environment alone would skip its scan on a machine
-        # where nothing could tell it the switch had moved, and would print the shell's complaint
-        # about the file it could not source.
         alone = self.root / "alone"
         alone.mkdir()
         _ = write_executable(alone / "gh-private-names",
@@ -255,7 +214,7 @@ class ThePythonReaderAsksTheOnePlace(BoundedTestCase):
         self.private_home()
         calls = self.root / "calls"
         calls.unlink(missing_ok=True)
-        ran: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+        ran: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             [str(helper), "1", str(gh), "pr", "comment", "17", "--body", FAKE_TOKEN], cwd=self.root,
             text=True, env={"PATH": path, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg),
                             "TMPDIR": str(self.tmpdir), "CALLS": str(calls),
@@ -263,10 +222,6 @@ class ThePythonReaderAsksTheOnePlace(BoundedTestCase):
         return ran
 
     def test_a_quoted_committed_default_is_read_as_the_shell_reads_it(self) -> None:
-        # DOTFILES_LEAK_CHECK_DEFAULT="off": the shell sources it and sees off, so the check is
-        # off and gh is reached. A Python regex that captured `"off"` with the quotes would
-        # compare it to `off`, decide the check was on, and refuse the write: the two readers must
-        # not disagree.
         switch = (ROOT / "scripts" / "leak-check.sh").read_text(encoding="utf-8")
         quoted = switch.replace(f"DOTFILES_LEAK_CHECK_DEFAULT={committed_default()}",
                                 'DOTFILES_LEAK_CHECK_DEFAULT="off"')
@@ -280,9 +235,6 @@ class ThePythonReaderAsksTheOnePlace(BoundedTestCase):
                          [b"pr", b"comment", b"17", b"--body", FAKE_TOKEN.encode()])
 
     def test_the_off_path_needs_no_shell_on_the_callers_path(self) -> None:
-        # A caller may strip PATH to directories that hold no `sh` (the gh wrapper-loop tests do).
-        # The ask runs /bin/sh by absolute path, so the off path still hands the call to gh rather
-        # than raising and turning a notice into a refusal.
         switch = (ROOT / "scripts" / "leak-check.sh").read_text(encoding="utf-8")
         helper, gh = self.helper_with(switch)
         bare = str(gh.parent)
@@ -298,7 +250,7 @@ class ThePythonReaderAsksTheOnePlace(BoundedTestCase):
 class PushOff(BoundedTestCase):
     """A push to the guarded repository, through the hook private-names.gitconfig registers."""
 
-    env: dict[str, str]  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns these fixtures.
+    env: dict[str, str]  # pyright: ignore[reportUninitializedInstanceVariable]
     remote: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     repo: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     tip: str  # pyright: ignore[reportUninitializedInstanceVariable]
@@ -343,7 +295,7 @@ class PushOff(BoundedTestCase):
             "commit-push-fixture", str(self.repo), "", FAKE_TOKEN)
 
     def run_command(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
-        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             list(args), cwd=self.repo if self.repo.exists() else self.root, env={**self.env, **env}, text=True)
 
     def ok(self, *args: str, **env: str) -> str:
@@ -382,10 +334,6 @@ class OldGitPushOff(PushOff):
     @override
     def setUp(self) -> None:
         super().setUp()
-        # A git that calls itself 2.53.0 and, like that release, runs no hook a configuration
-        # file registers: a push gets a last empty hook.private-names.event, which drops the
-        # registration. Every other call, the shim's own reads of that key included, reaches the
-        # real git unchanged. It is first past shims/ on PATH, as the shim's release probe finds it.
         real = shlex.quote(str(real_binary("git")))
         old = write_executable(
             self.root / "old-git" / "git",
@@ -424,13 +372,11 @@ class OldGitUnguardedPush(OldGitPushOff):
     the hook guards. Its refusal keeps that scope; the off line must not, or a push the check never
     looked at would be reported as one it skipped (sol-6-2 review of #920)."""
 
-    remote: Path  # setUp owns this fixture.
+    remote: Path
 
     @override
     def setUp(self) -> None:
         super().setUp()
-        # A bare repository whose path names another host: "legion" is in it, so the shim's
-        # prefilter matches, and the hook's own matcher does not.
         self.remote = self.root / "git.example.invalid" / "someone" / "legion.git"
         _ = self.ok("git", "init", "-q", "--bare", str(self.remote))
         _ = self.ok("git", "remote", "set-url", "--push", "origin", str(self.remote))
@@ -455,8 +401,6 @@ class OldGitHookStillRuns(OldGitPushOff):
     @override
     def setUp(self) -> None:
         super().setUp()
-        # The same simulated 2.53.0, except that it leaves the hook registration alone, so the
-        # configured hook runs after the shim has spoken.
         _ = write_executable(
             self.root / "old-git" / "git",
             '#!/bin/sh\n'
@@ -480,7 +424,7 @@ class ImageWrapperOff(BoundedTestCase):
     check, not even the temporary file that feeds it, and hand the inherited hook the caller's own
     standard input (sol-6-2 container review of #920)."""
 
-    hooks: Path  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns these fixtures.
+    hooks: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     inherited: Path  # pyright: ignore[reportUninitializedInstanceVariable]
 
     @override
@@ -491,7 +435,6 @@ class ImageWrapperOff(BoundedTestCase):
         self.inherited = self.root / "inherited-input"
         _ = write_executable(self.hooks / "pre-push",
                              (ROOT / "agentbox" / "pre-push-with-private-names").read_text(encoding="utf-8"))
-        # The image installs the hook and the switch beside it (agentbox/Dockerfile).
         _ = write_executable(self.hooks / "private-names",
                              (ROOT / "scripts" / "private-names-pre-push").read_text(encoding="utf-8"))
         _ = (self.hooks / "leak-check.sh").write_text(
@@ -502,7 +445,7 @@ class ImageWrapperOff(BoundedTestCase):
     def run_hook(self, url: str = "https://github.com/cybermonklabs/legion.git", **env: str
                  ) -> subprocess.CompletedProcess[str]:
         updates = f"refs/heads/main {'0' * 40} refs/heads/main {'0' * 40}\n"
-        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             [str(self.hooks / "pre-push"), "origin", url],
             cwd=self.root, text=True, input=updates,
             env={"PATH": os.defpath, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg),
@@ -518,14 +461,9 @@ class ImageWrapperOff(BoundedTestCase):
                 self.assertEqual(self.inherited.read_text(encoding="utf-8").split()[0], "refs/heads/main")
 
     def test_an_inherited_hook_that_makes_its_own_file_still_runs(self) -> None:
-        # Legion's inherited hook reads the updates into a temporary file of its own. Off, a
-        # temporary directory that is gone must not turn the push into a refusal (sol-6-2 container
-        # review of #920), so the wrapper leaves a TMPDIR that names no usable directory behind.
         _ = write_executable(self.hooks / "pre-push.base",
                              '#!/bin/sh\nset -eu\nupdates=$(mktemp)\ncat > "$updates"\n'
                              + 'cp "$updates" "$INHERITED_INPUT"\nrm -f -- "$updates"\n')
-        # A directory a push cannot write, and one it can write but not enter: mode 0200 passes a
-        # write test and still fails every mktemp in it (sol-6-2 container review of #920).
         unusable = self.root / "unusable-tmpdir"
         unusable.mkdir(mode=0o200)
         self.addCleanup(unusable.chmod, 0o700)
@@ -539,8 +477,6 @@ class ImageWrapperOff(BoundedTestCase):
                     self.assertEqual(self.inherited.read_text(encoding="utf-8").split()[0], "refs/heads/main")
 
     def test_a_push_the_hook_does_not_guard_is_not_silent(self) -> None:
-        # A destination this repository's hook never guards must still say the check is off,
-        # rather than pass with no word at all (sol-6-2 container review of #920).
         for setting in SETTINGS:
             with self.subTest(setting=setting or "the committed default"):
                 self.inherited.unlink(missing_ok=True)
@@ -551,7 +487,6 @@ class ImageWrapperOff(BoundedTestCase):
                 self.assertEqual(self.inherited.read_text(encoding="utf-8").split()[0], "refs/heads/main")
 
     def test_the_same_push_is_refused_with_the_check_on(self) -> None:
-        # No rules file, so the private-names hook refuses, and the inherited hook never runs.
         refused = self.run_hook(TMPDIR=str(self.tmpdir), DOTFILES_LEAK_CHECK="on")
         self.assertNotEqual(refused.returncode, 0, refused.stderr)
         self.assertNotIn(NOTE, refused.stderr)
@@ -562,7 +497,7 @@ class ImageWrapperOff(BoundedTestCase):
 class GhOff(BoundedTestCase):
     """shims/gh with its private-names helper, which every call to the guarded repository runs."""
 
-    env: dict[str, str]  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns these fixtures.
+    env: dict[str, str]  # pyright: ignore[reportUninitializedInstanceVariable]
     calls: Path  # pyright: ignore[reportUninitializedInstanceVariable]
 
     @override
@@ -583,11 +518,10 @@ class GhOff(BoundedTestCase):
             "GIT_CONFIG_NOSYSTEM": "1",
             "KNIVES_GH_BYPASS": "1",
         }
-        # No private-names rules file: with the check on, the helper refuses every write for it.
 
     def gh(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
         self.calls.unlink(missing_ok=True)
-        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             [str(ROOT / "shims" / "gh"), *args], cwd=self.root, env={**self.env, **env}, text=True)
 
     def test_an_agents_write_goes_through_with_one_line(self) -> None:
@@ -600,8 +534,6 @@ class GhOff(BoundedTestCase):
                                  [b"pr", b"comment", b"17", b"--body", FAKE_TOKEN.encode()])
 
     def test_a_persons_write_goes_through_with_one_line(self) -> None:
-        # No session marker: the private-names helper alone would have refused this write, for
-        # the rules file this fixture has none of.
         for setting in SETTINGS:
             with self.subTest(setting=setting or "the committed default"):
                 sent = self.gh("pr", "comment", "17", "--body", FAKE_TOKEN, **setting)
@@ -609,13 +541,11 @@ class GhOff(BoundedTestCase):
                 self.assertEqual(notes(sent.stderr), [NOTE], sent.stderr)
 
     def test_a_descriptor_body_needs_no_temporary_directory_while_off(self) -> None:
-        # Off, nothing reads the body before gh does: a session whose TMPDIR is gone still gets its
-        # write through (sol-6-2 review of #920).
         line = 'exec "$GH" pr comment 17 --body-file <(printf "%s\\n" "$BODY")'
         for setting in SETTINGS:
             with self.subTest(setting=setting or "the committed default"):
                 self.calls.unlink(missing_ok=True)
-                sent: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+                sent: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
                     ["bash", "-c", line], cwd=self.root, text=True,
                     env={**self.env, "GH": str(ROOT / "shims" / "gh"), "BODY": FAKE_TOKEN,
                          "TMPDIR": str(self.root / "no-such-directory"), "OMP_SESSION_ID": SESSION, **setting})
@@ -624,15 +554,8 @@ class GhOff(BoundedTestCase):
                 self.assertEqual(self.calls.read_bytes().split(b"\0")[:3], [b"pr", b"comment", b"17"])
 
     def test_a_tree_without_the_switch_leaves_the_call_as_it_was(self) -> None:
-        # A caller may point DOTFILES_DIR at a tree that holds no switch file, as an installed
-        # checkout older than this change is. The shim reads the switch of the checkout it is in,
-        # and a copy outside any checkout reads the environment alone; neither may end the call
-        # (sol-6-2 review of #920).
         stale = self.root / "stale-tree"
         stale.mkdir()
-        # The agent configuration directory already exists, so the shim needs nothing else of that
-        # tree: without it the shim runs scripts/gh-agent-config from there, which is a separate
-        # dependency on DOTFILES_DIR and not this one.
         agent_config = self.xdg / "gh-agent"
         agent_config.mkdir()
         _ = (agent_config / "hosts.yml").write_text("github.com:\n    oauth_token: placeholder\n", encoding="utf-8")
@@ -644,15 +567,6 @@ class GhOff(BoundedTestCase):
                 self.assertEqual(self.calls.read_bytes().split(b"\0")[:-1], [b"version"])
 
     def test_which_gh_command_groups_reach_a_check_at_all(self) -> None:
-        # A declared limit, not a claim of coverage. shims/gh hands only `api`, `pr`, `issue` and
-        # a call starting with a flag to the private-names helper, so a person's write in any
-        # other group — `gh release edit --notes …`, which a reviewer of #920 found at 1f8e635b —
-        # reaches gh with nothing read and nothing said, in every state of the switch. Measured at
-        # origin/main 5ef8c9cbd and at #920's branch: byte for byte the same
-        # (/mnt/scratch/sami/session-tmp/01a27c74/release-control.sh). Closing it would scan where
-        # nothing scanned before, which is installing a check, and Sami asked for no check until
-        # one runs in under a second (dispatch://INFRA-3905, 2026-12-25 15:02Z). This case pins
-        # the set, so a change to it is a decision somebody took rather than a surprise.
         for group, reaches_a_check in (("pr", True), ("issue", True),
                                        ("release", False), ("gist", False)):
             with self.subTest(group=group):
@@ -694,7 +608,6 @@ class TheSurfaceIsDerived(BoundedTestCase):
         for name, pattern in (("prints", PRINTS), ("names", NAMES), ("execs", EXECS),
                               ("registers", REGISTERS), ("carries", CARRIES)):
             hits = self.found_by(pattern)
-            # A search that matched nothing has not agreed with anything; it has read nothing.
             self.assertNotEqual(hits, set(), f"the {name} search matched no file at all")
             found |= hits
         undeclared = sorted(found - set(SURFACE))
@@ -718,7 +631,6 @@ class OnePlaceHoldsTheWords(BoundedTestCase):
         listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"],
                                 capture_output=True, text=True, check=True, timeout=60)
         tracked = [name for name in listed.stdout.split("\0") if name and "tests/" not in name]
-        # An empty walk would pass every case below in silence, so say what was read.
         self.assertGreater(len(tracked), 100, "git listed no committed tree to read")
         self.assertIn("scripts/leak-check.sh", tracked)
         for needle in (NOTE, "DOTFILES_LEAK_CHECK_NOTED"):
@@ -741,7 +653,7 @@ class NoSwitchFileKeepsTheCheck(PushOff):
     nothing reads DOTFILES_LEAK_CHECK without the file that gives that value its meaning. This
     fixture pushes through a mirror of the checkout that holds every file but the switch."""
 
-    tree: Path  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns this fixture.
+    tree: Path  # pyright: ignore[reportUninitializedInstanceVariable]
 
     @override
     def setUp(self) -> None:
@@ -751,7 +663,6 @@ class NoSwitchFileKeepsTheCheck(PushOff):
                         "the mirror holds no hook to run")
         self.assertFalse((self.tree / "scripts" / "leak-check.sh").exists(),
                          "the mirror holds the switch these cases are about")
-        # Both the shim on PATH and the hook ~/.gitconfig registers come from the mirror.
         (self.home / ".dotfiles").unlink()
         (self.home / ".dotfiles").symlink_to(self.tree, target_is_directory=True)
         self.env["PATH"] = os.pathsep.join([str(self.tree / "shims"),
@@ -759,9 +670,6 @@ class NoSwitchFileKeepsTheCheck(PushOff):
 
     @override
     def test_a_push_carrying_a_secret_goes_through_with_one_line(self) -> None:
-        # The push the parent class lets through with one line. Here the hook reads no switch, so
-        # it scans, finds the planted secret and refuses, and says nothing of a switch it never
-        # read.
         for setting in SETTINGS:
             with self.subTest(setting=setting or "the committed default"):
                 refused = self.run_command("git", "push", "origin", "main", **setting)
@@ -826,7 +734,7 @@ class TheOnePlaceThatDecides(BoundedTestCase):
         return path
 
     def say(self, committed: str, **env: str) -> subprocess.CompletedProcess[str]:
-        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+        return self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             ["sh", "-c", SAY, "_", str(self.switch(committed))], cwd=self.root, text=True,
             env={"PATH": os.defpath, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg), **env})
 
@@ -840,8 +748,6 @@ class TheOnePlaceThatDecides(BoundedTestCase):
         self.assert_said(self.say("on"), [], "no")
 
     def test_one_line_for_the_command_a_person_ran(self) -> None:
-        # A marker the environment already carries is the line a program earlier in this command
-        # said, so it is not said again.
         self.assert_said(self.say("off", DOTFILES_LEAK_CHECK_NOTED="1"), [], "1")
 
 

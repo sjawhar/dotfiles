@@ -135,7 +135,6 @@ class DispatchSettings(unittest.TestCase):
             CLAUDE_CODE_CHILD_SESSION="1",
             CLAUDE_CONFIG_DIR="claude",
         )
-        # Outside Claude Code the rule does not reach CLAUDE_CONFIG_DIR, so nothing refuses it.
         self.assertEqual(self.settings(CLAUDE_CONFIG_DIR="claude"), (f"{SERVER}/api/v2", "t"))
 
     def test_the_server_is_DISPATCH_URL_else_the_enabled_section(self) -> None:
@@ -150,7 +149,6 @@ class DispatchSettings(unittest.TestCase):
         self.dispatch(enabled=False, serverUrl=SERVER, token="t")
         self.refused(f"{self.neutral} sets dispatch.enabled to false: Dispatch is off")
         self.refused("Dispatch is off", DISPATCH_URL=SERVER, DISPATCH_TOKEN="t")
-        # A section without enabled: true names no server.
         self.dispatch(serverUrl=SERVER, token="t")
         self.refused(f"{self.neutral} has no dispatch section with enabled true, and DISPATCH_URL is not set")
 
@@ -162,12 +160,10 @@ class DispatchSettings(unittest.TestCase):
             DISPATCH_URL="https://other.example",
         )
         self.refused("is for https://dispatch.example", DISPATCH_URL="http://dispatch.example")
-        # The same origin spelled another way: case, user info, the default port, a path.
         self.assertEqual(
             self.settings(DISPATCH_URL="HTTPS://user@Dispatch.EXAMPLE:443/x"),
             ("HTTPS://user@Dispatch.EXAMPLE:443/x/api/v2", "file-token"),
         )
-        # A section without enabled: true still pairs its token with the server written beside it.
         self.dispatch(token="file-token")
         self.assertEqual(self.settings(DISPATCH_URL="http://localhost:8766"), ("http://localhost:8766/api/v2", "file-token"))
 
@@ -177,7 +173,6 @@ class DispatchSettings(unittest.TestCase):
         self.assertEqual(self.settings(DISPATCH_TOKEN="plain")[1], "plain")
         self.assertEqual(self.settings(DISPATCH_TOKEN_FILE=str(pointer), DISPATCH_TOKEN="plain")[1], "pointed-token")
         self.assertEqual(self.settings(DISPATCH_TOKEN_FILE="", DISPATCH_TOKEN="")[1], "file-token")
-        # A token for another server comes from a variable.
         self.assertEqual(self.settings(DISPATCH_URL="https://other.example", DISPATCH_TOKEN="plain")[1], "plain")
 
     def test_dispatch_token_with_javascript_whitespace_or_controls_is_refused(self) -> None:
@@ -316,7 +311,6 @@ class DispatchSettings(unittest.TestCase):
                     self.assertIn(f"{section}.{key}: must be an http or https URL", result.stderr)
 
     def test_http_kind_takes_what_the_plugin_takes(self) -> None:
-        # Intercept network I/O in the child after it constructs its request.
         _ = self.write(
             self.root / "sitecustomize.py",
             textwrap.dedent("""\

@@ -39,7 +39,6 @@ def write_covered_owner(cache: Path, owner: str, installation: int) -> None:
     (cache / "covered-test.json").write_text(json.dumps({owner: installation}), encoding="utf-8")
 
 
-# The core utils the script and its private checks rely on, on the PATH run_access gives it.
 CORE_TOOLS = (
     "awk", "basename", "bash", "cat", "cut", "date", "dirname", "find", "grep", "head", "id", "jq", "ls",
     "mktemp", "paste", "python3", "readlink", "rm", "sort", "tail", "timeout", "tr",
@@ -77,22 +76,16 @@ def real_binary(tool: str) -> str | None:
     return None
 
 
-# Secret-shaped substrings this script must never print, however a stub or a
-# real CLI answers: token-prefixed credentials.
 SECRET_MARKERS = [
     "ghs_should_never_print",
     "sk-ant-should-never-print",
 ]
 
-# `secrets grants` as the secrets v3.8.4 pin answers it: one table, headed KEY SCOPE AGE.
 SECRETS_GRANTS_V384 = "KEY\tSCOPE\tAGE\nTEST_KEY\tsession\t10s\n"
-# The notice `shims/secrets` writes to stderr before it runs the real client for an agent's call.
 SECRETS_SHIM_NOTICE = (
     "secrets shim: non-interactive SSH, so an agent's call: agent-tier only, through the broker"
     " (set AGENT_SHIM_PERSON=1 for your own)\n"
 )
-# Each check that runs its command under `timeout`: its row name, and the command its stub replaces. gws runs once per
-# account in its registry; the timeout tests give it one account, `work`.
 TIMED_CHECKS = {
     "aws": "aws",
     "anthropic_ant": "ant",
@@ -107,8 +100,6 @@ TIMED_CHECKS = {
     "agent_secrets_broker": "agent-secrets",
     "dispatch": "dispatch",
 }
-# What each command has printed when `timeout` stops it, on a stream its check reads. kubectl's current context
-# answers, and `kubectl auth whoami` is the call that times out.
 PARTIAL_OUTPUT = {
     "aws": """echo '{"UserId": "AROA123:i-abc", "Arn": "arn:aws:sts::123:'""",
     "ant": 'echo "  Logged in to Example Org as"',
@@ -123,15 +114,10 @@ PARTIAL_OUTPUT = {
     "agent-secrets": 'echo "agent-secrets: dialing the broker"',
     "dispatch": 'echo "dispatch: contacting the server"',
 }
-# Each check that reads its command's stderr apart from its stdout when the command fails: its row, then the line of
-# stderr its detail is, then the line of stdout when stderr has no non-empty line. A line is the `first` or `last`
-# non-empty one, or the `whole` stream's non-empty lines, which row() makes one line. kubectl's two commands each have
-# an entry: whoami runs only after current-context answers, and its detail starts with that context.
 FAILURE_PICKS = {
     "aws": ("aws", "first", "first"),
     "anthropic_ant": ("anthropic_ant", "first", "first"),
     "vercel": ("vercel", "last", "last"),
-    # pup's detail is the .status of JSON on its stdout, when it has one, before either line; these stubs print no JSON.
     "datadog_pup": ("datadog_pup", "first", "first"),
     "gcloud": ("gcloud", "first", "first"),
     "google_workspace_work": ("google_workspace_work", "last", "first"),
@@ -235,9 +221,6 @@ class AgentAccess(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
 
     def run_access(self, *args: str, timeout: float = 20, script: Path = AGENT_ACCESS) -> subprocess.CompletedProcess[str]:
-        # Expose only named core tools, not their neighbors (which may include
-        # real credential CLIs), and keep aliases such as python3 even when its
-        # resolved interpreter is named python3.12.
         core_dir = self.root / "core-bin"
         core_dir.mkdir(exist_ok=True)
         for tool in CORE_TOOLS:
@@ -250,7 +233,6 @@ class AgentAccess(unittest.TestCase):
         env = {
             "PATH": os.pathsep.join((str(self.stub_dir), str(core_dir))),
             "HOME": str(self.home),
-            # One fixture login: the NVMe cache tests build their /mnt/nvme/$USER paths from it too.
             "USER": TEST_USER,
         }
         start = time.monotonic()
@@ -319,7 +301,6 @@ class AgentAccess(unittest.TestCase):
         for text in texts:
             for marker in SECRET_MARKERS:
                 self.assertNotIn(marker, text)
-            # No full three-part JWT of any shape ever reaches the output.
             self.assertNotRegex(
                 text, r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}"
             )
@@ -357,7 +338,6 @@ class AgentAccess(unittest.TestCase):
         write_stub(
             self.stub_dir,
             "gws",
-            # The probe is the Gmail profile, which every account's read tier can read.
             '[ "$1 $2 $3" = "gmail users getProfile" ] || { echo "unexpected gws call: $*" >&2; exit 1; }\n'
             'printf \'{"emailAddress":"%s@example.com"}\' "$GWS_ACCOUNT"',
         )
@@ -444,7 +424,6 @@ fi
         write_stub(
             self.stub_dir,
             "gws",
-            # Real gws prints advisories on stderr next to the JSON on stdout.
             'echo "Using keyring backend: keyring" >&2\n'
             'printf \'{"emailAddress":"%s@example.com"}\' "${GWS_ACCOUNT:-unknown}"',
         )
@@ -490,7 +469,6 @@ fi
         )
         write_stub(self.stub_dir, "agent-secrets", 'exit 0')
 
-        # github_app cache: covered owners, one no real cache holds, so only the stub can answer it
         write_covered_owner(self.home / ".cache" / "gh-app-token", "stub-owner", 1)
 
         result = self.run_access("--json")
@@ -573,7 +551,6 @@ fi
         self.write_gws_registry("work")
         rows = self.access_rows()
         details = {name: "exit 3, no output" for name in TIMED_CHECKS}
-        # The broker check's own text for an empty answer stays.
         details["agent_secrets_broker"] = "no broker identity"
         for name, detail in details.items():
             with self.subTest(check=name):
@@ -627,8 +604,6 @@ fi
         current_context = '[[ "$1 $2" == "config current-context" ]]'
         self.write_gws_registry("work")
         for case, writes in cases.items():
-            # Every command fails, kubectl's current-context too, so whoami never runs; then current-context answers
-            # `production` and whoami fails.
             for command in TIMED_CHECKS.values():
                 self.write_failing_stub(command, writes, f"{current_context} || exit 2" if command == "kubectl" else "")
             rows = self.access_rows()
@@ -931,7 +906,6 @@ fi
 
         A current-context failure with nothing on stderr reports stdout's first line.
         """
-        # `kubectl auth whoami` answers; any call but `config current-context` exits 2.
         stub = (
             'if [[ "$1 $2" == "auth whoami" ]]; then\n'
             '    echo "Username   arn:aws:sts::123:assumed-role/test/i-abc"; exit 0\n'
@@ -1155,7 +1129,6 @@ exit 1
         table = self.run_access()
         self.assertEqual(table.returncode, 0, table.stderr)
         lines = table.stdout.splitlines()
-        # The header, then one line per row: a split row adds a line that starts with neither name.
         self.assertEqual(len(lines), len(rows) + 1, table.stdout)
         for name in ("kubectl", "agent_secrets_broker"):
             with self.subTest(name=name):
@@ -1234,9 +1207,6 @@ exit 2
         )
 
     def test_private_checks_beside_the_dotfiles_are_sourced_and_ordered(self) -> None:
-        # A check whose name would name a customer lives in <dotfiles>/.secrets/dotfiles/
-        # agent-access.d/*.sh (a private repository); the script finds that directory from its
-        # own path, runs each check it adds and prints the rows it names after `anthropic_ant`.
         script = self.private_check_script(
             'check_demo() { row demo_platform live demo-identity - "demo login" "from the private part"; }\n'
             "extra_checks+=(check_demo)\n"

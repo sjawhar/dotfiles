@@ -1,5 +1,4 @@
 #!/bin/bash
-# Wrapper to launch voxtype daemon with API keys from sops secrets
 set -euo pipefail
 
 source "${DOTFILES_DIR:-$HOME/.dotfiles}/voxtype/secrets.sh"

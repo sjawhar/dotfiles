@@ -30,7 +30,6 @@ ROOT = Path(__file__).resolve().parents[2]
 INSTALLER = ROOT / "installers" / "agent-secrets-signin.sh"
 VERSION = "/v1/projects/805240912354/secrets/broker-signin-device-client-secret/versions/1:access"
 CLIENT_ID = "805240912354-85d2j2rgpbcmucack62fincm9i3jq73i.apps.googleusercontent.com"
-# A planted value: the test fails if any output carries it.
 SECRET = "planted-signin-secret-4f1c9a"
 
 
@@ -58,7 +57,7 @@ class SecretManagerStub(http.server.ThreadingHTTPServer):
 class _SecretHandler(http.server.BaseHTTPRequestHandler):
     server: SecretManagerStub
 
-    def do_GET(self) -> None:  # noqa: N802 - http.server's name
+    def do_GET(self) -> None:  # noqa: N802
         auth = self.headers.get("Authorization", "")
         self.server.seen.append((self.path, auth))
         if self.server.refuse:

@@ -111,8 +111,8 @@ class Store:
                                   "🎼 ORCH: orchestration lead", [
             user(at(-90), "typed before the window"),
             user(at(1), TYPED),
-            user(at(2), TYPED, attribution="agent"),  # a parent relaying Sami's exact words
-            user(at(3), "Continue.", synthetic=True),  # the automatic continue, worded as Sami once typed
+            user(at(2), TYPED, attribution="agent"),
+            user(at(3), "Continue.", synthetic=True),
             user(at(4), STEER, steering=True),
             user(at(5), "I'm getting super excited.", tag="407cb29c-fcc3-406e-8fd8-ecc6d9076ba4"),
             user(at(6), "Someone else's Dispatch message.", tag="99999999-0000-4000-8000-000000000000"),
@@ -130,26 +130,22 @@ class Store:
              "message": {"role": "developer", "attribution": "agent", "synthetic": True,
                          "content": [{"type": "text", "text": "`/guided-goal`: goal mode\n<rough-goal>\nGet the pilot running"}]}},
             assistant(at(17), "I will do it."),
-            user(at(49.97), NUDGE),  # an agent typed into LEAD's pane, but pressed no Escape there
+            user(at(49.97), NUDGE),
         ])
         shake = lead_dir / f"2026-10-21T17-57-29-198Z_{LEAD}" / "7.shake.log"
         shake.parent.mkdir(parents=True)
         shake.write_text(f"### region 3 (user)\n{LONG_TYPED}\n### region 4 (tool)\nother\n")
-        # A scripted session: its launch prompt carries attribution "user" but was never typed.
         write_session(sessions / "--mnt-nvme-sami-tmp-xreview--" / f"2026-10-28T02-00-00-000Z_{HEADLESS}.jsonl", HEADLESS,
                       "/mnt/nvme/sami/tmp/xreview", "", [user(at(20), "You are a standing part architect in a large Lean proof graph.")])
-        # A file last written before the window is never opened, even with an entry stamped inside it.
         old = write_session(sessions / "--mnt-nvme-sami-librarian--" / f"2026-10-17T20-51-43-612Z_{OLD}.jsonl", OLD,
                             "/mnt/nvme/sami/librarian", "📚 LIBRAR",
                             [user(at(25), "stale but stamped in the window", tag="0d1b53ba-0000-4000-8000-000000000001")])
         os.utime(old, (at(-120).timestamp(), at(-120).timestamp()))
-        # A subagent someone typed into: below its parent's directory, named by agent, not by id.
         lane = lead_dir / f"2026-10-21T17-57-29-198Z_{LEAD}" / "GuardLane.jsonl"
         lane.write_text(line({"type": "session", "version": 3, "id": LANE, "timestamp": stamp(at(-60)),
                               "cwd": "/home/sami/Code/personal/theorem", "title": "🛡️ GuardLane"})
                         + line(user(at(30), "Your brief: check the guard."))
                         + line(user(at(31), "why do you need 4 agents on this?")))
-        # A fork of the lead: omp copies the lead's entries, with their own times, into the new file.
         write_session(lead_dir / f"2026-10-28T02-35-00-000Z_{FORK}.jsonl", FORK, "/home/sami/src/machcsl-riscv",
                       "🎼 ORCH: orchestration lead", [
             user(at(1), TYPED),
@@ -173,15 +169,10 @@ class Store:
             (AFTER_FORK, at(36), FORK),
             (KICK_RENAME, at(45.2), KICKED),
             (ASKED, at(44), KICKED),
-            # omp writes /pause when the pause screen closes. Here an agent's script pressed Escape and
-            # typed into another session's pane, so nothing ties that Escape to LEAD: the row stays.
             ("/pause", at(50), LEAD),
             (RESUME_NOTE, at(49.95), KICKED),
             (NUDGE, at(49.97), LEAD),
         ])
-        # A session an agent started with `omp @kickoff.md`: the kickoff is in no history row, but holds
-        # the /rename line the session then typed into its own pane. Then a person re-sends a prompt
-        # with a skill in front of it, which only the containment match finds.
         write_session(sessions / "-Code-personal-theorem" / f"2026-10-28T02-44-00-000Z_{KICKED}.jsonl", KICKED,
                       "/home/sami/Code/personal/theorem", "🧹 S1", [
             user(at(45), KICKOFF),
@@ -198,7 +189,6 @@ class Store:
 
 
 def run(root: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
-    # The walk keeps its directory listings in XDG_RUNTIME_DIR: the fixture's own temporary directory.
     return subprocess.run([str(SCRIPT), "--agent-dir", str(root), *WINDOW, *args], capture_output=True, text=True,
                           env={**os.environ, "XDG_RUNTIME_DIR": str(root.parent), **(env or {})}, timeout=60)
 
@@ -237,15 +227,15 @@ class TranscriptRules(unittest.TestCase):
             (TYPED, "terminal"),
             (STEER, "terminal"),
             ("I'm getting super excited.", "dispatch-turn"),
-            ("Someone else's Dispatch message.", "dispatch-turn"),  # without --dispatch its author is not checked
+            ("Someone else's Dispatch message.", "dispatch-turn"),
             (LONG_TYPED, "terminal"),
             (SENT, "terminal"),
-            (f"/skill:ce-strategy {SKILL_ARGS}", "terminal"),  # from the skill-prompt entry, not the history fallback
+            (f"/skill:ce-strategy {SKILL_ARGS}", "terminal"),
             (GUIDED, "terminal-history"),
             ("why do you need 4 agents on this?", "terminal"),
             (AFTER_FORK, "terminal"),
             ("/btw what are you working on?", "terminal-history"),
-            (f"/skill:systematic-debugging {ASKED}", "terminal"),  # found by containment: ASKED is not shown again
+            (f"/skill:systematic-debugging {ASKED}", "terminal"),
             ("/pause", PAUSE),
         ])
 
@@ -254,11 +244,11 @@ class TranscriptRules(unittest.TestCase):
         for injected in ("Continue.", "envoy:", "<irc>", "Background job", "Context was just compacted",
                          "Product Strategy", "## Goal", "goal mode", "I will do it", "standing part architect", "Your brief"):
             self.assertNotIn(injected, joined)
-        self.assertEqual(self.texts.count(TYPED), 1)  # the relay with attribution "agent" is not a second copy
+        self.assertEqual(self.texts.count(TYPED), 1)
 
     def test_window_and_mtime_bound_what_is_read(self):
         self.assertNotIn("typed before the window", self.texts)
-        self.assertNotIn("stale but stamped in the window", self.texts)  # its file's mtime is before --since
+        self.assertNotIn("stale but stamped in the window", self.texts)
 
     def test_agents_typing_into_a_pane_are_left_out(self):
         self.assertFalse([t for t in self.texts if t.startswith("From the ")])
@@ -280,7 +270,7 @@ class TranscriptRules(unittest.TestCase):
         sources = {r["text"]: r["source"] for r in self.rows}
         self.assertEqual(sources[GUIDED], "terminal-history")
         self.assertEqual(sources["/btw what are you working on?"], "terminal-history")
-        self.assertNotIn(DRAFT, self.texts)  # a piece of SENT, typed 30 s before it
+        self.assertNotIn(DRAFT, self.texts)
 
     def test_a_subagent_someone_typed_into_is_read(self):
         lane = next(r for r in self.rows if r["session"] == LANE)
@@ -289,13 +279,13 @@ class TranscriptRules(unittest.TestCase):
 
     def test_a_kickoff_is_not_the_rename_line_it_holds(self):
         self.assertNotIn(KICKOFF, self.texts)
-        self.assertNotIn(KICK_RENAME, self.texts)  # the session typed it into its own pane
+        self.assertNotIn(KICK_RENAME, self.texts)
 
     def test_pause_row_stays_labelled_when_no_script_resumed_this_pane(self):
         pause = next(r for r in self.rows if r["text"] == "/pause")
         self.assertEqual((pause["source"], pause["session"], pause["time"]), (PAUSE, LEAD, "2026-10-28T02:50:00Z"))
-        self.assertNotIn(RESUME_NOTE, self.texts)  # the Escape call typed into KICKED, not LEAD
-        self.assertNotIn(NUDGE, self.texts)  # a call typed into LEAD, but it pressed no Escape
+        self.assertNotIn(RESUME_NOTE, self.texts)
+        self.assertNotIn(NUDGE, self.texts)
 
     def test_a_fork_does_not_repeat_its_parents_messages(self):
         self.assertEqual(self.texts.count(TYPED), 1)
@@ -315,7 +305,7 @@ class TranscriptRules(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout, f"2026-10-28T02:01:00Z  terminal  {LEAD}  🎼 ORCH: orchestration lead  "
                                       f"/home/sami/src/machcsl-riscv\n    {TYPED}\n")
-        self.assertIn("left out 3 prompts never typed in a terminal", done.stderr)  # the launch prompt, the brief, the kickoff
+        self.assertIn("left out 3 prompts never typed in a terminal", done.stderr)
 
     def test_bad_arguments(self):
         self.assertEqual(run(self.root, "--grep", "(").returncode, 2)
@@ -364,8 +354,6 @@ PROMPT="{PROMPT}"
 T send-keys -t "$S" -l "$PROMPT"; sleep 1; T send-keys -t "$S" Enter
 """
 RESUMED = "From TASKCOACH (task-making lead): you are resumed on Sami's word at 15:10Z. Wrap up only, then stop."
-# The 2026-10-28 shape: a script, written by a write call and since deleted, presses Escape on a
-# pane that shows the pause screen, then types the wrap-up prompt into it.
 RESUME_PY = f'''import subprocess, time
 for target in ("%23", "%24"):
     subprocess.run(["tmux", "send-keys", "-t", target, "Escape"])
@@ -395,7 +383,6 @@ class AgentsTypingIntoPanes(unittest.TestCase):
         note = base / "LaneStart" / "note.md"
         note.write_text(FILED + "\n")
         brief = BRIEF.format(lanes=lanes)
-        # The sender's file was moved off the sessions disk and left as a symlink, as on 2026-10-27.
         moved = write_session(base / "moved" / f"2026-10-25T21-28-32-052Z_{SENDER}.jsonl", SENDER, "/home/sami/src",
                               "🔀 SWITCH", [
             tool_call(at(0), "eval", {"language": "py", "title": "Send wind-down instructions", "code":
@@ -403,8 +390,8 @@ class AgentsTypingIntoPanes(unittest.TestCase):
                       f'    tm("send-keys","-t",p,"-l",msg); time.sleep(0.5)\n    tm("send-keys","-t",p,"Enter")\n'}),
             tool_call(at(1), "bash", {"command": f"S={script}; $S %80 r2 b && echo sent"}),
             tool_call(at(2), "bash", {"command": f'tmux send-keys -t %81 -l "$(cat {note})"; tmux send-keys -t %81 Enter'}),
-            tool_call(at(3), "bash", {"command": f"echo {json.dumps(KEPT)} >> /tmp/quotes.md"}),  # quotes, never types
-            tool_call(at(6), "write", {"path": str(base / "gone" / "drive.sh"), "content": DRIVER}),  # deleted since
+            tool_call(at(3), "bash", {"command": f"echo {json.dumps(KEPT)} >> /tmp/quotes.md"}),
+            tool_call(at(6), "write", {"path": str(base / "gone" / "drive.sh"), "content": DRIVER}),
             tool_call(at(6.2), "bash", {"command": f"bash {base / 'gone' / 'drive.sh'} main"}),
             tool_call(at(7), "write", {"path": str(base / "gone" / "resume.py"), "content": RESUME_PY}),
             tool_call(at(7.1), "bash", {"command": f"python3 {base / 'gone' / 'resume.py'}"}),
@@ -418,10 +405,7 @@ class AgentsTypingIntoPanes(unittest.TestCase):
             user(at(2.5), FILED),
             user(at(3.5), KEPT),
             user(at(4.5), OWN),
-            # The receiver forwards what it was sent to another pane: a call of its own, after the text.
             tool_call(at(4.8), "bash", {"command": f"tmux send-keys -t %80 -l {json.dumps(OWN)}"}),
-            # It runs a slash command by typing into its own pane: a call of its own, before the text,
-            # though the history row's whole second is earlier than the call's millisecond time.
             tool_call(at(5) + timedelta(milliseconds=500), "bash",
                       {"command": f"tmux send-keys -t \"$TMUX_PANE\" -l '{RENAME}' && tmux send-keys -t \"$TMUX_PANE\" Enter"}),
             user(at(6.5), PROMPT),
@@ -430,8 +414,6 @@ class AgentsTypingIntoPanes(unittest.TestCase):
         receiver_dir = root / "sessions" / "-src-speed-r2-b"
         write_session(receiver_dir / f"2026-10-24T05-34-00-000Z_{RECEIVER}.jsonl", RECEIVER, "/home/sami/src/speed-r2-b",
                       "🪓 R2B", receiver)
-        # A fork of the receiver holds copies of its entries, the forwarding call included. A fork also
-        # gets copies of the files below its parent's directory, so one session id can have two files.
         fork = receiver_dir / f"2026-10-28T02-10-00-000Z_{FORK2}.jsonl"
         write_session(fork, FORK2, "/home/sami/src/speed-r2-b", "🪓 R2B", receiver, timestamp=stamp(at(10)), parentSession=RECEIVER)
         write_session(fork.with_suffix("") / f"2026-10-24T05-34-00-000Z_{RECEIVER}.jsonl", RECEIVER, "/home/sami/src/speed-r2-b",
@@ -461,12 +443,12 @@ class AgentsTypingIntoPanes(unittest.TestCase):
 
     def test_pause_toggle_a_script_pressed_is_left_out(self):
         self.assertNotIn(RESUMED, self.texts)
-        self.assertNotIn("/pause", self.texts)  # the call that pressed Escape also typed into this session
+        self.assertNotIn("/pause", self.texts)
         self.assertIn("and 1 pause toggles agents pressed", self.done.stderr)
 
     def test_typed_text_stays(self):
         self.assertEqual(self.done.returncode, 0, self.done.stderr)
-        self.assertEqual(self.texts, [KEPT, OWN])  # OWN once: the fork's copies are not read, nor its copied call
+        self.assertEqual(self.texts, [KEPT, OWN])
         self.assertIn("6 texts agents typed", self.done.stderr)
 
 
@@ -474,7 +456,7 @@ class LargeFile(unittest.TestCase):
     def test_binary_search_skips_old_entries_and_keeps_new_ones(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "agent"
-            filler = [assistant(at(-600 + i * 0.1), "x" * 2000) for i in range(1500)]  # about 3 MB, all hours early
+            filler = [assistant(at(-600 + i * 0.1), "x" * 2000) for i in range(1500)]
             write_session(root / "sessions" / "-src" / f"2026-10-21T00-00-00-000Z_{LEAD}.jsonl", LEAD, "/src", "big",
                           filler + [user(at(1), TYPED), assistant(at(200), "after the window"), user(at(201), "late")])
             write_history(root, [(TYPED, at(1), LEAD), ("late", at(201), LEAD)])
@@ -483,8 +465,6 @@ class LargeFile(unittest.TestCase):
 
 class LinesThatAreNotObjects(unittest.TestCase):
     def test_a_json_list_line_is_skipped_not_fatal(self):
-        # A file under sessions/ that is not omp's (here, one whose lines are JSON lists), and a list
-        # line inside a session, crashed the run with AttributeError on 2026-12-20.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "agent"
             stray = root / "sessions" / "-src" / f"2026-10-21T00-00-00-000Z_{OLD}.jsonl"
@@ -506,17 +486,17 @@ class KeptBetweenRuns(unittest.TestCase):
             root = Path(tmp) / "agent"
             Store(root)
             lead_dir = root / "sessions" / "-src-machcsl-riscv" / f"2026-10-21T17-57-29-198Z_{LEAD}"
-            moved = Path(tmp) / "durable" / "GuardLane.jsonl"  # a transcript moved off the disk, behind a symlink
+            moved = Path(tmp) / "durable" / "GuardLane.jsonl"
             moved.parent.mkdir()
             (lead_dir / "GuardLane.jsonl").rename(moved)
             (lead_dir / "GuardLane.jsonl").symlink_to(moved)
             old = at(-120).timestamp()
             for d in [root / "sessions", *(p for p in (root / "sessions").rglob("*") if p.is_dir())]:
-                os.utime(d, (old, old))  # old enough for the first run to keep every listing
+                os.utime(d, (old, old))
             self.assertIn(LANE, {r["session"] for r in rows(root)})
             kept = json.loads(next(Path(tmp).glob("sami-said-*/walk-*.json")).read_text())["dirs"]
             self.assertIn(["GuardLane.jsonl", "j", str(moved)], kept[str(lead_dir)][3])
-            self.assertIn(LANE, {r["session"] for r in rows(root)})  # read through the kept target
+            self.assertIn(LANE, {r["session"] for r in rows(root)})
             new_lane = "01a17652-0000-7000-8000-00000000000a"
             (lead_dir / "NewLane.jsonl").write_text(
                 line({"type": "session", "version": 3, "id": new_lane, "timestamp": stamp(at(-60)), "cwd": "/src", "title": "NewLane"})
@@ -535,7 +515,7 @@ class KeptBetweenRuns(unittest.TestCase):
             Store(root)
             coach = root / "sessions" / "-src-example-task-repo" / f"2026-10-23T21-15-45-293Z_{COACH}.jsonl"
             lines = coach.read_text().splitlines(keepends=True)
-            coach.write_text("".join(lines[:-1]))  # without the call that typed NUDGE into LEAD's pane
+            coach.write_text("".join(lines[:-1]))
             self.assertIn(NUDGE, [r["text"] for r in rows(root)])
             kept = json.loads(next(Path(tmp).glob("sami-said-*/rule9-*.json")).read_text())["files"][str(coach)]
             self.assertEqual(kept["to"], coach.stat().st_size)

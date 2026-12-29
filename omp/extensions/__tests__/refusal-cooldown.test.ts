@@ -1,8 +1,5 @@
 import { afterEach, describe, expect, mock, setSystemTime, test } from "bun:test";
 
-// `bun test` resolves no @oh-my-pi package (omp-interceptor.ts says why), so omp's setting handle reads
-// the stand-in settings object below. The extension is imported after the mock, not statically: a
-// static import resolves before mock.module runs, as in bash-gate-bind.test.ts.
 mock.module("@oh-my-pi/pi-coding-agent/session/settings", () => ({
 	cfgRetryUsageReservePct: { get: (settings: { usageReservePct: number }) => settings.usageReservePct },
 }));
@@ -20,23 +17,17 @@ const key = (m: Model) => `${m.provider}/${m.id}`;
 
 type Health = { state: "healthy" | "reserve" | "depleted" | "unknown"; accounts: Array<{ resetsAt?: number }> };
 
-/** One process's binding of the extension, with a model per agent and the models it was set to. */
 function bind(roster: Model[] = [OPUS_55, OPUS_5, OPUS_48], usageReservePct = 10) {
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
 	const current = new Map<string, Model>();
 	const set: Array<[string, string]> = [];
-	/** Each thinking level the extension set, with the agent it set it for. */
 	const levels: Array<[string, string]> = [];
-	/** Usage health the auth store reports per `provider/id`; absent means healthy. */
 	const health = new Map<string, Health | Error>();
 	const healthQueries: string[] = [];
-	/** The reserve margin each usage read asked the store to judge by. */
 	const reserveFractions: number[] = [];
 	let acting = "";
-	/** Each agent's branch: the `model_change` entries omp appends on every model switch. */
 	const branch = new Map<string, Array<{ type: string; id: string; model?: string; role?: string; resolvedModelIsFallback?: boolean; configured?: string }>>();
 	const level = new Map<string, string>();
-	/** A model switch other than a fallback (a person's /model, omp's own restore): one plain entry. */
 	const switchTo = (agent: string, model: Model) => {
 		const entries = branch.get(agent) ?? [];
 		if (current.has(agent)) entries.push({ type: "model_change", id: `mc${entries.length}`, model: key(model), resolvedModelIsFallback: false });
@@ -77,7 +68,6 @@ function bind(roster: Model[] = [OPUS_55, OPUS_5, OPUS_48], usageReservePct = 10
 		},
 		models: {
 			current: () => current.get(agent),
-			// omp's resolve accepts an effort suffix, as `retry_fallback_applied`'s `from` carries one.
 			resolve: (selector: string) => roster.find(m => key(m) === selector.replace(/:[a-z]+$/, "")),
 		},
 	});
@@ -89,14 +79,11 @@ function bind(roster: Model[] = [OPUS_55, OPUS_5, OPUS_48], usageReservePct = 10
 		reserveFractions,
 		model: (agent: string) => key(current.get(agent) as Model),
 		on: (agent: string, model: Model) => switchTo(agent, model),
-		/** A person's /effort. */
 		effort: (agent: string, to: string) => level.set(agent, to),
-		/** Another session resumed in this process, under the same agent id, on `model`. */
 		resume: (agent: string, model: Model) => {
 			branch.set(agent, [{ type: "model_change", id: "resumed0", model: key(model), resolvedModelIsFallback: false }]);
 			current.set(agent, model);
 		},
-		/** omp started `agent` on `model` in place of its configured model (the flagged entry, then the role entry). */
 		startedOnReplacement: (agent: string, model: Model) => {
 			branch.set(agent, [
 				{ type: "model_change", id: "init", model: key(model), resolvedModelIsFallback: true },
@@ -104,13 +91,11 @@ function bind(roster: Model[] = [OPUS_55, OPUS_5, OPUS_48], usageReservePct = 10
 			]);
 			current.set(agent, model);
 		},
-		/** The effort recorded at creation (`auto` or a level), as omp writes it before any fallback. */
 		configuredEffort: (agent: string, configured: string) => {
 			const entries = branch.get(agent) ?? [];
 			entries.push({ type: "thinking_level_change", id: `tl${entries.length}`, configured });
 			branch.set(agent, entries);
 		},
-		/** omp's Fireworks Fast degrade: the same event and entry as a chain step, role `fireworks-fast`. */
 		fireworks: async (agent: string, from: Model, to: Model) => {
 			current.set(agent, to);
 			const entries = branch.get(agent) ?? [];
@@ -119,7 +104,6 @@ function bind(roster: Model[] = [OPUS_55, OPUS_5, OPUS_48], usageReservePct = 10
 			acting = agent;
 			await handlers.get("retry_fallback_applied")?.({ from: key(from), to: key(to), role: "fireworks-fast" }, ctx(agent));
 		},
-		/** The chain moved `agent` off `from` onto `to`; `fromSelector` is `from` as omp names it, effort included. */
 		fallback: async (agent: string, from: Model, to: Model, fromSelector = key(from), fallbackLevel?: string) => {
 			current.set(agent, to);
 			if (fallbackLevel) level.set(agent, fallbackLevel);
@@ -129,10 +113,8 @@ function bind(roster: Model[] = [OPUS_55, OPUS_5, OPUS_48], usageReservePct = 10
 			acting = agent;
 			await handlers.get("retry_fallback_applied")?.({ from: fromSelector, to: key(to) }, ctx(agent));
 		},
-		/** An advisor's own model failed over: same event, no session model change, no entry. */
 		advisorFallback: async (agent: string, from: string, to: Model) =>
 			handlers.get("retry_fallback_applied")?.({ from, to: key(to), role: "advisor" }, ctx(agent)),
-		/** The next provider request for `agent`. */
 		request: async (agent: string) => {
 			acting = agent;
 			await handlers.get("context")?.({}, ctx(agent));
@@ -211,7 +193,6 @@ describe("refusal-cooldown", () => {
 		await s.request("main");
 		expect(s.set).toEqual([]);
 
-		// Disarmed: a later move off the model, by hand, is not reverted either.
 		s.on("main", OPUS_48);
 		setSystemTime(new Date(T0.getTime() + 3 * HOUR));
 		await s.request("main");
@@ -223,7 +204,6 @@ describe("refusal-cooldown", () => {
 		const s = bind();
 		s.on("main", OPUS_55);
 		s.configuredEffort("main", "xhigh");
-		// The chain entry carried its own effort (`…opus-5:low`); setModel alone would keep it.
 		await s.fallback("main", OPUS_55, OPUS_5, "anthropic/claude-opus-5-5:xhigh", "low");
 
 		setSystemTime(new Date(T0.getTime() + HOUR));
@@ -244,7 +224,6 @@ describe("refusal-cooldown", () => {
 		await s.request("main");
 		expect(s.set).toEqual([]);
 
-		// The hand-chosen model falls back later: the restore goes to it, not to the first model.
 		await s.fallback("main", OPUS_48, OPUS_5);
 		setSystemTime(new Date(T0.getTime() + 2 * HOUR));
 		await s.request("main");
@@ -346,8 +325,6 @@ describe("refusal-cooldown", () => {
 	test("a refusal off a model omp started the session on is restored to that model, not left lower", async () => {
 		setSystemTime(T0);
 		const s = bind();
-		// omp started the session on opus-5 in place of its configured model; its own state toward that
-		// model is pinned (usage preflight) or pinned by this refusal, so omp never restores.
 		s.startedOnReplacement("main", OPUS_5);
 		await s.fallback("main", OPUS_5, OPUS_48);
 		setSystemTime(new Date(T0.getTime() + HOUR));
@@ -378,12 +355,9 @@ describe("refusal-cooldown", () => {
 		const SONNET: Model = { provider: "anthropic", id: "claude-sonnet-5-5" };
 		const s = bind([OPUS_55, OPUS_5, OPUS_48, SONNET]);
 		s.on("main", OPUS_5);
-		// The advisor (Sonnet 5.5) falls onto the session's own model: same event shape, no entry.
 		await s.advisorFallback("main", "anthropic/claude-sonnet-5-5:medium", OPUS_5);
-		// A real session fallback after it, onto the model the advisor just named.
 		s.on("main", OPUS_55);
 		await s.fallback("main", OPUS_55, OPUS_5);
-		// The advisor again, onto that same model: the session's entry is already claimed.
 		await s.advisorFallback("main", "anthropic/claude-sonnet-5-5:medium", OPUS_5);
 
 		setSystemTime(new Date(T0.getTime() + HOUR));
@@ -397,8 +371,6 @@ describe("refusal-cooldown", () => {
 		const s = bind();
 		s.on("main", OPUS_55);
 		await s.fallback("main", OPUS_55, OPUS_5, "anthropic/claude-opus-5-5:xhigh");
-		// Half an hour on, the event comes again with no new entry: an advisor on the session's own model
-		// fails over the same way, so its `from` and `to` match the session's fallback.
 		setSystemTime(new Date(T0.getTime() + HOUR / 2));
 		await s.advisorFallback("main", "anthropic/claude-opus-5-5:xhigh", OPUS_5);
 
@@ -441,7 +413,6 @@ describe("refusal-cooldown", () => {
 		const reset = T0.getTime() + 5 * 24 * HOUR;
 		s.health.set(key(OPUS_55), { state: "depleted", accounts: [{ resetsAt: reset }] });
 
-		// Every few hours until the reset: no restore, and the store is asked only once.
 		for (let hour = 1; hour < 5 * 24; hour += 7) {
 			setSystemTime(new Date(T0.getTime() + hour * HOUR));
 			await s.request("sub");
@@ -450,7 +421,6 @@ describe("refusal-cooldown", () => {
 		expect(s.set).toEqual([]);
 		expect(s.healthQueries).toEqual([key(OPUS_55)]);
 
-		// At the reset the store reports the window open again, and the model comes back once.
 		s.health.set(key(OPUS_55), { state: "healthy", accounts: [] });
 		setSystemTime(new Date(reset));
 		await s.request("sub");

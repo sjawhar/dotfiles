@@ -1,6 +1,5 @@
 [Unit]
 Description=Forward daemon and Cloudflare Access connection for oryx
-# Sami runs: systemctl --user status|restart forward-oryx
 After=graphical-session.target
 PartOf=graphical-session.target
 StartLimitIntervalSec=0

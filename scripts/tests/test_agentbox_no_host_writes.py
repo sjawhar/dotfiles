@@ -42,14 +42,11 @@ DOCKER_STUB = r"""
 exit 0
 """
 
-# Everything that needs a real host, EXCEPT mount_args, which is what is under test.
-# box_cache_mounts shells out to the build caches; its binds are not this flag's business.
 NO_HOST = (
     "image_tag() { echo agentbox:test; }; build_image() { :; }; ensure_forwarders() { :; }\n"
     f"ensure_network() {{ NETWORK_GATEWAY={GATEWAY} NETWORK_SUBNET=172.31.0.0/16; }}\n"
     "clone_checkout() { :; }; close_box() { :; }\n"
     "box_cache_mounts() { :; }\n"
-    # The collector every launch starts would walk this host's own run dir: never from a test.
     "collect_start() { :; }\n"
 )
 
@@ -87,12 +84,8 @@ class AgentboxNoHostWrites(unittest.TestCase):
         write_stub(dot / "scripts", "envoy-nats-seed", "exit 1")
         write_stub(dot / "scripts", "agentbox-docker-snapshot", "exit 0")
         (dot / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
-        # The real allow-list, so the test binds what production binds.
         (dot / "agentbox").symlink_to(DOTFILES / "agentbox")
         self.run_args = self.root / "run-args"
-        # A stand-in secretsd socket, named through SECRETSD_SOCK at each launch: the script binds
-        # secretsd's socket into a box and stops when it is missing, so without this a test passed
-        # only on a host that runs secretsd.
         self.secretsd = self.root / "secretsd.sock"
         with socket.socket(socket.AF_UNIX) as sock:
             sock.bind(str(self.secretsd))
@@ -109,12 +102,8 @@ class AgentboxNoHostWrites(unittest.TestCase):
             "STUB_RUN_ARGS": str(self.run_args),
             "AGENTBOX_BOXES": str(self.root / "boxes"),
             "AGENTBOX_DISKS": str(self.root / "disks"),
-            # The box's exit row, in the fixture and not in this host's
-            # /mnt/durable/<user>/agentbox-exits.tsv.
             "AGENTBOX_EXITS": str(self.root / "agentbox-exits.tsv"),
             "AGENTBOX_DISK": "0",
-            # Each launch makes $RUN_BASE/<box> (its tmux, key and runtime dirs): the fixture's,
-            # never the host's own /run/user/<uid>/agentbox, where each run of this file left 8.
             "AGENTBOX_RUN_BASE": str(self.root / "run"),
         }
 
@@ -148,8 +137,6 @@ class AgentboxNoHostWrites(unittest.TestCase):
     def dest_binds(self, binds: list[str], destination: str) -> list[str]:
         return [b for b in binds if self.dest(b) == destination]
 
-    # --- the default, so each assertion below is a change and not a coincidence ---
-
     def test_by_default_src_durable_and_omp_are_writable_host_paths(self) -> None:
         binds = self.binds()
         src = self.dest_binds(binds, f"{self.root}/src")
@@ -161,8 +148,6 @@ class AgentboxNoHostWrites(unittest.TestCase):
         self.assertTrue(omp, f"~/.omp is bound by default: {binds}")
         self.assertFalse(any(b.endswith(":ro") for b in omp),
                          f"and writable, which is the hazard: {omp}")
-
-    # --- the flag ---
 
     def test_durable_is_not_bound(self) -> None:
         self.assertEqual(self.dest_binds(self.binds("--no-host-writes"), str(self.durable)), [])
@@ -205,8 +190,6 @@ class AgentboxNoHostWrites(unittest.TestCase):
     def test_the_environment_variable_does_the_same(self) -> None:
         self.env["AGENTBOX_NO_HOST_WRITES"] = "1"
         self.assertEqual(self.dest_binds(self.binds(), str(self.durable)), [])
-
-    # --- the way back: --dir, for the paths the flag takes away ---
 
     def test_a_named_dir_the_allow_list_also_gives_is_writable(self) -> None:
         """`--dir ~/.aws` asks for one writable host path by name. Without the flag the
@@ -262,8 +245,6 @@ class AgentboxNoHostWrites(unittest.TestCase):
         self.assertEqual(len(after), 1, after)
         self.assertFalse(any(b.endswith(":ro") for b in after), after)
 
-    # --- what the box is told about itself ---
-
     def test_the_box_is_told_there_is_no_durable_disk(self) -> None:
         """mount_args runs in a command substitution, so emptying DURABLE_DIR there never
         reached session_env: the box was given the host's durable path, which it does not have,
@@ -279,8 +260,6 @@ class AgentboxNoHostWrites(unittest.TestCase):
         (move_self_in_box); without it a re-box handed back every path the flag took away."""
         self.assertNotIn("AGENTBOX_NO_HOST_WRITES", self.box_env())
         self.assertEqual(self.box_env("--no-host-writes").get("AGENTBOX_NO_HOST_WRITES"), "1")
-
-    # --- no host path is writable but the ones the flag names ---
 
     def test_the_dotfiles_checkout_is_read_only(self) -> None:
         """~/.dotfiles is what every host script and systemd user unit on this machine runs, so
@@ -309,8 +288,6 @@ class AgentboxNoHostWrites(unittest.TestCase):
         the source says whose file a write there lands in. Another box's directory under the
         same roots is a host path like any other, so only this box's own name is exempt."""
         box = self.box_name(args)
-        # The box's own: boxes/<box>, run/<box>, disks/<box> and the storage image
-        # disks/<box>.storage, which is this box's private disk and no other's.
         private = [str(self.root / "boxes" / box), str(self.root / "run" / box),
                    str(self.root / "disks" / box), str(self.root / "disks" / f"{box}.storage")]
         writable = []
@@ -319,7 +296,7 @@ class AgentboxNoHostWrites(unittest.TestCase):
                 continue
             parts = bind.split(":")
             if len(parts) < 2 or not parts[0].startswith("/"):
-                continue  # `-v /var/lib/docker`, an anonymous volume with no host source
+                continue
             if len(parts) > 2 and "ro" in parts[2].split(","):
                 continue
             if any(parts[0] == root or parts[0].startswith(root + "/") for root in private):
@@ -345,8 +322,6 @@ class AgentboxNoHostWrites(unittest.TestCase):
             got = self.dest_binds(binds, path)
             self.assertEqual(len(got), 1, f"{path}: {got}")
             self.assertFalse(got[0].endswith(":ro"), got)
-        # The disks the box's own name does not cover: another box's directory under the same
-        # roots is a host path, and the sweep above must be able to see one.
         other = self.root / "boxes" / "agentbox-ffffffffffff"
         other.mkdir(parents=True, exist_ok=True)
         control = ["--name", self.box_name(args), "-v", f"{other}:{other}"]
@@ -415,7 +390,6 @@ class AgentboxNoHostWrites(unittest.TestCase):
             "-v",
         ], result.stdout)
         self.assertIn("/var/lib/docker\n--hostname\nagentbox-0123456789ab", result.stdout)
-        # A --mount the pass cannot read is refused, not passed over writable.
         refused = subprocess.run(
             ["bash", "-c", f'source "{AGENTBOX}"\n'
                            'a=(--mount type=bind,source=/h/m,target=/h/m)\nread_only_host_binds /h/keep\n'],
@@ -514,7 +488,6 @@ class AgentboxNoHostWrites(unittest.TestCase):
                                 env={**self.env, "HOME": str(home)}, check=False, timeout=120)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("would shadow the box's own home", result.stderr)
-        # The control: the directory the session works in, inside that home, is taken.
         taken = subprocess.run(["bash", "-c", f'source "{AGENTBOX}"\nHOME="{home}"\n'
                                               f'add_box_dir "{self.work}" && echo TAKEN'],
                                capture_output=True, text=True,

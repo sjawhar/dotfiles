@@ -66,8 +66,6 @@ class TmpEmptyPruneTest(unittest.TestCase):
         stub.chmod(0o755)
         self.root = base / "tmp"
         self.root.mkdir()
-        # TMPDIR is the root itself, as it is on the box: the script's own temporary file
-        # lands inside the tree it prunes.
         self.env = {
             "PATH": f"{binned}:/usr/bin:/bin",
             "HOME": str(base),
@@ -112,7 +110,6 @@ class TmpEmptyPruneTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         self.assertEqual(self.left(), ["tmpfull"])
-        # A tmpgone* that find happens to visit first removes the other and is itself pruned.
         removed, vanished = summary(result.stdout)
         self.assertGreaterEqual(vanished, 1)
         self.assertEqual(removed + vanished, 3)

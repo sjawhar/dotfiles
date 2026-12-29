@@ -39,7 +39,7 @@ RENAMES = {"StartTransientUnit": "BoxPidsNotHostPids", "AttachProcessesToUnit": 
 assert all(len(a) == len(b) for a, b in RENAMES.items())
 METHOD_CALL = 1
 FIELD_PATH, FIELD_INTERFACE, FIELD_MEMBER, FIELD_DESTINATION = 1, 2, 3, 6
-MAX_MESSAGE = 128 << 20  # the D-Bus specification's limit
+MAX_MESSAGE = 128 << 20
 
 
 def log(text: str) -> None:
@@ -131,8 +131,6 @@ async def pipe_raw(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -
 
 
 async def client_to_bus(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, peer: str) -> None:
-    # Authentication: a NUL byte, then CRLF lines, until the client's BEGIN line; the bus answers on
-    # its own side. Each complete line is passed on as it comes.
     buf = bytearray()
     begun = False
     while not begun:
@@ -151,7 +149,6 @@ async def client_to_bus(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 begun = True
                 break
         await writer.drain()
-    # Messages.
     while True:
         try:
             while (total := message_length(buf)) is not None and len(buf) >= total:
@@ -179,7 +176,7 @@ async def serve(upstream: str, reader: asyncio.StreamReader, writer: asyncio.Str
     peer = "a box"
     try:
         sock = writer.get_extra_info("socket")
-        pid, _uid, _gid = struct.unpack("iii", sock.getsockopt(1, 17, 12))  # SOL_SOCKET, SO_PEERCRED
+        pid, _uid, _gid = struct.unpack("iii", sock.getsockopt(1, 17, 12))
         peer = f"client pid {pid} (host view)"
     except OSError:
         pass

@@ -16,13 +16,10 @@ fail() {
     exit 1
 }
 
-# The kdl block for one output in a plan: its lines from `output "NAME"` to `}`.
 geometry_of() {
     awk -v name="$2" '$0 == "output \"" name "\" enabled=#true {" { on = 1 } on { print } on && $0 == "}" { exit }' "$1"
 }
 
-# --apply runs against a stub cosmic-randr, never the live compositor: `list --kdl`
-# prints STUB_KDL, every other call is logged to STUB_LOG and exits STUB_RC.
 mkdir -p "${TMPDIR}/bin"
 cat > "${TMPDIR}/bin/cosmic-randr" <<'STUB'
 #!/bin/bash
@@ -40,9 +37,6 @@ stub_apply() {
         "${TOOL}" --state "${TMPDIR}/state" --apply --if-changed
 }
 
-# Home desk after a reconnect: the dock renumbered every connector, and cosmic-comp
-# fell back to its defaults (portraits at 200% and landscape, ultrawide at its
-# preferred 60Hz). Serials find each screen on its new connector.
 plan="${TMPDIR}/home-reconnected.plan"
 "${TOOL}" --kdl "${HOME_RECONNECTED_KDL}" > "${plan}"
 grep -Fxq 'desk: home' "${plan}" || fail 'reconnected home outputs must select the home desk'
@@ -59,14 +53,11 @@ grep -Fxq 'run: cosmic-randr mode DP-15 3440 1440 --refresh 99.997' "${plan}" \
 ! grep -q 'run: cosmic-randr mode DP-16 ' "${plan}" \
     || fail 'an output already in the right mode must get no mode command'
 
-# The same desk already in place: nothing to run.
 plan="${TMPDIR}/home.plan"
 "${TOOL}" --kdl "${HOME_KDL}" > "${plan}"
 grep -Fxq 'layout already in place' "${plan}" || fail 'a desk already in place must report it'
 ! grep -q '^run:' "${plan}" || fail 'a desk already in place must run nothing'
 
-# Office desk: the twin U3225QEs swapped connectors since the last session. Each gets
-# the side its serial names, and a serial cosmic-comp reports as "Unknown" is ignored.
 plan="${TMPDIR}/office.plan"
 "${TOOL}" --kdl "${OFFICE_RECONNECTED_KDL}" > "${plan}"
 grep -Fxq 'desk: office' "${plan}" || fail 'office outputs must select the office desk'
@@ -83,15 +74,12 @@ if "${TOOL}" --kdl "${HOME_KDL}" --apply > /dev/null 2>&1; then
     fail '--apply with a --kdl fixture must be refused: it would move the live screens'
 fi
 
-# --if-changed applies once per output set, so a layout dragged by hand afterwards holds.
 stub_apply "${HOME_KDL}" 0 > "${TMPDIR}/first"
 grep -Fxq 'desk: home' "${TMPDIR}/first" || fail 'the first --if-changed run must evaluate the desk'
 stub_apply "${HOME_KDL}" 0 > "${TMPDIR}/second"
 grep -Fxq 'outputs unchanged since the last run; leaving the layout alone' "${TMPDIR}/second" \
     || fail 'a second --if-changed run with the same outputs must leave the layout alone'
 
-# A failed apply is retried on the next trigger, three times at most, and the output
-# set counts as handled only once an apply succeeds.
 : > "${TMPDIR}/calls"
 for attempt in 1 2 3; do
     if stub_apply "${HOME_RECONNECTED_KDL}" 1 > /dev/null 2>&1; then
@@ -107,7 +95,6 @@ grep -Fq 'failed 3 times' "${TMPDIR}/gave-up" || fail 'a fourth attempt for the 
 stub_apply "${HOME_ASUS_KDL}" 0 > /dev/null
 grep -Fq 'DVI-I-9|' "${TMPDIR}/state" || fail 'a new output set must be applied and remembered'
 
-# Capture round trip: rows captured from a layout describe that layout exactly.
 captured="${TMPDIR}/captured.conf"
 "${TOOL}" --capture desk --kdl "${HOME_KDL}" > "${captured}"
 grep -Fxq 'desk  M9F05041SL0  required  3840x2160  1  rotate270  1920  0' "${captured}" \
@@ -119,7 +106,6 @@ grep -Fxq 'desk  eDP-1  optional  1920x1200  1  normal  0  1774' "${captured}" \
 "${TOOL}" --kdl "${HOME_KDL}" --conf "${captured}" | grep -Fx 'layout already in place' > /dev/null \
     || fail 'captured rows must match the layout they were captured from'
 
-# With the ASUS connected at home, the home-asus desk wins and the portables do not overlap.
 plan="${TMPDIR}/home-asus.plan"
 "${TOOL}" --kdl "${HOME_ASUS_KDL}" > "${plan}"
 grep -Fxq 'desk: home-asus' "${plan}" || fail 'the ASUS at home must select the home-asus desk'
@@ -128,7 +114,6 @@ geometry_of "${plan}" DVI-I-9 | grep -Fx '  position 4080 2573' > /dev/null \
 geometry_of "${plan}" DVI-I-3 | grep -Fx '  position 4080 3653' > /dev/null \
     || fail 'the InnoView must move below the ASUS'
 
-# WIDTHxHEIGHT@HZ picks the closest refresh; lowering changes run before raising ones.
 conf="${TMPDIR}/refresh.conf"
 printf '%s\n' \
     'd  M9F05041SL0  required  3840x2160@30  1  rotate270  1920  0' \
@@ -145,7 +130,6 @@ printf '%s\n' \
 [[ "$(grep '^run: cosmic-randr mode' "${plan}" | cut -d' ' -f4)" == $'DP-16\nDP-15' ]] \
     || fail 'a mode change that lowers bandwidth must run before one that raises it'
 
-# The desk with more required monitors wins; an exact tie is refused.
 printf '%s\n' \
     'big    M9F05041SL0  required  3840x2160  1  rotate270  1920  0' \
     'big    0x0000A9F2   required  3440x1440  1  normal     4080  1133' \
@@ -159,13 +143,11 @@ if "${TOOL}" --kdl "${HOME_KDL}" --conf "${conf}" > /dev/null 2>&1; then
     fail 'two desks matching with the same number of required monitors must be refused'
 fi
 
-# A model query that matches two screens says so instead of silently not matching.
 printf '%s\n' 'vague  U  required  3840x2160  1  normal  0  0' > "${conf}"
 "${TOOL}" --kdl "${HOME_KDL}" --conf "${conf}" > /dev/null 2> "${TMPDIR}/vague.err"
 grep -Fq 'U matches several outputs' "${TMPDIR}/vague.err" \
     || fail 'an ambiguous model query must be reported'
 
-# A required monitor that is not connected keeps its desk from matching.
 printf '%s\n' 'away  ABSENTSERIAL  required  1920x1080  1  normal  0  0' > "${conf}"
 "${TOOL}" --kdl "${HOME_KDL}" --conf "${conf}" \
     | grep -Fx 'no desk in desks.conf matches the connected monitors; leaving the layout alone' > /dev/null \
@@ -176,7 +158,6 @@ if "${TOOL}" --kdl "${HOME_KDL}" --conf "${conf}" > /dev/null 2>&1; then
     fail 'an unknown transform must be refused'
 fi
 
-# The shipped desks.conf parses and matches its own home fixture.
 "${TOOL}" --kdl "${HOME_KDL}" | grep -Fx 'desk: home' > /dev/null \
     || fail 'desks.conf must select the home desk for the home fixture'
 

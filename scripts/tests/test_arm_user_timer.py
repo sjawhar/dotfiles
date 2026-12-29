@@ -68,7 +68,6 @@ class ArmUserTimer(unittest.TestCase):
         self.env = {
             "PATH": f"{stub_dir}:/usr/bin:/bin",
             "HOME": str(self.home),
-            # A workspace checkout: the links must still come from ~/.dotfiles.
             "DOTFILES_DIR": str(root / "workspace"),
             "STUB_LOG": str(self.log),
             "STUB_LISTED": "NEXT LEFT LAST PASSED UNIT ACTIVATES\n- - - - demo.timer demo.service\n",
@@ -130,10 +129,6 @@ class ArmUserTimer(unittest.TestCase):
 
     @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_timer_someone_stopped_is_left_alone(self) -> None:
-        # Measured on systemd 255: `systemctl --user disable --now demo.timer` removes the timer's
-        # own link, since it points outside the unit search path, and keeps the service's link; the
-        # timer then reads not-found, and failed right after the stop. A timer linked but wanted by
-        # nothing reads linked; one whose unit file stands in the search path reads disabled.
         self.with_units("service", "timer")
         cases = (
             ("not-found", "inactive", ("service",)),
@@ -172,7 +167,6 @@ class ArmUserTimer(unittest.TestCase):
 
     @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_new_timer_beside_a_service_link_of_another_unit_is_armed(self) -> None:
-        # Only a service link that is this repository's unit says the timer was armed here before.
         self.with_units("service", "timer")
         other = self.home / "elsewhere"
         other.mkdir()
@@ -216,7 +210,6 @@ class ArmUserTimer(unittest.TestCase):
 
     @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_failed_step_fails_it_when_called_in_a_condition(self) -> None:
-        # `|| exit 1` switches set -e off inside the function, so each step must return itself.
         self.with_units("service", "timer")
         result = subprocess.run(
             ["bash", "-c", 'set -euo pipefail; source "$1"; arm_user_timer timers demo || exit 1', "arm", str(LIB)],
@@ -232,9 +225,6 @@ class ArmUserTimer(unittest.TestCase):
 
     @unittest.skipIf(IN_AGENTBOX, "inside an agentbox the helper refuses by design")
     def test_a_long_listing_after_the_row_still_proves_the_timer(self) -> None:
-        # Piped into `grep -q`, the listing would be cut off at the row and systemctl, writing the
-        # rest, would die of SIGPIPE; under pipefail a registered timer would then read as a failure.
-        # 96 KB: past the 64 KB pipe buffer, under the 128 KB limit on one environment string.
         self.with_units("service", "timer")
         listed = self.env["STUB_LISTED"] + "footer line\n" * 8000
         result = self.arm(STUB_LISTED=listed)

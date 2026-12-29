@@ -1,7 +1,4 @@
 #!/bin/bash
-# vendor-update: move every vendor/* clone to the tip of its origin's default branch, detached.
-# Local edits that do not conflict carry over (git checkout keeps them); a clone whose edits
-# would be overwritten is left where it is and named, and the script exits 1 at the end.
 set -euo pipefail
 VENDOR_DIR="${HOME}/.dotfiles/vendor"
 
@@ -10,7 +7,6 @@ for dir in "$VENDOR_DIR"/*/; do
     [ -e "$dir/.git" ] || continue
     name=$(basename "$dir")
     echo "Updating $name..."
-    # A shallow clone stays shallow; a full one stays full.
     depth=()
     [ "$(git -C "$dir" rev-parse --is-shallow-repository)" = true ] && depth=(--depth 1)
     if ! git -C "$dir" fetch "${depth[@]}" origin HEAD || ! git -C "$dir" checkout --detach FETCH_HEAD; then

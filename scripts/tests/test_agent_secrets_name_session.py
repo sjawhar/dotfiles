@@ -47,17 +47,12 @@ register)
     ;;
 esac
 """
-# `agent-secrets-helper sessions` prints FAKE_SESSIONS, the helper's rows (root pid, runtime id,
-# enrollment id, state), and exits FAKE_SESSIONS_EXIT.
 HELPER_STUB = """#!/bin/sh
 [ "$1" = sessions ] || exit 2
 sleep "${FAKE_SESSIONS_DELAY:-0}"
 [ -n "${FAKE_SESSIONS:-}" ] && printf '%s\\n' "$FAKE_SESSIONS"
 exit "${FAKE_SESSIONS_EXIT:-0}"
 """
-# A process above the hook, installed as `omp` and as `claude`: its kernel comm is its file's name,
-# and it adds itself to FAKE_SESSIONS as a session root that no register has named. It runs the
-# hook as a child, never by exec, so it stays in the hook's ancestry.
 ROOT_STUB = """#!/bin/sh
 FAKE_SESSIONS="${FAKE_SESSIONS:+$FAKE_SESSIONS
 }$$\thost:$$:138752288\t7d8bb9de-bea6-4c08-ad54-0470028a348a\tenrolled"
@@ -71,8 +66,6 @@ def session_row(pid: int, runtime_id: str) -> str:
     return f"{pid}\t{runtime_id}\t7d8bb9de-bea6-4c08-ad54-0470028a348a\tenrolled"
 
 
-# The session the launcher registered: this test process stands where claude does, the parent of
-# the hook, and no register has named it yet.
 UNNAMED_ROOT = session_row(os.getpid(), f"host:{os.getpid()}:138752288")
 
 
@@ -134,7 +127,6 @@ class NameSessionTest(unittest.TestCase):
                     stderr=subprocess.PIPE, text=True,
                     env=self.hook_env(NAMED=str(named), **{f"FAKE_{delayed_call}_DELAY": "2"}),
                 ) as process:
-                    # Claude owns the async process; keep that parent link here too.
                     with self.assertRaises(subprocess.TimeoutExpired):
                         process.communicate(json.dumps({"session_id": SESSION, "source": "startup"}), timeout=0.5)
                     self.assertFalse(named.exists(), "the delayed helper has already finished naming")
@@ -158,7 +150,6 @@ class NameSessionTest(unittest.TestCase):
                 self.assertEqual(done.stdout, "")
                 expected = ["identity"]
                 if delayed_call != "IDENTITY":
-                    # A sessions read that hangs is no evidence of a name, so the hook registers.
                     expected.append(f"register --session-id {SESSION}")
                 if delayed_call == "REGISTER":
                     self.assertEqual(len(done.stderr.splitlines()), 1, done.stderr)
@@ -183,8 +174,6 @@ class NameSessionTest(unittest.TestCase):
         self.assertEqual(self.logged(), ["identity"])
 
     def test_a_clear_in_a_process_already_named_does_not_name_it_again(self) -> None:
-        # /clear gives this claude process a new id and runs the hook again; the helper named its
-        # session FIRST at its start, and refuses it any other id.
         refusal = f"agent-secrets register: BAD_REQUEST: this process is in session {FIRST}, which cannot become session {SESSION}"
         done = self.run_hook(
             {"session_id": SESSION, "source": "clear"},
@@ -196,30 +185,23 @@ class NameSessionTest(unittest.TestCase):
         self.assertEqual(self.logged(), ["identity"])
 
     def test_names_a_new_process_whatever_other_sessions_are_named(self) -> None:
-        # Control: a process whose own session has no name yet is named, even when a session that
-        # is not its own (a pid that is no ancestor of the hook) has one.
         rows = "\n".join([session_row(4194303, f"session-{FIRST}"), UNNAMED_ROOT])
         done = self.run_hook({"session_id": SESSION, "source": "startup"}, FAKE_SESSIONS=rows)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.logged(), ["identity", f"register --session-id {SESSION}"])
 
     def test_never_names_an_omp_session_above_the_hook(self) -> None:
-        # claude run from an omp session's shell, with no session of its own: the nearest root above
-        # the hook is that omp, whose session no register has named. The claude id must not name it.
         done = self.run_hook({"session_id": SESSION, "source": "startup"}, above=("omp",))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual((done.stdout, done.stderr), ("", ""))
         self.assertEqual(self.logged(), ["identity"])
 
     def test_names_its_own_session_under_an_omp_session(self) -> None:
-        # Control: scripts/cld run from an omp session's shell registers claude as a session of its
-        # own, below the omp's; the nearest root is that claude, so the hook names it.
         done = self.run_hook({"session_id": SESSION, "source": "startup"}, above=("omp", "claude"))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.logged(), ["identity", f"register --session-id {SESSION}"])
 
     def test_registers_when_the_sessions_cannot_be_read(self) -> None:
-        # An unread list is no evidence of a name: the hook registers, as it did before the read.
         for name, env in {
             "the helper refuses the list": {"FAKE_SESSIONS": "", "FAKE_SESSIONS_EXIT": "2"},
             "the list names no root above the hook": {"FAKE_SESSIONS": session_row(4194303, f"session-{FIRST}")},
@@ -241,7 +223,6 @@ class NameSessionTest(unittest.TestCase):
         (self.tmp / "plain").write_text("")
         for name, (payload, env) in cases.items():
             with self.subTest(name):
-                # Each case reads its own calls, so one case's calls never fail another's.
                 self.calls.unlink(missing_ok=True)
                 base = {
                     "PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.tmp), "CALLS": str(self.calls),

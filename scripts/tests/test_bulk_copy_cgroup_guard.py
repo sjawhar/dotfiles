@@ -76,8 +76,7 @@ class GuardTest(unittest.TestCase):
                               timeout=60, **kw)
 
     def test_drains_when_the_command_ends_by_itself(self):
-        # The 11-03 case: the copy ended on its own, and nothing reclaimed before the cgroup died.
-        self.set_memory(5 * GIB, slab=100 * MIB)  # under the slab bound: no reclaim while it runs
+        self.set_memory(5 * GIB, slab=100 * MIB)
         r = self.guard("run", "--", "true")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertLess(int((self.cg / "memory.current").read_text()), 256 * MIB)
@@ -85,7 +84,6 @@ class GuardTest(unittest.TestCase):
         self.assertIn("drained", r.stderr)
 
     def test_asks_for_what_the_cgroup_holds_never_more(self):
-        # A request larger than what is left made the write retry for over 25 minutes on 11-03.
         self.guard("drain")
         reqs = self.requests()
         self.assertGreaterEqual(len(reqs), 2)
@@ -98,14 +96,11 @@ class GuardTest(unittest.TestCase):
         self.assertLess(int((self.cg / "memory.current").read_text()), 256 * MIB)
 
     def test_the_command_reads_the_guard_stdin(self):
-        # rsync --server under --rsync-path speaks its protocol on stdin; on 2026-11-03 a guard that
-        # left the command /dev/null failed it with "error in rsync protocol data stream (code 12)".
         r = self.guard("run", "--", "cat", input="protocol bytes\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, "protocol bytes\n")
 
     def test_exits_when_the_command_does_not_at_the_end_of_its_nap(self):
-        # One rsync per small tree under a 30 s nap cost ~30 s per tree (910 trees = 7.5 h, 11-03).
         self.env["GUARD_INTERVAL"] = "120"
         t0 = time.monotonic()
         r = self.guard("run", "--", "true")
@@ -113,8 +108,6 @@ class GuardTest(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 60)
 
     def test_reclaims_while_running_when_the_slab_passes_the_bound(self):
-        # 2 GiB of slab is over the 1 GiB bound (~800k inodes): reclaimed before the command ends.
-        # The command waits up to 30 s for a reclaim, so a loaded box cannot fail it on timing.
         log = self.cg / "reclaim.log"
         r = self.guard("run", "--", "sh", "-c",
                        f"for i in $(seq 60); do [ -s {log} ] && exit 0; sleep 0.5; done; exit 1")
@@ -128,14 +121,12 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(self.requests(), [])
 
     def test_term_passes_to_the_command_and_still_drains(self):
-        # systemctl stop and a person's Ctrl-C both end the copy early; the cgroup must drain anyway.
         p = subprocess.Popen([str(SCRIPT), "run", "--", "sleep", "600"], env=self.env,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         time.sleep(1.5)
         t0 = time.monotonic()
         p.send_signal(signal.SIGTERM)
         _, err = p.communicate(timeout=60)
-        # Far under the 600 s the command would take; the drain's shim runs take ~3 s each at load 360.
         self.assertLess(time.monotonic() - t0, 45)
         self.assertEqual(p.returncode, 128 + signal.SIGTERM)
         self.assertIn("drained", err)

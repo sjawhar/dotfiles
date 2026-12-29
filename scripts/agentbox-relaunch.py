@@ -33,7 +33,6 @@ LIMIT = 50_000_000
 SCRIPTS = Path(__file__).resolve().parent
 JOBS = re.compile(rb"Backgrounded as job (bg_\d+)|Spawned agent `[^`]+` \(job `([^`]+)`\)")
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-# Seconds check_vacated waits for a pane's launchers to unwind after its omp exits.
 VACATE_WAIT = 30.0
 
 
@@ -128,7 +127,6 @@ def identify(proc: Process) -> Session:
     box = bool(env.get("AGENTBOX_RUNNER_PID") or env.get("AGENTBOX_BOX") or "docker-" in (root / "cgroup").read_text())
     sid, path = ("-", None) if box else transcript(root)
     if sid == "-":
-        # SQL and boxed processes may not expose a writable transcript on the host.
         for index, arg in enumerate(argv):
             value = argv[index + 1] if arg in {"--resume", "-r", "--restore", "--session-id", "--session"} and index + 1 < len(argv) else arg.partition("=")[2]
             found = FILE_ID.search(value)
@@ -235,7 +233,7 @@ def turn(path: Path) -> str:
 
 def ledger_pending(path: Path, start: int) -> bool:
     boot = next(int(line.split()[1]) for line in (PROC / "stat").read_text().splitlines() if line.startswith("btime "))
-    since = boot + start / os.sysconf("SC_CLK_TCK") - 1  # btime has only whole seconds
+    since = boot + start / os.sysconf("SC_CLK_TCK") - 1
     pending: set[str] = set()
     with path.open("rb") as stream:
         for raw in stream:
@@ -266,8 +264,6 @@ def ledger_pending(path: Path, start: int) -> bool:
 
 
 def owned_service(s: Session) -> bool:
-    # The same registry that agentbox move reads. Broker-managed services can
-    # already be reparented outside the pane even though they belong to this session.
     env = environment(PROC / str(s.proc.pid))
     run = Path(env.get("OMP_RUN_DIR") or Path(s.home) / ".omp/run")
     for meta in run.glob("daemons/*/daemons/*/meta.json"):
@@ -312,7 +308,6 @@ def child_pids(pid: int) -> set[int]:
         try:
             result.update(map(int, (task / "children").read_text().split()))
         except (FileNotFoundError, ProcessLookupError):
-            # A thread that ended while it was read (ENOENT, or ESRCH from a task that is exiting).
             if task.exists():
                 raise
     return result
@@ -368,7 +363,6 @@ def parse_chain_node(item: str) -> tuple[int, int, tuple[int, int] | None]:
     return pid, start, None
 
 
-# --check-vacated's exit status for each answer of check_vacated, and for a check that failed.
 VACANCY_STATUS = {"vacated": 0, "refused": 1, "changed": 3, "error": 4, "final": 5}
 
 
@@ -402,7 +396,6 @@ def check_vacated(encoded: str, wait: float = VACATE_WAIT) -> str:
     except PaneChanged:
         return "changed"
     except (FileNotFoundError, ProcessLookupError):
-        # A read of the pane's own process failed: gone, or its pid already reused.
         fields = stat_fields(pane)
         if fields is not None and fields[0] != "Z" and int(fields[19]) == start:
             raise
@@ -488,20 +481,8 @@ def interactive_shell(pane: int, fields: list[str]) -> bool:
 
 def wait_vacated(pane: int, start: int, expected_exe: tuple[int, int], old: tuple[int, int, tuple[int, int] | None],
                  launchers: list[tuple[int, int, tuple[int, int] | None]], wait: float) -> str:
-    # Let the original launchers (the omp shim) unwind after omp exits: the pane is vacated when
-    # its shell has no child left. The shim needs more than 2 s on a loaded host, and it runs
-    # commands of its own as it ends (scope_cleanup in shims/omp): on 2026-12-24 at 08:32Z the
-    # check refused the respawn of pane %112, and CLEAN 01a2a0d9 stayed down until it was resumed
-    # by hand. So what runs under a launcher is its own and waited out, and so is a launcher that
-    # has ended until its shell reaps it. This look refuses, rather than wait out and kill with
-    # respawn-pane, any other child of the pane's shell, and whether a later look may accept is
-    # decided here.
     known = {pid: (pid_start, pid_exe) for pid, pid_start, pid_exe in launchers[:-1]}
     recorded = {old[0]: old[1], **{pid: pid_start for pid, (pid_start, _) in known.items()}}
-    # Process groups that are omp's chain's own: every group seen on a recorded launcher, in any
-    # state, and every recorded pid's (under job control a job's group is its leader's pid, so this
-    # covers a launcher reaped before any look saw it), each with its leader's start time; not when
-    # that pid now belongs to another process.
     ours: dict[str, str | None] = {}
     held = False
     deadline = time.monotonic() + wait
@@ -525,9 +506,9 @@ def wait_vacated(pane: int, start: int, expected_exe: tuple[int, int], old: tupl
         try:
             os.killpg(int(tty), 0)
         except ProcessLookupError:
-            return False  # no process in the group
+            return False
         except PermissionError:
-            pass  # a member another user's
+            pass
         return True
 
     def refuse(group: str) -> str:
@@ -548,23 +529,22 @@ def wait_vacated(pane: int, start: int, expected_exe: tuple[int, int], old: tupl
         for pid in listed:
             fields = stat_fields(pid)
             if pid in known and (fields is None or fields[1] != str(pane)):
-                continue  # the launcher ended between the listing and this read; the next poll decides
+                continue
             if fields is None or fields[1] != str(pane):
-                foreign = True  # seen, and ended or gone elsewhere before it could be read
+                foreign = True
                 continue
             if pid in known and int(fields[19]) == known[pid][0]:
                 if fields[2] not in ours:
                     leader = fields if fields[2] == str(pid) else stat_fields(int(fields[2]))
                     ours[fields[2]] = leader[19] if leader is not None else None
                 if fields[0] == "Z":
-                    continue  # the launcher has ended; wait for its shell to reap it
+                    continue
                 same = launcher_executable(pid, *known[pid])
                 if same is None:
                     continue
                 if same:
                     alive.append(pid)
                     continue
-                # A launcher that now runs another program is judged as any child.
             foreign = True
             if fields[2] != group:
                 final = True
@@ -572,10 +552,6 @@ def wait_vacated(pane: int, start: int, expected_exe: tuple[int, int], old: tupl
                 shared[pid] = fields[19]
         samples = [first[5], shell_fields(pane, start)[5]]
         if shared and not final:
-            # A command typed under job control is in the shell's group only from its fork until bash
-            # moves it to its own; a startup child stays. A second read 50 ms on tells them apart (on
-            # a host at load 1500 a forked child can wait more than 10 ms to run). A child seen once
-            # keeps this look a refusal, gone by the second read or not.
             time.sleep(0.05)
             samples.append(shell_fields(pane, start)[5])
             for pid, pid_start in shared.items():
@@ -583,8 +559,6 @@ def wait_vacated(pane: int, start: int, expected_exe: tuple[int, int], old: tupl
                 if fields is not None and fields[19] == pid_start and fields[1] == str(pane) and fields[2] != group:
                     final = True
             samples.append(shell_fields(pane, start)[5])
-        # Sticky within this check, and before any answer, vacated included: a job seen holding the
-        # terminal.
         held = held or any(taken(tty, group) for tty in samples)
         if final or held:
             return "final"
@@ -592,8 +566,6 @@ def wait_vacated(pane: int, start: int, expected_exe: tuple[int, int], old: tupl
             return refuse(group)
         if not listed:
             return "vacated" if executable_identity(pane) == expected_exe else refuse(group)
-        # Only launchers, live or not yet reaped. Below the live ones, as before: a recorded launcher
-        # that now runs another program.
         pending = set(alive)
         while pending:
             pid = pending.pop()
@@ -697,8 +669,6 @@ def wait_pid(pidfd: int, milliseconds: int) -> bool:
 
 def replace(s: Session, guard: Guard, pidfd: int, tree: dict[Path, Snapshot]) -> str:
     assert s.path is not None
-    # The final reads run under the global relaunch lock. Keep everything that
-    # doesn't establish that omp is still idle out of the check-to-signal path.
     reason = turn(s.path)
     if reason.startswith("tool call"):
         return reason
@@ -730,7 +700,6 @@ def sessions(*, all_homes: bool = False) -> list[Session]:
         try:
             s = identify(p)
         except PermissionError:
-            # A boxed process can have a user namespace that hides its environment.
             root = PROC / str(p.pid)
             try:
                 box = "docker-" in (root / "cgroup").read_text()
@@ -748,8 +717,6 @@ def sessions(*, all_homes: bool = False) -> list[Session]:
 
 @contextmanager
 def host_lock() -> Generator[None]:
-    # This Linux socket name is independent of HOME and XDG_RUNTIME_DIR.
-    # The kernel also drops it if a worker is killed.
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as lock:
         while True:
             try:
@@ -778,8 +745,6 @@ def lease_connection(route: str) -> dict[str, str]:
             or not url.username or url.password is not None or url.path != "/omp_sessions"
             or url.query != "sslmode=disable" or url.fragment):
         raise ValueError("replacement does not use the passwordless host session database")
-    # Libpq does not expand a URI it gets from PGDATABASE. Give it the
-    # individual fields, and don't inherit a different PostgreSQL route.
     return {
         "PATH": os.environ.get("PATH", os.defpath), "HOME": os.environ["HOME"],
         "PGHOST": "127.0.0.1", "PGPORT": "5432", "PGDATABASE": "omp_sessions",
@@ -818,8 +783,6 @@ def replacement_state(s: Session, pane: int, seen: set[tuple[int, int]]) -> str:
             pending.extend(child_pids(pid))
         except (FileNotFoundError, ProcessLookupError, subprocess.TimeoutExpired):
             continue
-    # The respawn command execs exactly `bash -i` only after the launcher
-    # returns. An empty tree alone could mean it hasn't started omp yet.
     argv = (PROC / str(pane) / "cmdline").read_bytes().split(b"\0")
     if argv == [b"bash", b"-i", b""] and not child_pids(pane) and all_exited(seen):
         return "exited"
@@ -849,8 +812,6 @@ def pane_gone(s: Session) -> bool:
         panes = [line.split() for line in s.tmux("list-panes", "-a", "-F", "#{pid} #{pane_id} #{pane_dead}").splitlines()]
     except (OSError, subprocess.SubprocessError):
         return False
-    # A successful listing on the original server can distinguish a closed
-    # or dead pane from an unreadable socket.
     return (bool(panes) and all(len(row) == 3 and row[0] == str(s.server) for row in panes)
             and not any(row[1] == s.pane and row[2] != "1" for row in panes))
 
@@ -867,7 +828,6 @@ def wait_replacement(s: Session, old_pane: int) -> bool:
             pane = pane_pid(s)
             state = replacement_state(s, pane, seen) if pane != old_pane else ""
         except (OSError, ValueError, subprocess.SubprocessError):
-            # Failure to read tmux or SQL alone does not prove omp exited.
             state = "exited" if pane_gone(s) and all_exited(seen) else ""
         if state:
             if timed_out:
@@ -930,15 +890,11 @@ def perform_relaunch(s: Session, guard: Guard, tree: dict[Path, Snapshot], limit
         if owned_service(s):
             note(s.sid, "skip: jobs (owned service)")
             return False
-        # Each launcher's executable too, read while omp still runs: one that later runs another
-        # program is no longer the launcher that started omp.
         chain = encode_chain(pane_chain(s, guard.pane))
         pane_dev, pane_inode = executable_identity(guard.pane)
         if reason := replace(s, guard, fd, tree):
             note(s.sid, f"skip: {reason}")
             return False
-        # The pidfd proves the exact omp whose ancestry we recorded has exited.
-        # Consume this request even if respawn fails; the old omp cannot retry it.
         request.unlink(missing_ok=True)
         encoded = f"{pane_dev}:{pane_inode},{chain}"
         try:
@@ -983,8 +939,6 @@ def attention(line: str) -> None:
     if snap.mtime >= (stamp + 1) * 1_000_000:
         note(sid, "skip: changed transcript after attention event")
         return
-    # The hook itself is a child of omp. Do not exempt it from the tree check;
-    # wait for the whole hook branch to exit before any final checks or signal.
     chain = [node.pid for node in ancestors_live(os.getpid())]
     hook = chain[chain.index(pid) - 1] if pid in chain[1:] else 0
     detach(s, Guard(snap, pane_pid(s)), hook, limit)
@@ -1024,8 +978,6 @@ def command(sid: str | None, *, all_sessions: bool, dry_run: bool) -> int:
                 tmp = requests() / f".{s.sid}.{os.getpid()}"
                 _ = tmp.write_text(f"{s.proc.pid} {s.proc.start} {limit}\n")
                 _ = tmp.replace(path)
-        # Read idle only after requests are visible; an agent_end racing the
-        # command either sees the request itself or is visible to this check.
         for s in queued:
             try:
                 guard, why = probe(s)
@@ -1047,7 +999,7 @@ def vacancy(args: list[str]) -> str:
         if len(args) not in (1, 2) or len(args) == 2 and not re.fullmatch(r"\d{1,3}(\.\d{1,3})?", args[1]):
             raise ValueError(f"usage: --check-vacated CHAIN [WAIT], WAIT in seconds: {args!r}")
         return check_vacated(args[0], *(float(wait) for wait in args[1:]))
-    except Exception as exc:  # noqa: BLE001 -- every failure refuses
+    except Exception as exc:  # noqa: BLE001
         print(f"agentbox relaunch: vacancy check failed: {exc!r}", file=sys.stderr)
         return "error"
 

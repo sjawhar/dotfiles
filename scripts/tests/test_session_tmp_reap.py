@@ -54,7 +54,7 @@ class FakeEnvoy:
         requests = self.requests
 
         class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler's name
+            def do_GET(self):  # noqa: N802
                 requests.append((self.path, self.headers.get("Authorization", ""), self.headers.get("DPoP", "")))
                 if not self.path.endswith("/v1/sessions"):
                     self.send_error(404)
@@ -136,8 +136,6 @@ class TmpRootTest(unittest.TestCase):
                 return line
         self.fail(f"no summary line in:\n{out}")
 
-    # --- a quiet owner is not consent -------------------------------------------------------
-
     def test_no_owner_file_is_never_a_candidate(self):
         """Old, idle, held by nothing - and still never removed, because nobody claimed it."""
         quiet = self.entry("quiet-lane", owner=None)
@@ -158,8 +156,6 @@ class TmpRootTest(unittest.TestCase):
                 self.assertNotIn(f"would remove {entry}", out)
                 self.assertIn("1 unowned", self.summary(out))
 
-    # --- the full session id, never a prefix ------------------------------------------------
-
     def test_a_prefix_owner_is_unowned(self):
         """01a16551-5d7c and 01a16551-03d5 are different lanes; a prefix names neither."""
         entry = self.entry("prefix-lane", owner=None)
@@ -168,8 +164,6 @@ class TmpRootTest(unittest.TestCase):
         out = self.run_reaper()
         self.assertNotIn(f"would remove {entry}", out)
         self.assertIn("1 unowned", self.summary(out))
-
-    # --- never a paused agent's directory ---------------------------------------------------
 
     def test_a_live_owner_keeps_it(self):
         entry = self.entry("live-lane", owner=LIVE)
@@ -225,8 +219,6 @@ class TmpRootTest(unittest.TestCase):
         self.assertNotIn(f"would remove {entry}", done.stdout)
         self.assertIn(f"the credential for GET {self.envoy.url}/v1/sessions could not be minted", done.stderr)
 
-    # --- never a directory a process holds or stands in --------------------------------------
-
     def test_a_process_standing_in_it_keeps_it(self):
         entry = self.entry("held-lane", owner=DEAD)
         child = subprocess.Popen(["sleep", "120"], cwd=entry)
@@ -246,8 +238,6 @@ class TmpRootTest(unittest.TestCase):
         out = self.run_reaper()
         self.assertIn(f"keep {entry} (live:", out)
         self.assertIn("1 held by a process", self.summary(out))
-
-    # --- nothing written for 7 days -----------------------------------------------------------
 
     def test_a_recent_write_anywhere_inside_keeps_it(self):
         entry = self.entry("busy-lane", owner=DEAD)
@@ -295,8 +285,6 @@ class TmpRootTest(unittest.TestCase):
         self.assertIn("1 written inside the 7d window", summary)
         self.assertIn("1 unowned", summary)
 
-    # --- symlinks and mounts ------------------------------------------------------------------
-
     def test_a_symlink_is_never_followed(self):
         target = Path(tempfile.mkdtemp(prefix="tmp-reap-target-"))
         self.addCleanup(shutil.rmtree, target, ignore_errors=True)
@@ -324,8 +312,6 @@ class TmpRootTest(unittest.TestCase):
         out = self.run_reaper(root="/mnt")
         self.assertNotIn("would remove", out)
         self.assertNotIn("/mnt/nvme/", out)
-        # The device gate, not the mount check after it, decides: /mnt/nvme reads as unowned, so the reaper never
-        # reads its OWNER. Without the gate the mount check still keeps it, and only this line fails.
         self.assertNotIn("keep /mnt/nvme (", out)
         self.assertTrue(owner.exists())
 
@@ -341,7 +327,6 @@ class TmpRootTest(unittest.TestCase):
         (going / "OWNER").write_text(DEAD + "\n")
         self.age(going, 30)
         mounted = going / "work" / "mnt" / "data"
-        # The mounted root and its file are as old as the entry, so no age rule keeps it instead.
         script = ('mount -t tmpfs none "$1/work/mnt" && echo precious > "$2" '
                   '&& touch -d "30 days ago" "$2" "$1/work/mnt" || exit 9\n'
                   '"$3" --tmp; rc=$?\n'
@@ -358,8 +343,6 @@ class TmpRootTest(unittest.TestCase):
         self.assertIn(f"keep {going} (a filesystem is mounted inside it, at {going}/work/mnt;", done.stdout)
         self.assertNotIn("FAILED", out)
         self.assertIn("1 holding a mount", self.summary(done.stdout))
-
-    # --- report-only ---------------------------------------------------------------------------
 
     def test_report_only_removes_nothing(self):
         """No --dry-run, no TMP_REAP_LIVE: it decides, prints, and the directory is still there."""
@@ -386,8 +369,6 @@ class TmpRootTest(unittest.TestCase):
         self.assertIn("1 removed", self.summary(out))
         self.assertFalse(going.exists())
         self.assertTrue(kept.exists())
-
-    # --- the report ------------------------------------------------------------------------------
 
     def test_report_names_the_unowned_entries_largest_first(self):
         big = self.entry("big-quiet", owner=None, size=4096)

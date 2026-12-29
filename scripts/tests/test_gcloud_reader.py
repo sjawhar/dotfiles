@@ -48,10 +48,6 @@ GENERATE_ID_TOKEN = ("https://iamcredentials.googleapis.com/v1/projects/-/servic
 AZURE_AUDIENCE = "api://AzureADTokenExchange"
 AWS_ROLE = "arn:aws:iam::390625802916:role/legion-reader"
 REAL_CURL = shutil.which("curl", path="/usr/bin:/bin") or "/nonexistent/curl"
-# Run by the command gcloud-reader gives it: prints the token as gcloud would, then lists the log
-# files gcloud wrote under the configuration directory gcloud-reader made, and those holding the
-# token, before the reader removes that directory on exit. A failed print leaves no token in
-# "printed", which the test reads.
 PRINT_TOKEN_AND_LIST_LOGS = (
     'gcloud auth print-access-token > "$LOG/printed"; '
     'find "$CLOUDSDK_CONFIG" -path "*/logs/*" -type f > "$LOG/log-files"; '
@@ -59,10 +55,6 @@ PRINT_TOKEN_AND_LIST_LOGS = (
     'exit 0'
 )
 
-# The fake agent-secrets client logs each argument on its own line and the broker URL it was given,
-# then, unless AGENT_SECRETS_EXIT is set, exports the requested name (the first argument: the client
-# takes the names before its flags) as the bare token and runs the command after `--`, as the
-# client does.
 AGENT_SECRETS = r"""#!/bin/bash
 printf '%s\n' "$@" >> "$LOG/agent-secrets.argv"
 printf '%s\n' "${AGENT_SECRETS_URL:-}" > "$LOG/agent-secrets.url"
@@ -74,9 +66,6 @@ export "$key=$FAKE_TOKEN"
 exec "$@"
 """
 
-# A fake tool logs its argv, the environment gcloud-reader gave it, the token file's content, the
-# bigqueryrc's path and mode, the boto file gsutil would read, the ID token file's content and mode,
-# HOME, the AWS settings and which of the AWS credential variables are set.
 TOOL = r"""#!/bin/bash
 {
   printf 'argv %s\n' "$0 $*"
@@ -111,8 +100,6 @@ TOOL = r"""#!/bin/bash
 } >> "$LOG/tool.log"
 """
 
-# The fake curl logs each argument on its own line, then runs the real curl with the same arguments
-# and stdin, the IAM Credentials API's address swapped for the stand-in's (IAMCREDENTIALS_STUB).
 CURL = r"""#!/bin/bash
 printf '%s\n' "$@" >> "$LOG/curl.argv"
 api=https://iamcredentials.googleapis.com/
@@ -151,7 +138,7 @@ class BigQueryStub(http.server.ThreadingHTTPServer):
 
 
 class _BigQueryHandler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self) -> None:  # noqa: N802 - http.server's name
+    def do_GET(self) -> None:  # noqa: N802
         assert isinstance(self.server, BigQueryStub)
         self.server.authorizations.append(self.headers.get("Authorization", ""))
         path = self.path.split("?", 1)[0]
@@ -167,7 +154,7 @@ class _BigQueryHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - http.server's name
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         pass
 
 
@@ -199,7 +186,7 @@ class IamCredentialsStub(http.server.ThreadingHTTPServer):
 
 
 class _IamCredentialsHandler(http.server.BaseHTTPRequestHandler):
-    def do_POST(self) -> None:  # noqa: N802 - http.server's name
+    def do_POST(self) -> None:  # noqa: N802
         assert isinstance(self.server, IamCredentialsStub)
         body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
         self.server.requests.append({
@@ -215,7 +202,7 @@ class _IamCredentialsHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(self.server.body)
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - http.server's name
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         pass
 
 

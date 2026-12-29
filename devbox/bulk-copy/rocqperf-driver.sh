@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# sami-rocqperf /mnt/durable upload (dispatch://INFRA-993 step 3): /mnt/durable/sami first (a
-# --partial shard set made while the listing ran goes first, the rest after the listing ends),
-# then the rest of /mnt/durable. Run in a unit with io.max on nvme0n2. PAR from $1 (default 16).
-# Every file the copy writes on rocqperf is under $DEVBOX_COPY_DIR on /mnt/durable; /mnt/nvme/sami
-# and /home/sami have their own units with lists streamed from the bucket (see sami-devbox.md).
 set -u
 export DEVBOX_COPY_DIR=${DEVBOX_COPY_DIR:-/mnt/durable/sami/devbox-copy}
 cd "$DEVBOX_COPY_DIR" || exit 1

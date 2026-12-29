@@ -14,8 +14,6 @@ from pathlib import Path
 
 from gcloud_stub import FLEET_ALERT, PUBLISHER, TOPIC, calls, gcloud_env, published, refusals
 
-# The route every box takes with no override: the alert sink's Slack topic and its publisher, as
-# theorem-labs/agent-infra's omp-session-sql/failed.sh names them.
 DEFAULT_TOPIC = "projects/theorem-agent-infra/topics/alerts-to-slack"
 DEFAULT_PUBLISHER = "dev-box@theorem-agent-infra.iam.gserviceaccount.com"
 
@@ -42,7 +40,6 @@ class FleetAlert(unittest.TestCase):
         self.assertEqual(r.stderr, "")
         [post] = published(self.root)
         self.assertEqual(post["topic"], TOPIC)
-        # The publisher's own token, minted from the Application Default Credentials, as failed.sh does.
         self.assertEqual(calls(self.root), [f"mint {PUBLISHER}", "publish"])
         self.assertEqual(post["token"], "minted-token")
         self.assertEqual(post["notification"], {
@@ -59,8 +56,6 @@ class FleetAlert(unittest.TestCase):
         self.assertEqual(post["notification"]["instructions"], "Read journalctl -u agent-clean.")
 
     def test_the_summary_is_cut_by_characters_not_bytes_whatever_the_callers_locale(self) -> None:
-        # unit-health-watch's messages hold `…` and `[…]`. A cut that counts bytes under the C locale
-        # a timer runs in would split a character and lose the end of the message.
         r = self.post("…" * 700, LC_ALL="C", LANG="C")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(published(self.root)[0]["notification"]["summary"], "…" * 600)
@@ -109,8 +104,6 @@ class FleetAlert(unittest.TestCase):
         self.assertEqual(len(refusals(self.root)), 1)
 
     def test_a_route_set_empty_is_refused_loudly_and_counted_and_a_post_is_not(self) -> None:
-        # An override that empties the topic leaves no route: refused before any call, said on
-        # stderr, and counted, once per notice.
         for n in (1, 2):
             r = self.post(FLEET_ALERT_TOPIC="")
             self.assertEqual(r.returncode, 1)
@@ -118,15 +111,12 @@ class FleetAlert(unittest.TestCase):
                           f"(refusal {n} on this machine", r.stderr)
         self.assertEqual(calls(self.root), [])
         self.assertEqual(len(refusals(self.root)), 2)
-        # The control: a notice that posts adds no refusal.
         r = self.post()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(published(self.root)), 1)
         self.assertEqual(len(refusals(self.root)), 2)
 
     def test_with_no_override_every_box_takes_the_sinks_topic_and_publisher(self) -> None:
-        # No environment and no file to install: the defaults are the route, so a box that runs this
-        # repository posts with nothing set up.
         env = {k: v for k, v in self.env.items() if k not in ("FLEET_ALERT_TOPIC", "FLEET_ALERT_PUBLISHER")}
         r = subprocess.run([str(FLEET_ALERT), "--program", "p", "--key", "k", "--message-file", "-"],
                            input="m", capture_output=True, text=True, check=False, timeout=60, env=env)
@@ -134,7 +124,6 @@ class FleetAlert(unittest.TestCase):
         self.assertEqual(calls(self.root), [f"mint {DEFAULT_PUBLISHER}", "publish"])
         self.assertEqual(published(self.root)[0]["topic"], DEFAULT_TOPIC)
         self.assertEqual(r.stderr, "")
-        # An override wins over the default.
         r = self.post(FLEET_ALERT_TOPIC="projects/other/topics/t")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(published(self.root)[-1]["topic"], "projects/other/topics/t")

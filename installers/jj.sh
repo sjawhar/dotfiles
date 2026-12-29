@@ -4,10 +4,6 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 ensure_link "${DOTFILES_DIR}/.jjconfig.toml" ~/.jjconfig.toml
 
-# Watchman is required for fsmonitor (avoids full tree walk on every jj command).
-# The Ubuntu apt package is a broken 2017 build (4.9.0) whose per-root watcher
-# threads wedge under load (syncToNow cookie timeouts); install Meta's prebuilt
-# release instead. Binaries hard-link their libs at /usr/local/lib.
 WATCHMAN_VERSION="v2026.07.27.00"
 install_watchman() {
     local tmp
@@ -23,7 +19,6 @@ install_watchman() {
     rm -rf "$tmp"
 }
 ensure_command watchman install_watchman
-# Replace the apt 4.9.0 build if it's what resolved
 if watchman --version | grep -q '^4\.'; then
     watchman shutdown-server || true
     sudo apt-get remove -y watchman

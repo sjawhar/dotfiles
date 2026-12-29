@@ -38,20 +38,12 @@ from typing import final
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "devbox" / "gce-disks"
-# The first line of the script's main part, which needs root and acts on the machine's disks. The
-# tests source every line before it, which sets constants and defines functions only.
 MAIN = '((EUID == 0)) || die "run as root (devbox/gce-disks.service)"\n'
-# The size of each image. On a device of up to 1,440 KiB libblkid takes the first signature it
-# finds and looks for no second one (blkid_probe_is_tiny), so a smaller image would not show
-# conflicting signatures.
 DISK_BYTES = 2 << 20
-# The local SSDs' kernel names: none that /sys/class/block holds.
 SSD_NAMES = ("gce-disks-test-ssd0", "gce-disks-test-ssd1")
 ARRAY_UUID = "4c1e6a2b:9f0d3e57:a1b2c3d4:e5f60718"
 OTHER_UUID = "0badc0de:0badc0de:0badc0de:0badc0de"
 
-# mdadm logs each call. --examine prints examine/<the device's name> when the test wrote one, and
-# otherwise fails as mdadm does on a device with no md superblock. Every other call writes nothing.
 FAKE_MDADM = """#!/bin/sh
 echo "mdadm $*" >>"$FAKE_DIR/calls"
 if [ "$1" = --examine ]; then
@@ -63,12 +55,9 @@ if [ "$1" = --examine ]; then
     exit 1
 fi
 """
-# mkfs.xfs and mount log each call and write nothing.
 FAKE_WRITER = """#!/bin/sh
 echo "${0##*/} $*" >>"$FAKE_DIR/calls"
 """
-# The script's functions, then mount_scratch, with the SSD images as the settled local SSDs, the
-# array image as /dev/md/scratch, and a logged call in place of the mount on /mnt/scratch.
 HARNESS = r"""
 source "$GCE_DISKS_FUNCTIONS"
 settle_ssds() { printf '%s\n' "$TEST_SSDS"; }
@@ -83,7 +72,6 @@ ensure_mount() { echo "ensure_mount $*" >>"$FAKE_DIR/calls"; }
 mount_scratch
 """
 
-# A signature: its offset on the disk, and its bytes.
 Signature = tuple[int, bytes]
 
 
@@ -92,13 +80,9 @@ def xfs() -> Signature:
     against itself (xfs_verify_sb), and a checksum only from version 5."""
     sb = bytearray(512)
     sb[0:4] = b"XFSB"
-    struct.pack_into(">IQ", sb, 4, 4096, DISK_BYTES // 4096)  # block size, data blocks
-    # Realtime extent size in blocks, blocks of an allocation group, allocation groups.
+    struct.pack_into(">IQ", sb, 4, 4096, DISK_BYTES // 4096)
     struct.pack_into(">III", sb, 80, 1, DISK_BYTES // 4096, 1)
-    struct.pack_into(">HHHH", sb, 100, 4, 512, 512, 8)  # version, sector, inode size, inodes a block
-    # The base-2 logarithms of the block size, sector size, inode size, inodes of a block and blocks
-    # of an allocation group; then no realtime extents, no mkfs in progress, and at most 25 percent
-    # of the space for inodes.
+    struct.pack_into(">HHHH", sb, 100, 4, 512, 512, 8)
     sb[120:128] = bytes([12, 9, 9, 3, 9, 0, 0, 25])
     return 0, bytes(sb)
 
@@ -118,10 +102,10 @@ def ext4(metadata_csum: bool = False) -> Signature:
 def raid_member() -> Signature:
     """A version 0.90 md superblock, which libblkid finds 64 KiB before the disk's end."""
     sb = bytearray(64)
-    struct.pack_into("<I", sb, 0, 0xA92B4EFC)  # md magic
-    struct.pack_into("<I", sb, 8, 90)  # minor version
-    struct.pack_into("<I", sb, 20, 1)  # first word of the UUID
-    struct.pack_into("<I", sb, 32, 1024)  # used KiB
+    struct.pack_into("<I", sb, 0, 0xA92B4EFC)
+    struct.pack_into("<I", sb, 8, 90)
+    struct.pack_into("<I", sb, 20, 1)
+    struct.pack_into("<I", sb, 32, 1024)
     return DISK_BYTES - (64 << 10), bytes(sb)
 
 
@@ -129,19 +113,19 @@ def raid_member_bad_csum() -> Signature:
     """A version 1.2 md superblock 4 KiB into the disk whose checksum is wrong, so libblkid with
     BADCSUM reports both TYPE=linux_raid_member and SBBADCSUM=1."""
     sb = bytearray(256)
-    struct.pack_into("<I", sb, 0, 0xA92B4EFC)  # md magic
-    struct.pack_into("<I", sb, 4, 1)  # major version
-    struct.pack_into("<I", sb, 92, 2)  # raid_disks
-    struct.pack_into("<Q", sb, 144, 8)  # super_offset: 8 sectors (4 KiB)
-    struct.pack_into("<I", sb, 216, 0)  # sb_csum: wrong checksum
+    struct.pack_into("<I", sb, 0, 0xA92B4EFC)
+    struct.pack_into("<I", sb, 4, 1)
+    struct.pack_into("<I", sb, 92, 2)
+    struct.pack_into("<Q", sb, 144, 8)
+    struct.pack_into("<I", sb, 216, 0)
     return 4096, bytes(sb)
 
 
 def partition_table() -> Signature:
     """A DOS partition table with one Linux partition on the disk's second MiB."""
     mbr = bytearray(512)
-    mbr[446 + 4] = 0x83  # Linux partition type
-    struct.pack_into("<II", mbr, 446 + 8, 2048, 2048)  # first sector, sectors
+    mbr[446 + 4] = 0x83
+    struct.pack_into("<II", mbr, 446 + 8, 2048, 2048)
     mbr[510:512] = b"\x55\xaa"
     return 0, bytes(mbr)
 
@@ -151,8 +135,8 @@ def partition_table() -> Signature:
 class Run:
     status: int
     stderr: str
-    writes: list[str]  # each stand-in call but mdadm --examine, in order, as its name and arguments
-    changed: list[str]  # the name of each image the run changed, made or removed
+    writes: list[str]
+    changed: list[str]
 
 
 @final

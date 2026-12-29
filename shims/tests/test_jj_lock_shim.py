@@ -13,8 +13,6 @@ from bounded_launch import BoundedTestCase, base_environment
 
 SHIMS = Path(__file__).parents[1]
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
-# The reason shims/jj gives git for the lock of each worktree `jj workspace add` makes: shims/git's JJ_LOCK_REASON,
-# which shims/git compares exactly before it lets an agent's `git worktree remove` past such a lock.
 JJ_LOCK_REASON = re.search(r'^JJ_LOCK_REASON="([^"]+)"$', (SHIMS / "git").read_text(encoding="utf-8"), re.MULTILINE).group(1)
 
 
@@ -54,8 +52,6 @@ def real_jj_dir() -> str:
     return str(real_jj().parent)
 
 
-# The shim appends /usr/bin and /bin to PATH, so a jj there answers every call the tests below
-# expect no jj to answer.
 SYSTEM_JJ = [p for p in ("/usr/bin/jj", "/bin/jj") if os.path.exists(p)]
 
 
@@ -76,8 +72,6 @@ def run_bounded(argv: list[str], cwd: Path, env: dict[str, str], stdin: int = su
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
-# What mise's shim does when mise has no jj version for the directory: exec the first jj on PATH
-# outside its own directory, which is shims/jj when the shims come first.
 HAND_BACK = """#!/bin/bash
 own="${BASH_SOURCE[0]%/*}"
 IFS=':'
@@ -96,8 +90,6 @@ class JjLockShimTest(unittest.TestCase):
         self.env = {**os.environ, "PATH": f"{SHIMS}{os.pathsep}{real_jj_dir()}{os.pathsep}{os.environ['PATH']}"}
         self.repo = self.tmp / "main"
         self.repo.mkdir()
-        # The first commit names its own author: a machine whose git configuration has no user.* (a CI runner) refuses
-        # a commit without one.
         identity = ["-c", "user.name=T", "-c", "user.email=t@example.com"]
         for cmd in (["git", "init", "-q"], ["git", *identity, "commit", "-q", "--allow-empty", "-m", "init"], ["jj", "git", "init", "--colocate"]):
             subprocess.run(cmd, cwd=self.repo, env=self.env, check=True, capture_output=True)
@@ -169,8 +161,6 @@ class JjLockShimTest(unittest.TestCase):
         hand_back = self.hand_back_dir()
         home = self.tmp / "home"
         home.mkdir()
-        # No real jj on PATH, and none past it: no mise configuration under this HOME and no
-        # mise.toml in DOTFILES_DIR, so there is no pin to look up.
         env = {**self.no_pinned_install(home), "PATH": os.pathsep.join([str(SHIMS), str(hand_back)])}
         result = run_bounded(["jj", "--version"], self.repo, env)
         self.assertEqual(result.returncode, 127, result.stderr)
@@ -178,10 +168,6 @@ class JjLockShimTest(unittest.TestCase):
 
     @unittest.skipIf(SYSTEM_JJ, f"{SYSTEM_JJ} would answer where this test needs no jj")
     def test_a_marker_from_another_pid_skips_nothing(self):
-        # A nested jj (a git hook, `jj util exec -- jj …`) inherits the outer shim's marker under
-        # another pid; pid 1 is never the shim. The real jj the marker names is the only jj on
-        # PATH, and there is no pinned install past it, so skipping it would leave the call
-        # nothing to run.
         real = real_jj()
         direct = subprocess.run([str(real), "log", "-r", "@", "--no-graph", "-T", "change_id"], cwd=self.repo, capture_output=True, text=True, check=True).stdout
         home = self.tmp / "home"
@@ -239,8 +225,6 @@ class JjShimInARepository(BoundedTestCase):
 
     def repository(self, agent: bool) -> Path:
         self.repositories += 1
-        # Under the TMPDIR the shim gets, so scripts/omp-session-trailer reads it as a throwaway repository whatever
-        # TMPDIR this test runs under.
         repository = self.tmpdir / f"repo-{self.repositories}"
         repository.mkdir()
         initialized = self.jj(repository, "git", "init", agent=agent)
@@ -301,10 +285,6 @@ class JjShimInARepository(BoundedTestCase):
         self.assertIn(f"locked {JJ_LOCK_REASON}", entry.splitlines(), listed.stdout)
 
     def test_jj_alias_decoder_imports_no_module_of_the_checkout(self) -> None:
-        # shims/jj decodes an alias with `/usr/bin/python3 -I -c`, which imports tomllib. Without -I, `python3 -c` puts
-        # the working directory first on sys.path, so a checkout's tomllib.py would run inside the shim. In a checkout
-        # that holds one, which writes a marker when imported, an alias call runs and writes none, while the same
-        # interpreter without -I imports it there (the control).
         repository = self.repository(False)
         marker = self.root / "tomllib-imported"
         (repository / "tomllib.py").write_text(
@@ -350,8 +330,6 @@ class JjShimInARepository(BoundedTestCase):
         self.assertEqual(result.stderr, "")
 
     def test_jj_message_reads_a_repository_after_the_command_for_trailer_decisions(self) -> None:
-        # A writing command (`jj squash`) names its repository after the command: the trailer decision is that
-        # repository's, not the current directory's.
         overlay = self.real_session_overlay()
         repository = self.repository(False)
         made = self.jj(repository, "commit", "-m", "base", agent=False)

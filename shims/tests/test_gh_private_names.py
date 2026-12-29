@@ -20,13 +20,12 @@ RULES = f'[[rules]]\nid = "fixture-private-name"\nregex = "{CANARY}"\n'
 
 
 def folded_base64(value: str) -> str:
-    # Fold at whole base64 groups so the canary is present only after decoding.
     encoded = base64.b64encode(value.encode()).decode()
     return "\n".join(encoded[i:i + 4] for i in range(0, len(encoded), 4))
 
 
 class GhPrivateNames(BoundedTestCase):
-    calls: Path  # pyright: ignore[reportUninitializedInstanceVariable] # setUp owns the fixture.
+    calls: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     rules: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     env: dict[str, str]  # pyright: ignore[reportUninitializedInstanceVariable]
 
@@ -91,15 +90,12 @@ done
             "CALLS": str(self.calls),
             "GIT_CONFIG_NOSYSTEM": "1",
             "KNIVES_GH_BYPASS": "1",
-            # The check is off by default (scripts/leak-check.sh, dispatch://INFRA-3905). These
-            # cases are about what it does when it runs, so each names it on; its off cases are in
-            # test_leak_check_off.py.
             "DOTFILES_LEAK_CHECK": "on",
         }
 
     def gh(self, *args: str, stdin: str | None = None, **env: str) -> subprocess.CompletedProcess[str]:
         self.calls.unlink(missing_ok=True)
-        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             [str(GH), *args], cwd=self.root, env={**self.env, **env}, input=stdin,
         )
         return result
@@ -194,7 +190,7 @@ done
         for body in (CANARY, "Clean text\n\n"):
             with self.subTest(clean=body != CANARY):
                 _ = body_file.write_text(body, encoding="utf-8")
-                result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+                result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
                     argv, cwd=self.root, env={**self.env, "GH_REPO": REPO},
                 )
                 if body == CANARY:
@@ -212,7 +208,6 @@ done
             with self.subTest(command=(group, args[0]), source="title"):
                 self.check_text(group, *args, "--title")
         body_file = self.root / "body"
-        # Each operation already has a test above. Check its other body sources too.
         cases = (
             (("pr", "create", "-t", "Clean title"), ("file", "stdin")),
             (("pr", "edit", "17"), ("inline", "file", "stdin")),
@@ -273,7 +268,7 @@ done
             with self.subTest(rules=expected):
                 result = self.gh(*args, **env)
                 self.refused(result)
-                hook: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+                hook: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
                     [str(ROOT / "scripts" / "private-names-pre-push"), "origin", f"https://github.com/{REPO}.git"],
                     cwd=self.root, env={**self.env, **env},
                 )
@@ -749,7 +744,6 @@ done
         cases = (
             ("graphql?id=R_out", *args),
             ("graphql", *args, "-f", "id=R_out"),
-            # Only the exact endpoint `graphql` wraps CLI fields under variables.
             ("graphql?unused=1", "-f", f"query={query}", "-f", "id=R_out"),
         )
         for tail in cases:
@@ -806,7 +800,7 @@ done
             'commit --allow-empty --no-gpg-sign -qm Fixture && '
             if initialize else 'git switch -qc "$1" && '
         )
-        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             ["/bin/bash", "-ec", setup + 'git tag "$1" && git symbolic-ref --short HEAD && git symbolic-ref HEAD',
              "branch-fixture", name], cwd=self.root, env=self.env,
         )
@@ -861,7 +855,7 @@ done
         setup = ('git init -q && git remote add origin https://github.com/other/project.git && '
                  + f'git remote add upstream https://github.com/{REPO}.git && '
                  + 'git config remote.origin.gh-resolved base')
-        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             ["/bin/bash", "-ec", setup], cwd=self.root, env=self.env,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -871,7 +865,7 @@ done
         setup = ('git init -q && '
                  + f'git remote add origin https://github.com/{REPO}.git && '
                  + 'git remote add upstream https://github.com/other/project/tree/main')
-        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             ["/bin/bash", "-ec", setup], cwd=self.root, env=self.env,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -882,7 +876,7 @@ done
         args = ("api", "repos/{owner}/{repo}/issues/17/comments", "-F")
         outside_endpoint = "repos/other/project/issues/17/comments"
         setup = 'git init -q && git remote add origin https://github.com/other/project'
-        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+        result: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             ["/bin/bash", "-ec", setup], cwd=self.root, env=self.env,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -921,7 +915,7 @@ done
                 self.sent(self.gh(*args), *args)
 
     def test_current_git_remote_selects_legion(self) -> None:
-        init: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] # text=True returns strings.
+        init: subprocess.CompletedProcess[str] = self.launch(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             ["/bin/bash", "-ec", "git init -q && git remote add origin git@github.com:sjawhar/legion.git"],
             cwd=self.root, env=self.env,
         )

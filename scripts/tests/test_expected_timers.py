@@ -41,8 +41,6 @@ class ExpectedTimers(unittest.TestCase):
         write_stub(stub_dir, "systemd-detect-virt", "echo none")
         self.log = root / "systemctl.log"
         self.user_units = self.home / ".config" / "systemd" / "user"
-        # INSTALL_ROOT holds no mnt/scratch/<user>, so installers/agent-clean-timer.sh, which this
-        # installer runs last, installs nothing (test_agent_clean_timer.py covers it).
         self.env = {"PATH": f"{stub_dir}:/usr/bin:/bin", "HOME": str(self.home), "STUB_LOG": str(self.log),
                     "INSTALL_ROOT": str(root / "install-root"),
                     "STUB_LISTED": "NEXT LEFT LAST PASSED UNIT ACTIVATES\n- - - - demo.timer demo.service\n"}
@@ -91,7 +89,6 @@ class ExpectedTimers(unittest.TestCase):
         self.assertIn("--user enable --now demo.timer", self.calls())
 
     def test_a_timer_someone_stopped_is_left_alone_and_counted(self) -> None:
-        # `systemctl --user disable --now demo.timer` took the timer's link and kept the service's.
         self.user_units.mkdir(parents=True)
         (self.user_units / "demo.service").symlink_to(self.units / "demo.service")
         result = self.install()
@@ -102,7 +99,6 @@ class ExpectedTimers(unittest.TestCase):
         self.assertFalse((self.user_units / "demo.timer").exists())
 
     def test_a_timer_of_this_user_manager_someone_stopped_is_left_alone(self) -> None:
-        # A lane's timer whose unit files stand in ~/.config/systemd/user, not in ~/.dotfiles.
         for path in self.units.iterdir():
             path.unlink()
         self.user_units.mkdir(parents=True)
@@ -120,24 +116,21 @@ class ExpectedTimers(unittest.TestCase):
         self.assertIn("0 already armed, 1 armed now, 0 left alone, 0 could not be armed", result.stdout)
 
     def test_what_systemctl_says_on_stderr_while_arming_still_shows(self) -> None:
-        # Its "Created symlink" lines: the stderr kept to name a failure passes through on success.
         result = self.install(STUB_ENABLE_STDERR="Created symlink demo.timer.")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Created symlink demo.timer.", result.stderr)
         self.assertNotIn("could not arm", result.stderr)
 
     def test_a_timer_that_cannot_be_armed_is_named_with_systemctls_exit_status_and_stderr(self) -> None:
-        # A box sync said "1 could not be armed", and nobody could tell which timer or why.
         said = "Failed to enable unit: Unit demo.timer is masked."
         result = self.install(STUB_ENABLE_EXIT="1", STUB_ENABLE_STDERR=said)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(f"expected-timers: could not arm demo.timer: systemctl --user enable --now demo.timer exited 1: "
                       f"{said}\n", result.stderr)
         self.assertIn("0 already armed, 0 armed now, 0 left alone, 1 could not be armed", result.stdout)
-        self.assertNotIn("--user list-timers --all demo.timer", self.calls())  # it stopped at the failed step
+        self.assertNotIn("--user list-timers --all demo.timer", self.calls())
 
     def test_a_timer_of_this_user_manager_that_cannot_be_armed_is_named_too(self) -> None:
-        # A lane's timer whose unit files stand in ~/.config/systemd/user, enabled where it stands.
         for path in self.units.iterdir():
             path.unlink()
         self.user_units.mkdir(parents=True)
@@ -162,7 +155,6 @@ class ExpectedTimers(unittest.TestCase):
         self.assert_retired_timer_disarmed("absolute")
 
     def test_a_relative_link_to_deleted_units_is_disarmed(self) -> None:
-        # Sol's review of b21d8881: a relative link escaped retirement.
         self.assert_retired_timer_disarmed("relative")
 
     def test_a_link_through_another_name_of_the_checkout_is_disarmed(self) -> None:
@@ -236,7 +228,6 @@ class ExpectedTimers(unittest.TestCase):
         self.assertIn(", 0 retired service links removed", result.stdout)
 
     def test_a_running_service_whose_unit_was_deleted_keeps_its_links_and_is_named(self) -> None:
-        # Stopping a running service is a person's call: the links stay and the run fails, saying so.
         links = self.link_retired_service()
         result = self.install(STUB_ACTIVE="active")
         self.assertNotEqual(result.returncode, 0)
@@ -257,8 +248,6 @@ class ExpectedTimers(unittest.TestCase):
         return [timer_links[1], timer_links[2]], [service, wants / "gone.service"]
 
     def test_a_retired_timer_and_its_service_lose_every_link_the_wants_chain_too(self) -> None:
-        # Sol's review of 723f0675: disarming the timer took the service's top-level link first, so
-        # the .wants link made through it no longer led to the repository and stayed, dangling.
         timer_links, service_links = self.link_retired_pair()
         result = self.install(STUB_ACTIVE="active", STUB_INACTIVE_UNITS="gone.service")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -267,8 +256,6 @@ class ExpectedTimers(unittest.TestCase):
             self.assertFalse(link.is_symlink(), link)
 
     def test_a_retired_timer_whose_service_still_runs_keeps_the_service_links(self) -> None:
-        # The control: the same pair with its service running. The timer is still stopped and
-        # unlinked; the service's links stay and the run fails, naming it.
         timer_links, service_links = self.link_retired_pair()
         result = self.install(STUB_ACTIVE="active")
         self.assertNotEqual(result.returncode, 0)

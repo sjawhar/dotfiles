@@ -49,7 +49,6 @@ class IamCredentialsStub(http.server.ThreadingHTTPServer):
         super().__init__((bind, 0), _Handler)
         self.calls: list[tuple[str, str, str, dict[str, object]]] = []
         self.refuse = False
-        # A 200 whose token carries no expiry a caller can read: no expireTime, a token that is no JWT.
         self.no_expiry = False
         self.access_lifetime = 3600
         self.id_lifetime = 3600
@@ -91,11 +90,10 @@ class IamCredentialsStub(http.server.ThreadingHTTPServer):
 class _Handler(http.server.BaseHTTPRequestHandler):
     @property
     def stub(self) -> IamCredentialsStub:
-        # BaseRequestHandler declares `server` as a BaseServer; this handler serves only the stub.
         assert isinstance(self.server, IamCredentialsStub)
         return self.server
 
-    def do_POST(self) -> None:  # noqa: N802 - http.server's name
+    def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
         try:
             body = json.loads(self.rfile.read(length) or b"{}")

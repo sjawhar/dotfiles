@@ -19,9 +19,9 @@ from pathlib import Path
 DOTFILES = Path(__file__).resolve().parents[2]
 SHIM = DOTFILES / "shims" / "omp"
 
-ROCQPERF_KB = 263897780  # sami-rocqperf's MemTotal, 251 GiB
-DEVBOX_KB = 2303551644  # sami-devbox's MemTotal, 2.1 TiB
-BOUNDARY_KB = 24 * 10 << 20  # MemTotal/10 is exactly 24 GiB
+ROCQPERF_KB = 263897780
+DEVBOX_KB = 2303551644
+BOUNDARY_KB = 24 * 10 << 20
 
 
 def write_stub(directory: Path, name: str, body: str) -> None:
@@ -50,8 +50,6 @@ class OmpMemoryCeiling(unittest.TestCase):
         self.calls = root / "systemd-run.calls"
         write_stub(stubs, "systemd-run", f'printf "%s\\n" "$*" >> "{self.calls}"')
         self.meminfo = root / "meminfo"
-        # Every case here is a HOST: a box takes no scope of its own (its own cgroup is the
-        # ceiling), and this suite often runs inside one.
         self.env = {
             "DOTFILES_DIR": str(DOTFILES),
             "HOME": str(home),
@@ -90,7 +88,6 @@ class OmpMemoryCeiling(unittest.TestCase):
         self.assertEqual(self.ceiling(ROCQPERF_KB, OMP_MEMINFO="/nonexistent")[0], "24G")
 
     def test_a_callers_value_is_clamped_at_four_times_the_default(self) -> None:
-        # A host whose share is under the floor is clamped at four times the floored default.
         self.assertEqual(self.ceiling(BOUNDARY_KB - 1, OMP_MEMORY_MAX="200G")[0], "96G")
         self.assertEqual(self.ceiling(ROCQPERF_KB, OMP_MEMORY_MAX="200G")[0], "100G")
         value, stderr = self.ceiling(DEVBOX_KB, OMP_MEMORY_MAX="200G")

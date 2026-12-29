@@ -34,7 +34,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import dispatch_v2_routes  # noqa: E402 - found through the path above
+import dispatch_v2_routes  # noqa: E402
 from dispatch_v2_routes import (  # noqa: E402
     BOUNDS,
     Call,
@@ -65,16 +65,13 @@ SINCE = "2026-11-20T00:00:00Z"
 SAMI = {"kind": "user", "id": "owner@example.invalid"}
 OTHER = {"kind": "user", "id": "other@example.invalid"}
 PROJECTS, ISSUES, EVENTS = "/api/v2/projects", "/api/v2/issues", "/api/v2/issues/{key}/events"
-# Each route the fake serves, with the query keys it serves. A key the route declares and the fake does not serve is
-# refused, so the fake never answers a filter it ignored.
 SERVED = {PROJECTS: {"limit", "offset"}, ISSUES: {"project", "limit", "offset"}, EVENTS: {"after", "limit"}}
 
 LISTS = json.loads((dispatch_v2_routes.DATA / "lists.json").read_text())
-EVENT = json.loads((dispatch_v2_routes.DATA / "events.json").read_text())["items"][0]  # a child.status event
-# Production's 400 answer to an undeclared query key (dispatch_v2/query-key-unknown.json): it names `updated_since`.
+EVENT = json.loads((dispatch_v2_routes.DATA / "events.json").read_text())["items"][0]
 REFUSAL = json.loads((dispatch_v2_routes.DATA / "query-key-unknown.json").read_text())
-BUSY = "BUSY"  # a project of lists.json, on the first page of projects, whose issues fill two pages
-LAST = "ZLAST"  # the project alone on the second page of projects
+BUSY = "BUSY"
+LAST = "ZLAST"
 _ids = itertools.count(1)
 
 
@@ -89,7 +86,6 @@ def issue(key: str, updated_at: str) -> dict:
     return {**copy.deepcopy(LISTS["issues"]["items"][0]), "key": key, "updated_at": updated_at}
 
 
-# BUSY's issues fill a page and part of the next; one updated since SINCE is on each page. LAST has one issue.
 UPDATED = {3: "2026-11-25T12:00:00.123456Z", 255: "2026-11-27T01:02:03.4Z"}
 ISSUE_ROWS = {
     BUSY: [issue(f"{BUSY}-{n}", UPDATED.get(n, "2026-11-01T00:00:00.5Z")) for n in range(1, 261)],
@@ -104,7 +100,6 @@ def event(key: str, seq: int, created_at: str, kind: str = "child.status", actor
             "payload": payload if payload is not None else copy.deepcopy(EVENT["payload"])}
 
 
-# The events the script keeps, in created_at order, and the events of Sami's issues it leaves out.
 KEPT = [
     event(f"{BUSY}-3", 50, "2026-11-21T10:00:00.5Z", "ask.answered", SAMI,
           {"question": "Where does state live?", "answer": {"selected": ["Postgres", "git"], "text": "both"}}),
@@ -119,7 +114,6 @@ LEFT_OUT = [
     event(f"{BUSY}-3", 100, "2026-11-21T00:00:00Z", "comment.created", OTHER, {"body": "not Sami's"}),
     event(f"{BUSY}-3", 120, "2026-11-21T01:00:00Z", "artifact.approved", SAMI, {"reason": "not a type it keeps"}),
 ]
-# How many events each issue updated since SINCE has: BUSY-3 two pages, BUSY-255 exactly one full page, LAST-1 three.
 EVENT_COUNTS = {f"{BUSY}-3": 230, f"{BUSY}-255": 200, f"{LAST}-1": 3}
 TEXT = ("--- D1 2026-11-21T10:00 BUSY-3 ask.answered\n"
         "ASK: Where does state live?\nPICKED: Postgres, git\nTEXT: both\n\n"
@@ -159,7 +153,7 @@ class FakeDispatch:
     (dispatch_v2_routes.captured_absent), names, and sends that header, or, with REFUSE, is HTTP 400 with that body
     (production's error envelope); READS counts its reads, by their pages at offset 0."""
 
-    DROPPED_AT = 1  # on the first page
+    DROPPED_AT = 1
 
     def __init__(self) -> None:
         self.projects, self.issues, self.events = project_rows(), copy.deepcopy(ISSUE_ROWS), event_rows()
@@ -225,7 +219,7 @@ class FakeDispatch:
             self.named["Dispatch-As-Of-Absent"] = self.absent
         if got["offset"] == 0:
             self.reads += 1
-            if self.reads in self.moves:  # ROWS is BUSY's own list
+            if self.reads in self.moves:
                 n = got["limit"]
                 rows[n - 1], rows[n] = rows[n], rows[n - 1]
             if self.reads in self.drops:
@@ -244,13 +238,13 @@ class FakeDispatch:
 @dataclass
 class Run:
     fake: FakeDispatch
-    raised: BaseException | None  # what main() raised: asserted after the calls, so a wrong call is named first
+    raised: BaseException | None
     printed: str
-    rows: list[dict] | None  # the --out file's rows; None when main() wrote none
-    text: str | None  # the --text file; None when main() wrote none
+    rows: list[dict] | None
+    text: str | None
 
 
-RECORDED: dict[str, list[Call]] = {}  # the calls of each read of this module, for the inventory test
+RECORDED: dict[str, list[Call]] = {}
 
 
 def run_main(name: str = "main", fake: FakeDispatch | None = None) -> Run:
@@ -278,15 +272,11 @@ class ReadsOnV2(unittest.TestCase):
     def test_it_reads_every_project_issue_and_event_on_v2(self) -> None:
         run = run_main()
         calls = [(c.path, c.query, c.status) for c in run.fake.calls]
-        # The projects in two pages at the route's largest limit, then each project's issues in the projects' order,
-        # BUSY's in two pages: all before any event is read.
         lists = [(PROJECTS, {"limit": "200", "offset": "0"}, 200), (PROJECTS, {"limit": "200", "offset": "200"}, 200)]
         for project in project_rows():
             lists += [(ISSUES, {"project": project["key"], "limit": "250", "offset": str(offset)}, 200)
                       for offset in ((0, 250) if project["key"] == BUSY else (0,))]
         self.assertEqual(calls[:len(lists)], lists)
-        # Then the events of each issue updated since SINCE, the issues read in parallel and each one's pages in
-        # order. BUSY-255's one full page holds all of its total, so no page after it is read.
         events: dict[str, list] = {}
         for path, query, status in calls[len(lists):]:
             events.setdefault(path, []).append((query, status))
@@ -334,10 +324,10 @@ class ReadsOnV2(unittest.TestCase):
         self.assertEqual([(c.route, c.status) for c in fake.calls], [(None, 400), (PROJECTS, 400), (None, 404)])
 
 
-CUT = "2026-12-01T05:06:07.123456+00:00"  # an instant with a `+`, which the query must carry as a `+`
-EVERY = range(1, 100)  # the read numbers of a list that changes on every read
-E3 = next(r for r in dispatch_v2_routes.calls() if r["id"] == "E3")  # the issues list issues() reads, and its uses
-E2 = next(r for r in dispatch_v2_routes.calls() if r["id"] == "E2")  # the projects list projects() reads, and its uses
+CUT = "2026-12-01T05:06:07.123456+00:00"
+EVERY = range(1, 100)
+E3 = next(r for r in dispatch_v2_routes.calls() if r["id"] == "E3")
+E2 = next(r for r in dispatch_v2_routes.calls() if r["id"] == "E2")
 
 
 class LeftOutDispatch(FakeDispatch):
@@ -409,7 +399,6 @@ class WholeLists(unittest.TestCase):
         self.assertEqual(fake.reads, 3)
         failed = f"GET /issues: none of 3 reads held each row once: total {total}, {total - 1} distinct keys"
         self.assertEqual(str(e.exception), failed)
-        # The script fails as a failed read of Dispatch fails: main() raises, and writes neither --out nor --text.
         run = run_main("a list that moves on every read", self.fake(moves=EVERY))
         self.assertIsInstance(run.raised, RuntimeError)
         self.assertEqual((str(run.raised), run.fake.reads, run.rows, run.text), (failed, 3, None, None))
@@ -424,8 +413,6 @@ class WholeLists(unittest.TestCase):
             self.assertEqual([c.status for c in fake.calls], [200, 200, 200])
 
     def test_list_rows_a_row_that_leaves_before_the_readers_place_is_read_again(self) -> None:
-        # No key repeats in the first read, and the rows it keeps (the dropped row, not the row that moved up onto the
-        # first page) equal the last page's `total`: only that `total`, one less than the first page's, shows it.
         fake = self.fake(drops=(1,))
         keys = [r["key"] for r in fake.issues[BUSY]]
         del keys[fake.DROPPED_AT]
@@ -438,29 +425,26 @@ class WholeLists(unittest.TestCase):
         for fault, status in (("absent", 200), ("AS_OF_NOT_SERVED", 400), ("INVALID_AS_OF", 400),
                               ("QUERY_KEY_UNKNOWN", 400)):
             with self.subTest(fault=fault):
-                # /items/*/updated_at, in production's form; QUERY_KEY_UNKNOWN names `as_of`, as a pod of the release
-                # before, which does not declare it, refuses it.
                 absent, refuse = (absent_header(used), None) if fault == "absent" else (None, cut_refusal(fault))
                 fake = self.fake(cut=CUT, absent=absent, refuse=refuse)
                 rows = copy.deepcopy(fake.issues[BUSY])
                 self.assertEqual(sorted(self.read(fake), key=lambda r: r["key"]), sorted(rows, key=lambda r: r["key"]))
                 self.assertEqual(fake.reads, 2)
-                # The first read's second page, at the cut; then the whole list again at the present.
                 pages = [(c.query.get("as_of"), c.status) for c in fake.calls if c.route == ISSUES]
                 self.assertEqual(pages, [(None, 200), (CUT, status), (None, 200), (None, 200), (None, 200)])
 
     def test_list_rows_a_query_key_unknown_naming_another_key_fails_the_read(self) -> None:
-        self.assertEqual(REFUSAL["key"], "updated_since")  # production's answer as it is: not the cut's `as_of`
+        self.assertEqual(REFUSAL["key"], "updated_since")
         fake = self.fake(cut=CUT, refuse=REFUSAL)
         with self.assertRaises(urllib.error.HTTPError) as e:
             self.read(fake)
         self.assertEqual(e.exception.code, 400)
-        self.assertEqual(fake.reads, 1)  # not read again
+        self.assertEqual(fake.reads, 1)
         pages = [(c.query.get("as_of"), c.status) for c in fake.calls if c.route == ISSUES]
         self.assertEqual(pages, [(None, 200), (CUT, 400)])
 
     def test_list_rows_a_cut_that_leaves_out_only_unused_members_is_kept(self) -> None:
-        absent = captured_absent()  # production's: /items/*/components/ids,/items/*/components/unknown
+        absent = captured_absent()
         self.assertEqual(absent, "/items/*/components/ids,/items/*/components/unknown")
         self.assertNotIn("components", E3["uses"])
         fake = self.fake(cut=CUT, absent=absent)
@@ -471,8 +455,6 @@ class WholeLists(unittest.TestCase):
         self.assertEqual(fake.reads, 1)
         pages = [(c.query.get("as_of"), c.status) for c in fake.calls if c.route == ISSUES]
         self.assertEqual(pages, [(None, 200), (CUT, 200), (CUT, 200)])
-        # Every row once, in the list's order; the later pages' rows, kept at the cut, lack only the components'
-        # members, which issues() does not use.
         limit = BOUNDS[ISSUES][1]
         self.assertEqual(got[:limit], rows[:limit])
         self.assertEqual(got[limit:], [{**r, "components": {}} for r in rows[limit:]])
@@ -518,7 +500,6 @@ class WholeLists(unittest.TestCase):
         with mock.patch.object(dispatch_v2_routes, "routes", lambda: table):
             cut = run_main("at a cut without the unused members", fake)
         self.assertEqual((whole.raised, cut.raised), (None, None))
-        # What the cut left out: a project's name, and each member of an issue row but its key and time.
         self.assertEqual(sorted(fake.left), ["assignee", "claim", "labels", "name", "parent", "resolved_priority",
                                              "status", "title"])
         lists = [c for c in fake.calls if c.route in (PROJECTS, ISSUES)]

@@ -393,11 +393,6 @@ def test_literal_and_empty_file_seed_keep_their_diagnostics(tmp_path: Path) -> N
         )
 
 
-# The plugin's natsCredential takes a seed from NATS_NKEY_SEED_FILE or NATS_NKEY_SEED before the
-# file's envoy.natsSeed, and an envoy.natsSeed that is present but "" is still a seed
-# (section.natsSeed !== undefined): beside broker each is refused, naming both settings
-# (cybermonklabs/legion 3f98b94d, packages/envoy-client/src/envoy-settings.ts, natsSeed and
-# natsCredential). The doctor must not report the broker token for either.
 def test_broker_beside_an_empty_natsSeed_is_refused(tmp_path: Path) -> None:
     file = tmp_path / "envoy.json"
     with nats_server() as server:
@@ -684,8 +679,6 @@ def test_refuses_unrecognized_envoy_key_before_checking_inbound(tmp_path: Path) 
 
 
 def test_a_refused_file_is_named_before_ENVOY_URL_and_the_listener_address(tmp_path: Path) -> None:
-    # envoySettings refuses the whole file (config.kind "failed") before it reads ENVOY_URL or a
-    # listener's address, so the doctor names the file's problem, not the later ones.
     file = tmp_path / "envoy.json"
     expected = f"FAIL {file}: unrecognized envoy key(s): envoy.extra: box sessions have no Envoy\n"
     envoy = {"inbound": "listener", "url": "http://hub.example:9020", "extra": 1}
@@ -799,7 +792,7 @@ def test_nats_inbound_without_a_server_reports_no_nats_server(tmp_path: Path) ->
 def test_nats_probe_uses_first_nonblank_environment_server_over_file(tmp_path: Path) -> None:
     file = tmp_path / "envoy.json"
     with nats_server() as server, socket.socket() as closed:
-        closed.bind(("127.0.0.1", 0))  # Reserve the port without listening.
+        closed.bind(("127.0.0.1", 0))
         closed_url = f"nats://127.0.0.1:{closed.getsockname()[1]}"
         out = run_check(
             file, {"inbound": "nats", "natsAuth": "none", "natsUrls": [closed_url]},
@@ -812,7 +805,7 @@ def test_nats_probe_uses_first_nonblank_environment_server_over_file(tmp_path: P
 def test_nats_probe_failure_does_not_print_userinfo(tmp_path: Path) -> None:
     file = tmp_path / "envoy.json"
     with socket.socket() as closed:
-        closed.bind(("127.0.0.1", 0))  # Reserve the port without listening.
+        closed.bind(("127.0.0.1", 0))
         address = f"127.0.0.1:{closed.getsockname()[1]}"
         for userinfo in ("user:secret-marker", "user:secret-marker/with@slash"):
             server = f"nats://{userinfo}@{address}/path"

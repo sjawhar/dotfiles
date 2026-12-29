@@ -43,11 +43,6 @@ jj log --ignore-working-copy --revisions @ --no-graph --color always --limit 1 -
 '
 '''
 
-# Show git_branch only in git repos that are NOT jj repos.
-# Why the subprocess hack? Starship's built-in git_branch module doesn't support
-# detect_folders to exclude .jj directories (see https://github.com/starship/starship/issues/6957).
-# Until that's fixed, we use this workaround: check if we're in a jj repo first,
-# and only call `starship module git_branch` if we're not.
 [custom.git_branch]
 when = true
 command = "jj root --ignore-working-copy >/dev/null 2>&1 || starship module git_branch"

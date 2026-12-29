@@ -47,7 +47,7 @@ def test_a_run_that_ran_what_it_should_passes(tmp_path):
     r = run(tmp_path, SUITE, LISTED)
     assert r.returncode == 0, r.stdout
     assert "    1 ran  t/sub/test_c.py" in r.stdout.splitlines()
-    assert "    2 ran  t/test_b.py" in r.stdout.splitlines()  # test_runs, and the expected failure
+    assert "    2 ran  t/test_b.py" in r.stdout.splitlines()
     assert "7 collected, 4 ran, 3 skipped, in 3 files" in r.stdout
 
 
@@ -74,8 +74,6 @@ def test_an_entry_that_names_no_skip_fails(tmp_path):
     (SUITE, ("--ignore=t/sub/test_c.py",), "t/sub/test_c.py"),
     (SUITE, ("-k", "no_test_has_this_name"), "t/test_a.py"),
     ({**SUITE, "late_test.py": "import pytest\n\n\ndef test_y():\n    pytest.skip('late')\n"}, (), "t/late_test.py"),
-    # A file pytest could not collect: its record stands for the file, and no test of it ran. The run stops there, so
-    # every other file is reported too.
     ({**SUITE, "test_broken.py": "import no_such_module\n\n\ndef test_x():\n    pass\n"}, (), "t/test_broken.py"),
 ])
 def test_a_file_that_ran_no_test_fails(tmp_path, files, args, named):
@@ -96,9 +94,6 @@ MODULE_SKIP = "import pytest\n\npytest.skip('needs a resource', allow_module_lev
 
 @pytest.mark.parametrize("needs,listed,ran_none,counts", [
     (NEEDS, WHOLE, "t/test_needs.py", "10 collected, 4 ran, 6 skipped, in 4 files"),
-    # A module-level skip: pytest collects no test from the file, and its report holds the module's own record, which
-    # carries no node id. The second case gives that record a file whose path holds `::`, which pytest's class name
-    # for it leaves out.
     ({"test_needs.py": MODULE_SKIP}, WHOLE, "t/test_needs.py", "8 collected, 4 ran, 4 skipped, in 4 files"),
     ({"d::x/test_needs.py": MODULE_SKIP}, "# A resource the run lacks:\nt/d::x/test_needs.py\n", "t/d::x/test_needs.py",
      "8 collected, 4 ran, 4 skipped, in 4 files"),
@@ -114,7 +109,6 @@ RAN_NONE = "ran no test: it collected none, or skipped every one"
 
 
 def test_a_listed_file_that_could_not_be_collected_ran_nothing(tmp_path):
-    # The record pytest writes for the file names no test, so nothing the list names ran.
     files = {**SUITE, "test_needs.py": "import no_such_module\n\n\ndef test_x():\n    pass\n"}
     r = run(tmp_path, files, LISTED + WHOLE)
     assert r.returncode == 1
@@ -124,8 +118,6 @@ def test_a_listed_file_that_could_not_be_collected_ran_nothing(tmp_path):
     assert "ran, and the skip list names it" not in r.stdout
 
 
-# pytest writes a record for the class itself, which carries no test: the class's entry names it, with any class
-# around it, and the file's own tests count as they ran.
 @pytest.mark.parametrize("classes,entry", [
     ("class TestA:\n    def test_one(self):\n        pass\n", "t/test_gen.py::TestA"),
     ("class TestOuter:\n    class TestInner:\n        def test_one(self):\n            pass\n",
@@ -148,11 +140,6 @@ REAL = ("import pytest\n\n\ndef test_ok():\n    pass\n\n\n@pytest.mark.parametri
 SHADOW = "# A shadow:\nt/test_real.py::test_x[p/test_shadow.py\n"
 
 
-# A whole-file entry lets a file run no test only when the report gives that very file a skip, and it names no other
-# test. Each case is a skip elsewhere that once met such an entry: under a path that only starts with the file's
-# path (a directory `test_needs.py[x]` or `test_needs.py::x`); in another file whose test id the entry spells out, with
-# the listed file empty or skipping a test of its own; or in a test imported from the listed file into another module,
-# which junit files under the listed file. Each case checks the failures that matter, not every line.
 @pytest.mark.parametrize("files,listed,args,failures", [
     ({"test_needs.py": "x = 1\n"}, LISTED + WHOLE, (),
      [f"FAIL: t/test_needs.py {RAN_NONE}", "FAIL: the skip list names t/test_needs.py, which did not skip"]),
@@ -190,8 +177,6 @@ def test_a_test_counts_for_the_file_pytest_collected_it_from(tmp_path):
     assert [line for line in r.stdout.splitlines() if line.startswith("FAIL")] == [f"FAIL: t/test_base.py {RAN_NONE}"]
 
 
-# Without the plugin no record says where pytest collected its test, whatever the run holds: a skip of a test, which
-# junit gives the message of a module's own skip but a `type` of its own, or an error raised setting a test up.
 @pytest.mark.parametrize("files,listed", [
     (SUITE, LISTED),
     ({"test_needs.py": "import pytest\n\n\ndef test_one():\n    pytest.skip('collection skipped')\n"}, WHOLE),
@@ -222,8 +207,6 @@ def test_a_bracket_in_a_files_own_path_is_part_of_its_name(tmp_path):
     assert "    1 ran  t/v[2]/test_q.py" in r.stdout.splitlines()
 
 
-# The control: another file that skips every test still fails beside the whole-file entry. Listed test by test, its
-# skip passes every check but the file's own, so the file's check is the one that must catch it.
 @pytest.mark.parametrize("listed,failures", [
     (LISTED + WHOLE, ["FAIL: t/sub/test_c.py::test_runs skipped, and the skip list does not name it: planted",
                       "FAIL: t/sub/test_c.py ran no test: it collected none, or skipped every one"]),
@@ -251,7 +234,6 @@ def test_an_entry_under_no_reason_is_refused(tmp_path):
     assert (r.returncode, r.stdout.strip()) == (1, "FAIL: the skip list names t/test_a.py::A::test_skips under no reason")
 
 
-# Shards: each runs some of the files into a report of its own, and the guard holds the reports together as one run's.
 def run_shards(tmp: Path, files: dict[str, str], listed: str, shards: list[list[str]],
                missing: int | None = None) -> subprocess.CompletedProcess[str]:
     for name, text in files.items():
@@ -273,7 +255,6 @@ def fails(r: subprocess.CompletedProcess[str]) -> list[str]:
 
 
 def test_the_shards_that_ran_every_file_once_pass_together(tmp_path):
-    # Each shard's report holds a listed skip of its own, and neither holds the other's file.
     r = run_shards(tmp_path, SUITE, LISTED, [["t/test_a.py"], ["t/test_b.py", "t/sub/test_c.py"]])
     assert r.returncode == 0, r.stdout
     assert "7 collected, 4 ran, 3 skipped, in 3 files, from 2 reports" in r.stdout
@@ -298,9 +279,6 @@ def test_a_missing_shard_report_is_no_pass(tmp_path):
                         "the report report-2.xml is missing"]
 
 
-# With --files, the guard also expects to run the files the list names (pytest's own list, in scripts-tests): a doctest
-# text file it names is held to a test that ran like any other, and a .py file of its walk that pytest left out is still
-# expected.
 def guard_files(tmp: Path, names: list[str] | None, listed: str = LISTED) -> subprocess.CompletedProcess[str]:
     if names is not None:
         _ = (tmp / "files.txt").write_text("".join(f"{name}\n" for name in names), encoding="utf-8")
@@ -356,8 +334,6 @@ def collected_files(tmp: Path) -> list[str]:
     return (tmp / "files.txt").read_text(encoding="utf-8").splitlines()
 
 
-# The guard's own scan does not go through a link to a directory (Path.rglob). pytest's list holds the files pytest
-# collects through one, and only those: pytest does not walk a link named for a directory it skips (norecursedirs).
 @pytest.mark.parametrize("name,collected", [("linked", True), ("build", False)])
 def test_a_file_behind_a_link_is_expected_where_pytest_collects_it(tmp_path, name, collected):
     (tmp_path / "elsewhere").mkdir()

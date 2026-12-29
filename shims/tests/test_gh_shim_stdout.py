@@ -78,9 +78,6 @@ class GhShimStdout(BoundedTestCase):
             "KNIVES_GH_BYPASS": "1",
             "GH_LOG": str(self.gh_log),
             "GH_ANSWER": str(answer),
-            # The private-names check is off by default (scripts/leak-check.sh,
-            # dispatch://INFRA-3905), and off it says one line. These cases read what the shim
-            # prints, so each turns it on. Its cases are in test_leak_check_off.py.
             "DOTFILES_LEAK_CHECK": "on",
         }
         self.sessions = {
@@ -102,7 +99,6 @@ class GhShimStdout(BoundedTestCase):
             with self.subTest(argv=argv):
                 before = b"gh: keep this warning\n"
                 after = b"  - It prints the first event from the cached file.\nother\x00diagnostic\nhint: keep this hint\npartial"
-                # Exercise both the direct launcher and the Knives exec hand-off.
                 env = {**self.sessions["marker"], "KNIVES_GH_BYPASS": "1" if argv[0] == "run" else ""}
                 self.gh_hint_fixture(before + notice + after)
                 result: subprocess.CompletedProcess[bytes] = self.launch(
@@ -116,7 +112,6 @@ class GhShimStdout(BoundedTestCase):
                 self.assertEqual(len(replacement), 1, result.stderr)
                 self.assertIn(b"notifications.github.<owner>.<repo>.pr.<n>.>", replacement[0])
                 self.assertIn(b".pr.<n>.checks", replacement[0])
-                # Envoy writes a dot in a workflow file name as "_"; the dotted spelling never delivers.
                 self.assertIn(b"workflow.ci_yaml.completed", replacement[0])
                 self.assertIn(b"skill://envoy", replacement[0])
 
@@ -139,9 +134,6 @@ class GhShimStdout(BoundedTestCase):
         self.assertEqual(result.stderr, diagnostic)
 
     def test_agent_run_watch_is_refused_before_gh_runs(self) -> None:
-        # gh 2.106's `run watch` reads the run and its jobs every 3 seconds, and --interval only spaces the reads out:
-        # in the hour ending 05:32Z on 24 Dec 2026, 15 agent watches made about 6,100 of the agents' 12,400 calls to
-        # the shared GitHub App (INFRA-3663).
         write_executable(self.root / "bin" / "knives", '#!/bin/bash\nshift 2\nexec "$KNIVES_REAL_GH" "$@"\n')
         cases = (
             ["run", "watch", "10", "-R", "o/r"],

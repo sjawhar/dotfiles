@@ -1,5 +1,4 @@
 #!/bin/bash
-# Stop and persistently mask the unused networkd dispatcher on Google Cloud devboxes.
 set -euo pipefail
 
 unit=networkd-dispatcher.service
@@ -12,7 +11,6 @@ if [[ "$state" != masked ]]; then
     sudo -n systemctl mask "$unit"
 fi
 
-# Stop separately: systemd 255's mask --now can hide a failed stop.
 active="$(systemctl show --property=ActiveState --value "$unit")"
 case "$active" in
     inactive|failed) ;;

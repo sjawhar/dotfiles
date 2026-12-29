@@ -1,6 +1,5 @@
 [hook "private-names"]
 	event = pre-push
-	# An incomplete install must not interfere with pushes outside Legion.
 	command = "/bin/sh -c ' \
 		dir=\"$HOME/.dotfiles/scripts\"; \
 		hook=\"$dir/private-names-hook\"; \

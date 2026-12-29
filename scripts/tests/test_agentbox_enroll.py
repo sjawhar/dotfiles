@@ -74,22 +74,6 @@ def wait_until(test: Callable[[], bool], seconds: float) -> None:
         time.sleep(0.05)
 
 
-# A box's key dir is where box_keydir puts it, $STUB_RUN_BASE/<box>/$STUB_KEYDIR_REL. `docker run`
-# notes whether the marker is there as the box starts, then lives for a second; with
-# STUB_RUN_UNTIL set it lives until the box's renew.log holds that text (60 s at most), then ends
-# the box's renew loop, as the box's end does, and says so (`run-ended <box>`). With
-# STUB_RUN_END_MARKER set too, the box's end first writes a fresh enrollment.not-live in its key
-# dir, which only a launcher pass made after the box ended could act on. `docker exec -d` runs its
-# script here when STUB_RUN_RENEW is set: in the foreground, or with `bg` in the background as
-# docker leaves it, holding none of the test's pipes, with its pid kept for the box's end and,
-# when STUB_RENEW_AFTER is set, only once that line is in the call log. Any other `docker exec
-# --user ubuntu <box> sh -c` runs here too, as a process whose key dir is the box's. `inspect`
-# answers false until its STUB_RUNNING_AFTER'th call when that is set, as a box does while it is
-# still starting. keygen writes a key of its own each time, and a thumbprint of its own after the
-# first. `ps -a --filter name=^<box>$` names the box while its name is in $STUB_LIVE_BOXES. With
-# STUB_PS_FAIL set, `ps` exits 1 with no output, as when docker cannot be asked. With STUB_SID set,
-# the box's omp reports that session as the box starts: `run` writes the session file
-# (session-env.ts's `agentbox-session`) into the box's runtime dir, where box_session_id reads it.
 DOCKER_STUB = rf"""
 echo "docker $*" >>"$STUB_CALLS"
 keydir() {{ echo "$STUB_RUN_BASE/$1/$STUB_KEYDIR_REL"; }}
@@ -154,34 +138,6 @@ case "$*" in
 esac
 """
 
-# keygen writes a key to --out and prints its thumbprint, as the host's session keygen and the
-# in-box one both do. enroll logs its arguments, its key dir and the marker's mtime as it saw it.
-# A box's enroll call n then takes the nth word of $STUB_ENROLL (the last word repeats):
-#   ok        prints enr-123 and writes it into the key dir, as the real client does
-#   fail      "broker unreachable", exit 1
-#   known     the pinned client's ENROLL_FAILED line, exit 1
-#   draining  its DRAINING line, exit 1
-#   knownsecond  a warning line, then the ENROLL_FAILED line, exit 1
-#   conflict  a 409 refusal for a session's runtime id, enr-box for any other
-#   held      a 403 SESSION_HELD refusal for a call naming a session, enr-box for one naming none
-#   broker    the broker's answer (broker_enroll), as the real client prints and writes it
-# and nine words for a call whose outcome the client cannot tell, each of which makes the
-# enrollment at the broker as `broker` does: nofile (exit 0 with the id, and no enrollment file),
-# unknown (the pinned client's ENROLL_OUTCOME_UNKNOWN line), noreply (its line for a helper that
-# gave no answer), oldclient (its line for an old helper's empty reply), unwritable (its line for
-# an id it could not write), buried (a line for a helper that gave no answer, with the
-# ENROLL_FAILED line inside its parentheses), indented (a space, then the ENROLL_FAILED line) and
-# warnfirst (a warning line, then the ENROLL_OUTCOME_UNKNOWN line), each exit 1, and signal (a
-# SIGHUP to itself: no line, exit 129).
-# A learn call (unenroll_learn: no --session-id, and a key dir under $STUB_RUN_BASE/learn.) takes
-# the words of $STUB_LEARN instead (broker by default), and with STUB_LEARN_AFTER set it answers
-# only once that file exists (120 s at most). With STUB_HUP_PID set, a box's enroll call first
-# sends that process a hangup, as a pane kill can during the call. unenroll call n takes the nth
-# word of $STUB_UNENROLL (the last word repeats): ok (the default: the broker ends the
-# enrollment), known (the pinned client's UNENROLL_FAILED line), unknown (its
-# UNENROLL_OUTCOME_UNKNOWN line) or buried (a line for a helper that gave no answer, with the
-# UNENROLL_FAILED line inside its parentheses), each exit 1 with nothing ended. renew exits as the
-# pinned client's does, and ends its loop on the third run.
 AGENT_SECRETS_STUB = r"""
 # end_enrollment ID: enrollment ID is no longer live at the broker.
 end_enrollment() {
@@ -356,15 +312,6 @@ class EnrollFixture(unittest.TestCase):
         self.stub_dir = self.root / "bin"
         self.stub_dir.mkdir()
         self.calls = self.root / "calls"
-        # Each sleep ages the marker past the client's trust window, as the real 3 s pauses add up
-        # against a slow broker: only a marker renewed before every attempt stays fresh. The
-        # STUB_NEW_ID_AT'th sleep writes a new enrollment id into the key dir, as the launcher's
-        # re-enrollment does while the renew loop waits. STUB_REAL_SLEEP makes it a real sleep.
-        # With STUB_GRACE_UNTIL set, the unenroll waiter's grace (a sleep of
-        # $AGENTBOX_UNENROLL_GRACE, 180 by default) lasts until that file exists (60 s at most).
-        # Each sleep logs the marker's mtime as the pass before it left it (`marker-at-sleep`), and
-        # the STUB_SESSION_AT'th sleep writes box1's session file naming STUB_SESSION_ID, as the
-        # box's omp does a few seconds into its start (session-env.ts).
         write_stub(
             self.stub_dir,
             "sleep",
@@ -390,8 +337,6 @@ class EnrollFixture(unittest.TestCase):
         self.run_base = self.root / "run"
         self.hostdir = self.run_base / "box1"
         self.keydir = self.hostdir / keydir_in_box_dir()
-        # The key dir's name in the box's own runtime dir, run-user/ (the box's /run/user/<uid>):
-        # the key dir's mount point, and the key dir itself before dispatch://INFRA-3462.
         self.run_user_keydir = self.hostdir / "run-user" / "agent-secrets"
         self.broker = self.root / "broker"
         self.reset_box()
@@ -405,7 +350,6 @@ class EnrollFixture(unittest.TestCase):
         self.broker.unlink(missing_ok=True)
         for directory in (self.run_user_keydir, self.keydir):
             directory.mkdir(parents=True, exist_ok=True)
-        # A marker as `new` leaves it, already older than the client's 160 s trust window.
         marker = self.keydir / "enrollment.pending"
         marker.write_text("")
         old = time.time() - 1000
@@ -427,17 +371,8 @@ class EnrollFixture(unittest.TestCase):
             "PATH": f"{self.stub_dir}:/usr/bin:/bin",
             "DOTFILES_DIR": str(DOTFILES),
             "AGENTBOX_SRC": str(self.root / "src"),
-            # This suite is about enrollment, not the limits: the box tree goes in the temp
-            # directory and the box gets no filesystem of its own (scripts/test_agentbox_limits.py
-            # covers that one).
             "AGENTBOX_BOXES": str(self.root / "boxes"),
             "AGENTBOX_DISK": "0",
-            # Every other place the script writes a box to is the temp directory's too. Without
-            # these, each run on sami-devbox wrote four box records with their `.exit` markers to
-            # /mnt/scratch/<user>/agentbox/disks and four rows to the host's
-            # /mnt/durable/<user>/agentbox-exits.tsv, 95 of them by 2026-11-23 naming this suite's
-            # session id, which the collector and the production check then read as boxes
-            # (dispatch://INFRA-1720).
             "AGENTBOX_DISKS": str(self.root / "disks"),
             "AGENTBOX_RECORDS": str(self.root / "disks"),
             "AGENTBOX_EXITS": str(self.root / "agentbox-exits.tsv"),
@@ -446,8 +381,6 @@ class EnrollFixture(unittest.TestCase):
             "STUB_KEYDIR": str(self.keydir),
             "STUB_KEYDIR_REL": keydir_in_box_dir(),
             "STUB_RUN_BASE": str(self.run_base),
-            # The run dir again, for a process that runs scripts/agentbox itself rather than
-            # sourcing it, so that it too works in this tree.
             "AGENTBOX_RUN_BASE": str(self.run_base),
             "STUB_THUMBPRINT": THUMBPRINT,
             "STUB_BROKER": str(self.broker),
@@ -455,10 +388,6 @@ class EnrollFixture(unittest.TestCase):
         }
 
     def bash(self, body: str, timeout: float = PROCESS_TIMEOUT, **stubs: str) -> subprocess.CompletedProcess[str]:
-        # 300 s, not 60: the slow-box test below deliberately runs 400 passes of the wait, each
-        # forking a stub `docker`, and on this host at load 300-550 that alone takes over a
-        # minute (it timed out at 60 s on 2026-11-01, on HEAD as well as on the change under
-        # test). Every other case here finishes in seconds, so the larger cap only bites a hang.
         return subprocess.run(
             ["bash", "-c", self.bash_script(body)],
             capture_output=True,
@@ -522,7 +451,6 @@ class EnrollFixture(unittest.TestCase):
             rows = [["enr-1", runtime, THUMBPRINT, "live"]]
         self.assertEqual(self.broker_rows(runtime), rows)
 
-    # A launcher line in renew.log starts with the UTC time; the renew loop's own lines do not.
     LAUNCHER_LINE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ (agentbox: .*)")
 
     def launcher_lines(self, keydir: Path | None = None) -> list[str]:
@@ -536,7 +464,6 @@ class EnrollFixture(unittest.TestCase):
         """A directory that stands for the host's own /run/user/<uid>/agent-secrets: the helper's
         socket, and with `key` the key.pem a host session's client signs with before it asks the
         socket (legion-envoy-v30.21.1 cmd/agent-secrets identity.go keyDir, main.go selectSigner)."""
-        # Unix socket paths must fit even when TMPDIR does not.
         temp_dir = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(temp_dir.cleanup)
         host = Path(temp_dir.name) / "host-run-user" / "agent-secrets"
@@ -597,8 +524,6 @@ class AgentboxEnroll(EnrollFixture):
         self.assertIn(f"--thumbprint {THUMBPRINT}", enroll)
         self.assertIn("--session-id sid-1", enroll)
         self.assertNotIn("--kind", enroll)
-        # The enrollment is the SESSION's, so the broker keys it by the session and not by the
-        # box, and the key it holds was made on the host, never inside the box.
         self.assertIn("--runtime-id session-sid-1", enroll)
         self.assertEqual((self.hostdir / "enrollment-session").read_text(), "sid-1\n")
         self.assertEqual([c for c in self.calls_matching("docker ") if " keygen " in c], [])
@@ -746,8 +671,6 @@ class AgentboxEnroll(EnrollFixture):
                     self.assertIn(f"cannot read {self.hostdir}/enrollment-session; enrollment enr-123", result.stderr)
 
     def test_close_box_drops_the_launchers_pane_from_the_attention_queue(self) -> None:
-        # The box's own shutdown drop dies with its container; the launcher runs in the same
-        # host pane, so it drops that pane once the container is gone.
         attention = self.root / "attention"
         line = '{"pane":"%7","server":"4242","session":"s","title":"t","cwd":"/w","at":"2026-01-01T00:00:00Z"}'
         env = {"OMP_ATTENTION_DIR": str(attention), "TMUX": "/tmp/tmux-test/default,4242,0", "PATH": "/usr/bin:/bin"}
@@ -797,7 +720,6 @@ class RenewLoop(EnrollFixture):
             (self.keydir / "enrollment").write_text(f"{enrollment}\n" if enrollment else "")
         clock = self.root / "clock"
         clock.write_text("1000\n")
-        # The stub kills the loop, so start_renew fails; the line after it shows the run went on.
         result = self.bash(
             "start_renew box1 || true\necho loop-ended",
             timeout=PROCESS_TIMEOUT,
@@ -818,8 +740,6 @@ class RenewLoop(EnrollFixture):
         return [line for line in self.renew_log() if line.startswith("agentbox: ")]
 
     def test_a_renew_that_exits_is_started_again(self) -> None:
-        # A box with no `enrollment`: renew has no identity and exits 2. The stub ends the loop by
-        # killing it on the third renew.
         self.run_loop("exit=2", 3, enrollment=None)
         self.assertEqual(len(self.calls_matching("renew ")), 3)
         self.assertEqual(self.renew_log().count("agent-secrets renew: exits 2"), 3)
@@ -828,7 +748,6 @@ class RenewLoop(EnrollFixture):
         self.assertEqual(self.run_loop("exit=2", 9, enrollment=None), [10, 20, 40, 80, 160, 320, 600, 600])
 
     def test_a_renew_that_ran_a_while_restarts_the_delays(self) -> None:
-        # renew exits 0 on SIGTERM, here after its third run went on for two minutes.
         self.assertEqual(self.run_loop("exit=0", 5, STUB_LONG_RUN="3"), [10, 20, 10, 20])
 
     def test_a_renew_refused_as_not_live_marks_the_box_for_its_launcher(self) -> None:
@@ -926,8 +845,6 @@ class SessionIdentity(EnrollFixture):
 
     def test_the_same_session_in_a_new_box_gets_the_same_enrollment(self) -> None:
         two = self.second_box()
-        # STUB_KEY and STUB_THUMBPRINT change between the boxes: a key made for the second box
-        # would be a different one, and the test would see it.
         first = self.bash("enroll_box box1 sid-1", STUB_ENROLL="broker")
         self.assertEqual(first.returncode, 0, first.stderr)
         second = self.bash(
@@ -942,7 +859,6 @@ class SessionIdentity(EnrollFixture):
         for call in self.calls_matching("enroll "):
             self.assertIn("--runtime-id session-sid-1", call)
             self.assertIn(f"--thumbprint {THUMBPRINT}", call)
-        # One keygen for the session, at its first box; the second box reuses the host's key.
         self.assertEqual(len(self.calls_matching("keygen ")), 1)
         self.assertEqual((self.run_base / "session-keys" / "sid-1" / "owner").read_text(), "box2\n")
 
@@ -1034,7 +950,6 @@ class SessionIdentity(EnrollFixture):
         self.second_box()
         self.bash("enroll_box box1 sid-1", STUB_ENROLL="broker")
         self.bash("enroll_box box2 sid-1", STUB_ENROLL="broker")
-        # box1 closing after the move must not cancel what the session has pending.
         self.bash("unenroll_box box1", AGENTBOX_UNENROLL_GRACE="0")
         self.assertEqual(self.unenroll_calls(), [])
         self.assertIn("left alone", (self.run_base / "session-keys" / "unenroll.log").read_text())
@@ -1087,7 +1002,6 @@ class OpenAttempts(EnrollFixture):
 
     OWN_OPEN = f"own box1 {THUMBPRINT}"
     SESSION_OPEN = f"session session-sid-1 {THUMBPRINT}"
-    # Each way an enroll call can end with its outcome not known, as the stub's words.
     OPEN_WORDS = ("unknown", "noreply", "oldclient", "signal", "unwritable", "nofile")
     TIMED = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ (.*)")
 
@@ -1352,9 +1266,6 @@ class OpenAttempts(EnrollFixture):
         self.assertEqual(self.broker_rows("session-sid-1"), [["enr-1", "session-sid-1", THUMBPRINT, "ended"]])
         self.assertEqual(self.broker_rows("box1"), [["enr-2", "box1", THUMBPRINT, "ended"]])
 
-    # box1 enrolls for session sid-1 (enr-1, recorded). The broker revokes enr-1, and the launcher's
-    # call to enroll the box again ends with its outcome not known while the broker makes enr-2.
-    # Run with STUB_ENROLL="broker unknown".
     REENROLLED_OPEN = "\n".join(
         [
             "enroll_box box1 sid-1",
@@ -1702,7 +1613,6 @@ class OpenAttempts(EnrollFixture):
                 "box1: enrollment enr-1 (recorded) revoked",
             ],
         )
-        # The stub logs a call as `unenroll <its arguments>`, which start with `unenroll` too.
         self.assertEqual(self.calls_matching("unenroll "), ["unenroll unenroll --helper --enrollment enr-1"])
 
     def test_a_learn_call_that_fails_leaves_the_enrollment_to_its_lease(self) -> None:
@@ -1723,9 +1633,6 @@ class OpenAttempts(EnrollFixture):
                 )
                 self.assertEqual(self.revokes_after_close(), [])
 
-    # The two ways to a revoke that the close's detached process makes: the id a learn call got
-    # (box1 with no session id, its enroll calls open), and a session's recorded id (the waiter,
-    # after its grace). Each: the body's steps, the runtime id, the stubs.
     REVOKE_PATHS = {
         "a learned id": ('enroll_box box1 "" || true', "box1", {"STUB_ENROLL": "unknown"}),
         "a session's recorded id": (
@@ -1792,8 +1699,6 @@ class OpenAttempts(EnrollFixture):
         close_box returned."""
         gate = self.root / "learn-gate"
         returned = self.root / "close-box-returned"
-        # /bin/sleep, not the stub, which returns at once: the body is still in its process group
-        # when the kill comes.
         body = f'{steps}\necho close >>"$STUB_CALLS"\nclose_box box1 ""\n: >"{returned}"\n/bin/sleep 60'
         proc = subprocess.Popen(
             ["bash", "-c", self.bash_script(body)],
@@ -1803,16 +1708,12 @@ class OpenAttempts(EnrollFixture):
             stderr=subprocess.DEVNULL,
         )
         try:
-            # A child of the detached process logs the learn call as it starts to wait, so the kill
-            # cannot come before that process's setsid.
             wait_until(lambda: returned.exists() and len(self.learn_calls()) > 0, 120)
         finally:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.wait(timeout=10)
             gate.write_text("")
-        # The revoke line is the detached process's last write, so waiting for it also keeps that
-        # process from outliving the temp dir.
         wait_until(lambda: revoked in self.unenroll_log(), 60)
         self.assertTrue(returned.exists(), "close_box did not return")
 
@@ -1890,7 +1791,6 @@ class EnrollWhenUp(EnrollFixture):
         self.assertEqual(self.files(), {"key.pem", "enrollment"})
         (enroll,) = self.calls_matching("enroll ")
         self.assertNotIn("--session-id", enroll)
-        # One detached exec, the renew loop (its multi-line script follows on the logged line).
         self.assertEqual(len(self.calls_matching("docker exec -d ")), 1)
 
     def test_omp_enrolls_with_its_session_id(self) -> None:
@@ -1911,8 +1811,6 @@ class EnrollWhenUp(EnrollFixture):
         self.assertIn(f"--session-id {self.SID}", enroll)
         self.assertIn(f"--runtime-id session-{self.SID}", enroll)
         self.assertEqual(self.calls_matching("sleep "), [], "the launcher waited for a session file")
-        # The host's record of the session the box enrolled under, which unenroll_box and the
-        # collector read.
         self.assertEqual((self.hostdir / "enrollment-session").read_text(), f"{self.SID}\n")
 
     def test_a_resume_naming_no_full_session_id_waits_for_the_session_file(self) -> None:
@@ -1951,12 +1849,6 @@ class EnrollWhenUp(EnrollFixture):
         self.assertIn(f"--session-id {self.SID}", calls[enroll])
         self.assertEqual([c for c in calls if c.startswith("docker exec ") and " -d " not in c], [],
                          "the session comes from the file, not from the box")
-        # The 120 s, by bash's own clock: the n-th `sleep` here sets it to n × 59 s and logs it. A
-        # session file that comes at 118 s is still waited for; with none, the box enrolls under its
-        # name at the first pass past 120 s and at no earlier one. A deadline of 10 s or 600 s fails.
-        # The ticks are absolute, not added to SECONDS: under load bash's clock read 1 when the wait
-        # began, its deadline was 121, and a tick of 120 was waited past (`[60, 120, 179]`,
-        # 2026-11-17). The clock starts at 1 here so that case is the one every run checks.
         session = self.hostdir / "run-user" / "agentbox-session"
         clock = self.root / "CLOCK"
         for name, arrives in (("a file at 118 s", True), ("no file", False)):
@@ -2077,7 +1969,6 @@ class Reenroll(EnrollFixture):
             for mode in ("exit=0", "exit=1", "exit=2", "exit=143", "invalid"):
                 with self.subTest(box=shape, renew=mode):
                     self.reset_box()
-                    # The stub ends the loop by killing it, so start_renew fails.
                     self.run_steps(sid, f"start_renew box1 || true\n{self.PASS}", STUB_RUN_RENEW="1", STUB_RENEW=mode)
                     self.assertEqual(len(self.calls_matching("enroll ")), 1)
                     self.assertFalse(self.marked())
@@ -2095,7 +1986,6 @@ class Reenroll(EnrollFixture):
                 self.assertEqual((self.hostdir / "enrollment-id").read_text(), "enr-2\n")
                 self.assertEqual((self.keydir / "enrollment").read_text(), "enr-2\n")
                 self.assertEqual(self.launcher_lines(), self.ENROLLED_AGAIN)
-                # The marker, enrollment.pending and enrollment.error are gone.
                 self.assertEqual(self.files(), {"key.pem", "enrollment", "renew.log"})
                 if sid:
                     session = self.run_base / "session-keys" / sid
@@ -2141,7 +2031,6 @@ class Reenroll(EnrollFixture):
                     self.assertEqual((self.keydir / "key.pem").read_bytes(), session_key.read_bytes())
                     self.assertEqual((len(self.calls_matching("keygen ")), len(in_box)), (1, 0))
                 else:
-                    # The docker stub's second keygen in the box prints this thumbprint.
                     new_tp = f"K{2:042d}"
                     enrolls = self.enrolls()
                     self.assertEqual(len(enrolls), 2, enrolls)
@@ -2150,7 +2039,6 @@ class Reenroll(EnrollFixture):
                         self.broker_rows(runtime),
                         [["enr-1", runtime, THUMBPRINT, "ended"], ["enr-2", runtime, new_tp, "live"]],
                     )
-                    # enroll_box's keygen in the box, and this one.
                     self.assertEqual(len(in_box), 2)
                     self.assertNotEqual((self.keydir / "key.pem").read_bytes(), (self.run_base / "key-before").read_bytes())
 
@@ -2186,7 +2074,6 @@ class Reenroll(EnrollFixture):
         self.assertEqual(self.launcher_lines(), self.ENROLLED_AGAIN)
         self.assertEqual(self.files(), {"key.pem", "enrollment", "renew.log"})
 
-    # snap NAME: the key dir as it is, and the count of enroll calls so far, beside the box.
     SNAP = (
         'snap() { cp -a "$(box_keydir box1)" "$RUN_BASE/snap-$1";'
         ' grep -c "^enroll " "$STUB_CALLS" >"$RUN_BASE/snap-$1.enrolls" || true; }'
@@ -2238,7 +2125,6 @@ class Reenroll(EnrollFixture):
                 self.assertEqual(self.files(enrolled), {"key.pem", "enrollment", "renew.log"})
                 self.assertEqual((enrolled / "enrollment").read_text(), "enr-2\n")
                 self.assert_key_kept(enrolled)
-                # enrollment.pending was there for each attempt that reached the broker.
                 for call in self.calls_matching("enroll ")[1:]:
                     self.assertNotIn("marker-mtime=none", call)
                 lines = self.launcher_lines()
@@ -2365,7 +2251,6 @@ class Reenroll(EnrollFixture):
                 )
                 self.assertTrue((self.run_base / "steps-done").exists(), result.stderr)
                 self.assertEqual(result.stderr, "")
-                # The hangup did not stop the attempt it came in.
                 self.assertEqual(self.launcher_lines(), self.ENROLLED_AGAIN)
 
 
@@ -2410,7 +2295,6 @@ class BoxWait(EnrollFixture):
         started = time.monotonic()
         result = self.bash(
             "/bin/sleep 30 </dev/null >/dev/null 2>&1 &\nchild=$!\n"
-            # kill -0 fails only once bash has reaped the child: a zombie still takes signal 0.
             "reenroll_if_not_live() {\n"
             '    kill "$child"\n'
             '    while kill -0 "$child" 2>/dev/null; do /bin/sleep 0.1; done\n'
@@ -2429,9 +2313,6 @@ class CmdNew(EnrollFixture):
     """cmd_new gives a box a marker and an enrollment only when the host can enroll it, and enrolls
     it again while it runs when its renew is refused as not live."""
 
-    # The steps that need a real host are no-ops; mount_args makes the key dir and its mount point
-    # in run-user/, and close_box, the launcher's last step, records the enrollment id its revoke
-    # would name.
     NO_HOST = (
         "build_image() { :; }; ensure_network() { :; }; ensure_forwarders() { :; }\n"
         "check_box_disk_space() { :; };\n"

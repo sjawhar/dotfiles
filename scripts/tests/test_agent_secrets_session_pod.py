@@ -28,15 +28,6 @@ from pathlib import Path
 from scripts.tests.test_agent_secrets_launchers import DOTFILES, SESSION, write_stub
 
 
-# The pod's agent-secrets: login-status answers once the stub helper has started (helper-up), with
-# the state in `state`; a login records the Dispatch address it got and the helper socket it dials
-# (AGENT_SECRETS_HELPER_SOCK, else the client's default under XDG_RUNTIME_DIR), prints a code and
-# leaves the login pending; register prints its flags and the environment the agent's client reads;
-# enroll --pod records its arguments, one per bracket, and the key dir it got, then enrolls unless
-# STUB_ENROLL_REFUSED is set, when it exits 1 with a progress line and the broker's refusal last, or
-# STUB_ENROLL_RATE_LIMITED is, when each of its first that many calls exits 1 with the broker's 429
-# (as `HTTP 429:` with no reason where STUB_ENROLL_REDACTED is set, as the client prints it for a
-# broker URL that holds user info), or STUB_ENROLL_LINE is, when it exits 1 with that line last.
 POD_AGENT_SECRETS_STUB = r"""
 case "$1 ${2:-}" in
     "machine login-status")
@@ -89,8 +80,6 @@ echo "unexpected agent-secrets $*" >&2
 exit 99
 """
 
-# The pod's agent-secrets-helper: `serve` records its environment and, unless STUB_HELPER_DEAD is
-# set, answers from then on.
 POD_HELPER_STUB = r"""
 [[ "$1" == serve ]] || exit 99
 echo "SERVE MACHINE_FILE=${AGENT_SECRETS_MACHINE_FILE:-unset} IDENTITY=${AGENT_SECRETS_MACHINE_IDENTITY:-unset} TOKEN_FILE=${AGENT_SECRETS_MACHINE_TOKEN_FILE:-unset} KEYDIR=${AGENT_SECRETS_KEY_DIR:-unset} XDG=${XDG_RUNTIME_DIR:-unset}" >>"$STUB_ROOT/serves"
@@ -148,8 +137,6 @@ class PodHelper(unittest.TestCase):
         self.run_dir = self.root / "run"
         self.sock = self.run_dir / "agent-secrets" / "helper.sock"
         self.key_dir = self.root / "pod-keys"
-        # Where the pod's projected token is read. A pod of today's template mounts none there, so
-        # setUp writes none: each case that needs one writes it (write_token).
         self.token = self.root / "pod-token"
         self.env = {
             "DOTFILES_DIR": str(DOTFILES),
@@ -384,8 +371,6 @@ class PodHelper(unittest.TestCase):
                 self.assertEqual(self.lines("logins"), [])
                 self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={self.key_dir}"])
                 self.assertEqual(result.stderr, "")
-        # The two claims need two and one = of padding (the pods' names differ in length for it), so
-        # the session's padding is exercised both ways.
         self.assertEqual(residues, {2, 3})
 
     def test_a_pod_of_the_legacy_namespace_keeps_the_helper_and_says_why(self) -> None:
@@ -507,8 +492,6 @@ class PodHelper(unittest.TestCase):
         )
         self.assertEqual(result.stdout.splitlines()[-1], f"AGENT pid={pid} KEYDIR=unset")
 
-    # The broker's refusal of a role pod's login while too many pods of its one shared account log
-    # in at once (a restart wave of engineering pods, 2026-12-24 15:45Z), as enroll's last line.
     RATE_LIMITED: str = (
         "agent-secrets enroll --pod: this pod (account system:serviceaccount:engineering:agent-session, pod uid 5a1d) "
         "could not log in: HTTP 429 RATE_LIMITED: too many token logins for this ServiceAccount; try again later; "
@@ -620,8 +603,6 @@ class PodHelper(unittest.TestCase):
         self.assertEqual(len(self.lines("serves")), 1)
         self.assertEqual(result.stdout.splitlines()[-1], f"AGENT pid={pid} KEYDIR=unset")
 
-    # enroll's last line for a role pod, as cybermonklabs/legion packages/envoy/cmd/cipher/pod.go's
-    # podRefusal writes it, with the given words after "could not log in: ".
     @staticmethod
     def enroll_line(words: str) -> str:
         return (
@@ -726,11 +707,7 @@ class PodHelper(unittest.TestCase):
         self.assertEqual(self.lines("calls"), [])
         self.assertEqual(self.lines("serves"), [])
 
-    # An agent box of this image: scripts/agentbox's session_env sets AGENTBOX_BOX and
-    # AGENT_SECRETS_KEY_DIR, and the image itself sets DOTFILES_AGENT_SECRETS_POD_DIR.
     BOX: str = "agentbox-0123456789ab"
-    # What a box's key dir holds (scripts/agentbox, enroll_attempts and enroll_failed): once enrolled,
-    # the key and the enrollment id beside it; while the launcher enrolls, its marker alone.
     ENROLLED: dict[str, str] = {"key.pem": "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----\n", "enrollment": "enr_box\n"}
     ENROLLING: dict[str, str] = {"enrollment.pending": ""}
 
@@ -830,21 +807,12 @@ exec /usr/bin/stat "$@"
                 self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} KEYDIR={keys}"])
                 self.assertEqual(result.stderr, "")
 
-    # A box's broker route as its launcher passes it (scripts/agentbox, session_env and
-    # box_broker_route on a Google host), and NATS_AUTH=none: a box whose Envoy setting is none would
-    # connect to the hub with no credential, and a hub request with no credential can act as any
-    # session.
     BOX_ROUTE: dict[str, str] = {
         "AGENTBOX_BOX": BOX,
         "AGENT_SECRETS_MACHINE_IDENTITY": "metadata",
         "AGENT_SECRETS_MACHINE_AUDIENCE": "agent-secrets-vm",
         "NATS_AUTH": "none",
     }
-    # Every key dir of a box that is not enrolled and not being enrolled: no broker identity (the
-    # host's helper held no launcher credential: no key, no marker), an agent started after a failed
-    # first enrollment (the launcher removed key.pem and the marker and left enrollment.error), a
-    # marker older than the client trusts (a launcher that died while enrolling), a key with no
-    # enrollment id, and an enrollment id with no key.
     UNENROLLED: dict[str, tuple[dict[str, str], bool]] = {
         "empty": ({}, False),
         "failed": ({"enrollment.error": "agent-secrets enroll failed: broker 503\n"}, False),

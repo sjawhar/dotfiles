@@ -1,71 +1,10 @@
 #!/usr/bin/env bash
-# agent-session: the session environment every agent launcher here shares, then the agent.
-#
-#   agent-session <agent> [args…]
-#
-# shims/omp and scripts/cld exec their agent through this; every hop is an exec, so the pid the
-# secrets broker's helper registers is the agent's. It
-#   - includes gh-app-routes.gitconfig once (GIT_CONFIG_*), so git and gh in the session act as
-#     the repo owner's GitHub App, or with the person's fallback token for an owner the App has
-#     never covered, never with the user's own gh login;
-#   - puts this checkout's shims/ first on PATH: a session keeps the PATH it started with, and a
-#     launching shell's mise hook may have put the real gh ahead of shims/gh;
-#   - points GH_CONFIG_DIR at the gh config directory with no login of the user's
-#     (scripts/gh-agent-config), so a gh that runs past shims/gh never acts as the user;
-#   - points GOOGLE_APPLICATION_CREDENTIALS at the machine's own Google identity, where it has one
-#     (installers/gcloud-box.sh), so a Google client library or Pulumi acts as the machine, not as
-#     the user, unless the caller names a credential file of its own; on a Google VM it sets
-#     none, and the libraries take the VM's account from the metadata server;
-#   - turns gcloud's file logging off (CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true) unless the caller
-#     set it, so a gcloud run past shims/gcloud writes no token into a log file (below);
-#   - turns CodeGraph's usage telemetry off (CODEGRAPH_TELEMETRY=0) unless the caller set it (below);
-#   - exports OMP_CONTEXT=theorem, so each omp the session starts selects the theorem settings
-#     and MCP defaults rather than Sami's personal files (below);
-#   - gives the session a TMPDIR of its own and sets defaults for the uv, Cargo and Go caches
-#     on a machine with a disk for them (below);
-#   - exports the model-spend telemetry variables when this machine holds the collector's token (below);
-#   - refuses to resume an omp session that `agentbox move --to` moved off this machine (below);
-#   - on a machine with the session database route, writes omp transcripts to Postgres and
-#     adopts a named file-backed session before resuming it; every resume keeps its id; a box
-#     made without the route keeps its own session on file storage when its runner restarts it,
-#     and OMP_SESSION_FILE_STORAGE=1 keeps one launch on file storage (below);
-#   - names omp/config.probe.yml, which turns the subagent progress probe on, in an omp session's
-#     PI_CONFIG_FILES only when the omp it runs is a release that holds the probe's fix (below);
-#   - sets none of DISPATCH_URL, DISPATCH_TOKEN(_FILE), ENVOY_URL, ENVOY_NATS_URL, ENVOY_TOKEN(_FILE)
-#     and NATS_NKEY_SEED(_FILE): each overrides one field of every profile's envoy.json, and would
-#     turn Envoy on for a profile that has none (scripts/agentbox's session_env sets none either);
-#   - execs the first <agent> on PATH that is not a wrapper, through scripts/agent-secrets-session;
-#     for claude alone, next ~/.local/bin/claude, where Claude Code's installer puts it, unless it
-#     is a wrapper or a link to mise. A wrapper is a file whose real path is in a shims/ directory
-#     (shims/omp, another checkout's copy of it) or mise's own shims dir, which falls back to PATH
-#     when mise has no version for the directory; either would hand the call back to a launcher.
-#     When there is none (a move of the checkout brought a pin nothing installed yet), it runs
-#     `mise install` once in the
-#     checkout, holding $MISE_DATA_DIR/.dotfiles-install.lock as oryx/install.sh's op step,
-#     dotfiles-sync's tools step, dotfiles-follow, shims/knives, installers/mise.sh and
-#     installers/librarian-harness-host.sh do, so a launch during a mover's install waits for it.
-#     That `mise install` alone gets DOTFILES_INSTALL_LOCK_HELD=1, so a knives call under it that
-#     lacks its pin exits 127 at once instead of waiting on the lock, and the agent does not get the
-#     marker. Then, whatever the install's result, it asks `mise which <agent>` for the pinned
-#     binary and execs that when it is not a wrapper, and exits 127 only when it is missing. A
-#     failed install's last lines go to stderr, never stdout.
 set -euo pipefail
 
-# No session makes group- or other-writable files, whatever started the shell above it. A tmux
-# server started under the systemd user manager takes the manager's 0002 (pam_umask,
-# USERGROUPS_ENAB in login.defs), one started another way 0022, so the same command made
-# group-writable files in one session and not in the next: after the reset of 2026-11-25
-# (dispatch://INFRA-5874) every host session had 0002, and a test suite that refuses a
-# group-writable file failed on its own fixtures. A box's sessions run with docker's 0022.
-# This adds 022 to the caller's mask and keeps a stricter one (0077 stays 0077).
 umask "$(printf '%04o' $(( 8#$(umask) | 8#022 )))"
 
-# The dotfiles checkout this script is in, not the one under HOME: a caller may give the session a
-# HOME of its own (shims/tests/test_shim_moved_home.py), and shims/omp execs this script by its path.
 _agent_session_self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")"
 DOTFILES_DIR="${DOTFILES_DIR:-${_agent_session_self%/scripts/*}}"
-# Absolute once, before any cd. A prefix of $PWD, not a `cd` into it, so a directory that exists
-# but cannot be entered does not end the launch here under set -e.
 [[ "$DOTFILES_DIR" = /* ]] || DOTFILES_DIR="$PWD/$DOTFILES_DIR"
 
 (( $# )) || { echo "usage: agent-session <agent> [args…]" >&2; exit 2; }
@@ -85,17 +24,6 @@ recover_box_resume() {
     "$DOTFILES_DIR/scripts/agentbox" recover-exec --resume-target "$1" || rc=$?
     case "$rc" in 0) exit 0 ;; 1) return 0 ;; *) exit 3 ;; esac
 }
-
-# A session `agentbox move --to <machine>` moved to another machine runs THERE now, and one
-# session id must never run on two machines at once (dispatch://INFRA-993, R4). The move writes
-# a marker, `agentbox-moved`, in the session's own directory (its transcript path without
-# `.jsonl`, which holds its subagent transcripts) and the same file as
-# ~/.omp/agentbox-moved/<session id>, since a resume by id cannot afford the walk of the session
-# tree that finds the transcript (12.5 s on sami-rocqperf, 2026-11-02). Every launcher of omp
-# comes through here (shims/omp; scripts/agentbox-run.ts checks it too, in a box), so a resume of
-# that session - by path or by id (or a prefix of one) - stops here. The marker counts only on the
-# machine it names as `from=`: a copy that reaches the target with a later bulk copy is inert
-# there. The move removes it again when the resume on the target fails.
 
 guard_file_resume() {
     local moved_index="$HOME/.omp/agentbox-moved" this_machine
@@ -135,21 +63,6 @@ guard_file_resume() {
     if [[ -n "${target:-$continue_target}" ]]; then
         recover_box_resume "${target:-$continue_target}"
     fi
-    # Nor is a session resumed while an omp on this machine runs it (scripts/omp-session-live):
-    # every resume path comes through here - tmux-resurrect-omp, a pane restarter, a move's
-    # relauncher, a person - and on 2026-11-03 two of them started 51 live sessions a second time.
-    # It waits up to 60 s, since a relaunch that follows a hang-up starts while the old omp is
-    # still tearing down.
-    # Inside an agent box omp-session-live refuses to answer about the HOST and exits 3, and a
-    # non-zero exit here used to read as "no omp runs it": measured 2026-11-05, `omp --resume <id>`
-    # run inside a box whose own omp was running that very session (pid 2433) passed this guard and
-    # started a second copy. A box can answer about ITSELF, which is where an in-box duplicate
-    # is made - an `agentbox restart` relaunch, a move's respawn, a person or an agent at the
-    # box's own shell - so it is asked that way, with its own /proc. A duplicate of this session
-    # in ANOTHER box, or on the host, is refused where such a launch happens: `agentbox new` on
-    # the host asks the host's /proc before it starts a box at all. Only exit 1 says no omp runs
-    # it; any other answer (3: a box or an SQL lease read that could not be read) is no answer, and
-    # the session is not resumed on it.
     local live_env=() live_where="on this machine" live live_rc=0
     if [[ -e /.dockerenv && -z "${OMP_SESSION_LIVE_PROC:-}" ]]; then
         live_env=(env OMP_SESSION_LIVE_PROC=/proc)
@@ -158,7 +71,7 @@ guard_file_resume() {
     [[ -n "$target" ]] || return 0
     live="$("${live_env[@]}" "$DOTFILES_DIR/scripts/omp-session-live" --wait "${AGENT_SESSION_LIVE_WAIT:-60}" "$target")" || live_rc=$?
     if (( live_rc == 0 )); then
-        # shellcheck disable=SC2001 # Format the first tab of each line in the listing.
+        # shellcheck disable=SC2001
         echo "agent-session: session $target is running already $live_where ($(sed 's/\t/: /' <<<"$live" | paste -sd ';')); one session must not run twice, so it is not resumed. If that omp is stuck, end it by its pid first." >&2
         exit 3
     elif (( live_rc != 1 )); then
@@ -189,18 +102,11 @@ PATH="$shims"
 for dir in "${dirs[@]}"; do PATH+=":$dir"; done
 export PATH
 
-# Envoy's machine identity. pi-envoy uses ENVOY_MACHINE_ID, else the kernel's hostname, which on
-# a Google VM is the FQDN. Nothing set it for a session outside an agent box, so an unboxed
-# session registered as `sami-devbox.us-west4-a.c.theorem-agent-infra.internal` while every boxed
-# session on the same machine registered as `sami-devbox` (scripts/agentbox sets it from
-# AGENTBOX_HOST): one machine appeared as two, and anything scoped to a machine -- a broadcast,
-# a role check, a census -- saw one group of them. A box's value, and any a caller chose, stay.
 if [[ -z "${ENVOY_MACHINE_ID:-}" ]]; then
     envoy_machine="${AGENTBOX_HOST:-$(hostname -s)}"
     export ENVOY_MACHINE_ID="${envoy_machine%%.*}"
 fi
 
-# A directory a caller chose is kept, unless it is the user's own default, which holds his login.
 user_gh_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/gh"
 if [[ -z "${GH_CONFIG_DIR:-}" || "${GH_CONFIG_DIR%/}" == "$user_gh_cfg" ]]; then
     if gh_cfg="$("$DOTFILES_DIR/scripts/gh-agent-config")"; then
@@ -210,21 +116,6 @@ if [[ -z "${GH_CONFIG_DIR:-}" || "${GH_CONFIG_DIR%/}" == "$user_gh_cfg" ]]; then
     fi
 fi
 
-# Google's application default credentials (ADC). Client libraries, gcloud's application-default
-# commands, Pulumi's gcp provider and its gs:// backend read GOOGLE_APPLICATION_CREDENTIALS, and
-# without it the well-known file application_default_credentials.json, which holds whoever last
-# ran an ADC login: on sami-rocqperf the user's own login since 2026-11-01T02:53Z, so an agent's
-# library call ran as him. On a machine enrolled in the box identity, installers/gcloud-box.sh
-# writes the keyless external_account configuration of its service account to
-# box_credential_config.json, a file only that installer writes (gcloud rewrites its own copy under
-# legacy_credentials/ whenever it stores credentials). A file a caller chose is kept, unless it is
-# the well-known file, which names no identity of its own.
-#
-# A Google VM (sami-devbox, dispatch://INFRA-993) has no such file: gcloud-box.sh removes it and the
-# well-known file, and ADC falls through to the metadata server, which is the VM's attached
-# account. A box_credential_config.json there is one carried over from an Azure machine; it fetches
-# its token from Azure's IMDS, which a Google VM does not have, so it is not exported. The probe
-# runs only when that file exists, so a machine without one pays nothing for it.
 gcloud_cfg="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}"
 box_adc="$gcloud_cfg/box_credential_config.json"
 if [[ -f "$box_adc" ]] && [[ -z "${GOOGLE_APPLICATION_CREDENTIALS:-}" \
@@ -233,46 +124,14 @@ if [[ -f "$box_adc" ]] && [[ -z "${GOOGLE_APPLICATION_CREDENTIALS:-}" \
     export GOOGLE_APPLICATION_CREDENTIALS="$box_adc"
 fi
 
-# gcloud copies each command's output into a file under its configuration directory's logs/, so a
-# token it prints lands on disk (dispatch://INFRA-4824). shims/gcloud turns that off for each call
-# it runs and installers/gcloud-sdk.sh for ~/.gcloud's SDK, but a gcloud run by its path past both
-# reads neither: a Google VM's snap /snap/bin/gcloud wrote one log file holding a made-up token on
-# sami-devbox on 2026-11-20. gcloud reads this variable before any configuration file. A value the
-# caller set is kept, as the shim keeps it. session_env in scripts/agentbox does the same in a box.
 export CLOUDSDK_CORE_DISABLE_FILE_LOGGING="${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:-true}"
 
-# The codegraph CLI (pinned in mise.toml; omp's codegraph tool runs it) records each command it
-# runs and sends the counts to telemetry.getcodegraph.com at its next init, index or sync, unless
-# DO_NOT_TRACK or CODEGRAPH_TELEMETRY=0 is set or `codegraph telemetry off` was run as this user.
-# On sami-devbox on 2026-11-21 its queue held 339 agent commands at 04:30Z, 90 minutes after its
-# first run there (the queue file's mtime, and the updated_at of ~/.codegraph/telemetry.json).
-# Legion's worker warm-up sets DO_NOT_TRACK; this is the narrower switch, so other tools keep their
-# own settings. A value the caller set is kept. session_env in scripts/agentbox does the same in a box.
 export CODEGRAPH_TELEMETRY="${CODEGRAPH_TELEMETRY:-0}"
 
-# The omp context of each omp started from this session's environment: theorem, so
-# an agent's session loads no MCP server or skill scoped to Sami's personal context. shims/omp reads
-# OMP_CONTEXT after a `personal` or `theorem` profile and before the machine's omp/context file, and
-# it reads it before it execs this script: the variable decides the context of each omp this session
-# starts (an `omp -p` its tools or a script run), not this session's own. A caller's value is
-# replaced, since an omp started from Sami's own session (`personal` by oryx's file) is an agent's.
-# session_env in scripts/agentbox sets the same in a box, where it is the box session's own context.
 export OMP_CONTEXT=theorem
 
-# The broker secret Envoy's slack_post posts with: Theorem Bot's token. slack_post refuses to post
-# where this variable is unset, from the Legion release of cybermonklabs/legion#14760 on
-# (dispatch://INFRA-9191). The Legion Slack app's token serves Legion's own pods alone, and a box or
-# host session is not one of them, so a caller's value is replaced. session_env in scripts/agentbox
-# sets the same in a box.
 export SLACK_POST_SECRET_NAME=THEOREM_BOT_SLACK_TOKEN
 
-# The leak checks' switch (scripts/leak-check.sh, dispatch://INFRA-3905): off until a check runs in
-# under a second. The value travels with the session, so a check this session's work runs from a
-# copy outside the checkout, such as the pre-push hook an image bakes into /opt/legion/githooks,
-# decides as this checkout does. A value the caller set is kept.
-# The switch comes from the checkout this script is in, then from the one DOTFILES_DIR names: a
-# caller can point DOTFILES_DIR at a tree that holds no switch (shims/tests/test_gh_user_login.py),
-# and a session then starts as it did before this file read one, carrying no value of its own.
 leak_check_switch="${_agent_session_self%/*}/leak-check.sh"
 [[ -r "$leak_check_switch" ]] || leak_check_switch="$DOTFILES_DIR/scripts/leak-check.sh"
 if [[ -r "$leak_check_switch" ]]; then
@@ -282,12 +141,6 @@ if [[ -r "$leak_check_switch" ]]; then
 fi
 unset leak_check_switch
 
-# Machine-local environment, outside this public repository (dispatch://BET-765). A setting that
-# names a customer may not be committed here, so each machine keeps its own file and this reads it
-# if it exists. Sourced before the session starts, so every host session and every box gets it, and
-# a value already in the environment still wins when the file uses the ${VAR:-default} form. Owned
-# by this user and not group- or world-writable, or it is ignored: it runs as the session.
-# New agent boxes already loaded the file on the host, keeping box-owned storage defaults.
 session_env="${XDG_CONFIG_HOME:-$HOME/.config}/agent-session/env"
 if [[ "${AGENTBOX_SESSION_ENV_LOADED:-}" != 1 && -f "$session_env" && -O "$session_env" ]]; then
     if [[ -n "$(find "$session_env" -perm /022 -print -quit 2> /dev/null)" ]]; then
@@ -299,39 +152,13 @@ if [[ "${AGENTBOX_SESSION_ENV_LOADED:-}" != 1 && -f "$session_env" && -O "$sessi
 fi
 fi
 
-# Oh My Pi's plugin commands use its plugin registry and do not open a session.
 if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; then
-    # Do not use the sweep's DSN in ~/.local/share: the runtime DSN matches the box-account
-    # pod connection (agent-infra sessions/workload/person.go:126-129): loopback Auth Proxy, no
-    # application_name. An explicit route supplied elsewhere (e.g. a pod) stays as it was
-    # on a machine without this runtime file.
     runtime_dir="${XDG_RUNTIME_DIR:-}"
-    # A launch with a substituted HOME must opt in with its own runtime directory, not
-    # inherit a production DSN just because it shares the host uid.
     if [[ -z "$runtime_dir" ]]; then
         login_home="$(getent passwd "$UID" 2>/dev/null | cut -d: -f6 || true)"
         if [[ -n "$login_home" && "$HOME" -ef "$login_home" ]]; then runtime_dir="/run/user/$UID"; fi
     fi
     dsn="${runtime_dir:+$runtime_dir/omp-session-sql/dsn}"
-    # Two launches keep a session on file storage on a machine with the route, as a restart keeps a
-    # SQL session on SQL:
-    #  - the launches of the runner of a box made without the route (scripts/agentbox-run.ts: the
-    #    box's start, and each in-place restart, which the runner spawns as its child after it
-    #    checked the transcript file). Such a box is one made before its host opted in, or one
-    #    `agentbox move --self` made for a session on file storage, and Docker cannot add the
-    #    route's mount or relay to a running box. omp-session-dsn refused those relaunches after the
-    #    runner had hung the old omp up, and four box sessions ended so, on 2026-12-22 and 2026-12-24
-    #    (01a27705, 01a294ea, 01a294cf, 01a294cd-48b9). The box's own environment says which store it
-    #    was made with: `agentbox new` gives OMP_SESSION_STORAGE=sql with the route's mount, and
-    #    nothing else does. A DSN file in the box's runtime directory is no route: one written there
-    #    by a run of omp-session-dsn in agentbox-ffcfd86bfcac sent its relaunch to SQL, which the box
-    #    cannot reach, and ended it (2026-12-24 11:24Z). Any other omp in such a box, a tool's or a
-    #    person's, is still refused below, with the host command that starts it in a box with the
-    #    route;
-    #  - a launch whose caller sets OMP_SESSION_FILE_STORAGE=1 to resume a file-storage session on
-    #    file storage (the host's restart loop of dispatch://INFRA-9191). It is read and unset here,
-    #    so an omp the session starts chooses its own store.
-    # Either still gets guard_file_resume's checks, and omp gets OMP_SESSION_STORAGE=file.
     file_launch=false
     [[ "${OMP_SESSION_FILE_STORAGE:-}" != 1 ]] || file_launch=true
     unset OMP_SESSION_FILE_STORAGE
@@ -348,26 +175,20 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
     export OMP_SESSION_EXCLUSIVE=1
     if ! "$file_launch" && [[ -f "$dsn" && -s "$dsn" ]]; then
         export OMP_SESSION_STORAGE=sql OMP_SESSION_SQL_DSN_FILE="$dsn" OMP_SESSION_SQL_CREATE_TABLE=0
-        # Pass hints for on-demand import; leave omp's argv and resume decision alone.
         session_dir="${PI_CODING_AGENT_SESSION_DIR:-}" profile="" session_cwd="$PWD" resuming=false
         session_id="" fork_target="" resume_target="" resume_seen=false
         continuing=false continue_next="" continue_seen=false continue_pending=false
         first_residual=true end_options=false unrecognized=false recovery_resume=true
         adopt_args=() launch_args=("$@") messages=()
         full_id='^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-        # With no explicit target, a standalone full ID can be an import/check hint.
         for arg in "$@"; do
             if [[ "${arg,,}" =~ $full_id ]]; then adopt_args+=("--include=$arg"); fi
         done
-        # Mirror omp's token boundaries (cli/flag-tables.ts) and session
-        # selection (main.ts), without changing the original argv.
         for (( i=0; i<${#launch_args[@]}; i++ )); do
             arg="${launch_args[i]}" next="${launch_args[i+1]:-}"
             if "$end_options"; then messages+=("$arg"); continue; fi
             flag="$arg" value="" attached=false
             if [[ "$arg" == --*=* ]]; then flag="${arg%%=*}"; value="${arg#*=}"; attached=true; fi
-            # Profile bootstrap removes these globals. The initial `launch`
-            # subcommand is also absent from omp's session selector arguments.
             if [[ "$flag" != --profile && "$flag" != --alias ]]; then
                 if "$first_residual"; then
                     first_residual=false
@@ -389,7 +210,6 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
                 --continue|-c)
                     resuming=true continuing=true
                     if "$attached"; then
-                        # omp drops the attached value. Keep it as a hint only.
                         adopt_args+=("--include=$value")
                     else
                         if ! "$continue_seen"; then continue_pending=true; continue_seen=true; fi
@@ -425,7 +245,6 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
         done
         named_target="${session_id:-${fork_target:-$resume_target}}"
         if [[ -z "$named_target" ]] && ! "$resume_seen" && "$continuing"; then
-            # A full ID must be a positional message, not an option's value.
             if ! "$unrecognized" && (( ${#messages[@]} == 1 )); then
                 candidate="${messages[0]}"
             else
@@ -443,8 +262,6 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
         if ! "$boxed" && "$recovery_resume" && [[ -n "$named_target" ]]; then
             recover_box_resume "$named_target"
         fi
-        # A launch that names no session and asks for no resume starts a new one: it has nothing
-        # to adopt, so it runs no adoption and no live-session check (Sami, INFRA-3905, 16:49Z).
         if (( ${#adopt_args[@]} )) || { ! "$boxed" && "$resuming"; }; then
             if "$boxed"; then adopt_args+=(--verify-only); fi
             [[ -z "$session_dir" ]] || adopt_args+=(--session-dir "$session_dir")
@@ -453,14 +270,12 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
                 prepare_rc=$?
                 if [[ "${AGENT_SESSION_PREPARE_ONLY:-}" != 1 ]]; then
                     printf 'agent-session: session was not started. Retry with:\ncd -- %q &&' "$PWD" >&2
-                    # Copy configuration selectors, not the session's credentials or whole environment.
                     retry_env=("${omp_retry_context[@]}")
                     for key in HOME DOTFILES_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR \
                         TMPDIR TEMP TMP OMP_PROFILE PI_PROFILE OMP_IN_DEFAULT_PROFILE PI_CONFIG_DIR \
                         PI_CODING_AGENT_SESSION_DIR PI_CONFIG_FILES; do
                         [[ ! -v "$key" ]] || retry_env+=("$key=${!key}")
                     done
-                    # A private shim launch substitutes a scratch config root; replay its source instead.
                     if [[ -v DOTFILES_OMP_ADOPTION_ROOT ]]; then
                         retry_env+=("OMP_CONFIG_ROOT=$DOTFILES_OMP_ADOPTION_ROOT"
                                    "PI_CODING_AGENT_DIR=${DOTFILES_OMP_ADOPTION_AGENT_DIR:-}")
@@ -484,44 +299,10 @@ if [[ "${agent##*/}" == omp && "${1:-}" != plugin && "${1:-}" != plugins ]]; the
 fi
 if [[ "${AGENT_SESSION_PREPARE_ONLY:-}" == 1 ]]; then exit 0; fi
 
-# The secrets-broker route (AGENTC-393), where the shell that started this session lacks it.
-# A session proves the machine's identity to the broker and trades it for the token its Envoy
-# hub and Dispatch requests carry; without AGENT_SECRETS_MACHINE_IDENTITY the client trades
-# nothing and says nothing about it (`brokerRouteConfigured`,
-# packages/envoy-client/src/broker-credential.ts in sjawhar/legion), so every such request goes
-# unauthenticated. The route is in /etc/profile.d/agent-secrets.sh, which ONLY A LOGIN SHELL
-# reads: on 2026-12-16 two sessions launched from the tmux server of 2026-11-25, whose shells
-# never sourced it, had sent 149 credential-less messages to the hub in a day, while the ~30
-# sessions launched from login shells on the same machine all carried tokens
-# (dispatch://INFRA-7414). So the route is read from the file here
-# (agent-secrets/machine-route.sh: the machine's env.local, else that profile file), for every
-# launcher, whatever shell is above it.
-#
-# Each setting is filled on its own, and never over a value the session already has: the
-# caller's, or one the machine-local env file above set. The two sign-in client settings are one
-# setting here, filled together only where both are missing: a client id with another client's
-# secret file would be refused at the issuer, where a session given one of the two is told at
-# once that it needs both. Before, this step ran only for a session with no identity, and the env
-# file sets the identity and its audience: on 2026-12-18 two sessions launched from a shell that
-# never read the profile file got no sign-in client, and a client that finds a person signed in
-# here but no sign-in client refuses the trade, so the session's Envoy connection had no token
-# and the session received nothing.
-#
-# A session that proves another identity than the file's gets nothing from it, the sign-in client
-# included: a box or a pod (AGENT_SECRETS_KEY_DIR names its own key, and the host's sign-in client
-# never goes into one, agent-secrets/AGENTS.md), a test, a caller trading as another machine, or
-# one of another identity kind. AGENT_SECRETS_URL is left out on purpose: on a machine with the
-# agent-secrets helper, scripts/agent-secrets-session sources agent-secrets/broker-url.sh, which
-# owns that rule and records DOTFILES_AGENT_SECRETS_URL, so a changed broker.env still reaches the
-# session. session_env in scripts/agentbox passes a box its own route (box_broker_route), from the
-# same reader.
 route_reader="$DOTFILES_DIR/agent-secrets/machine-route.sh"
 if [[ -n "${AGENT_SECRETS_KEY_DIR:-}" ]]; then
-    : # A box or a pod: its key directory is its identity, and it takes none of the host's route.
+    :
 elif [[ ! -r "$route_reader" ]]; then
-    # A checkout always has it; a tree that does not, or holds it unreadable, is a fixture or a
-    # broken install, and the session starts with the route it was handed, as it did before this
-    # step existed. Only a session with no identity at all is told: it has no broker identity.
     if [[ -z "${AGENT_SECRETS_MACHINE_IDENTITY:-}" ]]; then
         printf 'agent-session: %s is missing or unreadable; this session gets no secrets-broker identity\n' "$route_reader" >&2
     fi
@@ -552,23 +333,6 @@ else
 fi
 unset route_reader
 
-# Scratch and language caches on the big disk, where this machine has one (dispatch://INFRA-613).
-# A caller's non-default value wins, and a machine without the directory keeps the home defaults (a
-# laptop). An agent box sets its own cache variables (session_env in scripts/agentbox), which win. It
-# has the directory only as the root-owned parent of a path it was given under it, so this block runs
-# there but every mkdir in it fails, and CARGO_HOME, TMPDIR and GOTMPDIR stay as the box had them.
-#
-# TMPDIR is per session: the directory is named for this shell's pid, which is the agent's own pid
-# (every hop from here is an exec), and devbox/session-scratch-reap, which an agent runs by hand,
-# removes a directory no live process holds once the session is gone. A nested launch inherits the
-# session's directory rather than making one that outlives it.
-#
-# New sessions use scratch unless NVMe has more available space and over 1,000 GiB.
-# A tie or an unavailable measurement keeps scratch; without scratch, use NVMe.
-# Disk choice approved by superfan-cloud on 2026-12-23 (dispatch://INFRA-586).
-# The shared Go build and uv caches still prefer scratch, as does a writable Go module
-# cache. Cargo's cache stays on NVMe. Tests override the homes with AGENT_SESSION_NVME_HOME
-# and AGENT_SESSION_SCRATCH_HOME and stub `stat` on PATH.
 available_bytes() {
     local stats blocks block_size
     stats="$(stat -f -c '%a %S' -- "$1" 2>/dev/null)" || return 1
@@ -595,52 +359,31 @@ if [[ ! -d "$scratch_home" ]]; then
 fi
 if [[ -d "$nvme_home" ]]; then
     export UV_CACHE_DIR="${UV_CACHE_DIR:-$scratch_home/cache/uv}"
-    # A venv on the state disk cannot hardlink from a cache on scratch; say copy, or uv warns at
-    # every install that it fell back to it.
     if [[ "$UV_CACHE_DIR" == /mnt/scratch/* ]]; then
         export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
     fi
     export GOCACHE="${GOCACHE:-$scratch_home/gocache}"
     export GOMODCACHE="${GOMODCACHE:-$nvme_home/gomodcache}"
-    # Go writes its build tree to GOTMPDIR, and only falls back to TMPDIR when it is unset. The
-    # session's own TMPDIR below already lands on the big disk, so this is what keeps a `go build`
-    # off the root disk in a tool shell that sets a TMPDIR of its own (dispatch://INFRA-6). Each
-    # session gets its own, set below once its scratch directory is known; this box-wide one is
-    # the fallback when there is none.
     shared_gotmp="$scratch_home/gotmp"
-    # cargo keeps its registry and git checkouts under CARGO_HOME and has no variable for those
-    # alone, so the whole directory moves and bin/ links back to ~/.cargo/bin, which is on PATH
-    # and holds rustup's shims and every `cargo install` binary. Its own default, $HOME/.cargo,
-    # counts as unset: `mise env` exports exactly that value, so every session launched through
-    # shims/omp arrives here with it already set and no session would ever move.
     if [[ "${CARGO_HOME:-$HOME/.cargo}" == "$HOME/.cargo" ]] && mkdir -p "$nvme_home/cargo" 2>/dev/null; then
         if [[ -d "$HOME/.cargo/bin" && ! -e "$nvme_home/cargo/bin" ]]; then
             ln -sfn "$HOME/.cargo/bin" "$nvme_home/cargo/bin" 2>/dev/null || true
         fi
         export CARGO_HOME="$nvme_home/cargo"
     fi
-    # shellcheck disable=SC2174 # Only the session-tmp directory needs mode 0700.
+    # shellcheck disable=SC2174
     if [[ -n "${AGENT_SESSION_SCRATCH:-}" && -d "${AGENT_SESSION_SCRATCH:-}" ]]; then
         export TMPDIR="$AGENT_SESSION_SCRATCH"
     elif session_tmp="$(session_tmp_home)/session-tmp" \
         && mkdir -p -m 700 "$session_tmp" 2>/dev/null \
         && scratch="$(mktemp -d "$session_tmp/$$-XXXXXXXX" 2>/dev/null)"; then
         export AGENT_SESSION_SCRATCH="$scratch" TMPDIR="$scratch"
-        # Only a new session replaces the default from .bashrc. Keep it if scratch is unusable.
         if [[ "$scratch_home" != "$nvme_home" && "$GOMODCACHE" == "$nvme_home/gomodcache" ]] \
             && mkdir -p "$scratch_home/gomodcache" 2>/dev/null \
             && [[ -d "$scratch_home/gomodcache" && -w "$scratch_home/gomodcache" && -x "$scratch_home/gomodcache" ]]; then
             export GOMODCACHE="$scratch_home/gomodcache"
         fi
     fi
-    # GOTMPDIR is the session's own <scratch>/gotmp, removed with the scratch directory by
-    # devbox/session-scratch-reap. On 2026-11-03 at 16:20:04Z one session's cleanup,
-    # `rm -rf /mnt/nvme/sami/gotmp/go-build*`, deleted the live build tree of another session's
-    # `go test` in the box-wide directory, and that build failed on "vet.cfg: no such file or
-    # directory". The box-wide value that .bashrc and the systemd manager (devbox/nvme-tmp.conf,
-    # scratch-tmp.conf) give every shell counts as unset; any other value a caller set wins, so a
-    # nested launch keeps its parent session's. GOCACHE stays shared: that is
-    # where builds reuse each other's work.
     if [[ -z "${GOTMPDIR:-}" || "$GOTMPDIR" == "$shared_gotmp" || "$GOTMPDIR" == "$nvme_home/gotmp" ]]; then
         if [[ -n "${AGENT_SESSION_SCRATCH:-}" && -d "$AGENT_SESSION_SCRATCH" ]] && mkdir -p "$AGENT_SESSION_SCRATCH/gotmp" 2>/dev/null \
             && [[ -w "$AGENT_SESSION_SCRATCH/gotmp" ]]; then
@@ -664,10 +407,6 @@ else
         prog="$dir/$agent"
         break
     done
-    # For claude, ~/.local/bin next, as shims/claude does: Claude Code's installer
-    # (installers/claude.sh) puts claude there, .bashrc does not put it on PATH, and mise.toml pins no
-    # claude, so a cld whose PATH lacked it exited 127. A link into a shims/ dir or to mise (mise's
-    # shim, as shims/claude's is_mise_shim says) is passed. Codex and omp do not get this step.
     where="on PATH"
     if [[ -z "$prog" && "$agent" == claude && -n "${HOME:-}" ]]; then
         where+=" or in $HOME/.local/bin"
@@ -685,8 +424,6 @@ else
         export MISE_DATA_DIR="${MISE_DATA_DIR:-$HOME/.mise}"
         [[ "$MISE_DATA_DIR" = /* ]] || MISE_DATA_DIR="$PWD/$MISE_DATA_DIR"
         mise_shims="$MISE_DATA_DIR/shims"
-        # A directory it cannot make shows up below, as flock's failure to open the lock, and the
-        # launch still asks mise for the agent rather than ending here under set -e.
         mkdir -p "$MISE_DATA_DIR" 2>/dev/null || true
 
         limit=600
@@ -711,8 +448,6 @@ else
         else
             printf 'agent-session: cannot make a temporary file in %s or /tmp; mise install output goes to stderr\n' "${TMPDIR:-<unset>}" >&2
         fi
-        # A relative TMPDIR gives a relative name, which `mise which`'s stderr redirect, made after
-        # the cd into the checkout, would read from the wrong directory.
         if (( out_made )); then
             [[ "$out" = /* ]] || out="$PWD/$out"
             exec {out_fd}>"$out"
@@ -720,12 +455,8 @@ else
             exec {out_fd}>&2
         fi
         rc=0
-        # The clock as EPOCHREALTIME gives it (whole seconds where bash has none). Its decimal point
-        # follows the locale, so ran drops every non-digit and is in microseconds.
         started="${EPOCHREALTIME:-$(date +%s).000000}"
         (
-            # In this subshell alone, so a knives call under the install does not wait on the lock
-            # it holds, and the agent exec'd below never has the marker.
             export DOTFILES_INSTALL_LOCK_HELD=1
             # shellcheck disable=SC1007
             CDPATH= cd -- "$DOTFILES_DIR" && exec timeout -k "$grace" "$limit" flock "$MISE_DATA_DIR/.dotfiles-install.lock" "$mise_bin" install
@@ -766,8 +497,6 @@ else
         if (( rc != 0 )); then
             tick='`'
             printf 'agent-session: %smise install%s in %s exited %s' "$tick" "$tick" "$DOTFILES_DIR" "$rc" >&2
-            # mise can exit 124 itself, and 137 can be any SIGKILL (the OOM killer's too), so the
-            # note needs a run that lasted the limit.
             if [[ "$rc" = 124 || "$rc" = 137 ]] && (( ran >= limit * 1000000 )); then
                 printf ' (past its limit of %s s, lock wait included)' "$limit" >&2
             fi
@@ -800,21 +529,7 @@ else
     fi
 fi
 
-# The subagent progress probe (task.completionProbe) is on only in a session whose omp holds its
-# fix (dispatch://INFRA-4027): omp/config.probe.yml, which sets it true, is named in the list only
-# when the binary about to run is a release stamped 20261117-053702 or later. omp/config.yml keeps
-# it false, because a running session watches every file its list names and reads the key at each
-# subagent start, so true there turns the unfixed probe on in each session of an older release; an
-# older session's list, fixed when it started, never names this file. The stamp is read from the
-# version directory of the binary's real path (<installs>/<tool>/18.18.6-sami.YYYYMMDD-HHMMSS/bin/omp),
-# since `omp --version` prints none. A version with no stamp (a local build, an upstream release),
-# or in any other shape, gets no file, so a roll-back of the pin to an older release turns the
-# probe off for new sessions with no second edit. The file goes right after omp/config.yml, so the
-# machine's config.local.yml (a named profile's local file) and a caller's own overlays, which
-# shims/omp puts after config.yml and which win over earlier entries, can still turn the probe off.
-# A list that does not name omp/config.yml is left without it. An entry the list already carried (a
-# launch from a session whose list names it) is dropped first, so an older release never gets it.
-omp_probe_overlay() { # omp_probe_overlay PROG: PI_CONFIG_FILES, with the probe's file where PROG holds the fix
+omp_probe_overlay() {
     local real version entry probe="$DOTFILES_DIR/omp/config.probe.yml" fixed=""
     local -a entries=() kept=()
     [[ -n "${PI_CONFIG_FILES:-}" ]] || return 0
@@ -838,8 +553,6 @@ if [[ "${agent##*/}" == omp ]]; then
     omp_probe_overlay "$prog"
 fi
 
-# Model spend (dispatch://INFRA-165): scripts/agent-spend-env.sh, shared with shims/claude and shims/codex, says
-# what is exported and how the session's project is chosen.
 # shellcheck source=SCRIPTDIR/agent-spend-env.sh
 . "$DOTFILES_DIR/scripts/agent-spend-env.sh"
 agent_spend_env "$prog" "$@"

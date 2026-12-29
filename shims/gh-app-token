@@ -189,35 +189,13 @@ def seed_cache_dir(new: Path, old: Path) -> None:
 
 
 GITHUB_API = "https://api.github.com"
-TOKEN_REFRESH_MARGIN = 300  # Refresh five minutes before expiry.
-# How old a cached token's last check at GitHub may be before it is checked again
-# (live_cached_token), and how long each connect or read of that check waits for GitHub.
+TOKEN_REFRESH_MARGIN = 300
 LIVENESS_INTERVAL = 60
 LIVENESS_TIMEOUT = 5
 MIN_LIFETIME_ENV = "GH_APP_TOKEN_MIN_LIFETIME"
-# An agent box gets its broker identity after it starts, not before: scripts/agentbox puts
-# enrollment.pending in the box's key dir ahead of `docker run` and keeps it fresh until the
-# enrollment ends, which took 116 s from box start on 2026-11-01 and 132 s on the same host an
-# hour later, both at load 400 (a keygen inside the box, then the broker call). The agent-secrets
-# client waits 20 s for that marker and then fails the call,
-# so the first GitHub command of a new box - the normal case, since `agentbox new … -- omp
-# --resume <id>` gives the agent a prompt at once - failed with "no session identity" and git was
-# told quit=1, which reads as "this box has no GitHub access" rather than "wait" (INFRA-702).
-# Wait here for that enrollment to END, but only while the marker says one is under way: nothing
-# else creates it, a host session's key dir holds none (its $XDG_RUNTIME_DIR/agent-secrets keeps
-# only the helper's socket), and the launcher removes it on success and on failure alike, so the
-# 20 s wait of the client stays the whole story everywhere else. The key dir is the one the
-# client reads, its default included, since an environment that dropped AGENT_SECRETS_* still
-# reaches the box's key dir through XDG_RUNTIME_DIR, and the client would then meet the marker
-# with only its own 20 s. The bound is generous because the marker is the real guard: it is
-# renewed only while the launcher is still working, so a launcher that dies or gives up ends the
-# wait inside the freshness window below, which is the client's own.
 ENROLLMENT_MARKER = "enrollment.pending"
 ENROLLMENT_MARKER_FRESH_SECONDS = 160
 ENROLLMENT_WAIT_SECONDS = 300
-# Each line that the agent-secrets client starts on stderr on this shim's path starts with this,
-# except a flag-parse error and the usage text after it; a message that holds a newline (a
-# multi-line enrollment.error, chain.go) goes on over lines without it (broker_failure_cause).
 CLIENT_STDERR_PREFIX = "agent-secrets: "
 
 
@@ -558,11 +536,6 @@ def log_decision(profile: str, owner: str, request: dict[str, str], decision: st
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = CACHE_DIR / "decisions.log"
-        # Cap it. Every gh call of every gate runs through this shim, and on
-        # 2026-10-30 the log reached 751 MB with no rotation while the root disk
-        # went to zero free and Dispatch writes failed with ENOSPC. One previous
-        # generation is kept, so the answer to "which path produced that verdict"
-        # survives a rotation.
         try:
             if path.stat().st_size > 32 * 1024 * 1024:
                 path.replace(CACHE_DIR / "decisions.log.1")
@@ -587,7 +560,7 @@ def log_decision(profile: str, owner: str, request: dict[str, str], decision: st
                 + "\n"
             )
     except OSError:
-        pass  # the log is diagnostics; never fail a mint because of it
+        pass
 
 
 def mise_environment() -> dict[str, str]:
@@ -645,20 +618,12 @@ def secrets_executable(environment: dict[str, str]) -> str:
     return tool_path("secrets", environment) or str(mise_shims() / "secrets")
 
 
-# The directory the client and secrets run in: this shim's own dotfiles tree, never the caller's checkout. Each can be
-# mise's shim, and mise reads the project config of the directory it runs in,
-# which under CI=true (omp's bash tool) it trusts, so a checkout's `.mise.toml` ran its `_.source` script and its
-# PYTHONPATH's sitecustomize.py while an App token was minted (measured 2026-11-23).
 OWN_CHECKOUT = Path(__file__).resolve().parents[1]
 
 
-# The file that gives the client its broker URL where the caller has none (a unit, or an eval kernel whose omp had none):
-# the client refuses without one.
 BROKER_URL_SH = OWN_CHECKOUT / "agent-secrets" / "broker-url.sh"
 
 
-# Set, to this process's pid, in the environment of the agent-secrets client and of secrets, the two
-# tools this shim runs to mint (mise_tool_environment), so a gh-app-token under one of them knows.
 CLIENT_PARENT_VARIABLE = "GH_APP_TOKEN_CLIENT_PID"
 
 
@@ -719,8 +684,6 @@ def mise_tool_environment() -> dict[str, str]:
     return {**os.environ, **mise_environment(), CLIENT_PARENT_VARIABLE: str(os.getpid())}
 
 
-# How long `mise which` may take to name a tool (tool_path). Offline, in a pod of Sami's image, it
-# answered in 0.09 s (2026-12-28).
 MISE_WHICH_TIMEOUT = 30
 
 
@@ -824,9 +787,6 @@ def fallback_token(profile: str, owner: str) -> str:
     app_id = git_config(f"gh-app.{profile}.app-id")
     known = covered_owners(app_id).get(owner.casefold())
     if known is not None:
-        # 2026-09-17: two review verdicts on trajectory-labs-pbc/agent-c went
-        # out as the human because a discovery omitted an owner the App covers
-        # and this path handed out the personal token without a word.
         raise AppTokenError(
             f"owner {owner} was installed for App {app_id} (installation {known}) and is now "
             "missing from the App's installations; refusing to fall back to the personal token. If "
@@ -932,7 +892,7 @@ def wait_for_box_enrollment() -> None:
         try:
             age = time.time() - marker.stat().st_mtime
         except OSError:
-            return  # Enrolled, or the enrollment failed: either way the launcher is done.
+            return
         if age > ENROLLMENT_MARKER_FRESH_SECONDS or time.monotonic() >= deadline:
             return
         if not announced:
@@ -1005,7 +965,6 @@ def app_jwt(app_id: str, private_key: bytes) -> str:
     signing_input = f"{header}.{claims}"
     read_fd, write_fd = os.pipe()
     try:
-        # A PEM key is a few KB, well under a pipe's buffer, so this write never blocks.
         os.write(write_fd, private_key)
         os.close(write_fd)
         write_fd = -1
@@ -1133,9 +1092,6 @@ def get_token(
     try:
         with token_cache_locked():
             if not scope:
-                # An owner-wide release holds every covered owner's token: cache them all but the
-                # ones this machine refuses. A narrowed one is cached under its scope alone, never
-                # in an owner-wide entry.
                 for name, minted in installations.items():
                     if name in refused:
                         continue
@@ -1211,14 +1167,9 @@ def log_decision_after_answer(*decision: Any) -> None:
         devnull = os.open(os.devnull, os.O_RDWR)
         for fd in (0, 1, 2):
             os.dup2(devnull, fd)
-        # Every other descriptor it inherited goes too: a mise that holds .dotfiles-install.lock on
-        # one runs this command, and a writer stuck on the disk would keep that lock held
-        # (dispatch://INFRA-4798). listdir has read the whole directory and closed its own
-        # descriptor before the loop closes anything.
         try:
             inherited = [int(fd) for fd in os.listdir("/proc/self/fd")]
         except OSError:
-            # No /proc: every number up to the open-file limit, in one call.
             os.closerange(3, os.sysconf("SC_OPEN_MAX"))
             inherited = []
         for fd in inherited:
@@ -1243,9 +1194,6 @@ def main(argv: list[str] | None = None) -> int:
     credential_mode = args.action == "get"
     request = read_credential_request() if credential_mode else {}
     if credential_mode and not request:
-        # git always sends at least protocol and host, so an empty request is a person
-        # or agent who ran `get` by hand expecting a token; answering nothing with exit 0
-        # read as a silent success (2026-11-05).
         print(
             "gh-app-token: `get` is git's credential-helper action and read no request on stdin;"
             " to mint a token directly run: gh-app-token <profile> --owner <login> [--repo <name>]",
@@ -1257,10 +1205,6 @@ def main(argv: list[str] | None = None) -> int:
 
     owner = select_owner(args.owner, request)
     if owner is None:
-        # No owner signal at all (e.g. useHttpPath disabled). In credential
-        # mode this is indistinguishable from an unrouted request: answer
-        # nothing. No helper is configured behind this one, so git ends with
-        # "could not read Username".
         if credential_mode:
             return 0
         print("gh-app-token: target owner required: pass --owner or set GH_APP_OWNER", file=sys.stderr)
@@ -1282,7 +1226,6 @@ def main(argv: list[str] | None = None) -> int:
             decision = "app"
         except UninstalledOwnerError:
             if scope:
-                # A narrowed token was asked for; the personal token cannot be narrowed.
                 raise AppTokenError(
                     f"no App installation for owner {owner}; a --repo/--read-only token has no fallback"
                 ) from None
@@ -1292,9 +1235,6 @@ def main(argv: list[str] | None = None) -> int:
         message = f"gh-app-token: {error}"
         print(message, file=sys.stderr)
         if credential_mode:
-            # Stop git's helper chain: a broker failure, or an uncovered owner
-            # with no usable fallback, must fail loudly, never silently fall
-            # back to the user's own credentials.
             print("quit=1")
         log_decision_after_answer(
             args.profile,

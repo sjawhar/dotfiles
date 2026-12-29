@@ -27,7 +27,6 @@ DOTFILES = Path(__file__).resolve().parents[2]
 COMMITTED_URL = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
 PLACEHOLDER = "no reason given"
 
-# The recording client: one argument per line, then the broker URL it was given. It runs nothing.
 CLIENT = r"""#!/bin/sh
 for arg do printf '%s\n' "$arg"; done > "$CLIENT_LOG"
 printf '%s\n' "${AGENT_SECRETS_URL:-}" > "$CLIENT_LOG.url"
@@ -83,8 +82,6 @@ def problems(command: list[str], dotfiles_dir_set: bool = True) -> list[str]:
             environment["DOTFILES_DIR"] = str(DOTFILES)
         else:
             (root / "home" / ".dotfiles").symlink_to(DOTFILES)
-        # gws appends its own path and arguments to a tier command; a command that already
-        # names its own command after `--` gets nothing more.
         argv = command + (["gws-stand-in"] if command[-1] == "--" else [])
         result = subprocess.run(argv, env=environment, capture_output=True, text=True, timeout=30)
         if result.returncode != 0 or not log.exists():
@@ -99,7 +96,6 @@ def problems(command: list[str], dotfiles_dir_set: bool = True) -> list[str]:
         reason = args[args.index("--reason") + 1] if "--reason" in args[:-1] else ""
         if not reason.strip() or reason.lower().startswith(PLACEHOLDER):
             found.append(f"the reason is {reason!r}")
-        # agent-secrets exports the grant under the name it asked for, so mailbox __mint must read that name.
         if "__mint" in command and args and command[command.index("--env") + 1] != args[0]:
             found.append(f"mailbox __mint --env reads {command[command.index('--env') + 1]}, and the client exports {args[0]}")
         return found
@@ -125,8 +121,6 @@ def gws_broker_tiers() -> list[tuple[str, str, list[str]]]:
 
 class BrokerCallersTest(unittest.TestCase):
     def test_there_are_commands_to_check(self) -> None:
-        # Eight gws tiers, six mailbox commands and the Retell MCP server ask the broker today; an
-        # empty set would pass every row below with nothing checked.
         self.assertEqual(len(broker_commands()), 15, sorted(broker_commands()))
 
     def test_each_command_gives_the_client_the_url_its_name_and_its_own_reason(self) -> None:

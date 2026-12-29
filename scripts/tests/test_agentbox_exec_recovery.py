@@ -36,15 +36,9 @@ OCI_FAILURE = (
     "openat2 fsmount:fscontext:proc/thread-self/fd/: operation not permitted"
 )
 
-# The first `docker inspect` of the kill regression hangs this long, past every budget below, so
-# that only a kill ends it. The test gives one inspect call INSPECT_LIMIT, through docker_timeout's
-# own `limit`, and the whole observation INSPECT_DEADLINE.
 INSPECT_HANG = 120
 INSPECT_LIMIT = 2.0
 INSPECT_DEADLINE = 30.0
-# That `docker inspect`: a disposable process that sleeps while the test keeps the `hang-inspect`
-# marker, and answers from `inspect-answer` after the test takes it away. Bash with no import and
-# no fork, so an answer costs about 4 ms, and `exec` leaves one process for the kill to end.
 HANGING_INSPECT = """\
 [[ ! -e "$FIXTURE_ROOT/hang-inspect" ]] || exec sleep "$FIXTURE_HANG"
 exec cat "$FIXTURE_ROOT/inspect-answer"
@@ -333,7 +327,6 @@ class RecoveryFixture:
         work = root / "original-work"
         work.mkdir()
         (work / "persisted").write_text("work that belongs to this box\n")
-        # A former launcher has already left this box running. Its PID is absent from the test host proc.
         (records / f"{BOX}.info").write_text(f"box={BOX}\nlauncher=595409\nlauncher_start=42\n")
         self.env = {**os.environ, "HOME": str(self.home), "AGENTBOX_BOX": "", "DOTFILES_DIR": str(DOTFILES),
                     "PATH": f"{root}/bin:/usr/bin:/bin", "AGENTBOX_SELF_COPY": "",
@@ -792,13 +785,6 @@ def test_renewal_recheck_timeout_keeps_the_waiter_for_a_new_generation(recovery:
         assert recovery.calls("attach") == recovery.calls("rm") == []
 
 
-# The cases above raise TimeoutExpired from a wrapper around `command`, so the Docker double has
-# always exited on its own and no test since has run a real `docker inspect` to its timeout. That
-# the timed-out process is dead before the retry goes out was left unproven. Here the shipped
-# `command` (subprocess.run with a timeout) starts a real process that hangs, and this process
-# keeps every Popen the run started: `states[1]` is the exit status of the timed-out one at the
-# moment the retry is about to start, so -SIGKILL there is the kill, and None is the regression.
-# Reading it in the retry's own process instead would leave the kill a process start late.
 def test_a_timed_out_inspect_kills_its_docker_before_the_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -815,12 +801,9 @@ def test_a_timed_out_inspect_kills_its_docker_before_the_retry(
     started: list[subprocess.Popen[str]] = []
     states: list[list[int | None]] = []
 
-    # Only the clock shrinks, through docker_timeout's own `limit`, as the renewal check passes 60.
     def one_inspect(deadline: float | None, limit: float = INSPECT_LIMIT) -> float:
         return budget(deadline, limit)
 
-    # Reads the inspections started so far, then starts the real one: every kill, wait and timeout
-    # here is the shipped code's. Only the first of them finds the marker and hangs.
     def watched(*args: object, **kwargs: object) -> subprocess.Popen[str]:
         if args[:1] != (("docker", "inspect", "--type", "container", CID),):
             return start_process(*args, **kwargs)
@@ -1064,7 +1047,6 @@ def attached_launcher(recovery: RecoveryFixture) -> Iterator[tuple[subprocess.Po
         (node / "cmdline").write_text(f"docker\0run\0--name\0{BOX}\0")
         yield host, waiter
     finally:
-        # Failures can leave the waiter held for a retry. Unblock only these fixture processes.
         host.terminate()
         host.wait(timeout=5)
         if waiter_fd is not None:
@@ -1173,7 +1155,6 @@ def test_recovery_controls_leave_the_box_running(recovery: RecoveryFixture, cond
     elif condition == "stale":
         write_report(recovery.run_user / "agentbox-session", 44, SID, str(recovery.transcript))
     elif condition == "reuse":
-        # A new runner can start a child at the same namespace PID as the old report.
         (recovery.run_user / "agentbox-runner").write_text("version=1\npid=2\n")
     else:
         container = json.loads(recovery.container.read_text())

@@ -1,13 +1,4 @@
 #!/bin/bash
-# Link the runtime DSN and proxy units for host and agentbox sessions. This installer is separate
-# from install.sh and enables nothing; it prints the commands to arm the session database route.
-#
-# Run it on sami-devbox. The machine's Application Default Credentials must be a service account
-# with roles/cloudsql.client and roles/cloudsql.instanceUser on theorem-agent-infra and an IAM
-# database user on agents-postgres that may write omp_sessions (agent-infra postgres/, config
-# boxWriterAccounts). On sami-devbox that account is the one the metadata server serves the host:
-# dev-box@theorem-agent-infra through the host's relay once ~/.config/agent-identity/account names
-# it (installers/agent-identity.sh), and the VM's attached account, dev-sjawhar@, before.
 set -euo pipefail
 # shellcheck source=SCRIPTDIR/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"

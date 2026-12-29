@@ -73,8 +73,6 @@ class JjHarness(Harness):
         (self.repo / "omp/plugins/installed_plugins.json").write_text(json.dumps(installed))
         self.omp_log = self.home.parent / "omp.log"
         os.environ["FAKE_OMP_LOG"] = str(self.omp_log)
-        # The team catalog's one registration, still named verification-skills, so its step fetches
-        # it and moves nothing; an upgrade installs 2.0.0, the lock's entry.
         state = self.home.parent / "omp-state.json"
         os.environ["FAKE_OMP_STATE"] = str(state)
         fake_omp.write_state(state, {
@@ -172,11 +170,6 @@ class JjFollow(JjHarness):
             self.assertFalse(call["has_pi_profile"])
 
     def test_a_commit_main_holds_as_a_squash_merge_is_dropped_and_the_checkout_lands_on_main(self) -> None:
-        # dotfiles-publish lands a commit by squash-merging its pull request, so main holds its
-        # change under another commit id; when main moved under the pull request, the original stays
-        # under the working copy. Follow's dotfiles-sync abandons it and puts the working copy on
-        # main, and no file moves backwards: the upstream change arrives, the published edit and
-        # the local files stay.
         (self.repo / "published").write_text("my published edit\n")
         self.jj("commit", "--quiet", "-m", "mine", "published")
         original = self.jj("log", "-r", "@-", "--no-graph", "-T", "change_id")
@@ -220,13 +213,10 @@ class JjFollow(JjHarness):
         self.assertIn("DOTFILES SYNC REFUSED", first[0])
         self.origin.rename(self.origin.with_name("unreachable.git"))
 
-        # The sync stops at its fetch and judges nothing, so no message says the refusal cleared.
         self.assertEqual(self.run_follow(now=1_000_600.0), [])
 
     def test_a_remote_or_branch_other_than_origin_main_is_refused_before_the_checkout_moves(self) -> None:
-        # dotfiles-sync moves @ onto main@origin only, so jj mode must not run it for another ref.
         (self.repo / "omp/plugins/omp-plugins.lock.json").write_text("interrupted marketplace lock\n")
-        # The second run's refusal is the same open condition, so it makes no second report.
         for overrides, new_messages in (({"branch": "release"}, 1), ({"remote": "upstream"}, 0)):
             with self.subTest(**overrides):
                 parent = self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id")
@@ -302,7 +292,6 @@ class JjSyncFailures(JjHarness):
         self.assertEqual(self.run_follow(), [])
         self.origin.rename(self.origin.with_name("unreachable.git"))
 
-        # --fetch-grace is 3 (Harness.options): two failed runs are quiet, the third reports it.
         self.assertEqual(self.run_follow(now=1_000_600.0), [])
         self.assertEqual(self.run_follow(now=1_001_200.0), [])
         third = self.run_follow(now=1_001_800.0)
@@ -313,8 +302,6 @@ class JjSyncFailures(JjHarness):
             self.assertEqual(path.read_bytes(), want)
 
     def test_omp_steps_do_not_inherit_a_legion_sessions_agent_dir(self) -> None:
-        # A run by hand from a Legion session carries all three variables. omp uses
-        # PI_CODING_AGENT_DIR when no profile is named; scripts/omp-teleport unsets all three.
         legion_agent_dir = str(self.home / ".omp/profiles/legion/agent")
         os.environ.update(OMP_PROFILE="legion", PI_PROFILE="legion", PI_CODING_AGENT_DIR=legion_agent_dir)
 
@@ -338,8 +325,6 @@ class JjSyncFailures(JjHarness):
         self.assertNotIn("dotfiles-sync-anchor", self.jj("bookmark", "list", "-T", 'name ++ "\\n"'))
 
     def test_trial_failure_refusal_deletes_the_anchor_bookmark(self) -> None:
-        # dotfiles-sync's third refusal of a moved working copy, "could not trial-rebase", must
-        # clean up like its CONFLICT refusals. @ holds the two local files, so the sync trials it.
         fake_jj = Path(os.environ["PATH"].split(os.pathsep)[0]) / "jj"
         fake_jj.unlink()
         fake_jj.write_text(
@@ -353,7 +338,6 @@ class JjSyncFailures(JjHarness):
         self.assertNotIn("dotfiles-sync-anchor", self.jj("bookmark", "list", "-T", 'name ++ "\\n"'))
 
     def test_a_failed_jj_command_in_the_sync_still_deletes_the_anchor_bookmark(self) -> None:
-        # Any jj step that fails under set -e ends the sync; the anchor must not outlive it.
         fake_jj = Path(os.environ["PATH"].split(os.pathsep)[0]) / "jj"
         fake_jj.unlink()
         fake_jj.write_text(
@@ -368,9 +352,6 @@ class JjSyncFailures(JjHarness):
         self.assertNotIn("dotfiles-sync-anchor", self.jj("bookmark", "list", "-T", 'name ++ "\\n"'))
 
     def test_a_held_sync_lock_is_named_not_reported_as_a_timeout(self) -> None:
-        # Follow kills dotfiles-sync after 2 x --fetch-timeout, and the sync waits
-        # DOTFILES_SYNC_LOCK_WAIT (300 s by default) for its lock, so the sync's own refusal
-        # must arrive before the kill. Scaled down: --fetch-timeout 1, a 2 s kill.
         handle = (self.repo / ".git/dotfiles-sync.lock").open("w")
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
@@ -419,8 +400,6 @@ class JjKnivesRegistry(RegistryCopy, JjHarness):
         self.assertIn("is on main, but a post-update step failed", first[0].splitlines()[0])
         self.assertIn("KNIVES REGISTRY NOT WRITTEN", first[0])
         self.assertIn("mktemp: failed to create file via template", first[0])
-        # The next run's sync is refused: a local edit conflicts with main's, so it never reaches
-        # the render, and the copy still holds nothing.
         (self.repo / "shared.txt").write_text("local edit\n")
         (self.upstream / "shared.txt").write_text("upstream edit\n")
         self.commit_upstream("conflict")

@@ -1,46 +1,13 @@
 #!/bin/bash
-# git-trailer-hooks: shims/git points `core.hooksPath` here for the agent-session `git merge`,
-# `git pull`, `git cherry-pick` or `git revert` that needs an Omp-Session trailer.
-# Every hook name here is a link to this file.
-#
-# These commands take no --trailer, so prepare-commit-msg adds `Omp-Session: $OMP_SESSION_ID`
-# unless the same line is there already, the id is malformed, scripts/omp-session-trailer says
-# no, or a rebase is replaying commits (`pull --rebase`, a rebase started from a hook): a
-# replayed commit keeps the trailer of the session that made it.
-#
-# Then every hook, prepare-commit-msg included, runs the hook git would have run without
-# shims/git's override, if there is one, with the same arguments and stdin, and exits with
-# its status. git appends that override, a last `-c core.hooksPath=<this directory>`, to
-# GIT_CONFIG_PARAMETERS, where every earlier -c, --config-env and the caller's own
-# GIT_CONFIG_PARAMETERS already sit, and it reaches every hook. So this takes that one entry
-# back out (the last one equal to it: a git run inside a hook appends its own after it), and
-# leaves every entry the caller set: a hooks directory the caller chose there, or in any
-# config file, is the one whose hook runs, and that hook sees the caller's environment.
 set -euo pipefail
 
 name="${0##*/}"
 here="$(cd -P -- "${0%/*}" && pwd)"
 
-# A cherry-pick, revert, merge or pull REPLAYS a commit someone else may have authored, and none
-# of them is a rebase, so the rebase-directory test below does not catch them. An outside
-# contributor's commit has no trailer of its own, so `ifexists=addIfDifferent` ADDS ours and the
-# message claims their work was made by this session. Measured 2026-11-10 by TOOLS while
-# cherry-picking Yikai-Liao's 1b394ff1 for oss-verify#176 (dispatch://OSSV-142), and reproduced
-# here: a foreign-author cherry-pick in a clone WITH A REMOTE comes out stamped.
-#
-# Stamp a replayed commit only on positive proof its author is ours. This FAILS CLOSED: when the
-# lookup fails we leave the message alone, because a missing trailer on our own commit is
-# bookkeeping, while a wrong one on someone else's is a false claim of authorship in a public
-# repository. `command git` is deliberate - shims/git prints its own lines, which would otherwise
-# land inside a --format=%ae capture.
 replay_blocks_trailer=0
-# Only the trailer below reads this.
 if [[ "$name" == prepare-commit-msg ]]; then
     replaying=0
     replayed_author=""
-    # Cherry-pick and revert ONLY: they replay another author's commit, preserving its author. A
-    # merge or pull writes a NEW commit authored by us, so it is ours to stamp even when what it
-    # merges is foreign - including MERGE_HEAD here wrongly silenced merges (measured 2026-11-10).
     for _head in CHERRY_PICK_HEAD REVERT_HEAD; do
         _p="$(git rev-parse --git-path "$_head" 2> /dev/null)" || continue
         [[ -f "$_p" ]] || continue
@@ -60,15 +27,12 @@ if [[ "$name" == prepare-commit-msg && -n "${1:-}" &&
     [[ ! -d "$(git rev-parse --git-path rebase-merge)" && ! -d "$(git rev-parse --git-path rebase-apply)" ]] &&
     [[ $replay_blocks_trailer -eq 0 ]] &&
     "$here/../../scripts/omp-session-trailer" git > /dev/null 2>&1; then
-    # git merge writes MERGE_MSG without a final newline, and interpret-trailers
-    # would then glue the trailer onto the subject line.
     [[ ! -s "$1" || -z "$(tail -c 1 -- "$1")" ]] || printf '\n' >> "$1"
     git -c trailer.Omp-Session.ifexists=addIfDifferent interpret-trailers --in-place \
         --trailer "Omp-Session: $OMP_SESSION_ID" "$1"
 fi
 
-# The entry as git writes it: 'key'='value', each quoted as sq_quote_buf in quote.c quotes.
-mine="${0%/*}" # as core.hooksPath names it: git runs <core.hooksPath>/<name>
+mine="${0%/*}"
 mine="${mine//\'/\'\\\'\'}"
 mine=" 'core.hooksPath'='${mine//!/\'\\!\'}' "
 p=" ${GIT_CONFIG_PARAMETERS-} "

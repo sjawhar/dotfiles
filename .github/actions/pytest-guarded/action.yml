@@ -47,17 +47,6 @@ inputs:
 runs:
   using: composite
   steps:
-    # Every test runs, or is on the skip list under its reason. The job fails on a failing test
-    # (pytest's exit code) and, through scripts/pytest-expected-skips, on a skip the list does not
-    # name, a listed test that ran, a list entry that names no test that skipped, and a test file
-    # that ran no test (it collected none, or skipped every one), unless the list names that whole
-    # file and pytest reports a skip from it, a module-level skip included. pytest_collected_ids,
-    # beside this file, records in the report the node id and the file pytest collected each test
-    # under: junit files a test under the file that defines it.
-    # scripts/tests/test_pytest_expected_skips.py tests each failure the guard reports. A shard
-    # leaves the guard to the job that reads every shard's files, which holds each test file pytest
-    # found, not only those the guard's walk finds, to one shard and a test that ran
-    # (scripts/tests/test_pytest_shard.py).
     - name: pytest, then the skip-list guard
       shell: bash
       env:
@@ -102,8 +91,6 @@ runs:
         run_pytest -rs -o junit_family=xunit1 --junitxml="$report" "${args[@]}" "$TESTS" || rc=$?
         [[ -n "$SHARD" ]] || scripts/pytest-expected-skips "$report" "$TESTS" || rc=1
         exit "$rc"
-    # The report names each test and its result, for reading what a run collected and ran; a
-    # shard's artifact also holds the lists of test files it found and collected.
     - uses: actions/upload-artifact@v7
       if: always()
       with:

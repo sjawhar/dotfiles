@@ -48,7 +48,6 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
 
 
 def pytest_unconfigure(config):
-    # Once more after pytest's own "N passed, M skipped" line, for a reader who keeps only the tail.
     total = getattr(config, "_agentbox_sandbox_skips", 0)
     tr = config.pluginmanager.get_plugin("terminalreporter")
     if total and tr is not None:

@@ -1,24 +1,4 @@
 #!/usr/bin/env bash
-# The check that makes the gateway cutover safe, and the count that says when it is finished.
-#
-# Why it exists: on 2026-11-05 at 14:55Z the chain keys were renamed to model-gateway* while the
-# old OSS-named provider aliases still served live arms. A session on an alias matched NO chain
-# key and NO guard, fell through to `default` -- which is Claude -- and 64 turns of #18131
-# round 7 were written by Anthropic wearing a Sol verdict. Nothing failed; the answer was just
-# from the wrong family. So the cutover is not "read it carefully", it is these two readings.
-#
-# The literal old names below are GUARDS, not the gateway's name: the gateway is Theorem's model
-# gateway, reached through omp's built-in providers `anthropic`, `openai` and `google`
-# (dispatch://INFRA-5923). `ossv-model-gateway.tail12ec1c.ts.net` is the RETIRED VM's hostname,
-# matched here only to find sessions still on it.
-#
-# A chain KEY may name a retired provider id: that is a migration key, which sends a session saved
-# on the old selector to the same model under its built-in id (INFRA-5923, "The cutover"; the pinned
-# omp walks it on restore). It passes when it has a step and every step resolves, and the check
-# counts it; a key with no step, or with a step that does not resolve, fails like any other id.
-#
-#   gateway-cutover-check.sh          both sections
-#   gateway-cutover-check.sh --count  only the live-session count
 set -u
 models=${MODELS:-$HOME/.omp/agent/models.yml}
 dotfiles=${DOTFILES:-$HOME/.dotfiles}
@@ -27,11 +7,6 @@ count_sessions() {
     echo "== live sessions still pointing at the old gateway host =="
     local n=0 p
     for p in $(pgrep -x omp 2>/dev/null); do
-        # A session's provider set comes from the models file its profile resolved at launch;
-        # the surest live witness is the host it actually talks to, so read its open sockets'
-        # peer names via its own environment and config rather than trusting the repo.
-        # A box's omp runs as another uid, so its environ is unreadable here; the redirection
-        # fails before tr does, which 2>/dev/null on the pipe cannot catch. Skip, do not spew.
         [[ -r "/proc/$p/environ" ]] || continue
         if tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -q 'ossv-model-gateway'; then
             n=$((n + 1)); echo "  pid $p (environment names ossv-model-gateway)"
@@ -42,10 +17,6 @@ count_sessions() {
         "$HOME"/.omp/profiles/*/agent/models.yml 2>/dev/null | wc -l)
     echo "  model files still naming ossv-model-gateway: $inflight"
     echo "  sessions whose environment names it: $n"
-    # A zero here is not an all-clear, and saying so beside it is the point. A box's omp runs
-    # as another uid, so /proc/<pid>/environ is unreadable and this counts 0 whether or not
-    # that session is migrated. On 2026-11-07 it read 0 while 53 boxes had not yet restarted.
-    # The reading that CAN close it is the gateway's own call count, from the other side.
     echo "  NOTE: this count proves presence, never absence -- a box's environ is unreadable"
     echo "        here, so 0 means 'none seen', not 'none left'. Close it on the gateway's"
     echo "        own call count, not on this."

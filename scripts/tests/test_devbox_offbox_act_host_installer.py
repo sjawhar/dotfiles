@@ -51,11 +51,6 @@ def listener_fs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     rename, so the tests need no root and cannot write the host's /etc/ssh.
     """
     listener = tmp_path / "etc" / "ssh" / "offbox-watch"
-    # Each level is given its mode explicitly. `mkdir(parents=True, mode=0o755)` applies the mode
-    # to the LAST component only; every parent it creates takes 0777 & ~umask. On sami-devbox the
-    # umask is 002, so `etc` and `etc/ssh` came out 0775 and the installer refused them -- which
-    # is the installer behaving correctly and the fixture describing a tree it had not built.
-    # The suite passed where it was written, under umask 022, and failed the moment it ran here.
     listener.mkdir(parents=True, mode=0o755)
     for ancestor in (*reversed(listener.relative_to(tmp_path).parents), listener.relative_to(tmp_path)):
         if str(ancestor) != ".":
@@ -131,8 +126,6 @@ def test_a_from_that_is_not_one_node_is_refused(tmp_path: Path, value: str, beca
     (NODE_V6, NODE_V6),
     (f"{NODE_V6}/128", f"{NODE_V6}/128"),
     (f"{NODE_V4},{NODE_V6}", f"{NODE_V4},{NODE_V6}"),
-    # sshd's from= is comma-separated, so a space-separated pair is normalised rather than printed
-    # as one malformed pattern.
     (f"{NODE_V4} {NODE_V6}", f"{NODE_V4},{NODE_V6}"),
     (f"{NODE_V4}, {NODE_V6}", f"{NODE_V4},{NODE_V6}"),
 ])

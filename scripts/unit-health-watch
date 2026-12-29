@@ -64,30 +64,14 @@ import sys
 import time
 from pathlib import Path
 
-# Where a notice goes: Slack's #fleet-alerts, through scripts/fleet-alert, as program
-# unit-health-watch (dispatch://INFRA-7300's approved R2: alerts reach each fan through Slack, and no
-# alert route names a fan's role). The alert sink posts one line per key and UTC day.
 FLEET_ALERT = Path(__file__).resolve().parent / "fleet-alert"
 PROGRAM = "unit-health-watch"
-# fleet-alert defaults: 60 s for the publisher mint + 20 s for the fallback mint + 20 s to
-# publish + 6 s of kill grace (2 s per call) + 14 s for startup and reporting.
 POST_TIMEOUT = 120.0
-# Every notice of a run is delivered by DELIVERY_BUDGET seconds after the run starts, or not tried.
-# The unit's TimeoutStartSec is 180 s (devbox/unit-health-watch.service), and a run systemd kills
-# there saves no state: its next pass would post the same notices again and could die the same way.
-# The 30 s left are for the state file and the exit. A post is not started with less than
-# POST_MIN_SECONDS left; its notice waits for the next pass.
 DELIVERY_BUDGET = 150.0
 POST_MIN_SECONDS = 10.0
-# What came of one notice (tell_box_owner): said; tried and not taken; or not tried, because what
-# was left of the run's time could not hold it.
 TOLD, FAILED, NOT_TRIED = "told", "failed", "not tried"
-# How many times a run's message is tried before it is dropped: the pass that found it and up to
-# three more (run_once's `pending_alerts`).
 RUN_ALERT_TRIES = 4
 
-# Where the state file goes, as the sibling watches place theirs: the big disk on an agent box,
-# ~/.local/state on a machine without one.
 _NVME_STATE = Path("/mnt/nvme/sami/tmp/unit-health-watch/state.json")
 DEFAULT_STATE = (
     _NVME_STATE
@@ -96,26 +80,25 @@ DEFAULT_STATE = (
     / "unit-health-watch/state.json"
 )
 
-# systemd's catalog ids for the records it writes about a unit (sd-messages.h).
 UNIT_STARTING = (
-    "7d4958e842da4a758f6c1cdc7b36dcc5"  # "Starting X..."      JOB_TYPE=start
+    "7d4958e842da4a758f6c1cdc7b36dcc5"
 )
 UNIT_STARTED = (
-    "39f53479d3a045ac8e11786248231fbf"  # "Finished/Started X" JOB_RESULT=done
+    "39f53479d3a045ac8e11786248231fbf"
 )
-UNIT_STOPPED = "9d1aaa27d60140bd96365438aad20286"  # "Stopped X" JOB_TYPE=stop
+UNIT_STOPPED = "9d1aaa27d60140bd96365438aad20286"
 UNIT_FAILED = (
-    "be02cf6855d2428ba40df7e9d022f03d"  # "Failed to start X"  JOB_RESULT=failed|...
+    "be02cf6855d2428ba40df7e9d022f03d"
 )
 UNIT_RESULT = (
-    "d9b373ed55a64feb8242e02dbe79a49c"  # "X: Failed with result 'R'." UNIT_RESULT=R
+    "d9b373ed55a64feb8242e02dbe79a49c"
 )
 UNIT_PROCESS_EXIT = (
-    "98e322203f7a4ed290d09fe03c09fe15"  # "Main process exited, code=..."
+    "98e322203f7a4ed290d09fe03c09fe15"
 )
-UNIT_RESOURCES = "ae8f7b866b0347b9af31fe1c80b127c0"  # "Consumed 1.2s CPU time."
+UNIT_RESOURCES = "ae8f7b866b0347b9af31fe1c80b127c0"
 UNIT_SKIPPED = (
-    "0e4284a0caca4bfc81c0bb6786972673"  # "skipped because of an unmet condition"
+    "0e4284a0caca4bfc81c0bb6786972673"
 )
 
 RUNNING_STATES = {"activating", "active", "deactivating", "reloading", "refreshing"}
@@ -128,7 +111,6 @@ ENABLED_STATES = {
     "generated",
 }
 
-# What a reader is told for each condition. One condition, one headline.
 HEADLINE = {
     "no-completion": "NO RUN COMPLETED",
     "killed": "RUNS KILLED AT THE TIME LIMIT",
@@ -139,69 +121,23 @@ HEADLINE = {
     "timer-stale": "EXPECTED TIMER HAS NOT RUN",
     "timer-no-completion": "NO RUN COMPLETED IN 3 PERIODS",
 }
-# The conditions judged from a timer this user manager has, one set per loaded unit.
 KINDS = ("no-completion", "killed", "dead-timer", "stuck")
-# The conditions judged from the expected list. They are about a timer the box may not have at
-# all, which has no unit, no service and no journal, so none of the four above can see it: they
-# are judged from a unit, and what this list is for is the unit that is not there. Keyed by
-# timer name, not by service.
 EXPECTED_KINDS = ("timer-missing", "timer-disabled", "timer-stale", "timer-no-completion")
-# What a unit's OnFailure= handler already says: a run that failed. A stopped timer and a run
-# that never ends fail nothing, so no handler hears of them.
 FAILURE_KINDS = ("no-completion", "killed")
 
-# The timers that must be enabled on this box, one name per line (devbox/expected-timers.txt).
-# Found beside this script and not by an absolute path, so a copy run from another checkout
-# reads that checkout's list; `--expected` overrides it.
 DEFAULT_EXPECTED = (
     Path(os.path.realpath(__file__)).parent.parent / "devbox/expected-timers.txt"
 )
-# A timer in that list that has not fired for more than this many of its own periods is said.
-# Three, not two: TIMER STOPPED FIRING already says a timer that stops while the box has it,
-# and this is the coarse net for a timer that came back wrong after a reset.
 EXPECTED_PERIODS = 3.0
 
-# RUN NEVER ENDS opened 13 times in a replay of this box's user journal (2026-11-01 10:50Z to
-# 11-03 03:34Z) at the old two-period floor, and every one of those runs ended by itself:
-# transcript-import (every 10 min, floor 22 min) ran 32-45 min, omp-transcript-offload (15 min,
-# 33 min) 36-40 min, a repository mirror (5 min, 15 min) 20-41 min, agent-files-archive (20 min,
-# 43 min) 69 and 88 min. The limit is twice the unit's own p99 run time when that is longer,
-# from the completed runs of the last two days (kept an hour in the state file), and for a
-# oneshot never past TimeoutStartSec + TimeoutStopSec. Twice the p95 left 12 of the 13 (the p95
-# of the runs before each one was 8-19 min); twice the p99 leaves 5, each a run past twice the
-# p99 of that unit's runs before it. Only a unit already running past its earliest limit needs
-# the history, so most passes read nothing more.
 RUN_TIME_LOOKBACK = 2 * 86400.0
 RUN_TIME_REFRESH = 3600.0
-# Every message fits one #fleet-alerts summary; the detail goes to a report file kept a week.
 MESSAGE_LIMIT = 600
 REPORT_KEEP = 7 * 86400.0
 
-# Report each session that is gone and will not be restarted automatically, every pass.
-#
-# THIS NEVER STARTS ANYTHING. It reads and it tells one person.
-#
-# A session is dead when all three hold:
-#   - the restart registry has an entry for it saying auto_restart=yes;
-#   - no process holds its transcript open. `sudo -n fuser` is the test, run on the host, where
-#     it sees the holders inside agent boxes too (proved 2026-11-04 21:52Z on 01a1a292,
-#     01a1a688 and 01a170e0). A fuser that cannot run at all decides nothing: no session is
-#     called dead on a failed test;
-#   - its transcript has not been written for DEAD_SESSION_SILENCE. A live session writes a
-#     line per tool call; fifteen minutes of nothing, with no process holding the file, is a
-#     session that ended rather than one that is thinking.
-# Each newly dead id is said once. An id that comes back -- held again, or written again --
-# clears, so a later death of the same id is said again.
 DEAD_SESSION_SILENCE = 900.0
 DEFAULT_RESTART_REGISTRY = Path("/mnt/durable/sami/restart-registry/sessions")
-# The planned-reboot flag: while this file exists, dead sessions are counted and logged and
-# nobody is told. It sits beside the registry, where whoever runs the window is already
-# working, and it is a file rather than a time window so that forgetting to remove it is
-# visible in every run's log line.
 DEFAULT_REBOOT_WINDOW = Path("/mnt/durable/sami/restart-registry/reboot-window")
-# Where omp keeps this machine's transcripts, one directory per working tree. Only 12 of the
-# 78 registry entries name a `.jsonl` in their resume line, so the id in a transcript's file
-# name is what finds the other 66.
 DEFAULT_TRANSCRIPTS = Path.home() / ".omp/agent/sessions"
 
 
@@ -227,9 +163,6 @@ def human_time(seconds: float | None) -> str:
     if seconds < 172800:
         return f"{seconds / 3600:.1f}h"
     return f"{seconds / 86400:.1f}d"
-
-
-# ------------------------------------------------------------------------------- where notices go
 
 
 def post(key: str, text: str, timeout: float = POST_TIMEOUT) -> tuple[bool, str]:
@@ -273,9 +206,6 @@ def tell_box_owner(key: str, text: str, deliver_by: float) -> str:
         return TOLD
     log(f"COULD NOT POST to #fleet-alerts: {why}: {text}")
     return FAILED
-
-
-# ------------------------------------------------------------- sessions nobody will restart
 
 
 def registry_entries(directory: Path) -> list[dict]:
@@ -349,12 +279,6 @@ def entry_transcript(entry: dict, index: dict[str, str] | None = None) -> str:
     return (index or {}).get(entry.get("session", ""), "")
 
 
-# One scan for every session, not one call each. `fuser` walks every process's descriptors, so it
-# costs the same whether it is asked about one file or a hundred: on 2026-11-05 this box ran 11,205
-# processes in 75 agent boxes and one `sudo -n fuser` took 8.4 s, so the 100-entry registry cost
-# about 840 s against this unit's 180 s limit. The watch was killed on every run from then on
-# (`Result: timeout`, 2 min 57 s of CPU), which is to say the watch that reports silence went
-# silent itself. One pass over /proc/*/fd answers for every path at once and took 0.63 s.
 _HELD: dict[str, set[str]] | None = None
 
 
@@ -385,7 +309,6 @@ def held_transcripts() -> dict[str, set[str]] | None:
             timeout=60,
         )
         paths = {
-            # A process holding a file that has since been removed reads "<path> (deleted)".
             line.removesuffix(" (deleted)")
             for line in (text.strip() for text in out.splitlines())
             if line.startswith("/")
@@ -425,7 +348,6 @@ def session_live(session: str) -> bool | None:
         done = subprocess.run([live, session], capture_output=True, text=True, timeout=90)
     except (OSError, subprocess.SubprocessError):
         return None
-    # 0 live, 1 not live, 3 "cannot tell from inside a box" -- anything else is not an answer.
     if done.returncode == 0:
         return True
     if done.returncode == 1:
@@ -454,7 +376,6 @@ def dead_sessions(
     for entry in registry_entries(directory):
         transcript = entry_transcript(entry, index)
         if not transcript:
-            # No transcript anywhere for this id: nothing to judge, and nothing invented.
             continue
         judged += 1
         try:
@@ -465,10 +386,6 @@ def dead_sessions(
             continue
         if transcript_held(transcript) is not False:
             continue
-        # The descriptor test says nobody holds the transcript. That is necessary and not
-        # sufficient, so the canonical test has to agree before anyone is told a session is gone.
-        # `session_live` returning None means it could not answer, and an unanswered question is
-        # not a death: say nothing rather than send a person to resume a live session.
         if session_live(entry.get("session", "")) is not False:
             continue
         found.append(
@@ -498,11 +415,6 @@ def dead_session_message(item: dict, registry: str, host: str) -> str:
     inherited by nobody -- so it gets whatever room is left after the facts, and the entry file
     is named for the rest of it and for the resume command.
     """
-    # What actually restarts a session on sami-devbox is devbox-offbox-watch, which runs OFF the
-    # box on sami-rocqperf every five minutes and restarted two sessions on 2026-11-07 alone. The
-    # old text here said nothing restarts them any more, which was true only of the on-box
-    # restarter that INFRA-993 removed, and sent readers looking for a person when the watch was
-    # already handling it.
     restart = (
         "The registry says auto_restart=yes, so devbox-offbox-watch (on sami-rocqperf, every"
         " 5 min) should bring it back; if it has not within about 10 minutes, its refusal says"
@@ -552,10 +464,6 @@ def report_dead_sessions(
     alive = {item["session"] for item in found}
     for session in [sid for sid in known if sid not in alive]:
         known.pop(session)
-    # The planned-reboot window. Its deaths are expected, so they are recorded as seen and
-    # never said, now or when the window ends: a reboot that takes 60 sessions down must not
-    # arrive as 60 messages an hour later. A session that dies after the flag is removed is
-    # new again and is said.
     quiet = Path(options.reboot_window).exists()
     host = socket.gethostname()
     said = []
@@ -574,7 +482,6 @@ def report_dead_sessions(
             continue
         key = f"{PROGRAM}/{host.split('.')[0]}/session-gone/{item['session']}"
         if tell_box_owner(key, message, options.deliver_by) != TOLD:
-            # Not recorded as said, so the next pass tells it again.
             continue
         said.append(item["session"])
         known[item["session"]] = now
@@ -587,8 +494,6 @@ def report_dead_sessions(
     )
     return said
 
-
-# ------------------------------------------------------------------------------- systemd
 
 _SPAN_UNITS = {
     "us": 1e-6,
@@ -621,7 +526,6 @@ def parse_timespan(text: str) -> float | None:
     matched = False
     for number, unit in _SPAN_RE.findall(text):
         matched = True
-        # A bare number in a property value is microseconds.
         total += float(number) * (_SPAN_UNITS[unit] if unit else 1e-6)
     return total if matched else None
 
@@ -725,8 +629,6 @@ def show(units: list[str], properties: list[str], system: bool = False) -> dict[
             return True
         if load != "loaded":
             return False
-        # systemctl omits the unused timer schedule array; the other judgment fields
-        # must be present even when their value is empty.
         optional = {"TimersMonotonic", "TimersCalendar", "Documentation", "Conditions"}
         if any(key not in props for key in properties if key not in optional):
             return True
@@ -904,7 +806,6 @@ def timer_names() -> list[str] | None:
         return None
     for line in files.splitlines():
         parts = line.split()
-        # A template file is not a timer that runs.
         if (
             len(parts) >= 2
             and parts[0].endswith(".timer")
@@ -962,7 +863,6 @@ def discover() -> list[dict] | None:
                 "service_substate": first(service, "SubState"),
                 "timeout_start": parse_timespan(first(service, "TimeoutStartUSec")),
                 "timeout_stop": parse_timespan(first(service, "TimeoutStopUSec")),
-                # The units its OnFailure= starts: a handler that says this unit's failures.
                 "on_failure": first(service, "OnFailure").split(),
                 "documentation": documentation,
                 "invocation": first(service, "InvocationID"),
@@ -978,8 +878,6 @@ def discover() -> list[dict] | None:
         )
     return found
 
-
-# ------------------------------------------------------------------------------- the journal
 
 JOURNAL_FIELDS = (
     "MESSAGE_ID,JOB_TYPE,JOB_RESULT,UNIT_RESULT,USER_INVOCATION_ID,MESSAGE,USER_UNIT"
@@ -1158,7 +1056,7 @@ def system_journal_records(
 
 def text_of(record: dict) -> str:
     message = record.get("MESSAGE")
-    if isinstance(message, list):  # journald hands non-UTF-8 text as a byte list
+    if isinstance(message, list):
         message = bytes(value for value in message if isinstance(value, int)).decode(
             "utf8", "replace"
         )
@@ -1180,7 +1078,6 @@ def runs_from_records(records: list[dict]) -> dict[str, list[dict]]:
             or record.get("JOB_RESULT") == "skipped"
             or "was skipped because of an unmet condition check" in text
         )
-        # A skipped system service can retain the previous invocation ID.
         invocation = (
             f"skip-{when:.6f}" if skipped else
             record.get("USER_INVOCATION_ID") or record.get("INVOCATION_ID") or f"t{when:.6f}"
@@ -1355,9 +1252,6 @@ def own_line_for(
     return last_own_line(service, since, until)
 
 
-# ------------------------------------------------------------------------------- judgement
-
-
 def window_for(unit: dict, options: argparse.Namespace) -> float:
     """The last hour, or two periods and the timer's slack when that is longer, so a unit that
     fires hourly or daily always has a run inside its window. A `max_run` from the expected list
@@ -1485,11 +1379,6 @@ def stuck_limit(
     ends = systemd_ends(unit)
     if ends and ends < limit:
         limit, source = ends, "its TimeoutStartSec + TimeoutStopSec"
-    # The owner's own figure wins over all of it, including systemd's. agent-files-archive is
-    # the case this exists for: OnUnitInactiveSec=20min and a normal cycle of 5-7 min, so the
-    # floor is 22 min, and after the reset of 2026-11-04 one run took 47 minutes because the
-    # shared request budget of its tracker client sleeps while every lane re-downloads at
-    # once. RUN NEVER ENDS opened at 43 min on a run that was working. Its owner asked for 3 h.
     if unit.get("max_run"):
         limit = float(unit["max_run"])
         source = f"its max_run in {options.expected}"
@@ -1590,11 +1479,6 @@ def clears(
     return True
 
 
-# ------------------------------------------------------------------------- the expected timers
-
-
-# A line of the expected list: a timer name, then optional `key=value` fields. A value runs to
-# the next `key=` or to the end of the line, so `owner=01a16553 MACH` is one value.
 _FIELD_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|\Z)")
 _EXPECTED_READ: dict[tuple[str, float, int], tuple[dict[str, dict], str]] = {}
 
@@ -1780,10 +1664,6 @@ def judge_expected(
         elif (
             live
             and unit.get("period")
-            # A timer whose service is running has not stopped: an OnUnitInactiveSec timer is
-            # not even armed until the run ends. agent-files-archive fires 20 min after each
-            # run ends and a run of it may take 3 h (its max_run), so the clock below would
-            # otherwise say HAS NOT RUN of a unit that is working.
             and unit.get("service_state") not in RUNNING_STATES
         ):
             base = unit.get("last_trigger") or unit.get("timer_since")
@@ -1973,8 +1853,6 @@ def expected_text(
             verdict += f" (service {unit['service_state']})"
         if unit.get("max_run"):
             verdict += f" (max_run {human_time(unit['max_run'])})"
-        # A timer with no unit file reads ActiveState=inactive like a timer between runs, so
-        # the column says its LoadState instead: that is the difference the reader needs.
         load = unit.get("load_state") or "not-found"
         state = (
             "unknown" if unit.get("unknown") else
@@ -1987,9 +1865,6 @@ def expected_text(
             f" {(unit.get('owner') or '-')[:20]:<20}  {verdict}"
         )
     return "\n".join(lines)
-
-
-# ------------------------------------------------------------------------------- reading
 
 
 def reading(
@@ -2072,8 +1947,6 @@ def report_text(
         )
     return "\n".join(lines)
 
-
-# ------------------------------------------------------------------------------- alerts
 
 ADVICE = {
     "no-completion": "Every check this unit makes is off while this holds, and its own alerts are"
@@ -2240,9 +2113,6 @@ def fit(head: str, items: list[str], tail: str, limit: int = MESSAGE_LIMIT) -> s
     return compose(shown, 0)
 
 
-# ------------------------------------------------------------------------------- state
-
-
 class State:
     """The one file this watch owns: its open conditions.
 
@@ -2283,9 +2153,6 @@ class State:
             pass
 
 
-# ------------------------------------------------------------------------------- one run
-
-
 def assess(
     options: argparse.Namespace,
     now: float,
@@ -2300,8 +2167,6 @@ def assess(
     units = discover()
     if units is None:
         return None, {}, {}, {}, "user manager read failed"
-    # A `max_run=` in the expected list is the owner's own statement of how long a run of that
-    # unit may take; it is carried on the unit so stuck_limit uses it (see stuck_limit).
     entries, _ = expected_timers(Path(options.expected))
     for unit in units:
         entry = entries.get(unit["timer"]) or {}
@@ -2314,8 +2179,6 @@ def assess(
     if records is None:
         return units, {}, {}, {}, "user journal read failed"
     runs = runs_from_records(records)
-    # Only a run already past the earliest its limit can be may be NEVER ENDS, so only those
-    # units need their run time history.
     long_running = [
         unit
         for unit in periodic
@@ -2518,7 +2381,6 @@ def run_once(options: argparse.Namespace) -> int:
                     incidents[key] = {"opened_at": now, "why": why}
                     opened.setdefault(service, {})[kind] = why
                 else:
-                    # Still true is no new fact: it is kept, and not said again.
                     incident["why"] = why
             elif incident and clears(
                 kind, unit, counts[service], findings[service], options
@@ -2527,8 +2389,6 @@ def run_once(options: argparse.Namespace) -> int:
                     f"{service} {HEADLINE[kind]} cleared after {human_time(now - incident['opened_at'])}"
                 )
                 incidents.pop(key)
-    # An expected timer keeps its own conditions. Its key is the timer name, never a service, so
-    # the two sets cannot collide.
     for name in sorted(states):
         if states[name].get("unknown"):
             log(f"  {name}: UNKNOWN ({states[name]['unknown']})")
@@ -2552,9 +2412,6 @@ def run_once(options: argparse.Namespace) -> int:
                     f"{name} {HEADLINE[kind]} cleared after {human_time(now - incident['opened_at'])}"
                 )
                 incidents.pop(key)
-    # A unit whose timer is gone cannot be judged; its conditions close with that said. A name
-    # taken out of the expected list closes the same way: whoever removed it decided it, and this
-    # watch says so once and forgets it.
     for key in sorted(incidents):
         name, _, kind = key.partition("|")
         if kind in EXPECTED_KINDS:
@@ -2623,9 +2480,6 @@ def run_once(options: argparse.Namespace) -> int:
                 for name, kinds in sorted(opened_expected.items())
                 for kind, why in kinds.items()
             ]
-            # The headline names what this run found. A run that found only a missing timer
-            # must not open with UNIT RUNS NOT COMPLETING: the reader reads the first words and
-            # goes to the journal of a unit that is not there.
             first_kind = next(
                 (
                     kind
@@ -2637,9 +2491,6 @@ def run_once(options: argparse.Namespace) -> int:
                 ),
                 "",
             )
-            # The machine's short name: on sami-devbox the full one is 54 characters of the 600,
-            # and with it the message lost the last cleared line it exists to carry. The report
-            # above names the full one.
             short = host.split(".")[0]
             head = (
                 f"UNIT RUNS NOT COMPLETING on {short}, for the box's owner: "
@@ -2647,23 +2498,8 @@ def run_once(options: argparse.Namespace) -> int:
                 else f"{HEADLINE[first_kind]} on {short}, for the box's owner: "
             )
             message = fit(head, items + [f"also {line}" for line in cleared], tail)
-        # A run that only clears posts nothing: fleet-alert cannot reply in its alert's thread, and
-        # a clear posted alone in #fleet-alerts reads as a new alert there. The report keeps it.
     prune_reports(options)
 
-    # The run's message, under a key of its own: this watch says each fact once by itself, so every
-    # message it decides to send is posted. It goes before the gone sessions, so a run whose posts
-    # are slow still says what it found, and the state is written right after it, with the news
-    # recorded as said. So a message not yet posted is kept in the state with its key
-    # (`pending_alerts`), and the next pass tries it before its own, oldest first, inside the same
-    # 150 s: nothing else would say it. One this run had no time to try waits as long as it takes.
-    # One that was tried and not taken (a failed gcloud or Pub/Sub call) counts the try (`failed`),
-    # and is tried on up to three more passes, then dropped with a log line that names its key. A
-    # retry under the same key is normally not posted twice: the alert sink claims each post as
-    # `agent-infra/<key>/<UTC day of the Pub/Sub publish time>` and skips one whose claim is done
-    # (agent-infra's envoy-cluster/alertsink.go, programPost and own). It can post twice when a try
-    # fleet-alert called failed had reached Pub/Sub and the retry is published on another UTC day,
-    # or when the sink could not save a claim as done or lost Slack's answer.
     if not options.dry_run:
         pending = list(state.data.get("pending_alerts", []))
         if message:
@@ -2696,10 +2532,6 @@ def run_once(options: argparse.Namespace) -> int:
         }
     state.commit(options)
 
-    # Sessions nobody will restart. Separate from everything above: its own message per id, each
-    # under its own key, in what is left of the run's time for its notices. It runs on a live pass
-    # only, since `--at` replays a past hour of the journal and the registry and the transcripts on
-    # disk are of now.
     if live:
         report_dead_sessions(state, options, now)
     state.close()
@@ -2839,7 +2671,6 @@ def main() -> int:
     options = parser.parse_args()
     if options.at is not None and not options.report:
         parser.error("--at reads the past and only works with --report")
-    # When every notice of this run must be delivered by (DELIVERY_BUDGET).
     options.deliver_by = time.monotonic() + DELIVERY_BUDGET
     return run_once(options)
 

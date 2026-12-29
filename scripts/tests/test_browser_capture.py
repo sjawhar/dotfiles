@@ -19,8 +19,6 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 CAPTURE = SCRIPTS / "browser-capture"
-# How long each secrets stub stalls. A run still going at BOUND_SECONDS waited on the
-# stall, and the bound stays well clear of interpreter start-up on a loaded machine.
 STALL_SECONDS = 60
 BOUND_SECONDS = STALL_SECONDS // 2
 
@@ -38,7 +36,6 @@ def uv(*args: str) -> str:
 
 def script_python(script: Path) -> str:
     """The interpreter uv builds for `script` from its `# /// script` header."""
-    # `find` only locates the environment; with none built it names a bare interpreter.
     uv("sync", "--quiet", "--script", str(script))
     return uv("python", "find", "--script", str(script)).strip()
 

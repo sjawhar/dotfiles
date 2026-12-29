@@ -49,7 +49,7 @@ class SshAgentContext(unittest.TestCase):
         (config / "gh-agent").mkdir(parents=True)
         (config / "gh-agent" / "hosts.yml").write_text("github.com:\n    oauth_token: placeholder\n")
         (config / "gh-agent" / "config.yml").write_text("")
-        self.work = self.tmp / "work"  # no repository here
+        self.work = self.tmp / "work"
         self.work.mkdir()
         self.base = {
             "PATH": os.pathsep.join([str(SHIMS), str(self.bin), "/usr/bin", "/bin"]),
@@ -60,8 +60,6 @@ class SshAgentContext(unittest.TestCase):
             "GH_LOG": str(self.log),
             "STUB_APP_TOKEN": "stub-app-token",
             "TMPDIR": str(self.tmp),
-            # The checks are off by default (scripts/leak-check.sh, dispatch://INFRA-3905); these
-            # cases run a call through them, so they name them on.
             "DOTFILES_LEAK_CHECK": "on",
         }
 
@@ -89,8 +87,6 @@ class SshAgentContext(unittest.TestCase):
         self.assertEqual(self.gh_calls(), [f"token=stub-app-token cfg={self.agent_cfg()} args=api user"])
 
     def test_a_persons_ssh_session_reaches_gh_as_the_person(self):
-        # Whatever this one command reads on stdin: a pipe into it is not an agent (review of
-        # INFRA-1538).
         for run in (run_with_tty, run_without_tty):
             with self.subTest(run=run.__name__):
                 self.log.write_text("")
@@ -101,8 +97,6 @@ class SshAgentContext(unittest.TestCase):
                 self.assertEqual(self.gh_calls(), self.as_person(["api", "user"]))
 
     def test_a_persons_pane_with_no_ssh_tty_reaches_gh_as_the_person(self):
-        # dispatch://INFRA-4089: Sami's own pane of a tmux server that never carried SSH_TTY holds
-        # SSH_CONNECTION and no SSH_TTY. The pane's terminal is the session's, piped stdin or not.
         for stdin in (None, ""):
             with self.subTest(piped=stdin is not None):
                 self.log.write_text("")
@@ -119,10 +113,6 @@ class SshAgentContext(unittest.TestCase):
         self.assertNotIn(NOTICE, result.stderr)
         self.assertEqual(self.gh_calls(), self.as_person(["api", "user"]))
 
-    # A machine that names gh-app.host-profile in its own git config (sami-devbox,
-    # installers/gh-app-host.sh) is NOT an exception to any of this. The first draft of INFRA-1538
-    # kept the host route for such a call and so lifted it out of the whole agent block: past the
-    # refusal of the person's own login and past the agent config directory (review of INFRA-1538).
     def host_profile(self) -> dict[str, str]:
         config = Path(self.base["XDG_CONFIG_HOME"]) / "git"
         config.mkdir(parents=True, exist_ok=True)
@@ -130,8 +120,6 @@ class SshAgentContext(unittest.TestCase):
         return {**self.base, "SSH_CONNECTION": SSH_CONNECTION}
 
     def test_a_targetless_call_over_ssh_takes_the_agent_route_on_a_host_profile_machine(self):
-        # The host route would leave GH_CONFIG_DIR alone and ask gh-app-token for an owner-wide token.
-        # Let this clean mutation reach the credential route after the private-names check.
         config = Path(self.base["XDG_CONFIG_HOME"]) / "gitleaks"
         config.mkdir()
         (config / "private-names.toml").write_text('[[rules]]\nid = "fixture"\nregex = "ssh-fixture-private-name"\n')

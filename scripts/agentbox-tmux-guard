@@ -58,21 +58,8 @@ PANE = os.environ.get("AGENTBOX_GUARD_PANE", "")
 SOCK = os.environ.get("AGENTBOX_GUARD_SOCK", "")
 STATE = os.environ.get("AGENTBOX_GUARD_STATE", "")
 TMUX_HINT = os.environ.get("AGENTBOX_GUARD_TMUX", "")
-# A box that sends nothing this long is not a client of ours (a real tmux binary that found the
-# socket sends binary imsg frames and no GO line, and must not hold the connection open). The
-# deadline is SIGALRM and not a socket timeout: `socket.socket(fileno=os.dup(0)).settimeout()`
-# sets O_NONBLOCK on the file DESCRIPTION, which the dup shares with fd 0, so stdin went
-# non-blocking and a request that had not arrived in the instant python reached it read as end
-# of input. Half of the calls from box agentbox-6378059a3ea1 failed that way at 03:01Z on
-# 2026-11-05 ("this socket is not tmux's protocol"), which left `$(tmux new-window -P -F ...)`
-# empty and the next command aimed at an empty target - refused, since an empty target is the
-# server's current pane and that is another session's.
 READ_TIMEOUT = 30
 
-# Every kill command, its aliases, and what a target of it names. tmux accepts any unambiguous
-# prefix, so a word is taken as a kill command when it is a prefix of one of these; a word that is
-# a prefix of several (`kill-s`, `k`) counts as all of them, which tmux itself would call
-# ambiguous and refuse anyway.
 KILLS = {
     "kill-server": "server",
     "kill-session": "session",
@@ -81,9 +68,6 @@ KILLS = {
     "kill-pane": "pane",
     "killp": "pane",
 }
-# Commands that cannot create a pane, so a run of them needs no before/after pane census. Anything
-# not listed gets one, including run-shell, if-shell and source-file, which can create panes
-# indirectly. Prefix-matched like the kills.
 NO_NEW_PANE = (
     "capture-pane", "capturep", "display-message", "display", "displayp", "display-panes",
     "has-session", "kill-pane", "killp", "kill-server", "kill-session", "kill-window", "killw",
@@ -96,34 +80,18 @@ NO_NEW_PANE = (
     "show-messages", "showmsgs", "show-options", "show", "show-window-options", "showw",
     "swap-pane", "swapp", "swap-window", "swapw", "wait-for", "wait",
 )
-# Commands that create a pane and take tmux's `-e NAME=VALUE`, with their aliases.
-# Prefix-matched like the kills.
 PANE_CREATORS = (
     "new-session", "new", "new-window", "neww", "split-window", "splitw", "respawn-pane",
     "respawnp", "respawn-window", "respawnw", "display-popup", "popup",
 )
-# Commands that run a shell command without making a pane, so they take no -e: their command is
-# wrapped in a shell of its own with the marker set for all of it. These flags take a value.
 SHELL_RUNNERS = ("run-shell", "run", "pipe-pane", "pipep")
 SHELL_RUNNER_VALUE_FLAGS = ("-c", "-d", "-t")
-# Commands that hand the SERVER a tmux command to run later, or in another session, where the
-# marker cannot follow: the environment of an if-shell condition is not the environment of its
-# branch, and a binding or a hook outlives the box that installed it. Refused (INFRA-1538).
-# if-shell is judged whole instead (if_shell_allowed), and only claude-envoy's guarded write,
-# which starts no shell and makes no pane of its own, passes.
 NESTED_TMUX_COMMANDS = (
     "bind-key", "bind", "set-hook", "confirm-before", "confirm",
     "command-prompt", "display-menu", "menu",
 )
-# The condition an if-shell -F may have: every `#` opens `&&:`, `||:`, `==:`, `!=:` or `!:`, whose
-# operands tmux 3.8 expands once, or a plain variable, and no `;` chains modifiers. A format starts
-# a shell through `#(`, and through a modifier that expands a value or an argument a second time
-# (E, T, and s, whose arguments format.c expands twice), which can build a `#(` out of text
-# holding none.
 COMPARING_CONDITION = re.compile(r"(?:[^#;]|#\{(?:&&:|\|\|:|==:|!=:|!:|[a-z_]+\}))*")
-# Text tmux's command parser (cmd-parse.y) reads as plain words split at whitespace and `;`.
 PLAIN_BRANCH = re.compile(r"[A-Za-z0-9_%@.,:/+; \t-]+")
-# The one word starting with `%` that parser takes as a word, not a directive: a pane id.
 PANE_WORD = re.compile(r"%[%0-9]*")
 
 
@@ -251,7 +219,6 @@ def if_shell_branch_allowed(branch: str) -> bool:
             continue
         if words[0] not in ("send-keys", "send"):
             return False
-        # The flags before the first key, as tmux reads them; a key may itself start with `-`.
         index = 1
         while index < len(words):
             word = words[index]
@@ -283,12 +250,6 @@ def tmux_bin() -> str:
     for directory in os.environ.get("PATH", "").split(":"):
         if directory:
             candidates.append(os.path.join(directory, "tmux"))
-    # The mise SHIM, not only an install path: on sami-devbox tmux 3.8 is reachable at
-    # ~/.mise/shims/tmux and at no */installs/*tmux*/*/bin/tmux, while the unit's PATH is
-    # systemd's, whose /usr/bin/tmux is 3.4. Without this the probe fell through to 3.4, every
-    # command the guard ALLOWED answered "server exited unexpectedly" against this 3.8 server,
-    # and only its refusals worked - measured in box agentbox-6378059a3ea1 at 03:03Z on
-    # 2026-11-05, which is what creating one live box before a fleet-wide reboot is for.
     candidates.append(str(home / ".mise/shims/tmux"))
     candidates.append(str(home / ".local/share/mise/shims/tmux"))
     for root in (home / ".mise/installs", home / ".local/share/mise/installs"):
@@ -297,8 +258,6 @@ def tmux_bin() -> str:
     for candidate in candidates:
         if not candidate or not os.access(candidate, os.X_OK):
             continue
-        # The shim refuses nothing here and execs the real binary, but it is a shell script: skip
-        # it so the cache holds the binary itself.
         probe = subprocess.run([candidate, "-S", SOCK, "list-sessions"],
                                capture_output=True, timeout=20, check=False)
         if probe.returncode == 0:
@@ -308,7 +267,6 @@ def tmux_bin() -> str:
                 except OSError:
                     pass
             return candidate
-    # Said in the log rather than left as tmux's own "server exited unexpectedly".
     log(f"no tmux client could talk to {SOCK}; tried {len(candidates)} candidates")
     return "tmux"
 
@@ -379,7 +337,6 @@ def may_create_pane(word: str) -> bool:
     return not any(name.startswith(word) for name in NO_NEW_PANE)
 
 
-# Server and client options sit before the first command word; these three take a value.
 SERVER_OPTION_WITH_VALUE = ("-c", "-f", "-T")
 
 
@@ -493,7 +450,7 @@ def mark_new_panes(args: list[str]) -> list[str]:
     prefix = f"env {marker} AGENT_SHIM_AGENT=1 "
     out: list[str] = []
     index = 0
-    while index < len(args):  # the server options, which sit before the first command word
+    while index < len(args):
         arg = args[index]
         if arg == "--":
             out.append(arg)
@@ -508,7 +465,7 @@ def mark_new_panes(args: list[str]) -> list[str]:
         index += 1
     starts_command = True
     awaiting_shell_command = False
-    if_shell: str | None = None  # the if-shell command word whose arguments are being read
+    if_shell: str | None = None
     if_shell_args: list[str] = []
     rest = args[index:]
     position = 0
@@ -523,8 +480,6 @@ def mark_new_panes(args: list[str]) -> list[str]:
             ends_command, word = False, arg
         if starts_command and word:
             if "if-shell".startswith(word):
-                # Read to the end of the command, then judged whole (if_shell_allowed); tmux
-                # takes any unambiguous prefix, and only if-shell starts with `i`.
                 if ends_command:
                     refuse_nested(word)
                 if_shell, if_shell_args = word, []
@@ -546,8 +501,6 @@ def mark_new_panes(args: list[str]) -> list[str]:
                 starts_command = ends_command
                 continue
         if if_shell is not None:
-            # tmux drops an argument that is only the `;` ending the command, and reads a
-            # trailing `\;` as a literal `;`.
             if not ends_command and arg.endswith("\\;"):
                 if_shell_args.append(arg[:-2] + ";")
             elif not ends_command or word:
@@ -561,18 +514,12 @@ def mark_new_panes(args: list[str]) -> list[str]:
             continue
         if awaiting_shell_command and not ends_command:
             if "C" in arg[1:] and arg.startswith("-"):
-                # run-shell -C: the argument is a tmux command the server runs, not a shell
-                # command of its own, so there is nothing here to mark.
                 refuse_nested("run-shell -C")
             if arg in SHELL_RUNNER_VALUE_FLAGS and position < len(rest):
                 out.extend([arg, rest[position]])
                 position += 1
                 continue
             if not arg.startswith("-"):
-                # The shell command: the first word that is not a flag. It goes to tmux as a
-                # FILE, whose path holds nothing tmux expands and nothing a shell splits, so
-                # the command arrives byte for byte; `env <markers> /bin/sh <path>` then runs
-                # all of it marked.
                 out.append(f"{prefix}/bin/sh {shell_command_file(arg)}")
                 awaiting_shell_command = False
                 continue
@@ -669,7 +616,7 @@ def check(args: list[str]) -> list[list[str]]:
                 f"  This box owns: {own_text}.")
         found = victims(kind, target, everything)
         if found is None:
-            continue  # tmux will report the bad target itself, in its own words.
+            continue
         panes, where = found
         foreign = [pane for pane in panes if pane not in own]
         if foreign:
@@ -717,9 +664,6 @@ def main() -> int:
     directory = cwd if cwd and os.path.isdir(cwd) else os.path.expanduser("~")
     done = subprocess.run([TMUX, "-S", SOCK, *args], capture_output=True, check=False,
                           cwd=directory)
-    # Nothing removes a command file from here: the file's own first line does that when its
-    # command starts, and a file whose command tmux has only QUEUED must survive a failure
-    # elsewhere in the same call (round 9 of dispatch://INFRA-1538).
     if census:
         remember_panes({row[0] for row in pane_table()} - before)
     respond(done.stdout, done.stderr, done.returncode)

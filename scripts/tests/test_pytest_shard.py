@@ -73,9 +73,6 @@ def plan(tmp: Path, count: int) -> list[list[str]]:
 
 
 def test_the_listed_files_are_those_pytest_collects_a_module_from(tmp_path):
-    # A file whose module skips or cannot import is still a test file, and so is a text file pytest's doctest plugin
-    # collects (test*.txt); a directory pytest does not walk into (a hidden one) holds none; a link to a directory is
-    # walked, as pytest walks it.
     write(tmp_path, {**TREE, "test_skips.py": "import pytest\n\npytest.skip('no', allow_module_level=True)\n",
                      "test_broken.py": "import no_such_module\n", "test_notes.txt": "",
                      ".hidden/test_h.py": TREE["test_a.py"]})
@@ -86,7 +83,6 @@ def test_the_listed_files_are_those_pytest_collects_a_module_from(tmp_path):
                                          "t/test_skips.py"])
 
 
-# A name that is no file (t/test_gone.py) and files the weights do not name (sub/, f_test.py) are both in the tree.
 WEIGHTS = {"t/test_a.py": 10, "t/test_b.py": 6, "t/test_c.py": 5, "t/test_d.py": 1, "t/test_gone.py": 2}
 
 
@@ -100,7 +96,6 @@ def test_every_test_file_lands_in_exactly_one_shard(tmp_path, count):
 def test_the_named_files_go_longest_first_to_the_shard_with_the_fewest_seconds(tmp_path):
     write(tmp_path, {k: v for k, v in TREE.items() if not k.startswith("sub/")}, WEIGHTS)
     _ = discover(tmp_path)
-    # a (10) to 1; b (6) to 2; c (5) to 2, 11; gone (2) to 1, 12; d (1) to 2, 12.
     assert plan(tmp_path, 2) == [["t/test_a.py"], ["t/test_b.py", "t/test_c.py", "t/test_d.py"]]
 
 
@@ -108,8 +103,6 @@ def test_the_files_the_weights_do_not_name_go_in_path_order_to_the_shard_with_th
     write(tmp_path, {"test_a.py": TREE["test_a.py"], "test_b.py": TREE["test_b.py"], "test_new1.py": "",
                      "test_new2.py": ""}, {"t/test_a.py": 10, "t/test_b.py": 4})
     _ = discover(tmp_path)
-    # Each counts as the median of the weights, 7: test_new1.py to shard 2 (4 seconds, then 11), then test_new2.py to
-    # shard 1 (10).
     assert plan(tmp_path, 2) == [["t/test_a.py", "t/test_new2.py"], ["t/test_b.py", "t/test_new1.py"]]
 
 
@@ -165,14 +158,12 @@ def test_the_weights_are_each_files_seconds_the_mean_over_the_reports_that_name_
              "test_fast.py": "def test_fast():\n    pass\n",
              "test_skipped.py": "import pytest\n\npytest.skip('module', allow_module_level=True)\n"}
     write(tmp_path, files)
-    # The second report holds test_fast.py alone: test_slow.py's seconds are its one report's, not halved.
     _ = pytest_run(tmp_path, "-o", "junit_family=xunit1", "--junitxml=one.xml", "t")
     _ = pytest_run(tmp_path, "-o", "junit_family=xunit1", "--junitxml=two.xml", "t/test_fast.py")
     r = subprocess.run([sys.executable, str(SCRIPT), "--weights", "one.xml", "two.xml"], cwd=tmp_path,
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     weights = json.loads(r.stdout)
-    # A module-level skip's record says no file pytest collected a test from.
     assert sorted(weights) == ["t/test_fast.py", "t/test_slow.py"]
     assert 0.6 <= weights["t/test_slow.py"] < 5
     assert weights["t/test_fast.py"] < weights["t/test_slow.py"]
@@ -211,9 +202,6 @@ def guard(tmp: Path, out: Path) -> subprocess.CompletedProcess[str]:
                           cwd=tmp, capture_output=True, text=True, env={**os.environ, "EXPECTED_SKIPS": ""})
 
 
-# A test file behind a link to a directory outside t (Path.rglob does not follow one), files pytest finds under two paths
-# (a link to a directory inside t: pytest collects both), a doctest text file, a file whose path holds `::` (pytest reads
-# such a path argument as a node id), and a file a conftest collects (a pytest.File that is no Python module).
 JSON_CONFTEST = """import pytest
 
 
@@ -245,8 +233,6 @@ def write_control(tmp: Path) -> None:
     (tmp / "t" / "alias").symlink_to("sub", target_is_directory=True)
 
 
-# The control of the checks scripts-tests' last job makes: dropping any one file from one shard must fail them, and so
-# must deselecting a file's tests after collection, or their pass says nothing.
 @pytest.mark.parametrize("drop", [None, *CONTROL_FILES])
 def test_the_shards_it_gives_run_every_file_and_a_dropped_file_fails_the_check(tmp_path, drop):
     write_control(tmp_path)
@@ -279,8 +265,6 @@ def test_a_file_whose_tests_a_shard_collects_and_then_deselects_fails_the_guard(
         f"FAIL: {deselect} ran no test: it collected none, or skipped every one"]
 
 
-# A test file pytest does not find (a conftest's collect_ignore) is in no shard and fails no check of pytest's list; the
-# guard's own walk still expects it, as the serial job's guard did.
 def test_a_test_file_pytest_ignores_fails_the_guard(tmp_path):
     write_control(tmp_path)
     _ = (tmp_path / "t" / "test_ignored.py").write_text("def test_x():\n    assert False\n", encoding="utf-8")

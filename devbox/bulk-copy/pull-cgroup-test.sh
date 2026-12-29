@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Test (sami-devbox, as root): does MemoryHigh + memory.reclaim before stop leave few inodes on a
-# dying cgroup? Extracts a tar stream of SRC (about 6 GiB, many files) into a scratch target inside
-# a test unit, samples its memory, reclaims, stops it, then counts inode_switch_wbs for 60 s.
-# Usage: pull-cgroup-test.sh SRC_DIR
 set -u
 SRC=$1 U=devbox-copy-pulltest T=/mnt/scratch/devbox-pulltest
 CG=/sys/fs/cgroup/system.slice/$U.service
@@ -18,7 +14,6 @@ while systemctl is-active -q $U; do
 done
 echo "extract done: files=$(find "$T" -xdev | wc -l) bytes=$(du -sb "$T" | cut -f1)"
 echo "during extract: memory.current peak=$peak file peak=$pfile slab_reclaimable peak=$pslab"
-# The unit ended by itself; repeat the test with a held unit so the reclaim-then-stop path runs.
 systemd-run --unit=$U-held -p MemoryHigh=16G /bin/sh -c "find '$T' -xdev -type f -print0 | xargs -0 cat >/dev/null; sleep 600"
 sleep 5; while [ "$(pgrep -fc "xargs -0 cat")" != 0 ]; do sleep 2; done
 CH=/sys/fs/cgroup/system.slice/$U-held.service

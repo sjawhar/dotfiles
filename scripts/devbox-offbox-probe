@@ -1,16 +1,4 @@
 #!/usr/bin/env bash
-# devbox-offbox-probe <proc-root> <registry-dir> <merge-train-dir>
-#
-# The read-only half of scripts/devbox-offbox-watch, run ON sami-devbox. The watch ships it over
-# ssh stdin (`ssh sami-devbox bash -s -- ...`) rather than calling an installed copy, so the two
-# halves can never be a version apart: the box's ~/.dotfiles is published independently.
-#
-# It changes nothing. It prints `key=value` lines and one `===ENTRY <file>` … `===END` block per
-# registry entry. A value never spans lines; a registry entry is copied through byte for byte.
-#
-# <proc-root> is /proc in a real run. The tests give it a private tree holding a `pressure/io`
-# and a few `<pid>/stat` files, so the writeback-stall refusal is exercised without stalling the
-# box.
 set -uo pipefail
 
 proc="${1:-/proc}"
@@ -20,16 +8,10 @@ train="${3:-}"
 printf 'host=%s\n' "$(hostname -s)"
 printf 'now=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-# --- writeback stall -------------------------------------------------------------------------
-# Two signals, either one is a stall: I/O pressure, and a process wedged in uninterruptible sleep
-# inside a filesystem teardown. On 2026-11-04 the box answered ssh while every write blocked, so
-# "it answers" is no evidence at all; `umount`/`fusermount3` in state D is the shape it had.
 full="$(awk '$1 == "full" { for (i = 2; i <= NF; i++) if (substr($i, 1, 6) == "avg10=") print substr($i, 7) }' \
     "$proc/pressure/io" 2>/dev/null)"
 printf 'pressure_io_full_avg10=%s\n' "${full:-unknown}"
 
-# One awk over every `<pid>/stat` at once, not a bash loop per file: sami-devbox had 14,683
-# processes on 2026-11-04 and the loop took most of a minute, which is most of a run.
 stuck_names="$(awk '
     {
         pid = $1
@@ -47,9 +29,6 @@ stuck=0
 printf 'writeback_d_count=%s\n' "$stuck"
 printf 'writeback_d_procs=%s\n' "$stuck_names"
 
-# --- the merge train -------------------------------------------------------------------------
-# Only facts. Which of them is an alert is the watch's decision, and its README says which rule
-# it used.
 if [[ -n "$train" && -d "$train" && -r "$train" && -x "$train" ]]; then
     printf 'train_present=yes\n'
     if [[ -r "$train/events.tsv" ]]; then
@@ -59,18 +38,6 @@ if [[ -n "$train" && -d "$train" && -r "$train" && -x "$train" ]]; then
         printf 'train_events_mtime=\n'
     fi
     if [[ -r "$train/queue.tsv" ]]; then
-        # Work waiting on the runner. Counted as "not in a terminal state" rather than as the
-        # work states themselves, so a state nobody here has heard of still raises the alert
-        # instead of being silently dropped; the message names every state, so a reader can see
-        # which it was. The train's terminal states are landed, dropped, returned, withdrawn
-        # and superseded; its work states are queued, resolving and testing.
-        #
-        # withdrawn and superseded were missing from this list until 2026-11-05, and 51
-        # withdrawn plus 204 superseded rows made an idle train read as 255 open items: the
-        # 04:38Z and 05:22Z passes both sent MERGE TRAIN STUCK for a train whose runner was
-        # alive, polling and simply out of work. An alert that fires whenever a queue drains
-        # teaches its readers to ignore it, which would cost the dead-runner half of this same
-        # watch its value (the operator, dispatch://LINUX-1276, 2026-11-05T05:22:55Z).
         printf 'train_queue_open=%s\n' "$(awk -F'\t' '
             NR > 1 && $7 != "landed" && $7 != "dropped" && $7 != "returned" \
                   && $7 != "withdrawn" && $7 != "superseded" { n++ }
@@ -94,10 +61,6 @@ if [[ -n "$train" && -d "$train" && -r "$train" && -x "$train" ]]; then
         printf 'train_lock_pid_alive=unknown\n'
     fi
 
-    # The train's gate lock, the same shape as runner.lock (`pid <n> since <time>`). Three states,
-    # never two: a gate.lock that is missing, empty or carries no pid is `unreadable`, not `no`.
-    # "Could not look" and "it is dead" are different facts and the watch alerts differently on
-    # them; collapsing them makes a probe that cannot read the train report a healthy one.
     if [[ -r "$train/gate.lock" ]]; then
         gate="$(tr -d '\n' <"$train/gate.lock")"
         printf 'train_gate_lock=%s\n' "$gate"
@@ -116,22 +79,6 @@ if [[ -n "$train" && -d "$train" && -r "$train" && -x "$train" ]]; then
         printf 'train_gate_pid_alive=unreadable\n'
     fi
 
-    # The three standing train processes, from the process table rather than from `pgrep -f`:
-    # pgrep always reads the real /proc, and this probe's whole stall half is driven in the tests
-    # by a private procfs under <proc-root>, so a pgrep here would be the one fact no test could
-    # exercise. The bracketed patterns of operator/train_alive.sh survive the move for the same
-    # reason they were written -- a scanner must not match the scan -- and one awk over every
-    # `<pid>/cmdline` at once keeps the cost of 14,000 processes to a single process (the note
-    # above the writeback scan).
-    #
-    # Each file is read with `getline`, never as an awk input file: a process that exits between
-    # the glob and the read leaves a path that is gone, and that is a FATAL error to awk's own
-    # reader (mawk: `cannot open ... (No such file or directory)`, exit 2, nothing printed). On a
-    # box with thousands of short-lived processes that happens most passes, so the whole check
-    # would have read `unreadable` for ever. `getline` returns -1 instead and the scan goes on.
-    #
-    # Three states again: `unreadable` when the scan itself could not run (no procfs, no command
-    # line readable at all), never a silent `no` for every process.
     train_procs_seen=""
     train_procs_read=no
     if [[ -r "$proc" ]]; then
@@ -166,13 +113,11 @@ if [[ -n "$train" && -d "$train" && -r "$train" && -x "$train" ]]; then
         fi
     done
 elif [[ -n "$train" && -e "$train" ]]; then
-    # It is there and cannot be read. The watch says so; it never reads this as a quiet train.
     printf 'train_present=unreadable\n'
 else
     printf 'train_present=no\n'
 fi
 
-# --- the registry ----------------------------------------------------------------------------
 if [[ -d "$registry" ]]; then
     printf 'registry_present=yes\n'
     for file in "$registry"/*.entry; do
@@ -185,16 +130,6 @@ else
     printf 'registry_present=no\n'
 fi
 
-# --- the health facts the off-box watch's hang and registry checks need -----------------------
-# These cannot come from a new forced-command verb: the key's whole value is that it runs four
-# fixed things, and a verb taking a path or a pattern is a shell with extra steps. So the watch
-# itself carries a read-only --health-probe mode, and this runs the PINNED copy of it. One
-# versioned `session_health=` line, no state written, nothing that can restart anything.
-#
-# The pinned copy is the agent-infra watch, installed beside this file. When it is absent or
-# older than the mode, nothing is printed, and the watch reports health-unavailable and skips
-# the checks that need these facts rather than calling the box healthy. The raw registry entries
-# above are enough for its registry checks on their own, so those keep working either way.
 health="${DEVBOX_OFFBOX_HEALTH_PROBE:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/devbox-offbox-watch}"
 if [[ -r "$health" ]]; then
     python3 "$health" --health-probe --registry "$registry" 2>/dev/null || true

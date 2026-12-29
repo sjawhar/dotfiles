@@ -21,7 +21,6 @@ class BoxStorage(unittest.TestCase):
                     "AGENTBOX_BOXES": str(self.root / "boxes"),
                     "AGENTBOX_DISKS": str(self.root / "disks"),
                     "AGENTBOX_CACHE_ROOT": str(self.root / "box-cache"),
-                    # The script sources $DOTFILES_DIR/agent-secrets/broker-url.sh: this tree's, not $HOME/.dotfiles's.
                     "DOTFILES_DIR": str(SCRIPT.parents[1])}
         self.env.pop("AGENTBOX_DISK", None)
 
@@ -72,14 +71,10 @@ class BoxStorage(unittest.TestCase):
         self.assertEqual(path[0], f"{dotfiles}/shims")
         for image_dir in ("/opt/legion/bin", "/opt/omp/bin", "/opt/codegraph/bin", "/opt/mise/shims"):
             self.assertIn(image_dir, path)
-        # The image's copies of the dotfiles shims (/opt/sami/bin) and the host's own tools only fill
-        # gaps: shims/secrets would take an image copy ahead of mise's shims as its real binary.
         self.assertEqual(path[path.index("/bin") + 1:], ["/opt/sami/bin", f"{home}/.local/bin", f"{home}/.pulumi/bin"])
         self.assertFalse([d for d in path if "mise" in d and not d.startswith("/opt/")], path)
         self.assertFalse([d for d in path if d.endswith("/.dotfiles/bin") or d == f"{dotfiles}/bin"], path)
-        # mise's variables are the image's: the launcher sets none of them.
         self.assertFalse([x for x in args if x.startswith("MISE_")], args)
-        # A bare name: docker removes the image's OMP_PROFILE (legion) when it has none of its own.
         self.assertEqual(args[args.index("OMP_PROFILE") - 1], "-e")
 
     def test_environment_names_the_boxs_own_directory_for_mise_to_trust(self):
@@ -110,7 +105,6 @@ class BoxStorage(unittest.TestCase):
         usage = subprocess.run([str(link_dir / "agentbox")], env=env, text=True, capture_output=True, timeout=30)
         self.assertEqual(usage.returncode, 2, usage.stderr)
         self.assertIn("agentbox new", usage.stderr)
-        # A caller's checkout is kept as the caller spelled it, a link to the tree here.
         tree = self.root / "dotfiles-link"
         tree.symlink_to(SCRIPT.parents[1])
         kept = self.run_shell('printf "%s\\n" "$DOTFILES_DIR"', DOTFILES_DIR=str(tree), HOME=str(home))

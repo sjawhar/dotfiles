@@ -1,36 +1,15 @@
-# omp never reads this file: it reads ~/.omp/agent/models.yml, which scripts/omp-models-build writes from this file
-# with the machine's gitignored omp/models.local.yml merged over it. A pull does not run the build
-# (scripts/dotfiles-follow does not), so after an edit here or to models.local.yml, run scripts/omp-models-build.
 providers:
-  # omp/config.yml sets `providers.cacheRetention: long` for 1-hour Claude cache entries (dispatch://INFRA-1058), and
-  # that setting reaches every provider. On api.openai.com it would make GPT-5.6+ Responses requests send
-  # `prompt_cache_options.ttl: 12h` (cache writes at 2.5x input, not 1.25x) and older models
-  # `prompt_cache_retention: 24h`. Both flags off keeps per-token OpenAI requests exactly as under `auto`: omp sends
-  # no explicit prompt-cache policy, so nothing else reads them. Tracked, so it holds on every machine and profile.
   openai:
     compat:
       supportsPromptCacheBreakpoints: false
       supportsLongPromptCacheRetention: false
     modelOverrides:
-      # OpenAI takes at most 922,000 input tokens for GPT-6.1 Sol and GPT-6.2 Sol (the gateway's max_input_tokens,
-      # as Legion's provider block sets it), below the catalog's 1,050,000 window. With the catalog's window a Sol
-      # session compacts past that limit, and OpenAI answers 400 context_length_exceeded (325 such answers through
-      # the gateway on 2026-12-13, dispatch://INFRA-7300/ask/34a12335-b560-4578-b380-a541919e4b27). At 922,000 the
-      # session compacts at that window less omp's reserve, before the limit.
       gpt-6.1-sol:
         contextWindow: 922000
       gpt-6.2-sol:
         contextWindow: 922000
   anthropic:
-    # Universal catalog patches only. Anything that targets one machine's network
-    # or credentials — a gateway baseUrl, an `!command` apiKey — is machine-local
-    # and belongs in omp/models.local.yml (gitignored), which scripts/omp-models-build
-    # merges over this file into ~/.omp/agent/models.yml.
     modelOverrides:
-      # Installed pi-catalog is stale: claude-opus-5 supports xhigh per Anthropic docs
-      # (https://platform.claude.com/docs/en/build-with-claude/effort - "Claude Opus 5
-      # supports all five effort levels"). Patch replaces thinking wholesale, so this
-      # carries the full base config plus xhigh. Remove when pi-catalog ships it.
       claude-opus-5:
         thinking:
           mode: anthropic-adaptive
