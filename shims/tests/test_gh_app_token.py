@@ -2210,6 +2210,7 @@ class ConfigAboveThisCheckout(unittest.TestCase):
         self.checkout: Path
         self.above: Path
         self.home: Path
+        self.system: Path
 
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
