@@ -27,8 +27,6 @@
 #      no reasoning field (omp/models.local.yml says why that needs a row), each with its own baseUrl and
 #      api so the entry's baseUrl still applies to every catalog row, and sets each Flex tier's
 #      contextWindow to 922000, OpenAI's input limit for GPT-6.1 Sol (omp/models.yml says why);
-#      It also declares four models that omp 19 no longer has in its catalog (dispatch://INFRA-8499). omp 19 takes
-#      an undeclared one from the gateway's list, with no price and no image input;
 #   2. in omp/config.local.yml, removes the slow, deep, review and oracle roles, the sol, astra,
 #      astra-api and gpt-api agent overrides, the `openai-codex/` chain keys and the openai/gpt-6.1-sol,
 #      openai/gpt-6-astra and openai/gpt-5.6-terra chain keys, so each takes config.yml's, and sends
@@ -82,24 +80,6 @@ while read -r id input cost; do
 done <<'EOF'
 gpt-6.2-sol-daybreak text {"input":2,"output":10,"cacheRead":0.1,"cacheWrite":2.5}
 gpt-6.3-astra-daybreak text,image {"input":8,"output":40,"cacheRead":0.4,"cacheWrite":10}
-EOF
-# The four models that omp 19's catalog lacks, with the values of omp 18's. omp adds their effort levels.
-while read -r provider id window cost name; do
-    api=anthropic-messages base=""
-    [[ "$provider" == openai ]] && api=openai-responses base="$url"
-    PROVIDER="$provider" ID="$id" NAME="$name" WINDOW="$window" COST="$cost" API="$api" URL="$base" yq -i '
-        (select([.providers[strenv(PROVIDER)].models[]? | select(.id == strenv(ID))] | length == 0)
-            | .providers[strenv(PROVIDER)].models) += [{
-                "id": strenv(ID), "name": strenv(NAME), "api": strenv(API), "baseUrl": strenv(URL),
-                "reasoning": true, "input": ["text", "image"], "contextWindow": env(WINDOW), "maxTokens": 128000,
-                "cost": (strenv(COST) | from_json)}]
-        | del(.providers[strenv(PROVIDER)].models[] | select(.id == strenv(ID)) | select(.baseUrl == "") | .baseUrl)
-    ' "$tmp/models.yml"
-done <<'EOF'
-anthropic claude-opus-4-6 1000000 {"input":5,"output":25,"cacheRead":0.5,"cacheWrite":6.25} Claude Opus 4.6
-anthropic claude-opus-4-7 1000000 {"input":5,"output":25,"cacheRead":0.5,"cacheWrite":6.25} Claude Opus 4.7
-openai gpt-5.6-terra 922000 {"input":2,"output":12,"cacheRead":0.2,"cacheWrite":2.5} GPT-5.6 Terra
-openai gpt-6.3-astra 922000 {"input":8,"output":40,"cacheRead":0.4,"cacheWrite":10} GPT-6.3 Astra
 EOF
 
 yq -i '

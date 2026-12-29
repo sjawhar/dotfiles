@@ -344,8 +344,6 @@ retry:
       - anthropic/claude-opus-4-6:high
 task:
   maxRecursionDepth: 3
-  crossInstance: false  # see "omp 19" at the end of this file
-  pendingJobs: block  # likewise
   # The progress probe asks each running subagent of a top-level session for a percent and a
   # line on what it does now, and each ask sends the agent's whole context. On 2026-11-16 those
   # asks were 14% of sami-devbox's model usage, because they read only about 30% of that context
@@ -503,10 +501,6 @@ display:
   collapseCompacted: false
 tui:
   resizeScrollback: preserve
-  # The session in a view of its own on the alternate screen, with the composer pinned below it. Up to omp 18 the
-  # extension viewport.ts gives this; from omp 19 on omp has it, under this key, which older releases leave unread.
-  screen: fullscreen
-  renderEmbeds: false  # see "omp 19" at the end of this file
 # No inline word predictions (dim ghost text after the cursor, accepted with
 # Tab). The default, auto, predicts from prompt history on every platform.
 spelling:
@@ -556,7 +550,6 @@ skills:
 # ignore it, and on Anthropic it marks `ttl: 1h` only where the model's compat has supportsLongCacheRetention.
 providers:
   cacheRetention: long
-  cacheWarmingStrategy: keepalive  # see "omp 19" at the end of this file
   anthropic:
     serverSideFallback: true
     # Sent only when the primary is Fable/Mythos. Every entry must be in that
@@ -573,7 +566,6 @@ providers:
       - claude-opus-4-8
 composer:
   shape: box
-  predictions: false  # see "omp 19" at the end of this file
 isolation:
   backend: auto
 # Off (omp's default is on, dispatch://INFRA-3990). On, the bash tool runs every `git worktree add`
@@ -682,8 +674,6 @@ codexResets:
 # a MISE_ prefix: under that prefix mise also reads credentials, such as
 # MISE_GITHUB_TOKEN and MISE_SOPS_AGE_KEY.
 eval:
-  tools:
-    enabled: true  # see "omp 19" at the end of this file
   envPassthrough:
     names:
       - OMP_SESSION_ID
@@ -739,34 +729,3 @@ eval:
 
 session:
   captureProviderRequests: true
-
-# omp 19 changed defaults (dispatch://INFRA-8499). The keys below, and the ones above that point here, keep what omp 18
-# does, on both versions: each value is what omp 18 does by default, and it leaves the keys it does not know unread.
-# Without them omp 19 sends requests nobody asked for (a prediction after each turn, new turns after `omp -p`, an early
-# compaction in a long tool call, a return from `wait` every few minutes), adds text to every request, or stops
-# processes a session left running on purpose.
-async:
-  printWake: false
-bash:
-  reapBackground: false
-browser:
-  webkit: false
-commit:
-  enabled: false
-disassembler:
-  backend: ida
-grep:
-  contextBefore: 1
-  contextAfter: 3
-mcp:
-  shared: false
-pty:
-  notify: "off"
-# omp 19 has this on by default. Write true or false here, never omp 19's words "on" and "auto": omp 18 reads a word as
-# false. A file loaded after this one can turn it on.
-secrets:
-  enabled: false
-tools:
-  intentTracing: true
-wait:
-  idleTimeout: 30m

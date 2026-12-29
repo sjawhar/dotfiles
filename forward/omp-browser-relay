@@ -9,19 +9,4 @@ export MISE_DATA_DIR="${MISE_DATA_DIR:-$HOME/.mise}"
 # accepts only a `RELAY <token>` prefix; a session grant's devbox-local proxy
 # supplies it. The extension dials ws://127.0.0.1:9224/ext itself. The relay
 # exposes every tab and enforces no browser-side access boundary.
-#
-# omp 19 has no such server: its extension talks to a program that Chrome starts. So the relay and its extension
-# stay on this release, whatever mise.toml pins. `omp-browser-relay install`, which installers/forward.sh runs,
-# gets the release and writes the extension.
-relay_omp="github:sjawhar/oh-my-pi@18.18.6-sami.20261226-233647"
-extension="$HOME/.omp/browser-relay/extension"
-
-if [ "${1:-}" = install ]; then
-    "$MISE" where "$relay_omp" >/dev/null 2>&1 || "$MISE" install "$relay_omp"
-    [ ! -d "$extension" ] || chmod u+w "$extension"
-    "$MISE" exec "$relay_omp" -- omp browser-relay install --dir "$extension"
-fi
-# The first start of omp 19 writes its own extension over the one in this folder. A folder it cannot write to stays
-# as it is, and Chrome keeps the extension that dials the relay.
-[ ! -d "$extension" ] || chmod a-w "$extension"
-[ "${1:-}" = install ] || exec "$MISE" exec "$relay_omp" -- omp browser-relay --port 9224
+exec "$MISE" exec "github:sjawhar/oh-my-pi" -- omp browser-relay --port 9224
