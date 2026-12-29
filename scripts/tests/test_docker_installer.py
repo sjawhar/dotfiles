@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests for installers/docker.sh: dockerd's live-restore, docker-ce pinned at one version, and
-conntrack's TCP TIME_WAIT timeout.
+conntrack's TCP TIME_WAIT timeout. test_docker_ip_forward.py covers its IPv4 forwarding step.
 
 The installer runs with a PATH of fakes and real tools only. Each fake (sudo, curl, apt-get,
 dpkg, dpkg-query, dockerd, systemctl, sysctl, getent, id, usermod) writes one line per call to a
@@ -26,6 +26,7 @@ DOTFILES = Path(__file__).resolve().parents[2]
 INSTALLER = DOTFILES / "installers" / "docker.sh"
 LIBRARY = DOTFILES / "installers" / "lib.sh"
 CONNTRACK_CONF = DOTFILES / "devbox" / "sysctl-conntrack.conf"
+IP_FORWARD_DROP_IN = DOTFILES / "devbox" / "docker-ip-forward.conf"
 # sami-devbox's /etc/sysctl.d/90-conntrack-time-wait.conf, byte for byte, as it was written by hand
 # on 2026-11-21, before installers/docker.sh wrote that file.
 HAND_CONNTRACK_CONF = (
@@ -157,10 +158,40 @@ if [[ "${DOCKERD_VALIDATE_FAILS:-}" == 1 ]] || ! jq -e 'type == "object"' "$3" >
 fi
 echo "configuration OK"''',
     # A reload applies daemon.json's live-restore to the running dockerd, unless RELOAD_IGNORED
-    # (dockerd took the SIGHUP and did not apply the file) or RELOAD_FAILS.
+    # (dockerd took the SIGHUP and did not apply the file) or RELOAD_FAILS. daemon-reload loads the
+    # ip-forward drop-in as systemd does, into a copy beside INSTALL_ROOT, unless
+    # DAEMON_RELOAD_FAILS; NeedDaemonReload is yes while the drop-in differs from that copy, and
+    # the query fails on NEED_RELOAD_QUERY_FAILS. DOCKER_STARTS_BEFORE_RELOAD: something starts
+    # dockerd just before the daemon-reload, so it runs without the drop-in, and it stays active.
+    # UNIT_QUERY_FAILS: ActiveState and UnitFileState get no answer, as with no system bus;
+    # ACTIVE_STATE_FAILS_AFTER_RELOAD: ActiveState gets none once a daemon-reload has succeeded.
+    # DOCKER_UNIT_MISSING: no docker.service; systemd then answers an empty UnitFileState.
+    # DOCKER_STATE: ActiveState's answer as given (activating, reloading).
     "systemctl": r'''echo "systemctl $*" >> "$CALL_LOG"
+drop_in="$INSTALL_ROOT/etc/systemd/system/docker.service.d/50-ip-forward.conf"
+loaded="$INSTALL_ROOT.loaded-50-ip-forward.conf"
+started="$INSTALL_ROOT.docker-started"
+reloaded="$INSTALL_ROOT.reloaded"
+no_bus() { echo "Failed to connect to bus: fake failure" >&2; exit 1; }
 case "$*" in
-    "is-active --quiet docker.service") [[ "${DOCKER_ACTIVE:-}" == 1 ]] ;;
+    "is-active --quiet docker.service") [[ "${DOCKER_ACTIVE:-}" == 1 || -e "$started" ]] ;;
+    "show docker.service -p ActiveState --value")
+        [[ "${UNIT_QUERY_FAILS:-}" != 1 ]] || no_bus
+        [[ "${ACTIVE_STATE_FAILS_AFTER_RELOAD:-}" != 1 || ! -e "$reloaded" ]] || no_bus
+        if [[ -n "${DOCKER_STATE:-}" ]]; then echo "$DOCKER_STATE"
+        elif [[ "${DOCKER_ACTIVE:-}" == 1 || -e "$started" ]]; then echo active; else echo inactive; fi ;;
+    "show docker.service -p UnitFileState --value")
+        [[ "${UNIT_QUERY_FAILS:-}" != 1 ]] || no_bus
+        if [[ "${DOCKER_UNIT_MISSING:-}" == 1 ]]; then echo; elif [[ "${DOCKER_DISABLED:-}" == 1 ]]; then echo disabled; else echo enabled; fi ;;
+    "show docker.service -p NeedDaemonReload --value")
+        [[ "${NEED_RELOAD_QUERY_FAILS:-}" != 1 ]] || no_bus
+        if [[ -e "$drop_in" || -e "$loaded" ]] && ! cmp -s "$drop_in" "$loaded"; then echo yes; else echo no; fi ;;
+    "daemon-reload")
+        [[ "${DOCKER_STARTS_BEFORE_RELOAD:-}" != 1 ]] || : > "$started"
+        [[ "${DAEMON_RELOAD_FAILS:-}" != 1 ]] || exit 1
+        if [[ -e "$drop_in" ]]; then cp "$drop_in" "$loaded"; else rm -f "$loaded"; fi
+        : > "$reloaded"
+        ;;
     "reload docker.service")
         [[ "${RELOAD_FAILS:-}" != 1 ]] || exit 1
         if [[ "${RELOAD_IGNORED:-}" != 1 ]]; then
@@ -238,6 +269,8 @@ class Machine:
         devbox.mkdir()
         self.conntrack_source = devbox / CONNTRACK_CONF.name
         _ = shutil.copy2(CONNTRACK_CONF, self.conntrack_source)
+        self.ip_forward_source = devbox / IP_FORWARD_DROP_IN.name
+        _ = shutil.copy2(IP_FORWARD_DROP_IN, self.ip_forward_source)
 
         self.bin_dir = self.root / "bin"
         self.bin_dir.mkdir()
@@ -267,6 +300,8 @@ class Machine:
         self.keyring = self.apt_dir / "keyrings/docker.asc"
         self.sysctl_dir = self.install_root / "etc/sysctl.d"
         self.conntrack_conf = self.sysctl_dir / "90-conntrack-time-wait.conf"
+        self.ip_forward_drop_in = self.install_root / "etc/systemd/system/docker.service.d/50-ip-forward.conf"
+        self.ip_forward_run_conf = self.install_root / "run/sysctl.d/90-docker-ip-forward.conf"
         # The kernel's value, at its default until a test or the fake sysctl changes it.
         self.time_wait = self.install_root / "proc/sys/net/netfilter/nf_conntrack_tcp_timeout_time_wait"
         self.time_wait.parent.mkdir(parents=True)
