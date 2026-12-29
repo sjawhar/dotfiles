@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """shims/omp's default memory ceiling scales with the host (dispatch://INFRA-993).
 
-The default is the larger of 24 GiB and MemTotal/20, in whole GiB; a caller's value is clamped at
-four times the default. sami-rocqperf (251 GiB) keeps 24G; sami-devbox (2.1 TiB) gets 109G.
+The default is the larger of 24 GiB and MemTotal/10, in whole GiB; a caller's value is clamped at
+four times the default. sami-rocqperf (251 GiB) gets 25G; sami-devbox (2.1 TiB) gets 219G.
 A machine's own `$XDG_CONFIG_HOME/omp/memory-max` (`off`, or a size) replaces the default there:
 oryx, Sami's personal machine, sets `off`.
 systemd-run is a stub that records its arguments, and /proc/meminfo is a file of the test's.
@@ -21,7 +21,7 @@ SHIM = DOTFILES / "shims" / "omp"
 
 ROCQPERF_KB = 263897780  # sami-rocqperf's MemTotal, 251 GiB
 DEVBOX_KB = 2303551644  # sami-devbox's MemTotal, 2.1 TiB
-BOUNDARY_KB = 24 * 20 << 20  # MemTotal/20 is exactly 24 GiB
+BOUNDARY_KB = 24 * 10 << 20  # MemTotal/10 is exactly 24 GiB
 
 
 def write_stub(directory: Path, name: str, body: str) -> None:
@@ -75,27 +75,29 @@ class OmpMemoryCeiling(unittest.TestCase):
         self.assertEqual(len(values), 1, calls)
         return values.pop(), result.stderr
 
-    def test_rocqperf_keeps_24g(self) -> None:
-        self.assertEqual(self.ceiling(ROCQPERF_KB)[0], "24G")
+    def test_rocqperf_gets_a_tenth_of_its_ram(self) -> None:
+        self.assertEqual(self.ceiling(ROCQPERF_KB)[0], "25G")
 
-    def test_devbox_gets_a_twentieth_of_its_ram(self) -> None:
-        self.assertEqual(self.ceiling(DEVBOX_KB)[0], "109G")
+    def test_devbox_gets_a_tenth_of_its_ram(self) -> None:
+        self.assertEqual(self.ceiling(DEVBOX_KB)[0], "219G")
 
     def test_boundary(self) -> None:
         self.assertEqual(self.ceiling(BOUNDARY_KB - 1)[0], "24G")
         self.assertEqual(self.ceiling(BOUNDARY_KB)[0], "24G")
-        self.assertEqual(self.ceiling(25 * 20 << 20)[0], "25G")
+        self.assertEqual(self.ceiling(25 * 10 << 20)[0], "25G")
 
     def test_unreadable_meminfo_keeps_24g(self) -> None:
         self.assertEqual(self.ceiling(ROCQPERF_KB, OMP_MEMINFO="/nonexistent")[0], "24G")
 
     def test_a_callers_value_is_clamped_at_four_times_the_default(self) -> None:
-        self.assertEqual(self.ceiling(ROCQPERF_KB, OMP_MEMORY_MAX="200G")[0], "96G")
+        # A host whose share is under the floor is clamped at four times the floored default.
+        self.assertEqual(self.ceiling(BOUNDARY_KB - 1, OMP_MEMORY_MAX="200G")[0], "96G")
+        self.assertEqual(self.ceiling(ROCQPERF_KB, OMP_MEMORY_MAX="200G")[0], "100G")
         value, stderr = self.ceiling(DEVBOX_KB, OMP_MEMORY_MAX="200G")
         self.assertEqual(value, "200G")
         value, stderr = self.ceiling(DEVBOX_KB, OMP_MEMORY_MAX="1T")
-        self.assertEqual(value, "436G")
-        self.assertIn("above the 436G ceiling", stderr)
+        self.assertEqual(value, "876G")
+        self.assertIn("above the 876G ceiling", stderr)
 
     def test_a_session_in_a_box_asks_for_no_scope_of_its_own(self) -> None:
         """The box's own cgroup (`docker run --memory`) is the ceiling. Since shims/systemd-run
@@ -165,7 +167,7 @@ class OmpMemoryCeiling(unittest.TestCase):
         self.machine_says("48G")
         self.assertEqual(self.ceiling(ROCQPERF_KB)[0], "48G")
         self.machine_says("200G")
-        self.assertEqual(self.ceiling(ROCQPERF_KB)[0], "96G")
+        self.assertEqual(self.ceiling(ROCQPERF_KB)[0], "100G")
 
     def test_the_callers_value_wins_over_the_machine_file(self) -> None:
         self.machine_says("off")
@@ -175,7 +177,7 @@ class OmpMemoryCeiling(unittest.TestCase):
 
     def test_an_empty_machine_file_keeps_the_default(self) -> None:
         self.machine_says("\n")
-        self.assertEqual(self.ceiling(ROCQPERF_KB)[0], "24G")
+        self.assertEqual(self.ceiling(ROCQPERF_KB)[0], "25G")
 
 
 if __name__ == "__main__":
