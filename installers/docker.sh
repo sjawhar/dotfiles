@@ -5,7 +5,7 @@
 # nor the compose plugin.
 #
 # By default Docker comes from the official installer (get.docker.com), at its latest version, and
-# only when the machine has no `docker`. A role script turns on three more steps (devbox/gce-host.sh
+# only when the machine has no `docker`. A role script turns on four more steps (devbox/gce-host.sh
 # does, for sami-devbox, dispatch://INFRA-4893):
 #
 #   DOCKER_LIVE_RESTORE=1        dockerd's "live-restore": true in /etc/docker/daemon.json, merged
@@ -34,9 +34,22 @@
 #                                repository's, and `sysctl -p` applies it only when it was written or
 #                                the kernel holds another value; the step then fails unless the
 #                                kernel holds the file's value.
+#   DOCKER_IP_FORWARD=1          devbox/docker-ip-forward.conf as
+#                                /etc/systemd/system/docker.service.d/50-ip-forward.conf: after each
+#                                start of dockerd it writes /run/sysctl.d/90-docker-ip-forward.conf,
+#                                so a later run of systemd-sysctl or `sysctl --system` keeps IPv4
+#                                forwarding on, where an image's sysctl.d file turns it off (the file
+#                                says why). Written only when it differs from the repository's;
+#                                `systemctl daemon-reload` after a write, and unless systemd says
+#                                docker.service's files are unchanged since its last load (a run
+#                                that failed before its reload leaves them changed). dockerd is never
+#                                restarted for it. While dockerd runs, the /run file is written now
+#                                too, as its next start would. A docker.service that is disabled and
+#                                inactive is left alone; when systemd cannot say its state, the step
+#                                fails.
 #
 # live-restore goes first, so a version change restarts a dockerd that has it on already; the
-# conntrack step goes last. Paths these steps write or read are under INSTALL_ROOT, which is empty
+# sysctl steps go last. Paths these steps write or read are under INSTALL_ROOT, which is empty
 # unless a test sets it. install.sh sources this file, so their variables are local to functions.
 set -euo pipefail
 # shellcheck source=installers/lib.sh
@@ -174,6 +187,53 @@ Pin-Priority: 1001"
     echo "docker.sh: installed docker-ce and docker-ce-cli $version"
 }
 
+# docker.service's property $1 as systemd reports it. Fails, and says so, when systemctl gives no
+# answer: an unknown state is never read as "inactive" or "disabled".
+docker_unit_property() {
+    local value
+    if ! value="$(systemctl show docker.service -p "$1" --value)" || [[ -z "$value" ]]; then
+        echo "docker.sh: systemctl show docker.service -p $1 gave no answer" >&2
+        return 1
+    fi
+    printf '%s\n' "$value"
+}
+
+# DOCKER_IP_FORWARD (header). The line the /run file holds is the one the drop-in's ExecStartPost
+# writes; scripts/tests/test_docker_ip_forward.py holds the two to the same bytes.
+docker_ip_forward() {
+    local src="$DOTFILES_DIR/devbox/docker-ip-forward.conf"
+    local conf="${INSTALL_ROOT:-}/etc/systemd/system/docker.service.d/50-ip-forward.conf"
+    local now="${INSTALL_ROOT:-}/run/sysctl.d/90-docker-ip-forward.conf" line="net.ipv4.ip_forward = 1"
+    local written=0 state file_state need_reload
+    state="$(docker_unit_property ActiveState)" || return 1
+    file_state="$(docker_unit_property UnitFileState)" || return 1
+    if [[ "$state" =~ ^(inactive|failed)$ && "$file_state" =~ ^(disabled|masked|masked-runtime)$ ]]; then
+        echo "docker.sh: docker.service is $file_state and $state, so it was stopped on purpose; left it without $conf"
+        return 0
+    fi
+    if cmp -s -- "$src" "$conf"; then
+        echo "docker.sh: $conf is in place already"
+    else
+        write_root_file "$conf" 0644 "$(<"$src")" || return 1
+        written=1
+        echo "docker.sh: wrote $conf"
+    fi
+    # Only systemd's own "no" skips the reload: a query that fails or answers anything else reloads.
+    need_reload="$(systemctl show docker.service -p NeedDaemonReload --value)" || need_reload=unknown
+    if ((written)) || [[ "$need_reload" != no ]]; then
+        sudo systemctl daemon-reload || return 1
+        echo "docker.sh: systemctl daemon-reload; dockerd runs $conf from its next start"
+    fi
+    # Asked again after the reload: a dockerd started before it ran without the drop-in. Only a
+    # dockerd that is ready: one still activating may not have turned forwarding on yet, and a
+    # sysctl run that read this file first would leave its FORWARD policy at ACCEPT.
+    state="$(docker_unit_property ActiveState)" || return 1
+    if [[ "$state" =~ ^(active|reloading)$ ]] && ! [[ -f "$now" && "$(<"$now")" == "$line" ]]; then
+        write_root_file "$now" 0644 "$line" || return 1
+        echo "docker.sh: wrote $now, as $conf does after each start of dockerd"
+    fi
+}
+
 if command -v apt-get &>/dev/null; then
     if [[ "${DOCKER_LIVE_RESTORE:-}" == 1 ]]; then
         docker_live_restore
@@ -186,6 +246,9 @@ if command -v apt-get &>/dev/null; then
     if [[ "${DOCKER_CONNTRACK_TIME_WAIT:-}" == 1 ]]; then
         ensure_sysctl_conf "$DOTFILES_DIR/devbox/sysctl-conntrack.conf" \
             /etc/sysctl.d/90-conntrack-time-wait.conf net.netfilter.nf_conntrack_tcp_timeout_time_wait
+    fi
+    if [[ "${DOCKER_IP_FORWARD:-}" == 1 ]]; then
+        docker_ip_forward
     fi
 
     # Tooling that drives Docker over SSH — Pulumi's docker provider, the envoy

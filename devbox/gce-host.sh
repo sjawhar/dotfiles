@@ -19,8 +19,9 @@
 #      sshd's sessions (devbox/nofile.conf); the per-user pipe buffer soft limit (devbox/sysctl-pipes.conf)
 #      and the per-user inotify watch limit (devbox/sysctl-inotify.conf);
 #   3. Docker (installers/docker.sh, for the user): docker-ce and docker-ce-cli pinned at one
-#      version, dockerd's live-restore on, and conntrack's TCP TIME_WAIT at 15 s
-#      (devbox/sysctl-conntrack.conf); then Sysbox (installers/sysbox.sh), which registers itself
+#      version, dockerd's live-restore on, conntrack's TCP TIME_WAIT at 15 s
+#      (devbox/sysctl-conntrack.conf), and IPv4 forwarding kept on once dockerd has turned it on
+#      (devbox/docker-ip-forward.conf); then Sysbox (installers/sysbox.sh), which registers itself
 #      with Docker;
 #   4. Tailscale, joined as Sami's own node by his interactive login (installers/tailscale.sh
 #      prints the login URL and waits until he signs in);
@@ -245,10 +246,12 @@ docker_ce_version=5:29.9.3-1~ubuntu.24.04~noble
 # The version `docker version` reports for it (29.9.3): no epoch, no package revision.
 docker_server_version="${docker_ce_version#*:}"
 docker_server_version="${docker_server_version%%-*}"
-# conntrack's TCP TIME_WAIT at 15 s, not 120 s (devbox/sysctl-conntrack.conf says why).
+# conntrack's TCP TIME_WAIT at 15 s, not 120 s (devbox/sysctl-conntrack.conf says why), and IPv4
+# forwarding kept on after dockerd turns it on, over this image's 60-gce-network-security.conf
+# (devbox/docker-ip-forward.conf says why).
 # installers/docker.sh is a user installer: USER names whom it adds to the docker group.
 USER="$devbox_user" DOCKER_LIVE_RESTORE=1 DOCKER_CE_VERSION="$docker_ce_version" DOCKER_CONNTRACK_TIME_WAIT=1 \
-    bash "${DOTFILES_DIR}/installers/docker.sh"
+    DOCKER_IP_FORWARD=1 bash "${DOTFILES_DIR}/installers/docker.sh"
 # shellcheck source=installers/sysbox.sh
 source "${DOTFILES_DIR}/installers/sysbox.sh"
 systemctl is-active --quiet docker.service || die "docker.service is not active"
