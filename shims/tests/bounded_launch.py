@@ -56,14 +56,23 @@ LAUNCH_TIMEOUT = 120
 SCOPE_RESULT_DEADLINE = 30
 
 
+# The markers by which shims/git, shims/gh, shims/claude (claude, codex) and the six shims with shims/ssh-keygen's lookup
+# count the hand-offs a chain of processes made through them. A suite run under one of those tools (a git hook, `git
+# rebase -x`, a `systemd-run --scope`, a claude session) would start each case with that tool's count.
+HOP_MARKERS = (
+    "DOTFILES_GIT_SHIM", "DOTFILES_GH_SHIM", "DOTFILES_CLAUDE_SHIM", "DOTFILES_CODEX_SHIM", "DOTFILES_AZ_SHIM",
+    "DOTFILES_BQ_SHIM", "DOTFILES_PULUMI_SHIM", "DOTFILES_SECRETS_SHIM", "DOTFILES_SSH_KEYGEN_SHIM",
+    "DOTFILES_SYSTEMD_RUN_SHIM",
+)
+
+
 def base_environment(*dropped: str) -> dict[str, str]:
-    """os.environ without the agent markers, the PI_/LEGION_/GIT_CONFIG_ variables, shims/git's DOTFILES_GIT_SHIM (a
-    suite run under a git, from a hook or `git rebase -x`, would start each case with that git's hop count), and
-    DROPPED."""
+    """os.environ without the agent markers, the PI_/LEGION_/GIT_CONFIG_ variables, the shims' hop markers
+    (HOP_MARKERS), and DROPPED."""
     return {
         name: value
         for name, value in os.environ.items()
-        if name not in AGENT_MARKERS and name not in dropped and name != "DOTFILES_GIT_SHIM"
+        if name not in AGENT_MARKERS and name not in dropped and name not in HOP_MARKERS
         and not name.startswith(("PI_", "LEGION_", "GIT_CONFIG_"))
     }
 

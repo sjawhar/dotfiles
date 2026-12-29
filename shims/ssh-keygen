@@ -9,15 +9,55 @@ set -euo pipefail
 self="$(readlink -f "${BASH_SOURCE[0]}")"
 run_from="$(dirname "${BASH_SOURCE[0]}")"
 
+# A tool this shim hands the call to can hand it back: a stand-in that the lookup below takes from
+# the top of PATH and that runs this shim again by its path, as its child or by exec, or a wrapper
+# past this shim's entry that runs its tool by name. On 2026-12-28 a pod whose image held the copy
+# of shims/pulumi from before 2026-12-27 (below) took such a stand-in and held 14,139 processes.
+# DOTFILES_SSH_KEYGEN_SHIM ("<hops> <call> <tool>:<tool>…", as shims/git and shims/gh mark
+# theirs) counts the hand-offs the chain of processes above has made through this shim, names the
+# call (the cksum of the physical working directory and the arguments) and each tool that call was
+# handed to, by an absolute path. A pass given the same call is that call coming back: the lookup
+# skips each tool named, and every path to the same file, and takes the next one or fails with one
+# line. A real tool that runs its tool again with other arguments or in another directory (a
+# pulumi program's `pulumi stack output`, a command that `systemd-run --scope` execs in its own
+# pid) makes another call, for which the marker skips nothing. The hop count stops a wrapper that
+# changes the call on each pass, and holds where cksum cannot run: the pass past _max_hops refuses
+# with one line. 8, as in shims/git and shims/gh, leaves room for nesting that is no loop. The
+# count is exported before the lookup too, so a pass that the lookup itself starts (a mise that
+# runs the tool) counts. A marker whose count is not a number is not this shim's, and is ignored
+# whole. A tool path that holds a colon cannot be named, so only the hop count stops its loop; a
+# wrapper that clears the environment (`env -i`) clears the marker, as it does shims/git's.
+_max_hops=8
+read -r _marker_hops _marker_call _marker_handed <<< "${DOTFILES_SSH_KEYGEN_SHIM:-}"
+[[ "$_marker_hops" =~ ^[0-9]{1,4}$ ]] && _marker_hops=$((10#$_marker_hops)) || _marker_hops=0 _marker_call="" _marker_handed=""
+if ((_marker_hops >= _max_hops)); then
+    echo "shims/ssh-keygen: refusing: this chain of processes already handed a call to an ssh-keygen $_marker_hops times through this shim (DOTFILES_SSH_KEYGEN_SHIM, at most $_max_hops), so an ssh-keygen on PATH ($PATH) keeps handing calls back to it${_marker_handed:+; the last pass handed one to ${_marker_handed//:/, }}" >&2
+    exit 127
+fi
+_call="$({ pwd -P; printf '%s\0' "$@"; } | command -p cksum 2> /dev/null)" || _call=""
+_call="${_call// /.}"
+_handed=""
+[[ -z "$_call" || "$_call" != "$_marker_call" ]] || _handed="$_marker_handed"
+export DOTFILES_SSH_KEYGEN_SHIM="$((_marker_hops + 1)) ${_call:--} $_handed"
+handed_back() {
+    local tool tools
+    IFS=: read -ra tools <<< "$_handed"
+    for tool in ${tools[@]+"${tools[@]}"}; do
+        [[ -n "$tool" && "$1" -ef "$tool" ]] && return 0
+    done
+    return 1
+}
+
 # The first ssh-keygen on PATH past this shim's own entry, skipping every entry whose ssh-keygen
-# is this file (`-ef`: through a link too). Its own entry is the one it was run through; when it
-# was run by a path outside PATH, the first entry whose ssh-keygen is this file; with none, the
-# search starts at the top. An empty entry, a final one too (read drops the field after a final
-# colon, so the split adds one), is the current directory here, as it is to the shell that found
-# the shim, but never a candidate. Until 2026-12-27 only shims/ itself counted as its own entry,
-# so a shim run through a link in another directory (an agent pod's /opt/sami/bin) searched from
-# the top, took a stand-in ahead of the link that runs the shim as its child for the real tool,
-# and ran it again on each pass: the pod filled with 6,215 processes.
+# is this file (`-ef`: through a link too) and every one the same call was handed to (above). Its
+# own entry is the one it was run through; when it was run by a path outside PATH, the first entry
+# whose ssh-keygen is this file; with none, the search starts at the top. An empty entry, a final
+# one too (read drops the field after a final colon, so the split adds one), is the current
+# directory here, as it is to the shell that found the shim, but never a candidate. Until
+# 2026-12-27 only shims/ itself counted as its own entry, so a shim run through a link in another
+# directory (an agent pod's /opt/sami/bin) searched from the top, took a stand-in ahead of the link
+# that runs the shim as its child for the real tool, and ran it again on each pass: the pod filled
+# with 6,215 processes.
 real=""
 own=-1
 IFS=: read -ra path_dirs <<< "${PATH:-}:"
@@ -34,12 +74,16 @@ done
 for i in "${!path_dirs[@]}"; do
     d="${path_dirs[i]}"
     [ -n "$d" ] && [ "$i" -gt "$own" ] || continue
-    if [ -x "$d/ssh-keygen" ] && ! [ "$d/ssh-keygen" -ef "$self" ]; then
+    if [ -x "$d/ssh-keygen" ] && ! [ "$d/ssh-keygen" -ef "$self" ] && ! handed_back "$d/ssh-keygen"; then
         real="$d/ssh-keygen"
         break
     fi
 done
-[ -n "$real" ] || { echo "shims/ssh-keygen: no real ssh-keygen on PATH" >&2; exit 127; }
+[ -n "$real" ] || { echo "shims/ssh-keygen: no real ssh-keygen on PATH${_handed:+; ${_handed//:/, } handed the call back to this shim}" >&2; exit 127; }
+_abs="$real"
+[[ "$_abs" == /* ]] || _abs="$PWD/$_abs"
+_handed="${_handed:+$_handed:}$_abs"
+export DOTFILES_SSH_KEYGEN_SHIM="$((_marker_hops + 1)) ${_call:--} $_handed"
 
 for arg in "$@"; do
     if [ "$arg" = -Y ]; then

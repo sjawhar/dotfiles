@@ -14,6 +14,32 @@ set -euo pipefail
 
 name="${BASH_SOURCE[0]##*/}"
 
+# A $name this shim hands the call to can hand it back: a stand-in that the lookup below takes from
+# the top of PATH (this shim run by a path outside PATH) and that runs this shim again, or a wrapper
+# past its entry. shims/ssh-keygen's guard, which says how; the marker is DOTFILES_CLAUDE_SHIM or
+# DOTFILES_CODEX_SHIM, after the name.
+_marker_var="DOTFILES_${name^^}_SHIM"
+_max_hops=8
+read -r _marker_hops _marker_call _marker_handed <<< "${!_marker_var:-}"
+[[ "$_marker_hops" =~ ^[0-9]{1,4}$ ]] && _marker_hops=$((10#$_marker_hops)) || _marker_hops=0 _marker_call="" _marker_handed=""
+if ((_marker_hops >= _max_hops)); then
+    echo "$name: ${BASH_SOURCE[0]}: refusing: this chain of processes already handed a call to a $name $_marker_hops times through this shim ($_marker_var, at most $_max_hops), so a $name on PATH ($PATH) keeps handing calls back to it${_marker_handed:+; the last pass handed one to ${_marker_handed//:/, }}" >&2
+    exit 127
+fi
+_call="$({ pwd -P; printf '%s\0' "$@"; } | command -p cksum 2> /dev/null)" || _call=""
+_call="${_call// /.}"
+_handed=""
+[[ -z "$_call" || "$_call" != "$_marker_call" ]] || _handed="$_marker_handed"
+export "$_marker_var=$((_marker_hops + 1)) ${_call:--} $_handed"
+handed_back() {
+    local tool tools
+    IFS=: read -ra tools <<< "$_handed"
+    for tool in ${tools[@]+"${tools[@]}"}; do
+        [[ -n "$tool" && "$1" -ef "$tool" ]] && return 0
+    done
+    return 1
+}
+
 # mise_paths: mise as this machine runs it, whatever HOME and PATH the caller set
 # (shims/tests/test_shim_moved_home.py). A Legion test pane runs a shim with a
 # temporary HOME and the PATH <bin>:/usr/local/bin:/usr/bin:/bin, where every
@@ -106,7 +132,7 @@ is_mise_shim() {
 # installer (installers/claude.sh) puts claude there, a link into ~/.local/share/claude/versions, and
 # .bashrc does not put it on PATH. On 2026-12-21 the shell of dotfiles-sync's tools step on the laptop
 # (`ssh ... bash -s`, .bashrc sourced) lacked it, and every claude it ran exited 127. Codex does not
-# get this step; its lookup is unchanged.
+# get this step; its lookup is unchanged. Neither takes a tool the same call was handed to (above).
 IFS=':' read -ra dirs <<< "${PATH:-}"
 for i in "${!dirs[@]}"; do
     if [[ "${dirs[i]}/$name" -ef "${BASH_SOURCE[0]}" ]]; then
@@ -125,6 +151,7 @@ for dir in ${dirs[@]+"${dirs[@]}"}; do
     resolved="$(realpath "$dir/$name")"
     [[ "${resolved%/*}" == */shims ]] && continue
     is_mise_shim "$dir/$name" && continue
+    handed_back "$dir/$name" && continue
     real="$dir/$name"
     break
 done
@@ -135,9 +162,15 @@ if [[ -z "$real" ]]; then
     # the machine's (`-C /`): under a moved HOME mise has no record of trusting the directory's
     # configuration, and refuses it.
     mise_paths
-    real="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which "$name" < /dev/null 2> /dev/null)" \
-        || real="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which -C / "$name" < /dev/null 2> /dev/null)" || {
-        echo "$name: ${BASH_SOURCE[0]}: no $name $where other than a wrapper, and $_mise_bin, given $_mise_config and the data dir $_mise_data, has none" >&2
+    for scope in "" /; do
+        if found="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which ${scope:+-C "$scope"} "$name" < /dev/null 2> /dev/null)" \
+            && [[ -n "$found" ]] && ! handed_back "$found"; then
+            real="$found"
+            break
+        fi
+    done
+    [[ -n "$real" ]] || {
+        echo "$name: ${BASH_SOURCE[0]}: no $name $where other than a wrapper, and $_mise_bin, given $_mise_config and the data dir $_mise_data, has none${_handed:+; ${_handed//:/, } handed the call back to this shim}" >&2
         exit 127
     }
 fi
@@ -152,4 +185,7 @@ if [[ -r "$spend_lib" ]]; then
     . "$spend_lib"
     agent_spend_env "$name" "$@" || true
 fi
+_abs="$real"
+[[ "$_abs" == /* ]] || _abs="$PWD/$_abs"
+export "$_marker_var=$((_marker_hops + 1)) ${_call:--} ${_handed:+$_handed:}$_abs"
 exec "$real" "$@"

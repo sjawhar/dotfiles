@@ -17,10 +17,32 @@ set -u
 self="$(readlink -f "${BASH_SOURCE[0]}")"
 run_from="$(dirname "${BASH_SOURCE[0]}")"
 
+# A bq this shim hands the call to can hand it back: shims/ssh-keygen's guard, which says how.
+_max_hops=8
+read -r _marker_hops _marker_call _marker_handed <<< "${DOTFILES_BQ_SHIM:-}"
+[[ "$_marker_hops" =~ ^[0-9]{1,4}$ ]] && _marker_hops=$((10#$_marker_hops)) || _marker_hops=0 _marker_call="" _marker_handed=""
+if ((_marker_hops >= _max_hops)); then
+	echo "bq shim: refusing: this chain of processes already handed a call to a bq $_marker_hops times through this shim (DOTFILES_BQ_SHIM, at most $_max_hops), so a bq on PATH ($PATH) keeps handing calls back to it${_marker_handed:+; the last pass handed one to ${_marker_handed//:/, }}" >&2
+	exit 127
+fi
+_call="$({ pwd -P; printf '%s\0' "$@"; } | command -p cksum 2> /dev/null)" || _call=""
+_call="${_call// /.}"
+_handed=""
+[[ -z "$_call" || "$_call" != "$_marker_call" ]] || _handed="$_marker_handed"
+export DOTFILES_BQ_SHIM="$((_marker_hops + 1)) ${_call:--} $_handed"
+handed_back() {
+	local tool tools
+	IFS=: read -ra tools <<< "$_handed"
+	for tool in ${tools[@]+"${tools[@]}"}; do
+		[[ -n "$tool" && "$1" -ef "$tool" ]] && return 0
+	done
+	return 1
+}
+
 # The first bq on PATH past this shim's own entry, skipping every entry whose bq is this file, so a
 # pass-through wrapper above the shim is never found again (from the top, a stand-in bq first on
-# PATH looped with this shim: agent-infra #849's test-copy.sh, 2026-10-29). This is
-# shims/ssh-keygen's lookup, which says which entry is its own.
+# PATH looped with this shim: agent-infra #849's test-copy.sh, 2026-10-29), and every one the same
+# call was handed to. This is shims/ssh-keygen's lookup, which says which entry is its own.
 real=""
 own=-1
 IFS=: read -ra path_dirs <<< "${PATH:-}:"
@@ -37,7 +59,7 @@ done
 for i in "${!path_dirs[@]}"; do
 	d="${path_dirs[i]}"
 	[[ -n "$d" && "$i" -gt "$own" ]] || continue
-	if [[ -x "$d/bq" && ! -d "$d/bq" && ! "$d/bq" -ef "$self" ]]; then
+	if [[ -x "$d/bq" && ! -d "$d/bq" && ! "$d/bq" -ef "$self" ]] && ! handed_back "$d/bq"; then
 		real="$d/bq"
 		break
 	fi
@@ -50,7 +72,7 @@ if [[ -z "$real" ]]; then
 		[[ "$home" == /?* ]] || continue
 		candidate="${home}/.gcloud/google-cloud-sdk/bin/bq"
 		tried+=("$candidate")
-		if [[ -x "$candidate" && "$(readlink -f "$candidate")" != "$self" ]]; then
+		if [[ -x "$candidate" && "$(readlink -f "$candidate")" != "$self" ]] && ! handed_back "$candidate"; then
 			real="$candidate"
 			break
 		fi
@@ -58,9 +80,13 @@ if [[ -z "$real" ]]; then
 fi
 
 if [[ -z "$real" ]]; then
-	echo "bq shim: real bq binary not found on PATH ($PATH) or at the default SDK install location (${tried[*]})" >&2
+	echo "bq shim: real bq binary not found on PATH ($PATH) or at the default SDK install location (${tried[*]})${_handed:+; ${_handed//:/, } handed the call back to this shim}" >&2
 	exit 127
 fi
+_abs="$real"
+[[ "$_abs" == /* ]] || _abs="$PWD/$_abs"
+_handed="${_handed:+$_handed:}$_abs"
+export DOTFILES_BQ_SHIM="$((_marker_hops + 1)) ${_call:--} $_handed"
 
 export CLOUDSDK_CORE_DISABLE_FILE_LOGGING="${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:-1}"
 exec "$real" "$@"
