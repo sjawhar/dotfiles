@@ -10,6 +10,18 @@ PYTHONSTARTUP or user site in that environment changes nothing here.
 Git credential-helper usage (wired up in gh-app-routes.gitconfig):
   gh-app-token <profile> get
 
+A `get` for github.com answers with the caller's GH_TOKEN, else GITHUB_TOKEN (an empty value
+counts as unset), as gh does: the caller chose that identity, and GitHub records the push as
+it. Before it answers, the helper asks no broker and no secretsd and reads no token cache, and
+refuse-owner does not apply: it guards the App's own tokens, and a caller's token reaches the
+same owner through gh with no check at all. One line on stderr names the variable, on every
+such answer; decisions.log gets a caller-<variable> line when it can be written. Nothing checks
+the token: GitHub refuses one without the rights the push needs. On 2026-12-29 a session
+exported legion-implementer[bot]'s token and pushed; this helper answered git with its own
+mint, and GitHub recorded the push as sjawhar-agent[bot]. Direct usage, and a `get` with --repo
+or --read-only, read neither variable: their caller asked for the App's token, and a caller's
+token cannot be narrowed.
+
 Direct usage prints a raw installation token:
   gh-app-token <profile> [--owner <login>] [--repo <name>]... [--read-only]
 
@@ -133,7 +145,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, NamedTuple, TypedDict
 
 
 def default_cache_dir() -> Path:
@@ -160,32 +172,65 @@ MOVED_NOTE = "MOVED.txt"
 
 def seed_cache_dir(new: Path, old: Path) -> None:
     """Once, when the cache moves: copy the cached tokens and covered-owner files from the old
-    directory (modes kept, 0600) into a new one built aside and published by one rename, and leave a
-    note in the old directory saying where the cache is now. decisions.log is not copied; it stays in
-    the old directory as the record up to the move. Failure leaves the new directory to fill itself."""
-    if new == old or new.exists() or not old.is_dir():
+    directory (modes kept, 0600) into the new one, and leave a note in the old directory saying
+    where the cache is now. decisions.log is not copied; it stays in the old directory as the
+    record up to the move. A new directory is built aside and published by one rename, so no reader
+    sees it half filled.
+
+    The note, not the new directory, says the move is done. Anything that writes the cache creates
+    the new directory (log_decision after a refusal, or the decision writer of an answer that needed
+    no cache), and a move that stopped there left the covered-owner files behind for good: an owner
+    the App covers then read as uncovered, and its next push went out on the personal token. So a
+    directory that exists without the note gets each file it lacks, linked in so that a file already
+    there, newer than the old one, is never replaced. A move that fails writes no note, and the next
+    run tries again."""
+    if new == old or not old.is_dir() or (old / MOVED_NOTE).exists():
         return
     try:
+        wanted = [
+            entry for entry in sorted(old.iterdir())
+            if entry.is_file() and entry.name.endswith(".json") and entry.name.startswith(("token-", "covered-"))
+        ]
         new.parent.mkdir(parents=True, exist_ok=True)
-        partial = Path(tempfile.mkdtemp(prefix=f".{new.name}.", dir=new.parent))
-        try:
-            for entry in old.iterdir():
-                if entry.is_file() and entry.name.endswith(".json") and entry.name.startswith(("token-", "covered-")):
+        if not new.exists():
+            partial = Path(tempfile.mkdtemp(prefix=f".{new.name}.", dir=new.parent))
+            try:
+                for entry in wanted:
                     shutil.copy2(entry, partial / entry.name)
-            os.rename(partial, new)
-        finally:
-            if partial.exists():
-                shutil.rmtree(partial, ignore_errors=True)
-        note = old / MOVED_NOTE
-        if not note.exists():
-            note.write_text(
-                f"gh-app-token's cache and decisions.log moved to {new} on "
-                f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}: this disk's journal stalled every "
-                "write to decisions.log (2026-11-03). Nothing here is written any more; decisions.log here is the "
-                "record up to the move.\n"
-            )
+                try:
+                    os.rename(partial, new)
+                except OSError:
+                    if not new.is_dir():
+                        raise
+            finally:
+                if partial.exists():
+                    shutil.rmtree(partial, ignore_errors=True)
+        for entry in wanted:
+            copy_if_absent(entry, new / entry.name)
+        (old / MOVED_NOTE).write_text(
+            f"gh-app-token's cache and decisions.log moved to {new} on "
+            f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}: this disk's journal stalled every "
+            "write to decisions.log (2026-11-03). Nothing here is written any more; decisions.log here is the "
+            "record up to the move.\n"
+        )
     except OSError:
         pass
+
+
+def copy_if_absent(source: Path, target: Path) -> None:
+    """Copy source to target unless target exists, even if another process makes it meanwhile."""
+    if target.exists():
+        return
+    fd, partial = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+    os.close(fd)
+    try:
+        shutil.copy2(source, partial)
+        try:
+            os.link(partial, target)
+        except FileExistsError:
+            pass
+    finally:
+        os.unlink(partial)
 
 
 GITHUB_API = "https://api.github.com"
@@ -528,9 +573,9 @@ def covered_owners(app_id: str) -> dict[str, int]:
 def log_decision(profile: str, owner: str, request: dict[str, str], decision: str, detail: str) -> None:
     """One line per invocation in the cache dir, so a misattributed action is
     answerable after the fact: which owner was resolved, from what path, and
-    whether the App, the personal token, or a refusal answered. Never the token
-    itself - four characters of prefix say which kind it was (ghs_ App, ghp_
-    personal) - and never the broker's output. 2026-09-17: two review verdicts went
+    whether the App, the personal token, or a refusal answered. Of the token, only its
+    first four characters - for a GitHub token, the prefix that says which kind it was (ghs_
+    App, ghp_ personal) - and never the broker's output. 2026-09-17: two review verdicts went
     out as the human and nothing recorded which of these paths produced them.
     """
     try:
@@ -1123,6 +1168,33 @@ def read_credential_request() -> dict[str, str]:
     return request
 
 
+CALLER_TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN")
+
+
+class CallerToken(NamedTuple):
+    variable: str
+    token: str
+
+
+def caller_token() -> CallerToken | None:
+    """The token the caller exported, with its variable's name, read as gh reads it: GH_TOKEN,
+    else GITHUB_TOKEN, an empty value counting as unset. None when neither holds one."""
+    for variable in CALLER_TOKEN_VARIABLES:
+        token = os.environ.get(variable, "")
+        if token:
+            return CallerToken(variable=variable, token=token)
+    return None
+
+
+def print_credential(request: dict[str, str], token: str) -> None:
+    """git's answer to request: token as the password of x-access-token. An empty or missing
+    protocol is answered as https, as shims/gh answers it."""
+    print(f"protocol={request.get('protocol') or 'https'}")
+    print(f"host={request.get('host', 'github.com')}")
+    print("username=x-access-token")
+    print(f"password={token}")
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Return a target-owner GitHub App installation token."
@@ -1143,7 +1215,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def log_decision_after_answer(*decision: Any) -> None:
+def log_decision_after_answer(
+    profile: str, owner: str, request: dict[str, str], decision: str, detail: str, *, seed_cache: bool = False
+) -> None:
     """log_decision, never on the caller's path. git waits for its credential helper to exit
     (credential.c: finish_command after reading the answer), and knives waits for this process too,
     so a log write stuck on the disk holds the push: on 2026-11-03 at 09:50Z 428 helper processes,
@@ -1151,11 +1225,13 @@ def log_decision_after_answer(*decision: Any) -> None:
     out of space) while every push on the box hung. So once the answer is flushed, the process entry
     point forks: the parent exits at once and a detached child, its stdin, stdout and stderr on
     /dev/null, writes the line; when no child can be made the line is dropped. main() called in a
-    test (DETACH_DECISION_LOG False) writes it inline."""
+    test (DETACH_DECISION_LOG False) writes it inline. With seed_cache, the line's writer first
+    makes the one-time cache move a mint makes before it answers (seed_cache_dir), so an answer
+    that needed no cache moves it off the caller's path and before its own line is written."""
     sys.stdout.flush()
     sys.stderr.flush()
     if not DETACH_DECISION_LOG:
-        log_decision(*decision)
+        write_decision(profile, owner, request, decision, detail, seed_cache)
         return
     try:
         if os.fork():
@@ -1178,9 +1254,21 @@ def log_decision_after_answer(*decision: Any) -> None:
                     os.close(fd)
                 except OSError:
                     pass
-        log_decision(*decision)
+        write_decision(profile, owner, request, decision, detail, seed_cache)
     finally:
         os._exit(0)
+
+
+def write_decision(
+    profile: str, owner: str, request: dict[str, str], decision: str, detail: str, seed_cache: bool
+) -> None:
+    """log_decision for log_decision_after_answer, after the cache move when seed_cache asks for it."""
+    if seed_cache and CACHE_DIR == DEFAULT_CACHE_DIR:
+        try:
+            seed_cache_dir(CACHE_DIR, OLD_CACHE_DIR)
+        except OSError:
+            pass
+    log_decision(profile, owner, request, decision, detail)
 
 
 DETACH_DECISION_LOG = __name__ == "__main__"
@@ -1201,6 +1289,25 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     if credential_mode and request.get("host", "").casefold() != "github.com":
+        return 0
+
+    narrowed = bool(args.repo or args.read_only)
+    exported = caller_token() if credential_mode and not narrowed else None
+    if exported is not None:
+        print_credential(request, exported.token)
+        print(
+            f"gh-app-token: github.com credential answered with the caller's {exported.variable}, not an App token "
+            "of this session",
+            file=sys.stderr,
+        )
+        log_decision_after_answer(
+            args.profile,
+            select_owner(args.owner, request) or "",
+            request,
+            f"caller-{exported.variable}",
+            f"token={exported.token[:4]}…",
+            seed_cache=True,
+        )
         return 0
 
     owner = select_owner(args.owner, request)
@@ -1246,10 +1353,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if credential_mode:
-        print(f"protocol={request.get('protocol', 'https')}")
-        print(f"host={request.get('host', 'github.com')}")
-        print("username=x-access-token")
-        print(f"password={token}")
+        print_credential(request, token)
     else:
         print(token)
     log_decision_after_answer(args.profile, owner, request, decision, f"token={token[:4]}…")
