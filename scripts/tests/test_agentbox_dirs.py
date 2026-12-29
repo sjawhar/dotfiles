@@ -537,7 +537,8 @@ class AgentboxDirs(unittest.TestCase):
         self.assertIn("this box predates its bind", check(None))
         self.assertIn("note box: no compute ledger", check("none"))
 
-    def check_durable(self, durable: Path | None, host_fs: str | None) -> subprocess.CompletedProcess[str]:
+    def check_durable(self, durable: Path | None, host_fs: str | None,
+                      **extra_env: str) -> subprocess.CompletedProcess[str]:
         """The box side of the doctor check, run against a directory of this host. No
         `durable` is a box whose launcher set no AGENTBOX_DURABLE at all."""
         env = {k: v for k, v in self.env.items() if k != "AGENTBOX_DURABLE"}
@@ -545,6 +546,7 @@ class AgentboxDirs(unittest.TestCase):
             env["AGENTBOX_DURABLE"] = str(durable)
         if host_fs is not None:
             env["AGENTBOX_DURABLE_FS"] = host_fs
+        env.update(extra_env)
         script = (
             f'source "{AGENTBOX}"\n'
             'ok() { echo "ok   $*"; }; fail() { echo "FAIL $*"; }\n'
@@ -579,6 +581,15 @@ class AgentboxDirs(unittest.TestCase):
         result = self.check_durable(Path("none"), None)
         self.assertNotIn("FAIL", result.stdout, result.stdout + result.stderr)
         self.assertIn("no durable disk", result.stdout)
+
+    def test_doctor_names_the_sandbox_when_that_is_why_there_is_no_durable_disk(self) -> None:
+        """A box started with --no-host-writes is given no durable disk although the host has
+        one, so the note must not tell its reader to go looking for a disk on the host."""
+        result = self.check_durable(Path("none"), None, AGENTBOX_NO_HOST_WRITES="1")
+        self.assertNotIn("FAIL", result.stdout, result.stdout + result.stderr)
+        self.assertIn("no durable disk", result.stdout)
+        self.assertIn("--no-host-writes", result.stdout)
+        self.assertNotIn("the host has no", result.stdout)
 
     def test_a_shared_working_directory_never_lends_its_session_id_to_a_box(self) -> None:
         """omp names a session directory after the cwd, so every session working in a host
