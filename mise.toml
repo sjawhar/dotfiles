@@ -765,10 +765,11 @@ platforms.linux-arm64 = { asset_pattern = "forward-aarch64-unknown-linux-musl.ta
 # so a tokenless AUTHORIZE from below one of omp's shared helpers gets NO_SCOPE before sops runs
 # instead of the starting session's capability scope. Nothing else in crates/secrets, crates/proto
 # or crates/containment changed since 3.8.6 (`git log v3.8.6..v3.8.14 -- crates/secrets crates/proto
-# crates/containment` lists that one commit). PROTOCOL_VERSION is 4 at v3.8.6 and v3.8.14, so this
-# client is read-only-proven against the running 3.8.6 daemon. The daemon keeps 3.8.6 until
-# installers/secretsd.sh restarts it under the rule above; until then the daemon still gives a
-# helper's child the starting session's scope, while the 3.8.14 client refuses before asking.
+# crates/containment` lists that one commit). PROTOCOL_VERSION is 4 at v3.8.6 and v3.8.14: the
+# 3.8.14 client gave the same answers as the 3.8.6 client to `grants` and `get --no-request` against
+# a running 3.8.6 daemon. A running daemon keeps its version until installers/secretsd.sh restarts it
+# under the rule above; a daemon older than 3.8.14 still gives a helper's child the starting
+# session's scope, while the 3.8.14 client refuses before asking.
 version = "3.8.14"
 platforms.linux-x64 = { asset_pattern = "secrets-x86_64-unknown-linux-gnu.tar.gz" }
 
