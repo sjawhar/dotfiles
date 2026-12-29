@@ -1764,6 +1764,8 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("--no-host-writes", words[:words.index("--")], line)
         # The control: the same move, from a shell that has the variable, for a session that
         # does not. The caller's sandbox is not the session's.
+        for pid in (1100, 1101):
+            shutil.rmtree(self.proc / str(pid))
         self.nested_session(nested, environ={"OMP_PROFILE": "pbc"})
         plain = self.run_bash('move_image_bytes() { echo 280000000; }\n'
                               f"cmd_move_notify {self.METARQ} --now --dry-run",
