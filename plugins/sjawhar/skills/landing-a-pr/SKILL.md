@@ -50,7 +50,7 @@ Read `references/review-and-readiness.md` to find every finding, close it, get t
 
 CI:
 
-- Read a red check's log before you act on it. Call a test flaky only when you can name the mechanism. Reproduce a suspected regression and fix real defects. Fix a test that fails at random at its cause; do not rerun, quarantine or narrow lanes past it, or ask the owner which tests to run, since the skipped flake fails the next PR. Rerun only a failure outside every test (a lost runner, a failed download), once, as failed jobs on a run of the current head.
+- Read a red check's log before you act on it. Call a test flaky only when you can name the mechanism. Reproduce a suspected regression and fix real defects. Fix a test that fails at random at its cause; do not rerun, quarantine or narrow lanes past it, or ask the owner which tests to run, since the skipped flake fails the next PR. Rerun only a failure the code did not cause (a lost runner, a full runner disk, a network or GitHub API error), once, as failed jobs of a run of the current head; do not close and reopen the PR or flip it to draft to restart CI.
 - At a trajectory trigger (item 6 of "The babysitter's brief" in `references/watchers.md`), name the invariant the next fix restores, or return `needs-human`.
 - Read `references/ci-observation.md` before you start a CI run by hand.
 
