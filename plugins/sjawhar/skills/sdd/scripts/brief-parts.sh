@@ -26,32 +26,30 @@ fetch_part() {
   printf '%s\n' "$body"
 }
 
-cut_role() {
-  awk '
-    $0 == "## Working with Legion" { heads++; cut = 1; next }
-    cut { next }
-    { out = out $0 "\n"; if ($0 ~ /[^[:space:]]/) text = 1 }
-    END {
-      if (heads != 1) { print "the role file holds " heads + 0 " \"## Working with Legion\" headings, not 1" > "/dev/stderr"; exit 1 }
-      if (!text) { print "the role file holds no text above \"## Working with Legion\"" > "/dev/stderr"; exit 1 }
-      printf "%s", out
-    }' || die "the role file does not cut as this script reads it"
-}
-
-for_approve() {
-  awk '
-    index($0, "<!-- review_on_github:") {
-      line = $0
-      if (sub(/ <!-- review_on_github: approve -->$/, "", line)) { out = out line "\n"; next }
-      if ($0 ~ / <!-- review_on_github: comment -->$/) next
-      print "a review_on_github marker names neither approve nor comment: " $0 > "/dev/stderr"
-      bad = 1
-      next
+keep_lines() {
+  awk -v cut="${1:-}" '
+    BEGIN {
+      keep[" <!-- review_on_github: approve -->"] = 1; drop[" <!-- review_on_github: comment -->"] = 1
+      keep[" <!-- task_by_command: no -->"] = 1; drop[" <!-- task_by_command: yes -->"] = 1
     }
-    { out = out $0 "\n" }
+    function ends(line, suffix,   n, k) {
+      n = length(line); k = length(suffix)
+      return n >= k && index(substr(line, n - k + 1), suffix) == 1
+    }
+    {
+      text = $0
+      for (s in drop) if (ends($0, s)) next
+      for (s in keep) if (ends($0, s)) text = substr($0, 1, length($0) - length(s))
+      if (cut && text == "## Working with Legion") { heads++; past = 1; next }
+      if (past) next
+      out = out text "\n"
+      if (!seen && split(text, words)) seen = 1
+      if (stray == "" && index(text, "<!--")) stray = text
+    }
     END {
-      if (bad) exit 1
-      if (index(out, "<!--")) { print "the brief still holds <!--" > "/dev/stderr"; exit 1 }
+      if (cut && heads != 1) { print "the role file holds " heads + 0 " \"## Working with Legion\" headings, not 1" > "/dev/stderr"; exit 1 }
+      if (cut && !seen) { print "the role file holds no text above \"## Working with Legion\"" > "/dev/stderr"; exit 1 }
+      if (stray != "") { print "the brief still holds <!--: " stray > "/dev/stderr"; exit 1 }
       printf "%s", out
     }' || die "the brief does not read as this script reads it"
 }
@@ -59,12 +57,12 @@ for_approve() {
 case ${1:-} in
   --cut)
     [ $# = 2 ] || die "usage: brief-parts.sh --cut FILE"
-    cut_role <"$2" | for_approve
+    keep_lines cut <"$2"
     exit 0
     ;;
   --approve)
     [ $# = 2 ] || die "usage: brief-parts.sh --approve FILE"
-    for_approve <"$2"
+    keep_lines <"$2"
     exit 0
     ;;
 esac
@@ -89,20 +87,25 @@ raw=https://raw.githubusercontent.com/$repo/$sha/$roles
 
 part() {
   local text
-  text=$("$@")
+  text=$(keep_lines "${3:-}" <<<"$2")
+  [[ $text =~ [^[:space:]] ]] || die "$1 has no text for approve"
   parts+=("$text")
 }
 
 parts=()
 if common=$(fetch_part "$raw/core/common.md" layout-probe); then
-  parts+=("$common")
-  if [ -n "$role" ]; then part fetch_part "$raw/core/$role.md"; fi
+  part "$raw/core/common.md" "$common"
+  if [ -n "$role" ]; then
+    role_text=$(fetch_part "$raw/core/$role.md")
+    part "$raw/core/$role.md" "$role_text"
+  fi
 else
   [ "$?" -eq 44 ] || exit 1
-  part fetch_part "$raw/common.md"
+  common=$(fetch_part "$raw/common.md")
+  part "$raw/common.md" "$common"
   if [ -n "$role" ]; then
-    whole=$(fetch_part "$raw/$role.md")
-    part cut_role <<<"$whole"
+    role_text=$(fetch_part "$raw/$role.md")
+    part "$raw/$role.md" "$role_text" cut
   fi
 fi
 join() {
@@ -115,9 +118,9 @@ join() {
   printf '\n'
 }
 
-brief=$(join | for_approve)
+brief=$(join)
 [[ -f $mechanics && -r $mechanics ]] || die "$mechanics is missing or unreadable"
-mechanics_text=$(for_approve <"$mechanics")
+mechanics_text=$(keep_lines <"$mechanics")
 [[ $mechanics_text =~ [^[:space:]] ]] || die "$mechanics has no text for approve"
 echo "brief parts from $repo at $sha" >&2
 printf '%s\n\n%s\n' "$brief" "$mechanics_text"
