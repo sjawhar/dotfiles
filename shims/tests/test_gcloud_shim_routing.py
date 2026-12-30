@@ -28,6 +28,7 @@ SHIMS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SHIMS.parent / "scripts" / "tests"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gce_metadata_stub import MetadataStub  # noqa: E402
+from bounded_launch import BoundedTestCase, write_executable  # noqa: E402
 from stdin_cases import SSH_CONNECTION, SSH_TTY, run_with_tty, run_without_tty  # noqa: E402
 
 SDK_FLAGS = json.loads((Path(__file__).resolve().parent / "gcloud_global_flags_589.json").read_text(encoding="utf-8"))
@@ -1514,6 +1515,78 @@ class GcloudRouting(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertNotIn("SHOULD-NOT-RUN", result.stdout)
                 self.assertIn("Set KUBECONFIG", result.stderr)
+
+
+class GkeDnsEndpoint(BoundedTestCase):
+    """An agent session's get-credentials of the three agent clusters in theorem-agent-infra takes the
+    control plane's DNS-based endpoint, which private nodes reach through Private Google Access. gcloud's
+    default, the public address, goes through Cloud NAT: about 216 GiB a day from theorem-us-central1's
+    microVM nodes on 2026-12-30 (dispatch://INFRA-4651). A person's shell, another project or cluster,
+    a caller's own endpoint flag and GCLOUD_GKE_PUBLIC_ENDPOINT keep gcloud's default."""
+
+    AGENT = {"OMP_SESSION_ID": "01a00000-0000-7000-8000-000000000000"}
+    PROJECT = "theorem-agent-infra"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.private_home()
+        bin_dir = self.root / "bin"
+        write_executable(bin_dir / "gcloud",
+                         '#!/bin/bash\necho "KUBECONFIG=${KUBECONFIG-<unset>}"\nprintf "ARG=%s\\n" "$@"\n')
+        configs = self.home / ".config" / "gcloud" / "configurations"
+        configs.mkdir(parents=True)
+        (configs.parent / "active_config").write_text("box\n", encoding="utf-8")
+        (configs / "config_box").write_text("[core]\naccount = box@p.iam.gserviceaccount.com\n", encoding="utf-8")
+        (configs / "config_infra").write_text(f"[core]\nproject = {self.PROJECT}\n", encoding="utf-8")
+        self.env = {"PATH": f"{bin_dir}:{SHIMS}:/usr/bin:/bin", "HOME": str(self.home), "TMPDIR": str(self.tmpdir),
+                    "GCE_METADATA_HOST": "127.0.0.1:9"}
+
+    def run_gcloud(self, env: Mapping[str, str], args: list[str]) -> subprocess.CompletedProcess[str]:
+        return self.launch([str(SHIMS / "gcloud"), *args], env={**self.env, **env})
+
+    def test_agent_session_takes_the_dns_endpoint_of_the_agent_clusters(self):
+        get = ["container", "clusters", "get-credentials"]
+        cases = (
+            ({}, [*get, "theorem-us-central1", "--region", "us-central1", "--project", self.PROJECT]),
+            ({}, [f"--project={self.PROJECT}", *get, "dispatch", "--region=us-west1"]),
+            ({}, ["beta", *get, "theorem-multikueue", "--location", "us-central1", "--project", self.PROJECT]),
+            ({}, [*get, f"projects/{self.PROJECT}/locations/us-central1/clusters/theorem-us-central1"]),
+            ({}, [*get, f"projects/{self.PROJECT}/locations/us-west1/clusters/dispatch", "--project", "other"]),
+            ({"CLOUDSDK_CORE_PROJECT": self.PROJECT}, [*get, "dispatch", "--region", "us-west1"]),
+            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "infra"}, [*get, "theorem-multikueue", "--region", "us-central1"]),
+            ({}, ["--configuration", "infra", *get, "theorem-us-central1", "--region", "us-central1"]),
+            ({"KUBECONFIG": "/tmp/mine"}, [*get, "dispatch", "--region", "us-west1", "--project", self.PROJECT]),
+        )
+        for env, args in cases:
+            with self.subTest(env=env, args=args):
+                result = self.run_gcloud({**self.AGENT, **env}, args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(stub_argv(result), [*args, "--dns-endpoint"])
+                self.assertIn("adding --dns-endpoint", result.stderr)
+
+    def test_other_calls_keep_gclouds_endpoint(self):
+        get = ["container", "clusters", "get-credentials"]
+        ours = ["--region", "us-central1", "--project", self.PROJECT]
+        cases = (
+            ("a person's shell", {}, [*get, "theorem-us-central1", *ours]),
+            ("another project", self.AGENT, [*get, "theorem-us-central1", "--region", "us-central1", "--project", "p"]),
+            ("another project's path", self.AGENT,
+             [*get, "projects/p/locations/us-central1/clusters/theorem-us-central1", "--project", self.PROJECT]),
+            ("no project", self.AGENT, [*get, "theorem-us-central1", "--region", "us-central1"]),
+            ("another cluster", self.AGENT, [*get, "grade-us-west1", "--region", "us-west1", "--project", self.PROJECT]),
+            ("its own --internal-ip", self.AGENT, [*get, "theorem-us-central1", *ours, "--internal-ip"]),
+            ("its own --dns-endpoint", self.AGENT, [*get, "dispatch", "--dns-endpoint", *ours]),
+            ("GCLOUD_GKE_PUBLIC_ENDPOINT", {**self.AGENT, "GCLOUD_GKE_PUBLIC_ENDPOINT": "an identity without connect"},
+             [*get, "theorem-us-central1", *ours]),
+            ("not get-credentials", self.AGENT, ["container", "clusters", "describe", "theorem-us-central1", *ours]),
+        )
+        for name, env, args in cases:
+            with self.subTest(name):
+                result = self.run_gcloud(env, args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(stub_argv(result), args)
+                self.assertNotIn("--dns-endpoint:", result.stderr)
+
 
 
 class GcloudAzureCredentialOnGoogleVm(unittest.TestCase):

@@ -398,6 +398,15 @@ config_impersonation() {
     printf '%s' "$value"
 }
 
+config_project() {
+    local value="" line
+    resolve_config_root
+    while IFS= read -r line; do
+        [[ "$line" =~ ^project[[:space:]]*=[[:space:]]*([^[:space:]]+) ]] && value="${BASH_REMATCH[1]}"
+    done 2> /dev/null < "${GCLOUD_CONFIG_ROOT}/configurations/config_$1" || true
+    printf '%s' "$value"
+}
+
 effective_configuration() {
     local name
     name="$(effective_option_value --configuration "$@")"
@@ -741,11 +750,16 @@ find_real_gcloud() {
 }
 
 GKE_GET_CREDENTIALS_VALUE_FLAGS=(--zone -z --region --location)
-route_get_credentials_kubeconfig() {
-    agent_context || return 0
-    [[ -z "${KUBECONFIG:-}" ]] || return 0
-    local arg track_stripped=0 cluster home dir
+GKE_DNS_ENDPOINT_PROJECT=theorem-agent-infra
+GKE_DNS_ENDPOINT_CLUSTERS=(dispatch theorem-multikueue theorem-us-central1)
+GKE_ENDPOINT_FLAGS=(--dns-endpoint --internal-ip)
+
+get_credentials_cluster() {
+    local arg track_stripped=0
     local -a words=()
+    GKE_CREDENTIALS_ARGS=()
+    GKE_CREDENTIALS_CLUSTER=""
+    GKE_CREDENTIALS_PROJECT=""
     while (($#)); do
         arg="$1"
         shift
@@ -765,11 +779,23 @@ route_get_credentials_kubeconfig() {
                 ;;
         esac
     done
-    [[ "${words[0]:-}" == container && "${words[1]:-}" == clusters && "${words[2]:-}" == get-credentials ]] || return 0
-    cluster="${words[3]:-}"
-    cluster="${cluster##*/}"
-    if ((${#words[@]} != 4)) || [[ ! "$cluster" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
-        echo "gcloud shim: refusing container clusters get-credentials in an agent session with KUBECONFIG unset: the cluster name cannot be read from argv (${words[*]:3}), and the call would write ~/.kube/config, which every session on this machine shares. Set KUBECONFIG to a file of your own, e.g. KUBECONFIG=\$HOME/.kube/config.d/<cluster>." >&2
+    [[ "${words[0]:-}" == container && "${words[1]:-}" == clusters && "${words[2]:-}" == get-credentials ]] || return 1
+    GKE_CREDENTIALS_ARGS=("${words[@]:3}")
+    if ((${#words[@]} == 4)); then
+        GKE_CREDENTIALS_CLUSTER="${words[3]##*/}"
+        [[ "${words[3]}" =~ ^projects/([^/]+)/ ]] && GKE_CREDENTIALS_PROJECT="${BASH_REMATCH[1]}"
+    fi
+    return 0
+}
+
+route_get_credentials_kubeconfig() {
+    agent_context || return 0
+    [[ -z "${KUBECONFIG:-}" ]] || return 0
+    local cluster home dir
+    get_credentials_cluster "$@" || return 0
+    cluster="$GKE_CREDENTIALS_CLUSTER"
+    if [[ ! "$cluster" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+        echo "gcloud shim: refusing container clusters get-credentials in an agent session with KUBECONFIG unset: the cluster name cannot be read from argv (${GKE_CREDENTIALS_ARGS[*]}), and the call would write ~/.kube/config, which every session on this machine shares. Set KUBECONFIG to a file of your own, e.g. KUBECONFIG=\$HOME/.kube/config.d/<cluster>." >&2
         exit 1
     fi
     resolve_user_home || {
@@ -781,6 +807,22 @@ route_get_credentials_kubeconfig() {
     mkdir -p -m 700 "$dir"
     export KUBECONFIG="${dir}/${cluster}"
     echo "gcloud shim: writing ${cluster}'s credentials to ${KUBECONFIG}, not ~/.kube/config (every session on this machine shares that file and its current-context). Use it with: export KUBECONFIG=${KUBECONFIG}" >&2
+}
+
+needs_dns_endpoint() {
+    agent_context || return 1
+    [[ -z "${GCLOUD_GKE_PUBLIC_ENDPOINT:-}" ]] || return 1
+    get_credentials_cluster "$@" || return 1
+    contains_word "$GKE_CREDENTIALS_CLUSTER" "${GKE_DNS_ENDPOINT_CLUSTERS[@]}" || return 1
+    local flag project
+    for flag in "${GKE_ENDPOINT_FLAGS[@]}"; do
+        has_option "$flag" "$@" && return 1
+    done
+    project="$GKE_CREDENTIALS_PROJECT"
+    [[ -n "$project" ]] || project="$(effective_option_value --project "$@")"
+    [[ -n "$project" ]] || project="${CLOUDSDK_CORE_PROJECT:-}"
+    [[ -n "$project" ]] || project="$(config_project "$(effective_configuration "$@")")"
+    [[ "$project" == "$GKE_DNS_ENDPOINT_PROJECT" ]]
 }
 
 AZURE_IMDS_TOKEN_PATH=/metadata/identity/oauth2/token
@@ -1170,6 +1212,10 @@ main() {
     refuse_user_account_in_agent_session "$@"
     refuse_instance_create_without_run_limit "$@"
     route_get_credentials_kubeconfig "$@"
+    if needs_dns_endpoint "$@"; then
+        echo "gcloud shim: adding --dns-endpoint: ${GKE_CREDENTIALS_CLUSTER}'s DNS-based endpoint is reached through Private Google Access, its public address through Cloud NAT, which bills each byte (dispatch://INFRA-4651). The DNS endpoint needs container.clusters.connect; for an identity without it, pass --internal-ip, or set GCLOUD_GKE_PUBLIC_ENDPOINT=<reason> on this one command." >&2
+        set -- "$@" --dns-endpoint
+    fi
 
     if ((GCLOUD_COMMAND_AMBIGUOUS)); then
         if { ((GCLOUD_POSSIBLE_LOGIN)) && login_lands_on_box "$@"; } ||
