@@ -32,15 +32,17 @@ none. A marketplace declared but not registered is normally left to Claude Code.
 Every registration is the run's to keep current, whoever registered it, with two holds, each said
 in one line and not a failure:
   - a name declared with a source Claude Code holds under another name (the source's catalog
-    renamed itself) is neither added again nor fetched, and its plugins are left as they are:
-    Claude Code holds that name from another source and answers a fetch of it with "not found".
+    renamed itself, or an add for an earlier name in the run registered it) is neither added
+    again nor fetched, and its plugins are left as they are: Claude Code holds that name from
+    another source and answers a fetch of it with "not found".
     When an add leaves the declared name with another source, registering the declared one under
     another name, no plugin of the declared name is updated, since it would update from that source.
   - a plugin whose release in its fetched catalog's checkout (installLocation, at the ./ source its
     .claude-plugin/marketplace.json gives it) is only .claude-plugin/plugin.json, while the
     installed copy (installPath) holds more, is updated only once another installed plugin that
     settings.json enables holds every skills/**/SKILL.md of that copy: the update takes those
-    skills away. Where the checkout does not show the plugin's directory, the update runs.
+    skills away. That update names `--scope user`, the copy the check read, so a project-scope
+    copy stays as it is. Where the checkout does not show the plugin's directory, the update runs.
 
 The run exits 1 if any command fails, or if `claude` is missing while an installed plugin differs
 from its inline npm pin.
@@ -323,9 +325,9 @@ def skill_paths(package: Path) -> set[Path]:
     return {p.relative_to(package) for p in (package / "skills").rglob("SKILL.md") if p.is_file()}
 
 
-def manifest_only_hold(record: JsonObject, plugin: str, installs: dict[str, JsonObject],
-                       enabled: JsonObject) -> str | None:
-    """Why PLUGIN stays off its release in the checkout RECORD registers, or None to update it."""
+def manifest_only_copy(record: JsonObject, plugin: str, installs: dict[str, JsonObject]) -> tuple[Path, Path] | None:
+    """(release, copy) when PLUGIN's release in the checkout RECORD registers is only
+    .claude-plugin/plugin.json and its installed user-scope copy holds more; else None."""
     package = catalog_package(record, plugin.rpartition("@")[0])
     location = installs.get(plugin, {}).get("installPath")
     if package is None or not manifest_only(package) or not isinstance(location, str) or not location:
@@ -333,6 +335,13 @@ def manifest_only_hold(record: JsonObject, plugin: str, installs: dict[str, Json
     copy = Path(location)
     if not copy.is_dir() or manifest_only(copy):
         return None
+    return package, copy
+
+
+def manifest_only_hold(package: Path, copy: Path, plugin: str, installs: dict[str, JsonObject],
+                       enabled: JsonObject) -> str | None:
+    """Why PLUGIN's user-scope COPY stays off its release PACKAGE, which is only
+    .claude-plugin/plugin.json, or None to update it."""
     needed = skill_paths(copy)
     for other, entry in installs.items():
         path = entry.get("installPath")
@@ -381,7 +390,14 @@ def main() -> int:
     done: set[str] = set()
     inline: set[str] = {LEGION_MARKET} if legion_pins else set()
     for name in (*registered, *(inline - registered.keys())):
-        record = as_object(registered.get(name))
+        try:
+            # An add for an earlier name can have registered this name's declared source.
+            current = read_object(config / "plugins" / "known_marketplaces.json")
+        except (OSError, ValueError) as error:
+            claude.failures.append(f"{name}: {error}")
+            log(f"{name}: not checked: {error}")
+            continue
+        record = as_object(current.get(name))
         have = as_object(record.get("source"))
         want = as_object(as_object(declared.get(name)).get("source"))
         if name in inline:
@@ -393,7 +409,7 @@ def main() -> int:
             continue
         plugins = {plugin: entry for plugin, entry in before.items() if plugin.rpartition("@")[2] == name}
         moved = bool(want) and not same_source(want, have)
-        holder = registered_as(want, registered, name) if moved else None
+        holder = registered_as(want, current, name) if moved else None
         if holder is not None:
             log(f"{name}: declared as {want}, which Claude Code holds as {holder}; {name} is registered as "
                 + f"{have}, so it is not added again and its plugins are left as they are")
@@ -433,7 +449,9 @@ def main() -> int:
             continue
         for plugin in plugins:
             try:
-                hold = manifest_only_hold(fetched, plugin, installed(config), enabled)
+                installs = installed(config)
+                release = manifest_only_copy(fetched, plugin, installs)
+                hold = manifest_only_hold(*release, plugin, installs, enabled) if release is not None else None
             except (OSError, ValueError) as error:
                 claude.failures.append(f"{plugin}: {error}")
                 log(f"{plugin}: not updated: {error}")
@@ -441,7 +459,9 @@ def main() -> int:
             if hold is not None:
                 log(f"{plugin} {hold}")
                 continue
-            _ = claude.run(["plugin", "update", plugin])
+            # The hold checked the user-scope copy, so its update names that copy and leaves a
+            # project-scope one alone; any other update names no scope.
+            _ = claude.run(["plugin", "update", plugin, *(USER_SCOPE if release is not None else [])])
 
     try:
         after = installed(config)

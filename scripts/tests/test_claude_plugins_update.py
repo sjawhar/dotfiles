@@ -566,6 +566,30 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         self.assertIn("which Claude Code holds as team-skills-v2", r.stdout)
         self.assertEqual((self.checkout / ".claude" / "settings.json").read_bytes(), settings)
 
+    def test_a_source_two_names_declare_is_added_once(self) -> None:
+        """team-skills and team-mirror both declare example-org/team-skills, Claude Code holds them
+        from two other sources, and that catalog calls itself team-skills-v2. The add for team-skills
+        registers team-skills-v2; team-mirror then finds its declared source held under that name, is
+        not added again, and says so in one line."""
+        mirror = {"source": "github", "repo": "someone/mirror-skills"}
+        self.declare({**DECLARED, "team-skills": {"source": TEAM}, "team-mirror": {"source": TEAM}})
+        self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()},
+                       "team-skills": (FOREIGN, FRESH), "team-mirror": (mirror, FRESH)})
+        self.install({**self.current(), "verification@team-skills": ("0.0.9", "d" * 40),
+                      "verification@team-mirror": ("0.0.8", "f" * 40)})
+        self.set_state(catalogs={**CATALOGS, "example-org/team-skills": {
+            "name": "team-skills-v2", "sha": "e" * 40, "plugins": {"verification": "0.2.0"}}})
+        settings = (self.checkout / ".claude" / "settings.json").read_bytes()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["plugin marketplace add example-org/team-skills"])
+        self.assertEqual((self.known()["team-mirror"]["source"], self.known()["team-skills-v2"]["source"]), (mirror, TEAM))
+        self.assertEqual(self.installed()["verification@team-mirror"]["version"], "0.0.8")
+        said = [line for line in r.stdout.splitlines() if "team-mirror" in line]
+        self.assertEqual(len(said), 1, r.stdout)
+        self.assertIn("which Claude Code holds as team-skills-v2", said[0])
+        self.assertEqual((self.checkout / ".claude" / "settings.json").read_bytes(), settings)
+
     def test_a_settings_rewrite_that_changes_a_type_or_adds_another_source_fails(self) -> None:
         """An add may only declare the marketplace it adds: `true` written as `1` is a change, and so
         is a declaration of another source."""
@@ -586,10 +610,15 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
                     self.assertIn("stray", held["extraKnownMarketplaces"])
 
     def manifest_only_release(self, replacement: list[str] | None, *, enabled: bool = True) -> subprocess.CompletedProcess[str]:
-        """Run the updater where team-skills, declared and fetched long ago, now gives engineering
-        9.9.9 as only .claude-plugin/plugin.json, and engineering@team-skills 0.1.0 is installed with
-        two skills. REPLACEMENT, when given, is the skills of toolkit@other-skills, which is installed
-        and, when ENABLED, enabled."""
+        """Run the updater on prepare_manifest_only_release(REPLACEMENT, enabled=ENABLED)."""
+        self.prepare_manifest_only_release(replacement, enabled=enabled)
+        return self.update()
+
+    def prepare_manifest_only_release(self, replacement: list[str] | None, *, enabled: bool = True) -> None:
+        """Make team-skills, declared and fetched long ago, now give engineering 9.9.9 as only
+        .claude-plugin/plugin.json, and install engineering@team-skills 0.1.0 with two skills.
+        REPLACEMENT, when given, is the skills of toolkit@other-skills, which is installed and, when
+        ENABLED, enabled."""
         checkout = self.catalog_checkout("team-skills")
         shutil.rmtree(checkout, ignore_errors=True)
         shutil.rmtree(self.root / "copies", ignore_errors=True)
@@ -612,7 +641,6 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         self.set_state(catalogs={**CATALOGS, "example-org/team-skills": {
             "name": "team-skills", "sha": "b" * 40, "plugins": {"engineering": "9.9.9"}}})
         self.log.unlink(missing_ok=True)
-        return self.update()
 
     def test_a_manifest_only_release_waits_for_an_enabled_plugin_with_every_skill(self) -> None:
         """With no other plugin holding review and deploy, or one that is not enabled, or one that holds
@@ -632,8 +660,48 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
     def test_a_manifest_only_release_updates_once_an_enabled_plugin_holds_every_skill(self) -> None:
         r = self.manifest_only_release(["review", "deploy", "audit"])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["plugin marketplace update team-skills", "plugin update engineering@team-skills --scope user"])
+        self.assertEqual(self.installed()["engineering@team-skills"]["version"], "9.9.9")
+
+    def test_a_release_with_more_than_its_manifest_is_updated_with_no_scope(self) -> None:
+        """Where team-skills's checkout gives engineering more than .claude-plugin/plugin.json, the
+        update is `claude plugin update <id>` with no scope, as for any marketplace."""
+        checkout = self.catalog_checkout("team-skills")
+        _ = write_package(checkout / "plugins" / "engineering", "engineering", ["review"])
+        (checkout / ".claude-plugin").mkdir()
+        _ = (checkout / ".claude-plugin" / "marketplace.json").write_text(json.dumps(
+            {"name": "team-skills", "plugins": [{"name": "engineering", "source": "./plugins/engineering"}]}), encoding="utf-8")
+        copy = write_package(self.root / "copies" / "engineering", "engineering", ["review", "deploy"])
+        self.declare({**DECLARED, "team-skills": {"source": TEAM}}, enabled={**ENABLED, "engineering@team-skills": True})
+        self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()}, "team-skills": (TEAM, LONG_AGO)})
+        self.install({**self.current(), "engineering@team-skills": ("0.1.0", "a" * 40)}, {"engineering@team-skills": copy})
+        self.set_state(catalogs={**CATALOGS, "example-org/team-skills": {
+            "name": "team-skills", "sha": "b" * 40, "plugins": {"engineering": "9.9.9"}}})
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.calls(), ["plugin marketplace update team-skills", "plugin update engineering@team-skills"])
         self.assertEqual(self.installed()["engineering@team-skills"]["version"], "9.9.9")
+
+    def test_a_manifest_only_release_updates_the_user_copy_and_keeps_a_project_copy(self) -> None:
+        """A project-scope copy of engineering, with a skill no other plugin holds, neither holds the
+        update of the user copy nor moves with it."""
+        self.prepare_manifest_only_release(["review", "deploy", "audit"])
+        registry = self.plugins_dir / "installed_plugins.json"
+        records = cast(dict[str, dict[str, list[dict[str, str]]]], json.loads(registry.read_bytes()))
+        project = write_package(self.root / "project-copy", "engineering", ["project-only"])
+        override = {"scope": "project", "version": "7.0.0", "projectPath": "/synthetic/project", "installPath": str(project)}
+        records["plugins"]["engineering@team-skills"].append(override)
+        _ = registry.write_text(json.dumps(records), encoding="utf-8")
+        settings = self.checkout / ".claude" / "settings.json"
+        before = settings.read_bytes()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["plugin marketplace update team-skills", "plugin update engineering@team-skills --scope user"])
+        self.assertEqual((self.installed()["engineering@team-skills"]["scope"],
+                          self.installed()["engineering@team-skills"]["version"]), ("user", "9.9.9"))
+        updated = cast(dict[str, dict[str, list[dict[str, str]]]], json.loads(registry.read_bytes()))
+        self.assertEqual(updated["plugins"]["engineering@team-skills"][1:], [override])
+        self.assertEqual(settings.read_bytes(), before)
 
 
 @final
