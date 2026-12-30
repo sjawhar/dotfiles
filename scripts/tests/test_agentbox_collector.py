@@ -577,6 +577,50 @@ exit "$rc"''')
         for path in ("bus/bus", f"session-keys/{SID}", "session-keys/unenroll.log", "learn.Ab12Cd/error"):
             self.assertTrue((self.run_base / path).exists(), path)
 
+    def test_collector_removes_the_gcloud_copy_of_a_host_pane_of_the_box(self) -> None:
+        """shims/gcloud gives a host pane that carries a box's marker (the tmux relay's AGENTBOX_SESSION=<box>) a
+        configuration copy at $XDG_RUNTIME_DIR/gcloud-session/<box>, outside every root the box's end removes. The
+        collector removes it once the box is gone: for OLD it is all the box left, for WITH_RUN it goes after the run
+        dir. The copy is judged on its own: a copy written inside the hour, or one a process stands in, stays, and the
+        box's other places go all the same (COUPLED). A copy of a name that is not a box stays. In a box, or with no
+        runtime directory, the collector looks at no copy; the copies' directory is canonical."""
+        runtime = self.root / "runtime"
+        copies = runtime / "gcloud-session"
+        with_run, young, used, coupled, other = ("agentbox-0000000000c1", "agentbox-0000000000c2",
+                                                 "agentbox-0000000000c3", "agentbox-0000000000c4", "sami-devbox-check")
+        for name in (OLD, with_run, young, used, coupled, other):
+            (copies / name / "gcloud" / "configurations").mkdir(parents=True)
+            (copies / name / "gcloud" / "credentials.db").write_text("not a credential\n", encoding="utf-8")
+            if name not in (young, coupled):
+                age(copies / name, 2)
+        self.leftover(with_run, directory=False, record=False, cache=False)
+        self.leftover(coupled, directory=False, record=False, cache=False)
+        d = self.proc / "5151"
+        d.mkdir()
+        os.symlink(copies / used / "gcloud", d / "cwd")
+        (d / "cgroup").write_text("0::/user.slice/app.slice/bash.scope\n", encoding="utf-8")
+        result = self.collect({"XDG_RUNTIME_DIR": str(runtime)})
+        said = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, said)
+        for box in (OLD, with_run, coupled):
+            self.assertIn(f"{box} removed", result.stdout)
+        for box in (OLD, with_run):
+            self.assertFalse(os.path.lexists(copies / box), said)
+        self.assertEqual(self.gone(with_run), [], said)
+        self.assertEqual(self.gone(coupled), [], "a copy kept on its own checks keeps none of the box's other places")
+        self.assertTrue((copies / other / "gcloud" / "credentials.db").exists(), "a name that is not a box stays")
+        for box, why in ((young, "younger than 60 minutes"), (coupled, "younger than 60 minutes"),
+                         (used, f"process 5151 stands in it (cwd {copies / used / 'gcloud'})")):
+            self.assertTrue((copies / box / "gcloud" / "credentials.db").exists(), said)
+            self.assertIn(f"{box}: gcloud configuration copy {copies / box} kept: ", result.stdout)
+            line = result.stdout.split(f"{box}: gcloud configuration copy", 1)[1].split("\n", 1)[0]
+            self.assertIn(why, line)
+        where = {"XDG_RUNTIME_DIR": str(runtime)}
+        for env, want in ((where, str(copies)), ({"XDG_RUNTIME_DIR": f"{runtime}/"}, str(copies)),
+                          ({**where, "AGENTBOX_BOX": "agentbox-0000000000ff"}, ""), ({"XDG_RUNTIME_DIR": ""}, "")):
+            got = self.run_bash('printf "%s|loaded" "$GCLOUD_SESSIONS"', env)
+            self.assertEqual(got.stdout, f"{want}|loaded", f"{env}: {got.stderr}")
+
     def test_collector_keeps_what_is_not_a_leftover(self) -> None:
         start = (Path("/proc") / str(os.getpid()) / "stat").read_text().rsplit(")", 1)[1].split()[19]
 

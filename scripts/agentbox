@@ -215,6 +215,10 @@ fi
 SESSION_SQL_DIR="${session_runtime:+$session_runtime/omp-session-sql}"
 SESSION_SQL_DSN="${SESSION_SQL_DIR:+$SESSION_SQL_DIR/dsn}"
 RUN_BASE="${AGENTBOX_RUN_BASE:-/run/user/$UID_/agentbox}"
+GCLOUD_SESSIONS=""
+if [[ -n "$session_runtime" && -z "${AGENTBOX_BOX:-}" && ! -e "${AGENTBOX_IDENTITY_FILE:-/etc/agentbox-identity}" ]]; then
+    GCLOUD_SESSIONS="$(realpath -m -- "$session_runtime/gcloud-session")"
+fi
 BUS_SOCK="$RUN_BASE/bus/bus"
 SECRETSD_SOCK="/run/user/$UID_/secretsd.sock"
 # shellcheck source=SCRIPTDIR/../agent-secrets/broker-url.sh
@@ -2005,6 +2009,16 @@ close_box_run_dir() {
     return 1
 }
 
+close_box_gcloud_copy() {
+    [[ -n "$GCLOUD_SESSIONS" ]] || return 0
+    local dir="$GCLOUD_SESSIONS/$1"
+    [[ -e "$dir" || -L "$dir" ]] || return 0
+    rm -rf --one-file-system -- "$dir" 2>/dev/null
+    [[ ! -e "$dir" && ! -L "$dir" ]] && return 0
+    collect_say "removing $1's gcloud configuration copy $dir failed; remove what is left with: $(remove_paths_command "$dir")"
+    return 1
+}
+
 close_box_dir() {
     local box="$1"
     close_box_disk "$box" || return 1
@@ -2022,7 +2036,8 @@ collect_candidates() {
     {
         for p in "$BOXES"/agentbox-* "$BOX_DISKS"/agentbox-*.img "$BOX_RECORDS"/agentbox-*.info \
             "$BOX_DISKS"/agentbox-*.storage \
-            "$BOX_RECORDS"/agentbox-*.info.exit "$BOX_CACHE_ROOT"/agentbox-* "$RUN_BASE"/agentbox-*; do
+            "$BOX_RECORDS"/agentbox-*.info.exit "$BOX_CACHE_ROOT"/agentbox-* "$RUN_BASE"/agentbox-* \
+            ${GCLOUD_SESSIONS:+"$GCLOUD_SESSIONS"/agentbox-*}; do
             [[ -e "$p" || -L "$p" ]] || continue
             n="${p##*/}"
             n="${n%.exit}"
@@ -2154,6 +2169,37 @@ collect_holder() {
     return 1
 }
 
+collect_gcloud_copy() {
+    local box="$1" dir e pid kind path young rc=0 now why=""
+    [[ -n "$GCLOUD_SESSIONS" ]] || return 0
+    dir="$GCLOUD_SESSIONS/$box"
+    [[ -e "$dir" || -L "$dir" ]] || return 0
+    now="$(date -u +%s)"
+    young="$(LC_ALL=C find "$dir" -newermt "@$((now - COLLECT_AGE_MIN * 60))" \
+        ! -newermt "@$((now + COLLECT_AGE_MIN * 60))" -printf '%p\n' -quit 2>/dev/null)" || rc=$?
+    if [[ -n "$young" ]]; then
+        why="$young is younger than $COLLECT_AGE_MIN minutes"
+    elif (( rc )); then
+        why="cannot tell how old its files are: find exited $rc"
+    elif [[ -n "${COLLECT_CWDS_UNREAD:-}" ]]; then
+        why="cannot tell whether a process stands in it: $COLLECT_CWDS_UNREAD"
+    else
+        for e in ${COLLECT_CWDS[@]+"${COLLECT_CWDS[@]}"}; do
+            IFS=$'\t' read -r pid kind path <<<"$e"
+            [[ -n "$path" ]] || continue
+            move_within "$path" "$dir" || continue
+            grep -qsF "agentbox-tmux-$box.service" "$PROC/$pid/cgroup" && continue
+            why="process $pid stands in it ($kind $path)"
+            break
+        done
+    fi
+    if [[ -n "$why" ]]; then
+        collect_say "$box: gcloud configuration copy $dir kept: $why; remove it with: $(remove_paths_command "$dir")"
+        return 1
+    fi
+    close_box_gcloud_copy "$box"
+}
+
 collect_in_use() {
     local pid
     if [[ -n "$COLLECT_CWDS_UNREAD" ]]; then
@@ -2262,6 +2308,10 @@ collect_box() {
             stop_tmux_forwarder "$box"
             collect_say "$box removed (its tmux relay unit was all that was left of it)"
         fi
+        if [[ -n "$GCLOUD_SESSIONS" ]] && [[ -e "$GCLOUD_SESSIONS/$box" || -L "$GCLOUD_SESSIONS/$box" ]]; then
+            collect_gcloud_copy "$box" || return 1
+            collect_say "$box removed (its gcloud configuration copy was all that was left of it)"
+        fi
         return 0
     fi
     collect_in_use "$box" "$names" && return 1
@@ -2283,6 +2333,7 @@ collect_box() {
         return 1
     fi
     collect_say "$box removed"
+    collect_gcloud_copy "$box"
 }
 
 cmd_collect() {
