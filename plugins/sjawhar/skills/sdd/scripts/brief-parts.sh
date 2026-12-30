@@ -50,8 +50,13 @@ pod_sections() {
       c = substr(line, 1, 1)
       if (c != "`" && c != "~") return ""
       for (n = 1; substr(line, n + 1, 1) == c; n++) {}
-      if (n < 3) return ""
+      if (n < 3 || (c == "`" && index(substr(line, n + 1), "`"))) return ""
       return substr(line, 1, n)
+    }
+    function heading(line,   c, n) {
+      for (n = 0; substr(line, n + 1, 1) == "#"; n++) {}
+      c = substr(line, n + 1, 1)
+      return n >= 1 && n <= 6 && (c == "" || c == " " || c == "\t")
     }
     { if (substr($0, length($0), 1) == "\r") $0 = substr($0, 1, length($0) - 1) }
     open != "" {
@@ -60,10 +65,15 @@ pod_sections() {
       next
     }
     /^[ \t]*$/ { if (take) blank = blank $0 "\n"; next }
+    take && /^ [^ \t]/ {
+      print "a line in the \"" take "\" section is indented by one space: " $0 > "/dev/stderr"
+      bad = 1
+      next
+    }
     take && /^[ \t]/ { out = out blank $0 "\n"; blank = ""; next }
     (f = fence_of($0)) != "" { open = f; take = ""; blank = ""; next }
     /^[ \t]/ { next }
-    take && blank == "" && !/^(- |#)/ {
+    take && blank == "" && !/^- / && !heading($0) {
       print "a line after the \"" take "\" section is not indented and starts no item or heading: " $0 > "/dev/stderr"
       bad = 1
     }

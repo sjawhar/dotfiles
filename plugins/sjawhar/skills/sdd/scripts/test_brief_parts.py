@@ -37,6 +37,7 @@ def whole(above: str) -> str:
 TYPED_TASK_LINE = "- Follow the task’s completion instructions. Call `handoff_complete` with your handoff."
 TASK_BY_COMMAND_LINE = "- Follow the task’s completion instructions. Give the pushed revision."
 ROLE = f"# Implementer\n\n{TYPED_TASK_LINE}{TYPED_TASK}\n{TASK_BY_COMMAND_LINE}{TASK_BY_COMMAND}\n"
+ROLE_PART = f"# Common\n\n# Implementer\n\n{TASK_BY_COMMAND_LINE}\n\n"
 COMMENTS = "- **Comments and guides.** Read the final diff.\n  Keep reasons.\n"
 BUDGET = (
     "- **GitHub App budget.** Share the budget.\n  Wait on a refusal.\n"
@@ -45,16 +46,15 @@ BUDGET = (
 CI_READS = "- **CI reads.** Read the store first.\n  Read each log once.\n"
 BUDGET_OUT = "- **GitHub App budget.** Share the budget.\n  Wait on a refusal.\n  Resend as the task's command says.\n"
 CI_OUT = "- **CI reads.** Read the store first.\n  Read each log once.\n"
-POD_PREAMBLE = (
-    "These sections are not Legion-only steps: follow them. Where the role text tells you to give a worker"
-    + " the shared **Comments and guides** rule, give it that section. The **GitHub App budget** and"
-    + " **CI reads** sections are the ones that the CI instructions name: give them with the CI instructions"
-    + " in each brief you write that can read GitHub.\n\n"
+POD_ONLY_LINES = (
+    "## In an issue's pod",
+    "### Principles",
+    "- **Finish the request.** Deliver it here.",
+    "### Working with Legion",
+    "- **Wakes.** Wait for the wake.",
+    "  Do not poll.",
+    "- **Human partner.** Use Dispatch.",
 )
-
-
-def pod_prompt(bullets: str, comments: str = COMMENTS) -> str:
-    return f"## From the pod role prompt\n\n{POD_PREAMBLE}{comments}{bullets}"
 
 
 def pod(sections: str, principles: str = COMMENTS) -> str:
@@ -65,6 +65,19 @@ def pod(sections: str, principles: str = COMMENTS) -> str:
 
 
 POD = pod(BUDGET + CI_READS)
+
+
+def assert_brief(done: subprocess.CompletedProcess[str], bullets: str) -> None:
+    """The brief is the role part, a heading with its text, exactly the bullets, then the mechanics."""
+    assert done.returncode == 0, done.stderr
+    tail = bullets + "\n" + MECHANICS.read_text(encoding="utf-8")
+    assert done.stdout.startswith(ROLE_PART), done.stdout
+    assert done.stdout.endswith(tail), done.stdout
+    between = done.stdout[len(ROLE_PART) : len(done.stdout) - len(tail)]
+    assert between.startswith("## ") and between.endswith("\n\n"), between
+    assert "\n- " not in between, between
+    for line in POD_ONLY_LINES:
+        assert line not in done.stdout
 
 
 @pytest.mark.parametrize(("kept", "dropped"), [(APPROVE, COMMENT), (TASK_BY_COMMAND, TYPED_TASK)])
@@ -84,9 +97,9 @@ def test_keeps_one_variant_without_its_marker_and_drops_the_other(tmp_path: Path
         (whole("- maybe line <!-- task_by_command: maybe -->\n"), "names neither yes nor no"),
         (whole(f"- line{TASK_BY_COMMAND} and text\n"), "names neither yes nor no at the end of its line"),
         (whole("- launcher line <!-- run_by_launcher: yes -->\n"), "still holds <!--"),
-        (whole(f"- line <!-- run_by_launcher: yes -->{TASK_BY_COMMAND}\n"), "more than one <!--"),
-        (whole(f"- line <!-- task_by_command: maybe -->{TASK_BY_COMMAND}\n"), "more than one <!--"),
-        (whole(f"- line{TYPED_TASK}{COMMENT}\n"), "more than one <!--"),
+        (whole(f"- line <!-- run_by_launcher: yes -->{TYPED_TASK}\n"), "more than one <!--"),
+        (whole(f"- line <!-- task_by_command: maybe -->{TYPED_TASK}\n"), "more than one <!--"),
+        (whole(f"- line{TASK_BY_COMMAND}{COMMENT}\n"), "more than one <!--"),
         (whole("- an <!-- aside --> in text\n"), "still holds <!--"),
     ],
 )
@@ -112,11 +125,8 @@ def test_a_stray_comment_in_a_common_part_stops(tmp_path: Path) -> None:
     assert "role prompt unavailable" in done.stderr
 
 
-def brief(pod_part: str) -> str:
-    return f"# Common\n\n# Implementer\n\n{TASK_BY_COMMAND_LINE}\n\n{pod_part}{MECHANICS.read_text(encoding='utf-8')}"
-
-
 FENCED_EXAMPLE = "```\n- **GitHub App budget.** An example, not policy.\n```\n"
+INLINE_CODE = "```inline``` at the start of a line.\n"
 
 
 @pytest.mark.parametrize(
@@ -131,10 +141,13 @@ FENCED_EXAMPLE = "```\n- **GitHub App budget.** An example, not policy.\n```\n"
             )
             for blank in ("\n", " \n", "\t\n")
         ],
-        (
-            "- **GitHub App budget.** Share the budget.\n\tWait on a refusal.\n" + CI_READS,
-            "- **GitHub App budget.** Share the budget.\n\tWait on a refusal.\n" + CI_OUT,
-        ),
+        *[
+            (
+                f"- **GitHub App budget.** Share the budget.\n{indent}Wait on a refusal.\n" + CI_READS,
+                f"- **GitHub App budget.** Share the budget.\n{indent}Wait on a refusal.\n" + CI_OUT,
+            )
+            for indent in ("\t", " \t", "   ")
+        ],
         (
             f"- **GitHub App budget.** Share it as the typed task says.{TYPED_TASK}\n"
             + f"- **GitHub App budget.** Share it as the task's command says.{TASK_BY_COMMAND}\n"
@@ -142,7 +155,9 @@ FENCED_EXAMPLE = "```\n- **GitHub App budget.** An example, not policy.\n```\n"
             + CI_READS,
             "- **GitHub App budget.** Share it as the task's command says.\n  Wait on a refusal.\n" + CI_OUT,
         ),
+        (BUDGET + "#### Notes\n" + CI_READS, BUDGET_OUT + CI_OUT),
         (BUDGET + CI_READS + "\n" + FENCED_EXAMPLE + "\n", BUDGET_OUT + CI_OUT),
+        (BUDGET + CI_READS + "\n" + INLINE_CODE + FENCED_EXAMPLE + "\n", BUDGET_OUT + CI_OUT),
         (
             BUDGET + "````markdown\n```\n- **CI reads.** An example, not policy.\n```\n````\n" + CI_READS,
             BUDGET_OUT + CI_OUT,
@@ -154,9 +169,7 @@ FENCED_EXAMPLE = "```\n- **GitHub App budget.** An example, not policy.\n```\n"
     ],
 )
 def test_takes_the_budget_and_ci_sections_from_the_pod_role(legion: ServeLegion, sections: str, bullets: str) -> None:
-    done = legion("whole", pod_text=pod(sections))
-    assert done.returncode == 0, done.stderr
-    assert done.stdout == brief(pod_prompt(bullets) + "\n")
+    assert_brief(legion("whole", pod_text=pod(sections)), COMMENTS + bullets)
 
 
 @pytest.mark.parametrize(
@@ -185,9 +198,7 @@ def test_takes_the_budget_and_ci_sections_from_the_pod_role(legion: ServeLegion,
 def test_takes_the_comments_and_guides_section_from_the_pod_role(
     legion: ServeLegion, principles: str, comments: str
 ) -> None:
-    done = legion("whole", pod_text=pod(BUDGET + CI_READS, principles))
-    assert done.returncode == 0, done.stderr
-    assert done.stdout == brief(pod_prompt(BUDGET_OUT + CI_OUT, comments) + "\n")
+    assert_brief(legion("whole", pod_text=pod(BUDGET + CI_READS, principles)), comments + BUDGET_OUT + CI_OUT)
 
 
 @pytest.mark.parametrize(
@@ -204,9 +215,19 @@ def test_takes_the_comments_and_guides_section_from_the_pod_role(
         (pod("<!--\n- **GitHub App budget.** Old text, not policy.\n-->\n" + CI_READS), "still holds <!--"),
         (pod("\n" + FENCED_EXAMPLE + "\n" + CI_READS), '0 "GitHub App budget" and 1 "CI reads" sections'),
         (
+            pod("- **App budget.** Renamed.\n" + CI_READS + "\n" + INLINE_CODE + FENCED_EXAMPLE),
+            '0 "GitHub App budget" and 1 "CI reads" sections',
+        ),
+        (
             pod("- **GitHub App budget.** Share the budget.\nWait on a refusal.\n" + CI_READS),
             'after the "GitHub App budget" section is not indented',
         ),
+        *[
+            (pod(BUDGET + line + CI_READS), 'after the "GitHub App budget" section is not indented')
+            for line in ("#16769 changed this bullet.\n", "####### Seven marks.\n")
+        ],
+        (pod(BUDGET + CI_READS + " - **Next.** A sibling item.\n"), 'in the "CI reads" section is indented by one space'),
+        (pod(BUDGET + "\n Not part of the budget.\n" + CI_READS), 'in the "GitHub App budget" section is indented by one space'),
         (pod(BUDGET + CI_READS, ""), '0 "Comments and guides", 1 "GitHub App budget" and 1 "CI reads" sections'),
         (
             pod(BUDGET + CI_READS, f"- **Comments and guides.** Read the diff as the typed task says.{TYPED_TASK}\n  Keep reasons.\n"),
@@ -309,11 +330,15 @@ def skill_copy(tmp_path: Path, mechanics: str | None) -> Path:
 
 
 @pytest.mark.parametrize("eol", ["\n", "\r\n"])
-@pytest.mark.parametrize(("layout", "pod_part"), [("core", ""), ("whole", pod_prompt(BUDGET_OUT + CI_OUT) + "\n")])
-def test_appends_the_skill_mechanics(legion: ServeLegion, layout: str, pod_part: str, eol: str) -> None:
-    done = legion(layout, eol=eol)
+def test_the_core_layout_appends_the_skill_mechanics(legion: ServeLegion, eol: str) -> None:
+    done = legion("core", eol=eol)
     assert done.returncode == 0, done.stderr
-    assert done.stdout == brief(pod_part)
+    assert done.stdout == ROLE_PART + MECHANICS.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+def test_the_whole_layout_appends_the_pod_sections_and_the_skill_mechanics(legion: ServeLegion, eol: str) -> None:
+    assert_brief(legion("whole", eol=eol), COMMENTS + BUDGET_OUT + CI_OUT)
 
 
 @pytest.mark.parametrize("layout", ["core", "whole"])
@@ -328,7 +353,7 @@ def test_the_implement_brief_names_no_legion_completion_tool(legion: ServeLegion
 def test_the_core_layout_names_no_pod_role_section(legion: ServeLegion) -> None:
     done = legion("core")
     assert done.returncode == 0, done.stderr
-    for name in ("Comments and guides", "GitHub App budget", "CI reads", "pod role prompt"):
+    for name in ("Comments and guides", "GitHub App budget", "CI reads"):
         assert name not in done.stdout
 
 
