@@ -1,5 +1,4 @@
 #!/bin/bash
-#     https remotes, and runs the private-names hook that private-names.gitconfig configures. A run
 set -euo pipefail
 # shellcheck source=installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"

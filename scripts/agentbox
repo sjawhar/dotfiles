@@ -1193,9 +1193,7 @@ image_tag() {
     local h
     h="$(cat "$DOTFILES_DIR/agentbox/Dockerfile" "$DOTFILES_DIR/agentbox/entrypoint.sh" \
         "$DOTFILES_DIR/agentbox/box-ssh-config" "$DOTFILES_DIR/agentbox/agentbox_sandbox_skips.py" \
-        "$DOTFILES_DIR/agentbox/pre-push-with-private-names" "$DOTFILES_DIR/scripts/private-names-pre-push" \
-        "$DOTFILES_DIR/scripts/leak-check.sh" "$DOTFILES_DIR/scripts/agent-secrets-session" \
-        "$DOTFILES_DIR/shims/gh" "$DOTFILES_DIR/scripts/gh-private-names" |
+        "$DOTFILES_DIR/scripts/agent-secrets-session" "$DOTFILES_DIR/shims/gh" "$DOTFILES_DIR/scripts/gh-expand-aliases" |
         sha256sum | cut -c1-12)"
     echo "agentbox:$h"
 }
@@ -1786,13 +1784,6 @@ session_env() {
     e+=(-e "CODEGRAPH_TELEMETRY=${CODEGRAPH_TELEMETRY:-0}")
     e+=(-e OMP_CONTEXT=theorem)
     e+=(-e SLACK_POST_SECRET_NAME=THEOREM_BOT_SLACK_TOKEN)
-    local leak_check_switch="${BASH_SOURCE[0]%/*}/leak-check.sh"
-    [[ -r "$leak_check_switch" ]] || leak_check_switch="$DOTFILES_DIR/scripts/leak-check.sh"
-    if [[ -r "$leak_check_switch" ]]; then
-        # shellcheck source=SCRIPTDIR/leak-check.sh
-        . "$leak_check_switch"
-        e+=(-e "DOTFILES_LEAK_CHECK=${DOTFILES_LEAK_CHECK:-$DOTFILES_LEAK_CHECK_DEFAULT}")
-    fi
     local session_env_file="${XDG_CONFIG_HOME:-$HOME/.config}/agent-session/env"
     if [[ -f "$session_env_file" && -O "$session_env_file" ]] \
         && [[ -z "$(find "$session_env_file" -perm /022 -print -quit 2> /dev/null)" ]]; then

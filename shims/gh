@@ -78,10 +78,10 @@ gh_shim_call_digest() {
     _digest="${_digest%% *}"
 }
 
-gh_shim_private_helper() {
+gh_shim_alias_helper() {
     local src="${BASH_SOURCE[0]}"
     [[ ! -L "$src" ]] || src="$(command -p readlink -f -- "$src")"
-    _private_helper="${src%/*}/../scripts/gh-private-names"
+    _alias_helper="${src%/*}/../scripts/gh-expand-aliases"
 }
 
 _gh_agent=0
@@ -108,9 +108,11 @@ if agent_context; then
     _gh_agent=1
 fi
 
+# The rules below, and the choice of owner whose App token a call gets, read the command an alias
+# stands for, not the alias's name.
 if [[ -s "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/gh}/config.yml" ]]; then
-    gh_shim_private_helper
-    exec {_alias_fd}< <("$_private_helper" --expand-aliases "$@")
+    gh_shim_alias_helper
+    exec {_alias_fd}< <("$_alias_helper" "$@")
     _alias_pid=$!
     mapfile -d '' -t _expanded <&"$_alias_fd"
     exec {_alias_fd}<&-
@@ -409,10 +411,4 @@ if ((_gh_agent)); then
     esac
 fi
 
-case "${1:-}" in
-    api | pr | issue | -*)
-        gh_shim_private_helper
-        exec "$_private_helper" "${#_launch[@]}" "${_launch[@]}" "$@"
-        ;;
-esac
 exec "${_launch[@]}" "$@"

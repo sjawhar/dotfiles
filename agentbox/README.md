@@ -210,9 +210,6 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
   Own-host GitHub and Azure configuration is visible. App/machine defaults and existing login approvals stay unchanged.
   The host's `~/.config/gitleaks` is mounted read-only if it exists when a box starts.
   Install the Legion push rules there before launching the box.
-  The box image runs the private-names check through Legion's Git wrapper even on Git older than
-  2.54. If the base image does not carry the scanner, the box image adds it ahead of the inherited
-  pre-push checks.
 - **Container writable layer.** Files not covered by a bind or a runtime mount, such as `/mnt/nvme/<host-user>/session-tmp`
   when it has not been named with `--dir`, land in the container's writable layer. On the dev box this uses the
   host's `/mnt/nvme`, outside the box disk limit. The inner Docker store is a separate disposable volume.
