@@ -292,6 +292,43 @@ describe("a shell the walk saw running the target, when the guard looks at its d
 	}, 30_000);
 });
 
+describe("a /proc walk that hangs before it ends", () => {
+	test.each([
+		["before it has seen the shell holding the target: the call goes through at the deadline, as on main", false],
+		["after it has seen a live shell holding the target: the call is refused as unconfirmed, and the shell's script stays as it is", true],
+	])("%s", async (_name, afterHolder) => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const victim = await run(dir, { short: true });
+		const decoy = Bun.spawn(["bash", "-c", "sleep 30; exit 0"], { stdout: "ignore", stderr: "ignore" });
+		victims.push(decoy);
+		const hung = `/proc/${afterHolder ? decoy.pid : victim.pid}/fd`;
+		const realReaddir = fsp.readdir;
+		let reached = 0;
+		fsSpies.push(
+			spyOn(fsp, "readdir").mockImplementation(((file: string) => {
+				if (file !== hung) return realReaddir(file);
+				reached++;
+				return Promise.withResolvers().promise;
+			}) as never),
+		);
+		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
+		const live = { state: procState(victim.pid), holds: holdsInode(victim.pid, victim.script) };
+		if (afterHolder && !verdict?.block) fs.writeFileSync(victim.script, NEW);
+		const output = await victim.finish();
+		expect({ live, reached, block: verdict?.block, reason: verdict?.reason, logs: g.logs, warnings: g.warnings, armed: armedTicks.size, output }).toEqual({
+			live: { state: "S", holds: true },
+			reached: 1,
+			block: afterHolder ? true : undefined,
+			reason: afterHolder ? expect.stringContaining(unconfirmed(victim.script, victim.pid)) : undefined,
+			logs: [],
+			warnings: afterHolder ? [] : [SKIPPED],
+			armed: 0,
+			output: SHORT_AS_WRITTEN,
+		});
+	}, 30_000);
+});
+
 describe("the OMP_RUNNING_SCRIPT_GUARD_MS setting", () => {
 	test("at 8 s still lets a hung walk through within the 10 s cap and one stall, before omp's 30 s handler timeout, while omp's event loop keeps stalling", async () => {
 		const dir = workdir();

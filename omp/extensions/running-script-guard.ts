@@ -57,7 +57,7 @@ async function isShell(proc: string): Promise<boolean> {
 	return SHELLS[applet === "busybox" ? (argv[1] ?? "") : applet] === true;
 }
 
-export async function shellHeldFiles(): Promise<Holder[]> {
+export async function shellHeldFiles(onHolder?: (holder: Holder) => Promise<void>): Promise<Holder[]> {
 	const uid = process.getuid?.();
 	const holders: Holder[] = [];
 	const pids = (await fs.readdir("/proc")).filter(name => /^\d+$/.test(name) && Number(name) !== process.pid);
@@ -77,7 +77,9 @@ export async function shellHeldFiles(): Promise<Holder[]> {
 						if (!st.isFile()) continue;
 						const file = (await fs.readlink(`${proc}/fd/${fd}`)).replace(/ \(deleted\)$/, "");
 						cmdline ??= (await fs.readFile(`${proc}/cmdline`, "utf8")).split("\0").filter(Boolean).join(" ");
-						holders.push({ pid: Number(pid), fd: Number(fd), cmdline, dev: st.dev, ino: st.ino, file });
+						const holder = { pid: Number(pid), fd: Number(fd), cmdline, dev: st.dev, ino: st.ino, file };
+						holders.push(holder);
+						await onHolder?.(holder);
 					} catch {
 					}
 				}
@@ -88,41 +90,46 @@ export async function shellHeldFiles(): Promise<Holder[]> {
 	return holders;
 }
 
-async function matchTarget(target: string, holders: Holder[], globs: boolean): Promise<Holder[]> {
+async function targetMatcher(target: string, globs: boolean): Promise<(holder: Holder) => boolean> {
 	const st: Stats | undefined = await fs.stat(target).catch(() => undefined);
-	if (st?.isFile()) return holders.filter(h => h.dev === st.dev && h.ino === st.ino);
-	if (!globs) return [];
+	if (st?.isFile()) return h => h.dev === st.dev && h.ino === st.ino;
+	if (!globs) return () => false;
 	if (st?.isDirectory()) {
 		const dir = await fs.realpath(target);
-		return holders.filter(h => h.file.startsWith(`${dir}/`));
+		return h => h.file.startsWith(`${dir}/`);
 	}
 	if (st === undefined && GLOB_CHARS.test(target)) {
 		const glob = new Bun.Glob(target);
-		return holders.filter(h => glob.match(h.file));
+		return h => glob.match(h.file);
 	}
-	return [];
+	return () => false;
 }
 
 function refusal(holder: Holder, toolName: string, confirmed: boolean): string {
 	return [
 		confirmed
 			? `Running-script guard: nothing in this ${toolName} call ran. ${holder.file} is being run by pid ${holder.pid} (${holder.cmdline}).`
-			: `Running-script guard: nothing in this ${toolName} call ran. It could not confirm the shell holding ${holder.file} (pid ${holder.pid}) has exited: pid ${holder.pid} (${holder.cmdline}) was running the file when the check looked, and its second look did not finish in time.`,
+			: `Running-script guard: nothing in this ${toolName} call ran. It could not confirm the shell holding ${holder.file} (pid ${holder.pid}) has exited: the check saw pid ${holder.pid} (${holder.cmdline}) with the file open as its script, then ran out of time before it could look again.`,
 		`${toolName} rewrites the file in place. The running shell reads its script from the file as it goes, so the new version would make it run shifted or garbled lines.`,
 		`Wait for pid ${holder.pid} to finish, then send the call again; or write the new version to another name and \`mv\` it over ${path.basename(holder.file)} (a rename leaves the running copy reading the old file).`,
 	].join("\n");
 }
 
-async function findHolder(targets: string[], globs: boolean, checking: { holder?: Holder }): Promise<Holder | undefined> {
-	const holders = await shellHeldFiles();
-	if (holders.length === 0) return undefined;
-	for (const target of targets) {
-		for (const holder of await matchTarget(target, holders, globs)) {
-			checking.holder = holder;
-			const now = await fs.stat(`/proc/${holder.pid}/fd/${holder.fd}`).catch(() => undefined);
-			if (now?.dev === holder.dev && now.ino === holder.ino) return holder;
-			checking.holder = undefined;
-		}
+async function findHolder(targets: string[], globs: boolean, seen: { holder?: Holder }): Promise<Holder | undefined> {
+	let matchers: Promise<Array<(holder: Holder) => boolean>> | undefined;
+	const isTarget = async (holder: Holder) => {
+		matchers ??= Promise.all(targets.map(target => targetMatcher(target, globs)));
+		return (await matchers).some(match => match(holder));
+	};
+	const holders = await shellHeldFiles(async holder => {
+		if (seen.holder === undefined && (await isTarget(holder))) seen.holder = holder;
+	});
+	for (const holder of holders) {
+		if (!(await isTarget(holder))) continue;
+		seen.holder = holder;
+		const now = await fs.stat(`/proc/${holder.pid}/fd/${holder.fd}`).catch(() => undefined);
+		if (now?.dev === holder.dev && now.ino === holder.ino) return holder;
+		seen.holder = undefined;
 	}
 	return undefined;
 }
@@ -169,9 +176,9 @@ export default function runningScriptGuard(pi: ExtensionAPI): void {
 				.map(raw => resolveTarget(raw, ctx.cwd))
 				.filter((t): t is string => t !== undefined);
 			if (targets.length === 0) return allow();
-			const checking: { holder?: Holder } = {};
-			const found = await within(findHolder(targets, event.toolName === "ast_edit", checking), WALK_DEADLINE_MS);
-			if (found === "expired" && checking.holder) return refuse(event, refusal(checking.holder, event.toolName, false));
+			const seen: { holder?: Holder } = {};
+			const found = await within(findHolder(targets, event.toolName === "ast_edit", seen), WALK_DEADLINE_MS);
+			if (found === "expired" && seen.holder) return refuse(event, refusal(seen.holder, event.toolName, false));
 			if (found === "expired") return allow(() => pi.logger.warn("running-script-guard: check took longer than its deadline; skipped", { tool: event.toolName, deadlineMs: WALK_DEADLINE_MS }));
 			if (found) return refuse(event, refusal(found, event.toolName, true));
 			return allow();
