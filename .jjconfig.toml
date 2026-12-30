@@ -34,6 +34,13 @@ if(working_copies, "\"workspace\":" ++ stringify(working_copies).escape_json() +
 "}\n"
 '''
 
+# In a Kubernetes pod, many agents share each repo, and each operation stores a view of every
+# ref. Delete the views of operations older than a day, at most once an hour (jj's default).
+[[--scope]]
+--when.environments = ["KUBERNETES_SERVICE_HOST"]
+[--scope.gc]
+auto-trim-op-views = "24h"
+
 [fsmonitor]
 backend = "watchman"
 
