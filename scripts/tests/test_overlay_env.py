@@ -254,36 +254,28 @@ class InstallerTest(Scratch):
         ).hexdigest()
         self.assertEqual(first, f"1.2.3 {digest}\n")
 
-    def test_env_local_wins_over_the_overlay(self) -> None:
+    def test_env_local_installs_but_only_the_overlay_address_is_in_the_record(self) -> None:
+        """env.local's address is the one the unit reads, but the record hashes the overlay's, as it
+        hashed the committed broker.env: an env.local edit does not restart the helper, and an
+        overlay change does (test_agent_secrets_local.py, test_i and test_f)."""
         self.overlay(f"AGENT_SECRETS_URL={URL}\n")
-        self.env_local("AGENT_SECRETS_URL=https://local.example.test\n")
-        self.assertEqual(self.install().returncode, 0)
-        digest = hashlib.sha256(
-            (self.dotfiles / "agent-secrets/agent-secrets-helper.service").read_bytes()
-            + (self.dotfiles / "agent-secrets/agent-secrets-helper").read_bytes()
-            + b"https://local.example.test\n"
-        ).hexdigest()
-        self.assertEqual(self.marker(), f"1.2.3 {digest}\n")
-
-    def test_a_callers_address_alone_installs_and_says_the_unit_lacks_it(self) -> None:
-        """The caller's AGENT_SECRETS_URL lets the install go on (the login check reads it), and one
-        line says the unit, which reads only env.local and the overlay, has no address."""
-        self.env["AGENT_SECRETS_URL"] = "https://caller.example.test"
-        done = self.install()
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("systemctl --user enable --now agent-secrets-helper.service", self.log.read_text())
-        lines = [line for line in done.stderr.splitlines() if MISSING in line]
-        self.assertEqual(len(lines), 1, done.stderr)
-        self.assertIn("reads it only from", lines[0])
-
-    def test_an_overlay_address_that_env_local_overrides_leaves_the_record(self) -> None:
-        self.overlay(f"AGENT_SECRETS_URL={URL}\n")
-        self.env_local("AGENT_SECRETS_URL=https://local.example.test\n")
         self.assertEqual(self.install().returncode, 0)
         first = self.marker()
-        self.overlay("AGENT_SECRETS_URL=https://moved.example.test\n")
+        self.env_local("AGENT_SECRETS_URL=https://local.example.test\n")
         self.assertEqual(self.install().returncode, 0)
         self.assertEqual(self.marker(), first)
+        self.overlay("AGENT_SECRETS_URL=https://moved.example.test\n")
+        self.assertEqual(self.install().returncode, 0)
+        self.assertNotEqual(self.marker(), first)
+
+    def test_a_callers_address_alone_is_refused(self) -> None:
+        """The unit never reads this shell's AGENT_SECRETS_URL, so a caller's value alone installs
+        nothing: exit 1 and the overlay's sentence, as with no address."""
+        self.env["AGENT_SECRETS_URL"] = "https://caller.example.test"
+        done = self.install()
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn(MISSING, done.stderr)
+        self.assertFalse((self.home / ".config/systemd/user/agent-secrets-helper.service").exists())
 
 
 if __name__ == "__main__":

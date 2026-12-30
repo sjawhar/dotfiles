@@ -1446,6 +1446,16 @@ class KnivesRegistry(RegistryCopy, Harness):
     def pull_registry_v2(self) -> str:
         return self.commit_upstream("knives: a new oh-my-pi release branch", **{"knives/repos.toml": REGISTRY_V2})
 
+    def registry_status(self, logged: unittest.mock.Mock) -> str:
+        """The one line the render logged about the copy. The fixture has no overlay, so the render
+        also logs one line saying the copy leaves out the work entries; no other registry line."""
+        rendered = [call.args[0] for call in logged.call_args_list if call.args[0].startswith("registry: ")]
+        overlay = [line for line in rendered if "leaves out the work entries" in line]
+        self.assertEqual(len(overlay), 1, rendered)
+        status = [line for line in rendered if line not in overlay]
+        self.assertEqual(len(status), 1, rendered)
+        return status[0]
+
     def test_a_pull_that_changes_the_registry_writes_the_copy_in_the_fast_forward_run(self) -> None:
         self.first_render()
         before = self.identity(self.copy)
@@ -1475,10 +1485,9 @@ class KnivesRegistry(RegistryCopy, Harness):
         with unittest.mock.patch.object(FOLLOW, "log", wraps=FOLLOW.log) as logged:
             self.assertEqual(self.run_follow(now=1_001_200.0), [])
         self.assertEqual((self.identity(self.copy), self.identity(self.render_record)), written)
-        rendered = [call.args[0] for call in logged.call_args_list if call.args[0].startswith("registry: ")]
-        self.assertEqual(len(rendered), 1)
-        self.assertIn("~/.config/knives/repos.toml unchanged:", rendered[0])
-        self.assertTrue(rendered[0].endswith("; wrote nothing"), rendered[0])
+        status = self.registry_status(logged)
+        self.assertIn("~/.config/knives/repos.toml unchanged:", status)
+        self.assertTrue(status.endswith("; wrote nothing"), status)
 
     def test_a_copy_rendered_without_the_big_disk_is_rendered_again_once_it_is_there(self) -> None:
         self.nvme_root = Path(self.tmp.name) / "nvme"
@@ -1545,9 +1554,7 @@ class KnivesRegistry(RegistryCopy, Harness):
         with unittest.mock.patch.object(FOLLOW, "log", wraps=FOLLOW.log) as logged:
             self.assertEqual(self.run_follow(now=1_001_200.0), [])
         self.assertEqual((self.identity(self.copy), self.identity(self.render_record)), written)
-        rendered = [call.args[0] for call in logged.call_args_list if call.args[0].startswith("registry: ")]
-        self.assertEqual(len(rendered), 1)
-        self.assertIn("~/.config/knives/repos.toml unchanged:", rendered[0])
+        self.assertIn("~/.config/knives/repos.toml unchanged:", self.registry_status(logged))
 
     def test_a_pull_that_changes_another_file_leaves_a_hand_edited_copy_as_it_is(self) -> None:
         self.first_render()
