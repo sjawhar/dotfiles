@@ -5,8 +5,8 @@ Every message says source=agent. An agent harness's session marker in the enviro
 session's id as source_session. A leading `--no-session` names no source_session, whatever the
 environment holds, so an automated notice does not show as the session that happened to run it
 (the inbox renders the sender as `source_session ?? source`). `notify` names none either, for the
-timers that post such notices. `send` refuses `--source` before the target: `envoy` and `human`
-are names that only a publisher may write.
+timers that post such notices. `--source envoy` is the old name of `--no-session`. `send` refuses
+any other `--source` before the target: `envoy` and `human` are names that only a publisher may write.
 
 A session marker in the environment also decides how the body may be given: an agent session
 must pass it through --message-file (a path, or - for stdin), never as a command-line word,
@@ -128,11 +128,21 @@ class EnvoySend(unittest.TestCase):
                 self.assertEqual(body["source"], "agent")
                 self.assertNotIn("source_session", body)
 
+    def test_source_envoy_is_the_old_name_of_no_session(self) -> None:
+        for option in (("--source", "envoy"), ("--source=envoy",)):
+            with self.subTest(option=option):
+                self.curl_log.unlink(missing_ok=True)
+                result = self.send(
+                    *option, "--message-file", "-", TOPIC, stdin="daily notice", OMP_SESSION_ID="x"
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                _, body = self.posted()
+                self.assertEqual(body, {"topic": TOPIC, "message": "daily notice", "source": "agent"})
+                [line] = [line for line in result.stderr.splitlines() if "--source envoy" in line]
+                self.assertIn("--no-session", line)
+
     def test_no_option_names_the_sender(self) -> None:
-        for option in (
-            ("--source", "envoy"), ("--source", "human"), ("--source", "agent"), ("--source", ""), ("--source",),
-            ("--source=envoy",), ("--source=human",), ("--source=",),
-        ):
+        for option in (("--source", "human"), ("--source=human",), ("--source",)):
             for args in ((*option, "--message-file", "-", TOPIC), (*option, TOPIC, "daily notice")):
                 with self.subTest(args=args):
                     self.curl_log.unlink(missing_ok=True)
@@ -155,12 +165,20 @@ class EnvoySend(unittest.TestCase):
                     self.assertFalse(self.curl_log.exists(), "nothing may be posted")
 
     def test_the_option_of_notify_right_after_the_topic_is_refused(self) -> None:
-        for args in ((TOPIC, "--message-file"), ("--message-file", "-", TOPIC, "--message-file")):
-            with self.subTest(args=args):
-                result = self.envoy("notify", *args, stdin="daily notice")
-                self.assertEqual(result.returncode, 2, result.stdout)
-                self.assertIn("--message-file", result.stderr)
-                self.assertFalse(self.curl_log.exists(), "nothing may be posted")
+        result = self.envoy("notify", TOPIC, "--message-file")
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("--message-file", result.stderr)
+        self.assertFalse(self.curl_log.exists(), "nothing may be posted")
+
+    def test_a_broadcast_sends_the_bytes_that_its_file_held_at_the_start(self) -> None:
+        body_file = self.curl_log.with_name("body.txt")
+        body_file.write_text("the whole message", encoding="utf-8")
+        write_stub(self.curl_log.parent / "bin", "curl", f": > '{body_file}'\n{CURL_STUB}")
+        sessions = json.dumps([{"session_id": SESSION, "host": "example-host-test", "dir": "/lane", "title": "lane"}])
+        result = self.envoy("broadcast", "--message-file", str(body_file), CURL_BODY=sessions)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, body = self.posted()
+        self.assertEqual(body["message"], "the whole message")
 
     def test_broadcast_and_notify_send_text_that_looks_like_an_option_of_send(self) -> None:
         """DISPATCH_SESSION_ID names a session and still lets the text be given on the command line."""
@@ -243,7 +261,7 @@ class EnvoySend(unittest.TestCase):
 
     def test_a_role_message_the_listener_kept_fails_as_undelivered(self) -> None:
         kept = '{"event_id":"e1","kept":true,"kept_reason":"holder_lapsed","kept_until":1}'
-        for args in (("send", "--no-session"), ("notify",)):
+        for args in (("send", "--no-session"), ("send", "--source", "envoy"), ("notify",)):
             with self.subTest(args=args):
                 result = self.envoy(
                     *args, "--message-file", "-", TOPIC,
