@@ -40,15 +40,28 @@ cut_role() {
 
 for_approve() {
   awk '
-    index($0, "<!-- review_on_github:") {
-      line = $0
-      if (sub(/ <!-- review_on_github: approve -->$/, "", line)) { out = out line "\n"; next }
-      if ($0 ~ / <!-- review_on_github: comment -->$/) next
-      print "a review_on_github marker names neither approve nor comment: " $0 > "/dev/stderr"
+    BEGIN {
+      n = split("review_on_github task_by_command", names, " ")
+      keep["review_on_github"] = "approve"; drop["review_on_github"] = "comment"
+      keep["task_by_command"] = "yes"; drop["task_by_command"] = "no"
+    }
+    /<!--.*<!--/ {
+      print "the brief still holds <!-- (more than one opener on line " NR ")" > "/dev/stderr"
       bad = 1
       next
     }
-    { out = out $0 "\n" }
+    {
+      for (i = 1; i <= n; i++) {
+        name = names[i]
+        if (!index($0, "<!-- " name ":")) continue
+        if (sub(" <!-- " name ": " keep[name] " -->$", "")) { out = out $0 "\n"; next }
+        if ($0 ~ " <!-- " name ": " drop[name] " -->$") next
+        print "a " name " marker names neither " keep[name] " nor " drop[name] ": " $0 > "/dev/stderr"
+        bad = 1
+        next
+      }
+      out = out $0 "\n"
+    }
     END {
       if (bad) exit 1
       if (index(out, "<!--")) { print "the brief still holds <!--" > "/dev/stderr"; exit 1 }
