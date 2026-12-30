@@ -58,7 +58,6 @@ pod_sections() {
       c = substr(line, n + 1, 1)
       return n >= 1 && n <= 6 && (c == "" || c == " " || c == "\t")
     }
-    { if (substr($0, length($0), 1) == "\r") $0 = substr($0, 1, length($0) - 1) }
     open != "" {
       f = fence_of($0)
       if (f != "" && substr(f, 1, 1) == substr(open, 1, 1) && length(f) >= length(open) && substr($0, lead($0) + length(f) + 1) ~ /^[ \t]*$/) open = ""

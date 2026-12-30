@@ -227,7 +227,10 @@ def test_takes_the_comments_and_guides_section_from_the_pod_role(
             for line in ("#16769 changed this bullet.\n", "####### Seven marks.\n")
         ],
         (pod(BUDGET + CI_READS + " - **Next.** A sibling item.\n"), 'in the "CI reads" section is indented by one space'),
-        (pod(BUDGET + "\n Not part of the budget.\n" + CI_READS), 'in the "GitHub App budget" section is indented by one space'),
+        *[
+            (pod(BUDGET + line + CI_READS), 'in the "GitHub App budget" section is indented by one space')
+            for line in ("\n Not part of the budget.\n", " # A heading.\n", " ```\ngh api graphql\n ```\n")
+        ],
         (pod(BUDGET + CI_READS, ""), '0 "Comments and guides", 1 "GitHub App budget" and 1 "CI reads" sections'),
         (
             pod(BUDGET + CI_READS, f"- **Comments and guides.** Read the diff as the typed task says.{TYPED_TASK}\n  Keep reasons.\n"),
@@ -336,9 +339,8 @@ def test_the_core_layout_appends_the_skill_mechanics(legion: ServeLegion, eol: s
     assert done.stdout == ROLE_PART + MECHANICS.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("eol", ["\n", "\r\n"])
-def test_the_whole_layout_appends_the_pod_sections_and_the_skill_mechanics(legion: ServeLegion, eol: str) -> None:
-    assert_brief(legion("whole", eol=eol), COMMENTS + BUDGET_OUT + CI_OUT)
+def test_a_whole_layout_with_windows_line_ends_gives_the_same_brief(legion: ServeLegion) -> None:
+    assert_brief(legion("whole", eol="\r\n"), COMMENTS + BUDGET_OUT + CI_OUT)
 
 
 @pytest.mark.parametrize("layout", ["core", "whole"])
@@ -348,13 +350,6 @@ def test_the_implement_brief_names_no_legion_completion_tool(legion: ServeLegion
     assert done.stdout.count(TASK_BY_COMMAND_LINE) == 1
     assert "handoff_complete" not in done.stdout
     assert "<!--" not in done.stdout
-
-
-def test_the_core_layout_names_no_pod_role_section(legion: ServeLegion) -> None:
-    done = legion("core")
-    assert done.returncode == 0, done.stderr
-    for name in ("Comments and guides", "GitHub App budget", "CI reads"):
-        assert name not in done.stdout
 
 
 def test_core_fetch_error_does_not_fall_back_to_whole_layout(legion: ServeLegion) -> None:
