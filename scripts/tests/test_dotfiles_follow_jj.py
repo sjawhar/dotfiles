@@ -286,23 +286,25 @@ class JjFollow(JjHarness):
         self.assertIn("only ~/.dotfiles may be moved", messages[0])
         self.assertEqual(self.origin_main(), self.target)
 
-    def test_a_dirty_overlay_behind_its_upstream_holds_the_sync(self) -> None:
-        parent = self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id")
-        self.commit_overlay("a new value", **{"dotfiles/env.sh": "EXAMPLE_HOST=devbox2\n"})
+    def test_a_dirty_overlay_behind_its_upstream_is_reported_and_the_sync_still_moves(self) -> None:
+        old_overlay = self.overlay_head()
+        tip = self.commit_overlay("a new value", **{"dotfiles/env.sh": "EXAMPLE_HOST=devbox2\n"})
         (self.overlay / "dotfiles/env.sh").write_text("EXAMPLE_HOST=edited-here\n")
 
         messages = self.run_follow()
 
         self.assertEqual(len(messages), 1, messages)
-        self.assertIn("DOTFILES NOT FOLLOWING MAIN", messages[0].splitlines()[0])
+        self.assertIn("is on main, but its private overlay is not followed", messages[0].splitlines()[0])
         self.assertIn("PRIVATE OVERLAY NOT FOLLOWED", messages[0])
-        self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), parent)
+        self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), self.target)
+        self.assertEqual(self.overlay_head(), old_overlay)
         self.assertEqual((self.overlay / "dotfiles/env.sh").read_text(), "EXAMPLE_HOST=edited-here\n")
-        self.no_tool_run()
+        self.assertEqual(self.state_data()["tools_ok_head"], self.target, "the tools step ran at the new HEAD")
         self.sh("git", "checkout", "--", "dotfiles/env.sh", cwd=self.overlay)
         cleared = self.run_follow(now=1_000_600.0)
         self.assertEqual(len(cleared), 1, cleared)
         self.assertIn("PRIVATE OVERLAY NOT FOLLOWED cleared", cleared[0])
+        self.assertEqual(self.overlay_head(), tip)
         self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), self.target)
 
 

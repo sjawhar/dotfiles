@@ -79,9 +79,9 @@ of a checkout other than `~/.dotfiles` does:
 
 When `~/.dotfiles` has `.jj` and `jj --version` works, follow runs step 0 (the overlay) first and
 then `~/.dotfiles/scripts/dotfiles-sync --here ""` while it holds follow's state lock, with
-`DOTFILES_SYNC_SKIP_OVERLAY=1` so the sync leaves the overlay, which step 0 judged, alone. When
-step 0 holds the checkout, follow does not call the sync at all: the checkout is neither fetched
-nor moved that run. This is the only checkout that follow moves this way. The sync keeps the
+`DOTFILES_SYNC_SKIP_OVERLAY=1` so the sync leaves the overlay, which step 0 judged, alone. Step 0
+never holds the sync: whatever the overlay's state, follow calls it as it would with no overlay.
+This is the only checkout that follow moves this way. The sync keeps the
 working-copy change in `@`, rebases it onto `main@origin`, and abandons commits whose changes main
 already has. Follow never describes, commits, or pushes.
 
@@ -95,20 +95,20 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
 
 0. **The private overlay**, `<checkout>/.secrets`, first, when it is a git checkout of its own:
    `git fetch` of its upstream, then `git merge --ff-only` when it is behind and git sees no change
-   in it (an ignored file is no change). It never stashes, resets, rebases or commits there. An
-   overlay that is present but cannot be brought to its upstream's tip holds the checkout's
-   fast-forward for that run, since a change of main may need the newer overlay: its fetch failed,
-   it has no upstream branch, it is behind and holds a change, its fast-forward failed, or it has
-   commits its upstream lacks and lacks some of its upstream's. A failed fetch holds the checkout
-   on every run but opens the condition only after `--fetch-grace` runs in a row, as for the
-   checkout's own fetch. An overlay with commits its upstream lacks and none it lacks is reported
-   and holds nothing. No overlay (no `.secrets`, or a `.secrets` that is not a git checkout of its
-   own) holds nothing: `~/.dotfiles` reports it, and another checkout only logs it. An overlay at
-   (or past) its upstream's tip with no `dotfiles/env.sh` predates the move of the private values
-   into it, so a program that reads them through `scripts/overlay-env.sh` finds none:
-   `~/.dotfiles` reports it, naming the branch to check out or the file to restore, and holds
-   nothing; another checkout only logs it. Each of these is `PRIVATE OVERLAY NOT FOLLOWED`, and its
-   report names the command to run.
+   in it (an ignored file is no change), so a change of main that needs the newer overlay finds it.
+   It never stashes, resets, rebases or commits there. The overlay's state never holds or fails
+   the checkout's own steps below, which run as they would with no overlay. An overlay that is
+   present but cannot be brought to its upstream's tip stays where it is: its fetch failed, it has
+   no upstream branch, it is behind and holds a change, its fast-forward failed, or it has commits
+   its upstream lacks and lacks some of its upstream's. A failed fetch opens the condition only
+   after `--fetch-grace` runs in a row, as for the checkout's own fetch. An overlay with commits
+   its upstream lacks and none it lacks is reported. No overlay (no `.secrets`, or a `.secrets`
+   that is not a git checkout of its own): `~/.dotfiles` reports it, and another checkout only
+   logs it. An overlay at (or past) its upstream's tip with no `dotfiles/env.sh` predates the move
+   of the private values into it, so a program that reads them through `scripts/overlay-env.sh`
+   finds none: `~/.dotfiles` reports it, naming the branch to check out or the file to restore;
+   another checkout only logs it. Each of these is `PRIVATE OVERLAY NOT FOLLOWED`, and its report
+   names the command to run.
 1. A git checkout runs `git fetch origin main`; a colocated jj checkout runs `jj git fetch` through dotfiles-sync.
 2. **Refuses** while the checkout holds any change git sees: a tracked file modified, staged,
    deleted or in conflict; an untracked file that no `.gitignore` covers; a merge, rebase or
@@ -121,7 +121,7 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    replace it from Git, even when HEAD already equals origin/main.
 3. **Refuses** when origin/main is not a fast-forward of HEAD (HEAD has commits origin/main lacks).
 4. **Refuses** when the commits to take change a kept file that is modified here.
-5. `git merge --ff-only origin/main`, unless step 0 holds it. A report when git refuses.
+5. `git merge --ff-only origin/main`. A report when git refuses.
 6. On every run that leaves HEAD at origin/main (in git mode, with no uncommitted change), after
    any fast-forward or jj move: `scripts/knives-registry-render --if-changed`, bounded by
    `--check-timeout` (180 s). It renders `knives/repos.toml` into `~/.config/knives/repos.toml`
@@ -287,9 +287,8 @@ modified here, it refuses with `MAIN CHANGES A KEPT FILE` and names the diff to 
 All of one run's new conditions go in one report. Its headline considers **all open conditions**:
 if only tools or registry conditions remain open and HEAD is at origin/main, it says
 `<host> is on main, but a post-update step failed`; with the overlay's condition open too, it says
-`<host> is on main, but its private overlay is not followed`. A run that step 0 held is never on
-main. Any open fetch, dirty-checkout, sync, ancestry, kept-file, or merge condition keeps
-`DOTFILES NOT FOLLOWING MAIN on <host>`. A
+`<host> is on main, but its private overlay is not followed`. Any open fetch, dirty-checkout,
+sync, ancestry, kept-file, or merge condition keeps `DOTFILES NOT FOLLOWING MAIN on <host>`. A
 condition that still holds is not reported again; a cleared one is reported once
 (`DOTFILES FOLLOWING MAIN AGAIN`). A report goes to the run's own output, which the unit's journal
 keeps, and nowhere else: the follower sends no Envoy message and no alert. The state file holds
@@ -323,13 +322,16 @@ the follower cases build a throwaway origin and clone, with a private overlay at
 a clone of a bare repository of its own, and stand-in `mise`, `knives`, `bun` and `systemctl`.
 Refusal cases assert that HEAD, the index and each file are unchanged. `OverlayFollow` checks
 step 0: a behind overlay fast-forwards before the checkout does; a dirty overlay behind its
-upstream, one with no upstream, a failed fetch and a diverged overlay hold the checkout's
-fast-forward; an overlay ahead of its upstream holds nothing; and a `~/.dotfiles` with no overlay
-reports it and moves, while another checkout with none only logs it; an overlay at its tip with no
-`dotfiles/env.sh` is reported, holds nothing and clears once the file arrives; and a fast-forward of
-the overlay alone runs the tools step. `ToolsHooks` checks the tools step's order, the user
-manager's reload and its no-manager case, `scripts/overlay-relink` before the reload, Claude
-Code's updater and the overlay's installer, and that another checkout runs none of them; an overlay
+upstream, a failed fetch, a diverged overlay and an overlay ahead of its upstream are reported and
+hold nothing; a `~/.dotfiles` with no overlay reports it and moves, while another checkout with
+none only logs it; an overlay at its tip with no `dotfiles/env.sh` is reported, holds nothing and
+clears once the file arrives; and a fast-forward of the overlay alone runs the tools step.
+`OverlayHoldsNothing` runs `main()` beside an overlay with no upstream, and beside none: an
+unrelated change of main moves the checkout and a change to `secrets.env` leaves it, each as on
+main 5da7740d, which had no overlay step, and the overlay's condition is said once. `ToolsHooks`
+checks the tools step's order, the user manager's reload and its no-manager case,
+`scripts/overlay-relink` before the reload, Claude Code's updater and the overlay's installer, and
+that another checkout runs none of them; an overlay
 moved by hand or one that appears runs the step again, a state file without `tools_ok_overlay` runs
 it once, and a condition still open for a new reason logs that reason once. `PinCheck` checks both pin lines
 and their failures. Marketplace cases use the fake omp of `scripts/tests/fake_omp.py` (below) as
@@ -368,7 +370,8 @@ a rule of the checkout winning over the overlay's, the memory-graph rule's move 
 (either spelling of the old link, and the overlay without the rule), the record that brings the
 link back once a stale overlay is pulled, and the removal of its own dangling links only.
 The jj cases use a real colocated jj checkout whose `@` holds two local files, and check that the
-files keep their bytes and nothing is pushed; a dirty overlay behind its upstream holds the sync.
+files keep their bytes and nothing is pushed; a dirty overlay behind its upstream is reported and
+the sync still moves the checkout.
 The registry cases (`KnivesRegistry`, and `JjKnivesRegistry` in the jj module) run the real
 `scripts/knives-registry-render` and work out the copy it must leave without running it
 (`RegistryCopy`, which `test_dotfiles_tools` and `test_knives_installer` use too). A pull that

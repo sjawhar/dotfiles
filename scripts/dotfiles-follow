@@ -9,16 +9,17 @@ What one run does:
 
   0. The private overlay, <checkout>/.secrets (OVERLAY), first (follow_overlay): when it is a git
      checkout of its own, `git fetch` of its upstream, then `git merge --ff-only` when it is behind
-     and git sees no change in it. An overlay that is present but could not be brought to its
-     upstream's tip (its fetch failed, it has no upstream, it is behind and holds a change, its
-     fast-forward failed, or it has commits its upstream lacks and lacks some of its upstream's)
-     holds the checkout's fast-forward for that run: a change of main may need the newer overlay.
-     A failed fetch opens the condition only once --fetch-grace runs in a row failed, as for the
-     checkout's own fetch. An overlay with commits its upstream lacks and none it lacks holds
-     nothing. With no overlay (no .secrets, or a .secrets that is not a git checkout of its own),
-     the run goes on without it; ~/.dotfiles reports that, another checkout only logs it. An
+     and git sees no change in it, so a change of main that needs the newer overlay finds it. The
+     overlay's state never holds or fails the checkout's own steps, which run below as they would
+     with no overlay. An overlay that is present but could not be brought to its upstream's tip
+     (its fetch failed, it has no upstream, it is behind and holds a change, its fast-forward
+     failed, or it has commits its upstream lacks and lacks some of its upstream's) stays where it
+     is. A failed fetch opens the condition only once --fetch-grace runs in a row failed, as for
+     the checkout's own fetch. An overlay with commits its upstream lacks and none it lacks is
+     reported too. With no overlay (no .secrets, or a .secrets that is not a git checkout of its
+     own), the run goes on without it; ~/.dotfiles reports that, another checkout only logs it. An
      overlay at (or past) its upstream's tip with no dotfiles/env.sh predates the move of the
-     private values into it (judge_overlay_env): ~/.dotfiles reports that and holds nothing.
+     private values into it (judge_overlay_env): ~/.dotfiles reports that.
      Each of these is the condition PRIVATE OVERLAY NOT FOLLOWED, whose report names what to run.
   1. `git fetch origin main`, or `jj git fetch` through dotfiles-sync in a colocated jj checkout.
   2. Refuse, and change nothing, while the checkout holds any change git sees: a tracked file
@@ -37,7 +38,7 @@ What one run does:
   3. Refuse when origin/main is not a fast-forward of HEAD: HEAD has commits origin/main lacks.
   4. Refuse when the commits to take change an exception file that is modified here. (`git merge
      --ff-only` keeps a modified file that the merge does not touch, and refuses one it does.)
-  5. `git merge --ff-only origin/main`, unless step 0 holds it.
+  5. `git merge --ff-only origin/main`.
   6. On every run that leaves HEAD at origin/main (in git mode, with no uncommitted change), after
      any fast-forward or jj move: `scripts/knives-registry-render --if-changed`. It renders
      knives/repos.toml into ~/.config/knives/repos.toml unless the copy is a plain file and the
@@ -925,10 +926,11 @@ def own_checkout(path: Path) -> bool:
 
 def follow_overlay(
     repo: Path, options: argparse.Namespace, data: dict, found: dict[str, str], judged: set[str], facts: dict,
-) -> bool:
+) -> None:
     """Step 0 of the module docstring: bring REPO's private overlay, REPO/.secrets (OVERLAY), to its
-    upstream's tip by fast-forward only. Returns True when it holds REPO's fast-forward this run:
-    the overlay is a git checkout of its own and is not at (or past) its upstream's tip after it.
+    upstream's tip by fast-forward only. What it finds never holds REPO's own steps: an overlay it
+    cannot bring to that tip stays where it is ("not moved" in facts["overlay"]), and REPO goes on
+    as it would with no overlay.
 
     It never stashes, resets, rebases or commits in the overlay. A failed fetch counts runs in a
     row in the state's overlay_fetch_failures, as judge_fetch does for the checkout's own fetch,
@@ -942,7 +944,7 @@ def follow_overlay(
         facts["overlay"] = "absent"
         if not is_home_dotfiles(repo):
             log(f"overlay: {display_path(repo)} is not ~/.dotfiles and has no private overlay of its own; none followed")
-            return False
+            return
         if (overlay / "dotfiles").is_dir():
             found["overlay"] = (
                 f"{shown} is not a git checkout of its own, so this tool cannot keep the private overlay"
@@ -956,39 +958,42 @@ def follow_overlay(
                 f" overlay is missing on this machine. Clone the overlay repository to {shown}; the next"
                 " run follows it. The checkout itself still follows main."
             )
-        return False
-    hold = f"\n  {display_path(repo)} is not fast-forwarded while its overlay is not current: a change of main may need it."
+        return
+    stays = f"\n  The overlay stays at its HEAD; {display_path(repo)} still follows main."
     upstream = git(overlay, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
     name = upstream.stdout.strip()
     if upstream.returncode != 0 or not name:
-        facts["overlay"] = "held"
+        facts["overlay"] = "not moved"
         found["overlay"] = (
             f"{shown} has no upstream branch (a detached HEAD, or a branch that tracks none):\n"
             f"{tail(upstream.stderr)}\n  Check out its main branch by hand"
-            f" (git -C {shown} switch main), and the next run follows it.{hold}"
+            f" (git -C {shown} switch main), and the next run follows it.{stays}"
         )
-        return True
+        return
     fetched = git(overlay, "fetch", "--quiet", timeout=options.fetch_timeout)
     if fetched.returncode != 0:
         failures = int(data.get("overlay_fetch_failures", 0)) + 1
         data["overlay_fetch_failures"] = failures
-        facts["overlay"] = "held"
-        log(f"overlay: fetch failed ({failures} run(s) in a row), so {display_path(repo)} is held: {fetched.stderr.strip()}")
+        facts["overlay"] = "not moved"
+        log(
+            f"overlay: fetch failed ({failures} run(s) in a row); the overlay stays at its HEAD and"
+            f" {display_path(repo)} still follows main: {fetched.stderr.strip()}"
+        )
         if failures >= options.fetch_grace:
             found["overlay"] = (
                 f"`git -C {shown} fetch` failed on the last {failures} runs; the latest said:\n"
                 f"{tail(fetched.stderr)}\n  Make the fetch work (git -C {shown} fetch), and the next run"
-                f" follows it.{hold}"
+                f" follows it.{stays}"
             )
         else:
             judged.discard("overlay")
-        return True
+        return
     data["overlay_fetch_failures"] = 0
     head, tip = rev(overlay, "HEAD"), rev(overlay, "@{upstream}")
     if head and head == tip:
         facts["overlay"] = "current"
         judge_overlay_env(repo, overlay, name, tip, found)
-        return False
+        return
     if head and tip and git(overlay, "merge-base", "--is-ancestor", tip, head).returncode == 0:
         facts["overlay"] = "ahead"
         local = git(overlay, "log", "--format=%h %s", "-n", "10", f"{tip}..{head}").stdout.strip()
@@ -997,17 +1002,17 @@ def follow_overlay(
             f" (git -C {shown} push). It holds all of {name}, so {display_path(repo)} still follows main."
         )
         judge_overlay_env(repo, overlay, name, tip, found)
-        return False
+        return
     behind = bool(head and tip) and git(overlay, "merge-base", "--is-ancestor", head, tip).returncode == 0
     if not behind:
-        facts["overlay"] = "held"
+        facts["overlay"] = "not moved"
         local = git(overlay, "log", "--format=%h %s", "-n", "10", f"{tip}..{head}").stdout.strip() if head and tip else ""
         found["overlay"] = (
             f"{name} ({short(tip)}) is not a fast-forward of {shown}'s HEAD ({short(head)}): HEAD has commits"
             f" it lacks and lacks some of its commits:\n{tail(local, 10)}\n  Publish or drop them by hand"
-            f" (git -C {shown} log {name}...HEAD); this tool never rebases.{hold}"
+            f" (git -C {shown} log {name}...HEAD); this tool never rebases.{stays}"
         )
-        return True
+        return
     entries, error = worktree_status(overlay)
     blocking = [f"{code} {path}" for code, path in entries]
     if error:
@@ -1015,7 +1020,7 @@ def follow_overlay(
     blocking += operations_in_progress(overlay)
     count = git(overlay, "rev-list", "--count", f"{head}..{tip}").stdout.strip()
     if blocking:
-        facts["overlay"] = "held"
+        facts["overlay"] = "not moved"
         listed = blocking[:LIST_LIMIT]
         more = len(blocking) - len(listed)
         found["overlay"] = (
@@ -1024,23 +1029,22 @@ def follow_overlay(
             + "\n".join(f"    {line}" for line in listed)
             + (f"\n    ... and {more} more" if more else "")
             + f"\n  Commit, move or delete them by hand (git -C {shown} status); the next run fast-forwards"
-            f" it.{hold}"
+            f" it.{stays}"
         )
-        return True
+        return
     merged = git(overlay, "merge", "--ff-only", "--quiet", tip, timeout=options.fetch_timeout)
     if merged.returncode != 0:
-        facts["overlay"] = "held"
+        facts["overlay"] = "not moved"
         found["overlay"] = (
             f"`git -C {shown} merge --ff-only {short(tip)}` exited {merged.returncode}; its HEAD stays at"
             f" {short(rev(overlay, 'HEAD'))}:\n{tail(merged.stdout + merged.stderr)}\n  Run it by hand"
-            f" (git -C {shown} pull --ff-only).{hold}"
+            f" (git -C {shown} pull --ff-only).{stays}"
         )
-        return True
+        return
     facts["overlay"] = "fast-forwarded"
     facts["overlay_head"] = rev(overlay, "HEAD")
     log(f"fast-forwarded the private overlay {shown} from {short(head)} to {short(facts['overlay_head'])}: {count} commit(s)")
     judge_overlay_env(repo, overlay, name, tip, found)
-    return False
 
 
 OVERLAY_ENV = "dotfiles/env.sh"
@@ -1273,34 +1277,25 @@ def assess_and_follow(
     repo: Path, options: argparse.Namespace, state: State
 ) -> tuple[dict[str, str], set[str], dict]:
     """Do the run's work: the overlay first (follow_overlay), then the checkout in jj mode or git
-    mode. Returns ({kind: why} found now, kinds judged this run, facts)."""
+    mode, as it would run with no overlay: the overlay's state holds none of it. Returns ({kind:
+    why} found now, kinds judged this run, facts)."""
     found: dict[str, str] = {}
     judged: set[str] = set()
     facts: dict = {}
-    held = follow_overlay(repo, options, state.data, found, judged, facts)
+    follow_overlay(repo, options, state.data, found, judged, facts)
     overlay_moved = facts.get("overlay") == "fast-forwarded"
     if is_jj_checkout(repo):
-        if held:
-            target_ref = f"refs/remotes/{options.remote}/{options.branch}"
-            facts.update(
-                fast_forwarded=False, head=rev(repo, "HEAD"), target=rev(repo, target_ref), relation="held", held=True,
-            )
-            log(f"{display_path(repo)} is not moved and not fetched: its private overlay is not current")
-            return found, judged, facts
         more_found, more_judged, more_facts = assess_jj_and_follow(repo, options, state, overlay_moved=overlay_moved)
     else:
-        more_found, more_judged, more_facts = assess_git_and_follow(
-            repo, options, state, held=held, overlay_moved=overlay_moved
-        )
+        more_found, more_judged, more_facts = assess_git_and_follow(repo, options, state, overlay_moved=overlay_moved)
     return {**found, **more_found}, judged | more_judged, {**facts, **more_facts}
 
 
 def assess_git_and_follow(
-    repo: Path, options: argparse.Namespace, state: State, *, held: bool = False, overlay_moved: bool = False,
+    repo: Path, options: argparse.Namespace, state: State, *, overlay_moved: bool = False,
 ) -> tuple[dict[str, str], set[str], dict]:
-    """Follow a git checkout by fast-forward. HELD (follow_overlay's answer) assesses it all and
-    leaves out the fast-forward itself. OVERLAY_MOVED (step 0 fast-forwarded the overlay) runs the
-    tools step as a fast-forward of the checkout does."""
+    """Follow a git checkout by fast-forward. OVERLAY_MOVED (step 0 fast-forwarded the overlay)
+    runs the tools step as a fast-forward of the checkout does."""
     data = state.data
     found: dict[str, str] = {}
     judged: set[str] = {"fetch", "dirty", "not-ff"}
@@ -1398,9 +1393,6 @@ def assess_git_and_follow(
                 f"  Merge the committed change into this machine's copy by hand (git -C {display} diff {short(head)} {short(target)} -- {' '.join(touched_paths)}),"
                 " then commit it or make the copy equal the new commit; the next run fast-forwards."
             )
-        elif held:
-            facts["held"] = True
-            log(f"{display} stays at {short(head)}, {behind} commit(s) behind: its private overlay is not current")
         elif not blocking:
             judged.add("merge")
             if same:
@@ -1487,7 +1479,7 @@ def run_once(options: argparse.Namespace) -> list[str]:
         f" {options.remote}/{options.branch} at {short(facts.get('target', ''))},"
         f" observed {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))}"
     )
-    on_main = bool(facts.get("head")) and facts["head"] == facts.get("target") and not facts.get("held")
+    on_main = bool(facts.get("head")) and facts["head"] == facts.get("target")
     post_update_only = on_main and incidents.keys() <= POST_FOLLOW_KINDS
     overlay_only = on_main and "overlay" in incidents and incidents.keys() <= POST_FOLLOW_KINDS | {"overlay"}
 
