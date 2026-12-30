@@ -11,6 +11,8 @@ import pytest
 SCRIPT = Path(__file__).with_name("brief-parts.sh")
 APPROVE = " <!-- review_on_github: approve -->"
 COMMENT = " <!-- review_on_github: comment -->"
+TYPED_TASK = " <!-- task_by_command: no -->"
+TASK_BY_COMMAND = " <!-- task_by_command: yes -->"
 LEGION_COMMIT = "a" * 40
 LEGION_REPO = "cybermonklabs/legion"
 ROLES_PATH = "packages/daemon/internal/prompts/roles"
@@ -32,10 +34,11 @@ def whole(above: str) -> str:
     return f"# Reviewer\n\n## Principles\n\n{above}\n## Working with Legion\n\n- daemon step\n"
 
 
-def test_keeps_the_approve_variant_without_its_marker_and_drops_the_rest(tmp_path: Path) -> None:
-    done = cut(tmp_path, whole(f"- plain\n- approve line{APPROVE}\n- comment line{COMMENT}\n"))
+@pytest.mark.parametrize(("kept", "dropped"), [(APPROVE, COMMENT), (TYPED_TASK, TASK_BY_COMMAND)])
+def test_keeps_one_variant_without_its_marker_and_drops_the_other(tmp_path: Path, kept: str, dropped: str) -> None:
+    done = cut(tmp_path, whole(f"- plain\n- kept line{kept}\n- dropped line{dropped}\n"))
     assert done.returncode == 0, done.stderr
-    assert done.stdout == "# Reviewer\n\n## Principles\n\n- plain\n- approve line\n\n"
+    assert done.stdout == "# Reviewer\n\n## Principles\n\n- plain\n- kept line\n\n"
 
 
 @pytest.mark.parametrize(
@@ -45,6 +48,12 @@ def test_keeps_the_approve_variant_without_its_marker_and_drops_the_rest(tmp_pat
         (whole("- plain\n") + "## Working with Legion\n", '2 "## Working with Legion" headings'),
         ("\n## Working with Legion\n\n- daemon step\n", "no text above"),
         (whole("- maybe line <!-- review_on_github: maybe -->\n"), "names neither approve nor comment"),
+        (whole("- maybe line <!-- task_by_command: maybe -->\n"), "names neither no nor yes"),
+        (whole(f"- line{TYPED_TASK} and text\n"), "names neither no nor yes at the end of its line"),
+        (whole("- launcher line <!-- run_by_launcher: yes -->\n"), "still holds <!--"),
+        (whole(f"- line <!-- run_by_launcher: yes -->{TASK_BY_COMMAND}\n"), "more than one <!--"),
+        (whole(f"- line <!-- task_by_command: maybe -->{TASK_BY_COMMAND}\n"), "more than one <!--"),
+        (whole(f"- line{TYPED_TASK}{COMMENT}\n"), "more than one <!--"),
         (whole("- an <!-- aside --> in text\n"), "still holds <!--"),
     ],
 )
@@ -99,7 +108,7 @@ fi
         role_dir = raw if layout in {"whole", "unavailable"} else raw / "core"
         role_dir.mkdir(parents=True)
         _ = (role_dir / "common.md").write_text("\n" if layout == "blank-common" else "# Common\n")
-        role = "# Implementer\n"
+        role = f"# Implementer\n\n- typed task line{TYPED_TASK}\n- task by command line{TASK_BY_COMMAND}\n"
         if role_dir == raw:
             role += "\n## Working with Legion\n\n- daemon step\n"
         _ = (role_dir / "implementer.md").write_text("\n" if layout == "blank-role" else role)
@@ -140,7 +149,7 @@ def skill_copy(tmp_path: Path, mechanics: str | None) -> Path:
 def test_appends_the_skill_mechanics(legion: ServeLegion, layout: str) -> None:
     done = legion(layout)
     assert done.returncode == 0, done.stderr
-    assert done.stdout == f"# Common\n\n# Implementer\n\n{MECHANICS.read_text()}"
+    assert done.stdout == f"# Common\n\n# Implementer\n\n- typed task line\n\n{MECHANICS.read_text()}"
 
 
 def test_core_fetch_error_does_not_fall_back_to_whole_layout(legion: ServeLegion) -> None:

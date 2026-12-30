@@ -40,14 +40,23 @@ cut_role() {
 
 for_approve() {
   awk '
-    index($0, "<!-- review_on_github:") {
-      line = $0
-      if (sub(/ <!-- review_on_github: approve -->$/, "", line)) { out = out line "\n"; next }
-      if ($0 ~ / <!-- review_on_github: comment -->$/) next
-      print "a review_on_github marker names neither approve nor comment: " $0 > "/dev/stderr"
+    function drops(name, kept, dropped) {
+      if (!index($0, "<!-- " name ":")) return 0
+      if (sub(" <!-- " name ": " kept " -->$", "")) return 0
+      if ($0 !~ " <!-- " name ": " dropped " -->$") {
+        print "a " name " marker names neither " kept " nor " dropped " at the end of its line: " $0 > "/dev/stderr"
+        bad = 1
+      }
+      return 1
+    }
+    { first = index($0, "<!--") }
+    first && index(substr($0, first + 4), "<!--") {
+      print "a line holds more than one <!--: " $0 > "/dev/stderr"
       bad = 1
       next
     }
+    drops("review_on_github", "approve", "comment") { next }
+    drops("task_by_command", "no", "yes") { next }
     { out = out $0 "\n" }
     END {
       if (bad) exit 1
