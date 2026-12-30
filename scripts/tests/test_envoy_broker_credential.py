@@ -266,27 +266,19 @@ class TimerSend(CredentialCase):
         machine under that variable (tradeSession, packages/cipher-client/src/environment.ts in
         sjawhar/legion), so the script hands the variable on and adds neither a --session nor a
         source_session, also where a session's own marker is in the environment."""
-        for command, marker in (
-            (("send", "--no-session"), {}),
-            (("send", "--no-session"), {"OMP_SESSION_ID": SESSION}),
-            (("send", "--source", "envoy"), {"OMP_SESSION_ID": SESSION}),
-            (("notify",), {"OMP_SESSION_ID": SESSION}),
-        ):
-            with self.subTest(command=command, marker=marker):
+        for marker in ({}, {"OMP_SESSION_ID": SESSION}):
+            with self.subTest(marker=marker):
                 self.argv.unlink(missing_ok=True)
                 self.listener.bodies.clear()
-                result = self.envoy(
-                    *command, "--message-file", "-", TARGET, stdin="a notice",
-                    AGENT_SECRETS_SESSION=WOKEN, **marker,
-                )
+                result = self.send(TARGET, AGENT_SECRETS_SESSION=WOKEN, **marker)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.credential_argv(), [
                     "envoy-credential", "--method", "POST", "--url", f"{self.listener.url}/v1/messages/send",
                 ])
                 self.assertEqual(self.credential_saw()["AGENT_SECRETS_SESSION"], WOKEN)
                 payload = cast(dict[str, object], json.loads(self.listener.bodies[0]))
-                self.assertEqual(
-                    payload, {"target_session": TARGET, "message": "a notice", "source": "agent"})
+                self.assertEqual(payload["source"], "agent")
+                self.assertNotIn("source_session", payload)
 
     def test_a_read_with_no_harness_session_hands_agent_secrets_session_on(self) -> None:
         """The waker's other call, `envoy ps --json`, from the runner's environment: no
@@ -325,8 +317,7 @@ class TimerSend(CredentialCase):
     def test_a_read_with_only_dispatch_session_id_trades_under_it(self) -> None:
         """The read side of the DISPATCH_SESSION_ID fallback: `envoy ps --json` from a command
         that is not omp, whose environment holds neither OMP_SESSION_ID nor
-        CLAUDE_CODE_SESSION_ID. A send names the trade's session itself, from the message's
-        sender, so only a read takes the session the script reads when it starts."""
+        CLAUDE_CODE_SESSION_ID."""
         self.assertFalse({"OMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID"} & self.env.keys())
         result = self.envoy("ps", "--json", DISPATCH_SESSION_ID=SESSION)
         self.assertEqual(result.returncode, 0, result.stderr)

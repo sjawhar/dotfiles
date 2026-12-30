@@ -262,10 +262,11 @@ refuse() { MOVE_SAID=1; echo "agentbox: $*" >&2; exit 2; }
 
 envoy_send_text() {
     local -a opts=()
-    while [[ "${1:-}" == --* ]]; do
-        opts+=("$1")
+    if [[ "${1:-}" == --no-session ]]; then
+        opts=("$1")
         shift
-    done
+    fi
+    [[ "${1:-}" != --* ]] || die "envoy_send_text takes one --no-session and no other option: $1"
     local sid="$1" text="$2"
     envoy send ${opts[@]+"${opts[@]}"} --message-file - "$sid" <<<"$text"
 }

@@ -11,7 +11,7 @@ COMMAND_TIMEOUT_S=10
 ENVOY_DIR="$(readlink -f -- "${BASH_SOURCE[0]}")"
 ENVOY_DIR="${ENVOY_DIR%/*}"
 ENVOY_CREDENTIAL_COMMAND="${ENVOY_CREDENTIAL_COMMAND:-$ENVOY_DIR/../shims/dispatch}"
-CREDENTIAL_SESSION="${OMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${DISPATCH_SESSION_ID:-}}}"
+CALLER_SESSION="${OMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${DISPATCH_SESSION_ID:-}}}"
 BROKER_ROUTE_READ=false
 
 die() { echo "envoy: $*" >&2; exit 1; }
@@ -315,7 +315,7 @@ CREDENTIAL_HEADERS=""
 request_credential() {
     local method="$1" url="$2" status=0
     local -a command=("$ENVOY_CREDENTIAL_COMMAND" envoy-credential --method "$method" --url "$url")
-    [ -z "$CREDENTIAL_SESSION" ] || command+=(--session "$CREDENTIAL_SESSION")
+    [ -z "$CALLER_SESSION" ] || command+=(--session "$CALLER_SESSION")
     CREDENTIAL_HEADERS="$("${command[@]}" 2>&9 9>&-)" || status=$?
     return "$status"
 }
@@ -441,15 +441,10 @@ both_bodies() {
 }
 
 flag_after_target() {
-    local where="$1"; shift
-    case "${1:-}" in
-        --message-file|--no-session|--source|--source=*)
-            echo "envoy: $where was given $1 after the target, where it is message text, not an option." >&2
-            echo "       Options come first: $where [--no-session] [--message-file <path>] <target> [<message>]" >&2
-            echo "       To send a message that starts with \"$1\", pass it through --message-file." >&2
-            return 2 ;;
-    esac
-    return 0
+    echo "envoy: $1 was given $3 after the target, where it is message text, not an option." >&2
+    echo "       Options come first: $1 $2 <target> [<message>]" >&2
+    echo "       To send a message that starts with \"$3\", pass it through --message-file." >&2
+    return 2
 }
 
 agent_marker() {
@@ -472,15 +467,9 @@ _envoy_send() {
     while [ $# -gt 0 ]; do
         case "$1" in
             --no-session) no_session=true; shift ;;
-            --source=*) set -- --source "${1#--source=}" "${@:2}" ;;
-            # Callers outside this repository pass --source envoy.
-            --source)
-                if [ "${2:-}" != envoy ]; then
-                    echo "envoy: envoy send takes no --source but envoy, the old name of --no-session: no option names the sender. To send a message that names no session, pass --no-session." >&2
-                    return 2
-                fi
-                echo "envoy: --source envoy is now --no-session: the message names no session, and its source is agent" >&2
-                no_session=true; shift 2 ;;
+            --source|--source=*)
+                echo "envoy: envoy send has no --source option: every message is sent as source agent. To send a message that names no session, pass --no-session." >&2
+                return 2 ;;
             --message-file)
                 if [ -z "${2:-}" ]; then
                     echo "--message-file needs a path, or - for stdin" >&2
@@ -499,36 +488,37 @@ _envoy_send() {
         return 1
     fi
     local target="$1"; shift
-    local message=""
-    flag_after_target "envoy send" "$@" || return 2
+    case "${1:-}" in
+        --message-file|--no-session|--source|--source=*)
+            flag_after_target "envoy send" "[--no-session] [--message-file <path>]" "${1%%=*}" || return 2 ;;
+    esac
+    local -a body
     if [ -n "$message_file" ]; then
         [ $# -eq 0 ] || both_bodies "envoy send" "$#" "$message_file" || return 2
         resolve_message_file "$message_file"
+        body=(--rawfile m "$MESSAGE_FILE")
     else
         ! inline_body_refused "envoy send" || return 2
-        message="$*"
+        body=(--arg m "$*")
     fi
+    send_message "$target" "$no_session" "${body[@]}"
+}
 
-    local source_session=""
-    if [ "$no_session" = false ]; then
-        source_session="${OMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${DISPATCH_SESSION_ID:-}}}"
-    fi
-
-    local endpoint payload
-    local -a body
-    if [ -n "$message_file" ]; then body=(--rawfile m "$MESSAGE_FILE"); else body=(--arg m "$message"); fi
+send_message() {
+    local target="$1" no_session="$2" endpoint payload
+    local -a body=("${@:3}")
+    [ "$no_session" = false ] || CALLER_SESSION=""
     if [[ "$target" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
         endpoint="/v1/messages/send"
-        payload=$(jq -n "${body[@]}" --arg t "$target" --arg ss "$source_session" \
+        payload=$(jq -n "${body[@]}" --arg t "$target" --arg ss "$CALLER_SESSION" \
             '{ target_session: $t, message: $m, source: "agent" } + (if $ss == "" then {} else { source_session: $ss } end)')
     else
         endpoint="/v1/messages/publish"
-        payload=$(jq -n "${body[@]}" --arg t "$target" --arg ss "$source_session" \
+        payload=$(jq -n "${body[@]}" --arg t "$target" --arg ss "$CALLER_SESSION" \
             '{ topic: $t, message: $m, source: "agent" } + (if $ss == "" then {} else { source_session: $ss } end)')
     fi
 
     resolve_listener
-    CREDENTIAL_SESSION="$source_session"
     local out status
     out=$(listener_curl POST "$LISTENER_URL$endpoint" -sS --fail-with-body --max-time "$ENVOY_MAX_TIME" \
         -H "Content-Type: application/json" \
@@ -575,15 +565,13 @@ _envoy_broadcast() {
         echo "Usage: envoy broadcast [--all-machines|--machine <id>] [--untitled] [--dir <substr>] [--dry-run] (<message> | --message-file <path>)" >&2
         return 1
     fi
-    local message=""
-    local -a pre=() post=()
+    local -a body
     if [ -n "$message_file" ]; then
         resolve_message_file "$message_file"
-        pre=(--message-file "$MESSAGE_FILE")
+        body=(--rawfile m "$MESSAGE_FILE")
     else
         ! inline_body_refused "envoy broadcast" || return 2
-        message="$*"
-        post=("$message")
+        body=(--arg m "$*")
     fi
 
     resolve_listener
@@ -625,7 +613,7 @@ _envoy_broadcast() {
 
     local sent=0 failed=0 id title
     while IFS=$'\t' read -r id _ _ title; do
-        if _envoy_send "${pre[@]}" "$id" "${post[@]}" >/dev/null; then
+        if send_message "$id" false "${body[@]}" >/dev/null; then
             sent=$((sent + 1))
             printf 'sent    %s  %s\n' "$id" "$title"
         else
@@ -638,7 +626,7 @@ _envoy_broadcast() {
 }
 
 _envoy_notify() {
-    local -a opts=()
+    local message_file=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --message-file)
@@ -646,19 +634,26 @@ _envoy_notify() {
                     echo "--message-file needs a path, or - for stdin" >&2
                     return 2
                 fi
-                opts=(--message-file "$2"); shift 2 ;;
+                message_file="$2"; shift 2 ;;
             *) break ;;
         esac
     done
-    if [ $# -lt 1 ] || [ $# -gt 2 ] || { [ ${#opts[@]} -eq 0 ] && [ $# -ne 2 ]; }; then
+    if [ $# -lt 1 ] || [ $# -gt 2 ] || { [ -z "$message_file" ] && [ $# -ne 2 ]; }; then
         echo "Usage: envoy notify <topic> <message>" >&2
         echo "       envoy notify --message-file <path> <topic>" >&2
         return 1
     fi
-    if [ ${#opts[@]} -eq 0 ]; then
+    local -a body
+    if [ -n "$message_file" ]; then
+        [ $# -eq 1 ] || both_bodies "envoy notify" 1 "$message_file" || return 2
+        resolve_message_file "$message_file"
+        body=(--rawfile m "$MESSAGE_FILE")
+    else
         ! inline_body_refused "envoy notify" || return 2
+        [ "$2" != --message-file ] || flag_after_target "envoy notify" "[--message-file <path>]" "$2" || return 2
+        body=(--arg m "$2")
     fi
-    _envoy_send --no-session "${opts[@]}" "$@"
+    send_message "$1" true "${body[@]}"
 }
 
 usage() {
@@ -669,7 +664,7 @@ Commands:
   ps [--json] [--local] [--sub-agents]    list live sessions registered with Envoy
   role [--json] <role>                    print the session id holding <role>
   send [--no-session] <target> <msg>      send to a session UUID, else publish to a topic
-  notify <topic> <msg>                    publish without naming a session (send --no-session)
+  notify <topic> <msg>                    publish without naming a session, as send --no-session
   broadcast [--all-machines|--machine <id>] [--untitled] [--dir <substr>] [--dry-run] <msg>
                                           direct-send to every live titled session
   config-path                             print the envoy.json envoy reads
@@ -681,7 +676,6 @@ Commands:
 Every message is sent as source agent. send and broadcast also name the session
 in the environment as the sender. notify and send --no-session name none, so an
 automated notice does not show as the session that happened to run it.
---source envoy is the old name of send's --no-session, and sends as agent too.
 
 send, notify and broadcast take the message either as --message-file <path>
 (- is stdin), whose bytes are sent exactly as they are — newlines, backticks

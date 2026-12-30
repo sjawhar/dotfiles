@@ -4,9 +4,9 @@
 Every message says source=agent. An agent harness's session marker in the environment adds that
 session's id as source_session. A leading `--no-session` names no source_session, whatever the
 environment holds, so an automated notice does not show as the session that happened to run it
-(the inbox renders the sender as `source_session ?? source`). `notify` is that send, for the
-timers that post such notices. `--source envoy` is the old name of `--no-session`. Any other
-`--source` is refused: `envoy` and `human` are names that only a publisher may write.
+(the inbox renders the sender as `source_session ?? source`). `notify` names none either, for the
+timers that post such notices. `send` refuses `--source` before the target: `envoy` and `human`
+are names that only a publisher may write.
 
 A session marker in the environment also decides how the body may be given: an agent session
 must pass it through --message-file (a path, or - for stdin), never as a command-line word,
@@ -33,6 +33,7 @@ DOTFILES = Path(__file__).resolve().parents[2]
 ENVOY = DOTFILES / "scripts" / "envoy"
 ENVOY_URL = "http://envoy.test:9020"
 TOPIC = "notifications.role.example-watch"
+SESSION = "01a220d7-7e15-7561-b708-2cfe79bb2c60"
 
 CURL_STUB = r"""
 printf '%s\0' "$@" > "$CURL_LOG"
@@ -127,39 +128,53 @@ class EnvoySend(unittest.TestCase):
                 self.assertEqual(body["source"], "agent")
                 self.assertNotIn("source_session", body)
 
-    def test_source_envoy_is_the_old_name_of_no_session(self) -> None:
-        for option in (("--source", "envoy"), ("--source=envoy",)):
-            with self.subTest(option=option):
-                self.curl_log.unlink(missing_ok=True)
-                result = self.send(
-                    *option, "--message-file", "-", TOPIC, stdin="daily notice", OMP_SESSION_ID="x"
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                _, body = self.posted()
-                self.assertEqual(body, {"topic": TOPIC, "message": "daily notice", "source": "agent"})
-                [line] = [line for line in result.stderr.splitlines() if "--source envoy" in line]
-                self.assertIn("--no-session", line)
-
     def test_no_option_names_the_sender(self) -> None:
         for option in (
-            ("--source", "human"), ("--source", "agent"), ("--source", ""), ("--source",),
-            ("--source=human",), ("--source=",),
+            ("--source", "envoy"), ("--source", "human"), ("--source", "agent"), ("--source", ""), ("--source",),
+            ("--source=envoy",), ("--source=human",), ("--source=",),
         ):
             for args in ((*option, "--message-file", "-", TOPIC), (*option, TOPIC, "daily notice")):
                 with self.subTest(args=args):
+                    self.curl_log.unlink(missing_ok=True)
                     result = self.send(*args, stdin="daily notice")
                     self.assertEqual(result.returncode, 2, result.stdout)
-                    self.assertIn("--no-session", result.stderr)
+                    lines = result.stderr.splitlines()
+                    self.assertEqual(len(lines), 1, "one line, and no credential asked for: " + result.stderr)
+                    self.assertIn("--no-session", lines[0])
+                    self.assertNotIn("human", lines[0])
                     self.assertFalse(self.curl_log.exists(), "nothing may be posted")
 
-    def test_an_option_after_the_target_is_not_sent_as_text(self) -> None:
-        for option in (("--no-session",), ("--source", "envoy"), ("--source=envoy",)):
+    def test_an_option_of_send_right_after_the_target_is_refused(self) -> None:
+        for option in (("--no-session",), ("--source", "envoy"), ("--source=private words",)):
             for args in ((TOPIC, *option, "daily notice"), ("--message-file", "-", TOPIC, *option)):
                 with self.subTest(args=args):
                     result = self.send(*args, stdin="daily notice")
                     self.assertEqual(result.returncode, 2, result.stdout)
                     self.assertIn("--no-session", result.stderr)
+                    self.assertNotIn("private words", result.stderr)
                     self.assertFalse(self.curl_log.exists(), "nothing may be posted")
+
+    def test_the_option_of_notify_right_after_the_topic_is_refused(self) -> None:
+        for args in ((TOPIC, "--message-file"), ("--message-file", "-", TOPIC, "--message-file")):
+            with self.subTest(args=args):
+                result = self.envoy("notify", *args, stdin="daily notice")
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("--message-file", result.stderr)
+                self.assertFalse(self.curl_log.exists(), "nothing may be posted")
+
+    def test_broadcast_and_notify_send_text_that_looks_like_an_option_of_send(self) -> None:
+        """DISPATCH_SESSION_ID names a session and still lets the text be given on the command line."""
+        sessions = json.dumps([{"session_id": SESSION, "host": "example-host-test", "dir": "/lane", "title": "lane"}])
+        for text in ("--source", "--source=envoy is old", "--no-session"):
+            for args, to in (
+                (("broadcast", "--", text), {"target_session": SESSION, "source_session": "x"}),
+                (("notify", TOPIC, text), {"topic": TOPIC}),
+            ):
+                with self.subTest(args=args):
+                    result = self.envoy(*args, CURL_BODY=sessions, DISPATCH_SESSION_ID="x")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    _, body = self.posted()
+                    self.assertEqual(body, {**to, "message": text, "source": "agent"})
 
     def test_without_the_flag_an_agent_session_sends_as_itself(self) -> None:
         result = self.send("--message-file", "-", TOPIC, stdin="hello", OMP_SESSION_ID="x")
@@ -228,7 +243,7 @@ class EnvoySend(unittest.TestCase):
 
     def test_a_role_message_the_listener_kept_fails_as_undelivered(self) -> None:
         kept = '{"event_id":"e1","kept":true,"kept_reason":"holder_lapsed","kept_until":1}'
-        for args in (("send", "--no-session"), ("send", "--source", "envoy"), ("notify",)):
+        for args in (("send", "--no-session"), ("notify",)):
             with self.subTest(args=args):
                 result = self.envoy(
                     *args, "--message-file", "-", TOPIC,
