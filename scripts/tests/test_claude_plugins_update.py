@@ -156,6 +156,10 @@ REGISTERED = {
     "ctx-memory": {"source": "github", "repo": "sjawhar/ctx-memory", "ref": "v0.4.14"},
 }
 
+# .claude/settings.json's enabledPlugins names claude-plugins-official, which Claude Code registers
+# by itself and extraKnownMarketplaces does not declare.
+ENABLED = {"superpowers@claude-plugins-official": True}
+
 GIT_ENV = {
     "GIT_CONFIG_GLOBAL": "/dev/null",
     "GIT_CONFIG_NOSYSTEM": "1",
@@ -241,9 +245,9 @@ class FakeClaudeMachine(unittest.TestCase):
         _ = self.git("commit", "-q", "-m", message)
         return self.git("rev-parse", "HEAD")
 
-    def declare(self, marketplaces: Mapping[str, object]) -> None:
-        text = json.dumps({"extraKnownMarketplaces": marketplaces}, indent=2)
-        _ = (self.checkout / ".claude" / "settings.json").write_text(text, encoding="utf-8")
+    def declare(self, marketplaces: Mapping[str, object], enabled: Mapping[str, bool] | None = None) -> None:
+        settings = {"extraKnownMarketplaces": marketplaces, "enabledPlugins": dict(ENABLED if enabled is None else enabled)}
+        _ = (self.checkout / ".claude" / "settings.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
 
     def register(self, registrations: Mapping[str, tuple[Mapping[str, str], str | None]]) -> None:
         known: dict[str, object] = {}
@@ -478,7 +482,38 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.calls(), [])
-        self.assertIn("0 of 6 marketplaces fetched; the others needed nothing", r.stdout)
+        self.assertIn("0 of 5 marketplaces fetched; the others needed nothing", r.stdout)
+
+    def test_a_registration_settings_do_not_name_is_left_as_it_is(self) -> None:
+        """A catalog another installer registered (a private overlay's team catalog) is not this
+        repository's to move: fetched long ago, with a newer release in its catalog, it and its plugins
+        stay as they are. ctx-memory, declared and as old, is the control: it still moves."""
+        self.register({**{name: (source, LONG_AGO if name == "ctx-memory" else FRESH) for name, source in REGISTERED.items()},
+                       "team-skills": ({"source": "github", "repo": "example-org/team-skills"}, LONG_AGO)})
+        self.install({**{p: (r["version"], r["gitCommitSha"]) for p, r in self.installed().items()},
+                      "engineering@team-skills": ("0.1.0", "a" * 40)})
+        self.set_state(catalogs={**CATALOGS, "example-org/team-skills": {
+            "name": "team-skills", "sha": "b" * 40, "plugins": {"engineering": "9.9.9"}}})
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["plugin marketplace update ctx-memory", "plugin update ctx-memory@ctx-memory"])
+        self.assertEqual(self.installed()["engineering@team-skills"]["version"], "0.1.0")
+        self.assertEqual(self.known()["team-skills"]["lastUpdated"], LONG_AGO)
+        self.assertIn("team-skills: .claude/settings.json does not name it; left as registered", r.stdout)
+        self.assertIn("1 of 5 marketplaces fetched; the others needed nothing", r.stdout)
+
+    def test_a_marketplace_named_only_by_an_enabled_plugin_still_updates(self) -> None:
+        """claude-plugins-official is named by enabledPlugins alone; without that entry it is not this
+        repository's either."""
+        self.with_stale("claude-plugins-official")
+        self.declare(DECLARED, enabled={})
+        r = self.update()
+        self.assertEqual((r.returncode, self.calls()), (0, []), r.stdout + r.stderr)
+        self.declare(DECLARED)
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["plugin marketplace update claude-plugins-official",
+                                        "plugin update superpowers@claude-plugins-official"])
 
 
 @final

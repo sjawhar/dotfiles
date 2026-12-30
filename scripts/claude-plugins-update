@@ -29,6 +29,12 @@ update costs a Claude Code process: at a load of 1,500 on a dev box, one run ove
 marketplaces and ten plugins took 5 min 16 s and 20 CPU-minutes, so a run with nothing to do runs
 none. A marketplace declared but not registered is normally left to Claude Code.
 
+Only the marketplaces this repository names are its to move: those settings.json declares under
+extraKnownMarketplaces, those an enabledPlugins id names after its `@` (claude-plugins-official),
+and this repository's own. A registration it does not name, such as a catalog a private overlay
+registers, is left as it is with its plugins, whatever its age: its installer keeps it current
+under its own rules.
+
 The run exits 1 if any command fails, or if `claude` is missing while an installed plugin differs
 from its inline npm pin.
 The `shims/claude` shim is a `claude` on PATH: wherever .bashrc
@@ -247,7 +253,9 @@ def main() -> int:
     have_claude = shutil.which("claude") is not None
     try:
         before = installed(config)
-        declared = as_object(read_object(config / "settings.json").get("extraKnownMarketplaces"))
+        settings = read_object(config / "settings.json")
+        declared = as_object(settings.get("extraKnownMarketplaces"))
+        enabled = as_object(settings.get("enabledPlugins"))
         legion_source = as_object(as_object(declared.get(LEGION_MARKET)).get("source"))
         legion_pins = legion_npm_pins(legion_source)
         if not have_claude:
@@ -270,13 +278,18 @@ def main() -> int:
         source.removeprefix("./") for source in (as_object(p).get("source") for p in own_plugins)
         if isinstance(source, str) and source.removeprefix("./") not in ("", ".")
     ]
+    own_name = own.get("name")
+    named = {*declared, *(str(plugin).rpartition("@")[2] for plugin in enabled if "@" in str(plugin)),
+             *([own_name] if isinstance(own_name, str) else [])}
 
     now = datetime.now(timezone.utc)
     done: set[str] = set()
     inline: set[str] = {LEGION_MARKET} if legion_pins else set()
     for name in (*registered, *(inline - registered.keys())):
-        record = registered.get(name)
-        record = as_object(record)
+        if name not in named:
+            log(f"{name}: .claude/settings.json does not name it; left as registered")
+            continue
+        record = as_object(registered.get(name))
         have = as_object(record.get("source"))
         want = as_object(as_object(declared.get(name)).get("source"))
         if name in inline:
@@ -323,7 +336,7 @@ def main() -> int:
     if claude.failures:
         log(f"{len(claude.failures)} failed")
         return 1
-    log(f"{len(done)} of {len(registered.keys() | inline)} marketplaces fetched; the others needed nothing")
+    log(f"{len(done)} of {len((registered.keys() & named) | inline)} marketplaces fetched; the others needed nothing")
     return 0
 
 
