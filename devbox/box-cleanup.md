@@ -221,6 +221,23 @@ when workers are still running (`test_a_short_process_batch_makes_the_guard_refu
 `test_a_view_that_changes_while_mountinfo_is_read_makes_the_scan_incomplete`,
 `test_deadline_with_process_reads_in_flight_makes_scan_incomplete`).
 
+The read opens at most `AGENT_CLEAN_OPEN_RATE` files and directories a second (2,000). In the
+child that reads, an audit hook makes every `open`, `os.open` and directory listing wait for its
+turn, 1/2,000 s after the turn before it and never before now, and each `openat2` takes a turn too.
+No unused turn is saved, so any T seconds hold at most 2,000 × T + 1 opens
+(`test_no_window_holds_more_opens_than_the_rate_allows`). Each path is looked up once in a read,
+and each argument is walked once from the same root and working directory (the same mount and
+inode). A name or a walk that went through a symlink is looked up again after the last process,
+so a symlink changed during the read is held at both targets
+(`test_retargeted_argument_symlink_holds_both_resolutions`). A process read again because it
+changed looks everything up again. A thread that shares the fs and the fd table of the thread read
+through (kcmp) costs no open. On 2026-12-30 sami-devbox had 55,515 entries in `/proc`, and the
+12:02Z run's read was killed at 600 s without a result: a read then opened about 613 files for each
+process (1,068,066 for 16,810 entries, 1,742 of them processes and the rest kernel threads, in
+122 s, at 8,737 a second). The same day the paced read opened 189,592 for 12,805 entries (1,816
+processes) in 98 s, at 1,930 a second: 104 for each process
+(`test_a_read_as_big_as_the_boxes_finishes_inside_its_deadline`).
+
 The kernel does not let this user inspect some processes: another user's outside a container, and
 one of this user's that holds capabilities this user lacks or is not dumpable. Of those, only the
 paths in their arguments are read and held. The run names each such process of this user, so you
@@ -440,10 +457,13 @@ or git call), a walk, read of `/proc` or `rm` under way stops, the cleaner tries
 staged and has not decided, each step says what it left ("session-tmp: time budget reached; 12 folders left for the
 next run"), and the run exits 0. What can still run past the budget is a Docker call (10 minutes at
 most), moving back what was staged, and the run's record and notice. A read of `/proc` runs in a
-child process, in a process group of its own, which is killed at 10 minutes
-(`AGENT_CLEAN_GUARD_SECONDS`) or at the budget, the namespace readers it started too: the read is
-then not complete, its step removes nothing more and tries to restore what it staged, and past the 10
-minutes the run ends, failed. The budget is checked between operations; a single directory read or a
+child process, in a process group of its own, which is killed at its end or at the budget, the
+namespace readers it started too: the read is then not complete, its step removes nothing more and
+tries to restore what it staged, and past its end the run ends, failed. The end is
+`AGENT_CLEAN_GUARD_SECONDS` (10 minutes) after the read began, or, when the entries `/proc` lists
+as it begins need longer at `AGENT_CLEAN_PROCESS_OPENS` opens each (200) and 2,000 opens a second,
+that long (`test_the_reads_end_fits_the_open_rate_for_the_processes_it_finds`): 5,551 s for 55,515
+entries. The budget is checked between operations; a single directory read or a
 single process's thread scan may finish past it, bounded by the unit's `TimeoutStartSec`. A run
 interrupted in between (a SIGTERM, an error) tries to restore each undecided staged folder.
 On 2026-12-19 a run with no budget walked one session-tmp folder of about 217,000 directories for
@@ -513,7 +533,7 @@ Each step but `docker-volumes`, which goes by Docker's record of which container
 and `gocache-trim`, which removes single cache entries Go builds again when they are missing, reads
 `/proc` once as root before it removes anything, and stops, removing nothing more,
 when that read did not finish, read fewer than 1,000 processes or 10,000 open files (blind), or took
-longer than 10 minutes (stale). Before its `rm`, a directory is staged: moved, never over anything,
+longer than its end (stale: 10 minutes, or longer for many processes, as above). Before its `rm`, a directory is staged: moved, never over anything,
 into `.agent-clean-staging` at its filesystem's root mount. Root owns this directory and sets mode
 `0700`. Non-root processes cannot open staged entries by path through it, but can receive file
 descriptors through a socket. A descriptor queued on a Unix socket (`SCM_RIGHTS`) is invisible to any
