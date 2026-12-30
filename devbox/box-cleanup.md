@@ -235,6 +235,10 @@ the scan incomplete. Failures reading whole processes or file descriptor tables 
 (`test_bazel_map_pass_over_uses_the_live_threads_mount_view`,
 `test_scratch_mktemp_passes_over_a_denied_view_lookup_on_another_device`).
 
+Keep root session transcripts outside general disk cleanup. Retire a file-backed root transcript
+only after its writer stops, you verify a durable copy byte for byte, and you record the source,
+destination, and digest in a receipt for that file.
+
 ## What it removes, biggest first
 
 | step | what goes | and only when |
@@ -428,10 +432,6 @@ in each batch. Neither option changes the dry run.
 removal (`test_bazel_orphans_rechecks_the_workspace_after_chmod`). The full `bazel` step stays by hand:
 it can discard reusable outputs of workspaces that still exist, and it can remove the shared Bazel caches.
 `all` uses the full `bazel` step rather than running both.
-
-Keep root session transcripts outside general disk cleanup. Retire a file-backed root transcript
-only after its writer stops, you verify a durable copy byte for byte, and you record the source,
-destination, and digest in a receipt for that file.
 
 ## Every 6 hours, as root (`agent-clean.timer`)
 
