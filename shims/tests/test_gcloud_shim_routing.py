@@ -1536,8 +1536,15 @@ class GkeDnsEndpoint(BoundedTestCase):
         configs = self.home / ".config" / "gcloud" / "configurations"
         configs.mkdir(parents=True)
         (configs.parent / "active_config").write_text("box\n", encoding="utf-8")
-        (configs / "config_box").write_text("[core]\naccount = box@p.iam.gserviceaccount.com\n", encoding="utf-8")
-        (configs / "config_infra").write_text(f"[core]\nproject = {self.PROJECT}\n", encoding="utf-8")
+        for name, text in (
+            ("box", "[core]\naccount = box@p.iam.gserviceaccount.com\n"),
+            ("infra", f"[core]\nproject = {self.PROJECT}\n"),
+            ("other", "[core]\nproject = other-project\n"),
+            ("indented", f"[core]\n  project = {self.PROJECT}\n"),
+            ("no-newline", f"[core]\nproject = {self.PROJECT}"),
+            ("other-section", f"[core]\nproject = other-project\n[compute]\nproject = {self.PROJECT}\n"),
+        ):
+            (configs / f"config_{name}").write_text(text, encoding="utf-8")
         self.env = {"PATH": f"{bin_dir}:{SHIMS}:/usr/bin:/bin", "HOME": str(self.home), "TMPDIR": str(self.tmpdir),
                     "GCE_METADATA_HOST": "127.0.0.1:9"}
 
@@ -1546,36 +1553,58 @@ class GkeDnsEndpoint(BoundedTestCase):
 
     def test_agent_session_takes_the_dns_endpoint_of_the_agent_clusters(self):
         get = ["container", "clusters", "get-credentials"]
+        path = f"projects/{self.PROJECT}/locations/us-central1/clusters/theorem-us-central1"
         cases = (
-            ({}, [*get, "theorem-us-central1", "--region", "us-central1", "--project", self.PROJECT]),
-            ({}, [f"--project={self.PROJECT}", *get, "dispatch", "--region=us-west1"]),
-            ({}, ["beta", *get, "theorem-multikueue", "--location", "us-central1", "--project", self.PROJECT]),
-            ({}, [*get, f"projects/{self.PROJECT}/locations/us-central1/clusters/theorem-us-central1"]),
-            ({}, [*get, f"projects/{self.PROJECT}/locations/us-west1/clusters/dispatch", "--project", "other"]),
-            ({"CLOUDSDK_CORE_PROJECT": self.PROJECT}, [*get, "dispatch", "--region", "us-west1"]),
-            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "infra"}, [*get, "theorem-multikueue", "--region", "us-central1"]),
-            ({}, ["--configuration", "infra", *get, "theorem-us-central1", "--region", "us-central1"]),
-            ({"KUBECONFIG": "/tmp/mine"}, [*get, "dispatch", "--region", "us-west1", "--project", self.PROJECT]),
+            ({}, [*get, "theorem-us-central1", "--region", "us-central1", "--project", self.PROJECT], None),
+            ({}, [f"--project={self.PROJECT}", *get, "dispatch", "--region=us-west1"], None),
+            ({}, ["beta", *get, "theorem-multikueue", "--location", "us-central1", "--project", self.PROJECT], None),
+            ({}, [*get, path, "--location", "us-central1"], None),
+            ({}, [*get, f"projects/{self.PROJECT}/locations/us-west1/clusters/dispatch", "--location", "us-west1",
+                  "--project", "other-project"], None),
+            ({}, [*get, f"https://container.googleapis.com/v1/{path}", "--location", "us-central1"], None),
+            ({"CLOUDSDK_CORE_PROJECT": self.PROJECT}, [*get, "dispatch", "--region", "us-west1"], None),
+            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "infra"}, [*get, "theorem-multikueue", "--region", "us-central1"], None),
+            ({"GCLOUD_ACCOUNT": "infra", "CLOUDSDK_ACTIVE_CONFIG_NAME": "other"}, [*get, "dispatch", "--region", "us-west1"],
+             None),
+            ({}, ["--configuration", "infra", *get, "theorem-us-central1", "--region", "us-central1"], None),
+            ({}, ["--configuration=indented", *get, "dispatch", "--region", "us-west1"], None),
+            ({}, ["--configuration=no-newline", *get, "dispatch", "--region", "us-west1"], None),
+            ({"KUBECONFIG": "/tmp/mine"}, [*get, "dispatch", "--region", "us-west1", "--project", self.PROJECT], None),
+            ({}, [*get, "dispatch", "--region", "us-west1", "--project", self.PROJECT, "--kubecontext-override", "mine"],
+             None),
+            ({}, [*get, "--location", "us-west1", "--project", self.PROJECT, "--", "dispatch"],
+             [*get, "--location", "us-west1", "--project", self.PROJECT, "--dns-endpoint", "--", "dispatch"]),
         )
-        for env, args in cases:
+        for env, args, expected in cases:
             with self.subTest(env=env, args=args):
                 result = self.run_gcloud({**self.AGENT, **env}, args)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(stub_argv(result), [*args, "--dns-endpoint"])
+                self.assertEqual(stub_argv(result), expected or [*args, "--dns-endpoint"])
                 self.assertIn("adding --dns-endpoint", result.stderr)
 
     def test_other_calls_keep_gclouds_endpoint(self):
         get = ["container", "clusters", "get-credentials"]
         ours = ["--region", "us-central1", "--project", self.PROJECT]
+        other_path = "projects/other-project/locations/us-central1/clusters/theorem-us-central1"
         cases = (
             ("a person's shell", {}, [*get, "theorem-us-central1", *ours]),
-            ("another project", self.AGENT, [*get, "theorem-us-central1", "--region", "us-central1", "--project", "p"]),
-            ("another project's path", self.AGENT,
-             [*get, "projects/p/locations/us-central1/clusters/theorem-us-central1", "--project", self.PROJECT]),
+            ("another project", self.AGENT,
+             [*get, "theorem-us-central1", "--region", "us-central1", "--project", "other-project"]),
+            ("another project's path", self.AGENT, [*get, other_path, "--location", "us-central1", "--project", self.PROJECT]),
+            ("another project's URL", self.AGENT,
+             [*get, f"https://container.googleapis.com/v1/{other_path}", "--location", "us-central1",
+              "--project", self.PROJECT]),
+            ("another project's configuration by GCLOUD_ACCOUNT", {**self.AGENT, "GCLOUD_ACCOUNT": "other",
+                                                                   "CLOUDSDK_ACTIVE_CONFIG_NAME": "infra"},
+             [*get, "dispatch", "--region", "us-west1"]),
+            ("a project in another section", self.AGENT,
+             ["--configuration=other-section", *get, "dispatch", "--region", "us-west1"]),
             ("no project", self.AGENT, [*get, "theorem-us-central1", "--region", "us-central1"]),
             ("another cluster", self.AGENT, [*get, "grade-us-west1", "--region", "us-west1", "--project", self.PROJECT]),
             ("its own --internal-ip", self.AGENT, [*get, "theorem-us-central1", *ours, "--internal-ip"]),
             ("its own --dns-endpoint", self.AGENT, [*get, "dispatch", "--dns-endpoint", *ours]),
+            ("its own --no-dns-endpoint", self.AGENT, [*get, "dispatch", *ours, "--no-dns-endpoint"]),
+            ("its own --private-endpoint-fqdn", self.AGENT, ["beta", *get, "dispatch", *ours, "--private-endpoint-fqdn"]),
             ("GCLOUD_GKE_PUBLIC_ENDPOINT", {**self.AGENT, "GCLOUD_GKE_PUBLIC_ENDPOINT": "an identity without connect"},
              [*get, "theorem-us-central1", *ours]),
             ("not get-credentials", self.AGENT, ["container", "clusters", "describe", "theorem-us-central1", *ours]),
@@ -1586,7 +1615,6 @@ class GkeDnsEndpoint(BoundedTestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(stub_argv(result), args)
                 self.assertNotIn("--dns-endpoint:", result.stderr)
-
 
 
 class GcloudAzureCredentialOnGoogleVm(unittest.TestCase):

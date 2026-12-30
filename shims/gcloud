@@ -399,12 +399,25 @@ config_impersonation() {
 }
 
 config_project() {
-    local value="" line
+    local value="" line section=""
     resolve_config_root
-    while IFS= read -r line; do
-        [[ "$line" =~ ^project[[:space:]]*=[[:space:]]*([^[:space:]]+) ]] && value="${BASH_REMATCH[1]}"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[[:space:]]*\[([^]]*)\][[:space:]]*$ ]]; then
+            section="${BASH_REMATCH[1]}"
+        elif [[ "$section" == core && "$line" =~ ^[[:space:]]*project[[:space:]]*=[[:space:]]*([^[:space:]]+) ]]; then
+            value="${BASH_REMATCH[1]}"
+        fi
     done 2> /dev/null < "${GCLOUD_CONFIG_ROOT}/configurations/config_$1" || true
     printf '%s' "$value"
+}
+
+sdk_configuration() {
+    local name
+    name="$(effective_option_value --configuration "$@")"
+    [[ -n "$name" ]] || name="${GCLOUD_ACCOUNT:-${CLOUDSDK_ACTIVE_CONFIG_NAME:-}}"
+    resolve_config_root
+    [[ -n "$name" ]] || IFS= read -r name 2> /dev/null < "${GCLOUD_CONFIG_ROOT}/active_config" || true
+    printf '%s' "${name:-default}"
 }
 
 effective_configuration() {
@@ -749,10 +762,11 @@ find_real_gcloud() {
     return 127
 }
 
-GKE_GET_CREDENTIALS_VALUE_FLAGS=(--zone -z --region --location)
+GKE_GET_CREDENTIALS_VALUE_FLAGS=(--zone -z --region --location --kubecontext-override)
 GKE_DNS_ENDPOINT_PROJECT=theorem-agent-infra
 GKE_DNS_ENDPOINT_CLUSTERS=(dispatch theorem-multikueue theorem-us-central1)
-GKE_ENDPOINT_FLAGS=(--dns-endpoint --internal-ip)
+GKE_ENDPOINT_FLAGS=(--dns-endpoint --no-dns-endpoint --internal-ip --no-internal-ip --private-endpoint-fqdn
+    --no-private-endpoint-fqdn)
 
 get_credentials_cluster() {
     local arg track_stripped=0
@@ -764,6 +778,10 @@ get_credentials_cluster() {
         arg="$1"
         shift
         case "$arg" in
+            --)
+                words+=("$@")
+                break
+                ;;
             -?*)
                 if { is_value_flag "$arg" || contains_word "$arg" "${GKE_GET_CREDENTIALS_VALUE_FLAGS[@]}"; } &&
                     [[ "$arg" != *=* ]] && (($#)); then
@@ -783,7 +801,8 @@ get_credentials_cluster() {
     GKE_CREDENTIALS_ARGS=("${words[@]:3}")
     if ((${#words[@]} == 4)); then
         GKE_CREDENTIALS_CLUSTER="${words[3]##*/}"
-        [[ "${words[3]}" =~ ^projects/([^/]+)/ ]] && GKE_CREDENTIALS_PROJECT="${BASH_REMATCH[1]}"
+        [[ "${words[3]}" =~ (^|/)projects/([^/]+)/(locations|zones)/[^/]+/clusters/[^/]+$ ]] &&
+            GKE_CREDENTIALS_PROJECT="${BASH_REMATCH[2]}"
     fi
     return 0
 }
@@ -821,7 +840,7 @@ needs_dns_endpoint() {
     project="$GKE_CREDENTIALS_PROJECT"
     [[ -n "$project" ]] || project="$(effective_option_value --project "$@")"
     [[ -n "$project" ]] || project="${CLOUDSDK_CORE_PROJECT:-}"
-    [[ -n "$project" ]] || project="$(config_project "$(effective_configuration "$@")")"
+    [[ -n "$project" ]] || project="$(config_project "$(sdk_configuration "$@")")"
     [[ "$project" == "$GKE_DNS_ENDPOINT_PROJECT" ]]
 }
 
@@ -1214,7 +1233,17 @@ main() {
     route_get_credentials_kubeconfig "$@"
     if needs_dns_endpoint "$@"; then
         echo "gcloud shim: adding --dns-endpoint: ${GKE_CREDENTIALS_CLUSTER}'s DNS-based endpoint is reached through Private Google Access, its public address through Cloud NAT, which bills each byte (dispatch://INFRA-4651). The DNS endpoint needs container.clusters.connect; for an identity without it, pass --internal-ip, or set GCLOUD_GKE_PUBLIC_ENDPOINT=<reason> on this one command." >&2
-        set -- "$@" --dns-endpoint
+        local -a with_dns=()
+        local arg separated=0
+        for arg in "$@"; do
+            if [[ "$arg" == -- ]] && ((!separated)); then
+                with_dns+=(--dns-endpoint)
+                separated=1
+            fi
+            with_dns+=("$arg")
+        done
+        ((separated)) || with_dns+=(--dns-endpoint)
+        set -- "${with_dns[@]}"
     fi
 
     if ((GCLOUD_COMMAND_AMBIGUOUS)); then
