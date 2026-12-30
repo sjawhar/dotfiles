@@ -55,7 +55,7 @@ ENVOY_RECORD = (
 
 def envoy_targets(record: str) -> tuple[list[str], list[str]]:
     """The session ids `envoy send` was given, and the topics `envoy notify` was given, in a
-    STUB_ENVOY record. A notice about the box goes to no topic: it is posted in #fleet-alerts."""
+    STUB_ENVOY record. A notice about the box goes to no topic: it is posted in the fleet alert channel."""
     sends = re.findall(r"(?m)^send\n(?:--source\nenvoy\n)?--message-file\n-\n(.+)$", record)
     topics = re.findall(r"(?m)^notify\n--message-file\n-\n(.+)$", record)
     return sends, topics
@@ -278,7 +278,7 @@ class AgentboxMove(unittest.TestCase):
     def test_a_notice_to_the_box_owner_is_posted_once_through_fleet_alert(self) -> None:
         r = self.run_bash('tell_box_owner "move-down/S1" "a notice"', {"AGENTBOX_HOST": "oldbox"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("agentbox: told #fleet-alerts: a notice", r.stderr)
+        self.assertIn("agentbox: told the fleet alert channel: a notice", r.stderr)
         [post] = published(self.root)
         notification = post["notification"]
         self.assertEqual((notification["program"], notification["key"], notification["summary"]),
@@ -289,11 +289,11 @@ class AgentboxMove(unittest.TestCase):
                           {"AGENTBOX_HOST": "oldbox", "STUB_GCLOUD_PUBLISH_EXIT": "1"})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), "went-on")
-        self.assertIn("agentbox: COULD NOT POST to #fleet-alerts: fleet-alert exited 1: fleet-alert: NOT POSTED: "
+        self.assertIn("agentbox: COULD NOT POST to the fleet alert channel: fleet-alert exited 1: fleet-alert: NOT POSTED: "
                       "gcloud pubsub topics publish exited 1: ERROR: (gcloud.pubsub.topics.publish) PERMISSION_DENIED: "
                       "the stand-in refused the publish (refusal 1 on this machine, counted in ", r.stderr)
         self.assertIn("refusals.log): a notice", r.stderr)
-        self.assertNotIn("told #fleet-alerts", r.stderr)
+        self.assertNotIn("told the fleet alert channel", r.stderr)
         self.assertEqual(len(published(self.root)), 1)
 
     def test_whatever_envoy_would_answer_a_notice_to_the_box_owner_goes_to_no_envoy_route(self) -> None:
@@ -4824,7 +4824,7 @@ class AgentboxMove(unittest.TestCase):
         services keep running on the source: the chief's six loops ran twice for five hours after
         its move (two sweeps, two ticks, two pilot schedulers, 2026-11-03). After the session is
         confirmed on the target, each service of its own and each of its scopes is stopped here,
-        and whatever will not stop is said to the session and in #fleet-alerts."""
+        and whatever will not stop is said to the session and in the fleet alert channel."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
@@ -5635,7 +5635,7 @@ class AgentboxMove(unittest.TestCase):
         """R3A, 2026-11-03: its rollback retried a gone pane 40 times over 10 minutes, never took
         the new-window path, logged "rolled back … resume here" while the session was down, and
         alerted nobody. A pane its server does not have is not retried; a member that did not come
-        back is logged DOWN and the session and the lead are told, and #fleet-alerts."""
+        back is logged DOWN and the session and the lead are told, and the fleet alert channel."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})

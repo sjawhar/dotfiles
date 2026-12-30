@@ -394,7 +394,7 @@ cannot take it, writes none; it says so in the journal): each step's removals, b
 keeps by reason and first failure, the free space of each disk in AGENT_CLEAN_DISKS
 (/mnt/scratch /mnt/nvme) before and after, what came of its notice (`told`), and whether it reached
 its time budget (`budget_reached`). With AGENT_CLEAN_NOTIFY=1 it posts a notice in Slack's
-#fleet-alerts when the run fails or a disk has under AGENT_CLEAN_FREE_GIB (300) GiB free after it.
+the fleet alert channel when the run fails or a disk has under AGENT_CLEAN_FREE_GIB (300) GiB free after it.
 For each failed step the notice gives the first cause and the number of failures, and for a failed
 recovery of what earlier runs left staged, its first cause (the pid and the error, for a process it
 could not read), in the short form a notice takes when many steps fail too; a cause too long for its
@@ -404,9 +404,8 @@ scripts/fleet-alert, AGENT_CLEAN_ALERT (~/.dotfiles/scripts/fleet-alert in that 
 the message on its stdin, as program agent-clean, under agent-clean/<host>/failed/<run> for a failed
 run, or agent-clean/<host>/disk-low for low disk. The run is systemd's INVOCATION_ID, or the start
 time outside systemd. The alert sink posts one line per key and UTC day: failed runs post separately,
-while repeated low-disk notices and retries on the same day do not. The alert sink gives the program
-its fan, the cloud fan, whose area is the infrastructure agents run on: alerts reach each fan through
-Slack, and no alert route names a fan's role. The helper publishes to the alert sink's topic as the
+while repeated low-disk notices and retries on the same day do not. Who reads a notice is the alert
+sink's routing, not this file's. The helper publishes to the alert sink's topic as the
 account the sink lets publish, FLEET_ALERT_TOPIC and FLEET_ALERT_PUBLISHER (scripts/fleet-alert says
 where it reads them), with that user's Application Default Credentials. As root the
 helper runs as the box user, never as root: through runuser, in a clean environment of that user's
@@ -418,8 +417,8 @@ change the notices went over Envoy, to the retired box-health lead's role and th
 session, and reached nobody.
 
 What came of a notice is said, and is one of two. Posted (the helper exited 0: Pub/Sub took it):
-`told #fleet-alerts: <message>`, and the log's `told` is the message. Not posted (any other exit, or
-a helper that could not run): `COULD NOT POST to #fleet-alerts: <cause>: <message>` on stderr, and
+`told the fleet alert channel: <message>`, and the log's `told` is the message. Not posted (any other exit, or
+a helper that could not run): `COULD NOT POST to the fleet alert channel: <cause>: <message>` on stderr, and
 the log's `told` starts `COULD NOT POST: `. The helper's last line says why, and how many notices
 the user it runs as could not post: it counts each in that
 user's refusal log (~/.local/state/fleet-alert/refusals.log). The helper never prints a token. No
@@ -7963,15 +7962,15 @@ def alerted(args: list[str], message: str) -> str:
 
 
 def tell(message: str, key: str) -> str:
-    """MESSAGE posted in #fleet-alerts through the box user's fleet-alert (alerted), as ALERT_PROGRAM
+    """MESSAGE posted in the fleet alert channel through the box user's fleet-alert (alerted), as ALERT_PROGRAM
     under KEY, and what the log records of it, which is also said: MESSAGE when it was posted;
     NOT_POSTED and MESSAGE when it was not."""
     message = message[:MESSAGE_LIMIT]
     failure = alerted(["--program", ALERT_PROGRAM, "--key", key, "--message-file", "-"], message)
     if not failure:
-        say(f"told #fleet-alerts: {message}")
+        say(f"told the fleet alert channel: {message}")
         return message
-    print(f"agent-clean: COULD NOT POST to #fleet-alerts: {failure}: {message}", file=sys.stderr, flush=True)
+    print(f"agent-clean: COULD NOT POST to the fleet alert channel: {failure}: {message}", file=sys.stderr, flush=True)
     return NOT_POSTED + message
 
 
@@ -8084,7 +8083,7 @@ def notice(steps: list[Step], ok: bool, low: list[str], floor: int, log: str, st
             key = f"{ALERT_PROGRAM}/{host}/failed/{run}"
         return tell(message, key)
     except Exception as e:  # noqa: BLE001
-        print(f"agent-clean: COULD NOT POST to #fleet-alerts: {type(e).__name__} while the notice was made",
+        print(f"agent-clean: COULD NOT POST to the fleet alert channel: {type(e).__name__} while the notice was made",
               file=sys.stderr, flush=True)
         return f"{NOT_POSTED}{type(e).__name__} while the notice was made"
 

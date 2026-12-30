@@ -219,7 +219,7 @@ class DailySweeps(unittest.TestCase):
                          ("box-cleanup", f"box-cleanup/{HOST}/freed-nothing"))
         self.assertTrue(notification["summary"].startswith(f"THE DAILY CLEANUP HAS FREED NOTHING FOR 3 RUNS on {HOST}: "),
                         notification)
-        self.assertIn(f"box-cleanup: told #fleet-alerts: {notification['summary']}", r.stdout)
+        self.assertIn(f"box-cleanup: told the fleet alert channel: {notification['summary']}", r.stdout)
         self.assertNotIn("COULD NOT POST", r.stdout + r.stderr)
         self.assertEqual(self.state()["alerted_at_days"], 3)
         self.assertNotIn("notices_not_taken", self.state())
@@ -232,37 +232,37 @@ class DailySweeps(unittest.TestCase):
                          ("box-cleanup", f"box-cleanup/{HOST}/step-tmp-empty-prune"))
         self.assertTrue(notification["summary"].startswith(
             f"A CLEANER HAS STOPPED WORKING on {HOST}: tmp-empty-prune (3 runs, last exit 3)."), notification)
-        self.assertIn(f"box-cleanup: told #fleet-alerts: {notification['summary']}", r.stdout)
+        self.assertIn(f"box-cleanup: told the fleet alert channel: {notification['summary']}", r.stdout)
         self.assertEqual(cast(dict[str, int], self.state()["step_alerted"])["tmp-empty-prune"], 3)
 
     def test_a_notice_that_could_not_be_posted_is_said_and_said_again_the_next_day(self) -> None:
         r = self.freed_nothing_for_three_days(STUB_GCLOUD_PUBLISH_EXIT="1")
-        self.assertIn("box-cleanup: COULD NOT POST to #fleet-alerts: fleet-alert exited 1: fleet-alert: NOT POSTED: "
+        self.assertIn("box-cleanup: COULD NOT POST to the fleet alert channel: fleet-alert exited 1: fleet-alert: NOT POSTED: "
                       "gcloud pubsub topics publish exited 1: ERROR: (gcloud.pubsub.topics.publish) PERMISSION_DENIED: "
                       f"the stand-in refused the publish (refusal 1 on this machine, counted in {self.gcloud}/refusals.log)"
                       ": THE DAILY CLEANUP HAS FREED NOTHING FOR 3 RUNS", r.stderr)
-        self.assertNotIn("told #fleet-alerts", r.stdout)
+        self.assertNotIn("told the fleet alert channel", r.stdout)
         self.assertEqual(len(published(self.gcloud)), 1)
         self.assertEqual(len(refusals(self.gcloud)), 1)
         self.assertEqual(self.state()["alerted_at_days"], 0)
         r = self.run_cleanup(steps=self.steps(reclaimed=0), alert=True, now=START + 3 * 86400 + 60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("box-cleanup: told #fleet-alerts: THE DAILY CLEANUP HAS FREED NOTHING FOR 4 RUNS", r.stdout)
+        self.assertIn("box-cleanup: told the fleet alert channel: THE DAILY CLEANUP HAS FREED NOTHING FOR 4 RUNS", r.stdout)
         self.assertEqual([p["notification"]["key"] for p in published(self.gcloud)],
                          [f"box-cleanup/{HOST}/freed-nothing"] * 2)
         self.assertEqual(self.state()["alerted_at_days"], 4)
 
     def test_a_cleaner_notice_that_could_not_be_posted_is_not_counted_as_said(self) -> None:
         r = self.failed_for_three_runs(STUB_GCLOUD_PUBLISH_EXIT="1")
-        self.assertRegex(r.stderr, r"box-cleanup: COULD NOT POST to #fleet-alerts: fleet-alert exited 1: fleet-alert: "
+        self.assertRegex(r.stderr, r"box-cleanup: COULD NOT POST to the fleet alert channel: fleet-alert exited 1: fleet-alert: "
                                    + r"NOT POSTED: [^\n]*PERMISSION_DENIED[^\n]*: A CLEANER HAS STOPPED WORKING")
-        self.assertNotIn("told #fleet-alerts", r.stdout)
+        self.assertNotIn("told the fleet alert channel", r.stdout)
         self.assertEqual(cast(dict[str, int], self.state()["step_alerted"])["tmp-empty-prune"], 0)
         self.assertEqual(len(refusals(self.gcloud)), 1)
         r = self.run_cleanup(steps=self.steps(body={"tmp-empty-prune": "exit 3;"}), alert=True,
                              now=START + 3 * 86400 + 60)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn(f"box-cleanup: told #fleet-alerts: A CLEANER HAS STOPPED WORKING on {HOST}: tmp-empty-prune "
+        self.assertIn(f"box-cleanup: told the fleet alert channel: A CLEANER HAS STOPPED WORKING on {HOST}: tmp-empty-prune "
                       "(4 runs, last exit 3)", r.stdout)
         self.assertEqual(cast(dict[str, int], self.state()["step_alerted"])["tmp-empty-prune"], 4)
 

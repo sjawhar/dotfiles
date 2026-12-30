@@ -60,7 +60,7 @@ RUN_KEY = "unit-health-watch/sami-devbox/20261102T110000Z"
 
 
 class Told:
-    """What one run said: each post the stand-in gcloud published for #fleet-alerts, as (key,
+    """What one run said: each post the stand-in gcloud published for the fleet alert channel, as (key,
     summary), each request the Envoy listener stand-in got, as (path, body), and the text of each
     report file the run wrote, which is where a run that only clears says it."""
 
@@ -2365,13 +2365,12 @@ class EveryMessage(Harness):
 
 
 class Routing(Harness):
-    """Every notice is posted in #fleet-alerts through scripts/fleet-alert (alerts reach each fan
-    through Slack, and no alert route names a fan's role). There
+    """Every notice is posted in the fleet alert channel through scripts/fleet-alert. There
     is no other route: BOX_HEALTH_OWNER, whose session once heard them over Envoy, is not read."""
 
     OWNERS = ("01a19999-0000-7000-8000-000000000001", "not-a-session-id")
 
-    REFUSED = ("COULD NOT POST to #fleet-alerts: fleet-alert exited 1: fleet-alert: NOT POSTED: gcloud pubsub"
+    REFUSED = ("COULD NOT POST to the fleet alert channel: fleet-alert exited 1: fleet-alert: NOT POSTED: gcloud pubsub"
                " topics publish exited 1: ERROR: (gcloud.pubsub.topics.publish) PERMISSION_DENIED: the"
                " stand-in refused the publish (refusal 1 on this machine, counted in ")
 
@@ -2382,7 +2381,7 @@ class Routing(Harness):
         self.assertEqual((notification["program"], notification["key"]), ("unit-health-watch", RUN_KEY))
         self.assertTrue(notification["summary"].startswith(
             "UNIT RUNS NOT COMPLETING on sami-devbox, for the box's owner: "), notification)
-        self.assertIn(f"told #fleet-alerts: {notification['summary']}\n", out.getvalue())
+        self.assertIn(f"told the fleet alert channel: {notification['summary']}\n", out.getvalue())
         self.assertEqual(told.envoy, [])
 
     def test_a_post_that_fails_is_said_with_fleet_alerts_last_line(self) -> None:
@@ -2392,7 +2391,7 @@ class Routing(Harness):
         self.assertEqual(len(told.posts), 1)
         self.assertIn(self.REFUSED, out.getvalue())
         self.assertIn("refusals.log): UNIT RUNS NOT COMPLETING on sami-devbox", out.getvalue())
-        self.assertNotIn("told #fleet-alerts", out.getvalue())
+        self.assertNotIn("told the fleet alert channel", out.getvalue())
         self.assertEqual(told.envoy, [])
 
     def test_a_run_message_whose_post_failed_is_posted_by_the_next_pass_under_its_key(self) -> None:
@@ -2403,7 +2402,7 @@ class Routing(Harness):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             told = self.run_watch([timer_unit(last_trigger=ELEVEN_Z + 50)], incident_hour(), ELEVEN_Z + 60)
         self.assertEqual(told.posts, failed.posts)
-        self.assertIn(f"told #fleet-alerts: {told.texts[0]}\n", out.getvalue())
+        self.assertIn(f"told the fleet alert channel: {told.texts[0]}\n", out.getvalue())
         self.assertNotIn("pending_alerts", json.loads(self.state.read_text()))
         self.assertEqual(told.envoy, [])
 
@@ -2462,7 +2461,7 @@ class Routing(Harness):
 
 
 class DeadSessions(Harness):
-    """A registered session that is gone and that nothing restarts: posted in #fleet-alerts under
+    """A registered session that is gone and that nothing restarts: posted in the fleet alert channel under
     its own key, naming its own role and its entry's `lead=`, and sent to neither."""
 
     SESSION = "01a1dead-0000-7000-8000-000000000001"
@@ -2486,7 +2485,7 @@ class DeadSessions(Harness):
         self.assertEqual((notification["program"], notification["key"]), ("unit-health-watch", self.KEY))
         self.assertTrue(notification["summary"].startswith(
             f"SESSION GONE AND NOT RESTARTED on {DEVBOX_FQDN}: {self.SESSION} (SOMEONE)."), notification)
-        self.assertIn(f"told #fleet-alerts: {notification['summary']}\n", out)
+        self.assertIn(f"told the fleet alert channel: {notification['summary']}\n", out)
         self.assertEqual(told.envoy, [])
         self.assertEqual(said, [self.SESSION])
         self.assertIn(self.SESSION, data["dead_sessions"])
@@ -2617,7 +2616,7 @@ class DeliveryDeadline(Harness):
         for call in slow.calls:
             self.assertLessEqual(call["timeout"], deadline - call["at"], call)
         self.assertLessEqual(slow.now, deadline)
-        self.assertEqual(out.count("COULD NOT POST to #fleet-alerts: not tried, 0 s are left"), 3, out)
+        self.assertEqual(out.count("COULD NOT POST to the fleet alert channel: not tried, 0 s are left"), 3, out)
         saved = slow.calls[2]["saved"]
         self.assertTrue(saved["incidents"], saved)
         self.assertEqual(list(saved["dead_sessions"]), [self.GONE[0]])
@@ -2647,7 +2646,7 @@ class DeliveryDeadline(Harness):
         slow = SlowPosts(1.0, self.state)
         out = self.deliver(slow, [timer_unit()], incident_hour(), ELEVEN_Z, gone=[], before=BUDGET - 5)
         self.assertEqual(slow.calls, [])
-        self.assertIn("COULD NOT POST to #fleet-alerts: not tried, 5 s are left", out)
+        self.assertIn("COULD NOT POST to the fleet alert channel: not tried, 5 s are left", out)
         quick = SlowPosts(1.0, self.state)
         self.deliver(quick, [timer_unit()], incident_hour(), ELEVEN_Z + 60, gone=[])
         self.assertEqual([call["key"] for call in quick.calls], [RUN_KEY])

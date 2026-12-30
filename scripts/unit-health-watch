@@ -41,7 +41,7 @@ What one run does:
      logged, the last line the unit printed, and what to read. A condition that still holds is
      not said again; its clear is one line.
 
-Notices go to Slack's #fleet-alerts through scripts/fleet-alert beside this file, as program
+Notices go to the fleet alert channel through scripts/fleet-alert beside this file, as program
 unit-health-watch, whose fan the alert sink's own list of areas names; they go
 to no Envoy role and no session, and BOX_HEALTH_OWNER is not read. This watch only reports. It
 restarts nothing and changes no unit.
@@ -166,7 +166,7 @@ def human_time(seconds: float | None) -> str:
 
 
 def post(key: str, text: str, timeout: float = POST_TIMEOUT) -> tuple[bool, str]:
-    """Post TEXT in #fleet-alerts through scripts/fleet-alert, under KEY, in at most TIMEOUT
+    """Post TEXT in the fleet alert channel through scripts/fleet-alert, under KEY, in at most TIMEOUT
     seconds: (True, "") when Pub/Sub took it, else (False, why), which names fleet-alert's exit
     status and its last line on stderr."""
     try:
@@ -189,22 +189,22 @@ def post(key: str, text: str, timeout: float = POST_TIMEOUT) -> tuple[bool, str]
 
 
 def tell_box_owner(key: str, text: str, deliver_by: float) -> str:
-    """Tell this box's owner TEXT in #fleet-alerts under KEY, say in the log what came of it, and
+    """Tell this box's owner TEXT in the fleet alert channel under KEY, say in the log what came of it, and
     return that: TOLD, FAILED or NOT_TRIED. The post gets what is left before DELIVER_BY
     (time.monotonic()), and is not started with less than POST_MIN_SECONDS left."""
     left = deliver_by - time.monotonic()
     if left < POST_MIN_SECONDS:
         log(
-            f"COULD NOT POST to #fleet-alerts: not tried, {max(left, 0.0):.0f} s are left of the"
+            f"COULD NOT POST to the fleet alert channel: not tried, {max(left, 0.0):.0f} s are left of the"
             f" run's {DELIVERY_BUDGET:.0f} s for its notices, under the {POST_MIN_SECONDS:.0f} s it"
             f" needs, so the next pass says it: {text}"
         )
         return NOT_TRIED
     posted, why = post(key, text, min(POST_TIMEOUT, left))
     if posted:
-        log(f"told #fleet-alerts: {text}")
+        log(f"told the fleet alert channel: {text}")
         return TOLD
-    log(f"COULD NOT POST to #fleet-alerts: {why}: {text}")
+    log(f"COULD NOT POST to the fleet alert channel: {why}: {text}")
     return FAILED
 
 
@@ -407,7 +407,7 @@ def dead_session_message(item: dict, registry: str, host: str) -> str:
     """One notice: who is gone, what they had promised, and that nothing will bring them back.
 
     It names the session's own role and the `lead=` its entry names, when the entry has them, so
-    whoever reads it in #fleet-alerts can hand it on. Neither is where it goes: `role` reaches the
+    whoever reads it in the fleet alert channel can hand it on. Neither is where it goes: `role` reaches the
     session that just died, and a `lead=` names a standing lead's role, and those leads are retired.
 
     The owner_note is the point of the message -- it is the promise that is about to be
@@ -442,7 +442,7 @@ def dead_session_message(item: dict, registry: str, host: str) -> str:
 def report_dead_sessions(
     state: "State", options: argparse.Namespace, now: float
 ) -> list[str]:
-    """Say each newly gone session once, in #fleet-alerts, by options.deliver_by. Returns the ids
+    """Say each newly gone session once, in the fleet alert channel, by options.deliver_by. Returns the ids
     said. Each one said is saved in the state file at once, so a pass systemd kills later keeps it
     as said; one not said, or not tried for lack of time, is said by a later pass.
 
@@ -473,7 +473,7 @@ def report_dead_sessions(
             continue
         message = dead_session_message(item, str(options.registry), host)
         if options.print_alert or options.dry_run:
-            print(f"to #fleet-alerts:\n{message}\n")
+            print(f"to the fleet alert channel:\n{message}\n")
         if options.dry_run:
             said.append(item["session"])
             continue

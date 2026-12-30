@@ -932,7 +932,7 @@ class AgentClean(BoundedTestCase):
         self.assertRegex(notification["summary"], r"^AGENT-CLEAN FAILED on \S+: stale-tmp "
                          r"\(refused: it reads what every process holds, as root, and this run is not root; "
                          r"1 failure\) failed\. It removed 0")
-        self.assertIn(f"agent-clean: told #fleet-alerts: {notification['summary']}", r.stdout)
+        self.assertIn(f"agent-clean: told the fleet alert channel: {notification['summary']}", r.stdout)
         self.assertNotIn("COULD NOT POST", r.stdout + r.stderr)
         lines = log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 1)
@@ -960,7 +960,7 @@ class AgentClean(BoundedTestCase):
         self.assertRegex(notification["summary"],
                          rf"^DISK UNDER 1000000000 GiB FREE AFTER AGENT-CLEAN on \S+: {self.root} \d+ GiB free")
         self.assertIn("It removed 1 and kept", notification["summary"])
-        self.assertIn(f"agent-clean: told #fleet-alerts: {notification['summary']}", r.stdout)
+        self.assertIn(f"agent-clean: told the fleet alert channel: {notification['summary']}", r.stdout)
         r = self.clean("buck2", AGENT_CLEAN_FREE_GIB="0", **notify)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(len(published(self.gcloud)), 1)
@@ -971,11 +971,11 @@ class AgentClean(BoundedTestCase):
         r = self.clean("buck2", AGENT_CLEAN_NOTIFY="1", AGENT_CLEAN_LOG=str(log), AGENT_CLEAN_DISKS=str(self.root),
                        AGENT_CLEAN_FREE_GIB=str(10**9), **self.alert(STUB_GCLOUD_PUBLISH_EXIT="1"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("agent-clean: COULD NOT POST to #fleet-alerts: fleet-alert exited 1: fleet-alert: NOT POSTED: "
+        self.assertIn("agent-clean: COULD NOT POST to the fleet alert channel: fleet-alert exited 1: fleet-alert: NOT POSTED: "
                       "gcloud pubsub topics publish exited 1: ERROR: (gcloud.pubsub.topics.publish) PERMISSION_DENIED: "
                       f"the stand-in refused the publish (refusal 1 on this machine, counted in {self.gcloud}/refusals.log)"
                       ": DISK UNDER", r.stderr)
-        self.assertNotIn("told #fleet-alerts", r.stdout)
+        self.assertNotIn("told the fleet alert channel", r.stdout)
         self.assertEqual(len(published(self.gcloud)), 1)
         self.assertEqual(len(refusals(self.gcloud)), 1)
         line = json.loads(log.read_text(encoding="utf-8"))
@@ -996,7 +996,7 @@ class AgentClean(BoundedTestCase):
                                AGENT_CLEAN_FREE_GIB=str(10**9), **extra)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertNotIn("Traceback", r.stderr)
-                self.assertRegex(r.stderr, rf"agent-clean: COULD NOT POST to #fleet-alerts: {said}[^\n]*: DISK UNDER")
+                self.assertRegex(r.stderr, rf"agent-clean: COULD NOT POST to the fleet alert channel: {said}[^\n]*: DISK UNDER")
                 self.assertEqual(published(self.gcloud), [])
                 self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT POST: DISK UNDER"))
 
@@ -1014,7 +1014,7 @@ class AgentClean(BoundedTestCase):
                        AGENT_CLEAN_DISKS=str(self.root), AGENT_CLEAN_FREE_GIB=str(10**9), **alert)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("Traceback", r.stderr)
-        self.assertIn("agent-clean: COULD NOT POST to #fleet-alerts: fleet-alert exited 124 (past 4 s): DISK UNDER",
+        self.assertIn("agent-clean: COULD NOT POST to the fleet alert channel: fleet-alert exited 124 (past 4 s): DISK UNDER",
                       r.stderr)
         self.assertTrue(json.loads(log.read_text(encoding="utf-8"))["told"].startswith("COULD NOT POST: DISK UNDER"))
         self.assertLess(time.monotonic() - started, 60, r.stderr)
@@ -2300,7 +2300,7 @@ class AlertCommand(unittest.TestCase):
                     told = self.m.tell(message, key)
                 self.assertEqual(told, said)
                 if code:
-                    self.assertEqual(err.getvalue(), "agent-clean: COULD NOT POST to #fleet-alerts: fleet-alert exited 1: "
+                    self.assertEqual(err.getvalue(), "agent-clean: COULD NOT POST to the fleet alert channel: fleet-alert exited 1: "
                                                      f"{refused.strip()}: {message}\n")
                 helper = f"{self.home}/.dotfiles/scripts/fleet-alert"
                 self.assertEqual([args[args.index(helper) + 1:] for args, _ in calls],

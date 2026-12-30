@@ -494,7 +494,7 @@ would rest on stale, so it is read again and the walk's inodes checked against i
 the run cannot read it as a finite share from 0 to 100,
 the run sleeps 15 s and reads again, up to 20 minutes in all for the run. Past that the step
 stops, logs "paused out on memory pressure", and keeps everything it had not yet decided, and the
-run ends: no later step runs, and the run fails and posts in `#fleet-alerts`. The unit runs at
+run ends: no later step runs, and the run fails and posts in the fleet alert channel. The unit runs at
 `Nice=19`, `IOSchedulingClass=idle` and `CPUSchedulingPolicy=idle`, with `MemoryHigh=8G`, so the
 page cache and slab its walks and removals fill are reclaimed before any other process's memory. The lock,
 the thresholds and the cap are settings (`devbox/agent-clean`'s header).
@@ -579,7 +579,7 @@ what came of the run's notice (`told`), and whether the run reached its time bud
 A step that raises, or a run systemd stops at its time limit, tries to restore what it staged and had not decided, still writes its line with the error, and sends a notice; the run exits 1.
 
 It speaks only when the run fails or either disk has under 300 GiB free after it, as the removed
-15-minute pass did for a disk under its floor: it posts in `#fleet-alerts` (below), as program
+15-minute pass did for a disk under its floor: it posts in the fleet alert channel (below), as program
 `agent-clean`, under `agent-clean/<host>/failed/<run>` for a failed run and
 `agent-clean/<host>/disk-low` for low disk. The run is systemd's `INVOCATION_ID`, or the run's start
 time when systemd did not provide one. The sink posts separate failed runs separately, and
@@ -592,11 +592,9 @@ with that user's Application Default Credentials. What came of a notice is said,
 sweeps (below), and the log's `told` is the message, or starts `COULD NOT POST: ` when it was not
 posted. No notice fails the run.
 
-**Where notices go.** Both timers post in Slack's `#fleet-alerts` through `scripts/fleet-alert`,
-each as its own program (`agent-clean`, `box-cleanup`): alerts reach each fan through Slack, and no
-alert route names a fan's role. The alert sink posts a notice once per key and UTC day, and gives
-each program its fan: the box's owner, the cloud fan, whose area is the infrastructure that agents
-run on, VMs among them, and which holds the reset of the dev box.
+**Where notices go.** Both timers post in the fleet alert channel through `scripts/fleet-alert`,
+each as its own program (`agent-clean`, `box-cleanup`). Who reads a notice there is the alert
+sink's routing, not this repository's.
 
 The route is the alert sink's topic, published as the account the sink lets publish:
 `FLEET_ALERT_TOPIC` and `FLEET_ALERT_PUBLISHER`, which `scripts/fleet-alert` reads. The helper
@@ -641,15 +639,15 @@ next run.
 
 ### When it speaks
 
-In `#fleet-alerts` (above), as program `box-cleanup`, through `scripts/fleet-alert` beside it with
+In the fleet alert channel (above), as program `box-cleanup`, through `scripts/fleet-alert` beside it with
 the message on its stdin, under the key `box-cleanup/<host>/step-<step>` for a cleaner that has
 stopped working (each such step's, joined with `+`, when several are said at once) or
 `box-cleanup/<host>/freed-nothing` for the cleaning that freed nothing. What came of a notice is
 said, and is one of two:
 
-- **Posted**: Pub/Sub took it (the helper exited 0): `told #fleet-alerts: <message>`.
+- **Posted**: Pub/Sub took it (the helper exited 0): `told the fleet alert channel: <message>`.
 - **COULD NOT POST**: it was not posted (no access token, a refused publish, or the helper cut off
-  after 120 s), said as `COULD NOT POST to #fleet-alerts: fleet-alert exited <n>: <its last stderr
+  after 120 s), said as `COULD NOT POST to the fleet alert channel: fleet-alert exited <n>: <its last stderr
   line>: <message>`. When the helper itself refused (no route, no token, a refused publish), that
   line names the count in its refusal log (above); a helper cut off by the timeout counts nothing.
 

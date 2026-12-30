@@ -302,10 +302,10 @@ tell_box_owner() {
     err="$("$DOTFILES_DIR/scripts/fleet-alert" --program agentbox --key "agentbox/${host%%.*}/$key" \
         --message-file - <<<"$text" 2>&1 >/dev/null)" || status=$?
     if (( status == 0 )); then
-        echo "agentbox: told #fleet-alerts: $text" >&2
+        echo "agentbox: told the fleet alert channel: $text" >&2
     else
         last="${err##*$'\n'}"
-        echo "agentbox: COULD NOT POST to #fleet-alerts: fleet-alert exited $status${last:+: $last}: $text" >&2
+        echo "agentbox: COULD NOT POST to the fleet alert channel: fleet-alert exited $status${last:+: $last}: $text" >&2
     fi
     return 0
 }
@@ -4657,7 +4657,7 @@ move_hand_off() {
         waited=$((waited + 1))
     done
     wait "$child" 2>/dev/null || true
-    die "the relauncher of session $sid wrote nothing to $log within ${MOVE_HAND_OFF_WAIT}s, so the move did NOT start; nothing was hung up. Read that log and tell the box's owner in #fleet-alerts (scripts/fleet-alert)"
+    die "the relauncher of session $sid wrote nothing to $log within ${MOVE_HAND_OFF_WAIT}s, so the move did NOT start; nothing was hung up. Read that log and tell the box's owner in the fleet alert channel (scripts/fleet-alert)"
 }
 MOVE_HAND_OFF_WAIT="${AGENTBOX_HAND_OFF_WAIT:-30}"
 

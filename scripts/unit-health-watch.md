@@ -197,7 +197,7 @@ All of one run's news is one message of at most 600 characters:
 - and last, always, `Full report: <path>`.
 
 A run that only clears posts nothing: fleet-alert cannot reply in the thread of the alert it
-clears, and a clear posted alone in #fleet-alerts reads as a new alert there. Its
+clears, and a clear posted alone in the fleet alert channel reads as a new alert there. Its
 `-clear.txt` report below keeps it.
 
 The report, `reports/<UTC YYYYmmddTHHMMSSZ>-open.txt` or `-clear.txt` beside the state file
@@ -228,9 +228,9 @@ days is said once.
 
 ## Where notices go
 
-Slack's #fleet-alerts, through `scripts/fleet-alert` beside the script, as program
-`unit-health-watch`: alerts reach each fan through Slack, and no alert route names a fan's role.
-The alert sink's own list of areas gives the program its fan. The alert sink posts `<origin> alert
+The fleet alert channel, through `scripts/fleet-alert` beside the script, as program
+`unit-health-watch`. Who reads a notice there is the alert sink's routing, not this file's. The
+alert sink posts `<origin> alert
 from unit-health-watch: <the message>`, one line per key and UTC day. A run's message has the key
 `unit-health-watch/<short host>/<UTC run stamp>`, so every message the watch decides to send is
 posted: it says each fact once by itself. A gone session's has
@@ -247,7 +247,7 @@ same notices again and could be killed the same way. The run's message goes firs
 written right after it. The gone sessions follow, each in what is left of the 150 s, and each is
 written to the state file the moment it is posted, so a later kill does not post it again. A post
 gets at most what is left, and is not started with less than 10 s left: the log says `COULD NOT
-POST to #fleet-alerts: not tried, <n> s are left of the run's 150 s for its notices, under the 10 s
+POST to the fleet alert channel: not tried, <n> s are left of the run's 150 s for its notices, under the 10 s
 it needs, so the next pass says it: <message>`.
 
 A notice that was not tried waits for a later pass: a gone session is not recorded as said, and a
@@ -255,8 +255,8 @@ run's message is kept in the state file with its key (`pending_alerts`), since i
 recorded, and the next pass tries it before its own message, oldest first, inside its own 150 s.
 A run that only clears has no message, so nothing waits for it.
 
-The log says what came of each notice that was tried: `told #fleet-alerts: <message>`, or `COULD
-NOT POST to #fleet-alerts: fleet-alert exited <n>: <its last line>: <message>`, and fleet-alert
+The log says what came of each notice that was tried: `told the fleet alert channel: <message>`, or `COULD
+NOT POST to the fleet alert channel: fleet-alert exited <n>: <its last line>: <message>`, and fleet-alert
 counts the refusal in its own log. A run's message that was tried and not posted (a failed `gcloud`
 or Pub/Sub call) stays in `pending_alerts` under its own key with a count of failed tries, and is
 tried again on up to three more passes, as one not tried is; a pass that has no time to try it
@@ -326,7 +326,7 @@ session, and the message says which it was.
 Each newly gone id is **one notice naming its id, title, its own role and the `lead=` its entry
 names, its last transcript write and its `owner_note`** — the promise about to be inherited by
 nobody, which gets whatever room is left of the 600 characters, with the entry file named for the
-rest and for the resume command. It is posted in #fleet-alerts like every notice here, under its
+rest and for the resume command. It is posted in the fleet alert channel like every notice here, under its
 own key. The role and the `lead=` are named so that whoever reads it can hand it on, and neither
 is where it goes: `role` is the dead session's *own* role, so sending there reaches the session
 that just died, and a `lead=` names a standing lead's role, and those leads are retired. A notice that could not be posted is not counted as said, so the next pass

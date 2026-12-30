@@ -1,7 +1,7 @@
-"""scripts/fleet-alert: a box notice reaches #fleet-alerts through the alert sink's Slack topic.
+"""scripts/fleet-alert: a box notice reaches the fleet alert channel through the alert sink's Slack topic.
 
-The box's timers and tools post their notices through this one helper (alerts reach each fan
-through Slack, and no route names a fan's role). These tests drive it against a stand-in gcloud
+The box's timers and tools post their notices through this one helper. These tests drive it
+against a stand-in gcloud
 (gcloud_stub.py) and read back what it published. The sink's route comes from the caller
 (gcloud_env names a test topic, publisher and origin) or from an overlay env.sh under a scratch
 DOTFILES_DIR.
