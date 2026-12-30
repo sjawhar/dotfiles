@@ -10,6 +10,7 @@ type Ident = { dev: number; ino: number };
 type Failure = { what: string; code: string; message: string };
 type Attempt<T> = { ok: true; value: T } | ({ ok: false } & Failure);
 type ProcState = { zombie: boolean; start: string; comm: string };
+type Found = { fd: number; dev: number; ino: number; nlink: number };
 type Outcome = "complete" | "early" | "expired";
 type Target = {
 	path: string;
@@ -321,25 +322,53 @@ class Check {
 		}
 		if (owner.value.uid !== this.uid) return;
 		let start: string | undefined;
-		const failure = await (async (): Promise<Failure | undefined> => {
-			const shell = await this.isShell(pid);
-			if (shell !== true) return shell === false ? undefined : shell;
+		const found: Found[] = [];
+		const outcome = await (async (): Promise<"held" | "none" | "reused" | Failure> => {
 			const state = await this.procState(pid);
 			if (!state.ok) return state;
-			if (state.value.zombie) return undefined;
+			if (state.value.zombie) return "none";
 			start = state.value.start;
+			const shell = await this.isShell(pid);
+			if (shell !== true) return shell === false ? "none" : shell;
 			const fds = await this.attempt(`read ${proc}/fd`, () => fs.readdir(`${proc}/fd`));
 			if (!fds.ok) return fds;
-			const misses = await Promise.all(fds.value.map(fd => this.scanFd(pid, start as string, Number(fd), pass)));
-			return misses.find(miss => miss !== undefined);
+			const misses = await Promise.all(fds.value.map(fd => this.scanFd(pid, Number(fd), found)));
+			const miss = misses.find(m => m !== undefined);
+			if (miss !== undefined) return miss;
+			if (found.length === 0) return "none";
+			const after = await this.procState(pid);
+			if (!after.ok) return after;
+			if (after.value.zombie) return "none";
+			return after.value.start === start ? "held" : "reused";
 		})();
-		if (failure === undefined) return;
-		const why = await this.explain(pid, start, failure);
+		if (outcome === "none") return;
+		if (outcome === "held") {
+			for (const item of found) this.record(pid, start as string, item, pass);
+			return;
+		}
+		if (outcome === "reused") {
+			if (tries < 2) return this.scan(pid, pass, tries + 1);
+			this.failures.push({ what: `the scan of ${proc}`, code: "ESTALE", message: "the pid named a different process at the end of each scan" });
+			return;
+		}
+		const why = await this.explain(pid, start, outcome);
 		if (why === "again" && tries < 2) return this.scan(pid, pass, tries + 1);
-		if (why !== "gone") this.failures.push(why === "again" ? failure : why);
+		if (why !== "gone") this.failures.push(why === "again" ? outcome : why);
 	}
 
-	async scanFd(pid: number, start: string, fd: number, pass: number): Promise<Failure | undefined> {
+	record(pid: number, start: string, item: Found, pass: number): void {
+		const key = `${pid}:${start}:${item.fd}:${item.dev}:${item.ino}`;
+		let hold = this.holds.get(key);
+		if (!hold) {
+			hold = { key, pid, start, ...item, passes: new Set() };
+			this.holds.set(key, hold);
+			if (this.scopes) this.describe(hold);
+		}
+		hold.passes.add(pass);
+		this.consider(hold);
+	}
+
+	async scanFd(pid: number, fd: number, found: Found[]): Promise<Failure | undefined> {
 		const link = `/proc/${pid}/fd/${fd}`;
 		const st = await this.attempt(`stat ${link}`, () => fs.stat(link));
 		if (!st.ok) return GONE[st.code] ? undefined : st;
@@ -349,15 +378,7 @@ class Check {
 		const flags = Number.parseInt(/^flags:\s+([0-7]+)$/m.exec(info.value)?.[1] ?? "", 8);
 		if (Number.isNaN(flags)) return { what: `read /proc/${pid}/fdinfo/${fd}`, code: "EBADMSG", message: "no flags line" };
 		if ((flags & O_ACCMODE) === O_WRONLY) return undefined;
-		const key = `${pid}:${start}:${fd}:${st.value.dev}:${st.value.ino}`;
-		let hold = this.holds.get(key);
-		if (!hold) {
-			hold = { key, pid, start, fd, dev: st.value.dev, ino: st.value.ino, nlink: st.value.nlink, passes: new Set() };
-			this.holds.set(key, hold);
-			if (this.scopes) this.describe(hold);
-		}
-		hold.passes.add(pass);
-		this.consider(hold);
+		found.push({ fd, dev: st.value.dev, ino: st.value.ino, nlink: st.value.nlink });
 		return undefined;
 	}
 

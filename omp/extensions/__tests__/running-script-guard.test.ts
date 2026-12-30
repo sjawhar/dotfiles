@@ -750,6 +750,85 @@ describe("the refusal names only what the check saw", () => {
 	}, 30_000);
 });
 
+describe("a pid that names a new process in the middle of one /proc scan", () => {
+	test("after the scan read the shell's start time and while it reads the shell's exe link: the new process is not the shell the scan began with", async () => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const victim = await run(dir, { short: true });
+		const other = Bun.spawn(["python3", "-I", "-c", "import os,sys; os.dup2(os.open(sys.argv[1], os.O_RDONLY), 255); print('ready', flush=True); sys.stdin.readline()", victim.script], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+		victims.push(other);
+		expect(new TextDecoder().decode((await other.stdout.getReader().read()).value)).toBe("ready\n");
+		const realStat = fsp.stat;
+		const realReadFile = fsp.readFile;
+		const realReadlink = fsp.readlink;
+		const realReaddir = fsp.readdir;
+		const base = `/proc/${victim.pid}`;
+		let switched = false;
+		let output = "";
+		const reused = (file: string) => (switched && (file === base || file.startsWith(`${base}/`)) ? `/proc/${other.pid}${file.slice(base.length)}` : file);
+		fsSpies.push(
+			spyOn(fsp, "readlink").mockImplementation((async (file: string) => {
+				if (file !== `${base}/exe` || switched) return realReadlink(reused(file));
+				const exe = await realReadlink(file);
+				switched = true;
+				output = await victim.finish();
+				return exe;
+			}) as never),
+			spyOn(fsp, "stat").mockImplementation(((file: string) => realStat(reused(file))) as never),
+			spyOn(fsp, "readFile").mockImplementation(((file: string, ...rest: unknown[]) => (realReadFile as (...args: unknown[]) => Promise<unknown>)(reused(file), ...rest)) as never),
+			spyOn(fsp, "readdir").mockImplementation(((file: string, ...rest: unknown[]) => (realReaddir as (...args: unknown[]) => Promise<unknown>)(reused(file), ...rest)) as never),
+		);
+		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
+		other.stdin.write("\n");
+		await other.stdin.end();
+		expect({ switched, block: verdict?.block, reason: verdict?.reason, output }).toEqual({ switched: true, block: undefined, reason: undefined, output: SHORT_AS_WRITTEN });
+	}, 30_000);
+
+	test("in a later pass, after that scan read the shell's start time: the new process's descriptors are not a second sighting of the shell", async () => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const victim = await run(dir, { short: true });
+		const other = Bun.spawn(["python3", "-I", "-c", "import os,sys; os.dup2(os.open(sys.argv[1], os.O_RDONLY), 255); print('ready', flush=True); sys.stdin.readline()", victim.script], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+		victims.push(other);
+		expect(new TextDecoder().decode((await other.stdout.getReader().read()).value)).toBe("ready\n");
+		const link = heldFd(victim.pid, victim.script);
+		const realStat = fsp.stat;
+		const realReadFile = fsp.readFile;
+		const realReadlink = fsp.readlink;
+		const realReaddir = fsp.readdir;
+		const base = `/proc/${victim.pid}`;
+		const gate = Promise.withResolvers<void>();
+		let switched = false;
+		let exeReads = 0;
+		let linkStats = 0;
+		let output = "";
+		const reused = (file: string) => (switched && (file === base || file.startsWith(`${base}/`)) ? `/proc/${other.pid}${file.slice(base.length)}` : file);
+		fsSpies.push(
+			spyOn(fsp, "readlink").mockImplementation((async (file: string) => {
+				if (file === `${base}/exe` && !switched && ++exeReads === 2) {
+					const exe = await realReadlink(file);
+					switched = true;
+					output = await victim.finish();
+					gate.resolve();
+					return exe;
+				}
+				if (file === link && !switched) await gate.promise;
+				return realReadlink(reused(file));
+			}) as never),
+			spyOn(fsp, "stat").mockImplementation((async (file: string) => {
+				if (file === link && !switched && ++linkStats > 1) await gate.promise;
+				return realStat(reused(file));
+			}) as never),
+			spyOn(fsp, "readFile").mockImplementation(((file: string, ...rest: unknown[]) => (realReadFile as (...args: unknown[]) => Promise<unknown>)(reused(file), ...rest)) as never),
+			spyOn(fsp, "readdir").mockImplementation(((file: string, ...rest: unknown[]) => (realReaddir as (...args: unknown[]) => Promise<unknown>)(reused(file), ...rest)) as never),
+		);
+		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
+		other.stdin.write("\n");
+		await other.stdin.end();
+		expect({ switched, exeReads, block: verdict?.block, reason: verdict?.reason, output }).toEqual({ switched: true, exeReads: 2, block: undefined, reason: undefined, output: SHORT_AS_WRITTEN });
+	}, 30_000);
+});
+
 describe("an ast_edit preview that omp applies later through write xd://resolve", () => {
 	test.each([
 		["when no shell runs the file at the apply: the apply goes through", false],
