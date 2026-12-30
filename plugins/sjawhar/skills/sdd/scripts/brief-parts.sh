@@ -48,6 +48,14 @@ for_approve() {
       bad = 1
       next
     }
+    index($0, "<!-- task_by_command:") {
+      line = $0
+      if (sub(/ <!-- task_by_command: yes -->$/, "", line)) { out = out line "\n"; next }
+      if ($0 ~ / <!-- task_by_command: no -->$/) next
+      print "a task_by_command marker names neither yes nor no: " $0 > "/dev/stderr"
+      bad = 1
+      next
+    }
     { out = out $0 "\n" }
     END {
       if (bad) exit 1

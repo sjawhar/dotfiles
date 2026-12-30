@@ -11,6 +11,8 @@ import pytest
 SCRIPT = Path(__file__).with_name("brief-parts.sh")
 APPROVE = " <!-- review_on_github: approve -->"
 COMMENT = " <!-- review_on_github: comment -->"
+BY_COMMAND = " <!-- task_by_command: yes -->"
+BY_DAEMON = " <!-- task_by_command: no -->"
 LEGION_COMMIT = "a" * 40
 LEGION_REPO = "cybermonklabs/legion"
 ROLES_PATH = "packages/daemon/internal/prompts/roles"
@@ -67,6 +69,20 @@ def test_a_stray_comment_in_a_common_part_stops(tmp_path: Path) -> None:
     assert done.returncode == 1
     assert done.stdout == ""
     assert "still holds <!--" in done.stderr
+    assert "role prompt unavailable" in done.stderr
+
+
+def test_keeps_the_task_by_command_variant_without_its_marker_and_drops_the_daemon_variant(tmp_path: Path) -> None:
+    done = cut(tmp_path, whole(f"- plain\n- report by the task{BY_COMMAND}\n- report by handoff_complete{BY_DAEMON}\n"))
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == "# Reviewer\n\n## Principles\n\n- plain\n- report by the task\n\n"
+
+
+def test_a_task_by_command_marker_that_names_neither_value_stops(tmp_path: Path) -> None:
+    done = cut(tmp_path, whole("- maybe line <!-- task_by_command: maybe -->\n"))
+    assert done.returncode == 1
+    assert done.stdout == ""
+    assert "names neither yes nor no" in done.stderr
     assert "role prompt unavailable" in done.stderr
 
 
