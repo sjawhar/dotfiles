@@ -65,17 +65,18 @@ pod_sections() {
       bad = 1
     }
     { take = ""; blank = "" }
+    /^- \*\*Comments and guides\.\*\* / { take = "Comments and guides"; seen[take]++ }
     /^- \*\*GitHub App budget\.\*\* / { take = "GitHub App budget"; seen[take]++ }
     /^- \*\*CI reads\.\*\* / { take = "CI reads"; seen[take]++ }
     take { out = out $0 "\n" }
     END {
       if (bad) exit 1
-      if (seen["GitHub App budget"] != 1 || seen["CI reads"] != 1) {
-        print "the pod role file holds " seen["GitHub App budget"] + 0 " \"GitHub App budget\" and " seen["CI reads"] + 0 " \"CI reads\" sections, not 1 of each" > "/dev/stderr"
+      if (seen["Comments and guides"] != 1 || seen["GitHub App budget"] != 1 || seen["CI reads"] != 1) {
+        print "the pod role file holds " seen["Comments and guides"] + 0 " \"Comments and guides\", " seen["GitHub App budget"] + 0 " \"GitHub App budget\" and " seen["CI reads"] + 0 " \"CI reads\" sections, not 1 of each" > "/dev/stderr"
         exit 1
       }
       printf "## From the pod role prompt\n\n"
-      printf "These are the **GitHub App budget** and **CI reads** sections that the CI instructions name. They are not Legion-only steps: follow them, and give them with the CI instructions in each brief you write that can read GitHub.\n\n"
+      printf "These sections are not Legion-only steps: follow them. Where the role text tells you to give a worker the shared **Comments and guides** rule, give it that section. The **GitHub App budget** and **CI reads** sections are the ones that the CI instructions name: give them with the CI instructions in each brief you write that can read GitHub.\n\n"
       printf "%s", out
     }' || die "the pod role file does not read as this script reads it"
 }

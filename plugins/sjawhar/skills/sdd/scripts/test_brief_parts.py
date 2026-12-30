@@ -34,23 +34,28 @@ def whole(above: str) -> str:
     return f"# Reviewer\n\n## Principles\n\n{above}\n## Working with Legion\n\n- daemon step\n"
 
 
+COMMENTS = "- **Comments and guides.** Read the final diff.\n  Keep reasons.\n"
 BUDGET = f"- **GitHub App budget.** Share the budget.\n  Wait on a refusal.{TYPED_TASK}\n  Declare a wait.{TASK_BY_COMMAND}\n"
 CI_READS = "- **CI reads.** Read the store first.\n  Read each log once.\n"
 BUDGET_OUT = "- **GitHub App budget.** Share the budget.\n  Wait on a refusal.\n"
 CI_OUT = "- **CI reads.** Read the store first.\n  Read each log once.\n"
 POD_PREAMBLE = (
-    "These are the **GitHub App budget** and **CI reads** sections that the CI instructions name."
-    + " They are not Legion-only steps: follow them, and give them with the CI instructions"
+    "These sections are not Legion-only steps: follow them. Where the role text tells you to give a worker"
+    + " the shared **Comments and guides** rule, give it that section. The **GitHub App budget** and"
+    + " **CI reads** sections are the ones that the CI instructions name: give them with the CI instructions"
     + " in each brief you write that can read GitHub.\n\n"
 )
 
 
-def pod_prompt(bullets: str) -> str:
-    return f"## From the pod role prompt\n\n{POD_PREAMBLE}{bullets}"
+def pod_prompt(bullets: str, comments: str = COMMENTS) -> str:
+    return f"## From the pod role prompt\n\n{POD_PREAMBLE}{comments}{bullets}"
 
 
-def pod(sections: str) -> str:
-    return f"## In an issue's pod\n\n### Working with Legion\n\n- **Wakes.** Wait for the wake.\n  Do not poll.\n{sections}- **Human partner.** Use Dispatch.\n"
+def pod(sections: str, principles: str = COMMENTS) -> str:
+    return (
+        f"## In an issue's pod\n\n### Principles\n\n- **Finish the request.** Deliver it here.\n\n{principles}\n"
+        + f"### Working with Legion\n\n- **Wakes.** Wait for the wake.\n  Do not poll.\n{sections}- **Human partner.** Use Dispatch.\n"
+    )
 
 
 POD = pod(BUDGET + CI_READS)
@@ -149,6 +154,37 @@ def test_takes_the_budget_and_ci_sections_from_the_pod_role(legion: ServeLegion,
 
 
 @pytest.mark.parametrize(
+    ("principles", "comments"),
+    [
+        *[
+            (
+                f"- **Comments and guides.** Read the final diff.\n{blank}  Keep reasons.\n",
+                f"- **Comments and guides.** Read the final diff.\n{blank}  Keep reasons.\n",
+            )
+            for blank in ("\n", " \n", "\t\n")
+        ],
+        (
+            "- **Comments and guides.** Read the final diff.\n\tKeep reasons.\n",
+            "- **Comments and guides.** Read the final diff.\n\tKeep reasons.\n",
+        ),
+        (
+            f"- **Comments and guides.** Read the final diff.{TYPED_TASK}\n"
+            + f"- **Comments and guides.** Read the diff by command.{TASK_BY_COMMAND}\n"
+            + "  Keep reasons.\n",
+            COMMENTS,
+        ),
+        (COMMENTS + "\n```\n- **Comments and guides.** An example, not policy.\n```\n", COMMENTS),
+    ],
+)
+def test_takes_the_comments_and_guides_section_from_the_pod_role(
+    legion: ServeLegion, principles: str, comments: str
+) -> None:
+    done = legion("whole", pod_text=pod(BUDGET + CI_READS, principles))
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == brief(pod_prompt(BUDGET_OUT + CI_OUT, comments) + "\n")
+
+
+@pytest.mark.parametrize(
     ("text", "why"),
     [
         (pod(CI_READS), '0 "GitHub App budget" and 1 "CI reads" sections'),
@@ -164,6 +200,25 @@ def test_takes_the_budget_and_ci_sections_from_the_pod_role(legion: ServeLegion,
         (
             pod("- **GitHub App budget.** Share the budget.\nWait on a refusal.\n" + CI_READS),
             'after the "GitHub App budget" section is not indented',
+        ),
+        (pod(BUDGET + CI_READS, ""), '0 "Comments and guides", 1 "GitHub App budget" and 1 "CI reads" sections'),
+        (
+            pod(BUDGET + CI_READS, f"- **Comments and guides.** Read the diff by command.{TASK_BY_COMMAND}\n  Keep reasons.\n"),
+            '0 "Comments and guides"',
+        ),
+        (pod(BUDGET + CI_READS, COMMENTS + "\n" + COMMENTS), '2 "Comments and guides"'),
+        (pod(BUDGET + CI_READS, COMMENTS + "  Ask <!-- aside --> first.\n"), "still holds <!--"),
+        (
+            pod(BUDGET + CI_READS, "<!--\n- **Comments and guides.** Old text, not policy.\n-->\n"),
+            "still holds <!--",
+        ),
+        (
+            pod(BUDGET + CI_READS, "```\n- **Comments and guides.** An example, not policy.\n```\n"),
+            '0 "Comments and guides"',
+        ),
+        (
+            pod(BUDGET + CI_READS, "- **Comments and guides.** Read the final diff.\nKeep reasons.\n"),
+            'after the "Comments and guides" section is not indented',
         ),
     ],
 )
@@ -258,7 +313,7 @@ def test_appends_the_skill_mechanics(legion: ServeLegion, layout: str, pod_part:
 def test_the_core_layout_names_no_pod_role_section(legion: ServeLegion) -> None:
     done = legion("core")
     assert done.returncode == 0, done.stderr
-    for name in ("GitHub App budget", "CI reads", "pod role prompt"):
+    for name in ("Comments and guides", "GitHub App budget", "CI reads", "pod role prompt"):
         assert name not in done.stdout
 
 
