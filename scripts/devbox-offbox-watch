@@ -446,7 +446,7 @@ class Reporter:
         """Send TEXT to SESSION with `envoy send`: (True, the receipt's event id and topic) when the
         receipt confirms it, else (False, why not)."""
         try:
-            done = subprocess.run([str(ENVOY), "send", "--source", "envoy",
+            done = subprocess.run([str(ENVOY), "send", "--no-session",
                                    "--message-file", "-", session],
                                   input=text, capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.SubprocessError) as error:
