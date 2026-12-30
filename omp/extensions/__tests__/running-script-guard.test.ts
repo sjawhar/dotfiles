@@ -499,6 +499,36 @@ describe("a read the kernel denies with EACCES", () => {
 		});
 	}, 30_000);
 
+	test.each([
+		["every time on the exe link of a process whose command line and name are not a shell's (same user, other group or more capabilities): not a holder, so the call goes through", ["sleep", "30"], ""],
+		["every time on the exe link of a shell its command line names: unknown, so the call is refused", ["bash", "-c", "sleep 30; exit 0"], ""],
+		["every time on the exe link of a shell started under another name (exec -a), whose kernel name is still bash: unknown, so the call is refused", ["bash", "-c", 'exec -a renamed bash -c "sleep 30; exit 0"'], "renamed"],
+	])("%s", async (_name, argv, renamed) => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		fs.writeFileSync(path.join(dir, "other.sh"), "unrelated\n");
+		const decoy = Bun.spawn(argv, { stdout: "ignore", stderr: "ignore" });
+		victims.push(decoy);
+		const proc = `/proc/${decoy.pid}`;
+		const until = performance.now() + 5_000;
+		while (!fs.readFileSync(`${proc}/cmdline`, "utf8").startsWith(`${renamed || argv[0]}\0`) && performance.now() < until) await nextTurn();
+		const shell = argv[0] === "bash";
+		const denied = (file: string) => Promise.reject(Object.assign(new Error(`EACCES: permission denied, '${file}'`), { code: "EACCES" }));
+		const realReaddir = fsp.readdir;
+		const realReadlink = fsp.readlink;
+		fsSpies.push(
+			spyOn(fsp, "readdir").mockImplementation(((file: string, ...rest: unknown[]) => (file === `${proc}/fd` ? denied(file) : (realReaddir as (...args: unknown[]) => Promise<unknown>)(file, ...rest))) as never),
+			spyOn(fsp, "readlink").mockImplementation(((file: string) => (file === `${proc}/exe` ? denied(file) : realReadlink(file))) as never),
+		);
+		const seen = { comm: fs.readFileSync(`${proc}/stat`, "utf8").replace(/^\d+ \((.*)\) .*$/s, "$1"), argv0: fs.readFileSync(`${proc}/cmdline`, "utf8").split("\0")[0] };
+		const verdict = await g.toolCall("write", { path: "other.sh", content: NEW }, dir);
+		expect({ seen, block: verdict?.block, reason: verdict?.reason }).toEqual({
+			seen: { comm: shell ? "bash" : "sleep", argv0: renamed || argv[0] },
+			block: shell ? true : undefined,
+			reason: shell ? expect.stringContaining(`The check could not tell whether a shell holds ${dir}/other.sh: readlink ${proc}/exe failed (EACCES:`) : undefined,
+		});
+	}, 30_000);
+
 	test("for a real process that made itself not dumpable, as ssh-agent does: the call goes through", async () => {
 		const dir = workdir();
 		const g = guard(dir, guardAtDefaultDeadline);

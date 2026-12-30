@@ -9,7 +9,7 @@ type Ctx = { cwd: string };
 type Ident = { dev: number; ino: number };
 type Failure = { what: string; code: string; message: string };
 type Attempt<T> = { ok: true; value: T } | ({ ok: false } & Failure);
-type ProcState = { zombie: boolean; start: string };
+type ProcState = { zombie: boolean; start: string; comm: string };
 type Outcome = "complete" | "early" | "expired";
 type Target = {
 	path: string;
@@ -263,8 +263,9 @@ class Check {
 	async procState(pid: number): Promise<Attempt<ProcState>> {
 		const stat = await this.attempt(`read /proc/${pid}/stat`, () => fs.readFile(`/proc/${pid}/stat`, "utf8"));
 		if (!stat.ok) return stat;
-		const fields = stat.value.slice(stat.value.lastIndexOf(")") + 2).split(" ");
-		return { ok: true, value: { zombie: fields[0] === "Z" || fields[0] === "X", start: fields[19] ?? "" } };
+		const close = stat.value.lastIndexOf(")");
+		const fields = stat.value.slice(close + 2).split(" ");
+		return { ok: true, value: { zombie: fields[0] === "Z" || fields[0] === "X", start: fields[19] ?? "", comm: stat.value.slice(stat.value.indexOf("(") + 1, close) } };
 	}
 
 	async pass(n: number): Promise<void> {
@@ -297,14 +298,18 @@ class Check {
 
 	async isShell(pid: number): Promise<boolean | Failure> {
 		const exe = await this.attempt(`readlink /proc/${pid}/exe`, () => fs.readlink(`/proc/${pid}/exe`));
-		if (!exe.ok) return exe;
-		const name = path.basename(exe.value.replace(/ \(deleted\)$/, ""));
-		if (name !== "busybox") return SHELLS[name] === true;
+		if (!exe.ok && exe.code !== "EACCES") return exe;
+		const name = exe.ok ? path.basename(exe.value.replace(/ \(deleted\)$/, "")) : undefined;
+		if (name !== undefined && name !== "busybox") return SHELLS[name] === true;
 		const cmdline = await this.attempt(`read /proc/${pid}/cmdline`, () => fs.readFile(`/proc/${pid}/cmdline`, "utf8"));
-		if (!cmdline.ok) return cmdline;
+		if (!cmdline.ok) return exe.ok ? cmdline : exe;
 		const argv = cmdline.value.split("\0");
 		const applet = path.basename(argv[0] ?? "");
-		return SHELLS[applet === "busybox" ? (argv[1] ?? "") : applet] === true;
+		const named = SHELLS[applet === "busybox" ? (argv[1] ?? "") : applet] === true;
+		if (exe.ok) return named;
+		const state = await this.procState(pid);
+		if (!state.ok) return exe;
+		return named || SHELLS[state.value.comm] === true ? exe : false;
 	}
 
 	async scan(pid: number, pass: number, tries = 0): Promise<void> {
