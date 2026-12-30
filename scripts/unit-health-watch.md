@@ -39,9 +39,9 @@ envoy-role-holder-watch.service         30s  60min   118     0   115     2    1 
 running. By systemd's timestamps of the kill, the hour holds 116 killed runs and 2 that failed on
 their exit code.)
 
-On 2026-12-20 a condition on `agent-clean.service` skipped its runs for 19 hours without an alert,
-even after the hold was ready to be removed. The system timer still fired, and skipped jobs
-produced no start or failure for the old checks to count.
+On 2026-12-20 a condition on a root cleanup service, since removed, skipped its runs for 19 hours
+without an alert, even after the hold was ready to be removed. The system timer still fired, and
+skipped jobs produced no start or failure for the old checks to count.
 
 On 2026-12-21 at 13:21Z, empty user-manager reads made the watch report three enabled user
 timers missing and clear an unrelated open service incident. The reads had failed under load.
@@ -164,9 +164,7 @@ completions only inside the allowed window. A `--report --at` replay uses the jo
 that time, but the timer's enabled state and service state are current, not reconstructed.
 
 `installers/expected-timers.sh` links and `enable --now`s user timers in the list; it skips
-system-scope lines and says so. `installers/agent-clean-timer.sh` installs and arms
-`agent-clean.timer`. The expected-timers installer's `--check` reports what is unarmed and changes
-nothing.
+system-scope lines and says so. Its `--check` reports what is unarmed and changes nothing.
 
 ## Units with their own failure handler
 

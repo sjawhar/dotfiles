@@ -1,6 +1,5 @@
 unit-health-watch.timer
 
 box-cleanup.timer         max_run=2h
-agent-clean.timer scope=system max_run=5h
 
 launchpadlib-cache-clean.timer skip_ok=yes
