@@ -261,14 +261,13 @@ die() { MOVE_SAID=1; echo "agentbox: $*" >&2; exit 1; }
 refuse() { MOVE_SAID=1; echo "agentbox: $*" >&2; exit 2; }
 
 envoy_send_text() {
-    local -a opts=()
-    if [[ "${1:-}" == --no-session ]]; then
-        opts=("$1")
-        shift
-    fi
-    [[ "${1:-}" != --* ]] || die "envoy_send_text takes one --no-session and no other option: $1"
-    local sid="$1" text="$2"
-    envoy send ${opts[@]+"${opts[@]}"} --message-file - "$sid" <<<"$text"
+    envoy send --message-file - "$1" <<<"$2"
+}
+
+# A mover or a waker keeps the variables of the session that started it. Once that session has moved, the
+# secrets broker refuses its name to this machine, and envoy send then posts nothing.
+envoy_send_notice() {
+    env -u OMP_SESSION_ID -u CLAUDE_CODE_SESSION_ID -u DISPATCH_SESSION_ID envoy send --message-file - "$1" <<<"$2"
 }
 
 tell_box_owner() {
@@ -4695,7 +4694,7 @@ move_wake() {
         if box_registered "$sid" "$since"; then
             refused=0
             status=0
-            why="$(envoy_send_text --no-session "$sid" "$notice" 2>&1 >/dev/null)" || status=$?
+            why="$(envoy_send_notice "$sid" "$notice" 2>&1 >/dev/null)" || status=$?
             [[ -z "$why" ]] || printf '%s\n' "$why" >&2
             if (( status == 0 )); then
                 echo "$(date -u +%FT%TZ) move $sid: the resumed session registered on Envoy; wake notice sent"
@@ -5474,7 +5473,7 @@ move_to_stop_services() {
     (( found )) || say "$sid: no service or scope of this session is left running here"
     if (( ${#left[@]} )); then
         local text="agentbox: session $sid moved to $target, and these background services stay on $me: ${left[*]}. They run twice until a person ends them. (An automated notice from agentbox.)"
-        envoy_send_text --no-session "$sid" "$text" >/dev/null 2>&1 || true
+        envoy_send_notice "$sid" "$text" >/dev/null 2>&1 || true
         tell_box_owner "services-left/$sid" "$text"
     fi
     return 0
@@ -6099,7 +6098,7 @@ move_to_rsync() {
                 line="rsync $kind: ${label:-copying} for $((SECONDS - start))s: $(move_to_rsync_progress "$stats")"
                 say "$line"
                 for sid in ${MOVE_TO_ACTIVE_SIDS[@]+"${MOVE_TO_ACTIVE_SIDS[@]}"}; do
-                    envoy_send_text --no-session "$sid" "agentbox: your move goes on. $line (An automated notice from agentbox.)" >/dev/null 2>&1 || true
+                    envoy_send_notice "$sid" "agentbox: your move goes on. $line (An automated notice from agentbox.)" >/dev/null 2>&1 || true
                 done
             done
         ) &
@@ -7817,7 +7816,7 @@ move_to_hold() {
     deadline=$((SECONDS + MOVE_TO_HOLD_WAIT))
     for s in "$@"; do
         printf 'target=%s\ndeadline=%s\npid=%s\n' "$target" "$(( $(date +%s) + MOVE_TO_HOLD_WAIT ))" "$BASHPID" >"$MOVE_TO_HOLD/$s"
-        envoy_send_text --no-session "$s" "agentbox: your move to $target is ready to hang you up (checks, clones and the first copy are done). Go on working; \`agentbox move --go\` is the ONLY moment this move stops you, and nothing stops until you run it. Run it at your next safe point within $((MOVE_TO_HOLD_WAIT / 60)) min; it hangs this session up and resumes it on $target. If you do not, the move is refused with nothing hung up, and the copy stays on $target for the next try. (An automated notice from agentbox.)" >/dev/null 2>&1 || true
+        envoy_send_notice "$s" "agentbox: your move to $target is ready to hang you up (checks, clones and the first copy are done). Go on working; \`agentbox move --go\` is the ONLY moment this move stops you, and nothing stops until you run it. Run it at your next safe point within $((MOVE_TO_HOLD_WAIT / 60)) min; it hangs this session up and resumes it on $target. If you do not, the move is refused with nothing hung up, and the copy stays on $target for the next try. (An automated notice from agentbox.)" >/dev/null 2>&1 || true
     done
     say "holding before the hang-up: waiting up to $((MOVE_TO_HOLD_WAIT / 60)) min for \`agentbox move --go\` from $*"
     while :; do
@@ -7933,20 +7932,20 @@ move_to_run() {
         local sid="$1" why="$2" text lead
         text="agentbox: the move of session $sid to $target FAILED and the session is DOWN on $me: $why (An automated notice from agentbox.)"
         say "$sid: DOWN: $why"
-        envoy_send_text --no-session "$sid" "$text" >/dev/null 2>&1 || true
+        envoy_send_notice "$sid" "$text" >/dev/null 2>&1 || true
         tell_box_owner "move-down/$sid" "$text"
         lead="$(jq -r '.lead // empty' "$job" 2>/dev/null || true)"
-        [[ -z "$lead" ]] || envoy_send_text --no-session "$lead" "$text" >/dev/null 2>&1 || true
+        [[ -z "$lead" ]] || envoy_send_notice "$lead" "$text" >/dev/null 2>&1 || true
     }
 
     move_refused() {
         local why="$1" text lead sid
         shift
         text="agentbox: the move to $target did NOT start and these sessions were not hung up ($*): $why (An automated notice from agentbox.)"
-        for sid in "$@"; do envoy_send_text --no-session "$sid" "$text" >/dev/null 2>&1 || true; done
+        for sid in "$@"; do envoy_send_notice "$sid" "$text" >/dev/null 2>&1 || true; done
         tell_box_owner "$(move_refused_key "$target" "$@")" "$text"
         lead="$(jq -r '.lead // empty' "$job" 2>/dev/null || true)"
-        [[ -z "$lead" ]] || envoy_send_text --no-session "$lead" "$text" >/dev/null 2>&1 || true
+        [[ -z "$lead" ]] || envoy_send_notice "$lead" "$text" >/dev/null 2>&1 || true
     }
 
     MOVE_TO_RESUMED=()
@@ -8036,7 +8035,7 @@ move_to_run() {
             [[ -e "$MOVE_TO_HOLD/$s2" ]] || continue
             rm -f "$MOVE_TO_HOLD/$s2"
             hold_withdrawn=1
-            envoy_send_text --no-session "$s2" "agentbox: the move to ${MOVE_TO_TARGET:-the target} was STOPPED while it waited for your \`agentbox move --go\`. The hold is withdrawn: do NOT run --go, nothing will hang you up, and this session stays here. Ask for the move again when you want it. (An automated notice from agentbox.)" >/dev/null 2>&1 || true
+            envoy_send_notice "$s2" "agentbox: the move to ${MOVE_TO_TARGET:-the target} was STOPPED while it waited for your \`agentbox move --go\`. The hold is withdrawn: do NOT run --go, nothing will hang you up, and this session stays here. Ask for the move again when you want it. (An automated notice from agentbox.)" >/dev/null 2>&1 || true
         done
         (( hold_withdrawn == 0 )) || say "the hold was withdrawn and every member told (stopped by signal $1)"
         say "stopped by signal $1; state: $MOVE_TO_STATE. The relauncher is gone: check each session (${MOVE_TO_ACTIVE_SIDS[*]-}) - it may be down here, or on ${MOVE_TO_TARGET:-the target} with its marker here" >&2

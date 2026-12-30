@@ -452,7 +452,7 @@ def test_an_owner_given_as_a_session_id_hears_box_notices_over_envoy(
     monkeypatch.setenv("BOX_HEALTH_OWNER", owner)
     stalled_pass(tmp_path, monkeypatch)
     assert published(gcloud) == []
-    assert record.read_text().splitlines() == [f"send --no-session --message-file - {owner}"]
+    assert record.read_text().splitlines() == [f"send --message-file - {owner}"]
     assert not (tmp_path / "undelivered").exists()
 
 
@@ -528,7 +528,7 @@ def test_a_role_with_a_live_holder_hears_the_notice_itself(
     assert [post["notification"]["key"] for post in published(gcloud)] == [
         f"devbox-offbox-watch/sami-devbox/refuse-flap/{SESSION}"]
     assert record.read_text().splitlines() == [
-        "role --json linux-baseline", f"send --no-session --message-file - {HOLDER}"]
+        "role --json linux-baseline", f"send --message-file - {HOLDER}"]
     out = capsys.readouterr().out
     assert f"send to notifications.role.linux-baseline confirmed: e1 to notifications.agent.{HOLDER}" in out
     assert "has no live holder" not in out
@@ -546,7 +546,7 @@ def test_a_role_nobody_holds_sends_the_notice_to_superfan_cloud_and_says_so_once
     assert [post["notification"]["key"] for post in published(gcloud)] == [
         f"devbox-offbox-watch/sami-devbox/refuse-flap/{SESSION}"]
     assert record.read_text().splitlines() == [
-        "role --json lead-infra", "role --json superfan-cloud", f"send --no-session --message-file - {FAN}"]
+        "role --json lead-infra", "role --json superfan-cloud", f"send --message-file - {FAN}"]
     out = capsys.readouterr().out
     assert [line.strip() for line in out.splitlines() if "has no live holder" in line] == [UNHELD]
     assert f"send to notifications.role.lead-infra confirmed: e1 to notifications.agent.{FAN}" in out
@@ -560,7 +560,7 @@ def test_a_holder_that_is_not_live_is_no_holder(
     roles(monkeypatch, f"lead-infra {OTHER} unresponsive", f"superfan-cloud {FAN} live")
     assert watch.Reporter(tmp_path, False, "sami-devbox").send(
         ["notifications.role.lead-infra"], "restart", "RESTARTED UTIL")
-    assert record.read_text().splitlines()[-1] == f"send --no-session --message-file - {FAN}"
+    assert record.read_text().splitlines()[-1] == f"send --message-file - {FAN}"
     assert (f"role lead-infra has no live holder (its holder {OTHER} is unresponsive); its notice goes to"
             f" superfan-cloud instead") in capsys.readouterr().out
 
@@ -600,5 +600,5 @@ def test_a_session_that_two_targets_resolve_to_hears_the_notice_once(
     assert watch.Reporter(tmp_path, False, "sami-devbox").send(
         ["notifications.role.lead-infra", "notifications.role.superfan-cloud"], "restart", "RESTARTED UTIL")
     assert [line for line in record.read_text().splitlines() if line.startswith("send ")] == [
-        f"send --no-session --message-file - {FAN}"]
+        f"send --message-file - {FAN}"]
     assert not (tmp_path / "undelivered").exists()

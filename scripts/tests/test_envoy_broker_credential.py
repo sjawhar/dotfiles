@@ -2,7 +2,7 @@
 """scripts/envoy gives each listener request a credential when the configuration names no bearer.
 
 The case that matters is the one no person ever sees: a systemd timer's send. A user unit that
-runs `envoy send --no-session --message-file - <session>` with `Environment=PATH` and nothing
+runs `envoy send --message-file - <session>` with `Environment=PATH` and nothing
 else has no bearer in its envoy.json, no session marker, and none of the machine's broker route,
 which lives in /etc/profile.d/agent-secrets.sh and is read only by a login shell. The script must
 read that file itself, ask the Dispatch CLI for a credential bound to the exact method and URL
@@ -183,7 +183,7 @@ class CredentialCase(unittest.TestCase):
 
 
 class TimerSend(CredentialCase):
-    """`envoy send --no-session --message-file - <session>`, as a timer's unit runs it."""
+    """`envoy send --message-file - <session>`, as a timer's unit runs it."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -193,7 +193,7 @@ class TimerSend(CredentialCase):
 
     def send(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
         return self.envoy(
-            "send", "--no-session", "--message-file", "-", *args, stdin="OWNER-COVER-TICK", **extra
+            "send", "--message-file", "-", *args, stdin="OWNER-COVER-TICK", **extra
         )
 
     def test_a_timers_send_carries_the_credential_it_traded_with_the_machines_route(self) -> None:
@@ -261,16 +261,17 @@ class TimerSend(CredentialCase):
         self.assertEqual((payload["source"], payload["source_session"]), ("agent", SESSION))
 
     def test_a_sessionless_send_hands_agent_secrets_session_to_the_credential_command(self) -> None:
-        """A box's restart waker sends `--no-session` with AGENT_SECRETS_SESSION naming the
-        session it wakes. For a request that acts as no session, the Dispatch CLI trades the
+        """A box's restart waker sends with no session marker and with AGENT_SECRETS_SESSION naming
+        the session it wakes. For a request that acts as no session, the Dispatch CLI trades the
         machine under that variable (tradeSession, packages/cipher-client/src/environment.ts in
         sjawhar/legion), so the script hands the variable on and adds neither a --session nor a
-        source_session, also where a session's own marker is in the environment."""
-        for marker in ({}, {"OMP_SESSION_ID": SESSION}):
-            with self.subTest(marker=marker):
+        source_session. An older waker's `--source envoy` does the same where the environment holds
+        a session's marker."""
+        for options, marker in (((), {}), (("--source", "envoy"), {"OMP_SESSION_ID": SESSION})):
+            with self.subTest(options=options):
                 self.argv.unlink(missing_ok=True)
                 self.listener.bodies.clear()
-                result = self.send(TARGET, AGENT_SECRETS_SESSION=WOKEN, **marker)
+                result = self.send(*options, TARGET, AGENT_SECRETS_SESSION=WOKEN, **marker)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.credential_argv(), [
                     "envoy-credential", "--method", "POST", "--url", f"{self.listener.url}/v1/messages/send",
@@ -344,7 +345,7 @@ class CredentialArgv(CredentialCase):
         headers = self.root / "curl.headers"
         self.write_config(url="http://listener.test:9020")
         result = self.envoy(
-            "send", "--no-session", "--message-file", "-", TARGET, stdin="a notice",
+            "send", "--message-file", "-", TARGET, stdin="a notice",
             CURL_LOG=str(curl_log), CURL_HEADERS=str(headers),
         )
         self.assertEqual(result.returncode, 0, result.stderr)

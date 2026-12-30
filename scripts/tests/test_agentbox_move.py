@@ -56,7 +56,7 @@ ENVOY_RECORD = (
 def envoy_targets(record: str) -> tuple[list[str], list[str]]:
     """The session ids `envoy send` was given, and the topics `envoy notify` was given, in a
     STUB_ENVOY record. A notice about the box goes to no topic: it is posted in #fleet-alerts."""
-    sends = re.findall(r"(?m)^send\n(?:--no-session\n)?--message-file\n-\n(.+)$", record)
+    sends = re.findall(r"(?m)^send\n--message-file\n-\n(.+)$", record)
     topics = re.findall(r"(?m)^notify\n--message-file\n-\n(.+)$", record)
     return sends, topics
 
@@ -234,6 +234,14 @@ class AgentboxMove(unittest.TestCase):
             transcript.write_text("", encoding="utf-8")
             os.symlink(str(transcript), directory / "fd" / "21")
             (directory / "fdinfo" / "21").write_text("pos:\t0\nflags:\t0100002\n", encoding="utf-8")
+
+    def record_senders(self) -> Path:
+        """The file that holds, for each `envoy` call, the session its environment names."""
+        senders = self.root / "STUB_ENVOY_SENDERS"
+        write_stub(self.stubs, "envoy",
+                   'printf "%s\\n" "${OMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${DISPATCH_SESSION_ID:-}}}" '
+                   f'>>"{senders}"; {ENVOY_RECORD}; exit 0')
+        return senders
 
     def set_pids(self, *pids: int) -> None:
         (self.root / "STUB_PGREP").write_text("".join(f"{pid}\n" for pid in pids), encoding="utf-8")
@@ -1813,7 +1821,7 @@ class AgentboxMove(unittest.TestCase):
             time.sleep(0.1)
         self.assertTrue(launched.exists(), "the real tmux respawn did not run the launcher")
         self.assertFalse(cache.exists(), "the old box cache was not discarded")
-        self.assertIn(f"send\n--no-session\n--message-file\n-\n{sid}\n", (self.root / "STUB_ENVOY").read_text(),
+        self.assertIn(f"send\n--message-file\n-\n{sid}\n", (self.root / "STUB_ENVOY").read_text(),
                       "the resumed session got no wake after the old box cache disappeared")
 
     def test_each_named_session_gets_the_notice_with_its_own_launch_line(self) -> None:
@@ -1833,8 +1841,11 @@ class AgentboxMove(unittest.TestCase):
         self.set_panes({900: ("%5", "agents:5.1"), 902: ("%6", "agents:5.2")})
         self.set_containers({"ccccccccccccdddddddddddd": "grader-77"})
         write_stub(self.stubs, "df", 'if [[ "$*" == *target* ]]; then echo target; echo /mnt/nvme; else echo avail; echo 214748364800; fi')
-        sent = self.run_bash("move_image_bytes() { echo 280000000; }\ncmd_move --all")
+        senders = self.record_senders()
+        asker = "01a19700-0000-7000-8000-00000000d003"
+        sent = self.run_bash("move_image_bytes() { echo 280000000; }\ncmd_move --all", {"OMP_SESSION_ID": asker})
         self.assertEqual(sent.returncode, 0, sent.stderr)
+        self.assertEqual(senders.read_text(encoding="utf-8").splitlines(), [asker])
         notice = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
         self.assertIn("01a19700-0000-7000-8000-00000000d001", notice)
         self.assertIn("agentbox move --self", notice)
@@ -1928,14 +1939,14 @@ class AgentboxMove(unittest.TestCase):
         result = self.run_bash(f"MOVE_WAKE_WAIT=10\nMOVE_WAKE_TOTAL=10\nmove_wake {sid}")
         self.assertEqual(result.returncode, 0, result.stderr)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(sent[:5], ["send", "--no-session", "--message-file", "-", sid])
-        self.assertIn("not a person", sent[5])
+        self.assertEqual(sent[:4], ["send", "--message-file", "-", sid])
+        self.assertIn("not a person", sent[4])
 
     def test_a_boxs_waker_trades_under_the_session_it_wakes(self) -> None:
         """In a box the waker is the runner's restart wake (agentbox-run.ts), which has no
-        OMP_SESSION_ID, and its notice goes `--no-session`, so neither of its Envoy calls names a
-        session. A box's broker trade that names none is refused: envoy-credential exits 1, `envoy
-        ps` fails, and the session is never woken. In a box both calls carry AGENT_SECRETS_SESSION,
+        OMP_SESSION_ID, so neither of its Envoy calls names a session. A box's broker trade that
+        names none is refused: envoy-credential exits 1, `envoy ps` fails, and the session is never
+        woken. In a box both calls carry AGENT_SECRETS_SESSION,
         the name the Dispatch CLI trades the machine under for a request that acts as no session:
         the session the waker wakes. On the host, and where the variable is already set, nothing
         changes."""
@@ -1964,7 +1975,7 @@ class AgentboxMove(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), [f"ps {expected}", f"send {expected}"])
                 sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8").splitlines()
-                self.assertEqual(sent[:5], ["send", "--no-session", "--message-file", "-", sid])
+                self.assertEqual(sent[:4], ["send", "--message-file", "-", sid])
 
     def test_the_waker_logs_why_it_could_not_read_the_session_list(self) -> None:
         """`envoy ps --json` that fails is not a box slow to come up: agentbox-b329476e6638's
@@ -2022,7 +2033,7 @@ class AgentboxMove(unittest.TestCase):
                 self.assertEqual(why, logged, result.stdout)
                 self.assertEqual(count.read_text(encoding="utf-8").strip(), str(len(steps) + 1))
                 sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8").splitlines()
-                self.assertEqual(sent[:5], ["send", "--no-session", "--message-file", "-", sid])
+                self.assertEqual(sent[:4], ["send", "--message-file", "-", sid])
 
     def test_the_waker_never_notifies_the_old_registration(self) -> None:
         sid = "01a19700-0000-7000-8000-000000020003"
@@ -4469,7 +4480,8 @@ class AgentboxMove(unittest.TestCase):
 
     def test_a_copy_that_fails_before_the_hang_up_tells_the_lead_and_the_boxs_owner(self) -> None:
         """A move that stops before the hang-up leaves every session running, so none is DOWN and
-        nobody watches the log. Only the sessions were told before (2026-11-03)."""
+        nobody watches the log. Only the sessions were told before (2026-11-03). The mover keeps the
+        variables of the session that started it, and its notices name none of them."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
@@ -4478,8 +4490,13 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(self.move_to().returncode, 0)
         [job] = self.jobs()
         self.set_pids()
-        run = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_MOVE_RSYNC_TICK": "0"})
+        senders = self.record_senders()
+        run = self.run_bash(f'move_to_run "{job}"', {
+            "AGENTBOX_MOVE_RSYNC_TICK": "0",
+            **dict.fromkeys(("OMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "DISPATCH_SESSION_ID"), self.TO),
+        })
         self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertEqual(set(senders.read_text(encoding="utf-8").splitlines()), {""})
         self.assertIn("refused, nothing was hung up", run.stdout)
         sent = (self.root / "STUB_ENVOY").read_text(encoding="utf-8")
         self.assertIn("did NOT start and these sessions were not hung up", sent)
