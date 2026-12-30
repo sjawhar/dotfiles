@@ -8,17 +8,18 @@ description: "Use when you write, send or publish text a person reads: an ask, a
 ## Answering a question
 
 1. Answer the exact question, only it, in the order it was asked; anything else reads as evasion and the question comes again.
-2. Start from what happens, not from a setting, a flag or a name: the reader can reach the setting from the behaviour, not the reverse.
+2. Start from what happens, not from a setting, a flag or a name: the reader can reach the setting from the behaviour, not the reverse. Then give the setting or flag by its exact name.
 3. Define each term where you first use it, in literal words. No analogy: the reader cannot tell which part of one is true.
 
 ## Decisions and terms
 
-Do both in your first draft. Before any review reads it, check that each decision in it has its link and each coined name or term has its instance.
+Do both in your first draft. Before any review reads it, check that each decision in it has its link and each term has its exact name or its instance.
 
 1. Do not quote a person. Say what they asked for, in your own words and no wider than what they asked, with a link to where they said it. Nothing a person said is a rule unless they called it one.
    - Where they said it is a comment, ask or message on Dispatch, the issue tracker that the `dispatch` command reads and writes; `dispatch read --help` lists its link forms under `--ref`. Outside Dispatch (a pull-request body, a commit message, Slack), give its `https://` link.
    - A version of an artifact (a file or document attached to a Dispatch issue or project, `dispatch://KEY/artifact/<slug>@vN`) is not where they said it: link the comment, ask or message instead.
-2. Beside every coined name, abstraction or term the reader cannot already resolve, put one concrete instance: the actual file, number, id or example. A coined or undefined word is what a reader most often cannot read.
+2. Call a setting, command, file or field by its exact name, and say what it does. Never put a phrase of your own in its place: the reader cannot look it up, and in quotation marks it looks like a real setting.
+3. Beside every abstraction or other term the reader cannot already resolve, put one concrete instance: the actual file, number, id or example. A coined or undefined word is what a reader most often cannot read.
 
 ## Before you send
 
