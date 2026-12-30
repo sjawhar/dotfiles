@@ -34,6 +34,28 @@ def whole(above: str) -> str:
     return f"# Reviewer\n\n## Principles\n\n{above}\n## Working with Legion\n\n- daemon step\n"
 
 
+BUDGET = f"- **GitHub App budget.** Share the budget.\n  Wait on a refusal.{TYPED_TASK}\n  Declare a wait.{TASK_BY_COMMAND}\n"
+CI_READS = "- **CI reads.** Read the store first.\n  Read each log once.\n"
+BUDGET_OUT = "- **GitHub App budget.** Share the budget.\n  Wait on a refusal.\n"
+CI_OUT = "- **CI reads.** Read the store first.\n  Read each log once.\n"
+POD_PREAMBLE = (
+    "These are the **GitHub App budget** and **CI reads** sections that the CI instructions name."
+    + " They are not Legion-only steps: follow them, and give them with the CI instructions"
+    + " in each brief you write that can read GitHub.\n\n"
+)
+
+
+def pod_prompt(bullets: str) -> str:
+    return f"## From the pod role prompt\n\n{POD_PREAMBLE}{bullets}"
+
+
+def pod(sections: str) -> str:
+    return f"## In an issue's pod\n\n### Working with Legion\n\n- **Wakes.** Wait for the wake.\n  Do not poll.\n{sections}- **Human partner.** Use Dispatch.\n"
+
+
+POD = pod(BUDGET + CI_READS)
+
+
 @pytest.mark.parametrize(("kept", "dropped"), [(APPROVE, COMMENT), (TYPED_TASK, TASK_BY_COMMAND)])
 def test_keeps_one_variant_without_its_marker_and_drops_the_other(tmp_path: Path, kept: str, dropped: str) -> None:
     done = cut(tmp_path, whole(f"- plain\n- kept line{kept}\n- dropped line{dropped}\n"))
@@ -79,6 +101,80 @@ def test_a_stray_comment_in_a_common_part_stops(tmp_path: Path) -> None:
     assert "role prompt unavailable" in done.stderr
 
 
+def brief(pod_part: str) -> str:
+    return f"# Common\n\n# Implementer\n\n- typed task line\n\n{pod_part}{MECHANICS.read_text()}"
+
+
+FENCED_EXAMPLE = "```\n- **GitHub App budget.** An example, not policy.\n```\n"
+
+
+@pytest.mark.parametrize(
+    ("sections", "bullets"),
+    [
+        (BUDGET + CI_READS, BUDGET_OUT + CI_OUT),
+        *[(BUDGET + blank + CI_READS, BUDGET_OUT + CI_OUT) for blank in ("\n", " \n")],
+        *[
+            (
+                f"- **GitHub App budget.** Share the budget.\n{blank}  Wait on a refusal.\n" + CI_READS,
+                f"- **GitHub App budget.** Share the budget.\n{blank}  Wait on a refusal.\n" + CI_OUT,
+            )
+            for blank in ("\n", " \n", "\t\n")
+        ],
+        (
+            "- **GitHub App budget.** Share the budget.\n\tWait on a refusal.\n" + CI_READS,
+            "- **GitHub App budget.** Share the budget.\n\tWait on a refusal.\n" + CI_OUT,
+        ),
+        (
+            f"- **GitHub App budget.** Share the budget.{TYPED_TASK}\n"
+            + f"- **GitHub App budget.** Share it by command.{TASK_BY_COMMAND}\n"
+            + "  Wait on a refusal.\n"
+            + CI_READS,
+            BUDGET_OUT + CI_OUT,
+        ),
+        (BUDGET + CI_READS + "\n" + FENCED_EXAMPLE + "\n", BUDGET_OUT + CI_OUT),
+        (
+            BUDGET + "````markdown\n```\n- **CI reads.** An example, not policy.\n```\n````\n" + CI_READS,
+            BUDGET_OUT + CI_OUT,
+        ),
+        (
+            "- **GitHub App budget.** Share the budget.\n  ```\n  gh api graphql\n  ```\n" + CI_READS,
+            "- **GitHub App budget.** Share the budget.\n  ```\n  gh api graphql\n  ```\n" + CI_OUT,
+        ),
+    ],
+)
+def test_takes_the_budget_and_ci_sections_from_the_pod_role(legion: ServeLegion, sections: str, bullets: str) -> None:
+    done = legion("whole", pod_text=pod(sections))
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == brief(pod_prompt(bullets) + "\n")
+
+
+@pytest.mark.parametrize(
+    ("text", "why"),
+    [
+        (pod(CI_READS), '0 "GitHub App budget" and 1 "CI reads" sections'),
+        (pod(f"- **GitHub App budget.** Share it by command.{TASK_BY_COMMAND}\n" + CI_READS), '0 "GitHub App budget"'),
+        (
+            pod(BUDGET + f"- **CI reads.** Read the store by command.{TASK_BY_COMMAND}\n  Read each log once.\n"),
+            '1 "GitHub App budget" and 0 "CI reads" sections',
+        ),
+        (pod(BUDGET + CI_READS + CI_READS), '1 "GitHub App budget" and 2 "CI reads" sections'),
+        (pod(BUDGET + CI_READS + "  Ask <!-- aside --> first.\n"), "still holds <!--"),
+        (pod("<!--\n- **GitHub App budget.** Old text, not policy.\n-->\n" + CI_READS), "still holds <!--"),
+        (pod("\n" + FENCED_EXAMPLE + "\n" + CI_READS), '0 "GitHub App budget" and 1 "CI reads" sections'),
+        (
+            pod("- **GitHub App budget.** Share the budget.\nWait on a refusal.\n" + CI_READS),
+            'after the "GitHub App budget" section is not indented',
+        ),
+    ],
+)
+def test_stops_on_a_pod_role_file_it_does_not_read(legion: ServeLegion, text: str, why: str) -> None:
+    done = legion("whole", pod_text=text)
+    assert done.returncode == 1
+    assert done.stdout == ""
+    assert why in done.stderr
+    assert "role prompt unavailable" in done.stderr
+
+
 @pytest.fixture
 def legion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ServeLegion:
     curl = tmp_path / "curl"
@@ -103,15 +199,21 @@ fi
     curl.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
-    def serve(layout: str, script: Path = SCRIPT) -> subprocess.CompletedProcess[str]:
+    def serve(
+        layout: str, script: Path = SCRIPT, pod_text: str = POD, eol: str = "\n"
+    ) -> subprocess.CompletedProcess[str]:
+        def write(path: Path, text: str) -> None:
+            _ = path.write_text(text.replace("\n", eol))
+
         raw = tmp_path / f"raw.githubusercontent.com/{LEGION_REPO}/{LEGION_COMMIT}/{ROLES_PATH}"
         role_dir = raw if layout in {"whole", "unavailable"} else raw / "core"
         role_dir.mkdir(parents=True)
-        _ = (role_dir / "common.md").write_text("\n" if layout == "blank-common" else "# Common\n")
+        write(role_dir / "common.md", "\n" if layout == "blank-common" else "# Common\n")
         role = f"# Implementer\n\n- typed task line{TYPED_TASK}\n- task by command line{TASK_BY_COMMAND}\n"
         if role_dir == raw:
             role += "\n## Working with Legion\n\n- daemon step\n"
-        _ = (role_dir / "implementer.md").write_text("\n" if layout == "blank-role" else role)
+            write(raw / "pod.md", pod_text)
+        write(role_dir / "implementer.md", "\n" if layout == "blank-role" else role)
         if layout == "unavailable":
             (raw / "core").mkdir()
             _ = (raw / "core" / "common.md.status").write_text("503")
@@ -145,11 +247,19 @@ def skill_copy(tmp_path: Path, mechanics: str | None) -> Path:
     return script
 
 
-@pytest.mark.parametrize("layout", ["core", "whole"])
-def test_appends_the_skill_mechanics(legion: ServeLegion, layout: str) -> None:
-    done = legion(layout)
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+@pytest.mark.parametrize(("layout", "pod_part"), [("core", ""), ("whole", pod_prompt(BUDGET_OUT + CI_OUT) + "\n")])
+def test_appends_the_skill_mechanics(legion: ServeLegion, layout: str, pod_part: str, eol: str) -> None:
+    done = legion(layout, eol=eol)
     assert done.returncode == 0, done.stderr
-    assert done.stdout == f"# Common\n\n# Implementer\n\n- typed task line\n\n{MECHANICS.read_text()}"
+    assert done.stdout == brief(pod_part)
+
+
+def test_the_core_layout_names_no_pod_role_section(legion: ServeLegion) -> None:
+    done = legion("core")
+    assert done.returncode == 0, done.stderr
+    for name in ("GitHub App budget", "CI reads", "pod role prompt"):
+        assert name not in done.stdout
 
 
 def test_core_fetch_error_does_not_fall_back_to_whole_layout(legion: ServeLegion) -> None:

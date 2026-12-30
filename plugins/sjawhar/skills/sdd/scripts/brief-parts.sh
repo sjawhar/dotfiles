@@ -28,6 +28,7 @@ fetch_part() {
 
 cut_role() {
   awk '
+    { sub(/\r$/, "") }
     $0 == "## Working with Legion" { heads++; cut = 1; next }
     cut { next }
     { out = out $0 "\n"; if ($0 ~ /[^[:space:]]/) text = 1 }
@@ -36,6 +37,47 @@ cut_role() {
       if (!text) { print "the role file holds no text above \"## Working with Legion\"" > "/dev/stderr"; exit 1 }
       printf "%s", out
     }' || die "the role file does not cut as this script reads it"
+}
+
+pod_sections() {
+  awk '
+    function fence_of(line,   c, n) {
+      sub(/^ ? ? ?/, "", line)
+      c = substr(line, 1, 1)
+      if (c != "`" && c != "~") return ""
+      for (n = 1; substr(line, n + 1, 1) == c; n++) {}
+      return n >= 3 ? substr(line, 1, n) : ""
+    }
+    { sub(/\r$/, "") }
+    open != "" {
+      f = fence_of($0)
+      rest = $0
+      sub(/^ ? ? ?/, "", rest)
+      if (f != "" && substr(f, 1, 1) == substr(open, 1, 1) && length(f) >= length(open) && substr(rest, length(f) + 1) ~ /^[ \t]*$/) open = ""
+      next
+    }
+    /^[ \t]*$/ { if (take) blank = blank $0 "\n"; next }
+    take && /^[ \t]/ { out = out blank $0 "\n"; blank = ""; next }
+    (f = fence_of($0)) != "" { open = f; take = ""; blank = ""; next }
+    /^[ \t]/ { next }
+    take && blank == "" && !/^(- |#)/ {
+      print "a line after the \"" take "\" section is not indented and starts no item or heading: " $0 > "/dev/stderr"
+      bad = 1
+    }
+    { take = ""; blank = "" }
+    /^- \*\*GitHub App budget\.\*\* / { take = "GitHub App budget"; seen[take]++ }
+    /^- \*\*CI reads\.\*\* / { take = "CI reads"; seen[take]++ }
+    take { out = out $0 "\n" }
+    END {
+      if (bad) exit 1
+      if (seen["GitHub App budget"] != 1 || seen["CI reads"] != 1) {
+        print "the pod role file holds " seen["GitHub App budget"] + 0 " \"GitHub App budget\" and " seen["CI reads"] + 0 " \"CI reads\" sections, not 1 of each" > "/dev/stderr"
+        exit 1
+      }
+      printf "## From the pod role prompt\n\n"
+      printf "These are the **GitHub App budget** and **CI reads** sections that the CI instructions name. They are not Legion-only steps: follow them, and give them with the CI instructions in each brief you write that can read GitHub.\n\n"
+      printf "%s", out
+    }' || die "the pod role file does not read as this script reads it"
 }
 
 for_approve() {
@@ -49,7 +91,7 @@ for_approve() {
       }
       return 1
     }
-    { first = index($0, "<!--") }
+    { sub(/\r$/, ""); first = index($0, "<!--") }
     first && index(substr($0, first + 4), "<!--") {
       print "a line holds more than one <!--: " $0 > "/dev/stderr"
       bad = 1
@@ -113,6 +155,9 @@ else
     whole=$(fetch_part "$raw/$role.md")
     part cut_role <<<"$whole"
   fi
+  pod=$(fetch_part "$raw/pod.md")
+  pod=$(for_approve <<<"$pod")
+  part pod_sections <<<"$pod"
 fi
 join() {
   local first=1 text
