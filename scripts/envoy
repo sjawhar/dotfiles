@@ -678,10 +678,10 @@ Commands:
   seed-check FILE                         print none, empty, literal or command without sending a request
   help, -h, --help                        print this usage
 
-send and broadcast name the session in the environment as the sender. notify
-and send --no-session name none, so an automated notice does not show as the
-session that happened to run it.
---source envoy is the old name of send's --no-session.
+Every message is sent as source agent. send and broadcast also name the session
+in the environment as the sender. notify and send --no-session name none, so an
+automated notice does not show as the session that happened to run it.
+--source envoy is the old name of send's --no-session, and sends as agent too.
 
 send, notify and broadcast take the message either as --message-file <path>
 (- is stdin), whose bytes are sent exactly as they are — newlines, backticks
