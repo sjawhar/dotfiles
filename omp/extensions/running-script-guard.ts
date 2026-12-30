@@ -17,6 +17,7 @@ const GLOB_CHARS = /[*?[{]/;
 const DEFAULT_DEADLINE_MS = 2_000;
 const WALK_WALL_CAP_MS = 10_000;
 const WALK_TICK_MS = 50;
+const OMP_TOOL_CALL_DEADLINE_MS = 30_000;
 const DEADLINE_SETTING = process.env.OMP_RUNNING_SCRIPT_GUARD_MS;
 const SETTING_MS = DEADLINE_SETTING === undefined || DEADLINE_SETTING === "" ? DEFAULT_DEADLINE_MS : Number(DEADLINE_SETTING);
 const SETTING_INVALID = !Number.isFinite(SETTING_MS) || SETTING_MS <= 0;
@@ -102,21 +103,25 @@ async function matchTarget(target: string, holders: Holder[], globs: boolean): P
 	return [];
 }
 
-function refusal(holder: Holder, toolName: string): string {
+function refusal(holder: Holder, toolName: string, confirmed: boolean): string {
 	return [
-		`Running-script guard: nothing in this ${toolName} call ran. ${holder.file} is being run by pid ${holder.pid} (${holder.cmdline}).`,
+		confirmed
+			? `Running-script guard: nothing in this ${toolName} call ran. ${holder.file} is being run by pid ${holder.pid} (${holder.cmdline}).`
+			: `Running-script guard: nothing in this ${toolName} call ran. It could not confirm the shell holding ${holder.file} (pid ${holder.pid}) has exited: pid ${holder.pid} (${holder.cmdline}) was running the file when the check looked, and its second look did not finish in time.`,
 		`${toolName} rewrites the file in place. The running shell reads its script from the file as it goes, so the new version would make it run shifted or garbled lines.`,
 		`Wait for pid ${holder.pid} to finish, then send the call again; or write the new version to another name and \`mv\` it over ${path.basename(holder.file)} (a rename leaves the running copy reading the old file).`,
 	].join("\n");
 }
 
-async function findHolder(targets: string[], globs: boolean): Promise<Holder | undefined> {
+async function findHolder(targets: string[], globs: boolean, checking: { holder?: Holder }): Promise<Holder | undefined> {
 	const holders = await shellHeldFiles();
 	if (holders.length === 0) return undefined;
 	for (const target of targets) {
 		for (const holder of await matchTarget(target, holders, globs)) {
+			checking.holder = holder;
 			const now = await fs.stat(`/proc/${holder.pid}/fd/${holder.fd}`).catch(() => undefined);
 			if (now?.dev === holder.dev && now.ino === holder.ino) return holder;
+			checking.holder = undefined;
 		}
 	}
 	return undefined;
@@ -149,20 +154,29 @@ export default function runningScriptGuard(pi: ExtensionAPI): void {
 	const refuse = noProgressCap(pi, "running-script guard");
 	pi.on("tool_call", async (event: CallEvent, ctx: Ctx) => {
 		if (event.toolName !== "edit" && event.toolName !== "write" && event.toolName !== "ast_edit") return undefined;
+		const entered = performance.now();
+		const allow = (skipped?: () => void) => {
+			const took = performance.now() - entered;
+			if (took >= OMP_TOOL_CALL_DEADLINE_MS) {
+				pi.logger.warn("running-script-guard: check finished after omp's handler deadline; refused", { tool: event.toolName, tookMs: Math.round(took) });
+				return refuse(event, `Running-script guard: nothing in this ${event.toolName} call ran: the check finished after omp's ${OMP_TOOL_CALL_DEADLINE_MS / 1000} s handler deadline; a late answer does not authorize a write; retry. The check took ${(took / 1000).toFixed(1)} s.`);
+			}
+			skipped?.();
+			return undefined;
+		};
 		try {
 			const targets = targetsOf(event.toolName, event.input)
 				.map(raw => resolveTarget(raw, ctx.cwd))
 				.filter((t): t is string => t !== undefined);
-			if (targets.length === 0) return undefined;
-			const found = await within(findHolder(targets, event.toolName === "ast_edit"), WALK_DEADLINE_MS);
-			if (found === "expired") {
-				pi.logger.debug("running-script-guard: check took longer than its deadline; skipped", { tool: event.toolName, deadlineMs: WALK_DEADLINE_MS });
-				return undefined;
-			}
-			if (found) return refuse(event, refusal(found, event.toolName));
+			if (targets.length === 0) return allow();
+			const checking: { holder?: Holder } = {};
+			const found = await within(findHolder(targets, event.toolName === "ast_edit", checking), WALK_DEADLINE_MS);
+			if (found === "expired" && checking.holder) return refuse(event, refusal(checking.holder, event.toolName, false));
+			if (found === "expired") return allow(() => pi.logger.warn("running-script-guard: check took longer than its deadline; skipped", { tool: event.toolName, deadlineMs: WALK_DEADLINE_MS }));
+			if (found) return refuse(event, refusal(found, event.toolName, true));
+			return allow();
 		} catch (error) {
-			pi.logger.debug("running-script-guard: check skipped", { tool: event.toolName, error: errorText(error) });
+			return allow(() => pi.logger.debug("running-script-guard: check skipped", { tool: event.toolName, error: errorText(error) }));
 		}
-		return undefined;
 	});
 }

@@ -10,6 +10,9 @@ process.env.OMP_RUNNING_SCRIPT_GUARD_MS = "60000";
 const { default: runningScriptGuard } = await import("../running-script-guard");
 const SKIPPED = "running-script-guard: check took longer than its deadline; skipped";
 const BAD_SETTING = "running-script-guard: OMP_RUNNING_SCRIPT_GUARD_MS is not a positive finite number of milliseconds; using the 2000 ms default";
+const LATE = "the check finished after omp's 30 s handler deadline; a late answer does not authorize a write; retry";
+const LATE_LOG = "running-script-guard: check finished after omp's handler deadline; refused";
+const unconfirmed = (file: string, pid: number) => `could not confirm the shell holding ${file} (pid ${pid}) has exited`;
 
 async function guardWithSetting(setting: string | undefined): Promise<typeof runningScriptGuard> {
 	if (setting === undefined) delete process.env.OMP_RUNNING_SCRIPT_GUARD_MS;
@@ -193,7 +196,7 @@ describe("the running-script guard's 2 s deadline", () => {
 		expect(armedTicks.size).toBe(1);
 		const verdict = await pending;
 		const took = performance.now() - start;
-		expect({ block: verdict?.block, logs: g.logs, armed: armedTicks.size }).toEqual({ block: undefined, logs: [SKIPPED], armed: 0 });
+		expect({ block: verdict?.block, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual({ block: undefined, logs: [], warnings: [SKIPPED], armed: 0 });
 		expect(took).toBeGreaterThanOrEqual(2_000);
 		expect(took).toBeLessThan(3_000);
 		expect(await victim.finish()).toBe(AS_WRITTEN);
@@ -229,13 +232,63 @@ describe("a shell running the target, when omp's event loop stalls after the wal
 			}) as never),
 		);
 		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
-		expect({ state, block: verdict?.block, logs: g.logs, armed: armedTicks.size }).toEqual({
+		expect({ state, block: verdict?.block, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual({
 			state: exits ? expect.stringMatching(/^(Z|gone)$/) : "S",
 			block: exits ? undefined : true,
 			logs: [],
+			warnings: [],
 			armed: 0,
 		});
 		expect(await (exits ? victim.exited() : victim.finish())).toBe(SHORT_AS_WRITTEN);
+	}, 30_000);
+});
+
+function holdsInode(pid: number, file: string): boolean {
+	const { dev, ino } = fs.statSync(file);
+	return fs.readdirSync(`/proc/${pid}/fd`).some(fd => {
+		try {
+			const st = fs.statSync(`/proc/${pid}/fd/${fd}`);
+			return st.dev === dev && st.ino === ino;
+		} catch {
+			return false;
+		}
+	});
+}
+
+describe("a shell the walk saw running the target, when the guard looks at its descriptor a second time", () => {
+	test.each([
+		["and the second look finishes: the call is refused", false],
+		["and the second look is still pending at the deadline: the call is refused as unconfirmed, and the shell's script stays as it is", true],
+	])("%s", async (_name, delayed) => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const victim = await run(dir, { short: true });
+		const realStat = fsp.stat;
+		const reads = new Map<string, number>();
+		fsSpies.push(
+			spyOn(fsp, "stat").mockImplementation(((file: string) => {
+				if (typeof file === "string" && file.startsWith(`/proc/${victim.pid}/fd/`)) {
+					const n = (reads.get(file) ?? 0) + 1;
+					reads.set(file, n);
+					if (delayed && n === 2) return Promise.withResolvers().promise;
+				}
+				return realStat(file);
+			}) as never),
+		);
+		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
+		const live = { state: procState(victim.pid), holds: holdsInode(victim.pid, victim.script) };
+		if (!verdict?.block) fs.writeFileSync(victim.script, NEW);
+		const output = await victim.finish();
+		expect({ live, rechecked: [...reads.values()].filter(n => n === 2).length, block: verdict?.block, reason: verdict?.reason, logs: g.logs, warnings: g.warnings, armed: armedTicks.size, output }).toEqual({
+			live: { state: "S", holds: true },
+			rechecked: 1,
+			block: true,
+			reason: expect.stringContaining(delayed ? unconfirmed(victim.script, victim.pid) : `${victim.script} is being run by pid ${victim.pid}`),
+			logs: [],
+			warnings: [],
+			armed: 0,
+			output: SHORT_AS_WRITTEN,
+		});
 	}, 30_000);
 });
 
@@ -255,7 +308,7 @@ describe("the OMP_RUNNING_SCRIPT_GUARD_MS setting", () => {
 		}
 		expect(took ?? Number.POSITIVE_INFINITY).toBeLessThan(10_000 + 1_000 + 500);
 		const verdict = await pending;
-		expect({ block: verdict?.block, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual({ block: undefined, logs: [SKIPPED], warnings: [], armed: 0 });
+		expect({ block: verdict?.block, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual({ block: undefined, logs: [], warnings: [SKIPPED], armed: 0 });
 	}, 60_000);
 
 	test.each(["NaN", "-1", "0", "Infinity"])("of %s is rejected with one warning, and a hung walk goes through at the 2 s default", async setting => {
@@ -265,8 +318,34 @@ describe("the OMP_RUNNING_SCRIPT_GUARD_MS setting", () => {
 		const start = performance.now();
 		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
 		const took = performance.now() - start;
-		expect({ block: verdict?.block, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual({ block: undefined, logs: [SKIPPED], warnings: [BAD_SETTING], armed: 0 });
+		expect({ block: verdict?.block, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual({ block: undefined, logs: [], warnings: [BAD_SETTING, SKIPPED], armed: 0 });
 		expect(took).toBeGreaterThanOrEqual(2_000);
 		expect(took).toBeLessThan(3_000);
 	}, 30_000);
+});
+
+describe("omp's 30 s tool-call handler deadline", () => {
+	test.each([
+		["does not stall: the hung walk goes through at the 8 s deadline", 0],
+		["stalls 24.7 s from 6.5 s after the call, so the check ends past 30 s: the late answer is refused", 24_700],
+	])("with the 8 s setting and a hung walk, when omp's event loop %s", async (_name, stallMs) => {
+		const dir = workdir();
+		const g = guard(dir, await guardWithSetting("8000"));
+		hangProcWalk();
+		const start = performance.now();
+		const pending = g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
+		if (stallMs > 0) {
+			await Bun.sleep(6_500);
+			stall(stallMs);
+		}
+		const verdict = await pending;
+		const took = performance.now() - start;
+		expect({ block: verdict?.block, reason: verdict?.reason, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual(
+			stallMs > 0
+				? { block: true, reason: expect.stringContaining(LATE), logs: [], warnings: [LATE_LOG], armed: 0 }
+				: { block: undefined, reason: undefined, logs: [], warnings: [SKIPPED], armed: 0 },
+		);
+		expect(took).toBeGreaterThanOrEqual(stallMs > 0 ? 30_000 : 8_000);
+		expect(took).toBeLessThan(stallMs > 0 ? 33_000 : 10_500);
+	}, 60_000);
 });
