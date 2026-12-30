@@ -28,7 +28,7 @@ fetch_part() {
 
 cut_role() {
   awk '
-    { sub(/\r$/, "") }
+    { if (substr($0, length($0), 1) == "\r") $0 = substr($0, 1, length($0) - 1) }
     $0 == "## Working with Legion" { heads++; cut = 1; next }
     cut { next }
     { out = out $0 "\n"; if ($0 ~ /[^[:space:]]/) text = 1 }
@@ -41,19 +41,22 @@ cut_role() {
 
 pod_sections() {
   awk '
+    function lead(line,   n) {
+      for (n = 0; n < 3 && substr(line, n + 1, 1) == " "; n++) {}
+      return n
+    }
     function fence_of(line,   c, n) {
-      sub(/^ ? ? ?/, "", line)
+      line = substr(line, lead(line) + 1)
       c = substr(line, 1, 1)
       if (c != "`" && c != "~") return ""
       for (n = 1; substr(line, n + 1, 1) == c; n++) {}
-      return n >= 3 ? substr(line, 1, n) : ""
+      if (n < 3) return ""
+      return substr(line, 1, n)
     }
-    { sub(/\r$/, "") }
+    { if (substr($0, length($0), 1) == "\r") $0 = substr($0, 1, length($0) - 1) }
     open != "" {
       f = fence_of($0)
-      rest = $0
-      sub(/^ ? ? ?/, "", rest)
-      if (f != "" && substr(f, 1, 1) == substr(open, 1, 1) && length(f) >= length(open) && substr(rest, length(f) + 1) ~ /^[ \t]*$/) open = ""
+      if (f != "" && substr(f, 1, 1) == substr(open, 1, 1) && length(f) >= length(open) && substr($0, lead($0) + length(f) + 1) ~ /^[ \t]*$/) open = ""
       next
     }
     /^[ \t]*$/ { if (take) blank = blank $0 "\n"; next }
@@ -83,23 +86,30 @@ pod_sections() {
 
 for_approve() {
   awk '
-    function drops(name, kept, dropped) {
+    function ends(suffix) {
+      return length($0) >= length(suffix) && substr($0, length($0) - length(suffix) + 1) == suffix
+    }
+    function drops(name, kept, dropped,   marker) {
       if (!index($0, "<!-- " name ":")) return 0
-      if (sub(" <!-- " name ": " kept " -->$", "")) return 0
-      if ($0 !~ " <!-- " name ": " dropped " -->$") {
+      marker = " <!-- " name ": " kept " -->"
+      if (ends(marker)) { $0 = substr($0, 1, length($0) - length(marker)); return 0 }
+      if (!ends(" <!-- " name ": " dropped " -->")) {
         print "a " name " marker names neither " kept " nor " dropped " at the end of its line: " $0 > "/dev/stderr"
         bad = 1
       }
       return 1
     }
-    { sub(/\r$/, ""); first = index($0, "<!--") }
+    {
+      if (substr($0, length($0), 1) == "\r") $0 = substr($0, 1, length($0) - 1)
+      first = index($0, "<!--")
+    }
     first && index(substr($0, first + 4), "<!--") {
       print "a line holds more than one <!--: " $0 > "/dev/stderr"
       bad = 1
       next
     }
     drops("review_on_github", "approve", "comment") { next }
-    drops("task_by_command", "no", "yes") { next }
+    drops("task_by_command", "yes", "no") { next }
     { out = out $0 "\n" }
     END {
       if (bad) exit 1

@@ -22,8 +22,8 @@ ServeLegion = Callable[..., subprocess.CompletedProcess[str]]
 
 def run(tmp_path: Path, mode: str, text: str) -> subprocess.CompletedProcess[str]:
     part = tmp_path / "part.md"
-    _ = part.write_text(text)
-    return subprocess.run(["bash", str(SCRIPT), mode, str(part)], capture_output=True, text=True)
+    _ = part.write_text(text, encoding="utf-8")
+    return subprocess.run(["bash", str(SCRIPT), mode, str(part)], capture_output=True, encoding="utf-8")
 
 
 def cut(tmp_path: Path, text: str) -> subprocess.CompletedProcess[str]:
@@ -34,10 +34,16 @@ def whole(above: str) -> str:
     return f"# Reviewer\n\n## Principles\n\n{above}\n## Working with Legion\n\n- daemon step\n"
 
 
+TYPED_TASK_LINE = "- Follow the task’s completion instructions. Call `handoff_complete` with your handoff."
+TASK_BY_COMMAND_LINE = "- Follow the task’s completion instructions. Give the pushed revision."
+ROLE = f"# Implementer\n\n{TYPED_TASK_LINE}{TYPED_TASK}\n{TASK_BY_COMMAND_LINE}{TASK_BY_COMMAND}\n"
 COMMENTS = "- **Comments and guides.** Read the final diff.\n  Keep reasons.\n"
-BUDGET = f"- **GitHub App budget.** Share the budget.\n  Wait on a refusal.{TYPED_TASK}\n  Declare a wait.{TASK_BY_COMMAND}\n"
+BUDGET = (
+    "- **GitHub App budget.** Share the budget.\n  Wait on a refusal.\n"
+    + f"  Resend as the typed task says.{TYPED_TASK}\n  Resend as the task's command says.{TASK_BY_COMMAND}\n"
+)
 CI_READS = "- **CI reads.** Read the store first.\n  Read each log once.\n"
-BUDGET_OUT = "- **GitHub App budget.** Share the budget.\n  Wait on a refusal.\n"
+BUDGET_OUT = "- **GitHub App budget.** Share the budget.\n  Wait on a refusal.\n  Resend as the task's command says.\n"
 CI_OUT = "- **CI reads.** Read the store first.\n  Read each log once.\n"
 POD_PREAMBLE = (
     "These sections are not Legion-only steps: follow them. Where the role text tells you to give a worker"
@@ -61,7 +67,7 @@ def pod(sections: str, principles: str = COMMENTS) -> str:
 POD = pod(BUDGET + CI_READS)
 
 
-@pytest.mark.parametrize(("kept", "dropped"), [(APPROVE, COMMENT), (TYPED_TASK, TASK_BY_COMMAND)])
+@pytest.mark.parametrize(("kept", "dropped"), [(APPROVE, COMMENT), (TASK_BY_COMMAND, TYPED_TASK)])
 def test_keeps_one_variant_without_its_marker_and_drops_the_other(tmp_path: Path, kept: str, dropped: str) -> None:
     done = cut(tmp_path, whole(f"- plain\n- kept line{kept}\n- dropped line{dropped}\n"))
     assert done.returncode == 0, done.stderr
@@ -75,8 +81,8 @@ def test_keeps_one_variant_without_its_marker_and_drops_the_other(tmp_path: Path
         (whole("- plain\n") + "## Working with Legion\n", '2 "## Working with Legion" headings'),
         ("\n## Working with Legion\n\n- daemon step\n", "no text above"),
         (whole("- maybe line <!-- review_on_github: maybe -->\n"), "names neither approve nor comment"),
-        (whole("- maybe line <!-- task_by_command: maybe -->\n"), "names neither no nor yes"),
-        (whole(f"- line{TYPED_TASK} and text\n"), "names neither no nor yes at the end of its line"),
+        (whole("- maybe line <!-- task_by_command: maybe -->\n"), "names neither yes nor no"),
+        (whole(f"- line{TASK_BY_COMMAND} and text\n"), "names neither yes nor no at the end of its line"),
         (whole("- launcher line <!-- run_by_launcher: yes -->\n"), "still holds <!--"),
         (whole(f"- line <!-- run_by_launcher: yes -->{TASK_BY_COMMAND}\n"), "more than one <!--"),
         (whole(f"- line <!-- task_by_command: maybe -->{TASK_BY_COMMAND}\n"), "more than one <!--"),
@@ -107,7 +113,7 @@ def test_a_stray_comment_in_a_common_part_stops(tmp_path: Path) -> None:
 
 
 def brief(pod_part: str) -> str:
-    return f"# Common\n\n# Implementer\n\n- typed task line\n\n{pod_part}{MECHANICS.read_text()}"
+    return f"# Common\n\n# Implementer\n\n{TASK_BY_COMMAND_LINE}\n\n{pod_part}{MECHANICS.read_text(encoding='utf-8')}"
 
 
 FENCED_EXAMPLE = "```\n- **GitHub App budget.** An example, not policy.\n```\n"
@@ -130,11 +136,11 @@ FENCED_EXAMPLE = "```\n- **GitHub App budget.** An example, not policy.\n```\n"
             "- **GitHub App budget.** Share the budget.\n\tWait on a refusal.\n" + CI_OUT,
         ),
         (
-            f"- **GitHub App budget.** Share the budget.{TYPED_TASK}\n"
-            + f"- **GitHub App budget.** Share it by command.{TASK_BY_COMMAND}\n"
+            f"- **GitHub App budget.** Share it as the typed task says.{TYPED_TASK}\n"
+            + f"- **GitHub App budget.** Share it as the task's command says.{TASK_BY_COMMAND}\n"
             + "  Wait on a refusal.\n"
             + CI_READS,
-            BUDGET_OUT + CI_OUT,
+            "- **GitHub App budget.** Share it as the task's command says.\n  Wait on a refusal.\n" + CI_OUT,
         ),
         (BUDGET + CI_READS + "\n" + FENCED_EXAMPLE + "\n", BUDGET_OUT + CI_OUT),
         (
@@ -168,10 +174,10 @@ def test_takes_the_budget_and_ci_sections_from_the_pod_role(legion: ServeLegion,
             "- **Comments and guides.** Read the final diff.\n\tKeep reasons.\n",
         ),
         (
-            f"- **Comments and guides.** Read the final diff.{TYPED_TASK}\n"
-            + f"- **Comments and guides.** Read the diff by command.{TASK_BY_COMMAND}\n"
+            f"- **Comments and guides.** Read the diff as the typed task says.{TYPED_TASK}\n"
+            + f"- **Comments and guides.** Read the diff as the task's command says.{TASK_BY_COMMAND}\n"
             + "  Keep reasons.\n",
-            COMMENTS,
+            "- **Comments and guides.** Read the diff as the task's command says.\n  Keep reasons.\n",
         ),
         (COMMENTS + "\n```\n- **Comments and guides.** An example, not policy.\n```\n", COMMENTS),
     ],
@@ -188,9 +194,9 @@ def test_takes_the_comments_and_guides_section_from_the_pod_role(
     ("text", "why"),
     [
         (pod(CI_READS), '0 "GitHub App budget" and 1 "CI reads" sections'),
-        (pod(f"- **GitHub App budget.** Share it by command.{TASK_BY_COMMAND}\n" + CI_READS), '0 "GitHub App budget"'),
+        (pod(f"- **GitHub App budget.** Share it as the typed task says.{TYPED_TASK}\n" + CI_READS), '0 "GitHub App budget"'),
         (
-            pod(BUDGET + f"- **CI reads.** Read the store by command.{TASK_BY_COMMAND}\n  Read each log once.\n"),
+            pod(BUDGET + f"- **CI reads.** Read as the typed task says.{TYPED_TASK}\n  Read each log once.\n"),
             '1 "GitHub App budget" and 0 "CI reads" sections',
         ),
         (pod(BUDGET + CI_READS + CI_READS), '1 "GitHub App budget" and 2 "CI reads" sections'),
@@ -203,7 +209,7 @@ def test_takes_the_comments_and_guides_section_from_the_pod_role(
         ),
         (pod(BUDGET + CI_READS, ""), '0 "Comments and guides", 1 "GitHub App budget" and 1 "CI reads" sections'),
         (
-            pod(BUDGET + CI_READS, f"- **Comments and guides.** Read the diff by command.{TASK_BY_COMMAND}\n  Keep reasons.\n"),
+            pod(BUDGET + CI_READS, f"- **Comments and guides.** Read the diff as the typed task says.{TYPED_TASK}\n  Keep reasons.\n"),
             '0 "Comments and guides"',
         ),
         (pod(BUDGET + CI_READS, COMMENTS + "\n" + COMMENTS), '2 "Comments and guides"'),
@@ -258,13 +264,13 @@ fi
         layout: str, script: Path = SCRIPT, pod_text: str = POD, eol: str = "\n"
     ) -> subprocess.CompletedProcess[str]:
         def write(path: Path, text: str) -> None:
-            _ = path.write_text(text.replace("\n", eol))
+            _ = path.write_text(text.replace("\n", eol), encoding="utf-8")
 
         raw = tmp_path / f"raw.githubusercontent.com/{LEGION_REPO}/{LEGION_COMMIT}/{ROLES_PATH}"
         role_dir = raw if layout in {"whole", "unavailable"} else raw / "core"
         role_dir.mkdir(parents=True)
         write(role_dir / "common.md", "\n" if layout == "blank-common" else "# Common\n")
-        role = f"# Implementer\n\n- typed task line{TYPED_TASK}\n- task by command line{TASK_BY_COMMAND}\n"
+        role = ROLE
         if role_dir == raw:
             role += "\n## Working with Legion\n\n- daemon step\n"
             write(raw / "pod.md", pod_text)
@@ -284,7 +290,7 @@ exec "$(command -p -v cat)" "$@"
 """)
             cat.chmod(0o755)
         return subprocess.run(
-            ["bash", str(script), "implement", LEGION_COMMIT], capture_output=True, text=True
+            ["bash", str(script), "implement", LEGION_COMMIT], capture_output=True, encoding="utf-8"
         )
 
     return serve
@@ -298,7 +304,7 @@ def skill_copy(tmp_path: Path, mechanics: str | None) -> Path:
     _ = shutil.copy2(SCRIPT, script)
     if mechanics is not None:
         (tmp_path / "skill" / "assets").mkdir()
-        _ = (tmp_path / "skill" / "assets" / "interactive.md").write_text(mechanics)
+        _ = (tmp_path / "skill" / "assets" / "interactive.md").write_text(mechanics, encoding="utf-8")
     return script
 
 
@@ -308,6 +314,15 @@ def test_appends_the_skill_mechanics(legion: ServeLegion, layout: str, pod_part:
     done = legion(layout, eol=eol)
     assert done.returncode == 0, done.stderr
     assert done.stdout == brief(pod_part)
+
+
+@pytest.mark.parametrize("layout", ["core", "whole"])
+def test_the_implement_brief_names_no_legion_completion_tool(legion: ServeLegion, layout: str) -> None:
+    done = legion(layout)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.count(TASK_BY_COMMAND_LINE) == 1
+    assert "handoff_complete" not in done.stdout
+    assert "<!--" not in done.stdout
 
 
 def test_the_core_layout_names_no_pod_role_section(legion: ServeLegion) -> None:
