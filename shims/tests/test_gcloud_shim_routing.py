@@ -11,6 +11,7 @@ the tests never read or write Sami's real ~/.config/gcloud.
 """
 
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -83,9 +84,23 @@ LOGIN_CONFIGURATION = "work"
 OVERLAY_ENV = (
     "# the values shims/gcloud reads from the private overlay\n"
     f"GCLOUD_USER_LOGIN_CONFIGURATION={LOGIN_CONFIGURATION}\n"
-    "GCLOUD_APPLIER=applier@example-project.iam.gserviceaccount.com\n"
-    "GCLOUD_BREAK_GLASS_URL=https://example.com/docs/break-glass.md\n"
 )
+# The overlay file whose lines an agent refusal prints after the box identity, and neutral lines for it.
+AGENT_ROUTE = "gcloud/agent-route.txt"
+ROUTE_LINES = (
+    "A read goes through example-reader (READER_REASON='<issue key>: <each object read>' example-reader gcloud ...).",
+    "A production change goes through the CI of example-org.",
+    "A step only a person can make: ask that person, citing https://example.com/docs/steps.md.",
+)
+# The sha256 and length of each lowercased work word the shim must not hold: the words belong to the
+# overlay's agent route, so this public file holds only their digests.
+ROUTE_WORK_WORDS = {
+    "ae19971408c3e3a1970b9245c7bc1789afe51970ff5606fc8fd340902b5fbb33": 9,
+    "395ad0fd91cf0d253810f1e0396bef24b84111ecf5015340f0c6d496a20af4b3": 11,
+    "c96eccac919d1eda09a824dd67bb80edd66987fbd04e231516f45a850016f192": 8,
+    "e5968c3bfe7cb3d904ad51dc280d3da9d4829dbaa11414ada4d8f305adf87a0a": 15,
+    "3fcabe200117fdc94335282044b396a4749a2e4fe94a445f922be658d19e7267": 7,
+}
 
 
 class GcloudRouting(unittest.TestCase):
@@ -112,6 +127,9 @@ class GcloudRouting(unittest.TestCase):
         self.overlay_env = self.stub_dir / "dotfiles" / ".secrets" / "dotfiles" / "env.sh"
         self.overlay_env.parent.mkdir(parents=True)
         self.overlay_env.write_text(OVERLAY_ENV, encoding="utf-8")
+        route = self.overlay_env.parent / AGENT_ROUTE
+        route.parent.mkdir()
+        _ = route.write_text("".join(f"{line}\n" for line in ROUTE_LINES), encoding="utf-8")
         self.env = {
             "PATH": f"{self.stub_dir}:{SHIMS}:/usr/bin:/bin",
             "HOME": str(self.fake_home),
@@ -1077,29 +1095,17 @@ class GcloudRouting(unittest.TestCase):
         ({}, ["beta", "auth", "application-default", "login", "--no-launch-browser"]),
         ({}, ["auth", "application-default", "revoke"]),
     )
-    BREAK_GLASS_URL = "https://example.com/docs/break-glass.md"
     APPLIER = "applier@example-project.iam.gserviceaccount.com"
 
     def assert_agent_refusal(self, result: subprocess.CompletedProcess[str]) -> None:
-        """Every agent-session refusal: nothing ran, and the text names the box identity, the CI
-        route, the admin routes of a by-hand production step (not the applier, which the box
-        identity no longer impersonates), and the break-glass page, and tells the agent to run no
-        sign-in."""
+        """Every agent-session refusal: nothing ran, and the text names the box identity, prints each
+        line of the overlay's gcloud/agent-route.txt as it is, and tells the agent to run no sign-in."""
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertNotIn("SHOULD-NOT-RUN", result.stdout)
         self.assertIn("gcloud shim: REFUSED in an agent session", result.stderr)
-        self.assertIn("box identity", result.stderr)
-        self.assertIn("CI apply", result.stderr)
-        self.assertIn("GCP_ADMIN", result.stderr)
-        self.assertIn("one-hour", result.stderr)
-        self.assertIn("SAMI_GCLOUD", result.stderr)
-        self.assertIn(f"never as the applier account {self.APPLIER}", result.stderr)
+        self.assertIn("Instead: your session's own work runs as the box identity, configuration box", result.stderr)
+        self.assertIn("".join(f"  {line}\n" for line in ROUTE_LINES), result.stderr)
         self.assertNotIn("own login", result.stderr)
-        self.assertNotIn(f"CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT={self.APPLIER}", result.stderr)
-        self.assertIn("gcloud-reader", result.stderr)
-        self.assertIn("GCLOUD_READER_REASON", result.stderr)
-        self.assertIn("dispatch ask", result.stderr)
-        self.assertIn(self.BREAK_GLASS_URL, result.stderr)
         self.assertNotIn("gcloud auth login", result.stderr)
 
     def write_user_adc(self) -> Path:
@@ -1119,26 +1125,41 @@ class GcloudRouting(unittest.TestCase):
                     self.assertIn(str(adc), result.stderr)
         self.assertEqual(adc.read_text(encoding="utf-8"), '{"type":"authorized_user"}\n')
 
-    def test_without_the_overlay_an_agent_refusal_leaves_out_the_applier_and_the_page_and_says_so(self):
-        self.write_user_adc()
-        self.overlay_env.unlink()
+    def test_an_agent_refusal_prints_the_overlays_route_and_no_value_of_its_own(self):
+        """The route after the box identity is the overlay file's, line by line; the caller's
+        GCLOUD_APPLIER and GCLOUD_BREAK_GLASS_URL add nothing, and nothing is said to be missing."""
+        _ = self.write_user_adc()
+        self.stub_gcloud_that_must_not_run()
+        result = self.run_shim({**self.AGENT_MARKERS[0], "GCLOUD_APPLIER": "caller@example.com",
+                                "GCLOUD_BREAK_GLASS_URL": "https://example.com/own"},
+                               args=["auth", "login", "--update-adc"])
+        self.assert_agent_refusal(result)
+        self.assertNotIn("caller@example.com", result.stderr)
+        self.assertNotIn("https://example.com/own", result.stderr)
+        self.assertNotIn("private overlay", result.stderr)
+
+    def test_without_the_overlays_route_an_agent_refusal_says_so_in_one_line(self):
+        """Without gcloud/agent-route.txt the refusal keeps the box identity, prints no route line,
+        and says in one line that the rest of the route comes from the overlay."""
+        _ = self.write_user_adc()
+        (self.overlay_env.parent / AGENT_ROUTE).unlink()
         self.stub_gcloud_that_must_not_run()
         result = self.run_shim(self.AGENT_MARKERS[0], args=["auth", "login", "--update-adc"])
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("gcloud shim: REFUSED in an agent session", result.stderr)
-        self.assertIn("never as the applier account, which is being retired", result.stderr)
-        self.assertIn("cites the break-glass page", result.stderr)
-        self.assertNotIn(self.APPLIER, result.stderr)
-        self.assertNotIn(self.BREAK_GLASS_URL, result.stderr)
-        self.assertIn("Each value left out above (GCLOUD_APPLIER,GCLOUD_BREAK_GLASS_URL) comes from the private "
-                      "overlay at", result.stderr)
-        with self.subTest("the caller's own value wins"):
-            result = self.run_shim({**self.AGENT_MARKERS[0], "GCLOUD_APPLIER": "caller@example.com",
-                                    "GCLOUD_BREAK_GLASS_URL": "https://example.com/own"},
-                                   args=["auth", "login", "--update-adc"])
-            self.assertIn("never as the applier account caller@example.com,", result.stderr)
-            self.assertIn("cites https://example.com/own,", result.stderr)
-            self.assertNotIn("private overlay", result.stderr)
+        self.assertIn("Instead: your session's own work runs as the box identity, configuration box", result.stderr)
+        for line in ROUTE_LINES:
+            self.assertNotIn(line, result.stderr)
+        missing = [line for line in result.stderr.splitlines() if "comes from the private overlay" in line]
+        self.assertEqual(len(missing), 1, result.stderr)
+        self.assertIn(AGENT_ROUTE, missing[0])
+        self.assertIn(f"comes from the private overlay at {self.overlay_env.parent}", missing[0])
+
+    def test_the_shim_holds_no_work_word_of_the_agent_route(self):
+        text = (SHIMS / "gcloud").read_text(encoding="utf-8").lower()
+        found = sorted({text[i:i + n] for digest, n in ROUTE_WORK_WORDS.items() for i in range(len(text) - n + 1)
+                        if hashlib.sha256(text[i:i + n].encode()).hexdigest() == digest})
+        self.assertEqual(found, [])
 
     def test_agent_session_refusal_names_the_account_the_login_would_write(self):
         (self.configs_dir / "config_gws-personal").write_text("[core]\naccount = someone@example.com\n",

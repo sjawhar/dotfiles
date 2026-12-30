@@ -38,7 +38,6 @@ In `~/.dotfiles`, do not run `jj rebase` onto main, `git pull`, `git rebase`, `g
 
 - Personal vs. company boundary: company infrastructure repositories must not reference `~/.dotfiles`, and the dotfiles install is not part of company machine provisioning.
 - Envoy tools exist only in Sami's own sessions: do not tell anyone else to use them.
-- On the devbox, `~/.config/legion/envoy.json` holds Sami's personal Dispatch agent token (Dispatch's whoami answers kind `agent`, scope `person`), not the shared agent token, which is being removed. A session may use it for Dispatch requests. Never print or commit it.
 - systemd user lingering must stay enabled (`loginctl enable-linger <user>`): without it the user's services die with the last login session. Cleanup of "lingering processes" is unrelated; do not disable linger.
 - To show Sami a file on a dev box, send the URL `forward url <path>` prints. A `file://` link or a hand-written `localhost` link opens the path on the wrong machine. `forward port <port>…` makes a port on a dev box, or in an agent box, reach his laptop's `localhost`.
 - A dev box reaches the laptop's YubiKey through forward's pcsc channel (`forward doctor` shows it). On the laptop, polkit refuses PC/SC to SSH-session processes and permits systemd `--user` ones: test with `systemd-run --user`, never a raw SSH shell.

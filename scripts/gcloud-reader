@@ -1,15 +1,73 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: GCLOUD_READER_REASON='<key>: <read>' gcloud-reader [--as metadata|legion|root-state] [--id-token AUDIENCE | --aws-role ARN] [--] <command...>"
+usage="usage: GCLOUD_READER_REASON='<key>: <read>' gcloud-reader [--as PROFILE] [--id-token AUDIENCE | --aws-role ARN] [--] <command...> (profiles from GCLOUD_READER_PROFILES)"
+
+if [ -z "${DOTFILES_DIR:-}" ]; then
+  DOTFILES_DIR="$(readlink -f -- "${BASH_SOURCE[0]}")"
+  DOTFILES_DIR="${DOTFILES_DIR%/scripts/*}"
+fi
+export DOTFILES_DIR
+# shellcheck source=SCRIPTDIR/overlay-env.sh
+. "$DOTFILES_DIR/scripts/overlay-env.sh"
+
+# The reader profiles are work values, from the caller or else from the private overlay's env.sh:
+# GCLOUD_READER_PROFILES, space-separated PROFILE=SECRET entries, where SECRET is the broker secret
+# that releases a token of the profile's reader account and the first entry is the default; and
+# GCLOUD_READER_ID_PROFILE, the profile whose reader account --id-token and --aws-role mint an ID
+# token of.
+work_value() {
+  local value=${!1:-}
+  [ -n "$value" ] || value=$(dotfiles_overlay_value "$1") || value=''
+  [ -n "$value" ] || return 1
+  printf '%s' "$value"
+}
+
+# read_profiles fills names and secrets from GCLOUD_READER_PROFILES; status 1 when it is unset. A
+# secret names the variable the broker's client exports the token in, so it must be a variable name.
+read_profiles() {
+  local table entry
+  local -a entries
+  table=$(work_value GCLOUD_READER_PROFILES) || return 1
+  read -r -a entries <<<"$table"
+  names=() secrets=()
+  for entry in "${entries[@]}"; do
+    [[ $entry =~ ^([^=]+)=([A-Za-z_][A-Za-z0-9_]*)$ ]] || {
+      echo "gcloud-reader: GCLOUD_READER_PROFILES holds '$entry', not PROFILE=SECRET with SECRET a variable name" >&2
+      exit 1
+    }
+    names+=("${BASH_REMATCH[1]}")
+    secrets+=("${BASH_REMATCH[2]}")
+  done
+  [ ${#names[@]} -gt 0 ]
+}
+missing_profiles() {
+  dotfiles_overlay_missing "gcloud-reader: GCLOUD_READER_PROFILES, the reader profiles and the broker secret of each,"
+}
+missing_id_profile() {
+  dotfiles_overlay_missing "gcloud-reader: GCLOUD_READER_ID_PROFILE, the profile whose reader account --id-token and --aws-role mint an ID token of,"
+}
+
 case "${1:-}" in
-  -h|--help) echo "$usage"; exit 0 ;;
+  -h|--help)
+    echo "$usage"
+    if read_profiles; then
+      if id_profile=$(work_value GCLOUD_READER_ID_PROFILE); then
+        echo "profiles: ${names[*]} (the first is the default); --id-token and --aws-role need --as $id_profile"
+      else
+        echo "profiles: ${names[*]} (the first is the default)"
+        missing_id_profile
+      fi
+    else
+      missing_profiles
+    fi
+    exit 0 ;;
 esac
 
-as=metadata id_audience='' role=''
+as='' as_given='' id_audience='' role=''
 while [ $# -gt 0 ]; do
   case $1 in
-    --as) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; as=$2 ;;
+    --as) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; as=$2 as_given=1 ;;
     --id-token|--aws-role)
       [ -n "${2:-}" ] || { echo "gcloud-reader: $1 takes a value" >&2; echo "$usage" >&2; exit 2; }
       if [ "$1" = --id-token ]; then id_audience=$2; else role=$2; fi ;;
@@ -17,34 +75,35 @@ while [ $# -gt 0 ]; do
   esac
   shift 2
 done
-case $as in
-  metadata) secret=METADATA_READ ;;
-  legion) secret=LEGION_READ ;;
-  root-state) secret=ROOT_STATE_READ ;;
-  *) echo "gcloud-reader: --as takes metadata, legion or root-state, not '$as'" >&2; echo "$usage" >&2; exit 2 ;;
-esac
-if [ -n "$id_audience$role" ]; then
-  [ "$as" = legion ] || { echo "gcloud-reader: --id-token and --aws-role mint an ID token of the legion reader account, so they need --as legion" >&2; echo "$usage" >&2; exit 2; }
-  [ -z "$id_audience" ] || [ -z "$role" ] || { echo "gcloud-reader: give --id-token or --aws-role, not both" >&2; echo "$usage" >&2; exit 2; }
-fi
+[ -z "$id_audience" ] || [ -z "$role" ] || { echo "gcloud-reader: give --id-token or --aws-role, not both" >&2; echo "$usage" >&2; exit 2; }
 [ "${1:-}" != -- ] || shift
 [ $# -gt 0 ] || { echo "$usage" >&2; exit 2; }
 
 if [ "${GCLOUD_READER_INNER:-}" != 1 ]; then
+  read_profiles || { missing_profiles; exit 1; }
+  [ -n "$as_given" ] || as=${names[0]}
+  secret=''
+  for i in "${!names[@]}"; do
+    [ "${names[i]}" != "$as" ] || secret=${secrets[i]}
+  done
+  [ -n "$secret" ] || { echo "gcloud-reader: --as takes a profile of GCLOUD_READER_PROFILES (${names[*]}), not '$as'" >&2; echo "$usage" >&2; exit 2; }
+  if [ -n "$id_audience$role" ]; then
+    id_profile=$(work_value GCLOUD_READER_ID_PROFILE) || { missing_id_profile; exit 1; }
+    [ "$as" = "$id_profile" ] || {
+      echo "gcloud-reader: --id-token and --aws-role mint an ID token of the $id_profile reader account, so they need --as $id_profile" >&2
+      echo "$usage" >&2
+      exit 2
+    }
+  fi
   [ -n "${GCLOUD_READER_REASON:-}" ] || {
     echo "gcloud-reader: set GCLOUD_READER_REASON to the issue key and each object the command reads ('PROJ-1234: the IAM policy of gs://example-bucket')" >&2
     exit 2
   }
-  if [ -z "${DOTFILES_DIR:-}" ]; then
-    DOTFILES_DIR="$(readlink -f -- "${BASH_SOURCE[0]}")"
-    DOTFILES_DIR="${DOTFILES_DIR%/scripts/*}"
-  fi
-  export DOTFILES_DIR
   # shellcheck source=SCRIPTDIR/../agent-secrets/broker-url.sh
   . "$DOTFILES_DIR/agent-secrets/broker-url.sh"
-  # The legion reader account, whose ID token --id-token and --aws-role mint, is a work value:
-  # GCLOUD_READER_ACCOUNT, from the caller or else from the private overlay's env.sh (broker-url.sh
-  # has sourced its reader, scripts/overlay-env.sh). It is resolved here, before the broker is asked.
+  # The reader account whose ID token --id-token and --aws-role mint is a work value too:
+  # GCLOUD_READER_ACCOUNT, from the caller or else from the private overlay's env.sh. It is resolved
+  # here, before the broker is asked.
   if [ -n "$id_audience$role" ] && [ -z "${GCLOUD_READER_ACCOUNT:-}" ]; then
     GCLOUD_READER_ACCOUNT=$(dotfiles_overlay_value GCLOUD_READER_ACCOUNT) || GCLOUD_READER_ACCOUNT=''
     [ -n "$GCLOUD_READER_ACCOUNT" ] || {
@@ -53,11 +112,16 @@ if [ "${GCLOUD_READER_INNER:-}" != 1 ]; then
     }
     export GCLOUD_READER_ACCOUNT
   fi
-  flags=(--as "$as")
+  # The inner run reads the name of the released secret from GCLOUD_READER_SECRET; it does not read
+  # the profiles again.
+  flags=()
   [ -z "$id_audience" ] || flags+=(--id-token "$id_audience")
   [ -z "$role" ] || flags+=(--aws-role "$role")
-  GCLOUD_READER_INNER=1 exec agent-secrets "$secret" --ttl 1h --reason "$GCLOUD_READER_REASON" -- "$0" "${flags[@]}" -- "$@"
+  GCLOUD_READER_INNER=1 GCLOUD_READER_SECRET=$secret exec agent-secrets "$secret" --ttl 1h --reason "$GCLOUD_READER_REASON" -- "$0" "${flags[@]}" -- "$@"
 fi
+
+secret=${GCLOUD_READER_SECRET:-}
+[[ $secret =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "gcloud-reader: the inner run got no secret name in GCLOUD_READER_SECRET" >&2; exit 1; }
 
 token=${!secret:-}
 [ -n "$token" ] || { echo "gcloud-reader: the broker released no $secret token" >&2; exit 1; }
@@ -102,7 +166,7 @@ if [ -n "$role" ]; then
     AWS_REGION="${AWS_REGION:-us-west-2}" AWS_CONFIG_FILE="$dir/aws-config" AWS_SHARED_CREDENTIALS_FILE="$dir/aws-credentials" \
     HOME="$dir/home"
 fi
-unset "$secret" token GCLOUD_READER_INNER GCLOUD_READER_REASON GCLOUD_READER_ACCOUNT GCLOUD_ACCOUNT CLOUDSDK_ACTIVE_CONFIG_NAME \
+unset "$secret" token GCLOUD_READER_INNER GCLOUD_READER_SECRET GCLOUD_READER_REASON GCLOUD_READER_ACCOUNT GCLOUD_ACCOUNT CLOUDSDK_ACTIVE_CONFIG_NAME \
   CLOUDSDK_CORE_ACCOUNT CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT GOOGLE_APPLICATION_CREDENTIALS
 mkdir "$dir/config"
 : >"$dir/boto"

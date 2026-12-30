@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """scripts/gcloud-reader: one Google read as an agent reader account, through the broker.
 
-gcloud-reader asks the agent-secrets client for METADATA_READ (a token of the metadata reader
-account), under --as legion LEGION_READ (a token of the legion reader account) or under --as
-root-state ROOT_STATE_READ (a token of the root-state reader account), always with the caller's GCLOUD_READER_REASON as --reason and
-with --ttl 1h: the broker refuses a request with no lifetime on a secret whose
-max-grant is an hour. The broker releases a google-service-account secret as a bare access token
+The reader profiles are work values: GCLOUD_READER_PROFILES, space-separated PROFILE=SECRET entries
+whose first is the default, from the caller or else the private overlay's env.sh; without either the
+broker is not asked. gcloud-reader asks the agent-secrets client for the SECRET of the --as profile,
+always with the caller's GCLOUD_READER_REASON as --reason and with --ttl 1h: the broker refuses a
+request with no lifetime on a secret whose max-grant is an hour. The broker releases a
+google-service-account secret as a bare access token
 (cybermonklabs/legion packages/envoy/internal/broker/secrets/googleserviceaccount.go, Minted{Value:
 token.AccessToken}), which the fake client below hands over the same way. The token goes to
 0600 files of a directory removed on exit, never into an argument list, and the command runs with
@@ -13,12 +14,14 @@ CLOUDSDK_AUTH_ACCESS_TOKEN_FILE set to it, BIGQUERYRC naming a bigqueryrc that g
 core/check_gce_metadata off, a fresh CLOUDSDK_CONFIG and gcloud's file logging off. The real-bq
 cases run the SDK's bq against stand-ins for the metadata server and the BigQuery API.
 
-Under --as legion, --id-token AUDIENCE and --aws-role ARN also mint an ID token of the legion reader
-account, GCLOUD_READER_ACCOUNT from the private overlay (iamcredentials generateIdToken, the broker's token on curl's stdin), into a 0600 file of the same
-directory: the command gets GCLOUD_READER_ID_TOKEN_FILE, and under --aws-role the AWS CLI's web
-identity settings and nothing else of AWS. The fake curl runs the real one against a stand-in for
-the IAM Credentials API, so the header, the body and curl's handling of an answer are curl's own.
-The broker URL and the reader account come from an overlay env.sh in a scratch checkout.
+Under --as GCLOUD_READER_ID_PROFILE (the caller's or the overlay's), --id-token AUDIENCE and
+--aws-role ARN also mint an ID token of the reader account GCLOUD_READER_ACCOUNT, from the caller or
+the overlay (iamcredentials generateIdToken, the broker's token on curl's stdin), into a 0600 file of
+the same directory: the command gets GCLOUD_READER_ID_TOKEN_FILE, and under --aws-role the AWS CLI's
+web identity settings and nothing else of AWS. The fake curl runs the real one against a stand-in
+for the IAM Credentials API, so the header, the body and curl's handling of an answer are curl's
+own. The broker URL, the profiles and the reader account come from an overlay env.sh in a scratch
+checkout, with neutral profiles and secrets.
 """
 
 from __future__ import annotations
@@ -43,13 +46,16 @@ SCRIPT = DOTFILES / "scripts" / "gcloud-reader"
 TOKEN = "fake-reader-access-token"
 SDK_BIN = Path(os.environ.get("HOME", "/nonexistent")) / ".gcloud" / "google-cloud-sdk" / "bin"
 ID_TOKEN = "fake-id-token-header.fake-id-token-payload.fake-id-token-signature"
-READER_ACCOUNT = "legion-reader@example-project.iam.gserviceaccount.com"
+READER_ACCOUNT = "id-reader@example-project.iam.gserviceaccount.com"
 GENERATE_ID_TOKEN = f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{READER_ACCOUNT}:generateIdToken"
 BROKER_URL = "https://broker.example.com"
-OVERLAY_ENV = f"AGENT_SECRETS_URL={BROKER_URL}\nGCLOUD_READER_ACCOUNT={READER_ACCOUNT}\n"
+PROFILES = "alpha=ALPHA_READ beta=BETA_READ gamma=GAMMA_READ"
+ID_PROFILE = "beta"
+OVERLAY_ENV = (f"AGENT_SECRETS_URL={BROKER_URL}\nGCLOUD_READER_ACCOUNT={READER_ACCOUNT}\n"
+               f'GCLOUD_READER_PROFILES="{PROFILES}"\nGCLOUD_READER_ID_PROFILE={ID_PROFILE}\n')
 REASON = "PROJ-4748: the IAM policy of gs://example-bucket"
 AZURE_AUDIENCE = "api://AzureADTokenExchange"
-AWS_ROLE = "arn:aws:iam::123456789012:role/legion-reader"
+AWS_ROLE = "arn:aws:iam::123456789012:role/id-reader"
 REAL_CURL = shutil.which("curl", path="/usr/bin:/bin") or "/nonexistent/curl"
 PRINT_TOKEN_AND_LIST_LOGS = (
     'gcloud auth print-access-token > "$LOG/printed"; '
@@ -78,9 +84,10 @@ TOOL = r"""#!/bin/bash
   printf 'config %s\n' "${CLOUDSDK_CONFIG:-}"
   printf 'prompts %s\n' "${CLOUDSDK_CORE_DISABLE_PROMPTS:-}"
   printf 'impersonate %s\n' "${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-}"
-  printf 'env_metadata %s\n' "${METADATA_READ:-}"
-  printf 'env_legion %s\n' "${LEGION_READ:-}"
-  printf 'env_root_state %s\n' "${ROOT_STATE_READ:-}"
+  printf 'env_alpha %s\n' "${ALPHA_READ:-}"
+  printf 'env_beta %s\n' "${BETA_READ:-}"
+  printf 'env_gamma %s\n' "${GAMMA_READ:-}"
+  printf 'env_delta %s\n' "${DELTA_READ:-}"
   printf 'file_logging %s\n' "${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:-}"
   printf 'bigqueryrc %s\n' "${BIGQUERYRC:-}"
   printf 'bigqueryrc_mode %s\n' "$(stat -c %a "${BIGQUERYRC:-/nonexistent}" 2>/dev/null)"
@@ -212,8 +219,8 @@ class _IamCredentialsHandler(http.server.BaseHTTPRequestHandler):
 def ttl_problems(script: Path, env_extra: dict[str, str] | None = None) -> list[str]:
     """Runs script as gcloud-reader for each --as, and returns what the client's argv lacks."""
     problems = []
-    for as_args, key in (((), "METADATA_READ"), (("--as", "metadata"), "METADATA_READ"), (("--as", "legion"), "LEGION_READ"),
-                         (("--as", "root-state"), "ROOT_STATE_READ")):
+    for as_args, key in (((), "ALPHA_READ"), (("--as", "alpha"), "ALPHA_READ"), (("--as", "beta"), "BETA_READ"),
+                         (("--as", "gamma"), "GAMMA_READ")):
         with Fixture(script) as f:
             result = f.run(*as_args, "storage", "buckets", "list", env_extra=env_extra)
             argv = f.client_argv()
@@ -234,7 +241,7 @@ def curlrc_problems(script: Path) -> list[str]:
     with Fixture(script) as f:
         trace = f.log / "curl-trace"
         (f.tmpdir / ".curlrc").write_text(f'trace-ascii = "{trace}"\n')
-        result, requests = f.mint("--as", "legion", "--id-token", AZURE_AUDIENCE, "--", "gcloud", "info")
+        result, requests = f.mint("--as", ID_PROFILE, "--id-token", AZURE_AUDIENCE, "--", "gcloud", "info")
         problems = []
         if result.returncode != 0 or len(requests) != 1:
             problems.append(f"no mint: exit {result.returncode}, {len(requests)} requests: {result.stderr}")
@@ -243,6 +250,11 @@ def curlrc_problems(script: Path) -> list[str]:
             held = [name for name, token in (("the broker's token", TOKEN), ("the ID token", ID_TOKEN)) if token in text]
             problems.append(f"curl read the caller's ~/.curlrc and traced the mint to a file holding {held or 'no token'}")
     return problems
+
+
+def overlay_env(*drop: str) -> str:
+    """OVERLAY_ENV without the lines of the names in drop."""
+    return "".join(line for line in OVERLAY_ENV.splitlines(keepends=True) if line.split("=", 1)[0] not in drop)
 
 
 def overlay_checkout(root: Path, env_sh: str | None = OVERLAY_ENV) -> Path:
@@ -327,37 +339,84 @@ class Fixture:
 
 
 class GcloudReaderTest(unittest.TestCase):
-    def test_asks_for_metadata_read_by_default_with_an_hour_and_the_reason(self) -> None:
+    def test_asks_for_the_first_profiles_secret_by_default_with_an_hour_and_the_reason(self) -> None:
         self.assertEqual(ttl_problems(SCRIPT), [])
         with Fixture(SCRIPT) as f:
-            f.run("storage", "buckets", "list")
-            argv = f.client_argv()
-            self.assertEqual(argv[: argv.index("--")], ["METADATA_READ", "--ttl", "1h", "--reason", REASON])
-
-    def test_as_legion_asks_for_legion_read(self) -> None:
-        with Fixture(SCRIPT) as f:
-            result = f.run("--as", "legion", "--", "gcloud", "organizations", "get-iam-policy", "123456789012")
+            result = f.run("storage", "buckets", "list")
             self.assertEqual(result.returncode, 0, result.stderr)
             argv = f.client_argv()
-            self.assertEqual(argv[0], "LEGION_READ")
-            self.assertNotIn("METADATA_READ", argv)
-
-    def test_as_root_state_asks_for_root_state_read_with_the_reason(self) -> None:
-        """--as root-state asks for ROOT_STATE_READ alone, a token of the root-state reader account that
-        reads the objects of the state bucket, with an hour and the caller's reason."""
-        reason = "PROJ-5373: the object list of gs://example-state-bucket"
-        with Fixture(SCRIPT) as f:
-            result = f.run("--as", "root-state", "--", "gcloud", "storage", "ls", "gs://example-state-bucket", reason=reason)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            argv = f.client_argv()
-            self.assertEqual(argv[: argv.index("--")], ["ROOT_STATE_READ", "--ttl", "1h", "--reason", reason])
-            self.assertNotIn("METADATA_READ", argv)
-            self.assertNotIn("LEGION_READ", argv)
+            self.assertEqual(argv[: argv.index("--")], ["ALPHA_READ", "--ttl", "1h", "--reason", REASON])
             log = f.tool_log()
-            self.assertRegex(log["argv"], r"/gcloud storage ls gs://example-state-bucket$")
             self.assertEqual(log["token"], TOKEN)
-            self.assertEqual(log["env_root_state"], "", "the command still holds ROOT_STATE_READ")
-            self.assertEqual(f.curl_argv(), [], "--as root-state minted an ID token")
+            self.assertEqual(log["env_alpha"], "", "the command still holds ALPHA_READ")
+
+    def test_as_a_named_profile_asks_for_its_secret_alone_with_the_reason(self) -> None:
+        """--as PROFILE asks for that profile's secret alone, with an hour and the caller's reason, and
+        the released token reaches the command, which no longer holds the secret."""
+        reason = "PROJ-5373: the object list of gs://example-state-bucket"
+        for profile, secret in (("beta", "BETA_READ"), ("gamma", "GAMMA_READ")):
+            with self.subTest(profile), Fixture(SCRIPT) as f:
+                result = f.run("--as", profile, "--", "gcloud", "storage", "ls", "gs://example-state-bucket", reason=reason)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                argv = f.client_argv()
+                self.assertEqual(argv[: argv.index("--")], [secret, "--ttl", "1h", "--reason", reason])
+                log = f.tool_log()
+                self.assertRegex(log["argv"], r"/gcloud storage ls gs://example-state-bucket$")
+                self.assertEqual(log["token"], TOKEN)
+                self.assertEqual(log[f"env_{profile}"], "", f"the command still holds {secret}")
+                self.assertEqual(f.curl_argv(), [], f"--as {profile} minted an ID token")
+
+    def test_without_the_profiles_the_broker_is_not_asked_and_the_table_is_named(self) -> None:
+        """No overlay, or one whose env.sh has no GCLOUD_READER_PROFILES, and none from the caller: the
+        read is refused before the broker is asked, in one line that names the table and the overlay."""
+        for env_sh in (None, overlay_env("GCLOUD_READER_PROFILES")):
+            for as_args in ((), ("--as", "beta")):
+                with self.subTest(env_sh=env_sh, as_args=as_args), Fixture(SCRIPT, env_sh=env_sh) as f:
+                    result = f.run(*as_args, "storage", "buckets", "list", env_extra={"GCLOUD_READER_PROFILES": ""})
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(f.client_argv(), [], "the broker was asked")
+                    self.assertEqual(f.tool_log(), {})
+                    self.assertEqual(result.stderr.count("comes from the private overlay"), 1, result.stderr)
+                    missing = f"GCLOUD_READER_PROFILES, the reader profiles and the broker secret of each, comes from the private overlay at {f.checkout}/.secrets/dotfiles"
+                    self.assertIn(missing, result.stderr)
+
+    def test_a_profile_table_the_caller_exports_wins_over_the_overlay(self) -> None:
+        """The caller's GCLOUD_READER_PROFILES replaces the overlay's whole: its first profile is the
+        default, its secrets are asked for, and a profile only the overlay has is unknown. The
+        caller's GCLOUD_READER_ID_PROFILE wins too."""
+        caller = {"GCLOUD_READER_PROFILES": "delta=DELTA_READ alpha=OTHER_READ"}
+        for as_args, secret in (((), "DELTA_READ"), (("--as", "delta"), "DELTA_READ"), (("--as", "alpha"), "OTHER_READ")):
+            with self.subTest(as_args=as_args), Fixture(SCRIPT) as f:
+                result = f.run(*as_args, "storage", "buckets", "list", env_extra=caller)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(f.client_argv()[0], secret)
+                self.assertEqual(f.tool_log()["token"], TOKEN, "the released token did not reach the command")
+        with Fixture(SCRIPT) as f:
+            result = f.run("--as", "beta", "storage", "buckets", "list", env_extra=caller)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(f.client_argv(), [])
+        with Fixture(SCRIPT) as f:
+            result, requests = f.mint("--as", "gamma", "--id-token", AZURE_AUDIENCE, "--", "gcloud", "info",
+                                      env_extra={"GCLOUD_READER_ID_PROFILE": "gamma"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(f.client_argv()[0], "GAMMA_READ")
+            self.assertEqual(len(requests), 1, requests)
+        with Fixture(SCRIPT) as f:
+            result, requests = f.mint("--as", ID_PROFILE, "--id-token", AZURE_AUDIENCE, "--", "gcloud", "info",
+                                      env_extra={"GCLOUD_READER_ID_PROFILE": "gamma"})
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("need --as gamma", result.stderr)
+            self.assertEqual((f.client_argv(), requests), ([], []))
+
+    def test_a_table_entry_that_is_no_profile_and_secret_name_is_refused_before_any_call(self) -> None:
+        """A secret names the variable the client exports the token in, so it is a variable name."""
+        for table in ("alpha", "alpha=", "=ALPHA_READ", "alpha=ALPHA-READ", "alpha=A[$(id)]", "alpha=ALPHA_READ beta"):
+            with self.subTest(table=table), Fixture(SCRIPT) as f:
+                result = f.run("storage", "buckets", "list", env_extra={"GCLOUD_READER_PROFILES": table})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("GCLOUD_READER_PROFILES holds", result.stderr)
+                self.assertEqual(f.client_argv(), [], "the broker was asked")
+                self.assertEqual(f.tool_log(), {})
 
     def test_the_client_gets_the_overlays_url_when_the_caller_has_none(self) -> None:
         """A unit may lack AGENT_SECRETS_URL, an eval kernel has it only if its omp had it, and the client refuses without one."""
@@ -386,8 +445,9 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertEqual((f.log / "agent-secrets.url").read_text().strip(), BROKER_URL)
 
     def test_without_the_overlay_the_broker_is_not_asked_and_the_url_is_named(self) -> None:
+        """No overlay and a caller with its own profiles: broker-url.sh stops before the client runs."""
         with Fixture(SCRIPT, env_sh=None) as f:
-            result = f.run("storage", "buckets", "list")
+            result = f.run("storage", "buckets", "list", env_extra={"GCLOUD_READER_PROFILES": PROFILES})
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertEqual(f.client_argv(), [], "the broker was asked")
             self.assertEqual(f.tool_log(), {})
@@ -395,24 +455,42 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertIn(f"comes from the private overlay at {f.checkout}/.secrets/dotfiles", result.stderr)
 
     def test_without_a_reader_account_an_id_token_is_refused_before_the_broker_is_asked(self) -> None:
-        """An overlay that names the broker and no reader account: a read with neither --id-token nor
-        --aws-role still runs; a mint is refused before any request, naming GCLOUD_READER_ACCOUNT."""
-        with Fixture(SCRIPT, env_sh=f"AGENT_SECRETS_URL={BROKER_URL}\n") as f:
-            result = f.run("--as", "legion", "--", "gcloud", "info")
+        """An overlay that names the broker and the profiles and no reader account: a read with neither
+        --id-token nor --aws-role still runs; a mint is refused before any request, naming
+        GCLOUD_READER_ACCOUNT."""
+        env_sh = overlay_env("GCLOUD_READER_ACCOUNT")
+        with Fixture(SCRIPT, env_sh=env_sh) as f:
+            result = f.run("--as", ID_PROFILE, "--", "gcloud", "info")
             self.assertEqual(result.returncode, 0, result.stderr)
         for flag, value in (("--id-token", AZURE_AUDIENCE), ("--aws-role", AWS_ROLE)):
-            with self.subTest(flag), Fixture(SCRIPT, env_sh=f"AGENT_SECRETS_URL={BROKER_URL}\n") as f:
-                result, requests = f.mint("--as", "legion", flag, value, "--", "gcloud", "info")
+            with self.subTest(flag), Fixture(SCRIPT, env_sh=env_sh) as f:
+                result, requests = f.mint("--as", ID_PROFILE, flag, value, "--", "gcloud", "info")
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual(f.client_argv(), [], "the broker was asked")
                 self.assertEqual(requests, [])
                 self.assertIn(f"GCLOUD_READER_ACCOUNT, the reader account whose ID token --id-token and --aws-role mint, "
                               f"comes from the private overlay at {f.checkout}/.secrets/dotfiles", result.stderr)
 
+    def test_without_the_id_profile_a_mint_is_refused_before_the_broker_is_asked(self) -> None:
+        """An overlay with no GCLOUD_READER_ID_PROFILE: a read with neither --id-token nor --aws-role
+        still runs; a mint is refused before any request, naming GCLOUD_READER_ID_PROFILE."""
+        env_sh = overlay_env("GCLOUD_READER_ID_PROFILE")
+        with Fixture(SCRIPT, env_sh=env_sh) as f:
+            result = f.run("--as", ID_PROFILE, "--", "gcloud", "info")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for flag, value in (("--id-token", AZURE_AUDIENCE), ("--aws-role", AWS_ROLE)):
+            with self.subTest(flag), Fixture(SCRIPT, env_sh=env_sh) as f:
+                result, requests = f.mint("--as", ID_PROFILE, flag, value, "--", "gcloud", "info")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(f.client_argv(), [], "the broker was asked")
+                self.assertEqual(requests, [])
+                missing = f"GCLOUD_READER_ID_PROFILE, the profile whose reader account --id-token and --aws-role mint an ID token of, comes from the private overlay at {f.checkout}/.secrets/dotfiles"
+                self.assertIn(missing, result.stderr)
+
     def test_a_reader_account_the_caller_exports_wins_over_the_overlay(self) -> None:
         own = "caller-reader@example-project.iam.gserviceaccount.com"
         with Fixture(SCRIPT) as f:
-            result, requests = f.mint("--as", "legion", "--id-token", AZURE_AUDIENCE, "--", "gcloud", "info",
+            result, requests = f.mint("--as", ID_PROFILE, "--id-token", AZURE_AUDIENCE, "--", "gcloud", "info",
                                       env_extra={"GCLOUD_READER_ACCOUNT": own})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual([r["path"] for r in requests], [f"/v1/projects/-/serviceAccounts/{own}:generateIdToken"])
@@ -428,16 +506,18 @@ class GcloudReaderTest(unittest.TestCase):
             copy.chmod(0o755)
             self.assertTrue(any("no --ttl 1h" in p for p in ttl_problems(copy)))
 
-    def test_another_as_exits_2_before_any_call(self) -> None:
-        with Fixture(SCRIPT) as f:
-            result = f.run("--as", "other", "storage", "buckets", "list")
-            self.assertEqual(result.returncode, 2, result.stderr)
-            self.assertIn("--as", result.stderr)
-            self.assertEqual(f.client_argv(), [])
-            self.assertEqual(f.tool_log(), {})
+    def test_an_unknown_profile_exits_2_naming_the_known_ones_before_any_call(self) -> None:
+        for profile in ("other", ""):
+            with self.subTest(profile=profile), Fixture(SCRIPT) as f:
+                result = f.run("--as", profile, "storage", "buckets", "list")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"--as takes a profile of GCLOUD_READER_PROFILES (alpha beta gamma), not '{profile}'",
+                              result.stderr)
+                self.assertEqual(f.client_argv(), [])
+                self.assertEqual(f.tool_log(), {})
 
     def test_no_reason_exits_2_before_any_call(self) -> None:
-        for as_args in ((), ("--as", "metadata"), ("--as", "legion"), ("--as", "root-state")):
+        for as_args in ((), ("--as", "alpha"), ("--as", "beta"), ("--as", "gamma")):
             for reason in (None, ""):
                 with self.subTest(as_args=as_args, reason=reason), Fixture(SCRIPT) as f:
                     result = f.run(*as_args, "storage", "buckets", "list", reason=reason)
@@ -446,18 +526,30 @@ class GcloudReaderTest(unittest.TestCase):
                     self.assertEqual(f.client_argv(), [])
                     self.assertEqual(f.tool_log(), {})
 
-    def test_help_and_no_command_ask_nothing(self) -> None:
+    def test_help_names_the_profiles_and_help_and_no_command_ask_nothing(self) -> None:
+        """--help names the profiles of the caller's or the overlay's table, and the one --id-token and
+        --aws-role need; without the table it still prints the usage, and one line names the table."""
         with Fixture(SCRIPT) as f:
             help_ = f.run("--help")
             self.assertEqual(help_.returncode, 0)
+            self.assertIn("--as PROFILE", help_.stdout)
             self.assertIn("--id-token", help_.stdout)
             self.assertIn("--aws-role", help_.stdout)
-            self.assertIn("root-state", help_.stdout)
+            self.assertIn(f"profiles: alpha beta gamma (the first is the default); --id-token and --aws-role need --as {ID_PROFILE}", help_.stdout)
+            self.assertEqual(help_.stderr, "")
+            caller = f.run("--help", env_extra={"GCLOUD_READER_PROFILES": "delta=DELTA_READ", "GCLOUD_READER_ID_PROFILE": "delta"})
+            self.assertIn("profiles: delta (the first is the default); --id-token and --aws-role need --as delta", caller.stdout)
             self.assertEqual(f.run().returncode, 2)
-            self.assertEqual(f.run("--as", "legion").returncode, 2)
-            self.assertEqual(f.run("--as", "legion", "--id-token", AZURE_AUDIENCE).returncode, 2)
-            self.assertEqual(f.run("--as", "legion", "--aws-role", AWS_ROLE, "--").returncode, 2)
+            self.assertEqual(f.run("--as", ID_PROFILE).returncode, 2)
+            self.assertEqual(f.run("--as", ID_PROFILE, "--id-token", AZURE_AUDIENCE).returncode, 2)
+            self.assertEqual(f.run("--as", ID_PROFILE, "--aws-role", AWS_ROLE, "--").returncode, 2)
             self.assertEqual(f.client_argv(), [])
+        with Fixture(SCRIPT, env_sh=None) as f:
+            help_ = f.run("--help")
+            self.assertEqual(help_.returncode, 0)
+            self.assertIn("--as PROFILE", help_.stdout)
+            self.assertNotIn("profiles:", help_.stdout)
+            self.assertIn("GCLOUD_READER_PROFILES, the reader profiles and the broker secret of each, comes from the private overlay", help_.stderr)
 
     def test_a_refused_release_stops_before_any_call(self) -> None:
         with Fixture(SCRIPT) as f:
@@ -480,7 +572,7 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertTrue(log["config"].startswith(str(f.tmpdir) + "/gcloud-reader."), log["config"])
             self.assertEqual(log["prompts"], "1")
             self.assertEqual(log["impersonate"], "")
-            self.assertEqual(log["env_metadata"], "", "the command still holds METADATA_READ")
+            self.assertEqual(log["env_alpha"], "", "the command still holds ALPHA_READ")
             self.assertNotIn(TOKEN, log["argv"])
             self.assertNotIn(TOKEN, "\n".join(f.client_argv()))
             self.assertNotIn(TOKEN, result.stdout + result.stderr)
@@ -494,7 +586,7 @@ class GcloudReaderTest(unittest.TestCase):
             f.run("storage", "buckets", "list")
             self.assertRegex(f.tool_log()["argv"], r"/gcloud storage buckets list$")
         with Fixture(SCRIPT) as f:
-            f.run("--as", "legion", "--", "bq", "--project_id=example-project", "ls")
+            f.run("--as", ID_PROFILE, "--", "bq", "--project_id=example-project", "ls")
             self.assertRegex(f.tool_log()["argv"], r"/bq --project_id=example-project ls$")
 
     def test_gsutil_reads_no_boto_file_that_names_the_metadata_server(self) -> None:
@@ -575,26 +667,26 @@ class GcloudReaderTest(unittest.TestCase):
         """On a Google VM the SDK's bq wrapper takes the metadata server's account for the active
         one and hands bq --use_gce_service_account; bq used the token file only when its own call
         to gcloud for the configuration answered, so under the gcloud shim it ran as the box
-        (2026-11-20: SESSION_USER() named the box's account under --as legion). Every request bq
-        sends carries the released token, and bq asks the metadata server for no token: under either
-        --as, from sh -c (which no first-word check sees), with the legacy auth library, and when
+        (2026-11-20: SESSION_USER() named the box's account under a named --as). Every request bq
+        sends carries the released token, and bq asks the metadata server for no token: under the
+        default profile and a named one, from sh -c (which no first-word check sees), with the legacy auth library, and when
         bq's gcloud answers too."""
         bq = ("bq", "--api=API", "--project_id=example-project", "ls")
         cases = {
-            "--as metadata": (bq, "fails"),
-            "--as legion": (("--as", "legion", "--", *bq), "fails"),
+            "the default profile": (bq, "fails"),
+            "--as beta": (("--as", ID_PROFILE, "--", *bq), "fails"),
             "sh -c": (("sh", "-c", 'exec "$@"', "sh", *bq), "fails"),
             "--nouse_google_auth": (("bq", "--nouse_google_auth", *bq[1:]), "fails"),
             "gcloud answers": (bq, "sdk"),
         }
         for name, (args, gcloud) in cases.items():
             with self.subTest(name), Fixture(SCRIPT) as f:
-                result, authorizations, metadata_reads = self.run_real_bq(f, *args, gcloud=gcloud)
+                result, authorizations, metadata_paths = self.run_real_bq(f, *args, gcloud=gcloud)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue(authorizations, "bq sent the BigQuery API no request")
                 self.assertNotIn(f"Bearer {STUB_BEARER}", authorizations, "bq ran as the metadata server's account")
                 self.assertEqual(set(authorizations), {f"Bearer {TOKEN}"})
-                self.assertEqual([p for p in metadata_reads if "/token" in p], [], "bq asked the metadata server for a token")
+                self.assertEqual([p for p in metadata_paths if "/token" in p], [], "bq asked the metadata server for a token")
 
     @unittest.skipUnless((SDK_BIN / "bq").is_file(), "no Google Cloud SDK at ~/.gcloud")
     def test_the_real_bq_fails_rather_than_run_as_the_metadata_server(self) -> None:
@@ -604,20 +696,20 @@ class GcloudReaderTest(unittest.TestCase):
         with Fixture(SCRIPT) as f:
             empty_rc = f.tmpdir / "caller-bigqueryrc"
             empty_rc.write_text("")
-            result, authorizations, metadata_reads = self.run_real_bq(
+            result, authorizations, metadata_paths = self.run_real_bq(
                 f, "bq", f"--bigqueryrc={empty_rc}", "--api=API", "--project_id=example-project", "ls", gcloud="fails")
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertNotIn(f"Bearer {STUB_BEARER}", authorizations, "bq ran as the metadata server's account")
-            self.assertEqual([p for p in metadata_reads if "/token" in p], [], "bq asked the metadata server for a token")
+            self.assertEqual([p for p in metadata_paths if "/token" in p], [], "bq asked the metadata server for a token")
 
     def test_id_token_asks_generate_id_token_for_the_audience_with_the_broker_token_on_stdin(self) -> None:
         """--id-token POSTs {"audience", "includeEmail": true} to the reader account's generateIdToken,
         with the broker's token in an Authorization header that curl reads from stdin, not argv."""
         for audience in (AZURE_AUDIENCE, 'https://example.test/a "quoted" \\ audience'):
             with self.subTest(audience=audience), Fixture(SCRIPT) as f:
-                result, requests = f.mint("--as", "legion", "--id-token", audience, "--", "gcloud", "info")
+                result, requests = f.mint("--as", ID_PROFILE, "--id-token", audience, "--", "gcloud", "info")
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(f.client_argv()[:3], ["LEGION_READ", "--ttl", "1h"])
+                self.assertEqual(f.client_argv()[:3], ["BETA_READ", "--ttl", "1h"])
                 self.assertEqual(len(requests), 1, requests)
                 request = requests[0]
                 self.assertEqual(request["method"], "POST")
@@ -632,7 +724,7 @@ class GcloudReaderTest(unittest.TestCase):
 
     def test_id_token_reaches_the_command_in_a_0600_file_of_the_removed_directory(self) -> None:
         with Fixture(SCRIPT) as f:
-            result, _ = f.mint("--as", "legion", "--id-token", AZURE_AUDIENCE, "--", "gcloud", "info")
+            result, _ = f.mint("--as", ID_PROFILE, "--id-token", AZURE_AUDIENCE, "--", "gcloud", "info")
             self.assertEqual(result.returncode, 0, result.stderr)
             log = f.tool_log()
             id_token_file = Path(log["id_token_file"])
@@ -656,10 +748,10 @@ class GcloudReaderTest(unittest.TestCase):
         caller = {"AWS_ACCESS_KEY_ID": "AKIACALLER", "AWS_SECRET_ACCESS_KEY": "caller-secret", "AWS_SESSION_TOKEN": "caller-session",
                   "AWS_PROFILE": "caller", "AWS_DEFAULT_PROFILE": "caller"}
         with Fixture(SCRIPT) as f:
-            result, requests = f.mint("--as", "legion", "--aws-role", AWS_ROLE, "--", "aws", "sts", "get-caller-identity",
-                                      env_extra=caller, reason="PROJ-4518: the caller identity of the legion-reader role")
+            result, requests = f.mint("--as", ID_PROFILE, "--aws-role", AWS_ROLE, "--", "aws", "sts", "get-caller-identity",
+                                      env_extra=caller, reason="PROJ-4518: the caller identity of the id-reader role")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(f.client_argv()[:3], ["LEGION_READ", "--ttl", "1h"])
+            self.assertEqual(f.client_argv()[:3], ["BETA_READ", "--ttl", "1h"])
             self.assertEqual([json.loads(r["body"]) for r in requests], [{"audience": "sts.amazonaws.com", "includeEmail": True}])
             log = f.tool_log()
             directory = Path(log["token_file"]).parent
@@ -681,7 +773,7 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertFalse(directory.exists(), directory)
             self.assertEqual(f.leftovers(), [])
         with Fixture(SCRIPT) as f:
-            result, _ = f.mint("--as", "legion", "--aws-role", AWS_ROLE, "--", "aws", "sts", "get-caller-identity",
+            result, _ = f.mint("--as", ID_PROFILE, "--aws-role", AWS_ROLE, "--", "aws", "sts", "get-caller-identity",
                                env_extra={"AWS_REGION": "eu-west-1"})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(f.tool_log()["aws_region"], "eu-west-1", "the caller's AWS_REGION was replaced")
@@ -703,24 +795,24 @@ class GcloudReaderTest(unittest.TestCase):
         }
         for reason, name in cases.items():
             with self.subTest(reason=reason), Fixture(SCRIPT) as f:
-                result, _ = f.mint("--as", "legion", "--aws-role", AWS_ROLE, "--", "aws", "sts", "get-caller-identity", reason=reason)
+                result, _ = f.mint("--as", ID_PROFILE, "--aws-role", AWS_ROLE, "--", "aws", "sts", "get-caller-identity", reason=reason)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(f.tool_log()["aws_role_session_name"], name)
 
-    def test_id_token_and_aws_role_exit_2_before_any_call_without_as_legion_or_together(self) -> None:
+    def test_id_token_and_aws_role_exit_2_before_any_call_without_the_id_profile_or_together(self) -> None:
         command = ("--", "gcloud", "info")
         cases = {
             "--id-token under the default --as": ("--id-token", AZURE_AUDIENCE, *command),
-            "--as metadata --id-token": ("--as", "metadata", "--id-token", AZURE_AUDIENCE, *command),
-            "--as metadata --aws-role": ("--as", "metadata", "--aws-role", AWS_ROLE, *command),
-            "--as root-state --id-token": ("--as", "root-state", "--id-token", AZURE_AUDIENCE, *command),
-            "--as root-state --aws-role": ("--as", "root-state", "--aws-role", AWS_ROLE, *command),
-            "--id-token before --as metadata": ("--id-token", AZURE_AUDIENCE, "--as", "metadata", *command),
-            "both": ("--as", "legion", "--id-token", AZURE_AUDIENCE, "--aws-role", AWS_ROLE, *command),
-            "both, the other way round": ("--as", "legion", "--aws-role", AWS_ROLE, "--id-token", AZURE_AUDIENCE, *command),
-            "an empty audience": ("--as", "legion", "--id-token", "", *command),
-            "an empty role": ("--as", "legion", "--aws-role", "", *command),
-            "--id-token with no value": ("--as", "legion", "--id-token"),
+            "--as alpha --id-token": ("--as", "alpha", "--id-token", AZURE_AUDIENCE, *command),
+            "--as alpha --aws-role": ("--as", "alpha", "--aws-role", AWS_ROLE, *command),
+            "--as gamma --id-token": ("--as", "gamma", "--id-token", AZURE_AUDIENCE, *command),
+            "--as gamma --aws-role": ("--as", "gamma", "--aws-role", AWS_ROLE, *command),
+            "--id-token before --as alpha": ("--id-token", AZURE_AUDIENCE, "--as", "alpha", *command),
+            "both": ("--as", ID_PROFILE, "--id-token", AZURE_AUDIENCE, "--aws-role", AWS_ROLE, *command),
+            "both, the other way round": ("--as", ID_PROFILE, "--aws-role", AWS_ROLE, "--id-token", AZURE_AUDIENCE, *command),
+            "an empty audience": ("--as", ID_PROFILE, "--id-token", "", *command),
+            "an empty role": ("--as", ID_PROFILE, "--aws-role", "", *command),
+            "--id-token with no value": ("--as", ID_PROFILE, "--id-token"),
         }
         for name, args in cases.items():
             with self.subTest(name), Fixture(SCRIPT) as f:
@@ -746,7 +838,7 @@ class GcloudReaderTest(unittest.TestCase):
         for name, (status, body) in cases.items():
             for flag, value in (("--id-token", AZURE_AUDIENCE), ("--aws-role", AWS_ROLE)):
                 with self.subTest(name, flag=flag), Fixture(SCRIPT) as f:
-                    result, requests = f.mint("--as", "legion", flag, value, "--", "gcloud", "info", status=status, body=body)
+                    result, requests = f.mint("--as", ID_PROFILE, flag, value, "--", "gcloud", "info", status=status, body=body)
                     self.assertEqual(len(requests), 1, requests)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("generateIdToken", result.stderr)
@@ -787,13 +879,13 @@ class GcloudReaderTest(unittest.TestCase):
         for flag, value, command in (("--id-token", AZURE_AUDIENCE, ("gcloud", "info")),
                                      ("--aws-role", AWS_ROLE, ("aws", "sts", "get-caller-identity"))):
             with self.subTest(flag), Fixture(SCRIPT) as f:
-                text = traced(f, "--as", "legion", flag, value, "--", *command)
+                text = traced(f, "--as", ID_PROFILE, flag, value, "--", *command)
                 self.assertIn(f'execve("{REAL_CURL}"', text, "the trace holds no run of curl")
                 self.assertIn(GENERATE_ID_TOKEN, text, "the trace holds no curl argument list")
                 self.assertNotIn(TOKEN, text)
                 self.assertNotIn(ID_TOKEN, text)
         with Fixture(SCRIPT) as f:
-            text = traced(f, "--as", "legion", "--id-token", AZURE_AUDIENCE, "--",
+            text = traced(f, "--as", ID_PROFILE, "--id-token", AZURE_AUDIENCE, "--",
                           "sh", "-c", '/bin/echo "$(cat "$GCLOUD_READER_ID_TOKEN_FILE")" >/dev/null')
             self.assertIn(ID_TOKEN, text, "the trace misses an ID token in an argument list")
 
