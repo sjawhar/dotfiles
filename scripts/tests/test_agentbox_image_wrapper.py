@@ -29,15 +29,10 @@ IMAGE_INPUTS = (
     "agentbox/entrypoint.sh",
     "agentbox/box-ssh-config",
     "agentbox/agentbox_sandbox_skips.py",
-    "agentbox/pre-push-with-private-names",
-    "scripts/private-names-pre-push",
-    "scripts/leak-check.sh",
     "scripts/agent-secrets-session",
     "shims/gh",
-    "scripts/gh-private-names",
 )
 IMAGE_DOTFILES = "/opt/sami/dotfiles"
-NOTE = "leak check off (INFRA-3905)"
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
 
 
@@ -129,12 +124,12 @@ class BoxImageWrapper(unittest.TestCase):
         sources = [[word for word in words[1:] if not word.startswith("--")] for words in copies]
         self.assertIn(["agent-secrets-session", IMAGE_WRAPPER], sources, copies)
 
-    def test_the_image_copy_of_gh_decides_as_this_tree_does(self) -> None:
-        """A call that reaches the image's own gh, not the mounted checkout's shim, must read the
-        same switch (dispatch://INFRA-3905). Reading the Dockerfile's COPY lines back proves only
-        that they were written, so this case stages them the way docker does, from the build
-        contexts scripts/agentbox passes, and then RUNS the staged shim (proxy question of the
-        sol-6-2 review of #920)."""
+    def test_the_image_copy_of_gh_hands_a_call_to_the_real_gh(self) -> None:
+        """A call that reaches the image's own gh, not the mounted checkout's shim, goes to the real
+        gh as it was given: the image copies this tree's shim and no helper beside it. Reading the
+        Dockerfile's COPY lines back proves only that they were written, so this case stages them the
+        way docker does, from the build contexts scripts/agentbox passes, and then RUNS the staged
+        shim."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             stage_copies(DOTFILES, root)
@@ -157,18 +152,9 @@ class BoxImageWrapper(unittest.TestCase):
                     "CALLS": str(calls), "OMP_SESSION_ID": SESSION,
                     "GIT_CONFIG_NOSYSTEM": "1", "KNIVES_GH_BYPASS": "1"}
 
-            def run(**extra: str) -> subprocess.CompletedProcess[str]:
-                calls.unlink(missing_ok=True)
-                return subprocess.run([str(staged), "pr", "view", "17"], capture_output=True, text=True,
-                                      check=False, timeout=60, cwd=root, env={**base, **extra})
-
-            committed = "off" if "DOTFILES_LEAK_CHECK_DEFAULT=off" in \
-                (DOTFILES / "scripts" / "leak-check.sh").read_text(encoding="utf-8") else "on"
-            default = run()
-            self.assertEqual(default.returncode, 0, default.stderr)
-            said = [NOTE] if committed == "off" else []
-            self.assertEqual([line for line in default.stderr.splitlines() if line == NOTE], said,
-                             default.stderr)
+            ran = subprocess.run([str(staged), "pr", "view", "17"], capture_output=True, text=True,
+                                 check=False, timeout=60, cwd=root, env=base)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
             self.assertEqual(calls.read_bytes().split(b"\0")[:-1], [b"pr", b"view", b"17"])
 
     def test_the_image_environment_names_no_shared_checker_the_pod_image_names(self) -> None:
@@ -176,9 +162,9 @@ class BoxImageWrapper(unittest.TestCase):
         deleted (dispatch://OSSV-472/ask/5ac2ffaa-4590-4d8e-aec4-ec2c6b176330), and the hook Legion's
         base installed would run it on a push, so a box must name none even if such an image is pinned
         again. This case starts a container's environment as docker would, from that image's value
-        through every ENV instruction of the Dockerfile, and runs the real hook wrapper in it at each
-        value of the switch. The control runs the same hook with the checker named, so the case can
-        see a checker run."""
+        through every ENV instruction of the Dockerfile, and runs a stand-in for that inherited hook in
+        it. The control runs the same hook with the checker named, so the case can see a checker
+        run."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             home = root / "home"
@@ -190,32 +176,19 @@ class BoxImageWrapper(unittest.TestCase):
             inherited = image_environment(DOCKERFILE, {"PUBLIC_LEAK_CHECK": str(checker)})
             self.assertEqual(inherited.get("PUBLIC_LEAK_CHECK"), "",
                              "this image keeps the shared checker the pod image names")
-            hooks = root / "githooks"
-            hooks.mkdir()
-            for name, source in (("pre-push", DOTFILES / "agentbox" / "pre-push-with-private-names"),
-                                 ("private-names", DOTFILES / "scripts" / "private-names-pre-push")):
-                target = hooks / name
-                _ = shutil.copyfile(source, target)
-                target.chmod(0o755)
-            switch = (DOTFILES / "scripts" / "leak-check.sh").read_text(encoding="utf-8")
-            base_hook = hooks / "pre-push.base"
-            _ = base_hook.write_text(
+            hook = root / "pre-push"
+            _ = hook.write_text(
                 '#!/bin/sh\ncat > /dev/null\n'
                 + 'check=${PUBLIC_LEAK_CHECK:-}\n'
                 + 'if [ -n "$check" ] && [ -x "$check" ]; then "$check" pre-push || exit 1; fi\n',
                 encoding="utf-8")
-            base_hook.chmod(0o755)
+            hook.chmod(0o755)
             checked = root / "checked"
-            cases = (("off", {}, False), ("on", {}, False), ("on", {"PUBLIC_LEAK_CHECK": str(checker)}, True))
-            for value, named, refused in cases:
-                with self.subTest(committed=value, control=refused):
+            for named, refused in (({}, False), ({"PUBLIC_LEAK_CHECK": str(checker)}, True)):
+                with self.subTest(control=refused):
                     checked.unlink(missing_ok=True)
-                    _ = (hooks / "leak-check.sh").write_text(
-                        switch.replace("DOTFILES_LEAK_CHECK_DEFAULT=off", f"DOTFILES_LEAK_CHECK_DEFAULT={value}")
-                              .replace("DOTFILES_LEAK_CHECK_DEFAULT=on", f"DOTFILES_LEAK_CHECK_DEFAULT={value}"),
-                        encoding="utf-8")
                     ran = subprocess.run(
-                        [str(hooks / "pre-push"), "origin", "https://github.com/theorem-labs/agent-infra.git"],
+                        [str(hook), "origin", "https://github.com/theorem-labs/agent-infra.git"],
                         input=f"refs/heads/main {'0' * 40} refs/heads/main {'0' * 40}\n",
                         capture_output=True, text=True, check=False, timeout=60, cwd=root,
                         env={**inherited, "PATH": "/usr/bin:/bin", "HOME": str(home),

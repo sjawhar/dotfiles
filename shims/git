@@ -446,80 +446,21 @@ from_jj() {
     [[ "${exe##*/}" == jj ]]
 }
 
-rewritten_url() {
-    local entry value kind=insteadof base="" length=-1
-    [[ "${2:-}" != push ]] || kind=pushinsteadof
-    while IFS= read -r -d '' entry; do
-        [[ "$entry" == *$'\n'* ]] || continue
-        value="${entry#*$'\n'}"
-        if [[ "$1" == "$value"* ]] && ((${#value} > length)); then
-            length=${#value} base="${entry%%$'\n'*}" base="${base#url.}" base="${base%."$kind"}"
-        fi
-    done < <("$_real" "${args[@]:0:i}" config --null --get-regexp "^url\\..*\\.$kind\$" 2> /dev/null)
-    ((length >= 0)) || return 1
-    printf '%s\n' "$base${1:length}"
-}
-
-push_urls_name_legion() {
-    local urls url rewritten configured
-    push_target="$1"
-    if ! urls="$("$_real" "${args[@]:0:i}" remote get-url --push --all -- "$1" 2> /dev/null)"; then
-        urls=""
-        if configured="$("$_real" "${args[@]:0:i}" config --get-all "remote.$1.pushurl" 2> /dev/null)"; then
-            while IFS= read -r url; do
-                urls+="$(rewritten_url "$url" || printf '%s\n' "$url")"$'\n'
-            done <<< "$configured"
-        else
-            configured="$("$_real" "${args[@]:0:i}" config --get-all "remote.$1.url" 2> /dev/null)" || configured="$1"
-            while IFS= read -r url; do
-                if rewritten="$(rewritten_url "$url" push)"; then urls+="$rewritten"$'\n'; fi
-            done <<< "$configured"
-            if [[ -z "$urls" ]]; then
-                while IFS= read -r url; do
-                    urls+="$(rewritten_url "$url" || printf '%s\n' "$url")"$'\n'
-                done <<< "$configured"
-            fi
-        fi
-    fi
-    push_urls="$urls"
-    [[ "${urls,,}" == *legion* ]]
-}
-
-jj_push_may_need_private_names() {
-    local k
-    for ((k = i + 3; k < ${#args[@]}; k++)); do
-        [[ "${args[k]}" == -- ]] || continue
-        [[ -n "${args[k+1]:-}" ]] && push_urls_name_legion "${args[k+1]}"
-        return
-    done
-    return 1
-}
-
 push_scan() {
     local k a c options=1
-    push_help=0 push_dry=0 push_verify=1 push_repo="" push_repository=""
+    push_help=0 push_dry=0
     for ((k = i + 1; k < ${#args[@]}; k++)); do
         a="${args[k]}"
         if ((options)); then
             case "$a" in
                 -- | --end-of-options) options=0; continue ;;
                 -h | --help) push_help=1; return 0 ;;
-                --*=*)
-                    if [[ "${a%%=*}" == --rep* && --repo == "${a%%=*}"* ]]; then push_repo="${a#*=}"; fi
-                    continue
-                    ;;
+                --*=*) continue ;;
                 -n) push_dry=1; continue ;;
                 --dr*) if [[ --dry-run == "$a"* ]]; then push_dry=1; fi; continue ;;
                 --no-dr*) if [[ --no-dry-run == "$a"* ]]; then push_dry=0; fi; continue ;;
-                --no-veri*) if [[ --no-verify == "$a"* ]]; then push_verify=0; fi; continue ;;
-                --veri*) if [[ --verify == "$a"* ]]; then push_verify=1; fi; continue ;;
-                --no-n*) if [[ --no-no-verify == "$a"* ]]; then push_verify=1; fi; continue ;;
-                --no-rep*) if [[ --no-repo == "$a"* ]]; then push_repo=""; fi; continue ;;
                 --rep* | --rece* | --recu* | --e* | --pu*)
-                    if [[ --repo == "$a"* ]]; then
-                        push_repo="${args[k+1]:-}"
-                        k=$((k + 1))
-                    elif [[ --receive-pack == "$a"* || --recurse-submodules == "$a"* || --exec == "$a"* ||
+                    if [[ --repo == "$a"* || --receive-pack == "$a"* || --recurse-submodules == "$a"* || --exec == "$a"* ||
                         --push-option == "$a"* ]]; then
                         k=$((k + 1))
                     fi
@@ -535,97 +476,9 @@ push_scan() {
                     ;;
             esac
         fi
-        [[ -n "$push_repository" ]] || push_repository="$a"
         ((options)) || return 0
     done
 }
-
-git_push_may_need_private_names() {
-    local target branch key remotes
-    push_scan
-    ((push_verify && !push_help)) || return 1
-    target="${push_repository:-$push_repo}"
-    if [[ -z "$target" ]]; then
-        branch="$("$_real" "${args[@]:0:i}" symbolic-ref -q HEAD 2> /dev/null)" || branch=""
-        [[ "$branch" == refs/heads/* ]] && branch="${branch#refs/heads/}" || branch=""
-        for key in ${branch:+"branch.$branch.pushRemote"} remote.pushDefault ${branch:+"branch.$branch.remote"}; do
-            target="$("$_real" "${args[@]:0:i}" config --get "$key" 2> /dev/null)" && [[ -n "$target" ]] && break
-            target=""
-        done
-    fi
-    if [[ -z "$target" ]]; then
-        remotes="$("$_real" "${args[@]:0:i}" remote 2> /dev/null)" || remotes=""
-        target=origin
-        [[ -z "$remotes" || "$remotes" == *$'\n'* ]] || target="$remotes"
-    fi
-    push_urls_name_legion "$target"
-}
-
-private_names_registered() {
-    local event registered=0
-    while IFS= read -r -d '' event; do
-        case "$event" in
-            pre-push) registered=1 ;;
-            "") registered=0 ;;
-        esac
-    done < <("$_real" "${args[@]:0:i}" config --null --get-all hook.private-names.event 2> /dev/null)
-    ((registered))
-}
-
-git_runs_config_hooks() {
-    local re='^git version (([0-9]+)\.([0-9]+)(\.[0-9]+)*([-.][^[:space:]]*)?)([[:space:]]|$)' line
-    local major minor candidate=0
-    git_release=""
-    line="$("$_real" --version 2> /dev/null)" || return 1
-    [[ "$line" =~ $re ]] || return 1
-    git_release="${BASH_REMATCH[1]}" major=$((10#${BASH_REMATCH[2]})) minor=$((10#${BASH_REMATCH[3]}))
-    if [[ "$git_release" == "$major.$minor"[-.]rc[0-9]* || "$git_release" == "$major.$minor.0"[-.]rc[0-9]* ]]; then
-        candidate=1
-    fi
-    ((major > 2 || (major == 2 && (minor > 54 || (minor == 54 && !candidate)))))
-}
-refuse_unscanned_push() {
-    local switch="$_shim_dir/../scripts/leak-check.sh" hook="$_shim_dir/../scripts/private-names-pre-push"
-    local off=0 url said=""
-    if [[ -r "$switch" ]]; then
-        # shellcheck source=SCRIPTDIR/../scripts/leak-check.sh
-        . "$switch"
-        if dotfiles_leak_check_off; then off=1; fi
-    fi
-    if ((off)); then
-        if [[ -x "$hook" ]]; then
-            while IFS= read -r url; do
-                [[ -n "$url" ]] || continue
-                said="$("$hook" "${push_target:-origin}" "$url" < /dev/null 2>&1)" || said=""
-                [[ -z "$said" ]] || break
-            done <<< "${push_urls:-}"
-        fi
-        if [[ -n "$said" ]]; then
-            dotfiles_leak_check_say
-        fi
-        return 0
-    fi
-    local why="the git at $_real does not say its release, so it may be older than 2.54.0"
-    [[ -z "$git_release" ]] || why="git $git_release at $_real is older than 2.54.0"
-    printf 'git shim: refusing this push, which may go to Legion: %s, the first release that runs the private-names check. Nothing was sent. To fix it, run: bash %q\n' \
-        "$why" "$(cd -- "$_shim_dir/.." && pwd)/installers/git.sh" >&2
-    exit 1
-}
-
-is_jj_push=0
-if [[ "${args[i]:-}" == push ]]; then
-    if from_jj; then is_jj_push=1; fi
-    if ((is_jj_push)) && [[ "${args[i+1]:-}" == --porcelain && "${args[i+2]:-}" == --no-verify ]]; then
-        if jj_push_may_need_private_names && private_names_registered; then
-            git_runs_config_hooks || refuse_unscanned_push
-            args=("${args[@]:0:i}" -c core.hooksPath=/dev/null "${args[@]:i:2}" "${args[@]:i+3}")
-            i=$((i + 2))
-            set -- "${args[@]}"
-        fi
-    elif ! git_runs_config_hooks && git_push_may_need_private_names && private_names_registered; then
-        refuse_unscanned_push
-    fi
-fi
 
 is_agent=0
 if agent_context; then
@@ -697,7 +550,7 @@ person_branch_gate() {
     esac
 }
 if [[ "${args[i]}" == push ]]; then
-    if ((is_jj_push)); then person_branch_gate jj; else person_branch_gate git; fi
+    if from_jj; then person_branch_gate jj; else person_branch_gate git; fi
     exec "$_real" "$@"
 fi
 

@@ -78,7 +78,6 @@ class GhShimStdout(BoundedTestCase):
             "KNIVES_GH_BYPASS": "1",
             "GH_LOG": str(self.gh_log),
             "GH_ANSWER": str(answer),
-            "DOTFILES_LEAK_CHECK": "on",
         }
         self.sessions = {
             "marker": {**base, "OMP_SESSION_ID": SESSION},

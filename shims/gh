@@ -78,12 +78,6 @@ gh_shim_call_digest() {
     _digest="${_digest%% *}"
 }
 
-gh_shim_private_helper() {
-    local src="${BASH_SOURCE[0]}"
-    [[ ! -L "$src" ]] || src="$(command -p readlink -f -- "$src")"
-    _private_helper="${src%/*}/../scripts/gh-private-names"
-}
-
 _gh_agent=0
 if agent_context; then
     _gh_src="${BASH_SOURCE[0]}"
@@ -106,16 +100,6 @@ if agent_context; then
     [[ -f "$_agent_cfg/hosts.yml" && -e "$_agent_cfg/config.yml" ]] || _agent_cfg="$("$_dotfiles/scripts/gh-agent-config")"
     export GH_CONFIG_DIR="$_agent_cfg"
     _gh_agent=1
-fi
-
-if [[ -s "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/gh}/config.yml" ]]; then
-    gh_shim_private_helper
-    exec {_alias_fd}< <("$_private_helper" --expand-aliases "$@")
-    _alias_pid=$!
-    mapfile -d '' -t _expanded <&"$_alias_fd"
-    exec {_alias_fd}<&-
-    wait "$_alias_pid" || exit 1
-    set -- "${_expanded[@]}"
 fi
 
 if ((_gh_agent)); then
@@ -409,10 +393,4 @@ if ((_gh_agent)); then
     esac
 fi
 
-case "${1:-}" in
-    api | pr | issue | -*)
-        gh_shim_private_helper
-        exec "$_private_helper" "${#_launch[@]}" "${_launch[@]}" "$@"
-        ;;
-esac
 exec "${_launch[@]}" "$@"
