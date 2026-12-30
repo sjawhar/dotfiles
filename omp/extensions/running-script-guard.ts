@@ -1,5 +1,4 @@
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { editInspect } from "@oh-my-pi/pi-natives";
@@ -9,7 +8,7 @@ type Ctx = { cwd: string };
 type Ident = { dev: number; ino: number };
 type Failure = { what: string; code: string; message: string };
 type Attempt<T> = { ok: true; value: T } | ({ ok: false } & Failure);
-type ProcState = { zombie: boolean; start: string; comm: string };
+type ProcState = { zombie: boolean; start: string; comm: string; mapped: boolean };
 type Found = { fd: number; dev: number; ino: number; nlink: number };
 type Outcome = "complete" | "early" | "expired";
 type Target = {
@@ -43,13 +42,45 @@ type Verdict =
 	| { kind: "unknown"; target: Target; failure: Failure }
 	| { kind: "unfinished"; target: Target; pending: string[] };
 type Match = { via: string } | "no" | "pending" | Failure;
+type HostPaths = {
+	unwrap: (raw: string) => string;
+	router: { normalize(input: string): string; canHandle(input: string): boolean; peelWriteSelector(input: string, tool: string): string };
+	recoverConflict: (raw: string) => { path: string };
+	resolveToCwd: (raw: string, cwd: string) => string;
+	expandEntries: (entries: readonly string[], cwd: string) => Promise<string[]>;
+};
 
-const SHELLS: Record<string, true> = { bash: true, sh: true, dash: true, zsh: true, ksh: true, mksh: true, ash: true, hush: true };
+const SHELLS: Record<string, true> = {
+	bash: true,
+	rbash: true,
+	"bash-static": true,
+	sh: true,
+	dash: true,
+	zsh: true,
+	rzsh: true,
+	zsh5: true,
+	"zsh-static": true,
+	"zsh5-static": true,
+	ksh: true,
+	ksh93: true,
+	rksh93: true,
+	mksh: true,
+	rmksh: true,
+	"mksh-static": true,
+	lksh: true,
+	rlksh: true,
+	ash: true,
+	hush: true,
+	yash: true,
+	posh: true,
+};
 const O_ACCMODE = 0o3;
 const O_WRONLY = 0o1;
+const O_PATH = 0o10000000;
 const GONE: Record<string, true> = { ENOENT: true, ESRCH: true };
 const ABSENT: Record<string, true> = { ENOENT: true, ENOTDIR: true };
 const GLOB_CHARS = /[*?[{]/;
+const EXTERNAL_URL = /^(?:https?|ftp|ws|wss):\/\//i;
 const RESOLVE_DEVICE = /^xd:\/\/resolve\/?$/i;
 const RESOLUTION_DEVICE = /^xd:\/\/(resolve|reject)\/?$/i;
 const STAGED_NOTICE = "Staged as a proposal";
@@ -64,12 +95,40 @@ const SETTING_MS = DEADLINE_SETTING === undefined || DEADLINE_SETTING === "" ? D
 const SETTING_INVALID = !Number.isFinite(SETTING_MS) || SETTING_MS <= 0;
 const WALK_DEADLINE_MS = SETTING_INVALID ? DEFAULT_DEADLINE_MS : SETTING_MS;
 
-function targetsOf(toolName: string, input: Record<string, unknown>): string[] {
-	if (toolName === "write") return typeof input.path === "string" ? [input.path] : [];
+let hostPaths: Promise<HostPaths> | undefined;
+
+function loadHostPaths(): Promise<HostPaths> {
+	hostPaths ??= Promise.all([
+		import("@oh-my-pi/pi-coding-agent/tools/hashline-header-path"),
+		import("@oh-my-pi/pi-coding-agent/internal-urls/router"),
+		import("@oh-my-pi/pi-coding-agent/tools/conflict-detect"),
+		import("@oh-my-pi/pi-coding-agent/tools/path-utils"),
+	]).then(([header, router, conflict, paths]) => ({
+		unwrap: header.unwrapHashlineHeaderPath,
+		router: router.InternalUrlRouter.instance(),
+		recoverConflict: conflict.recoverConflictUriPrefix,
+		resolveToCwd: paths.resolveToCwd,
+		expandEntries: paths.expandDelimitedPathEntries,
+	}));
+	return hostPaths;
+}
+
+function writeTarget(host: HostPaths, input: Record<string, unknown>): string | undefined {
+	return typeof input.path === "string" ? host.recoverConflict(host.router.peelWriteSelector(host.unwrap(input.path), "write")).path : undefined;
+}
+
+function onDisk(host: HostPaths, raw: string, cwd: string): string[] {
+	return host.router.canHandle(host.router.normalize(raw)) ? [] : [host.resolveToCwd(raw, cwd)];
+}
+
+async function targetsOf(host: HostPaths, toolName: string, input: Record<string, unknown>, cwd: string): Promise<string[]> {
+	if (toolName === "write") {
+		const target = writeTarget(host, input);
+		return target === undefined ? [] : onDisk(host, target, cwd);
+	}
 	if (toolName === "ast_edit") {
-		const paths = input.paths;
-		if (typeof paths === "string") return [paths];
-		return Array.isArray(paths) ? paths.filter((p): p is string => typeof p === "string") : [];
+		const paths = typeof input.paths === "string" ? [input.paths] : Array.isArray(input.paths) ? input.paths.filter((p): p is string => typeof p === "string") : [];
+		return (await host.expandEntries(paths, cwd)).flatMap(p => (EXTERNAL_URL.test(p) ? [] : onDisk(host, p, cwd)));
 	}
 	if (toolName !== "edit") return [];
 	const modes = typeof input.input === "string" ? ["hashline", "apply_patch", "sloppy"] : Array.isArray(input.edits) ? ["patch"] : ["replace"];
@@ -80,19 +139,7 @@ function targetsOf(toolName: string, input: Record<string, unknown>): string[] {
 		} catch {
 		}
 	}
-	return [...found];
-}
-
-function resolveTarget(raw: string, cwd: string): string | undefined {
-	const trimmed = raw.trim();
-	if (trimmed === "" || /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return undefined;
-	const expanded = trimmed === "~" || trimmed.startsWith("~/") ? path.join(os.homedir(), trimmed.slice(1)) : trimmed;
-	return path.resolve(cwd, expanded);
-}
-
-function writePath(input: Record<string, unknown>): string {
-	const named = typeof input.path === "string" ? input.path : input.file_path;
-	return typeof named === "string" ? named.trim() : "";
+	return [...found].flatMap(p => onDisk(host, host.unwrap(p), cwd));
 }
 
 function failureOf(what: string, error: unknown): Failure {
@@ -104,6 +151,11 @@ function globScope(pattern: string): { base: string; rest: string } {
 	const parts = pattern.split("/");
 	const at = parts.findIndex(part => GLOB_CHARS.test(part));
 	return { base: parts.slice(0, at).join("/") || "/", rest: parts.slice(at).join("/") };
+}
+
+function shellNamed(argv: string[]): boolean {
+	const applet = path.basename(argv[0] ?? "").replace(/^-/, "");
+	return SHELLS[applet === "busybox" ? (argv[1] ?? "") : applet] === true;
 }
 
 function scriptArgument(argv: string[]): { script?: string; commands: "stdin" | "string" | "file" } {
@@ -196,7 +248,6 @@ class Check {
 	readonly failures: Failure[] = [];
 	readonly pending = new Map<number, string>();
 	readonly background = new Set<Promise<void>>();
-	readonly listed = new Set<string>();
 	readonly passes = new Set<number>();
 	readonly early = Promise.withResolvers<"early">();
 	readonly uid = process.getuid?.();
@@ -266,7 +317,7 @@ class Check {
 		if (!stat.ok) return stat;
 		const close = stat.value.lastIndexOf(")");
 		const fields = stat.value.slice(close + 2).split(" ");
-		return { ok: true, value: { zombie: fields[0] === "Z" || fields[0] === "X", start: fields[19] ?? "", comm: stat.value.slice(stat.value.indexOf("(") + 1, close) } };
+		return { ok: true, value: { zombie: fields[0] === "Z" || fields[0] === "X", start: fields[19] ?? "", comm: stat.value.slice(stat.value.indexOf("(") + 1, close), mapped: (fields[20] ?? "0") !== "0" } };
 	}
 
 	async pass(n: number): Promise<void> {
@@ -277,9 +328,7 @@ class Check {
 			return;
 		}
 		const pids = listing.value.filter(name => /^\d+$/.test(name) && Number(name) !== process.pid);
-		const fresh = n === PASSES ? pids.filter(pid => !this.listed.has(pid)) : pids;
-		for (const pid of pids) this.listed.add(pid);
-		await Promise.all(fresh.map(pid => this.scan(Number(pid), n)));
+		await Promise.all(pids.map(pid => this.scan(Number(pid), n)));
 		this.passes.add(n);
 	}
 
@@ -291,26 +340,29 @@ class Check {
 		const owner = await this.attempt(`stat /proc/${pid}`, () => fs.stat(`/proc/${pid}`));
 		if (owner.ok && owner.value.uid !== this.uid) return "gone";
 		const table = await this.attempt(`stat /proc/${pid}/fd`, () => fs.stat(`/proc/${pid}/fd`));
-		if (table.ok && table.value.uid !== this.uid) return "gone";
+		if (table.ok && table.value.uid !== this.uid) {
+			const later = await this.procState(pid);
+			if (!later.ok) return GONE[later.code] ? "gone" : later;
+			if (later.value.zombie || !later.value.mapped || later.value.start !== now.value.start) return "gone";
+			const cmdline = await this.attempt(`read /proc/${pid}/cmdline`, () => fs.readFile(`/proc/${pid}/cmdline`, "utf8"));
+			if (SHELLS[now.value.comm] !== true && !(cmdline.ok && shellNamed(cmdline.value.split("\0")))) return "gone";
+			return { what: `read /proc/${pid}/fd`, code: "EACCES", message: `pid ${pid} (${now.value.comm}) is a shell of this user that is not dumpable, so the kernel hides its descriptors from the guard` };
+		}
 		const exe = await this.attempt(`readlink /proc/${pid}/exe`, () => fs.readlink(`/proc/${pid}/exe`));
 		if (!exe.ok && GONE[exe.code]) return "gone";
 		return exe.ok && failure.code === "EACCES" ? "again" : failure;
 	}
 
-	async isShell(pid: number): Promise<boolean | Failure> {
+	async isShell(pid: number, comm: string): Promise<boolean | Failure> {
 		const exe = await this.attempt(`readlink /proc/${pid}/exe`, () => fs.readlink(`/proc/${pid}/exe`));
 		if (!exe.ok && exe.code !== "EACCES") return exe;
-		const name = exe.ok ? path.basename(exe.value.replace(/ \(deleted\)$/, "")) : undefined;
-		if (name !== undefined && name !== "busybox") return SHELLS[name] === true;
-		const cmdline = await this.attempt(`read /proc/${pid}/cmdline`, () => fs.readFile(`/proc/${pid}/cmdline`, "utf8"));
-		if (!cmdline.ok) return exe.ok ? cmdline : exe;
-		const argv = cmdline.value.split("\0");
-		const applet = path.basename(argv[0] ?? "");
-		const named = SHELLS[applet === "busybox" ? (argv[1] ?? "") : applet] === true;
-		if (exe.ok) return named;
-		const state = await this.procState(pid);
-		if (!state.ok) return exe;
-		return named || SHELLS[state.value.comm] === true ? exe : false;
+		if (exe.ok && SHELLS[path.basename(exe.value.replace(/ \(deleted\)$/, ""))] === true) return true;
+		if (SHELLS[comm] !== true) {
+			const cmdline = await this.attempt(`read /proc/${pid}/cmdline`, () => fs.readFile(`/proc/${pid}/cmdline`, "utf8"));
+			if (!cmdline.ok) return exe.ok ? cmdline : exe;
+			if (!shellNamed(cmdline.value.split("\0"))) return false;
+		}
+		return exe.ok ? true : exe;
 	}
 
 	async scan(pid: number, pass: number, tries = 0): Promise<void> {
@@ -322,20 +374,22 @@ class Check {
 		}
 		if (owner.value.uid !== this.uid) return;
 		let start: string | undefined;
+		let moved = false;
 		const found: Found[] = [];
 		const outcome = await (async (): Promise<"held" | "none" | "reused" | Failure> => {
 			const state = await this.procState(pid);
 			if (!state.ok) return state;
 			if (state.value.zombie) return "none";
 			start = state.value.start;
-			const shell = await this.isShell(pid);
+			const shell = await this.isShell(pid, state.value.comm);
 			if (shell !== true) return shell === false ? "none" : shell;
 			const fds = await this.attempt(`read ${proc}/fd`, () => fs.readdir(`${proc}/fd`));
 			if (!fds.ok) return fds;
 			const misses = await Promise.all(fds.value.map(fd => this.scanFd(pid, Number(fd), found)));
-			const miss = misses.find(m => m !== undefined);
+			const miss = misses.find((m): m is Failure => typeof m === "object");
 			if (miss !== undefined) return miss;
-			if (found.length === 0) return "none";
+			moved = misses.includes("moved");
+			if (found.length === 0 && !moved) return "none";
 			const after = await this.procState(pid);
 			if (!after.ok) return after;
 			if (after.value.zombie) return "none";
@@ -344,6 +398,7 @@ class Check {
 		if (outcome === "none") return;
 		if (outcome === "held") {
 			for (const item of found) this.record(pid, start as string, item, pass);
+			if (moved && tries < 2) return this.scan(pid, pass, tries + 1);
 			return;
 		}
 		if (outcome === "reused") {
@@ -368,16 +423,16 @@ class Check {
 		this.consider(hold);
 	}
 
-	async scanFd(pid: number, fd: number, found: Found[]): Promise<Failure | undefined> {
+	async scanFd(pid: number, fd: number, found: Found[]): Promise<Failure | "moved" | undefined> {
 		const link = `/proc/${pid}/fd/${fd}`;
 		const st = await this.attempt(`stat ${link}`, () => fs.stat(link));
-		if (!st.ok) return GONE[st.code] ? undefined : st;
+		if (!st.ok) return GONE[st.code] ? "moved" : st;
 		if (!st.value.isFile()) return undefined;
 		const info = await this.attempt(`read /proc/${pid}/fdinfo/${fd}`, () => fs.readFile(`/proc/${pid}/fdinfo/${fd}`, "utf8"));
-		if (!info.ok) return GONE[info.code] ? undefined : info;
+		if (!info.ok) return GONE[info.code] ? "moved" : info;
 		const flags = Number.parseInt(/^flags:\s+([0-7]+)$/m.exec(info.value)?.[1] ?? "", 8);
 		if (Number.isNaN(flags)) return { what: `read /proc/${pid}/fdinfo/${fd}`, code: "EBADMSG", message: "no flags line" };
-		if ((flags & O_ACCMODE) === O_WRONLY) return undefined;
+		if ((flags & O_PATH) !== 0 || (flags & O_ACCMODE) === O_WRONLY) return undefined;
 		found.push({ fd, dev: st.value.dev, ino: st.value.ino, nlink: st.value.nlink });
 		return undefined;
 	}
@@ -430,6 +485,10 @@ class Check {
 			(async () => {
 				const link = `/proc/${hold.pid}/fd/${hold.fd}`;
 				let st = await this.attempt(`stat ${link}`, () => fs.stat(link));
+				if (!st.ok && GONE[st.code]) {
+					const now = await this.procState(hold.pid);
+					if (now.ok && !now.value.zombie && now.value.start === hold.start) this.spawn(this.scan(hold.pid, 0));
+				}
 				for (let tries = 0; !st.ok && tries < 2 && (await this.explain(hold.pid, hold.start, st)) === "again"; tries++) st = await this.attempt(`stat ${link}`, () => fs.stat(link));
 				if (!st.ok) {
 					const why = await this.explain(hold.pid, hold.start, st);
@@ -565,14 +624,19 @@ export default function runningScriptGuard(pi: ExtensionAPI): void {
 	if (SETTING_INVALID) pi.logger.warn(`running-script-guard: OMP_RUNNING_SCRIPT_GUARD_MS is not a positive finite number of milliseconds; using the ${DEFAULT_DEADLINE_MS} ms default`, { setting: DEADLINE_SETTING });
 	const refuse = noProgressCap(pi, "running-script guard");
 	const previews = new Map<string, string[]>();
+	const resolutions = new Map<string, true>();
 	const staged: string[][] = [];
+	const remember = <T>(map: Map<string, T>, id: string, value: T) => {
+		map.set(id, value);
+		while (map.size > MAX_PREVIEWS) map.delete(map.keys().next().value as string);
+	};
 	pi.on("tool_result", (event: { toolName: string; toolCallId: string; input: Record<string, unknown>; content?: Array<{ type: string; text?: string }>; isError?: boolean }) => {
 		const text = event.content?.find(block => block.type === "text")?.text ?? "";
 		if (event.toolName === "ast_edit") {
 			const targets = previews.get(event.toolCallId);
 			previews.delete(event.toolCallId);
 			if (targets && !event.isError && text.startsWith(STAGED_NOTICE)) staged.push(targets);
-		} else if (event.toolName === "write" && RESOLUTION_DEVICE.test(writePath(event.input))) {
+		} else if (event.toolName === "write" && resolutions.delete(event.toolCallId)) {
 			if (text.startsWith("No pending action") || text.startsWith("Nothing to reject")) staged.length = 0;
 			else if (!event.isError) staged.pop();
 		}
@@ -581,8 +645,7 @@ export default function runningScriptGuard(pi: ExtensionAPI): void {
 	pi.on("tool_call", async (event: CallEvent, ctx: Ctx) => {
 		if (event.toolName !== "edit" && event.toolName !== "write" && event.toolName !== "ast_edit") return undefined;
 		const entered = performance.now();
-		const resolving = event.toolName === "write" && RESOLVE_DEVICE.test(writePath(event.input));
-		const call = resolving ? "write call (it applies the staged ast_edit preview)" : `${event.toolName} call`;
+		let call = `${event.toolName} call`;
 		const allow = () => {
 			const took = performance.now() - entered;
 			if (took < OMP_TOOL_CALL_DEADLINE_MS) return undefined;
@@ -590,20 +653,33 @@ export default function runningScriptGuard(pi: ExtensionAPI): void {
 			return refuse(event, `Running-script guard: nothing in this ${call} ran: the check finished after ${OMP_TOOL_CALL_DEADLINE_MS / 1000} s, the default of omp's tool-call handler deadline (setting extensionHandlers.toolCallTimeoutMs); a late answer does not authorize a write; retry. The check took ${(took / 1000).toFixed(1)} s.`);
 		};
 		try {
-			const raw = resolving ? staged.flat() : targetsOf(event.toolName, event.input).map(target => resolveTarget(target, ctx.cwd));
-			const targets = [...new Set(raw.filter((t): t is string => t !== undefined))];
-			if (targets.length === 0) return allow();
-			const check = new Check(targets, resolving || event.toolName === "ast_edit");
-			const outcome = await within(check.answer(), WALK_DEADLINE_MS);
+			const made: { check?: Check } = {};
+			const outcome = await within(
+				(async (): Promise<"complete" | "early"> => {
+					const host = await loadHostPaths();
+					const device = event.toolName === "write" ? writeTarget(host, event.input) : undefined;
+					const resolving = device !== undefined && RESOLVE_DEVICE.test(device);
+					if (device !== undefined && RESOLUTION_DEVICE.test(device)) remember(resolutions, event.toolCallId, true);
+					if (resolving) call = "write call (it applies the staged ast_edit preview)";
+					const targets = [...new Set(resolving ? staged.flat() : await targetsOf(host, event.toolName, event.input, ctx.cwd))];
+					if (targets.length === 0) return "complete";
+					made.check = new Check(targets, resolving || event.toolName === "ast_edit");
+					return made.check.answer();
+				})(),
+				WALK_DEADLINE_MS,
+			);
+			const check = made.check;
+			if (check === undefined) {
+				if (outcome !== "expired") return allow();
+				pi.logger.warn("running-script-guard: check could not finish before its deadline; refused", { tool: event.toolName, deadlineMs: WALK_DEADLINE_MS });
+				return refuse(event, `Running-script guard: nothing in this ${call} ran: the guard could not work out which files the call writes within its deadline, so it could not establish that no shell is reading them. Send the call again.`);
+			}
 			const verdicts = check.verdicts(outcome);
 			check.stopped = true;
 			if (verdicts.length > 0 && outcome === "expired") pi.logger.warn("running-script-guard: check could not finish before its deadline; refused", { tool: event.toolName, deadlineMs: WALK_DEADLINE_MS });
 			if (verdicts.length > 0) return refuse(event, refusal(verdicts, call));
 			const verdict = allow();
-			if (verdict === undefined && event.toolName === "ast_edit") {
-				previews.set(event.toolCallId, targets);
-				while (previews.size > MAX_PREVIEWS) previews.delete(previews.keys().next().value as string);
-			}
+			if (verdict === undefined && event.toolName === "ast_edit") remember(previews, event.toolCallId, check.targets.map(target => target.path));
 			return verdict;
 		} catch (error) {
 			pi.logger.warn("running-script-guard: check failed; refused", { tool: event.toolName, error: failureOf("the check", error).message });
