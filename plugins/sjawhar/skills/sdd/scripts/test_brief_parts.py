@@ -19,6 +19,9 @@ LEGION_REPO = "cybermonklabs/legion"
 ROLES_PATH = "packages/daemon/internal/prompts/roles"
 MECHANICS = SCRIPT.parent.parent / "assets" / "interactive.md"
 Layout = Literal["core", "whole", "unavailable", "partial", "blank-common", "blank-role"]
+COLLATING_AWK = os.environ.get("BRIEF_PARTS_COLLATING_AWK", "")
+ZWSP_LOCALE = os.environ.get("BRIEF_PARTS_ZWSP_LOCALE", "")
+ZWSP_LOCPATH = os.environ.get("BRIEF_PARTS_ZWSP_LOCPATH", "")
 
 
 class ServeLegion(Protocol):
@@ -68,12 +71,34 @@ def test_ignores_comments_below_the_heading_that_the_brief_leaves_out(tmp_path: 
     assert done.stdout == "# Reviewer\n\n## Principles\n\n- plain\n\n"
 
 
+@pytest.mark.skipif(
+    not (COLLATING_AWK and ZWSP_LOCALE),
+    reason="needs BRIEF_PARTS_COLLATING_AWK, an awk that compares strings by collation, and "
+    "BRIEF_PARTS_ZWSP_LOCALE, a locale whose collation ignores U+200B (BRIEF_PARTS_ZWSP_LOCPATH: its LOCPATH)",
+)
+def test_a_heading_that_only_collates_equal_is_not_the_heading(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "awk").symlink_to(COLLATING_AWK)
+    part = tmp_path / "part.md"
+    _ = part.write_text(f"# Reviewer\n## Work\u200bing with Legion{BY_TOOL}\n", encoding="utf-8")
+    env = {**os.environ, "LC_ALL": ZWSP_LOCALE, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    if ZWSP_LOCPATH:
+        env["LOCPATH"] = ZWSP_LOCPATH
+    done = subprocess.run(["bash", str(SCRIPT), "--cut", str(part)], capture_output=True, text=True, env=env)
+    assert done.returncode == 1
+    assert done.stdout == ""
+    assert NO_HEADING in done.stderr
+
+
 @pytest.mark.parametrize(
     ("text", "why"),
     [
         ("# Reviewer\n\n- plain\n", '0 "## Working with Legion" headings'),
         (whole("- plain\n") + "## Working with Legion\n", '2 "## Working with Legion" headings'),
         ("\n## Working with Legion\n\n- daemon step\n", "no text above"),
+        ("\r\n## Working with Legion\n\n- daemon step\n", "no text above"),
+        ("\f\n\t\n## Working with Legion\n\n- daemon step\n", "no text above"),
         (whole("- maybe line <!-- review_on_github: maybe -->\n"), "still holds <!--: - maybe line"),
         (whole("- plain\n").replace("Legion\n", f"Legion{BY_COMMAND}\n"), NO_HEADING),
         (whole("- plain\n").replace("Legion\n", "Legion <!-- task_by_command: maybe -->\n"), NO_HEADING),
@@ -289,6 +314,7 @@ def test_a_role_part_with_a_marker_legion_does_not_know_prints_no_brief(legion: 
         ("core", "common", "core/common.md"),
         ("whole", "common", "/common.md"),
         ("core", "role", "core/implementer.md"),
+        ("whole", "role", "/implementer.md"),
     ],
 )
 def test_a_part_whose_lines_legion_drops_prints_no_brief(

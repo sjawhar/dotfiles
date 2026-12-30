@@ -31,6 +31,7 @@ keep_lines() {
     BEGIN {
       keep[" <!-- review_on_github: approve -->"] = 1; drop[" <!-- review_on_github: comment -->"] = 1
       keep[" <!-- task_by_command: no -->"] = 1; drop[" <!-- task_by_command: yes -->"] = 1
+      heading = "## Working with Legion"
     }
     function ends(line, suffix,   n, k) {
       n = length(line); k = length(suffix)
@@ -40,15 +41,13 @@ keep_lines() {
       text = $0
       for (s in drop) if (ends($0, s)) next
       for (s in keep) if (ends($0, s)) text = substr($0, 1, length($0) - length(s))
-      if (cut && text == "## Working with Legion") { heads++; past = 1; next }
+      if (cut && length(text) == length(heading) && index(text, heading) == 1) { heads++; past = 1; next }
       if (past) next
       out = out text "\n"
-      if (!seen && split(text, words)) seen = 1
       if (stray == "" && index(text, "<!--")) stray = text
     }
     END {
       if (cut && heads != 1) { print "the role file holds " heads + 0 " \"## Working with Legion\" headings, not 1" > "/dev/stderr"; exit 1 }
-      if (cut && !seen) { print "the role file holds no text above \"## Working with Legion\"" > "/dev/stderr"; exit 1 }
       if (stray != "") { print "the brief still holds <!--: " stray > "/dev/stderr"; exit 1 }
       printf "%s", out
     }' || die "the brief does not read as this script reads it"
@@ -57,7 +56,10 @@ keep_lines() {
 case ${1:-} in
   --cut)
     [ $# = 2 ] || die "usage: brief-parts.sh --cut FILE"
-    keep_lines cut <"$2"
+    text=$(keep_lines cut <"$2"; echo .)
+    text=${text%.}
+    [[ $text =~ [^[:space:]] ]] || die "the role file holds no text above \"## Working with Legion\""
+    printf '%s' "$text"
     exit 0
     ;;
   --approve)
