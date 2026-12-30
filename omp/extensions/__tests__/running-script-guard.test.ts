@@ -147,6 +147,10 @@ function stall(ms: number): void {
 	while (performance.now() < end) {}
 }
 
+function startTicks(pid: number): number {
+	return Number(fs.readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[19]);
+}
+
 function procState(pid: number): string {
 	try {
 		return fs.readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[0] ?? "";
@@ -719,10 +723,12 @@ describe("the refusal names only what the check saw", () => {
 		const dir = workdir();
 		const g = guard(dir, guardAtDefaultDeadline);
 		const victim = await run(dir, { short: true });
+		await Bun.sleep(30);
 		const other = Bun.spawn(["python3", "-I", "-c", "import os,sys; os.dup2(os.open(sys.argv[1], os.O_RDONLY), 255); print('ready', flush=True); sys.stdin.readline()", victim.script], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 		victims.push(other);
 		const otherOut = other.stdout.getReader();
 		expect(new TextDecoder().decode((await otherOut.read()).value)).toBe("ready\n");
+		expect({ standInStartsLater: startTicks(other.pid) > startTicks(victim.pid) }).toEqual({ standInStartsLater: true });
 		const link = heldFd(victim.pid, victim.script);
 		const realStat = fsp.stat;
 		const realReadFile = fsp.readFile;
@@ -755,9 +761,11 @@ describe("a pid that names a new process in the middle of one /proc scan", () =>
 		const dir = workdir();
 		const g = guard(dir, guardAtDefaultDeadline);
 		const victim = await run(dir, { short: true });
+		await Bun.sleep(30);
 		const other = Bun.spawn(["python3", "-I", "-c", "import os,sys; os.dup2(os.open(sys.argv[1], os.O_RDONLY), 255); print('ready', flush=True); sys.stdin.readline()", victim.script], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 		victims.push(other);
 		expect(new TextDecoder().decode((await other.stdout.getReader().read()).value)).toBe("ready\n");
+		expect({ standInStartsLater: startTicks(other.pid) > startTicks(victim.pid) }).toEqual({ standInStartsLater: true });
 		const realStat = fsp.stat;
 		const realReadFile = fsp.readFile;
 		const realReadlink = fsp.readlink;
@@ -788,9 +796,11 @@ describe("a pid that names a new process in the middle of one /proc scan", () =>
 		const dir = workdir();
 		const g = guard(dir, guardAtDefaultDeadline);
 		const victim = await run(dir, { short: true });
+		await Bun.sleep(30);
 		const other = Bun.spawn(["python3", "-I", "-c", "import os,sys; os.dup2(os.open(sys.argv[1], os.O_RDONLY), 255); print('ready', flush=True); sys.stdin.readline()", victim.script], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 		victims.push(other);
 		expect(new TextDecoder().decode((await other.stdout.getReader().read()).value)).toBe("ready\n");
+		expect({ standInStartsLater: startTicks(other.pid) > startTicks(victim.pid) }).toEqual({ standInStartsLater: true });
 		const link = heldFd(victim.pid, victim.script);
 		const realStat = fsp.stat;
 		const realReadFile = fsp.readFile;
