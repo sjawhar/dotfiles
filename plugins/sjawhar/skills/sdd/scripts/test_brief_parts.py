@@ -111,10 +111,17 @@ def test_stops_on_a_role_file_it_does_not_read(tmp_path: Path, text: str, why: s
     assert "role prompt unavailable" in done.stderr
 
 
-def test_a_common_part_keeps_its_approve_variant_and_drops_its_comment_variant(tmp_path: Path) -> None:
-    done = run(tmp_path, "--approve", f"## In every role\n\n- plain\n- approve line{APPROVE}\n- comment line{COMMENT}\n")
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        (f"## In every role\n\n- plain\n- approve line{APPROVE}\n- comment line{COMMENT}\n", "## In every role\n\n- plain\n- approve line\n"),
+        (f"- a\r\n- b{TASK_BY_COMMAND}\r\n- c{TYPED_TASK}", "- a\n- b\n"),
+    ],
+)
+def test_a_common_part_keeps_one_variant_of_each_marked_line(tmp_path: Path, text: str, kept: str) -> None:
+    done = run(tmp_path, "--approve", text)
     assert done.returncode == 0, done.stderr
-    assert done.stdout == "## In every role\n\n- plain\n- approve line\n"
+    assert done.stdout == kept
 
 
 def test_a_stray_comment_in_a_common_part_stops(tmp_path: Path) -> None:
@@ -127,6 +134,7 @@ def test_a_stray_comment_in_a_common_part_stops(tmp_path: Path) -> None:
 
 FENCED_EXAMPLE = "```\n- **GitHub App budget.** An example, not policy.\n```\n"
 INLINE_CODE = "```inline``` at the start of a line.\n"
+OPENS_BLOCK = "a line outside the three sections opens a code fence or an HTML block"
 
 
 @pytest.mark.parametrize(
@@ -156,15 +164,13 @@ INLINE_CODE = "```inline``` at the start of a line.\n"
             "- **GitHub App budget.** Share it as the task's command says.\n  Wait on a refusal.\n" + CI_OUT,
         ),
         (BUDGET + "#### Notes\n" + CI_READS, BUDGET_OUT + CI_OUT),
-        (BUDGET + CI_READS + "\n" + FENCED_EXAMPLE + "\n", BUDGET_OUT + CI_OUT),
-        (BUDGET + CI_READS + "\n" + INLINE_CODE + FENCED_EXAMPLE + "\n", BUDGET_OUT + CI_OUT),
-        (
-            BUDGET + "````markdown\n```\n- **CI reads.** An example, not policy.\n```\n````\n" + CI_READS,
-            BUDGET_OUT + CI_OUT,
-        ),
         (
             "- **GitHub App budget.** Share the budget.\n  ```\n  gh api graphql\n  ```\n" + CI_READS,
             "- **GitHub App budget.** Share the budget.\n  ```\n  gh api graphql\n  ```\n" + CI_OUT,
+        ),
+        (
+            "- **GitHub App budget.** Share the budget.\n  # Heading in the item\n   - nested item\n  <br>\n  * **CI reads.** A nested item.\n" + CI_READS,
+            "- **GitHub App budget.** Share the budget.\n  # Heading in the item\n   - nested item\n  <br>\n  * **CI reads.** A nested item.\n" + CI_OUT,
         ),
     ],
 )
@@ -192,7 +198,6 @@ def test_takes_the_budget_and_ci_sections_from_the_pod_role(legion: ServeLegion,
             + "  Keep reasons.\n",
             "- **Comments and guides.** Read the diff as the task's command says.\n  Keep reasons.\n",
         ),
-        (COMMENTS + "\n```\n- **Comments and guides.** An example, not policy.\n```\n", COMMENTS),
     ],
 )
 def test_takes_the_comments_and_guides_section_from_the_pod_role(
@@ -213,11 +218,53 @@ def test_takes_the_comments_and_guides_section_from_the_pod_role(
         (pod(BUDGET + CI_READS + CI_READS), '1 "GitHub App budget" and 2 "CI reads" sections'),
         (pod(BUDGET + CI_READS + "  Ask <!-- aside --> first.\n"), "still holds <!--"),
         (pod("<!--\n- **GitHub App budget.** Old text, not policy.\n-->\n" + CI_READS), "still holds <!--"),
-        (pod("\n" + FENCED_EXAMPLE + "\n" + CI_READS), '0 "GitHub App budget" and 1 "CI reads" sections'),
-        (
-            pod("- **App budget.** Renamed.\n" + CI_READS + "\n" + INLINE_CODE + FENCED_EXAMPLE),
-            '0 "GitHub App budget" and 1 "CI reads" sections',
-        ),
+        *[
+            (pod(sections) + tail, OPENS_BLOCK)
+            for sections, tail in (
+                (BUDGET + CI_READS + "\n" + FENCED_EXAMPLE, ""),
+                (BUDGET + CI_READS + "\n" + INLINE_CODE, ""),
+                (BUDGET + "````markdown\n```\n- **CI reads.** An example, not policy.\n```\n````\n" + CI_READS, ""),
+                ("\n" + FENCED_EXAMPLE + "\n" + CI_READS, ""),
+                ("- **App budget.** Renamed.\n" + CI_READS + "\n" + INLINE_CODE + FENCED_EXAMPLE, ""),
+                (
+                    BUDGET + "- **Example.** A command:\n  ```\n  gh api graphql\n" + CI_READS,
+                    "\n```\n- **CI reads.** Fake CI reads inside a fence.\n```\n",
+                ),
+                ("- **App budget.** Renamed.\n" + CI_READS + "\n<div>\n- **GitHub App budget.** Fake inside an HTML block.\n\n</div>\n", ""),
+                (BUDGET + CI_READS + "\n<div>\n- **GitHub App budget.** Fake inside an HTML block.\n\n</div>\n", ""),
+                ("  ```\n" + BUDGET + CI_READS + "\n```\n- **GitHub App budget.** Fake budget in an example.\n  ```\n", ""),
+                ("  ```\n  code\n```\n" + BUDGET + CI_READS, ""),
+                (BUDGET + CI_READS + "\n~~~ `text`\n- **CI reads.** Fake CI reads in a tilde fence.\n~~~\n", ""),
+                (BUDGET + CI_READS + "\n````\n```\n- **CI reads.** Fake CI reads in a longer fence.\n```\n````\n", ""),
+                ("- **App budget.** Renamed.\n" + CI_READS + "\n<pre>\n- **GitHub App budget.** Fake inside a pre block.\n</pre>\n", ""),
+                ("<div>\n```\n</div>\n" + BUDGET + CI_READS + "\n```\n- **GitHub App budget.** Fake budget in an example.\n  ```\n", ""),
+            )
+        ],
+        *[
+            (pod(BUDGET + CI_READS, principles), OPENS_BLOCK)
+            for principles in (
+                COMMENTS + "\n```\n- **Comments and guides.** An example, not policy.\n```\n",
+                "```\n- **Comments and guides.** An example, not policy.\n```\n",
+            )
+        ],
+        *[
+            (pod(sections), "a line outside the three sections starts an item with a section label in another form")
+            for sections in (
+                *[
+                    BUDGET + CI_READS + item
+                    for item in (
+                        "* **GitHub App budget.** Fake.\n",
+                        "+ **GitHub App budget.** Fake.\n",
+                        "-  **GitHub App budget.** Fake.\n",
+                        "-\t**CI reads.** Fake.\n",
+                        "1. **CI reads.** Fake.\n",
+                        "2) **Comments and guides.** Fake.\n",
+                    )
+                ],
+                " - **CI reads.** Fake.\n" + BUDGET + CI_READS,
+                "   123456789. **GitHub App budget.** Fake.\n" + BUDGET + CI_READS,
+            )
+        ],
         (
             pod("- **GitHub App budget.** Share the budget.\nWait on a refusal.\n" + CI_READS),
             'after the "GitHub App budget" section is not indented',
@@ -241,10 +288,6 @@ def test_takes_the_comments_and_guides_section_from_the_pod_role(
         (
             pod(BUDGET + CI_READS, "<!--\n- **Comments and guides.** Old text, not policy.\n-->\n"),
             "still holds <!--",
-        ),
-        (
-            pod(BUDGET + CI_READS, "```\n- **Comments and guides.** An example, not policy.\n```\n"),
-            '0 "Comments and guides"',
         ),
         (
             pod(BUDGET + CI_READS, "- **Comments and guides.** Read the final diff.\nKeep reasons.\n"),

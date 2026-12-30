@@ -45,23 +45,32 @@ pod_sections() {
       for (n = 0; n < 3 && substr(line, n + 1, 1) == " "; n++) {}
       return n
     }
-    function fence_of(line,   c, n) {
+    function opens_block(line,   c) {
+      line = substr(line, lead(line) + 1)
+      c = substr(line, 2, 1)
+      if (substr(line, 1, 3) == "```" || substr(line, 1, 3) == "~~~") return 1
+      return substr(line, 1, 1) == "<" && c != "" && index("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz/!?", c)
+    }
+    function labeled(line,   c, n, rest) {
       line = substr(line, lead(line) + 1)
       c = substr(line, 1, 1)
-      if (c != "`" && c != "~") return ""
-      for (n = 1; substr(line, n + 1, 1) == c; n++) {}
-      if (n < 3 || (c == "`" && index(substr(line, n + 1), "`"))) return ""
-      return substr(line, 1, n)
+      if (c == "-" || c == "*" || c == "+") n = 1
+      else {
+        for (n = 0; n < 9 && (c = substr(line, n + 1, 1)) != "" && index("0123456789", c); n++) {}
+        c = substr(line, n + 1, 1)
+        if (n == 0 || (c != "." && c != ")")) return 0
+        n++
+      }
+      c = substr(line, n + 1, 1)
+      if (c != " " && c != "\t") return 0
+      for (; substr(line, n + 1, 1) == " " || substr(line, n + 1, 1) == "\t"; n++) {}
+      rest = substr(line, n + 1)
+      return index(rest, "**Comments and guides.**") == 1 || index(rest, "**GitHub App budget.**") == 1 || index(rest, "**CI reads.**") == 1
     }
     function heading(line,   c, n) {
       for (n = 0; substr(line, n + 1, 1) == "#"; n++) {}
       c = substr(line, n + 1, 1)
       return n >= 1 && n <= 6 && (c == "" || c == " " || c == "\t")
-    }
-    open != "" {
-      f = fence_of($0)
-      if (f != "" && substr(f, 1, 1) == substr(open, 1, 1) && length(f) >= length(open) && substr($0, lead($0) + length(f) + 1) ~ /^[ \t]*$/) open = ""
-      next
     }
     /^[ \t]*$/ { if (take) blank = blank $0 "\n"; next }
     take && /^ [^ \t]/ {
@@ -70,7 +79,16 @@ pod_sections() {
       next
     }
     take && /^[ \t]/ { out = out blank $0 "\n"; blank = ""; next }
-    (f = fence_of($0)) != "" { open = f; take = ""; blank = ""; next }
+    opens_block($0) {
+      print "a line outside the three sections opens a code fence or an HTML block: " $0 > "/dev/stderr"
+      bad = 1
+      next
+    }
+    labeled($0) && !/^- \*\*(Comments and guides|GitHub App budget|CI reads)\.\*\* / {
+      print "a line outside the three sections starts an item with a section label in another form: " $0 > "/dev/stderr"
+      bad = 1
+      next
+    }
     /^[ \t]/ { next }
     take && blank == "" && !/^- / && !heading($0) {
       print "a line after the \"" take "\" section is not indented and starts no item or heading: " $0 > "/dev/stderr"
@@ -88,7 +106,7 @@ pod_sections() {
         exit 1
       }
       printf "## From the pod role prompt\n\n"
-      printf "These sections are not Legion-only steps: follow them. Where the role text tells you to give a worker the shared **Comments and guides** rule, give it that section. The **GitHub App budget** and **CI reads** sections are the ones that the CI instructions name: give them with the CI instructions in each brief you write that can read GitHub.\n\n"
+      printf "These sections are not Legion-only steps: follow them. Where the role text tells you to give a worker the shared **Comments and guides** rule, give it that section. The CI instructions name the **GitHub App budget** section, and the **CI reads** section says to give it and **CI reads** to each brief that can read GitHub: give both with the CI instructions in each brief you write that can read GitHub.\n\n"
       printf "%s", out
     }' || die "the pod role file does not read as this script reads it"
 }
