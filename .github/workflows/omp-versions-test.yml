@@ -1,0 +1,62 @@
+name: omp-versions-test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "omp/config.yml"
+      - "omp/models.yml"
+      - "omp/rules/**"
+      - "omp/tests/**"
+      - "mise.toml"
+      - ".github/actions/dev-box-tools/**"
+      - ".github/actions/pytest-guarded/**"
+      - ".github/workflows/omp-versions-test.yml"
+  pull_request:
+    paths:
+      - "omp/config.yml"
+      - "omp/models.yml"
+      - "omp/rules/**"
+      - "omp/tests/**"
+      - "mise.toml"
+      - ".github/actions/dev-box-tools/**"
+      - ".github/actions/pytest-guarded/**"
+      - ".github/workflows/omp-versions-test.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/dev-box-tools
+        with:
+          tools: github:sjawhar/oh-my-pi yq bun
+          binaries: yq bun
+      - name: the omp 18 that mise.toml pins, and omp 19.9.0
+        env:
+          OMP19_URL: https://github.com/can1357/oh-my-pi/releases/download/v19.9.0/omp-linux-x64
+          OMP19_SHA256: 567e8faef49761125e8ac6e0e6c02b299c2ca38d9d696f151d130da4d577d142
+        run: |
+          set -euo pipefail
+          omp18="$(mise which omp)"
+          [[ "$("$omp18" --version)" == omp/18.* ]] || { echo "mise.toml's omp is $("$omp18" --version), not an omp 18" >&2; exit 1; }
+          dir="$RUNNER_TEMP/omp19"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/omp" "$OMP19_URL"
+          printf '%s  %s\n' "$OMP19_SHA256" "$dir/omp" | sha256sum -c -
+          chmod +x "$dir/omp"
+          [[ "$("$dir/omp" --version)" == omp/19.9.0 ]] || { echo "$OMP19_URL is $("$dir/omp" --version), not omp 19.9.0" >&2; exit 1; }
+          printf 'OMP18_TEST_BINARY=%s\nOMP19_TEST_BINARY=%s\n' "$omp18" "$dir/omp" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/pytest-guarded
+        with:
+          tests: omp/tests
+      - name: the rules' tests on omp 18
+        run: OMP_BIN="$OMP18_TEST_BINARY" bun test omp/rules/__tests__/
+      - name: the rules' tests on omp 19
+        run: OMP_BIN="$OMP19_TEST_BINARY" bun test omp/rules/__tests__/

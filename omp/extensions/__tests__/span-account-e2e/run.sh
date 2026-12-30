@@ -14,7 +14,8 @@ seed_home() {
 	(cd "$checkout" && bun ./spanorg-seed.ts "$1/home/.omp/agent/agent.db") && rm -f "$checkout/spanorg-seed.ts"
 }
 prepare_home "$work/without"
-cp "$work"/without/home/.omp/natives/*/pi_natives.linux-x64-modern.node "$checkout/packages/natives/native/"
+for natives in "$work"/without/home/.omp/natives/*/pi_natives.linux-x64{-modern,}.node; do [[ ! -e $natives ]] || break; done
+cp "$natives" "$checkout/packages/natives/native/"
 seed_home "$work/without"
 prepare_home "$work/with"
 seed_home "$work/with"

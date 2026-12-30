@@ -463,6 +463,23 @@ class LargeFile(unittest.TestCase):
             self.assertEqual([r["text"] for r in rows(root)], [TYPED])
 
 
+class Omp19ShakenText(unittest.TestCase):
+    def test_a_local_url_placeholder_is_restored_from_its_spill_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "agent"
+            session = write_session(root / "sessions" / "-src" / f"2026-10-21T00-00-00-000Z_{LEAD}.jsonl", LEAD, "/src",
+                                    "v19", [user(at(7), "[shaken ~40 tokens — recover: local://7.log (region 3)]")])
+            spill = Path(str(session)[: -len(".jsonl")])
+            (spill / "local").mkdir(parents=True)
+            # omp 19 spills local://N.log to <artifact dir>/local/N.log; a 7.log beside it is not the spill
+            (spill / "local" / "7.log").write_text(f"### region 3 (user)\n{LONG_TYPED}\n")
+            (spill / "7.log").write_text(f"### region 3 (user)\n{DRAFT}\n")
+            (spill / "7.shake.log").write_text(f"### region 3 (user)\n{DRAFT}\n")
+            write_history(root, [(LONG_TYPED, at(7), LEAD)])
+            self.assertEqual([(r["text"], r["source"], r["time"]) for r in rows(root)],
+                             [(LONG_TYPED, "terminal", "2026-10-28T02:07:00Z")])
+
+
 class LinesThatAreNotObjects(unittest.TestCase):
     def test_a_json_list_line_is_skipped_not_fatal(self):
         with tempfile.TemporaryDirectory() as tmp:

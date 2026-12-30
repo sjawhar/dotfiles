@@ -62,8 +62,10 @@ How a typed message is told apart from text injected into the user role. Structu
      /rename line that the session later types, and is not that line).
   7. A steering message (message.steering, typed while the agent was running) is kept as typed:
      omp stores the text unwrapped, and adds its emphasis wrapper only when it builds a request.
-  8. A pruned text "[shaken ~N tokens — recover: artifact://N (region R)]" is restored from the
-     session's artifact directory before rule 6, as omp-session-render does.
+  8. A pruned text "[shaken ~N tokens — recover: artifact://N (region R)]" (omp 18, file N.shake.log
+     in the session's artifact directory) or "[shaken ~N tokens — recover: local://N.log (region R)]"
+     (omp 19, file N.log in that directory's local/, a subagent's in its parent's local/) is restored
+     before rule 6, as omp-session-render does.
   9. Agents type into a pane with tmux, another session's or their own (a slash command such as
      /rename, sent to "$TMUX_PANE"), and the terminal records that as typing. A typing call is a
      bash or eval tool call, in any session file on this machine (nested and symlinked ones
@@ -188,7 +190,7 @@ WALK_RACY_NS = 2 * 10**9
 
 MESSAGE_LINE = b'{"type":"message"'
 ENTRY_TS = re.compile(rb'"timestamp":"(\d{4}-\d\d-\d\dT[\d:.]+Z)"')
-SHAKE = re.compile(r"\[shaken ~\d+ tokens — recover: artifact://(\d+) \(region (\d+)\)\]")
+SHAKE = re.compile(r"\[shaken ~\d+ tokens — recover: (?:artifact://(\d+)|local://(\d+)\.log) \(region (\d+)\)\]")
 AGENT_TYPED = re.compile(r"\[?From the [^\n]{1,100}?:\s|\[(?:From )?Claude\b"
                          r"|[A-Z][A-Z0-9-]{2,}(?: here(?: \(session [0-9a-f]|, at )|, \d\d:\d\dZ\b)")
 ESCAPES = re.compile(r"\\+(?:u[0-9a-fA-F]{4}|[nrtbf])")
@@ -618,11 +620,22 @@ def seek_start(fh, size: int, target: str) -> int:
     return lo
 
 
-def shake_regions(path: Path, art: str, cache: dict) -> dict[str, str]:
-    key = (path, art)
+def shake_regions(path: Path, name: str, cache: dict, local: bool = False) -> dict[str, str]:
+    """The regions of NAME in the session's artifact directory (omp 18's N.shake.log). With LOCAL (omp 19's
+    local://N.log), in that directory's local/, else in the nearest ancestor's local/: a subagent spills into its
+    parent's local/, as omp-session-render reads it."""
+    key = (path, name, local)
     if key not in cache:
         regions: dict[str, str] = {}
-        log = Path(str(path)[: -len(".jsonl")]) / f"{art}.shake.log"
+        art = Path(str(path)[: -len(".jsonl")])
+        tries = [art / name]
+        if local:
+            tries = [art / "local" / name]
+            for d in list(path.parents)[:6]:
+                if d.name == "sessions":
+                    break
+                tries.append(d / "local" / name)
+        log = next((p for p in tries if p.exists()), tries[0])
         if log.exists():
             cur, buf = None, []
             for line in log.read_text(errors="replace").splitlines():
@@ -697,7 +710,7 @@ def scan_file(path: Path, sid: str, since: datetime, until: datetime, shakes: di
                     continue
                 text = content_text(m.get("content"))
                 if "[shaken ~" in text:
-                    text = SHAKE.sub(lambda g: shake_regions(path, g.group(1), shakes).get(g.group(2), g.group(0)), text)
+                    text = SHAKE.sub(lambda g: shake_regions(path, f"{g[1]}.shake.log" if g[1] else f"{g[2]}.log", shakes, not g[1]).get(g[3], g[0]), text)
                 tag = m.get("tag")
             elif kind == "custom_message" and e.get("customType") == "skill-prompt" and e.get("attribution") == "user":
                 d = e.get("details") or {}

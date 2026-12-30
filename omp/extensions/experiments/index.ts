@@ -7,6 +7,7 @@ import gateFile from "./gates.json" with { type: "json" };
 import { ENTRY_TYPE, type ExperimentRecord, type Feature, resolve, resolveGates, rootIdFromPath, rootSessionId } from "./gates";
 import judgeLog from "./judge-log";
 import { type LiveModel, type LiveRecord, type LiveRun, liveExperiments, type NamedTransform } from "./live";
+import serviceLifetime from "../service-lifetime";
 
 const REGISTRATIONS: ReadonlyArray<[Feature, (pi: ExtensionAPI) => void]> = [["judge_log", judgeLog]];
 
@@ -89,6 +90,7 @@ export default function experiments(pi: ExtensionAPI): void {
 	pi.on("session_switch", resolveSession);
 	pi.on("session_branch", resolveSession);
 	bashGate(pi, () => current?.features.bash_gate_leading.on === true);
+	serviceLifetime(pi);
 
 	const fail = (feature: Feature, event: string, error: unknown) => {
 		stopped.add(feature);

@@ -10,6 +10,7 @@ import { DEFAULT_RULES, ompModules } from "./omp-interceptor";
 
 mock.module("@oh-my-pi/pi-ai", () => ({ completeSimple: async () => undefined, retryTransientCompletion: (run: () => unknown) => run() }));
 mock.module("@oh-my-pi/pi-coding-agent/exec/settings", () => ({ cfgBashInterceptorEnabled: { override() {} }, cfgBashInterceptorPatterns: { get: () => DEFAULT_RULES } }));
+mock.module("@oh-my-pi/pi-coding-agent/tools/settings", () => ({ cfgLaunchPersist: undefined }));
 mock.module("@oh-my-pi/pi-coding-agent/tools/bash-interceptor", () => ompModules.interceptor);
 mock.module("@oh-my-pi/pi-coding-agent/tools/shell-tokenize", () => ompModules.tokenize);
 
@@ -202,6 +203,16 @@ describe("the extension", () => {
 		await b.task({ task: "x" });
 		expect(b.warnings).toEqual([]);
 		expect((await b.bash("cat f"))?.block).toBe(true);
+	});
+	test("loading takes back omp 19's launch.persist override, so a print session's services end with it", async () => {
+		const cleared: unknown[] = [];
+		mock.module("@oh-my-pi/pi-coding-agent/tools/settings", () => ({ cfgLaunchPersist: { clearOverride: (settings: unknown) => cleared.push(settings) } }));
+		try {
+			await bind({});
+		} finally {
+			mock.module("@oh-my-pi/pi-coding-agent/tools/settings", () => ({ cfgLaunchPersist: undefined }));
+		}
+		expect(cleared).toEqual([{}]);
 	});
 
 	describe("live experiments", () => {

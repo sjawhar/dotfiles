@@ -85,8 +85,8 @@ export default function (pi: ExtensionAPI) {
 		if (!answerable(ctx) || event.toolName !== "ask") return;
 		void drop(ctx);
 	});
-	pi.on("session_shutdown", (_event: unknown, ctx: Ctx) => {
-		if (!answerable(ctx)) return;
+	pi.on("session_shutdown", (event: { reason?: string } | undefined, ctx: Ctx) => {
+		if (event?.reason === "reload" || !answerable(ctx)) return;
 		return drop(ctx);
 	});
 }

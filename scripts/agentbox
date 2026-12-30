@@ -5420,38 +5420,43 @@ move_to_running() {
 }
 
 MOVE_OMP_RUN="${OMP_RUN_DIR:-$HOME/.omp/run}"
-move_to_session_services() {
-    local sid="$1" meta dir name state owner
-    for meta in "$MOVE_OMP_RUN"/daemons/*/daemons/*/meta.json; do
-        [[ -r "$meta" ]] || continue
-        owner="$(jq -r '.daemon.owner // empty' "$meta" 2>/dev/null)" || continue
-        [[ "$owner" == "$sid" ]] || continue
-        state="$(jq -r '.daemon.state // empty' "$meta" 2>/dev/null)"
-        case "$state" in exited|stopped|failed|"") continue ;; esac
-        name="$(jq -r '.daemon.name // empty' "$meta" 2>/dev/null)"
-        [[ -n "$name" ]] || continue
-        dir="$(jq -r '.projectDir // empty' "${meta%/daemons/*/meta.json}/scope.json" 2>/dev/null)"
-        printf '%s\t%s\n' "$dir" "$name"
-    done
-}
 move_to_session_scopes() {
-    systemctl --user list-units --type=scope --no-legend --plain 2>/dev/null \
-        | awk -v s="run-c$1" '$1 ~ "^" s { print $1 }'
+    local units
+    units="$(systemctl --user list-units --type=scope --no-legend --plain)" || return
+    awk -v s="run-c$1" '$1 ~ "^" s { print $1 }' <<<"$units"
 }
 MOVE_TO_STOP_SERVICES="${AGENTBOX_MOVE_STOP_SERVICES:-1}"
 move_to_stop_services() {
-    local sid="$1" dir name scope left=() found=0
+    local sid="$1" dir name ref program daemon scope scopes services err unknown rc left=() found=0
     (( MOVE_TO_STOP_SERVICES )) || return 0
-    while IFS=$'\t' read -r dir name; do
+    rc=0
+    err="$(mktemp)"
+    services="$(/usr/bin/python3 -B "$DOTFILES_DIR/scripts/omp_services.py" "$MOVE_OMP_RUN" "$sid" 2>"$err")" || rc=$?
+    while IFS="$SEP" read -r dir name ref program daemon; do
         [[ -n "$name" ]] || continue
         found=1
-        if omp ps ${dir:+--dir "$dir"} stop "$name" --timeout 10 >/dev/null 2>&1; then
+        if env ${daemon:+OMP_DAEMON_DIR="$daemon"} "${program:-omp}" ps ${dir:+--dir "$dir"} stop "$ref" --timeout 10 >/dev/null 2>&1; then
             say "$sid: service $name (${dir:-this machine}) stopped here; it moved with the session"
         else
             left+=("$name (${dir:-this machine})")
             say "$sid: service $name (${dir:-this machine}) would NOT stop here"
         fi
-    done < <(move_to_session_services "$sid")
+    done <<<"$services"
+    if (( rc )); then
+        found=1
+        unknown="$(awk 'NR == 1 { sub(/^UNKNOWN: /, ""); print }' "$err")"
+        left+=("services that could not be read (${unknown:-omp_services.py exited $rc})")
+        say "$sid: its services here are UNKNOWN: ${unknown:-omp_services.py exited $rc}"
+    fi
+    rc=0
+    scopes="$(move_to_session_scopes "$sid" 2>"$err")" || rc=$?
+    if (( rc )); then
+        found=1
+        unknown="$(awk 'NR == 1' "$err")"
+        left+=("scopes that could not be listed (${unknown:-systemctl --user list-units exited $rc})")
+        say "$sid: its scopes here are UNKNOWN: ${unknown:-systemctl --user list-units exited $rc}"
+    fi
+    rm -f "$err"
     while IFS= read -r scope; do
         [[ -n "$scope" ]] || continue
         found=1
@@ -5461,7 +5466,7 @@ move_to_stop_services() {
             left+=("$scope")
             say "$sid: scope $scope would NOT stop here"
         fi
-    done < <(move_to_session_scopes "$sid")
+    done <<<"$scopes"
     (( found )) || say "$sid: no service or scope of this session is left running here"
     if (( ${#left[@]} )); then
         local text="agentbox: session $sid moved to $target, and these background services stay on $me: ${left[*]}. They run twice until a person ends them. (An automated notice from agentbox.)"

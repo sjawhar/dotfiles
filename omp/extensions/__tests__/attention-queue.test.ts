@@ -82,7 +82,7 @@ function bind(run: Exec = async () => ({ code: 0, stdout: "", stderr: "" }), hos
 		notes,
 		agentEnd: (kind: Kind) =>
 			handlers.get("agent_end")?.({ messages: [{ role: "assistant", stopReason: "stop" }] }, context(kind, notes, host)),
-		shutdown: (kind: Kind) => handlers.get("session_shutdown")?.({}, context(kind, notes, host)) as Promise<void>,
+		shutdown: (kind: Kind, event: { reason?: string } = {}) => handlers.get("session_shutdown")?.(event, context(kind, notes, host)) as Promise<void>,
 		askStart: (kind: Kind) => handlers.get("tool_execution_start")?.({ toolName: "ask" }, context(kind, notes, host)),
 		askEnd: (kind: Kind) => handlers.get("tool_execution_end")?.({ toolName: "ask" }, context(kind, notes, host)),
 	};
@@ -122,6 +122,15 @@ describe("attention-queue", () => {
 		const session = bind();
 		session.agentEnd("main");
 		await session.shutdown("main");
+		expect(session.calls.map(([verb]) => verb)).toEqual(["push", "drop"]);
+	});
+
+	test("omp 19's /reload keeps the pane queued, since the session goes on; the shutdown after it still drops it", async () => {
+		const session = bind();
+		session.agentEnd("main");
+		await session.shutdown("main", { reason: "reload" });
+		expect(session.calls.map(([verb]) => verb)).toEqual(["push"]);
+		await session.shutdown("main", { reason: "shutdown" });
 		expect(session.calls.map(([verb]) => verb)).toEqual(["push", "drop"]);
 	});
 

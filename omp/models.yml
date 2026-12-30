@@ -8,6 +8,10 @@ providers:
         contextWindow: 922000
       gpt-6.2-sol:
         contextWindow: 922000
+      gpt-6.2-astra:
+        contextWindow: 922000
+      gpt-6.3-astra:
+        contextWindow: 922000
   anthropic:
     modelOverrides:
       claude-opus-5:

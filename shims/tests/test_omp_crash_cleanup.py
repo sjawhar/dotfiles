@@ -73,6 +73,19 @@ for _ in $(seq 100); do grep -q '^escape ' "$pids" && grep -q '^orphan ' "$pids"
 echo ready >>"$pids"
 wait
 """ % (SESSION, SESSION, SESSION, OTHER, OTHER, OTHER)
+DAEMON_19_MAIN = """\
+export OMP_SESSION_ID=%s
+PI_TOOL_CALL_ID=call-tool sleep 600 </dev/null >/dev/null 2>&1 &
+echo "tool $!" >>"$1"
+mkdir -p "$3/units/u1"
+env -u PI_TOOL_CALL_ID setsid bash -c \\
+    'PI_TOOL_CALL_ID=call-unit sleep 600 </dev/null >>"$1/units/u1/output.log" 2>&1 & echo "child $!" >>"$0"; echo ready >>"$0"; wait' \\
+    "$1" "$3" __omp_worker_daemon </dev/null >/dev/null 2>&1 &
+echo "daemon $!" >>"$1"
+for _ in $(seq 100); do grep -qx ready "$1" && break; sleep 0.1; done
+sleep 1
+eval "$2"
+""" % SESSION
 
 
 def functions() -> str:
@@ -198,6 +211,28 @@ class CrashCleanup(BoundedTestCase):
             self.assertRegex(text, rf"(?m)^pid={pids[label]} ", label)
         for label in kept:
             self.assertRegex(text, rf"(?m)^kept pid={pids[label]} ", label)
+
+    @unittest.skipUnless(user_scopes_work(), "needs systemd user scopes")
+    def test_a_signal_end_leaves_omp_19_s_daemon_and_its_unit(self) -> None:
+        labels, main = self.root / "pids", self.root / "main.sh"
+        main.write_text(DAEMON_19_MAIN, encoding="utf-8")
+        run = self.wrapped(str(main), str(labels), "kill -ABRT $$", str(self.root / "daemon"))
+        pids: dict[str, int] = {}
+        for line in labels.read_text(encoding="ascii").splitlines() if labels.exists() else []:
+            label, _, pid = line.partition(" ")
+            if pid:
+                pids[label] = int(pid)
+        self.addCleanup(lambda: [os.kill(pid, 9) for pid in self.alive(list(pids.values()))])
+        said = run.stdout + run.stderr
+        self.assertIn("status=134", run.stdout, said)
+        self.assertEqual(sorted(pids), ["child", "daemon", "tool"], said)
+        self.assertEqual(self.alive([pids["tool"]]), [], f"a process the session left runs: {said}")
+        for label in ("daemon", "child"):
+            self.assertEqual(self.alive([pids[label]]), [pids[label]], f"the shim stopped {label}: {said}")
+        text = (self.crash_dir / f"{SESSION}.log").read_text(encoding="utf-8")
+        self.assertRegex(text, rf"(?m)^pid={pids['tool']} ")
+        self.assertRegex(text, rf"(?m)^kept pid={pids['daemon']} \(omp's daemon broker\)")
+        self.assertRegex(text, rf"(?m)^kept pid={pids['child']} \(detached service u1\)")
 
     def test_a_resume_gets_the_record_once(self) -> None:
         self.crash_dir.mkdir(parents=True)

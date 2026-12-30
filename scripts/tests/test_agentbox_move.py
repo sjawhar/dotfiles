@@ -139,6 +139,9 @@ class AgentboxMove(unittest.TestCase):
         write_stub(self.stubs, "tmux", 'cat "$STUB_TMUX" 2>/dev/null; exit 0')
         write_stub(self.stubs, "docker", 'cat "$STUB_DOCKER" 2>/dev/null; exit 0')
         write_stub(self.stubs, "envoy", f'{ENVOY_RECORD}; exit 0')
+        # The tests run with no user bus, so the host's `systemctl --user` fails; list-units answers here that no unit
+        # runs, since a list that fails leaves a moved session's scopes UNKNOWN.
+        write_stub(self.stubs, "systemctl", 'case " $* " in *" list-units "*) exit 0 ;; esac; PATH=/usr/bin:/bin exec systemctl "$@"')
         for name in ("STUB_PGREP", "STUB_TMUX", "STUB_DOCKER", "STUB_ENVOY"):
             (self.root / name).write_text("", encoding="utf-8")
         self.env = {  # pyright: ignore[reportUninitializedInstanceVariable]
@@ -4844,6 +4847,7 @@ class AgentboxMove(unittest.TestCase):
         other.mkdir()
         (other / "meta.json").write_text(
             json.dumps({"daemon": {"name": "SomeoneElse", "owner": self.TO2, "state": "running"}}), encoding="utf-8")
+        self.live_omp_18_broker(broker)
         calls = self.root / "OMP_PS"
         write_stub(self.stubs, "omp", f'printf "%s\\n" "$*" >>"{calls}"; case "$*" in *Ticks*) exit 1 ;; esac; exit 0')
         write_stub(self.stubs, "systemctl", "\n".join([
@@ -4877,6 +4881,199 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual((notification["program"], notification["key"]),
                          ("agentbox", f"agentbox/oldbox/services-left/{self.TO}"))
         self.assertIn("these background services stay on oldbox", notification["summary"])
+
+    def live_omp_18_broker(self, broker: Path, pid: int = 999999960) -> None:
+        """A live omp 18 broker of BROKER in the fixture /proc, run by the stub `omp`."""
+        self.make_proc(pid, cmdline="omp __omp_worker_daemon_broker")
+        os.symlink(str(self.stubs / "omp"), self.proc / str(pid) / "exe")
+        _ = (broker / "broker.pid").write_text(json.dumps({"pid": pid}), encoding="utf-8")
+
+    def omp_18_record(self, run: Path, name: str, owner: str, **fields: object) -> None:
+        """A running omp 18 service NAME of OWNER in the lane's broker folder under RUN, with no live broker."""
+        broker = run / "daemons" / "22b63d2a564ee63e"
+        (broker / "daemons" / name).mkdir(parents=True)
+        _ = (broker / "scope.json").write_text(json.dumps({"projectDir": str(self.lane)}), encoding="utf-8")
+        _ = (broker / "daemons" / name / "meta.json").write_text(
+            json.dumps({"daemon": {"name": name, "owner": owner, "state": "running", **fields}}), encoding="utf-8")
+
+    def test_a_stale_omp_18_record_never_stops_another_session_s_omp_19_service(self) -> None:
+        """A record of omp 18 whose broker is gone names no program that can stop it, and omp 19's
+        `omp ps stop NAME` takes the one unit of that name among every session's, with no owner check
+        (ps-data.ts resolveUnit). So the omp on PATH, here omp 19, must not stop it by name: the record
+        of a process that is gone is passed over, as omp 18 itself does (broker.ts pinDaemon)."""
+        _, calls, out = self.move_with_services([("web", self.TO2, "running", "proc"), ("api", self.TO2, "running", "proc")],
+                                                  [("web", {}), ("api", {"pid": 999999951})])
+        asked = calls.read_text(encoding="utf-8") if calls.exists() else ""
+        for name in ("web", "api"):
+            self.assertNotIn(f"stop {name}", asked, "another session's omp 19 service of the same name is left alone")
+        self.assertNotIn("UNKNOWN", out.stdout, "a record whose process is gone is no service")
+        self.assertIn(f"{self.TO}: no service or scope of this session is left running here", out.stdout)
+
+    def test_an_omp_18_service_whose_broker_is_gone_and_process_runs_is_unknown(self) -> None:
+        """The record's process still runs, and no omp 18 broker is left to stop it: that is UNKNOWN,
+        said to the session and the box owner, and nothing is stopped by name with the omp on PATH.
+        A record names its process by pid and start mark ("<boot id>:<start ticks>", omp 18's
+        processStart), so a pid that another process has taken since is no service."""
+        for pid in (999999950, 999999952):
+            self.make_proc(pid, cmdline="node server.js")
+            _ = (self.proc / str(pid) / "stat").write_text(f"{pid} (node) S 1 1 0 0 -1 0 {'0 ' * 12}4242\n", encoding="utf-8")
+        (self.proc / "sys/kernel/random").mkdir(parents=True)
+        _ = (self.proc / "sys/kernel/random/boot_id").write_text("b00t\n", encoding="utf-8")
+        _, calls, out = self.move_with_services([("web", self.TO2, "running", "proc"), ("old", self.TO2, "running", "proc")],
+                                                [("web", {"pid": 999999950, "processStart": "b00t:4242"}),
+                                                 ("old", {"pid": 999999952, "processStart": "b00t:17"})])
+        asked = calls.read_text(encoding="utf-8") if calls.exists() else ""
+        for name in ("web", "old"):
+            self.assertNotIn(f"stop {name}", asked, "another session's omp 19 service of the same name is left alone")
+        self.assertIn(f"{self.TO}: its services here are UNKNOWN: omp 18 service web", out.stdout)
+        self.assertIn("999999950", out.stdout)
+        self.assertNotIn("omp 18 service old", out.stdout, "a pid another process has taken since is no service")
+
+    def move_with_omp_18_broker(self, scope: object = None, deny: str = "", service: bool = True) -> tuple[Path, subprocess.CompletedProcess[str]]:
+        """Move the session while a live omp 18 broker in the lane's broker folder runs the session's service web
+        (SERVICE false: no record), with SCOPE as the folder's scope.json (None: the lane's project), and DENY, a path
+        under the run directory, unreadable while the move stops the session's services. Each `omp` call is logged."""
+        self.moving_session()
+        self.set_pids(999999901)
+        self.set_panes({999999900: ("%81", "agents:4.1")})
+        self.target()
+        run = self.root / "omp-run"
+        broker = run / "daemons" / "22b63d2a564ee63e"
+        broker.mkdir(parents=True)
+        if service:
+            self.omp_18_record(run, "web", self.TO)
+        if scope is not None:
+            _ = (broker / "scope.json").write_text(json.dumps(scope), encoding="utf-8")
+        self.live_omp_18_broker(broker)
+        calls = self.root / "OMP_PS"
+        write_stub(self.stubs, "omp", f'printf "%s\\n" "$*" >>"{calls}"; exit 0')
+        self.assertEqual(self.move_to().returncode, 0)
+        [job] = self.jobs()
+        self.set_pids()
+        denied = run / deny
+        if deny:
+            denied.mkdir(parents=True, exist_ok=True)
+            denied.chmod(0)
+        try:
+            out = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_MOVE_RSYNC_TICK": "0", "OMP_RUN_DIR": str(run)})
+        finally:
+            if deny:
+                denied.chmod(0o700)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        return calls, out
+
+    def assert_project_unknown(self, scope: object) -> None:
+        """omp 18's `omp ps stop NAME` with no --dir stops NAME in the project of the directory it runs in (ps-cli.ts
+        actionClient), where another session may own a service of that name. So with no project in scope.json, the
+        session's service there is UNKNOWN and nothing is stopped."""
+        calls, out = self.move_with_omp_18_broker(scope)
+        asked = calls.read_text(encoding="utf-8") if calls.exists() else ""
+        self.assertNotIn("stop web", asked, "no service is stopped in the project the stop runs in")
+        self.assertIn(f"{self.TO}: its services here are UNKNOWN: ", out.stdout)
+        self.assertIn("scope.json", out.stdout)
+
+    def test_an_omp_18_service_of_a_folder_with_no_project_is_unknown(self) -> None:
+        self.assert_project_unknown({})
+
+    def test_an_omp_18_service_of_a_folder_with_a_null_project_is_unknown(self) -> None:
+        self.assert_project_unknown({"projectDir": None})
+
+    def test_an_omp_19_store_that_cannot_be_read_still_stops_the_omp_18_services(self) -> None:
+        """omp 19's store directory denies access: its services are UNKNOWN, and the omp 18 service that could be read is
+        stopped all the same."""
+        if os.geteuid() == 0:
+            self.skipTest("root reads a directory that denies access")
+        calls, out = self.move_with_omp_18_broker(deny="daemon")
+        self.assertIn(f"ps --dir {self.lane} stop web --timeout 10", calls.read_text(encoding="utf-8") if calls.exists() else "")
+        self.assertIn(f"{self.TO}: service web ({self.lane}) stopped here", out.stdout)
+        self.assertIn(f"{self.TO}: its services here are UNKNOWN: {self.root / 'omp-run' / 'daemon'}", out.stdout)
+
+    def test_scopes_that_cannot_be_listed_are_unknown(self) -> None:
+        """A `systemctl --user list-units` that fails lists no scope of the session, which may still run some here:
+        UNKNOWN, said to the session and the box owner, and never that nothing is left."""
+        write_stub(self.stubs, "systemctl", 'echo "Failed to connect to bus: No medium found" >&2; exit 1')
+        _, out = self.move_with_omp_18_broker(service=False)
+        self.assertNotIn("no service or scope of this session is left running here", out.stdout)
+        self.assertIn(f"{self.TO}: its scopes here are UNKNOWN: Failed to connect to bus: No medium found", out.stdout)
+        self.assertIn("scopes that could not be listed", (self.root / "STUB_ENVOY").read_text(encoding="utf-8"))
+
+    def omp_19_store(self, run: Path, units: list[dict[str, object]] | None, daemon: bool = True) -> Path:
+        """An omp 19 store under RUN, and an `omp` whose `ps --all --json` answers with UNITS as a live omp 19
+        daemon does, or (DAEMON false) as omp 19 does from the store with no daemon running (None: an omp 18,
+        whose answer is a list of broker scopes). Each call is logged in OMP_PS."""
+        (run / "daemon").mkdir(parents=True)
+        (run / "daemon" / "daemon.db").write_bytes(b"")
+        answer = self.root / "OMP_PS_ANSWER"
+        live: dict[str, object] = {"daemon": {"pid": 4242, "build": "19.9.0", "startedAt": 0}} if daemon else {}
+        board: object = [] if units is None else {**live, "reports": [{"scope": {"kind": "project", "dir": str(self.lane)}, "units": units}]}
+        answer.write_text(json.dumps(board), encoding="utf-8")
+        calls = self.root / "OMP_PS"
+        write_stub(self.stubs, "omp", "\n".join([
+            f'printf "%s %s\\n" "${{OMP_DAEMON_DIR:-}}" "$*" >>"{calls}"',
+            f'case "$*" in "ps --all --json") cat "{answer}"; exit 0 ;; *Ticks*) exit 1 ;; esac',
+            "exit 0",
+        ]))
+        write_stub(self.stubs, "systemctl", "exit 0")
+        return calls
+
+    def unit(self, name: str, owner: str, state: str = "running", kind: str = "proc") -> dict[str, object]:
+        return {"id": f"{name}-id", "kind": kind, "key": name, "label": name, "owner": owner, "state": state,
+                "scope": {"kind": "project", "dir": str(self.lane)}}
+
+    def move_with_services(self, units: list[tuple[str, str, str, str]] | None,
+                           records: Sequence[tuple[str, dict[str, object]]] = (),
+                           daemon: bool = True) -> tuple[Path, Path, subprocess.CompletedProcess[str]]:
+        """Move the session while omp 19's store holds UNITS (name, owner, state, kind; None: no omp 19 reads it; DAEMON
+        false: no omp 19 daemon runs), and omp 18's records RECORDS (name and record fields) of the session's services,
+        with no omp 18 broker."""
+        self.moving_session()
+        self.set_pids(999999901)
+        self.set_panes({999999900: ("%81", "agents:4.1")})
+        self.target()
+        run = self.root / "omp-run"
+        for name, fields in records:
+            self.omp_18_record(run, name, self.TO, **fields)
+        calls = self.omp_19_store(run, None if units is None else [self.unit(*u) for u in units], daemon)
+        self.assertEqual(self.move_to().returncode, 0)
+        [job] = self.jobs()
+        self.set_pids()
+        out = self.run_bash(f'move_to_run "{job}"', {"AGENTBOX_MOVE_RSYNC_TICK": "0", "OMP_RUN_DIR": str(run)})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        return run, calls, out
+
+    def test_an_offline_omp_19_read_that_is_unknown_still_stops_the_services_it_read(self) -> None:
+        """With no omp 19 daemon running, `omp ps` reads the store by skipping what it cannot decode, so its board is
+        checked against the store; here sqlite cannot read the store, so the session's services there are UNKNOWN.
+        The services the board did name are stopped all the same."""
+        _, calls, out = self.move_with_services([("Loop", self.TO, "running", "proc")], daemon=False)
+        self.assertIn(f"ps --dir {self.lane} stop Loop-id --timeout 10", calls.read_text(encoding="utf-8"))
+        self.assertIn(f"{self.TO}: service Loop ({self.lane}) stopped here", out.stdout)
+        self.assertIn(f"{self.TO}: its services here are UNKNOWN: ", out.stdout)
+
+    def test_a_moved_session_s_omp_19_services_are_stopped_on_the_machine_it_left(self) -> None:
+        """omp 19 keeps the services of every session of the user in one store (<run>/daemon/daemon.db),
+        not in meta.json records, so a reader of the records finds none, and a moved session's services
+        run twice. They are read through omp 19's `omp ps --all --json` and stopped by id."""
+        run, calls, out = self.move_with_services([
+            ("Loop", self.TO, "running", "proc"), ("Ticks", self.TO, "ready", "proc"), ("Over", self.TO, "exited", "proc"),
+            ("Theirs", self.TO2, "running", "proc"), ("Lsp", self.TO, "running", "lsp"),
+        ])
+        asked = calls.read_text(encoding="utf-8")
+        self.assertIn(f"{run / 'daemon'} ps --dir {self.lane} stop Loop-id --timeout 10", asked)
+        self.assertIn(f"ps --dir {self.lane} stop Ticks-id --timeout 10", asked)
+        for name in ("Over", "Theirs", "Lsp"):
+            self.assertNotIn(f"stop {name}", asked, "an ended, another session's or an omp-run unit is left alone")
+        self.assertIn(f"{self.TO}: service Loop ({self.lane}) stopped here", out.stdout)
+        self.assertIn(f"{self.TO}: service Ticks ({self.lane}) would NOT stop here", out.stdout)
+
+    def test_an_omp_19_store_that_sqlite_cannot_read_is_unknown(self) -> None:
+        """With no omp 19 to read omp 19's store, the store is read with sqlite. A store sqlite cannot read
+        (here an empty file, which has no units table) leaves the session's services there UNKNOWN: the
+        move says so and tells the session and the box's owner, and never says that no service is left."""
+        _, _, out = self.move_with_services(None)
+        self.assertIn(f"{self.TO}: its services here are UNKNOWN", out.stdout)
+        self.assertNotIn("no service or scope of this session is left running here", out.stdout)
+        self.assertIn("services that could not be read", (self.root / "STUB_ENVOY").read_text(encoding="utf-8"))
 
     def test_an_omp_is_the_session_only_when_it_holds_or_resumes_it(self) -> None:
         """A lane's prompt held another session's id, so an argv substring match hung up the wrong

@@ -37,8 +37,8 @@ import os
 import re
 import sys
 
-BROKER = b"__omp_worker_daemon_broker"
-DETACHED_LOG = re.compile(r"^(/.+/daemons/([^/]+))/output(?:\.previous)?\.log(?: \(deleted\))?$")
+BROKERS = (b"__omp_worker_daemon_broker", b"__omp_worker_daemon")
+DETACHED_LOG = re.compile(r"^(/.+/(?:daemons|units)/([^/]+))/output(?:\.previous)?\.log(?: \(deleted\))?$")
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 WANTED = ("OMP_SESSION_ID", "PI_TOOL_CALL_ID", "OMP_DAEMON_RUNTIME_DIR")
 RECORD_SLACK_S = 60
@@ -158,7 +158,7 @@ def main() -> int:
             led[proc.sid].append(proc.pid)
         if proc.call:
             calls[proc.call].append(proc.pid)
-    brokers = {pid for pid, proc in procs.items() if BROKER in proc.argv}
+    brokers = {pid for pid, proc in procs.items() if any(word in proc.argv for word in BROKERS)}
 
     def family(seed: int, by_call: bool) -> set[int]:
         out, todo = {seed}, [seed]

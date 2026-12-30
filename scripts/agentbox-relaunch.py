@@ -31,7 +31,19 @@ PROC = Path("/proc")
 PODS = "01a27c74-ab7d-718f-b08c-01a5d5e21ec2"
 LIMIT = 50_000_000
 SCRIPTS = Path(__file__).resolve().parent
-JOBS = re.compile(rb"Backgrounded as job (bg_\d+)|Spawned agent `[^`]+` \(job `([^`]+)`\)")
+JOBS = re.compile(rb"Backgrounded as job [A-Za-z0-9_-]|\[backgrounded as [A-Za-z0-9_-]|Spawned agent `")
+# The notice a job-starting tool writes as the last line of its result (bash and eval: omp 18's
+# "Backgrounded as job ID ...; its output is injected ..." and omp 19's "[backgrounded as ID ..., DEADLINE;
+# result arrives as follow-up; never poll]") or the first line (task: "Spawned agent `NAME` (job `ID`)").
+LAST_NOTICE = re.compile("|".join((
+    r"Backgrounded as job ([A-Za-z0-9_-]+)(?: \(.*\))?; its output is injected ",
+    r"\[backgrounded as ([A-Za-z0-9_-]+)(?: \(.*\))?, (?:no deadline|deadline \d+s total); result arrives as follow-up; never poll\]$",
+)))
+FIRST_NOTICE = re.compile(r"Spawned agent `[^`]+` \(job `([^`]+)`\)")
+# Each job of a task call that spawns several, one line each after the first ("- `NAME` (job `ID`)").
+LISTED = re.compile(r"- `[^`]+` \(job `([^`]+)`\)")
+JOB_TOOLS = {"bash": LAST_NOTICE, "eval": LAST_NOTICE, "task": FIRST_NOTICE}
+ENDED_JOB = {"completed", "failed", "cancelled"}
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 VACATE_WAIT = 30.0
 
@@ -231,49 +243,109 @@ def turn(path: Path) -> str:
     return "unknown turn state"
 
 
+def tool_result(m: dict[str, object]) -> tuple[str, object]:
+    """The tool a toolResult M is of, and that tool's details. omp 18's `write xd://<tool>` runs TOOL and records its
+    result as the write call's, with its content, and with details.xdev naming TOOL and holding TOOL's own details as
+    its inner (tools/xdev.ts dispatchXdevTool, then internal-urls/xd-protocol.ts): `write xd://bash` can start a job,
+    and `write xd://wait` or `write xd://write` of proc://<id>/kill can report one ended. omp 19 has no xd://."""
+    tool, details = m.get("toolName"), m.get("details")
+    while tool == "write" and (xdev := message(message(details).get("xdev"))).get("mode") == "execute":
+        tool, details = xdev.get("tool"), xdev.get("inner")
+    return (tool if isinstance(tool, str) else ""), details
+
+
+def started_jobs(m: dict[str, object]) -> list[str]:
+    """The jobs a toolResult says it left running, called directly or through omp 18's xd:// (tool_result). bash, eval
+    and task record them in details.async: omp 19's task lists every job of a call in jobIds, and omp 18's names only
+    the first, so a running task result also gives each job its spawn listing names (the lines after its last "Spawned "
+    line, not a report quoted above it). A result with no details is read by its notice line, from those tools only, so
+    a notice quoted in a file, a search hit or a command's output is no job. omp 19's details.backgroundJobs (shell jobs
+    a foreground bash or eval call leaves running) are not read here: their processes run under omp, so children() and
+    the status bar's job count see them."""
+    tool, details = tool_result(m)
+    content = m.get("content")
+    lines = "\n".join(text for block in cast(list[object], content)
+                      if isinstance(text := message(block).get("text"), str)).strip().splitlines() if isinstance(content, list) else []
+    spawned = max((index for index, line in enumerate(lines) if line.startswith("Spawned ")), default=None)
+    listed = [found[1] for line in lines[spawned + 1:] if (found := LISTED.match(line))] if tool == "task" and spawned is not None else []
+    if isinstance(details, dict):
+        job = message(cast(dict[str, object], details).get("async"))
+        if job.get("state") != "running":
+            return []
+        ids = [job.get("jobId"), *cast(list[object], job.get("jobIds") if isinstance(job.get("jobIds"), list) else []), *listed]
+        return list(dict.fromkeys(key for key in ids if isinstance(key, str)))
+    notice = JOB_TOOLS.get(tool)
+    if notice is None or not lines:
+        return []
+    if notice is FIRST_NOTICE:
+        found = notice.match(lines[0])
+        return ([found[1]] if found else []) + (listed if lines[0].startswith("Spawned ") else [])
+    found = notice.match(lines[-1])
+    return [next(group for group in found.groups() if group)] if found else []
+
+
+def ended_jobs(e: dict[str, object]) -> list[str]:
+    """The jobs a transcript entry hands over a result of: an async-result message, or the job report of a `wait` call or
+    of a `write proc://<id>/kill`, made directly or through omp 18's xd:// (tool_result). Each report takes the result of
+    every job whose row it gives an ended status, and neither omp 18 nor omp 19 then writes an async-result for that job
+    (job-control.ts buildJobResult). A job a report lists as running (omp 19: a shell child that outlived the kill; its
+    end is delivered later), and a job a kill names with no row in its report, are not ended."""
+    if e.get("type") == "custom_message" and e.get("customType") == "async-result":
+        jobs = message(e.get("details")).get("jobs")
+        return [ref for job in cast(list[object], jobs if isinstance(jobs, list) else []) if isinstance(ref := message(job).get("jobId"), str)]
+    m = message(e.get("message"))
+    if e.get("type") != "message" or m.get("role") != "toolResult":
+        return []
+    tool, inner = tool_result(m)
+    details = message(inner)
+    if tool == "write":
+        report, op = message(details.get("proc")), "cancel"
+    elif tool == "wait":
+        report, op = details, "wait"
+    else:
+        return []
+    jobs = report.get("jobs") if report.get("op") == op else None
+    return [ref for job in cast(list[object], jobs if isinstance(jobs, list) else [])
+            if message(job).get("status") in ENDED_JOB and isinstance(ref := message(job).get("id"), str)]
+
+
 def ledger_pending(path: Path, start: int) -> bool:
     boot = next(int(line.split()[1]) for line in (PROC / "stat").read_text().splitlines() if line.startswith("btime "))
     since = boot + start / os.sysconf("SC_CLK_TCK") - 1
     pending: set[str] = set()
     with path.open("rb") as stream:
         for raw in stream:
-            if b"async-result" in raw:
-                e = entry(raw)
-                if e.get("type") == "custom_message" and e.get("customType") == "async-result":
-                    jobs = message(e.get("details")).get("jobs")
-                    if isinstance(jobs, list):
-                        for job in cast(list[object], jobs):
-                            key = message(job).get("jobId")
-                            if isinstance(key, str):
-                                pending.discard(key)
-            elif b'"async"' in raw or JOBS.search(raw):
-                e = entry(raw)
-                m = message(e.get("message"))
-                if e.get("type") != "message" or m.get("role") != "toolResult":
-                    continue
-                ts = e.get("timestamp")
-                if isinstance(ts, str) and datetime.fromisoformat(ts).timestamp() < since:
-                    continue
-                job = message(message(m.get("details")).get("async"))
-                key = job.get("jobId")
-                if job.get("state") == "running" and isinstance(key, str):
-                    pending.add(key)
-                else:
-                    pending.update(os.fsdecode(match[1] or match[2]) for match in JOBS.finditer(raw))
+            if not (b"async-result" in raw or b'"wait"' in raw or b'"cancel"' in raw or b'"async"' in raw or JOBS.search(raw)):
+                continue
+            e = entry(raw)
+            if ended := ended_jobs(e):
+                pending.difference_update(ended)
+                continue
+            m = message(e.get("message"))
+            if e.get("type") != "message" or m.get("role") != "toolResult":
+                continue
+            ts = e.get("timestamp")
+            if isinstance(ts, str) and datetime.fromisoformat(ts).timestamp() < since:
+                continue
+            pending.update(started_jobs(m))
     return bool(pending)
 
 
-def owned_service(s: Session) -> bool:
+def owned_service(s: Session) -> str:
     env = environment(PROC / str(s.proc.pid))
-    run = Path(env.get("OMP_RUN_DIR") or Path(s.home) / ".omp/run")
-    for meta in run.glob("daemons/*/daemons/*/meta.json"):
-        try:
-            daemon = message(entry(meta.read_bytes()).get("daemon"))
-        except FileNotFoundError:
-            continue
-        if daemon.get("owner") == s.sid and daemon.get("state") not in (None, "", "exited", "stopped", "failed"):
-            return True
-    return False
+    run = env.get("OMP_RUN_DIR") or str(Path(s.home) / ".omp/run")
+    child = {k: v for k, v in os.environ.items() if k != "OMP_DAEMON_DIR"}
+    if env.get("OMP_DAEMON_DIR"):
+        child["OMP_DAEMON_DIR"] = env["OMP_DAEMON_DIR"]
+    try:
+        done = subprocess.run(["/usr/bin/python3", "-B", str(SCRIPTS / "omp_services.py"), run, s.sid],
+                              capture_output=True, text=True, timeout=300, env=child, check=False)
+    except subprocess.TimeoutExpired:
+        return "jobs (owned service UNKNOWN: omp_services.py timed out)"
+    if done.returncode:
+        reason = (done.stderr.strip().splitlines() or [f"omp_services.py exited {done.returncode}"])[0]
+        return f"jobs (owned service UNKNOWN: {reason.removeprefix('UNKNOWN: ')})"
+    return "jobs (owned service)" if done.stdout.strip() else ""
 
 
 def pane_pid(s: Session) -> int:
@@ -626,8 +698,8 @@ def probe(s: Session) -> tuple[Guard | None, str]:
         reason = tree_work(s, tree)
         if not reason and tree_snapshot(s.path) != tree:
             reason = "changed subagent transcript while checking idle"
-    if not reason and owned_service(s):
-        reason = "jobs (owned service)"
+    if not reason:
+        reason = owned_service(s)
     if not reason and snapshot(s.path) != snap:
         reason = "changed transcript while checking idle"
     return (None, reason) if reason else (Guard(snap, pane), "")
@@ -887,8 +959,8 @@ def perform_relaunch(s: Session, guard: Guard, tree: dict[Path, Snapshot], limit
         if reason := tree_work(s, tree):
             note(s.sid, f"skip: {reason}")
             return False
-        if owned_service(s):
-            note(s.sid, "skip: jobs (owned service)")
+        if reason := owned_service(s):
+            note(s.sid, f"skip: {reason}")
             return False
         chain = encode_chain(pane_chain(s, guard.pane))
         pane_dev, pane_inode = executable_identity(guard.pane)

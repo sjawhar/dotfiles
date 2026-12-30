@@ -9,9 +9,11 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import cast, final
 
@@ -59,6 +61,9 @@ elif mode == 'tool-stop':
 elif mode == 'job-ledger':
     print(json.dumps({'type': 'message', 'message': {'role': 'toolResult',
         'details': {'async': {'state': 'running', 'jobId': 'bg_1', 'type': 'bash'}}}}), file=f)
+    end()
+elif mode == 'lines':
+    f.write(Path(os.environ['HOME'], sid + '.lines').read_text())
     end()
 else:
     end()
@@ -448,14 +453,421 @@ def test_dry_run_classifies_sessions_without_writing(h: Harness, mode: str, extr
     assert not h.record()
 
 
-def test_dry_run_refuses_an_owned_detached_service(h: Harness) -> None:
-    h.start("idle")
-    meta = h.home / ".omp/run/daemons/broker/daemons/server/meta.json"
+@pytest.fixture
+def sleeper() -> Iterator[Callable[..., int]]:
+    """Start a process that sleeps with ARGS on its command line; each is killed at the end of the test."""
+    started: list[subprocess.Popen[bytes]] = []
+
+    def start(*args: str) -> int:
+        started.append(subprocess.Popen(["/usr/bin/python3", "-c", "import time; time.sleep(600)", *args]))
+        return started[-1].pid
+
+    yield start
+    for process in started:
+        process.kill()
+        _ = process.wait()
+
+
+def omp_18_record(h: Harness, name: str, *, broker: int | None = None, text: str | None = None, **fields: object) -> None:
+    """A running omp 18 service NAME of SID under a broker folder, with BROKER as its broker's pid (None: no broker
+    runs; a live broker has written its project in scope.json), and TEXT as its meta.json in place of the record."""
+    folder = h.home / ".omp/run/daemons/broker"
+    meta = folder / "daemons" / name / "meta.json"
     meta.parent.mkdir(parents=True)
-    _ = meta.write_text('{"daemon":{"owner":"' + SID + '","name":"server","state":"running"}}')
+    _ = meta.write_text(text if text is not None else json.dumps({"daemon": {"owner": SID, "name": name, "state": "running", **fields}}))
+    if broker is not None:
+        _ = (folder / "broker.pid").write_text(json.dumps({"pid": broker}))
+        _ = (folder / "scope.json").write_text(json.dumps({"projectDir": str(h.home)}))
+
+
+def test_dry_run_refuses_an_owned_detached_service(h: Harness, sleeper: Callable[..., int]) -> None:
+    h.start("idle")
+    omp_18_record(h, "server", broker=sleeper("__omp_worker_daemon_broker"))
     assert "jobs (owned service)" in h.launch(SID, "--dry-run")
     assert not h.pending.exists()
     assert not h.record()
+
+
+def test_dry_run_reads_an_omp_18_record_without_its_broker_by_its_process(h: Harness, sleeper: Callable[..., int]) -> None:
+    """With its broker gone, an omp 18 record is a live service only while its own process runs (omp 18's broker.ts
+    pinDaemon): one with no process, or whose process has ended, is no service. One whose process runs is UNKNOWN,
+    since no omp 18 broker is left to stop it, and the `omp` on PATH may be an omp 19 that stops another session's
+    service of the same name."""
+    h.start("idle")
+    no_pid = int(Path("/proc/sys/kernel/pid_max").read_text())  # a pid is always below pid_max
+    omp_18_record(h, "no process recorded")
+    omp_18_record(h, "ended", pid=no_pid)
+    assert any(SID in line and "would relaunch" in line for line in h.launch(SID, "--dry-run").splitlines())
+    omp_18_record(h, "orphan", pid=sleeper("server.js"))
+    assert "jobs (owned service UNKNOWN: omp 18 service orphan" in h.launch(SID, "--dry-run")
+
+
+def test_dry_run_refuses_when_an_omp_18_record_cannot_be_read(h: Harness, sleeper: Callable[..., int]) -> None:
+    """A record that is not JSON (here cut short mid-write) may be a live service of this session: UNKNOWN."""
+    h.start("idle")
+    omp_18_record(h, "half", broker=sleeper("__omp_worker_daemon_broker"), text='{"daemon":{"owner":"' + SID + '","na')
+    assert "jobs (owned service UNKNOWN" in h.launch(SID, "--dry-run")
+
+
+def test_dry_run_refuses_an_omp_18_service_whose_project_is_unknown(h: Harness, sleeper: Callable[..., int]) -> None:
+    """omp 18's `omp ps stop NAME` with no --dir stops NAME in the project of the directory it runs in (ps-cli.ts
+    actionClient), where another session may own a service of that name. So a broker folder whose scope.json names no
+    absolute project directory leaves its services UNKNOWN, and nothing names a project to stop them in."""
+    h.start("idle")
+    omp_18_record(h, "web", broker=sleeper("__omp_worker_daemon_broker"))
+    assert "jobs (owned service)" in h.launch(SID, "--dry-run")
+    scope = h.home / ".omp/run/daemons/broker/scope.json"
+    for text in ("{}", '{"projectDir": null}', '{"projectDir": ""}', '{"projectDir": "relative/dir"}', '{"projectDir": 7}'):
+        _ = scope.write_text(text)
+        assert "jobs (owned service UNKNOWN" in h.launch(SID, "--dry-run"), text
+
+
+@pytest.mark.parametrize("denied", ["daemons/broker/daemons/web/meta.json", "daemons/broker/daemons/web", "daemons/broker/daemons",
+                                    "daemons/broker", "daemons", "daemons/broker/broker.pid", "daemons/broker/scope.json"])
+def test_dry_run_refuses_when_an_omp_18_store_path_cannot_be_read(h: Harness, sleeper: Callable[..., int], denied: str) -> None:
+    """glob() passes over a directory it cannot read, so a record under one read as no record, and a broker.pid that
+    could not be read read as no broker, which passes over a record that names no process. Any part of omp 18's store
+    that exists and cannot be read may hold a live service of this session: UNKNOWN."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads a directory that denies access")
+    h.start("idle")
+    omp_18_record(h, "web", broker=sleeper("__omp_worker_daemon_broker"))
+    path = h.home / ".omp/run" / denied
+    mode = path.stat().st_mode
+    path.chmod(0)
+    try:
+        assert "jobs (owned service UNKNOWN" in h.launch(SID, "--dry-run")
+    finally:
+        path.chmod(mode)
+    assert "jobs (owned service)" in h.launch(SID, "--dry-run")
+
+
+def omp_19_store(h: Harness, units: list[dict[str, object]] | None, *, daemon: bool = True) -> None:
+    """An omp 19 store in the session's home, and an `omp` whose `ps --all --json` answers with UNITS as omp 19 does:
+    from its live daemon, or (DAEMON false) from the store with no daemon running. None: an omp 18, whose answer is a
+    list of broker scopes."""
+    store = h.home / ".omp/run/daemon/daemon.db"
+    store.parent.mkdir(parents=True, exist_ok=True)
+    if not store.exists():
+        _ = store.write_bytes(b"")
+    answer = h.home / "omp-ps.json"
+    board: object = []
+    if units is not None:
+        live: dict[str, object] = {"daemon": {"pid": 4242, "build": "19.9.0", "startedAt": 0}} if daemon else {}
+        board = {**live, "reports": [{"scope": {"kind": "session", "id": SID}, "units": units}]}
+    _ = answer.write_text(json.dumps(board))
+    omp = h.home / "bin/omp"
+    _ = omp.write_text(f'#!/bin/bash\n[[ "$*" == "ps --all --json" ]] && exec cat "{answer}"\nexit 1\n')
+    omp.chmod(0o700)
+
+
+def unit(key: str, owner: str, state: str = "running", kind: str = "proc") -> dict[str, object]:
+    return {"id": f"{key}-id", "kind": kind, "key": key, "label": key, "owner": owner, "state": state,
+            "scope": {"kind": "session", "id": owner}}
+
+
+def test_dry_run_refuses_an_owned_service_of_omp_19(h: Harness) -> None:
+    h.start("idle")
+    others = [unit("ended", SID, "exited"), unit("theirs", "01a00000-0000-7000-8000-0000000041e5"),
+              unit("language server", SID, kind="lsp")]
+    omp_19_store(h, others)
+    assert any(SID in line and "would relaunch" in line for line in h.launch(SID, "--dry-run").splitlines())
+    omp_19_store(h, [*others, unit("server", SID)])
+    assert "jobs (owned service)" in h.launch(SID, "--dry-run")
+
+
+def sqlite_store(h: Harness, units: list[dict[str, object]]) -> None:
+    """omp 19's daemon.db in the session's home with UNITS as its rows (units_db)."""
+    units_db(h.home / ".omp/run/daemon/daemon.db", units)
+
+
+def units_db(store: Path, units: list[dict[str, object]]) -> None:
+    """omp 19's daemon.db at STORE with UNITS as its rows: the `units` table of omp 19's daemon/store.ts (schema
+    version 1), with each unit's board row as its `snapshot`."""
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.unlink(missing_ok=True)
+    with closing(sqlite3.connect(store)) as db:
+        _ = db.execute("""CREATE TABLE units (id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL,
+            scope_key TEXT NOT NULL, key TEXT NOT NULL, label TEXT NOT NULL, policy TEXT NOT NULL, proc TEXT,
+            env_hash TEXT, snapshot TEXT NOT NULL, pid INTEGER, pid_started_at INTEGER, child_fds TEXT,
+            module_state TEXT, output_offset INTEGER NOT NULL DEFAULT 0, owner TEXT,
+            completion TEXT NOT NULL DEFAULT '{"capable":false}', pending_completions TEXT NOT NULL DEFAULT '[]',
+            updated_at INTEGER NOT NULL)""")
+        for row in units:
+            _ = db.execute("INSERT INTO units (id, kind, scope, scope_key, key, label, policy, snapshot, owner, updated_at)"
+                           " VALUES (?, ?, ?, ?, ?, ?, '{}', ?, ?, 0)",
+                           (row["id"], row["kind"], json.dumps(row["scope"]), "scope", row["key"], row["label"],
+                            json.dumps(row), row["owner"]))
+        db.commit()
+
+
+def test_dry_run_reads_omp_19_s_store_itself_when_no_omp_19_can(h: Harness) -> None:
+    """Where the `omp` on PATH is omp 18 and no omp 19 daemon runs, daemon.db is read with sqlite. A session whose
+    units there have all ended, or whose processes have all ended, relaunches. A live unit stays UNKNOWN, since
+    nothing on the machine can stop it, and so does a store sqlite cannot read."""
+    h.start("idle")
+    omp_19_store(h, None)
+    no_pid = int(Path("/proc/sys/kernel/pid_max").read_text())  # a pid is always below pid_max
+    ended = [unit("ended", SID, "exited"), unit("theirs", "01a00000-0000-7000-8000-0000000041e5"),
+             unit("language server", SID, kind="lsp"), {**unit("orphan", SID), "pids": [no_pid]}]
+    sqlite_store(h, ended)
+    assert any(SID in line and "would relaunch" in line for line in h.launch(SID, "--dry-run").splitlines())
+    sqlite_store(h, [*ended, {**unit("server", SID), "pids": [os.getpid()]}])
+    assert "jobs (owned service UNKNOWN" in h.launch(SID, "--dry-run")
+    sqlite_store(h, [*ended, unit("no pids recorded", SID)])
+    assert "jobs (owned service UNKNOWN" in h.launch(SID, "--dry-run")
+    _ = (h.home / ".omp/run/daemon/daemon.db").write_bytes(b"not a database")
+    assert "jobs (owned service UNKNOWN" in h.launch(SID, "--dry-run")
+
+
+def test_dry_run_refuses_when_omp_19_s_offline_read_drops_a_live_unit(h: Harness) -> None:
+    """With no omp 19 daemon running, `omp ps` reads the store and answers [] when any read fails (store.ts
+    readStoredUnits): one malformed `envs` row empties the whole board, and a malformed unit row drops that unit.
+    So an offline board is checked against the store: a unit of this session that omp 19 would show as live there
+    (detached, its main process running) and the board left out is UNKNOWN, as is a store sqlite cannot read."""
+    h.start("idle")
+    no_pid = int(Path("/proc/sys/kernel/pid_max").read_text())  # a pid is always below pid_max
+    detached = {"survive": "detached"}
+    ended = [unit("ended", SID, "exited"), {**unit("theirs", "01a00000-0000-7000-8000-0000000041e5"), "policy": detached, "pids": [os.getpid()]},
+             {**unit("gone", SID), "policy": detached, "pids": [no_pid]}, {**unit("attached", SID), "pids": [os.getpid()]}]
+    omp_19_store(h, [], daemon=False)
+    sqlite_store(h, ended)
+    assert any(SID in line and "would relaunch" in line for line in h.launch(SID, "--dry-run").splitlines())
+    server = {**unit("server", SID), "policy": detached, "pids": [os.getpid()]}
+    sqlite_store(h, [*ended, server])
+    omp_19_store(h, [server], daemon=False)
+    assert "jobs (owned service)" in h.launch(SID, "--dry-run")
+    omp_19_store(h, [], daemon=False)
+    assert "jobs (owned service UNKNOWN" in h.launch(SID, "--dry-run")
+    _ = (h.home / ".omp/run/daemon/daemon.db").write_bytes(b"not a database")
+    assert "jobs (owned service UNKNOWN" in h.launch(SID, "--dry-run")
+
+
+def omp_services(run: Path, proc: Path) -> subprocess.CompletedProcess[str]:
+    """scripts/omp_services.py RUN SID with PROC as its /proc and no `omp` on PATH."""
+    empty = proc.parent / "no-omp"
+    empty.mkdir(exist_ok=True)
+    return subprocess.run(["/usr/bin/python3", "-B", str(DOTFILES / "scripts/omp_services.py"), str(run), SID],
+                          env={"PATH": str(empty), "AGENTBOX_PROC": str(proc)}, capture_output=True, text=True, timeout=60, check=False)
+
+
+@pytest.mark.parametrize("broken", ["cmdline", "exe"])
+def test_an_omp_18_broker_whose_process_cannot_be_read_is_unknown(tmp_path: Path, broken: str) -> None:
+    """broker.pid names a process whose /proc entry exists and cannot be read: it may be the live broker, so the
+    session's service in its folder is UNKNOWN. It read as no broker, and a record that names no process of its own was
+    passed over as a service that has ended."""
+    if os.geteuid() == 0 and broken == "cmdline":
+        pytest.skip("root reads a file that denies access")
+    run, proc = tmp_path / "run", tmp_path / "proc" / "4242"
+    folder = run / "daemons/broker"
+    (folder / "daemons/web").mkdir(parents=True)
+    _ = (folder / "daemons/web/meta.json").write_text(json.dumps({"daemon": {"owner": SID, "name": "web", "state": "running"}}))
+    _ = (folder / "broker.pid").write_text(json.dumps({"pid": 4242}))
+    _ = (folder / "scope.json").write_text(json.dumps({"projectDir": str(tmp_path)}))
+    proc.mkdir(parents=True)
+    _ = (proc / "cmdline").write_bytes(b"/usr/bin/omp\0__omp_worker_daemon_broker\0")
+    (proc / "exe").symlink_to("/usr/bin/python3")
+    done = omp_services(run, proc.parent)
+    assert (done.returncode, done.stdout.split("\x1f")[:4]) == (0, [str(tmp_path), "web", "web", "/usr/bin/python3"]), done.stderr
+    if broken == "cmdline":
+        (proc / "cmdline").chmod(0)
+    else:
+        (proc / "exe").unlink()
+        _ = (proc / "exe").write_text("")  # readlink fails (EINVAL), as it does on a link it may not read
+    done = omp_services(run, proc.parent)
+    assert (done.returncode, done.stdout) == (3, ""), done.stderr
+    assert f"{proc}: whether it is the omp 18 broker" in done.stderr
+
+
+def test_a_unit_whose_process_cannot_be_read_is_live_in_omp_19_s_store(tmp_path: Path) -> None:
+    """With no omp 19 program to read the store, a unit has ended only when none of its processes has a /proc entry.
+    An entry that exists and cannot be read (here a link that loops; from Python 3.14 on, an access error too) may be
+    a live process: UNKNOWN. Path.exists() read it as absent."""
+    run, proc = tmp_path / "run", tmp_path / "proc"
+    proc.mkdir()
+    units_db(run / "daemon/daemon.db", [{**unit("server", SID), "pids": [4243]}])
+    done = omp_services(run, proc)
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", ""), "no /proc entry: the unit has ended"
+    (proc / "4243").symlink_to("4243")
+    done = omp_services(run, proc)
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert f"its sqlite rows name live services of {SID} (server)" in done.stderr
+
+
+LEDGER = r'''
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("relaunch", sys.argv[1])
+r = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = r
+spec.loader.exec_module(r)
+print(r.ledger_pending(Path(sys.argv[2]), 0))
+'''
+
+
+@pytest.mark.parametrize(("tool", "notice", "job"), [
+    ("bash", "Backgrounded as job bg_7; its output is injected into the conversation as a follow-up the moment it finishes.", "bg_7"),
+    ("bash", "\n\n".join(("make: building", "Backgrounded as job bg_8 (killed once it has run 300s in total; `timeout: 0` disables the "
+                                             + "deadline); its output is injected into the conversation as a follow-up the moment it finishes.")), "bg_8"),
+    ("eval", "Backgrounded as job bash-42; its output is injected into the conversation as a follow-up the moment it finishes.", "bash-42"),
+    ("bash", "[backgrounded as cargo-build-2, deadline 300s total; result arrives as follow-up; never poll]", "cargo-build-2"),
+    ("bash", "[backgrounded as sleep (moved to background after 60s), no deadline; result arrives as follow-up; never poll]", "sleep"),
+    ("eval", "[backgrounded as job, no deadline; result arrives as follow-up; never poll]", "job"),
+    ("task", "Spawned agent `Scout` (job `scout-1`).", "scout-1"),
+])
+def test_a_backgrounded_job_of_omp_18_or_19_is_pending_until_its_result(tmp_path: Path, tool: str, notice: str, job: str) -> None:
+    started = {"type": "message", "message": {"role": "toolResult", "toolName": tool, "content": [{"type": "text", "text": notice}]}}
+    finished = {"type": "custom_message", "customType": "async-result", "details": {"jobs": [{"jobId": job}]}}
+    for lines, pending in (([started], "True"), ([started, finished], "False")):
+        assert ledger(tmp_path, lines) == pending, lines
+
+
+def ledger(tmp_path: Path, lines: Sequence[Mapping[str, object]]) -> str:
+    transcript = tmp_path / "session.jsonl"
+    _ = transcript.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    result = subprocess.run(["/usr/bin/python3", "-B", "-c", LEDGER, str(DOTFILES / "scripts/agentbox-relaunch.py"), str(transcript)],
+                            capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+TASK_CALLS = pytest.mark.parametrize("async_", [
+    {"state": "running", "jobId": "a-1", "jobIds": ["a-1", "b-2"], "type": "task"},  # omp 19: every job in jobIds
+    {"state": "running", "jobId": "a-1", "type": "task"},  # omp 18: only the first job; the listing names the rest
+], ids=["omp-19", "omp-18"])
+
+
+def spawned(async_: dict[str, object]) -> dict[str, object]:
+    """A task call that spawns agents A (job a-1) and B (job b-2), as omp 18 or omp 19 (ASYNC_) records it."""
+    text = "Spawned 2 background agents using Scout.\n- `A` (job `a-1`)\n- `B` (job `b-2`)"
+    return {"type": "message", "message": {"role": "toolResult", "toolName": "task", "content": [{"type": "text", "text": text}],
+                                           "details": {"async": async_}}}
+
+
+A_ENDED = {"type": "custom_message", "customType": "async-result", "details": {"jobs": [{"jobId": "a-1"}]}}
+
+
+@TASK_CALLS
+def test_every_job_of_a_task_call_is_pending_until_its_result(tmp_path: Path, async_: dict[str, object]) -> None:
+    """A task call that spawns several agents leaves each of them running until its own result arrives."""
+    b_ended = {"type": "custom_message", "customType": "async-result", "details": {"jobs": [{"jobId": "b-2"}]}}
+    assert ledger(tmp_path, [spawned(async_), A_ENDED]) == "True"
+    assert ledger(tmp_path, [spawned(async_), A_ENDED, b_ended]) == "False"
+
+
+def test_a_report_quoted_above_a_mixed_task_call_s_listing_is_no_job(tmp_path: Path) -> None:
+    """A task call that runs some agents inline and spawns others writes the inline reports first, then the spawn
+    listing (omp 18's task-spawn-feedback.md): only the lines after its "Spawned " line name jobs."""
+    text = "Report of Scout: I read the listing\n- `Scout` (job `s-1`)\n\nSpawned 1 background agent.\n- `Bg` (job `bg-1`)"
+    started = {"type": "message", "message": {"role": "toolResult", "toolName": "task", "content": [{"type": "text", "text": text}],
+                                              "details": {"async": {"state": "running", "jobId": "bg-1", "type": "task"}}}}
+    finished = {"type": "custom_message", "customType": "async-result", "details": {"jobs": [{"jobId": "bg-1"}]}}
+    assert ledger(tmp_path, [started]) == "True"
+    assert ledger(tmp_path, [started, finished]) == "False"
+
+
+def through_xd(result: Mapping[str, object]) -> dict[str, object]:
+    """RESULT, a toolResult entry, as omp 18 records it when the call was `write xd://<its tool>` (tools/xdev.ts
+    dispatchXdevTool, then internal-urls/xd-protocol.ts): a write result with the tool's content, whose details.xdev
+    names the tool and holds the tool's details as inner. A session's transcript of 2026-11-04 holds such a task call."""
+    m = cast(dict[str, object], result["message"])
+    xdev: dict[str, object] = {"tool": m["toolName"], "mode": "execute", "args": {}, "tier": "exec", "inner": m.get("details")}
+    return {**result, "message": {**m, "toolName": "write", "details": {"xdev": xdev}}}
+
+
+BG_7 = {"type": "message", "message": {"role": "toolResult", "toolName": "bash",
+                                       "content": [{"type": "text", "text": "[backgrounded as bg_7, no deadline; result arrives as follow-up; never poll]"}],
+                                       "details": {"async": {"state": "running", "jobId": "bg_7", "type": "bash"}}}}
+
+
+@pytest.mark.parametrize(("started", "job"), [
+    pytest.param(through_xd(BG_7), "bg_7", id="bash"),
+    pytest.param(through_xd({"type": "message", "message": {
+        "role": "toolResult", "toolName": "task", "content": [{"type": "text", "text": "[shaken ~123 tokens — recover: artifact://31428 (region 60)]"}],
+        "details": {"async": {"state": "running", "jobId": "Infra1087.Fresh1087", "type": "task"}, "progress": [], "results": []}}}),
+        "Infra1087.Fresh1087", id="task"),
+])
+def test_a_job_started_through_xd_is_pending_until_its_result(tmp_path: Path, started: dict[str, object], job: str) -> None:
+    """omp 18's `write xd://bash` and `write xd://task` start a job as a direct call does. Such a task call (a session's
+    transcript, 2026-11-04) ran its job for 6 minutes until its async-result, and the ledger read no job in it, so the
+    session read as idle."""
+    finished = {"type": "custom_message", "customType": "async-result", "details": {"jobs": [{"jobId": job}]}}
+    assert ledger(tmp_path, [started]) == "True"
+    assert ledger(tmp_path, [started, finished]) == "False"
+
+
+@pytest.mark.parametrize("xd", [False, True], ids=["direct", "through-xd"])
+@pytest.mark.parametrize(("status", "pending"), [("completed", "False"), ("failed", "False"), ("cancelled", "False"), ("running", "True")])
+def test_a_job_a_wait_call_reports_ended_is_no_longer_pending(tmp_path: Path, status: str, pending: str, xd: bool) -> None:
+    """A `wait` call, made directly or with omp 18's `write xd://wait`, takes the result of each job it reports ended,
+    and omp 18 and omp 19 then write no async-result for that job (wait.ts): its report is the job's completion."""
+    waited = {"type": "message", "message": {"role": "toolResult", "toolName": "wait", "content": [{"type": "text", "text": "done"}],
+                                             "details": {"op": "wait", "jobs": [{"id": "bg_7", "type": "bash", "status": status}]}}}
+    assert ledger(tmp_path, [BG_7, through_xd(waited) if xd else waited]) == pending
+
+
+def kill_report(job: str, status: str | None, outcome: str = "cancelled", op: str = "cancel") -> dict[str, object]:
+    """The result of `write proc://JOB/kill` as omp 18 and omp 19 record it (proc-protocol.ts, then job-control.ts
+    executeCancel): the job report in details.proc, with JOB's row at STATUS (None: no row) and the kill's OUTCOME. OP
+    other than "cancel" makes it a report of no kill."""
+    rows = [] if status is None else [{"id": job, "type": "task", "status": status, "label": job, "durationMs": 1200}]
+    report = {"op": op, "meta": {"source": {"type": "report", "value": "background jobs snapshot"}}, "jobs": rows,
+              "cancelled": [{"id": job, "status": outcome}]}
+    return {"type": "message", "message": {"role": "toolResult", "toolName": "write", "details": {"proc": report},
+                                           "content": [{"type": "text", "text": f"## Cancelled (1)\n\n- Cancelled background job {job}."}]}}
+
+
+REFUSED_KILL = {"type": "message", "message": {"role": "toolResult", "toolName": "write", "isError": True,
+                                               "content": [{"type": "text", "text": "Background job or service not found: b-2"}]}}
+
+
+@TASK_CALLS
+def test_dry_run_relaunches_once_a_kill_report_ends_the_last_job(h: Harness, async_: dict[str, object]) -> None:
+    """B killed with `write proc://b-2/kill` after A finished: the kill's report takes B's result (job-control.ts
+    buildJobResult consumes each job it reports ended, on omp 18 and omp 19), so no async-result follows for B."""
+    lines = [spawned(async_), A_ENDED, kill_report("b-2", "cancelled")]
+    _ = (h.home / f"{SID}.lines").write_text("".join(json.dumps(line) + "\n" for line in lines))
+    h.start("lines")
+    out = h.launch(SID, "--dry-run")
+    assert any(SID in line and "would relaunch" in line for line in out.splitlines()), out
+
+
+@TASK_CALLS
+@pytest.mark.parametrize(("after", "pending"), [
+    pytest.param([A_ENDED, kill_report("b-2", "cancelled")], "False", id="killed"),
+    pytest.param([A_ENDED, kill_report("b-2", "completed", "already_completed")], "False", id="already-ended"),
+    pytest.param([kill_report("b-2", "cancelled")], "True", id="sibling-running"),
+    pytest.param([A_ENDED, kill_report("b-2", "running")], "True", id="kill-outlived"),
+    pytest.param([A_ENDED, REFUSED_KILL], "True", id="kill-refused"),
+    pytest.param([A_ENDED, kill_report("b-2", None, "not_found")], "True", id="no-job-row"),
+    pytest.param([A_ENDED, kill_report("b-2", "cancelled", op="wait")], "True", id="not-a-kill-report"),
+    pytest.param([A_ENDED, through_xd(kill_report("b-2", "cancelled"))], "False", id="killed-through-xd"),
+    pytest.param([A_ENDED, through_xd(kill_report("b-2", "running"))], "True", id="outlived-through-xd"),
+])
+def test_a_kill_report_ends_only_the_jobs_it_reports_ended(tmp_path: Path, async_: dict[str, object],
+                                                          after: list[dict[str, object]], pending: str) -> None:
+    """A kill's report ends each job whose row it gives a status other than running. A job it lists as running (omp 19:
+    a shell child that outlived the kill, whose end is delivered later), a kill that failed, a report with no row for
+    the job, and a sibling the kill did not name all leave the session busy."""
+    assert ledger(tmp_path, [spawned(async_), *after]) == pending
+
+
+@pytest.mark.parametrize(("tool", "text", "details"), [
+    ("bash", "A cell is auto-backgrounded as an async job; the notice reads `[backgrounded as ${jobId}, …]`.", None),
+    ("read", "Backgrounded as job example from the manual", None),
+    ("read", "12|Backgrounded as job bg_7; its output is injected into the conversation as a follow-up the moment it finishes.", {"meta": {}}),
+    ("grep", "notes.md:3: [backgrounded as bg_7, no deadline; result arrives as follow-up; never poll]", None),
+    ("bash", "Backgrounded as job bg_7; its output is injected into the conversation as a follow-up the moment it finishes.\nWall time: 0.1 seconds", None),
+    ("bash", "[backgrounded as bg_7, no deadline; result arrives as follow-up; never poll]", {"exitCode": 0}),
+])
+def test_a_quoted_notice_is_no_job(tmp_path: Path, tool: str, text: str, details: dict[str, object] | None) -> None:
+    """Only bash, eval and task start jobs, each with its notice as the last (task: first) line and a running
+    details.async, so a notice quoted in another tool's output, inside a command's output, or in a result whose
+    details say it ran in the foreground is no job: no result will ever come for it."""
+    result: dict[str, object] = {"role": "toolResult", "toolName": tool, "content": [{"type": "text", "text": text}]}
+    if details is not None:
+        result["details"] = details
+    assert ledger(tmp_path, [{"type": "message", "message": result}]) == "False"
 
 
 def test_already_idle_relaunches_without_an_attention_event(h: Harness) -> None:
