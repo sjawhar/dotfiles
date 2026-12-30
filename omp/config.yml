@@ -31,6 +31,8 @@ retry:
   rateLimitWalksChain: true
   rateLimitFallbackMaxContextTokens: 922000
   usageAwareFallback: true
+  fallbackReturn: compaction
+  fallbackReturnMaxTokens: 20000
   usageReservePct: 0
   fallbackChains:
     anthropic/claude-fable-5:
