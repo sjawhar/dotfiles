@@ -66,4 +66,4 @@ Before you declare READY or merge, read [review evidence](references/review-evid
 
 ## 7. Close the loop
 
-- After each merge, and after each round with waits, read [close the loop](references/close-the-loop.md) and do each item: the production check, stacked children, the learnings PR and the list of waits.
+- After each merge, and after each round with waits, read [close the loop](references/close-the-loop.md) and do each item: stacked children, the learnings PR and the list of waits.

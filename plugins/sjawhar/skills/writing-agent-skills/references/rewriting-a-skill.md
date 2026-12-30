@@ -104,6 +104,4 @@ It counts explicit `read` calls only.
 1. **Run `check_skill.py`** on each skill, as SKILL.md's "Step 5: Check the skill" says.
 2. **Move a rule that would not fit** into a reference, with its whole block, named at its step.
 3. **Never go over the limits** `check_skill.py --help` gives to keep a rule.
-4. **Watch the week after it merges.** Run the check on each rewritten skill daily for a week, logging its sizes to `~/.cache/skill-sizes.tsv` (`check_skill.py --help` gives the option): rewritten instruction files regrow.
-5. **Post the week's rows** on the rewrite's pull request.
-6. **Shrink a skill that goes over a limit** as SKILL.md, "Step 4: Remove rules", says.
+4. **Shrink a skill that goes over a limit** as SKILL.md, "Step 4: Remove rules", says.
