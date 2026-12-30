@@ -418,6 +418,33 @@ class GcloudReaderTest(unittest.TestCase):
                 self.assertEqual(f.client_argv(), [], "the broker was asked")
                 self.assertEqual(f.tool_log(), {})
 
+    def test_a_table_that_names_a_profile_twice_is_refused_before_any_call(self) -> None:
+        """A table that names a profile twice does not say which secret is that profile's: the
+        caller's or the overlay's is refused whole, under the default and any --as, in one line that
+        names the profile, before the broker is asked. --help still prints the usage and exits 0."""
+        repeated = "GCLOUD_READER_PROFILES names the profile 'first' more than once"
+        for table in ("first=FIRST_READ first=SECOND_READ", "first=FIRST_READ second=SECOND_READ first=THIRD_READ"):
+            sources = {
+                "caller": (OVERLAY_ENV, {"GCLOUD_READER_PROFILES": table}),
+                "overlay": (overlay_env("GCLOUD_READER_PROFILES") + f'GCLOUD_READER_PROFILES="{table}"\n', {}),
+            }
+            for source, (env_sh, caller) in sources.items():
+                for as_args in ((), ("--as", "first"), ("--as", "second")):
+                    with self.subTest(table=table, source=source, as_args=as_args), Fixture(SCRIPT, env_sh=env_sh) as f:
+                        result = f.run(*as_args, "storage", "buckets", "list", env_extra=caller)
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+                        self.assertIn(repeated, result.stderr)
+                        self.assertEqual(f.client_argv(), [], "the broker was asked")
+                        self.assertEqual(f.tool_log(), {})
+                with self.subTest(table=table, source=source, help=True), Fixture(SCRIPT, env_sh=env_sh) as f:
+                    help_ = f.run("--help", env_extra=caller)
+                    self.assertEqual(help_.returncode, 0, help_.stderr)
+                    self.assertIn("--as PROFILE", help_.stdout)
+                    self.assertNotIn("profiles:", help_.stdout)
+                    self.assertEqual(len(help_.stderr.splitlines()), 1, help_.stderr)
+                    self.assertIn(repeated, help_.stderr)
+
     def test_the_client_gets_the_overlays_url_when_the_caller_has_none(self) -> None:
         """A unit may lack AGENT_SECRETS_URL, an eval kernel has it only if its omp had it, and the client refuses without one."""
         with Fixture(SCRIPT) as f:
