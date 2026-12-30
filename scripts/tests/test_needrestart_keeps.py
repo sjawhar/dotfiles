@@ -131,12 +131,12 @@ eval do {
 die "Error parsing $opt_c: $@" if($@);
 """
 DEFAULTS_SNIPPET = (
-    "$nrconf{override_rc}{qr(^agent-clean\\.service)} = 1"
+    "$nrconf{override_rc}{qr(^example-job\\.service)} = 1"
     + " if exists($nrconf{restart}) && !defined($nrconf{restart});\n"
 )
 INTERNALS_SNIPPETS = (
-    "$nrconf{override_rc}{qr(^agent-clean\\.service$)} = 1 if defined($NeedRestart::VERSION);\n",
-    "$nrconf{override_rc}{qr(^agent-clean\\.service$)} = 1 if defined(NeedRestart->VERSION);\n",
+    "$nrconf{override_rc}{qr(^example-job\\.service$)} = 1 if defined($NeedRestart::VERSION);\n",
+    "$nrconf{override_rc}{qr(^example-job\\.service$)} = 1 if defined(NeedRestart->VERSION);\n",
 )
 SYSBOX_UNITS = ("sysbox.service", "sysbox-fs.service", "sysbox-mgr.service", "containerd.service")
 
@@ -316,11 +316,11 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
     def test_a_full_unit_name_covers_that_unit_alone(self) -> None:
         m = self.machine()
         m.needrestart_conf()
-        m.units("agent-clean.service", "agent-clean.service-shadow.service")
-        result = m.keeps("agent-clean.service")
+        m.units("example-job.service", "example-job.service-shadow.service")
+        result = m.keeps("example-job.service")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("\n$nrconf{override_rc}{qr(^agent-clean\\.service$)} = 0;\n", m.conf.read_text())
-        self.assertTrue(result.stdout.endswith("\nensure_needrestart_keeps: agent-clean.service: listed, not restarted\n"),
+        self.assertIn("\n$nrconf{override_rc}{qr(^example-job\\.service$)} = 0;\n", m.conf.read_text())
+        self.assertTrue(result.stdout.endswith("\nensure_needrestart_keeps: example-job.service: listed, not restarted\n"),
                         result.stdout)
 
     def test_a_snippet_sees_needrestarts_own_arguments(self) -> None:
@@ -340,38 +340,38 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         m = self.machine()
         m.needrestart_conf()
         m.snippet("99-proof.conf", DEFAULTS_SNIPPET)
-        result = m.keeps("agent-clean.service")
+        result = m.keeps("example-job.service")
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("agent-clean.service: would restart in -m u ((?^:^agent-clean\\.service))", result.stderr)
+        self.assertIn("example-job.service: would restart in -m u ((?^:^example-job\\.service))", result.stderr)
         self.assertNotIn("plain (", result.stderr)
 
     def test_a_snippet_sees_unattended_upgrades_environment(self) -> None:
         m = self.machine()
         m.needrestart_conf()
-        m.snippet("99-later.conf", '$nrconf{override_rc}{qr(^agent-clean\\.service)} = 1'
+        m.snippet("99-later.conf", '$nrconf{override_rc}{qr(^example-job\\.service)} = 1'
                   + ' if ($ENV{DEBIAN_FRONTEND} // "") eq "noninteractive";\n')
-        result = m.keeps("agent-clean.service", DEBIAN_FRONTEND="noninteractive")
+        result = m.keeps("example-job.service", DEBIAN_FRONTEND="noninteractive")
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn(": agent-clean.service: would restart in -m u under unattended-upgrade"
-                      + " ((?^:^agent-clean\\.service))\n", result.stderr)
+        self.assertIn(": example-job.service: would restart in -m u under unattended-upgrade"
+                      + " ((?^:^example-job\\.service))\n", result.stderr)
 
     def test_a_unit_needrestart_blacklists_is_said_to_be_neither_listed_nor_restarted(self) -> None:
         m = self.machine()
         m.needrestart_conf()
-        m.snippet("99-later.conf", "push @{$nrconf{blacklist_rc}}, qr(^agent-clean\\.service$);\n")
-        result = m.keeps("agent-clean.service")
+        m.snippet("99-later.conf", "push @{$nrconf{blacklist_rc}}, qr(^example-job\\.service$);\n")
+        result = m.keeps("example-job.service")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("agent-clean.service: not listed (blacklist_rc), not restarted\n", result.stdout)
-        m.snippet("99-later.conf", "push @{$nrconf{blacklist_rc}}, qr(^agent-clean) if defined $opt_m && $opt_m eq 'u';\n")
-        result = m.keeps("agent-clean.service")
+        self.assertIn("example-job.service: not listed (blacklist_rc), not restarted\n", result.stdout)
+        m.snippet("99-later.conf", "push @{$nrconf{blacklist_rc}}, qr(^example-job) if defined $opt_m && $opt_m eq 'u';\n")
+        result = m.keeps("example-job.service")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("agent-clean.service: not restarted: listed in plain, -m a, -m e and not listed (blacklist_rc)"
+        self.assertIn("example-job.service: not restarted: listed in plain, -m a, -m e and not listed (blacklist_rc)"
                       + " in -m u, -m u under unattended-upgrade\n", result.stdout)
 
     def test_a_module_needrestart_cannot_load_fails_the_step(self) -> None:
         m = self.machine()
         m.needrestart_conf(program=NEEDRESTART_HEAD.replace("use Getopt::Std;\n", "use Getopt::Std;\nuse NeedRestart::NoSuchModule;\n"))
-        result = m.keeps("agent-clean.service")
+        result = m.keeps("example-job.service")
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("Can't locate NeedRestart/NoSuchModule.pm", result.stderr)
 
@@ -430,9 +430,9 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         m = self.machine()
         m.needrestart_conf()
         secret = m.conf.parent / "99-secret.conf"
-        m.snippet("99-secret.conf", "$nrconf{override_rc}{qr(^agent-clean)} = 1;\n")
+        m.snippet("99-secret.conf", "$nrconf{override_rc}{qr(^example-job)} = 1;\n")
         secret.chmod(0)
-        result = m.keeps("agent-clean.service")
+        result = m.keeps("example-job.service")
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn(f"{secret} cannot be read by this user; run this check as root, or review it by hand", result.stderr)
 
@@ -440,9 +440,9 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
         m = self.machine()
         m.needrestart_conf()
         m.snippet("99-later.conf", 'print "x";\n')
-        result = m.keeps("agent-clean.service")
+        result = m.keeps("example-job.service")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("agent-clean.service: listed, not restarted\n", result.stdout)
+        self.assertIn("example-job.service: listed, not restarted\n", result.stdout)
 
     def test_a_kept_configuration_without_needrestart_waits_for_it(self) -> None:
         m = self.machine()
@@ -460,38 +460,38 @@ class EnsureNeedrestartKeeps(unittest.TestCase):
     def test_the_installed_needrestart_reads_its_configuration_as_the_check_does(self) -> None:
         m = self.machine()
         m.needrestart_conf(program=SYSTEM_NEEDRESTART.read_text())
-        result = m.keeps("agent-clean.service")
+        result = m.keeps("example-job.service")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("agent-clean.service: listed, not restarted\n", result.stdout)
+        self.assertIn("example-job.service: listed, not restarted\n", result.stdout)
         m.snippet("99-proof.conf", DEFAULTS_SNIPPET)
-        result = m.keeps("agent-clean.service")
+        result = m.keeps("example-job.service")
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("agent-clean.service: would restart in -m u ((?^:^agent-clean\\.service))", result.stderr)
-        m.snippet("99-proof.conf", "$nrconf{override_rc}{qr(^agent-clean)} = 1 if $debian_noninteractive;\n")
-        result = m.keeps("agent-clean.service")
+        self.assertIn("example-job.service: would restart in -m u ((?^:^example-job\\.service))", result.stderr)
+        m.snippet("99-proof.conf", "$nrconf{override_rc}{qr(^example-job)} = 1 if $debian_noninteractive;\n")
+        result = m.keeps("example-job.service")
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn(": agent-clean.service: would restart in -m u under unattended-upgrade ((?^:^agent-clean))\n",
+        self.assertIn(": example-job.service: would restart in -m u under unattended-upgrade ((?^:^example-job))\n",
                       result.stderr)
-        m.snippet("99-proof.conf", "push @{$nrconf{blacklist_rc}}, qr(^agent-clean\\.service$);\n")
-        result = m.keeps("agent-clean.service")
+        m.snippet("99-proof.conf", "push @{$nrconf{blacklist_rc}}, qr(^example-job\\.service$);\n")
+        result = m.keeps("example-job.service")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("agent-clean.service: not listed (blacklist_rc), not restarted\n", result.stdout)
+        self.assertIn("example-job.service: not listed (blacklist_rc), not restarted\n", result.stdout)
 
     @unittest.skipUnless(SYSTEM_NEEDRESTART.is_file(), "this machine has no /usr/sbin/needrestart")
     def test_the_installed_needrestarts_modules_are_loaded_as_it_loads_them(self) -> None:
         m = self.machine()
         m.needrestart_conf(DEFAULTS + "$nrconf{ui} = 'NeedRestart::UI::stdio';\n" + LOADER, SYSTEM_NEEDRESTART.read_text())
-        result = m.keeps("agent-clean.service")
+        result = m.keeps("example-job.service")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("agent-clean.service: listed, not restarted\n", result.stdout)
+        self.assertIn("example-job.service: listed, not restarted\n", result.stdout)
         m.snippet("99-proof.conf", "$nrconf{verbosity} = 1; # as NeedRestart::Utils reads it\n")
-        result = m.keeps("agent-clean.service")
+        result = m.keeps("example-job.service")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for snippet in INTERNALS_SNIPPETS:
             m.snippet("99-proof.conf", snippet)
-            result = m.keeps("agent-clean.service")
+            result = m.keeps("example-job.service")
             self.assertEqual(result.returncode, 1, snippet + result.stdout)
-            self.assertIn("agent-clean.service: would restart in plain ((?^:^agent-clean\\.service$))", result.stderr)
+            self.assertIn("example-job.service: would restart in plain ((?^:^example-job\\.service$))", result.stderr)
 
     def test_every_mode_needrestart_runs_in_is_checked(self) -> None:
         m = self.machine()
