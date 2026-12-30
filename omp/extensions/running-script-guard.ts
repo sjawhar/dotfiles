@@ -1,4 +1,3 @@
-import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -7,13 +6,54 @@ import { editInspect } from "@oh-my-pi/pi-natives";
 import { type CallEvent, noProgressCap } from "./no-progress-cap";
 
 type Ctx = { cwd: string };
-export type Holder = { pid: number; fd: number; cmdline: string; dev: number; ino: number; file: string };
+type Ident = { dev: number; ino: number };
+type Failure = { what: string; code: string; message: string };
+type Attempt<T> = { ok: true; value: T } | ({ ok: false } & Failure);
+type ProcState = { zombie: boolean; start: string };
+type Outcome = "complete" | "early" | "expired";
+type Target = {
+	path: string;
+	reads: number;
+	ids: Ident[];
+	dirs: string[];
+	glob?: { pattern: InstanceType<typeof Bun.Glob>; base: string; rest: string };
+	failure?: Failure;
+	links: Map<string, Map<string, string> | Failure>;
+	searching: Set<string>;
+};
+export type Hold = {
+	key: string;
+	pid: number;
+	start: string;
+	fd: number;
+	dev: number;
+	ino: number;
+	nlink: number;
+	passes: Set<number>;
+	looking?: boolean;
+	look?: "same" | "gone" | Failure;
+	describing?: boolean;
+	detailed?: boolean;
+	file?: string | Failure;
+	argv?: string[];
+};
+type Verdict =
+	| { kind: "held" | "unconfirmed"; target: Target; hold: Hold; via: string }
+	| { kind: "unknown"; target: Target; failure: Failure }
+	| { kind: "unfinished"; target: Target; pending: string[] };
+type Match = { via: string } | "no" | "pending" | Failure;
 
 const SHELLS: Record<string, true> = { bash: true, sh: true, dash: true, zsh: true, ksh: true, mksh: true, ash: true, hush: true };
-const MIN_SCRIPT_FD = 10;
 const O_ACCMODE = 0o3;
-const O_CLOEXEC = 0o2000000;
+const O_WRONLY = 0o1;
+const GONE: Record<string, true> = { ENOENT: true, ESRCH: true };
+const ABSENT: Record<string, true> = { ENOENT: true, ENOTDIR: true };
 const GLOB_CHARS = /[*?[{]/;
+const RESOLVE_DEVICE = /^xd:\/\/resolve\/?$/i;
+const RESOLUTION_DEVICE = /^xd:\/\/(resolve|reject)\/?$/i;
+const STAGED_NOTICE = "Staged as a proposal";
+const MAX_PREVIEWS = 256;
+const PASSES = 3;
 const DEFAULT_DEADLINE_MS = 2_000;
 const WALK_WALL_CAP_MS = 10_000;
 const WALK_TICK_MS = 50;
@@ -49,93 +89,432 @@ function resolveTarget(raw: string, cwd: string): string | undefined {
 	return path.resolve(cwd, expanded);
 }
 
-async function isShell(proc: string): Promise<boolean> {
-	const name = path.basename(await fs.readlink(`${proc}/exe`));
-	if (name !== "busybox") return SHELLS[name] === true;
-	const argv = (await fs.readFile(`${proc}/cmdline`, "utf8")).split("\0");
-	const applet = path.basename(argv[0] ?? "");
-	return SHELLS[applet === "busybox" ? (argv[1] ?? "") : applet] === true;
+function writePath(input: Record<string, unknown>): string {
+	const named = typeof input.path === "string" ? input.path : input.file_path;
+	return typeof named === "string" ? named.trim() : "";
 }
 
-export async function shellHeldFiles(onHolder?: (holder: Holder) => Promise<void>): Promise<Holder[]> {
-	const uid = process.getuid?.();
-	const holders: Holder[] = [];
-	const pids = (await fs.readdir("/proc")).filter(name => /^\d+$/.test(name) && Number(name) !== process.pid);
-	await Promise.all(
-		pids.map(async pid => {
-			try {
-				const proc = `/proc/${pid}`;
-				if ((await fs.stat(proc)).uid !== uid) return;
-				if (!(await isShell(proc))) return;
-				let cmdline: string | undefined;
-				for (const fd of await fs.readdir(`${proc}/fd`)) {
-					if (Number(fd) < MIN_SCRIPT_FD) continue;
-					try {
-						const flags = Number.parseInt(/^flags:\s+([0-7]+)$/m.exec(await fs.readFile(`${proc}/fdinfo/${fd}`, "utf8"))?.[1] ?? "", 8);
-						if (Number.isNaN(flags) || (flags & O_ACCMODE) !== 0 || (flags & O_CLOEXEC) === 0) continue;
-						const st = await fs.stat(`${proc}/fd/${fd}`);
-						if (!st.isFile()) continue;
-						const file = (await fs.readlink(`${proc}/fd/${fd}`)).replace(/ \(deleted\)$/, "");
-						cmdline ??= (await fs.readFile(`${proc}/cmdline`, "utf8")).split("\0").filter(Boolean).join(" ");
-						const holder = { pid: Number(pid), fd: Number(fd), cmdline, dev: st.dev, ino: st.ino, file };
-						holders.push(holder);
-						await onHolder?.(holder);
-					} catch {
-					}
-				}
-			} catch {
+function failureOf(what: string, error: unknown): Failure {
+	const code = typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : "ERROR";
+	return { what, code, message: error instanceof Error ? error.message : String(error) };
+}
+
+function globScope(pattern: string): { base: string; rest: string } {
+	const parts = pattern.split("/");
+	const at = parts.findIndex(part => GLOB_CHARS.test(part));
+	return { base: parts.slice(0, at).join("/") || "/", rest: parts.slice(at).join("/") };
+}
+
+function scriptArgument(argv: string[]): { script?: string; commands: "stdin" | "string" | "file" } {
+	let i = path.basename(argv[0] ?? "") === "busybox" ? 2 : 1;
+	let commands: "stdin" | "string" | "file" = "file";
+	for (; i < argv.length; i++) {
+		const arg = argv[i];
+		if (arg === "--" || arg === "-") {
+			i++;
+			break;
+		}
+		if (arg.startsWith("--")) {
+			if (arg === "--rcfile" || arg === "--init-file") i++;
+			continue;
+		}
+		if (!/^[-+]./.test(arg)) break;
+		if (arg[0] === "-" && arg.includes("c")) commands = "string";
+		else if (arg[0] === "-" && arg.includes("s") && commands === "file") commands = "stdin";
+		if (/[oO]/.test(arg.slice(1))) i++;
+	}
+	if (commands !== "file") return { commands };
+	return argv[i] === undefined ? { commands: "stdin" } : { script: argv[i], commands };
+}
+
+function role(hold: Hold): "script" | "stdin" | "open" {
+	if (hold.argv === undefined) return "open";
+	const { script, commands } = scriptArgument(hold.argv);
+	const file = typeof hold.file === "string" ? hold.file : undefined;
+	if (script !== undefined && file !== undefined) {
+		const relative = script.replace(/^(\.\/)+/, "");
+		if (file === script || (!path.isAbsolute(script) && file.endsWith(`/${relative}`))) return "script";
+	}
+	return hold.fd === 0 && commands === "stdin" ? "stdin" : "open";
+}
+
+function who(hold: Hold): string {
+	return hold.argv && hold.argv.length > 0 ? `pid ${hold.pid} (${hold.argv.join(" ")})` : `pid ${hold.pid}`;
+}
+
+function reached(match: Match): match is { via: string } {
+	return typeof match === "object" && "via" in match;
+}
+
+function describeVerdict(verdict: Verdict): string {
+	const req = verdict.target.path;
+	if (verdict.kind === "unknown") return `The check could not tell whether a shell holds ${req}: ${verdict.failure.what} failed (${verdict.failure.code}: ${verdict.failure.message}).`;
+	if (verdict.kind === "unfinished") return `The check of ${req} could not finish within its deadline: ${verdict.pending.length > 0 ? verdict.pending.join(", ") : "its last step"} had not returned.`;
+	const { hold, via } = verdict;
+	const file = typeof hold.file === "string" ? hold.file : undefined;
+	const alias = file !== undefined && file !== via ? ` ${via} is another name for ${file}: same device and inode.` : "";
+	const scope = via !== req ? ` ${req} includes ${via}.` : "";
+	if (verdict.kind === "unconfirmed") {
+		const why = typeof hold.look === "object" ? `its second look failed (${hold.look.what}: ${hold.look.code}: ${hold.look.message})` : "its second look had not returned when the deadline passed";
+		return `The check saw ${who(hold)} holding ${via} open for reading on descriptor ${hold.fd}, then could not finish verifying that the shell still holds it: ${why}.${alias}${scope}`;
+	}
+	const kind = role(hold);
+	if (kind === "script") return `${via} is being run as a script by ${who(hold)}: its command line names ${file} and it holds that file open on descriptor ${hold.fd}.${alias}${scope}`;
+	if (kind === "stdin") return `${who(hold)} is reading ${via} as its commands on standard input (descriptor 0).${alias}${scope}`;
+	const unread = !hold.detailed
+		? ": the guard's reads of the shell's command line and of that descriptor's path had not returned when the deadline passed"
+		: typeof hold.file === "object"
+			? `: reading that descriptor's path failed (${hold.file.code}: ${hold.file.message})`
+			: hold.argv === undefined
+				? ": reading the shell's command line failed"
+				: "";
+	return `${who(hold)} has ${via} open for reading on descriptor ${hold.fd}; the guard cannot tell whether the shell reads it as commands or as data${unread}.${alias}${scope}`;
+}
+
+function refusal(verdicts: Verdict[], call: string): string {
+	const order = { held: 0, unconfirmed: 1, unknown: 2, unfinished: 3 };
+	const sorted = [...verdicts].sort((a, b) => order[a.kind] - order[b.kind]);
+	const first = sorted[0];
+	const held = sorted.find((v): v is Extract<Verdict, { hold: Hold }> => v.kind === "held" || v.kind === "unconfirmed");
+	const name = first.target.dirs.length > 0 || first.target.glob ? "the original" : path.basename(first.target.path);
+	const lines = [`Running-script guard: nothing in this ${call} ran.`, ...sorted.map(describeVerdict)];
+	if (held) {
+		lines.push(
+			"The call rewrites the file in place. A shell reads its script from the file as it runs, so the rewrite makes it run new, shifted or garbled lines from wherever it has got to; a shell reading the file as data reads the new bytes instead.",
+			`Wait for pid ${held.hold.pid} to finish, then send the call again; or write the new version to another name and \`mv\` it over ${path.basename(held.via)} (a rename leaves the running copy reading the old file).`,
+		);
+	} else {
+		lines.push(`Nothing was written because the guard could not establish that no shell is reading the file. Send the call again; if this repeats, write the new version to another name and \`mv\` it over ${name}: a rename is safe whether or not a shell is reading the file.`);
+	}
+	return lines.join("\n");
+}
+
+class Check {
+	readonly targets: Target[];
+	readonly holds = new Map<string, Hold>();
+	readonly failures: Failure[] = [];
+	readonly pending = new Map<number, string>();
+	readonly background = new Set<Promise<void>>();
+	readonly listed = new Set<string>();
+	readonly passes = new Set<number>();
+	readonly early = Promise.withResolvers<"early">();
+	readonly uid = process.getuid?.();
+	stopped = false;
+	#seq = 0;
+
+	constructor(
+		paths: string[],
+		readonly scopes: boolean,
+	) {
+		this.targets = paths.map(p => ({ path: p, reads: 0, ids: [], dirs: [], links: new Map(), searching: new Set() }));
+	}
+
+	async answer(): Promise<"complete" | "early"> {
+		return Promise.race([this.run().then(() => "complete" as const), this.early.promise]);
+	}
+
+	async run(): Promise<void> {
+		await Promise.all([this.pass(1), this.readTargets()]);
+		await this.readTargets();
+		await this.pass(2);
+		await this.readTargets();
+		await this.pass(PASSES);
+		while (this.background.size > 0) await Promise.all(this.background);
+	}
+
+	async attempt<T>(what: string, work: () => Promise<T>): Promise<Attempt<T>> {
+		if (this.stopped) return { ok: false, what, code: "ECANCELED", message: "the guard had already answered" };
+		const id = this.#seq++;
+		this.pending.set(id, what);
+		try {
+			return { ok: true, value: await work() };
+		} catch (error) {
+			return { ok: false, ...failureOf(what, error) };
+		} finally {
+			this.pending.delete(id);
+		}
+	}
+
+	spawn(work: Promise<void>): void {
+		const task = work.finally(() => this.background.delete(task));
+		this.background.add(task);
+	}
+
+	async readTargets(): Promise<void> {
+		await Promise.all(this.targets.map(target => this.readTarget(target)));
+	}
+
+	async readTarget(target: Target): Promise<void> {
+		const st = await this.attempt(`stat ${target.path}`, () => fs.stat(target.path));
+		if (!st.ok) {
+			if (!ABSENT[st.code]) target.failure ??= st;
+			else if (this.scopes && GLOB_CHARS.test(target.path) && !target.glob) target.glob = { pattern: new Bun.Glob(target.path), ...globScope(target.path) };
+		} else if (st.value.isFile()) {
+			if (!target.ids.some(id => id.dev === st.value.dev && id.ino === st.value.ino)) target.ids.push({ dev: st.value.dev, ino: st.value.ino });
+		} else if (st.value.isDirectory() && this.scopes) {
+			const real = await this.attempt(`realpath ${target.path}`, () => fs.realpath(target.path));
+			if (!real.ok) target.failure ??= real;
+			else if (!target.dirs.includes(real.value)) target.dirs.push(real.value);
+		}
+		target.reads++;
+		this.reconsider();
+	}
+
+	async procState(pid: number): Promise<Attempt<ProcState>> {
+		const stat = await this.attempt(`read /proc/${pid}/stat`, () => fs.readFile(`/proc/${pid}/stat`, "utf8"));
+		if (!stat.ok) return stat;
+		const fields = stat.value.slice(stat.value.lastIndexOf(")") + 2).split(" ");
+		return { ok: true, value: { zombie: fields[0] === "Z" || fields[0] === "X", start: fields[19] ?? "" } };
+	}
+
+	async pass(n: number): Promise<void> {
+		const listing = await this.attempt("the /proc listing", () => fs.readdir("/proc"));
+		if (!listing.ok) {
+			this.failures.push(listing);
+			this.passes.add(n);
+			return;
+		}
+		const pids = listing.value.filter(name => /^\d+$/.test(name) && Number(name) !== process.pid);
+		const fresh = n === PASSES ? pids.filter(pid => !this.listed.has(pid)) : pids;
+		for (const pid of pids) this.listed.add(pid);
+		await Promise.all(fresh.map(pid => this.scan(Number(pid), n)));
+		this.passes.add(n);
+	}
+
+	async explain(pid: number, start: string | undefined, failure: Failure): Promise<"gone" | "again" | Failure> {
+		if (GONE[failure.code]) return "gone";
+		const now = await this.procState(pid);
+		if (!now.ok) return GONE[now.code] ? "gone" : now;
+		if (now.value.zombie || (start !== undefined && now.value.start !== start)) return "gone";
+		const owner = await this.attempt(`stat /proc/${pid}`, () => fs.stat(`/proc/${pid}`));
+		if (owner.ok && owner.value.uid !== this.uid) return "gone";
+		const table = await this.attempt(`stat /proc/${pid}/fd`, () => fs.stat(`/proc/${pid}/fd`));
+		if (table.ok && table.value.uid !== this.uid) return "gone";
+		const exe = await this.attempt(`readlink /proc/${pid}/exe`, () => fs.readlink(`/proc/${pid}/exe`));
+		if (!exe.ok && GONE[exe.code]) return "gone";
+		return exe.ok && failure.code === "EACCES" ? "again" : failure;
+	}
+
+	async isShell(pid: number): Promise<boolean | Failure> {
+		const exe = await this.attempt(`readlink /proc/${pid}/exe`, () => fs.readlink(`/proc/${pid}/exe`));
+		if (!exe.ok) return exe;
+		const name = path.basename(exe.value.replace(/ \(deleted\)$/, ""));
+		if (name !== "busybox") return SHELLS[name] === true;
+		const cmdline = await this.attempt(`read /proc/${pid}/cmdline`, () => fs.readFile(`/proc/${pid}/cmdline`, "utf8"));
+		if (!cmdline.ok) return cmdline;
+		const argv = cmdline.value.split("\0");
+		const applet = path.basename(argv[0] ?? "");
+		return SHELLS[applet === "busybox" ? (argv[1] ?? "") : applet] === true;
+	}
+
+	async scan(pid: number, pass: number, tries = 0): Promise<void> {
+		const proc = `/proc/${pid}`;
+		const owner = await this.attempt(`stat ${proc}`, () => fs.stat(proc));
+		if (!owner.ok) {
+			if (!GONE[owner.code]) this.failures.push(owner);
+			return;
+		}
+		if (owner.value.uid !== this.uid) return;
+		let start: string | undefined;
+		const failure = await (async (): Promise<Failure | undefined> => {
+			const shell = await this.isShell(pid);
+			if (shell !== true) return shell === false ? undefined : shell;
+			const state = await this.procState(pid);
+			if (!state.ok) return state;
+			if (state.value.zombie) return undefined;
+			start = state.value.start;
+			const fds = await this.attempt(`read ${proc}/fd`, () => fs.readdir(`${proc}/fd`));
+			if (!fds.ok) return fds;
+			const misses = await Promise.all(fds.value.map(fd => this.scanFd(pid, start as string, Number(fd), pass)));
+			return misses.find(miss => miss !== undefined);
+		})();
+		if (failure === undefined) return;
+		const why = await this.explain(pid, start, failure);
+		if (why === "again" && tries < 2) return this.scan(pid, pass, tries + 1);
+		if (why !== "gone") this.failures.push(why === "again" ? failure : why);
+	}
+
+	async scanFd(pid: number, start: string, fd: number, pass: number): Promise<Failure | undefined> {
+		const link = `/proc/${pid}/fd/${fd}`;
+		const st = await this.attempt(`stat ${link}`, () => fs.stat(link));
+		if (!st.ok) return GONE[st.code] ? undefined : st;
+		if (!st.value.isFile()) return undefined;
+		const info = await this.attempt(`read /proc/${pid}/fdinfo/${fd}`, () => fs.readFile(`/proc/${pid}/fdinfo/${fd}`, "utf8"));
+		if (!info.ok) return GONE[info.code] ? undefined : info;
+		const flags = Number.parseInt(/^flags:\s+([0-7]+)$/m.exec(info.value)?.[1] ?? "", 8);
+		if (Number.isNaN(flags)) return { what: `read /proc/${pid}/fdinfo/${fd}`, code: "EBADMSG", message: "no flags line" };
+		if ((flags & O_ACCMODE) === O_WRONLY) return undefined;
+		const key = `${pid}:${start}:${fd}:${st.value.dev}:${st.value.ino}`;
+		let hold = this.holds.get(key);
+		if (!hold) {
+			hold = { key, pid, start, fd, dev: st.value.dev, ino: st.value.ino, nlink: st.value.nlink, passes: new Set() };
+			this.holds.set(key, hold);
+			if (this.scopes) this.describe(hold);
+		}
+		hold.passes.add(pass);
+		this.consider(hold);
+		return undefined;
+	}
+
+	scopesOf(target: Target): string[] {
+		return target.glob ? [...target.dirs, target.glob.base] : target.dirs;
+	}
+
+	matches(target: Target, hold: Hold): Match {
+		if (target.ids.some(id => id.dev === hold.dev && id.ino === hold.ino)) return { via: target.path };
+		if (!this.scopes || this.scopesOf(target).length === 0) return "no";
+		const file = hold.file;
+		if (typeof file === "object") return file;
+		if (file === undefined) return "pending";
+		if (file === "") return "no";
+		if (target.dirs.some(dir => file.startsWith(`${dir}/`)) || target.glob?.pattern.match(file)) return { via: file };
+		if (hold.nlink < 2) return "no";
+		let result: "no" | "pending" | Failure = "no";
+		for (const scope of this.scopesOf(target)) {
+			const links = target.links.get(scope);
+			if (links instanceof Map) {
+				const via = links.get(`${hold.dev}:${hold.ino}`);
+				if (via !== undefined) return { via };
+			} else if (links) result = links;
+			else if (result === "no") result = "pending";
+		}
+		return result;
+	}
+
+	reconsider(): void {
+		for (const hold of this.holds.values()) this.consider(hold);
+	}
+
+	consider(hold: Hold): void {
+		for (const target of this.targets) {
+			const match = this.matches(target, hold);
+			if (reached(match)) {
+				if (!hold.looking) this.look(hold);
+				if (!hold.describing) this.describe(hold);
+			} else if (match === "pending" && typeof hold.file === "string") {
+				for (const scope of this.scopesOf(target)) if (!target.searching.has(scope)) this.search(target, scope);
 			}
-		}),
-	);
-	return holders;
-}
-
-async function targetMatcher(target: string, globs: boolean): Promise<(holder: Holder) => boolean> {
-	const st: Stats | undefined = await fs.stat(target).catch(() => undefined);
-	if (st?.isFile()) return h => h.dev === st.dev && h.ino === st.ino;
-	if (!globs) return () => false;
-	if (st?.isDirectory()) {
-		const dir = await fs.realpath(target);
-		return h => h.file.startsWith(`${dir}/`);
+		}
+		if (this.verdicts("early").length > 0) this.early.resolve("early");
 	}
-	if (st === undefined && GLOB_CHARS.test(target)) {
-		const glob = new Bun.Glob(target);
-		return h => glob.match(h.file);
+
+	look(hold: Hold): void {
+		hold.looking = true;
+		this.spawn(
+			(async () => {
+				const link = `/proc/${hold.pid}/fd/${hold.fd}`;
+				let st = await this.attempt(`stat ${link}`, () => fs.stat(link));
+				for (let tries = 0; !st.ok && tries < 2 && (await this.explain(hold.pid, hold.start, st)) === "again"; tries++) st = await this.attempt(`stat ${link}`, () => fs.stat(link));
+				if (!st.ok) {
+					const why = await this.explain(hold.pid, hold.start, st);
+					hold.look = why === "again" ? st : why;
+				} else {
+					const now = await this.procState(hold.pid);
+					if (!now.ok) hold.look = GONE[now.code] ? "gone" : now;
+					else if (now.value.zombie || now.value.start !== hold.start) hold.look = "gone";
+					else hold.look = st.value.dev === hold.dev && st.value.ino === hold.ino ? "same" : "gone";
+				}
+				this.consider(hold);
+			})(),
+		);
 	}
-	return () => false;
-}
 
-function refusal(holder: Holder, toolName: string, confirmed: boolean): string {
-	return [
-		confirmed
-			? `Running-script guard: nothing in this ${toolName} call ran. ${holder.file} is being run by pid ${holder.pid} (${holder.cmdline}).`
-			: `Running-script guard: nothing in this ${toolName} call ran. It could not confirm the shell holding ${holder.file} (pid ${holder.pid}) has exited: the check saw pid ${holder.pid} (${holder.cmdline}) with the file open as its script, then ran out of time before it could look again.`,
-		`${toolName} rewrites the file in place. The running shell reads its script from the file as it goes, so the new version would make it run shifted or garbled lines.`,
-		`Wait for pid ${holder.pid} to finish, then send the call again; or write the new version to another name and \`mv\` it over ${path.basename(holder.file)} (a rename leaves the running copy reading the old file).`,
-	].join("\n");
-}
-
-async function findHolder(targets: string[], globs: boolean, seen: { holder?: Holder }): Promise<Holder | undefined> {
-	let matchers: Promise<Array<(holder: Holder) => boolean>> | undefined;
-	const isTarget = async (holder: Holder) => {
-		matchers ??= Promise.all(targets.map(target => targetMatcher(target, globs)));
-		return (await matchers).some(match => match(holder));
-	};
-	const holders = await shellHeldFiles(async holder => {
-		if (seen.holder === undefined && (await isTarget(holder))) seen.holder = holder;
-	});
-	for (const holder of holders) {
-		if (!(await isTarget(holder))) continue;
-		seen.holder = holder;
-		const now = await fs.stat(`/proc/${holder.pid}/fd/${holder.fd}`).catch(() => undefined);
-		if (now?.dev === holder.dev && now.ino === holder.ino) return holder;
-		seen.holder = undefined;
+	describe(hold: Hold): void {
+		hold.describing = true;
+		this.spawn(
+			(async () => {
+				const link = `/proc/${hold.pid}/fd/${hold.fd}`;
+				const [first, cmdline] = await Promise.all([
+					this.attempt(`readlink ${link}`, () => fs.readlink(link)),
+					this.attempt(`read /proc/${hold.pid}/cmdline`, () => fs.readFile(`/proc/${hold.pid}/cmdline`, "utf8")),
+				]);
+				let file = first;
+				for (let tries = 0; !file.ok && tries < 2 && (await this.explain(hold.pid, hold.start, file)) === "again"; tries++) file = await this.attempt(`readlink ${link}`, () => fs.readlink(link));
+				const now = await this.procState(hold.pid);
+				if (!now.ok) hold.file = GONE[now.code] ? "" : now;
+				else if (now.value.zombie || now.value.start !== hold.start) hold.file = "";
+				else {
+					const why = file.ok ? undefined : await this.explain(hold.pid, hold.start, file);
+					hold.file = file.ok ? file.value.replace(/ \(deleted\)$/, "") : why === "gone" ? "" : file;
+					if (cmdline.ok) hold.argv = cmdline.value.split("\0").filter(Boolean);
+				}
+				hold.detailed = true;
+				this.consider(hold);
+			})(),
+		);
 	}
-	return undefined;
-}
 
-function errorText(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
+	search(target: Target, scope: string): void {
+		target.searching.add(scope);
+		const what = `the search of ${scope === target.glob?.base ? target.path : scope} for other names of a held file`;
+		this.spawn(
+			(async () => {
+				const glob = scope === target.glob?.base ? target.glob : undefined;
+				const files = await this.attempt(what, async () =>
+					glob
+						? Array.fromAsync(new Bun.Glob(glob.rest).scan({ cwd: glob.base, absolute: true, onlyFiles: true, followSymlinks: false, dot: true }))
+						: (await fs.readdir(scope, { recursive: true })).map(rel => path.join(scope, String(rel))),
+				);
+				if (!files.ok) {
+					target.links.set(scope, files);
+				} else {
+					const found = new Map<string, string>();
+					const misses: Failure[] = [];
+					await Promise.all(
+						files.value.map(async file => {
+							const st = await this.attempt(`lstat ${file}`, () => fs.lstat(file));
+							if (!st.ok) {
+								if (!GONE[st.code]) misses.push(st);
+							} else if (st.value.isFile() && st.value.nlink > 1) {
+								const key = `${st.value.dev}:${st.value.ino}`;
+								const known = found.get(key);
+								if (known === undefined || file < known) found.set(key, file);
+							}
+						}),
+					);
+					target.links.set(scope, misses[0] ?? found);
+				}
+				this.reconsider();
+			})(),
+		);
+	}
+
+	confirmed(hold: Hold): boolean {
+		return hold.passes.size >= 2 || hold.look === "same";
+	}
+
+	pendingFor(target: Target): string[] {
+		const all = [...new Set(this.pending.values())];
+		const own = all.filter(what => what.includes(target.path));
+		return (own.length > 0 ? own : all).slice(0, 3);
+	}
+
+	verdict(target: Target, outcome: Outcome): Verdict | undefined {
+		let seen: { hold: Hold; via: string } | undefined;
+		let open: "pending" | Failure | undefined;
+		for (const hold of this.holds.values()) {
+			const match = this.matches(target, hold);
+			if (reached(match)) {
+				if (this.confirmed(hold) && (hold.detailed || outcome !== "early")) return { kind: "held", target, hold, via: match.via };
+				if (hold.look !== "gone") seen ??= { hold, via: match.via };
+			} else if (match !== "no") open = typeof match === "object" ? match : (open ?? match);
+		}
+		if (outcome === "early") return undefined;
+		if (seen) return { kind: "unconfirmed", target, ...seen };
+		if (target.failure) return { kind: "unknown", target, failure: target.failure };
+		const needsScan = target.ids.length > 0 || this.scopesOf(target).length > 0;
+		const scanned = this.passes.size === PASSES && this.background.size === 0;
+		if (target.reads < PASSES || (needsScan && !scanned)) return { kind: "unfinished", target, pending: this.pendingFor(target) };
+		if (!needsScan) return undefined;
+		if (this.failures.length > 0) return { kind: "unknown", target, failure: this.failures[0] };
+		if (typeof open === "object") return { kind: "unknown", target, failure: open };
+		if (open === "pending") return { kind: "unfinished", target, pending: this.pendingFor(target) };
+		return undefined;
+	}
+
+	verdicts(outcome: Outcome): Verdict[] {
+		return this.targets.map(target => this.verdict(target, outcome)).filter((v): v is Verdict => v !== undefined);
+	}
 }
 
 async function within<T>(work: Promise<T>, ms: number): Promise<T | "expired"> {
@@ -159,31 +538,50 @@ async function within<T>(work: Promise<T>, ms: number): Promise<T | "expired"> {
 export default function runningScriptGuard(pi: ExtensionAPI): void {
 	if (SETTING_INVALID) pi.logger.warn(`running-script-guard: OMP_RUNNING_SCRIPT_GUARD_MS is not a positive finite number of milliseconds; using the ${DEFAULT_DEADLINE_MS} ms default`, { setting: DEADLINE_SETTING });
 	const refuse = noProgressCap(pi, "running-script guard");
+	const previews = new Map<string, string[]>();
+	const staged: string[][] = [];
+	pi.on("tool_result", (event: { toolName: string; toolCallId: string; input: Record<string, unknown>; content?: Array<{ type: string; text?: string }>; isError?: boolean }) => {
+		const text = event.content?.find(block => block.type === "text")?.text ?? "";
+		if (event.toolName === "ast_edit") {
+			const targets = previews.get(event.toolCallId);
+			previews.delete(event.toolCallId);
+			if (targets && !event.isError && text.startsWith(STAGED_NOTICE)) staged.push(targets);
+		} else if (event.toolName === "write" && RESOLUTION_DEVICE.test(writePath(event.input))) {
+			if (text.startsWith("No pending action") || text.startsWith("Nothing to reject")) staged.length = 0;
+			else if (!event.isError) staged.pop();
+		}
+		return undefined;
+	});
 	pi.on("tool_call", async (event: CallEvent, ctx: Ctx) => {
 		if (event.toolName !== "edit" && event.toolName !== "write" && event.toolName !== "ast_edit") return undefined;
 		const entered = performance.now();
-		const allow = (skipped?: () => void) => {
+		const resolving = event.toolName === "write" && RESOLVE_DEVICE.test(writePath(event.input));
+		const call = resolving ? "write call (it applies the staged ast_edit preview)" : `${event.toolName} call`;
+		const allow = () => {
 			const took = performance.now() - entered;
-			if (took >= OMP_TOOL_CALL_DEADLINE_MS) {
-				pi.logger.warn("running-script-guard: check finished after omp's handler deadline; refused", { tool: event.toolName, tookMs: Math.round(took) });
-				return refuse(event, `Running-script guard: nothing in this ${event.toolName} call ran: the check finished after omp's ${OMP_TOOL_CALL_DEADLINE_MS / 1000} s handler deadline; a late answer does not authorize a write; retry. The check took ${(took / 1000).toFixed(1)} s.`);
-			}
-			skipped?.();
-			return undefined;
+			if (took < OMP_TOOL_CALL_DEADLINE_MS) return undefined;
+			pi.logger.warn("running-script-guard: check finished after the default of omp's handler deadline; refused", { tool: event.toolName, tookMs: Math.round(took) });
+			return refuse(event, `Running-script guard: nothing in this ${call} ran: the check finished after ${OMP_TOOL_CALL_DEADLINE_MS / 1000} s, the default of omp's tool-call handler deadline (setting extensionHandlers.toolCallTimeoutMs); a late answer does not authorize a write; retry. The check took ${(took / 1000).toFixed(1)} s.`);
 		};
 		try {
-			const targets = targetsOf(event.toolName, event.input)
-				.map(raw => resolveTarget(raw, ctx.cwd))
-				.filter((t): t is string => t !== undefined);
+			const raw = resolving ? staged.flat() : targetsOf(event.toolName, event.input).map(target => resolveTarget(target, ctx.cwd));
+			const targets = [...new Set(raw.filter((t): t is string => t !== undefined))];
 			if (targets.length === 0) return allow();
-			const seen: { holder?: Holder } = {};
-			const found = await within(findHolder(targets, event.toolName === "ast_edit", seen), WALK_DEADLINE_MS);
-			if (found === "expired" && seen.holder) return refuse(event, refusal(seen.holder, event.toolName, false));
-			if (found === "expired") return allow(() => pi.logger.warn("running-script-guard: check took longer than its deadline; skipped", { tool: event.toolName, deadlineMs: WALK_DEADLINE_MS }));
-			if (found) return refuse(event, refusal(found, event.toolName, true));
-			return allow();
+			const check = new Check(targets, resolving || event.toolName === "ast_edit");
+			const outcome = await within(check.answer(), WALK_DEADLINE_MS);
+			const verdicts = check.verdicts(outcome);
+			check.stopped = true;
+			if (verdicts.length > 0 && outcome === "expired") pi.logger.warn("running-script-guard: check could not finish before its deadline; refused", { tool: event.toolName, deadlineMs: WALK_DEADLINE_MS });
+			if (verdicts.length > 0) return refuse(event, refusal(verdicts, call));
+			const verdict = allow();
+			if (verdict === undefined && event.toolName === "ast_edit") {
+				previews.set(event.toolCallId, targets);
+				while (previews.size > MAX_PREVIEWS) previews.delete(previews.keys().next().value as string);
+			}
+			return verdict;
 		} catch (error) {
-			return allow(() => pi.logger.debug("running-script-guard: check skipped", { tool: event.toolName, error: errorText(error) }));
+			pi.logger.warn("running-script-guard: check failed; refused", { tool: event.toolName, error: failureOf("the check", error).message });
+			return refuse(event, `Running-script guard: nothing in this ${call} ran: the check failed (${failureOf("the check", error).message}), so it could not establish that no shell is reading the file. Send the call again.`);
 		}
 	});
 }

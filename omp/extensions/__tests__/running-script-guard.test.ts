@@ -8,11 +8,13 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 mock.module("@oh-my-pi/pi-natives", () => ({ editInspect: () => ({ paths: [] }) }));
 process.env.OMP_RUNNING_SCRIPT_GUARD_MS = "60000";
 const { default: runningScriptGuard } = await import("../running-script-guard");
-const SKIPPED = "running-script-guard: check took longer than its deadline; skipped";
+const UNFINISHED_LOG = "running-script-guard: check could not finish before its deadline; refused";
 const BAD_SETTING = "running-script-guard: OMP_RUNNING_SCRIPT_GUARD_MS is not a positive finite number of milliseconds; using the 2000 ms default";
-const LATE = "the check finished after omp's 30 s handler deadline; a late answer does not authorize a write; retry";
-const LATE_LOG = "running-script-guard: check finished after omp's handler deadline; refused";
-const unconfirmed = (file: string, pid: number) => `could not confirm the shell holding ${file} (pid ${pid}) has exited`;
+const LATE = "the check finished after 30 s, the default of omp's tool-call handler deadline (setting extensionHandlers.toolCallTimeoutMs); a late answer does not authorize a write; retry";
+const LATE_LOG = "running-script-guard: check finished after the default of omp's handler deadline; refused";
+const UNCONFIRMED = "then could not finish verifying that the shell still holds it";
+const unfinished = (file: string) => `The check of ${file} could not finish within its deadline`;
+const runAsScript = (file: string, pid: number) => `${file} is being run as a script by pid ${pid}`;
 
 async function guardWithSetting(setting: string | undefined): Promise<typeof runningScriptGuard> {
 	if (setting === undefined) delete process.env.OMP_RUNNING_SCRIPT_GUARD_MS;
@@ -42,6 +44,8 @@ afterAll(() => {
 });
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
+type Verdict = { block?: boolean; reason?: string } | undefined;
+type Victim = { pid: number; script: string; fifo: string; exited(): Promise<string>; finish(): Promise<string> };
 
 const TAIL = Array.from({ length: 4_000 }, (_, i) => `echo line-${i}`);
 const ORIGINAL = ["#!/bin/bash", "echo started", 'read -r _ < "$1"', ...TAIL, "echo AFTER-ORIGINAL", ""].join("\n");
@@ -49,6 +53,7 @@ const AS_WRITTEN = ["started", ...TAIL.map(line => line.slice(5)), "AFTER-ORIGIN
 const NEW = "#!/bin/bash\n# written while the old version ran: padding padding padding padding\necho AFTER-NEW\n";
 const SHORT = ["#!/bin/bash", "echo started", 'read -r _ < "$1"', "echo AFTER-ORIGINAL", ""].join("\n");
 const SHORT_AS_WRITTEN = "started\nAFTER-ORIGINAL\n";
+const ON_STDIN = ["echo started", 'read -r _ < "$GATE"', "echo AFTER-ORIGINAL", ""].join("\n");
 
 const roots: string[] = [];
 const victims: Array<{ kill(): void; exitCode: number | null }> = [];
@@ -66,16 +71,18 @@ function workdir(): string {
 	return dir;
 }
 
-async function run(dir: string, opts: { links?: boolean; short?: boolean } = {}) {
+async function run(dir: string, opts: { links?: boolean; short?: boolean; stdin?: boolean } = {}): Promise<Victim> {
 	const script = path.join(dir, "victim.sh");
-	fs.writeFileSync(script, opts.short ? SHORT : ORIGINAL);
+	fs.writeFileSync(script, opts.stdin ? ON_STDIN : opts.short ? SHORT : ORIGINAL);
 	fs.chmodSync(script, 0o755);
 	if (opts.links) fs.linkSync(script, path.join(dir, "victim.link"));
 	const fifo = path.join(dir, "go.fifo");
-	expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
-	const env: Record<string, string | undefined> = { ...process.env };
+	if (!fs.existsSync(fifo)) expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+	const env: Record<string, string | undefined> = { ...process.env, GATE: fifo };
 	delete env.OMPCODE;
-	const proc = Bun.spawn(["bash", "victim.sh", fifo], { cwd: dir, env, stdout: "pipe", stderr: "pipe" });
+	const input = opts.stdin ? fs.openSync(script, "r") : undefined;
+	const proc = Bun.spawn(opts.stdin ? ["bash"] : ["bash", "victim.sh", fifo], { cwd: dir, env, stdin: input ?? "ignore", stdout: "pipe", stderr: "pipe" });
+	if (input !== undefined) fs.closeSync(input);
 	victims.push(proc);
 	const reader = proc.stdout.getReader();
 	const decoder = new TextDecoder();
@@ -108,20 +115,24 @@ async function run(dir: string, opts: { links?: boolean; short?: boolean } = {})
 }
 
 function guard(root: string, plugin = runningScriptGuard) {
-	const handlers = new Map<string, Handler>();
+	const handlers = new Map<string, Handler[]>();
 	const logs: string[] = [];
 	const warnings: string[] = [];
 	const pi = {
-		on: (event: string, h: Handler) => handlers.set(event, h),
+		on: (event: string, h: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), h]),
 		logger: { debug: (message: string) => logs.push(message), warn: (message: string) => warnings.push(message) },
 	};
 	plugin(pi as never);
-	const toolCall = (toolName: string, input: Record<string, unknown>, cwd = root) =>
-		handlers.get("tool_call")?.({ type: "tool_call", toolName, toolCallId: "t1", input }, { cwd }) as Promise<{ block?: boolean; reason?: string } | undefined>;
+	const toolCall = (toolName: string, input: Record<string, unknown>, cwd = root, toolCallId = "t1") =>
+		handlers.get("tool_call")?.[0]?.({ type: "tool_call", toolName, toolCallId, input }, { cwd }) as Promise<Verdict>;
+	const toolResult = (toolName: string, input: Record<string, unknown>, text: string, toolCallId: string, isError = false) => {
+		for (const h of handlers.get("tool_result") ?? []) h({ type: "tool_result", toolName, toolCallId, input, content: [{ type: "text", text }], isError }, { cwd: root });
+	};
 	return {
 		logs,
 		warnings,
 		toolCall,
+		toolResult,
 		async bash(command: string, cwd = root) {
 			const verdict = await toolCall("bash", { command }, cwd);
 			if (verdict?.block) return { exitCode: -1, stderr: verdict.reason ?? "" };
@@ -130,28 +141,6 @@ function guard(root: string, plugin = runningScriptGuard) {
 		},
 	};
 }
-
-describe("a script another session's shell is running", () => {
-	test.each([
-		["the only name of its file", false],
-		["one of two names of its file", true],
-	])("is refused to omp's file tools, and its mode, file and bytes stay as they are, when the path is %s", async (_name, links) => {
-		const dir = workdir();
-		const g = guard(dir);
-		const victim = await run(dir, { links });
-		const before = fs.statSync(victim.script);
-		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
-		expect(verdict?.block).toBe(true);
-		expect(verdict?.reason).toContain(`pid ${victim.pid}`);
-		expect(verdict?.reason).toContain("write the new version to another name and `mv` it over victim.sh (a rename leaves the running copy reading the old file)");
-		await g.bash("true", dir);
-		const after = fs.statSync(victim.script);
-		expect(after.mode & 0o7777).toBe(0o755);
-		expect(after.ino).toBe(before.ino);
-		expect(fs.readFileSync(victim.script, "utf8")).toBe(ORIGINAL);
-		expect(await victim.finish()).toBe(AS_WRITTEN);
-	}, 60_000);
-});
 
 function stall(ms: number): void {
 	const end = performance.now() + ms;
@@ -166,9 +155,63 @@ function procState(pid: number): string {
 	}
 }
 
+function heldFd(pid: number, file: string): string | undefined {
+	const { dev, ino } = fs.statSync(file);
+	const fd = fs.readdirSync(`/proc/${pid}/fd`).find(fd => {
+		try {
+			const st = fs.statSync(`/proc/${pid}/fd/${fd}`);
+			return st.dev === dev && st.ino === ino;
+		} catch {
+			return false;
+		}
+	});
+	return fd === undefined ? undefined : `/proc/${pid}/fd/${fd}`;
+}
+
+function holdsInode(pid: number, file: string): boolean {
+	return heldFd(pid, file) !== undefined;
+}
+
 function hangProcWalk(): void {
 	fsSpies.push(spyOn(fsp, "readdir").mockImplementation((() => Promise.withResolvers().promise) as never));
 }
+
+function eio(file: string): Error {
+	return Object.assign(new Error(`EIO: injected i/o error, stat '${file}'`), { code: "EIO" });
+}
+
+describe("a script another session's shell is running", () => {
+	test.each([
+		["the only name of its file", false],
+		["one of two names of its file", true],
+	])("is refused to omp's file tools, and its mode, file and bytes stay as they are, when the path is %s", async (_name, links) => {
+		const dir = workdir();
+		const g = guard(dir);
+		const victim = await run(dir, { links });
+		const before = fs.statSync(victim.script);
+		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
+		expect(verdict?.block).toBe(true);
+		expect(verdict?.reason).toContain(runAsScript(victim.script, victim.pid));
+		expect(verdict?.reason).toContain("write the new version to another name and `mv` it over victim.sh (a rename leaves the running copy reading the old file)");
+		await g.bash("true", dir);
+		const after = fs.statSync(victim.script);
+		expect(after.mode & 0o7777).toBe(0o755);
+		expect(after.ino).toBe(before.ino);
+		expect(fs.readFileSync(victim.script, "utf8")).toBe(ORIGINAL);
+		expect(await victim.finish()).toBe(AS_WRITTEN);
+	}, 60_000);
+
+	test("written through its other name is refused with both names, and the advice names the path the call asked for", async () => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const victim = await run(dir, { links: true, short: true });
+		const verdict = await g.toolCall("write", { path: "victim.link", content: NEW }, dir);
+		if (!verdict?.block) fs.writeFileSync(path.join(dir, "victim.link"), NEW);
+		expect({ block: verdict?.block, output: await victim.finish() }).toEqual({ block: true, output: SHORT_AS_WRITTEN });
+		expect(verdict?.reason).toContain(`${dir}/victim.link is another name for ${victim.script}: same device and inode.`);
+		expect(verdict?.reason).toContain("`mv` it over victim.link (a rename leaves the running copy reading the old file)");
+	}, 30_000);
+});
 
 describe("the running-script guard's 2 s deadline", () => {
 	test.each([
@@ -186,7 +229,7 @@ describe("the running-script guard's 2 s deadline", () => {
 		expect(await victim.finish()).toBe(AS_WRITTEN);
 	}, 30_000);
 
-	test("lets the call through at the deadline when the /proc walk itself hangs", async () => {
+	test("refuses at the deadline, saying the check could not finish, when the /proc walk itself hangs", async () => {
 		const dir = workdir();
 		const g = guard(dir, guardAtDefaultDeadline);
 		const victim = await run(dir);
@@ -196,19 +239,40 @@ describe("the running-script guard's 2 s deadline", () => {
 		expect(armedTicks.size).toBe(1);
 		const verdict = await pending;
 		const took = performance.now() - start;
-		expect({ block: verdict?.block, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual({ block: undefined, logs: [], warnings: [SKIPPED], armed: 0 });
+		expect({ block: verdict?.block, reason: verdict?.reason, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual({
+			block: true,
+			reason: expect.stringContaining(unfinished(victim.script)),
+			logs: [],
+			warnings: [UNFINISHED_LOG],
+			armed: 0,
+		});
 		expect(took).toBeGreaterThanOrEqual(2_000);
 		expect(took).toBeLessThan(3_000);
 		expect(await victim.finish()).toBe(AS_WRITTEN);
 	}, 30_000);
 
-	test("lets the call through, and clears its tick, when the /proc walk fails", async () => {
+	test("refuses, and clears its tick, when the /proc listing fails", async () => {
 		const dir = workdir();
 		const g = guard(dir, guardAtDefaultDeadline);
-		fsSpies.push(spyOn(fsp, "readdir").mockRejectedValue(new Error("EIO: injected") as never));
+		fs.writeFileSync(path.join(dir, "victim.sh"), SHORT);
+		fsSpies.push(spyOn(fsp, "readdir").mockRejectedValue(Object.assign(new Error("EIO: injected"), { code: "EIO" }) as never));
 		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
-		expect({ block: verdict?.block, logs: g.logs, armed: armedTicks.size }).toEqual({ block: undefined, logs: ["running-script-guard: check skipped"], armed: 0 });
+		expect({ block: verdict?.block, reason: verdict?.reason, logs: g.logs, armed: armedTicks.size }).toEqual({
+			block: true,
+			reason: expect.stringContaining(`The check could not tell whether a shell holds ${dir}/victim.sh: the /proc listing failed (EIO: EIO: injected).`),
+			logs: [],
+			armed: 0,
+		});
 	});
+
+	test("lets a new file through without waiting for the deadline when no shell holds anything", async () => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const start = performance.now();
+		const verdict = await g.toolCall("write", { path: "brand-new.sh", content: NEW }, dir);
+		expect({ block: verdict?.block, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual({ block: undefined, logs: [], warnings: [], armed: 0 });
+		expect(performance.now() - start).toBeLessThan(2_000);
+	}, 30_000);
 });
 
 describe("a shell running the target, when omp's event loop stalls after the walk saw it", () => {
@@ -219,11 +283,13 @@ describe("a shell running the target, when omp's event loop stalls after the wal
 		const dir = workdir();
 		const g = guard(dir, guardAtDefaultDeadline);
 		const victim = await run(dir, { short: true });
+		const link = heldFd(victim.pid, victim.script);
 		const realStat = fsp.stat;
 		let state = "not reached";
+		let reads = 0;
 		fsSpies.push(
 			spyOn(fsp, "stat").mockImplementation(((file: string) => {
-				if (file === victim.script) {
+				if (file === link && ++reads === 2) {
 					if (exits) fs.writeFileSync(victim.fifo, "go\n");
 					stall(3_500);
 					state = procState(victim.pid);
@@ -243,34 +309,23 @@ describe("a shell running the target, when omp's event loop stalls after the wal
 	}, 30_000);
 });
 
-function holdsInode(pid: number, file: string): boolean {
-	const { dev, ino } = fs.statSync(file);
-	return fs.readdirSync(`/proc/${pid}/fd`).some(fd => {
-		try {
-			const st = fs.statSync(`/proc/${pid}/fd/${fd}`);
-			return st.dev === dev && st.ino === ino;
-		} catch {
-			return false;
-		}
-	});
-}
-
-describe("a shell the walk saw running the target, when the guard looks at its descriptor a second time", () => {
+describe("a shell the walk saw running the target, when every later look at its descriptor", () => {
 	test.each([
-		["and the second look finishes: the call is refused", false],
-		["and the second look is still pending at the deadline: the call is refused as unconfirmed, and the shell's script stays as it is", true],
-	])("%s", async (_name, delayed) => {
+		["finishes: the call is refused", "finishes"],
+		["is still pending at the deadline: the call is refused as unconfirmed, and the shell's script stays as it is", "pending"],
+		["fails with EIO: the error does not clear the shell, and the call is refused", "fails"],
+	])("%s", async (_name, later) => {
 		const dir = workdir();
 		const g = guard(dir, guardAtDefaultDeadline);
 		const victim = await run(dir, { short: true });
+		const link = heldFd(victim.pid, victim.script);
 		const realStat = fsp.stat;
-		const reads = new Map<string, number>();
+		let reads = 0;
 		fsSpies.push(
 			spyOn(fsp, "stat").mockImplementation(((file: string) => {
-				if (typeof file === "string" && file.startsWith(`/proc/${victim.pid}/fd/`)) {
-					const n = (reads.get(file) ?? 0) + 1;
-					reads.set(file, n);
-					if (delayed && n === 2) return Promise.withResolvers().promise;
+				if (file === link && ++reads >= 2) {
+					if (later === "pending") return Promise.withResolvers().promise;
+					if (later === "fails") return Promise.reject(eio(file));
 				}
 				return realStat(file);
 			}) as never),
@@ -279,23 +334,24 @@ describe("a shell the walk saw running the target, when the guard looks at its d
 		const live = { state: procState(victim.pid), holds: holdsInode(victim.pid, victim.script) };
 		if (!verdict?.block) fs.writeFileSync(victim.script, NEW);
 		const output = await victim.finish();
-		expect({ live, rechecked: [...reads.values()].filter(n => n === 2).length, block: verdict?.block, reason: verdict?.reason, logs: g.logs, warnings: g.warnings, armed: armedTicks.size, output }).toEqual({
+		expect({ live, looked: reads >= 2, block: verdict?.block, logs: g.logs, armed: armedTicks.size, output }).toEqual({
 			live: { state: "S", holds: true },
-			rechecked: 1,
+			looked: true,
 			block: true,
-			reason: expect.stringContaining(delayed ? unconfirmed(victim.script, victim.pid) : `${victim.script} is being run by pid ${victim.pid}`),
 			logs: [],
-			warnings: [],
 			armed: 0,
 			output: SHORT_AS_WRITTEN,
 		});
+		if (later === "finishes") expect(verdict?.reason).toContain(runAsScript(victim.script, victim.pid));
+		else expect(verdict?.reason).toContain(UNCONFIRMED);
+		if (later === "fails") expect(verdict?.reason).toContain(`its second look failed (stat ${link}: EIO:`);
 	}, 30_000);
 });
 
 describe("a /proc walk that hangs before it ends", () => {
 	test.each([
-		["before it has seen the shell holding the target: the call goes through at the deadline, as on main", false],
-		["after it has seen a live shell holding the target: the call is refused as unconfirmed, and the shell's script stays as it is", true],
+		["before it has seen the shell holding the target: the call is refused at the deadline as unfinished", false],
+		["after it has seen a live shell holding the target: the call is refused with that shell, and the shell's script stays as it is", true],
 	])("%s", async (_name, afterHolder) => {
 		const dir = workdir();
 		const g = guard(dir, guardAtDefaultDeadline);
@@ -314,25 +370,382 @@ describe("a /proc walk that hangs before it ends", () => {
 		);
 		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
 		const live = { state: procState(victim.pid), holds: holdsInode(victim.pid, victim.script) };
-		if (afterHolder && !verdict?.block) fs.writeFileSync(victim.script, NEW);
+		if (!verdict?.block) fs.writeFileSync(victim.script, NEW);
 		const output = await victim.finish();
 		expect({ live, reached, block: verdict?.block, reason: verdict?.reason, logs: g.logs, warnings: g.warnings, armed: armedTicks.size, output }).toEqual({
 			live: { state: "S", holds: true },
 			reached: 1,
-			block: afterHolder ? true : undefined,
-			reason: afterHolder ? expect.stringContaining(unconfirmed(victim.script, victim.pid)) : undefined,
+			block: true,
+			reason: expect.stringContaining(afterHolder ? runAsScript(victim.script, victim.pid) : unfinished(victim.script)),
 			logs: [],
-			warnings: afterHolder ? [] : [SKIPPED],
+			warnings: afterHolder ? [] : [UNFINISHED_LOG],
 			armed: 0,
+			output: SHORT_AS_WRITTEN,
+		});
+		if (!afterHolder) expect(verdict?.reason).toContain(`read /proc/${victim.pid}/fd had not returned`);
+	}, 30_000);
+});
+
+describe("a check that cannot read every target's identity", () => {
+	test.each([
+		["whose stat never returns: the call is refused at the deadline as unfinished", "pending"],
+		["whose stat fails with EIO: the error does not read as a missing file, and the call is refused", "fails"],
+	])("refuses a write to a running script %s", async (_name, how) => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const victim = await run(dir, { short: true });
+		const realStat = fsp.stat;
+		let reached = 0;
+		fsSpies.push(
+			spyOn(fsp, "stat").mockImplementation(((file: string) => {
+				if (file !== victim.script) return realStat(file);
+				reached++;
+				return how === "pending" ? Promise.withResolvers().promise : Promise.reject(eio(file));
+			}) as never),
+		);
+		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
+		const live = { state: procState(victim.pid), holds: holdsInode(victim.pid, victim.script) };
+		if (!verdict?.block) fs.writeFileSync(victim.script, NEW);
+		expect({ live, reached: reached >= 1, block: verdict?.block, reason: verdict?.reason, output: await victim.finish() }).toEqual({
+			live: { state: "S", holds: true },
+			reached: true,
+			block: true,
+			reason: expect.stringContaining(how === "pending" ? `${unfinished(victim.script)}: stat ${victim.script} had not returned` : `The check could not tell whether a shell holds ${victim.script}: stat ${victim.script} failed (EIO:`),
+			output: SHORT_AS_WRITTEN,
+		});
+	}, 30_000);
+
+	test("lets the other target's confirmed holder decide an ast_edit batch when one target's stat never returns", async () => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const victim = await run(dir, { short: true });
+		const other = path.join(dir, "other.sh");
+		fs.writeFileSync(other, "unrelated\n");
+		const realStat = fsp.stat;
+		let reached = 0;
+		fsSpies.push(
+			spyOn(fsp, "stat").mockImplementation(((file: string) => {
+				if (file !== other) return realStat(file);
+				reached++;
+				return Promise.withResolvers().promise;
+			}) as never),
+		);
+		const verdict = await g.toolCall("ast_edit", { paths: ["victim.sh", "other.sh"] }, dir);
+		if (!verdict?.block) fs.writeFileSync(victim.script, NEW);
+		expect({ reached, block: verdict?.block, reason: verdict?.reason, output: await victim.finish() }).toEqual({
+			reached: 1,
+			block: true,
+			reason: expect.stringContaining(runAsScript(victim.script, victim.pid)),
+			output: SHORT_AS_WRITTEN,
+		});
+	}, 30_000);
+
+	test("refuses at the deadline with the confirmed holder when the holder's path read never returns", async () => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const victim = await run(dir, { short: true });
+		const link = heldFd(victim.pid, victim.script);
+		const realReadlink = fsp.readlink;
+		let reached = 0;
+		fsSpies.push(
+			spyOn(fsp, "readlink").mockImplementation(((file: string) => {
+				if (file !== link) return realReadlink(file);
+				reached++;
+				return Promise.withResolvers().promise;
+			}) as never),
+		);
+		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
+		if (!verdict?.block) fs.writeFileSync(victim.script, NEW);
+		expect({ reached: reached >= 1, block: verdict?.block, reason: verdict?.reason, output: await victim.finish() }).toEqual({
+			reached: true,
+			block: true,
+			reason: expect.stringContaining(`has ${victim.script} open for reading on descriptor ${link?.split("/").at(-1)}`),
+			output: SHORT_AS_WRITTEN,
+		});
+		expect(verdict?.reason).toContain("the guard cannot tell whether the shell reads it as commands or as data: the guard's reads of the shell's command line and of that descriptor's path had not returned when the deadline passed.");
+	}, 30_000);
+});
+
+describe("a read the kernel denies with EACCES", () => {
+	test.each([
+		["for a shell whose descriptor table the kernel has made root's (exiting, mid-exec or not dumpable): not a holder, so the call goes through", "hidden"],
+		["once, for a shell that can be read again at once (an exec that just finished): the guard reads it again, and the call goes through", "once"],
+		["every time, for a shell whose descriptor table is still the user's: unknown, so the call is refused", "always"],
+	])("%s", async (_name, how) => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		fs.writeFileSync(path.join(dir, "other.sh"), "unrelated\n");
+		const decoy = Bun.spawn(["bash", "-c", "sleep 30; exit 0"], { stdout: "ignore", stderr: "ignore" });
+		victims.push(decoy);
+		const proc = `/proc/${decoy.pid}`;
+		const denied = (file: string) => Promise.reject(Object.assign(new Error(`EACCES: permission denied, '${file}'`), { code: "EACCES" }));
+		const realReaddir = fsp.readdir;
+		const realReadlink = fsp.readlink;
+		const realStat = fsp.stat;
+		let exeReads = 0;
+		fsSpies.push(
+			spyOn(fsp, "readdir").mockImplementation(((file: string, ...rest: unknown[]) => (file === `${proc}/fd` && how !== "once" ? denied(file) : (realReaddir as (...args: unknown[]) => Promise<unknown>)(file, ...rest))) as never),
+			spyOn(fsp, "readlink").mockImplementation(((file: string) => (file === `${proc}/exe` && how === "once" && ++exeReads === 1 ? denied(file) : realReadlink(file))) as never),
+			spyOn(fsp, "stat").mockImplementation((async (file: string) => {
+				const st = await realStat(file);
+				return file === `${proc}/fd` && how === "hidden" ? Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: 0 }) : st;
+			}) as never),
+		);
+		const verdict = await g.toolCall("write", { path: "other.sh", content: NEW }, dir);
+		expect({ block: verdict?.block, reason: verdict?.reason, retried: how === "once" ? exeReads >= 2 : true }).toEqual({
+			block: how === "always" ? true : undefined,
+			reason: how === "always" ? expect.stringContaining(`The check could not tell whether a shell holds ${dir}/other.sh: read ${proc}/fd failed (EACCES:`) : undefined,
+			retried: true,
+		});
+	}, 30_000);
+
+	test("for a real process that made itself not dumpable, as ssh-agent does: the call goes through", async () => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		fs.writeFileSync(path.join(dir, "other.sh"), "unrelated\n");
+		const agent = Bun.spawn(["python3", "-I", "-c", "import ctypes,sys; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); print('ready', flush=True); sys.stdin.readline()"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+		victims.push(agent);
+		expect(new TextDecoder().decode((await agent.stdout.getReader().read()).value)).toBe("ready\n");
+		const hidden = { ours: fs.statSync(`/proc/${agent.pid}/fd`).uid === process.getuid?.(), exe: (() => { try { return fs.readlinkSync(`/proc/${agent.pid}/exe`); } catch (error) { return (error as { code?: string }).code; } })() };
+		const verdict = await g.toolCall("write", { path: "other.sh", content: NEW }, dir);
+		agent.stdin.write("\n");
+		await agent.stdin.end();
+		expect({ hidden, block: verdict?.block, reason: verdict?.reason }).toEqual({ hidden: { ours: false, exe: "EACCES" }, block: undefined, reason: undefined });
+	}, 30_000);
+});
+
+describe("a check that throws", () => {
+	test.each([
+		["inside the handler: the call is refused, naming the error, and the refusal is logged at warn", true],
+		["control, the same call with no fault: the call goes through", false],
+	])("%s", async (_name, fault) => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		fs.writeFileSync(path.join(dir, "other.sh"), "unrelated\n");
+		if (fault) tickSpies[0].mockImplementationOnce((() => {
+			throw new Error("planted timer failure");
+		}) as never);
+		const verdict = await g.toolCall("write", { path: "other.sh", content: NEW }, dir);
+		expect({ block: verdict?.block, reason: verdict?.reason, warnings: g.warnings }).toEqual(
+			fault
+				? {
+						block: true,
+						reason: "Running-script guard: nothing in this write call ran: the check failed (planted timer failure), so it could not establish that no shell is reading the file. Send the call again.",
+						warnings: ["running-script-guard: check failed; refused"],
+					}
+				: { block: undefined, reason: undefined, warnings: [] },
+		);
+	}, 30_000);
+});
+
+describe("a shell that the first /proc listing cannot show", () => {
+	test("starts running the target after the guard's first listing: the guard lists /proc again and refuses", async () => {
+		const dir = workdir();
+		const g = guard(dir);
+		fs.writeFileSync(path.join(dir, "victim.sh"), SHORT);
+		const realReaddir = fsp.readdir;
+		let victim: Victim | undefined;
+		let listings = 0;
+		let unlisted = false;
+		fsSpies.push(
+			spyOn(fsp, "readdir").mockImplementation((async (file: string, ...rest: unknown[]) => {
+				const names = await (realReaddir as (...args: unknown[]) => Promise<string[]>)(file, ...rest);
+				if (file === "/proc" && ++listings === 1) {
+					victim = await run(dir, { short: true });
+					unlisted = !names.includes(String(victim.pid));
+				}
+				return names;
+			}) as never),
+		);
+		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
+		if (!victim) throw new Error("the guard never listed /proc");
+		const live = { state: procState(victim.pid), holds: holdsInode(victim.pid, victim.script) };
+		if (!verdict?.block) fs.writeFileSync(victim.script, NEW);
+		expect({ unlisted, relisted: listings >= 2, live, block: verdict?.block, reason: verdict?.reason, output: await victim.finish() }).toEqual({
+			unlisted: true,
+			relisted: true,
+			live: { state: "S", holds: true },
+			block: true,
+			reason: expect.stringContaining(runAsScript(victim.script, victim.pid)),
+			output: SHORT_AS_WRITTEN,
+		});
+	}, 30_000);
+
+	test("reads the target on descriptor 0 (bash < script): refused as reading its commands on standard input", async () => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const victim = await run(dir, { stdin: true });
+		const fd = heldFd(victim.pid, victim.script);
+		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
+		if (!verdict?.block) fs.writeFileSync(victim.script, NEW);
+		expect({ fd, block: verdict?.block, reason: verdict?.reason, output: await victim.finish() }).toEqual({
+			fd: `/proc/${victim.pid}/fd/0`,
+			block: true,
+			reason: expect.stringContaining(`pid ${victim.pid} (bash) is reading ${victim.script} as its commands on standard input (descriptor 0).`),
 			output: SHORT_AS_WRITTEN,
 		});
 	}, 30_000);
 });
 
+describe("another name of a running script", () => {
+	test("through a symlink retargeted at the script after the guard's first stat: refused", async () => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const victim = await run(dir, { short: true });
+		fs.writeFileSync(path.join(dir, "other.sh"), "unrelated\n");
+		const link = path.join(dir, "link.sh");
+		fs.symlinkSync("other.sh", link);
+		const realStat = fsp.stat;
+		let stats = 0;
+		fsSpies.push(
+			spyOn(fsp, "stat").mockImplementation((async (file: string) => {
+				const st = await realStat(file);
+				if (file === link && ++stats === 1) {
+					fs.unlinkSync(link);
+					fs.symlinkSync("victim.sh", link);
+				}
+				return st;
+			}) as never),
+		);
+		const verdict = await g.toolCall("write", { path: "link.sh", content: NEW }, dir);
+		if (!verdict?.block) fs.writeFileSync(link, NEW);
+		expect({ stats, block: verdict?.block, reason: verdict?.reason, output: await victim.finish() }).toEqual({
+			stats: expect.any(Number),
+			block: true,
+			reason: expect.stringContaining(`${link} is another name for ${victim.script}`),
+			output: SHORT_AS_WRITTEN,
+		});
+		expect(stats).toBeGreaterThanOrEqual(2);
+	}, 30_000);
+
+	test.each([
+		["its literal path", "aliases/same.sh"],
+		["the directory holding it", "aliases"],
+		["a glob selecting it", "aliases/*.sh"],
+	])("as a hard link reached by an ast_edit of %s: refused", async (_name, scope) => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const victim = await run(dir, { short: true });
+		fs.mkdirSync(path.join(dir, "aliases"));
+		fs.writeFileSync(path.join(dir, "aliases", "unrelated.sh"), "unrelated\n");
+		fs.linkSync(victim.script, path.join(dir, "aliases", "same.sh"));
+		const verdict = await g.toolCall("ast_edit", { paths: [scope] }, dir);
+		if (!verdict?.block) fs.writeFileSync(path.join(dir, "aliases", "same.sh"), NEW);
+		expect({ block: verdict?.block, reason: verdict?.reason, output: await victim.finish() }).toEqual({
+			block: true,
+			reason: expect.stringContaining(`pid ${victim.pid} (bash victim.sh`),
+			output: SHORT_AS_WRITTEN,
+		});
+		const via = path.join(dir, "aliases", "same.sh");
+		const includes = scope === "aliases/same.sh" ? "" : ` ${path.resolve(dir, scope)} includes ${via}.`;
+		expect(verdict?.reason).toContain(`${via} is being run as a script by pid ${victim.pid} (bash victim.sh`);
+		expect(verdict?.reason).toContain(`${via} is another name for ${victim.script}: same device and inode.${includes}\n`);
+		expect(verdict?.reason).toContain("`mv` it over same.sh (a rename leaves the running copy reading the old file)");
+	}, 30_000);
+
+	test("reached through an ast_edit of the directory that holds the script itself: refused, naming the script", async () => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const victim = await run(dir, { short: true });
+		const verdict = await g.toolCall("ast_edit", { paths: ["."] }, dir);
+		if (!verdict?.block) fs.writeFileSync(victim.script, NEW);
+		expect({ block: verdict?.block, output: await victim.finish() }).toEqual({ block: true, output: SHORT_AS_WRITTEN });
+		expect(verdict?.reason).toContain(`${victim.script} is being run as a script by pid ${victim.pid} (bash victim.sh`);
+		expect(verdict?.reason).toContain(`and it holds that file open on descriptor 255. ${dir} includes ${victim.script}.\n`);
+		expect(verdict?.reason).not.toContain("same device and inode");
+		expect(verdict?.reason).toContain("`mv` it over victim.sh (a rename leaves the running copy reading the old file)");
+	}, 30_000);
+});
+
+describe("the refusal names only what the check saw", () => {
+	test("a shell holding an unrelated data file on a saved descriptor is not called a running script", async () => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const data = path.join(dir, "data.txt");
+		fs.writeFileSync(data, "PLAIN_DATA\n");
+		const shell = Bun.spawn(["bash", "-c", 'exec 3<&0; exec <"$1"; echo started; read -r _ <&3; echo finished', "probe", data], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+		victims.push(shell);
+		const reader = shell.stdout.getReader();
+		expect(new TextDecoder().decode((await reader.read()).value)).toBe("started\n");
+		let saved: string | undefined;
+		const until = performance.now() + 5_000;
+		while (saved === undefined && performance.now() < until) {
+			const fd = heldFd(shell.pid, data);
+			saved = fd !== undefined && Number(fd.split("/").at(-1)) >= 10 ? fd : undefined;
+			if (saved === undefined) await nextTurn();
+		}
+		const verdict = await g.toolCall("write", { path: "data.txt", content: "NEW\n" }, dir);
+		shell.stdin.write("go\n");
+		await shell.stdin.end();
+		let rest = "";
+		for (let next = await reader.read(); !next.done; next = await reader.read()) rest += new TextDecoder().decode(next.value);
+		expect({ saved: saved?.replace(/\d+$/, "N"), block: verdict?.block, rest }).toEqual({ saved: `/proc/${shell.pid}/fd/N`, block: true, rest: "finished\n" });
+		expect(verdict?.reason).toContain(`has ${data} open for reading on descriptor ${saved?.split("/").at(-1)}; the guard cannot tell whether the shell reads it as commands or as data.`);
+		expect(verdict?.reason).not.toContain("being run");
+		expect(verdict?.reason).not.toContain("running script");
+	}, 30_000);
+
+	test("a pid whose process exited and whose number now names another process with the same file open is not the shell the walk saw", async () => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const victim = await run(dir, { short: true });
+		const other = Bun.spawn(["python3", "-I", "-c", "import os,sys; os.dup2(os.open(sys.argv[1], os.O_RDONLY), 255); print('ready', flush=True); sys.stdin.readline()", victim.script], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+		victims.push(other);
+		const otherOut = other.stdout.getReader();
+		expect(new TextDecoder().decode((await otherOut.read()).value)).toBe("ready\n");
+		const link = heldFd(victim.pid, victim.script);
+		const realStat = fsp.stat;
+		const realReadFile = fsp.readFile;
+		const realReadlink = fsp.readlink;
+		const realReaddir = fsp.readdir;
+		let reads = 0;
+		let output = "";
+		const reused = (file: string) => (reads >= 2 && (file === `/proc/${victim.pid}` || file.startsWith(`/proc/${victim.pid}/`)) ? `/proc/${other.pid}${file.slice(`/proc/${victim.pid}`.length)}` : file);
+		fsSpies.push(
+			spyOn(fsp, "stat").mockImplementation((async (file: string) => {
+				if (file === link && ++reads === 2) {
+					output = await victim.finish();
+					return realStat(`/proc/${other.pid}/fd/255`);
+				}
+				return realStat(reused(file));
+			}) as never),
+			spyOn(fsp, "readFile").mockImplementation(((file: string, ...rest: unknown[]) => (realReadFile as (...args: unknown[]) => Promise<unknown>)(reused(file), ...rest)) as never),
+			spyOn(fsp, "readlink").mockImplementation(((file: string) => realReadlink(reused(file))) as never),
+			spyOn(fsp, "readdir").mockImplementation(((file: string) => realReaddir(reused(file))) as never),
+		);
+		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
+		other.stdin.write("\n");
+		await other.stdin.end();
+		expect({ reused: reads >= 2, block: verdict?.block, reason: verdict?.reason, output }).toEqual({ reused: true, block: undefined, reason: undefined, output: SHORT_AS_WRITTEN });
+	}, 30_000);
+});
+
+describe("an ast_edit preview that omp applies later through write xd://resolve", () => {
+	test.each([
+		["when no shell runs the file at the apply: the apply goes through", false],
+		["when a shell started running the file after the preview: the apply is refused", true],
+	])("%s", async (_name, running) => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const script = path.join(dir, "victim.sh");
+		fs.writeFileSync(script, SHORT);
+		const ast = { paths: ["victim.sh"], ops: [{ pat: "echo AFTER-ORIGINAL", out: "echo AFTER-NEW" }] };
+		const preview = await g.toolCall("ast_edit", ast, dir, "preview");
+		g.toolResult("ast_edit", ast, "Staged as a proposal — files NOT modified yet. To apply: write a one-sentence reason to xd://resolve.", "preview");
+		const victim = running ? await run(dir, { short: true }) : undefined;
+		const apply = await g.toolCall("write", { path: "xd://resolve", content: "apply the rename" }, dir, "apply");
+		if (victim && !apply?.block) fs.writeFileSync(script, NEW);
+		const output = victim ? await victim.finish() : SHORT_AS_WRITTEN;
+		expect({ preview: preview?.block, block: apply?.block, output }).toEqual({ preview: undefined, block: running ? true : undefined, output: SHORT_AS_WRITTEN });
+		if (victim) expect(apply?.reason).toContain(`Running-script guard: nothing in this write call (it applies the staged ast_edit preview) ran.\n${runAsScript(script, victim.pid)}`);
+	}, 30_000);
+});
+
 describe("the OMP_RUNNING_SCRIPT_GUARD_MS setting", () => {
-	test("at 8 s still lets a hung walk through within the 10 s cap and one stall, before omp's 30 s handler timeout, while omp's event loop keeps stalling", async () => {
+	test("at 8 s refuses a hung walk as unfinished within the 10 s cap and one stall, before omp's 30 s handler timeout, while omp's event loop keeps stalling", async () => {
 		const dir = workdir();
 		const g = guard(dir, await guardWithSetting("8000"));
+		fs.writeFileSync(path.join(dir, "victim.sh"), SHORT);
 		hangProcWalk();
 		const start = performance.now();
 		let took: number | undefined;
@@ -345,17 +758,18 @@ describe("the OMP_RUNNING_SCRIPT_GUARD_MS setting", () => {
 		}
 		expect(took ?? Number.POSITIVE_INFINITY).toBeLessThan(10_000 + 1_000 + 500);
 		const verdict = await pending;
-		expect({ block: verdict?.block, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual({ block: undefined, logs: [], warnings: [SKIPPED], armed: 0 });
+		expect({ block: verdict?.block, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual({ block: true, logs: [], warnings: [UNFINISHED_LOG], armed: 0 });
 	}, 60_000);
 
-	test.each(["NaN", "-1", "0", "Infinity"])("of %s is rejected with one warning, and a hung walk goes through at the 2 s default", async setting => {
+	test.each(["NaN", "-1", "0", "Infinity"])("of %s is rejected with one warning, and a hung walk is refused at the 2 s default", async setting => {
 		const dir = workdir();
 		const g = guard(dir, await guardWithSetting(setting));
+		fs.writeFileSync(path.join(dir, "victim.sh"), SHORT);
 		hangProcWalk();
 		const start = performance.now();
 		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
 		const took = performance.now() - start;
-		expect({ block: verdict?.block, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual({ block: undefined, logs: [], warnings: [BAD_SETTING, SKIPPED], armed: 0 });
+		expect({ block: verdict?.block, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual({ block: true, logs: [], warnings: [BAD_SETTING, UNFINISHED_LOG], armed: 0 });
 		expect(took).toBeGreaterThanOrEqual(2_000);
 		expect(took).toBeLessThan(3_000);
 	}, 30_000);
@@ -363,11 +777,12 @@ describe("the OMP_RUNNING_SCRIPT_GUARD_MS setting", () => {
 
 describe("omp's 30 s tool-call handler deadline", () => {
 	test.each([
-		["does not stall: the hung walk goes through at the 8 s deadline", 0],
-		["stalls 24.7 s from 6.5 s after the call, so the check ends past 30 s: the late answer is refused", 24_700],
+		["does not stall: the hung walk is refused as unfinished at the 8 s deadline", 0],
+		["stalls 24.7 s from 6.5 s after the call, so the check ends past 30 s: still refused, never let through", 24_700],
 	])("with the 8 s setting and a hung walk, when omp's event loop %s", async (_name, stallMs) => {
 		const dir = workdir();
 		const g = guard(dir, await guardWithSetting("8000"));
+		fs.writeFileSync(path.join(dir, "victim.sh"), SHORT);
 		hangProcWalk();
 		const start = performance.now();
 		const pending = g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
@@ -377,12 +792,46 @@ describe("omp's 30 s tool-call handler deadline", () => {
 		}
 		const verdict = await pending;
 		const took = performance.now() - start;
-		expect({ block: verdict?.block, reason: verdict?.reason, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual(
-			stallMs > 0
-				? { block: true, reason: expect.stringContaining(LATE), logs: [], warnings: [LATE_LOG], armed: 0 }
-				: { block: undefined, reason: undefined, logs: [], warnings: [SKIPPED], armed: 0 },
-		);
+		expect({ block: verdict?.block, reason: verdict?.reason, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual({
+			block: true,
+			reason: expect.stringContaining(unfinished(`${dir}/victim.sh`)),
+			logs: [],
+			warnings: [UNFINISHED_LOG],
+			armed: 0,
+		});
 		expect(took).toBeGreaterThanOrEqual(stallMs > 0 ? 30_000 : 8_000);
 		expect(took).toBeLessThan(stallMs > 0 ? 33_000 : 10_500);
+	}, 60_000);
+
+	test.each([
+		["does not stall: the finished check lets the new file through", 0],
+		["stalls 30.5 s just before the check's last /proc listing returns: the late answer is refused", 30_500],
+	])("when omp's event loop %s", async (_name, stallMs) => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const realReaddir = fsp.readdir;
+		let listings = 0;
+		let previous: string[] = [];
+		fsSpies.push(
+			spyOn(fsp, "readdir").mockImplementation((async (file: string, ...rest: unknown[]) => {
+				if (file !== "/proc" || ++listings < 3 || stallMs === 0) {
+					const names = await (realReaddir as (...args: unknown[]) => Promise<string[]>)(file, ...rest);
+					if (file === "/proc") previous = names;
+					return names;
+				}
+				stall(stallMs);
+				return previous;
+			}) as never),
+		);
+		const start = performance.now();
+		const verdict = await g.toolCall("write", { path: "brand-new.sh", content: NEW }, dir);
+		const took = performance.now() - start;
+		expect({ listings, block: verdict?.block, reason: verdict?.reason, logs: g.logs, warnings: g.warnings, armed: armedTicks.size }).toEqual(
+			stallMs > 0
+				? { listings: 3, block: true, reason: expect.stringContaining(LATE), logs: [], warnings: [LATE_LOG], armed: 0 }
+				: { listings: 3, block: undefined, reason: undefined, logs: [], warnings: [], armed: 0 },
+		);
+		expect(took).toBeLessThan(stallMs > 0 ? 33_000 : 3_000);
+		if (stallMs > 0) expect(took).toBeGreaterThanOrEqual(30_000);
 	}, 60_000);
 });
