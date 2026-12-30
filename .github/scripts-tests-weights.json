@@ -153,7 +153,6 @@
   "scripts/tests/test_session_scratch_reap.py": 15.3,
   "scripts/tests/test_session_tmp_reap.py": 12.1,
   "scripts/tests/test_slack_mcp_header.py": 12.3,
-  "scripts/tests/test_slack_mcp_probe.py": 1.0,
   "scripts/tests/test_ssh_known_hosts_installer.py": 0.3,
   "scripts/tests/test_ste_lint.py": 0.1,
   "scripts/tests/test_termux_setup.py": 0.4,

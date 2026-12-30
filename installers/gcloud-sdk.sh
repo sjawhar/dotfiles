@@ -90,9 +90,11 @@ kube_clusters_value="$(work_value KUBE_CLUSTERS)" || kube_clusters_value=""
 kube_default_context="$(work_value KUBE_DEFAULT_CONTEXT)" || kube_default_context=""
 [[ -n "$kube_default_context" ]] || unset_names+=(KUBE_DEFAULT_CONTEXT)
 kube_dns_value="$(work_value KUBE_DNS_CLUSTERS)" || unset_names+=(KUBE_DNS_CLUSTERS)
+# The work kube contexts only add to the public install above (the SDK and Docker's credential
+# helpers): without them, say so once and exit 0, so devbox/install.sh (set -e) runs its later steps.
 if ((${#unset_names[@]})); then
     dotfiles_overlay_missing "gcloud-sdk: the SDK is installed, and no kube context was written. The work cluster list ($(IFS=,; echo "${unset_names[*]}"))"
-    exit 1
+    exit 0
 fi
 IFS=';' read -ra kube_clusters <<<"$kube_clusters_value"
 read -ra kube_dns_clusters <<<"${kube_dns_value:-}"

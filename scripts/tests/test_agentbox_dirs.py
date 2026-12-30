@@ -21,6 +21,7 @@ import shlex
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -445,22 +446,25 @@ class AgentboxDirs(unittest.TestCase):
 
     def test_an_absolute_private_allow_list_entry_is_bound_at_its_own_path(self) -> None:
         """A host path outside the home (a lane's state on a local disk) goes in the private
-        overlay's agentbox/mounts as an absolute path. It is bound at its own path; an rw one is made
-        (mode 700) when only its parent exists; an ro one is bound read-only; an entry the host can
-        neither show nor make is left out; and the parent is never bound whole."""
+        overlay's agentbox/mounts as an absolute path. It is bound at its own path while it exists;
+        an absent rw one whose row says `make` is made (mode 700) when only its parent exists; an
+        absent rw one without `make`, like an absent ro one (even with `make`), is neither made nor
+        bound; an ro one is bound read-only; an entry the host can neither show nor make is left
+        out; and the parent is never bound whole."""
         disk = self.root / "nvme"
         (disk / "pkg").mkdir(parents=True)
         made = disk / "ledger"
-        self.private_mounts("# a comment", f"rw {made}", f"ro {disk / 'pkg'}",
-                            f"rw {self.root / 'no-parent' / 'x'}", f"ro {disk / 'absent'}")
+        self.private_mounts("# a comment", f"rw {made} make", f"ro {disk / 'pkg'}", f"rw {disk / 'unmade'}",
+                            f"rw {self.root / 'no-parent' / 'x'} make", f"ro {disk / 'absent'} make")
         binds = self.binds_of(self.run_args_of("--dir", str(self.lane)))
         self.assertTrue(made.is_dir())
         self.assertEqual(stat.S_IMODE(made.stat().st_mode), 0o700)
         self.assertIn(f"{made}:{made}", binds)
         self.assertIn(f"{disk / 'pkg'}:{disk / 'pkg'}:ro", binds)
         self.assertNotIn(f"{disk / 'pkg'}:{disk / 'pkg'}", binds)
-        self.assertFalse((self.root / "no-parent").exists())
-        self.assertFalse(any("no-parent" in b or "absent" in b for b in binds), binds)
+        for absent in (self.root / "no-parent", disk / "unmade", disk / "absent"):
+            self.assertFalse(absent.exists(), absent)
+        self.assertFalse(any(name in b for b in binds for name in ("no-parent", "unmade", "absent")), binds)
         self.assertNotIn(f"{disk}:{disk}", binds)
 
     def test_each_mounts_file_beside_the_private_allow_list_is_read_with_it(self) -> None:
@@ -511,6 +515,126 @@ class AgentboxDirs(unittest.TestCase):
         binds = self.binds_of(self.run_args_of("--dir", str(parent)))
         self.assertIn(f"{parent}:{parent}", binds)
         self.assertFalse(any(b.startswith(f"{entry}:") for b in binds), binds)
+
+    def binds_at(self, binds: list[str], path: Path) -> list[str]:
+        """The binds whose destination is PATH."""
+        return [b for b in binds if b.split(":")[1:2] == [str(path)]]
+
+    def test_a_read_only_entry_under_a_read_write_bind_is_bound_after_it(self) -> None:
+        """An ro entry below an rw bind was left out as already shown, so the box could write it.
+        Whether the rw bind is a --dir or another allow-list row, the ro entry is bound read-only
+        after it, below it, where docker mounts it over the rw one. The control: an ro entry under
+        no bind is bound read-only too."""
+        disk = self.root / "nvme"
+        pkg = disk / "pkg"
+        pkg.mkdir(parents=True)
+        alone = self.root / "elsewhere" / "pkg"
+        alone.mkdir(parents=True)
+        for parent_from in ("--dir", "row"):
+            with self.subTest(parent=parent_from):
+                self.private_mounts(f"ro {pkg}", f"ro {alone}", *([f"rw {disk}"] if parent_from == "row" else []))
+                options = ("--dir", str(self.lane), *(("--dir", str(disk)) if parent_from == "--dir" else ()))
+                binds = self.binds_of(self.run_args_of(*options))
+                self.assertEqual(self.binds_at(binds, disk), [f"{disk}:{disk}"], binds)
+                self.assertEqual(self.binds_at(binds, pkg), [f"{pkg}:{pkg}:ro"], binds)
+                self.assertGreater(binds.index(f"{pkg}:{pkg}:ro"), binds.index(f"{disk}:{disk}"), binds)
+                self.assertEqual(self.binds_at(binds, alone), [f"{alone}:{alone}:ro"], binds)
+
+    def test_entries_are_decided_from_the_top_down_so_each_keeps_its_mode(self) -> None:
+        """In any row order, an rw entry under an ro entry under an rw entry is bound three times,
+        each in its own mode and after the one above it; an entry below one of its own mode is not
+        bound again."""
+        disk = self.root / "nvme"
+        pkg, cache = disk / "pkg", disk / "pkg" / "cache"
+        cache.mkdir(parents=True)
+        (pkg / "docs").mkdir()
+        (disk / "state" / "deeper").mkdir(parents=True)
+        self.private_mounts(f"rw {cache}", f"ro {pkg / 'docs'}", f"rw {disk / 'state' / 'deeper'}", f"ro {pkg}",
+                            f"rw {disk}")
+        binds = self.binds_of(self.run_args_of("--dir", str(self.lane)))
+        self.assertEqual([b for b in binds if b.startswith(f"{disk}")],
+                         [f"{disk}:{disk}", f"{pkg}:{pkg}:ro", f"{cache}:{cache}"], binds)
+
+    def test_one_path_named_twice_is_bound_once_and_read_only(self) -> None:
+        """docker refuses a second mount at one destination and ends the launch. Read-only wins,
+        being the safer: an rw row and an ro row naming one path, a home path or a host path, give
+        one read-only bind, and the rw row does not make a path that is absent; an ro row naming a
+        ~/src link's target turns that link's bind read-only. One path named twice in one mode is
+        bound once."""
+        disk = self.root / "nvme"
+        for name in ("both", "twice", "linked"):
+            (disk / name).mkdir(parents=True, exist_ok=True)
+        (self.home / ".config" / "both").mkdir()
+        (self.src / "linked").symlink_to(disk / "linked")
+        self.private_mounts(f"rw {disk / 'both'}", f"rw {disk / 'twice'}", f"ro {disk / 'linked'}",
+                            f"rw {disk / 'absent'} make", "rw .config/both", "rw .config/twice", "rw .config/absent")
+        self.private_mounts(f"ro {disk / 'both'}/", f"rw {disk / 'twice'}", f"ro {disk / 'absent'}",
+                            "ro .config/both", "rw .config/twice", "ro .config/absent", name="mounts.work")
+        binds = self.binds_of(self.run_args_of("--dir", str(self.lane)))
+        twice = self.home / ".config" / "twice"
+        for path, mode in ((disk / "both", ":ro"), (disk / "twice", ""), (disk / "linked", ":ro"),
+                           (self.home / ".config" / "both", ":ro"), (twice, "")):
+            self.assertEqual(self.binds_at(binds, path), [f"{path}:{path}{mode}"], binds)
+        for path in (disk / "absent", self.home / ".config" / "absent"):
+            self.assertEqual(self.binds_at(binds, path), [], binds)
+            self.assertFalse(path.exists(), path)
+
+    def test_a_dir_under_a_read_only_entry_below_a_read_write_one_is_said_to_be_read_only(self) -> None:
+        """The deepest entry above a --dir decides, as in the box: one under an ro entry below an
+        rw entry is read-only there and is not bound again. The control: a --dir beside it, under
+        the rw entry alone, is read-write."""
+        disk = self.root / "nvme"
+        inside, beside = disk / "pkg" / "sub", disk / "state"
+        inside.mkdir(parents=True)
+        beside.mkdir()
+        self.private_mounts(f"rw {disk}", f"ro {disk / 'pkg'}")
+        result = self.launch("--dir", str(self.lane), "--dir", str(inside), "--dir", str(beside))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        said = {path: [line for line in result.stderr.splitlines() if f"--dir '{path}' is not mounted again" in line]
+                for path in (inside, beside)}
+        self.assertEqual(len(said[inside]), 1, result.stderr)
+        self.assertTrue(said[inside][0].endswith(f"gives every box {disk / 'pkg'} READ-ONLY"), said[inside])
+        self.assertEqual(len(said[beside]), 1, result.stderr)
+        self.assertTrue(said[beside][0].endswith(f"gives every box {disk} read-write"), said[beside])
+        binds = self.binds_of(self.run_args.read_text(encoding="utf-8").splitlines())
+        self.assertEqual(self.binds_at(binds, inside) + self.binds_at(binds, beside), [], binds)
+
+    def test_restart_registry_check_counts_the_rows_a_box_gets(self) -> None:
+        """scripts/restart-registry-check mirrors these allow-list rules (its home_allow_list), since
+        sourcing this script would make directories. This pins the two to one fixture: of the paths
+        the rows name, the check counts exactly those a box gets. The check runs before the launch,
+        because the launch makes the rw paths it binds."""
+        disk = self.root / "nvme"
+        for top in (self.home, disk):
+            for name in ("rw-present", "ro-present", "banned", "both-present"):
+                (top / name).mkdir(parents=True, exist_ok=True)
+        public = self.root / "dotfiles" / "agentbox" / "mounts"
+        public.unlink()
+        _ = public.write_text("rw rw-present\nrw rw-absent/\nro ro-present\nro ro-absent\nban banned\n# rw commented\n"
+                              "rw .gitconfig\n", encoding="utf-8")
+        self.private_mounts("rw both-present", "ro both-present", "rw both-absent", "ro both-absent",
+                            f"rw {disk}/rw-present", f"rw {disk}/rw-made/ make", f"rw {disk}/rw-unmade",
+                            f"rw {self.root}/no-parent/x make",
+                            f"ro {disk}/ro-present", f"ro {disk}/ro-absent", f"ban {disk}/banned",
+                            f"rw {disk}/both-present", f"ro {disk}/both-present", f"rw {disk}/both-absent make",
+                            f"ro {disk}/both-absent")
+        names = ("rw-present", "rw-absent", "rw-made", "rw-unmade", "ro-present", "ro-absent", "banned", "both-present",
+                 "both-absent", "commented", ".gitconfig")
+        named = {top / name for top in (self.home, disk) for name in names} | {self.root / "no-parent" / "x"}
+        gets = {self.home / name for name in ("rw-present", "rw-absent", "ro-present", "both-present")} \
+            | {disk / name for name in ("rw-present", "rw-made", "ro-present", "both-present")}
+        load = ("import importlib.machinery, importlib.util, sys\n"
+                "loader = importlib.machinery.SourceFileLoader('check', sys.argv[1])\n"
+                "spec = importlib.util.spec_from_loader('check', loader)\n"
+                "assert spec is not None\n"
+                "module = importlib.util.module_from_spec(spec)\n"
+                "loader.exec_module(module)\n"
+                "print('\\n'.join(module.home_allow_list(module.private_mounts())))\n")
+        counted = subprocess.run([sys.executable, "-c", load, str(DOTFILES / "scripts" / "restart-registry-check")],
+                                 env=self.env, capture_output=True, text=True, check=True, timeout=60).stdout
+        bound = {Path(b.split(":")[1]) for b in self.binds_of(self.run_args_of("--dir", str(self.lane))) if ":" in b}
+        self.assertEqual(named & bound, gets, sorted(map(str, named & bound)))
+        self.assertEqual(named & {Path(p) for p in counted.splitlines()}, gets, counted)
 
     def overlay(self, **values: str) -> None:
         """The private overlay's env.sh in the fixture's dotfiles tree."""

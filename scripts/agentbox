@@ -243,20 +243,35 @@ durable_fs() { echo "$(stat -c %d "$DURABLE_DIR") $(stat -f -c '%b %S %a' "$DURA
 # The paths every box gets: one `MODE PATH` a line, MODE rw or ro, in agentbox/mounts and then in
 # the private overlay's agentbox/mounts and each agentbox/mounts.<name> beside it (a line of
 # neither form is skipped, so `#` comments). A PATH relative to $HOME is that home path. An
-# absolute PATH, for a host path outside the home, is bound at its own path when it exists; an rw
-# one is made first (mode 700) when only its parent directory exists. One that is neither is left
-# out.
+# absolute PATH, for a host path outside the home, is bound at its own path while it exists; an
+# rw one whose third word is `make` (`rw PATH make`) is made first (mode 700) when only its parent
+# directory exists. One that is neither is left out. A trailing `/` is dropped, so `/`
+# alone is no row. scripts/restart-registry-check counts these rows by the same rules (its
+# home_allow_list).
 MOUNTS_FILE="$DOTFILES_DIR/agentbox/mounts"
 PRIVATE_MOUNTS_FILE="$DOTFILES_DIR/.secrets/dotfiles/agentbox/mounts"
+# mount_lines MODE ABS [make]: the PATH of each MODE row, absolute ones when ABS is 1, home ones
+# when 0; with `make`, each followed by `make` when its line says so, else `-`.
 mount_lines() {
     local files=("$MOUNTS_FILE") f
     for f in "$PRIVATE_MOUNTS_FILE" "$PRIVATE_MOUNTS_FILE".*; do
         if [[ -f "$f" && -r "$f" ]]; then files+=("$f"); fi
     done
-    awk -v m="$1" -v abs="$2" '$1 == m && $2 != "" && (($2 ~ /^\//) ? 1 : 0) == abs { print $2 }' "${files[@]}"
+    awk -v m="$1" -v abs="$2" -v make="${3:-}" '{ sub(/\/+$/, "", $2) }
+        $1 == m && $2 != "" && (($2 ~ /^\//) ? 1 : 0) == abs { print $2 (make == "" ? "" : ($3 == "make" ? " make" : " -")) }' "${files[@]}"
 }
 mounts_of() { mount_lines "$1" 0; }
 mounts_abs_of() { mount_lines "$1" 1; }
+# The absolute rows as `MODE PATH MAKE`, each path once, a directory above before one below it:
+# the order box_bind_allow decides them in. A path with an ro row and an rw row is ro (read-only
+# wins, being the safer), and is never made. MAKE is `make` for an rw path that one of its rows
+# says to make, else `-`.
+mounts_abs_rows() {
+    { mounts_abs_of ro | awk '{ print "ro", $1, "-" }'; mount_lines rw 1 make | sed 's/^/rw /'; } \
+        | awk '$3 == "make" { make[$2] = 1 } !seen[$2]++ { mode[$2] = $1; order[++n] = $2 }
+            END { for (i = 1; i <= n; i++) { p = order[i]; print gsub("/", "/", p), mode[p], p, ((mode[p] == "rw" && make[p]) ? "make" : "-") } }' \
+        | sort -n -s -k1,1 | cut -d' ' -f2-
+}
 
 home_dotfiles_link() {
     local target dot
@@ -488,19 +503,22 @@ box_dir_bound_why() {
         done
     fi
     while read -r p; do
-        [[ "$HOME/$p" == "$path" ]] && { echo "the box allow-list ($MOUNTS_FILE or its private part) gives every box this path read-write"; return 0; }
-    done < <(mounts_of rw)
-    while read -r p; do
         [[ "$HOME/$p" == "$path" ]] && { echo "the box allow-list ($MOUNTS_FILE or its private part) gives every box this path READ-ONLY"; return 0; }
     done < <(mounts_of ro)
     while read -r p; do
-        if [[ "$path" == "$p" ]] || { ! $NO_HOST_WRITES && move_within "$path" "$p"; }; then
-            echo "the box allow-list ($MOUNTS_FILE or its private part) gives every box $p read-write"; return 0
-        fi
-    done < <(mounts_abs_of rw)
-    while read -r p; do
-        move_within "$path" "$p" && { echo "the box allow-list ($MOUNTS_FILE or its private part) gives every box $p READ-ONLY"; return 0; }
-    done < <(mounts_abs_of ro)
+        [[ "$HOME/$p" == "$path" ]] && { echo "the box allow-list ($MOUNTS_FILE or its private part) gives every box this path read-write"; return 0; }
+    done < <(mounts_of rw)
+    # The deepest absolute row at or above the path decides, as in the box (box_bind_allow).
+    local mode deep="" deep_mode=""
+    while read -r mode p _; do
+        move_within "$path" "$p" && deep="$p" deep_mode="$mode"
+    done < <(mounts_abs_rows)
+    if [[ "$deep_mode" == rw ]] && { [[ "$path" == "$deep" ]] || ! $NO_HOST_WRITES; }; then
+        echo "the box allow-list ($MOUNTS_FILE or its private part) gives every box $deep read-write"; return 0
+    fi
+    if [[ "$deep_mode" == ro ]]; then
+        echo "the box allow-list ($MOUNTS_FILE or its private part) gives every box $deep READ-ONLY"; return 0
+    fi
     return 1
 }
 
@@ -1558,18 +1576,62 @@ read_only_host_binds() {
     done
 }
 
-# An earlier `-v` of mount_args' list `a` already shows host path $1 at its own path: it binds that
-# path, or a directory above it, at the same path.
-box_bind_shows() {
-    local i spec dest
+# Binds allow-list path $1 at its own path in mount_args' list `a`, read-only when $2 is ro, unless
+# an earlier bind already shows it so. Docker mounts a directory above before one below it, so the
+# deepest earlier bind at or above $1 decides what the box sees at $1:
+# - the host's own path there, in mode $2, shows $1 as asked: $1 is not bound again;
+# - anything else at a directory above $1 (the other mode, or another source) does not: $1 is
+#   bound too and, being below it, takes effect. So an ro path under an rw bind stays read-only,
+#   and an rw path under an ro bind is writable.
+# - At $1 itself docker refuses a second bind, so the same destination named twice (an ro row and
+#   a --dir, a ~/src link or the durable disk) gets one bind, and read-only wins, being the safer:
+#   an rw bind of the host's own path there becomes ro, and an rw row is left out under an ro
+#   one (mounts_abs_rows already keeps one row a path, ro over rw). Another source mounted at $1
+#   (the box's own home, /tmp or runtime directory) keeps it, and the row is left out with one line.
+box_bind_allow() {
+    local path="$1" mode="$2" i spec src rest dest opts here="" here_src="" here_dest="" here_opts=""
+    local here_mode=rw here_real here_own=false option kept="" bind
     for (( i = 0; i + 1 < ${#a[@]}; i++ )); do
         [[ "${a[i]}" == -v ]] || continue
         spec="${a[i + 1]}"
-        dest="${spec#*:}"
-        dest="${dest%%:*}"
-        [[ "${spec%%:*}" == "$dest" ]] && move_within "$1" "$dest" && return 0
+        if [[ "$spec" == *:* ]]; then
+            src="${spec%%:*}" rest="${spec#*:}"
+            dest="${rest%%:*}"
+            opts="${rest#"$dest"}"
+            opts="${opts#:}"
+        else
+            src="" dest="$spec" opts=""
+        fi
+        move_within "$path" "$dest" || continue
+        (( ${#dest} >= ${#here_dest} )) || continue
+        here=$((i + 1)) here_src="$src" here_dest="$dest" here_opts="$opts"
     done
-    return 1
+    bind="$(readlink -f -- "$path"):$path"
+    [[ "$mode" == ro ]] && bind+=":ro"
+    if [[ -z "$here" ]]; then
+        a+=(-v "$bind")
+        return 0
+    fi
+    [[ ",$here_opts," == *,ro,* ]] && here_mode=ro
+    here_real="$(readlink -f -- "$here_dest" 2>/dev/null)" || here_real=""
+    [[ -n "$here_src" && ( "$here_src" == "$here_dest" || "$here_src" == "$here_real" ) ]] && here_own=true
+    if $here_own && [[ "$here_mode" == "$mode" ]]; then
+        return 0
+    fi
+    if [[ "$here_dest" != "$path" ]]; then
+        a+=(-v "$bind")
+        return 0
+    fi
+    if ! $here_own; then
+        echo "agentbox: the box allow-list gives every box $path, where the box mounts ${here_src:-a volume of its own}; this box goes without it" >&2
+        return 0
+    fi
+    [[ "$mode" == ro ]] || return 0
+    for option in ${here_opts//,/ }; do
+        [[ "$option" == rw ]] && continue
+        kept+="${kept:+,}$option"
+    done
+    a[here]="$here_src:$here_dest:${kept:+$kept,}ro"
 }
 
 mount_args() {
@@ -1682,7 +1744,13 @@ mount_args() {
     fi
     a+=(-v "$image_omp:/opt/sami/dotfiles/shims/omp:ro")
     local link
+    local -A home_row=()
+    while read -r p; do home_row[$p]=ro; done < <(mounts_of ro)
+    # Each home row is bound once, and a path with an ro row and an rw row is read-only: read-only
+    # wins, as for an absolute row (box_bind_allow), and the rw row neither makes nor binds it.
     while read -r p; do
+        [[ -z "${home_row[$p]:-}" ]] || continue
+        home_row[$p]=rw
         if [[ ! -e "$HOME/$p" ]]; then
             case "$p" in .npmrc|.gitconfig) continue ;; esac
             mkdir -p "$HOME/$p"
@@ -1695,7 +1763,8 @@ mount_args() {
         a+=(-v "$(readlink -f "$HOME/$p"):$HOME/$p")
     done < <(mounts_of rw)
     while read -r p; do
-        [[ -e "$HOME/$p" ]] || continue
+        [[ "${home_row[$p]:-}" == ro && -e "$HOME/$p" ]] || continue
+        home_row[$p]=bound
         a+=(-v "$(readlink -f "$HOME/$p"):$HOME/$p:ro")
     done < <(mounts_of ro)
     if $NO_HOST_WRITES; then
@@ -1731,22 +1800,19 @@ mount_args() {
     # shellcheck disable=SC2174
     mkdir -p -m 700 "/run/user/$UID_/envoy"
     a+=(-v "/run/user/$UID_/envoy:/run/user/$UID_/envoy")
-    # The absolute paths of the allow-list (mount_lines), each at its own path, unless a bind
-    # already shows it there (a --dir naming it or a directory above it, ~/src, the durable disk).
-    local abs_mode abs_opt
-    for abs_mode in rw ro; do
-        abs_opt=""
-        [[ "$abs_mode" == ro ]] && abs_opt=":ro"
-        while read -r p; do
-            if [[ ! -e "$p" ]]; then
-                [[ "$abs_mode" == rw && -d "${p%/*}" ]] || continue
-                mkdir -m 700 "$p" 2>/dev/null \
-                    || { echo "agentbox: cannot make $p, which the box allow-list gives every box; this box goes without it" >&2; continue; }
-            fi
-            box_bind_shows "$p" && continue
-            a+=(-v "$(readlink -f "$p"):$p$abs_opt")
-        done < <(mounts_abs_of "$abs_mode")
-    done
+    # The absolute paths of the allow-list (mounts_abs_rows), each at its own path in its mode, a
+    # directory above before one below it, unless a bind already shows it so (box_bind_allow: a
+    # --dir naming it or a directory above it, ~/src, the durable disk, an earlier row). An absent
+    # path is made only for an rw row that says `make`; any other absent path is left out.
+    local abs_mode abs_make
+    while read -r abs_mode p abs_make; do
+        if [[ ! -e "$p" ]]; then
+            [[ "$abs_mode" == rw && "$abs_make" == make && -d "${p%/*}" ]] || continue
+            mkdir -m 700 "$p" 2>/dev/null \
+                || { echo "agentbox: cannot make $p, which the box allow-list gives every box; this box goes without it" >&2; continue; }
+        fi
+        box_bind_allow "$p" "$abs_mode"
+    done < <(mounts_abs_rows)
     if [[ -s "$SESSION_SQL_DSN" ]]; then
         a+=(-v "$SESSION_SQL_DIR:/run/user/$UID_/omp-session-sql:ro")
     fi

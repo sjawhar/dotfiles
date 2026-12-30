@@ -120,9 +120,10 @@ if [[ -r "$profile_file" ]]; then
     if [[ -z "$profile" ]]; then export OMP_IN_DEFAULT_PROFILE=1; else unset OMP_IN_DEFAULT_PROFILE; fi
 fi
 
-# A context is a word with a config.<word>.yml in this checkout's omp/ or the private overlay's
-# omp/ (scripts/overlay-env.sh). Its files are read from omp/ first, then from the overlay.
-# config.local.yml and config.probe.yml are overlays of another kind, never a context.
+# A context is a word with both its files, config.<word>.yml and mcp.<word>.json, in this
+# checkout's omp/ or the private overlay's omp/ (scripts/overlay-env.sh). Each file is read from
+# omp/ first, then from the overlay. config.local.yml and config.probe.yml are overlays of another
+# kind, never a context.
 # shellcheck source=SCRIPTDIR/../scripts/overlay-env.sh
 . "$DOTFILES_DIR/scripts/overlay-env.sh"
 context_word() {
@@ -136,47 +137,45 @@ context_path() {
     fi
 }
 is_context() {
-    context_word "$1" && context_path "config.$1.yml" >/dev/null
+    context_word "$1" && context_path "config.$1.yml" >/dev/null && context_path "mcp.$1.json" >/dev/null
 }
 
-# The profile when it names a context, else OMP_CONTEXT, else the machine's file, else the
-# overlay's OMP_DEFAULT_CONTEXT, else personal. A word asked for that has no config is passed over.
-context="" default_context="" fell_back=""
+# The profile when it names a context, else OMP_CONTEXT, else the machine's file, else
+# OMP_DEFAULT_CONTEXT (the caller's, else the overlay's), else personal. A word asked for that
+# lacks a file is passed over, and so is a profile that has its config.<word>.yml alone; a profile
+# with no config names no context.
+context="" fell_back=""
 passed_words=() passed_from=()
 machine_context="${XDG_CONFIG_HOME:-$HOME/.config}/omp/context"
 ask_context() {
     [[ -n "$1" && -z "$context" ]] || return 0
     if is_context "$1"; then
         context="$1"
-    else
+    elif [[ "$2" != profile ]] || { context_word "$1" && context_path "config.$1.yml" >/dev/null; }; then
         passed_words+=("$1") passed_from+=("$2")
     fi
 }
-if [[ -n "$profile" ]] && is_context "$profile"; then
-    context="$profile"
-else
-    ask_context "${OMP_CONTEXT:-}" OMP_CONTEXT
-    [[ -n "$context" || ! -r "$machine_context" ]] || ask_context "$(tr -d '[:space:]' <"$machine_context")" "$machine_context"
-    if [[ -z "$context" ]]; then
-        default_context="${OMP_DEFAULT_CONTEXT:-}"
-        [[ -n "$default_context" ]] || default_context="$(dotfiles_overlay_value OMP_DEFAULT_CONTEXT)" || default_context=""
-        context_word "$default_context" || default_context=""
-        context="${default_context:-personal}"
-        [[ -n "$default_context" ]] || fell_back=1
+ask_context "$profile" profile
+ask_context "${OMP_CONTEXT:-}" OMP_CONTEXT
+[[ -n "$context" || ! -r "$machine_context" ]] || ask_context "$(tr -d '[:space:]' <"$machine_context")" "$machine_context"
+if [[ -z "$context" ]]; then
+    if [[ -n "${OMP_DEFAULT_CONTEXT:-}" ]]; then
+        ask_context "$OMP_DEFAULT_CONTEXT" OMP_DEFAULT_CONTEXT
+    elif default_context="$(dotfiles_overlay_value OMP_DEFAULT_CONTEXT)" && [[ -n "$default_context" ]]; then
+        ask_context "$default_context" "the overlay's OMP_DEFAULT_CONTEXT"
+    else
+        fell_back=1
     fi
+    context="${context:-personal}"
 fi
 
 local_overlay="$DOTFILES_DIR/omp/config.local.yml"
 [[ -n "$profile" ]] && local_overlay="$DOTFILES_DIR/omp/config.$profile.local.yml"
 context_overlay="$(context_path "config.$context.yml")" || context_overlay=""
 context_mcp="$(context_path "mcp.$context.json")" || context_mcp=""
-if [[ -n "$context_overlay" ]]; then
-    context_dir="${context_overlay%/*}"
-elif [[ -n "$default_context" ]]; then
-    context_dir="$DOTFILES_DIR/.secrets/dotfiles/omp"
-else
-    context_dir="$DOTFILES_DIR/omp"
-fi
+# Only personal, the last resort, can lack a file here.
+context_dir="$DOTFILES_DIR/omp"
+[[ -z "$context_overlay" ]] || context_dir="${context_overlay%/*}"
 pi_files="$overlay"
 missing_context=""
 if [[ -n "$context_overlay" ]]; then
@@ -195,21 +194,27 @@ for i in "${!passed_words[@]}"; do
     [[ "${passed_words[i]}" == "$context" ]] || passed_over+="${passed_over:+, }${passed_words[i]} (${passed_from[i]})"
 done
 if [[ -n "$passed_over" ]]; then
-    dotfiles_overlay_missing "omp: no configuration for context $passed_over here, so this session starts in $context; that configuration"
-elif [[ -n "$default_context" && -n "$missing_context" ]]; then
-    dotfiles_overlay_missing "omp: context $context, which OMP_DEFAULT_CONTEXT names,"
-elif [[ -n "$fell_back" ]]; then
+    dotfiles_overlay_missing "omp: this machine lacks config.<word>.yml or mcp.<word>.json for context $passed_over, so this session starts in $context; that configuration"
+elif [[ -n "$fell_back" && ${#passed_words[@]} -eq 0 ]]; then
     dotfiles_overlay_missing "omp: no context is named for this session, so it starts in personal; the machine's work context, OMP_DEFAULT_CONTEXT,"
 fi
 [[ ! -f "$local_overlay" ]] || pi_files+=":$local_overlay"
+# A nested launch drops the context files a launch adds, those in this checkout's omp/ or the
+# overlay's under either spelling of the checkout, and any omp/config.personal.yml. A caller's own
+# file elsewhere stays, though its name looks like a context's.
+added_context_file() {
+    case "${1%/*}" in
+        "$DOTFILES_DIR/omp" | "$DOTFILES_DIR/.secrets/dotfiles/omp" | "$HOME/.dotfiles/omp" | "$HOME/.dotfiles/.secrets/dotfiles/omp") ;;
+        *) return 1 ;;
+    esac
+    [[ "${1##*/}" =~ ^config\.(.+)\.yml$ ]] && context_word "${BASH_REMATCH[1]}"
+}
 IFS=: read -ra pi_entries <<<"${PI_CONFIG_FILES:-}"
 for entry in "${pi_entries[@]}"; do
     case "$entry" in
-        "" | "$overlay" | "$DOTFILES_DIR"/omp/config.*local.yml | */agent/config.scopes*.yml) continue ;;
+        "" | "$overlay" | "$DOTFILES_DIR"/omp/config.*local.yml | */omp/config.personal.yml | */agent/config.scopes*.yml) continue ;;
     esac
-    if [[ "$entry" =~ /omp/config\.([^/]+)\.yml$ ]] && context_word "${BASH_REMATCH[1]}"; then
-        continue
-    fi
+    ! added_context_file "$entry" || continue
     pi_files+=":$entry"
 done
 export PI_CONFIG_FILES="$pi_files"

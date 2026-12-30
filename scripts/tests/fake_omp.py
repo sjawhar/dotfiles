@@ -434,4 +434,3 @@ def write_installed(path: Path, installed: dict[str, str]) -> None:
 def read_installed(path: Path) -> dict[str, object]:
     """{ID: the version of its first record} of the installed_plugins.json at PATH."""
     return {ident: records[0]["version"] for ident, records in json.loads(path.read_text())["plugins"].items()}
-

@@ -254,6 +254,23 @@ class TimerSend(CredentialCase):
         self.assertIn("exited 1", result.stderr)
         self.assertIn("the broker refused the trade", result.stderr)
 
+    def test_a_caller_with_only_a_machine_identity_gets_the_overlays_broker_url(self) -> None:
+        """A caller that sets AGENT_SECRETS_MACHINE_IDENTITY brings its own route, so the machine's
+        route file is not read (its audience does not reach the trade); the broker URL still comes
+        from the overlay, through broker-url.sh. Without the overlay there is no URL, and envoy says
+        nothing about it: the session launcher says once per launch that the overlay is missing."""
+        result = self.send(TARGET, AGENT_SECRETS_MACHINE_IDENTITY="caller-identity")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        saw = self.credential_saw()
+        self.assertEqual((saw["AGENT_SECRETS_URL"], saw["AGENT_SECRETS_MACHINE_IDENTITY"],
+                          saw["AGENT_SECRETS_MACHINE_AUDIENCE"]), (OVERLAY_URL, "caller-identity", "<unset>"))
+        self.seen.unlink()
+        no_overlay = overlay_checkout(self.root / "no-overlay", None)
+        result = self.send(TARGET, AGENT_SECRETS_MACHINE_IDENTITY="caller-identity", DOTFILES_DIR=str(no_overlay))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.credential_saw()["AGENT_SECRETS_URL"], "<unset>")
+        self.assertNotIn("private overlay", result.stderr)
+
     def test_a_session_trades_under_its_own_session(self) -> None:
         result = self.envoy(
             "send", "--message-file", "-", TARGET, stdin="a message", OMP_SESSION_ID=SESSION

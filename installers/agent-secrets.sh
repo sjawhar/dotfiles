@@ -16,21 +16,27 @@ if [ ! -x "$HELPER_BIN" ]; then
     exit 0
 fi
 version="$(basename "$HELPER_MISE_DIR")"
-# shellcheck source=../scripts/overlay-env.sh
+# shellcheck source=SCRIPTDIR/../scripts/overlay-env.sh
 . "${DOTFILES_DIR}/scripts/overlay-env.sh"
+# The broker URL. The helper's unit reads it from env.local or the overlay's env.sh, never from
+# this shell; the login check below reads this shell's. A caller's AGENT_SECRETS_URL lets the
+# install go on, and one line says when neither file holds it for the unit.
 # shellcheck disable=SC2016
-broker_url="$(env -u AGENT_SECRETS_URL bash -c '. "$1" >/dev/null 2>&1; printf "%s" "${AGENT_SECRETS_URL-}"' agent-secrets-url "${CONF_DIR}/env.local" 2>/dev/null)" || broker_url=""
-if [ -z "$broker_url" ]; then
-    broker_url="$(dotfiles_overlay_value AGENT_SECRETS_URL)" || broker_url=""
+unit_url="$(env -u AGENT_SECRETS_URL bash -c '. "$1" >/dev/null 2>&1; printf "%s" "${AGENT_SECRETS_URL-}"' agent-secrets-url "${CONF_DIR}/env.local" 2>/dev/null)" || unit_url=""
+if [ -z "$unit_url" ]; then
+    unit_url="$(dotfiles_overlay_value AGENT_SECRETS_URL)" || unit_url=""
 fi
-if [ -z "$broker_url" ]; then
+if [ -z "$unit_url" ] && [ -z "${AGENT_SECRETS_URL-}" ]; then
     dotfiles_overlay_missing "agent-secrets: the helper is not installed or changed. AGENT_SECRETS_URL, the broker it signs for, is set by neither ~/.config/agent-secrets/env.local nor the overlay's env.sh. The address"
     exit 1
 fi
-# The marker hashes the overlay's URL, as it hashed the committed broker.env it replaces: a new
-# overlay URL restarts the helper under the same rules as a new unit, and an env.local edit does not.
-overlay_url="$(dotfiles_overlay_value AGENT_SECRETS_URL)" || overlay_url=""
-installed="${version} $({ cat "$UNIT_SRC" "${DOTFILES_DIR}/agent-secrets/agent-secrets-helper"; printf '%s\n' "$overlay_url"; } | sha256sum | cut -d' ' -f1)"
+if [ -z "$unit_url" ]; then
+    dotfiles_overlay_missing "agent-secrets: this shell sets AGENT_SECRETS_URL, but the helper's unit reads it only from ~/.config/agent-secrets/env.local or the overlay's env.sh, and neither sets it, so the helper does not start until one does. The unit's address"
+fi
+# The marker hashes the address the unit reads (env.local's, else the overlay's): a change of it
+# restarts the helper under the same rules as a new unit. An overlay address that env.local
+# overrides changes nothing the helper uses, so it does not restart it (a restart revokes grants).
+installed="${version} $({ cat "$UNIT_SRC" "${DOTFILES_DIR}/agent-secrets/agent-secrets-helper"; printf '%s\n' "$unit_url"; } | sha256sum | cut -d' ' -f1)"
 mkdir -p "${HOME}/.config/systemd/user" "$CONF_DIR"
 chmod 700 "$CONF_DIR"
 ensure_link "$UNIT_SRC" "$UNIT_DST"

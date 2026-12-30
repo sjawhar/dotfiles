@@ -108,6 +108,14 @@ class KnivesRegistryRender(RegistryCopy, unittest.TestCase):
         script.write_text(script.read_text() + "# one more comment line\n")
         self.assert_refused(self.render("--if-changed"), edited, record)
 
+    def assert_says_the_work_entries_are_left_out(self, result: subprocess.CompletedProcess[str]) -> None:
+        """stderr is one line: the overlay's sentence, which says the copy leaves out the work entries."""
+        lines = result.stderr.splitlines()
+        self.assertEqual(len(lines), 1, result.stderr)
+        self.assertTrue(lines[0].startswith("knives-registry-render: "), lines[0])
+        self.assertIn(f"(knives/repos.toml) comes from the private overlay at {self.checkout}/.secrets/dotfiles, ",
+                      lines[0])
+
     def test_an_unedited_copy_is_replaced_by_the_new_render(self) -> None:
         self.first_render()
         self.write_source(REGISTRY_V2)
@@ -115,8 +123,22 @@ class KnivesRegistryRender(RegistryCopy, unittest.TestCase):
             with self.subTest(flags=flags):
                 result = self.render(*flags)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(result.stderr, "")
+                self.assert_says_the_work_entries_are_left_out(result)
                 self.assert_copy_renders(REGISTRY_V2)
+
+    def test_without_the_overlay_the_public_registry_is_rendered_and_one_line_says_so(self) -> None:
+        """The overlay's whole registry only adds the work entries to the public one: without it the
+        render writes the public file and says, in one line, that the work entries are left out; a run
+        that writes nothing says it too. The overlay's render (the control) says nothing."""
+        for flags in ((), ("--if-changed",)):
+            with self.subTest(flags=flags):
+                result = self.render(*flags)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assert_copy_renders(REGISTRY_V1)
+                self.assert_says_the_work_entries_are_left_out(result)
+        self.write_overlay(REGISTRY_V2)
+        result = self.render()
+        self.assertEqual((result.returncode, result.stderr), (0, ""), result.stdout)
 
     def test_the_record_holds_the_sha256_of_what_the_render_wrote(self) -> None:
         self.first_render()

@@ -13,8 +13,9 @@
 #    config. Each such LINK that points at the checkout's PATH moves to the overlay's PATH when the
 #    overlay holds it; when it does not, the link stays and dotfiles_overlay_missing says what is
 #    missing.
-# A regular file, a link to anywhere else, or no link is left alone. Exits non-zero only when a link
-# it should move cannot be moved.
+# A relative target counts as the path it names from the link's directory, with "." and ".." taken
+# by name and no link followed (target_of). A regular file, a link to anywhere else, or no link is
+# left alone. Exits non-zero only when a link it should move cannot be moved.
 set -euo pipefail
 # shellcheck source=installers/lib.sh disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/../installers/lib.sh"
@@ -27,11 +28,24 @@ move() {
   printf 'overlay-relink: %s now points at %s\n' "$1" "$2"
 }
 
+# target_of LINK: LINK's target as an absolute path. A relative one is taken from LINK's directory
+# by name (realpath -ms: "." and ".." removed, no link followed), so ../../../.dotfiles/x in
+# ~/.config/systemd/user reads as ~/.dotfiles/x, as the cases below spell it, even when
+# ~/.dotfiles is itself a link.
+target_of() {
+  local target
+  target="$(readlink "$1")"
+  case "${target}" in
+    /*) printf '%s\n' "${target}" ;;
+    *) realpath -ms -- "$(dirname "$1")/${target}" ;;
+  esac
+}
+
 units="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
 shopt -s nullglob
 for link in "${units}"/* "${units}"/*/*; do
   [ -L "${link}" ] && [ ! -e "${link}" ] || continue
-  target="$(readlink "${link}")"
+  target="$(target_of "${link}")"
   case "${target}" in
     "${DOTFILES_DIR}"/.secrets/* | "${HOME}"/.dotfiles/.secrets/*) continue ;;
     "${DOTFILES_DIR}"/*) rel="${target#"${DOTFILES_DIR}"/}" ;;
@@ -50,7 +64,7 @@ done
 relink() {
   local link="$1" path="$2" what="$3" copy
   [ -L "${link}" ] || return 0
-  case "$(readlink "${link}")" in
+  case "$(target_of "${link}")" in
     "${DOTFILES_DIR}/${path}" | "${HOME}/.dotfiles/${path}") ;;
     *) return 0 ;;
   esac

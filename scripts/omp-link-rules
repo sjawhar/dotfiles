@@ -9,6 +9,14 @@
 # removes the record. Then remove each link in ~/.omp/agent/rules/ that points into the
 # checkout's omp/rules/ or the overlay's at a file that is gone: a link of this script whose rule
 # moved or was deleted. A link that points anywhere else stays.
+#
+# Extensions take the same shape. installers/omp.sh links this checkout's omp/extensions/ files by
+# name; this script links each file of the overlay's omp/extensions/ into ~/.omp/agent/extensions/,
+# unless the checkout holds a file of that name, which wins. A dangling link into the checkout's
+# omp/extensions/ (an extension that moved to the overlay) goes to the overlay's copy, linked
+# above, or, when the overlay has none, goes with one line; a dangling link into the overlay's
+# omp/extensions/ goes. When ~/.omp/agent/extensions is itself a link (an old layout, which may
+# point into the checkout), nothing is written through it: installers/omp.sh makes it a directory.
 set -euo pipefail
 # shellcheck source=installers/lib.sh disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/../installers/lib.sh"
@@ -18,6 +26,8 @@ OMP_AGENT_DIR="${HOME}/.omp/agent"
 RULES_DIR="${OMP_AGENT_DIR}/rules"
 OVERLAY_RULES="${DOTFILES_DIR}/.secrets/dotfiles/omp/rules"
 MEMORY_WANTED="${XDG_STATE_HOME:-${HOME}/.local/state}/dotfiles/memory-graph-wanted"
+EXTENSIONS_DIR="${OMP_AGENT_DIR}/extensions"
+OVERLAY_EXTENSIONS="${DOTFILES_DIR}/.secrets/dotfiles/omp/extensions"
 mkdir -p "${RULES_DIR}"
 shopt -s nullglob
 for rule in "${DOTFILES_DIR}"/omp/rules/*.md; do
@@ -56,13 +66,34 @@ fi
 for link in "${RULES_DIR}"/*.md; do
   [ -L "${link}" ] && [ ! -e "${link}" ] || continue
   case "$(readlink "${link}")" in
-    "${DOTFILES_DIR}"/omp/rules/* | "${HOME}"/.dotfiles/omp/rules/* | "${OVERLAY_RULES}"/* | "${HOME}"/.dotfiles/.secrets/dotfiles/omp/rules/*)
+    "${DOTFILES_DIR}"/omp/rules/* | "${HOME}"/.dotfiles/omp/rules/*)
+      # A rule that left this checkout: the overlay's copy is linked above once it has one; until
+      # then the link goes, and the line says which rule is missing.
+      rm -f "${link}"
+      [ -f "${OVERLAY_RULES}/$(basename "${link}")" ] ||
+        dotfiles_overlay_missing "The omp rule $(basename "${link}"), which this checkout no longer holds," ;;
+    "${OVERLAY_RULES}"/* | "${HOME}"/.dotfiles/.secrets/dotfiles/omp/rules/*)
       rm -f "${link}" ;;
   esac
 done
-for link in "${OMP_AGENT_DIR}"/extensions/*; do
-  [ -L "${link}" ] && [ ! -e "${link}" ] || continue
-  case "$(readlink "${link}")" in
-    "${DOTFILES_DIR}"/omp/extensions/* | "${HOME}"/.dotfiles/omp/extensions/*) rm -f "${link}" ;;
-  esac
-done
+if [ -L "${EXTENSIONS_DIR}" ]; then
+  echo "omp-link-rules: ${EXTENSIONS_DIR} is a link, not a directory, so the overlay's extensions are not linked into it; installers/omp.sh makes it a directory" >&2
+else
+  mkdir -p "${EXTENSIONS_DIR}"
+  for extension in "${OVERLAY_EXTENSIONS}"/*; do
+    name="$(basename "${extension}")"
+    [ -f "${extension}" ] && [ ! -e "${DOTFILES_DIR}/omp/extensions/${name}" ] || continue
+    ensure_link "${extension}" "${EXTENSIONS_DIR}/${name}"
+  done
+  for link in "${EXTENSIONS_DIR}"/*; do
+    [ -L "${link}" ] && [ ! -e "${link}" ] || continue
+    case "$(readlink "${link}")" in
+      "${DOTFILES_DIR}"/omp/extensions/* | "${HOME}"/.dotfiles/omp/extensions/*)
+        rm -f "${link}"
+        [ -f "${OVERLAY_EXTENSIONS}/$(basename "${link}")" ] ||
+          dotfiles_overlay_missing "The omp extension $(basename "${link}"), which this checkout no longer holds," ;;
+      "${OVERLAY_EXTENSIONS}"/* | "${HOME}"/.dotfiles/.secrets/dotfiles/omp/extensions/*)
+        rm -f "${link}" ;;
+    esac
+  done
+fi

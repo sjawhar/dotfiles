@@ -128,6 +128,7 @@ class AgentSessionOverlay(unittest.TestCase):
 
     def test_the_overlay_names_the_context_and_the_slack_secret_over_the_callers(self) -> None:
         self.overlay.env_sh('OMP_DEFAULT_CONTEXT=work\nSLACK_POST_SECRET_NAME="EXAMPLE_SLACK_BOT"\n')
+        _ = self.overlay.hook("10-noop.sh", ":\n")
         _, values, stderr = self.launch(OMP_CONTEXT="personal", SLACK_POST_SECRET_NAME="LEGION_SLACK_BOT_TOKEN")
         self.assertEqual((values["OMP_CONTEXT"], values["SLACK_POST_SECRET_NAME"]), ("work", "EXAMPLE_SLACK_BOT"))
         self.assertEqual(overlay_lines(stderr), [], stderr)
@@ -179,6 +180,15 @@ class AgentSessionOverlay(unittest.TestCase):
         _, values, stderr = self.launch()
         self.assertEqual(values["HOOK_ORDER"], "12")
         self.assertEqual(len(overlay_lines(stderr)), 1, stderr)
+
+    def test_an_overlay_without_hooks_names_only_the_hooks(self) -> None:
+        self.overlay.env_sh("OMP_DEFAULT_CONTEXT=work\nSLACK_POST_SECRET_NAME=EXAMPLE_SLACK_BOT\n")
+        _, values, stderr = self.launch()
+        self.assertEqual(values["OMP_CONTEXT"], "work")
+        lines = overlay_lines(stderr)
+        self.assertEqual(len(lines), 1, stderr)
+        self.assertIn("agent-session.d", lines[0])
+        self.assertNotIn("OMP_DEFAULT_CONTEXT", lines[0])
 
 
 class ShimOverlay(unittest.TestCase):
@@ -238,6 +248,15 @@ class ShimOverlay(unittest.TestCase):
         self.assertTrue(lines[0].startswith("claude: "), lines)
         self.assertIn("agent-session.d", lines[0])
 
+    def test_an_overlay_without_hooks_says_so_and_claude_runs(self) -> None:
+        self.overlay.env_sh("OTHER=1\n")
+        args, _, stderr = self.shim("claude", "--version")
+        self.assertEqual(args, ["--version"])
+        lines = overlay_lines(stderr)
+        self.assertEqual(len(lines), 1, stderr)
+        self.assertTrue(lines[0].startswith("claude: "), lines)
+        self.assertIn("agent-session.d", lines[0])
+
 
 def login_home() -> str:
     return pwd.getpwnam(getpass.getuser()).pw_dir
@@ -254,8 +273,9 @@ DSN_SKIP = next((why for test, why in (
 @unittest.skipIf(DSN_SKIP, DSN_SKIP)
 class OmpSessionDsnProxyUnit(unittest.TestCase):
     """omp-session-dsn --ensure, on a host with no session-database marker, asks systemd whether the
-    proxy unit OMP_SESSION_SQL_PROXY_UNIT names is enabled; with no name it asks nothing and passes.
-    HOME must be the login home for the question to be asked at all."""
+    proxy unit OMP_SESSION_SQL_PROXY_UNIT names is enabled; with no name it asks nothing and passes,
+    and one line names the overlay when its env.sh lacks the name. HOME must be the login home for the
+    question to be asked at all."""
 
     root: Path = Path()
     overlay: Overlay  # pyright: ignore[reportUninitializedInstanceVariable]
@@ -292,11 +312,20 @@ class OmpSessionDsnProxyUnit(unittest.TestCase):
         self.assertEqual(self.asked(), ["--user is-enabled --quiet caller-proxy.service"])
 
     def test_without_a_unit_name_nothing_is_asked_and_the_host_is_not_on_sql(self) -> None:
+        """With no env.sh the launcher that runs --ensure (agent-session) has said once in this launch
+        that the overlay is missing, so --ensure adds no line. An env.sh that lacks the name, or holds
+        it empty, is an old overlay copy nobody else names: one line says so. Neither asks systemd."""
         done = self.ensure()
         self.assertEqual((done.returncode, done.stderr, self.asked()), (0, "", []))
-        self.overlay.env_sh("OTHER=1\n")
-        done = self.ensure()
-        self.assertEqual((done.returncode, done.stderr, self.asked()), (0, "", []))
+        for text in ("OTHER=1\n", "OMP_SESSION_SQL_PROXY_UNIT=\n"):
+            with self.subTest(env_sh=text):
+                self.overlay.env_sh(text)
+                done = self.ensure()
+                self.assertEqual((done.returncode, self.asked()), (0, []), done.stderr)
+                self.assertEqual(len(done.stderr.splitlines()), 1, done.stderr)
+                [line] = overlay_lines(done.stderr)
+                self.assertTrue(line.startswith("omp-session-dsn: "), line)
+                self.assertIn(f"(OMP_SESSION_SQL_PROXY_UNIT) {SENTENCE} {self.overlay.root}", line)
 
 
 if __name__ == "__main__":

@@ -67,7 +67,7 @@ of a checkout other than `~/.dotfiles` does:
   never judges `KNIVES REGISTRY NOT WRITTEN`. A run of another checkout on `~/.dotfiles`' file,
   named by `--state` (by any spelling of its path), records nothing: it takes that file's lock,
   so it never runs beside the timer's run, and reads the file, but commits nothing to it.
-  `~/.dotfiles`' conditions, `tools_ok_head`, `head`, `target`, `last_outcome`,
+  `~/.dotfiles`' conditions, `tools_ok_head`, `tools_ok_overlay`, `head`, `target`, `last_outcome`,
   `last_run` and `fetch_failures` stay byte for byte as they were, commits made
   mid-run included. That run opens and clears no condition, so it writes no report: each problem
   it found is a line of its output that starts `not recorded: <repo> is not ~/.dotfiles, and <file>
@@ -153,7 +153,10 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    another `--repo` (or `DOTFILES_DIR`) logs
    `registry: <repo> is not ~/.dotfiles; knives registry copy not written` and writes no copy.
 7. After a fast-forward of the checkout or of its overlay (the overlay's rules, links and installer
-   change with it), and until tools pass at HEAD, the tools step. Its parts, in order:
+   change with it), and until tools pass at HEAD (in `~/.dotfiles`: at HEAD with the overlay at its
+   own HEAD, or absent, so an overlay a person moved by hand with
+   `git -C ~/.dotfiles/.secrets pull --ff-only`, or one that appeared, runs the step again), the
+   tools step. Its parts, in order:
    - `scripts/overlay-relink`, only for `~/.dotfiles`, when the checkout has it, first, so the
      reload below reads what it moved. A link in the systemd user directory, or in one of its
      `*.wants/` directories, to a file of the checkout (by either spelling of the checkout) that is
@@ -226,8 +229,9 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    `PI_CODING_AGENT_DIR` from its environment.
 
    A report when any part fails; the next run retries any marketplace plugin still below its
-   entry. The run judges `TOOLS NOT INSTALLED` and records a pass at HEAD (`tools_ok_head`) in the
-   state file it uses (rule B, above). In `~/.dotfiles` the pass line is
+   entry. The run judges `TOOLS NOT INSTALLED` and records a pass at HEAD (`tools_ok_head`), in
+   `~/.dotfiles` with the overlay's HEAD or `absent` (`tools_ok_overlay`; a state file without it
+   runs the step once), in the state file it uses (rule B, above). In `~/.dotfiles` the pass line is
    `tools: daemon-reload, mise install, frozen Bun install, marketplace pins, Claude Code plugins,
    the pin check and the overlay's installer passed`, and in another `--repo` it is
    `tools: mise install, frozen Bun install and the pin check passed; daemon-reload, rules,
@@ -325,7 +329,9 @@ reports it and moves, while another checkout with none only logs it; an overlay 
 `dotfiles/env.sh` is reported, holds nothing and clears once the file arrives; and a fast-forward of
 the overlay alone runs the tools step. `ToolsHooks` checks the tools step's order, the user
 manager's reload and its no-manager case, `scripts/overlay-relink` before the reload, Claude
-Code's updater and the overlay's installer, and that another checkout runs none of them. `PinCheck` checks both pin lines
+Code's updater and the overlay's installer, and that another checkout runs none of them; an overlay
+moved by hand or one that appears runs the step again, a state file without `tools_ok_overlay` runs
+it once, and a condition still open for a new reason logs that reason once. `PinCheck` checks both pin lines
 and their failures. Marketplace cases use the fake omp of `scripts/tests/fake_omp.py` (below) as
 `shims/omp`, set to rewrite the tracked lock on every call, so a clean lock after a run shows that
 follow put it back. They cover upgrades, a plugin above its entry (no omp command for it), one
@@ -355,7 +361,8 @@ checkout, and a `~/.dotfiles` with no overlay installer, run none and say so.
 the checkout moves to the overlay's copy, and its enable link reads it again; one the overlay lacks
 stays with one line; a live unit link and one outside the checkout stay; an old gws or mailbox link,
 by either spelling of the checkout, moves to the overlay's copy; without the copy it stays with one
-line; a file, a link elsewhere or no link is left alone.
+line; a file, a link elsewhere or no link is left alone; a relative link, unit or gws/mailbox, counts
+as the path it names from its directory.
 `test_omp_link_rules` runs `scripts/omp-link-rules` in a scratch `$HOME`: public and overlay rules,
 a rule of the checkout winning over the overlay's, the memory-graph rule's move to the overlay
 (either spelling of the old link, and the overlay without the rule), the record that brings the

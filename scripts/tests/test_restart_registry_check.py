@@ -18,6 +18,7 @@ carefully are exactly the ones who will stop reading it when it cries wolf.
 
 from __future__ import annotations
 
+import importlib.machinery
 import importlib.util
 import os
 import subprocess
@@ -28,12 +29,11 @@ SCRIPT = Path(__file__).resolve().parent.parent / "restart-registry-check"
 
 
 def load():
-    spec = importlib.util.spec_from_loader(
-        "restart_registry_check",
-        importlib.machinery.SourceFileLoader("restart_registry_check", str(SCRIPT)),
-    )
+    loader = importlib.machinery.SourceFileLoader("restart_registry_check", str(SCRIPT))
+    spec = importlib.util.spec_from_loader("restart_registry_check", loader)
+    assert spec is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    loader.exec_module(module)
     return module
 
 
@@ -90,15 +90,18 @@ MNT_PATH = "/mnt/nvme/sami/notes/plan"
 
 def check(tmp_path: Path, *, overlay: str | None, env_roots: str = "", private_mounts: str | None = "",
           other_mounts: dict[str, str] | None = None, public_mounts: str | None = None,
+          home_public_mounts: str | None = None, dotfiles_env: bool = True,
           after: str = "") -> subprocess.CompletedProcess[str]:
     """The script, run on one auto_restart entry whose box has no bind for WORK_PATH or MNT_PATH, both named on its
     after= line with AFTER; with a private overlay whose env.sh holds OVERLAY (None: no overlay), whose
     agentbox/mounts holds PRIVATE_MOUNTS (None: the overlay lacks that file) and whose agentbox/ holds OTHER_MOUNTS
-    (file name: text), the public agentbox/mounts holding PUBLIC_MOUNTS (None: no such file), and
-    RESTART_REGISTRY_ROOTS set to ENV_ROOTS in the environment."""
-    registry, good, home, dot = (tmp_path / name for name in ("registry", "good", "home", "dotfiles"))
+    (file name: text), the public agentbox/mounts holding PUBLIC_MOUNTS (None: no such file), all in the checkout
+    DOTFILES_DIR names (with DOTFILES_ENV) or else in ~/.dotfiles; ~/.dotfiles/agentbox/mounts holding
+    HOME_PUBLIC_MOUNTS when DOTFILES_DIR names another checkout; and RESTART_REGISTRY_ROOTS set to ENV_ROOTS."""
+    registry, good, home = (tmp_path / name for name in ("registry", "good", "home"))
+    dot = tmp_path / "dotfiles" if dotfiles_env else home / ".dotfiles"
     for d in (registry, good, home, dot):
-        d.mkdir()
+        d.mkdir(parents=True, exist_ok=True)
     _ = (registry / f"{SID}.entry").write_text(
         f"session={SID}\nresume=agentbox new repo -- omp --resume {SID}\nafter=read {WORK_PATH} and {MNT_PATH}{after}\n")
     if overlay is not None:
@@ -109,9 +112,16 @@ def check(tmp_path: Path, *, overlay: str | None, env_roots: str = "", private_m
         for name, text in (other_mounts or {}).items():
             _ = (dot / ".secrets" / "dotfiles" / "agentbox" / name).write_text(text)
     if public_mounts is not None:
-        (home / ".dotfiles" / "agentbox").mkdir(parents=True)
-        _ = (home / ".dotfiles" / "agentbox" / "mounts").write_text(public_mounts)
-    env = {**os.environ, "HOME": str(home), "DOTFILES_DIR": str(dot), "RESTART_REGISTRY_ROOTS": env_roots}
+        (dot / "agentbox").mkdir(parents=True, exist_ok=True)
+        _ = (dot / "agentbox" / "mounts").write_text(public_mounts)
+    if home_public_mounts is not None:
+        (home / ".dotfiles" / "agentbox").mkdir(parents=True, exist_ok=True)
+        _ = (home / ".dotfiles" / "agentbox" / "mounts").write_text(home_public_mounts)
+    env = {**os.environ, "HOME": str(home), "RESTART_REGISTRY_ROOTS": env_roots}
+    if dotfiles_env:
+        env["DOTFILES_DIR"] = str(dot)
+    else:
+        _ = env.pop("DOTFILES_DIR", None)
     return subprocess.run([sys.executable, str(SCRIPT), "--registry", str(registry), "--known-good", str(good)],
                           env=env, capture_output=True, text=True, timeout=60, check=False)
 
@@ -154,46 +164,108 @@ def test_an_overlay_without_the_name_is_the_generic_roots_alone(tmp_path: Path):
 HOME_PATHS = " ~/private-share/notes/plan ~/public-share/notes/plan ~/nowhere/notes/plan"
 
 
+def host_dirs(tmp_path: Path) -> Path:
+    """The fixture's host directories a row names: ~/public-share, since an ro row covers a path only when it
+    exists, and DISK/notes, a host path outside the home that an absolute row names (returned). The after= path
+    under it is found by passing TMP_PATH as a root."""
+    (tmp_path / "home" / "public-share").mkdir(parents=True)
+    notes = tmp_path / "disk" / "notes"
+    notes.mkdir(parents=True)
+    return notes
+
+
 def test_the_overlays_mounts_cover_their_rows_beside_the_public_ones(tmp_path: Path):
     """A relative row is a home path; an absolute row, a host path the overlay names, is its own path."""
-    done = check(tmp_path, overlay="RESTART_REGISTRY_ROOTS=/work-ext4\n",
-                 private_mounts="rw private-share\nrw /mnt/nvme/sami/notes/\n", public_mounts="ro public-share/\n",
-                 after=HOME_PATHS)
+    notes = host_dirs(tmp_path)
+    done = check(tmp_path, overlay="RESTART_REGISTRY_ROOTS=/work-ext4\n", env_roots=f"/work-ext4:{tmp_path}",
+                 private_mounts=f"rw private-share\nrw {notes}/\n", public_mounts="ro public-share/\n",
+                 after=f"{HOME_PATHS} {notes}/plan")
     home = tmp_path / "home"
     assert done.returncode == 0, done.stderr
     assert f"{home}/nowhere/notes/plan" in unseen(done), "a path under no row is not reported, so the rest cannot fail"
-    assert WORK_PATH in unseen(done), done.stdout
+    assert WORK_PATH in unseen(done) and MNT_PATH in unseen(done), done.stdout
     assert f"{home}/private-share" not in unseen(done), done.stdout
     assert f"{home}/public-share" not in unseen(done), done.stdout
-    assert MNT_PATH not in unseen(done), done.stdout
+    assert str(notes) not in unseen(done), done.stdout
     assert "private overlay" not in done.stderr
 
 
 def test_each_overlay_mounts_file_counts_and_each_is_optional(tmp_path: Path):
     """The overlay may keep its rows in agentbox/mounts.<name> files with no agentbox/mounts at all; a file whose
     name only starts like one (mountsfoo) is not read."""
-    done = check(tmp_path, overlay="RESTART_REGISTRY_ROOTS=/work-ext4\n", private_mounts=None,
-                 other_mounts={"mounts.work": "rw private-share\nrw /mnt/nvme/sami/notes\n",
+    notes = host_dirs(tmp_path)
+    done = check(tmp_path, overlay="RESTART_REGISTRY_ROOTS=/work-ext4\n", env_roots=f"/work-ext4:{tmp_path}",
+                 private_mounts=None,
+                 other_mounts={"mounts.work": f"rw private-share\nrw {notes}\n",
                                "mountsfoo": "rw nowhere\n"},
-                 public_mounts="ro public-share/\n", after=HOME_PATHS)
+                 public_mounts="ro public-share/\n", after=f"{HOME_PATHS} {notes}/plan")
     home = tmp_path / "home"
     assert done.returncode == 0, done.stderr
     assert f"{home}/nowhere/notes/plan" in unseen(done), done.stdout
     assert f"{home}/private-share" not in unseen(done), done.stdout
     assert f"{home}/public-share" not in unseen(done), done.stdout
-    assert MNT_PATH not in unseen(done), done.stdout
+    assert str(notes) not in unseen(done), done.stdout
     assert "private overlay" not in done.stderr
 
 
 def test_an_overlay_without_mounts_keeps_the_public_rows_and_says_so_once(tmp_path: Path):
-    done = check(tmp_path, overlay="RESTART_REGISTRY_ROOTS=/work-ext4\n", private_mounts=None,
-                 public_mounts="ro public-share/\n", after=HOME_PATHS)
+    notes = host_dirs(tmp_path)
+    done = check(tmp_path, overlay="RESTART_REGISTRY_ROOTS=/work-ext4\n", env_roots=f"/work-ext4:{tmp_path}",
+                 private_mounts=None,
+                 public_mounts="ro public-share/\n", after=f"{HOME_PATHS} {notes}/plan")
     home = tmp_path / "home"
     assert done.returncode == 0, done.stderr
     assert f"{home}/private-share/notes/plan" in unseen(done), done.stdout
     assert f"{home}/nowhere/notes/plan" in unseen(done), done.stdout
+    assert f"{notes}/plan" in unseen(done), done.stdout
     assert f"{home}/public-share" not in unseen(done), done.stdout
     lines = done.stderr.splitlines()
     assert len(lines) == 1, done.stderr
     assert "agentbox/mounts" in lines[0] and "comes from the private overlay at" in lines[0], lines[0]
     assert "RESTART_REGISTRY_ROOTS" not in lines[0], lines[0]
+
+
+def test_only_a_row_agentbox_binds_covers_a_path(tmp_path: Path):
+    """scripts/agentbox binds `rw` and `ro` rows alone; an ro row only when its path exists; an rw row also when it
+    makes the path (a home path, or an absolute one whose row says `make` and whose parent is a directory); and
+    where an ro and an rw row name one path, the ro one, so a path absent then is not made. A row it leaves out
+    covers nothing here."""
+    home, disk = tmp_path / "home", tmp_path / "disk"
+    for top in (home, disk):
+        for name in ("banned", "ro-present"):
+            (top / name).mkdir(parents=True)
+    rows = ("ban banned\nro ro-present\nro ro-absent\nrw rw-absent\nrw both\nro both\n"
+            + f"ban {disk}/banned\nro {disk}/ro-present\nro {disk}/ro-absent\nrw {disk}/rw-made make\n"
+            + f"rw {disk}/rw-unmade\nrw {tmp_path}/no-parent/x make\nrw {disk}/both make\nro {disk}/both\n")
+    covered = [f"{home}/ro-present", f"{home}/rw-absent", f"{disk}/ro-present", f"{disk}/rw-made"]
+    left_out = [f"{home}/banned", f"{home}/ro-absent", f"{home}/both", f"{disk}/banned", f"{disk}/ro-absent",
+                f"{disk}/rw-unmade", f"{tmp_path}/no-parent/x", f"{disk}/both"]
+    done = check(tmp_path, overlay="OTHER=1\n", env_roots=str(tmp_path), private_mounts=rows,
+                 after="".join(f" {path}/plan" for path in covered + left_out))
+    assert done.returncode == 0, done.stderr
+    for path in covered:
+        assert f"{path}/plan" not in unseen(done), done.stdout
+    for path in left_out:
+        assert f"{path}/plan" in unseen(done), done.stdout
+    assert not (disk / "rw-made").exists() and not (disk / "both").exists(), "the check is read-only"
+
+
+def test_the_public_and_private_rows_come_from_one_checkout(tmp_path: Path):
+    """scripts/agentbox reads its public and private rows under one DOTFILES_DIR, so this does: the rows of
+    ~/.dotfiles count only when DOTFILES_DIR is unset, and then the overlay's under ~/.dotfiles count too."""
+    done = check(tmp_path / "set", overlay="OTHER=1\n", env_roots="/work-ext4", public_mounts="rw dot-share\n",
+                 home_public_mounts="rw home-share\n", after=" ~/dot-share/plan ~/home-share/plan")
+    home = tmp_path / "set" / "home"
+    assert done.returncode == 0, done.stderr
+    assert f"{home}/home-share/plan" in unseen(done), done.stdout
+    assert f"{home}/dot-share/plan" not in unseen(done), done.stdout
+
+    done = check(tmp_path / "unset", overlay="OTHER=1\n", env_roots="/work-ext4", dotfiles_env=False,
+                 private_mounts="rw private-share\n", public_mounts="rw home-share\n",
+                 after=" ~/home-share/plan ~/private-share/plan ~/nowhere/plan")
+    home = tmp_path / "unset" / "home"
+    assert done.returncode == 0, done.stderr
+    assert f"{home}/nowhere/plan" in unseen(done), done.stdout
+    assert f"{home}/home-share/plan" not in unseen(done), done.stdout
+    assert f"{home}/private-share/plan" not in unseen(done), done.stdout
+    assert "private overlay" not in done.stderr, done.stderr

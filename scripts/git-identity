@@ -101,9 +101,15 @@ case "${1-}" in
         exit 0
         ;;
     *)
+        # A name the present overlay's git/identities does not define is unknown. Where the overlay,
+        # its git/identities or any name in it is missing, the name may be one the overlay defines,
+        # so the overlay's sentence is the one line.
         EMAIL="$(overlay_email "$1")" || {
-            echo "unknown identity: $1 (want tl, cm, nr$(overlay_names))" >&2
-            dotfiles_overlay_missing "An identity named $1"
+            if [ -n "$(overlay_names)" ]; then
+                echo "unknown identity: $1 (want tl, cm, nr$(overlay_names))" >&2
+            else
+                dotfiles_overlay_missing "An identity named $1"
+            fi
             exit 1
         }
         ;;

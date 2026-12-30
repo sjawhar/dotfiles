@@ -221,33 +221,40 @@ class GcloudSdkInstallerTest(unittest.TestCase):
         again = self.run_installer()
         self.assertEqual([call for call in again if "get-credentials manager" in call], [])
 
-    def test_without_the_overlay_the_sdk_is_installed_and_no_context_is_written(self) -> None:
-        """No env.sh: the SDK steps run, no cluster is asked for credentials, no kubeconfig is
-        written, and the installer says where the cluster list comes from and exits non-zero."""
-        self.overlay_env.unlink()
-        self.env["STUB_CONTEXT"] = ""
-        result = self.run_raw()
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+    def assert_no_context_and_one_sentence(self, result: subprocess.CompletedProcess[str], names: str) -> None:
+        """The installer exited 0, so devbox/install.sh (set -e) goes on to its later steps; the SDK
+        steps ran; no cluster was asked for credentials and no kubeconfig was written; and one line
+        says which names the overlay lacks and where it comes from."""
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = (self.log / "gcloud.argv").read_text().splitlines()
         self.assertIn("config set --installation core/disable_file_logging true", calls)
+        self.assertTrue([call for call in calls if call.startswith("auth configure-docker ")], calls)
+        self.assertTrue((self.home / ".local" / "bin" / "docker-credential-gcloud").is_symlink())
+        self.assertIn("gcloud-sdk: docker credHelpers now route", result.stdout)
         self.assertEqual([call for call in calls if "get-credentials" in call], [])
         self.assertFalse((self.home / ".kube" / "config.d").exists())
         self.assertFalse((self.home / ".kube" / "config").exists())
-        self.assertIn("KUBE_PROJECT,KUBE_CLUSTERS,KUBE_DEFAULT_CONTEXT,KUBE_DNS_CLUSTERS", result.stderr)
-        self.assertIn("comes from the private overlay at", result.stderr)
-        self.assertIn(str(self.overlay_env.parent), result.stderr)
         kubectl = self.log / "kubectl.argv"
         self.assertNotIn("use-context", kubectl.read_text() if kubectl.exists() else "")
+        lines = [line for line in result.stderr.splitlines() if "comes from the private overlay at" in line]
+        self.assertEqual(len(lines), 1, result.stderr)
+        self.assertIn(f"({names}) comes from the private overlay at {self.overlay_env.parent}", lines[0])
 
-    def test_an_overlay_without_one_name_writes_no_context_and_names_it(self) -> None:
+    def test_without_the_overlay_the_sdk_is_installed_no_context_is_written_and_it_exits_0(self) -> None:
+        """No env.sh: the work kube contexts only add to the public install, so the installer does
+        the SDK steps, says once where the cluster list comes from, and exits 0."""
+        self.overlay_env.unlink()
+        self.env["STUB_CONTEXT"] = ""
+        self.assert_no_context_and_one_sentence(self.run_raw(),
+                                                "KUBE_PROJECT,KUBE_CLUSTERS,KUBE_DEFAULT_CONTEXT,KUBE_DNS_CLUSTERS")
+
+    def test_an_overlay_without_one_name_writes_no_context_names_it_and_exits_0(self) -> None:
         """An old overlay copy that lacks KUBE_DNS_CLUSTERS would write IP contexts for clusters
         that need the DNS endpoint, so a missing name stops the cluster step as a missing file does."""
         self.overlay_env.write_text("".join(line + "\n" for line in OVERLAY_ENV.splitlines()
                                             if not line.startswith("KUBE_DNS_CLUSTERS=")))
-        result = self.run_raw()
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("(KUBE_DNS_CLUSTERS) comes from the private overlay", result.stderr)
-        self.assertEqual([c for c in (self.log / "gcloud.argv").read_text().splitlines() if "get-credentials" in c], [])
+        self.env["STUB_CONTEXT"] = ""
+        self.assert_no_context_and_one_sentence(self.run_raw(), "KUBE_DNS_CLUSTERS")
 
     def test_a_value_the_caller_exports_wins_over_the_overlay(self) -> None:
         self.env.update({"KUBE_PROJECT": "caller-project", "KUBE_CLUSTERS": "solo europe-west1",

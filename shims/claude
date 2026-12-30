@@ -107,7 +107,8 @@ overlay_reader="${self%/*}/../scripts/overlay-env.sh"
 if [[ -r "$overlay_reader" ]]; then
     # shellcheck source=SCRIPTDIR/../scripts/overlay-env.sh
     . "$overlay_reader"
-    dotfiles_overlay_file env.sh >/dev/null || dotfiles_overlay_missing "$name: the directory of session hooks (agent-session.d)"
+    hooks=("$DOTFILES_DIR"/.secrets/dotfiles/agent-session.d/*.sh)
+    [[ -f "${hooks[0]-}" ]] || dotfiles_overlay_missing "$name: the session hooks (agent-session.d/*.sh)"
     for hook in "$DOTFILES_DIR"/.secrets/dotfiles/agent-session.d/*.sh; do
         [[ -f "$hook" && -r "$hook" ]] || continue
         set +eu

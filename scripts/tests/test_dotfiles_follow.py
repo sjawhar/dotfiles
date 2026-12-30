@@ -254,8 +254,9 @@ class Harness(unittest.TestCase):
         return json.loads(self.state.read_text())
 
     def tools_passed(self) -> None:
-        """A state whose tools step already passed at HEAD, so a run skips that step."""
-        self.state.write_text(json.dumps({"tools_ok_head": self.head()}))
+        """A state whose tools step already passed at HEAD, with the overlay at its HEAD, so a run
+        skips that step."""
+        self.state.write_text(json.dumps({"tools_ok_head": self.head(), "tools_ok_overlay": self.overlay_head()}))
 
     def show(self, case: str, messages: list[str], before: dict, after: dict) -> None:
         print(f"\n===== {case}: {len(messages)} report(s) in the run's log", file=sys.stderr)
@@ -694,6 +695,15 @@ class PinCheck(Harness):
         self.assertFalse(passed)
         self.assertTrue(lines[0].startswith(f"FAIL knives: want 'knives {PIN}', got: "), lines)
 
+    def test_a_mise_that_fails_silently_fails_the_check(self) -> None:
+        """`mise ls --missing` that exits 1 and prints nothing is a failure, not "nothing missing"."""
+        mise = self.fakebin / "mise"
+        mise.write_text('#!/bin/sh\n[ "$1" = ls ] && exit 1\nexit 0\n')
+        mise.chmod(0o755)
+        passed, lines = FOLLOW.check_pins(self.repo, 30, {})
+        self.assertFalse(passed)
+        self.assertEqual(lines[1], "FAIL mise ls --missing exited 1: ")
+
 
 class OverlayFollow(Harness):
     """Step 0: the private overlay, ~/.dotfiles/.secrets, follows its upstream by fast-forward
@@ -981,6 +991,84 @@ class ToolsHooks(Harness):
         self.assertTrue((other / "scripts/overlay-relink").is_file(), "control: the clone has it")
         self.logged_run(1_000_000.0, repo=other)
         self.assertFalse([line for line in self.fake_lines() if line.startswith("relink ")])
+
+    def overlay_installs(self) -> int:
+        return len([line for line in self.fake_lines() if line.startswith("overlay install")])
+
+    def test_an_overlay_a_person_updated_by_hand_runs_the_tools_step_again(self) -> None:
+        """The review's case: a tools pass kept by HEAD alone let the recovery that
+        dotfiles_overlay_missing names, `git -C ~/.dotfiles/.secrets pull --ff-only`, leave HEAD
+        where it was, the run said ok, and the overlay's installer never ran. The pass is kept by
+        the pair (HEAD, the overlay's HEAD). Control: a run that moves neither skips the step."""
+        self.with_overlay_installer()
+        before = self.overlay_head()
+        self.assertEqual(self.run_follow(now=1_000_000.0), [])
+        self.assertEqual(self.overlay_installs(), 1)
+        self.assertEqual(self.state_data()["tools_ok_overlay"], before)
+        lines = self.logged_run(1_000_600.0)
+        self.assertEqual(self.overlay_installs(), 1, "control: nothing moved, so the tools step is skipped")
+        self.assertNotIn(TOOLS_PASSED, lines)
+        head = self.head()
+        tip = self.commit_overlay("a new value", **{"dotfiles/env.sh": "EXAMPLE_HOST=devbox2\n"})
+        self.sh("git", "pull", "-q", "--ff-only", cwd=self.overlay)
+        lines = self.logged_run(1_001_200.0)
+        self.assertEqual((self.head(), self.overlay_head()), (head, tip))
+        self.assertTrue([line for line in lines if "; overlay: current;" in line], "the run itself moved nothing")
+        self.assertEqual(self.overlay_installs(), 2, lines)
+        self.assertIn(
+            f"tools: the private overlay is at {tip[:12]}, and the last tools pass at this HEAD had it at"
+            f" {before[:12]}; the tools step runs again",
+            lines,
+        )
+        self.assertIn(TOOLS_PASSED, lines)
+        self.assertEqual((self.state_data()["tools_ok_overlay"], self.state_data()["last_outcome"]), (tip, "ok"))
+        self.logged_run(1_001_800.0)
+        self.assertEqual(self.overlay_installs(), 2, "the new pair is recorded, so the next run skips the step")
+
+    def test_an_overlay_that_appears_runs_the_tools_step_again(self) -> None:
+        self.with_overlay_installer()
+        aside = Path(self.tmp.name) / "overlay-aside"
+        self.overlay.rename(aside)
+        messages = self.run_follow(now=1_000_000.0)
+        self.assertIn("~/.dotfiles has no private overlay", messages[0])
+        self.assertEqual(self.state_data()["tools_ok_overlay"], "absent")
+        self.assertEqual(self.overlay_installs(), 0)
+        aside.rename(self.overlay)
+        cleared = self.run_follow(now=1_000_600.0)
+        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED cleared", cleared[0])
+        self.assertEqual(self.overlay_installs(), 1)
+        self.assertEqual(self.state_data()["tools_ok_overlay"], self.overlay_head())
+
+    def test_a_state_file_from_before_the_pair_runs_the_tools_step_once(self) -> None:
+        self.with_overlay_installer()
+        self.state.write_text(json.dumps({"tools_ok_head": self.head()}))
+        lines = self.logged_run(1_000_000.0)
+        self.assertEqual(self.overlay_installs(), 1, lines)
+        self.assertIn(
+            f"tools: the private overlay is at {self.overlay_head()[:12]}, and the last tools pass at this HEAD"
+            " had it at no recorded commit; the tools step runs again",
+            lines,
+        )
+        self.logged_run(1_000_600.0)
+        self.assertEqual(self.overlay_installs(), 1, "the pair is recorded now, so the next run skips the step")
+
+    def test_a_condition_still_open_for_a_new_reason_logs_the_reason_once(self) -> None:
+        """A condition is reported once, when it opens. A later run that finds it for another reason
+        logs one line with that reason and sends nothing; a run that finds the same reason logs none."""
+        os.environ["FAKE_MISE_RC"] = "1"
+        messages = self.run_follow(now=1_000_000.0)
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("TOOLS NOT INSTALLED: `mise install` in ~/.dotfiles exited 1:", messages[0])
+        os.environ["FAKE_MISE_RC"] = "0"
+        os.environ["FAKE_BUN_RC"] = "1"
+        lines = self.logged_run(1_000_600.0)
+        still = [line for line in lines if line.startswith("TOOLS NOT INSTALLED is still open, now because: ")]
+        self.assertEqual(len(still), 1, lines)
+        self.assertIn("`bun install --frozen-lockfile` in ~/.dotfiles/omp/plugins exited 1:", still[0])
+        self.assertEqual(self.state_data()["incidents"]["tools"]["why"], still[0].partition("now because: ")[2])
+        self.assertEqual(self.state_data()["incidents"]["tools"]["opened_at"], 1_000_000.0)
+        lines = self.logged_run(1_001_200.0)
+        self.assertEqual([line for line in lines if "is still open" in line], [], "the same reason again: no line")
 
 
 STATE_PRIOR = {"last_run": 990_000.0, "incidents": {"tools": {"why": "open", "opened_at": 1.0}}}

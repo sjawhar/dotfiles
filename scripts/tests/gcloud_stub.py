@@ -1,11 +1,11 @@
 """A stand-in gcloud for the tests of scripts/fleet-alert and of the box tools that post through it.
 
 `gcloud_env(directory)` writes the stand-in into DIRECTORY/bin and returns the settings that put it
-first on PATH, record each call in DIRECTORY/gcloud.calls, name a test topic and publisher, and keep
-the helper's refusal log in DIRECTORY/refusals.log. `published(directory)` reads back each publish:
-its topic, the access token it was given, and its notification. `calls(directory)` reads back the
-kind of each call: `mint <account>`, `adc` or `publish`. `refusals(directory)` reads back the
-refusal log's lines.
+first on PATH, record each call in DIRECTORY/gcloud.calls, name a test topic, publisher and origin,
+and keep the helper's refusal log in DIRECTORY/refusals.log. `published(directory)` reads back
+each publish: its topic, the access token it was given, and its notification. `calls(directory)`
+reads back the kind of each call: `mint <account>`, `adc` or `publish`. `refusals(directory)`
+reads back the refusal log's lines.
 
 The stand-in answers `auth application-default print-access-token` with a token (`minted-token`
 with --impersonate-service-account, `adc-token` without), and `pubsub topics publish TOPIC
@@ -25,6 +25,7 @@ from pathlib import Path
 FLEET_ALERT = Path(__file__).resolve().parents[1] / "fleet-alert"
 TOPIC = "projects/test-project/topics/alerts-to-slack"
 PUBLISHER = "publisher@test-project.example"
+ORIGIN = "test-origin"
 
 STUB = r"""#!/bin/bash
 rec=${STUB_GCLOUD_RECORD:?}
@@ -78,6 +79,7 @@ def gcloud_env(directory: Path) -> dict[str, str]:
         "STUB_GCLOUD_RECORD": str(directory / "gcloud.calls"),
         "FLEET_ALERT_TOPIC": TOPIC,
         "FLEET_ALERT_PUBLISHER": PUBLISHER,
+        "FLEET_ALERT_ORIGIN": ORIGIN,
         "FLEET_ALERT_REFUSALS": str(directory / "refusals.log"),
     }
 

@@ -3,7 +3,8 @@
 The box's timers and tools post their notices through this one helper (alerts reach each fan
 through Slack, and no route names a fan's role). These tests drive it against a stand-in gcloud
 (gcloud_stub.py) and read back what it published. The sink's route comes from the caller
-(gcloud_env names a test topic and publisher) or from an overlay env.sh under a scratch DOTFILES_DIR.
+(gcloud_env names a test topic, publisher and origin) or from an overlay env.sh under a scratch
+DOTFILES_DIR.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from gcloud_stub import FLEET_ALERT, PUBLISHER, TOPIC, calls, gcloud_env, published, refusals
+from gcloud_stub import FLEET_ALERT, ORIGIN, PUBLISHER, TOPIC, calls, gcloud_env, published, refusals
 
 OVERLAY_TOPIC = "projects/example-project/topics/alerts"
 OVERLAY_PUBLISHER = "publisher@example-project.iam.gserviceaccount.com"
@@ -45,7 +46,7 @@ class FleetAlert(unittest.TestCase):
         self.assertEqual(calls(self.root), [f"mint {PUBLISHER}", "publish"])
         self.assertEqual(post["token"], "minted-token")
         self.assertEqual(post["notification"], {
-            "origin": "dotfiles", "program": "agent-clean", "key": "agent-clean/box/failed", "state": "firing",
+            "origin": ORIGIN, "program": "agent-clean", "key": "agent-clean/box/failed", "state": "firing",
             "summary": "AGENT-CLEAN FAILED on box: stale-tmp failed.", "instructions": ""})
 
     def test_the_summary_is_cut_to_600_characters_and_instructions_are_carried(self) -> None:
@@ -147,23 +148,46 @@ class FleetAlert(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(published(self.root)[-1]["topic"], "projects/other/topics/t")
 
-    def test_without_the_overlay_and_no_override_nothing_is_posted_and_the_route_is_named(self) -> None:
-        """No route from the caller and none from the overlay: no gcloud call, the refusal is
-        counted, exit 1, and one line says the route comes from the overlay."""
+    def test_without_the_overlay_and_no_override_nothing_is_posted_and_one_line_names_the_route(self) -> None:
+        """No route from the caller and none from the overlay: no gcloud call, exit 1, and one line on
+        stderr, the overlay's sentence, which names the refusal it counted; the refusal log holds the
+        reason."""
         r = self.post_raw(self.overlay(None))
         self.assertEqual(r.returncode, 1)
         self.assertEqual(calls(self.root), [])
-        self.assertIn("fleet-alert: the alert sink's route (FLEET_ALERT_TOPIC,FLEET_ALERT_PUBLISHER) comes from "
-                      f"the private overlay at {self.overlay_dir}", r.stderr)
-        self.assertIn("fleet-alert: NOT POSTED: no route: neither the caller nor the overlay names "
-                      "FLEET_ALERT_TOPIC FLEET_ALERT_PUBLISHER", r.stderr)
-        self.assertEqual(len(refusals(self.root)), 1)
+        [line] = r.stderr.splitlines()
+        self.assertTrue(line.startswith(
+            f"fleet-alert: NOT POSTED (refusal 1 on this machine, counted in {self.root / 'refusals.log'}). The alert"
+            " sink's route (FLEET_ALERT_TOPIC,FLEET_ALERT_PUBLISHER,FLEET_ALERT_ORIGIN) comes from the private"
+            f" overlay at {self.overlay_dir}, "), line)
+        [entry] = refusals(self.root)
+        self.assertTrue(entry.endswith(" p k no route: neither the caller nor the overlay names FLEET_ALERT_TOPIC"
+                                       " FLEET_ALERT_PUBLISHER FLEET_ALERT_ORIGIN"), entry)
 
     def test_an_overlay_that_names_no_publisher_is_refused_too(self) -> None:
-        r = self.post_raw(self.overlay(f"FLEET_ALERT_TOPIC={OVERLAY_TOPIC}\n"))
+        r = self.post_raw(self.overlay(f"FLEET_ALERT_TOPIC={OVERLAY_TOPIC}\nFLEET_ALERT_ORIGIN={OVERLAY_ORIGIN}\n"))
         self.assertEqual(r.returncode, 1)
         self.assertEqual(calls(self.root), [])
         self.assertIn("route (FLEET_ALERT_PUBLISHER) comes from the private overlay", r.stderr)
+
+    def test_an_overlay_that_names_no_origin_is_refused_and_no_origin_of_its_own_is_used(self) -> None:
+        """The origin the sink files a notice under is part of its route: a notice under an origin of
+        fleet-alert's own would reach the sink as another sender's. So an overlay that names a topic
+        and a publisher and no origin posts nothing, and says so in one line."""
+        r = self.post_raw(self.overlay(f"FLEET_ALERT_TOPIC={OVERLAY_TOPIC}\nFLEET_ALERT_PUBLISHER={OVERLAY_PUBLISHER}\n"))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(calls(self.root), [])
+        [line] = r.stderr.splitlines()
+        self.assertIn("route (FLEET_ALERT_ORIGIN) comes from the private overlay", line)
+        self.assertEqual(len(refusals(self.root)), 1)
+
+    def test_an_origin_set_empty_is_refused_and_counted(self) -> None:
+        r = self.post(FLEET_ALERT_ORIGIN="")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.splitlines(), [
+            "fleet-alert: NOT POSTED: no route: FLEET_ALERT_ORIGIN is set, and empty "
+            f"(refusal 1 on this machine, counted in {self.root / 'refusals.log'})"])
+        self.assertEqual(calls(self.root), [])
 
     def test_a_publisher_set_empty_uses_the_application_default_token_with_no_mint(self) -> None:
         r = self.post(FLEET_ALERT_PUBLISHER="")

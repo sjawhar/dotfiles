@@ -296,11 +296,20 @@ check_modal() {
 dotfiles="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 extra_checks=()
 extra_rows=()
+private_checks_found=0
 for extra in "$dotfiles"/.secrets/dotfiles/agent-access.d/*.sh; do
     [[ -r "$extra" ]] || continue
+    private_checks_found=1
     # shellcheck disable=SC1090
     source "$extra"
 done
+# The private checks only add rows to the public ones: without any, the table holds the public
+# rows, and one line on stderr says the private ones are left out.
+if ((!private_checks_found)); then
+    # shellcheck source=SCRIPTDIR/overlay-env.sh
+    . "$dotfiles/scripts/overlay-env.sh"
+    DOTFILES_DIR="$dotfiles" dotfiles_overlay_missing "agent-access: the table leaves out the private checks' rows. The list of those checks (agent-access.d)"
+fi
 
 for fn in check_aws check_github_app check_ant "${extra_checks[@]}" check_vercel \
     check_datadog check_gcloud check_gws check_fleetctl check_sentry check_kubectl \

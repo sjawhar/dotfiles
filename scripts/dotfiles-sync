@@ -241,10 +241,11 @@ overlay_follow() {
   # ~/.dotfiles/.secrets, the private overlay, to its upstream's tip by fast-forward only, before
   # the checkout moves: a change of main may need the newer overlay. Without one (no .secrets, or
   # one that is not a git checkout of its own) it says so in one line and the move goes on. One it
-  # cannot bring to the tip (no upstream, a failed fetch, a change git sees while it is behind,
-  # commits its upstream lacks beside commits it lacks, a failed fast-forward) returns 1 with
-  # what to run, and the checkout is not moved. It never stashes, resets, rebases or commits.
-  local overlay="$HOME/.dotfiles/.secrets" top upstream head tip
+  # cannot bring to the tip (no upstream, a failed fetch, a change git sees while it is behind or a
+  # `git status` that fails then, commits its upstream lacks beside commits it lacks, a failed
+  # fast-forward) returns 1 with what to run, and the checkout is not moved. It never stashes,
+  # resets, rebases or commits.
+  local overlay="$HOME/.dotfiles/.secrets" top upstream head tip changes
   top=$(git -C "$overlay" rev-parse --show-toplevel 2>/dev/null) || top=""
   if [ -z "$top" ] || [ ! "$top" -ef "$overlay" ]; then
     echo "no private overlay: $overlay is not a git checkout of its own, so what comes from it is missing here; clone the overlay repository there"
@@ -273,7 +274,11 @@ overlay_follow() {
     echo "OVERLAY: $overlay has commits $upstream lacks and lacks some of its commits; not moved. Publish or drop them by hand (git -C $overlay log $upstream...HEAD)" >&2
     return 1
   fi
-  if [ -n "$(git -C "$overlay" status --porcelain --untracked-files=all)" ]; then
+  if ! changes=$(git -C "$overlay" status --porcelain --untracked-files=all); then
+    echo "OVERLAY: git -C $overlay status failed; not moved. Make it work (git -C $overlay status), then sync again" >&2
+    return 1
+  fi
+  if [ -n "$changes" ]; then
     echo "OVERLAY: $overlay is behind $upstream but holds uncommitted changes; not moved. Commit, move or delete them (git -C $overlay status), then sync again:" >&2
     git -C "$overlay" status --short >&2
     return 1

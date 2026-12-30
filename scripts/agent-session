@@ -153,6 +153,9 @@ else
     else
         overlay_lacks+=("Slack post secret name (SLACK_POST_SECRET_NAME)")
     fi
+    overlay_hooks=("$DOTFILES_DIR"/.secrets/dotfiles/agent-session.d/*.sh)
+    [[ -f "${overlay_hooks[0]-}" ]] || overlay_lacks+=("hooks (agent-session.d)")
+    unset overlay_hooks
 fi
 case "${#overlay_lacks[@]}" in
     0) ;;

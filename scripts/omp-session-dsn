@@ -85,17 +85,23 @@ if [[ "${1:-}" == --ensure ]]; then
         login_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
         [[ -n "$login_home" && "$HOME" -ef "$login_home" ]] || exit 0
         # A host on the session database runs that database's proxy as a systemd user unit, which the
-        # private overlay installs and names. With no name, this host is not one of them: say nothing,
-        # since agent-session already says once per launch that the overlay is missing.
+        # private overlay installs and names; a host without the name keeps its sessions in local
+        # files. With no env.sh at all this says nothing: agent-session, which runs --ensure on each
+        # launch, has said once in that launch that the overlay is missing. An env.sh that lacks the
+        # name (or holds it empty) is an old copy that nothing else names, so one line says so here.
         proxy_unit="${OMP_SESSION_SQL_PROXY_UNIT:-}"
         if [[ -z "$proxy_unit" ]]; then
             self="$(readlink -f -- "${BASH_SOURCE[0]}")"
             export DOTFILES_DIR="${DOTFILES_DIR:-${self%/scripts/*}}"
             # shellcheck source=SCRIPTDIR/overlay-env.sh
             . "${self%/*}/overlay-env.sh" || exit 0
-            proxy_unit="$(dotfiles_overlay_value OMP_SESSION_SQL_PROXY_UNIT)" || exit 0
+            dotfiles_overlay_file env.sh >/dev/null || exit 0
+            proxy_unit="$(dotfiles_overlay_value OMP_SESSION_SQL_PROXY_UNIT)" || proxy_unit=""
+            if [[ -z "$proxy_unit" ]]; then
+                dotfiles_overlay_missing "omp-session-dsn: this host keeps its sessions in local files. The name of the session database's proxy unit (OMP_SESSION_SQL_PROXY_UNIT)"
+                exit 0
+            fi
         fi
-        [[ -n "$proxy_unit" ]] || exit 0
         systemctl --user is-enabled --quiet "$proxy_unit" 2>/dev/null || exit 0
     fi
     if [[ "$requested" == "$f" ]] && ! "$boxed"; then "$0" || :; fi

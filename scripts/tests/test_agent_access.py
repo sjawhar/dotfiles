@@ -1224,6 +1224,31 @@ exit 2
         self.assertIn("anthropic_ant", names)
         self.assertFalse([n for n in names if n.startswith("demo")], names)
 
+    def test_without_the_private_checks_one_line_says_so_and_the_public_rows_stay(self) -> None:
+        """A checkout whose overlay holds no agent-access.d: the public rows, in the table and in --json,
+        and one stderr line, the overlay's sentence, naming the overlay beside that checkout. The
+        control, a checkout whose overlay holds a check, says nothing on stderr."""
+        dotfiles = self.root / "public"
+        (dotfiles / "scripts").mkdir(parents=True)
+        script = dotfiles / "scripts" / "agent-access"
+        _ = shutil.copy(AGENT_ACCESS, script)
+        _ = shutil.copy(DOTFILES / "scripts" / "overlay-env.sh", dotfiles / "scripts" / "overlay-env.sh")
+        for args in (("--json",), ()):
+            with self.subTest(args=args):
+                result = self.run_access(*args, script=script)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("anthropic_ant", result.stdout)
+                lines = result.stderr.splitlines()
+                self.assertEqual(len(lines), 1, result.stderr)
+                self.assertTrue(lines[0].startswith("agent-access: "), lines[0])
+                self.assertIn(f"(agent-access.d) comes from the private overlay at {dotfiles}/.secrets/dotfiles, ",
+                              lines[0])
+        private = self.private_check_script(
+            'check_demo() { row demo_platform live id - "demo login" ""; }\n'
+            + "extra_checks+=(check_demo)\nextra_rows+=(demo_platform)\n")
+        result = self.run_access("--json", script=private)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
 
 if __name__ == "__main__":
     unittest.main()

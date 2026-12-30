@@ -168,6 +168,51 @@ class OverlayRelink(unittest.TestCase):
         self.assertEqual(os.readlink(live), str(self.dotfiles / "omp/live.service"))
         self.assertEqual(os.readlink(foreign), str(self.root / "gone/foreign.service"))
 
+    def test_a_relative_dangling_unit_link_moves_to_the_overlay_copy(self) -> None:
+        """A relative target names the checkout's file from the link's directory, in the user
+        directory and in a *.wants/ below it."""
+        copy = self.dotfiles / ".secrets/dotfiles/omp/session.timer"
+        copy.parent.mkdir(parents=True)
+        copy.write_text("[Timer]\n")
+        link = self.unit_link("session.timer", Path("../../../.dotfiles/omp/session.timer"))
+        wants = self.home / ".config/systemd/user/timers.target.wants"
+        wants.mkdir()
+        enabled = wants / "session.timer"
+        enabled.symlink_to("../../../../.dotfiles/omp/session.timer")
+        self.assertFalse(link.exists() or enabled.exists(), "control: both links dangle before the run")
+        result = self.run_relink(self.dotfiles)
+        for at in (link, enabled):
+            self.assertEqual(os.readlink(at), str(copy))
+            self.assertEqual(at.read_text(), "[Timer]\n")
+            self.assertIn(f"overlay-relink: {at} now points at {copy}", result.stdout)
+        self.assertEqual(result.stderr, "")
+
+    def test_a_relative_dangling_unit_link_the_overlay_lacks_stays_with_one_line(self) -> None:
+        link = self.unit_link("proxy.service", Path("../../../.dotfiles/omp/proxy.service"))
+        result = self.run_relink(self.dotfiles)
+        self.assertEqual(os.readlink(link), "../../../.dotfiles/omp/proxy.service", "left in place")
+        self.assertEqual(
+            result.stderr.splitlines(),
+            [
+                f"overlay-relink: {link} points at {self.dotfiles}/omp/proxy.service, which is gone, and the"
+                " private overlay has no omp/proxy.service; left in place"
+            ],
+        )
+
+    def test_a_relative_link_to_the_checkout_file_moves_to_the_overlay_copy(self) -> None:
+        self.with_overlay(self.dotfiles)
+        for link, path, _what in PAIRS:
+            at = self.home / link
+            at.parent.mkdir(parents=True, exist_ok=True)
+            at.symlink_to(f"../../.dotfiles/{path}")
+            self.assertEqual(at.read_text(), f"public {path}\n", "control: the link reads the checkout's file")
+        result = self.run_relink(self.dotfiles)
+        for link, path, _what in PAIRS:
+            at = self.home / link
+            self.assertEqual(os.readlink(at), str(self.dotfiles / ".secrets/dotfiles" / path))
+            self.assertIn(f"overlay-relink: {at} now points at", result.stdout)
+        self.assertEqual(result.stderr, "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,8 +52,10 @@ What one run does:
      step) or no knives/repos.toml skips it, and an open condition clears. Only ~/.dotfiles
      renders (rule A, below), since every knives on the machine reads the copy: another --repo logs
      that the copy is not written.
-  7. After a fast-forward of the checkout or of its overlay, and until tools pass at HEAD, the tools
-     step. Only for ~/.dotfiles (rule A, below; another --repo logs each part it skips, and goes
+  7. After a fast-forward of the checkout or of its overlay, and until tools pass at HEAD (in
+     ~/.dotfiles: at HEAD with the overlay at its own HEAD, or absent, so an overlay a person moved
+     by hand, or one that appeared, runs the step again), the tools step. Only for ~/.dotfiles
+     (rule A, below; another --repo logs each part it skips, and goes
      on): `scripts/overlay-relink`, when the checkout has it, which moves to the overlay's copy
      each link installers made to a file whose content moved to the overlay (a unit file the move
      deleted, gws's accounts, mailbox's config); then `systemctl --user daemon-reload`, so a unit
@@ -87,9 +89,10 @@ What one run does:
      the pin check and the overlay's installer get the MISE_CACHE_DIR that the checkout's .bashrc
      gives a shell (read under --check-timeout), so this mise and a session's take the same
      per-version lock in mise's cache.
-     The run judges TOOLS NOT INSTALLED and records a pass at HEAD (tools_ok_head) in the state
-     file it uses (rule B). Its pass line names the tools step's parts, whether or not each
-     had work, and in another --repo the parts it skipped there.
+     The run judges TOOLS NOT INSTALLED and records a pass at HEAD (tools_ok_head), in ~/.dotfiles
+     with the overlay's HEAD or "absent" (tools_ok_overlay; a state file without it runs the step
+     once), in the state file it uses (rule B). Its pass line names the tools step's parts,
+     whether or not each had work, and in another --repo the parts it skipped there.
   8. Log each new condition once, all of one run's in one report, and log when it clears. When HEAD
      is at origin/main and only tools/registry remain open, the report says a post-update step
      failed, not that the checkout failed to follow; with the overlay's condition open too, it says
@@ -659,25 +662,26 @@ NO_USER_MANAGER = re.compile(r"Failed to connect to (?:user scope )?bus|has not 
 def check_pins(repo: Path, timeout: float, environment: dict[str, str]) -> tuple[bool, list[str]]:
     """The pin check, in REPO: (whether it passed, its lines, each starting `ok   ` or `FAIL `).
 
-    It passes when the last line `knives --version` prints is `knives <pin>`, where <pin> is the
-    "github:sjawhar/knives" pin of REPO's mise.toml, and `mise ls --missing` prints nothing. The
-    status of either command is not read: what it prints is the answer, so a command that cannot
-    start, or that runs past TIMEOUT, fails the check by what run_step says of it."""
+    It passes when `knives --version` exits 0 and the last line it prints is `knives <pin>`, where
+    <pin> is the "github:sjawhar/knives" pin of REPO's mise.toml, and `mise ls --missing` exits 0 and
+    prints nothing. A command that cannot start, runs past TIMEOUT or exits non-zero fails the check,
+    with what it printed, so a silent failure never reads as nothing missing."""
     try:
         found = KNIVES_PIN.search((repo / "mise.toml").read_text())
     except OSError:
         found = None
     pin = found.group(1) if found else ""
-    _code, out = run_step(["knives", "--version"], repo, timeout, environment=environment)
+    code, out = run_step(["knives", "--version"], repo, timeout, environment=environment)
     got = out.rstrip("\n").rpartition("\n")[2]
     lines = [
-        f"ok   knives: {got} (the mise.toml pin)" if pin and got == f"knives {pin}"
-        else f"FAIL knives: want 'knives {pin}', got: {got}"
+        f"ok   knives: {got} (the mise.toml pin)" if code == 0 and pin and got == f"knives {pin}"
+        else f"FAIL knives: want 'knives {pin}', got: {got}" + (f" (exit {code})" if code else "")
     ]
-    _code, missing = run_step(["mise", "ls", "--missing"], repo, timeout, environment=environment)
+    code, missing = run_step(["mise", "ls", "--missing"], repo, timeout, environment=environment)
     missing = missing.rstrip("\n")
     lines.append(
-        "ok   mise: every pin in mise.toml is installed" if not missing
+        "ok   mise: every pin in mise.toml is installed" if code == 0 and not missing
+        else f"FAIL mise ls --missing exited {code}: {';'.join(missing.split(chr(10)))}" if code
         else f"FAIL mise ls --missing: {';'.join(missing.split(chr(10)))}"
     )
     return all(line.startswith("ok ") for line in lines), lines
@@ -910,6 +914,15 @@ def judge_fetch(
         )
 
 
+def own_checkout(path: Path) -> bool:
+    """True when PATH is a directory at the top of a git checkout of its own. A .secrets that is a
+    plain directory of the checkout answers with the checkout's own top, so it is not."""
+    if not path.is_dir():
+        return False
+    top = git(path, "rev-parse", "--show-toplevel")
+    return top.returncode == 0 and Path(top.stdout.strip()).resolve() == path.resolve()
+
+
 def follow_overlay(
     repo: Path, options: argparse.Namespace, data: dict, found: dict[str, str], judged: set[str], facts: dict,
 ) -> bool:
@@ -924,8 +937,7 @@ def follow_overlay(
     overlay = repo / OVERLAY
     shown = display_path(overlay)
     judged.add("overlay")
-    top = git(overlay, "rev-parse", "--show-toplevel") if overlay.is_dir() else None
-    if top is None or top.returncode != 0 or Path(top.stdout.strip()).resolve() != overlay.resolve():
+    if not own_checkout(overlay):
         data.pop("overlay_fetch_failures", None)
         facts["overlay"] = "absent"
         if not is_home_dotfiles(repo):
@@ -1061,6 +1073,13 @@ def judge_overlay_env(repo: Path, overlay: Path, name: str, tip: str, found: dic
     found["overlay"] = f"{found['overlay']}\n  {text}" if "overlay" in found else text
 
 
+def overlay_revision(repo: Path) -> str:
+    """The commit REPO's private overlay (OVERLAY) has checked out, or "absent" when REPO/.secrets
+    is not a git checkout of its own or its HEAD names no commit."""
+    overlay = repo / OVERLAY
+    return (rev(overlay, "HEAD") if own_checkout(overlay) else "") or "absent"
+
+
 def run_tools_step(
     repo: Path, options: argparse.Namespace, state: State, head: str,
     found: dict[str, str], judged: set[str], *, moved: bool = False,
@@ -1068,19 +1087,35 @@ def run_tools_step(
     """The post-update tools step at HEAD, shared by git mode and jj mode. MOVED: this run moved
     the checkout or fast-forwarded its overlay, whose rules, links and installer change with it.
 
-    The run judges TOOLS NOT INSTALLED and records a pass (tools_ok_head) in the state file it uses
-    (rule B): a State that is not writable commits neither."""
+    In ~/.dotfiles, whose tools step alone reads the overlay (rule A), a pass applies a pair: HEAD
+    and the overlay's own HEAD, or "absent" (overlay_revision). The step is skipped only when both
+    equal the pair of the last pass, so an overlay a person moved by hand (the `git -C ... pull
+    --ff-only` that dotfiles_overlay_missing names), or one that appeared, runs the step again,
+    and a state file from before tools_ok_overlay runs it once. Another checkout compares HEAD.
+
+    The run judges TOOLS NOT INSTALLED and records a pass (tools_ok_head, and in ~/.dotfiles
+    tools_ok_overlay) in the state file it uses (rule B): a State that is not writable commits
+    neither."""
     data = state.data
-    if not moved and data.get("tools_ok_head") == head and not (
-        is_home_dotfiles(repo) and "tools" in data.get("incidents", {})
-    ):
-        return
+    home = is_home_dotfiles(repo)
+    overlay = overlay_revision(repo) if home else ""
+    if not moved and data.get("tools_ok_head") == head:
+        applied = data.get("tools_ok_overlay")
+        if home and applied != overlay:
+            log(
+                f"tools: the private overlay is at {short(overlay)}, and the last tools pass at this HEAD had it at"
+                f" {short(str(applied)) if applied else 'no recorded commit'}; the tools step runs again"
+            )
+        elif not (home and "tools" in data.get("incidents", {})):
+            return
     judged.add("tools")
     why = install_tools(repo, options)
     if why:
         found["tools"] = why + f"\n  {display_path(repo)} is at {short(head)}. The next run tries again."
     else:
         data["tools_ok_head"] = head
+        if home:
+            data["tools_ok_overlay"] = overlay
 
 
 def path_identity(path: Path) -> tuple[int, int] | None:
@@ -1433,6 +1468,10 @@ def run_once(options: argparse.Namespace) -> list[str]:
                     incidents[kind] = {"opened_at": now, "why": why}
                     opened[kind] = why
                 else:
+                    # Still open, maybe for a new reason (a pin check that passes now, a later step
+                    # that fails): the journal says what to do now; no new message is sent.
+                    if incident.get("why") != why:
+                        log(f"{HEADLINE[kind]} is still open, now because: {why}")
                     incident["why"] = why
             elif incident and kind in judged:
                 cleared.append(

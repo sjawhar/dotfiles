@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Oh My Pi selects committed per-context settings without writing overrides into its agent dir.
 
-A context is a word with a config.<word>.yml in the checkout's omp/ or in the private overlay's
-(DOTFILES_DIR/.secrets/dotfiles/omp, read through scripts/overlay-env.sh), its files read from omp/
-first. The profile names the context when it is one, else OMP_CONTEXT, else the machine's file, else
-the overlay's OMP_DEFAULT_CONTEXT, else personal, the one context this checkout carries. Each case
-builds its own overlay; `work` is a context only the overlay has."""
+A context is a word with both its files, config.<word>.yml and mcp.<word>.json, in the checkout's
+omp/ or in the private overlay's (DOTFILES_DIR/.secrets/dotfiles/omp, read through
+scripts/overlay-env.sh), each file read from omp/ first. The profile names the context when it is
+one, else OMP_CONTEXT, else the machine's file, else OMP_DEFAULT_CONTEXT (the caller's, else the
+overlay's), else personal, the one context this checkout carries. A word that lacks a file is passed
+over. Each case builds its own overlay; `work` is a context only the overlay has."""
 
 from __future__ import annotations
 
@@ -146,27 +147,56 @@ class OmpScopes(BoundedTestCase):
         self.assert_context(fields_of(result.stdout), "personal")
         self.assertEqual(shim_notices(result.stderr), [])
 
-    def test_a_default_the_overlay_has_no_files_for_warns_and_keeps_mcp(self) -> None:
-        """An old copy of the overlay names a work context it holds no files for: the session starts in
-        it with the base settings alone, mcp.json stays, and the warning names the overlay's paths."""
+    def test_a_default_the_overlay_has_no_files_for_is_passed_over(self) -> None:
+        """An old copy of the overlay names a work context it holds no files for: the default is passed
+        over like any word asked for, the session starts in personal with personal's mcp.json, and one
+        line names the context it passed over."""
         _ = links.write_overlay(self.scratch.dotfiles, {"OMP_DEFAULT_CONTEXT": "work"})
-        target = self.root / "existing-mcp.json"
-        original = b'{"mcpServers":{"existing":{}}}\n'
-        _ = target.write_bytes(original)
-        mcp = self.agent() / "mcp.json"
-        mcp.symlink_to(target)
         result = self.run_omp()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(fields_of(result.stdout)["CONFIG"].split(":"), [str(self.dot / "config.yml")])
-        warnings = [line for line in result.stderr.splitlines() if "missing context configuration" in line]
-        self.assertEqual(len(warnings), 1, result.stderr)
-        for name in ("config.work.yml", "mcp.work.json"):
-            self.assertIn(str(self.private / name), warnings[0])
+        self.assert_context(fields_of(result.stdout), "personal")
+        self.assertNotIn("missing context configuration", result.stderr)
         notices = shim_notices(result.stderr)
         self.assertEqual(len(notices), 1, result.stderr)
-        self.assertIn("context work, which OMP_DEFAULT_CONTEXT names", notices[0])
-        self.assertEqual(mcp.readlink(), target)
-        self.assertEqual(mcp.read_bytes(), original)
+        self.assertIn("context work (the overlay's OMP_DEFAULT_CONTEXT), so this session starts in personal", notices[0])
+        self.assertEqual((self.agent() / "mcp.json").read_bytes(), (self.dot / "mcp.personal.json").read_bytes())
+
+    def test_a_context_without_both_files_is_passed_over_and_the_mcp_copy_follows(self) -> None:
+        """After a work launch, a default that names an unknown context, or one that has its
+        config.<word>.yml and no mcp.<word>.json, is passed over: the session starts in personal, and
+        the work mcp.json the last launch copied becomes personal's. A profile with its config alone is
+        passed over too, and named. A mcp.json someone edited stays."""
+        omp = links.write_overlay(self.scratch.dotfiles, {"OMP_DEFAULT_CONTEXT": "half"}, ("work", "half"))
+        (omp / "mcp.half.json").unlink()
+        mcp = self.agent() / "mcp.json"
+        for variable, default, named in (
+            ("", "", "half (the overlay's OMP_DEFAULT_CONTEXT)"),
+            ("", "nonexistent", "nonexistent (OMP_DEFAULT_CONTEXT)"),
+            ("half", "nonexistent", "half (OMP_CONTEXT), nonexistent (OMP_DEFAULT_CONTEXT)"),
+        ):
+            with self.subTest(OMP_CONTEXT=variable, OMP_DEFAULT_CONTEXT=default):
+                self.assert_context(self.omp(OMP_CONTEXT="work"), "work")
+                self.assertEqual(mcp.read_bytes(), (omp / "mcp.work.json").read_bytes())
+                result = self.run_omp(OMP_CONTEXT=variable, OMP_DEFAULT_CONTEXT=default)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_context(fields_of(result.stdout), "personal")
+                self.assertEqual(mcp.read_bytes(), (self.dot / "mcp.personal.json").read_bytes())
+                self.assertNotIn("missing context configuration", result.stderr)
+                notices = shim_notices(result.stderr)
+                self.assertEqual(len(notices), 1, result.stderr)
+                self.assertIn(f"context {named}, so this session starts in personal", notices[0])
+        result = self.run_omp("--profile", "half", OMP_DEFAULT_CONTEXT="work")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_context(fields_of(result.stdout), "work")
+        self.assertEqual((self.agent("half") / "mcp.json").read_bytes(), (omp / "mcp.work.json").read_bytes())
+        notices = shim_notices(result.stderr)
+        self.assertEqual(len(notices), 1, result.stderr)
+        self.assertIn("context half (profile), so this session starts in work", notices[0])
+        self.assert_context(self.omp(OMP_CONTEXT="work"), "work")
+        edited = b'{"mcpServers": {"mine": {}}}\n'
+        _ = mcp.write_bytes(edited)
+        self.assert_context(self.omp(OMP_DEFAULT_CONTEXT="nonexistent"), "personal")
+        self.assertEqual(mcp.read_bytes(), edited)
 
     def test_the_checkouts_file_wins_and_so_does_the_callers_default(self) -> None:
         """A context file in both places is read from the checkout; a caller's OMP_DEFAULT_CONTEXT is
@@ -188,11 +218,21 @@ class OmpScopes(BoundedTestCase):
             _ = path.write_text("{}\n", encoding="utf-8")
         parent = self.omp(PI_CONFIG_FILES=str(caller))
         self.assert_context(parent, "personal", parent_local, caller)
-        inherited = (f"{parent['CONFIG']}:{self.root}/alternate/omp/config.work.yml:{self.private}/config.work.yml:"
-                     f"{self.root}/alternate/.secrets/dotfiles/omp/config.other.yml:"
+        home = self.scratch.home / ".dotfiles"
+        inherited = (f"{parent['CONFIG']}:{home}/omp/config.work.yml:{self.private}/config.work.yml:"
+                     f"{home}/.secrets/dotfiles/omp/config.other.yml:{self.root}/alternate/omp/config.personal.yml:"
                      f"{self.agent()}/config.scopes.work.yml:{self.agent()}/config.scopes.yml")
         child = self.omp("--profile", "other", PI_CONFIG_FILES=inherited, OMP_CONTEXT="work")
         self.assert_context(child, "work", child_local, caller)
+
+    def test_a_callers_config_file_stays_whatever_its_name(self) -> None:
+        """A nested launch drops only the context files a launch adds, those in the checkout's omp/ or
+        the overlay's under either spelling of the checkout, and any omp/config.personal.yml. A
+        caller's own file elsewhere stays, though its name looks like a context's."""
+        self.work_overlay(None)
+        self.context_file("personal\n")
+        extra = [self.root / "extra" / "omp" / name for name in ("config.custom.yml", "config.work.yml")]
+        self.assert_context(self.omp(PI_CONFIG_FILES=":".join(map(str, extra))), "personal", *extra)
 
     def test_stamped_release_keeps_context_between_base_and_local_overlays(self) -> None:
         self.work_overlay()
@@ -251,6 +291,7 @@ class OmpScopes(BoundedTestCase):
                 for name in missing:
                     self.assertIn(str(alternate / "omp" / name), warnings[0])
                 self.assertEqual(list(self.scratch.omp.rglob("config.scopes*")), [])
+                self.assertEqual(shim_notices(result.stderr), [], "personal was named, so no line of the overlay")
 
     def private_agent(self, stderr: str, profile: str | None) -> Path:
         """The agent dir of the private configuration a launch from a checkout that is not the

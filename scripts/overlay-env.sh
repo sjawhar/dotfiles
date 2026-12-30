@@ -2,7 +2,8 @@
 # The private overlay: ~/.dotfiles/.secrets/dotfiles/, a clone of a private repository that this
 # public one must not name (plugins/AGENTS.md). It holds the values of the accounts, clusters,
 # hosts and tags of Sami's work: env.sh, one NAME=value a line (a value with a space in double
-# quotes, no `export`), and whole files such as git/config or knives/repos.toml.
+# quotes, no `export`; a value is never run, and the last line of a NAME wins), and whole files such
+# as git/config or knives/repos.toml.
 #
 # A reader takes a value the caller already has, else the overlay's. With neither, it says what is
 # missing and where it comes from (dotfiles_overlay_missing), then stops or leaves out the part that
@@ -30,8 +31,11 @@ dotfiles_overlay_missing() {
 _dotfiles_overlay_lines() {
     _ov_env="$(dotfiles_overlay_file env.sh)" || return 1
     while IFS= read -r _ov_line || [ -n "$_ov_line" ]; do
+        # A line names a value only as NAME=value, NAME a shell name: a blank line, a comment or a
+        # line with no "=" names nothing.
         case "$_ov_line" in
-            '' | '#'*) continue ;;
+            *=*) ;;
+            *) continue ;;
         esac
         _ov_name="${_ov_line%%=*}"
         case "$_ov_name" in
@@ -74,15 +78,25 @@ EOF
 dotfiles_overlay_env() {
     _ov_lines="$(_dotfiles_overlay_lines && printf .)" || return 1
     _ov_lines="${_ov_lines%.}"
+    # A NAME the caller held non-empty before this call stays the caller's. Any other NAME takes
+    # the value of its last line, as dotfiles_overlay_value does, and as systemd's EnvironmentFile=
+    # and a shell's `.` take it: _ov_set lists the names this call has set.
+    _ov_set=" "
     while IFS= read -r _ov_name && IFS= read -r _ov_value; do
         [ -n "$_ov_name" ] || continue
-        eval "_ov_held=\${$_ov_name:-}"
-        [ -z "$_ov_held" ] || continue
+        case "$_ov_set" in
+            *" $_ov_name "*) ;;
+            *)
+                eval "_ov_held=\${$_ov_name:-}"
+                [ -z "$_ov_held" ] || continue
+                _ov_set="$_ov_set$_ov_name "
+                ;;
+        esac
         eval "$_ov_name=\$_ov_value"
         export "${_ov_name?}"
     done <<EOF
 $_ov_lines
 EOF
-    unset _ov_lines _ov_name _ov_value _ov_held
+    unset _ov_lines _ov_name _ov_value _ov_held _ov_set
     return 0
 }

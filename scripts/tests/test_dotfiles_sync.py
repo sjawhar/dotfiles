@@ -214,6 +214,37 @@ class SyncHere(DotfilesCheckout):
             self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
             self.assertEqual(self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip(), before)
 
+    def test_an_overlay_whose_git_status_fails_holds_the_checkout(self) -> None:
+        """A `git status` that fails in an overlay behind its upstream says nothing about its changes,
+        so it is no clean answer: the sync stops, names the failure, and moves neither."""
+        overlay, writer = self.overlay_fixture()
+        before = self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip()
+        self.overlay_commit(writer, "EXAMPLE_HOST=devbox2\n")
+        (self.upstream / "shared.txt").write_text("upstream edit\n")
+        self.commit_upstream("upstream")
+        stand_in = Path(self.temp_dir.name) / "bin/git"
+        real = os.readlink(stand_in)
+        stand_in.unlink()
+        stand_in.write_text(
+            "#!/bin/sh\n"
+            f'if [ "$1" = -C ] && [ "$2" = "{overlay}" ] && [ "$3" = status ]; then\n'
+            '  echo "fatal: index file corrupt (stand-in)" >&2\n'
+            "  exit 128\n"
+            "fi\n"
+            f'exec "{real}" "$@"\n'
+        )
+        stand_in.chmod(0o755)
+        control = subprocess.run(["git", "-C", str(overlay), "status", "--porcelain"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(control.returncode, 128, "control: the stand-in fails the overlay's status")
+        parent = self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id")
+        result = self.sync()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"OVERLAY: git -C {overlay} status failed; not moved.", result.stderr)
+        self.assertIn("fatal: index file corrupt (stand-in)", result.stderr)
+        self.assertEqual(self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip(), before)
+        self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), parent)
+        self.assertEqual((self.checkout / "shared.txt").read_text(), "base\n")
+
     def test_no_overlay_is_one_line_and_the_checkout_moves(self) -> None:
         (self.upstream / "shared.txt").write_text("upstream edit\n")
         self.commit_upstream("upstream")

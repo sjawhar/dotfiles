@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# shellcheck source=SCRIPTDIR/../installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../installers/lib.sh"
 export DOTFILES_DIR
 # shellcheck source=SCRIPTDIR/overlay-env.sh
@@ -15,6 +16,7 @@ fi
 
 registry="$HOME/.config/knives/repos.toml"
 record="${registry}.source-sha256"
+# shellcheck disable=SC2088 # the copy's path as a person reads it, never expanded
 shown='~/.config/knives/repos.toml'
 if source_file="$(dotfiles_overlay_file knives/repos.toml)"; then
     label=".secrets/dotfiles/knives/repos.toml"
@@ -30,6 +32,9 @@ else
         echo "knives-registry-render: refused: $shown was rendered from the overlay's knives/repos.toml, so it keeps what it holds. To render ${DOTFILES_DIR}/knives/repos.toml there instead, remove $record and run scripts/knives-registry-render again." >&2
         exit 4
     fi
+    # The overlay's whole registry only adds the work entries to the public one: the public file is
+    # rendered, and one line says the work entries are left out.
+    dotfiles_overlay_missing "knives-registry-render: $shown leaves out the work entries. The whole registry with them (knives/repos.toml)"
 fi
 mkdir -p "$HOME/.config/knives"
 sha="$(sha256sum <"$source_file")"

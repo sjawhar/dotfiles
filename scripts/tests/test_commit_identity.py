@@ -280,22 +280,33 @@ class GitIdentityTest(Home):
         self.assertEqual(self.git("config", "--local", "user.email", cwd=repo), "sami@work.example.com\n")
 
     def test_git_identity_names_the_overlay_for_an_identity_it_lacks(self) -> None:
+        """A name the overlay's git/identities does not define is an unknown identity. Where the overlay,
+        or its git/identities, or any name in it is missing, the one line is the overlay's sentence:
+        the name may well be one the overlay defines. Neither changes the repository's identity."""
         repo = Path(tempfile.mkdtemp(dir=self.tmp, prefix="repo-"))
         self.git("init", "-q", str(repo), cwd=self.tmp)
         overlay = self.home / ".dotfiles" / ".secrets" / "dotfiles"
-        for case in ("an identity the overlay lacks", "no overlay"):
+        sentence = f"An identity named work comes from the private overlay at {overlay}, "
+        for case in ("an identity the overlay lacks", "an identities file with no name", "no identities file",
+                     "no overlay"):
             with self.subTest(case=case):
-                if case == "no overlay":
+                name = "work"
+                if case == "an identity the overlay lacks":
+                    name = "other"
+                elif case == "an identities file with no name":
+                    _ = (overlay / "git" / "identities").write_text("# name email\n\n", encoding="utf-8")
+                elif case == "no identities file":
+                    (overlay / "git" / "identities").unlink()
+                else:
                     self.remove_overlay()
-                name = "other" if case == "an identity the overlay lacks" else "work"
                 done = self.git_identity(name, cwd=repo)
                 self.assertEqual(done.returncode, 1, done.stdout)
                 lines = done.stderr.splitlines()
-                known = "tl, cm, nr, work" if case == "an identity the overlay lacks" else "tl, cm, nr"
-                self.assertEqual(lines[0], f"unknown identity: {name} (want {known})")
-                self.assertTrue(lines[1].startswith(f"An identity named {name} comes from the private overlay at {overlay}, "),
-                                lines)
-                self.assertEqual(len(lines), 2, lines)
+                self.assertEqual(len(lines), 1, lines)
+                if case == "an identity the overlay lacks":
+                    self.assertEqual(lines[0], "unknown identity: other (want tl, cm, nr, work)")
+                else:
+                    self.assertTrue(lines[0].startswith(sentence), lines)
                 self.assertEqual(self.run_command(REAL_GIT, "config", "--local", "user.email", cwd=repo).stdout, "")
         done = self.git_identity("cm", cwd=repo)
         self.assertEqual(done.returncode, 0, done.stderr)

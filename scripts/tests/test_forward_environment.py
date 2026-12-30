@@ -1084,19 +1084,43 @@ class ForwardOryxInstaller(ForwardInstallerHarness):
         self.assertNotIn("forward.sh daemon: oryx:", result.stdout)
         self.assertFalse((self.home / ".config/systemd/user/forward-oryx.service").exists())
 
-    def test_an_old_tunnel_master_under_any_oryx_name_is_closed(self) -> None:
+    def old_tunnel_masters(self, *names: str) -> list[Path]:
+        """A listening ssh master socket in ~/.ssh/sockets under each of NAMES."""
         sockets = self.home / ".ssh" / "sockets"
-        sockets.mkdir(parents=True)
-        path = sockets / "tunnel-agent@oryx.example.ts.net"
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.addCleanup(listener.close)
-        listener.bind(str(path))
+        sockets.mkdir(parents=True, exist_ok=True)
+        paths: list[Path] = []
+        for name in names:
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(listener.close)
+            listener.bind(str(sockets / name))
+            paths.append(sockets / name)
+        return paths
+
+    def test_only_the_old_tunnel_master_the_overlay_names_is_closed(self) -> None:
+        """The old tunnel's socket is tunnel-agent@<oryx's old tailnet name>, the HostKeyAlias of Host oryx in the
+        overlay's ssh/config (oryx.example.ts.net in this fixture). Another master whose host only starts with
+        oryx. is someone else's connection and stays open."""
+        named, other = self.old_tunnel_masters("tunnel-agent@oryx.example.ts.net", "tunnel-agent@oryx.other.example")
 
         result = self.install("daemon")
 
         self.assert_oryx_success(result)
-        self.assertIn(f"ssh [-o] [ControlPath={path}] [-O] [exit] [oryx-old]", self.call_lines())
-        self.assertIn(f"forward.sh daemon: oryx: old units: closed SSH master {path}", result.stdout)
+        self.assertIn(f"ssh [-o] [ControlPath={named}] [-O] [exit] [oryx-old]", self.call_lines())
+        self.assertIn(f"forward.sh daemon: oryx: old units: closed SSH master {named}", result.stdout)
+        self.assertFalse(any(str(other) in line for line in self.call_lines()), self.call_lines())
+        self.assertNotIn(str(other), result.stdout)
+
+    def test_an_overlay_ssh_config_without_the_alias_closes_no_tailnet_master(self) -> None:
+        """Without the HostKeyAlias line no tunnel-agent@oryx.* socket is closed; the Cloudflare one still is."""
+        (self.overlay_ssh / "config").write_text("Host oryx oryx-ssm\n  User agent\n", encoding="utf-8")
+        tailnet, pcsc = self.old_tunnel_masters("tunnel-agent@oryx.example.ts.net",
+                                                "tunnel-agent@oryx-pcsc.thecybermonk.com")
+
+        result = self.install("daemon")
+
+        self.assert_oryx_success(result)
+        self.assertIn(f"ssh [-o] [ControlPath={pcsc}] [-O] [exit] [oryx-old]", self.call_lines())
+        self.assertFalse(any(str(tailnet) in line for line in self.call_lines()), self.call_lines())
 
     def test_staleness_python_failure_stops_without_restart(self) -> None:
         self.assert_oryx_success(self.install("daemon"))

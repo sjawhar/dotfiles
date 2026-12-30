@@ -107,6 +107,41 @@ class OverlayEnvTest(Scratch):
         self.assertIn(f"git -C {self.dotfiles}/.secrets pull --ff-only", done.stderr)
 
 
+class OverlayParserTest(Scratch):
+    """A line of env.sh counts only as NAME=value with NAME a shell name ([A-Za-z_][A-Za-z0-9_]*), and
+    the last line of a NAME wins in dotfiles_overlay_value and dotfiles_overlay_env alike, as systemd's
+    EnvironmentFile= and a shell that sources the file both take it. Each case runs under sh and bash."""
+
+    VALUE: str = '. "$1"; dotfiles_overlay_value "$2"; echo "rc=$?"'
+    EXPORTED: str = '. "$1"; dotfiles_overlay_env; sh -c \'echo "$0=[${WORD-unset}] VALUE=[${VALUE-unset}]"\' "rc=$?"'
+
+    def test_a_line_without_an_equals_sign_is_no_value(self) -> None:
+        _ = self.overlay("VALUE\nexport WORD\n1WORD=digit\nWORD=one\n")
+        for shell in ("sh", "bash"):
+            for name in ("VALUE", "export WORD", "1WORD"):
+                done = self.run_sh(shell, self.VALUE, str(OVERLAY_ENV), name)
+                self.assertEqual((done.stdout, done.stderr), ("rc=1\n", ""), (shell, name))
+            done = self.run_sh(shell, self.VALUE, str(OVERLAY_ENV), "WORD")
+            self.assertEqual(done.stdout, "one\nrc=0\n", shell)
+            done = self.run_sh(shell, self.EXPORTED, str(OVERLAY_ENV))
+            self.assertEqual((done.stdout, done.stderr), ("rc=0=[one] VALUE=[unset]\n", ""), shell)
+
+    def test_the_last_line_of_a_name_wins_in_both_readers(self) -> None:
+        for text, want in (("WORD=first\nOTHER=x\nWORD=last\n", "last"), ("WORD=first\nWORD=\n", "")):
+            _ = self.overlay(text)
+            for shell in ("sh", "bash"):
+                done = self.run_sh(shell, self.VALUE, str(OVERLAY_ENV), "WORD")
+                self.assertEqual(done.stdout, f"{want}\nrc=0\n", (text, shell))
+                done = self.run_sh(shell, self.EXPORTED, str(OVERLAY_ENV))
+                self.assertEqual(done.stdout, f"rc=0=[{want}] VALUE=[unset]\n", (text, shell))
+
+    def test_the_callers_value_still_wins_over_every_line_of_its_name(self) -> None:
+        _ = self.overlay("WORD=first\nWORD=last\n")
+        for shell in ("sh", "bash"):
+            done = self.run_sh(shell, self.EXPORTED, str(OVERLAY_ENV), WORD="caller")
+            self.assertEqual(done.stdout, "rc=0=[caller] VALUE=[unset]\n", shell)
+
+
 class BrokerUrlTest(Scratch):
     READ = '. "$1"; rc=$?; echo "rc=$rc url=${AGENT_SECRETS_URL-unset}"'
 
@@ -229,6 +264,26 @@ class InstallerTest(Scratch):
             + b"https://local.example.test\n"
         ).hexdigest()
         self.assertEqual(self.marker(), f"1.2.3 {digest}\n")
+
+    def test_a_callers_address_alone_installs_and_says_the_unit_lacks_it(self) -> None:
+        """The caller's AGENT_SECRETS_URL lets the install go on (the login check reads it), and one
+        line says the unit, which reads only env.local and the overlay, has no address."""
+        self.env["AGENT_SECRETS_URL"] = "https://caller.example.test"
+        done = self.install()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("systemctl --user enable --now agent-secrets-helper.service", self.log.read_text())
+        lines = [line for line in done.stderr.splitlines() if MISSING in line]
+        self.assertEqual(len(lines), 1, done.stderr)
+        self.assertIn("reads it only from", lines[0])
+
+    def test_an_overlay_address_that_env_local_overrides_leaves_the_record(self) -> None:
+        self.overlay(f"AGENT_SECRETS_URL={URL}\n")
+        self.env_local("AGENT_SECRETS_URL=https://local.example.test\n")
+        self.assertEqual(self.install().returncode, 0)
+        first = self.marker()
+        self.overlay("AGENT_SECRETS_URL=https://moved.example.test\n")
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(self.marker(), first)
 
 
 if __name__ == "__main__":
