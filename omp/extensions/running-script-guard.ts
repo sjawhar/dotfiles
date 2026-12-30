@@ -14,9 +14,13 @@ const MIN_SCRIPT_FD = 10;
 const O_ACCMODE = 0o3;
 const O_CLOEXEC = 0o2000000;
 const GLOB_CHARS = /[*?[{]/;
-const WALK_DEADLINE_MS = Number(process.env.OMP_RUNNING_SCRIPT_GUARD_MS) > 0 ? Number(process.env.OMP_RUNNING_SCRIPT_GUARD_MS) : 2_000;
-const WALK_CAP_DEADLINES = 5;
+const DEFAULT_DEADLINE_MS = 2_000;
+const WALK_WALL_CAP_MS = 10_000;
 const WALK_TICK_MS = 50;
+const DEADLINE_SETTING = process.env.OMP_RUNNING_SCRIPT_GUARD_MS;
+const SETTING_MS = DEADLINE_SETTING === undefined || DEADLINE_SETTING === "" ? DEFAULT_DEADLINE_MS : Number(DEADLINE_SETTING);
+const SETTING_INVALID = !Number.isFinite(SETTING_MS) || SETTING_MS <= 0;
+const WALK_DEADLINE_MS = SETTING_INVALID ? DEFAULT_DEADLINE_MS : SETTING_MS;
 
 function targetsOf(toolName: string, input: Record<string, unknown>): string[] {
 	if (toolName === "write") return typeof input.path === "string" ? [input.path] : [];
@@ -83,19 +87,19 @@ export async function shellHeldFiles(): Promise<Holder[]> {
 	return holders;
 }
 
-async function matchTarget(target: string, holders: Holder[], globs: boolean): Promise<Holder | undefined> {
+async function matchTarget(target: string, holders: Holder[], globs: boolean): Promise<Holder[]> {
 	const st: Stats | undefined = await fs.stat(target).catch(() => undefined);
-	if (st?.isFile()) return holders.find(h => h.dev === st.dev && h.ino === st.ino);
-	if (!globs) return undefined;
+	if (st?.isFile()) return holders.filter(h => h.dev === st.dev && h.ino === st.ino);
+	if (!globs) return [];
 	if (st?.isDirectory()) {
 		const dir = await fs.realpath(target);
-		return holders.find(h => h.file.startsWith(`${dir}/`));
+		return holders.filter(h => h.file.startsWith(`${dir}/`));
 	}
 	if (st === undefined && GLOB_CHARS.test(target)) {
 		const glob = new Bun.Glob(target);
-		return holders.find(h => glob.match(h.file));
+		return holders.filter(h => glob.match(h.file));
 	}
-	return undefined;
+	return [];
 }
 
 function refusal(holder: Holder, toolName: string): string {
@@ -110,8 +114,10 @@ async function findHolder(targets: string[], globs: boolean): Promise<Holder | u
 	const holders = await shellHeldFiles();
 	if (holders.length === 0) return undefined;
 	for (const target of targets) {
-		const holder = await matchTarget(target, holders, globs);
-		if (holder) return holder;
+		for (const holder of await matchTarget(target, holders, globs)) {
+			const now = await fs.stat(`/proc/${holder.pid}/fd/${holder.fd}`).catch(() => undefined);
+			if (now?.dev === holder.dev && now.ino === holder.ino) return holder;
+		}
 	}
 	return undefined;
 }
@@ -129,7 +135,7 @@ async function within<T>(work: Promise<T>, ms: number): Promise<T | "expired"> {
 		const now = performance.now();
 		runnable += Math.min(now - last, 2 * WALK_TICK_MS);
 		last = now;
-		if (runnable >= ms || now - start >= WALK_CAP_DEADLINES * ms) expire("expired");
+		if (runnable >= ms || now - start >= WALK_WALL_CAP_MS) expire("expired");
 	}, WALK_TICK_MS);
 	try {
 		return await Promise.race([work, expired]);
@@ -139,6 +145,7 @@ async function within<T>(work: Promise<T>, ms: number): Promise<T | "expired"> {
 }
 
 export default function runningScriptGuard(pi: ExtensionAPI): void {
+	if (SETTING_INVALID) pi.logger.warn(`running-script-guard: OMP_RUNNING_SCRIPT_GUARD_MS is not a positive finite number of milliseconds; using the ${DEFAULT_DEADLINE_MS} ms default`, { setting: DEADLINE_SETTING });
 	const refuse = noProgressCap(pi, "running-script guard");
 	pi.on("tool_call", async (event: CallEvent, ctx: Ctx) => {
 		if (event.toolName !== "edit" && event.toolName !== "write" && event.toolName !== "ast_edit") return undefined;
