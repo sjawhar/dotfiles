@@ -1193,7 +1193,7 @@ image_tag() {
     local h
     h="$(cat "$DOTFILES_DIR/agentbox/Dockerfile" "$DOTFILES_DIR/agentbox/entrypoint.sh" \
         "$DOTFILES_DIR/agentbox/box-ssh-config" "$DOTFILES_DIR/agentbox/agentbox_sandbox_skips.py" \
-        "$DOTFILES_DIR/scripts/agent-secrets-session" "$DOTFILES_DIR/shims/gh" |
+        "$DOTFILES_DIR/scripts/agent-secrets-session" "$DOTFILES_DIR/shims/gh" "$DOTFILES_DIR/scripts/gh-expand-aliases" |
         sha256sum | cut -c1-12)"
     echo "agentbox:$h"
 }

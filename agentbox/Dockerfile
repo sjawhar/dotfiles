@@ -10,6 +10,7 @@ RUN usermod -l ubuntu legion && groupmod -n ubuntu legion \
 COPY --from=dotfiles-scripts --chmod=0755 agent-secrets-session /opt/sami/dotfiles/scripts/agent-secrets-session
 
 COPY --from=dotfiles-shims --chmod=0755 gh /opt/sami/dotfiles/shims/
+COPY --from=dotfiles-scripts --chmod=0755 gh-expand-aliases /opt/sami/dotfiles/scripts/
 
 RUN chmod u+s /usr/bin/bwrap
 COPY agentbox_sandbox_skips.py /opt/agentbox/python/agentbox_sandbox_skips.py

@@ -31,6 +31,7 @@ IMAGE_INPUTS = (
     "agentbox/agentbox_sandbox_skips.py",
     "scripts/agent-secrets-session",
     "shims/gh",
+    "scripts/gh-expand-aliases",
 )
 IMAGE_DOTFILES = "/opt/sami/dotfiles"
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
@@ -126,10 +127,10 @@ class BoxImageWrapper(unittest.TestCase):
 
     def test_the_image_copy_of_gh_hands_a_call_to_the_real_gh(self) -> None:
         """A call that reaches the image's own gh, not the mounted checkout's shim, goes to the real
-        gh as it was given: the image copies this tree's shim and no helper beside it. Reading the
-        Dockerfile's COPY lines back proves only that they were written, so this case stages them the
-        way docker does, from the build contexts scripts/agentbox passes, and then RUNS the staged
-        shim."""
+        gh as it was given, and an alias reaches it as the command it stands for: the image copies
+        this tree's shim and the alias helper beside it. Reading the Dockerfile's COPY lines back
+        proves only that they were written, so this case stages them the way docker does, from the
+        build contexts scripts/agentbox passes, and then RUNS the staged shim."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             stage_copies(DOTFILES, root)
@@ -140,7 +141,6 @@ class BoxImageWrapper(unittest.TestCase):
             agent_config.mkdir(parents=True)
             _ = (agent_config / "hosts.yml").write_text(
                 "github.com:\n    oauth_token: placeholder\n", encoding="utf-8")
-            _ = (agent_config / "config.yml").write_text("", encoding="utf-8")
             calls = root / "calls"
             binaries = root / "bin"
             binaries.mkdir()
@@ -152,10 +152,14 @@ class BoxImageWrapper(unittest.TestCase):
                     "CALLS": str(calls), "OMP_SESSION_ID": SESSION,
                     "GIT_CONFIG_NOSYSTEM": "1", "KNIVES_GH_BYPASS": "1"}
 
-            ran = subprocess.run([str(staged), "pr", "view", "17"], capture_output=True, text=True,
-                                 check=False, timeout=60, cwd=root, env=base)
-            self.assertEqual(ran.returncode, 0, ran.stderr)
-            self.assertEqual(calls.read_bytes().split(b"\0")[:-1], [b"pr", b"view", b"17"])
+            for config, argv in (("", ["pr", "view", "17"]), ('{"aliases": {"pv": "pr view"}}', ["pv", "17"])):
+                with self.subTest(config=config):
+                    _ = (agent_config / "config.yml").write_text(config, encoding="utf-8")
+                    calls.unlink(missing_ok=True)
+                    ran = subprocess.run([str(staged), *argv], capture_output=True, text=True,
+                                         check=False, timeout=60, cwd=root, env=base)
+                    self.assertEqual(ran.returncode, 0, ran.stderr)
+                    self.assertEqual(calls.read_bytes().split(b"\0")[:-1], [b"pr", b"view", b"17"])
 
     def test_the_image_environment_names_no_shared_checker_the_pod_image_names(self) -> None:
         """A pod image built before theorem-labs/sami#75 names the shared public leak check, which is
@@ -201,20 +205,25 @@ class BoxImageWrapper(unittest.TestCase):
                         self.assertEqual(ran.returncode, 0, ran.stderr)
                         self.assertFalse(checked.exists(), "the pod image's shared checker ran in a box")
 
-    def test_an_edit_to_the_wrapper_names_a_new_image(self) -> None:
-        """Control: an edit to a file image_tag does not read keeps the tag."""
+    def test_an_edit_to_each_image_input_names_a_new_image(self) -> None:
+        """An edit to any file the image copies or builds from must name a new image, or a box keeps
+        running the old copy. Control: an edit to a file image_tag does not read keeps the tag."""
         with tempfile.TemporaryDirectory() as temp:
             tree = Path(temp)
             for name in IMAGE_INPUTS:
                 (tree / name).parent.mkdir(parents=True, exist_ok=True)
                 _ = shutil.copyfile(DOTFILES / name, tree / name)
-            (tree / "scripts" / "unread").write_text("one\n", encoding="utf-8")
+            _ = (tree / "scripts" / "unread").write_text("one\n", encoding="utf-8")
             before = image_tag(tree)
-            (tree / "scripts" / "unread").write_text("two\n", encoding="utf-8")
+            _ = (tree / "scripts" / "unread").write_text("two\n", encoding="utf-8")
             self.assertEqual(image_tag(tree), before)
-            with (tree / "scripts" / "agent-secrets-session").open("a", encoding="utf-8") as wrapper:
-                _ = wrapper.write("# an edit\n")
-            self.assertNotEqual(image_tag(tree), before)
+            for name in IMAGE_INPUTS:
+                with self.subTest(input=name):
+                    with (tree / name).open("a", encoding="utf-8") as edited:
+                        _ = edited.write("# an edit\n")
+                    after = image_tag(tree)
+                    self.assertNotEqual(after, before, f"an edit to {name} kept the tag")
+                    before = after
 
 
 if __name__ == "__main__":
