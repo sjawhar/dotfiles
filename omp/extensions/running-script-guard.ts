@@ -15,6 +15,8 @@ const O_ACCMODE = 0o3;
 const O_CLOEXEC = 0o2000000;
 const GLOB_CHARS = /[*?[{]/;
 const WALK_DEADLINE_MS = Number(process.env.OMP_RUNNING_SCRIPT_GUARD_MS) > 0 ? Number(process.env.OMP_RUNNING_SCRIPT_GUARD_MS) : 2_000;
+const WALK_CAP_DEADLINES = 5;
+const WALK_TICK_MS = 50;
 
 function targetsOf(toolName: string, input: Record<string, unknown>): string[] {
 	if (toolName === "write") return typeof input.path === "string" ? [input.path] : [];
@@ -120,11 +122,19 @@ function errorText(error: unknown): string {
 
 async function within<T>(work: Promise<T>, ms: number): Promise<T | "expired"> {
 	const { promise: expired, resolve: expire } = Promise.withResolvers<"expired">();
-	const timer = setTimeout(() => expire("expired"), ms);
+	const start = performance.now();
+	let last = start;
+	let runnable = 0;
+	const tick = setInterval(() => {
+		const now = performance.now();
+		runnable += Math.min(now - last, 2 * WALK_TICK_MS);
+		last = now;
+		if (runnable >= ms || now - start >= WALK_CAP_DEADLINES * ms) expire("expired");
+	}, WALK_TICK_MS);
 	try {
 		return await Promise.race([work, expired]);
 	} finally {
-		clearTimeout(timer);
+		clearInterval(tick);
 	}
 }
 

@@ -1,11 +1,19 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 
 mock.module("@oh-my-pi/pi-natives", () => ({ editInspect: () => ({ paths: [] }) }));
 process.env.OMP_RUNNING_SCRIPT_GUARD_MS = "60000";
 const { default: runningScriptGuard } = await import("../running-script-guard");
+delete process.env.OMP_RUNNING_SCRIPT_GUARD_MS;
+const { default: guardAtDefaultDeadline } = await import("../running-script-guard?default-deadline");
+process.env.OMP_RUNNING_SCRIPT_GUARD_MS = "500";
+const { default: guardAtHalfSecond } = await import("../running-script-guard?half-second");
+process.env.OMP_RUNNING_SCRIPT_GUARD_MS = "60000";
+const SKIPPED = "running-script-guard: check took longer than its deadline; skipped";
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 
@@ -64,13 +72,15 @@ async function run(dir: string, opts: { links?: boolean } = {}) {
 	};
 }
 
-function guard(root: string) {
+function guard(root: string, plugin = runningScriptGuard) {
 	const handlers = new Map<string, Handler>();
-	const pi = { on: (event: string, h: Handler) => handlers.set(event, h), logger: { debug() {}, warn() {} } };
-	runningScriptGuard(pi as never);
+	const logs: string[] = [];
+	const pi = { on: (event: string, h: Handler) => handlers.set(event, h), logger: { debug: (message: string) => logs.push(message), warn() {} } };
+	plugin(pi as never);
 	const toolCall = (toolName: string, input: Record<string, unknown>, cwd = root) =>
 		handlers.get("tool_call")?.({ type: "tool_call", toolName, toolCallId: "t1", input }, { cwd }) as Promise<{ block?: boolean; reason?: string } | undefined>;
 	return {
+		logs,
 		toolCall,
 		async bash(command: string, cwd = root) {
 			const verdict = await toolCall("bash", { command }, cwd);
@@ -101,4 +111,73 @@ describe("a script another session's shell is running", () => {
 		expect(fs.readFileSync(victim.script, "utf8")).toBe(ORIGINAL);
 		expect(await victim.finish()).toBe(AS_WRITTEN);
 	}, 60_000);
+});
+
+function stall(ms: number): void {
+	const end = performance.now() + ms;
+	while (performance.now() < end) {}
+}
+
+function hangProcWalk() {
+	return spyOn(fsp, "readdir").mockImplementation((() => Promise.withResolvers().promise) as never);
+}
+
+describe("the running-script guard's 2 s deadline", () => {
+	test.each([
+		["does not stall", 0],
+		["stalls for 3.5 s, past the deadline,", 3_500],
+	])("holds a refusal when omp's event loop %s while the check runs", async (_name, stallMs) => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const victim = await run(dir);
+		const pending = g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
+		stall(stallMs);
+		const verdict = await pending;
+		expect({ block: verdict?.block, logs: g.logs }).toEqual({ block: true, logs: [] });
+		expect(verdict?.reason).toContain(`pid ${victim.pid}`);
+		expect(await victim.finish()).toBe(AS_WRITTEN);
+	}, 30_000);
+
+	test("lets the call through at the deadline when the /proc walk itself hangs", async () => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const victim = await run(dir);
+		const hang = hangProcWalk();
+		try {
+			const start = performance.now();
+			const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
+			const took = performance.now() - start;
+			expect(verdict).toBeUndefined();
+			expect(g.logs).toEqual([SKIPPED]);
+			expect(took).toBeGreaterThanOrEqual(2_000);
+			expect(took).toBeLessThan(3_000);
+		} finally {
+			hang.mockRestore();
+		}
+		expect(await victim.finish()).toBe(AS_WRITTEN);
+	}, 30_000);
+});
+
+describe("a guard whose deadline is 0.5 s", () => {
+	test("lets a hung walk through within five deadlines and one stall while omp's event loop keeps stalling", async () => {
+		const dir = workdir();
+		const g = guard(dir, guardAtHalfSecond);
+		const hang = hangProcWalk();
+		try {
+			const start = performance.now();
+			let took: number | undefined;
+			const pending = g.toolCall("write", { path: "victim.sh", content: NEW }, dir).finally(() => {
+				took = performance.now() - start;
+			});
+			while (took === undefined) {
+				stall(1_000);
+				await nextTurn();
+			}
+			expect(await pending).toBeUndefined();
+			expect(g.logs).toEqual([SKIPPED]);
+			expect(took).toBeLessThan(5 * 500 + 1_000);
+		} finally {
+			hang.mockRestore();
+		}
+	}, 30_000);
 });
