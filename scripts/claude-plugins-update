@@ -29,11 +29,18 @@ update costs a Claude Code process: at a load of 1,500 on a dev box, one run ove
 marketplaces and ten plugins took 5 min 16 s and 20 CPU-minutes, so a run with nothing to do runs
 none. A marketplace declared but not registered is normally left to Claude Code.
 
-Only the marketplaces this repository names are its to move: those settings.json declares under
-extraKnownMarketplaces, those an enabledPlugins id names after its `@` (claude-plugins-official),
-and this repository's own. A registration it does not name, such as a catalog a private overlay
-registers, is left as it is with its plugins, whatever its age: its installer keeps it current
-under its own rules.
+Every registration is the run's to keep current, whoever registered it, with two holds, each said
+in one line and not a failure:
+  - a name declared with a source Claude Code holds under another name (the source's catalog
+    renamed itself) is neither added again nor fetched, and its plugins are left as they are:
+    Claude Code holds that name from another source and answers a fetch of it with "not found".
+    When an add leaves the declared name with another source, registering the declared one under
+    another name, no plugin of the declared name is updated, since it would update from that source.
+  - a plugin whose release in its fetched catalog's checkout (installLocation, at the ./ source its
+    .claude-plugin/marketplace.json gives it) is only .claude-plugin/plugin.json, while the
+    installed copy (installPath) holds more, is updated only once another installed plugin that
+    settings.json enables holds every skills/**/SKILL.md of that copy: the update takes those
+    skills away. Where the checkout does not show the plugin's directory, the update runs.
 
 The run exits 1 if any command fails, or if `claude` is missing while an installed plugin differs
 from its inline npm pin.
@@ -108,13 +115,15 @@ class Claude:
         self.held: bytes | None = self.settings.read_bytes() if self.settings.exists() else None
         self.failures: list[str] = []
 
-    def run(self, args: list[str], *, sync_plugins: bool = False) -> str | None:
-        """Return stdout on success; on failure record the command, status and last output."""
+    def run(self, args: list[str], *, sync_plugins: bool = False, adding: JsonObject | None = None) -> str | None:
+        """Return stdout on success; on failure record the command, status and last output.
+
+        ADDING is the source a `claude plugin marketplace add` call adds (Claude.put_back)."""
         env = {**self.env, "CLAUDE_CODE_SYNC_PLUGIN_INSTALL": "1"} if sync_plugins else self.env
         result = subprocess.run(
             ["claude", *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
         )
-        self.put_back()
+        self.put_back(adding)
         shown = "`claude " + " ".join(args) + "`"
         if result.returncode == 0:
             log(f"{shown} passed")
@@ -124,14 +133,17 @@ class Claude:
         log(f"{shown} exited {result.returncode}:\n{tail}")
         return None
 
-    def put_back(self) -> None:
+    def put_back(self, adding: JsonObject | None = None) -> None:
         """Undo Claude Code's rewrite of settings.json, which here is the tracked .claude/settings.json.
 
-        `claude plugin marketplace add` writes the marketplace it adds into the user settings, and
+        `claude plugin marketplace add` declares the marketplace it adds in the user settings, and
         Claude Code 2.1.316 writes the whole file again in its own key order and indentation: on
         2026-12-20 a run left the permissions block of .claude/settings.json reordered, an edit nobody
-        made. Bytes that hold the same JSON as before the call go back to how they were; any other
-        change stays as it is, and is a failure.
+        made. Bytes that hold the same JSON as before the call, or that add to it only declarations
+        of ADDING, the source the call added, under names the file did not declare (a catalog that
+        renamed itself is declared under its new name), go back to how they were. JSON is compared
+        with its types, so `true` written as `1` is a change. Any other change stays as it is, and
+        is a failure.
         """
         if self.held is None:
             return
@@ -142,11 +154,8 @@ class Claude:
             return
         if now == self.held:
             return
-        try:
-            same = cast(object, json.loads(now)) == cast(object, json.loads(self.held))
-        except ValueError:
-            same = False
-        if not same:
+        added = rewritten_only(self.held, now, adding)
+        if added is None:
             self.failures.append(f"{self.settings} changed during the run; left as it is")
             log(f"{self.settings} changed during the run; left as it is")
             self.held = now
@@ -156,12 +165,46 @@ class Claude:
         _ = temporary.write_bytes(self.held)
         shutil.copymode(target, temporary)
         _ = temporary.replace(target)
-        log(f"put {self.settings} back as it was: Claude Code wrote the same settings in its own form")
+        why = (f"Claude Code added {', '.join(added)} for the source it added" if added
+               else "Claude Code wrote the same settings in its own form")
+        log(f"put {self.settings} back as it was: {why}")
+
+
+def canonical(value: object) -> str:
+    """VALUE as JSON with sorted keys, so `true` and `1`, equal in Python, differ."""
+    return json.dumps(value, sort_keys=True)
+
+
+def rewritten_only(held: bytes, now: bytes, adding: JsonObject | None) -> list[str] | None:
+    """The names NOW declares under extraKnownMarketplaces as {"source": ADDING} and HELD does not,
+    when NOW holds HELD's JSON and those alone; else None."""
+    try:
+        before, after = cast(object, json.loads(held)), cast(object, json.loads(now))
+    except ValueError:
+        return None
+    added: list[str] = []
+    if adding is not None:
+        old, new = as_object(before), as_object(after)
+        had = as_object(old.get("extraKnownMarketplaces"))
+        declared = as_object(new.get("extraKnownMarketplaces"))
+        added = [name for name, entry in declared.items()
+                 if name not in had and canonical(entry) == canonical({"source": adding})]
+        if added:
+            kept = {name: entry for name, entry in declared.items() if name not in added}
+            after = ({**new, "extraKnownMarketplaces": kept} if kept or "extraKnownMarketplaces" in old
+                     else {key: value for key, value in new.items() if key != "extraKnownMarketplaces"})
+    return added if canonical(after) == canonical(before) else None
 
 
 def same_source(declared: JsonObject, registered: JsonObject) -> bool:
     """True when the registration has every field of the declaration, and the same ref or none."""
     return all(registered.get(key) == declared.get(key) for key in {*declared, "ref"})
+
+
+def registered_as(source: JsonObject, registered: JsonObject, other_than: str) -> str | None:
+    """The name, other than OTHER_THAN, under which REGISTERED holds SOURCE, or None."""
+    return next((name for name, record in registered.items()
+                 if name != other_than and same_source(source, as_object(as_object(record).get("source")))), None)
 
 
 def legion_npm_pins(source: JsonObject) -> dict[str, str]:
@@ -247,6 +290,61 @@ def behind_checkout(dotfiles: Path, paths: list[str], plugins: dict[str, JsonObj
     return None
 
 
+def catalog_package(record: JsonObject, plugin: str) -> Path | None:
+    """PLUGIN's directory in the checkout RECORD registers, at the ./ source the checkout's
+    .claude-plugin/marketplace.json gives it; None when the checkout does not show one."""
+    location = record.get("installLocation")
+    if not isinstance(location, str) or not location:
+        return None
+    root = Path(location).resolve()
+    try:
+        entries = read_object(root / ".claude-plugin" / "marketplace.json").get("plugins")
+    except (OSError, ValueError):
+        return None
+    matches = [entry for entry in map(as_object, cast(list[object], entries) if isinstance(entries, list) else [])
+               if entry.get("name") == plugin]
+    source = matches[0].get("source") if len(matches) == 1 else None
+    if not isinstance(source, str) or not source.startswith("./"):
+        return None
+    package = (root / source).resolve()
+    return package if package.is_relative_to(root) and package.is_dir() else None
+
+
+def manifest_only(package: Path) -> bool:
+    """True when PACKAGE holds .claude-plugin/plugin.json and nothing else."""
+    metadata = package / ".claude-plugin"
+    try:
+        return set(package.iterdir()) == {metadata} and set(metadata.iterdir()) == {metadata / "plugin.json"}
+    except OSError:
+        return False
+
+
+def skill_paths(package: Path) -> set[Path]:
+    return {p.relative_to(package) for p in (package / "skills").rglob("SKILL.md") if p.is_file()}
+
+
+def manifest_only_hold(record: JsonObject, plugin: str, installs: dict[str, JsonObject],
+                       enabled: JsonObject) -> str | None:
+    """Why PLUGIN stays off its release in the checkout RECORD registers, or None to update it."""
+    package = catalog_package(record, plugin.rpartition("@")[0])
+    location = installs.get(plugin, {}).get("installPath")
+    if package is None or not manifest_only(package) or not isinstance(location, str) or not location:
+        return None
+    copy = Path(location)
+    if not copy.is_dir() or manifest_only(copy):
+        return None
+    needed = skill_paths(copy)
+    for other, entry in installs.items():
+        path = entry.get("installPath")
+        if other != plugin and enabled.get(other) is True and isinstance(path, str) and path:
+            skills = skill_paths(Path(path))
+            if skills and needed <= skills:
+                return None
+    return (f"{installs[plugin].get('version')} left as it is: its release in {package} is only "
+            f".claude-plugin/plugin.json, and no other installed plugin that settings.json enables holds "
+            f"all {len(needed)} skills of the installed copy")
+
+
 def main() -> int:
     dotfiles = Path(os.environ.get("DOTFILES_DIR") or Path(__file__).resolve().parents[1])
     config = dotfiles / ".claude"
@@ -278,17 +376,11 @@ def main() -> int:
         source.removeprefix("./") for source in (as_object(p).get("source") for p in own_plugins)
         if isinstance(source, str) and source.removeprefix("./") not in ("", ".")
     ]
-    own_name = own.get("name")
-    named = {*declared, *(str(plugin).rpartition("@")[2] for plugin in enabled if "@" in str(plugin)),
-             *([own_name] if isinstance(own_name, str) else [])}
 
     now = datetime.now(timezone.utc)
     done: set[str] = set()
     inline: set[str] = {LEGION_MARKET} if legion_pins else set()
     for name in (*registered, *(inline - registered.keys())):
-        if name not in named:
-            log(f"{name}: .claude/settings.json does not name it; left as registered")
-            continue
         record = as_object(registered.get(name))
         have = as_object(record.get("source"))
         want = as_object(as_object(declared.get(name)).get("source"))
@@ -301,6 +393,11 @@ def main() -> int:
             continue
         plugins = {plugin: entry for plugin, entry in before.items() if plugin.rpartition("@")[2] == name}
         moved = bool(want) and not same_source(want, have)
+        holder = registered_as(want, registered, name) if moved else None
+        if holder is not None:
+            log(f"{name}: declared as {want}, which Claude Code holds as {holder}; {name} is registered as "
+                + f"{have}, so it is not added again and its plugins are left as they are")
+            continue
         why = (
             f"declared as {want}, registered as {have}" if moved
             else fetched_long_ago(record, now)
@@ -309,19 +406,41 @@ def main() -> int:
         if why is None:
             continue
         log(f"{name}: {why}")
+        adding: JsonObject | None = None
         if moved:
             if want.get("source") != "github" or not set(want) <= GITHUB_KEYS or not want.get("repo"):
                 claude.failures.append(f"{name}: registered as {have}, declared as {want}")
                 log(f"{name}: only a github source of a repo and a ref is registered again")
                 continue
+            adding = {"source": "github", "repo": want["repo"], **({"ref": want["ref"]} if want.get("ref") else {})}
             target = str(want["repo"]) + (f"#{want['ref']}" if want.get("ref") else "")
             fetch = ["plugin", "marketplace", "add", target]
         else:
             fetch = ["plugin", "marketplace", "update", name]
-        if claude.run(fetch) is None:
+        if claude.run(fetch, adding=adding) is None:
             continue
         done.add(name)
+        try:
+            known = read_object(config / "plugins" / "known_marketplaces.json")
+        except (OSError, ValueError) as error:
+            claude.failures.append(f"{name}: {error}")
+            log(f"{name}: its plugins were not updated: {error}")
+            continue
+        fetched = as_object(known.get(name))
+        if moved and not same_source(want, as_object(fetched.get("source"))):
+            log(f"{name}: Claude Code registered {want} as {registered_as(want, known, name) or 'no marketplace'}, "
+                + f"and {name} is still {fetched.get('source')}, so its plugins were not updated")
+            continue
         for plugin in plugins:
+            try:
+                hold = manifest_only_hold(fetched, plugin, installed(config), enabled)
+            except (OSError, ValueError) as error:
+                claude.failures.append(f"{plugin}: {error}")
+                log(f"{plugin}: not updated: {error}")
+                continue
+            if hold is not None:
+                log(f"{plugin} {hold}")
+                continue
             _ = claude.run(["plugin", "update", plugin])
 
     try:
@@ -336,7 +455,7 @@ def main() -> int:
     if claude.failures:
         log(f"{len(claude.failures)} failed")
         return 1
-    log(f"{len(done)} of {len((registered.keys() & named) | inline)} marketplaces fetched; the others needed nothing")
+    log(f"{len(done)} of {len(registered.keys() | inline)} marketplaces fetched; the others needed nothing")
     return 0
 
 

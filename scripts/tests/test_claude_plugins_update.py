@@ -10,8 +10,10 @@ box, so a run with nothing to do starts none.
 
 Technique: a fake `claude` that keeps Claude Code's two records, plugins/known_marketplaces.json and
 plugins/installed_plugins.json, under $CLAUDE_CONFIG_DIR as Claude Code does, reads the declarations
-from $CLAUDE_CONFIG_DIR/settings.json, refuses an update or an add as Claude Code does, and logs
-each call; a ~/.dotfiles that is a git repository holding this repository's marketplace.
+from $CLAUDE_CONFIG_DIR/settings.json, refuses an update or an add as Claude Code does, registers an
+added catalog under the name the catalog gives itself and declares it in settings.json, and logs
+each call; a ~/.dotfiles that is a git repository holding this repository's marketplace. A test that
+needs a catalog's files writes them where the fake registers its checkout (catalog_checkout).
 """
 
 from __future__ import annotations
@@ -92,17 +94,28 @@ if args[:1] == ["--setting-sources"]:
 elif args[:3] == ["plugin", "marketplace", "add"]:
     repo, _, ref = args[3].partition("#")
     source = {"source": "github", "repo": repo, **({"ref": ref} if ref else {})}
+    held = next((other for other, record in known.items() if record["source"] == source), None)
+    if held is not None:
+        print(f"Marketplace '{held}' already on disk")
+        sys.exit(0)
+    # A source no registration holds is registered under the name its catalog gives now, beside a
+    # registration of its old name from another source.
     name = state["catalogs"][key(source)]["name"]
     if name in declared and declared[name] != source:
         refuse(f'Cannot add marketplace "{name}": its source doesn\'t match its extraKnownMarketplaces entry')
-    if name in known and known[name]["source"] == source:
-        print(f"Marketplace '{name}' already on disk")
-        sys.exit(0)
     fetch_catalog(name, source)
-    # Claude Code writes the marketplace it adds into the user settings, the whole file in its own
-    # key order and indentation; FAKE_CLAUDE_SETTINGS_EDIT stands for a change of what it holds.
+    # Claude Code declares the marketplace it adds in the user settings, and writes the whole file
+    # in its own key order and indentation. FAKE_CLAUDE_SETTINGS_EDIT stands for a change of what
+    # the file holds beside that: "true-to-1" writes each enabledPlugins `true` as `1`,
+    # "another-source" also declares a marketplace from another source, anything else adds a key.
     rewritten = json.loads((config / "settings.json").read_text())
-    if os.environ.get("FAKE_CLAUDE_SETTINGS_EDIT"):
+    rewritten.setdefault("extraKnownMarketplaces", {})[name] = {"source": source}
+    edit = os.environ.get("FAKE_CLAUDE_SETTINGS_EDIT")
+    if edit == "true-to-1":
+        rewritten["enabledPlugins"] = {k: 1 if v is True else v for k, v in rewritten["enabledPlugins"].items()}
+    elif edit == "another-source":
+        rewritten["extraKnownMarketplaces"]["stray"] = {"source": {"source": "github", "repo": "someone/stray"}}
+    elif edit:
         rewritten["editedDuringTheRun"] = True
     (config / "settings.json").write_text(json.dumps(rewritten, indent=4, sort_keys=True))
 elif args[:3] == ["plugin", "marketplace", "update"]:
@@ -156,6 +169,10 @@ REGISTERED = {
     "ctx-memory": {"source": "github", "repo": "sjawhar/ctx-memory", "ref": "v0.4.14"},
 }
 
+# A catalog another installer registers, and another source that can hold its name.
+TEAM = {"source": "github", "repo": "example-org/team-skills"}
+FOREIGN = {"source": "github", "repo": "someone/other-skills"}
+
 # .claude/settings.json's enabledPlugins names claude-plugins-official, which Claude Code registers
 # by itself and extraKnownMarketplaces does not declare.
 ENABLED = {"superpowers@claude-plugins-official": True}
@@ -177,6 +194,17 @@ def write_executable(path: Path, text: str) -> None:
 
 def now_text() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def write_package(path: Path, name: str, skills: list[str]) -> Path:
+    """A plugin's files at PATH: .claude-plugin/plugin.json naming NAME, and skills/<skill>/SKILL.md
+    for each of SKILLS."""
+    (path / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+    _ = (path / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": name}), encoding="utf-8")
+    for skill in skills:
+        (path / "skills" / skill).mkdir(parents=True, exist_ok=True)
+        _ = (path / "skills" / skill / "SKILL.md").write_text(f"# {skill}\n", encoding="utf-8")
+    return path
 
 
 class FakeClaudeMachine(unittest.TestCase):
@@ -252,14 +280,20 @@ class FakeClaudeMachine(unittest.TestCase):
     def register(self, registrations: Mapping[str, tuple[Mapping[str, str], str | None]]) -> None:
         known: dict[str, object] = {}
         for name, (source, when) in registrations.items():
-            record: dict[str, object] = {"source": dict(source), "installLocation": f"/x/{name}"}
+            record: dict[str, object] = {"source": dict(source), "installLocation": str(self.catalog_checkout(name))}
             if when is not None:
                 record["lastUpdated"] = now_text() if when == FRESH else when
             known[name] = record
         _ = (self.plugins_dir / "known_marketplaces.json").write_text(json.dumps(known), encoding="utf-8")
 
-    def install(self, plugins: Mapping[str, tuple[str, str]]) -> None:
-        records = {plugin: [{"scope": "user", "version": version, "gitCommitSha": sha}]
+    def catalog_checkout(self, name: str) -> Path:
+        """Where the fake, as Claude Code, keeps the checkout of the catalog it registers as NAME."""
+        return self.plugins_dir / "marketplaces" / name
+
+    def install(self, plugins: Mapping[str, tuple[str, str]], paths: Mapping[str, Path] | None = None) -> None:
+        """Install PLUGINS, each at its (version, sha), with its copy at PATHS[plugin] when given."""
+        records = {plugin: [{"scope": "user", "version": version, "gitCommitSha": sha,
+                             **({"installPath": str(paths[plugin])} if paths and plugin in paths else {})}]
                    for plugin, (version, sha) in plugins.items()}
         text = json.dumps({"version": 2, "plugins": records})
         _ = (self.plugins_dir / "installed_plugins.json").write_text(text, encoding="utf-8")
@@ -276,6 +310,10 @@ class FakeClaudeMachine(unittest.TestCase):
         text = (self.plugins_dir / "installed_plugins.json").read_text(encoding="utf-8")
         records = cast(dict[str, dict[str, list[dict[str, str]]]], json.loads(text))["plugins"]
         return {plugin: entries[0] for plugin, entries in records.items()}
+
+    def current(self) -> dict[str, tuple[str, str]]:
+        """The installed plugins as install() takes them."""
+        return {plugin: (record["version"], record["gitCommitSha"]) for plugin, record in self.installed().items()}
 
     def known(self) -> dict[str, dict[str, object]]:
         text = (self.plugins_dir / "known_marketplaces.json").read_text(encoding="utf-8")
@@ -482,38 +520,120 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.calls(), [])
-        self.assertIn("0 of 5 marketplaces fetched; the others needed nothing", r.stdout)
+        self.assertIn("0 of 6 marketplaces fetched; the others needed nothing", r.stdout)
 
-    def test_a_registration_settings_do_not_name_is_left_as_it_is(self) -> None:
-        """A catalog another installer registered (a private overlay's team catalog) is not this
-        repository's to move: fetched long ago, with a newer release in its catalog, it and its plugins
-        stay as they are. ctx-memory, declared and as old, is the control: it still moves."""
-        self.register({**{name: (source, LONG_AGO if name == "ctx-memory" else FRESH) for name, source in REGISTERED.items()},
-                       "team-skills": ({"source": "github", "repo": "example-org/team-skills"}, LONG_AGO)})
-        self.install({**{p: (r["version"], r["gitCommitSha"]) for p, r in self.installed().items()},
-                      "engineering@team-skills": ("0.1.0", "a" * 40)})
-        self.set_state(catalogs={**CATALOGS, "example-org/team-skills": {
-            "name": "team-skills", "sha": "b" * 40, "plugins": {"engineering": "9.9.9"}}})
+    def test_a_stale_registration_settings_do_not_name_is_fetched(self) -> None:
+        """A catalog the user or another installer registered is kept current as a declared one is."""
+        self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()},
+                       "other-skills": (FOREIGN, LONG_AGO)})
+        self.install({**self.current(), "helper@other-skills": ("0.1.0", "c" * 40)})
+        self.set_state(catalogs={**CATALOGS, "someone/other-skills": {
+            "name": "other-skills", "sha": "d" * 40, "plugins": {"helper": "0.2.0"}}})
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.calls(), ["plugin marketplace update ctx-memory", "plugin update ctx-memory@ctx-memory"])
-        self.assertEqual(self.installed()["engineering@team-skills"]["version"], "0.1.0")
-        self.assertEqual(self.known()["team-skills"]["lastUpdated"], LONG_AGO)
-        self.assertIn("team-skills: .claude/settings.json does not name it; left as registered", r.stdout)
-        self.assertIn("1 of 5 marketplaces fetched; the others needed nothing", r.stdout)
+        self.assertEqual(self.calls(), ["plugin marketplace update other-skills", "plugin update helper@other-skills"])
+        self.assertEqual(self.installed()["helper@other-skills"]["version"], "0.2.0")
+        self.assertIn("1 of 6 marketplaces fetched; the others needed nothing", r.stdout)
 
-    def test_a_marketplace_named_only_by_an_enabled_plugin_still_updates(self) -> None:
-        """claude-plugins-official is named by enabledPlugins alone; without that entry it is not this
-        repository's either."""
-        self.with_stale("claude-plugins-official")
-        self.declare(DECLARED, enabled={})
+    def test_a_declared_source_registered_under_a_new_name_leaves_the_old_name_alone(self) -> None:
+        """settings.json declares team-skills from example-org/team-skills, Claude Code holds
+        team-skills from someone/other-skills, and the catalog of example-org/team-skills now calls
+        itself team-skills-v2. The add registers team-skills-v2 and declares it in settings.json;
+        team-skills keeps the other source, so its plugin is not updated from there, and the next run
+        does not add again."""
+        self.declare({**DECLARED, "team-skills": {"source": TEAM}}, enabled={**ENABLED, "verification@team-skills": True})
+        self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()}, "team-skills": (FOREIGN, FRESH)})
+        self.install({**self.current(), "verification@team-skills": ("0.0.9", "d" * 40)})
+        self.set_state(catalogs={
+            **CATALOGS,
+            "example-org/team-skills": {"name": "team-skills-v2", "sha": "e" * 40, "plugins": {"verification": "0.2.0"}},
+            "someone/other-skills": {"name": "team-skills", "sha": "d" * 40, "plugins": {"verification": "0.1.0"}},
+        })
+        settings = (self.checkout / ".claude" / "settings.json").read_bytes()
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["plugin marketplace add example-org/team-skills"])
+        self.assertEqual((self.checkout / ".claude" / "settings.json").read_bytes(), settings)
+        self.assertEqual((self.known()["team-skills"]["source"], self.known()["team-skills-v2"]["source"]), (FOREIGN, TEAM))
+        self.assertEqual(self.installed()["verification@team-skills"]["version"], "0.0.9")
+        said = [line for line in r.stdout.splitlines() if "team-skills-v2" in line and "plugins were not updated" in line]
+        self.assertEqual(len(said), 1, r.stdout)
+        self.assertIn("Claude Code added team-skills-v2 for the source it added", r.stdout)
+        self.log.unlink()
         r = self.update()
         self.assertEqual((r.returncode, self.calls()), (0, []), r.stdout + r.stderr)
-        self.declare(DECLARED)
-        r = self.update()
+        self.assertIn("team-skills: declared as", r.stdout)
+        self.assertIn("which Claude Code holds as team-skills-v2", r.stdout)
+        self.assertEqual((self.checkout / ".claude" / "settings.json").read_bytes(), settings)
+
+    def test_a_settings_rewrite_that_changes_a_type_or_adds_another_source_fails(self) -> None:
+        """An add may only declare the marketplace it adds: `true` written as `1` is a change, and so
+        is a declaration of another source."""
+        for edit in ("true-to-1", "another-source"):
+            with self.subTest(edit):
+                self.declare(DECLARED)
+                self.register({name: ({"source": "github", "repo": "sjawhar/knives"} if name == "knives" else source, FRESH)
+                               for name, source in REGISTERED.items()})
+                self.env["FAKE_CLAUDE_SETTINGS_EDIT"] = edit
+                r = self.update()
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("settings.json changed during the run; left as it is", r.stdout)
+                held = cast(dict[str, dict[str, object]],
+                            json.loads((self.checkout / ".claude" / "settings.json").read_text(encoding="utf-8")))
+                if edit == "true-to-1":
+                    self.assertEqual(repr(held["enabledPlugins"]["superpowers@claude-plugins-official"]), "1")
+                else:
+                    self.assertIn("stray", held["extraKnownMarketplaces"])
+
+    def manifest_only_release(self, replacement: list[str] | None, *, enabled: bool = True) -> subprocess.CompletedProcess[str]:
+        """Run the updater where team-skills, declared and fetched long ago, now gives engineering
+        9.9.9 as only .claude-plugin/plugin.json, and engineering@team-skills 0.1.0 is installed with
+        two skills. REPLACEMENT, when given, is the skills of toolkit@other-skills, which is installed
+        and, when ENABLED, enabled."""
+        checkout = self.catalog_checkout("team-skills")
+        shutil.rmtree(checkout, ignore_errors=True)
+        shutil.rmtree(self.root / "copies", ignore_errors=True)
+        _ = write_package(checkout / "plugins" / "engineering", "engineering", [])
+        (checkout / ".claude-plugin").mkdir()
+        _ = (checkout / ".claude-plugin" / "marketplace.json").write_text(json.dumps(
+            {"name": "team-skills", "plugins": [{"name": "engineering", "source": "./plugins/engineering"}]}), encoding="utf-8")
+        plugins = {p: v for p, v in self.current().items() if p.rpartition("@")[2] in REGISTERED}
+        plugins["engineering@team-skills"] = ("0.1.0", "a" * 40)
+        paths = {"engineering@team-skills": write_package(self.root / "copies" / "engineering", "engineering", ["review", "deploy"])}
+        enabled_ids = {**ENABLED, "engineering@team-skills": True}
+        if replacement is not None:
+            plugins["toolkit@other-skills"] = ("1.0.0", "c" * 40)
+            paths["toolkit@other-skills"] = write_package(self.root / "copies" / "toolkit", "toolkit", replacement)
+            if enabled:
+                enabled_ids["toolkit@other-skills"] = True
+        self.declare({**DECLARED, "team-skills": {"source": TEAM}}, enabled=enabled_ids)
+        self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()}, "team-skills": (TEAM, LONG_AGO)})
+        self.install(plugins, paths)
+        self.set_state(catalogs={**CATALOGS, "example-org/team-skills": {
+            "name": "team-skills", "sha": "b" * 40, "plugins": {"engineering": "9.9.9"}}})
+        self.log.unlink(missing_ok=True)
+        return self.update()
+
+    def test_a_manifest_only_release_waits_for_an_enabled_plugin_with_every_skill(self) -> None:
+        """With no other plugin holding review and deploy, or one that is not enabled, or one that holds
+        only review, engineering stays at 0.1.0, in one line, and the run passes."""
+        for case, (replacement, enabled) in {"absent": (None, False), "not enabled": (["review", "deploy"], False),
+                                             "a skill short": (["review"], True)}.items():
+            with self.subTest(case):
+                r = self.manifest_only_release(replacement, enabled=enabled)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.calls(), ["plugin marketplace update team-skills"])
+                self.assertEqual(self.installed()["engineering@team-skills"]["version"], "0.1.0")
+                said = [line for line in r.stdout.splitlines() if "engineering@team-skills" in line]
+                self.assertEqual(len(said), 1, r.stdout)
+                for part in ("engineering@team-skills 0.1.0 left as it is", "only .claude-plugin/plugin.json", "2 skills"):
+                    self.assertIn(part, said[0])
+
+    def test_a_manifest_only_release_updates_once_an_enabled_plugin_holds_every_skill(self) -> None:
+        r = self.manifest_only_release(["review", "deploy", "audit"])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.calls(), ["plugin marketplace update claude-plugins-official",
-                                        "plugin update superpowers@claude-plugins-official"])
+        self.assertEqual(self.calls(), ["plugin marketplace update team-skills", "plugin update engineering@team-skills"])
+        self.assertEqual(self.installed()["engineering@team-skills"]["version"], "9.9.9")
 
 
 @final
