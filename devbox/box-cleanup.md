@@ -695,3 +695,26 @@ linked, however the link is written, to a unit file the repository no longer has
 adds or deletes a timer takes effect without running `devbox/install.sh` again. Last it runs
 `installers/agent-clean-timer.sh`, which copies the script and units an update changed and arms
 `agent-clean.timer`. Nothing arms the removed `box-cleanup-caps.timer` again.
+
+## The idle worktree sweep (`idle-worktree-sweep.timer`)
+
+`devbox/idle-worktree-sweep` runs agent-infra's `sessions/workload/idle-worktree-sweep.sh`, the
+sweep every session pod runs over `/work`, once a day (04:00 UTC, within 30 minutes) over each of `~/src`, `~/pod-work`, `~/.omp/wt` and
+`~/.cache/bazel/_bazel_<user>`. It runs the file at the commit its `PIN` names, and runs nothing when
+that file's SHA-256 is not its `DIGEST`. It moves what nobody wrote to for 48 hours into
+`<root>/.idle-quarantine`: a git checkout with every commit on a remote and no tracked change, a
+CodeGraph index no checkout holds, a Bazel output base whose workspace is gone. It logs a restore
+command for each move and purges a move after 7 days. It keeps anything a process uses, anything it
+cannot judge (`UNKNOWN`), and any checkout with a `git worktree lock`, except the lock
+`shims/git` puts on every worktree an agent session adds. It reads `/proc` as this user with
+`CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` (through `sudo -n setpriv`), and reads each root also by
+its other mount names (`/mnt/nvme/home/...`).
+
+```bash
+devbox/idle-worktree-sweep --dry-run    # what a pass would move and purge, and why it keeps the rest
+journalctl --user -u idle-worktree-sweep  # what the timer's passes did, with each restore command
+```
+
+A pass reads `/proc` again before each move and after each `git clean`, about 3 minutes each on a box
+with 55,000 processes, so a day's run can take hours; the unit allows 20. The timer is armed only
+while `devbox/expected-timers.txt` lists `idle-worktree-sweep.timer`.

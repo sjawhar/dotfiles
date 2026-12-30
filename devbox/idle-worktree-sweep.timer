@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily: agent-infra's idle worktree sweep (idle-worktree-sweep.service)
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

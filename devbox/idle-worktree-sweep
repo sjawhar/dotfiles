@@ -1,0 +1,64 @@
+#!/bin/bash
+set -uo pipefail
+
+PIN=759cc0f5d0335e83bb044875748fd364b0e97d39
+DIGEST=208743c32e2f57817354841abcc41969be231ee18cfb87828a011b36d9e953a2
+ACCEPTED_LOCK="agent session: locked on add (AGENTC-431)"
+
+action=delete
+case "${1:-}" in
+    "") ;;
+    --dry-run) action=dry-run ;;
+    *) echo "usage: idle-worktree-sweep [--dry-run]" >&2; exit 2 ;;
+esac
+
+repo="${IDLE_SWEEP_REPO:-$HOME/src/agent-infra}"
+state="${IDLE_SWEEP_STATE:-$HOME/.local/state/idle-worktree-sweep}"
+if [[ -n "${IDLE_SWEEP_ROOTS:-}" ]]; then
+    mapfile -t roots <<<"$IDLE_SWEEP_ROOTS"
+else
+    roots=("$HOME/src" "$HOME/pod-work" "$HOME/.omp/wt" "$HOME/.cache/bazel/_bazel_$(id -un)")
+fi
+read -r -a sudo_caps <<<"${IDLE_SWEEP_SUDO:-sudo -n setpriv --reuid=$(id -u) --regid=$(id -g) --init-groups --inh-caps=+sys_ptrace,+dac_read_search --ambient-caps=+sys_ptrace,+dac_read_search --}"
+
+mkdir -p "$state/tmp" || exit 1
+sweep="$(mktemp "$state/sweep.XXXXXXXX")" || exit 1
+trap 'rm -f -- "$sweep"' EXIT
+if ! git -C "$repo" cat-file -e "$PIN^{commit}" 2>/dev/null && ! git -C "$repo" fetch -q origin "$PIN"; then
+    echo "idle-worktree-sweep: $repo has no commit $PIN and could not fetch it" >&2
+    exit 1
+fi
+if ! git -C "$repo" show "$PIN:sessions/workload/idle-worktree-sweep.sh" >"$sweep"; then
+    echo "idle-worktree-sweep: could not read the sweep at $PIN" >&2
+    exit 1
+fi
+got="$(sha256sum <"$sweep")"
+if [[ "${got%% *}" != "$DIGEST" ]]; then
+    echo "idle-worktree-sweep: the sweep at $PIN has SHA-256 ${got%% *}, not $DIGEST; nothing ran" >&2
+    exit 1
+fi
+
+binds_for() {
+    local root="$1" majmin fsroot target inner m r t
+    read -r majmin fsroot target < <(findmnt -n -r -o MAJ:MIN,FSROOT,TARGET -T "$root") || return 0
+    inner="${fsroot%/}${root#"$target"}"
+    while read -r m r t; do
+        [[ "$m" == "$majmin" && "$t" != "$target" && "$t$r" != *'\x'* ]] || continue
+        r="${r%/}"
+        [[ "$inner" == "$r" || "$inner" == "$r"/* ]] || continue
+        printf '.=%s ' "${t%/}${inner#"$r"}"
+    done < <(findmnt -n -r -o MAJ:MIN,FSROOT,TARGET)
+}
+
+status=0
+for root in "${roots[@]}"; do
+    [[ -n "$root" && -d "$root" ]] || continue
+    args=("$action" 48 "$root")
+    binds="$(binds_for "$root")"
+    [[ -z "$binds" ]] || args+=(--binds "${binds% }")
+    args+=(--accept-lock "$ACCEPTED_LOCK")
+    # shellcheck disable=SC2016
+    "${sudo_caps[@]}" env -i HOME="$HOME" USER="$(id -un)" PATH=/usr/bin:/bin TMPDIR="$state/tmp" LC_ALL=C \
+        nice -n 19 ionice -c3 /bin/sh -c '. "$1"; shift; idle_worktree_pass "$@"' sh "$sweep" "${args[@]}" || status=1
+done
+exit "$status"

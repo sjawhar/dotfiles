@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily: agent-infra's idle worktree sweep over this box's known roots
+Documentation=file:%h/.dotfiles/devbox/box-cleanup.md
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+SyslogIdentifier=idle-worktree-sweep
+TimeoutStartSec=20h
+ExecStart=%h/.dotfiles/devbox/idle-worktree-sweep
