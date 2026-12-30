@@ -878,7 +878,8 @@ class AgentClean(BoundedTestCase):
         _ = old.write_text("x", encoding="utf-8")
         age = self.aged()
         for case, extra, said in (("blind", {"AGENT_CLEAN_MIN_PROCESSES": str(10**9)}, "blind: under 1000000000 processes or 1 open files"),
-                                  ("stale", {"AGENT_CLEAN_GUARD_SECONDS": "0"}, "not complete (the read ran past AGENT_CLEAN_GUARD_SECONDS")):
+                                  ("stale", {"AGENT_CLEAN_GUARD_SECONDS": "0", "AGENT_CLEAN_PROCESS_OPENS": "0"},
+                                   "not complete (the read ran past AGENT_CLEAN_GUARD_SECONDS")):
             with self.subTest(case=case):
                 r = self.as_root("--apply", "stale-tmp", **age, **extra)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -5634,6 +5635,28 @@ class InProcess(unittest.TestCase):
         self.assertEqual(step.removed, 0)
         self.assertFalse(step.ok)
 
+    def test_stale_tmp_reads_again_only_when_its_read_is_older_than_its_deadline(self) -> None:
+        base = self.root / "stale"
+        base.mkdir()
+        for name in ("a", "b", "c"):
+            _ = (base / name).write_text("x", encoding="utf-8")
+        self.guard.taken = time.monotonic() - 10
+        self.guard.allowed = 60.0
+        reads: list[bool] = []
+
+        def live_read(step: Any, quiet: bool = False, dry_as_user: bool = False) -> Any:
+            reads.append(True)
+            return self.guard
+
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(base), "AGENT_CLEAN_TEMP_BEFORE": str(time.time() + 3600)}), \
+                mock.patch.object(self.m, "live_read", side_effect=live_read), mock.patch.object(self.m, "GUARD_SECONDS", 5), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            step = self.m.Step("stale-tmp", True)
+            self.m.step_stale_tmp(step)
+        self.assertEqual(len(reads), 1, out.getvalue())
+        self.assertEqual(sorted(p.name for p in base.iterdir()), [], out.getvalue())
+        self.assertEqual(step.removed, 3)
+
     def test_a_root_that_cannot_be_read_is_no_root(self) -> None:
         (self.root / "roots").mkdir()
         outside = self.root / "outside"
@@ -9473,7 +9496,7 @@ def descriptors():
             pass  # the descriptor used by listdir itself is already closed
     return found
 
-scan_processes.__globals__.update(READER=sys.argv[2:], GUARD_SECONDS=1, walked_args=holding_args)
+scan_processes.__globals__.update(READER=sys.argv[2:], GUARD_SECONDS=1, PROCESS_OPENS=0, walked_args=holding_args)
 before = descriptors()
 began = time.monotonic()
 scan = scan_processes()
@@ -9499,7 +9522,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
         self.m = load_agent_clean()
         code, said = self.run_main(["session-tmp", "--apply"], mock.patch.dict(os.environ, {"AGENT_CLEAN_SESSION_ROOTS": str(root)}),
                                    mock.patch.object(self.m, "disks"), mock.patch.object(self.m, "box_uid", return_value=os.getuid() or 1000),
-                                   READER=reader, GUARD_SECONDS=1, MIN_PROCESSES=0, MIN_FDS=0)
+                                   READER=reader, GUARD_SECONDS=1, PROCESS_OPENS=0, MIN_PROCESSES=0, MIN_FDS=0)
         self.assertEqual(code, 1, said)
         self.assertIn("session-tmp: the read of /proc is not complete (the read ran past", said)
         self.assertTrue((x / "sub" / "f").exists(), said)
@@ -13811,12 +13834,20 @@ class ParallelProcScan(unittest.TestCase):
                                     raise FileNotFoundError(errno.ENOENT, "mapping changed", str(path))
                             return real_stat(path, *args, **kwargs)
 
+                        real_mount_id = m.mount_id
+
+                        def mount_lookup(looked: str, info: str | None = None) -> Any:
+                            if failure == "walk" and looked == str(process / "cwd") and attempts[0] == 3:
+                                mount_before_walk.append(not faulted)
+                            return real_mount_id(looked, info)
+
                         scan = m.Scan()
                         with mock.patch.object(m, "read_whole", side_effect=read), \
                                 mock.patch.object(m, "MountSpaces", side_effect=spaces), \
                                 mock.patch.object(m, "open", side_effect=read_file, create=True), \
                                 mock.patch.object(m.os, "open", side_effect=open_path), \
                                 mock.patch.object(m.os, "stat", side_effect=stat_path), \
+                                mock.patch.object(m, "mount_id", side_effect=mount_lookup), \
                                 mock.patch.object(m, "ROOT", True), mock.patch.object(m, "CHECK_LINKS", True), \
                                 mock.patch.dict(os.environ, {"AGENT_CLEAN_STALE_ROOTS": str(f.root)}):
                             m.scan_host(scan, workers=workers)
@@ -15516,6 +15547,222 @@ class ParallelProcScan(unittest.TestCase):
         self.assertGreaterEqual(started[0], 2)
         self.assertTrue(scan.overran)
         self.assertEqual(scan.problems.count(m.SCAN_LATE), 1)
+
+
+BOX_ENTRIES_PER_SECOND = 55_515 / 600
+
+CLOCKED_READ = r"""
+import importlib.machinery, json, os, sys, types
+script, rate, workers = sys.argv[1], float(sys.argv[2]), int(sys.argv[3])
+loader = importlib.machinery.SourceFileLoader("agent_clean", script)
+m = types.ModuleType(loader.name)
+m.__file__ = script
+loader.exec_module(m)
+clock, opens, spawned = [1000.0], [0], [0]
+
+def tick():
+    opens[0] += 1
+    clock[0] += 1 / rate
+
+def hook(event, args):
+    if event in ("open", "os.listdir", "os.scandir"):
+        tick()
+    elif event == "subprocess.Popen":
+        spawned[0] += 1
+
+real_openat2 = m.openat2_call
+
+def openat2_call(*args):
+    tick()
+    return real_openat2(*args)
+
+m.openat2_call = openat2_call
+m.shares_fs = m.shares_files = lambda pid, tid: True
+m.time.monotonic = lambda: clock[0]
+entries = sum(1 for name in os.listdir(m.PROC) if name.isdigit())
+allowed = m.read_seconds(entries) if hasattr(m, "read_seconds") else m.GUARD_SECONDS
+scan = m.Scan()
+scan.ends = clock[0] + allowed
+sys.addaudithook(hook)
+m.scan_host(scan, workers=workers)
+scan.finish()
+print(json.dumps({"opens": opens[0], "processes": scan.processes, "overran": scan.overran, "allowed": allowed,
+                  "problems": scan.problems, "spawned": spawned[0],
+                  "unheld": [p for p in sys.argv[4:] if scan.user_of(p) is None]}))
+"""
+
+
+def box_proc(base: Path, users: int, kernels: int) -> tuple[Path, list[str]]:
+    """A scratch /proc under BASE shaped like sami-devbox's on 2026-12-30, and the paths its processes
+    name. Each of USERS processes has what the box's 1,744 had on average, counted that day: 4 threads,
+    an fd table of 10 (9 files and a socket), 48 mapped files, 56 absolute paths in its environment and
+    9 relative words and 2 absolute paths in its arguments. They name the same paths as often as the
+    box's did: each absolute path of an environment about 10 times (93,457 named, 8,206 distinct), each
+    open file 3 times (15,374 and 5,199), each mapped file 2.8 times (82,875 and 29,531), and nearly
+    each relative word from its working directory once (20,493 and 13,907). KERNELS kernel threads,
+    which hold nothing, fill the rest of the table."""
+    proc = base / "proc"
+    (proc / "net").mkdir(parents=True)
+    _ = (proc / "net" / "unix").write_text("Num RefCount Protocol Flags Type St Inode Path\n", encoding="utf-8")
+    pool = base / "pool"
+    dirs = [pool / "d" / str(k) for k in range(max(46, users * 46 // 10))]
+    bins = [pool / "bin" / str(k) for k in range(10)]
+    cwds = [pool / "cwd" / str(k) for k in range(max(1, users // 3))]
+    libs = [pool / "lib" / f"lib{k}.so" for k in range(max(48, users * 48 * 10 // 28))]
+    files = [pool / "f" / str(k) for k in range(max(9, users * 3))]
+    for d in (*dirs, *bins, *cwds):
+        d.mkdir(parents=True)
+    for f in (*libs, *files):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        _ = f.write_bytes(b"x")
+    exe = Path(sys.executable).resolve()
+    words = [f"word{k}" for k in range(users * 2)]
+
+    def stat_line(tid: str, flags: int = 0, state: str = "S") -> str:
+        return f"{tid} (fixture) {state} 1 1 1 0 -1 {flags} " + "0 " * 12 + "4242 0 0\n"
+
+    for i in range(users):
+        pid = str(10000 + i)
+        d = proc / pid
+        cwd = cwds[i % len(cwds)]
+        for tid in (pid, *(str(20000 + 3 * i + t) for t in range(3))):
+            task = d / "task" / tid
+            (task / "fd").mkdir(parents=True)
+            (task / "fdinfo").mkdir()
+            _ = (task / "stat").write_text(stat_line(tid), encoding="utf-8")
+            (task / "cwd").symlink_to(cwd)
+            (task / "root").symlink_to("/")
+        (d / "fd").mkdir()
+        (d / "fdinfo").mkdir()
+        _ = (d / "stat").write_text(stat_line(pid), encoding="utf-8")
+        (d / "cwd").symlink_to(cwd)
+        (d / "root").symlink_to("/")
+        (d / "exe").symlink_to(exe)
+        _ = (d / "comm").write_text("fixture\n", encoding="utf-8")
+        argv = [str(exe), "-m", "pytest", *(words[(i * 7 + k) % len(words)] for k in range(7)), str(files[i % len(files)])]
+        _ = (d / "cmdline").write_bytes(b"\0".join(os.fsencode(a) for a in argv) + b"\0")
+        env = [f"V{k}={dirs[(i * 46 + k) % len(dirs)]}" for k in range(46)] + ["PATH=" + ":".join(map(str, bins))]
+        _ = (d / "environ").write_bytes(b"\0".join(os.fsencode(e) for e in env) + b"\0")
+        _ = (d / "maps").write_text("".join(mapped_line(f"{(k + 1) << 12:08x}-{(k + 2) << 12:08x}", libs[(i * 48 + k) % len(libs)])
+                                            for k in range(48)), encoding="utf-8")
+        for k in range(9):
+            (d / "fd" / str(k)).symlink_to(files[(i * 9 + k) % len(files)])
+        (d / "fd" / "9").symlink_to("socket:[4242]")
+    for k in range(kernels):
+        d = proc / str(40000 + k)
+        d.mkdir()
+        _ = (d / "stat").write_text(stat_line(str(40000 + k), 0x200040, "I"), encoding="utf-8")
+    return proc, [str(p) for p in (*dirs, *bins, *cwds, *libs, *files)]
+
+
+@final
+class ProcReadAtBoxScale(unittest.TestCase):
+    """The read of /proc on a box of sami-devbox's size: on 2026-12-30 it ran past its end there (the
+    12:02Z run: "the read of /proc ran past its end"), at 613 opens for each of its processes."""
+
+    root: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        env = mock.patch.dict(os.environ, {**{name: "" for name in ROOT_SETTINGS}, "AGENT_CLEAN_PROC_LINKS": "",
+                                           "AGENT_CLEAN_DISKS": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_a_read_as_big_as_the_boxes_finishes_inside_its_deadline(self) -> None:
+        guard = 1
+        users, kernels = 69, 24
+        self.assertLessEqual(users + kernels, round(BOX_ENTRIES_PER_SECOND * guard) + 1)
+        proc, pool = box_proc(self.root, users, kernels)
+        env = {**os.environ, "AGENT_CLEAN_PROC": str(proc), "AGENT_CLEAN_GUARD_SECONDS": str(guard)}
+        r = subprocess.run([sys.executable, "-I", "-c", CLOCKED_READ, str(SCRIPT), "2000", "1", *pool],
+                           capture_output=True, text=True, env=env, timeout=CHILD_SECONDS * 4, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        read = json.loads(r.stdout)
+        self.assertFalse(read["overran"], f"{read['opens']} opens, and {read['processes']} of {users + kernels} entries read, "
+                                          f"at 2,000 a second: past its end of {read['allowed']:g} s")
+        self.assertEqual(read["processes"], users + kernels, read)
+        self.assertEqual(read["problems"], [])
+        self.assertEqual(read["unheld"], [])
+        self.assertEqual(read["spawned"], 0, "a read starts no subprocess for an entry")
+
+    def test_the_reads_end_fits_the_open_rate_for_the_processes_it_finds(self) -> None:
+        proc, _ = box_proc(self.root, 40, 10)
+        with mock.patch.dict(os.environ, {"AGENT_CLEAN_PROC": str(proc)}):
+            m = load_agent_clean()
+        given: list[float] = []
+
+        def read_in_child(scan: Any) -> None:
+            given.append(scan.ends - time.monotonic())
+
+        with mock.patch.object(m, "GUARD_SECONDS", 1), mock.patch.object(m, "PROCESS_OPENS", 100, create=True), \
+                mock.patch.object(m, "OPEN_RATE", 1000, create=True), \
+                mock.patch.object(m, "read_in_child", side_effect=read_in_child), contextlib.redirect_stdout(io.StringIO()):
+            scan = m.scan_processes()
+        self.assertEqual(len(given), 1)
+        self.assertAlmostEqual(given[0], 5.0, delta=0.5)
+        self.assertAlmostEqual(getattr(scan, "allowed", 0.0), 5.0, delta=0.01)
+
+    def test_a_read_inside_its_deadline_is_not_stale_though_longer_than_the_guard_seconds(self) -> None:
+        m = load_agent_clean()
+        scan = m.Scan()
+        scan.allowed = 60.0
+        scan.finish()
+        step = m.Step("session-tmp", True)
+        with mock.patch.object(m, "ROOT", True), mock.patch.object(m, "box_uid", return_value=1000), \
+                mock.patch.object(m, "MIN_PROCESSES", 0), mock.patch.object(m, "MIN_FDS", 0), \
+                mock.patch.object(m, "GUARD_SECONDS", 0), mock.patch.object(m, "scan_processes", return_value=scan), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertIs(m.live_read(step, quiet=True), scan, out.getvalue())
+        self.assertTrue(step.ok)
+
+
+@final
+class OpenPacing(unittest.TestCase):
+    """The read's opens, at most AGENT_CLEAN_OPEN_RATE a second (OpenPace, read_proc_child)."""
+
+    def test_no_window_holds_more_opens_than_the_rate_allows(self) -> None:
+        m = load_agent_clean()
+        now = [50.0]
+        times: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            now[0] += seconds
+
+        pace = m.OpenPace(4, clock=lambda: now[0], sleep=sleep)
+        for n in range(9):
+            pace.take()
+            times.append(now[0])
+            if n == 4:
+                now[0] += 3.0
+        self.assertEqual(pace.count, 9)
+        for i, began in enumerate(times):
+            for end in times[i:]:
+                inside = sum(1 for t in times if began <= t <= end)
+                self.assertLessEqual(inside, 4 * (end - began) + 1, times)
+        off = m.OpenPace(0, clock=lambda: now[0], sleep=sleep)
+        before = now[0]
+        for _ in range(100):
+            off.take()
+        self.assertEqual(now[0], before, "a rate of 0 paces nothing")
+
+    def test_the_reader_child_paces_its_opens_and_says_how_many(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, _ = box_proc(Path(tmp), 6, 4)
+            env = {**os.environ, **{name: "" for name in ROOT_SETTINGS}, "AGENT_CLEAN_PROC": str(proc),
+                   "AGENT_CLEAN_PROC_LINKS": "", "AGENT_CLEAN_DISKS": "", "AGENT_CLEAN_OPEN_RATE": "400"}
+            began = time.monotonic()
+            r = subprocess.run([sys.executable, "-I", str(SCRIPT), "--read-proc", repr(time.monotonic() + CHILD_SECONDS)],
+                               capture_output=True, text=True, env=env, timeout=CHILD_SECONDS * 2, check=False)
+            took = time.monotonic() - began
+        self.assertEqual(r.returncode, 0, r.stderr)
+        state = json.loads(r.stdout)
+        self.assertEqual(state["problems"], [])
+        self.assertGreater(state.get("opens", 0), 100, sorted(state))
+        self.assertGreaterEqual(took, (state["opens"] - 1) / 400)
 
 
 if __name__ == "__main__":

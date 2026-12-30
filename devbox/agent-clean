@@ -321,7 +321,9 @@ its rm, in READS reads, fails the step too.
 --apply needs root, and every step that removes reads /proc as root first (live_read): it stops,
 removing nothing, when that read is not complete, is blind (it read fewer than
 AGENT_CLEAN_MIN_PROCESSES processes, 1000, or AGENT_CLEAN_MIN_FDS open files, 10000) or is stale
-(it took longer than AGENT_CLEAN_GUARD_SECONDS, 600). The box user is AGENT_CLEAN_USER, else
+(it took longer than it had: AGENT_CLEAN_GUARD_SECONDS, 600, or, for a box of more processes, what
+they need at AGENT_CLEAN_PROCESS_OPENS opens each, 200, at AGENT_CLEAN_OPEN_RATE opens a second,
+2000). The box user is AGENT_CLEAN_USER, else
 SUDO_USER, else USER. Without root, session-tmp, scratch-mktemp, stale-tmp and docker-volumes refuse
 to run; a dry run of go-caches, either Bazel step, buck2, cache-dirs or worktrees reads what this user's processes hold, and
 stops while a container runs or `docker ps` fails: a box's processes run as other users (Sysbox maps
@@ -379,10 +381,13 @@ is checked between operations; a single directory read or a single process's thr
 past it, bounded by the unit's TimeoutStartSec. A run interrupted in between (a SIGTERM, an error)
 moves back every staged folder it has not decided. Each read
 of /proc runs in a child process of this script, in a process group of its own (scan_processes),
-and has until AGENT_CLEAN_GUARD_SECONDS (600) after it began, or the budget if sooner: then the whole
-group is killed, the namespace readers it started too, and the kernel closes what they held. A read
-not started for the budget, killed, or past its end is not complete: its step removes nothing more
-and moves back what it staged; past AGENT_CLEAN_GUARD_SECONDS the step fails and the run ends there.
+which opens at most AGENT_CLEAN_OPEN_RATE files and directories a second (2000; each open waits its
+turn, so no burst passes it), and has until AGENT_CLEAN_GUARD_SECONDS (600) after it began, or as
+long as the processes /proc lists then need at AGENT_CLEAN_PROCESS_OPENS opens each (200) when that
+is longer, or the budget if sooner: then the whole group is killed, the namespace readers it
+started too, and the kernel closes what they held. A read not started for the budget, killed, or
+past its end is not complete: its step removes nothing more and moves back what it staged; past its
+end the step fails and the run ends there.
 While the run says nothing for AGENT_CLEAN_PROGRESS_SECONDS (60), a line says what it is doing and
 how far it has got ("still ...: 600 s, 81234 entries"). This includes the Docker volume queries
 and removal. A command failure distinguishes a timeout (`timed out after N s`) from a launch error
@@ -525,10 +530,64 @@ def temp_cutoff() -> float:
     return time.time() - setting("AGENT_CLEAN_TEMP_AGE", 172800)
 
 
-SCAN_LATE = "the read ran past AGENT_CLEAN_GUARD_SECONDS or the run's time budget, and stopped there"
+SCAN_LATE = ("the read ran past AGENT_CLEAN_GUARD_SECONDS (or the time its count of processes needs at "
+             "AGENT_CLEAN_OPEN_RATE opens a second) or the run's time budget, and stopped there")
 MIN_PROCESSES = setting("AGENT_CLEAN_MIN_PROCESSES", 1000)
 MIN_FDS = setting("AGENT_CLEAN_MIN_FDS", 10000)
 GUARD_SECONDS = setting("AGENT_CLEAN_GUARD_SECONDS", 600)
+OPEN_RATE = setting("AGENT_CLEAN_OPEN_RATE", 2000)
+PROCESS_OPENS = setting("AGENT_CLEAN_PROCESS_OPENS", 200)
+
+
+def read_seconds(entries: int) -> float:
+    """How long a read of /proc of ENTRIES processes has: AGENT_CLEAN_GUARD_SECONDS, or longer when
+    ENTRIES at PROCESS_OPENS opens each take longer at OPEN_RATE opens a second."""
+    if OPEN_RATE <= 0:
+        return float(GUARD_SECONDS)
+    return max(float(GUARD_SECONDS), entries * PROCESS_OPENS / OPEN_RATE)
+
+
+class OpenPace:
+    """At most RATE opens a second (OPEN_RATE): each open takes the next turn, 1/RATE s after the one
+    before it and never before now, and waits for it (SLEEP), so no turn is saved up for a burst. COUNT:
+    the opens so far. A RATE of 0 or less paces nothing, and counts."""
+
+    def __init__(self, rate: float, clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep) -> None:
+        self.rate: float = rate
+        self.clock: Callable[[], float] = clock
+        self.sleep: Callable[[float], None] = sleep
+        self.lock: threading.Lock = threading.Lock()
+        self.turn: float = -math.inf
+        self.count: int = 0
+
+    def take(self) -> None:
+        """Wait for the next turn to open a file or directory."""
+        with self.lock:
+            self.count += 1
+            if self.rate <= 0:
+                return
+            now = self.clock()
+            due = max(self.turn, now)
+            self.turn = due + 1 / self.rate
+        if due > now:
+            self.sleep(due - now)
+
+
+OPENS = OpenPace(0)
+OPEN_EVENTS = frozenset(("open", "os.listdir", "os.scandir"))
+
+
+def paced_open(event: str, _args: tuple[object, ...]) -> None:
+    """The audit hook of a reader child (read_proc_child): each open waits its turn (OPENS)."""
+    if event in OPEN_EVENTS:
+        OPENS.take()
+
+
+Place = tuple[int, int, int, int]
+WalkKey = tuple[Place, Place | None, str]
+
+
 GIT_SECONDS = setting("AGENT_CLEAN_GIT_SECONDS", 60)
 RECHECK_SECONDS = setting("AGENT_CLEAN_RECHECK_SECONDS", 60)
 RECHECK_SET = "AGENT_CLEAN_RECHECK_SECONDS" in os.environ
@@ -1136,7 +1195,11 @@ def leaving(task_dir: str) -> bool:
     then releases the task's memory, files and working directory, so its exe, cwd and environ stop
     reading (ENOENT, ESRCH) while its state still says it runs; it returns to user space no more,
     so it holds nothing it will use. OSError when its state cannot be read."""
-    fields = stat_fields(task_dir)
+    return is_leaving(stat_fields(task_dir))
+
+
+def is_leaving(fields: list[str] | None) -> bool:
+    """leaving() of a task whose stat gave FIELDS (stat_fields), None for one gone."""
     if fields is None or fields[0] in ("Z", "X"):
         return True
     try:
@@ -1270,8 +1333,15 @@ class Scan:
         self.waited: int = PACER.waited
         self.netns_handles: dict[str, int] = {}
         self.ends = math.inf
+        self.allowed: float = float(GUARD_SECONDS)
         self.overran = False
         self.reader = 0
+        self.resolved: dict[str, tuple[dict[str, os.stat_result | None], set[str], bool,
+                                       tuple[str, str | None, str | None]]] = {}
+        self.walked: dict[WalkKey, tuple[list[str] | None, tuple[os.stat_result, str | None, list[str]]]] = {}
+        self.repeated: set[str] = set()
+        self.fresh: bool = False
+        self.opens: int = 0
 
     def release_netns(self) -> None:
         """Close every handle on a network namespace the scan holds."""
@@ -1296,7 +1366,17 @@ class Scan:
         if not nameable(path):
             self.held.add(path)
             return
-        for p, st in self.names_of(path, through, link, info).items():
+        known = None if self.fresh else self.resolved.get(path)
+        if known is None:
+            names = self.names_of(path, through, link, info)
+            known = self.resolved.get(path)
+        else:
+            names = known[0]
+            if known[2]:
+                self.repeated.add(path)
+        if known is not None:
+            known[1].add(kind)
+        for p, st in names.items():
             self.hold(p, kind, st)
 
     def add_from(self, cwd_link: str, root_link: str, texts: list[str], thread: str,
@@ -1305,14 +1385,27 @@ class Scan:
         a relative one from the directory its working directory link CWD_LINK leads to, an absolute
         one from its root, never above the root ROOT_LINK leads to (walk_from), whatever mount
         namespace or root it has, and whether that directory is deleted or not. Both are opened once,
-        first, so a thread that moves meanwhile walks from where its handle is. No walk stands for
-        another thread's: equal handles do not freeze the symlinks below them. What each reaches is
-        held by the name the kernel gives its handle (a path not there yet, by the part that is and
-        the rest as named), or, with no name for it (a deleted one), by its inode. A thread that is
-        gone holds nothing; any other error makes the scan incomplete (without root, one it may not
-        see is skipped). HOSTS_OF gives the host paths of a name the kernel gives a handle of THREAD's
-        view (another mount namespace's), for hold_walked. FOREIGN: THREAD is in another root or pid
-        namespace than this process's, where a path its walk cannot place names nothing."""
+        first, so a thread that moves meanwhile walks from where its handle is. A walk that depends on
+        nothing but those two directories and the text (hold_walked) is taken once in a read for each
+        (WALKED, by the places of the directories: place); one a symlink was on the way of is taken
+        again from a thread that named it after the last process (recheck_repeated), as equal handles
+        do not freeze the symlinks below them. What each reaches is held by the name the kernel gives
+        its handle (a path not there yet, by the part that is and the rest as named), or, with no name
+        for it (a deleted one), by its inode. A thread that is gone holds nothing; any other error makes
+        the scan incomplete (without root, one it may not see is skipped). HOSTS_OF gives the host paths
+        of a name the kernel gives a handle of THREAD's view (another mount namespace's), for
+        hold_walked. FOREIGN: THREAD is in another root or pid namespace than this process's, where a
+        path its walk cannot place names nothing."""
+        here: tuple[Place | None, Place | None] = (None, None)
+        if not self.fresh:
+            try:
+                here = place(root_link), place(cwd_link)
+            except OSError:
+                pass
+        if here[0] is not None and here[1] is not None:
+            texts = [text for text in texts if not self.walked_before(walk_key(here[0], here[1], text), thread)]
+            if not texts:
+                return
         handles: list[int] = []
         try:
             for link in (cwd_link, root_link):
@@ -1329,16 +1422,38 @@ class Scan:
                 ns = os.readlink(os.path.join(thread, "ns", "mnt"))
             except OSError:
                 ns = OWN_NS
+            try:
+                at = place(fd=root), place(fd=cwd)
+            except OSError:
+                at = None, None
             for text in texts:
                 if self.late():
                     return
-                self.hold_walked(cwd, root, text, thread, hosts_of if ns != OWN_NS else None, foreign)
+                key = walk_key(at[0], at[1], text) if at[0] is not None and at[1] is not None else None
+                if key is not None and self.walked_before(key, thread):
+                    continue
+                walk = self.hold_walked(cwd, root, text, thread, hosts_of if ns != OWN_NS else None, foreign)
+                if walk is not None and key is not None and ns == OWN_NS:
+                    _ = self.walked.setdefault(key, ([thread] if cast(bool, WALK.links) else None, walk))
         finally:
             os.close(cwd)
             os.close(root)
 
+    def walked_before(self, key: WalkKey, thread: str) -> bool:
+        """Whether KEY's walk was taken in this read (WALKED), and then what it reached held for THREAD
+        as well (held_walk); THREAD names it too, for the walk again after the last process of one a
+        symlink was on the way of (recheck_repeated). Never for a process read again (FRESH)."""
+        if self.fresh or key not in self.walked:
+            return False
+        threads, walk = self.walked[key]
+        if threads is not None:
+            threads.append(thread)
+        self.held_walk(key[2], thread, *walk)
+        return True
+
     def hold_walked(self, cwd: int, root: int, text: str, thread: str,
-                    hosts_of: Callable[[str, str], list[str] | None] | None = None, foreign: bool = False) -> None:
+                    hosts_of: Callable[[str, str], list[str] | None] | None = None,
+                    foreign: bool = False) -> tuple[os.stat_result, str | None, list[str]] | None:
         """What TEXT reaches from the handles CWD and ROOT of THREAD (add_from), held by what it is, in
         every view: the device and inode of what it reaches whole; for a path not there yet, the part
         that is and the next name, an entry (Scan.entries) that keeps a directory of that name in it,
@@ -1349,51 +1464,114 @@ class Scan:
         view's mounts give it (HOSTS_OF), confirmed by device and inode. What it reaches whose name is
         longer than the kernel gives (over PATH_MAX) is held by its device and inode only. For a FOREIGN
         thread (another root or pid namespace) a path its walk cannot place (EXDEV: a procfs `self` of
-        its own pid namespace) names nothing."""
+        its own pid namespace) names nothing. When what it held depends on nothing but CWD, ROOT and
+        TEXT (it was walked whole, with no HOSTS_OF and no procfs link on the way: walk_from), what it
+        reached, for held_walk; else None."""
+        WALK.proc = WALK.links = False
         try:
             fd, rest = walk_from(cwd, root, text, thread)
         except OSError as e:
             if not (names_nothing(e, text) or (foreign and e.errno == errno.EXDEV)
                     or (not ROOT and isinstance(e, PermissionError))):
                 self.problems.append(f"{text}, which {thread} names, cannot be resolved as it would: {e}")
-            return
+            return None
+        pure = hosts_of is None and not WALK.proc
         try:
             st = os.fstat(fd)
             try:
-                where = os.readlink(f"/proc/self/fd/{fd}")
+                where: str | None = os.readlink(f"/proc/self/fd/{fd}")
             except OSError as e:
                 if e.errno != errno.ENAMETOOLONG:
                     raise
-                self.inodes.setdefault((st.st_dev, st.st_ino), f"{text}, which {thread} names, reaches a directory "
-                                       "whose name is longer than the kernel gives (PATH_MAX)")
-                if rest:
-                    self.entries.setdefault((st.st_dev, st.st_ino, rest[0]), f"{text}, which {thread} names, names "
-                                            f"{rest[0]} in a directory whose name is longer than the kernel gives")
-                return
+                where = None
         except OSError as e:
             self.problems.append(f"{text}, which {thread} names, cannot be placed: {e}")
-            return
+            return None
         finally:
             os.close(fd)
+        self.held_walk(text, thread, st, where, rest, hosts_of is None)
+        if where is not None and hosts_of is not None:
+            for host in hosts_of(thread, where) or []:
+                try:
+                    here = os.stat(host)
+                except OSError:
+                    continue
+                if (here.st_dev, here.st_ino) == (st.st_dev, st.st_ino):
+                    self.hold(os.path.normpath(os.path.join(host, *rest)) if rest else host, "named")
+        return (st, where, rest) if pure else None
+
+    def held_walk(self, text: str, thread: str, st: os.stat_result, where: str | None, rest: list[str],
+                  by_name: bool = True) -> None:
+        """What a walk of TEXT by THREAD reached (hold_walked): ST, what it opened, which the kernel
+        names WHERE (None: longer than it gives), and REST, the names not there yet, held; BY_NAME, by
+        WHERE too (a thread of this mount namespace)."""
+        if where is None:
+            self.inodes.setdefault((st.st_dev, st.st_ino), f"{text}, which {thread} names, reaches a directory "
+                                   "whose name is longer than the kernel gives (PATH_MAX)")
+            if rest:
+                self.entries.setdefault((st.st_dev, st.st_ino, rest[0]), f"{text}, which {thread} names, names "
+                                        f"{rest[0]} in a directory whose name is longer than the kernel gives")
+            return
         if rest:
             self.entries.setdefault((st.st_dev, st.st_ino, rest[0]), f"{text}, which {thread} names, names {rest[0]} "
                                     f"in the directory it reaches, {where}")
         else:
             self.inodes.setdefault((st.st_dev, st.st_ino), f"{text}, which {thread} names")
-        if hosts_of is None:
-            if where.startswith("/") and not where.endswith(" (deleted)"):
-                if rest:
-                    self.hold(os.path.normpath(os.path.join(where, *rest)), "named")
-                else:
-                    self.hold(where, "named", st)
-            return
-        for host in hosts_of(thread, where) or []:
-            try:
-                here = os.stat(host)
-            except OSError:
-                continue
-            if (here.st_dev, here.st_ino) == (st.st_dev, st.st_ino):
-                self.hold(os.path.normpath(os.path.join(host, *rest)) if rest else host, "named")
+        if by_name and where.startswith("/") and not where.endswith(" (deleted)"):
+            if rest:
+                self.hold(os.path.normpath(os.path.join(where, *rest)), "named")
+            else:
+                self.hold(where, "named", st)
+
+    def recheck_repeated(self) -> None:
+        """After the last process of the read: each path a symlink led elsewhere than its spelling, held
+        again (REPEATED), resolved once more and held as every kind it was held as, and each walk a
+        symlink was on the way of that more than one thread named (WALKED) taken once more, from a
+        thread that named it whose root and working directory are still where the walk was first taken
+        from. A name whose symlink was retargeted during the read is so held at what it led to first and
+        at what it leads to now; a walk no thread of is there any more names nothing more (its threads
+        moved or are gone)."""
+        for path in sorted(self.repeated):
+            if self.late():
+                return
+            _, kinds, _, given = self.resolved[path]
+            for p, st in self.names_of(path, *given).items():
+                for kind in sorted(kinds):
+                    self.hold(p, kind, st)
+        todo = {key: threads[::-1] for key, (threads, _) in self.walked.items() if threads is not None and len(threads) > 1}
+        while todo:
+            by_thread: dict[str, list[WalkKey]] = {}
+            for key, threads in todo.items():
+                by_thread.setdefault(threads.pop(0), []).append(key)
+            for thread, keys in by_thread.items():
+                if self.late():
+                    return
+                for key in self.walk_again(thread, keys):
+                    del todo[key]
+            todo = {key: threads for key, threads in todo.items() if threads}
+
+    def walk_again(self, thread: str, keys: list[WalkKey]) -> list[WalkKey]:
+        """KEYS (WALKED) walked again from THREAD (recheck_repeated): those of them its root and working
+        directory are at, which it returns. None of them when it is gone or cannot be read now."""
+        handles: list[int] = []
+        walked: list[WalkKey] = []
+        try:
+            for name in ("cwd", "root"):
+                handles.append(os.open(os.path.join(thread, name), os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC))
+            cwd, root = handles
+            at = place(fd=root), place(fd=cwd)
+            for key in keys:
+                if self.late():
+                    break
+                if key[0] == at[0] and key[1] in (None, at[1]):
+                    _ = self.hold_walked(cwd, root, key[2], thread)
+                    walked.append(key)
+        except OSError:
+            return walked
+        finally:
+            for h in handles:
+                os.close(h)
+        return walked
 
     def named_entry(self, path: str) -> str | None:
         """Why PATH stays as an entry a process names in its parent (entries), or None. A parent that
@@ -1476,6 +1654,7 @@ class Scan:
             names[os.path.normpath(os.path.join(real, rest))] = None
         else:
             names[real] = st
+        _ = self.resolved.setdefault(path, (dict(names), set(), os.path.normpath(reached) != real, (through, link, info)))
         return names
 
     def finish(self) -> None:
@@ -1583,6 +1762,15 @@ def proc_numbers(proc: int, thread: str) -> tuple[str, str] | None:
     return None
 
 
+WALK = threading.local()
+
+
+def walk_key(root: Place, cwd: Place, text: str) -> WalkKey:
+    """The key of a walk of TEXT (Scan.walked): the places of the root ROOT and, for a relative TEXT,
+    of the working directory CWD it is walked from (place), and the text."""
+    return root, None if text.startswith("/") else cwd, text
+
+
 def walk_from(cwd: int, root: int, text: str, thread: str) -> tuple[int, list[str]]:
     """What TEXT reaches, walked as the kernel of THREAD walks it, part by part on handles: a relative
     TEXT from the working directory handle CWD, an absolute one from the root handle ROOT; `..` from a
@@ -1619,6 +1807,7 @@ def walk_from(cwd: int, root: int, text: str, thread: str) -> tuple[int, list[st
                     fd = up
                 continue
             if part in ("self", "thread-self") and os.fstat(fd).st_ino == PROC_ROOT_INO and on_procfs(fd):
+                WALK.proc = True
                 numbers = proc_numbers(fd, thread)
                 if numbers is None:
                     raise OSError(errno.EXDEV, f"cannot place {thread} in the procfs its /proc/{part} is on", text)
@@ -1633,11 +1822,13 @@ def walk_from(cwd: int, root: int, text: str, thread: str) -> tuple[int, list[st
             st = os.fstat(nxt)
             if stat.S_ISLNK(st.st_mode):
                 os.close(nxt)
+                WALK.links = True
                 links += 1
                 if links > 40:
                     raise OSError(errno.ELOOP, "Too many levels of symbolic links", text)
                 target = os.readlink(part, dir_fd=fd)
                 if target.startswith("/") and on_procfs(fd):
+                    WALK.proc = True
                     try:
                         nxt = os.open(part, flags, dir_fd=fd)
                     except OSError as e:
@@ -2156,11 +2347,15 @@ class MountSpaces:
 
 def mount_id(link: str, info: str | None = None) -> str | None:
     """The mount ID of what LINK, a /proc magic link, leads to (proc_pid_fdinfo(5), mnt_id): from INFO,
-    the fd's fdinfo, for an fd; else from this process's fdinfo of an O_PATH open of LINK (a working
+    the fd's fdinfo, for an fd; else from a statx(2) of LINK (STATX_MNT_ID: the same ID, with no file
+    opened), or, where statx gives none, from this process's fdinfo of an O_PATH open of LINK (a working
     directory, root, executable or mapped file). None when the fdinfo names none. OSError when it
     cannot be read, FileNotFoundError or ProcessLookupError when what it leads to is gone."""
     fd = None
     if info is None:
+        got = statx_fields(link, AT_FDCWD, STATX_MNT_ID)
+        if got is not None and got[0] & STATX_MNT_ID:
+            return str(got[1])
         fd = os.open(link, os.O_PATH)
         info = f"/proc/self/fdinfo/{fd}"
     try:
@@ -2496,10 +2691,12 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
                hosts_of: Callable[[str, str], list[str] | None] | None = None, settling: bool = True,
                foreign: bool = False) -> None:
     """Every path the process at D (read through SRC, a live thread when its main thread has exited)
-    holds, given to ADD with its kind: working directory, executable and root; each live thread's
-    working directory and root, and its fd table when it has one of its own, given to the adder
-    VIEW_OF names for that thread (a thread may have a mount namespace or root of its own); open fds,
-    mapped files, and the paths in its arguments and environment. THREADS is given each live thread's
+    holds, given to ADD with its kind: working directory, executable and root; the working directory
+    and root of the thread read through and of each live thread with an fs of its own, and the fd
+    table of each live thread with one of its own, given to the adder VIEW_OF names for that thread (a
+    thread may have a mount namespace or root of its own); open fds, mapped files, and the paths in its
+    arguments and environment. A thread that shares the fs and the fd table of the thread read through
+    (kcmp) holds nothing else, and costs no open. THREADS is given each live thread's
     directory. Each path the kernel names is given with its magic link (and an fd's fdinfo), so the
     adder can check what it is. OSError when a part read through SRC cannot be read; UnreadThread when
     a live thread cannot be read (or its view). A thread that is leaving, or leaves while it is read,
@@ -2515,31 +2712,48 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
     src_tid = os.path.basename(src) if src != d else pid
     live = [src]
     shared: list[str] = []
+
+    def thread_failed(task: str, e: OSError) -> None:
+        """A live thread's read failed (UnreadThread); one that exited, or began to, holds nothing."""
+        ns_denied = e.errno == errno.EACCES and cast(object, e.filename) in (f"{task}/ns/mnt", f"{task}/ns/net")
+        if (ns_denied or isinstance(e, (FileNotFoundError, ProcessLookupError))) and exited(task):
+            return
+        raise UnreadThread(task, e) from e
+
+    def own_fs(task: str) -> Callable[..., None]:
+        """Hold the working directory and root of TASK, a thread with an fs of its own, by its view's
+        adder (VIEW_OF: it may have a mount namespace or root of its own), which it returns."""
+        task_add = view_of(task) if view_of else add
+        for name in ("cwd", "root"):
+            link = os.path.join(task, name)
+            held = link_name(scan, link)
+            if held is not None:
+                task_add(held, "tree", link)
+        return task_add
+
     for tid in os.listdir(os.path.join(d, "task")):
         if scan.late():
             return
         task = os.path.join(d, "task", tid)
         try:
+            same_fs = tid == src_tid or shares_fs(src_tid, tid)
+            same_files = tid == src_tid or shares_files(src_tid, tid)
+            if same_fs and same_files and tid != src_tid:
+                shared.append(task)
+                if threads:
+                    threads(task)
+                continue
             if leaving(task):
                 continue
-            task_add = view_of(task) if view_of else add
-            for name in ("cwd", "root"):
-                link = os.path.join(task, name)
-                held = link_name(scan, link)
-                if held is not None:
-                    task_add(held, "tree", link)
+            task_add = own_fs(task) if tid == src_tid or not same_fs else (view_of(task) if view_of else add)
             if threads:
                 threads(task)
             if tid != src_tid:
-                (shared if shares_fs(src_tid, tid) else live).append(task)
-            if tid == src_tid or shares_files(src_tid, tid):
-                continue
-            read_fds(scan, task_add, os.path.join(task, "fd"), os.path.join(task, "fdinfo"), settling)
+                (shared if same_fs else live).append(task)
+            if not same_files:
+                read_fds(scan, task_add, os.path.join(task, "fd"), os.path.join(task, "fdinfo"), settling)
         except OSError as e:
-            ns_denied = e.errno == errno.EACCES and cast(object, e.filename) in (f"{task}/ns/mnt", f"{task}/ns/net")
-            if (ns_denied or isinstance(e, (FileNotFoundError, ProcessLookupError))) and exited(task):
-                continue
-            raise UnreadThread(task, e) from e
+            thread_failed(task, e)
     read_fds(scan, add, os.path.join(src, "fd"), os.path.join(src, "fdinfo"), settling)
     named_fds: set[str] = set()
 
@@ -2567,12 +2781,25 @@ def read_whole(scan: Scan, d: str, src: str, pid: str, add: Callable[..., None],
         if scan.late():
             return
         _ = read_fd(scan, add, os.path.join(src, "fd", number), os.path.join(src, "fdinfo", number), settling, named=True)
-    walked: list[str] = []
+    walked: set[str] = set()
     while live:
         for thread in live:
             scan.add_from(os.path.join(thread, "cwd"), os.path.join(thread, "root"), sorted(named), thread, hosts_of, foreign)
-        walked += live
-        live = [t for t in shared if t not in walked and not shares_fs(src_tid, os.path.basename(t))]
+        walked.update(live)
+        unshared: list[str] = []
+        for task in shared:
+            if task in walked or shares_fs(src_tid, os.path.basename(task)):
+                continue
+            walked.add(task)
+            try:
+                if leaving(task):
+                    continue
+                _ = own_fs(task)
+            except OSError as e:
+                thread_failed(task, e)
+                continue
+            unshared.append(task)
+        live = unshared
     read_maps(scan, add, d, src)
 
 
@@ -2672,6 +2899,7 @@ def _scan_host_parallel(scan: Scan, workers: int) -> None:
         part.cleanup_root = scan.cleanup_root
         part.recovery_stagings = scan.recovery_stagings
         part.ends = scan.ends
+        part.resolved, part.walked, part.repeated = scan.resolved, scan.walked, scan.repeated
         namespaces: dict[str, list[tuple[str, str]]] = {}
         _scan_host_serial(part, pids=batch, shared=shared, namespaces=namespaces)
         if part.processes != len(batch) and not part.overran:
@@ -2736,6 +2964,7 @@ def _scan_host_parallel(scan: Scan, workers: int) -> None:
                 fill()
         if scan.late():
             return
+        scan.recheck_repeated()
         try:
             add_unix_sockets(scan, os.path.join(PROC, "net", "unix"))
         except OSError as e:
@@ -2795,8 +3024,7 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
     spaces_lock = shared.lock if shared is not None else threading.RLock()
     net_lock = shared.net_lock if shared is not None else threading.Lock()
     net_scan = shared.owner if shared is not None else scan
-    applied_views = shared.applied_views if shared is not None else set()
-    pending_views: set[tuple[str, int, int]] = set()
+    applied_views: set[tuple[str, int, int]] = shared.applied_views if shared is not None else set()
     pending_namespaces: dict[str, list[tuple[str, str]]] = {}
     unsettled_views: set[str] = set()
     pending_scopes: list[tuple[str, list[str]]] = []
@@ -3114,9 +3342,9 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         backing: list[str] = []
         with spaces_lock:
             ids = set(spaces.ids[view])
-            if view not in applied_views and view not in pending_views:
+            if view not in applied_views:
                 mounted_paths(view, mounts, backing)
-                pending_views.add(view)
+                applied_views.add(view)
         hold_mounts(mounts, backing)
 
         def translated(path: str, kind: str = "named", link: str | None = None, info: str | None = None,
@@ -3210,13 +3438,14 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
     def thread_namespace(task: str) -> None:
         if REAL_PROC:
             namespace = net_namespace(task)
+            if namespace == own:
+                return
             start = start_time(task)
-            if namespace != own:
-                pending_namespaces.setdefault(namespace, []).append((task, start))
-                if ROOT:
-                    with net_lock:
-                        if namespace not in net_scan.netns_handles:
-                            hold_netns(net_scan, task, namespace)
+            pending_namespaces.setdefault(namespace, []).append((task, start))
+            if ROOT:
+                with net_lock:
+                    if namespace not in net_scan.netns_handles:
+                        hold_netns(net_scan, task, namespace)
 
     if pids is None:
         try:
@@ -3250,7 +3479,6 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
         problem_start, scoped_start = len(scan.problems), len(scan.scoped)
         changing_start = len(scan.changing)
         saved_saw = scan.saw
-        pending_views.clear()
         pending_namespaces.clear()
         unsettled_views.clear()
         pending_scopes.clear()
@@ -3286,6 +3514,7 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
 
         try:
             reads, map_races = 0, 0
+            first_read = True
             retrying = False
             try:
                 identity = start_time(d)
@@ -3336,6 +3565,7 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
                         return add if own_view == view else adder(own_view, task)[1]
                     reads += 1
                     scan.restless = []
+                    scan.fresh, first_read = not first_read, False
                     read_whole(scan, d, src, pid, add, thread_namespace, view_of, hosts_of, settling[0],
                                foreign(view or before_view, src))
                     if settling[0]:
@@ -3466,13 +3696,12 @@ def _scan_host_serial(scan: Scan, *, pids: list[str] | None = None, shared: Proc
             scan.scoped.extend(pending_scopes)
             if earlier_mounts or earlier_backing:
                 hold_mounts(dict.fromkeys(earlier_mounts), dict.fromkeys(earlier_backing))
-            with spaces_lock:
-                applied_views.update(pending_views)
             for namespace, members in pending_namespaces.items():
                 namespaces.setdefault(namespace, []).extend(members)
         if int(pid) == os.getpid():
             seen_self = True
     if shared is None:
+        scan.recheck_repeated()
         try:
             add_unix_sockets(scan, os.path.join(PROC, "net", "unix"))
         except OSError as e:
@@ -3501,7 +3730,8 @@ def scan_state(scan: Scan) -> dict[str, object]:
             "map_unsettled": [[pid, start] for pid, start in sorted(scan.map_unsettled)],
             "map_problems": scan.map_problems,
             "problems": scan.problems, "changing": scan.changing, "unread": scan.unread, "unsettled": scan.unsettled,
-            "union": scan.union, "processes": scan.processes, "fds": scan.fds, "overran": scan.overran}
+            "union": scan.union, "processes": scan.processes, "fds": scan.fds, "overran": scan.overran,
+            "opens": scan.opens}
 
 
 def load_state(scan: Scan, state: dict[str, Any]) -> None:
@@ -3522,12 +3752,16 @@ def load_state(scan: Scan, state: dict[str, Any]) -> None:
     scan.map_problems = [str(problem) for problem in state["map_problems"]]
     scan.union, scan.processes, scan.fds = int(state["union"]), int(state["processes"]), int(state["fds"])
     scan.overran = scan.overran or bool(state["overran"])
+    scan.opens = int(cast(int, state.get("opens", 0)))
 
 
 def read_proc_child(ends: float, mode: str = "", recovery_stagings: tuple[str, ...] = ()) -> int:
     """The child's side of a read (scan_processes, `agent-clean --read-proc ENDS`): every process read
     (scan_host) until the monotonic clock reaches ENDS, and what it found written to stdout as JSON.
-    Nothing else goes to stdout."""
+    Nothing else goes to stdout. Each file or directory it opens waits its turn, OPEN_RATE a second
+    (OPENS): an audit hook (sys.addaudithook) takes the turn for every open() and os.open() and every
+    listing of a directory, whoever in this process makes it, and openat2_call takes its own; the
+    hook stays for the life of this child, which ends with the read."""
     _ = signal.pthread_sigmask(signal.SIG_SETMASK, set())
     out = os.fdopen(os.dup(1), "w", encoding="utf-8")
     sys.stdout = sys.stderr
@@ -3536,11 +3770,14 @@ def read_proc_child(ends: float, mode: str = "", recovery_stagings: tuple[str, .
     scan.cleanup_root = mode if mode in ROOT_SETTINGS else ""
     scan.recovery_stagings = recovery_stagings
     scan.ends = ends
+    OPENS.rate = OPEN_RATE
+    sys.addaudithook(paced_open)
     try:
         scan_host(scan)
     finally:
         scan.release_netns()
     _ = scan.late()
+    scan.opens = OPENS.count
     json.dump(scan_state(scan), out)
     out.close()
     return 0
@@ -3549,17 +3786,23 @@ def read_proc_child(ends: float, mode: str = "", recovery_stagings: tuple[str, .
 def scan_processes(bazel: bool = False, cleanup_root: str = "", *,
                    recovery_stagings: tuple[str, ...] = ()) -> Scan:
     """A read of every process (scan_host), run in a child process of this script (READER) in a process
-    group of its own, which hands back what it found (scan_state). The read has until its end:
-    GUARD_SECONDS from now, or the run's time budget if sooner. At its end the parent kills the whole
-    group (SIGKILL), the child's own children (a namespace's reader) too, and the kernel closes every
-    fd they held; nothing of the read runs in this process, so nothing here is cut part way. A read not
+    group of its own, which hands back what it found (scan_state). The read has until its end: as long
+    as its count of processes needs at OPEN_RATE opens a second (read_seconds: GUARD_SECONDS at the
+    least) from now, or the run's time budget if sooner. At its end the parent kills the whole group
+    (SIGKILL), the child's own children (a namespace's reader) too, and the kernel closes every fd they
+    held; nothing of the read runs in this process, so nothing here is cut part way. A read not
     started (the budget already spent), killed, or that ran past its end, is not complete (Scan.late);
     so is one whose child fails or answers what cannot be read."""
     scan = Scan()
     scan.bazel = bazel
     scan.cleanup_root = cleanup_root
     scan.recovery_stagings = recovery_stagings
-    scan.ends = min(time.monotonic() + GUARD_SECONDS, BUDGET.ends)
+    try:
+        entries = sum(1 for name in os.listdir(PROC) if name.isdigit())
+    except OSError:
+        entries = 0
+    scan.allowed = read_seconds(entries)
+    scan.ends = min(time.monotonic() + scan.allowed, BUDGET.ends)
     if BUDGET.spent() or time.monotonic() >= scan.ends:
         _ = scan.late()
     else:
@@ -3651,7 +3894,8 @@ def containers_running() -> str | None:
 def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Scan | None:
     """The read of /proc a step removes by; QUIET says it only when it fails. None, said, when it is
     refused, or the read is not complete, is blind (as root, fewer processes or open files read than
-    the floors) or is stale (it took longer than GUARD_SECONDS): the step then removes nothing more.
+    the floors) or is stale (it took longer than it had: Scan.allowed, GUARD_SECONDS at the least): the
+    step then removes nothing more.
 
     It needs root, which reads every process whole, containers' too. Without root it is refused,
     except for a dry run of a step that allows one (DRY_AS_USER: go-caches, bazel, buck2, cache-dirs,
@@ -3694,7 +3938,8 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
     took = time.monotonic() - started
     if not quiet:
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
-        say(f"{step.name}: read {scan.processes} processes and {scan.fds} open files in {took:.1f} s; "
+        say(f"{step.name}: read {scan.processes} processes and {scan.fds} open files in {took:.1f} s, opening "
+            f"{scan.opens} files and directories (at most {OPEN_RATE} a second, in at most {scan.allowed:.0f} s); "
             f"this process's peak memory so far {peak} MB")
         step.timed(took)
     independent = [p for p in scan.problems if p != SCAN_LATE]
@@ -3708,8 +3953,8 @@ def live_read(step: Step, quiet: bool = False, dry_as_user: bool = False) -> Sca
         why = f"not complete ({scan.problems[0]})"
     elif ROOT and (scan.processes < MIN_PROCESSES or scan.fds < MIN_FDS):
         why = f"blind: under {MIN_PROCESSES} processes or {MIN_FDS} open files"
-    elif took > GUARD_SECONDS:
-        why = f"stale: it took longer than {GUARD_SECONDS} s"
+    elif took > scan.allowed:
+        why = f"stale: it took longer than {scan.allowed:.0f} s"
     if why:
         cause = f"the read of /proc is {why}"
         say(f"{step.name}: {cause}; removing nothing more")
@@ -3977,7 +4222,8 @@ EAGAIN = EagainBudget()
 
 def openat2_call(dirfd: int, path: str, resolve: int) -> int:
     """One openat2(2) call: an O_PATH fd on PATH, looked up from the directory handle DIRFD with the
-    RESOLVE flags. OSError with the kernel's errno."""
+    RESOLVE flags, which waits its turn as any open does (OPENS). OSError with the kernel's errno."""
+    OPENS.take()
     how = HOWS.get(resolve)
     if how is None:
         how = HOWS[resolve] = OpenHow(os.O_PATH | os.O_CLOEXEC, 0, resolve)
@@ -3987,6 +4233,44 @@ def openat2_call(dirfd: int, path: str, resolve: int) -> int:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err), path)
     return fd
+
+
+STATX_INO = 0x100
+STATX_MNT_ID = 0x1000
+STATX_MNT_ID_UNIQUE = 0x4000
+AT_EMPTY_PATH = 0x1000
+STATX = getattr(LIBC, "statx", None)
+if STATX is not None:
+    STATX.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+    STATX.restype = ctypes.c_int
+
+
+def statx_fields(path: str | None, fd: int, mask: int) -> tuple[int, int, int, int] | None:
+    """statx(2) of PATH, followed (a /proc magic link to what it leads to), or of the handle FD when
+    PATH is None: the mask of what it gave, the mount ID, the device and the inode. None when the
+    kernel has no statx. OSError with the kernel's errno otherwise (FileNotFoundError for one gone)."""
+    if STATX is None:
+        return None
+    buf = ctypes.create_string_buffer(256)
+    name = b"" if path is None else os.fsencode(path)
+    if STATX(fd if path is None else AT_FDCWD, name, AT_EMPTY_PATH if path is None else 0, mask, buf) != 0:
+        err = ctypes.get_errno()
+        if err == errno.ENOSYS:
+            return None
+        raise OSError(err, os.strerror(err), path)
+    got = ctypes.c_uint32.from_buffer(buf, 0).value
+    dev = os.makedev(ctypes.c_uint32.from_buffer(buf, 136).value, ctypes.c_uint32.from_buffer(buf, 140).value)
+    return got, ctypes.c_uint64.from_buffer(buf, 144).value, dev, ctypes.c_uint64.from_buffer(buf, 32).value
+
+
+def place(path: str | None = None, fd: int = AT_FDCWD) -> Place | None:
+    """Where the directory PATH leads to (a /proc cwd or root link), or the handle FD, is: its mount
+    (one mount namespace's: STATX_MNT_ID_UNIQUE, else STATX_MNT_ID) and its device and inode, for
+    Scan.walked. None when statx cannot tell them. OSError when PATH cannot be read."""
+    got = statx_fields(path, fd, STATX_INO | STATX_MNT_ID | STATX_MNT_ID_UNIQUE)
+    if got is None or not got[0] & STATX_INO or not got[0] & (STATX_MNT_ID | STATX_MNT_ID_UNIQUE):
+        return None
+    return got[0] & STATX_MNT_ID_UNIQUE, got[1], got[2], got[3]
 
 
 def openat2(dirfd: int, path: str, resolve: int) -> int:
@@ -7518,7 +7802,7 @@ def step_stale_tmp(step: Step) -> None:
                 if st.st_mtime > cutoff or st.st_ctime > cutoff:
                     step.kept["recent"] += 1
                     continue
-                if PACER.waited > read_after or time.monotonic() - guard.taken > GUARD_SECONDS:
+                if PACER.waited > read_after or time.monotonic() - guard.taken > max(GUARD_SECONDS, guard.allowed):
                     fresh = live_read(step)
                     if fresh is None:
                         summary("; stopped")
