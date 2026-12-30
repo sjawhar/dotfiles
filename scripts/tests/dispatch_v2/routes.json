@@ -1,6 +1,5 @@
 {
   "commit": "6cece6d2631cdcae657df24b08c873a9acc6e08d",
-  "read_at": "2026-12-12T08:28:06Z",
   "document_sha256": "54395f3deee2f4e3acb07fa7e7c22b240dda06cbaa1febde4eb9b64d9fa9a5fa",
   "routes": [
     {"method": "GET", "path": "/api/v2", "query": ["limit", "offset", "session"]},

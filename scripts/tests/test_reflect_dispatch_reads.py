@@ -3,11 +3,11 @@
 every project, every issue of each project, and every event of each issue updated at or after --since.
 
 Technique: load the script as a module by path, as test_reflect_dispatch_settings.py does, and run its main() with a
-fake urllib.request.urlopen. The fake answers in the shapes of production's answers (scripts/tests/dispatch_v2:
+fake urllib.request.urlopen. The fake answers in the shapes of Dispatch's answers (scripts/tests/dispatch_v2:
 lists.json for the projects and issues lists, events.json for an issue's events), one page at a
 time: it honours limit, offset and after, and refuses a limit above the route's largest. It runs
-dispatch_v2_routes.check on each call, so a call production does not serve gets 404 and an undeclared query key gets
-production's 400 QUERY_KEY_UNKNOWN, and it records each call. The projects fill two pages at the script's limit, one
+dispatch_v2_routes.check on each call, so a call Dispatch does not serve gets 404 and an undeclared query key gets
+Dispatch's 400 QUERY_KEY_UNKNOWN, and it records each call. The projects fill two pages at the script's limit, one
 project's issues two pages and one issue's events two pages, so a script that reads one page of a list reads too
 little. main() reads an environment that names the fake and nothing else but PATH, so the caller's DISPATCH_URL and
 token are never read; PATH stays because the script reads DISPATCH_URL with scripts/http-url, which needs bun."""
@@ -145,13 +145,13 @@ class FakeDispatch:
     """urllib.request.urlopen for the fixture's Dispatch: it serves SERVED and records every request. Its lists can name
     a cut: CUT is the instant the first page of each read of the projects list and of a project's issues names in its
     Dispatch-As-Of header, where the fake then takes `as_of` as a route that names a cut declares it (None: it names
-    none and takes no `as_of`, as production at 36267ca7); a test that sets it runs check against
-    dispatch_v2_routes.cut_routes, which declares `as_of` there. BUSY's issues list can change while it is read: MOVES
-    holds the reads (the first is 1) during which, once their first page is served, its last row and the first row of
-    the next page swap places; DROPS the reads during which, then, the row at DROPPED_AT leaves the list; a later page
-    sent with `as_of` leaves out of its rows what ABSENT, a Dispatch-As-Of-Absent header in production's form
-    (dispatch_v2_routes.captured_absent), names, and sends that header, or, with REFUSE, is HTTP 400 with that body
-    (production's error envelope); READS counts its reads, by their pages at offset 0."""
+    none and takes no `as_of`, as a release of Dispatch that answers no list at a cut); a test that sets it runs check
+    against dispatch_v2_routes.cut_routes, which declares `as_of` there. BUSY's issues list can change while it is
+    read: MOVES holds the reads (the first is 1) during which, once their first page is served, its last row and the
+    first row of the next page swap places; DROPS the reads during which, then, the row at DROPPED_AT leaves the list;
+    a later page sent with `as_of` leaves out of its rows what ABSENT, a Dispatch-As-Of-Absent header in Dispatch's
+    form (dispatch_v2_routes.captured_absent), names, and sends that header, or, with REFUSE, is HTTP 400 with that
+    body (Dispatch's error envelope); READS counts its reads, by their pages at offset 0."""
 
     DROPPED_AT = 1
 
@@ -191,7 +191,7 @@ class FakeDispatch:
     @staticmethod
     def route_of(method: str, url: str) -> str:
         """The route template of routes.json that serves the call (dispatch_v2_routes.check). Where check refuses it,
-        production's answer: 400 QUERY_KEY_UNKNOWN for a query key its route does not declare, else 404."""
+        Dispatch's answer: 400 QUERY_KEY_UNKNOWN for a query key its route does not declare, else 404."""
         try:
             return dispatch_v2_routes.check(method, url)["path"]
         except dispatch_v2_routes.QueryKeyUnknown as e:
@@ -304,9 +304,9 @@ class ReadsOnV2(unittest.TestCase):
         self.assertEqual(missing, [])
         self.assertEqual(outside, [])
 
-    def test_the_fake_refuses_what_production_refuses(self) -> None:
-        """The fake's own control: production's 400 for a query key its route does not declare, 400 for a limit above
-        the route's largest, and 404 for a path production does not serve."""
+    def test_the_fake_refuses_what_dispatch_refuses(self) -> None:
+        """The fake's own control: Dispatch's 400 for a query key its route does not declare, 400 for a limit above
+        the route's largest, and 404 for a path Dispatch does not serve."""
         fake = FakeDispatch()
 
         def get(path: str) -> tuple[int, dict]:
@@ -333,7 +333,7 @@ E2 = next(r for r in dispatch_v2_routes.calls() if r["id"] == "E2")
 class LeftOutDispatch(FakeDispatch):
     """FakeDispatch whose later page of the projects list or of an issues list, sent with `as_of`, is answered at that
     cut: each row without every member outside the `uses` of its list's row of calls.json (E2, E3), each named in
-    Dispatch-As-Of-Absent in production's form (`/items/*/<member>`). LEFT holds the members it left out."""
+    Dispatch-As-Of-Absent in Dispatch's form (`/items/*/<member>`). LEFT holds the members it left out."""
 
     USES = {PROJECTS: E2["uses"], ISSUES: E3["uses"]}
 
@@ -357,7 +357,7 @@ class WholeLists(unittest.TestCase):
     """list_rows reads a whole list at one cut, here
     BUSY's issues in three pages at the route's largest limit, as issues() reads them (E3), against a fake that can
     change the list during a read (MOVES, DROPS), name an instant in Dispatch-As-Of (CUT), and answer a later page at
-    that cut without the members a Dispatch-As-Of-Absent header in production's form names (ABSENT) or with a refusal
+    that cut without the members a Dispatch-As-Of-Absent header in Dispatch's form names (ABSENT) or with a refusal
     (REFUSE). issues() passes list_rows the members it uses, which calls.json names as E3's `uses`."""
 
     def fake(self, moves: Container[int] = (), drops: Container[int] = (), cut: str | None = None,

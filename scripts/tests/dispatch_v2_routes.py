@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Check that each call made by the scripts uses a route and query keys served by Dispatch's /api/v2.
 
-dispatch_v2/routes.json holds each route of production's `GET /api/v2` index, sorted by path then method: its method,
-its path template, and the names of its `in: query` parameters (a parameter by `$ref` is the one of the document's
-#/components/parameters/ that it names) in the /api/v2 OpenAPI document of cybermonklabs/legion at the commit that
-production's /healthz named. It names that commit and the time of the read, and, when `capture` read the document
-from a file, `document_sha256`, the sha256 of that file. The document's /api/v2/_test/* operations are not in it.
+dispatch_v2/routes.json holds each operation of Dispatch's /api/v2 OpenAPI document, sorted by path then method: its
+method, its path template, and the names of its `in: query` parameters (a parameter by `$ref` is the one of the
+document's #/components/parameters/ that it names). The document is packages/contracts/schemas/dispatch-openapi-v2.json
+of cybermonklabs/legion, Dispatch's public repository, at the commit that routes.json names; `document_sha256` is the
+sha256 of the document's bytes. The document's /api/v2/_test/* operations are not in it.
 dispatch_v2/calls.json holds each /api/v2 call of the programs: a row id, the program, the method, the
 route template as routes.json names it, and the query keys that the call sends. A whole-list read by offset also holds
 `at_cut`: the keys that only a later page of a read at one cut adds to them (`as_of`, the instant the first page's
@@ -24,23 +24,21 @@ does not judge a body.
 
 It also holds what the fakes of the moved programs' tests share: BOUNDS, the default and the largest `limit` of each
 list route they read; Call, a request a fake records; Refused, a fake's error answer; page, one page of a list in
-production's envelope; key_unknown, production's QUERY_KEY_UNKNOWN answer; params_of; signature, a row of calls.json
+Dispatch's envelope; key_unknown, Dispatch's QUERY_KEY_UNKNOWN answer; params_of; signature, a row of calls.json
 as a recorded call's signature, and signatures, each signature a call of the row can have (its `at_cut` keys too);
 inventory_gaps, which their inventory tests assert empty; cut_routes, routes.json with each `at_cut` key declared on
 its row's route, the table of a fake whose lists answer at a cut; and what a later page at that cut answers:
-captured_absent, the `Dispatch-As-Of-Absent` header production sent, absent_header, a header of that form for other
+captured_absent, a `Dispatch-As-Of-Absent` header as Dispatch sends it, absent_header, a header of that form for other
 members, left_out, a page's rows without what such a header names, and cut_refusal, a refusal of its `as_of`.
 
 As a program it has two commands. No test runs either against a network.
 
-  dispatch_v2_routes.py capture [--commit SHA] [--document OPENAPI.json]
-      Writes routes.json from production, with GET requests only and no credential, since both reads answer without
-      one: $DISPATCH_URL/api/v2 for each route's method and path, and $DISPATCH_URL/healthz for the commit (unless
-      --commit names it); then the OpenAPI document of that commit: with --document, the one in that file, whose
-      sha256 routes.json records as `document_sha256`; else
-      packages/contracts/schemas/dispatch-openapi-v2.json at that commit, through `gh api`. It fails when a
-      production route has no operation in the document, and when a parameter has no `in` and its `$ref` names no
-      parameter of the document's #/components/parameters/.
+  dispatch_v2_routes.py capture --commit SHA [--document PATH]
+      Writes routes.json from the document at SHA, a full commit SHA of cybermonklabs/legion. With --document, the
+      document at PATH: the file, or the directory that the repository splits the document into (`assemble`). Else
+      the commit's document, read with git from the public repository (`fetch_document`). It reads no Dispatch server.
+      It fails when a parameter has no `in` and its `$ref` names no parameter of the document's
+      #/components/parameters/.
   dispatch_v2_routes.py missing OPENAPI.json
       Prints each row of calls.json that the document does not serve (no operation for its method and path, or an
       operation that does not declare one of its query keys). Then, for each `at_cut` key of each row, `<id> <key>
@@ -48,9 +46,9 @@ As a program it has two commands. No test runs either against a network.
       These lines record what the document serves and do not change the exit status: 1 when a row is not served,
       else 0.
 
-The fixtures preserve the shape of Dispatch's GET answers and use synthetic identities and project data.
-To check a shape on a deployment, a read that needs a credential runs inside `dispatch proxy`, which adds
-this session's credential, so no command holds one (scripts/AGENTS.md); with $S a
+The other fixtures hold the shape of Dispatch's GET answers, with synthetic identities and project data.
+To compare a shape with a Dispatch server's answer, a read that needs a credential runs inside `dispatch proxy`,
+which adds this session's credential, so no command holds one (scripts/AGENTS.md); with $S a
 directory from `mktemp -d`:
 
   dispatch proxy --socket "$S/s" -- bash -c '<the reads>'
@@ -58,14 +56,6 @@ directory from `mktemp -d`:
 
 each URL below is read inside it with `curl -fsS --unix-socket "$DISPATCH_PROXY_SOCKET" "<URL>"`:
 
-- scripts/tests/dispatch_v2/routes.json (`capture` makes these reads, straight, with no credential):
-  `curl -fsS "$DISPATCH_URL/api/v2"` for the method and path of each route; `curl -fsS "$DISPATCH_URL/healthz"` for
-  `commit`; and, while that commit holds the file,
-  gh api "repos/cybermonklabs/legion/contents/packages/contracts/schemas/dispatch-openapi-v2.json?ref=<commit>" \\
-      -H "Accept: application/vnd.github.raw"
-  for each operation's `in: query` parameter names. `capture --document <file>` reads the assembled document
-  in place of the `gh api` read and records its sha256 as `document_sha256`. Without `--document`, capture
-  reads the commit's `dispatch-openapi-v2.json` through `gh api` and records no sha256.
 - scripts/tests/dispatch_v2/lists.json, the projects and issues lists (an envelope with `total` above `limit`):
   "$U/api/v2/projects?limit=2", "$U/api/v2/issues?project=<project>&limit=2".
 - events.json in that directory, an events envelope: "$U/api/v2/issues/<key>/events?after=10&limit=2".
@@ -74,9 +64,8 @@ each URL below is read inside it with `curl -fsS --unix-socket "$DISPATCH_PROXY_
   Its pointers name `/issues/*`, that version's list member, where `/api/v2` names `/items/*`.
 - query-key-unknown.json, the refusal of an undeclared query key (read with -sS, not -fsS, to keep the 400 answer):
   "$U/api/v2/issues?updated_since=2026-11-30T00:00:00Z".
-- query-key-unknown-as-of.json, the same refusal naming `as_of` on a later page of an issue list, as a pod of a
-  release that does not declare the key answers it during a rolling release (read with -sS on 2026-12-01,
-  production /healthz 36267ca7):
+- query-key-unknown-as-of.json, the same refusal naming `as_of` on a later page of an issue list, as a server of a
+  release whose issues route does not declare the key answers it:
   "$U/api/v2/issues?project=<project>&limit=2&offset=2&as_of=<RFC 3339 time>".
 - sami-said.json: "$U/api/v2/issues?updated_from=<T>&limit=2", "$U/api/v2/issues/<key>/events?sort=-seq&limit=1".
 """
@@ -85,22 +74,22 @@ from __future__ import annotations
 
 import argparse
 import copy
-import datetime as dt
 import functools
 import hashlib
 import itertools
 import json
-import os
+import re
 import subprocess
 import sys
+import tempfile
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
 DATA = Path(__file__).resolve().parent / "dispatch_v2"
 ROUTES = DATA / "routes.json"
 CALLS = DATA / "calls.json"
+REPOSITORY = "https://github.com/cybermonklabs/legion.git"
 DOCUMENT = "packages/contracts/schemas/dispatch-openapi-v2.json"
 PARAMETERS = "#/components/parameters/"
 TEST_ROUTES = "/api/v2/_test/"
@@ -109,13 +98,13 @@ OPERATIONS = ("get", "put", "post", "delete", "patch", "head", "options", "trace
 
 @functools.cache
 def routes() -> dict:
-    """routes.json: {commit, read_at, routes: [{method, path, query}]}, and document_sha256 when capture read the
-    document from a file."""
+    """routes.json: {commit, document_sha256, routes: [{method, path, query}]}."""
     return json.loads(ROUTES.read_text())
 
 
 def refusal_routes(declared_issue_keys: list[str]) -> dict:
-    """Fixed routes for replaying a captured issues refusal, even when production's catalogue changes."""
+    """Fixed routes for replaying the issues refusal of dispatch_v2/query-key-unknown.json, whatever routes.json
+    holds."""
     return {"commit": "fixture", "routes": [
         {"method": "GET", "path": "/api/v2/issues", "query": declared_issue_keys},
         {"method": "GET", "path": "/api/v2/issues/{key}/events", "query": ["limit", "sort"]},
@@ -199,7 +188,7 @@ class Call:
 
 
 class Refused(Exception):
-    """An error answer of a fake: its status and its body, in production's shape (code and error)."""
+    """An error answer of a fake: its status and its body, in Dispatch's shape (code and error)."""
 
     def __init__(self, status: int, body: dict):
         super().__init__(body["error"])
@@ -226,7 +215,7 @@ def params_of(route: str, path: str) -> dict[str, str]:
 
 
 def key_unknown(route: dict, key: str) -> dict:
-    """Production's answer to a query key that ROUTE does not declare (dispatch_v2/query-key-unknown.json)."""
+    """Dispatch's answer to a query key that ROUTE does not declare (dispatch_v2/query-key-unknown.json)."""
     return {"code": "QUERY_KEY_UNKNOWN",
             "error": f'this route does not declare the query key "{key}"; it declares {", ".join(route["query"])}',
             "key": key, "declared": route["query"]}
@@ -234,17 +223,17 @@ def key_unknown(route: dict, key: str) -> dict:
 
 def cut_refusal(code: str) -> dict:
     """Dispatch's 400 answer with CODE to a later page's `as_of`, after which a whole-list reader reads the list again
-    at the present: QUERY_KEY_UNKNOWN, production's answer naming `as_of` in its `key`
-    (dispatch_v2/query-key-unknown-as-of.json), as a pod of a release that does not declare `as_of` answers it during a
-    rolling release; AS_OF_NOT_SERVED or INVALID_AS_OF, a body of `code` and `error`
-    only, as production's error body is."""
+    at the present: QUERY_KEY_UNKNOWN, Dispatch's answer naming `as_of` in its `key`
+    (dispatch_v2/query-key-unknown-as-of.json), as a server of an older release, which does not declare `as_of`,
+    answers it during a rolling release; AS_OF_NOT_SERVED or INVALID_AS_OF, a body of `code` and `error`
+    only, as Dispatch's error body is."""
     if code == "QUERY_KEY_UNKNOWN":
         return json.loads((DATA / "query-key-unknown-as-of.json").read_text())
     return {"code": code, "error": f"fake: this list cannot answer the as_of it was sent ({code})"}
 
 
 def page(route: str, rows: list, query: dict) -> dict:
-    """One page of ROWS at the query's limit and offset, in production's envelope. A limit above the route's largest
+    """One page of ROWS at the query's limit and offset, in Dispatch's envelope. A limit above the route's largest
     (BOUNDS) is refused."""
     default, largest = BOUNDS[route]
     try:
@@ -279,10 +268,9 @@ def cut_routes() -> dict:
 
 @functools.cache
 def captured_absent() -> str:
-    """The Dispatch-As-Of-Absent header of production's answer to a page of an issue list at a cut
+    """The Dispatch-As-Of-Absent header of Dispatch's answer to a page of an issue list at a cut
     (as-of-headers-v1-issues.txt), into the /api/v2 envelope: comma-joined RFC 6901 pointers with `*` in the row's
-    place, `/items/*` where the earlier version has `/issues/*`. It names the members production leaves out most often,
-    an issue's components."""
+    place, `/items/*` where the earlier version has `/issues/*`. It names members of an issue's components."""
     headers = dict(line.split(": ", 1) for line in (DATA / "as-of-headers-v1-issues.txt").read_text().splitlines())
     return headers["Dispatch-As-Of-Absent"].replace("/issues/*", "/items/*")
 
@@ -371,51 +359,107 @@ def declared_cuts(document: dict) -> list[str]:
     return lines
 
 
-def _get_json(url: str):
-    """GET URL with no credential: production answers GET /api/v2 and /healthz without one."""
-    with urllib.request.urlopen(urllib.request.Request(url), timeout=60) as response:
-        return json.load(response)
+def _object(entries: list[tuple[str, str]]) -> str:
+    """A JSON object of ENTRIES, each a key and its value's JSON text, two spaces deeper per level."""
+    if not entries:
+        return "{}"
+    members = []
+    for key, raw in entries:
+        indented = raw.replace("\n", "\n  ")
+        members.append(f"  {json.dumps(key, ensure_ascii=False)}: {indented}")
+    return "{\n" + ",\n".join(members) + "\n}"
 
 
-def capture(commit: str | None, document: Path | None = None) -> None:
-    """Write routes.json from production's index and an OpenAPI document of `commit` (default: /healthz's): the file
-    `document` where given; else the commit's committed document, through `gh api`."""
-    server = os.environ["DISPATCH_URL"].rstrip("/")
-    index = _get_json(f"{server}/api/v2")
-    items = index["items"]
-    if not items or len(items) != index["total"]:
-        raise SystemExit(f"GET {server}/api/v2: {len(items)} routes on the page of a total of {index['total']}")
-    commit = commit or _get_json(f"{server}/healthz")["commit"]
-    if document is None:
-        data = subprocess.run(["gh", "api", f"repos/cybermonklabs/legion/contents/{DOCUMENT}?ref={commit}",
-                               "-H", "Accept: application/vnd.github.raw"],
-                              check=True, stdout=subprocess.PIPE, text=True).stdout
-        source, recorded = f"{DOCUMENT} at {commit}", {}
-    else:
-        data = document.read_bytes()
-        recorded = {"document_sha256": hashlib.sha256(data).hexdigest()}
-        source = f"{document} ({', '.join(f'{k} {v}' for k, v in recorded.items())})"
-    served = {(r["method"], r["path"]): r for r in document_routes(json.loads(data))}
-    if absent := [f"{i['method']} {i['path']}" for i in items if (i["method"], i["path"]) not in served]:
-        raise SystemExit(f"{source} has no operation for these production routes: " + "; ".join(absent))
-    table = sorted((served[(i["method"], i["path"])] for i in items), key=lambda r: (r["path"], r["method"]))
-    read_at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+def assemble(directory: Path) -> bytes:
+    """The OpenAPI document split into DIRECTORY, byte for byte as cybermonklabs/legion's
+    packages/contracts/scripts/openapi-files.ts assembles it, so that its sha256 is the one of the document the
+    repository builds. metadata.json holds `openapi`, `info` and the names of the component sections;
+    paths/<path>.json holds a path's item, and components/<section>/<name>.json a component; each file name is
+    percent-encoded. Each entry is its file's text without its trailing white space."""
+    metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
+    paths: list[tuple[str, str]] = []
+    components: dict[str, list[tuple[str, str]]] = {section: [] for section in metadata["components"]}
+    for file in directory.rglob("*"):
+        parts = file.relative_to(directory).parts
+        if file.is_dir() or parts == ("metadata.json",):
+            continue
+        if not file.name.endswith(".json"):
+            raise SystemExit(f"{file}: an entry of the split document that is not a .json file")
+        raw = file.read_text(encoding="utf-8").rstrip()
+        _ = json.loads(raw)
+        entry = (urllib.parse.unquote(file.name.removesuffix(".json")), raw)
+        section = urllib.parse.unquote(parts[1]) if len(parts) == 3 and parts[0] == "components" else None
+        if len(parts) == 2 and parts[0] == "paths":
+            paths.append(entry)
+        elif section in components:
+            components[section].append(entry)
+        else:
+            raise SystemExit(f"{file}: neither a path nor a component of a section that metadata.json names")
+    source = _object([
+        ("openapi", json.dumps(metadata["openapi"], ensure_ascii=False)),
+        ("info", json.dumps(metadata["info"], ensure_ascii=False, indent=2)),
+        ("paths", _object(sorted(paths))),
+        ("components", _object(sorted((name, _object(sorted(entries))) for name, entries in components.items()))),
+    ])
+    # openapi-files.ts escapes these as Go's json.Encoder does.
+    return (re.sub("[<>&\u2028\u2029]", lambda m: f"\\u{ord(m[0]):04x}", source) + "\n").encode()
+
+
+def read_document(path: Path) -> bytes:
+    """The document at PATH: the file's bytes, or the document assembled from a split directory (`assemble`)."""
+    return assemble(path) if path.is_dir() else path.read_bytes()
+
+
+def fetch_document(commit: str) -> bytes:
+    """The document at COMMIT of REPOSITORY, read with git: one fetch of that commit with no file contents, then the
+    contents of the document's file or directory alone. The file where the commit holds one, else the document
+    assembled from the directory that the commit splits it into."""
+    split = DOCUMENT.removesuffix(".json")
+    with tempfile.TemporaryDirectory() as tmp:
+        for args in (["init", "-q"], ["remote", "add", "origin", REPOSITORY],
+                     ["fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", commit],
+                     ["sparse-checkout", "set", "--no-cone", f"/{DOCUMENT}", f"/{split}/"],
+                     ["checkout", "-q", "--detach", commit]):
+            _ = subprocess.run(["git", "-C", tmp, *args], check=True)
+        root = Path(tmp)
+        if (root / DOCUMENT).is_file():
+            return (root / DOCUMENT).read_bytes()
+        if (root / split).is_dir():
+            return assemble(root / split)
+        raise SystemExit(f"{REPOSITORY} at {commit} holds neither {DOCUMENT} nor {split}/")
+
+
+def full_commit(value: str) -> str:
+    """VALUE, a full commit SHA as git prints it (40 lower-case hexadecimal digits); argparse's refusal of anything
+    else, such as a ref name or a short SHA, which can name another commit later."""
+    if not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise argparse.ArgumentTypeError(f"{value!r} is not a full commit SHA (40 lower-case hexadecimal digits)")
+    return value
+
+
+def capture(commit: str, document: Path | None = None) -> None:
+    """Write routes.json from the document at COMMIT of cybermonklabs/legion: the file or split directory DOCUMENT
+    where given, else the commit's document in REPOSITORY (`fetch_document`)."""
+    data = fetch_document(commit) if document is None else read_document(document)
+    sha256 = hashlib.sha256(data).hexdigest()
+    table = document_routes(json.loads(data))
     fields = "".join(f"  {json.dumps(k)}: {json.dumps(v)},\n"
-                     for k, v in {"commit": commit, "read_at": read_at, **recorded}.items())
+                     for k, v in {"commit": commit, "document_sha256": sha256}.items())
     rows = ",\n".join(f"    {json.dumps(r)}" for r in table)
     ROUTES.write_text(f'{{\n{fields}  "routes": [\n{rows}\n  ]\n}}\n')
-    print(f"{ROUTES}: {len(table)} routes of production's index, query keys at {commit}"
-          + (f" from {source}" if document is not None else "") + f", read at {read_at}")
+    source = document or f"{REPOSITORY} {DOCUMENT}"
+    print(f"{ROUTES}: {len(table)} routes of {source} at {commit}, sha256 {sha256}")
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Production Dispatch's /api/v2 routes, and the calls of the moved "
-                                     "programs that an OpenAPI document does not serve.")
+    parser = argparse.ArgumentParser(description="Dispatch's /api/v2 routes from its public OpenAPI document, and the "
+                                     "calls of the moved programs that an OpenAPI document does not serve.")
     commands = parser.add_subparsers(dest="command", required=True)
-    read = commands.add_parser("capture", help="write routes.json from production (GET only)")
-    read.add_argument("--commit", help="the cybermonklabs/legion commit of the document (default: /healthz's)")
-    read.add_argument("--document", type=Path, help="the commit's OpenAPI document, from this file (default: the "
-                      "commit's committed dispatch-openapi-v2.json, through gh api)")
+    read = commands.add_parser("capture", help="write routes.json from Dispatch's OpenAPI document at a commit")
+    read.add_argument("--commit", type=full_commit, required=True,
+                      help="the full SHA of the cybermonklabs/legion commit of the document")
+    read.add_argument("--document", type=Path, help="the commit's OpenAPI document, from this file or split directory "
+                      f"(default: {DOCUMENT} at the commit, read with git from {REPOSITORY})")
     find = commands.add_parser("missing", help="print each row of calls.json that the document does not serve, then "
                                "whether it declares each key a read at one cut sends")
     find.add_argument("document", type=Path, help="an OpenAPI document (dispatch-openapi-v2.json)")

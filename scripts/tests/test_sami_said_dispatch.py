@@ -2,7 +2,7 @@
 """scripts/sami-said --dispatch against a local fake of Dispatch's routes: GET /api/v2/issues
 (three pages, by limit and offset), /api/v2/issues/<key>/events, /api/v2/messages/<id> and the event
 feed on the GET /ws/live socket. The fake runs dispatch_v2_routes.check on each /api/v2 call,
-records it, and answers what production refuses as production does: an undeclared query key with
+records it, and answers what Dispatch refuses as Dispatch does: an undeclared query key with
 400 QUERY_KEY_UNKNOWN (dispatch_v2/query-key-unknown.json), a route it does not serve with 404.
 """
 
@@ -84,7 +84,7 @@ def issue_rows(now: datetime) -> list[dict]:
 
 
 def message_item(mid: str, t: datetime, author: str, body: str) -> dict:
-    """GET /api/v2/messages/<id> as production answers it: the message's fields at the top level
+    """GET /api/v2/messages/<id> as Dispatch answers it: the message's fields at the top level
     (scripts/tests/dispatch_v2/message.json)."""
     return {"id": mid, "issue_key": None, "author": {"kind": "user", "id": author}, "body": body,
             "created_at": stamp(t), "replies": []}
@@ -140,7 +140,7 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
 
     def route_of(self) -> str:
         """The route template of routes.json that serves this call (dispatch_v2_routes.check). Where check refuses the
-        call, production's answer: 400 QUERY_KEY_UNKNOWN for a query key its route does not declare, else 404."""
+        call, Dispatch's answer: 400 QUERY_KEY_UNKNOWN for a query key its route does not declare, else 404."""
         url = urllib.parse.urlsplit(self.path)
         try:
             return dispatch_v2_routes.check("GET", url.geturl())["path"]
@@ -318,7 +318,7 @@ def start_dispatch(base: Path) -> tuple[http.server.ThreadingHTTPServer, dict]:
               actor=OTHER_AUTHOR, issue=None),
         event(303, at(38), "comment.created", {"id": "8dbb79ac-7e38-47e5-8913-e5f673adaa8b", "body": "Why are we relitigating it?",
                                                "ask_question": "Does Lean start on each edge when its two ends agree?"}),
-        event(304, at(39), "ask.answered", {"id": "d3a51496-e7ed-4044-864a-0205e8d61e88", "question": "Where does state live?",
+        event(304, at(39), "ask.answered", {"id": "00000000-0000-0000-0000-000000000304", "question": "Where does state live?",
                                             "answer": {"selected": ["English in git, state in Postgres"], "text": None},
                                             "author": {"kind": "session", "id": LEAD, "origin": {"session_title": "ORCH"}}}),
         event(305, at(40), "user_state.updated", {"login": OWNER, "pins": ["x" * 70_000]}),
@@ -371,7 +371,7 @@ class DispatchOption(unittest.TestCase):
         self.assertEqual(comment["ref"], "DEMO-1157/comment/8dbb79ac-7e38-47e5-8913-e5f673adaa8b")
         self.assertEqual(comment["context"], "reply to ask: Does Lean start on each edge when its two ends agree?")
         answer = next(r for r in self.rows if r["source"] == "DISPATCH answer")
-        self.assertEqual(answer["ref"], "DEMO-1157/ask/d3a51496-e7ed-4044-864a-0205e8d61e88")
+        self.assertEqual(answer["ref"], "DEMO-1157/ask/00000000-0000-0000-0000-000000000304")
         self.assertEqual(answer["session"], LEAD)
         self.assertEqual(answer["title"], "🎼 ORCH: orchestration lead")
         message = next(r for r in self.rows if r["source"] == "DISPATCH message")
@@ -604,9 +604,9 @@ class DispatchCalls(DispatchRun):
         self.assertEqual(missing, [])
         self.assertEqual(outside, [])
 
-    def test_the_fake_answers_what_production_refuses_as_production_does(self):
-        """The fake's own control: a query key its route does not declare gets production's 400 answer, and a path
-        production does not serve gets 404."""
+    def test_the_fake_answers_what_dispatch_refuses_as_dispatch_does(self):
+        """The fake's own control: a query key its route does not declare gets Dispatch's 400 answer, and a path
+        Dispatch does not serve gets 404."""
         def get(path: str) -> tuple[int, dict]:
             req = urllib.request.Request(f"http://127.0.0.1:{self.server.server_port}{path}",
                                          headers={"Authorization": "Bearer test-token"})
@@ -639,7 +639,7 @@ class DispatchWholeList(DispatchRun):
     """api_list reads a whole list at one cut, here
     the fake's issues list as recent_event reads it (SS1): three pages at the route's largest limit, which can change
     during a read (MOVES, DROPS), name an instant in the Dispatch-As-Of header of each read's first page (CUT), and
-    answer a later page at that cut without the members a Dispatch-As-Of-Absent header in production's form names
+    answer a later page at that cut without the members a Dispatch-As-Of-Absent header in Dispatch's form names
     (ABSENT) or with a refusal (REFUSE). recent_event passes api_list the members it uses, which calls.json names as
     SS1's `uses`."""
 
@@ -782,7 +782,7 @@ class DispatchWholeList(DispatchRun):
     def test_a_cut_that_leaves_out_every_unused_member_changes_no_output(self):
         """SS1's `uses` holds every member sami-said reads. --dispatch runs twice over DispatchCalls's anchor read
         (NEWEST, whose newest event is the head of the log, on the last page of the issues list; DECOY, whose event is
-        older, on the first), its rows production's issue row (lists.json) with their own keys and times: against the
+        older, on the first), its rows Dispatch's issue row (lists.json) with their own keys and times: against the
         whole list, and against the fake with an instant on each first page (CUT) whose later pages at it leave out
         every member outside SS1's `uses`, each named in Dispatch-As-Of-Absent. sami-said reads the list once, at the
         cut, requests the events of the same issue as against the whole list (NEWEST), and prints the same: a member
