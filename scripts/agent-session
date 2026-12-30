@@ -169,15 +169,6 @@ case "${#overlay_lacks[@]}" in
 esac
 unset overlay_reader overlay_lacks overlay_value overlay_last overlay_list
 
-leak_check_switch="${_agent_session_self%/*}/leak-check.sh"
-[[ -r "$leak_check_switch" ]] || leak_check_switch="$DOTFILES_DIR/scripts/leak-check.sh"
-if [[ -r "$leak_check_switch" ]]; then
-    # shellcheck source=SCRIPTDIR/leak-check.sh
-    . "$leak_check_switch"
-    export DOTFILES_LEAK_CHECK="${DOTFILES_LEAK_CHECK:-$DOTFILES_LEAK_CHECK_DEFAULT}"
-fi
-unset leak_check_switch
-
 session_env="${XDG_CONFIG_HOME:-$HOME/.config}/agent-session/env"
 if [[ "${AGENTBOX_SESSION_ENV_LOADED:-}" != 1 && -f "$session_env" && -O "$session_env" ]]; then
     if [[ -n "$(find "$session_env" -perm /022 -print -quit 2> /dev/null)" ]]; then

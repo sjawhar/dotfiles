@@ -17,7 +17,6 @@ DOTFILES = SHIMS.parent
 GH = SHIMS / "gh"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stdin_cases import SSH_CONNECTION, SSH_TTY, run_with_tty, run_without_tty  # noqa: E402
-from test_jj_lock_shim import real_binary  # noqa: E402
 
 KNIVES = """#!/bin/bash
 # stub knives: `knives gh -- ARGV`; routes (a token in GH_TOKEN) when GH_REPO names a repository, as knives does
@@ -60,7 +59,6 @@ class SshAgentContext(unittest.TestCase):
             "GH_LOG": str(self.log),
             "STUB_APP_TOKEN": "stub-app-token",
             "TMPDIR": str(self.tmp),
-            "DOTFILES_LEAK_CHECK": "on",
         }
 
     def tearDown(self):
@@ -120,12 +118,7 @@ class SshAgentContext(unittest.TestCase):
         return {**self.base, "SSH_CONNECTION": SSH_CONNECTION}
 
     def test_a_targetless_call_over_ssh_takes_the_agent_route_on_a_host_profile_machine(self):
-        config = Path(self.base["XDG_CONFIG_HOME"]) / "gitleaks"
-        config.mkdir()
-        (config / "private-names.toml").write_text('[[rules]]\nid = "fixture"\nregex = "ssh-fixture-private-name"\n')
-        env = self.host_profile()
-        env["PATH"] = os.pathsep.join([str(real_binary("gitleaks").parent), env["PATH"]])
-        result = run_without_tty([str(GH), *self.MUTATION], env=env, cwd=self.work, timeout=120)
+        result = run_without_tty([str(GH), *self.MUTATION], env=self.host_profile(), cwd=self.work, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(NOTICE, result.stderr)
         self.assertEqual(self.gh_calls(), [f"token=none cfg={self.agent_cfg()} args={' '.join(self.MUTATION)}"])

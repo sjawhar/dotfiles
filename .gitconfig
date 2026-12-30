@@ -23,7 +23,6 @@
 	helper = !gh auth git-credential
 [include]
 	path = ~/.dotfiles/identities.gitconfig
-	path = ~/.dotfiles/private-names.gitconfig
 
 [filter "lfs"]
 	smudge = git-lfs smudge -- %f

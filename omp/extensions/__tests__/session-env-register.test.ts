@@ -132,7 +132,7 @@ describe("a host omp session names itself to the secrets helper", () => {
 			{ kind: "main", file: transcript, starts: 2 },
 			{ AGENT_SECRETS_HELPER_SOCK: sock, DOTFILES_AGENT_SECRETS_POD_DIR: path.join(home, "work", ".agent-secrets") },
 		);
-		expect(logged()).toEqual([`register --session-id ${ROOT}.helper`]);
+		expect(logged()).toEqual([`register --session-id ${ROOT}-helper`]);
 		expect(started.id).toBe(ROOT);
 	});
 
@@ -197,7 +197,7 @@ describe("a host omp session names itself to the secrets helper", () => {
 
 	test("saysAChildSessionSignsAsTheSessionItRunsInside", async () => {
 		const sock = await listen(path.join(home, "h.sock"));
-		const parent = "01a299ea-608a-7f05-bda7-7378ec1cd891.helper";
+		const parent = "01a299ea-608a-7f05-bda7-7378ec1cd891-helper";
 		const started = await start(
 			{ kind: "main", file: transcript },
 			{

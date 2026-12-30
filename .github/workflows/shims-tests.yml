@@ -20,8 +20,8 @@ jobs:
         with:
           tools: >-
             github:sjawhar/jj github:sjawhar/knives gh http:tmux pulumi pipx:azure-cli
-            github:sjawhar/oh-my-pi secrets github:sjawhar/ctx-memory node npm:@openai/codex npm:basedpyright gitleaks
-          binaries: jj knives gh tmux pulumi az omp secrets ctx node codex basedpyright gitleaks
+            github:sjawhar/oh-my-pi secrets github:sjawhar/ctx-memory node npm:@openai/codex npm:basedpyright
+          binaries: jj knives gh tmux pulumi az omp secrets ctx node codex basedpyright
       - name: a scope of the user manager
         run: systemd-run --user --scope --quiet --collect -p TasksMax=64 -- true
       - name: mise's python3 shim

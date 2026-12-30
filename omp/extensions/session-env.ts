@@ -44,8 +44,9 @@ function isSocket(file: string): boolean {
 	}
 }
 
+// The broker refuses a session name that holds a '.', so the suffix has none.
 export function helperSessionName(id: string, env: NodeJS.ProcessEnv = process.env): string {
-	return env.DOTFILES_AGENT_SECRETS_POD_DIR ? `${id}.helper` : id;
+	return env.DOTFILES_AGENT_SECRETS_POD_DIR ? `${id}-helper` : id;
 }
 
 const CHILD_REFUSAL = /this process is in session (\S+), which cannot become session /;
