@@ -118,7 +118,6 @@
   "scripts/tests/test_envoy_nats_seed.py": 0.0,
   "scripts/tests/test_envoy_send.py": 4.5,
   "scripts/tests/test_expected_timers.py": 0.6,
-  "scripts/tests/test_farm_fail_watch.py": 0.1,
   "scripts/tests/test_fleet_alert.py": 1.1,
   "scripts/tests/test_forward_environment.py": 15.8,
   "scripts/tests/test_forward_oryx.py": 31.5,
