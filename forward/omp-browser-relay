@@ -5,4 +5,13 @@ MISE="${DOTFILES_DIR:-$HOME/.dotfiles}/bin/mise"
 export MISE_AUTO_INSTALL=0
 export MISE_DATA_DIR="${MISE_DATA_DIR:-$HOME/.mise}"
 
-exec "$MISE" exec "github:sjawhar/oh-my-pi" -- omp browser-relay --port 9224
+relay_omp="github:sjawhar/oh-my-pi@18.18.6-sami.20261230-220904"
+extension="$HOME/.omp/browser-relay/extension"
+
+"$MISE" where "$relay_omp" >/dev/null 2>&1 || "$MISE" install "$relay_omp"
+if [ "${1:-}" = install ]; then
+    [ ! -d "$extension" ] || chmod u+w "$extension"
+    "$MISE" exec "$relay_omp" -- omp browser-relay install --dir "$extension"
+fi
+[ ! -d "$extension" ] || chmod a-w "$extension"
+[ "${1:-}" = install ] || exec "$MISE" exec "$relay_omp" -- omp browser-relay --port 9224

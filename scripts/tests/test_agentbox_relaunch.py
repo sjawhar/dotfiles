@@ -448,12 +448,20 @@ def test_dry_run_classifies_sessions_without_writing(h: Harness, mode: str, extr
     assert not h.record()
 
 
-def test_dry_run_refuses_an_owned_detached_service(h: Harness) -> None:
+def test_dry_run_reads_the_session_s_services_from_omp_ps(h: Harness) -> None:
     h.start("idle")
-    meta = h.home / ".omp/run/daemons/broker/daemons/server/meta.json"
-    meta.parent.mkdir(parents=True)
-    _ = meta.write_text('{"daemon":{"owner":"' + SID + '","name":"server","state":"running"}}')
-    assert "jobs (owned service)" in h.launch(SID, "--dry-run")
+    db = h.home / ".omp/run/daemon/daemon.db"
+    db.parent.mkdir(parents=True)
+    db.touch()
+    omp, mine = h.home / "bin/omp", {"kind": "proc", "owner": SID, "state": "running"}
+    for answer, reason in ((json.dumps({"daemon": {}, "reports": [{"units": [mine]}]}), "jobs (owned service)"),
+                           (json.dumps({"daemon": {}, "reports": [{"units": [{**mine, "owner": PODS}, {**mine, "state": "exited"},
+                                                                            {**mine, "kind": "lsp"}]}]}), "would relaunch"),
+                           (json.dumps({"reports": [{"units": [{**mine, "state": "exited", "exitReason": "daemon exited"}]}]}),
+                            "UNKNOWN: no omp daemon answered"), ("", "UNKNOWN: omp ps --all --json could not be read")):
+        _ = omp.write_text(f"#!/bin/bash\n[[ \"$*\" == 'ps --all --json' && $OMP_DAEMON_DIR == {db.parent} ]] && echo '{answer}'\n")
+        omp.chmod(0o700)
+        assert any(SID in line and reason in line for line in h.launch(SID, "--dry-run").splitlines()), reason
     assert not h.pending.exists()
     assert not h.record()
 

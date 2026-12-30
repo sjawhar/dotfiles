@@ -388,7 +388,7 @@ crash_note() {
     {
         echo "# Processes the omp launcher stopped after this session crashed"
         echo
-        echo "This session's previous omp process ended by a signal. The launcher (shims/omp) then stopped the processes it had left in its memory scope, so their memory is free again. Each stopped process is below, with its pid, working directory and command line. Start again the servers and watchers you still need. Test runs and other finished work need nothing. Each \`kept\` line is a process the launcher left running: omp's daemon broker, or a service it runs in persist or detached mode or for another session. The full record is $delivered."
+        echo "This session's previous omp process ended by a signal. The launcher (shims/omp) then stopped the processes it had left in its memory scope, so their memory is free again. Each stopped process is below, with its pid, working directory and command line. Start again the servers and watchers you still need. Test runs and other finished work need nothing. Each \`kept\` line is a process the launcher left running: omp's daemon broker, a service it runs, or a process of another session. The full record is $delivered."
         echo
         awk '/^(## |pid=|kept )/ { line = substr($0, 1, 200); size += length(line) + 1
                 if (size <= 6000) print line; else more++ }
@@ -521,7 +521,7 @@ elif [[ -n "${OMP_MEMORY_MAX:-}" ]] && command -v systemd-run >/dev/null 2>&1; t
             done <<<"$sorted"
         fi
         echo "omp: the session ended by signal $((status - 128)), and its scope ${1##*/} still held $n processes; the shim stopped them. They are listed in $log, and 'omp --resume $sid' gives the list to the session." >&2 || true
-        ((${#keep[@]} == 0)) || echo "omp: it left ${#keep[@]} running there, omp's daemon broker and the services it runs in persist or detached mode or for other sessions; $log names each on a 'kept' line." >&2 || true
+        ((${#keep[@]} == 0)) || echo "omp: it left ${#keep[@]} running there, omp's daemon broker, the services it runs and other sessions' processes; $log names each on a 'kept' line." >&2 || true
     }
     if scope_probe || { sleep 10 && scope_probe; }; then
         if ! scope_start=$(mktemp "${TMPDIR:-/tmp}/omp-scope-start.XXXXXXXX"); then

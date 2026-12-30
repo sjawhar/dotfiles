@@ -149,6 +149,9 @@ retry:
 task:
   maxRecursionDepth: 3
   completionProbe: false
+  capEffortAtParent: false
+  pendingJobs: block
+  crossInstance: false
   agentModelOverrides:
     reviewer: anthropic/claude-opus-5-5:xhigh
     bug-finder: "@review"
@@ -187,10 +190,13 @@ compaction:
   idleEnabled: true
   idleThresholdTokens: 200000
   idleTimeoutSeconds: 3600
+  idleMethodOrder: [remote, handoff, shake]
 advisor:
   enabled: true
 bashInterceptor:
   enabled: true
+bash:
+  seccompTracking: false
 git:
   enabled: false
 memory:
@@ -219,6 +225,7 @@ display:
   collapseCompacted: false
 tui:
   resizeScrollback: preserve
+  screen: fullscreen
 spelling:
   autocomplete: "off"
 completion:
@@ -228,6 +235,10 @@ ask:
   timeout: 300
 error:
   notify: "off"
+pty:
+  notify: "off"
+features:
+  yieldToAsk: "off"
 contextFiles:
   extra:
     - SAMI-RULES.md
@@ -251,6 +262,9 @@ skills:
     - ~/.dotfiles/vendor/pulumi-agent-skills/delegation/skills
 providers:
   cacheRetention: long
+  cacheWarmingStrategy: keepalive
+  streamIdleTimeoutSeconds: 300
+  streamFirstEventTimeoutSeconds: 300
   anthropic:
     serverSideFallback: true
     serverSideFallbackModels:
@@ -258,6 +272,7 @@ providers:
       - claude-opus-4-8
 composer:
   shape: box
+  predictions: false
 isolation:
   backend: auto
 worktree:
@@ -265,6 +280,8 @@ worktree:
 codexResets:
   autoRedeem: "yes"
 eval:
+  tools:
+    enabled: true
   envPassthrough:
     names:
       - OMP_SESSION_ID
@@ -318,5 +335,12 @@ eval:
       - DISPATCH_
       - ENVOY_
 
+grep:
+  contextBefore: 1
+  contextAfter: 3
+async:
+  printWake: false
+tools:
+  commands: false
 session:
   captureProviderRequests: true
