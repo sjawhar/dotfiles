@@ -393,8 +393,8 @@ With AGENT_CLEAN_LOG set, a run appends one JSON line to that file (one that fin
 cannot take it, writes none; it says so in the journal): each step's removals, bytes,
 keeps by reason and first failure, the free space of each disk in AGENT_CLEAN_DISKS
 (/mnt/scratch /mnt/nvme) before and after, what came of its notice (`told`), and whether it reached
-its time budget (`budget_reached`). With AGENT_CLEAN_NOTIFY=1 it posts a notice in Slack's
-the fleet alert channel when the run fails or a disk has under AGENT_CLEAN_FREE_GIB (300) GiB free after it.
+its time budget (`budget_reached`). With AGENT_CLEAN_NOTIFY=1 it posts a notice in the fleet alert
+channel when the run fails or a disk has under AGENT_CLEAN_FREE_GIB (300) GiB free after it.
 For each failed step the notice gives the first cause and the number of failures, and for a failed
 recovery of what earlier runs left staged, its first cause (the pid and the error, for a process it
 could not read), in the short form a notice takes when many steps fail too; a cause too long for its
