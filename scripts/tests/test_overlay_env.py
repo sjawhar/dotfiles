@@ -256,7 +256,7 @@ class InstallerTest(Scratch):
 
     def test_env_local_installs_but_only_the_overlay_address_is_in_the_record(self) -> None:
         """env.local's address is the one the unit reads, but the record hashes the overlay's, as it
-        hashed the committed broker.env: an env.local edit does not restart the helper, and an
+        hashed the committed address before: an env.local edit does not restart the helper, and an
         overlay change does (test_agent_secrets_local.py, test_i and test_f)."""
         self.overlay(f"AGENT_SECRETS_URL={URL}\n")
         self.assertEqual(self.install().returncode, 0)
