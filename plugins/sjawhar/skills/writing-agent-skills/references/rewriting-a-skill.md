@@ -2,7 +2,7 @@
 
 Rewrite or shorten a skill so that it keeps each rule an agent needs and loses the rest.
 
-**Done when:** steps 1, 2 and 4 pass on each skill you rewrite, step 3 passes on the skills it selects, each step's output is in the commit message or the pull request, and the week of checks after it merges is posted.
+**Done when:** steps 1, 2 and 4 pass on each skill you rewrite, step 3 passes on the skills it selects, and each step's output is in the commit message or the pull request.
 
 - **Have fresh agents run steps 1 and 2, never you:** an author does not see the gaps in their own text.
 

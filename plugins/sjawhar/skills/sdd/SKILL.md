@@ -7,7 +7,7 @@ description: "Use when building a large project autonomously with subagents (sev
 
 Run Legion's workflow inside this session as the architect of one issue, from planning through its close. Each task gets a lead: a `task` subagent that builds it with its own subagents, has its own tester and reviewer check it, and lands it. You plan, unblock and accept.
 
-**Done when:** the work for each requirement is merged, the issue is `done`, and the final audit finds nothing open; or when only an open ask waits for a person's answer.
+**Done when:** the work for each requirement is merged and live (`post-merge`), the issue is `done`, and the final audit finds nothing open; or when only an open ask waits for a person's answer.
 
 Where a stock workflow skill (`subagent-driven-development`, `executing-plans`) disagrees with this one, follow this one.
 
