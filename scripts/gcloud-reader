@@ -24,7 +24,7 @@ case $as in
   *) echo "gcloud-reader: --as takes metadata, legion or root-state, not '$as'" >&2; echo "$usage" >&2; exit 2 ;;
 esac
 if [ -n "$id_audience$role" ]; then
-  [ "$as" = legion ] || { echo "gcloud-reader: --id-token and --aws-role mint an ID token of legion-reader@, so they need --as legion" >&2; echo "$usage" >&2; exit 2; }
+  [ "$as" = legion ] || { echo "gcloud-reader: --id-token and --aws-role mint an ID token of the legion reader account, so they need --as legion" >&2; echo "$usage" >&2; exit 2; }
   [ -z "$id_audience" ] || [ -z "$role" ] || { echo "gcloud-reader: give --id-token or --aws-role, not both" >&2; echo "$usage" >&2; exit 2; }
 fi
 [ "${1:-}" != -- ] || shift
@@ -32,15 +32,27 @@ fi
 
 if [ "${GCLOUD_READER_INNER:-}" != 1 ]; then
   [ -n "${GCLOUD_READER_REASON:-}" ] || {
-    echo "gcloud-reader: set GCLOUD_READER_REASON to the issue key and each object the command reads ('INFRA-1234: the IAM policy of gs://theorem-build-io')" >&2
+    echo "gcloud-reader: set GCLOUD_READER_REASON to the issue key and each object the command reads ('PROJ-1234: the IAM policy of gs://example-bucket')" >&2
     exit 2
   }
   if [ -z "${DOTFILES_DIR:-}" ]; then
     DOTFILES_DIR="$(readlink -f -- "${BASH_SOURCE[0]}")"
     DOTFILES_DIR="${DOTFILES_DIR%/scripts/*}"
   fi
+  export DOTFILES_DIR
   # shellcheck source=SCRIPTDIR/../agent-secrets/broker-url.sh
   . "$DOTFILES_DIR/agent-secrets/broker-url.sh"
+  # The legion reader account, whose ID token --id-token and --aws-role mint, is a work value:
+  # GCLOUD_READER_ACCOUNT, from the caller or else from the private overlay's env.sh (broker-url.sh
+  # has sourced its reader, scripts/overlay-env.sh). It is resolved here, before the broker is asked.
+  if [ -n "$id_audience$role" ] && [ -z "${GCLOUD_READER_ACCOUNT:-}" ]; then
+    GCLOUD_READER_ACCOUNT=$(dotfiles_overlay_value GCLOUD_READER_ACCOUNT) || GCLOUD_READER_ACCOUNT=''
+    [ -n "$GCLOUD_READER_ACCOUNT" ] || {
+      dotfiles_overlay_missing "gcloud-reader: GCLOUD_READER_ACCOUNT, the reader account whose ID token --id-token and --aws-role mint,"
+      exit 1
+    }
+    export GCLOUD_READER_ACCOUNT
+  fi
   flags=(--as "$as")
   [ -z "$id_audience" ] || flags+=(--id-token "$id_audience")
   [ -z "$role" ] || flags+=(--aws-role "$role")
@@ -57,12 +69,13 @@ printf 'oauth_access_token = %s\n' "$token" >"$dir/bigqueryrc"
 audience=$id_audience
 [ -z "$role" ] || audience=sts.amazonaws.com
 if [ -n "$audience" ]; then
+  [ -n "${GCLOUD_READER_ACCOUNT:-}" ] || { echo "gcloud-reader: no GCLOUD_READER_ACCOUNT to mint an ID token of" >&2; exit 1; }
   quoted=${audience//\\/\\\\}
   quoted=${quoted//\"/\\\"}
   answer=$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
     curl -q -sS -f -K - -H 'Content-Type: application/json' --data-raw "{\"audience\": \"$quoted\", \"includeEmail\": true}" \
-      https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/legion-reader@theorem-agent-infra.iam.gserviceaccount.com:generateIdToken) || {
-    echo "gcloud-reader: generateIdToken gave no ID token for '$audience' (curl's error above): legion-reader@ needs roles/iam.serviceAccountOpenIdTokenCreator on itself (dispatch://INFRA-4518)" >&2
+      "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/$GCLOUD_READER_ACCOUNT:generateIdToken") || {
+    echo "gcloud-reader: generateIdToken gave no ID token for '$audience' (curl's error above): $GCLOUD_READER_ACCOUNT needs roles/iam.serviceAccountOpenIdTokenCreator on itself" >&2
     exit 1
   }
   [[ $answer =~ \"token\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9_.-]+)\" ]] || {
@@ -89,7 +102,7 @@ if [ -n "$role" ]; then
     AWS_REGION="${AWS_REGION:-us-west-2}" AWS_CONFIG_FILE="$dir/aws-config" AWS_SHARED_CREDENTIALS_FILE="$dir/aws-credentials" \
     HOME="$dir/home"
 fi
-unset "$secret" token GCLOUD_READER_INNER GCLOUD_READER_REASON GCLOUD_ACCOUNT CLOUDSDK_ACTIVE_CONFIG_NAME \
+unset "$secret" token GCLOUD_READER_INNER GCLOUD_READER_REASON GCLOUD_READER_ACCOUNT GCLOUD_ACCOUNT CLOUDSDK_ACTIVE_CONFIG_NAME \
   CLOUDSDK_CORE_ACCOUNT CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT GOOGLE_APPLICATION_CREDENTIALS
 mkdir "$dir/config"
 : >"$dir/boto"

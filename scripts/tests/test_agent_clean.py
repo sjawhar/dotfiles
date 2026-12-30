@@ -803,7 +803,7 @@ class AgentClean(BoundedTestCase):
         scratch.mkdir()
         self.env["AGENT_CLEAN_SCRATCH_ROOTS"] = str(scratch)
         made = scratch / "review18r3.wL54sS"
-        named = scratch / "infra-6269-sweep"
+        named = scratch / "lane-6269-sweep"
         gocache = scratch / "gocache"
         for folder in (made, named, gocache):
             folder.mkdir()
@@ -12263,7 +12263,7 @@ assert after == before, f"the read changed parent fds: before={before}, after={a
 
     def test_scratch_mktemp_takes_only_names_that_look_random(self) -> None:
         scratch = self.root / "scratch"
-        named = ("project.backup", "name.old", "foo.config", "backup.20261216", "infra-6269-sweep",
+        named = ("project.backup", "name.old", "foo.config", "backup.20261216", "lane-6269-sweep",
                  "project.backup2026", "project.Backup", "fork-peer.qybgNC", "x.aB3dEfGhIjK")
         made = ("review18r3.wL54sS", "bet83-pass.zH9wJI", "ci5r15.azZ292")
         for name in (*named, *made):

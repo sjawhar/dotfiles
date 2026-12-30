@@ -39,8 +39,8 @@ class DoctorSshTest(unittest.TestCase):
 
     def test_host_key_files_pass(self) -> None:
         out = self.run_check(["jj-signing", "jj-signing.pub", "google_compute_engine",
-                              "google_compute_engine.pub", "sami-rocqperf", "sami-rocqperf.pub",
-                              "known_hosts.sami-rocqperf"])
+                              "google_compute_engine.pub", "build-a", "build-a.pub",
+                              "known_hosts.build-a"])
         self.assertIn("ok   box: .ssh is shared host state", out)
         self.assertNotIn("FAIL", out)
 

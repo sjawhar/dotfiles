@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Every agent session runs gcloud with file logging off, the shim's path or not (dispatch://INFRA-4824).
+"""Every agent session runs gcloud with file logging off, the shim's path or not.
 
 gcloud copies each command's output into a file under its configuration directory's logs/, so a
 token it prints lands on disk. shims/gcloud and installers/gcloud-sdk.sh turn that off for the shim's
@@ -49,10 +49,7 @@ class AgentSessionGcloudFileLogging(unittest.TestCase):
         dotfiles = self.root / "dotfiles"
         (dotfiles / "scripts").mkdir(parents=True)
         (dotfiles / "shims").mkdir()
-        (dotfiles / "agent-spend").mkdir()
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
-        if (DOTFILES / "scripts" / "agent-spend-env.sh").exists():
-            shutil.copy(DOTFILES / "scripts" / "agent-spend-env.sh", dotfiles / "scripts" / "agent-spend-env.sh")
         nvme = self.root / "nvme" / USER
         nvme.mkdir(parents=True)
         self.base = {

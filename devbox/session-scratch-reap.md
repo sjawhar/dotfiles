@@ -21,12 +21,11 @@ The `tmp/` mode, for working directories made by `scripts/work-dir`, is separate
 
 ## Why it exists
 
-On 2026-10-27 the root filesystem of sami-rocqperf filled to ENOSPC over 5h41m and wedged the box
+On 2026-10-27 the root filesystem of an earlier dev box filled to ENOSPC over 5h41m and wedged the box
 (rsyslog, journald and dockerd's exec all failed). No single writer did it: 10,952 agent tool
 scopes between 18:00Z and 00:01Z — 990 `go build`/`test`, 598 `uv run`, 427 `pytest`, 11 clones —
 wrote their scratch and caches into a root-resident `/tmp`, `~/.cache` and `~/.cargo`. Root is
 also where every session's transcript lives, so a full root stops every session at once.
-(dispatch://INFRA-613)
 
 `$$` in `agent-session` is the agent's own pid: every hop from there to the agent is an `exec`,
 which is also what the secrets broker's helper relies on. So the directory name carries its
@@ -151,9 +150,9 @@ absolute name stays where it is.
 ## The tmp root
 
 `/mnt/nvme/<user>/tmp` is the other scratch area on the big disk: the working directories agents
-make **by hand**, `<Name>-<session-id>` or a bare name such as `verified-linux/`. Nothing
+make **by hand**, `<Name>-<session-id>` or a bare name such as `my-project/`. Nothing
 allocates them, so nothing owned their removal, and the root reached **1,095 GB in 13,657
-entries on 2026-10-31** (dispatch://INFRA-675). Keying on the session id in the name would have
+entries on 2026-10-31**. Keying on the session id in the name would have
 freed 11 GB of it: only 23 entries carried one.
 
 So ownership is declared, not guessed. **An entry may hold a file `OWNER` at its top with one
@@ -165,7 +164,7 @@ each tool process its session's id) and prints the path:
 dir=$(work-dir my-work)   # /mnt/nvme/$USER/tmp/my-work, OWNER = this session's id in full
 ```
 
-The table below is this report's rule (dispatch://INFRA-675), which removes nothing. Removal is
+The table below is this report's rule, which removes nothing. Removal is
 `devbox/agent-clean`'s (`devbox/box-cleanup.md`), and its rule differs: an entry with an `OWNER`
 file is kept, and an unowned one is removed once nothing in it changed for 2 days, nothing holds it
 and no repository in it holds work. So "unowned: never removed" no longer holds on the box.
@@ -189,7 +188,7 @@ session root), and the root itself is never a candidate.
 It is delete-capable, the class of thing that was caught twice in dry run about to kill healthy
 sessions (`omp-box-memory-guard.DEFECTS.md`, `git show 2d52488`), so it ships deciding and
 printing and removing nothing — **whatever `--dry-run` says**, and whatever the timer does. Each
-run ends with one line — this one is the first run on sami-rocqperf, 2026-10-31, where no entry
+run ends with one line — this one is the first run on an earlier dev box, 2026-10-31, where no entry
 carried an `OWNER` file yet, so the whole root read as unowned:
 
 ```

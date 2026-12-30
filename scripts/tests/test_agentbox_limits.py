@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""scripts/agentbox gives every box a cpu, memory, pids and disk limit (dispatch://INFRA-702).
+"""scripts/agentbox gives every box a cpu, memory, pids and disk limit.
 
 A box that goes past its memory limit is stopped by its own cgroup, and no other box is touched,
 so each `docker run` carries --memory, --memory-swap, --cpus and --pids-limit. The defaults come
-from 44 live sessions measured on sami-rocqperf (the comment above BOX_MEMORY in the script);
+from 44 live sessions measured on a dev box (the comment above BOX_MEMORY in the script);
 `agentbox new --memory SIZE --cpus N`, or AGENTBOX_MEMORY / AGENTBOX_CPUS, changes one box, and a
 value above the per-box cap is refused with exit 2 before anything starts.
 
@@ -82,6 +82,8 @@ class AgentboxLimits(unittest.TestCase):
         write_stub(stubs, "mountpoint", "exit 1")
         write_stub(self.root / "dotfiles" / "scripts", "envoy-nats-seed", "exit 1")
         (self.root / "dotfiles" / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
+        (self.root / "dotfiles" / "scripts").mkdir(parents=True, exist_ok=True)
+        (self.root / "dotfiles" / "scripts" / "overlay-env.sh").symlink_to(DOTFILES / "scripts" / "overlay-env.sh")
         self.run_args = self.root / "run-args"
         self.sudo_args = self.root / "sudo-args"
         self.mkfs_args = self.root / "mkfs-args"
@@ -90,7 +92,7 @@ class AgentboxLimits(unittest.TestCase):
         self.env = {
             "AGENTBOX_IDENTITY_FILE": str(self.root / "not-a-box"),
             "AGENTBOX_BOX": "",
-            "AGENTBOX_HOST": "sami-rocqperf",
+            "AGENTBOX_HOST": "devbox-b",
             "HOME": str(self.home),
             "PATH": f"{stubs}:/usr/bin:/bin",
             "DOTFILES_DIR": str(self.root / "dotfiles"),
@@ -281,7 +283,7 @@ class AgentboxLimits(unittest.TestCase):
 
 
     def test_the_memory_default_follows_the_machine_and_the_cap_is_four_times_it(self) -> None:
-        """24 GiB was measured on sami-rocqperf (251 GiB); on sami-devbox (2.2 TiB) it left eight
+        """24 GiB was measured on a 251 GiB dev box; on sami-devbox (2.2 TiB) it left eight
         boxes at their limit with kernel OOM kills every few minutes (2026-11-03). The default is
         a twentieth of the machine's memory with a 24 GiB floor, as shims/omp computes a host
         session's (dotfiles 306d0323), and the per-box cap is four times that."""

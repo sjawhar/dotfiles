@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+export DOTFILES_DIR
+# shellcheck source=scripts/overlay-env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/overlay-env.sh"
 
 "${DOTFILES_DIR}/scripts/knives-registry-render"
 private_registry="${DOTFILES_DIR}/.secrets/dotfiles/knives/repos.local.toml"
@@ -72,7 +75,8 @@ if [[ -n "$ledgers" ]]; then
         if [[ $status -eq 3 ]]; then
             printf -v rerun 'bash %q' "${DOTFILES_DIR}/installers/knives.sh"
             echo "knives: the lines it printed above say what went wrong. Fix each problem they name that needs a fix, then run: $rerun" >&2
-            echo "knives: if a line above asks for a change to repos.toml, make it in ${DOTFILES_DIR}/knives/repos.toml: at each run this installer replaces ~/.config/knives/repos.toml with a render of that file." >&2
+            registry_source="$(dotfiles_overlay_file knives/repos.toml)" || registry_source="${DOTFILES_DIR}/knives/repos.toml"
+            echo "knives: if a line above asks for a change to repos.toml, make it in ${registry_source}: at each run this installer replaces ~/.config/knives/repos.toml with a render of that file." >&2
         fi
         exit "$status"
     }

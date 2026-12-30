@@ -38,9 +38,9 @@ from iam_credentials_stub import IamCredentialsStub, id_token as iam_id_token
 
 DOTFILES = Path(__file__).resolve().parents[2]
 RELAY = DOTFILES / "scripts" / "agentbox-gce-metadata-relay"
-REAL = "dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com"
-TARGET = "dev-box@theorem-agent-infra.iam.gserviceaccount.com"
-OTHER = "ossv-box@theorem-agent-infra.iam.gserviceaccount.com"
+REAL = "vm@example-project.iam.gserviceaccount.com"
+TARGET = "box@example-project.iam.gserviceaccount.com"
+OTHER = "other-box@example-project.iam.gserviceaccount.com"
 SQL_SCOPE = "https://www.googleapis.com/auth/sqlservice.login"
 ACCOUNTS = "/computeMetadata/v1/instance/service-accounts/"
 FLAVOR = {"Metadata-Flavor": "Google"}
@@ -202,7 +202,7 @@ class TheRelayServesTheTarget(RelayCase):
         self.assertEqual(self.iam.calls[-1][3]["scope"], [scope])
 
     def test_identity_is_minted_with_the_email_for_the_audience_asked(self) -> None:
-        audience = "model-gateway-gce"
+        audience = "example-gateway"
         before = int(time.time())
         status, _, body = self.relay.get(ACCOUNTS + f"default/identity?audience={audience}&format=full&licenses=FALSE")
         after = int(time.time())

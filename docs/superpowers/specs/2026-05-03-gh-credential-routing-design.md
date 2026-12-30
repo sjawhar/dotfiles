@@ -11,7 +11,7 @@ This breaks down as soon as agents work in repos where that identity is wrong:
 
 - `~/.dotfiles` (`sjawhar/dotfiles`) — wants the personal app installation in the `sjawhar` org.
 - `~/Code/agent-c` (`trajectory-labs-pbc/agent-c`) — wants `legion-implementer` with the `trajectory-labs-pbc` installation (different installation ID from `sjawhar`).
-- `~/Code/personal/theorem/default` (`theorem-labs/sami-worktrial-...`) — wants no app at all; `gh` CLI should use Sami's personal token.
+- `~/Code/personal/example/default` (`example-org/<repo>`) — wants no app at all; `gh` CLI should use Sami's personal token.
 
 The user's interactive shells should be unaffected.
 
@@ -208,8 +208,8 @@ Manual verification matrix. For each cell, observe which identity authenticates:
 | `~/.dotfiles` | no | `gh auth` (Sami) | gh user token (Sami) |
 | `~/Code/agent-c` | yes | `legion-work` token | `legion-work` token |
 | `~/Code/agent-c` | no | `gh auth` (Sami) | gh user token (Sami) |
-| `~/Code/personal/theorem/default` | yes | SSH (Sami) | gh user token (Sami) |
-| `~/Code/personal/theorem/default` | no | SSH (Sami) | gh user token (Sami) |
+| `~/Code/personal/example/default` | yes | SSH (Sami) | gh user token (Sami) |
+| `~/Code/personal/example/default` | no | SSH (Sami) | gh user token (Sami) |
 
 Verification commands:
 

@@ -20,27 +20,6 @@
       }
     }
   },
-  "theorem": {
-    "description": "sami@theorem.dev, Theorem's Workspace. OAuth client: the Internal Desktop client \"gws CLI\" in Theorem's theorem-gws-cli project.",
-    "tiers": {
-      "read": {
-        "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_THEOREM_READ_OAUTH", "--reason", "gws theorem read", "--"],
-        "description": "Drive, Docs, Sheets, Slides and Calendar read-write; Gmail read-only"
-      },
-      "modify": {
-        "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_THEOREM_MODIFY_OAUTH", "--reason", "gws theorem modify", "--wait", "4m", "--"],
-        "description": "gmail.modify and gmail.settings.basic: labels, archive, trash, drafts, +reply, +forward, and Gmail filters; one approval per session: a Dispatch grant from the credential broker"
-      },
-      "send": {
-        "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_THEOREM_SEND_OAUTH", "--reason", "gws theorem send", "--wait", "4m", "--"],
-        "description": "gmail.send, chat.messages.create and chat.spaces.readonly: +send, post Google Chat messages and list Chat spaces (cannot read mail or Chat messages); one approval per session: a Dispatch grant from the credential broker"
-      },
-      "admin": {
-        "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_THEOREM_ADMIN_OAUTH", "--reason", "gws theorem admin", "--wait", "4m", "--ttl", "1h", "--"],
-        "description": "Admin SDK Directory (users, groups, org units, roles) and Groups Settings, consented by sami@theorem.dev. gws cannot call it: use the google-workspace skill's recipe for APIs gws lacks. One approval per hour at most: a Dispatch grant from the credential broker that ends after one hour (--ttl 1h)"
-      }
-    }
-  },
   "wren": {
     "description": "wren@thecybermonk.com, Wren's own Google Workspace account: an ordinary user of thecybermonk.com with no admin role, for Wren and the errand agents to read and send mail as themselves (never as Sami). Every tier is Gmail alone (no Drive, Docs, Sheets or Calendar), uses the older External client \"gws personal\" of the personal project (number 1092431965353), which no personal tier uses, and releases its agent-tier key with no approval step",
     "tiers": {

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """installers/gcloud-sdk.sh turns gcloud's file logging off in the SDK it installs and in each
-configuration of the configuration directory (dispatch://INFRA-4824).
+configuration of the configuration directory, and writes the kube contexts of the work clusters the
+private overlay names.
 
 gcloud copies a command's output into a log file under its configuration directory's logs/, so a
 token it prints lands on disk. docker-credential-gcloud runs the SDK's own gcloud by path, past
@@ -12,7 +13,8 @@ Technique: the real installer against a stand-in SDK under a scratch HOME. The s
 its argv, answers `version` with the installer's pinned version (so nothing is downloaded), writes
 the property line a `--configuration <name> config set` asks for and the kubeconfig
 `get-credentials` asks for; a stand-in kubectl logs its argv and answers the context reads. The
-metadata host is a closed port, so the Google VM branch (sudo) never runs.
+metadata host is a closed port, so the Google VM branch (sudo) never runs. The work clusters come
+from an overlay env.sh under a scratch DOTFILES_DIR, with neutral names.
 """
 
 from __future__ import annotations
@@ -29,6 +31,15 @@ INSTALLER = DOTFILES / "installers" / "gcloud-sdk.sh"
 _pin = re.search(r"^GCLOUD_SDK_VERSION=(\S+)$", INSTALLER.read_text(), re.M)
 assert _pin, f"{INSTALLER} pins no GCLOUD_SDK_VERSION"
 VERSION = _pin.group(1)
+
+PROJECT = "example-project"
+OVERLAY_ENV = (
+    "# the work clusters\n"
+    f"KUBE_PROJECT={PROJECT}\n"
+    'KUBE_CLUSTERS="alpha us-west1;beta us-west1-b beta.config;gamma us-central1;manager us-central1"\n'
+    f"KUBE_DEFAULT_CONTEXT=gke_{PROJECT}_us-west1_alpha\n"
+    'KUBE_DNS_CLUSTERS="gamma manager"\n'
+)
 
 GCLOUD = r"""#!/bin/bash
 printf '%s\n' "$*" >> "$LOG/gcloud.argv"
@@ -106,11 +117,18 @@ class GcloudSdkInstallerTest(unittest.TestCase):
             "LOG": str(self.log),
             "STUB_VERSION": VERSION,
             "GCE_METADATA_HOST": "127.0.0.1:9",
+            "DOTFILES_DIR": str(root / "dotfiles"),
         }
+        self.overlay_env = root / "dotfiles" / ".secrets" / "dotfiles" / "env.sh"
+        self.overlay_env.parent.mkdir(parents=True)
+        self.overlay_env.write_text(OVERLAY_ENV)
+
+    def run_raw(self) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["bash", str(INSTALLER)], env=self.env, capture_output=True, text=True,
+                              timeout=120, check=False)
 
     def run_installer(self) -> list[str]:
-        result = subprocess.run(["bash", str(INSTALLER)], env=self.env, capture_output=True, text=True,
-                                timeout=120, check=False)
+        result = self.run_raw()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return (self.log / "gcloud.argv").read_text().splitlines()
 
@@ -150,58 +168,94 @@ class GcloudSdkInstallerTest(unittest.TestCase):
                 again = self.run_installer()
                 self.assertEqual([call for call in again if call.startswith("--configuration ")], [])
 
-    def test_the_multikueue_manager_gets_a_context_and_dispatch_stays_the_default(self) -> None:
-        """A box creates its build and grade Jobs on the manager theorem-multikueue, so
-        the installer writes the manager's context beside the others. A kubeconfig with no current context still
-        gets dispatch's: the manager runs no pod, so a bare read of a Job's pods there would find none."""
+    def test_the_manager_gets_a_context_and_the_overlays_default_context_is_current(self) -> None:
+        """Every cluster of KUBE_CLUSTERS gets a context, the manager included. A kubeconfig with no
+        current context gets KUBE_DEFAULT_CONTEXT, which is not the manager's: a manager runs no pod,
+        so a bare read of a Job's pods there would find none."""
         self.env["STUB_CONTEXT"] = ""
         calls = self.run_installer()
-        self.assertIn("container clusters get-credentials theorem-multikueue --location us-central1"
-                      " --project theorem-agent-infra --dns-endpoint", calls)
-        self.assertTrue((self.home / ".kube" / "config.d" / "theorem-multikueue").is_file())
+        self.assertIn("container clusters get-credentials manager --location us-central1"
+                      f" --project {PROJECT} --dns-endpoint", calls)
+        self.assertTrue((self.home / ".kube" / "config.d" / "manager").is_file())
         kubectl = (self.log / "kubectl.argv").read_text().splitlines()
-        self.assertIn("config use-context gke_theorem-agent-infra_us-west1_dispatch", kubectl)
+        self.assertIn(f"config use-context gke_{PROJECT}_us-west1_alpha", kubectl)
 
     def entry(self, cluster: str) -> list[str]:
         line = (self.home / ".kube" / "config.d" / cluster).read_text().rstrip("\n")
         return line.split("\t")
 
-    def test_the_manager_and_central_contexts_name_their_dns_endpoints(self) -> None:
-        """theorem-multikueue's and theorem-us-central1's public IP endpoints are being closed
-        (dispatch://INFRA-9449), so their contexts name the DNS endpoint, which serves a
-        certificate a public root signs and so carries no cluster CA. dispatch and
-        grade-us-west1 keep the address and the CA they have."""
+    def test_the_clusters_of_kube_dns_clusters_name_their_dns_endpoints(self) -> None:
+        """A cluster of KUBE_DNS_CLUSTERS gets a context that names its DNS endpoint, which serves a
+        certificate a public root signs and so carries no cluster CA. The others keep the address
+        and the CA they have. An entry's third word is a second kubeconfig under ~/.kube."""
         calls = self.run_installer()
-        for cluster, location in (("theorem-multikueue", "us-central1"), ("theorem-us-central1", "us-central1")):
+        for cluster, location in (("manager", "us-central1"), ("gamma", "us-central1")):
             with self.subTest(cluster=cluster):
                 self.assertIn(f"container clusters get-credentials {cluster} --location {location}"
-                              " --project theorem-agent-infra --dns-endpoint", calls)
-                self.assertEqual(self.entry(cluster), [f"gke_theorem-agent-infra_{location}_{cluster}",
+                              f" --project {PROJECT} --dns-endpoint", calls)
+                self.assertEqual(self.entry(cluster), [f"gke_{PROJECT}_{location}_{cluster}",
                                                        f"https://{cluster}-fixture.gke.goog", ""])
-        for cluster, location in (("dispatch", "us-west1"), ("grade-us-west1", "us-west1-b")):
+        for cluster, location in (("alpha", "us-west1"), ("beta", "us-west1-b")):
             with self.subTest(cluster=cluster):
                 self.assertIn(f"container clusters get-credentials {cluster} --location {location}"
-                              " --project theorem-agent-infra", calls)
-                self.assertEqual(self.entry(cluster), [f"gke_theorem-agent-infra_{location}_{cluster}",
+                              f" --project {PROJECT}", calls)
+                self.assertEqual(self.entry(cluster), [f"gke_{PROJECT}_{location}_{cluster}",
                                                        "https://203.0.113.10", "stub-ca"])
+        self.assertTrue((self.home / ".kube" / "beta.config").is_file())
 
     def test_a_context_at_the_old_address_moves_to_the_dns_endpoint_once(self) -> None:
-        """A box installed before the move holds the manager at its public IP address in both
-        its own file and the shared kubeconfig, and a merge behind the shared file would keep
-        that address. The run after the move replaces both, and the run after that writes
-        nothing for the cluster."""
-        context = "gke_theorem-agent-infra_us-central1_theorem-multikueue"
-        old = f"{context}\thttps://136.80.128.93\told-ca\n"
+        """A machine installed before a cluster moved to its DNS endpoint holds it at its public IP
+        address in both its own file and the shared kubeconfig, and a merge behind the shared file
+        would keep that address. The run after the move replaces both, and the run after that
+        writes nothing for the cluster."""
+        context = f"gke_{PROJECT}_us-central1_manager"
+        old = f"{context}\thttps://198.51.100.93\told-ca\n"
         (self.home / ".kube" / "config.d").mkdir(parents=True)
-        (self.home / ".kube" / "config.d" / "theorem-multikueue").write_text(old)
+        (self.home / ".kube" / "config.d" / "manager").write_text(old)
         (self.home / ".kube" / "config").write_text(old)
         self.run_installer()
-        moved = f"{context}\thttps://theorem-multikueue-fixture.gke.goog\t"
-        self.assertEqual(self.entry("theorem-multikueue"), moved.split("\t"))
+        moved = f"{context}\thttps://manager-fixture.gke.goog\t"
+        self.assertEqual(self.entry("manager"), moved.split("\t"))
         self.assertIn(moved, (self.home / ".kube" / "config").read_text().splitlines())
         (self.log / "gcloud.argv").unlink()
         again = self.run_installer()
-        self.assertEqual([call for call in again if "get-credentials theorem-multikueue" in call], [])
+        self.assertEqual([call for call in again if "get-credentials manager" in call], [])
+
+    def test_without_the_overlay_the_sdk_is_installed_and_no_context_is_written(self) -> None:
+        """No env.sh: the SDK steps run, no cluster is asked for credentials, no kubeconfig is
+        written, and the installer says where the cluster list comes from and exits non-zero."""
+        self.overlay_env.unlink()
+        self.env["STUB_CONTEXT"] = ""
+        result = self.run_raw()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = (self.log / "gcloud.argv").read_text().splitlines()
+        self.assertIn("config set --installation core/disable_file_logging true", calls)
+        self.assertEqual([call for call in calls if "get-credentials" in call], [])
+        self.assertFalse((self.home / ".kube" / "config.d").exists())
+        self.assertFalse((self.home / ".kube" / "config").exists())
+        self.assertIn("KUBE_PROJECT,KUBE_CLUSTERS,KUBE_DEFAULT_CONTEXT,KUBE_DNS_CLUSTERS", result.stderr)
+        self.assertIn("comes from the private overlay at", result.stderr)
+        self.assertIn(str(self.overlay_env.parent), result.stderr)
+        kubectl = self.log / "kubectl.argv"
+        self.assertNotIn("use-context", kubectl.read_text() if kubectl.exists() else "")
+
+    def test_an_overlay_without_one_name_writes_no_context_and_names_it(self) -> None:
+        """An old overlay copy that lacks KUBE_DNS_CLUSTERS would write IP contexts for clusters
+        that need the DNS endpoint, so a missing name stops the cluster step as a missing file does."""
+        self.overlay_env.write_text("".join(line + "\n" for line in OVERLAY_ENV.splitlines()
+                                            if not line.startswith("KUBE_DNS_CLUSTERS=")))
+        result = self.run_raw()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("(KUBE_DNS_CLUSTERS) comes from the private overlay", result.stderr)
+        self.assertEqual([c for c in (self.log / "gcloud.argv").read_text().splitlines() if "get-credentials" in c], [])
+
+    def test_a_value_the_caller_exports_wins_over_the_overlay(self) -> None:
+        self.env.update({"KUBE_PROJECT": "caller-project", "KUBE_CLUSTERS": "solo europe-west1",
+                         "KUBE_DNS_CLUSTERS": "solo"})
+        calls = self.run_installer()
+        self.assertEqual([call for call in calls if "get-credentials" in call], [
+            "container clusters get-credentials solo --location europe-west1 --project caller-project --dns-endpoint",
+        ])
 
 
 if __name__ == "__main__":

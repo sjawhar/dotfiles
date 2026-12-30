@@ -9,6 +9,15 @@ if [[ -z "${TUNNEL_SERVICE_TOKEN_ID:-}" || -z "${TUNNEL_SERVICE_TOKEN_SECRET:-}"
     exit 1
 fi
 
+DOTFILES_DIR="${DOTFILES_DIR:-$(cd -- "$here/.." && pwd)}"
+export DOTFILES_DIR
+# shellcheck source=SCRIPTDIR/../scripts/overlay-env.sh
+. "$here/../scripts/overlay-env.sh"
+if ! alias_config="$(dotfiles_overlay_file ssh/config)" || ! known_hosts="$(dotfiles_overlay_file ssh/known_hosts)"; then
+    dotfiles_overlay_missing "forward-oryx: the pinned host key of oryx"
+    exit 78
+fi
+
 runtime="${RUNTIME_DIRECTORY:?RUNTIME_DIRECTORY is required}"
 home="$runtime/home"
 bin="$runtime/bin"
@@ -33,6 +42,10 @@ chmod 700 -- "$xdg_open_tmp" \
     || setup_fail "make the xdg-open refusal script executable" "$xdg_open_tmp"
 mv -f -- "$xdg_open_tmp" "$bin/xdg-open" \
     || setup_fail "install the xdg-open refusal script" "$bin/xdg-open"
+ssh_config="$runtime/ssh-config"
+printf 'StrictHostKeyChecking yes\nGlobalKnownHostsFile none\nUserKnownHostsFile "%s"\nInclude "%s"\nInclude "%s"\n' \
+    "$known_hosts" "$alias_config" "$here/forward-oryx.ssh-config" > "$ssh_config" \
+    || setup_fail "write the ssh config" "$ssh_config"
 
 daemon=""
 connection=""
@@ -91,7 +104,7 @@ daemon=$!
 env -u DISPLAY -u WAYLAND_DISPLAY -u BROWSER \
     HOME="$home" \
     PATH="$bin:/usr/local/bin:/usr/bin:/bin" \
-    "$ssh" -F "$here/forward-oryx.ssh-config" -N oryx </dev/null &
+    "$ssh" -F "$ssh_config" -N oryx </dev/null &
 connection=$!
 
 watch_resume &

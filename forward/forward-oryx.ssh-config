@@ -2,8 +2,6 @@ Host oryx
   HostName oryx.thecybermonk.com
   User agent
   ProxyCommand cloudflared access ssh --hostname %h
-  HostKeyAlias oryx.tail12ec1c.ts.net
-  UserKnownHostsFile ~/.dotfiles/forward/forward-oryx.known_hosts
   GlobalKnownHostsFile none
   StrictHostKeyChecking yes
   IdentityFile ~/.ssh/oryx-tunnel

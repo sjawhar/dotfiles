@@ -293,11 +293,13 @@ read_broker_route() {
     BROKER_ROUTE_READ=true
     [ -z "${AGENT_SECRETS_MACHINE_IDENTITY:-}" ] || return 0
     local line name
-    if [ -f "$ENVOY_DIR/../agent-secrets/broker.env" ]; then
+    if [ -f "$ENVOY_DIR/../agent-secrets/broker-url.sh" ]; then
         local DOTFILES_DIR="${DOTFILES_DIR:-$ENVOY_DIR/..}"
+        # Without a broker address (no overlay, no env.local) this machine has no broker route, as
+        # before the address moved to the overlay: nothing set, nothing said here.
         # shellcheck source=SCRIPTDIR/../agent-secrets/broker-url.sh
         # shellcheck disable=SC1091
-        . "$ENVOY_DIR/../agent-secrets/broker-url.sh"
+        . "$ENVOY_DIR/../agent-secrets/broker-url.sh" 2>/dev/null || unset AGENT_SECRETS_URL DOTFILES_AGENT_SECRETS_URL
     fi
     [ -f "$ENVOY_DIR/../agent-secrets/machine-route.sh" ] || return 0
     # shellcheck source=SCRIPTDIR/../agent-secrets/machine-route.sh

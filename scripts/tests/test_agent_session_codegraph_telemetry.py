@@ -107,10 +107,7 @@ class AgentSessionCodegraphTelemetry(unittest.TestCase):
         dotfiles = self.root / "dotfiles"
         (dotfiles / "scripts").mkdir(parents=True)
         (dotfiles / "shims").mkdir()
-        (dotfiles / "agent-spend").mkdir()
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
-        if (DOTFILES / "scripts" / "agent-spend-env.sh").exists():
-            shutil.copy(DOTFILES / "scripts" / "agent-spend-env.sh", dotfiles / "scripts" / "agent-spend-env.sh")
         nvme = self.root / "nvme" / USER
         nvme.mkdir(parents=True)
         self.base = {

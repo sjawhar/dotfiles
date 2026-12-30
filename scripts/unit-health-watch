@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Alert when a timer-driven systemd unit on this box stops doing its job.
 
-Why this exists: on sami-rocqperf, from 2026-11-01 16:00Z to 2026-11-02 13:49Z, systemd killed
+Why this exists: on one of Sami's boxes, from 2026-11-01 16:00Z to 2026-11-02 13:49Z, systemd killed
 between 26% and 98% of each hour's runs of `envoy-role-holder-watch` at the unit's 25 s
 TimeoutStartSec, while its timer fired every 30 seconds. In the 10:00Z hour of 2026-11-02 the
 journal holds 118 starts, 116 runs killed at the time limit, 2 runs that failed on their exit
@@ -42,7 +42,7 @@ What one run does:
      not said again; its clear is one line.
 
 Notices go to Slack's #fleet-alerts through scripts/fleet-alert beside this file, as program
-unit-health-watch, whose fan superfans/alert-areas.yaml in theorem-labs/agent-infra names; they go
+unit-health-watch, whose fan the alert sink's own list of areas names; they go
 to no Envoy role and no session, and BOX_HEALTH_OWNER is not read. This watch only reports. It
 restarts nothing and changes no unit.
 """
@@ -335,8 +335,8 @@ def session_live(session: str) -> bool | None:
     `transcript_held` above reads descriptors alone, and that is not enough to call a session
     gone: on 2026-11-07 at 08:04Z this watch reported SCIENCE (01a1a7ce) gone while its omp had
     been running for seven and a half hours and never died, because nothing held its transcript
-    by a descriptor the test could see. Its transcript sits under `-src-machcsl-riscv`, the same
-    directory that gave four false deaths for another session on 11-03 and 11-04.
+    by a descriptor the test could see. Its transcript sits in the same project directory that
+    gave four false deaths for another session on 11-03 and 11-04.
 
     A false "gone" is not a harmless extra alert. It invites a person to resume a session that is
     already running, which is the duplicate `agentbox new`'s own guard exists to refuse.
@@ -408,17 +408,14 @@ def dead_session_message(item: dict, registry: str, host: str) -> str:
 
     It names the session's own role and the `lead=` its entry names, when the entry has them, so
     whoever reads it in #fleet-alerts can hand it on. Neither is where it goes: `role` reaches the
-    session that just died, and a `lead=` names a standing lead's role, and those leads are retired
-    (dispatch://INFRA-2397).
+    session that just died, and a `lead=` names a standing lead's role, and those leads are retired.
 
     The owner_note is the point of the message -- it is the promise that is about to be
     inherited by nobody -- so it gets whatever room is left after the facts, and the entry file
     is named for the rest of it and for the resume command.
     """
     restart = (
-        "The registry says auto_restart=yes, so devbox-offbox-watch (on sami-rocqperf, every"
-        " 5 min) should bring it back; if it has not within about 10 minutes, its refusal says"
-        " why -- a flap window, the restart rate limit, or a box mid-relaunch"
+        "The registry says auto_restart=yes, and nothing has brought it back"
         if item["auto_restart"] == "yes"
         else f"The registry says auto_restart={item['auto_restart']}, so nothing would have"
         " brought it back in any case"
@@ -431,7 +428,7 @@ def dead_session_message(item: dict, registry: str, host: str) -> str:
     head = (
         f"SESSION GONE AND NOT RESTARTED on {host}: {item['session']} ({who})."
         f" Last transcript write {iso(item['written'])}; no process holds it open."
-        f" {restart} (dispatch://INFRA-993). It stays down until a person resumes it:"
+        f" {restart}. It stays down until a person resumes it:"
         f" {registry}/{item['session']}.entry has the resume command. What it had promised: "
     )
     tail = " […]"

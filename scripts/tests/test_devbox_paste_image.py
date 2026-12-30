@@ -17,10 +17,10 @@ SCRIPT = Path(
 )
 
 TAILNET = {
-    "Self": {"HostName": "sami", "DNSName": "sami.tail12ec1c.ts.net."},
+    "Self": {"HostName": "sami", "DNSName": "sami.example.ts.net."},
     "Peer": {
-        "a": {"HostName": "sami-rocqperf", "DNSName": "sami-rocqperf.tail12ec1c.ts.net."},
-        "b": {"HostName": "oryx", "DNSName": "oryx.tail12ec1c.ts.net."},
+        "a": {"HostName": "devbox-b", "DNSName": "devbox-b.example.ts.net."},
+        "b": {"HostName": "oryx", "DNSName": "oryx.example.ts.net."},
     },
 }
 
@@ -108,18 +108,18 @@ class PasteTarget(unittest.TestCase):
 
     def test_innermost_machine_gets_the_image_and_the_tilde_path(self) -> None:
         """A laptop tmux pane running mosh to a remote tmux: the remote is the target, not the laptop."""
-        result = self.paste("sami: [mosh] sami-rocqperf: π omp")
+        result = self.paste("sami: [mosh] devbox-b: π omp")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.machines_with_image(), {"sami-rocqperf"})
+        self.assertEqual(self.machines_with_image(), {"devbox-b"})
         pasted = self.pasted.read_text(encoding="utf-8")
         self.assertRegex(pasted, r"^~/\.cache/omp/pasted-images/\d{8}-\d{6}\.png$")
-        self.assertEqual((self.remote / "sami-rocqperf" / pasted[2:]).read_bytes(), b"PNGDATA")
+        self.assertEqual((self.remote / "devbox-b" / pasted[2:]).read_bytes(), b"PNGDATA")
 
     def test_shell_prompt_and_command_titles_name_the_machine(self) -> None:
         for title, machine in (
-            ("[mosh] sami@sami-rocqperf: ~/src", "sami-rocqperf"),
+            ("[mosh] sami@devbox-b: ~/src", "devbox-b"),
             ("mosh agent@oryx", "oryx"),
-            ("devbox sami-rocqperf -- tm", "sami-rocqperf"),
+            ("devbox devbox-b -- tm", "devbox-b"),
             ("ssh -p 22 agent@oryx", "oryx"),
         ):
             with self.subTest(title=title):
@@ -159,11 +159,11 @@ class PasteTarget(unittest.TestCase):
 
     def test_a_failed_upload_names_the_machine_and_pastes_nothing(self) -> None:
         stubs = Path(self.env["PATH"].split(":")[0])
-        write_executable(stubs / "ssh", 'echo "ssh: connect to host sami-rocqperf: timed out" >&2; exit 255')
-        result = self.paste("[mosh] sami-rocqperf: shell")
+        write_executable(stubs / "ssh", 'echo "ssh: connect to host devbox-b: timed out" >&2; exit 255')
+        result = self.paste("[mosh] devbox-b: shell")
         self.assertEqual(result.returncode, 1)
         self.assertFalse(self.pasted.exists())
-        self.assertTrue(any("upload to sami-rocqperf failed" in call for call in self.calls()), self.calls())
+        self.assertTrue(any("upload to devbox-b failed" in call for call in self.calls()), self.calls())
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ nothing and says nothing about it, so every request goes unauthenticated. The ro
 /etc/profile.d/agent-secrets.sh, which ONLY A LOGIN SHELL reads: on 2026-12-16 two sessions
 launched from a tmux server whose shells never sourced it had sent 149 credential-less messages
 to the hub in a day, while the sessions launched from login shells on the same machine all
-carried tokens (dispatch://INFRA-7414).
+carried tokens.
 
 Technique: run the real scripts/agent-session with a DOTFILES_DIR of its own (the real
 agent-secrets/ is linked in, an agent-secrets-session that just execs), an environment built
@@ -72,7 +72,6 @@ class RouteFixture(unittest.TestCase):
         (dotfiles / "scripts").mkdir(parents=True)
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
         executable(dotfiles / "scripts" / "gh-agent-config", f'echo "{self.root}/gh"')
-        shutil.copy(DOTFILES / "scripts" / "agent-spend-env.sh", dotfiles / "scripts" / "agent-spend-env.sh")
         (dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets", target_is_directory=True)
         self.profile = self.root / "profile.d-agent-secrets.sh"
         self.env_local = self.root / "env.local"

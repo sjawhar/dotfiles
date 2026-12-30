@@ -3,10 +3,10 @@
 refuses the ones that would end another session.
 
 WHY THIS EXISTS. Every box is given the host's tmux server, so a lead inside a box can drive
-other sessions' panes (dispatch://INFRA-702). That also gave every box `kill-server`. At
-16:53:58Z on 2026-11-04 the host server died and took every pane on sami-devbox with it: the
-chief of staff was down 40 minutes, and the ~120 box relaunches that followed drove the machine
-into a 74-minute kernel stall (dispatch://INFRA-1192).
+other sessions' panes. That also gave every box `kill-server`. At 16:53:58Z on 2026-11-04 the
+host server died and took every pane on a dev box with it: the lead session was down 40
+minutes, and the ~120 box relaunches that followed drove the machine into a 74-minute kernel
+stall.
 
 WHY NOT A FILTER IN FRONT OF THE SOCKET. tmux's client/server protocol is binary imsg frames
 (16-byte header: type, len, flags, peerid, pid; the command's argv packed in the payload of one
@@ -33,7 +33,7 @@ the whole point: `send-keys`, `capture-pane`, `list-panes`, `display-message`, `
 WHAT THIS IS NOT. It is a guard, not a boundary. A box already reaches the host's systemd user
 manager through the relayed session bus, so it can start a socat of its own to the host tmux
 socket; and `send-keys` into any pane sitting at a shell runs a command as the host user. Agent
-boxes are segregation, not isolation (Sami, dispatch://INFRA-702/comment/41bdfb9d). This stops
+boxes are segregation, not isolation (Sami's decision). This stops
 the accident and the careless command - the shape that actually took the machine down - and
 nothing claims more.
 """
@@ -148,7 +148,7 @@ def refuse_nested(word: str) -> None:
         f"agentbox-tmux-guard: refusing `tmux {word} …` from box {BOX}.\n"
         "  It hands the host's tmux SERVER a command to run later, or in another session, where\n"
         "  neither this relay nor ~/.dotfiles/shims can mark it as an agent's: the pane it\n"
-        "  eventually makes would run as the person whose server it is (dispatch://INFRA-1538),\n"
+        "  eventually makes would run as the person whose server it is,\n"
         "  and a key binding or a hook a box installs outlives the box.\n"
         "  Instead: run the work in a pane of your own now — `tmux new-window -d <command>`,\n"
         "  which this relay marks — and read it back with capture-pane. An if-shell passes only\n"
@@ -366,8 +366,8 @@ def shell_command_file(command: str) -> str:
     The command may not travel as text in the tmux argument: tmux expands `#{…}`, `#S`, `#T`
     and the rest in it AFTER this relay has quoted it, so a format value holding a quote broke
     out of the quoted word, and doubling every `#` is no transport either — the box's own shim
-    doubles them as well, and tmux leaves `##` alone before `[` (dispatch://INFRA-1538, rounds
-    6 and 7). The file's first line is `rm -f -- "$0"`, so it removes itself as the shell
+    doubles them as well, and tmux leaves `##` alone before `[` (review rounds 6 and 7). The
+    file's first line is `rm -f -- "$0"`, so it removes itself as the shell
     starts, which also makes `$0` the file's path rather than the shell's name, and is the ONLY
     thing that removes it: a file whose command tmux never starts, or has only QUEUED, stays.
     Removing it by age or on a failed call would take a queued command's file with it, and the
@@ -429,7 +429,7 @@ def mark_new_panes(args: list[str]) -> list[str]:
 
     A new pane takes the SERVER's environment, not the environment of whoever asked for it, so a
     box's `tmux new-window` produced a host pane with no marker at all, and ~/.dotfiles/shims
-    read every command in it as the person's own (dispatch://INFRA-1538, rounds 3 and 4). The
+    read every command in it as the person's own (review rounds 3 and 4). The
     box's own shims/tmux passes the markers it holds; this adds the one the relay knows for
     certain, the box, whatever shim the box runs. tmux takes the last -e for a name, so a marker
     the box already passed keeps its value.
@@ -600,8 +600,7 @@ def check(args: list[str]) -> list[list[str]]:
             refuse(
                 f"agentbox-tmux-guard: refusing `{shlex.join(command)}` from box {BOX}.\n"
                 "  kill-server on the host's tmux server ends EVERY agent pane on this machine.\n"
-                "  That happened at 16:53:58Z on 2026-11-04 and cost 114 minutes"
-                " (dispatch://INFRA-1192).\n"
+                "  That happened at 16:53:58Z on 2026-11-04 and cost 114 minutes.\n"
                 "  A box may kill only its own pane or window"
                 f" (this box owns: {own_text}).\n"
                 "  For a server of your own inside the box: `tmux -L <name> kill-server`.")

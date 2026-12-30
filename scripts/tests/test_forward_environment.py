@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
@@ -38,6 +39,10 @@ def write_executable(path: Path, body: str) -> None:
 
 class ForwardInstallerHarness(unittest.TestCase):
     """A scratch dotfiles and HOME with stubs; holds no tests of its own."""
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.overlay_ssh: Path
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -74,14 +79,22 @@ class ForwardInstallerHarness(unittest.TestCase):
             "self": "100.80.0.1",
             "self-vm": "100.80.0.3",
             "sami": "100.80.0.1",
-            "sami-leanperf": "100.80.0.2",
+            "devbox-b": "100.80.0.2",
             "sami-devbox": "100.80.0.3",
-            "sami-rocqperf": "100.80.0.5",
+            "devbox-c": "100.80.0.5",
         }.items():
             (self.lookups / name).write_text(address + "\n", encoding="utf-8")
+        (self.dotfiles / "forward/hosts.toml").write_text(
+            'laptop = "sami"\ndev_vms = ["sami-devbox", "devbox-c"]\n', encoding="utf-8",
+        )
         (self.dotfiles / "agent-secrets").mkdir()
-        for name in ("broker-url.sh", "broker.env"):
-            shutil.copyfile(DOTFILES / "agent-secrets" / name, self.dotfiles / "agent-secrets" / name)
+        shutil.copyfile(DOTFILES / "agent-secrets" / "broker-url.sh", self.dotfiles / "agent-secrets" / "broker-url.sh")
+        (self.dotfiles / "scripts").mkdir()
+        shutil.copyfile(DOTFILES / "scripts" / "overlay-env.sh", self.dotfiles / "scripts" / "overlay-env.sh")
+        self.overlay_ssh = self.dotfiles / ".secrets" / "dotfiles" / "ssh"
+        self.overlay_ssh.mkdir(parents=True)
+        (self.overlay_ssh / "config").write_text("Host oryx oryx-ssm\n  HostKeyAlias oryx.example.ts.net\n", encoding="utf-8")
+        (self.overlay_ssh / "known_hosts").write_text("oryx.example.ts.net ssh-ed25519 AAAAfixture\n", encoding="utf-8")
         (self.dotfiles / "installers").mkdir()
         write_executable(
             self.dotfiles / "installers" / "cloudflared.sh",
@@ -559,7 +572,7 @@ class ForwardInstaller(ForwardInstallerHarness):
         inventory = self.dotfiles / "forward/hosts.toml"
         for contents in (
             'laptop = "sami"\ndev_vms = []\n',
-            'laptop = "sami"\ndev_vms = ["sami-leanperf", "sami-leanperf"]\n',
+            'laptop = "sami"\ndev_vms = ["devbox-b", "devbox-b"]\n',
             'laptop = "sami"\ndev_vms = ["bad name"]\n',
             'laptop = "sami"\ndev_vms = ["sami"]\n',
         ):
@@ -573,20 +586,20 @@ class ForwardInstaller(ForwardInstallerHarness):
 
     def test_duplicate_peer_address_is_not_silently_accepted(self) -> None:
         (self.dotfiles / "forward/hosts.toml").write_text(
-            'laptop = "sami"\ndev_vms = ["sami-leanperf", "sami-devbox"]\n',
+            'laptop = "sami"\ndev_vms = ["devbox-b", "sami-devbox"]\n',
             encoding="utf-8",
         )
         (self.lookups / "sami-devbox").write_text("100.80.0.2\n", encoding="utf-8")
         install = self.install("daemon")
         self.assertNotEqual(install.returncode, 0)
-        self.assertIn("sami-leanperf", install.stderr)
+        self.assertIn("devbox-b", install.stderr)
         self.assertIn("sami-devbox", install.stderr)
         self.assertFalse(self.config.exists())
         self.assertFalse(self.systemctl_log.exists())
 
     def test_migration_disables_legacy_instances_without_deleting_artifacts(self) -> None:
         self.legacy_units.write_text(
-            "forward-daemon@sami-leanperf.service enabled enabled\n"
+            "forward-daemon@devbox-b.service enabled enabled\n"
             "forward-tunnel@sami-devbox.service loaded active running Tunnel\n"
             "forward-tunnel@retired-vm.service enabled enabled\n"
             "forward-daemon@.service disabled enabled\n",
@@ -611,7 +624,7 @@ class ForwardInstaller(ForwardInstallerHarness):
         install = self.install("daemon")
         self.assertEqual(install.returncode, 0, install.stderr)
         log = self.systemctl_log.read_text().splitlines()
-        for unit in ("forward-daemon@sami-leanperf.service", "forward-tunnel@sami-devbox.service", "forward-tunnel@retired-vm.service"):
+        for unit in ("forward-daemon@devbox-b.service", "forward-tunnel@sami-devbox.service", "forward-tunnel@retired-vm.service"):
             self.assertIn(f"--user disable --now {unit}", log)
         self.assertNotIn("--user disable --now forward-daemon@.service", log)
         for path, contents in legacy.items():
@@ -1036,13 +1049,62 @@ class ForwardOryxInstaller(ForwardInstallerHarness):
         self.assert_oryx_success(result)
         self.assertEqual(self.call_lines().count("systemctl --user restart forward-oryx"), 1)
 
+    def test_a_newer_overlay_host_key_restarts_forward_oryx(self) -> None:
+        for name in ("config", "known_hosts"):
+            with self.subTest(overlay=name):
+                self.reset_oryx_service_state()
+                self.assert_oryx_success(self.install("daemon"))
+                timestamp = 1_900_000_000
+                for path in (self.token_file(), *self.overlay_ssh.iterdir()):
+                    os.utime(path, ns=(timestamp * 1_000_000_000, timestamp * 1_000_000_000))
+                changed = timestamp * 1_000_000_000 + 500_000_000
+                os.utime(self.overlay_ssh / name, ns=(changed, changed))
+                self.set_oryx_start(timestamp * 1_000_000_000 + 100_000_000)
+                self.clear_call_log()
+
+                result = self.install("daemon")
+
+                self.assert_oryx_success(result)
+                self.assertEqual(self.call_lines().count("systemctl --user restart forward-oryx"), 1)
+
+    def test_without_the_overlay_the_daemon_installs_and_oryx_is_left_out(self) -> None:
+        shutil.rmtree(self.dotfiles / ".secrets")
+
+        result = self.install("daemon")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--user enable --now forward-daemon", self.systemctl_log.read_text().splitlines())
+        lines = result.stderr.splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith(
+            "forward.sh daemon: oryx: not installed: the pinned host key of oryx comes from the private overlay at"
+            f" {self.dotfiles}/.secrets/dotfiles, "), lines[0])
+        self.assertFalse(any(line.startswith(("ssh ", "ssh-keygen ", "cloudflared")) for line in self.call_lines()),
+                         self.call_lines())
+        self.assertNotIn("forward.sh daemon: oryx:", result.stdout)
+        self.assertFalse((self.home / ".config/systemd/user/forward-oryx.service").exists())
+
+    def test_an_old_tunnel_master_under_any_oryx_name_is_closed(self) -> None:
+        sockets = self.home / ".ssh" / "sockets"
+        sockets.mkdir(parents=True)
+        path = sockets / "tunnel-agent@oryx.example.ts.net"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(str(path))
+
+        result = self.install("daemon")
+
+        self.assert_oryx_success(result)
+        self.assertIn(f"ssh [-o] [ControlPath={path}] [-O] [exit] [oryx-old]", self.call_lines())
+        self.assertIn(f"forward.sh daemon: oryx: old units: closed SSH master {path}", result.stdout)
+
     def test_staleness_python_failure_stops_without_restart(self) -> None:
         self.assert_oryx_success(self.install("daemon"))
         self.set_oryx_start(time.time_ns() + 60_000_000_000)
         self.clear_call_log()
         write_executable(
             self.stub_dir / "python3",
-            '''if [[ "$#" -eq 10 && "$1" == -I && "$2" == - &&
+            '''if [[ "$#" -eq 11 && "$1" == -I && "$2" == - &&
     "$3" =~ ^[A-Z][a-z]{2}\\ [0-9]{4}-[0-9]{2}-[0-9]{2}\\ [0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}\\ UTC$ ]]; then
     printf 'Traceback (most recent call last): unexpected test failure\\n' >&2
     exit 1
@@ -1158,7 +1220,8 @@ def is_tunnel(config: dict) -> bool:
 
 
 class CommittedLegacyForwardPairs(unittest.TestCase):
-    """The retained legacy pairs remain internally consistent until step 4."""
+    """The committed pairs (oryx's, the one tunnelled pair) stay internally consistent, and a pair's
+    laptop daemon keeps the URL policy every generated daemon config takes from daemon-policy.toml."""
 
     def pairs(self) -> list[tuple[str, str]]:
         pairs = []
@@ -1184,23 +1247,18 @@ class CommittedLegacyForwardPairs(unittest.TestCase):
                     self.assertEqual(port(serve, key), port(daemon, key), key)
 
     def test_laptop_daemons_share_one_url_policy(self) -> None:
-        """Every pair's daemon has the same URL policy; only its own preview host differs."""
+        """Every pair's daemon has daemon-policy.toml's URL policy; only its own preview host differs."""
         pairs = self.pairs()
-        self.assertGreater(len(pairs), 1, "nothing to compare")
-        configs = {daemon_name: load(daemon_name) for _, daemon_name in pairs}
-        own = {
-            daemon_name: preview_entries(configs[daemon_name]["allow"], load(serve_name)["listen"])
-            for serve_name, daemon_name in pairs
-        }
-        for daemon_name, entries in own.items():
-            self.assertTrue(entries, f"{daemon_name} does not allow its own preview host")
-        first_name, first = next(iter(configs.items()))
-        shared = set(first["allow"]) - own[first_name]
-        for daemon_name, pair in configs.items():
+        self.assertTrue(pairs, "nothing to compare")
+        policy = load("daemon-policy.toml")
+        for serve_name, daemon_name in pairs:
             with self.subTest(pair=daemon_name):
+                daemon = load(daemon_name)
+                own = preview_entries(daemon["allow"], load(serve_name)["listen"])
+                self.assertTrue(own, f"{daemon_name} does not allow its own preview host")
                 for key in ("mode", "opener", "clipboard"):
-                    self.assertEqual(pair[key], first[key], key)
-                self.assertEqual(set(pair["allow"]) - own[daemon_name], shared)
+                    self.assertEqual(daemon[key], policy[key], key)
+                self.assertEqual(set(daemon["allow"]) - own, set(policy["allow"]))
 
 
 if __name__ == "__main__":

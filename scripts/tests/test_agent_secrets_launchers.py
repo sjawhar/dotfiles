@@ -10,13 +10,16 @@ test_agent_secrets_session_pod.py tests a pod or an agent box of Sami's image
 (DOTFILES_AGENT_SECRETS_POD_DIR).
 
 scripts/agent-secrets-login names the operator by the email they sign in to Dispatch with: a GitHub
-login is refused (exit 2) before the operator file is written.
+login is refused (exit 2) before the operator file is written. The page where a person approves the
+login, AGENT_SECRETS_APPROVE_URL, comes from the caller, else from the private overlay's env.sh;
+with neither, the login is refused (exit 1) before the operator file is written.
 
-Every consumer of agent-secrets/broker.env (agent-secrets-session, agent-secrets-login, .bashrc,
-scripts/agentbox) ends with the same AGENT_SECRETS_URL,
-by agent-secrets/broker-url.sh: broker.env's, or env.local's over it, exported with its record
-DOTFILES_AGENT_SECRETS_URL, when the caller has no URL or has the one a dotfiles load recorded (a
-stale default); a URL the caller chose itself stays.
+Every consumer of the broker URL (agent-secrets-session, agent-secrets-login, .bashrc,
+scripts/agentbox) ends with the same AGENT_SECRETS_URL, by agent-secrets/broker-url.sh: the private
+overlay's, or env.local's over it, exported with its record DOTFILES_AGENT_SECRETS_URL, when the
+caller has no URL or has the one a dotfiles load recorded (a stale default); a URL the caller chose
+itself stays. With no URL at all the session still starts its agent, unregistered. The overlay is
+an env.sh fixture in a scratch checkout that DOTFILES_DIR names.
 
 Technique: stub `agent-secrets` (login-status answers as the case needs; `register` prints the
 flags and environment it got, then execs the command after `--`), the agents themselves and, for
@@ -37,11 +40,9 @@ DOTFILES = Path(__file__).resolve().parents[2]
 SESSION = DOTFILES / "scripts" / "agent-secrets-session"
 LOGIN = DOTFILES / "scripts" / "agent-secrets-login"
 HELPER_WRAPPER = DOTFILES / "agent-secrets" / "agent-secrets-helper"
-BROKER_URL = next(
-    line.split("=", 1)[1].strip()
-    for line in (DOTFILES / "agent-secrets" / "broker.env").read_text().splitlines()
-    if line.startswith("AGENT_SECRETS_URL=")
-)
+BROKER_URL = "https://broker.example.com"
+APPROVE_URL = "https://approve.example.com"
+OVERLAY_ENV = f"AGENT_SECRETS_URL={BROKER_URL}\nAGENT_SECRETS_APPROVE_URL={APPROVE_URL}\n"
 BASHRC = DOTFILES / ".bashrc"
 AGENTBOX = DOTFILES / "scripts" / "agentbox"
 STALE_URL = "https://stale.example"
@@ -69,6 +70,27 @@ URL_CASES: dict[str, tuple[dict[str, str], str | None, tuple[str, str]]] = {
 }
 
 
+def mirror_checkout(root: Path, env_sh: str | None) -> Path:
+    """A checkout for DOTFILES_DIR: a link to each top-level entry of this one but its .secrets, and,
+    unless env_sh is None, a private overlay whose env.sh is env_sh."""
+    root.mkdir(parents=True)
+    for entry in DOTFILES.iterdir():
+        if entry.name not in (".secrets", ".git"):
+            (root / entry.name).symlink_to(entry)
+    write_overlay(root, env_sh)
+    return root
+
+
+def write_overlay(root: Path, env_sh: str | None) -> None:
+    """root's overlay env.sh holding env_sh, or no env.sh at all."""
+    path = root / ".secrets" / "dotfiles" / "env.sh"
+    if env_sh is None:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(env_sh, encoding="utf-8")
+
+
 def write_stub(directory: Path, name: str, body: str) -> None:
     path = directory / name
     path.write_text(f"#!/bin/bash\nset -euo pipefail\n{body}\n", encoding="utf-8")
@@ -89,7 +111,7 @@ AGENT_SECRETS_STUB = r"""
 case "$1" in
     machine)
         if [[ "$2" == login ]]; then
-            echo "LOGIN URL=${AGENT_SECRETS_URL:-unset} MARK=${DOTFILES_AGENT_SECRETS_URL:-unset}"
+            echo "LOGIN URL=${AGENT_SECRETS_URL:-unset} MARK=${DOTFILES_AGENT_SECRETS_URL:-unset} APPROVE=${AGENT_SECRETS_APPROVE_URL:-unset}"
             exit 0
         fi
         echo login-status >>"$STUB_LOG"
@@ -145,8 +167,9 @@ class AgentSecretsSession(unittest.TestCase):
         write_stub(tool_dir, "omp", 'echo "AGENT omp $*"')
         write_stub(self.stub_dir, "mise", f"echo 'export PATH=\"{tool_dir}:$PATH\"'")
         write_stub(self.stub_dir, "claude", 'echo "AGENT claude"')
+        self.dotfiles = mirror_checkout(self.root / "dotfiles", OVERLAY_ENV)
         self.env = {
-            "DOTFILES_DIR": str(DOTFILES),
+            "DOTFILES_DIR": str(self.dotfiles),
             "HOME": str(self.home),
             "PATH": f"{self.stub_dir}:/usr/bin:/bin",
             "XDG_CONFIG_HOME": str(self.home / ".config"),
@@ -204,7 +227,7 @@ class AgentSecretsSession(unittest.TestCase):
             "REGISTER --wait 10 --exec SOCK=/elsewhere/helper.sock URL=https://b.example MARK=unset",
         )
 
-    def test_url_follows_broker_env_unless_the_caller_chose_one(self) -> None:
+    def test_url_follows_the_overlay_unless_the_caller_chose_one(self) -> None:
         self.install_helper_unit()
         for case, (caller, local, (url, mark)) in URL_CASES.items():
             with self.subTest(case=case):
@@ -215,6 +238,21 @@ class AgentSecretsSession(unittest.TestCase):
                     result.stdout.splitlines()[0],
                     f"REGISTER --wait 10 --exec SOCK={self.sock} URL={url} MARK={mark}",
                 )
+
+    def test_with_no_url_anywhere_the_agent_starts_unregistered_and_the_overlay_is_named(self) -> None:
+        """No overlay, no env.local and no URL of the caller's: the agent starts, the client is never
+        asked, and stderr says where the URL comes from."""
+        self.install_helper_unit()
+        write_overlay(self.dotfiles, None)
+        result, pid = self.session(STUB_LOGIN_STATE="issued")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [f"AGENT pid={pid} --flag"])
+        self.assertIn(f"comes from the private overlay at {self.dotfiles}/.secrets/dotfiles", result.stderr)
+        self.assertIn("no secrets broker URL; this session has no secrets-broker identity", result.stderr)
+        self.assertEqual(self.status_calls(), 0)
+        result, _ = self.session(STUB_LOGIN_STATE="issued", AGENT_SECRETS_URL=CHOSEN_URL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[0], f"REGISTER --wait 10 --exec SOCK={self.sock} URL={CHOSEN_URL} MARK=unset")
 
     def test_no_credential_registers_without_waiting(self) -> None:
         """Every state but issued; stderr around the state (auto-install, #1589's remedy) aside."""
@@ -313,26 +351,47 @@ class AgentSecretsSession(unittest.TestCase):
         self.assertIn("'sjawhar' is not an email", result.stderr)
         self.assertFalse((self.home / ".config" / "agent-secrets" / "operator").exists())
 
-    def test_login_url_follows_broker_env_unless_the_caller_chose_one(self) -> None:
-        """The login reaches `agent-secrets machine login` once the helper's socket is there."""
+    def login(self, **extra: str) -> subprocess.CompletedProcess[str]:
+        """Runs the login once the helper's socket is there."""
         write_stub(self.stub_dir, "systemctl", "exit 0")
-        self.sock.parent.mkdir(parents=True)
-        listener = socket.socket(socket.AF_UNIX)
-        self.addCleanup(listener.close)
-        listener.bind(str(self.sock))
+        if not self.sock.exists():
+            self.sock.parent.mkdir(parents=True, exist_ok=True)
+            listener = socket.socket(socket.AF_UNIX)
+            self.addCleanup(listener.close)
+            listener.bind(str(self.sock))
+        return subprocess.run(
+            [str(LOGIN), "operator@example.com"],
+            capture_output=True,
+            text=True,
+            env={**self.env, **extra},
+            check=False,
+            timeout=30,
+        )
+
+    def test_login_url_follows_the_overlay_unless_the_caller_chose_one(self) -> None:
+        """The login reaches `agent-secrets machine login` once the helper's socket is there."""
         for case, (caller, local, (url, mark)) in URL_CASES.items():
             with self.subTest(case=case):
                 write_env_local(self.home, local)
-                result = subprocess.run(
-                    [str(LOGIN), "operator@example.com"],
-                    capture_output=True,
-                    text=True,
-                    env={**self.env, **caller},
-                    check=False,
-                    timeout=30,
-                )
+                result = self.login(**caller)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.splitlines(), [f"LOGIN URL={url} MARK={mark}"])
+                self.assertEqual(result.stdout.splitlines(), [f"LOGIN URL={url} MARK={mark} APPROVE={APPROVE_URL}"])
+
+    def test_login_approve_url_comes_from_the_caller_else_the_overlay(self) -> None:
+        result = self.login(AGENT_SECRETS_APPROVE_URL="https://approve.example.org")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [f"LOGIN URL={BROKER_URL} MARK={BROKER_URL} APPROVE=https://approve.example.org"])
+
+    def test_login_without_an_approve_url_is_refused_before_writing_the_operator(self) -> None:
+        """An overlay that names the broker and no approval page, and a caller with none: exit 1,
+        no login, no operator file, and one line on where the page comes from."""
+        write_overlay(self.dotfiles, f"AGENT_SECRETS_URL={BROKER_URL}\n")
+        result = self.login()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("agent-secrets-login: AGENT_SECRETS_APPROVE_URL, the page where a person approves this machine's login, "
+                      f"comes from the private overlay at {self.dotfiles}/.secrets/dotfiles", result.stderr)
+        self.assertFalse((self.home / ".config" / "agent-secrets" / "operator").exists())
 
     def test_each_launcher_registers_its_agent(self) -> None:
         self.install_helper_unit()
@@ -365,8 +424,10 @@ class SourcedBrokerUrl(unittest.TestCase):
         self.home = root / "home"
         (self.home / ".config").mkdir(parents=True)
         self.dotfiles = root / "dotfiles"
-        self.dotfiles.mkdir()
+        (self.dotfiles / "scripts").mkdir(parents=True)
         (self.dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
+        (self.dotfiles / "scripts" / "overlay-env.sh").symlink_to(DOTFILES / "scripts" / "overlay-env.sh")
+        write_overlay(self.dotfiles, OVERLAY_ENV)
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -392,7 +453,7 @@ class SourcedBrokerUrl(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.splitlines()[-1]
 
-    def test_url_follows_broker_env_unless_the_caller_chose_one(self) -> None:
+    def test_url_follows_the_overlay_unless_the_caller_chose_one(self) -> None:
         for path in (BASHRC, AGENTBOX):
             for case, (caller, local, (url, mark)) in URL_CASES.items():
                 with self.subTest(file=path.name, case=case):

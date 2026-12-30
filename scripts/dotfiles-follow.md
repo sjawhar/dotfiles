@@ -1,26 +1,21 @@
 # dotfiles-follow
 
-Keeps a machine's `~/.dotfiles` on origin's main, writes the machine's knives registry copy again
+Keeps a machine's `~/.dotfiles` on origin's main, and its private overlay at
+`~/.dotfiles/.secrets` on the overlay's upstream, writes the machine's knives registry copy again
 when `knives/repos.toml`, the workspaces path or the render script changed, then installs mise and
-omp pins. A git checkout moves by fast-forward; a colocated jj checkout moves through
-`scripts/dotfiles-sync`. When it cannot follow, write the copy or install tools, it writes a report
-to its own log, once per condition. It sends no alert and no message
-(dispatch://INFRA-2022/comment/0f96263e-1a85-4f29-85b3-ec713e6acf7b).
+omp pins and runs the overlay's own installer. A git checkout moves by fast-forward; a colocated jj
+checkout moves through `scripts/dotfiles-sync`. When it cannot follow, write the copy or install
+tools, it writes a report to its own log, once per condition. It sends no alert and no message.
 
 Armed by `oryx/install.sh` on oryx as the `dotfiles-follow` user timer
 (`devbox/dotfiles-follow.{service,timer}`). The timer has `OnUnitActiveSec=10min`: it starts a run
 10 minutes after the previous one started, or at once when that run took longer (on 2026-11-06
 from 10:35Z to 12:02Z each run took 14 min 32 s and the next began the second it ended).
 
-sami-devbox no longer arms it. Sami's test for a timer on his dev box
-(dispatch://INFRA-2022/ask/b5ddab54-8ba0-40e8-b4ba-c2dcb291ca5c, 2026-11-08): "You agents are able
-to freely modify my dot files. So these can be just as unauthorized as anything else. ... We don't
-need custom timer units for it. Just because something was done in response to a request of mine
-doesn't mean I authorized it." On two timers that watched nothing
-(dispatch://INFRA-2022/ask/4badbed6-a78d-4405-adcb-cbe2679e12d3, 2026-11-09): "Both go. Stop the
-tick too, or move its wake and its readings somewhere that is not a timer on my box." No answer of
-his approves this timer. There `~/.dotfiles` moves onto main when `scripts/dotfiles-publish` runs
-from it, or by `scripts/dotfiles-sync local`; other machines are moved by `scripts/dotfiles-sync`.
+The dev box no longer arms it: no answer of Sami's approves a timer there. On the dev box
+`~/.dotfiles` moves onto main when `scripts/dotfiles-publish` runs from it, or by
+`scripts/dotfiles-sync local`; other machines are moved by `scripts/dotfiles-sync`. Both fast-forward
+the overlay first, as this tool does.
 
 On oryx the unit has no drop-in. Until oryx's user manager reloads its units
 (`systemctl --user daemon-reload`), it still runs the command line of the drop-in it loaded
@@ -48,19 +43,6 @@ records there.
 `--no-hook-sweep` is accepted and ignored, because oryx's user manager passes it until its next
 `daemon-reload`.
 
-`dotfiles-follow --team-catalog [--installer] [--repo DIR]` runs the marketplace part of step 7 and
-returns 1 on failure or 0 on success. Without `--installer` it runs the personal Oh My Pi and
-Claude Code updates. With `--installer` it runs only Oh My Pi, including fresh installs.
-The step preserves the original lock bytes and never changes the index. A failed replacement
-leaves the old packages installed and restores the previous team catalog download.
-
-`dotfiles-follow --catalog-needs-tools [--repo DIR]` only reads state. It returns 0 if the
-published catalog needs a tools run, 1 if it is current or unmanaged, and 2 when it cannot tell.
-It asks GitHub for the team catalog's Git HEAD only when the personal Oh My Pi or Claude Code
-registry has a managed user install of `engineering` or `dev-infra`.
-An outside marketplace refresh does not count as success: the tools step records success only
-after the two updater steps pass and each managed download matches the published commit.
-
 ## Why
 
 The follower installs the committed mise pins. It preserves edits to the marketplace lock,
@@ -73,10 +55,11 @@ of a checkout other than `~/.dotfiles` does:
 
 - **(A) Guarded writes run only for `~/.dotfiles`; additive writes run for any checkout.** A
   guarded write from another checkout would point the machine at that checkout. The guarded
-  writes are the knives registry copy (step 6), and the omp rule links and the marketplace
-  plugins, the team catalog's fetch and move included (step 7). Another checkout logs each one it
-  skips and goes on. The additive writes are `mise install` of the checkout's own pins into the
-  shared `MISE_DATA_DIR`, under the install lock (step 7); and Bun's cache (step 7).
+  writes are the knives registry copy (step 6), and the user manager's reload, the omp rule links,
+  the marketplace plugins, Claude Code's plugins and the overlay's installer (step 7). Another
+  checkout logs each one it skips and goes on. The additive writes are the fast-forward of the
+  checkout's own overlay, `<checkout>/.secrets` (step 0); `mise install` of the checkout's own pins
+  into the shared `MISE_DATA_DIR`, under the install lock (step 7); and Bun's cache (step 7).
 - **(B) Judgments and records go to the state file the run uses.** On a file other than
   `~/.dotfiles`' (its own, by default) another checkout opens and clears its own conditions,
   `TOOLS NOT INSTALLED` included, as `~/.dotfiles` does on its file. It records its own tools pass
@@ -94,11 +77,13 @@ of a checkout other than `~/.dotfiles` does:
 
 ## Colocated jj checkouts
 
-When `~/.dotfiles` has `.jj` and `jj --version` works, follow runs
-`~/.dotfiles/scripts/dotfiles-sync --here ""` while it holds follow's state lock. This is the only
-checkout that follow moves this way. The sync keeps the working-copy change in `@`, rebases it
-onto `main@origin`, and abandons commits whose changes main already has. Follow never describes,
-commits, or pushes.
+When `~/.dotfiles` has `.jj` and `jj --version` works, follow runs step 0 (the overlay) first and
+then `~/.dotfiles/scripts/dotfiles-sync --here ""` while it holds follow's state lock, with
+`DOTFILES_SYNC_SKIP_OVERLAY=1` so the sync leaves the overlay, which step 0 judged, alone. When
+step 0 holds the checkout, follow does not call the sync at all: the checkout is neither fetched
+nor moved that run. This is the only checkout that follow moves this way. The sync keeps the
+working-copy change in `@`, rebases it onto `main@origin`, and abandons commits whose changes main
+already has. Follow never describes, commits, or pushes.
 
 For this mode, following means git `HEAD` equals `origin/main`. The git dirty-file and kept-file
 checks do not apply. A failed `jj git fetch` makes dotfiles-sync exit 75, which follow counts
@@ -108,6 +93,22 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
 
 ## What one run does
 
+0. **The private overlay**, `<checkout>/.secrets`, first, when it is a git checkout of its own:
+   `git fetch` of its upstream, then `git merge --ff-only` when it is behind and git sees no change
+   in it (an ignored file is no change). It never stashes, resets, rebases or commits there. An
+   overlay that is present but cannot be brought to its upstream's tip holds the checkout's
+   fast-forward for that run, since a change of main may need the newer overlay: its fetch failed,
+   it has no upstream branch, it is behind and holds a change, its fast-forward failed, or it has
+   commits its upstream lacks and lacks some of its upstream's. A failed fetch holds the checkout
+   on every run but opens the condition only after `--fetch-grace` runs in a row, as for the
+   checkout's own fetch. An overlay with commits its upstream lacks and none it lacks is reported
+   and holds nothing. No overlay (no `.secrets`, or a `.secrets` that is not a git checkout of its
+   own) holds nothing: `~/.dotfiles` reports it, and another checkout only logs it. An overlay at
+   (or past) its upstream's tip with no `dotfiles/env.sh` predates the move of the private values
+   into it, so a program that reads them through `scripts/overlay-env.sh` finds none:
+   `~/.dotfiles` reports it, naming the branch to check out or the file to restore, and holds
+   nothing; another checkout only logs it. Each of these is `PRIVATE OVERLAY NOT FOLLOWED`, and its
+   report names the command to run.
 1. A git checkout runs `git fetch origin main`; a colocated jj checkout runs `jj git fetch` through dotfiles-sync.
 2. **Refuses** while the checkout holds any change git sees: a tracked file modified, staged,
    deleted or in conflict; an untracked file that no `.gitignore` covers; a merge, rebase or
@@ -120,7 +121,7 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    replace it from Git, even when HEAD already equals origin/main.
 3. **Refuses** when origin/main is not a fast-forward of HEAD (HEAD has commits origin/main lacks).
 4. **Refuses** when the commits to take change a kept file that is modified here.
-5. `git merge --ff-only origin/main`. A report when git refuses.
+5. `git merge --ff-only origin/main`, unless step 0 holds it. A report when git refuses.
 6. On every run that leaves HEAD at origin/main (in git mode, with no uncommitted change), after
    any fast-forward or jj move: `scripts/knives-registry-render --if-changed`, bounded by
    `--check-timeout` (180 s). It renders `knives/repos.toml` into `~/.config/knives/repos.toml`
@@ -151,76 +152,70 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    skips it, and an open condition clears. The render runs only for `~/.dotfiles` (rule A, above):
    another `--repo` (or `DOTFILES_DIR`) logs
    `registry: <repo> is not ~/.dotfiles; knives registry copy not written` and writes no copy.
-7. After a fast-forward, until tools pass at HEAD, and when the published team catalog changes:
-   `scripts/omp-link-rules`, which links `omp/rules/*.md` into `~/.omp/agent/rules/`, only for
-   `~/.dotfiles` (rule A, above), as `dotfiles-sync`'s tools step does: a link made from another
-   checkout would point every session's rules at it. Another `--repo` logs
-   `rules: <repo> is not ~/.dotfiles; omp rules not linked` and goes on. Then
-   `mise install`, `bun install --frozen-lockfile` in `omp/plugins`, then, only for `~/.dotfiles`,
-   the marketplace step below.
-   `installers/omp.sh` links `~/.omp/plugins` to `~/.dotfiles/omp/plugins`, so an omp command from
-   another checkout would write this machine's plugins. Another `--repo` logs
-   `plugins: <repo> is not ~/.dotfiles; marketplace plugins not upgraded`, runs no omp command
-   and goes on to the pin check.
+7. After a fast-forward of the checkout or of its overlay (the overlay's rules, links and installer
+   change with it), and until tools pass at HEAD, the tools step. Its parts, in order:
+   - `scripts/overlay-relink`, only for `~/.dotfiles`, when the checkout has it, first, so the
+     reload below reads what it moved. A link in the systemd user directory, or in one of its
+     `*.wants/` directories, to a file of the checkout (by either spelling of the checkout) that is
+     gone moves to the overlay's file at the same relative path; when the overlay has none, the
+     link stays, since enable links point at it, and one line names it and its dead target. A link
+     that `install.sh` made to the checkout's `gws/accounts.json` or `mailbox.toml` moves to the
+     overlay's copy, which holds every account; without that copy the link stays and one line says
+     what is missing. A file or a link to anywhere else stays. Its failure fails the step, and
+     `dotfiles-sync`'s tools step runs it too, before `installers/expected-timers.sh`.
+   - `systemctl --user daemon-reload`, only for `~/.dotfiles`, so a unit the user manager loaded
+     before the move, which may name a file the move deleted, is read again. A machine with no
+     user manager to reach (`systemctl` missing, or "Failed to connect to ... bus") logs
+     `units: no user manager to reload here: ...` and goes on; any other failure fails the step.
+     Another `--repo` logs `units: <repo> is not ~/.dotfiles; user manager not reloaded`.
+   - `scripts/omp-link-rules`, only for `~/.dotfiles`, as `dotfiles-sync`'s tools step runs it: it
+     links `omp/rules/*.md` and the overlay's `.secrets/dotfiles/omp/rules/*.md` into
+     `~/.omp/agent/rules/` (a rule of the checkout wins over an overlay rule of the same name), and
+     removes a link of its own whose rule is gone. A link made from another checkout would point
+     every session's rules at it, so another `--repo` logs
+     `rules: <repo> is not ~/.dotfiles; omp rules not linked` and goes on. A link to the
+     checkout's old `omp/rules/memory-graph.md` (installers/ctx-memory.sh made it while the memory
+     graph answered) moves to the overlay's copy; when the overlay has none yet, the link goes and
+     `${XDG_STATE_HOME:-~/.local/state}/dotfiles/memory-graph-wanted` records that, so the first
+     run whose overlay has the copy links it and removes the record.
+   - `mise install`, then `bun install --frozen-lockfile` in `omp/plugins`, for any checkout.
+   - Only for `~/.dotfiles`, the marketplace step below, then `scripts/claude-plugins-update`,
+     when the checkout has it. `installers/omp.sh` links `~/.omp/plugins` to
+     `~/.dotfiles/omp/plugins`, so an omp command from another checkout would write this machine's
+     plugins. Another `--repo` logs
+     `plugins: <repo> is not ~/.dotfiles; marketplace plugins not upgraded` and
+     `claude: <repo> is not ~/.dotfiles; Claude Code plugins not updated`, and goes on.
+   - The pin check (`check_pins`), for any checkout: the last line `knives --version` prints is
+     `knives <pin>`, where `<pin>` is the `"github:sjawhar/knives"` pin of the checkout's
+     `mise.toml`, and `mise ls --missing` prints nothing. Its lines are
+     `ok   knives: knives <pin> (the mise.toml pin)` or `FAIL knives: want 'knives <pin>', got: ...`,
+     and `ok   mise: every pin in mise.toml is installed` or `FAIL mise ls --missing: ...`.
+   - Last, only for `~/.dotfiles`: the overlay's own installer, `bash .secrets/dotfiles/install.sh`
+     (with `DOTFILES_DIR` the checkout), when the overlay has one. The overlay installs what this
+     public repository does not name. Its failure fails the step as any other part does. Without
+     one the run logs `overlay: ~/.dotfiles has no .secrets/dotfiles/install.sh; nothing to run`.
+
    `mise install` holds `$MISE_DATA_DIR/.dotfiles-install.lock` (waiting for it at most
    `--mise-timeout`), the lock `oryx/install.sh`'s `op` step, `dotfiles-sync`'s tools step,
    `agent-session`, `shims/knives`, `installers/mise.sh` and `installers/librarian-harness-host.sh`
    hold too, so installs on one `MISE_DATA_DIR` never run side by side and a launch waits for a
    running install. That `mise install` alone gets `DOTFILES_INSTALL_LOCK_HELD=1`, so a knives
    call under it that lacks its pin exits 127 at once instead of waiting on the lock. mise, Bun,
-   the omp commands and the pin check get the `MISE_CACHE_DIR` that the checkout's `.bashrc`
-   gives a shell (read under `--check-timeout`), so this mise and a session's take the same
-   per-version lock in mise's cache.
-   The marketplace step starts with the team catalog step (`team_catalog_step`). The team catalog
-   is the catalog of `theorem-labs/verification-skills`, and the step owns four of its plugins:
-   `verification`, `tasks`, `engineering` and `dev-infra`. The code does not hardcode the catalog
-   name. Oh My Pi names a registration after its catalog, and the step reads the name there.
-   - If `$XDG_CONFIG_HOME/omp/skip-marketplaces` (default: `~/.config/omp/skip-marketplaces`)
-     lists the source, the step skips the catalog without changing existing installs.
-   - It runs `shims/omp plugin marketplace list` first. On a machine with no registration of the
-     repository and none of the four installed under a catalog name that no registration holds,
-     no move can be under way: the step fetches nothing and runs no other omp command.
-   - Otherwise it fetches the catalog once in each run, whatever the installed versions. It runs
-     `plugin marketplace update <name>` for each registration of the repository, in the order
-     `list` prints them, until one succeeds. Only when none succeeds, or none exists, it runs
-     `plugin marketplace add theorem-labs/verification-skills`. The name of the registration whose
-     fetch succeeded is the catalog's current name. A fetch that fails uninstalls nothing and
-     removes no registration.
-   - When the catalog's name changed, the step moves the four to the new name. A plugin to move is
-     one of the four installed under another name that a registration of the repository holds, or
-     that no registration holds; one of another repository's catalog stays. The step runs
-     `plugin uninstall <plugin>@<old name>` for each plugin to move, then
-     `plugin install <plugin>@<new name>` for each of the four not under the new name, except one
-     whose uninstall failed, with that plugin's entry taken out of the lock first (omp refuses an
-     install whose name the lock holds). Only once all four are under the new name does it run
-     `plugin marketplace remove <old name>`. So the old registration marks a move that failed half
-     way, and the next run ends it.
-   - Follow installs one of the four only to end such a move. Bootstrapping stays an `install.sh`
-     job.
-   - It runs `plugin upgrade <plugin>@<current name>` for each of the four that is below its lock
-     entry, with no second fetch.
-   - A manifest-only release requires the replacement plugin to be installed and active before
-     either legacy plugin upgrades. If the marketplace step fails, it restores the saved Oh My Pi
-     downloads and their registrations. If it cannot confirm or restore a download, it keeps the
-     backup and reports its path. It does not undo installed package changes: if one upgrade
-     succeeded before another failed, the next run retries with that progress intact.
+   the omp commands, Claude Code's updater, the pin check and the overlay's installer get the
+   `MISE_CACHE_DIR` that the checkout's `.bashrc` gives a shell (read under `--check-timeout`), so
+   this mise and a session's take the same per-version lock in mise's cache.
 
-   `dotfiles-sync`'s tools step and `installers/omp.sh` run the same step through
-   `dotfiles-follow --team-catalog` (above).
-   The step does not own the other lock entries: an entry of another catalog, a plugin of the team
-   catalog outside the four, and one of the four installed under another repository's catalog or
-   under two IDs. When the step's `list` fails, it owns all four and reports why. For each entry it
-   does not own, a unique `installed_plugins.json` record identifies its source. Lock entries with
-   no record are silently skipped: these include vendored plugins such as compound-engineering and
-   new marketplace plugins not yet bootstrapped. Multiple matching records are a reported
-   ambiguity. Each registered non-Bun marketplace plugin below the lowest version its lock entry
-   requires gets `shims/omp plugin marketplace update <source>` and
-   `shims/omp plugin upgrade <name>@<source>`. A plugin of the team catalog outside the four gets
-   the upgrade alone, since the step fetched its catalog, and nothing when that fetch failed.
-   Each below-entry plugin is attempted even if another fails. Each omp command has a 60 s cap
-   (120 s for a fetch of the team catalog), and the marketplace step has a 300 s budget. Follow
-   saves the working lock before plugin commands and restores those bytes after the commands.
-   It does not read the Git index to undo native client changes.
+   The marketplace step: if `${XDG_CONFIG_HOME:-~/.config}/omp/profile` contains `legion`, follow
+   does not run omp and reports the step as failed. Otherwise, for each lock entry, a unique
+   `installed_plugins.json` record identifies its source. Lock entries with no record are silently
+   skipped: these include vendored plugins such as compound-engineering and new marketplace
+   plugins not yet bootstrapped (`install.sh` bootstraps them). Multiple matching records are a
+   reported ambiguity. Each registered non-Bun marketplace plugin below the lowest version its
+   lock entry requires gets `shims/omp plugin marketplace update <source>` and
+   `shims/omp plugin upgrade <name>@<source>`. Each below-entry plugin is attempted even if another
+   fails. Each omp command has a 60 s cap, and the marketplace step has a 300 s budget. Follow
+   saves the working lock before plugin commands and restores those bytes after the commands. It
+   does not read the Git index to undo native client changes.
    omp installs a catalog plugin only at the version its catalog resolves now, so no machine can go
    back to an older entry. A plugin at or above its entry gets no upgrade or version failure. A
    plugin below its entry is upgraded after a fetch of its catalog, and is a version failure only
@@ -228,48 +223,44 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    Dotted-number strings compare numerically; any other pair must be equal JSON values of the same
    type, and object key order does not matter. An installed plugin whose lock entry has an empty
    or missing version is a failure. Every omp command removes `OMP_PROFILE`, `PI_PROFILE`, and
-   `PI_CODING_AGENT_DIR` from its environment. If
-   `${XDG_CONFIG_HOME:-~/.config}/omp/profile` contains `legion`, follow does not run omp and
-   reports the plugin step as failed. Finally, `devbox/sami-devbox-check --pins` checks knives and
-   mise pins. A report when any step fails; the next run retries any marketplace plugin still below
-   its entry, and ends a move that failed half way. The run judges `TOOLS NOT INSTALLED` and
-   records a pass at HEAD (`tools_ok_head`) in the state file it uses (rule B, above). In
-   `~/.dotfiles` the pass line is
-   `tools: mise install, frozen Bun install, marketplace pins and sami-devbox-check --pins passed`,
-   and in another `--repo` it is
-   `tools: mise install, frozen Bun install and sami-devbox-check --pins passed; rules and
-   marketplace plugins skipped: <repo> is not ~/.dotfiles`. The line names the tools step's parts
-   whether or not each had work: it names the frozen Bun install when `omp/plugins/package.json` is
+   `PI_CODING_AGENT_DIR` from its environment.
+
+   A report when any part fails; the next run retries any marketplace plugin still below its
+   entry. The run judges `TOOLS NOT INSTALLED` and records a pass at HEAD (`tools_ok_head`) in the
+   state file it uses (rule B, above). In `~/.dotfiles` the pass line is
+   `tools: daemon-reload, mise install, frozen Bun install, marketplace pins, Claude Code plugins,
+   the pin check and the overlay's installer passed`, and in another `--repo` it is
+   `tools: mise install, frozen Bun install and the pin check passed; daemon-reload, rules,
+   marketplace plugins, Claude Code plugins and the overlay's installer skipped: <repo> is not
+   ~/.dotfiles`. The pin lines follow it, indented. The line names the tools step's parts whether
+   or not each had work: it names the frozen Bun install when `omp/plugins/package.json` is
    missing and no Bun command ran, and the marketplace pins when there is no lock, so no omp
    command ran, or no plugin was below its entry.
 
-Git mode never stashes, resets, rebases, or abandons. jj mode leaves `@` as the working copy;
-dotfiles-sync rebases it and abandons commits whose changes main already has. dotfiles-follow
-never describes, commits, or pushes. It keeps the marketplace lock's local edits and refuses
-rather than replacing an invalid or missing lock. Other working edits are discarded only when
-origin/main already holds their bytes. Outside the checkout, and only from
-`~/.dotfiles` (rule A), step 6 writes `~/.config/knives/repos.toml` and its record only when the
-copy is missing or not a plain file, or `knives/repos.toml`, the workspaces path or the render
-script changed since the last render, and step 7 links rules into `~/.omp/agent/rules/`, upgrades
-marketplace plugins in `~/.omp/plugins`, and moves the team catalog's four plugins there and
-changes Oh My Pi's registrations of that catalog. A run that writes the copy logs it, and the
-footer of any report that run writes says so.
+Git mode never stashes, resets, rebases, or abandons, in the checkout or its overlay. jj mode
+leaves `@` as the working copy; dotfiles-sync rebases it and abandons commits whose changes main
+already has. dotfiles-follow never describes, commits, or pushes. It keeps the marketplace lock's
+local edits and refuses rather than replacing an invalid or missing lock. Other working edits are
+discarded only when origin/main already holds their bytes. Outside the checkout, step 0
+fast-forwards the overlay, and only from `~/.dotfiles` (rule A), step 6 writes
+`~/.config/knives/repos.toml` and its record only when the copy is missing or not a plain file, or
+`knives/repos.toml`, the workspaces path or the render script changed since the last render, and
+step 7 reloads the user manager, links rules into `~/.omp/agent/rules/`, upgrades marketplace
+plugins in `~/.omp/plugins`, updates Claude Code's plugins and runs the overlay's installer. A run
+that writes the copy or fast-forwards the overlay logs it, and the footer of any report that run
+writes says so.
 
-## The kept files: SECRET_FILES that git tracks
+## The kept files: KEPT_FILES that git tracks
 
-Step 2 of the cutover (`devbox/sami-devbox-provision`, `SECRET_FILES`) copies files that no
-repository holds. Most are gitignored (`omp/*.local.yml`, `.secrets/`, which is a separate
-repository, `secrets.human.d/*.local.env`), so git does not see them. One is tracked:
-`secrets.env`, the working copy, which differs from its commit on purpose. Without an exception
-the follower would refuse on it for ever.
+A machine's set-up copies files that no repository holds. Most are gitignored (`omp/*.local.yml`,
+`.secrets/`, which is the overlay's own checkout, `secrets.human.d/*.local.env`), so git does not
+see them. One is tracked: `secrets.env`, the working copy, which differs from its commit on
+purpose. Without an exception the follower would refuse on it for ever.
 
-So a path that `SECRET_FILES` names inside the checkout **and** git tracks may be modified (in the
-work tree or the index). It may not be deleted, renamed or in conflict. The list is read from
-`devbox/sami-devbox-provision` on every run (bash evaluates the array), never copied, so a file
-added there is kept here too. Today that is `secrets.env` alone. Its paths are relative to
-`$HOME`, and one is inside the checkout when its directory, resolved, lies in the checkout's real
-path: a `~/.dotfiles` that is a symlink to a directory outside `$HOME` keeps `secrets.env` too,
-whether the run names it `~/.dotfiles` or by its real path.
+So in `~/.dotfiles` (by any spelling of its path, a symlink out of `$HOME` included), a path that
+`KEPT_FILES` in `scripts/dotfiles-follow` names **and** git tracks may be modified (in the work tree
+or the index). It may not be deleted, renamed or in conflict. Today `KEPT_FILES` is `secrets.env`
+alone. Another checkout keeps none: it is no machine's set-up copy.
 
 `git merge --ff-only` keeps a modified file that the merge does not touch and refuses one that it
 touches. The follower checks this first: when the commits to take change a kept file that is
@@ -279,19 +270,22 @@ modified here, it refuses with `MAIN CHANGES A KEPT FILE` and names the diff to 
 
 | Condition | Headline | Clears when |
 | --- | --- | --- |
+| the overlay could not be brought to its upstream's tip, is missing from `~/.dotfiles`, or has no `dotfiles/env.sh` (step 0) | `PRIVATE OVERLAY NOT FOLLOWED` | the overlay holds all of its upstream's tip and has `dotfiles/env.sh` |
 | a change git sees other than a kept file, or an invalid, missing or conflicted marketplace lock | `UNCOMMITTED CHANGES` | the lock is valid and the other checkout paths are clean |
 | `dotfiles-sync`, except a failed `jj git fetch`, refuses a colocated jj working-copy move | `DOTFILES SYNC REFUSED` | the sync moves `~/.dotfiles` and git `HEAD` equals `origin/main` |
 | HEAD has commits origin/main lacks | `NOT A FAST-FORWARD` | origin/main contains HEAD |
 | the commits to take change a modified kept file | `MAIN CHANGES A KEPT FILE` | they no longer do |
 | `git merge --ff-only` failed | `FAST-FORWARD FAILED` | HEAD is origin/main |
-| the rule link, a marketplace upgrade or version check, or the team catalog step's list, fetch, uninstall, install or remove (each in `~/.dotfiles` only), mise, Bun or the pin lines failed | `TOOLS NOT INSTALLED` | all pass at the current HEAD, in a run that records in that state file (rule B) |
+| the user manager's reload, the rule link, a marketplace upgrade or version check, Claude Code's updater or the overlay's installer (each in `~/.dotfiles` only), mise, Bun or the pin check failed | `TOOLS NOT INSTALLED` | all pass at the current HEAD, in a run that records in that state file (rule B) |
 | `scripts/knives-registry-render --if-changed` failed or ran past `--check-timeout`; the report holds its output and says whether the copy kept what it held | `KNIVES REGISTRY NOT WRITTEN` | a later `~/.dotfiles` run on main renders, or finds nothing to write |
 | `git fetch`, or `jj git fetch` in a colocated checkout, failed on 3 runs in a row (`--fetch-grace`) | `CANNOT FETCH origin/main` | a fetch passes |
 
 All of one run's new conditions go in one report. Its headline considers **all open conditions**:
 if only tools or registry conditions remain open and HEAD is at origin/main, it says
-`<host> is on main, but a post-update step failed`. Any open fetch, dirty-checkout, sync,
-ancestry, kept-file, or merge condition keeps `DOTFILES NOT FOLLOWING MAIN on <host>`. A
+`<host> is on main, but a post-update step failed`; with the overlay's condition open too, it says
+`<host> is on main, but its private overlay is not followed`. A run that step 0 held is never on
+main. Any open fetch, dirty-checkout, sync, ancestry, kept-file, or merge condition keeps
+`DOTFILES NOT FOLLOWING MAIN on <host>`. A
 condition that still holds is not reported again; a cleared one is reported once
 (`DOTFILES FOLLOWING MAIN AGAIN`). A report goes to the run's own output, which the unit's journal
 keeps, and nowhere else: the follower sends no Envoy message and no alert. The state file holds
@@ -313,7 +307,7 @@ the state file's inode changes at every commit.
 one locks `state.json.lock`, so a run of each at the same time would not exclude each other.
 Before the first run of this version, let any running old run finish, hand runs included, and
 start no old one meanwhile. The timer never starts a run while its last one is still active, so
-on sami-devbox, where an old run fast-forwards the checkout to this version itself, only a hand
+on a machine where an old run fast-forwards the checkout to this version itself, only a hand
 run can overlap: start no hand run (old or new) from the time the commit lands until
 `systemctl --user is-active dotfiles-follow.service` no longer says `activating` and no old hand
 run is left (`pgrep -af dotfiles-follow`). After that every run takes the same lock.
@@ -321,73 +315,53 @@ run is left (`pgrep -af dotfiles-follow`). After that every run takes the same l
 ## Tests
 
 `python3 -m unittest scripts.tests.test_dotfiles_follow scripts.tests.test_dotfiles_follow_marketplace scripts.tests.test_omp_marketplace_installer scripts.tests.test_dotfiles_follow_jj scripts.tests.test_dotfiles_install_lock scripts.tests.test_dotfiles_tools`:
-the follower cases build a throwaway origin and clone with the real provision and check scripts,
-and stand-in `mise`, `knives` and `bun`. Refusal cases assert that HEAD, the index and each file
-are unchanged. Marketplace cases use the fake omp of
-`scripts/tests/fake_omp.py` (below) as `shims/omp`, set to rewrite the tracked lock on every call,
-so a clean lock after a run shows that follow put it back. They cover upgrades, a plugin above its
-entry (no omp command for it), one upgraded above its entry (a pass), one still below after its
-upgrade (a failure), 0.3.10 above 0.3.9, versions that are not dotted numbers,
-Bun/unchanged/unregistered skips, aggregated failures, decoding, ambiguous sources, report
-classification, timeout cleanup and recovery from arbitrary dirty-lock contents before a
-fast-forward or a same-HEAD retry, including an interrupted durable checkpoint. The
-installer module runs `install_marketplace_plugin` and its version reads and comparison, taken
-from `installers/omp.sh`, under `set -euo pipefail` with a stub `omp` on `PATH`: the same version
-cases, and a failed catalog refresh, install or upgrade still reports omp's exit status and leaves
-the lock as committed. Both modules check the shared version table,
+the follower cases build a throwaway origin and clone, with a private overlay at `.secrets` that is
+a clone of a bare repository of its own, and stand-in `mise`, `knives`, `bun` and `systemctl`.
+Refusal cases assert that HEAD, the index and each file are unchanged. `OverlayFollow` checks
+step 0: a behind overlay fast-forwards before the checkout does; a dirty overlay behind its
+upstream, one with no upstream, a failed fetch and a diverged overlay hold the checkout's
+fast-forward; an overlay ahead of its upstream holds nothing; and a `~/.dotfiles` with no overlay
+reports it and moves, while another checkout with none only logs it; an overlay at its tip with no
+`dotfiles/env.sh` is reported, holds nothing and clears once the file arrives; and a fast-forward of
+the overlay alone runs the tools step. `ToolsHooks` checks the tools step's order, the user
+manager's reload and its no-manager case, `scripts/overlay-relink` before the reload, Claude
+Code's updater and the overlay's installer, and that another checkout runs none of them. `PinCheck` checks both pin lines
+and their failures. Marketplace cases use the fake omp of `scripts/tests/fake_omp.py` (below) as
+`shims/omp`, set to rewrite the tracked lock on every call, so a clean lock after a run shows that
+follow put it back. They cover upgrades, a plugin above its entry (no omp command for it), one
+upgraded above its entry (a pass), one still below after its upgrade (a failure), 0.3.10 above
+0.3.9, versions that are not dotted numbers, Bun/unchanged/unregistered skips, aggregated
+failures, decoding, ambiguous sources, report classification, timeout cleanup and recovery from
+arbitrary dirty-lock contents before a fast-forward or a same-HEAD retry, including an interrupted
+durable checkpoint. The installer module runs `install_marketplace_plugin` and its version reads
+and comparison, taken from `installers/omp.sh`, under `set -euo pipefail` with a stub `omp` on
+`PATH`: the same version cases, and a failed catalog refresh, install or upgrade still reports
+omp's exit status and leaves the lock as committed. Both modules check the shared version table,
 `scripts/tests/marketplace_version_cases.py`, for dotted-number strings and other equal JSON values
 of the same type, including reordered objects. Its per-tool empty rows record follow's comparison
 result and the installer's existing empty-argument result after it reads null, missing, or empty
 strings. Number spelling, such as 1.10 against 1.1, can differ between jq and Python and is out of
 scope, so no shared row requires agreement on it. Its raw rows are written into the two files as
 JSON text, so the installer reads them as stored.
-The marketplace, team catalog and jj cases share one fake omp, `scripts/tests/fake_omp.py`. It
-models the Oh My Pi that `mise.toml` pins (18.18.6): `plugin marketplace list` prints that
-release's text; `plugin marketplace update` refuses an update across a change of the catalog's
-name; `plugin marketplace add` registers the catalog under its current name beside any other;
-`plugin install` refuses a plugin installed under another ID, and installs nothing while the lock
-holds the plugin's name; and a command it does not model exits 99. A JSON state file holds its
-registrations, the catalog's current name and the failures a case asks for; its call log holds
-each call's arguments and whether the profile variables were set. The fixtures in
-`scripts/tests/omp-marketplace-list/` are that release's own output of
-`omp plugin marketplace list`, captured from it: no registration, one, two, and two in colour.
-`MarketplaceList` reads each with `marketplace_registrations`, checks that text of any other shape
-raises, and checks that the fake prints the bytes of the three fixtures without colour.
-`TeamCatalogStep` runs the team catalog step on a machine of its own for each case, through the
-sync's call (`--team-catalog`), the installer's (`--installer`) or follow's run. Most cases check
-the exact omp calls, the installed records and registrations after the run, the failures and exit
-status, and that the lock holds HEAD's bytes. A change of name moves the four, also when the
-lock's refusal of an install exits 1 and when the registration is spelled as a URL; with no change
-of name, a second run after a move included, the step fetches once and changes nothing; a failed
-fetch uninstalls nothing and removes no registration; the updates go in list order until one
-succeeds; a failed install keeps the old registration, and the next run ends the move through the
-new one; with no registration and none of the four the sync's call fetches nothing, and the
-installer installs all four; a plugin under an unregistered name, or whose old registration is
-gone, is moved, and one of another repository's catalog is not; a failed uninstall, an install
-that exits 0 and installs nothing, and a moved plugin below the lock are failures; the installer
-and follow upgrade a plugin below the lock, and the sync's call does not; the sync's call with no
-move keeps an uncommitted edit of the lock byte for byte, and follow's run puts back a lock a
-killed run left; SIGTERM kills the running command and puts the lock back; a spent budget starts
-no more commands; a `legion` profile stops the sync's call only; the sync's call clears the
-profile variables and the installer's call keeps them; a `list` output of no known shape is a
-failure; and without a lock the mode runs no omp command.
-`TeamCatalogFollow` runs the step through follow's run on the marketplace fixture: a failed fetch
-opens `TOOLS NOT INSTALLED`, and the next run moves the four and clears it; with no change of name
-the catalog is fetched once; a plugin of the team catalog outside the four gets no second update;
-a failed install opens `TOOLS NOT INSTALLED`; and a plugin of another repository's catalog keeps
-its update and upgrade.
-`TeamCatalogCall`, in the installer module, runs `install_team_catalog`, taken from
-`installers/omp.sh`, under `set -euo pipefail` with a copy of the real `scripts/dotfiles-follow`
-and the fake on `PATH`: a change of name moves the four, a failed install is reported and the
-installer goes on, a home with none of the four gets all four, and with no change of name the
-catalog is fetched once.
-`TeamCatalogTools`, in `test_dotfiles_tools`, runs `dotfiles-sync`'s tools step with the real
-`scripts/dotfiles-follow` and the fake as `shims/omp`: the move runs after Bun; a failed install
-fails the sync and keeps the move; another checkout, and a checkout without
-`scripts/dotfiles-follow`, fetch nothing; a failed Bun runs no omp command; and without
-`omp/plugins/package.json` the step runs after mise.
+The marketplace and jj cases share one fake omp, `scripts/tests/fake_omp.py`. It models the
+`plugin` commands of the Oh My Pi that `mise.toml` pins: `plugin marketplace update` fetches a
+registered catalog, `plugin upgrade` raises a plugin to the catalog's version, and a command it
+does not model exits 99. A JSON state file holds its registrations and the failures a case asks
+for; its call log holds each call's arguments and whether the profile variables were set.
+`OverlayInstallerTools`, in `test_dotfiles_tools`, runs `dotfiles-sync`'s tools step: the overlay's
+installer runs last, after Claude Code's updater, and its exit status is the step's; another
+checkout, and a `~/.dotfiles` with no overlay installer, run none and say so.
+`test_overlay_relink` runs `scripts/overlay-relink` in a scratch `$HOME`: a dangling unit link into
+the checkout moves to the overlay's copy, and its enable link reads it again; one the overlay lacks
+stays with one line; a live unit link and one outside the checkout stay; an old gws or mailbox link,
+by either spelling of the checkout, moves to the overlay's copy; without the copy it stays with one
+line; a file, a link elsewhere or no link is left alone.
+`test_omp_link_rules` runs `scripts/omp-link-rules` in a scratch `$HOME`: public and overlay rules,
+a rule of the checkout winning over the overlay's, the memory-graph rule's move to the overlay
+(either spelling of the old link, and the overlay without the rule), the record that brings the
+link back once a stale overlay is pulled, and the removal of its own dangling links only.
 The jj cases use a real colocated jj checkout whose `@` holds two local files, and check that the
-files keep their bytes and nothing is pushed.
+files keep their bytes and nothing is pushed; a dirty overlay behind its upstream holds the sync.
 The registry cases (`KnivesRegistry`, and `JjKnivesRegistry` in the jj module) run the real
 `scripts/knives-registry-render` and work out the copy it must leave without running it
 (`RegistryCopy`, which `test_dotfiles_tools` and `test_knives_installer` use too). A pull that
@@ -418,7 +392,7 @@ its control, the next `~/.dotfiles` run, clears it.
 in `~/.dotfiles` opens `TOOLS NOT INSTALLED`, a run of another clone on that state file whose mise
 and Bun pass leaves it open, and the next `~/.dotfiles` run, whose link passes, runs the linker once
 and clears it; one row's clone is at `~/.dotfiles`' HEAD and the other's at a HEAD of its own. In
-another clone the pass line names the skipped rules and marketplace plugins.
+another clone the pass line names the skipped parts.
 `test_only_home_dotfiles_upgrades_marketplace_plugins` (`MarketplacePlugins`): another clone and
 `~/.dotfiles` each hold lock entries above the installed records. The run of the other clone makes
 no `shims/omp` call and logs
@@ -460,12 +434,12 @@ a run of another clone on that file, which records its run there (rule B), leave
 (review 21), and its control, a `~/.dotfiles` run that renders, clears it.
 `test_a_hooks_incident_an_older_version_wrote_is_dropped`: one run of `main()` on a state file
 that holds a `hooks` incident leaves no incident and `last_outcome` `ok`.
-`SendsNothing` runs the follower as each unit runs it (`main()` in a child): the dev box's unit with
-a `BOX_HEALTH_OWNER`, and oryx's unit as its user manager still runs it, with `--no-hook-sweep`.
+`SendsNothing` runs the follower as each unit runs it (`main()` in a child): the unit with a
+`BOX_HEALTH_OWNER`, and oryx's unit as its user manager still runs it, with `--no-hook-sweep`.
 With `ENVOY_URL` at a local listener and an `ENVOY_TOKEN` set, each opens a condition, and the
 listener must receive no request and the report must be in the run's output.
 The install-lock cases run follow's `install_tools`, `dotfiles-sync --tools`, `agent-session`, the
 two mise installers and `shims/knives` with one stand-in `mise` that fails when two installs run at
 once. They check that the installs never overlap, that a knives call under an install does not
 wait on its lock, and that each of follow's tools commands (mise, Bun, the marketplace step's omp
-calls, the pin check) gets the `.bashrc`'s `MISE_CACHE_DIR`.
+calls, the pin check's `mise ls --missing`) gets the `.bashrc`'s `MISE_CACHE_DIR`.

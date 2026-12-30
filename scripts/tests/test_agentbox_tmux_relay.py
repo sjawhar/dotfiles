@@ -106,8 +106,7 @@ class TmuxRelay(unittest.TestCase):
 
     def test_each_box_gets_its_own_socket_its_own_unit_and_the_guard(self) -> None:
         """The relay is per box, so a kill can be attributed, and it runs the guard, not a byte
-        relay to the tmux socket: one shared relay could say only that `a box` asked
-        (dispatch://INFRA-1192)."""
+        relay to the tmux socket: one shared relay could say only that `a box` asked."""
         unit = self.relay_unit({"TMUX": f"{self.default},4241,3", "TMUX_PANE": "%47"},
                                box="agentbox-aaaabbbbcccc")
         self.assertEqual(unit[0], "agentbox-tmux-agentbox-aaaabbbbcccc")

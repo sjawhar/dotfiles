@@ -404,19 +404,18 @@ scripts/fleet-alert, AGENT_CLEAN_ALERT (~/.dotfiles/scripts/fleet-alert in that 
 the message on its stdin, as program agent-clean, under agent-clean/<host>/failed/<run> for a failed
 run, or agent-clean/<host>/disk-low for low disk. The run is systemd's INVOCATION_ID, or the start
 time outside systemd. The alert sink posts one line per key and UTC day: failed runs post separately,
-while repeated low-disk notices and retries on the same day do not. superfans/alert-areas.yaml in
-theorem-labs/agent-infra gives the program its fan, the
-cloud fan, whose area is the infrastructure agents run on: dispatch://INFRA-7300's approved R2 has
-alerts reach each fan through Slack, and no alert route names a fan's role. The helper publishes to
-its default route, the alert sink's topic as the account the sink lets publish, the two values
-theorem-labs/agent-infra's omp-session-sql/failed.sh names (FLEET_ALERT_TOPIC and
-FLEET_ALERT_PUBLISHER override them), with that user's Application Default Credentials. As root the
+while repeated low-disk notices and retries on the same day do not. The alert sink gives the program
+its fan, the cloud fan, whose area is the infrastructure agents run on: alerts reach each fan through
+Slack, and no alert route names a fan's role. The helper publishes to the alert sink's topic as the
+account the sink lets publish, FLEET_ALERT_TOPIC and FLEET_ALERT_PUBLISHER (scripts/fleet-alert says
+where it reads them), with that user's Application Default Credentials. As root the
 helper runs as the box user, never as root: through runuser, in a clean environment of that user's
 (HOME, USER, LOGNAME, a PATH of that home's tools and /usr/bin, where gcloud is, LANG), so it takes
-the default route. Otherwise it runs as this user, in this environment. Each run is cut off after
+the route that user's own setup gives, never one from root's environment. Otherwise it runs as this
+user, in this environment. Each run is cut off after
 AGENT_CLEAN_ALERT_SECONDS (default 120 s). Until this
 change the notices went over Envoy, to the retired box-health lead's role and then to a fixed
-session, and reached nobody (dispatch://INFRA-2397).
+session, and reached nobody.
 
 What came of a notice is said, and is one of two. Posted (the helper exited 0: Pub/Sub took it):
 `told #fleet-alerts: <message>`, and the log's `told` is the message. Not posted (any other exit, or
@@ -1866,8 +1865,8 @@ NAMESPACE_PASSES = 3
 def namespace_tables(scan: Scan, namespaces: dict[str, list[tuple[str, str]]]) -> None:
     """The unix socket table of each of NAMESPACES, read through the threads the scan saw in it
     (namespace_table). One whose threads are all gone or have left by then (dockerd's threads enter a
-    container's namespace and go back: on sami-devbox on 2026-12-19 that stopped scratch-mktemp,
-    INFRA-9309) may have another thread in it now, one that came after the scan listed PROC (a child
+    container's namespace and go back: on sami-devbox on 2026-12-19 that stopped scratch-mktemp)
+    may have another thread in it now, one that came after the scan listed PROC (a child
     that inherited a bound socket, a joiner by nsenter or docker exec): a pass over every
     thread (threads_in) looks for one and reads the table through it, and another pass follows while
     the threads a pass found are gone or have left before the read, up to NAMESPACE_PASSES passes in

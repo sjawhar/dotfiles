@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """A box cannot kill the host tmux server, or a pane that is not its own, through its relay.
 
-Every agent box is given the host's tmux server so a boxed lead can drive other sessions' panes
-(dispatch://INFRA-702). That also gave every box `kill-server`: at 16:53:58Z on 2026-11-04 the
+Every agent box is given the host's tmux server so a boxed lead can drive other sessions' panes. That
+also gave every box `kill-server`: at 16:53:58Z on 2026-11-04 the
 host server died and took every pane on sami-devbox with it, and the relaunches that followed
-cost another 74 minutes (dispatch://INFRA-1192).
+cost another 74 minutes.
 
 So the relay no longer carries tmux's protocol: `scripts/agentbox-tmux-guard` answers the box's
 socket, refuses the kills that would end another session, and runs everything else with the
@@ -217,7 +217,7 @@ class TmuxGuard(unittest.TestCase):
 
         A new pane takes the host SERVER's environment, not the box's, so a box's `new-window`
         made a host pane with no session marker at all and every identity shim in it read the
-        person's own login (dispatch://INFRA-1538, rounds 3 and 4). The relay adds the marker it
+        person's own login (review rounds 3 and 4). The relay adds the marker it
         knows for certain, the box, whatever shim the box runs: with `-e` for the commands that
         make a pane, and with an `env` prefix for run-shell and the rest, which take no -e.
         """
@@ -287,7 +287,7 @@ class TmuxGuard(unittest.TestCase):
         """tmux expands `#{…}` and `#S`, `#T` and the rest in a run-shell argument AFTER the
         relay has quoted it, so a format value holding a quote — a server option, a window
         title any program can set — ended the quoted word and the rest ran in tmux's own
-        unmarked shell (round 6 of dispatch://INFRA-1538). The command travels in a file now,
+        unmarked shell (review round 6). The command travels in a file now,
         so tmux reads nothing in it at all."""
         sentinel = self.root / "escaped.txt"
         out = self.root / "format.txt"
@@ -320,7 +320,7 @@ class TmuxGuard(unittest.TestCase):
     def test_a_queued_command_survives_a_later_failure_in_the_same_call(self) -> None:
         """Nothing but the file's own first line removes it. Removing it by age, or because the
         tmux call exited non-zero, would take the file of a command tmux has only QUEUED —
-        `run-shell -b -d 1` here — and lose the work (round 9 of dispatch://INFRA-1538)."""
+        `run-shell -b -d 1` here — and lose the work (review round 9)."""
         out = self.root / "queued.txt"
         done = self.box("run-shell", "-b", "-d", "1", "-t", self.box_pane,
                         f'printf "%s" queued > {out}',
@@ -335,7 +335,7 @@ class TmuxGuard(unittest.TestCase):
 
     def test_a_command_that_hands_the_server_a_tmux_command_is_refused(self) -> None:
         """if-shell runs its branch in the server, where no marker of the box's follows it, and
-        a binding or a hook a box installs outlives the box (round 5 of INFRA-1538)."""
+        a binding or a hook a box installs outlives the box (review round 5)."""
         for command in (["if-shell", "true", "new-window"],
                         ["if-shell", "-F", "1", "new-window"],
                         ["bind-key", "X", "new-window"],

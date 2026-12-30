@@ -19,7 +19,7 @@ from pathlib import Path
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "laptop" / "aws-signin"
 URL = "https://oidc.us-west-2.amazonaws.com/authorize?response_type=code&state=test"
-PROFILES = {"Profile 4": {"name": "Theorem"}, "Profile 5": {"name": "Trajectory Admin"}, "Profile 7": {"name": "trajectorylabs.net"}}
+PROFILES = {"Profile 4": {"name": "Work"}, "Profile 5": {"name": "Trajectory Admin"}, "Profile 7": {"name": "trajectorylabs.net"}}
 
 AWS_STUB = """#!/bin/bash
 if [ "$1 $2 $3 $4" = "configure get sso_session --profile" ]; then
@@ -124,7 +124,7 @@ def test_another_profile_opens_in_the_default_browser_without_the_router_in_brow
 
 def test_a_missing_chrome_profile_says_so_and_opens_the_default_browser(tmp_path: Path) -> None:
     w = world(tmp_path)
-    _ = w.local_state.write_text(json.dumps({"profile": {"info_cache": {"Profile 4": {"name": "Theorem"}}}}))
+    _ = w.local_state.write_text(json.dumps({"profile": {"info_cache": {"Profile 4": {"name": "Work"}}}}))
 
     result = w.run("sso", "login", "--profile", "management")
 

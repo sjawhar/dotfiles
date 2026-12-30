@@ -33,18 +33,17 @@ removes the old oryx template instances, installs `forward-oryx`, and enables
 and restarts the single daemon and browser relay. The Chrome extension installs
 at `~/.omp/browser-relay/extension` regardless of the invoking omp profile;
 Flatpak Chrome receives read-only access to that same directory. The generic
-templates and the devbox pair configs, keys and SSH configuration remain. The
-laptop channels become available to each VM when that VM completes step 3;
-coordinate steps 2 and 3 as one migration window.
+templates, keys and SSH configuration remain; the repository no longer holds
+per-pair devbox configs. The laptop channels become available to each VM when
+that VM completes step 3; coordinate steps 2 and 3 as one migration window.
 
 ## Migration
 
 1. Release forward with `peers`. A single `peer` stays valid, so old pairs keep working.
 
-   Complete the release, repin and distribution prerequisites above. Keep the
-   legacy `config-daemon-*.toml`, `config-serve-*.toml`,
-   `forward-daemon@.service` and `forward-tunnel@.service` in place for the
-   legacy devbox pairs.
+   Complete the release, repin and distribution prerequisites above. Keep
+   `forward-daemon@.service` and `forward-tunnel@.service` in place for any
+   legacy devbox pair whose per-machine config is still in `~/.config/forward`.
 
 2. Laptop: one `forward-daemon.service` with every Tailscale VM's IP, and
    `forward-oryx` for oryx.

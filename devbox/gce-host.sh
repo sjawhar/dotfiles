@@ -2,6 +2,8 @@
 set -euo pipefail
 # shellcheck source=installers/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../installers/lib.sh"
+# shellcheck source=scripts/overlay-env.sh
+. "${DOTFILES_DIR}/scripts/overlay-env.sh"
 
 DEVBOX_DIR="${DOTFILES_DIR}/devbox"
 DEVBOX_UID=1000
@@ -70,6 +72,31 @@ for name in state cold; do
         || die "$dev holds no XFS after 10 min: has the VM's startup script run? (journalctl -u google-startup-scripts)"
 done
 
+# gce-disks binds each lane DEVBOX_LANE_BINDS names (space-joined; /NAME from /mnt/nvme/NAME). It runs
+# as root at boot, before a checkout is sure to be readable, so the value goes from the private
+# overlay to the file its unit reads (EnvironmentFile=). A value the caller sets wins. With neither,
+# the file an earlier install wrote stays as it is, and with no file no lane is bound.
+gce_disks_defaults=/etc/default/gce-disks
+if [[ -n "${DEVBOX_LANE_BINDS:-}" ]] || DEVBOX_LANE_BINDS="$(dotfiles_overlay_value DEVBOX_LANE_BINDS)"; then
+    [[ "$DEVBOX_LANE_BINDS" =~ ^[A-Za-z0-9._\ -]*$ ]] \
+        || die "DEVBOX_LANE_BINDS holds a character other than letters, digits, '.', '_', '-' and spaces: $DEVBOX_LANE_BINDS"
+    lanes="$DEVBOX_LANE_BINDS"
+    printf '%s\n' "# The lanes gce-disks binds from the state disk, written by devbox/gce-host.sh." \
+        "DEVBOX_LANE_BINDS=\"$lanes\"" >"$gce_disks_defaults.new"
+    chmod 644 "$gce_disks_defaults.new"
+    mv -f "$gce_disks_defaults.new" "$gce_disks_defaults"
+    echo "gce-host.sh: $gce_disks_defaults: DEVBOX_LANE_BINDS=\"$lanes\""
+else
+    dotfiles_overlay_missing "DEVBOX_LANE_BINDS (the lanes gce-disks binds from the state disk)"
+    if [[ -f "$gce_disks_defaults" ]]; then
+        lanes="$(sed -nE 's/^DEVBOX_LANE_BINDS="?([^"]*)"?$/\1/p' "$gce_disks_defaults")"
+        echo "gce-host.sh: $gce_disks_defaults stays as an earlier install wrote it: DEVBOX_LANE_BINDS=\"$lanes\""
+    else
+        lanes=""
+        echo "gce-host.sh: no $gce_disks_defaults, so gce-disks binds no lane"
+    fi
+fi
+
 home_was_bound=""
 mountpoint -q /home && home_was_bound=1
 install -m 755 "$DEVBOX_DIR/gce-disks" /usr/local/sbin/gce-disks
@@ -87,13 +114,16 @@ systemctl restart gce-disks.service || {
     journalctl -u gce-disks.service -b --no-pager -n 50 >&2
     die "gce-disks.service failed (above)"
 }
-for m in /mnt/nvme /mnt/durable /mnt/scratch /home /theorem /theorem-ext4 /theorem-xfs; do findmnt -no TARGET,SOURCE,FSTYPE --mountpoint "$m"; done
+read -ra lane_mounts <<<"$lanes"
+for m in /mnt/nvme /mnt/durable /mnt/scratch /home "${lane_mounts[@]/#//}"; do findmnt -no TARGET,SOURCE,FSTYPE --mountpoint "$m"; done
 for m in /tmp /var/tmp; do findmnt -no TARGET,SOURCE,FSTYPE --mountpoint "$m" || echo "$m: the boot disk's until the next boot"; done
 swapon --show
 
-journald_conf=/etc/systemd/journald.conf.d/50-sami-devbox.conf
-if ! cmp -s "$DEVBOX_DIR/journald-cap.conf" "$journald_conf"; then
+journald_conf=/etc/systemd/journald.conf.d/50-devbox.conf
+journald_old=/etc/systemd/journald.conf.d/50-sami-devbox.conf
+if [[ -e "$journald_old" ]] || ! cmp -s "$DEVBOX_DIR/journald-cap.conf" "$journald_conf"; then
     install -D -m 644 "$DEVBOX_DIR/journald-cap.conf" "$journald_conf"
+    rm -f "$journald_old"
     systemctl restart systemd-journald.service
 fi
 journalctl --disk-usage
@@ -152,12 +182,13 @@ if ! cmp -s "$DEVBOX_DIR/user-manager-restart.conf" "$manager_restart_conf"; the
     echo "gce-host.sh: installed $manager_restart_conf"
 fi
 
-sudoers=/etc/sudoers.d/90-sami-devbox-operator
-printf '%s\n' "# $devbox_user, the devbox operator (devbox/gce-host.sh, dispatch://INFRA-993)." \
+sudoers=/etc/sudoers.d/90-devbox-operator
+printf '%s\n' "# $devbox_user, the devbox operator (devbox/gce-host.sh)." \
     "$devbox_user ALL=(ALL:ALL) NOPASSWD:ALL" >"$sudoers.new"
 chmod 440 "$sudoers.new"
 visudo -cqf "$sudoers.new" || die "sudoers: $sudoers.new does not parse"
 mv -f "$sudoers.new" "$sudoers"
+rm -f /etc/sudoers.d/90-sami-devbox-operator
 
 sed -i 's/^ENABLED="false"/ENABLED="true"/' /etc/default/sysstat
 systemctl enable --now sysstat.service

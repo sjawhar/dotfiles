@@ -19,22 +19,19 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.tests import fake_omp
 from scripts.tests.marketplace_version_cases import CASES, EMPTY_CASES, MISSING, RAW_CASES
 
 
 INSTALLER = Path(__file__).resolve().parents[2] / "installers/omp.sh"
-FOLLOW_SCRIPT = Path(__file__).resolve().parents[2] / "scripts/dotfiles-follow"
-PLUGIN = "engineering@agent-skills"
-MARKETPLACE = "theorem-labs/verification-skills"
-CATALOG = "agent-skills"
+PLUGIN = "example-plugin@example-skills"
+MARKETPLACE = "example-org/example-skills"
+CATALOG = "example-skills"
 FUNCTION_NAMES = (
     "marketplace_version_text",
     "marketplace_plugin_version",
     "marketplace_lock_version",
     "marketplace_version_at_least",
     "install_marketplace_plugin",
-    "install_team_catalog",
 )
 
 FAKE_OMP = r'''#!/usr/bin/env bash
@@ -161,7 +158,7 @@ class OmpMarketplaceInstaller(unittest.TestCase):
     ) -> None:
         self.log_path.unlink(missing_ok=True)
         self.lock_bytes = (
-            json.dumps({"plugins": {"engineering": {"version": want}}, "settings": {}}, separators=(",", ":"))
+            json.dumps({"plugins": {"example-plugin": {"version": want}}, "settings": {}}, separators=(",", ":"))
             + "\n"
         ).encode()
         self.lock_path.write_bytes(self.lock_bytes)
@@ -245,8 +242,8 @@ class OmpMarketplaceInstaller(unittest.TestCase):
         skip = self.home / ".config/omp/skip-marketplaces"
         skip.parent.mkdir(parents=True)
         for text, skipped in (
-            (f"# no Theorem skills here\n  {MARKETPLACE}  # HOME-383\ntheorem-labs/core-ops\n", True),
-            (f"# {MARKETPLACE}\ntheorem-labs/core-ops\n", False),
+            (f"# no example skills here\n  {MARKETPLACE}  # a note\nexample-org/other-tools\n", True),
+            (f"# {MARKETPLACE}\nexample-org/other-tools\n", False),
         ):
             with self.subTest(skipped=skipped):
                 self.prepare(None, "0.3.1")
@@ -266,7 +263,7 @@ class OmpMarketplaceInstaller(unittest.TestCase):
 
         self.assert_step(
             result,
-            ["plugin marketplace list", "plugin marketplace update agent-skills"],
+            ["plugin marketplace list", "plugin marketplace update example-skills"],
             [],
         )
 
@@ -277,10 +274,10 @@ class OmpMarketplaceInstaller(unittest.TestCase):
 
         self.assert_step(
             result,
-            ["plugin marketplace list", "plugin marketplace update agent-skills"],
+            ["plugin marketplace list", "plugin marketplace update example-skills"],
             [
-                "omp: marketplace agent-skills no longer resolves; "
-                "engineering@agent-skills is pinned at 0.3.2 and cannot be upgraded"
+                "omp: marketplace example-skills no longer resolves; "
+                "example-plugin@example-skills is pinned at 0.3.2 and cannot be upgraded"
             ],
         )
 
@@ -293,11 +290,11 @@ class OmpMarketplaceInstaller(unittest.TestCase):
             result,
             [
                 "plugin marketplace list",
-                "plugin marketplace update agent-skills",
-                "plugin upgrade engineering@agent-skills",
+                "plugin marketplace update example-skills",
+                "plugin upgrade example-plugin@example-skills",
             ],
             [
-                "omp: engineering@agent-skills is 0.3.0, below 0.3.1, "
+                "omp: example-plugin@example-skills is 0.3.0, below 0.3.1, "
                 "the lowest version omp-plugins.lock.json records"
             ],
         )
@@ -311,8 +308,8 @@ class OmpMarketplaceInstaller(unittest.TestCase):
             result,
             [
                 "plugin marketplace list",
-                "plugin marketplace update agent-skills",
-                "plugin upgrade engineering@agent-skills",
+                "plugin marketplace update example-skills",
+                "plugin upgrade example-plugin@example-skills",
             ],
             [],
         )
@@ -324,7 +321,7 @@ class OmpMarketplaceInstaller(unittest.TestCase):
 
         self.assert_step(
             result,
-            ["plugin marketplace list", "plugin marketplace update agent-skills"],
+            ["plugin marketplace list", "plugin marketplace update example-skills"],
             [],
         )
 
@@ -337,8 +334,8 @@ class OmpMarketplaceInstaller(unittest.TestCase):
             upgraded,
             [
                 "plugin marketplace list",
-                "plugin marketplace update agent-skills",
-                "plugin upgrade engineering@agent-skills",
+                "plugin marketplace update example-skills",
+                "plugin upgrade example-plugin@example-skills",
             ],
             [],
         )
@@ -351,11 +348,11 @@ class OmpMarketplaceInstaller(unittest.TestCase):
             unchanged,
             [
                 "plugin marketplace list",
-                "plugin marketplace update agent-skills",
-                "plugin upgrade engineering@agent-skills",
+                "plugin marketplace update example-skills",
+                "plugin upgrade example-plugin@example-skills",
             ],
             [
-                'omp: engineering@agent-skills is "partial", below 0.3.1, '
+                'omp: example-plugin@example-skills is "partial", below 0.3.1, '
                 "the lowest version omp-plugins.lock.json records"
             ],
         )
@@ -369,8 +366,8 @@ class OmpMarketplaceInstaller(unittest.TestCase):
             result,
             [
                 "plugin marketplace list",
-                "plugin marketplace update agent-skills",
-                "plugin upgrade engineering@agent-skills",
+                "plugin marketplace update example-skills",
+                "plugin upgrade example-plugin@example-skills",
             ],
             [],
         )
@@ -386,11 +383,11 @@ class OmpMarketplaceInstaller(unittest.TestCase):
             result,
             [
                 "plugin marketplace list",
-                "plugin marketplace update agent-skills",
-                "plugin upgrade engineering@agent-skills",
+                "plugin marketplace update example-skills",
+                "plugin upgrade example-plugin@example-skills",
             ],
             [
-                'omp: engineering@agent-skills is "2\\n", below 1, '
+                'omp: example-plugin@example-skills is "2\\n", below 1, '
                 "the lowest version omp-plugins.lock.json records"
             ],
         )
@@ -453,8 +450,8 @@ class OmpMarketplaceInstaller(unittest.TestCase):
             result,
             [
                 "plugin marketplace list",
-                "plugin marketplace update agent-skills",
-                "plugin upgrade engineering@agent-skills",
+                "plugin marketplace update example-skills",
+                "plugin upgrade example-plugin@example-skills",
             ],
             [],
         )
@@ -474,7 +471,7 @@ class OmpMarketplaceInstaller(unittest.TestCase):
 
                 self.assert_step(
                     result,
-                    ["plugin marketplace list", "plugin marketplace update agent-skills"],
+                    ["plugin marketplace list", "plugin marketplace update example-skills"],
                     [],
                 )
 
@@ -488,11 +485,11 @@ class OmpMarketplaceInstaller(unittest.TestCase):
             result,
             [
                 "plugin marketplace list",
-                "plugin marketplace update agent-skills",
-                "plugin upgrade engineering@agent-skills",
+                "plugin marketplace update example-skills",
+                "plugin upgrade example-plugin@example-skills",
             ],
             [
-                "omp: engineering@agent-skills is recorded as "
+                "omp: example-plugin@example-skills is recorded as "
                 '{"a":1}, which is not a version string'
             ],
         )
@@ -506,11 +503,11 @@ class OmpMarketplaceInstaller(unittest.TestCase):
             result,
             [
                 "plugin marketplace list",
-                "plugin marketplace update agent-skills",
-                "plugin upgrade engineering@agent-skills",
+                "plugin marketplace update example-skills",
+                "plugin upgrade example-plugin@example-skills",
             ],
             [
-                "omp: omp-plugins.lock.json records 1 for engineering@agent-skills, "
+                "omp: omp-plugins.lock.json records 1 for example-plugin@example-skills, "
                 "which is not a version string"
             ],
         )
@@ -522,10 +519,10 @@ class OmpMarketplaceInstaller(unittest.TestCase):
 
         self.assert_step(
             result,
-            ["plugin marketplace list", "plugin marketplace update agent-skills"],
+            ["plugin marketplace list", "plugin marketplace update example-skills"],
             [
-                "omp: engineering@agent-skills: omp plugin exited 8",
-                "omp: engineering@agent-skills is 0.3.0, below 0.3.1, "
+                "omp: example-plugin@example-skills: omp plugin exited 8",
+                "omp: example-plugin@example-skills is 0.3.0, below 0.3.1, "
                 "the lowest version omp-plugins.lock.json records",
             ],
         )
@@ -537,10 +534,10 @@ class OmpMarketplaceInstaller(unittest.TestCase):
 
         self.assert_step(
             result,
-            ["plugin marketplace list", "plugin install engineering@agent-skills"],
+            ["plugin marketplace list", "plugin install example-plugin@example-skills"],
             [
-                "omp: engineering@agent-skills: omp plugin exited 9",
-                "omp: installing engineering@agent-skills failed",
+                "omp: example-plugin@example-skills: omp plugin exited 9",
+                "omp: installing example-plugin@example-skills failed",
             ],
         )
         snapshots = self.lock_snapshots()
@@ -556,12 +553,12 @@ class OmpMarketplaceInstaller(unittest.TestCase):
             result,
             [
                 "plugin marketplace list",
-                "plugin marketplace update agent-skills",
-                "plugin upgrade engineering@agent-skills",
+                "plugin marketplace update example-skills",
+                "plugin upgrade example-plugin@example-skills",
             ],
             [
-                "omp: engineering@agent-skills: omp plugin exited 7",
-                "omp: engineering@agent-skills is 0.3.0, below 0.3.1, "
+                "omp: example-plugin@example-skills: omp plugin exited 7",
+                "omp: example-plugin@example-skills is 0.3.0, below 0.3.1, "
                 "the lowest version omp-plugins.lock.json records",
             ],
         )
@@ -575,10 +572,10 @@ class OmpMarketplaceInstaller(unittest.TestCase):
             result,
             [
                 "plugin marketplace list",
-                "plugin marketplace update agent-skills",
-                "plugin upgrade engineering@agent-skills",
+                "plugin marketplace update example-skills",
+                "plugin upgrade example-plugin@example-skills",
             ],
-            ["omp: engineering@agent-skills: omp plugin exited 7"],
+            ["omp: example-plugin@example-skills: omp plugin exited 7"],
         )
 
     def test_version_at_least_table(self) -> None:
@@ -602,7 +599,7 @@ class OmpMarketplaceInstaller(unittest.TestCase):
                 self.installed_path.write_text(json.dumps(installed), encoding="utf-8")
                 lock = {
                     "plugins": {
-                        "engineering": {} if want is MISSING else {"version": want},
+                        "example-plugin": {} if want is MISSING else {"version": want},
                     },
                 }
                 self.lock_path.write_text(json.dumps(lock), encoding="utf-8")
@@ -612,7 +609,7 @@ class OmpMarketplaceInstaller(unittest.TestCase):
                         "-c",
                         'set -euo pipefail; source "$1"; '
                         'if marketplace_version_at_least "$(marketplace_plugin_version "$2")" '
-                        '"$(marketplace_lock_version engineering)"; then echo yes; else echo no; fi',
+                        '"$(marketplace_lock_version example-plugin)"; then echo yes; else echo no; fi',
                         "_",
                         str(self.functions),
                         PLUGIN,
@@ -638,7 +635,7 @@ class OmpMarketplaceInstaller(unittest.TestCase):
                     encoding="utf-8",
                 )
                 self.lock_path.write_text(
-                    f'{{"plugins":{{"engineering":{{"version":{want_json_text}}}}}}}',
+                    f'{{"plugins":{{"example-plugin":{{"version":{want_json_text}}}}}}}',
                     encoding="utf-8",
                 )
                 result = subprocess.run(
@@ -647,7 +644,7 @@ class OmpMarketplaceInstaller(unittest.TestCase):
                         "-c",
                         'set -euo pipefail; source "$1"; '
                         'if marketplace_version_at_least "$(marketplace_plugin_version "$2")" '
-                        '"$(marketplace_lock_version engineering)"; then echo yes; else echo no; fi',
+                        '"$(marketplace_lock_version example-plugin)"; then echo yes; else echo no; fi',
                         "_",
                         str(self.functions),
                         PLUGIN,
@@ -691,161 +688,6 @@ class OmpMarketplaceInstaller(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, "no\n", result.stderr)
-
-
-NEW = fake_omp.NEW_NAME
-
-
-class TeamCatalogCall(unittest.TestCase):
-    """installers/omp.sh's call of the team catalog step (IN1 to IN4 of INFRA-5366's plan): the
-    extracted install_team_catalog under `set -euo pipefail`, with DOTFILES_DIR a git repository
-    that holds a copy of the real scripts/dotfiles-follow and the lock, and fake_omp's fake omp on
-    PATH."""
-
-    def setUp(self) -> None:
-        temp_dir = tempfile.TemporaryDirectory()
-        self.addCleanup(temp_dir.cleanup)
-        self.root = Path(temp_dir.name)
-        self.functions = extract_functions(self.root)
-        self.bin = fake_omp.write(self.root / "bin" / "omp").parent
-        self.dotfiles = self.root / "dotfiles"
-        follow = self.dotfiles / "scripts" / "dotfiles-follow"
-        follow.parent.mkdir(parents=True)
-        follow.write_bytes(FOLLOW_SCRIPT.read_bytes())
-        follow.chmod(FOLLOW_SCRIPT.stat().st_mode)
-        self.lock_path = self.dotfiles / "omp/plugins/omp-plugins.lock.json"
-        self.lock_path.parent.mkdir(parents=True)
-        self.lock_path.write_text(fake_omp.TEAM_LOCK)
-        (self.dotfiles / ".gitignore").write_text("omp/plugins/installed_plugins.json\n")
-        self.installed_path = self.dotfiles / "omp/plugins/installed_plugins.json"
-        self.state_path = self.root / "omp-state.json"
-        self.log_path = self.root / "omp-calls.jsonl"
-        home = self.root / "home"
-        tmp = self.root / "tmp"
-        home.mkdir()
-        tmp.mkdir()
-        self.env = {
-            "HOME": str(home),
-            "DOTFILES_DIR": str(self.dotfiles),
-            "PATH": f"{self.bin}:/usr/local/bin:/usr/bin:/bin",
-            "TMPDIR": str(tmp),
-            "FAKE_OMP_STATE": str(self.state_path),
-            "FAKE_OMP_LOG": str(self.log_path),
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_AUTHOR_NAME": "t",
-            "GIT_AUTHOR_EMAIL": "t@example.com",
-            "GIT_COMMITTER_NAME": "t",
-            "GIT_COMMITTER_EMAIL": "t@example.com",
-        }
-        for args in (("init", "-q"), ("add", "-A"), ("commit", "-q", "-m", "dotfiles")):
-            subprocess.run(["git", "-C", str(self.dotfiles), *args], env=self.env, check=True, capture_output=True)
-
-    def machine(self, installed: dict[str, str], registrations: list[list[str]], catalog: str, **state: object) -> None:
-        fake_omp.write_installed(self.installed_path, installed)
-        fake_omp.write_state(self.state_path, {
-            "registrations": registrations,
-            "catalogs": {MARKETPLACE: {"name": catalog}},
-            **state,
-        })
-
-    def install(self) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["bash", "-c", 'set -euo pipefail; source "$1"; install_team_catalog; echo INSTALLER-STEP-RETURNED', "_", str(self.functions)],
-            capture_output=True,
-            text=True,
-            env=self.env,
-            check=False,
-            timeout=120,
-        )
-
-    def calls(self) -> list[list[str]]:
-        return fake_omp.read_args(self.log_path)
-
-    def installed(self) -> dict[str, object]:
-        return fake_omp.read_installed(self.installed_path)
-
-    def registrations(self) -> list[list[str]]:
-        return fake_omp.read_registrations(self.state_path)
-
-    def assert_returned(self, result: subprocess.CompletedProcess[str]) -> None:
-        """install.sh goes on after the step, and the lock holds its committed bytes."""
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout.splitlines()[-1:], ["INSTALLER-STEP-RETURNED"], result.stdout + result.stderr)
-        self.assertEqual(self.lock_path.read_text(), fake_omp.TEAM_LOCK)
-
-    def test_in1_a_change_of_name_moves_the_four(self) -> None:
-        self.machine({ident: "0.2.0" for ident in fake_omp.ids(CATALOG)}, [[CATALOG, MARKETPLACE]], NEW)
-
-        result = self.install()
-
-        self.assert_returned(result)
-        self.assertEqual(self.calls(), fake_omp.move_calls(CATALOG, NEW))
-        self.assertEqual(self.installed(), {ident: "0.2.0" for ident in fake_omp.ids(NEW)})
-        self.assertEqual(self.registrations(), [[NEW, MARKETPLACE]])
-        self.assertEqual(result.stderr, "")
-
-    def test_in2_a_failed_install_is_reported_and_the_installer_goes_on(self) -> None:
-        self.machine(
-            {ident: "0.2.0" for ident in fake_omp.ids(CATALOG)}, [[CATALOG, MARKETPLACE]], NEW, fail={"install": [f"tasks@{NEW}"]},
-        )
-
-        result = self.install()
-
-        self.assert_returned(result)
-        lines = result.stderr.splitlines()
-        self.assertTrue(
-            [line for line in lines if line.startswith("dotfiles-follow: team catalog: ") and f"plugin install tasks@{NEW}" in line],
-            result.stderr,
-        )
-        self.assertTrue([line for line in lines if line.startswith("omp: the team catalog step exited 1")], result.stderr)
-        others = ("verification", "engineering", "dev-infra")
-        self.assertEqual(self.installed(), {ident: "0.2.0" for ident in fake_omp.ids(NEW, others)})
-        self.assertEqual(self.registrations(), [[CATALOG, MARKETPLACE], [NEW, MARKETPLACE]])
-
-    def test_in3_a_home_with_none_of_the_four_gets_all_four(self) -> None:
-        self.machine({}, [], NEW)
-
-        result = self.install()
-
-        self.assert_returned(result)
-        self.assertEqual(self.calls(), [
-            ["plugin", "marketplace", "list"],
-            ["plugin", "marketplace", "add", MARKETPLACE],
-            ["plugin", "marketplace", "list"],
-            *(["plugin", "install", ident] for ident in fake_omp.ids(NEW)),
-        ])
-        self.assertEqual(self.installed(), {ident: "0.2.0" for ident in fake_omp.ids(NEW)})
-        self.assertEqual(self.registrations(), [[NEW, MARKETPLACE]])
-        self.assertEqual(result.stderr, "")
-
-    def test_in4_no_change_of_name_fetches_the_catalog_once(self) -> None:
-        self.machine({ident: "0.2.0" for ident in fake_omp.ids(CATALOG)}, [[CATALOG, MARKETPLACE]], CATALOG)
-
-        result = self.install()
-
-        self.assert_returned(result)
-        self.assertEqual(self.calls(), [["plugin", "marketplace", "list"], ["plugin", "marketplace", "update", CATALOG]])
-        self.assertEqual(self.installed(), {ident: "0.2.0" for ident in fake_omp.ids(CATALOG)})
-        self.assertEqual(result.stderr, "")
-
-    def test_renamed_catalog_respects_the_machine_skip_list(self) -> None:
-        installed = {ident: "0.2.0" for ident in fake_omp.ids(CATALOG)}
-        self.machine(installed, [[CATALOG, MARKETPLACE]], NEW)
-        config = self.root / "config"
-        self.env["XDG_CONFIG_HOME"] = str(config)
-        skip = config / "omp/skip-marketplaces"
-        skip.parent.mkdir(parents=True)
-        skip.write_text(f"# Skip the team catalog\n  {MARKETPLACE}\t # Leave the old install alone\n")
-
-        result = self.install()
-
-        self.assert_returned(result)
-        self.assertEqual(self.calls(), [])
-        self.assertEqual(self.installed(), installed)
-        self.assertEqual(self.registrations(), [[CATALOG, MARKETPLACE]])
-        self.assertIn("nothing fetched", result.stdout)
-        self.assertEqual(result.stderr, "")
 
 
 if __name__ == "__main__":

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Running a shim in a session with, and without, a controlling terminal (INFRA-1538, INFRA-4089).
+"""Running a shim in a session with, and without, a controlling terminal.
 
 The identity shims take a command that arrives over SSH in a session with no controlling terminal
 (`ssh host cmd`) for an agent's. The session's terminal decides, not this command's stdin and not
 `SSH_TTY` alone: sshd gives a person's interactive session a terminal, tmux gives every pane one,
 and every process of that session has it as its controlling terminal, piped stdin included. A tmux
 server started before `.tmux.conf` carried `SSH_TTY` gives its panes `SSH_CONNECTION` without
-`SSH_TTY`, and that alone took a person's own pane for an agent's (dispatch://INFRA-4089).
+`SSH_TTY`, and that alone took a person's own pane for an agent's.
 
 So every case runs in a session of its own, which has the pty it names as its controlling terminal
 or none at all, and names its own stdin too: a case must never be decided by the terminal, or the

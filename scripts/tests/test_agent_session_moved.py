@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """scripts/agent-session refuses to resume a session `agentbox move --to` moved off this machine.
 
-One session id must never run on two machines at once (dispatch://INFRA-993, R4). The move leaves
+One session id must never run on two machines at once. The move leaves
 `agentbox-moved` in the session's own directory (its transcript path without `.jsonl`) and the same
 file as ~/.omp/agentbox-moved/<id>; every omp launcher here comes through agent-session, which
 refuses a resume of that session by path, by id or by a prefix of it, exit 3. A marker counts only
 on the machine it names as `from=`, so one a later bulk copy carries to the target is inert there.
 
-Technique, as test_agent_session_spend.py: a scratch DOTFILES_DIR whose agent-secrets-session execs
+Technique: a scratch DOTFILES_DIR whose agent-secrets-session execs
 its argv and whose omp-session-live finds no omp, and an agent named `omp` that prints LAUNCHED.
 """
 
@@ -38,10 +38,8 @@ class AgentSessionMovedTest(unittest.TestCase):
         dotfiles = self.root / "dotfiles"
         (dotfiles / "scripts").mkdir(parents=True)
         (dotfiles / "shims").mkdir()
-        (dotfiles / "agent-spend").mkdir()
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
         executable(dotfiles / "scripts" / "gh-agent-config", "echo /nonexistent")
-        (dotfiles / "scripts" / "agent-spend-env.sh").write_text("agent_spend_env() { :; }\n", encoding="utf-8")
         executable(dotfiles / "scripts" / "omp-session-live", "exit 1")
         self.agent = self.root / "bin" / "omp"
         self.agent.parent.mkdir()
@@ -78,7 +76,7 @@ class AgentSessionMovedTest(unittest.TestCase):
             self.assertIn("this session moved to sami-devbox at 2026-11-02T12:00:00Z", result.stderr)
 
     def test_the_marker_counts_only_on_the_machine_it_was_moved_from(self) -> None:
-        self.mark(origin="sami-leanperf")
+        self.mark(origin="other-devbox")
         result = self.launch("--resume", str(self.transcript))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("LAUNCHED --resume", result.stdout)

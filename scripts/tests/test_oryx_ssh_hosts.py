@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""The laptop's Cloudflare SSH hosts."""
+"""The laptop's Cloudflare SSH hosts.
+
+oryx's host-key alias comes from the private overlay's ssh/config, which laptop/ssh-config Includes
+before its Host blocks; the cases give it a fixture in its place.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +22,8 @@ DOTFILES = Path(__file__).resolve().parents[2]
 SSH = Path("/usr/bin/ssh")
 SSH_CONFIG = DOTFILES / "laptop" / "ssh-config"
 YUBIKEY_KEY = "~/.ssh/id_ed25519_sk_oryx_sami"
+OVERLAY_INCLUDE = "Include ~/.dotfiles/.secrets/dotfiles/ssh/config\n"
+OVERLAY_ALIAS = "oryx.example.ts.net"
 
 
 def host_words() -> list[str]:
@@ -39,10 +45,18 @@ class OryxSshHosts(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def ssh_g(self, host: str) -> dict[str, list[str]]:
+    def ssh_g(self, host: str, overlay: Path | None = None) -> dict[str, list[str]]:
+        """ssh -G for HOST under laptop/ssh-config, with its Includes left out, or with the overlay's
+        Include naming OVERLAY in its place."""
         config = Path(self.temp_dir.name) / "ssh-config"
         lines = SSH_CONFIG.read_text(encoding="utf-8").splitlines(keepends=True)
-        config.write_text("".join(line for line in lines if not line.startswith("Include ")), encoding="utf-8")
+        kept = []
+        for line in lines:
+            if overlay and line == OVERLAY_INCLUDE:
+                kept.append(f'Include "{overlay}"\n')
+            elif not line.startswith("Include "):
+                kept.append(line)
+        config.write_text("".join(kept), encoding="utf-8")
         result = subprocess.run(
             [str(SSH), "-F", str(config), "-G", host],
             capture_output=True,
@@ -62,11 +76,25 @@ class OryxSshHosts(unittest.TestCase):
         values = self.ssh_g("oryx")
         self.assertEqual(values["hostname"], ["oryx.thecybermonk.com"])
         self.assertEqual(values["user"], ["agent"])
-        self.assertEqual(values["hostkeyalias"], ["oryx.tail12ec1c.ts.net"])
+        self.assertNotIn("hostkeyalias", values)
         self.assertEqual(values["forwardagent"], ["yes"])
         self.assertEqual(values["controlmaster"], ["auto"])
         self.assertEqual(len(values["controlpath"]), 1)
         self.assertTrue(values["controlpath"][0].endswith("/.ssh/sockets/agent@oryx.thecybermonk.com-22"))
+
+    def test_the_overlays_alias_applies_to_both_oryx_hosts_and_no_other(self) -> None:
+        lines = SSH_CONFIG.read_text(encoding="utf-8").splitlines(keepends=True)
+        self.assertIn(OVERLAY_INCLUDE, lines)
+        first_host = next(i for i, line in enumerate(lines) if line.startswith("Host "))
+        self.assertLess(lines.index(OVERLAY_INCLUDE), first_host, "ssh keeps the first value: the Include goes first")
+        overlay = Path(self.temp_dir.name) / "overlay-ssh-config"
+        overlay.write_text(f"Host oryx oryx-ssm\n  HostKeyAlias {OVERLAY_ALIAS}\n", encoding="utf-8")
+        for host in ("oryx", "oryx-ssm"):
+            with self.subTest(host=host):
+                self.assertEqual(self.ssh_g(host, overlay)["hostkeyalias"], [OVERLAY_ALIAS])
+        for host in [host for host in host_words() if host not in {"oryx", "oryx-ssm"}]:
+            with self.subTest(host=host):
+                self.assertNotEqual(self.ssh_g(host, overlay).get("hostkeyalias"), [OVERLAY_ALIAS])
 
     def test_oryx_signin_shows_its_url_and_opens_in_brave(self) -> None:
         url = "https://oryx.thecybermonk.com/cdn-cgi/access/cli?token=test"

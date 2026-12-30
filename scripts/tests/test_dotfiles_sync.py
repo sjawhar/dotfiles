@@ -106,33 +106,121 @@ class SyncHere(DotfilesCheckout):
     def sync(self) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["bash", str(SYNC), "--here", ""], env=self.env, capture_output=True, text=True)
 
-    def test_tools_runs_claude_once_with_the_combined_catalog_step(self) -> None:
+    def tools(self) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(SYNC), "--tools", str(self.checkout)], env=self.env, capture_output=True, text=True,
+        )
+
+    def test_tools_runs_claude_plugins_update_and_last_the_overlay_installer(self) -> None:
         scripts = self.checkout / "scripts"
         scripts.mkdir()
-        follow = scripts / "dotfiles-follow"
         claude = scripts / "claude-plugins-update"
-        claude.write_text('#!/bin/sh\nprintf "claude only\\n" >>"$HOME/catalog-calls"\n')
+        claude.write_text('#!/bin/sh\nprintf "claude %s\\n" "$DOTFILES_DIR" >>"$HOME/tools-calls"\n')
         claude.chmod(0o755)
-        marker = self.home / "catalog-calls"
-        for combined in (False, True):
-            with self.subTest(combined=combined):
-                marker.unlink(missing_ok=True)
-                follow.write_text(
-                    '#!/bin/sh\n'
-                    + ('if [ "$1" = --help ]; then printf "%s\\n" "--catalog-needs-tools"; exit 0; fi\n' if combined else '')
-                    + '[ "$1" = --team-catalog ] || exit 90\n'
-                    + f'printf "%s\\n" "team{" + claude" if combined else ""}" >>"$HOME/catalog-calls"\n'
-                )
-                follow.chmod(0o755)
-                result = subprocess.run(
-                    ["bash", str(SYNC), "--tools", str(self.checkout)],
-                    env=self.env,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                expected = ["team + claude"] if combined else ["claude only", "team"]
-                self.assertEqual(marker.read_text().splitlines(), expected)
+        marker = self.home / "tools-calls"
+        installer = self.checkout / ".secrets/dotfiles/install.sh"
+        with self.subTest(overlay="none"):
+            result = self.tools()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(marker.read_text().splitlines(), [f"claude {self.checkout}"])
+            self.assertIn(
+                f"tools: {self.checkout} has no .secrets/dotfiles/install.sh; nothing of the private overlay to install\n",
+                result.stdout,
+            )
+        installer.parent.mkdir(parents=True)
+        installer.write_text('printf "overlay %s\\n" "$DOTFILES_DIR" >>"$HOME/tools-calls"\nexit "${OVERLAY_RC:-0}"\n')
+        with self.subTest(overlay="an installer that passes"):
+            marker.unlink()
+            result = self.tools()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(marker.read_text().splitlines(), [f"claude {self.checkout}", f"overlay {self.checkout}"])
+            self.assertIn(f"tools: `bash .secrets/dotfiles/install.sh` passed in {self.checkout}\n", result.stdout)
+        with self.subTest(overlay="an installer that fails"):
+            self.env["OVERLAY_RC"] = "5"
+            result = self.tools()
+            self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+            self.assertIn("`bash .secrets/dotfiles/install.sh`", result.stderr)
+
+    def overlay_fixture(self) -> tuple[Path, Path]:
+        """~/.dotfiles/.secrets as a clone of an overlay origin, which main's .gitignore covers:
+        (the overlay, a clone of its origin that pushes to it)."""
+        (self.upstream / ".gitignore").write_text(".secrets/\n")
+        self.commit_upstream("ignore the overlay")
+        self.assertEqual(self.sync().returncode, 0)
+        root = Path(self.temp_dir.name)
+        origin, writer = root / "overlay.git", root / "overlay-upstream"
+        self.run_ok("git", "init", "-q", "--bare", "-b", "main", str(origin))
+        self.run_ok("git", "clone", "-q", str(origin), str(writer))
+        self.overlay_commit(writer, "EXAMPLE_HOST=devbox\n")
+        overlay = self.checkout / ".secrets"
+        self.run_ok("git", "clone", "-q", str(origin), str(overlay))
+        return overlay, writer
+
+    def overlay_commit(self, writer: Path, env_sh: str) -> str:
+        (writer / "dotfiles").mkdir(exist_ok=True)
+        (writer / "dotfiles/env.sh").write_text(env_sh)
+        self.run_ok("git", "add", "-A", cwd=writer)
+        self.run_ok("git", "commit", "-q", "-m", "overlay", cwd=writer)
+        self.run_ok("git", "push", "-q", "origin", "HEAD:main", cwd=writer)
+        return self.run_ok("git", "rev-parse", "HEAD", cwd=writer).strip()
+
+    def test_the_overlay_fast_forwards_before_the_checkout_moves(self) -> None:
+        overlay, writer = self.overlay_fixture()
+        tip = self.overlay_commit(writer, "EXAMPLE_HOST=devbox2\n")
+        (self.upstream / "shared.txt").write_text("upstream edit\n")
+        self.commit_upstream("upstream")
+        result = self.sync()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip(), tip)
+        self.assertIn(f"private overlay {overlay} on {tip[:7]}", result.stdout)
+        self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
+        self.assertNotIn("has no dotfiles/env.sh", result.stderr, "control: this overlay has it")
+
+    def test_an_overlay_with_no_env_sh_is_a_note_and_the_checkout_moves(self) -> None:
+        overlay, writer = self.overlay_fixture()
+        self.run_ok("git", "rm", "-q", "dotfiles/env.sh", cwd=writer)
+        self.run_ok("git", "commit", "-q", "-m", "an overlay from before the move", cwd=writer)
+        self.run_ok("git", "push", "-q", "origin", "HEAD:main", cwd=writer)
+        (self.upstream / "shared.txt").write_text("upstream edit\n")
+        self.commit_upstream("upstream")
+        result = self.sync()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"private overlay {overlay} has no dotfiles/env.sh: it predates the move", result.stderr)
+        self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
+
+    def test_a_dirty_overlay_behind_its_upstream_holds_the_checkout(self) -> None:
+        overlay, writer = self.overlay_fixture()
+        before = self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip()
+        self.overlay_commit(writer, "EXAMPLE_HOST=devbox2\n")
+        (overlay / "dotfiles/env.sh").write_text("EXAMPLE_HOST=edited-here\n")
+        (self.upstream / "shared.txt").write_text("upstream edit\n")
+        self.commit_upstream("upstream")
+        parent = self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id")
+        with self.subTest(skip="none"):
+            result = self.sync()
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("OVERLAY:", result.stderr)
+            self.assertIn("holds uncommitted changes; not moved", result.stderr)
+            self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), parent)
+            self.assertEqual((self.checkout / "shared.txt").read_text(), "base\n")
+            self.assertEqual(self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip(), before)
+            self.assertEqual((overlay / "dotfiles/env.sh").read_text(), "EXAMPLE_HOST=edited-here\n")
+        with self.subTest(skip="DOTFILES_SYNC_SKIP_OVERLAY, as dotfiles-follow calls it"):
+            result = subprocess.run(
+                ["bash", str(SYNC), "--here", ""], env={**self.env, "DOTFILES_SYNC_SKIP_OVERLAY": "1"},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
+            self.assertEqual(self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip(), before)
+
+    def test_no_overlay_is_one_line_and_the_checkout_moves(self) -> None:
+        (self.upstream / "shared.txt").write_text("upstream edit\n")
+        self.commit_upstream("upstream")
+        result = self.sync()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("no private overlay: ", result.stdout)
+        self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
 
     def test_a_conflicting_change_is_refused_and_no_file_moves(self) -> None:
         local = self.checkout / "shared.txt"
@@ -414,7 +502,7 @@ class Publish(DotfilesCheckout):
     def publish(self, rev: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["bash", str(PUBLISH), rev], env=self.env, capture_output=True, text=True)
 
-    def test_an_already_published_change_checks_catalog_freshness(self) -> None:
+    def test_an_already_published_change_runs_no_tools_step(self) -> None:
         scripts = self.checkout / "scripts"
         scripts.mkdir()
         publish = scripts / PUBLISH.name
@@ -422,36 +510,13 @@ class Publish(DotfilesCheckout):
         tools = scripts / SYNC.name
         tools.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >"$HOME/tools-ran"\n')
         tools.chmod(0o755)
-        follow = scripts / "dotfiles-follow"
-        follow.write_text(
-            '#!/bin/sh\n'
-            'case "$1" in\n'
-            '  --help) printf "%s\\n" "--catalog-needs-tools";;\n'
-            '  --catalog-needs-tools)\n'
-            '    [ "$2" = --repo ] && [ "$3" = "$PWD" ] || exit 90\n'
-            '    exit "$CATALOG_STATUS";;\n'
-            '  *) exit 90;;\n'
-            'esac\n'
-        )
-        follow.chmod(0o755)
         head = self.origin_main()
-        marker = self.home / "tools-ran"
-        for freshness, expected_status, runs_tools in ((0, 0, True), (1, 0, False), (2, 1, False)):
-            with self.subTest(freshness=freshness):
-                marker.unlink(missing_ok=True)
-                result = subprocess.run(
-                    ["bash", str(publish), "main@origin"],
-                    env={**self.env, "CATALOG_STATUS": str(freshness)},
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertIn("nothing to publish", result.stdout, result.stdout + result.stderr)
-                self.assertEqual(result.returncode, expected_status, result.stderr)
-                self.assertEqual(marker.exists(), runs_tools)
-                if runs_tools:
-                    self.assertEqual(marker.read_text().splitlines(), ["--tools", str(self.checkout)])
-                self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), head)
-                self.assertFalse(self.gh()["calls"])
+        result = subprocess.run(["bash", str(publish), "main@origin"], env=self.env, capture_output=True, text=True)
+        self.assertIn("nothing to publish", result.stdout, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.home / "tools-ran").exists())
+        self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), head)
+        self.assertFalse(self.gh()["calls"])
 
     def gh(self) -> dict:
         """The fake GitHub's pull requests and the calls it took (fake_gh.py)."""

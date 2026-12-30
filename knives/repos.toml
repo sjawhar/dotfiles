@@ -54,7 +54,7 @@ origin = "https://github.com/cybermonklabs/oh-my-pi"
 release_branch = "sami"
 ledger = "sjawhar/.knives-ledger"
 workspaces = "~/.worktrees/oh-my-pi"
-forbidden = ["trajectory-labs", "trajectory_labs", "trajectorylabs", "/agent-c", "agent-c/", "agentc-", "cybertask", "legion", "luthien", "middleman", "sami-agents", ".worktrees/", "secretsd", "envoy", "dispatch://", "knives", "notch", "orchestrator"]
+forbidden = ["trajectory-labs", "trajectory_labs", "trajectorylabs", "/agent-c", "agent-c/", "agentc-", "cybertask", "legion", "luthien", "middleman", "sami-agents", ".worktrees/", "secretsd", "envoy", "knives", "notch", "orchestrator"]
 
 [repos.openchamber]
 upstream = "https://github.com/openchamber/openchamber.git"
@@ -123,7 +123,6 @@ upstream = "https://github.com/reearth/ygo.git"
 origin = "https://github.com/sjawhar/ygo.git"
 release = "https://github.com/cybermonklabs/ygo.git"
 ledger = "sjawhar/.knives-ledger"
-forbidden = ["INFRA-"]
 
 [repos.ygo-fork.series."v1.55.1"]
 base = "rc/v1.55.1-sami.10"
@@ -153,54 +152,10 @@ release_branch = "sami"
 ledger = "sjawhar/.knives-ledger"
 workspaces = "~/.worktrees/voxtype"
 
-[repos.litellm]
-upstream = "https://github.com/BerriAI/litellm.git"
-origin = "https://github.com/sjawhar/litellm.git"
-release = "https://github.com/theorem-labs/litellm.git"
-ledger = "sjawhar/.knives-ledger"
-
-[repos.litellm.series."1.106"]
-base = "stable/1.106.x"
-
-[repos.lean4]
-upstream = "https://github.com/leanprover/lean4"
-origin = "https://github.com/sjawhar/lean4"
-release = "https://github.com/theorem-labs/lean4.git"
-base = "releases/v4.36.0"
-ledger = "sjawhar/.knives-ledger"
-workspaces = "/theorem/knives-ws/lean4"
-
-[repos.lean4.series."lake-lock-r24"]
-base = "lake-lock-r24-base"
-base_remote = "origin"
-
-[repos.lean4.series."route-lake-r24"]
-base = "route-lake-r24-base"
-base_remote = "origin"
-
-[repos.lean4.series."route-lake-r25"]
-base = "route-lake-r25-base"
-base_remote = "origin"
-
 [repos.quint]
 upstream = "https://github.com/quint-co/quint.git"
 origin = "https://github.com/sjawhar/quint.git"
 base = "main"
-
-[repos.rocq]
-upstream = "https://github.com/rocq-prover/rocq.git"
-origin = "https://github.com/sjawhar/rocq.git"
-release = "https://github.com/theorem-labs/rocq.git"
-base = "v9.3"
-consumers = ["theorem-labs/grading-tools"]
-ledger = "sjawhar/.knives-ledger"
-
-[repos.rocq.series."9.0"]
-base = "v9.0"
-
-[repos.rocq.series."9.2"]
-base = "v9.2+typewise-isomorphism"
-base_remote = "origin"
 
 [repos.talleyrand]
 upstream = "https://github.com/Sage-Future/Talleyrand"
@@ -274,27 +229,10 @@ upstream = "https://github.com/FreeMixer/omx-clap-core"
 origin = "https://github.com/sjawhar/omx-clap-core"
 ledger = "sjawhar/.knives-ledger"
 
-[repos.oss-verify]
-upstream = "https://github.com/FreeREAC/oss-verify"
-origin = "https://github.com/sjawhar/oss-verify"
-ledger = "sjawhar/.knives-ledger"
-
 [repos.plugin-hostd]
 upstream = "https://github.com/FreeMixer/plugin-hostd"
 origin = "https://github.com/sjawhar/plugin-hostd"
 ledger = "sjawhar/.knives-ledger"
-
-[repos.pulumi]
-upstream = "https://github.com/pulumi/pulumi.git"
-origin = "https://github.com/sjawhar/pulumi.git"
-release = "https://github.com/theorem-labs/pulumi.git"
-base = "master"
-ledger = "sjawhar/.knives-ledger"
-forbidden = ["INFRA-"]
-
-[repos.pulumi.series."v3.268"]
-base = "base/v3.268.0"
-base_remote = "origin"
 
 [repos.pulumi-docker-build]
 upstream = "https://github.com/pulumi/pulumi-docker-build"
@@ -328,70 +266,6 @@ upstream = "https://github.com/tmux/tmux-builds"
 origin = "https://github.com/sjawhar/tmux-builds"
 ledger = "sjawhar/.knives-ledger"
 
-[repos.coq-dpdgraph]
-upstream = "https://github.com/rocq-community/coq-dpdgraph"
-origin = "https://github.com/theorem-labs/coq-dpdgraph"
-base = "coq-master"
-ledger = "sjawhar/.knives-ledger"
-
-[repos.coq-elpi]
-upstream = "https://github.com/LPCIC/coq-elpi"
-origin = "https://github.com/theorem-labs/coq-elpi"
-base = "master"
-ledger = "sjawhar/.knives-ledger"
-
-[repos.jsoncons]
-upstream = "https://github.com/danielaparker/jsoncons"
-origin = "https://github.com/theorem-labs/jsoncons"
-base = "master"
-ledger = "sjawhar/.knives-ledger"
-
-[repos.lean-sail]
-upstream = "https://github.com/rems-project/lean-sail"
-origin = "https://github.com/theorem-labs/lean-sail"
-ledger = "sjawhar/.knives-ledger"
-
-[repos.lean-zip]
-upstream = "https://github.com/kim-em/lean-zip"
-origin = "https://github.com/theorem-labs/lean-zip"
-base = "master"
-ledger = "sjawhar/.knives-ledger"
-
-[repos.lean-zip-common]
-upstream = "https://github.com/kim-em/lean-zip-common"
-origin = "https://github.com/theorem-labs/lean-zip-common"
-ledger = "sjawhar/.knives-ledger"
-
-[repos.metarocq]
-upstream = "https://github.com/MetaRocq/metarocq"
-origin = "https://github.com/theorem-labs/metarocq"
-base = "9.1"
-ledger = "sjawhar/.knives-ledger"
-
-[repos.rocq-opam]
-upstream = "https://github.com/rocq-prover/opam"
-origin = "https://github.com/theorem-labs/opam"
-base = "master"
-ledger = "sjawhar/.knives-ledger"
-
-[repos.rocq-lean-import]
-upstream = "https://github.com/rocq-community/rocq-lean-import"
-origin = "https://github.com/theorem-labs/rocq-lean-import"
-base = "master"
-ledger = "sjawhar/.knives-ledger"
-
-[repos.strongswan]
-upstream = "https://github.com/strongswan/strongswan"
-origin = "https://github.com/theorem-labs/strongswan"
-base = "master"
-ledger = "sjawhar/.knives-ledger"
-
-[repos.univalent_parametricity]
-upstream = "https://github.com/CoqHott/univalent_parametricity"
-origin = "https://github.com/theorem-labs/univalent_parametricity"
-base = "master"
-ledger = "sjawhar/.knives-ledger"
-
 [repos.nats-server]
 upstream = "https://github.com/nats-io/nats-server"
 origin = "https://github.com/sjawhar/nats-server"
@@ -404,24 +278,6 @@ base_remote = "origin"
 upstream = "https://github.com/agent-substrate/substrate.git"
 origin = "https://github.com/sjawhar/substrate.git"
 
-[repos.buck2]
-upstream = "https://github.com/meta/buck2"
-origin = "https://github.com/sjawhar/buck2"
-release = "https://github.com/theorem-labs/buck2.git"
-
-[repos.reclient]
-upstream = "https://github.com/bazelbuild/reclient"
-origin = "https://github.com/sjawhar/reclient"
-release = "https://github.com/theorem-labs/reclient.git"
-
 [repos.kata-containers]
 upstream = "https://github.com/kata-containers/kata-containers.git"
 origin = "https://github.com/sjawhar/kata-containers.git"
-
-[repos.control-tower]
-upstream = "https://github.com/linuxarena/control-tower"
-origin = "https://github.com/theorem-labs/control-tower"
-consumers = ["theorem-labs/verified-software-internal"]
-ledger = "sjawhar/.knives-ledger"
-workspaces = "~/.worktrees/control-tower"
-forbidden = ["SANDBOX-77", "sel4"]

@@ -123,8 +123,11 @@ class ForwardChannels(unittest.TestCase):
         scripts.mkdir(parents=True)
         broker = self.root / "dotfiles/agent-secrets"
         broker.mkdir()
-        for name in ("broker-url.sh", "broker.env", "machine-route.sh"):
+        for name in ("broker-url.sh", "machine-route.sh"):
             shutil.copyfile(DOTFILES / "agent-secrets" / name, broker / name)
+        # broker-url.sh reads the overlay reader beside the checkout's scripts, and a broker address.
+        _ = shutil.copyfile(DOTFILES / "scripts" / "overlay-env.sh", scripts / "overlay-env.sh")
+        self.env["AGENT_SECRETS_URL"] = "https://broker.example.test"
         on_google_vm = scripts / "on-google-vm"
         on_google_vm.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
         on_google_vm.chmod(0o755)

@@ -4,9 +4,8 @@ a resume of that session. It leaves running omp's daemon broker and the services
 detached mode or for another session.
 
 On 2026-12-14 and -15 one session's omp aborted at its memory ceiling, twice, and its children went on in its scope
-for 8.5 and 32 hours, holding 94 GiB, until another session stopped them by hand
-(dispatch://INFRA-3530/ask/a83043d2-afcf-43b8-8a2b-301325fe0eb5). At 09:02:10Z on 2026-12-24 a planned restart of
-session 01a29a1d (dispatch://INFRA-9191) stopped its scope's broker and the detached service sb77-restored-resume-quota
+for 8.5 and 32 hours, holding 94 GiB, until another session stopped them by hand. At 09:02:10Z on 2026-12-24 a
+planned restart of session 01a29a1d stopped its scope's broker and the detached service sb77-restored-resume-quota
 with it.
 
 Technique: run the shim's own child_scope, scope_cleanup and crash_note functions, taken from shims/omp, in a bash

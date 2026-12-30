@@ -10,8 +10,12 @@ ledger sweep on the machine reported them as unclaimed. The render now keeps the
 it wrote in its record, and refuses (exit 3) to replace a plain-file copy that holds other bytes,
 printing the hand edit as a diff and naming the file the entry belongs in.
 
+Where the private overlay holds a whole knives/repos.toml, the render writes that one instead, and
+records its real path. A copy rendered from the overlay is kept when the overlay is gone: the render
+says so and exits 4, until the record is removed.
+
 Each case runs the real script from a scratch checkout with a scratch HOME; RegistryCopy (in
-test_dotfiles_follow) is the one oracle of what the render writes.
+test_dotfiles_follow) is the one oracle of what the render writes from the public file.
 """
 from __future__ import annotations
 
@@ -23,7 +27,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.tests.test_dotfiles_follow import REGISTRY_V1, REGISTRY_V2, RegistryCopy
+from scripts.tests.test_dotfiles_follow import OMP_WORKSPACES, REGISTRY_V1, REGISTRY_V2, RegistryCopy
 
 DOTFILES = Path(__file__).resolve().parents[2]
 HAND_EDIT = '\n[repos.pulumi]\nupstream = "https://github.com/pulumi/pulumi.git"\n'
@@ -37,10 +41,18 @@ class KnivesRegistryRender(RegistryCopy, unittest.TestCase):
         self.home.mkdir()
         self.nvme_root = self.root / "nvme"
         self.checkout = self.home / ".dotfiles"
-        for name in ("scripts/knives-registry-render", "installers/lib.sh"):
+        for name in ("scripts/knives-registry-render", "scripts/overlay-env.sh", "installers/lib.sh"):
             (self.checkout / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(DOTFILES / name, self.checkout / name)
         self.write_source(REGISTRY_V1)
+
+    @property
+    def overlay_source(self) -> Path:
+        return self.checkout / ".secrets/dotfiles/knives/repos.toml"
+
+    def write_overlay(self, text: str) -> None:
+        self.overlay_source.parent.mkdir(parents=True, exist_ok=True)
+        self.overlay_source.write_text(text, encoding="utf-8")
 
     def write_source(self, text: str) -> None:
         (self.checkout / "knives").mkdir(exist_ok=True)
@@ -208,6 +220,81 @@ class KnivesRegistryRender(RegistryCopy, unittest.TestCase):
         result = self.render("--if-changed")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_copy_renders(REGISTRY_V1)
+
+    def assert_overlay_render(self, source: str) -> None:
+        """The copy holds the render of SOURCE, and the record names the overlay's file as the one rendered."""
+        self.assertEqual(self.copy.read_text(), self.rendered(source))
+        lines = self.render_record.read_text().splitlines()
+        self.assertEqual(lines[0], f"sha256 {hashlib.sha256(source.encode()).hexdigest()}")
+        self.assertEqual(lines[-1], f"source {self.overlay_source.resolve()}")
+
+    def test_the_overlays_registry_is_rendered_where_the_overlay_holds_one(self) -> None:
+        self.write_overlay(REGISTRY_V2)
+        result = self.render()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertIn("from .secrets/dotfiles/knives/repos.toml", result.stdout)
+        self.assert_overlay_render(REGISTRY_V2)
+        result = self.render("--if-changed")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("unchanged", result.stdout)
+
+    def test_a_copy_rendered_from_the_public_file_is_rendered_again_from_the_overlay(self) -> None:
+        self.first_render()
+        self.write_overlay(REGISTRY_V2)
+        result = self.render("--if-changed")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_overlay_render(REGISTRY_V2)
+
+    def test_a_copy_rendered_from_the_overlay_is_kept_when_the_overlay_is_gone(self) -> None:
+        self.write_overlay(REGISTRY_V2)
+        self.assertEqual(self.render().returncode, 0)
+        copy, record = self.copy.read_text(), self.render_record.read_text()
+        shutil.rmtree(self.checkout / ".secrets")
+        for flags in (("--if-changed",), ()):
+            with self.subTest(flags=flags):
+                result = self.render(*flags)
+                self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+                self.assertEqual((self.copy.read_text(), self.render_record.read_text()), (copy, record))
+                lines = result.stderr.splitlines()
+                self.assertEqual(len(lines), 2, lines)
+                self.assertTrue(lines[0].startswith(
+                    f"The knives registry that ~/.config/knives/repos.toml holds comes from the private overlay at"
+                    f" {self.checkout}/.secrets/dotfiles, "), lines[0])
+                self.assertIn(f"remove {self.render_record}", lines[1])
+        self.render_record.unlink()
+        result = self.render("--if-changed")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_copy_renders(REGISTRY_V1)
+
+    def test_the_oh_my_pi_workspaces_line_of_the_overlays_registry_is_rewritten(self) -> None:
+        """The overlay's file is the whole registry: the copy holds it byte for byte, except the oh-my-pi
+        workspaces line, which the render points at this home's workspaces as it does the public file's."""
+        overlay = REGISTRY_V2 + '\n[repos.extra]\nupstream = "https://example.com/extra"\nforbidden = ["WORK-"]\n'
+        self.write_overlay(overlay)
+        home_workspaces = f"{self.home}/.worktrees/oh-my-pi"
+        big_disk = self.nvme_root / self.home.name / "omp-worktrees/branches"
+        for where in (home_workspaces, str(big_disk)):
+            with self.subTest(workspaces=where):
+                if where == str(big_disk):
+                    big_disk.parent.parent.mkdir(parents=True)
+                result = self.render()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                expected = overlay.replace(OMP_WORKSPACES + "\n", f'workspaces = "{where}"\n')
+                self.assertNotEqual(expected, overlay)
+                self.assertEqual(self.copy.read_text(), expected)
+                self.assertIn('workspaces = "~/.worktrees/hawk"\n', self.copy.read_text())
+
+    def test_a_hand_edit_of_a_copy_rendered_from_the_overlay_names_the_overlays_file(self) -> None:
+        self.write_overlay(REGISTRY_V1)
+        self.assertEqual(self.render().returncode, 0)
+        edited = self.hand_edit()
+        record = self.render_record.read_text()
+        self.write_overlay(REGISTRY_V2)
+        result = self.render("--if-changed")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual((self.copy.read_text(), self.render_record.read_text()), (edited, record))
+        self.assertIn(f"A registry entry belongs in {self.overlay_source}", result.stderr)
 
 
 if __name__ == "__main__":

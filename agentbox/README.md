@@ -7,8 +7,10 @@ agentbox runs each agent session in its own disposable [Sysbox](https://github.c
   made over the network from the `origin` URL of `~/src/<repo>`, so commits you have not pushed are not in it.
 - It mounts an allow-list of your home directory (`agentbox/mounts`): omp state, language caches, cloud
   configs and similar. A home path that is not on the list is writable in the box but is lost with it.
-- Its tools are its image's: Sami's pod image (theorem-labs/sami `devpods/`), which `agentbox/Dockerfile`
-  names in `POD_IMAGE`, so a session has the same tools in a box as in a pod. A mise pin the image leaves
+- Its tools are its image's: Sami's pod image, which `scripts/agentbox` passes to `agentbox/Dockerfile` as
+  `POD_IMAGE` (`AGENTBOX_POD_IMAGE`: the caller's value, else the one in the private overlay at
+  `~/.dotfiles/.secrets/dotfiles`; with neither, no image builds), so a session has the same tools in a
+  box as in a pod. A mise pin the image leaves
   out installs in the box at its first call and is lost with the box. The host's mise store (`~/.mise`,
   `~/.cache/mise`, `~/.config/mise`) and mise's rust homes (`~/.cargo`, `~/.rustup`) are not mounted, so a
   write there stays in the box. The host's own tools in `~/.local/bin` come last on the box's `PATH`.
@@ -51,8 +53,8 @@ agentbox runs each agent session in its own disposable [Sysbox](https://github.c
   writes omp transcripts directly to `omp_sessions`, including with `--no-host-writes`. Otherwise
   it uses file storage. An in-place restart or same-host re-box keeps the stored path and session
   ID. `agentbox move --to` refuses SQL-backed sessions before stopping them: that move copies
-  transcript files, which may be absent or stale. Use `theorem-session launch --move store:<session-id>`
-  to move a SQL-backed session into a pod from `omp_sessions` under the same ID. See
+  transcript files, which may be absent or stale. End such a session, then resume it under the same ID
+  from `omp_sessions` with `omp --resume <session-id>` on a machine with the route. See
   [the session store guide](../README.md#omp-session-store) for adoption, when an implicit resume
   starts a new ID, and how to import or resume the original session by name.
 - A box made without the route (before the host had one, or by
@@ -95,7 +97,8 @@ before `install.sh`.) The commands that test a change to a box, and the rules fo
 | Docker Engine, and your user in the `docker` group | runs the boxes | `installers/docker.sh`; log in again after it adds you to the group |
 | Sysbox CE at `installers/sysbox.sh`'s pin, registered as the Docker runtime `sysbox-runc` | every box runs under it | `installers/sysbox.sh` |
 | The dotfiles at `~/.dotfiles` (boxes always mount that path) | the launcher reads the image source, the mounts list and `agent-secrets/` from there | `git clone https://github.com/sjawhar/dotfiles ~/.dotfiles`, then `~/.dotfiles/install.sh` |
-| Pull access to the registry of `agentbox/Dockerfile`'s `POD_IMAGE` | the first build of the image pulls it | Docker's credential helper for that registry (`gcloud` for Artifact Registry) |
+| The private overlay at `~/.dotfiles/.secrets/dotfiles`, or the same values in the environment | its `env.sh` holds `AGENTBOX_POD_IMAGE`, without which no image builds, and the values a box session gets (`CTX_SERVER`, `OMP_DEFAULT_CONTEXT`, `SLACK_POST_SECRET_NAME`, `AGENT_SECRETS_URL`); its `agentbox/mounts` and each `agentbox/mounts.<name>` beside it add mounts | the overlay's own repository |
+| Pull access to the registry of `AGENTBOX_POD_IMAGE` | the first build of the image pulls it | Docker's credential helper for that registry (`gcloud` for Artifact Registry) |
 | Repository checkouts under `~/src` (or `AGENTBOX_SRC`) | `agentbox new <repo>` reads the `origin` URL of `~/src/<repo>` and clones that remote; a checkout with no `origin` is refused | you |
 | A systemd user manager, with lingering on | the relays run as transient user units (`systemd-run --user`) | `loginctl enable-linger $USER` |
 | A session bus at `/run/user/$UID/bus` | relayed into the box for the keyring | a login session or lingering |
@@ -164,8 +167,8 @@ Run `agentbox doctor` on the host, not in a box.
 ## Build the image
 
 You need not build by hand: `agentbox new` builds the image the first time. The tag is a hash of the image's
-source files (`image_tag` in `scripts/agentbox`), so an edit makes a new image on the next launch, a new
-`POD_IMAGE` among them. To build now, and list the running boxes that use an older image:
+source files and of `AGENTBOX_POD_IMAGE` (`image_tag` in `scripts/agentbox`), so an edit, or a new pod image,
+makes a new image on the next launch. To build now, and list the running boxes that use an older image:
 
 ```bash
 ~/.dotfiles/scripts/agentbox rebuild
@@ -195,8 +198,10 @@ Then raise one box (`agentbox new --cpus N`), or run the parallel work on the ho
   The launch and resume checks are `test_new_box_binds_only_its_own_scratch_and_work` and
   `test_resumed_box_binds_only_its_own_scratch_and_work` in `scripts/tests/test_agentbox_dirs.py`.
 - **Host mounts.** `~/src`, `~/.dotfiles`, the home paths in `mounts`, `/mnt/durable/<host-user>` when present,
-  and paths named or inferred with `--dir` are host files. Some services also get specific host binds, such as
-  the compute inventory under `/mnt/nvme/<host-user>`. The whole `/mnt/nvme/<host-user>` directory is not mounted.
+  and paths named or inferred with `--dir` are host files. The overlay's `agentbox/mounts` and each
+  `agentbox/mounts.<name>` beside it may also name absolute host paths, each bound at its own path (see the
+  `mounts` format in `scripts/agentbox`). The whole
+  `/mnt/nvme/<host-user>` directory is not mounted.
   Shared configuration and SSH state are writable. Docker state is a complete host snapshot in the private
   home. A later host Docker login needs a new box.
   In a box, `agent-workspace` uses a named host directory for kept worktrees, not the private `/work`.

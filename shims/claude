@@ -97,12 +97,27 @@ if [[ -z "$real" ]]; then
     }
 fi
 
-spend_src="${BASH_SOURCE[0]}"
-[[ ! -L "$spend_src" ]] || spend_src="$(command -p readlink -f -- "$spend_src")"
-spend_lib="${DOTFILES_DIR:-${spend_src%/*}/..}/scripts/agent-spend-env.sh"
-if [[ -r "$spend_lib" ]]; then
-    # shellcheck source=../scripts/agent-spend-env.sh
-    . "$spend_lib"
-    agent_spend_env "$name" "$@" || true
+# The private overlay's session hooks (agent-session.d/*.sh), as scripts/agent-session runs them:
+# each sourced in name order with the agent's argv, a failing one named in one line, none stopping
+# the launch. Without the overlay, one line says so.
+self="${BASH_SOURCE[0]}"
+[[ ! -L "$self" ]] || self="$(command -p readlink -f -- "$self")"
+DOTFILES_DIR="${DOTFILES_DIR:-${self%/*}/..}"
+overlay_reader="${self%/*}/../scripts/overlay-env.sh"
+if [[ -r "$overlay_reader" ]]; then
+    # shellcheck source=SCRIPTDIR/../scripts/overlay-env.sh
+    . "$overlay_reader"
+    dotfiles_overlay_file env.sh >/dev/null || dotfiles_overlay_missing "$name: the directory of session hooks (agent-session.d)"
+    for hook in "$DOTFILES_DIR"/.secrets/dotfiles/agent-session.d/*.sh; do
+        [[ -f "$hook" && -r "$hook" ]] || continue
+        set +eu
+        # shellcheck source=/dev/null
+        . "$hook" "$real" "$@"
+        hook_rc=$?
+        set -euo pipefail
+        if (( hook_rc != 0 )); then
+            printf '%s: the session hook %s exited %s; %s starts anyway\n' "$name" "$hook" "$hook_rc" "$name" >&2
+        fi
+    done
 fi
 exec "$real" "$@"

@@ -199,7 +199,7 @@ class RoutedPushCredential(BoundedTestCase):
     def test_the_scope_is_the_host_not_the_repository(self) -> None:
         """The exported token answers every github.com repository, as gh answers it: the helper cannot know which
         repositories a caller's token reaches, and GitHub refuses a push the token does not allow (403)."""
-        paths = ("METR/hawk.git", "sjawhar/dotfiles.git", "theorem-labs/not-agent-infra.git")
+        paths = ("METR/hawk.git", "sjawhar/dotfiles.git", "example-org/other-repo.git")
         routes: tuple[Route, ...] = (*ROUTED, None)
         for route in routes:
             for path in paths:

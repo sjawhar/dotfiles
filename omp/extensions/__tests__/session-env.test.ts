@@ -101,7 +101,7 @@ describe("agentGoogleCredentials", () => {
 
 	test("keeps a file a launcher chose", () => {
 		const h = home(true);
-		const own = path.join(h, ".config", "gcloud", "legacy_credentials", "sami@theorem.dev", "adc.json");
+		const own = path.join(h, ".config", "gcloud", "legacy_credentials", "someone@example.com", "adc.json");
 		expect(agentGoogleCredentials({ HOME: h, GOOGLE_APPLICATION_CREDENTIALS: own }, NOT_GOOGLE)).toBe(own);
 		expect(agentGoogleCredentials({ HOME: h, GOOGLE_APPLICATION_CREDENTIALS: own }, GOOGLE)).toBe(own);
 	});
@@ -299,7 +299,7 @@ describe("the identity a session exports", () => {
 
 	type Exported = { id: string | null; trailers: string | null; jjConfig: string | null; said: string };
 	async function start(
-		ctx: { kind: "main" | "sub"; file?: string; hasUI?: boolean },
+		ctx: { kind: "main" | "sub"; file?: string; hasUI?: boolean; starts?: number },
 		inherited?: { id: string; jjConfig: string },
 		extraEnv: Record<string, string> = {},
 	): Promise<Exported> {
@@ -314,6 +314,7 @@ describe("the identity a session exports", () => {
 			"GOOGLE_APPLICATION_CREDENTIALS",
 			"AGENT_SECRETS_HELPER_SOCK",
 			"AGENTBOX_BOX",
+			"DOTFILES_DIR",
 		]) {
 			delete env[key];
 		}
@@ -420,6 +421,58 @@ describe("the identity a session exports", () => {
 			{ FAKE_JJ_FAIL: "1" },
 		);
 		expect(exported.jjConfig).toBe(`${path.join(home, ".config", "jj", "config.toml")}:${path.join(home, ".jjconfig.toml")}:${overlayOf(ROOT)}`);
+	});
+
+	describe("the private overlay's jj config", () => {
+		const OVERLAY_LINE = "comes from the private overlay at";
+		const shared = () => path.join(home, ".jjconfig.toml");
+		const machine = () => path.join(home, ".config", "jj", "config.toml");
+		const place = (checkout: string) => {
+			const file = path.join(checkout, ".secrets", "dotfiles", "jj", "config.toml");
+			mkdirSync(path.dirname(file), { recursive: true });
+			writeFileSync(file, "");
+			return file;
+		};
+		const attributed = (starts = 1) => ({ kind: "main" as const, file: path.join(bucket, `${OWNER}.jsonl`), starts });
+
+		test("a chain the session builds ends with it, after the shared file and before the trailer", async () => {
+			const work = place(path.join(home, ".dotfiles"));
+			const exported = await start(attributed(), undefined, { FAKE_JJ_PATHS: `${shared()}:${machine()}` });
+			expect(exported.jjConfig).toBe(`${machine()}:${shared()}:${work}:${overlayOf(ROOT)}`);
+			expect(exported.said).not.toContain(OVERLAY_LINE);
+		});
+
+		test("the overlay is DOTFILES_DIR's, not the one under HOME", async () => {
+			place(path.join(home, ".dotfiles"));
+			const work = place(path.join(home, "checkout"));
+			const exported = await start(attributed(), undefined, {
+				FAKE_JJ_PATHS: `${shared()}:${machine()}`,
+				DOTFILES_DIR: path.join(home, "checkout"),
+			});
+			expect(exported.jjConfig).toBe(`${machine()}:${shared()}:${work}:${overlayOf(ROOT)}`);
+		});
+
+		test("with jj unable to name the user config, jj's default files come first", async () => {
+			const work = place(path.join(home, ".dotfiles"));
+			const exported = await start(attributed(), undefined, { FAKE_JJ_FAIL: "1" });
+			expect(exported.jjConfig).toBe(`${machine()}:${shared()}:${work}:${overlayOf(ROOT)}`);
+		});
+
+		test("without it the chain is the user's alone, and one line says where it comes from", async () => {
+			const exported = await start(attributed(2), undefined, { FAKE_JJ_PATHS: `${shared()}:${machine()}` });
+			expect(exported.jjConfig).toBe(`${machine()}:${shared()}:${overlayOf(ROOT)}`);
+			const lines = exported.said.split("\n").filter((line) => line.includes(OVERLAY_LINE));
+			expect(lines).toHaveLength(1);
+			expect(lines[0]).toContain("jj/config.toml");
+			expect(lines[0]).toContain(path.join(home, ".dotfiles", ".secrets", "dotfiles"));
+		});
+
+		test("an inherited chain stays as its launcher built it, which already holds the overlay's file or said why not", async () => {
+			place(path.join(home, ".dotfiles"));
+			const exported = await start(attributed(), fromLauncher());
+			expect(exported.jjConfig).toBe(`/u/config.toml:${overlayOf(ROOT)}`);
+			expect(exported.said).not.toContain(OVERLAY_LINE);
+		});
 	});
 });
 

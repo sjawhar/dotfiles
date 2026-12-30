@@ -10,8 +10,10 @@ the default), not in its Postgres, which holds only the daemon's issue records. 
 pod they are under /home/legion/.omp/profiles/legion/agent/sessions/. This copies them with
 `kubectl exec ... tar` from every running pod that has an `architect` container (one per issue;
 the role containers share the volume) and from each `*-controller` pod, in namespace `legion` of
---context. An issue whose pod is gone keeps its volume but no pod mounts it: those sessions are
-NOT read, and the script prints how many volumes it could not reach.
+--context: by default KUBE_DEFAULT_CONTEXT, from the environment or else from the private overlay
+(scripts/overlay-env.sh); with neither, --copy-to stops and says so. An issue whose pod is gone
+keeps its volume but no pod mounts it: those sessions are NOT read, and the script prints how many
+volumes it could not reach.
 
 Legion pods run without a terminal, so every `user` row is a prompt the daemon wrote; only
 Dispatch deliveries (an `envoy-message` whose envelope names a `dispatch:` event with an actor of
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -30,6 +33,41 @@ SESS = "/home/legion/.omp/profiles/legion/agent/sessions"
 DISPATCH_USER = re.compile(r"\n  dispatch:\n(?:    [^\n]*\n)*?    actor:\n(?:      [^\n]*\n)*?      kind: user(?:\n|$)")
 WORDS = re.compile(r"\n(?:    (?:answer|reply)|      (?:body|reason)): ([^\n]*)")
 MAIN_FILE = re.compile(r"\d{4}-\d\d-\d\dT.*_([0-9a-f-]{36})\.jsonl$")
+CONTEXT_NAME = "KUBE_DEFAULT_CONTEXT"
+
+
+def overlay_sh() -> tuple[Path, dict[str, str]]:
+    """The checkout's scripts/overlay-env.sh, and the environment that points it at that checkout."""
+    here = Path(__file__).resolve()
+    if len(here.parents) > 5 and (here.parents[5] / "scripts" / "overlay-env.sh").is_file():
+        return here.parents[5] / "scripts" / "overlay-env.sh", {**os.environ, "DOTFILES_DIR": str(here.parents[5])}
+    root = Path(os.environ.get("DOTFILES_DIR") or Path.home() / ".dotfiles")
+    return root / "scripts" / "overlay-env.sh", dict(os.environ)
+
+
+def overlay_value(name: str) -> str | None:
+    sh, env = overlay_sh()
+    if not sh.is_file():
+        return None
+    got = subprocess.run(["sh", "-c", '. "$0"; dotfiles_overlay_value "$1"', str(sh), name],
+                         capture_output=True, text=True, env=env)
+    if got.returncode != 0:
+        return None
+    return got.stdout.rstrip("\n") or None
+
+
+def overlay_missing(what: str) -> None:
+    sh, env = overlay_sh()
+    if sh.is_file():
+        _ = subprocess.run(["sh", "-c", '. "$0"; dotfiles_overlay_missing "$1"', str(sh), what], env=env)
+    else:
+        print(f"{what} comes from the private overlay at ~/.dotfiles/.secrets/dotfiles, which this machine lacks.",
+              file=sys.stderr)
+
+
+def legion_context(flag: str | None) -> str | None:
+    """--context, else the caller's KUBE_DEFAULT_CONTEXT, else the overlay's."""
+    return flag or os.environ.get(CONTEXT_NAME) or overlay_value(CONTEXT_NAME)
 
 
 def kubectl(ctx: str, *args: str, **kw) -> subprocess.CompletedProcess:
@@ -126,7 +164,8 @@ def main() -> None:
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--copy-to", help="copy the cluster's sessions into this directory first")
     src.add_argument("--sessions", help="a directory an earlier --copy-to filled")
-    ap.add_argument("--context", default="gke_theorem-agent-infra_us-west1_dispatch")
+    ap.add_argument("--context", help=f"kube context of Legion's cluster (default {CONTEXT_NAME}, from the "
+                                      "environment or the private overlay)")
     ap.add_argument("--from", dest="start", required=True)
     ap.add_argument("--to", dest="end", required=True)
     ap.add_argument("--actor", default="^sami@")
@@ -134,7 +173,11 @@ def main() -> None:
     a = ap.parse_args()
     root = Path(a.copy_to or a.sessions)
     if a.copy_to:
-        copy(a.context, root)
+        ctx = legion_context(a.context)
+        if not ctx:
+            overlay_missing(f"The kube context of Legion's cluster ({CONTEXT_NAME}, or pass --context)")
+            sys.exit(1)
+        copy(ctx, root)
     found = rows(root, a.start, a.end, re.compile(a.actor))
     with open(a.out, "w") as f:
         for r in found:

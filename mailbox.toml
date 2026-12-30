@@ -12,14 +12,6 @@ send_credential_cmd  = ["sh", "-c", '. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-s
 send_label           = "broker grant on Dispatch"
 credential_env_passthrough = ["SECRETSD_SESSION_TOKEN_FILE"]
 
-[accounts.theorem]
-read_credential_cmd  = ["sh", "-c", '. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh" && exec agent-secrets "$@"', "agent-secrets", "SAMI_GWS_THEOREM_READ_OAUTH", "--reason", "mailbox theorem read", "--", "mailbox", "__mint", "--env", "SAMI_GWS_THEOREM_READ_OAUTH"]
-write_credential_cmd = ["sh", "-c", '. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh" && exec agent-secrets "$@"', "agent-secrets", "SAMI_GWS_THEOREM_MODIFY_OAUTH", "--reason", "mailbox theorem write", "--wait", "4m", "--", "mailbox", "__mint", "--env", "SAMI_GWS_THEOREM_MODIFY_OAUTH"]
-write_label          = "broker grant on Dispatch"
-send_credential_cmd  = ["sh", "-c", '. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh" && exec agent-secrets "$@"', "agent-secrets", "SAMI_GWS_THEOREM_SEND_OAUTH", "--reason", "mailbox theorem send", "--wait", "4m", "--", "mailbox", "__mint", "--env", "SAMI_GWS_THEOREM_SEND_OAUTH"]
-send_label           = "broker grant on Dispatch"
-credential_env_passthrough = ["SECRETSD_SESSION_TOKEN_FILE"]
-
 [accounts.wren]
 read_credential_cmd  = ["secrets", "GWS_WREN_READ_OAUTH", "--", "mailbox", "__mint", "--env", "GWS_WREN_READ_OAUTH"]
 write_credential_cmd = ["secrets", "GWS_WREN_MODIFY_OAUTH", "--", "mailbox", "__mint", "--env", "GWS_WREN_MODIFY_OAUTH"]

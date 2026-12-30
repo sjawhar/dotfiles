@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R1 of dispatch://INFRA-4798: a first install of a new knives pin does not fail a tools step.
+"""R1: a first install of a new knives pin does not fail a tools step.
 
 The knives shim's install of a missing pin (shims/knives `install_pin`) and the `mise install` of
 every other writer of mise's data dir take one lock, `<data dir>/.dotfiles-install.lock`, so the
@@ -16,11 +16,11 @@ install of 2026-11-20 15:34Z did, and logs `overlap <role>`. Two installs meet b
 makes them meet: a gate file holds the first install until the test creates its release file, after
 the second party has signalled (the shim's wait line, its exit, or its own install's outcome). Each
 wait of the test has a bound of 60 s, which only detects a failure. Every process gets an
-environment built from nothing, under this test's temporary directory. Standard library only; no git
-and no systemd-run anywhere.
+environment built from nothing, under this test's temporary directory, with stand-in `git` and
+`systemctl` where a party would run them. Standard library only; no systemd-run anywhere.
 
-Each test is a row of the plan's state table (dispatch://INFRA-4798/artifact/plan-md, "The R1
-test"); a row marked "each holder" is one test per entry of HOLDERS.
+Each test is a row of R1's state table; a row marked "each holder" is one test per entry of
+HOLDERS.
 """
 
 from __future__ import annotations
@@ -137,6 +137,11 @@ case "${1:-}" in
         exit 0
         ;;
     install)
+        ;;
+    ls)
+        # `mise ls --missing`, dotfiles-follow's pin check (check_pins): nothing is missing.
+        note "ran pin check cache=${MISE_CACHE_DIR-unset}"
+        exit 0
         ;;
     *)
         printf 'mise ERROR (stand-in) unexpected: mise %s\n' "$*" >&2
@@ -333,10 +338,9 @@ class InstallLock(unittest.TestCase):
         executable(self.agent, fill(AFTER_LOCK, FIRST="echo 'fakeagent ran'"))
 
         executable(self.checkout / "scripts" / "omp-link-rules", "#!/bin/bash\nexit 0\n")
-        executable(self.checkout / "devbox" / "sami-devbox-check", fill(AFTER_LOCK, FIRST="# the pin check"))
+        executable(self.bin / "systemctl", "#!/bin/bash\nexit 0\n")
         executable(self.checkout / "scripts" / "agent-secrets-session", '#!/bin/bash\nexec "$@"\n')
         executable(self.checkout / "scripts" / "gh-agent-config", "#!/bin/bash\necho /nonexistent\n")
-        (self.checkout / "scripts" / "agent-spend-env.sh").write_text("agent_spend_env() { :; }\n", encoding="utf-8")
         (self.checkout / "shims").mkdir()
         (self.checkout / "mise.toml").write_text(pin_config, encoding="utf-8")
         (self.checkout / "mise").mkdir()
@@ -615,7 +619,7 @@ class InstallLock(unittest.TestCase):
         installs the pin itself."""
         self.flag("place-none-tools")
         self.flag("after-knives")
-        if holder == "sync":
+        if holder in ("sync", "follow"):
             (self.checkout / "omp" / "plugins").mkdir(parents=True)
             (self.checkout / "omp" / "plugins" / "package.json").write_text("{}\n", encoding="utf-8")
         party = self.start_holder(holder)
@@ -742,18 +746,8 @@ class InstallLock(unittest.TestCase):
         lock_entry = json.dumps({"plugins": {"l10-plugin": {"version": "2.0.0"}}}) + "\n"
         (plugins / "omp-plugins.lock.json").write_text(lock_entry, encoding="utf-8")
         tool(self.bin / "bun", "bun")
-        registrations = Path(__file__).resolve().with_name("omp-marketplace-list") / "one.txt"
-        list_registrations = f'[[ "${{1-}} ${{2-}} ${{3-}}" != "plugin marketplace list" ]] || cat {shlex.quote(str(registrations))}'
-        catalog = plugins / "cache" / "marketplaces" / "agent-skills" / "marketplace.json"
-        catalog.parent.mkdir(parents=True)
-        download = shlex.quote(json.dumps({"name": "agent-skills", "plugins": []}) + "\n")
-        write_catalog = (
-            '[[ "${1-} ${2-} ${3-} ${4-}" != "plugin marketplace update agent-skills" ]]'
-            f" || printf %s {download} > {shlex.quote(str(catalog))}"
-        )
         raise_record = f'[[ "${{1-}} ${{2-}}" != "plugin upgrade" ]] || printf %s {shlex.quote(record("2.0.0"))} > {shlex.quote(str(installed))}'
-        tool(self.checkout / "shims" / "omp", "marketplace", f"{list_registrations}\n{write_catalog}\n{raise_record}")
-        tool(self.checkout / "devbox" / "sami-devbox-check", "pin check")
+        tool(self.checkout / "shims" / "omp", "marketplace", raise_record)
         executable(self.bin / "git", "#!/bin/bash\nexit 128\n")
 
         def run(what: str) -> dict[str, list[str]]:

@@ -17,7 +17,7 @@ Do both in your first draft. Before any review reads it, check that each decisio
 
 1. Do not quote a person. Say what they asked for, in your own words and no wider than what they asked, with a link to where they said it. Nothing a person said is a rule unless they called it one.
    - Where they said it is a comment, ask or message on Dispatch, the issue tracker that the `dispatch` command reads and writes; `dispatch read --help` lists its link forms under `--ref`. Outside Dispatch (a pull-request body, a commit message, Slack), give its `https://` link.
-   - A version of an artifact (a file or document attached to a Dispatch issue or project, `dispatch://KEY/artifact/<slug>@vN`) is not where they said it: link the comment, ask or message instead.
+   - A version of an artifact (a file or document attached to a Dispatch issue or project, a link that ends in `/artifact/<slug>@vN`) is not where they said it: link the comment, ask or message instead.
 2. Beside every coined name, abstraction or term the reader cannot already resolve, put one concrete instance: the actual file, number, id or example. A coined or undefined word is what a reader most often cannot read.
 
 ## Before you send
@@ -51,4 +51,4 @@ No all-capitals headers, and no all-capitals phrases for emphasis. Bold only a n
 
 A verb stays when you can see what it did: merge, delete, send, read, measure, kill a process by pid, repoint a link. A term of art stays when it is the literal name of the thing: a merge queue merges, a garbage collector collects. The rule is against phrases that sound like an action and name none.
 
-`asd-ste100` constrains grammar and vocabulary for a reader whose first language may not be English, and `ce-noslop` removes AI writing tells. Run all three on an outside message, one that a person outside Theorem reads (`outside-message` defines it); run this one on everything.
+`asd-ste100` constrains grammar and vocabulary for a reader whose first language may not be English, and `ce-noslop` removes AI writing tells. Run all three on an outside message, one that a person outside the company reads (`outside-message` defines it); run this one on everything.

@@ -78,7 +78,7 @@ refuse_nested_tmux_command() {
         echo "tmux shim: REFUSED in an agent session: \`tmux $1 …\`"
         echo "  Why: it hands the tmux SERVER a command to run later, or in another session, where this"
         echo "  shim cannot mark it as an agent's, so the pane it eventually makes would run as the"
-        echo "  person whose server it is (dispatch://INFRA-1538). A key binding or a hook an agent"
+        echo "  person whose server it is. A key binding or a hook an agent"
         echo "  installs outlives the agent as well."
         echo "  Instead: run the work in a pane of your own now — \`tmux new-window -d <command>\`, which"
         echo "  this shim marks — and read it back with capture-pane. An if-shell passes only with -F, a"

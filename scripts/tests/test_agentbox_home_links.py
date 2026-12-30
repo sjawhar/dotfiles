@@ -84,6 +84,8 @@ class HomeLinks(unittest.TestCase):
         write_stub(dot / "scripts", "envoy-nats-seed", "exit 1")
         write_stub(dot / "scripts", "agentbox-docker-snapshot", "exit 0")
         (dot / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
+        (dot / "scripts").mkdir(parents=True, exist_ok=True)
+        (dot / "scripts" / "overlay-env.sh").symlink_to(DOTFILES / "scripts" / "overlay-env.sh")
         (dot / "agentbox").symlink_to(DOTFILES / "agentbox")
         self.run_args = self.root / "run-args"
         self.exec_log = self.root / "exec-log"
@@ -94,7 +96,7 @@ class HomeLinks(unittest.TestCase):
         self.env = {
             "AGENTBOX_IDENTITY_FILE": str(self.root / "not-a-box"),
             "AGENTBOX_BOX": "",
-            "AGENTBOX_HOST": "sami-rocqperf",
+            "AGENTBOX_HOST": "devbox-b",
             "HOME": str(self.home),
             "PATH": f"{self.stubs}:/usr/bin:/bin",
             "DOTFILES_DIR": str(dot),

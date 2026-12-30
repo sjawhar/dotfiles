@@ -58,6 +58,8 @@ class BoxLaunch:
         write_stub(dotfiles / "scripts", "on-google-vm", 'exit "$STUB_GOOGLE_VM_STATUS"')
         (dotfiles / "scripts/agentbox-docker-snapshot").symlink_to(DOTFILES / "scripts/agentbox-docker-snapshot")
         (dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
+        (dotfiles / "scripts").mkdir(parents=True, exist_ok=True)
+        (dotfiles / "scripts" / "overlay-env.sh").symlink_to(DOTFILES / "scripts" / "overlay-env.sh")
         mounts = dotfiles / "agentbox/mounts"
         mounts.parent.mkdir()
         _ = mounts.write_text("rw .config/legion\n", encoding="utf-8")

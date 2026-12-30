@@ -2,11 +2,14 @@
 """The commit identity the dotfiles choose for a repository.
 
 Every cybermonklabs and sjawhar repository commits as sami@thecybermonk.com unless its own config
-overrides it; every theorem-labs repository commits as sami@theorem.dev. git
-matches a clone by its remote URL (identities.gitconfig's includes, which .gitconfig includes), so a git clone with a remote in both
-organizations commits as cybermonk. jj takes the identity git resolves for the backing git repository,
-through shims/jj. Each case makes one commit in a scratch repository under a HOME of its own, whose
-~/.dotfiles is this checkout, and reads the commit's author and committer.
+overrides it; a repository the private overlay's git/config names (here a fixture overlay whose
+rules name example-org) commits as the overlay's address. git matches a clone by its remote URL
+(identities.gitconfig's includes, which .gitconfig includes, and the overlay's git/config, which
+identities.gitconfig includes between its default and the cybermonklabs rules), so a git clone with a
+remote in both organizations commits as cybermonk. jj takes the identity git resolves for the
+backing git repository, through shims/jj. Each case makes one commit in a scratch repository under a
+HOME of its own, whose ~/.dotfiles holds this checkout's files and a fixture overlay, never the
+machine's own overlay, and reads the commit's author and committer.
 """
 
 from __future__ import annotations
@@ -31,7 +34,17 @@ REAL_JJ = real_binary("jj")
 
 DEFAULT = "Sami Jawhar <sami@trajectorylabs.net>"
 CYBERMONK = "Sami Jawhar <sami@thecybermonk.com>"
-THEOREM = "Sami Jawhar <sami@theorem.dev>"
+WORK = "Sami Jawhar <sami@work.example.com>"
+WORK_URL = "https://github.com/example-org/work"
+OVERLAY = {
+    "git/config": "".join(f'[includeIf "hasconfig:remote.*.url:{prefix}example-org/**"]\n\tpath = identity.gitconfig\n'
+                          for prefix in ("https://github.com/", "https://*@github.com/", "git@github.com:",
+                                         "ssh://git@github.com/")),
+    "git/identity.gitconfig": "[user]\n\temail = sami@work.example.com\n\tname = Sami Jawhar\n",
+    "git/identities": "# name email\nwork sami@work.example.com\n",
+    "jj/config.toml": '[[--scope]]\n--when.environments = ["DOTFILES_GIT_EMAIL=sami@work.example.com"]\n'
+                      '[--scope.user]\nname = "Sami Jawhar"\nemail = "sami@work.example.com"\n',
+}
 NOREPLY = "Sami Jawhar <sjawhar@users.noreply.github.com>"
 
 
@@ -56,6 +69,14 @@ def wait_for_child(pid: int, comm: str, limit: float = 600) -> bool:
     return False
 
 
+def plant_overlay(dotfiles: Path) -> None:
+    """The fixture overlay at DOTFILES/.secrets/dotfiles, where the readers look for the private one."""
+    for name, text in OVERLAY.items():
+        path = dotfiles / ".secrets" / "dotfiles" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
 def url_forms(repository: str) -> tuple[str, ...]:
     """Each supported form of a GitHub remote URL for REPOSITORY (owner/name)."""
     prefixes = ("https://github.com/", "git@github.com:", "ssh://git@github.com/",
@@ -66,16 +87,22 @@ def url_forms(repository: str) -> tuple[str, ...]:
 
 
 class Home(unittest.TestCase):
-    """A HOME of its own, laid out as an installed machine has it: ~/.dotfiles is this checkout, ~/.gitconfig and
-    ~/.jjconfig.toml links into it (installers/jj.sh makes the second), and jj reads the per-machine file, then the
-    dotfiles' file (JJ_CONFIG as .bashrc sets it)."""
+    """A HOME of its own, laid out as an installed machine has it: ~/.dotfiles holds this checkout's files (a link
+    to each, so the machine's own overlay is never read) and the fixture overlay, ~/.gitconfig and ~/.jjconfig.toml
+    links into it (installers/jj.sh makes the second), and jj reads the per-machine file, then the dotfiles' file,
+    then the overlay's (JJ_CONFIG as .bashrc sets it). A case without the overlay removes it."""
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.home = self.tmp / "home"
         (self.home / ".config" / "jj").mkdir(parents=True)
-        (self.home / ".dotfiles").symlink_to(DOTFILES)
+        dotfiles = self.home / ".dotfiles"
+        dotfiles.mkdir()
+        for entry in DOTFILES.iterdir():
+            if entry.name != ".secrets":
+                (dotfiles / entry.name).symlink_to(entry)
+        plant_overlay(dotfiles)
         (self.home / ".gitconfig").symlink_to(self.home / ".dotfiles" / ".gitconfig")
         (self.home / ".jjconfig.toml").symlink_to(self.home / ".dotfiles" / ".jjconfig.toml")
         machine = self.home / ".config" / "jj" / "config.toml"
@@ -83,8 +110,12 @@ class Home(unittest.TestCase):
         kept = {k: v for k, v in os.environ.items()
                 if not k.startswith(("GIT_", "JJ_", "XDG_")) and k not in ("EMAIL", "TMPDIR")}
         self.env = {**kept, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / ".config"),
-                    "GIT_CONFIG_NOSYSTEM": "1", "TMPDIR": str(self.tmp),
-                    "JJ_CONFIG": f"{machine}{os.pathsep}{self.home / '.dotfiles' / '.jjconfig.toml'}"}
+                    "GIT_CONFIG_NOSYSTEM": "1", "TMPDIR": str(self.tmp), "DOTFILES_DIR": str(dotfiles),
+                    "JJ_CONFIG": os.pathsep.join(str(path) for path in (
+                        machine, dotfiles / ".jjconfig.toml", dotfiles / ".secrets" / "dotfiles" / "jj" / "config.toml"))}
+
+    def remove_overlay(self) -> None:
+        shutil.rmtree(self.home / ".dotfiles" / ".secrets")
 
     def run_ok(self, *argv: str, cwd: Path, env: dict[str, str | None] | None = None) -> str:
         r = self.run_command(*argv, cwd=cwd, env=env)
@@ -125,11 +156,11 @@ class GitIdentityTest(Home):
             with self.subTest(url=url):
                 self.assertEqual(self.commit_identity(url), (CYBERMONK, CYBERMONK))
 
-    def test_sjawhar_remotes_commit_as_cybermonk_alone_and_with_theorem(self) -> None:
+    def test_sjawhar_remotes_commit_as_cybermonk_alone_and_with_work(self) -> None:
         for repository in ("sjawhar/pivot", "sjawhar/ctx-memory", "SjAwHaR/pivot", "SJAWHAR/ctx-memory"):
             for url in url_forms(repository):
-                for remotes in ((url,), ("https://github.com/theorem-labs/verification-skills", url),
-                                ("https://user@github.com/theorem-labs/verification-skills", url)):
+                for remotes in ((url,), (WORK_URL, url),
+                                ("https://user@github.com/example-org/work", url)):
                     with self.subTest(remotes=remotes):
                         self.assertEqual(self.commit_identity(*remotes), (CYBERMONK, CYBERMONK))
 
@@ -139,13 +170,13 @@ class GitIdentityTest(Home):
     def test_sjawhar_lookalike_does_not_match(self) -> None:
         for url in url_forms("sjawhar-other/x"):
             for remotes, expected in (((url,), DEFAULT),
-                                      (("https://github.com/theorem-labs/verification-skills", url), THEOREM)):
+                                      ((WORK_URL, url), WORK)):
                 with self.subTest(remotes=remotes):
                     self.assertEqual(self.commit_identity(*remotes), (expected, expected))
 
     def test_a_remote_in_both_organizations_commits_as_cybermonk(self) -> None:
-        for remotes in (("https://github.com/theorem-labs/verification-skills", "https://github.com/cybermonklabs/legion.git"),
-                        ("git@github.com:cybermonklabs/legion.git", "git@github.com:theorem-labs/verification-skills.git")):
+        for remotes in ((WORK_URL, "https://github.com/cybermonklabs/legion.git"),
+                        ("git@github.com:cybermonklabs/legion.git", "git@github.com:example-org/work.git")):
             with self.subTest(remotes=remotes):
                 self.assertEqual(self.commit_identity(*remotes), (CYBERMONK, CYBERMONK))
 
@@ -154,26 +185,32 @@ class GitIdentityTest(Home):
                     "git@github.com:Cybermonklabs/legion.git", "ssh://git@github.com/CyberMonkLabs/oh-my-pi",
                     "https://x-access-token@github.com/cybermonklabs/legion.git",
                     "https://user@github.com/cybermonklabs/legion", "https://user@github.com/CybermonkLabs/legion"):
-            for remotes in ((url,), ("https://github.com/theorem-labs/verification-skills", url)):
+            for remotes in ((url,), (WORK_URL, url)):
                 with self.subTest(remotes=remotes):
                     self.assertEqual(self.commit_identity(*remotes), (CYBERMONK, CYBERMONK))
 
-    def test_a_lookalike_organization_beside_a_theorem_labs_remote_commits_as_theorem(self) -> None:
+    def test_a_lookalike_organization_beside_a_work_remote_commits_as_work(self) -> None:
         for url in ("https://github.com/cybermonklabs-other/x", "https://github.com/CybermonkLabs-other/x",
                     "https://user@github.com/cybermonklabs-other/x", "git@github.com:cybermonklabs-other/x.git"):
             with self.subTest(url=url):
-                self.assertEqual(self.commit_identity("https://github.com/theorem-labs/verification-skills", url),
-                                 (THEOREM, THEOREM))
+                self.assertEqual(self.commit_identity(WORK_URL, url), (WORK, WORK))
 
-    def test_a_theorem_labs_remote_alone_commits_as_theorem(self) -> None:
-        for url in url_forms("theorem-labs/verification-skills"):
+    def test_a_work_remote_alone_commits_as_work(self) -> None:
+        for url in url_forms("example-org/work"):
             with self.subTest(url=url):
-                self.assertEqual(self.commit_identity(url), (THEOREM, THEOREM))
+                self.assertEqual(self.commit_identity(url), (WORK, WORK))
 
-    def test_user_part_theorem_remote_beside_sjawhar_commits_as_cybermonk(self) -> None:
-        theorem = "https://x-access-token:token@github.com/theorem-labs/verification-skills"
+    def test_without_the_overlay_a_work_remote_commits_with_the_default_identity(self) -> None:
+        self.remove_overlay()
+        for remotes, expected in (((WORK_URL,), DEFAULT), (("git@github.com:example-org/work.git",), DEFAULT),
+                                  ((WORK_URL, "https://github.com/cybermonklabs/legion"), CYBERMONK)):
+            with self.subTest(remotes=remotes):
+                self.assertEqual(self.commit_identity(*remotes), (expected, expected))
+
+    def test_user_part_work_remote_beside_sjawhar_commits_as_cybermonk(self) -> None:
+        work = "https://x-access-token:token@github.com/example-org/work"
         personal = "https://github.com/sjawhar/pivot"
-        for remotes in ((theorem, personal), (personal, theorem)):
+        for remotes in ((work, personal), (personal, work)):
             with self.subTest(remotes=remotes):
                 self.assertEqual(self.commit_identity(*remotes), (CYBERMONK, CYBERMONK))
 
@@ -188,7 +225,7 @@ class GitIdentityTest(Home):
             with self.subTest(url=url):
                 self.assertEqual(self.commit_identity(url, local_email="sjawhar@users.noreply.github.com"), (NOREPLY, NOREPLY))
 
-    def test_without_personal_rules_remotes_in_both_organizations_commit_as_theorem(self) -> None:
+    def test_without_personal_rules_remotes_in_both_organizations_commit_as_work(self) -> None:
         text = (DOTFILES / "identities.gitconfig").read_text(encoding="utf-8")
         stanza = re.compile(r'^\[includeIf "hasconfig:remote\.\*\.url:[^"]*"\]\n'
                             r'\tpath = cybermonk-identity\.gitconfig\n', re.M)
@@ -196,32 +233,73 @@ class GitIdentityTest(Home):
         self.assertEqual(removed, 8, "the cybermonklabs and sjawhar rules were not found")
         edited = self.tmp / "edited"
         edited.mkdir()
-        for name in ("theorem-identity.gitconfig", "cybermonk-identity.gitconfig"):
-            shutil.copy(DOTFILES / name, edited / name)
+        shutil.copy(DOTFILES / "cybermonk-identity.gitconfig", edited / "cybermonk-identity.gitconfig")
+        plant_overlay(edited)
         (edited / "identities.gitconfig").write_text(without, encoding="utf-8")
         (self.home / ".gitconfig").unlink()
         (self.home / ".gitconfig").write_text(f"[include]\n\tpath = {edited / 'identities.gitconfig'}\n", encoding="utf-8")
         for url in ("https://github.com/cybermonklabs/legion.git", "https://github.com/sjawhar/pivot"):
-            for theorem in ("https://github.com/theorem-labs/verification-skills",
-                            "https://user@github.com/theorem-labs/verification-skills"):
-                with self.subTest(url=url, theorem=theorem):
-                    self.assertEqual(self.commit_identity(theorem, url), (THEOREM, THEOREM))
+            for work in (WORK_URL, "https://user@github.com/example-org/work"):
+                with self.subTest(url=url, work=work):
+                    self.assertEqual(self.commit_identity(work, url), (WORK, WORK))
 
     def test_a_checkout_at_another_path_with_no_dotfiles_link_gives_the_same_identities(self) -> None:
-        (self.home / ".dotfiles").unlink()
+        """The checkout and its overlay elsewhere, as a pod has them: identities.gitconfig names the overlay's
+        git/config by a path relative to itself, so the overlay beside the checkout is the one read."""
+        shutil.rmtree(self.home / ".dotfiles")
         (self.home / ".gitconfig").unlink()
-        (self.home / ".gitconfig").write_text(f"[include]\n\tpath = {DOTFILES / '.gitconfig'}\n", encoding="utf-8")
+        checkout = self.tmp / "checkout"
+        checkout.mkdir()
+        for name in (".gitconfig", "identities.gitconfig", "cybermonk-identity.gitconfig"):
+            shutil.copy(DOTFILES / name, checkout / name)
+        plant_overlay(checkout)
+        self.env["DOTFILES_DIR"] = str(checkout)
+        (self.home / ".gitconfig").write_text(f"[include]\n\tpath = {checkout / '.gitconfig'}\n", encoding="utf-8")
         repo = Path(tempfile.mkdtemp(dir=self.tmp, prefix="repo-"))
         self.git("init", "-q", str(repo), cwd=self.tmp)
-        self.git("remote", "add", "origin", "https://github.com/theorem-labs/verification-skills", cwd=repo)
-        self.assertNotEqual(self.run_command(REAL_GIT, "config", "user.email", cwd=repo).stdout.strip(), "sami@theorem.dev")
+        self.git("remote", "add", "origin", WORK_URL, cwd=repo)
+        self.assertNotEqual(self.run_command(REAL_GIT, "config", "user.email", cwd=repo).stdout.strip(), "sami@work.example.com")
         (self.home / ".gitconfig").write_text(
-            f"[include]\n\tpath = {DOTFILES / '.gitconfig'}\n\tpath = {DOTFILES / 'identities.gitconfig'}\n", encoding="utf-8")
-        for remotes, expected in (((), DEFAULT), (("https://github.com/theorem-labs/verification-skills",), THEOREM),
+            f"[include]\n\tpath = {checkout / '.gitconfig'}\n\tpath = {checkout / 'identities.gitconfig'}\n", encoding="utf-8")
+        for remotes, expected in (((), DEFAULT), ((WORK_URL,), WORK),
                                   (("git@github.com:sjawhar/pivot.git",), CYBERMONK),
                                   (("https://github.com/cybermonklabs/legion",), CYBERMONK)):
             with self.subTest(remotes=remotes):
                 self.assertEqual(self.commit_identity(*remotes), (expected, expected))
+
+    def git_identity(self, *argv: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+        """scripts/git-identity in a repository with no jj, as ~/.dotfiles has it."""
+        return self.run_command(str(self.home / ".dotfiles" / "scripts" / "git-identity"), *argv, cwd=cwd,
+                                env={"PATH": os.pathsep.join([str(Path(REAL_GIT).parent), "/usr/bin", "/bin"])})
+
+    def test_git_identity_sets_an_address_the_overlay_names(self) -> None:
+        repo = Path(tempfile.mkdtemp(dir=self.tmp, prefix="repo-"))
+        self.git("init", "-q", str(repo), cwd=self.tmp)
+        done = self.git_identity("work", cwd=repo)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.git("config", "--local", "user.email", cwd=repo), "sami@work.example.com\n")
+
+    def test_git_identity_names_the_overlay_for_an_identity_it_lacks(self) -> None:
+        repo = Path(tempfile.mkdtemp(dir=self.tmp, prefix="repo-"))
+        self.git("init", "-q", str(repo), cwd=self.tmp)
+        overlay = self.home / ".dotfiles" / ".secrets" / "dotfiles"
+        for case in ("an identity the overlay lacks", "no overlay"):
+            with self.subTest(case=case):
+                if case == "no overlay":
+                    self.remove_overlay()
+                name = "other" if case == "an identity the overlay lacks" else "work"
+                done = self.git_identity(name, cwd=repo)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                lines = done.stderr.splitlines()
+                known = "tl, cm, nr, work" if case == "an identity the overlay lacks" else "tl, cm, nr"
+                self.assertEqual(lines[0], f"unknown identity: {name} (want {known})")
+                self.assertTrue(lines[1].startswith(f"An identity named {name} comes from the private overlay at {overlay}, "),
+                                lines)
+                self.assertEqual(len(lines), 2, lines)
+                self.assertEqual(self.run_command(REAL_GIT, "config", "--local", "user.email", cwd=repo).stdout, "")
+        done = self.git_identity("cm", cwd=repo)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.git("config", "--local", "user.email", cwd=repo), "sami@thecybermonk.com\n")
 
 
 class JjIdentityTest(Home):
@@ -337,16 +415,16 @@ class JjIdentityTest(Home):
         return self.jj("log", "--no-graph", "-r", "divergent()", "-T", 'change_id.short() ++ " " ++ author.email() ++ "\n"', cwd=repo)
 
     def test_a_cybermonklabs_checkout_commits_as_cybermonk_wherever_it_lives(self) -> None:
-        for path in ("src/legion", "Code/legion", "src/legion-INFRA-4980", "elsewhere/legion"):
+        for path in ("src/legion", "Code/legion", "src/legion-fix-4980", "elsewhere/legion"):
             with self.subTest(path=path):
                 self.assertEqual(self.commit_identity(self.init(path, "https://github.com/cybermonklabs/legion.git")),
                                  (CYBERMONK, CYBERMONK))
 
-    def test_sjawhar_remotes_commit_as_cybermonk_alone_and_with_theorem(self) -> None:
+    def test_sjawhar_remotes_commit_as_cybermonk_alone_and_with_work(self) -> None:
         for repository in ("sjawhar/pivot", "sjawhar/ctx-memory", "SjAwHaR/pivot", "SJAWHAR/ctx-memory"):
             for url in url_forms(repository):
-                for remotes in ((url,), ("https://github.com/theorem-labs/verification-skills", url),
-                                ("https://user@github.com/theorem-labs/verification-skills", url)):
+                for remotes in ((url,), (WORK_URL, url),
+                                ("https://user@github.com/example-org/work", url)):
                     with self.subTest(remotes=remotes):
                         repo = self.init(f"case-{len(list(self.home.glob('case-*')))}", *remotes)
                         self.assertEqual(self.commit_identity(repo), (CYBERMONK, CYBERMONK))
@@ -354,7 +432,7 @@ class JjIdentityTest(Home):
     def test_sjawhar_lookalike_does_not_match(self) -> None:
         for url in url_forms("sjawhar-other/x"):
             for remotes, expected in (((url,), DEFAULT),
-                                      (("https://github.com/theorem-labs/verification-skills", url), THEOREM)):
+                                      ((WORK_URL, url), WORK)):
                 with self.subTest(remotes=remotes):
                     repo = self.init(f"case-{len(list(self.home.glob('case-*')))}", *remotes)
                     self.assertEqual(self.commit_identity(repo), (expected, expected))
@@ -368,7 +446,7 @@ class JjIdentityTest(Home):
         source = self.tmp / "source"
         self.git("init", "-q", str(source), cwd=self.tmp)
         self.git("-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "base", cwd=source)
-        clone = self.home / "src" / "legion-INFRA-4980"
+        clone = self.home / "src" / "legion-fix-4980"
         self.git("clone", "-q", str(source), str(clone), cwd=self.tmp)
         self.git("remote", "set-url", "origin", "https://github.com/cybermonklabs/legion.git", cwd=clone)
         self.jj("git", "init", "--colocate", "--quiet", cwd=clone)
@@ -406,7 +484,7 @@ class JjIdentityTest(Home):
                 self.assertEqual(self.identity(workspace), (CYBERMONK, CYBERMONK))
 
     def test_an_inherited_dotfiles_git_email_is_not_taken(self) -> None:
-        self.env["DOTFILES_GIT_EMAIL"] = "sami@theorem.dev"
+        self.env["DOTFILES_GIT_EMAIL"] = "sami@work.example.com"
         repo = self.home / "elsewhere" / "fresh"
         repo.mkdir(parents=True)
         self.jj("git", "init", "--colocate", "--quiet", cwd=repo)
@@ -618,7 +696,7 @@ class JjIdentityTest(Home):
         cases = re.findall(r"^\s+((?:[\w.+-]+@[\w.-]+)(?: \| [\w.+-]+@[\w.-]+)*)\) return 0 ;;$",
                            (DOTFILES / "shims" / "jj").read_text(encoding="utf-8"), re.M)
         self.assertEqual(len(cases), 1, cases)
-        self.assertEqual(len(scopes), 4, scopes)
+        self.assertEqual(len(scopes), 3, scopes)
         self.assertEqual(scopes, known)
         self.assertEqual(set(cases[0].split(" | ")), scopes)
 
@@ -771,21 +849,48 @@ class JjIdentityTest(Home):
         self.assertEqual(self.identity(workspace), (CYBERMONK, CYBERMONK))
         self.assertEqual(self.commit_identity(workspace), (CYBERMONK, CYBERMONK))
 
-    def test_a_theorem_labs_checkout_commits_as_theorem_wherever_it_lives(self) -> None:
-        for path in ("Code/personal/theorem/verification-skills", "src/verification-skills"):
+    def test_a_work_checkout_commits_as_work_wherever_it_lives(self) -> None:
+        for path in ("Code/personal/work/repo", "src/work"):
             with self.subTest(path=path):
-                repo = self.init(path, "https://github.com/theorem-labs/verification-skills")
-                self.assertEqual(self.commit_identity(repo), (THEOREM, THEOREM))
+                repo = self.init(path, WORK_URL)
+                self.assertEqual(self.commit_identity(repo), (WORK, WORK))
 
-    def test_a_theorem_remote_in_each_url_form_commits_as_theorem(self) -> None:
-        for i, url in enumerate(url_forms("theorem-labs/verification-skills")):
+    def test_a_work_remote_in_each_url_form_commits_as_work(self) -> None:
+        for i, url in enumerate(url_forms("example-org/work")):
             with self.subTest(url=url):
-                self.assertEqual(self.commit_identity(self.init(f"theorem-url-{i}", url)), (THEOREM, THEOREM))
+                self.assertEqual(self.commit_identity(self.init(f"work-url-{i}", url)), (WORK, WORK))
 
-    def test_user_part_theorem_remote_beside_sjawhar_commits_as_cybermonk(self) -> None:
-        theorem = "https://x-access-token:token@github.com/theorem-labs/verification-skills"
+    def test_without_the_overlay_a_work_checkout_commits_with_the_default_identity(self) -> None:
+        self.remove_overlay()
+        self.assertEqual(self.commit_identity(self.init("src/work", WORK_URL)), (DEFAULT, DEFAULT))
+
+    def work_working_copy(self, path: str) -> Path:
+        """A colocated repository whose undescribed, non-empty @ was made with the overlay's address, before its
+        cybermonklabs remote existed."""
+        work: dict[str, str | None] = {"JJ_USER": "Sami Jawhar", "JJ_EMAIL": "sami@work.example.com"}
+        repo = self.home / path
+        repo.mkdir(parents=True)
+        self.jj("git", "init", "--colocate", "--quiet", cwd=repo, env=work)
+        (repo / "f").write_text("work\n", encoding="utf-8")
+        self.jj("git", "remote", "add", "origin", "https://github.com/cybermonklabs/legion.git", cwd=repo, env=work)
+        self.assertEqual(self.identity(repo)[0], WORK)
+        return repo
+
+    def test_a_working_copy_commit_made_with_an_address_the_overlay_names_takes_gits(self) -> None:
+        repo = self.work_working_copy("elsewhere/legion")
+        self.jj("describe", "--quiet", "-m", "the change", cwd=repo)
+        self.assertEqual(self.identity(repo), (CYBERMONK, CYBERMONK))
+
+    def test_without_the_overlay_a_working_copy_commit_made_with_its_address_keeps_its_author(self) -> None:
+        repo = self.work_working_copy("elsewhere/legion")
+        self.remove_overlay()
+        self.jj("describe", "--quiet", "-m", "the change", cwd=repo)
+        self.assertEqual(self.identity(repo), (WORK, CYBERMONK))
+
+    def test_user_part_work_remote_beside_sjawhar_commits_as_cybermonk(self) -> None:
+        work = "https://x-access-token:token@github.com/example-org/work"
         personal = "https://github.com/sjawhar/pivot"
-        for i, remotes in enumerate(((theorem, personal), (personal, theorem))):
+        for i, remotes in enumerate(((work, personal), (personal, work))):
             with self.subTest(remotes=remotes):
                 self.assertEqual(self.commit_identity(self.init(f"both-{i}", *remotes)), (CYBERMONK, CYBERMONK))
 

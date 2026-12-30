@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Tests for what a sami-devbox boot does after devbox/gce-disks: bind_tmp's set-aside of the
-scratch /tmp and /var/tmp of earlier boots, the unit that deletes them later, and the target that
-starts what waits for the disks after each run of gce-disks.service that succeeds.
+"""Tests for what a dev box boot does after devbox/gce-disks: bind_tmp's set-aside of the
+scratch /tmp and /var/tmp of earlier boots, the unit that deletes them later, the target that
+starts what waits for the disks after each run of gce-disks.service that succeeds, and the lanes
+gce-disks binds from DEVBOX_LANE_BINDS, which gce-host.sh writes to /etc/default/gce-disks.
 
 At the 2026-12-28 boot bind_tmp deleted the earlier boots' scratch /tmp before the bind, ran past
 gce-disks.service's 15-minute start limit twice, and every unit that asserts the ready file
@@ -14,6 +15,10 @@ BindTmpTest runs the real bind_tmp, sourced from the script up to its root-only 
 user and mount namespace of its own (`unshare -rm`): tmpfs file systems there stand for
 /mnt/scratch and the boot disk's /var/tmp, and stand-ins log the bind mounts, systemd-tmpfiles and
 systemctl, and say whether the machine is booting. Nothing outside the namespace changes.
+
+LaneBindsTest runs gce-host.sh's own lines that write /etc/default/gce-disks, against a fixture
+overlay and a fixture path for that file, then the real bind_lanes with the environment that file
+gives the unit, and stand-ins that log each bind.
 """
 
 from __future__ import annotations
@@ -365,6 +370,157 @@ class ReadyUnitsTest(unittest.TestCase):
         said = done.stdout + done.stderr
         self.assertNotIn("ordering cycle", said)
         self.assertNotIn("deleted to break", said)
+
+
+OVERLAY_ENV = DOTFILES / "scripts" / "overlay-env.sh"
+DEFAULTS = "/etc/default/gce-disks"
+DEFAULTS_LINE = f"gce_disks_defaults={DEFAULTS}\n"
+MISSING = ("DEVBOX_LANE_BINDS (the lanes gce-disks binds from the state disk) comes from the private overlay at "
+           "{dotfiles}/.secrets/dotfiles")
+BIND_LANES = r"""
+source "$GCE_DISKS_FUNCTIONS"
+mountpoint() { return 0; }
+getent() { echo "box:x:1000:1000::/home/box:/bin/bash"; }
+install() { echo "install $*" >>"$CALLS"; }
+bind_data() { echo "bind_data $*" >>"$CALLS"; }
+bind_lanes
+for step in "${failed[@]}"; do echo "failed $step" >>"$CALLS"; done
+"""
+
+
+def environment_file(path: Path) -> dict[str, str]:
+    """NAME=VALUE lines as systemd's EnvironmentFile= reads the form gce-host.sh writes: comments
+    and blank lines left out, one pair of double quotes around a value taken off."""
+    values: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith(("#", ";")):
+            continue
+        name, _, value = line.partition("=")
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1]
+        values[name] = value
+    return values
+
+
+@final
+class LaneBindsTest(unittest.TestCase):
+    """gce-host.sh writes DEVBOX_LANE_BINDS from the private overlay to the file gce-disks.service
+    reads, and gce-disks binds /NAME from /mnt/nvme/NAME for each lane it names, and no other."""
+
+    root: Path = Path()
+    dotfiles: Path = Path()
+    defaults: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.dotfiles = self.root / "dotfiles"
+        self.dotfiles.mkdir()
+        self.defaults = self.root / "etc-default" / "gce-disks"
+        self.defaults.parent.mkdir()
+
+    def overlay(self, env_sh: str) -> None:
+        lay_out(self.dotfiles / ".secrets" / "dotfiles", {"env.sh": env_sh})
+
+    def write_defaults(self, **env: str) -> subprocess.CompletedProcess[str]:
+        """gce-host.sh's lines from its gce_disks_defaults= line to the one before home_was_bound=,
+        with the fixture path in place of /etc/default/gce-disks."""
+        lines = GCE_HOST.read_text(encoding="utf-8").splitlines(keepends=True)
+        self.assertEqual(lines.count(DEFAULTS_LINE), 1, f"{GCE_HOST} sets {DEFAULTS_LINE.strip()!r} {lines.count(DEFAULTS_LINE)} times")
+        start = lines.index(DEFAULTS_LINE)
+        end = lines.index('home_was_bound=""\n', start)
+        step = "".join(['gce_disks_defaults="$TEST_DEFAULTS"\n', *lines[start + 1 : end]])
+        prelude = 'set -euo pipefail\ndie() { echo "gce-host.sh: $*" >&2; exit 1; }\n. "$OVERLAY_ENV"\n'
+        inherited = {k: v for k, v in os.environ.items() if k != "DEVBOX_LANE_BINDS"}
+        return subprocess.run(
+            ["bash", "-c", prelude + step], capture_output=True, text=True, timeout=60, check=False,
+            env={**inherited, "HOME": str(self.root), "DOTFILES_DIR": str(self.dotfiles),
+                 "OVERLAY_ENV": str(OVERLAY_ENV), "TEST_DEFAULTS": str(self.defaults), **env},
+        )
+
+    def boot(self, unit_env: dict[str, str]) -> list[str]:
+        """bind_lanes, sourced from gce-disks up to its root-only main part, in the environment the
+        unit gives it; returns each bind, install and failed step."""
+        lines = SCRIPT.read_text(encoding="utf-8").splitlines(keepends=True)
+        self.assertEqual(lines.count(MAIN), 1)
+        functions = self.root / "gce-disks-functions"
+        _ = functions.write_text("".join(lines[: lines.index(MAIN)]), encoding="utf-8")
+        calls = self.root / "calls"
+        inherited = {k: v for k, v in os.environ.items() if k != "DEVBOX_LANE_BINDS"}
+        done = subprocess.run(
+            ["bash", "-c", BIND_LANES], capture_output=True, text=True, timeout=60, check=False,
+            env={**inherited, "GCE_DISKS_FUNCTIONS": str(functions), "CALLS": str(calls), **unit_env},
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        said = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+        if not [call for call in said if call.startswith("bind_data ")]:
+            self.assertIn("gce-disks: lanes: none bound", done.stdout)
+        return [call for call in said if not call.startswith("install ")]
+
+    def test_the_unit_reads_the_file_gce_host_writes(self) -> None:
+        self.assertEqual(setting(DEVBOX / "gce-disks.service", "EnvironmentFile"), f"-{DEFAULTS}")
+
+    def test_lanes_go_from_the_overlay_through_the_file_to_the_binds(self) -> None:
+        self.overlay('KUBE_PROJECT=example-project\nDEVBOX_LANE_BINDS="lane-a lane-b.ext4"\n')
+        done = self.write_defaults()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stderr, "")
+        self.assertEqual(self.defaults.read_text(encoding="utf-8").splitlines()[1:], ['DEVBOX_LANE_BINDS="lane-a lane-b.ext4"'])
+        self.assertEqual(self.defaults.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(self.boot(environment_file(self.defaults)),
+                         ["bind_data lane-a /lane-a", "bind_data lane-b.ext4 /lane-b.ext4"])
+
+    def test_with_no_overlay_and_no_file_no_lane_is_bound(self) -> None:
+        done = self.write_defaults()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(MISSING.format(dotfiles=self.dotfiles), done.stderr)
+        self.assertIn("so gce-disks binds no lane", done.stdout)
+        self.assertFalse(self.defaults.exists())
+        self.assertEqual(self.boot({}), [])
+
+    def test_an_overlay_without_the_name_binds_no_lane_either(self) -> None:
+        self.overlay("KUBE_PROJECT=example-project\n")
+        done = self.write_defaults()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(MISSING.format(dotfiles=self.dotfiles), done.stderr)
+        self.assertFalse(self.defaults.exists())
+
+    def test_an_empty_value_writes_a_file_that_binds_no_lane(self) -> None:
+        self.overlay("KUBE_PROJECT=example-project\nDEVBOX_LANE_BINDS=\n")
+        done = self.write_defaults()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(environment_file(self.defaults), {"DEVBOX_LANE_BINDS": ""})
+        self.assertEqual(self.boot(environment_file(self.defaults)), [])
+
+    def test_with_no_overlay_the_file_an_earlier_install_wrote_stays(self) -> None:
+        earlier = '# an earlier install\nDEVBOX_LANE_BINDS="lane-a"\n'
+        _ = self.defaults.write_text(earlier, encoding="utf-8")
+        done = self.write_defaults()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(MISSING.format(dotfiles=self.dotfiles), done.stderr)
+        self.assertIn('stays as an earlier install wrote it: DEVBOX_LANE_BINDS="lane-a"', done.stdout)
+        self.assertEqual(self.defaults.read_text(encoding="utf-8"), earlier)
+        self.assertEqual(self.boot(environment_file(self.defaults)), ["bind_data lane-a /lane-a"])
+
+    def test_the_callers_value_wins_over_the_overlay(self) -> None:
+        self.overlay('DEVBOX_LANE_BINDS="lane-a lane-b"\n')
+        done = self.write_defaults(DEVBOX_LANE_BINDS="lane-c")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(environment_file(self.defaults), {"DEVBOX_LANE_BINDS": "lane-c"})
+
+    def test_a_value_the_file_cannot_hold_is_refused_before_it_is_written(self) -> None:
+        for value in ('lane-a "lane-b"', "lane-a ../etc", "lane-$HOME"):
+            with self.subTest(value=value):
+                done = self.write_defaults(DEVBOX_LANE_BINDS=value)
+                self.assertEqual(done.returncode, 1, done.stderr)
+                self.assertIn("gce-host.sh: DEVBOX_LANE_BINDS holds a character other than", done.stderr)
+                self.assertFalse(self.defaults.exists())
+
+    def test_a_lane_that_is_not_a_name_fails_alone(self) -> None:
+        self.assertEqual(self.boot({"DEVBOX_LANE_BINDS": "lane-a .. lane-b"}),
+                         ["bind_data lane-a /lane-a", "bind_data lane-b /lane-b", "failed bind_lane .."])
 
 
 if __name__ == "__main__":

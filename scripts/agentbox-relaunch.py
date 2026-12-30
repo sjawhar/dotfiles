@@ -31,6 +31,8 @@ PROC = Path("/proc")
 PODS = "01a27c74-ab7d-718f-b08c-01a5d5e21ec2"
 LIMIT = 50_000_000
 SCRIPTS = Path(__file__).resolve().parent
+CONFIG_CONTEXT = re.compile(r"(?:^|/)(?:omp/config|agent/config\.scopes)\.([A-Za-z0-9_-]+)\.yml(?=$|:)")
+NOT_CONTEXTS = frozenset({"local", "probe"})
 JOBS = re.compile(rb"Backgrounded as job (bg_\d+)|Spawned agent `[^`]+` \(job `([^`]+)`\)")
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 VACATE_WAIT = 30.0
@@ -73,6 +75,21 @@ def ancestors(pid: int, procs: dict[int, Process]) -> list[int]:
 
 def environment(root: Path) -> dict[str, str]:
     return dict(item.split("=", 1) for item in os.fsdecode((root / "environ").read_bytes()).split("\0") if "=" in item)
+
+
+def known_context(word: str) -> bool:
+    """WORD names an omp context: a config.WORD.yml in the checkout's omp/ or in the private overlay's,
+    which scripts/overlay-env.sh finds (shims/omp reads the same two places). config.local.yml and
+    config.probe.yml are overlays of another kind."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", word) or word in NOT_CONTEXTS:
+        return False
+    dotfiles = os.environ.get("DOTFILES_DIR") or str(SCRIPTS.parent)
+    name = f"omp/config.{word}.yml"
+    if Path(dotfiles, name).is_file():
+        return True
+    found = subprocess.run(["sh", "-c", '. "$0"; dotfiles_overlay_file "$1"', str(SCRIPTS / "overlay-env.sh"), name],
+                           env={**os.environ, "DOTFILES_DIR": dotfiles}, capture_output=True, check=False, timeout=10)
+    return found.returncode == 0
 
 
 def transcript(root: Path) -> tuple[str, Path | None]:
@@ -135,11 +152,9 @@ def identify(proc: Process) -> Session:
                 break
     tmux = env.get("TMUX", "").rsplit(",", 2)
     server = int(tmux[1]) if len(tmux) == 3 and tmux[1].isdecimal() else 0
-    context = env.get("OMP_CONTEXT", "")
-    if not context:
-        scopes = re.findall(r"(?:^|/)config\.scopes\.(theorem|personal)\.yml(?:$|:)", env.get("PI_CONFIG_FILES", ""))
-        if len(set(scopes)) == 1:
-            context = cast(str, scopes[0])
+    named = cast(list[str], CONFIG_CONTEXT.findall(env.get("PI_CONFIG_FILES", "")))
+    loaded = {word for word in named if word not in NOT_CONTEXTS}
+    context = loaded.pop() if len(loaded) == 1 else env.get("OMP_CONTEXT", "")
     return Session(proc, sid, path, env.get("HOME", ""), env.get("TMUX_PANE", ""), server,
                    tmux[0] if server else "", context, env.get("OMP_SESSION_STORAGE", ""), box, os.readlink(root / "cwd"))
 
@@ -457,9 +472,9 @@ def interactive_shell(pane: int, fields: list[str]) -> bool:
     """Whether the pane's shell is an interactive bash with no command string, on the pane's terminal:
     bash with options only (no cluster containing c or s, no script operand; --rcfile and
     --init-file take a value), whose standard input and standard error are its controlling terminal.
-    agent-new's `bash -ic '...; exec bash'`, the host respawn's `bash -i -c '...; exec bash -i'` and
-    devbox-offbox-act's `bash -lc '...; exec bash -l'` each exec one when omp's launcher returns, and
-    none runs anything between. Only such a shell gives a command a person types a process group of
+    agent-new's `bash -ic '...; exec bash'`, the host respawn's `bash -i -c '...; exec bash -i'` and a
+    login pane's `bash -lc '...; exec bash -l'` each exec one when omp's launcher returns, and none
+    runs anything between. Only such a shell gives a command a person types a process group of
     its own; any other pane shell gets no second look. FIELDS: the shell's stat fields."""
     argv = os.fsdecode((PROC / str(pane) / "cmdline").read_bytes()).split("\0")[:-1]
     if not argv or argv[0] not in ("bash", "-bash"):
@@ -592,7 +607,7 @@ def eligible(s: Session, limit: int) -> str:
         return "unknown writable transcript"
     if not s.server or not s.socket or not re.fullmatch(r"%\d+", s.pane):
         return "not in a tmux pane"
-    if s.context not in ("theorem", "personal"):
+    if not known_context(s.context):
         return "unknown omp context"
     if too_big(s.path, limit):
         return f"over {limit / 1_000_000:g} MB (transcript and subagents)"

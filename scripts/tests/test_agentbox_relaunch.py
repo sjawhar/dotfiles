@@ -305,7 +305,7 @@ class Harness:
                               text=True, capture_output=True, check=check, timeout=10).stdout
 
     def start(self, mode: str, sid: str = SID, *env: str, preload: Path | None = None) -> None:
-        command = shlex.join(["env", "OMP_CONTEXT=theorem", *env, "/usr/bin/python3", str(self.fake), sid, mode, "--resume", sid])
+        command = shlex.join(["env", "OMP_CONTEXT=personal", *env, "/usr/bin/python3", str(self.fake), sid, mode, "--resume", sid])
         then = '; exec bash -i'
         flag = "-c"
         if mode == "pane-reused":
@@ -446,6 +446,40 @@ def test_dry_run_classifies_sessions_without_writing(h: Harness, mode: str, extr
     assert any(SID in line and reason in line for line in h.launch("--all", "--dry-run").splitlines())
     assert not h.pending.exists()
     assert not h.record()
+
+
+def test_dry_run_takes_a_context_only_where_a_config_names_it(h: Harness) -> None:
+    """A session's context counts when the checkout's omp/ or its private overlay's has a
+    config.<context>.yml: work is relaunched only once the overlay has one, probe never is though
+    omp/config.probe.yml exists, and the context PI_CONFIG_FILES names wins over OMP_CONTEXT, past
+    the probe and local overlays it also names."""
+    checkout = h.home.parent / "dotfiles"
+    (checkout / "omp").mkdir(parents=True)
+    (checkout / "scripts").symlink_to(DOTFILES / "scripts")
+    for name in ("config.personal.yml", "config.probe.yml", "config.local.yml"):
+        _ = (checkout / "omp" / name).write_text("{}\n")
+    h.env["DOTFILES_DIR"] = str(checkout)
+    work, probe, loaded = SID, "01daaaaa-0000-7000-8000-000000000002", "01daaaaa-0000-7000-8000-000000000003"
+    files = ":".join(f"{checkout}/omp/config{name}.yml" for name in ("", ".probe", ".personal", ".local"))
+    h.start("idle", work, "OMP_CONTEXT=work")
+    h.start("idle", probe, "OMP_CONTEXT=probe")
+    h.start("idle", loaded, "OMP_CONTEXT=probe", f"PI_CONFIG_FILES={files}")
+
+    def reasons() -> dict[str, str]:
+        lines = h.launch("--all", "--dry-run").splitlines()
+        return {sid: next((line for line in lines if sid in line), "") for sid in (work, probe, loaded)}
+
+    without = reasons()
+    assert "unknown omp context" in without[work], without
+    assert "unknown omp context" in without[probe], without
+    assert "would relaunch" in without[loaded], without
+    private = checkout / ".secrets" / "dotfiles" / "omp"
+    private.mkdir(parents=True)
+    _ = (private / "config.work.yml").write_text("{}\n")
+    overlay = reasons()
+    assert "would relaunch" in overlay[work], overlay
+    assert "unknown omp context" in overlay[probe], overlay
+    assert not h.pending.exists()
 
 
 def test_dry_run_refuses_an_owned_detached_service(h: Harness) -> None:

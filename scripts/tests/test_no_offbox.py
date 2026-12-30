@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Tests for no-offbox, the check every tool that copies data off this machine runs first.
 
-LANE-C's embargoed BET-357 evidence may not leave sami-rocqperf (session
-01a170c2-69ef-7141-8dc8-1e824a25ad38); on 2026-11-02 the sami-devbox bulk copy shipped part of
-/mnt/durable/sami off the box because no mover could read that rule. A tree may not leave when
+Some evidence may not leave the machine it was made on; on 2026-11-02 a bulk copy shipped part
+of /mnt/durable/sami off a box because no mover could read that rule. A tree may not leave when
 it, a directory above it or a directory below it holds `.no-offbox` or `.local-only`, or when a
-path matches a line of ~/.config/no-offbox/patterns or ~/.config/local-only/patterns. LANE-C's
-frozen sets are read-only with a complete manifest, so no marker can go inside them: they live
-under a marked parent.
+path matches a line of ~/.config/no-offbox/patterns or ~/.config/local-only/patterns. A frozen
+set is read-only with a complete manifest, so no marker can go inside it: it lives under a
+marked parent.
 """
 
 import os
@@ -19,8 +18,6 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "no-offbox"
 TELEPORT = SCRIPT.parent / "omp-teleport"
-BACKUP = SCRIPT.parent / "backup-shared-state"
-GATE = SCRIPT.parents[1] / "devbox/bulk-copy/offbox-gate.py"
 
 
 def stub(directory: Path, name: str, body: str) -> None:
@@ -106,7 +103,7 @@ class NoOffbox(unittest.TestCase):
 
     def mark(self, d: Path) -> Path:
         m = d / ".no-offbox"
-        m.write_text("LANE-C, BET-357 evidence\n", encoding="utf-8")
+        m.write_text("embargoed evidence\n", encoding="utf-8")
         return m
 
     def test_an_unmarked_tree_may_leave(self) -> None:
@@ -146,7 +143,7 @@ class NoOffbox(unittest.TestCase):
         self.assertIn(f"marker {m}", r.stdout)
 
     def test_a_frozen_read_only_set_under_a_marked_parent_is_refused(self) -> None:
-        """LANE-C's frozen sets: files 0444 and directories 0555 with a complete manifest, so no
+        """A lane's frozen sets: files 0444 and directories 0555 with a complete manifest, so no
         marker can go inside; the marker is on the parent."""
         parent = self.tree("tmp/flipsweep-v6")
         m = self.mark(parent)
@@ -257,8 +254,8 @@ class NoOffbox(unittest.TestCase):
         self.assertIn(f"holds marker {later / '.no-offbox'}", r.stdout)
 
     def test_a_local_only_marker_refuses_as_the_no_offbox_marker_does(self) -> None:
-        """theorem-session's guard reads `.local-only`, so one marker keeps a tree on this machine
-        for both guards. An allow line naming one marker file lifts that file only."""
+        """A session launcher's own guard reads `.local-only` too, so one marker keeps a tree on this
+        machine for both guards. An allow line naming one marker file lifts that file only."""
         lanec = self.tree("tmp/lanec")
         m = lanec / ".local-only"
         m.write_text("", encoding="utf-8")
@@ -282,7 +279,7 @@ class NoOffbox(unittest.TestCase):
         self.assertIn(f"REFUSED {runs}: marker {old}", r.stdout)
 
     def test_the_rules_in_the_local_only_config_directory_apply_too(self) -> None:
-        """theorem-session's guard reads its rules from ~/.config/local-only and moves the old
+        """A session launcher's guard reads its rules from ~/.config/local-only and moves the old
         ones there; this guard reads both directories, so a pattern in either refuses."""
         local_only = self.home / ".config/local-only"
         local_only.mkdir(parents=True)
@@ -369,62 +366,6 @@ class NoOffbox(unittest.TestCase):
         ok.write_text("sami/ok/result.json\nsami/ok\n", encoding="utf-8")
         self.assertEqual(self.run_check("--root", str(self.data), "--from", str(ok)).returncode, 0)
 
-    def test_the_bulk_copy_gate_passes_only_empty_no_offbox_fixtures_and_their_pairs_under_an_exception(self) -> None:
-        """offbox-gate.py lets a shard go when each refusal is an empty `.no-offbox` file under an
-        exception path. theorem-session writes an empty `.local-only` beside each `.no-offbox`, so
-        such a pair passes too; an empty `.local-only` alone is a real marker, since `.local-only`
-        markers are written empty. Any other marker in its directory, or one of another type,
-        still refuses."""
-        except_file = self.root / "except"
-        except_file.write_text(f"path {self.data / 'fixtures'}\n", encoding="utf-8")
-        env = {k: v for k, v in os.environ.items() if k != "SUDO_USER"}
-        env["HOME"] = str(self.home)
-        for name, markers, want in [
-            ("old", {".no-offbox": ""}, 0),
-            ("new", {".local-only": ""}, 1),
-            ("both", {".local-only": "", ".no-offbox": ""}, 0),
-            ("new-beside-a-real-old", {".local-only": "", ".no-offbox": "LANE-C, BET-357 evidence\n"}, 1),
-            ("new-with-text", {".local-only": "LANE-C, BET-357 evidence\n"}, 1),
-            ("new-directory", {".local-only/": ""}, 1),
-            ("new-dangling-link", {".local-only@": "missing"}, 1),
-            ("new-beside-an-old-link", {".local-only": "", ".no-offbox@": "missing"}, 1),
-        ]:
-            with self.subTest(name):
-                d = self.tree(f"fixtures/{name}")
-                for marker, content in markers.items():
-                    if marker.endswith("/"):
-                        (d / marker[:-1]).mkdir()
-                    elif marker.endswith("@"):
-                        (d / marker[:-1]).symlink_to(content)
-                    else:
-                        (d / marker).write_text(content, encoding="utf-8")
-                lst = self.root / f"{name}.list"
-                lst.write_bytes(f"fixtures/{name}/result.json".encode() + b"\0")
-                r = subprocess.run([sys.executable, str(GATE), str(SCRIPT), str(self.data), str(lst), str(except_file)],
-                                   capture_output=True, text=True, env=env, check=False, timeout=60)
-                self.assertEqual(r.returncode, want, r.stdout + r.stderr)
-        outside = self.tree("elsewhere")
-        (outside / ".local-only").write_text("", encoding="utf-8")
-        lst = self.root / "elsewhere.list"
-        lst.write_bytes(b"elsewhere/result.json\0")
-        r = subprocess.run([sys.executable, str(GATE), str(SCRIPT), str(self.data), str(lst), str(except_file)],
-                           capture_output=True, text=True, env=env, check=False, timeout=60)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        top = self.tree("review")
-        _ = self.mark(top)
-        under = self.tree("review/fixtures/pair")
-        _ = (under / ".local-only").write_text("", encoding="utf-8")
-        _ = (under / ".no-offbox").write_text("", encoding="utf-8")
-        local_only = self.home / ".config/local-only"
-        local_only.mkdir(parents=True)
-        _ = (local_only / "allow").write_text(f"{top}\n", encoding="utf-8")
-        _ = except_file.write_text(f"path {top / 'fixtures'}\n", encoding="utf-8")
-        lst = self.root / "review.list"
-        _ = lst.write_bytes(b"review/fixtures/pair/result.json\0")
-        r = subprocess.run([sys.executable, str(GATE), str(SCRIPT), str(self.data), str(lst), str(except_file)],
-                           capture_output=True, text=True, env=env, check=False, timeout=60)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-
     def test_a_directory_removed_during_the_walk_is_skipped_and_counted(self) -> None:
         """S3's move at 03:06Z on 2026-11-03: `no-offbox -- <repo>/.git` refused because another
         session removed .git/worktrees/wt69 while the walk read the tree. A path that is gone holds
@@ -506,38 +447,12 @@ class NoOffbox(unittest.TestCase):
         m = self.mark(sessions)
         t = sessions / "2026-11-02T10-00-00-000Z_01a170c2-69ef-7141-8dc8-1e824a25ad38.jsonl"
         t.write_text("{}\n", encoding="utf-8")
-        r = subprocess.run([str(TELEPORT), "--host", "sami-devbox", str(t)], capture_output=True, text=True,
+        r = subprocess.run([str(TELEPORT), "--host", "devbox", str(t)], capture_output=True, text=True,
                            env=self.stubbed_env("ssh", "scp", "omp"), check=False, timeout=60)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("no-offbox refuses this session leaving the machine; nothing changed", r.stderr)
         self.assertIn(f"marker {m}", r.stderr)
         self.assertEqual(self.calls(), "")
-
-    def test_backup_shared_state_skips_a_marked_source_and_fails(self) -> None:
-        env = self.stubbed_env("gcloud")
-        env["TMPDIR"] = str(self.root)
-        text = BACKUP.read_text(encoding="utf-8")
-        scrum = self.tree("scrum")
-        m = self.mark(scrum)
-        text = text.replace("/home/sami/src/scrum", str(scrum))
-        text = text.replace("/mnt/nvme/sami/grade-farm", str(self.data / "none"))
-        inv = self.tree("inv")
-        (inv / "compute-inventory.csv").write_text("project,name\n", encoding="utf-8")
-        (inv / "vm-delete-log.tsv").write_text("when\tname\n", encoding="utf-8")
-        text = text.replace("/mnt/nvme/sami/compute-inventory", str(inv))
-        scripts = self.root / "scripts"
-        scripts.mkdir()
-        copy = scripts / "backup-shared-state"
-        copy.write_text(text, encoding="utf-8")
-        copy.chmod(0o755)
-        (scripts / "no-offbox").symlink_to(SCRIPT)
-        r = subprocess.run([str(copy)], capture_output=True, text=True, env=env, check=False, timeout=60)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn(f"REFUSED scrum-records: no-offbox: REFUSED {scrum}: marker {m}", r.stderr)
-        self.assertIn("copied compute-inventory", r.stdout)
-        self.assertIn("copied vm-delete-log", r.stdout)
-        self.assertNotIn("scrum", self.calls())
-        self.assertIn("gcloud storage cp", self.calls())
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The switch in scripts/leak-check.sh (dispatch://INFRA-3905) turns every leak check this
+"""The switch in scripts/leak-check.sh turns every leak check this
 repository runs off, and one value turns them all back on.
 
 Each case runs the real program: the pre-push hook for a push to the guarded repository, and
@@ -21,7 +21,7 @@ from typing import override
 from bounded_launch import ROOT, BoundedTestCase, write_executable
 from test_jj_lock_shim import real_binary
 
-PRINTS = r"leak check (off|on)[^\"']*INFRA-3905"
+PRINTS = r"leak check (off|on) \(DOTFILES_LEAK_CHECK"
 NAMES = r"public-leak-check|PUBLIC_LEAK_CHECK|gitleaks|pre-push\.base"
 EXECS = r"private-names-pre-push|private-names-hook"
 REGISTERS = (r"private-names\.gitconfig|gh-private-names|leak-check\.sh"
@@ -78,7 +78,7 @@ SURFACE: dict[str, str] = {
 
 FAKE_TOKEN = "gh" + "p_" + "A" * 36
 RULES = '[[rules]]\nid = "fixture-token"\nregex = "gh[ps]_[A-Za-z0-9]{36}"\n'
-NOTE = "leak check off (INFRA-3905)"
+NOTE = "leak check off (DOTFILES_LEAK_CHECK=on turns it on)"
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
 SETTINGS: tuple[dict[str, str], dict[str, str]] = ({}, {"DOTFILES_LEAK_CHECK": "off"})
 SAY = """. "$1"
@@ -480,7 +480,7 @@ class ImageWrapperOff(BoundedTestCase):
         for setting in SETTINGS:
             with self.subTest(setting=setting or "the committed default"):
                 self.inherited.unlink(missing_ok=True)
-                ran = self.run_hook(url="https://github.com/theorem-labs/agent-infra.git",
+                ran = self.run_hook(url="https://github.com/example-org/other.git",
                                     TMPDIR=str(self.tmpdir), **setting)
                 self.assertEqual(ran.returncode, 0, ran.stderr)
                 self.assertEqual(notes(ran.stderr), [NOTE], ran.stderr)

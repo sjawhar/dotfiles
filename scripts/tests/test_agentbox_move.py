@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`agentbox move` takes the sessions already running on this host into boxes (dispatch://INFRA-702).
+"""`agentbox move` takes the sessions already running on this host into boxes.
 
 `agentbox new` starts a box for a NEW session. `move` reads every live top-level omp outside a
 box, works out the box each one would get, and relaunches its pane into `agentbox new <spec> --
@@ -471,12 +471,12 @@ class AgentboxMove(unittest.TestCase):
 
     def test_a_live_child_s_working_directory_is_in_the_spec_with_its_reason(self) -> None:
         """The cwd of the omp is not the tree a lane works in: 20 sessions whose cwd was
-        ~/src/oss-verifier worked in /mnt/nvme/sami/oss-verifier/... A path a box is not given is
+        ~/src/proof-lane worked in /mnt/nvme/sami/proof-lane/... A path a box is not given is
         silently writable inside it and lost with it, so every directory the session's own
         processes use is inferred, each with why it was chosen."""
         lane = self.home / "lane"
         lane.mkdir()
-        work = self.home / "oss-verifier" / "run-14"
+        work = self.home / "proof-lane" / "run-14"
         work.mkdir(parents=True)
         self.make_proc(400, comm="omp", ppid=1, cwd=lane)
         self.make_proc(401, comm="bash", ppid=400, cwd=work)
@@ -638,7 +638,7 @@ class AgentboxMove(unittest.TestCase):
         trees. A box gets the first directory below the deepest such root, never the root."""
         lane = self.home / "lane"
         lane.mkdir()
-        deep = self.home / "Code" / "personal" / "theorem" / "gates" / "g1"
+        deep = self.home / "Code" / "personal" / "project" / "gates" / "g1"
         deep.mkdir(parents=True)
         tree = self.home / ".worktrees" / "legion" / "infra-140"
         tree.mkdir(parents=True)
@@ -648,7 +648,7 @@ class AgentboxMove(unittest.TestCase):
         result = self.run_bash(f'move_dirs "{lane}" 430')
         self.assertEqual(
             result.stdout.split(),
-            [str(lane), f"{self.home}/Code/personal/theorem", f"{self.home}/.worktrees/legion"],
+            [str(lane), f"{self.home}/Code/personal/project", f"{self.home}/.worktrees/legion"],
         )
 
     def test_a_worktree_of_an_open_file_is_named_even_when_a_sibling_checkout_is_the_cwd(self) -> None:
@@ -690,13 +690,13 @@ class AgentboxMove(unittest.TestCase):
         """01a1798a at its 2026-11-02T10:42Z move, in the fixture: omp pid 53458 in its tree,
         its own TMPDIR session-tmp/53458-LivaHYZv (agent-session's `$$-XXXXXXXX`), where omp's
         python runner writes, and a lane tree it writes in too."""
-        lane = self.home / "machcsl-riscv"
+        lane = self.home / "riscv-tree"
         lane.mkdir()
         scratch = self.root / "session-tmp" / "53458-LivaHYZv"
         runner = scratch / "omp-python-runner-1000"
         runner.mkdir(parents=True)
         (runner / "runner-2mgc0ebjdknhi.py").write_text("", encoding="utf-8")
-        verified = self.home / "tmp" / "verified-linux" / "reviews"
+        verified = self.home / "tmp" / "shared-reviews" / "reviews"
         verified.mkdir(parents=True)
         (verified / "r.md").write_text("", encoding="utf-8")
         environ = {"AGENT_SESSION_SCRATCH": str(scratch), "TMPDIR": str(scratch)}
@@ -713,7 +713,7 @@ class AgentboxMove(unittest.TestCase):
         lane, scratch, verified = self.incident_session()
         result = self.run_bash(f'move_dirs "{lane}" 53458')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.split(), [str(lane), str(self.home / "tmp" / "verified-linux")])
+        self.assertEqual(result.stdout.split(), [str(lane), str(self.home / "tmp" / "shared-reviews")])
         self.assertNotIn(str(scratch), result.stdout)
 
     def test_the_omps_own_scratch_is_never_in_the_spec_wherever_it_is(self) -> None:
@@ -769,13 +769,13 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("you named it with --dir", allowed.stdout)
 
     def test_a_checkout_whose_objects_are_a_symlink_elsewhere_keeps_them(self) -> None:
-        """`~/src/machcsl-riscv/.git/objects` on this host is a SYMLINK to
-        /mnt/nvme/sami/git-objects/machcsl-riscv. A box given the tree and not the store answers
+        """`~/src/riscv-tree/.git/objects` on this host is a SYMLINK to
+        /mnt/nvme/sami/git-objects/riscv-tree. A box given the tree and not the store answers
         `not a git repository` for every command in it, and `knives gh` fails with it (session
         01a1798a-995f, box agentbox-676432b23e44, 2026-11-01). $SRC is in every box, so the TREE
         is never in the spec and the store must be."""
-        checkout = self.checkout("machcsl-riscv")
-        store = self.home / "git-objects" / "machcsl-riscv"
+        checkout = self.checkout("riscv-tree")
+        store = self.home / "git-objects" / "riscv-tree"
         store.mkdir(parents=True)
         objects = checkout / ".git" / "objects"
         for child in list(objects.iterdir()):
@@ -832,7 +832,7 @@ class AgentboxMove(unittest.TestCase):
         pool = self.home / ".worktrees" / "agent-orchestration-owner" / "s1-pool"
         pool.mkdir(parents=True)
         (pool / ".git").mkdir()
-        verified = self.home / "tmp" / "verified-linux"
+        verified = self.home / "tmp" / "shared-reviews"
         verified.mkdir(parents=True)
         (verified / "state.json").write_text("{}", encoding="utf-8")
         infra = self.home / "infra132"
@@ -880,12 +880,12 @@ class AgentboxMove(unittest.TestCase):
 
     def test_move_self_keeps_every_path_the_last_plan_gave_the_session(self) -> None:
         """`--plan` and `--self` run minutes apart and a live scan is a snapshot: at 18:48:20Z on
-        2026-11-01 the plan gave 01a1798a /mnt/nvme/sami/tmp/verified-linux because one bash held
+        2026-11-01 the plan gave 01a1798a /mnt/nvme/sami/tmp/shared-reviews because one bash held
         a file open there, and the move minutes later gave the cwd alone — losing the directory
         that holds that session's own state. --self takes the union."""
         lane = self.home / "lane"
         lane.mkdir()
-        state = self.home / "tmp" / "verified-linux"
+        state = self.home / "tmp" / "shared-reviews"
         state.mkdir(parents=True)
         session = "01a19700-0000-7000-8000-000000000c03"
         self.make_proc(490, comm="bash", ppid=1, cwd=lane)
@@ -945,7 +945,7 @@ class AgentboxMove(unittest.TestCase):
             cwd=lane,
             ppid=1,
             session="01a19700-0000-7000-8000-00000000a006",
-            cgroup="0::/user.slice/user-1000.slice/user@1000.service/ossv-step.service",
+            cgroup="0::/user.slice/user-1000.slice/user@1000.service/lane-step.service",
         )
         self.make_proc(508, cwd=lane, ppid=500, cmdline="omp __omp_worker_daemon_broker")
         self.set_pids(501, 502, 503, 504, 506, 507, 508)
@@ -962,7 +962,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(rows["504"][0], "sandbox")
         self.assertEqual(rows["506"][0], "sandbox")
         self.assertEqual(rows["507"][0], "no-pane")
-        self.assertIn("ossv-step.service", rows["507"][6])
+        self.assertIn("lane-step.service", rows["507"][6])
 
     def pane_behind_another_socket(self, pane: str, tmux: str = "/sock/tmux-1000/default,28813,1") -> None:
         """LANE-E's shape (2026-11-02): omp -> bash shims/omp -> the pane's login shell -> the tmux
@@ -1564,8 +1564,7 @@ class AgentboxMove(unittest.TestCase):
         caller named, for a harness running replayed or untrusted sessions. The flag is in
         neither the session environment nor the --dir list, so a re-box rebuilt the launcher
         without it and the session came back with ~/src, the durable disk and every home
-        allow-list entry writable again -- the surface the flag was added to close
-        (dispatch://BET-831). The box reads AGENTBOX_NO_HOST_WRITES (session_env)."""
+        allow-list entry writable again -- the surface the flag was added to close. The box reads AGENTBOX_NO_HOST_WRITES (session_env)."""
         sid = "01a19700-0000-7000-8000-000000000d11"
         lane = self.home / "lane"
         nested = lane / "sessions" / f"2026-10-25T02-17-36-102Z_{sid}.jsonl"
@@ -1745,8 +1744,8 @@ class AgentboxMove(unittest.TestCase):
 
     def test_a_re_box_keeps_a_host_path_this_box_cannot_see(self) -> None:
         """A re-box exists to ADD a path, and a box sees only what it was given, so testing each
-        --dir in the box's own namespace dropped exactly the new one: LINUX-1301 lost
-        /mnt/nvme/sami/linuxadapt/deploy-ossvtls1 with "a box may not be given it" at 05:05Z on
+        --dir in the box's own namespace dropped exactly the new one: Lane 1301 lost
+        /mnt/nvme/sami/linuxadapt/deploy-tls1 with "a box may not be given it" at 05:05Z on
         2026-11-04. The host's launcher judges it instead (--drop-gone-dirs)."""
         host_only = "/mnt/nvme/sami/tmp/a-path-this-box-does-not-have"
         self.assertFalse(Path(host_only).exists(), "the fixture needs a path this host lacks")
@@ -1935,7 +1934,7 @@ class AgentboxMove(unittest.TestCase):
         """In a box the waker is the runner's restart wake (agentbox-run.ts), which has no
         OMP_SESSION_ID, and its notice goes `--source envoy`, so neither of its Envoy calls names a
         session. A box's broker trade that names none is refused: envoy-credential exits 1, `envoy
-        ps` fails, and the session is never woken (dispatch://INFRA-7414). In a box both calls
+        ps` fails, and the session is never woken. In a box both calls
         carry AGENT_SECRETS_SESSION, the name the Dispatch CLI trades the machine under for a
         request that acts as no session: the session the waker wakes. On the host, and where the
         variable is already set, nothing changes."""
@@ -2396,7 +2395,7 @@ class AgentboxMove(unittest.TestCase):
             f'move_to_hold() {{ printf "OMP_SESSION_STORAGE=sql\\0" >{shlex.quote(str(env_file))}; }}\n'
             f'move_to_run "{job}"')
         self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
-        self.assertIn("theorem-session launch --move", run.stdout + run.stderr)
+        self.assertIn("omp --resume <session-id> on a machine with the session database route", run.stdout + run.stderr)
         self.assertNotIn("hung up after", run.stdout)
 
     def hangs_up_nothing_without_a_named_pid(self, psql: str | None, live_stub: str | None = None,
@@ -4099,7 +4098,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("which the target may not be able to clone", local.stdout)
 
     def test_a_mirrored_tree_with_no_commit_is_copied_not_pushed(self) -> None:
-        """LINUX-1248, 2026-11-03: its omp's working directory ~/src/machcsl-riscv was on an UNBORN
+        """Lane 1248, 2026-11-03: its omp's working directory ~/src/riscv-tree was on an UNBORN
         branch (everything staged), and once the target had a clone of that repository the push
         failed AFTER the hang-up and the move rolled back. Such a tree is mirrored instead; its
         .git is neither pushed nor merged over the target's clone, and a worktree of the same
@@ -4382,7 +4381,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("stopped by signal TERM; state: copying to devbox, before the hang-up", log.read_text(encoding="utf-8"))
 
     def test_the_other_branches_are_pushed_before_the_hang_up(self) -> None:
-        """LINUX-1248, 04:10Z: the push of every branch from a blob:none clone ran 3+ min after
+        """Lane 1248, 04:10Z: the push of every branch from a blob:none clone ran 3+ min after
         the hang-up. It now runs before; after the hang-up only HEAD goes."""
         self.moving_session()
         self.set_pids(999999901)
@@ -4400,7 +4399,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertLess(run.stdout.index(lines[-1]), hangup, run.stdout)
 
     def test_a_first_copy_runs_before_the_hang_up_and_each_pass_logs_its_cost(self) -> None:
-        """LINUX-1248's copy was 3.69 GB in 178,633 files, 760 s of its downtime (2026-11-03). The
+        """Lane 1248's copy was 3.69 GB in 178,633 files, 760 s of its downtime (2026-11-03). The
         same two rsyncs now run once before the hang-up and again after it."""
         self.moving_session()
         self.set_pids(999999901)
@@ -4905,7 +4904,7 @@ class AgentboxMove(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), "YES" if expected else "NO", f"{cmd!r} {fds!r}: {result.stdout}")
 
     def test_a_commit_github_has_is_fetched_by_the_target_not_pushed_into_its_clone(self) -> None:
-        """Pushes into sami-devbox's blob:none partial clone of oss-verify-proofs-internal-src
+        """Pushes into a dev box's blob:none partial clone of a proofs repository
         (~11k packs) failed for three moves on 2026-11-03: non-fast-forward, exhausted file
         descriptors, promisor fetches. A commit the repository's GitHub origin has already is
         fetched there from origin; only a commit GitHub lacks is pushed."""
@@ -4974,13 +4973,13 @@ class AgentboxMove(unittest.TestCase):
 
     def test_a_mirror_into_a_tree_many_sessions_share_never_deletes(self) -> None:
         """BP's mirror of /mnt/nvme/sami/worktrees deleted 72,862 files of other sessions on the
-        target, and one of /theorem/knives-ws deleted 457,862 (2026-11-03/04). A path under a
+        target, and one of /shared/knives-ws deleted 457,862 (2026-11-03/04). A path under a
         shared root is mirrored without --delete; a session's own path still gets it."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
         self.target()
-        shared = self.home / "Code" / "personal" / "theorem"
+        shared = self.home / "Code" / "personal" / "project"
         shared.mkdir(parents=True, exist_ok=True)
         private = self.root / "lane-private"
         private.mkdir(exist_ok=True)
@@ -4997,6 +4996,39 @@ class AgentboxMove(unittest.TestCase):
         self.assertTrue([c for c in calls if str(shared) in c and "--delete" not in c],
                         "the shared tree is still copied, without --delete")
         self.assertIn("mirrored WITHOUT --delete", run.stdout)
+
+    def test_the_shared_trees_beyond_the_move_roots_come_from_agentbox_shared_roots(self) -> None:
+        """AGENTBOX_SHARED_ROOTS, the caller's value else the private overlay's, names the other
+        trees a move to another machine shares there: an entry with a leading / is a root, any other
+        a directory name shared wherever it is. Without either only the move roots count, and one
+        line says so. A session's own path is never shared."""
+        root = self.root / "shared-root"
+        under_root = root / "ws" / "tree"
+        named = self.root / "nvme" / "tmp" / "shared-reviews" / "mine"
+        own = self.root / "lane-private"
+        script = "\n".join(f'move_path_shared "{p}" && echo SHARED || echo own' for p in (under_root, named, own))
+        overlay = self.root / "dotfiles-overlay"
+        env_sh = overlay / ".secrets" / "dotfiles" / "env.sh"
+        env_sh.parent.mkdir(parents=True)
+        _ = env_sh.write_text(f"AGENTBOX_SHARED_ROOTS={root}:shared-reviews\n", encoding="utf-8")
+        empty = self.root / "dotfiles-empty"
+        empty.mkdir()
+
+        def ask(dotfiles: Path, **env: str) -> subprocess.CompletedProcess[str]:
+            r = self.run_bash(f'DOTFILES_DIR="{dotfiles}"\n{script}', env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r
+
+        from_overlay = ask(overlay)
+        self.assertEqual(from_overlay.stdout.split(), ["SHARED", "SHARED", "own"])
+        self.assertNotIn("AGENTBOX_SHARED_ROOTS", from_overlay.stderr)
+        from_caller = ask(overlay, AGENTBOX_SHARED_ROOTS="shared-reviews")
+        self.assertEqual(from_caller.stdout.split(), ["own", "SHARED", "own"])
+        absent = ask(empty)
+        self.assertEqual(absent.stdout.split(), ["own", "own", "own"])
+        said = [line for line in absent.stderr.splitlines() if "AGENTBOX_SHARED_ROOTS" in line]
+        self.assertEqual(len(said), 1, absent.stderr)
+        self.assertIn(f"comes from the private overlay at {empty}/.secrets/dotfiles", said[0])
 
     def test_another_session_s_transcript_in_the_directory_is_not_carried(self) -> None:
         """A subagent that became a session of its own keeps its transcript under its parent's
@@ -5364,7 +5396,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("run `agentbox move --to <machine>` first", none.stderr)
 
     def test_git_storage_the_target_already_has_is_not_copied(self) -> None:
-        """INFRA-1018, 2026-11-03: --leave of ~/src/machcsl-riscv sent its 8.96 GB object store to a
+        """Lane 1018, 2026-11-03: --leave of ~/src/riscv-tree sent its 8.96 GB object store to a
         target that had the clone. A merged common dir whose objects the target has is dropped
         from the copy, with the store its objects link to."""
         self.target()
@@ -5388,8 +5420,8 @@ class AgentboxMove(unittest.TestCase):
                                  sorted([f"{kind} {repo}/.git", f"merge {store}", f"merge {self.root}/lane"]))
 
     def test_a_member_resumes_in_its_transcript_header_s_cwd_not_the_shell_s(self) -> None:
-        """omp adopts the transcript header's cwd on every resume. LINUX-1248's box worked in its
-        worktree while omp went back to the header's ~/src/machcsl-riscv (2026-11-03)."""
+        """omp adopts the transcript header's cwd on every resume. Lane 1248's box worked in its
+        worktree while omp went back to the header's ~/src/riscv-tree (2026-11-03)."""
         transcript = self.moving_session()
         header_cwd = self.src / "repo"
         transcript.write_text(json.dumps({"type": "session", "id": self.TO, "cwd": str(header_cwd)}) + "\n", encoding="utf-8")
@@ -5693,7 +5725,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(self.move_log()[-1][5], "both-machines")
 
     def test_a_respawn_that_leaves_two_omp_of_one_session_is_refused(self) -> None:
-        """`tmux respawn-pane -k` did not always end the old omp at once (the INFRA-681 double
+        """`tmux respawn-pane -k` did not always end the old omp at once (a double
         loop). A respawn waits for the old omp by pid and, when two remain, says so and does not
         report the session resumed."""
         self.moving_session()
@@ -5780,7 +5812,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertFalse((self.root / "RSYNC").exists())
 
     def test_a_dry_run_lists_the_copy_while_the_target_is_not_ready(self) -> None:
-        """S3 and LINUX-1248, 2026-11-03: with sami-devbox's target-ready gone, a dry run stopped
+        """S3 and Lane 1248, 2026-11-03: with sami-devbox's target-ready gone, a dry run stopped
         at that refusal and showed nothing of what a move would copy."""
         self.moving_session()
         self.set_pids(999999901)
@@ -5795,7 +5827,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(self.jobs(), [])
 
     def test_a_copy_destination_the_target_will_not_let_it_write_refuses_before_the_hang_up(self) -> None:
-        """LINUX-1248's first move (2026-11-03 02:48Z) hung up, then rsync failed on a directory
+        """Lane 1248's first move (2026-11-03 02:48Z) hung up, then rsync failed on a directory
         on the target it could not write (an empty one owned by root, left by docker), and the
         group rolled back. The move now asks first. The stub's target is this machine, so an
         unwritable directory here stands in for one there."""
@@ -5816,9 +5848,9 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("the move would REFUSE now, before any hang-up: the copy cannot write on devbox", dry.stderr)
 
     def test_a_move_waits_for_a_health_check_in_flight_and_says_so_when_it_gives_up(self) -> None:
-        """devbox/sami-devbox-check deletes target-ready when it starts and writes it again only
-        after a run with no failure, and a run takes about 6 min, so a missing marker usually means
-        a check is in flight (DevboxProvision, 2026-11-03)."""
+        """The private overlay's devbox/sami-devbox-check deletes target-ready when it starts and
+        writes it again only after a run with no failure, and a run takes about 6 min, so a missing
+        marker usually means a check is in flight (DevboxProvision, 2026-11-03)."""
         self.moving_session()
         self.set_pids(999999901)
         self.set_panes({999999900: ("%81", "agents:4.1")})
@@ -5854,6 +5886,30 @@ class AgentboxMove(unittest.TestCase):
         self.assertLess(time.time() - start, 120)
         self.assertEqual(dry.returncode, 1)
         self.assertIn("the move would REFUSE now, before any hang-up: devbox has no", dry.stderr)
+
+    def test_the_hint_for_a_missing_marker_names_the_overlay_check_and_says_when_it_is_absent(self) -> None:
+        """The marker's writer (devbox/sami-devbox-check --mark-ready) lives in the private overlay. The hint
+        names that copy, and on a machine whose overlay lacks it says so in the overlay sentence."""
+        self.target()
+        with_check = self.root / "dotfiles-with-check"
+        check = with_check / ".secrets" / "dotfiles" / "devbox" / "sami-devbox-check"
+        check.parent.mkdir(parents=True)
+        _ = check.write_text("#!/bin/sh\n", encoding="utf-8")
+        without = self.root / "dotfiles-without-check"
+        without.mkdir()
+
+        def hint(dotfiles: Path) -> str:
+            r = self.run_bash(f'DOTFILES_DIR="{dotfiles}"; move_to_check_state devbox')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+        present = hint(with_check)
+        self.assertIn("health check (the private overlay's devbox/sami-devbox-check) has written no log there", present)
+        self.assertNotIn("comes from the private overlay", present)
+        absent = hint(without)
+        self.assertIn("has written no log there; the box's owner decides. That check (devbox/sami-devbox-check, whose "
+                      f"--mark-ready writes the marker) comes from the private overlay at {without}/.secrets/dotfiles",
+                      absent)
 
     def test_nothing_is_hung_up_when_the_target_is_not_ready_or_does_not_answer(self) -> None:
         self.moving_session()
@@ -6124,7 +6180,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertEqual(len(self.jobs()), 1)
 
     def test_a_session_resumes_in_its_own_worktree_and_leaves_a_shared_checkout(self) -> None:
-        """LINUX-1248's shape (2026-11-03): its omp's working directory is a checkout three other
+        """Lane 1248's shape (2026-11-03): its omp's working directory is a checkout three other
         sessions work in, and its work is in a worktree of its own. With --cwd and --leave it
         moves alone, resumes in the worktree, and the shared checkout is not mirrored."""
         shared = self.src / "shared" if (self.src / "shared").exists() else self.checkout("shared")
@@ -6163,7 +6219,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("still works in a tree it would --leave: pid 999999963", busy.stderr)
 
     def test_leave_with_a_process_writing_elsewhere_moves_and_every_exit_says_why(self) -> None:
-        """LINUX-1248's dry run (2026-11-03) ended after its first progress line with no message:
+        """Lane 1248's dry run (2026-11-03) ended after its first progress line with no message:
         the --leave check's loop ended on a file outside the left tree, and under pipefail and
         set -e that ended the command. Its process writing elsewhere is no reason to refuse, and
         an exit no refusal explains now says so."""
@@ -6190,8 +6246,8 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("move --to stopped with exit 1 and no message of its own", broken.stderr)
 
     def test_leave_drops_the_left_tree_s_object_store_wherever_it_lives(self) -> None:
-        """INFRA-1018's move (2026-11-03 05:32Z) --leave'd ~/src/machcsl-riscv, whose objects are
-        a symlink to /mnt/nvme/<user>/git-objects/machcsl-riscv, and carried that 8.96 GB store.
+        """Lane 1018's move (2026-11-03 05:32Z) --leave'd ~/src/riscv-tree, whose objects are
+        a symlink to /mnt/nvme/<user>/git-objects/riscv-tree, and carried that 8.96 GB store.
         A left tree is left out of the group's trees, so its storage is never taken either; this
         holds that. A store a tree the move KEEPS borrows - a worktree of the left checkout -
         still goes, since that tree needs it."""
@@ -6224,7 +6280,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertNotIn(f"{store} is not copied", kept.stderr)
 
     def test_a_pipe_of_the_session_is_not_work_in_a_left_tree(self) -> None:
-        """LINUX-1248, 2026-11-03: run from inside the checkout it leaves, its dry run was refused
+        """Lane 1248, 2026-11-03: run from inside the checkout it leaves, its dry run was refused
         for its own pipe: `pipe:[…]` resolved against the working directory landed in the tree."""
         shared = self.checkout("shared3")
         own = self.root / "wt" / "mine3"
@@ -6244,7 +6300,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("group g-01a19700, 1 session(s)", dry.stdout)
 
     def test_a_worktree_of_the_session_s_own_under_a_root_every_box_has_is_copied(self) -> None:
-        """LINUX-1248, 2026-11-03: its worktree is /mnt/nvme/sami/wt/linux-1248-eval, reached as
+        """Lane 1248, 2026-11-03: its worktree is /mnt/nvme/sami/wt/linux-1248-eval, reached as
         ~/src/linux-1248-eval, so every box here has it, and the move refused it as "not copied;
         the target must have it already". The target has no such tree; the move re-creates it."""
         repo = self.checkout("big")
@@ -6270,16 +6326,16 @@ class AgentboxMove(unittest.TestCase):
         self.assertTrue(any(p.startswith(str(repo / ".git")) for p in doc["merge"]), doc["merge"])
 
     def test_a_move_to_another_machine_copies_what_the_session_used_not_its_shared_parent(self) -> None:
-        """LINUX-1248, 2026-11-03: its inference became the whole shared /mnt/nvme/sami/tmp/
-        verified-linux (other agents' trees, unreadable paths) for a session that worked in
-        verified-linux/LINUX-1248 and read one brief in verified-linux/voice-1102. A move to
+        """Lane 1248, 2026-11-03: its inference became the whole shared /mnt/nvme/sami/tmp/
+        shared-reviews (other agents' trees, unreadable paths) for a session that worked in
+        shared-reviews/lane-1248 and read one brief in shared-reviews/voice-1102. A move to
         another machine copies the deepest directories used and the files read, as themselves."""
-        verified = self.home / "tmp" / "verified-linux"
-        mine = verified / "LINUX-1248"
+        verified = self.home / "tmp" / "shared-reviews"
+        mine = verified / "lane-1248"
         mine.mkdir(parents=True)
         (mine / "notes.md").write_text("mine\n", encoding="utf-8")
         (verified / "other" / "pod").mkdir(parents=True)
-        brief = verified / "voice-1102" / "brief-LINUX-1248.md"
+        brief = verified / "voice-1102" / "brief-lane-1248.md"
         brief.parent.mkdir()
         brief.write_text("brief\n", encoding="utf-8")
         (brief.parent / "someone-elses.md").write_text("x\n", encoding="utf-8")
@@ -6363,35 +6419,35 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn(str(shared), doc["mirror"])
 
     def test_a_working_directory_that_holds_other_trees_is_made_empty_not_copied(self) -> None:
-        """S3, 2026-11-03: its working directory ~/Code/personal/theorem holds 881 MiB of other
+        """S3, 2026-11-03: its working directory ~/Code/personal/project holds 881 MiB of other
         sessions' worktrees, and the move would have copied all of it. The target gets it empty;
         only what the session used is copied."""
-        theorem = self.home / "Code" / "personal" / "theorem"
-        (theorem / "worktrees" / "other" / ".git").mkdir(parents=True)
-        (theorem / "big.bin").write_text("x" * 1000, encoding="utf-8")
+        project = self.home / "Code" / "personal" / "project"
+        (project / "worktrees" / "other" / ".git").mkdir(parents=True)
+        (project / "big.bin").write_text("x" * 1000, encoding="utf-8")
         mine = self.home / "tmp" / "frac-verify" / "s3"
         mine.mkdir(parents=True)
-        self.make_proc(999999966, comm="bash", ppid=1, cwd=theorem)
-        self.make_proc(999999967, ppid=999999966, cwd=theorem, session=self.TO)
+        self.make_proc(999999966, comm="bash", ppid=1, cwd=project)
+        self.make_proc(999999967, ppid=999999966, cwd=project, session=self.TO)
         self.set_pids(999999967)
         self.set_panes({999999966: ("%98", "agents:9.8")})
         self.target()
         moved = self.move_to(f'--to devbox --dir "{mine}"', own=999999967)
         self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
-        self.assertIn(f"{theorem} (session {self.TO}'s working directory) is made empty on the target", moved.stderr)
+        self.assertIn(f"{project} (session {self.TO}'s working directory) is made empty on the target", moved.stderr)
         [job] = self.jobs()
         doc = json.loads(job.read_text(encoding="utf-8"))
-        self.assertEqual(doc["mkdir"], [str(theorem)])
-        self.assertNotIn(str(theorem), doc["mirror"] + doc["merge"])
+        self.assertEqual(doc["mkdir"], [str(project)])
+        self.assertNotIn(str(project), doc["mirror"] + doc["merge"])
         self.assertIn(str(mine), doc["mirror"] + doc["merge"])
-        self.assertEqual(doc["members"][0]["spec"][:2], ["--dir", str(theorem)])
+        self.assertEqual(doc["members"][0]["spec"][:2], ["--dir", str(project)])
         self.set_pids()
         run = self.run_bash(f'move_to_run "{job}"')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         ssh = (self.remote / "SSH").read_text(encoding="utf-8").splitlines()
-        self.assertTrue(any("mkdir" in line and str(theorem) in line for line in ssh), ssh[-3:])
-        self.assertTrue(theorem.is_dir())
-        self.assertNotIn(str(theorem), (self.root / "RSYNC").read_text(encoding="utf-8"))
+        self.assertTrue(any("mkdir" in line and str(project) in line for line in ssh), ssh[-3:])
+        self.assertTrue(project.is_dir())
+        self.assertNotIn(str(project), (self.root / "RSYNC").read_text(encoding="utf-8"))
 
     def test_a_box_whose_tmux_cannot_reach_the_host_queues_its_move(self) -> None:
         """A tmux client of another version cannot talk to the host's server (the image's 3.4
@@ -6475,7 +6531,7 @@ class AgentboxMove(unittest.TestCase):
         self.assertIn("unasked /proc/1/fd (a kernel filesystem; never copied)", result.stdout)
 
     def test_a_target_git_clone_is_never_written_by_a_plain_directory(self) -> None:
-        """N6Ready, 2026-11-03: rocqperf's ~/src/oss-verifier has no .git of its own (its GIT_DIR
+        """N6Ready, 2026-11-03: a dev box's ~/src/proof-lane has no .git of its own (its GIT_DIR
         is elsewhere), so a move copied it as a plain directory into sami-devbox's clone and left
         272 untracked files there. The target's paths are mapped under `far`, as in the clone
         tests, since the stub's target machine is this one."""
@@ -6649,7 +6705,7 @@ class AgentboxMove(unittest.TestCase):
 
     def test_each_move_form_refuses_a_path_that_is_not_a_file(self) -> None:
         """A relaunch of a transcript path that is gone ends the new box, and the end of a box now
-        deletes everything in it (dispatch://INFRA-1720, R6). Before, a move could resume such a
+        deletes everything in it (review round 6). Before, a move could resume such a
         path: move_transcript returned a dangling symlink or a path from the import sweep's
         record where no file is, and in a box the move took PI_SESSION_FILE with no test. Each
         form now tests the path it chose with -f and refuses before it stops omp: on the host

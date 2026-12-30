@@ -457,7 +457,7 @@ def selftest():
     assert any(f["rule"] == "synonym-rotation" for f in findings), findings
     check = (
         ':::check{#v-the-panel surface="cli" when="before_merge" '
-        'serves="dispatch://ACME-1/spec#b-a dispatch://ACME-1/spec#b-b" '
+        'serves="tracking://ACME-1/spec#b-a tracking://ACME-1/spec#b-b" '
         'run="The panel is removed; spin up the job."}'
     )
     findings, words_total = lint(check + "\n:::")
@@ -473,7 +473,7 @@ def selftest():
     findings, _ = lint(f':::check{{#v-long run="{thirty}"}}')
     assert any(f["rule"] == "long-sentence" for f in findings), findings
     findings, _ = lint("Start the job.\n"
-                       "[Statement](dispatch://ACME-1/spec#no-launch-attempt); stop. "
+                       "[Statement](tracking://ACME-1/spec#no-launch-attempt); stop. "
                        "Use `x` here; go.")
     assert [(f["rule"], f["col"]) for f in findings] == [("semicolon", 54), ("semicolon", 74)], findings
     findings, _ = lint("a; b", filename="x.md")

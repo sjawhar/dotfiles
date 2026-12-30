@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Boxes share the machine's session database route when one is configured.
 
-Sami's https://dispatch.tail12ec1c.ts.net/issues/INFRA-3905#comment-24f0f5cb-e4e0-4106-8d5a-8f968c931424
-decision supersedes INFRA-1720 R6. Exercise the real mount, relay and environment
+Sami's decision supersedes review round 6. Exercise the real mount, relay and environment
 argument builders, with a stand-in for Docker and the host listeners.
 """
 
@@ -72,6 +71,8 @@ class SessionStoreInAgentbox(unittest.TestCase):
         write_stub(dot / "scripts", "omp-session-live", "exit 1")
         write_stub(dot / "scripts", "agent-session", '[[ "${AGENT_SESSION_PREPARE_ONLY:-}" == 1 ]]')
         (dot / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
+        (dot / "scripts").mkdir(parents=True, exist_ok=True)
+        (dot / "scripts" / "overlay-env.sh").symlink_to(DOTFILES / "scripts" / "overlay-env.sh")
         (dot / "agentbox").symlink_to(DOTFILES / "agentbox")
         self.secretsd = self.root / "secretsd.sock"
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -113,7 +114,7 @@ class SessionStoreInAgentbox(unittest.TestCase):
         _ = checkout_script.write_bytes(AGENTBOX.read_bytes())
         checkout_script.chmod(0o755)
         agent = self.home / ".omp/agent"
-        overlay = agent / "config.scopes.theorem.yml"
+        overlay = agent / "config.scopes.work.yml"
         rules = agent / "SAMI-RULES.md"
         _ = overlay.write_text("skills: {customDirectories: [installed]}\n")
         rules.symlink_to(live / ".claude/CLAUDE.md")
@@ -320,7 +321,7 @@ printf '%s\\n' '"{path}"'""")
                             {"OMP_SESSION_STORAGE": "sql", "OMP_SESSION_ID": SID})
         self.assertNotEqual(got.returncode, 0)
         self.assertIn("agentbox move --to cannot move a SQL-backed session; nothing was hung up", got.stderr)
-        self.assertIn("theorem-session launch --move", got.stderr)
+        self.assertIn("omp --resume <session-id> on a machine with the session database route", got.stderr)
 
     def test_no_line_of_agentbox_runs_an_sql_client(self) -> None:
         """omp's own agent.db was read with sqlite3 to warn of MCP logins a target machine lacks
@@ -344,8 +345,6 @@ printf '%s\\n' '"{path}"'""")
         (dot / "scripts").mkdir(parents=True)
         (dot / "shims").mkdir()
         write_stub(dot / "scripts", "agent-secrets-session", 'exec "$@"')
-        if (DOTFILES / "scripts" / "agent-spend-env.sh").exists():
-            _ = (dot / "scripts" / "agent-spend-env.sh").write_bytes((DOTFILES / "scripts" / "agent-spend-env.sh").read_bytes())
         agent = self.root / "omp"
         _ = agent.write_text('#!/bin/bash\nprintf "LEDGER=%s\\n" "${OMP_SESSION_SQL_FALLBACK_LEDGER-unset}"\n', encoding="utf-8")
         agent.chmod(0o755)

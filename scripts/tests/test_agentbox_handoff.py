@@ -20,7 +20,7 @@ them, which is the point.
 
 The copy itself must not outlive the relauncher either. It was removed by an EXIT trap of a
 wrapper shell, and a SIGKILL runs no trap, so a killed relauncher left `agentbox-relaunch-*` in
-$TMPDIR (dispatch://INFRA-1720/comment/4fab10d7). It is now removed as soon as it is open, as
+$TMPDIR (found in review). It is now removed as soon as it is open, as
 `agentbox new`'s own copy is (#66): the copy runs with AGENTBOX_SELF_COPY naming it, and the
 script's own preamble removes that file as it starts. Each probe here carries that preamble line.
 """
@@ -119,7 +119,7 @@ def test_the_private_copy_is_removed_afterwards(tmp_path):
 
 
 def test_the_private_copy_is_gone_once_open_so_a_killed_relauncher_leaves_none(tmp_path):
-    """dispatch://INFRA-1720/comment/4fab10d7, gap 2: the copy was removed only by an EXIT trap,
+    """Gap 2 of a review: the copy was removed only by an EXIT trap,
     which a SIGKILL of the relauncher never runs. It is now gone while the relauncher runs."""
     result = run_handoff(tmp_path, rewrite=False, kill_after=2)
     assert "agentbox-relaunch-" in result["ran_from"], result

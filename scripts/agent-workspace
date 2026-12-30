@@ -6,7 +6,7 @@ further tree of that repository is cut from it, so its objects exist once. `new`
 `list` says what each existing child under the worktrees root really is, `rm` takes one away
 the way the thing it is requires.
 
-Why this exists, measured on sami-rocqperf on 2026-10-30. Under
+Why this exists, measured on a dev box on 2026-10-30. Under
 `~/.worktrees/<task repo>`, eight children held an object store of their own:
 census 4.8 GB, craft-a 4.9 GB, craft-b 8.6 GB, lanes-main 221 MB, per-lemma-bridge 196 MB,
 lane-candidate 162 MB, speed-loop-weekly 142 MB, design10x 17 MB — 19.0 GB of `.git` for ONE
@@ -245,7 +245,7 @@ def ws_roots() -> list[Path]:
 
     The default root is on the big disk where the machine has one, `/mnt/nvme/<user>/worktrees`
     — the test `scripts/agentbox` makes for a box's checkouts, plus writability. The root
-    filesystem of sami-rocqperf is 495 GiB shared by about a hundred sessions and it reached
+    filesystem of one dev box is 495 GiB shared by about a hundred sessions and it reached
     about 1 GiB free at 05:19Z on 2026-11-01 from new checkouts alone, against an 18 GiB floor,
     while /mnt/nvme holds 3.4 TB.
 
@@ -988,7 +988,7 @@ def registering_source(dest: Path) -> Path | None:
     `rm <path>` of a folder already deleted finds its source by the path's parent, `<root>/<repo>/`,
     and a folder `new --path` made is not there: `~/src/<repo>-<name>` names no repository. Its git
     registration still names it, so each checkout's `.git/worktrees/` is read, files only: 2.9 s for
-    the 230 checkouts under ~/src on sami-devbox on 2026-12-19. The jj stores are not asked: one
+    the 230 checkouts under ~/src on a dev box on 2026-12-19. The jj stores are not asked: one
     `jj workspace list` per store ran past three minutes there the same day, held up by one store. A
     jj workspace whose git registration is gone too is found by `rm <repo> <name>` under a
     workspaces root, or removed with `jj workspace forget`.
@@ -1013,7 +1013,7 @@ def jj_workspaces_at(source: Path, dest: Path, *, required: bool) -> list[str]:
     from jj, by the root it recorded for each workspace, matched by real path as `registration`
     matches git's; that finds the workspace of a folder already deleted too. jj records a root for
     every workspace made since jj 0.38: none of the 236 workspaces of the 36 jj checkouts under ~/src
-    on sami-devbox that jj could list lacked one on 2026-12-19.
+    on a dev box that jj could list lacked one on 2026-12-19.
 
     A listing jj cannot give is no answer, and neither is one with a line jj could not render: jj
     prints `<Error: ...>` in place of a root it cannot read and still exits 0, as jj 0.46.0-sami did
@@ -1067,10 +1067,10 @@ def trees_cut_from(checkout: Path) -> list[str]:
     (`read_borrowers`). [] for a tree that is no source: in a worktree or a jj workspace, .git and
     .jj/repo are files.
 
-    rm takes a tree away by its path, and `scripts/agent-new` and devbox/sami-devbox.md name one
-    `~/src/<repo>-<N>`. Without its `-<N>` that path is the main checkout, which rm deleted once it
-    was clean and pushed, and with it the objects of every tree cut from it (a reviewer reproduced it
-    for INFRA-9309 on 2026-12-19). A listing git or jj cannot give stops rm as well: an empty one
+    rm takes a tree away by its path, and `scripts/agent-new` names one `~/src/<repo>-<N>`. Without
+    its `-<N>` that path is the main checkout, which rm deleted once it was clean and pushed, and
+    with it the objects of every tree cut from it (a reviewer reproduced it on 2026-12-19). A
+    listing git or jj cannot give stops rm as well: an empty one
     would then be no answer. A jj workspace jj recorded no root for counts as one elsewhere, unless
     it is `default`, the store's own.
     """

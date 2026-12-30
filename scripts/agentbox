@@ -217,35 +217,46 @@ SESSION_SQL_DSN="${SESSION_SQL_DIR:+$SESSION_SQL_DIR/dsn}"
 RUN_BASE="${AGENTBOX_RUN_BASE:-/run/user/$UID_/agentbox}"
 BUS_SOCK="$RUN_BASE/bus/bus"
 SECRETSD_SOCK="/run/user/$UID_/secretsd.sock"
+# The overlay reader beside this script, as leak-check.sh is found below, else the checkout's.
+overlay_reader="${BASH_SOURCE[0]%/*}/overlay-env.sh"
+[[ -r "$overlay_reader" ]] || overlay_reader="$DOTFILES_DIR/scripts/overlay-env.sh"
+# shellcheck source=SCRIPTDIR/overlay-env.sh
+# shellcheck disable=SC1091
+. "$overlay_reader"
+unset overlay_reader
+# Without a broker address (the caller's, ~/.config/agent-secrets/env.local or the private overlay's)
+# broker-url.sh fails, and boxes start without a broker identity of their own. Its line is dropped
+# here: broker_ready's BROKER_UNREADY says so once, where a box or doctor needs the broker, and not
+# on every agentbox command.
 # shellcheck source=SCRIPTDIR/../agent-secrets/broker-url.sh
 # shellcheck disable=SC1091
-. "$DOTFILES_DIR/agent-secrets/broker-url.sh"
+. "$DOTFILES_DIR/agent-secrets/broker-url.sh" 2>/dev/null || AGENT_SECRETS_URL=""
 # shellcheck source=SCRIPTDIR/../agent-secrets/machine-route.sh
 # shellcheck disable=SC1091
 . "$DOTFILES_DIR/agent-secrets/machine-route.sh"
 LAUNCHER_DIR="$HOME/.config/agent-secrets"
 BROKER_UNREADY=""
 DURABLE_DIR="${AGENTBOX_DURABLE:-/mnt/durable/$(id -un)}"
-OSSV_SSH="${AGENTBOX_OSSV_SSH:-}"
-if [[ -z "$OSSV_SSH" && -d "/mnt/nvme/$(id -un)/oss-verifier/ssh" ]]; then OSSV_SSH="/mnt/nvme/$(id -un)/oss-verifier/ssh"; fi
-COMPUTE_INVENTORY="${AGENTBOX_COMPUTE_INVENTORY:-}"
-if [[ -z "$COMPUTE_INVENTORY" && -d "/mnt/nvme/$(id -un)" ]]; then COMPUTE_INVENTORY="/mnt/nvme/$(id -un)/compute-inventory"; fi
 [[ "$DURABLE_DIR" == /* && -d "$DURABLE_DIR" ]] || DURABLE_DIR=""
-FARM_PKG="${AGENTBOX_FARM_PKG:-/mnt/nvme/$(id -un)/farm-pkg}"
-FARM_ROOT="${AGENTBOX_FARM_ROOT:-/mnt/nvme/$(id -un)/grade-farm}"
-FARM_BOXID="${AGENTBOX_FARM_BOXID:-/mnt/nvme/$(id -un)/boxid}"
-[[ "$FARM_PKG" == /* && -d "$FARM_PKG" ]] || FARM_PKG=""
-[[ "$FARM_ROOT" == /* && -d "$FARM_ROOT" ]] || FARM_ROOT=""
-[[ "$FARM_BOXID" == /* && -d "$FARM_BOXID" ]] || FARM_BOXID=""
 durable_fs() { echo "$(stat -c %d "$DURABLE_DIR") $(stat -f -c '%b %S %a' "$DURABLE_DIR")"; }
 
+# The paths every box gets: one `MODE PATH` a line, MODE rw or ro, in agentbox/mounts and then in
+# the private overlay's agentbox/mounts and each agentbox/mounts.<name> beside it (a line of
+# neither form is skipped, so `#` comments). A PATH relative to $HOME is that home path. An
+# absolute PATH, for a host path outside the home, is bound at its own path when it exists; an rw
+# one is made first (mode 700) when only its parent directory exists. One that is neither is left
+# out.
 MOUNTS_FILE="$DOTFILES_DIR/agentbox/mounts"
 PRIVATE_MOUNTS_FILE="$DOTFILES_DIR/.secrets/dotfiles/agentbox/mounts"
-mounts_of() {
-    local files=("$MOUNTS_FILE")
-    [[ -r "$PRIVATE_MOUNTS_FILE" ]] && files+=("$PRIVATE_MOUNTS_FILE")
-    awk -v m="$1" '$1 == m { print $2 }' "${files[@]}"
+mount_lines() {
+    local files=("$MOUNTS_FILE") f
+    for f in "$PRIVATE_MOUNTS_FILE" "$PRIVATE_MOUNTS_FILE".*; do
+        if [[ -f "$f" && -r "$f" ]]; then files+=("$f"); fi
+    done
+    awk -v m="$1" -v abs="$2" '$1 == m && $2 != "" && (($2 ~ /^\//) ? 1 : 0) == abs { print $2 }' "${files[@]}"
 }
+mounts_of() { mount_lines "$1" 0; }
+mounts_abs_of() { mount_lines "$1" 1; }
 
 home_dotfiles_link() {
     local target dot
@@ -470,15 +481,6 @@ box_dir_bound_why() {
     if ! $NO_HOST_WRITES && [[ -n "$DURABLE_DIR" ]] && move_within "$path" "$DURABLE_DIR"; then
         echo "every box has the durable disk $DURABLE_DIR"; return 0
     fi
-    if [[ -n "$FARM_PKG" ]] && move_within "$path" "$FARM_PKG"; then
-        echo "every box has the grading farm's package $FARM_PKG READ-ONLY"; return 0
-    fi
-    if [[ -n "$FARM_ROOT" ]] && { [[ "$path" == "$FARM_ROOT" ]] || { ! $NO_HOST_WRITES && move_within "$path" "$FARM_ROOT"; }; }; then
-        echo "every box has the grading farm's root $FARM_ROOT"; return 0
-    fi
-    if [[ -n "$FARM_BOXID" ]] && { [[ "$path" == "$FARM_BOXID" ]] || { ! $NO_HOST_WRITES && move_within "$path" "$FARM_BOXID"; }; }; then
-        echo "every box has the grading farm's box identity $FARM_BOXID"; return 0
-    fi
     if ! $NO_HOST_WRITES; then
         for p in "$SRC"/*; do
             [[ -L "$p" ]] || continue
@@ -491,6 +493,14 @@ box_dir_bound_why() {
     while read -r p; do
         [[ "$HOME/$p" == "$path" ]] && { echo "the box allow-list ($MOUNTS_FILE or its private part) gives every box this path READ-ONLY"; return 0; }
     done < <(mounts_of ro)
+    while read -r p; do
+        if [[ "$path" == "$p" ]] || { ! $NO_HOST_WRITES && move_within "$path" "$p"; }; then
+            echo "the box allow-list ($MOUNTS_FILE or its private part) gives every box $p read-write"; return 0
+        fi
+    done < <(mounts_abs_of rw)
+    while read -r p; do
+        move_within "$path" "$p" && { echo "the box allow-list ($MOUNTS_FILE or its private part) gives every box $p READ-ONLY"; return 0; }
+    done < <(mounts_abs_of ro)
     return 1
 }
 
@@ -577,6 +587,10 @@ close_box_disk() {
 broker_ready() {
     local status
     BROKER_UNREADY=""
+    if [[ -z "${AGENT_SECRETS_URL:-}" ]]; then
+        BROKER_UNREADY="no secrets broker address (AGENT_SECRETS_URL, from the caller or the private overlay at $DOTFILES_DIR/.secrets/dotfiles)"
+        return 1
+    fi
     if ! command -v agent-secrets >/dev/null 2>&1; then
         BROKER_UNREADY="agent-secrets is not installed (run: mise install agent-secrets)"
         return 1
@@ -1189,22 +1203,37 @@ repos() {
     done | sort
 }
 
+# The pod image a box image builds on (agentbox/Dockerfile's POD_IMAGE): AGENTBOX_POD_IMAGE, the
+# caller's value, else the private overlay's. With neither no image builds.
+pod_image() {
+    local pod="${AGENTBOX_POD_IMAGE:-}"
+    [[ -n "$pod" ]] || pod="$(dotfiles_overlay_value AGENTBOX_POD_IMAGE)" || pod=""
+    if [[ -z "$pod" ]]; then
+        dotfiles_overlay_missing "agentbox: no box image can be built: AGENTBOX_POD_IMAGE, the pod image it builds on,"
+        return 1
+    fi
+    printf '%s\n' "$pod"
+}
+
 image_tag() {
-    local h
-    h="$(cat "$DOTFILES_DIR/agentbox/Dockerfile" "$DOTFILES_DIR/agentbox/entrypoint.sh" \
+    local h pod
+    pod="$(pod_image)" || return 1
+    h="$({ cat "$DOTFILES_DIR/agentbox/Dockerfile" "$DOTFILES_DIR/agentbox/entrypoint.sh" \
         "$DOTFILES_DIR/agentbox/box-ssh-config" "$DOTFILES_DIR/agentbox/agentbox_sandbox_skips.py" \
         "$DOTFILES_DIR/agentbox/pre-push-with-private-names" "$DOTFILES_DIR/scripts/private-names-pre-push" \
         "$DOTFILES_DIR/scripts/leak-check.sh" "$DOTFILES_DIR/scripts/agent-secrets-session" \
-        "$DOTFILES_DIR/shims/gh" "$DOTFILES_DIR/scripts/gh-private-names" |
+        "$DOTFILES_DIR/shims/gh" "$DOTFILES_DIR/scripts/gh-private-names" && printf 'POD_IMAGE=%s\n' "$pod"; } |
         sha256sum | cut -c1-12)"
     echo "agentbox:$h"
 }
 
 build_image() {
-    local tag="$1"
+    local tag="$1" pod
     if [[ -z "$(docker image ls -q "$tag")" ]]; then
-        echo "agentbox: building $tag" >&2
-        docker buildx build --builder default --load --build-context "dotfiles-scripts=$DOTFILES_DIR/scripts" \
+        pod="$(pod_image)" || exit 1
+        echo "agentbox: building $tag on $pod" >&2
+        docker buildx build --builder default --load --build-arg "POD_IMAGE=$pod" \
+            --build-context "dotfiles-scripts=$DOTFILES_DIR/scripts" \
             --build-context "dotfiles-shims=$DOTFILES_DIR/shims" -t "$tag" "$DOTFILES_DIR/agentbox" >&2
     fi
 }
@@ -1529,6 +1558,20 @@ read_only_host_binds() {
     done
 }
 
+# An earlier `-v` of mount_args' list `a` already shows host path $1 at its own path: it binds that
+# path, or a directory above it, at the same path.
+box_bind_shows() {
+    local i spec dest
+    for (( i = 0; i + 1 < ${#a[@]}; i++ )); do
+        [[ "${a[i]}" == -v ]] || continue
+        spec="${a[i + 1]}"
+        dest="${spec#*:}"
+        dest="${dest%%:*}"
+        [[ "${spec%%:*}" == "$dest" ]] && move_within "$1" "$dest" && return 0
+    done
+    return 1
+}
+
 mount_args() {
     local box="$1" a=() p src dest
     local box_disk="$BOXES/$box" storage
@@ -1569,13 +1612,6 @@ mount_args() {
     done
 
     [[ -z "$DURABLE_DIR" ]] || a+=(-v "$DURABLE_DIR:$DURABLE_DIR")
-    if [[ -n "$COMPUTE_INVENTORY" ]]; then
-        mkdir -p "$COMPUTE_INVENTORY" || { echo "agentbox: cannot make $COMPUTE_INVENTORY, the compute ledger every box writes" >&2; return 1; }
-        box_dir_have "$COMPUTE_INVENTORY" || a+=(-v "$COMPUTE_INVENTORY:$COMPUTE_INVENTORY")
-    fi
-    [[ -z "$FARM_PKG" ]] || a+=(-v "$FARM_PKG:$FARM_PKG:ro")
-    [[ -z "$FARM_ROOT" ]] || a+=(-v "$FARM_ROOT:$FARM_ROOT")
-    [[ -z "$FARM_BOXID" ]] || a+=(-v "$FARM_BOXID:$FARM_BOXID")
     a+=(-v "$BOXES/$box:$BOXES/$box")
     mkdir -p "$box_disk"/{home,tmp} "$storage"/{scratch,work} || return 1
     if (( ! BOX_DISK_BYTES )); then
@@ -1695,14 +1731,25 @@ mount_args() {
     # shellcheck disable=SC2174
     mkdir -p -m 700 "/run/user/$UID_/envoy"
     a+=(-v "/run/user/$UID_/envoy:/run/user/$UID_/envoy")
-    # shellcheck disable=SC2174
-    mkdir -p -m 700 "/run/user/$UID_/verified-grader"
-    box_dir_named "/run/user/$UID_/verified-grader" \
-        || a+=(-v "/run/user/$UID_/verified-grader:/run/user/$UID_/verified-grader")
+    # The absolute paths of the allow-list (mount_lines), each at its own path, unless a bind
+    # already shows it there (a --dir naming it or a directory above it, ~/src, the durable disk).
+    local abs_mode abs_opt
+    for abs_mode in rw ro; do
+        abs_opt=""
+        [[ "$abs_mode" == ro ]] && abs_opt=":ro"
+        while read -r p; do
+            if [[ ! -e "$p" ]]; then
+                [[ "$abs_mode" == rw && -d "${p%/*}" ]] || continue
+                mkdir -m 700 "$p" 2>/dev/null \
+                    || { echo "agentbox: cannot make $p, which the box allow-list gives every box; this box goes without it" >&2; continue; }
+            fi
+            box_bind_shows "$p" && continue
+            a+=(-v "$(readlink -f "$p"):$p$abs_opt")
+        done < <(mounts_abs_of "$abs_mode")
+    done
     if [[ -s "$SESSION_SQL_DSN" ]]; then
         a+=(-v "$SESSION_SQL_DIR:/run/user/$UID_/omp-session-sql:ro")
     fi
-    [[ -z "$OSSV_SSH" ]] || box_dir_have "$OSSV_SSH" || a+=(-v "$OSSV_SSH:$OSSV_SSH")
     # shellcheck disable=SC2174
     mkdir -p -m 700 "$(box_tmux_dir "$box")/tmux-$BOX_UID"
     a+=(-v "$(box_tmux_dir "$box"):/run/user/$UID_/tmux")
@@ -1780,12 +1827,33 @@ session_env() {
     e+=(-e "UV_CACHE_DIR=$cache/uv" -e "PIP_CACHE_DIR=$cache/pip")
     e+=(-e "PATH=$DOTFILES_DIR/shims:/opt/agentbox/docker-helpers:$DOTFILES_DIR/scripts:/opt/legion/bin:/opt/omp/bin:/opt/codegraph/bin:/opt/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/sami/bin:$HOME/.local/bin:$HOME/.pulumi/bin")
     e+=(-e OMP_PROFILE)
-    e+=(-e "JJ_CONFIG=$HOME/.config/jj/config.toml:$DOTFILES_DIR/.jjconfig.toml")
     e+=(-e PLAYWRIGHT_SKIP_BROWSER_GC=1)
     e+=(-e "CLOUDSDK_CORE_DISABLE_FILE_LOGGING=${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:-true}")
     e+=(-e "CODEGRAPH_TELEMETRY=${CODEGRAPH_TELEMETRY:-0}")
-    e+=(-e OMP_CONTEXT=theorem)
-    e+=(-e SLACK_POST_SECRET_NAME=THEOREM_BOT_SLACK_TOKEN)
+    # The omp context and slack_post's broker secret come from the private overlay, as in
+    # scripts/agent-session: its value always, never the caller's. Without it the box keeps the
+    # caller's OMP_CONTEXT and slack_post has no secret name. jj reads the overlay's config for the
+    # work identity after the public one, as ~/.bashrc orders it. CTX_SERVER, the memory graph's
+    # address, is the caller's, else the overlay's; without either ctx in the box has none. What the
+    # overlay lacks is said once, in one line.
+    local overlay_value overlay_lacks=() overlay_list jj_config="$HOME/.config/jj/config.toml:$DOTFILES_DIR/.jjconfig.toml"
+    if overlay_value="$(dotfiles_overlay_file jj/config.toml)"; then
+        jj_config+=":$overlay_value"
+    else
+        overlay_lacks+=("jj config for the work identity (jj/config.toml)")
+    fi
+    e+=(-e "JJ_CONFIG=$jj_config")
+    if overlay_value="$(dotfiles_overlay_value OMP_DEFAULT_CONTEXT)" && [[ -n "$overlay_value" ]]; then
+        e+=(-e "OMP_CONTEXT=$overlay_value")
+    else
+        e+=(-e OMP_CONTEXT)
+        overlay_lacks+=("work omp context (OMP_DEFAULT_CONTEXT; this one keeps the caller's OMP_CONTEXT)")
+    fi
+    if overlay_value="$(dotfiles_overlay_value SLACK_POST_SECRET_NAME)" && [[ -n "$overlay_value" ]]; then
+        e+=(-e "SLACK_POST_SECRET_NAME=$overlay_value")
+    else
+        overlay_lacks+=("Slack post secret name (SLACK_POST_SECRET_NAME)")
+    fi
     local leak_check_switch="${BASH_SOURCE[0]%/*}/leak-check.sh"
     [[ -r "$leak_check_switch" ]] || leak_check_switch="$DOTFILES_DIR/scripts/leak-check.sh"
     if [[ -r "$leak_check_switch" ]]; then
@@ -1819,7 +1887,17 @@ session_env() {
     elif [[ -n "$resume" ]]; then
         e+=(-e OMP_SESSION_EXCLUSIVE=1)
     fi
-    e+=(-e "CTX_SERVER=${CTX_SERVER:-http://ctx-memory.tail12ec1c.ts.net}")
+    overlay_value="${CTX_SERVER:-}"
+    [[ -n "$overlay_value" ]] || overlay_value="$(dotfiles_overlay_value CTX_SERVER)" || overlay_value=""
+    if [[ -n "$overlay_value" ]]; then
+        e+=(-e "CTX_SERVER=$overlay_value")
+    else
+        overlay_lacks+=("memory graph address (CTX_SERVER)")
+    fi
+    if (( ${#overlay_lacks[@]} )); then
+        printf -v overlay_list '%s, ' "${overlay_lacks[@]}"
+        dotfiles_overlay_missing "agentbox: the box session's ${overlay_list%, }"
+    fi
     e+=(-e "DOCKER_CONFIG=$HOME/.docker")
     e+=(-e "AGENTBOX_CRED_HELPERS=$(jq -c '(.credHelpers // {}) | with_entries(select(.value == "ecr-login" or .value == "gcloud"))' "$BOXES/$box/docker-config/config.json" 2>/dev/null || echo '{}')")
     e+=(-e "AWS_EC2_METADATA_SERVICE_ENDPOINT=http://$NETWORK_GATEWAY:$IMDS_PORT")
@@ -1850,7 +1928,6 @@ session_env() {
         e+=(-e AGENTBOX_DURABLE=none)
     fi
     $NO_HOST_WRITES && e+=(-e AGENTBOX_NO_HOST_WRITES=1)
-    e+=(-e "AGENTBOX_COMPUTE_INVENTORY=${COMPUTE_INVENTORY:-none}")
     e+=(-e "AGENTBOX_DISK=$(if (( BOX_DISK_BYTES )); then size_text "$BOX_DISK_BYTES"; else echo 0; fi)")
     e+=(-e "AGENT_SECRETS_URL=$AGENT_SECRETS_URL" -e "AGENT_SECRETS_KEY_DIR=/run/user/$UID_/agent-secrets")
     mapfile -t -O "${#e[@]}" e < <(box_broker_route "$google")
@@ -2653,7 +2730,7 @@ cmd_new() {
                 shift
                 ;;
             --dir)
-                [[ -n "${2:-}" ]] || die "--dir takes an existing directory, e.g. --dir ~/src/bet-grade  ($usage)"
+                [[ -n "${2:-}" ]] || die "--dir takes an existing directory, e.g. --dir ~/src/my-tree  ($usage)"
                 dirs_seen=$((dirs_seen + 1))
                 if $drop_gone && [[ ! -d "$2" ]]; then
                     local not_dir="no longer exists"
@@ -2676,12 +2753,6 @@ cmd_new() {
     if ! $NO_HOST_WRITES && [[ -d "${gate_state%/*}" ]]; then
         mkdir -p "$gate_state"
         box_dir_have "$gate_state" || box_add_mount "$gate_state"
-    fi
-    local n6_work
-    n6_work="${AGENTBOX_N6_WORK:-/mnt/nvme/$(id -un)/ossv-n6}"
-    if ! $NO_HOST_WRITES && [[ -d "${n6_work%/*}" ]]; then
-        mkdir -p "$n6_work"
-        box_dir_have "$n6_work" || box_add_mount "$n6_work"
     fi
     set_resource_args "$mem_from" "$cpu_from" "$pids_from"
     set_disk_bytes "$disk_from"
@@ -2776,7 +2847,7 @@ cmd_new() {
     if (( ! use_broker )); then
         echo "agentbox: $box starts without a secrets-broker identity of its own: $BROKER_UNREADY" >&2
     fi
-    tag="$(image_tag)"
+    tag="$(image_tag)" || exit 1
     build_image "$tag"
     ensure_network
     ensure_forwarders "$box"
@@ -2885,7 +2956,7 @@ resolve_box() {
 }
 
 no_box_reason() {
-    echo "no running box matches $1: no box is named so, and no running box's session file names that session. A box started before this change (dispatch://INFRA-1720) runs a runner older than this change, whose omp writes no session file, so it cannot be found by its session id: find it with \`agentbox ls\`, and in it run \`agentbox move --self\`, which moves the session into a new box"
+    echo "no running box matches $1: no box is named so, and no running box's session file names that session. A box started before this change runs a runner older than this change, whose omp writes no session file, so it cannot be found by its session id: find it with \`agentbox ls\`, and in it run \`agentbox move --self\`, which moves the session into a new box"
 }
 
 cmd_grow() {
@@ -2932,7 +3003,7 @@ cmd_sh() {
 
 cmd_rebuild() {
     local tag
-    tag="$(image_tag)"
+    tag="$(image_tag)" || exit 1
     build_image "$tag"
     local stale
     stale="$(docker ps --filter name='^agentbox-' --format '{{.Names}} {{.Image}}' | awk -v t="$tag" '$2 != t {print $1}')"
@@ -3022,7 +3093,7 @@ restart_in_box() {
         die "a subagent cannot restart its session's omp; tell the session to run 'agentbox restart' when the subagent is done. Nothing was restarted."
     fi
     [[ -n "$(box_file_lines "$run_user/agentbox-runner")" ]] \
-        || die "this box's runner is older than this change (dispatch://INFRA-1720) and cannot say whether it restarted, so no signal was sent. Run \`agentbox move --self\` from this bash tool: it moves this session into a new box, which restarts in place."
+        || die "this box's runner is older than this change and cannot say whether it restarted, so no signal was sent. Run \`agentbox move --self\` from this bash tool: it moves this session into a new box, which restarts in place."
     request="$(restart_request "$run_user")" \
         || die "could not write a restart request in $run_user/agentbox-restart.d; nothing was restarted"
     kill -USR1 "$AGENTBOX_RUNNER_PID" || { rm -f -- "$run_user/agentbox-restart.d/$request"; die "could not signal the runner (pid $AGENTBOX_RUNNER_PID); nothing was restarted"; }
@@ -3065,7 +3136,7 @@ restart_box() {
     fi
     run_user="$(box_run_user "$box")"
     if [[ -z "$(box_file_lines "$run_user/agentbox-runner")" ]]; then
-        echo "agentbox: $box runs a runner older than this change (dispatch://INFRA-1720), which cannot say whether it restarted, so no signal was sent; its session moves to a new box, which restarts in place, with \`agentbox move --self\` run in its own bash tool" >&2
+        echo "agentbox: $box runs a runner older than this change, which cannot say whether it restarted, so no signal was sent; its session moves to a new box, which restarts in place, with \`agentbox move --self\` run in its own bash tool" >&2
         return 1
     fi
     if "$sql_box"; then
@@ -3246,9 +3317,7 @@ move_in_box_paths() {
     done < <(find "$SRC" -mindepth 1 -maxdepth 1 -type l -print0 2>/dev/null | xargs -0 -r realpath -q -- 2>/dev/null || true)
     while read -r p; do [[ -n "$p" ]] && MOVE_IN_BOX+=("$HOME/$p"); done < <(mounts_of rw; mounts_of ro)
     [[ -z "$DURABLE_DIR" ]] || MOVE_IN_BOX+=("$DURABLE_DIR")
-    [[ -z "$FARM_PKG" ]] || MOVE_IN_BOX+=("$FARM_PKG")
-    [[ -z "$FARM_ROOT" ]] || MOVE_IN_BOX+=("$FARM_ROOT")
-    [[ -z "$FARM_BOXID" ]] || MOVE_IN_BOX+=("$FARM_BOXID")
+    while read -r p; do if [[ -e "$p" ]]; then MOVE_IN_BOX+=("$p"); fi; done < <(mounts_abs_of rw; mounts_abs_of ro)
 }
 
 move_within() { [[ "$1" == "$2" || "$1" == "$2"/* ]]; }
@@ -4008,7 +4077,7 @@ move_sql_transcript() {
         /usr/bin/python3 "$DOTFILES_DIR/scripts/omp-session-adopt.py" "$@"
 }
 
-MOVE_CROSS_HOST_SQL_REFUSAL="agentbox move --to cannot move a SQL-backed session; nothing was hung up. Use theorem-session launch --move store:<session-id> to resume it in a pod from omp_sessions under the same session ID."
+MOVE_CROSS_HOST_SQL_REFUSAL="agentbox move --to cannot move a SQL-backed session; nothing was hung up. End it here, then resume it under the same session ID from omp_sessions with omp --resume <session-id> on a machine with the session database route."
 MOVE_DEEP_INDEX_DIR=""
 move_to_index_transcripts() {
     mkdir -p "$MOVE_TO_JOBS/index" 2>/dev/null || true
@@ -5242,7 +5311,7 @@ cmd_move_self() {
 }
 
 # shellcheck disable=SC2016
-MOVE_NOTICE_HEAD='agentbox: this session moves into an agent box (dispatch://INFRA-702). Do not stop, delay or shorten any work for it. The next time none of YOUR jobs is running, write your handover into the transcript and run `agentbox move --self` from your bash tool. A job is yours when its process descends from this session'"'"'s omp, pid %PID%: `pstree -p %PID%` shows them all (the bash tool you run it in is one; ignore it). Do not use `read proc://` to decide: it also lists services of other sessions that share an omp worker broker. If this session is finished or is ending, do not move it: end as you planned. A move starts a new omp, and the secrets broker drops this session'"'"'s human-tier grants: each needs Sami'"'"'s approval again, which nobody gives while he is away, so if you still need one before he is back, move after you no longer need it. `move --self` hangs this omp up gracefully and respawns this pane as'
+MOVE_NOTICE_HEAD='agentbox: this session moves into an agent box. Do not stop, delay or shorten any work for it. The next time none of YOUR jobs is running, write your handover into the transcript and run `agentbox move --self` from your bash tool. A job is yours when its process descends from this session'"'"'s omp, pid %PID%: `pstree -p %PID%` shows them all (the bash tool you run it in is one; ignore it). Do not use `read proc://` to decide: it also lists services of other sessions that share an omp worker broker. If this session is finished or is ending, do not move it: end as you planned. A move starts a new omp, and the secrets broker drops this session'"'"'s human-tier grants: each needs Sami'"'"'s approval again, which nobody gives while he is away, so if you still need one before he is back, move after you no longer need it. `move --self` hangs this omp up gracefully and respawns this pane as'
 MOVE_NOTICE_TAIL='so you come back with the same session id, the same transcript and the same working directory, in a box with a cpu, memory, pids and disk limit of its own. Your tree is the host'"'"'s own directory, bind-mounted at its own path: uncommitted work included, nothing cloned, nothing copied. ONE THING TO EXPECT: a move that WORKS looks like a failed tool call. Hanging your omp up kills the shell the command runs in, so no exit status comes back and the harness reports an error with whatever output it had. That is the normal, successful shape (measured: 4 of 4 clean moves reported an error). Do not retry it and do not report it as broken; you wake in the new box with a notice saying the move is done.'
 # shellcheck disable=SC2016
 MOVE_NOTICE_DIRS='The box gets these paths of yours, and nothing else outside ~/src, the dotfiles and the home allow-list (a worktree under ~/src/<repo>/.worktrees/... is in ~/src, so it IS in the box). They come from your live processes, from your own record of today (the tool calls in your transcript) and from the last `move --plan`:'
@@ -5534,22 +5603,28 @@ move_refused_key() {
         printf 'move-refused/%s/%s\n' "$target" "$(move_sessions_key "$@")"
     fi
 }
+# Why a target has no $MOVE_TO_READY. The machine's health check, the private overlay's
+# devbox/sami-devbox-check, deletes the marker when it starts and writes it again (--mark-ready)
+# only after a run with no failure; the gate reads the marker alone. Without that check in this
+# machine's overlay, the hint says so; it never claims a check ran that it cannot see.
 move_to_check_state() {
-    local target="$1" out name rest
+    local target="$1" out name rest check="the private overlay's devbox/sami-devbox-check" absent=""
+    dotfiles_overlay_file devbox/sami-devbox-check >/dev/null \
+        || absent=" $(dotfiles_overlay_missing "That check (devbox/sami-devbox-check, whose --mark-ready writes the marker)" 2>&1)"
     out="$(move_remote "$target" "f=\$(ls -1t $(printf '%q' "$MOVE_TO_CUTOVER")/a2-*.log 2>/dev/null | head -n 1); [ -n \"\$f\" ] || exit 0; printf '%s\\n' \"\$f\"; tail -n 20 \"\$f\" | grep -c '^FAIL' || true" </dev/null 2>/dev/null)" || out=""
     name="$(sed -n 1p <<<"$out")"
     rest="$(sed -n 2p <<<"$out")"
     if [[ -z "$name" ]]; then
-        echo "Its health check (devbox/sami-devbox-check) has written no log there; the box's owner decides"
+        echo "The machine's health check ($check) has written no log there; the box's owner decides.$absent"
         return 0
     fi
     name="${name##*/a2-}"
     name="${name%.log}"
     local when="${name:0:4}-${name:4:2}-${name:6:2} ${name:9:2}:${name:11:2}:${name:13:2}Z"
     if [[ "${rest:-0}" != 0 ]]; then
-        echo "The last health check (devbox/sami-devbox-check, started $when) FAILED, so it is not written again until a check passes; the box's owner decides"
+        echo "The machine's last health check ($check, started $when) FAILED, so it is not written again until a check passes; the box's owner decides.$absent"
     else
-        echo "A health check (devbox/sami-devbox-check) started at $when deletes it while it runs and writes it again when it passes, usually 8-13 min after its start. Run the move again then"
+        echo "The machine's health check ($check) started at $when deletes it while it runs and writes it again when it passes, usually 8-13 min after its start. Run the move again then.$absent"
     fi
 }
 
@@ -6340,14 +6415,38 @@ move_to_delta_files() {
     printf '%s\n' "$out"
 }
 
+# The trees a move to another machine shares there with other sessions, beyond the move roots:
+# AGENTBOX_SHARED_ROOTS, colon-joined, the caller's value else the private overlay's. An entry that
+# starts with / is a root; any other is a directory name, shared wherever it is.
+MOVE_EXTRA_SHARED=()
+MOVE_EXTRA_SHARED_READ=false
+move_extra_shared() {
+    $MOVE_EXTRA_SHARED_READ && return 0
+    MOVE_EXTRA_SHARED_READ=true
+    local roots="${AGENTBOX_SHARED_ROOTS:-}"
+    [[ -n "$roots" ]] || roots="$(dotfiles_overlay_value AGENTBOX_SHARED_ROOTS)" || roots=""
+    if [[ -z "$roots" ]]; then
+        dotfiles_overlay_missing "agentbox: AGENTBOX_SHARED_ROOTS, the shared trees a move leaves in place on the other machine (only the move roots count as shared now),"
+        return 0
+    fi
+    IFS=: read -r -a MOVE_EXTRA_SHARED <<<"$roots"
+}
+
 move_path_shared() {
     local path="$1" root
     move_shared_roots
-    for root in "$SRC" "$HOME/Code" "$HOME/.worktrees" /theorem "${MOVE_SHARED_ROOTS[@]}"; do
+    move_extra_shared
+    for root in "$SRC" "$HOME/Code" "$HOME/.worktrees" "${MOVE_SHARED_ROOTS[@]}"; do
         [[ -n "$root" ]] || continue
         move_within "$path" "$root" && return 0
     done
-    case "$path" in */verified-linux|*/verified-linux/*) return 0 ;; esac
+    for root in ${MOVE_EXTRA_SHARED[@]+"${MOVE_EXTRA_SHARED[@]}"}; do
+        case "$root" in
+            "") ;;
+            /*) move_within "$path" "$root" && return 0 ;;
+            *) [[ "$path" == */"$root" || "$path" == */"$root"/* ]] && return 0 ;;
+        esac
+    done
     move_session_dir "$path" && return 0
     return 1
 }
@@ -7468,7 +7567,7 @@ move_to_job() {
 }
 
 # shellcheck disable=SC2016
-MOVE_TO_NOTICE='agentbox: this session moves to %TARGET% with its group (sessions %GROUP%), which shares a working tree with it (dispatch://INFRA-993). Do not stop, delay or shorten any work for it. The next time none of YOUR jobs is running (`pstree -p %PID%` shows them; ignore the bash tool you run it in), write your handover into the transcript, run `agentbox move --to %TARGET%` from your bash tool, and then end your turn and start no new work for 10 minutes (after that your readiness lapses and you are asked again): the last session of the group to run it moves the whole group, and hangs up every session in it. You come back on %TARGET% with the same session id, transcript and trees, uncommitted work included. If this session is finished or is ending, do not move it: end as you planned, and tell the session that sent this. (An automated notice from agentbox, not a person.)'
+MOVE_TO_NOTICE='agentbox: this session moves to %TARGET% with its group (sessions %GROUP%), which shares a working tree with it. Do not stop, delay or shorten any work for it. The next time none of YOUR jobs is running (`pstree -p %PID%` shows them; ignore the bash tool you run it in), write your handover into the transcript, run `agentbox move --to %TARGET%` from your bash tool, and then end your turn and start no new work for 10 minutes (after that your readiness lapses and you are asked again): the last session of the group to run it moves the whole group, and hangs up every session in it. You come back on %TARGET% with the same session id, transcript and trees, uncommitted work included. If this session is finished or is ending, do not move it: end as you planned, and tell the session that sent this. (An automated notice from agentbox, not a person.)'
 
 move_to_ready_mark() { mkdir -p "$MOVE_TO_JOBS/ready" && printf '%s\t%s\n' "$2" "$(date +%s)" >"$MOVE_TO_JOBS/ready/$1"; }
 move_to_is_ready() {
@@ -7483,7 +7582,7 @@ cmd_move_to() {
     [[ -n "${AGENTBOX_BOX:-}" || -e "$AGENTBOX_IDENTITY_FILE" ]] && in_box=true
     while (( $# )); do
         case "$1" in
-            --to) [[ -n "${2:-}" && "$2" != -* ]] || die "--to takes a machine name, e.g. --to sami-devbox. $MOVE_USAGE"; target="$2"; shift ;;
+            --to) [[ -n "${2:-}" && "$2" != -* ]] || die "--to takes a machine name, e.g. --to devbox. $MOVE_USAGE"; target="$2"; shift ;;
             --dry-run) dry=true ;;
             --clear-halt) clear=true ;;
             --accept-orphans) MOVE_ACCEPT_ORPHANS=true ;;
@@ -8510,20 +8609,29 @@ probe_google() {
     echo "$g"; return 1
 }
 probe_gcloud() {
-    # The box identity the SDK is configured for (dev-<name>@theorem-agent-infra: a keyless
+    # The box identity the SDK is configured for (the service account of the machine: a keyless
     # external_account bound to this machine on Azure, the account attached to the VM through
     # the metadata relay on a Google VM), not a user login.
     a="$(timeout 60 gcloud auth list --filter=status:ACTIVE --format="value(account)" 2>&1 | grep -v "^[[:space:]]*$" | tail -1)"
     case "$a" in *@*) echo "active account $a"; return 0;; esac
     echo "${a:-gcloud names no active account}"; return 1
 }
+probe_kube_context() {
+    c="${AGENTBOX_PROBE_KUBE_CONTEXT:-}"
+    [ -n "$c" ] || c="$(. "${DOTFILES_DIR:-$HOME/.dotfiles}/scripts/overlay-env.sh" && dotfiles_overlay_value AGENTBOX_PROBE_KUBE_CONTEXT)" || c=""
+    printf "%s\n" "$c"
+}
 probe_gke() {
-    # The build pool the agents submit jobs to: the Kueue MultiKueue manager, which sends each Job
-    # to a worker. Each account holds the Job verbs there that it holds
-    # in builds on dispatch (agent-infra cluster-grants/managersubmit.go, managerSubmitGrants). The
-    # plugin that gets its credential (gke-gcloud-auth-plugin) is a symlink into the SDK, so this
-    # fails wherever gcloud does.
-    k="$(timeout 60 kubectl --context gke_theorem-agent-infra_us-central1_theorem-multikueue -n builds auth can-i create jobs 2>&1 | grep -v "^[[:space:]]*$" | tail -1)"
+    # The build pool the agents submit jobs to, a Kueue MultiKueue manager that sends each Job to
+    # a worker: the kube context AGENTBOX_PROBE_KUBE_CONTEXT names (the caller value, else the
+    # private overlay one). The plugin that gets its credential (gke-gcloud-auth-plugin) is a
+    # symlink into the SDK, so this fails wherever gcloud does.
+    c="$(probe_kube_context)"
+    if [ -z "$c" ]; then
+        (. "${DOTFILES_DIR:-$HOME/.dotfiles}/scripts/overlay-env.sh" && dotfiles_overlay_missing "cannot run: AGENTBOX_PROBE_KUBE_CONTEXT, the cluster this probe asks,")
+        return 1
+    fi
+    k="$(timeout 60 kubectl --context "$c" -n builds auth can-i create jobs 2>&1 | grep -v "^[[:space:]]*$" | tail -1)"
     [ "$k" = yes ] && { echo "can create jobs in the builds namespace"; return 0; }
     echo "$k"; return 1
 }
@@ -8539,15 +8647,6 @@ probe_run() {
 
 # shellcheck disable=SC2016
 DURABLE_CHECK='
-# The compute ledger ossv-vm writes (COMPUTE_INVENTORY): bound rw in every box.
-check_compute_inventory() {
-case "${AGENTBOX_COMPUTE_INVENTORY:-}" in
-        "") fail "compute ledger: this box predates its bind (no AGENTBOX_COMPUTE_INVENTORY), so ossv-vm cannot write its ledger; relaunch it at a safe point with: agentbox move --self" ;;
-        none) echo "note box: no compute ledger (the host has no /mnt/nvme/<user>)" ;;
-        *) if t="$(mktemp -p "$AGENTBOX_COMPUTE_INVENTORY" .doctor.XXXXXX 2>/dev/null)"; then rm -f "$t"; ok "compute ledger $AGENTBOX_COMPUTE_INVENTORY is writable"
-           else fail "compute ledger $AGENTBOX_COMPUTE_INVENTORY is not writable here, so ossv-vm create fails its ledger write"; fi ;;
-    esac
-}
 check_durable() {
     d="${AGENTBOX_DURABLE:-}"
     case "$d" in
@@ -8939,7 +9038,7 @@ probe_command() {
         aws)         echo "aws sts get-caller-identity" ;;
         google)      echo "google-user-token" ;;
         gcloud)      echo "gcloud auth list" ;;
-        gke)         echo "kubectl --context gke_theorem-agent-infra_us-central1_theorem-multikueue -n builds auth can-i create jobs" ;;
+        gke)         echo "kubectl --context ${AGENTBOX_PROBE_KUBE_CONTEXT:-$(dotfiles_overlay_value AGENTBOX_PROBE_KUBE_CONTEXT || echo '<AGENTBOX_PROBE_KUBE_CONTEXT>')} -n builds auth can-i create jobs" ;;
     esac
 }
 PROBE_NAMES=(secrets dockerhub aws google gcloud gke)
@@ -8964,7 +9063,21 @@ sdk="$HOME/.gcloud/google-cloud-sdk"
 [ -x "$sdk/bin/gcloud" ] && ok "the Google Cloud SDK is mounted ($sdk)" || fail "no Google Cloud SDK at $sdk: gcloud and gke-gcloud-auth-plugin cannot run in this box"
 mounted() { awk -v t="$1" "\$5 == t { f = 1 } END { exit !f }" /proc/self/mountinfo; }
 writable() { if [ -d "$1" ]; then touch "$1/.doctor.$$" 2>/dev/null && rm -f "$1/.doctor.$$"; else (: >>"$1") 2>/dev/null; fi; }
+# A path that is a mount, or lies under one other than the root of the box.
+bound() { q="$1"; while [ -n "$q" ] && [ "$q" != / ]; do mounted "$q" && return 0; q="${q%/*}"; done; return 1; }
 while read -r m p; do
+    # An absolute entry (the private allow-list, for a host path outside the home) is bound at its
+    # own path when the host has it.
+    case "$m:$p" in
+        rw:/*|ro:/*)
+            [ -e "$p" ] || { echo "note box: $m $p absent (not on the host, or the entry is newer than this box)"; continue; }
+            if [ "$m" = rw ]; then
+                bound "$p" && writable "$p" && ok "rw $p" || fail "rw $p: not a writable mount (mounts entry newer than this box: relaunch to pick it up)"
+            else
+                bound "$p" && ! writable "$p" && ok "ro $p" || fail "ro $p: not a read-only mount (mounts entry newer than this box: relaunch to pick it up)"
+            fi
+            continue ;;
+    esac
     # A link into ~/.dotfiles (mount_args makes ~/.gitconfig one) reads the live host file.
     if [ "$m" = rw ] && [ -L "$HOME/$p" ]; then
         l="$(readlink "$HOME/$p")"
@@ -8977,7 +9090,7 @@ while read -r m p; do
         ro) [ -e "$HOME/$p" ] || { echo "note box: ro $p absent (not on the host)"; continue; }
             mounted "$HOME/$p" && ! writable "$HOME/$p" && ok "ro $p" || fail "ro $p: not a read-only mount (mounts entry newer than this box: relaunch to pick it up)";;
     esac
-done < <(cat "$DOTFILES_DIR/agentbox/mounts"; [ -r "$DOTFILES_DIR/.secrets/dotfiles/agentbox/mounts" ] && cat "$DOTFILES_DIR/.secrets/dotfiles/agentbox/mounts")
+done < <(cat "$DOTFILES_DIR/agentbox/mounts"; for f in "$DOTFILES_DIR/.secrets/dotfiles/agentbox/mounts" "$DOTFILES_DIR/.secrets/dotfiles/agentbox/mounts".*; do [ -f "$f" ] && [ -r "$f" ] && cat "$f"; done)
 r="$(python3 -I -c "import socket,os; s=socket.socket(socket.AF_UNIX); s.connect(os.environ[\"DBUS_SESSION_BUS_ADDRESS\"].split(\"=\",1)[1]); s.sendall(b\"\\0AUTH EXTERNAL 31303030\\r\\n\"); print(s.recv(64).split()[0].decode())" 2>&1)"; [ "$r" = OK ] && ok "session bus (keyring) reachable through the relay" || fail "session bus: $r"
 # SSH state is shared with the host, without a key-name allow-list.
 [ -d "$HOME/.ssh" ] && ok ".ssh is shared host state" || fail ".ssh is missing"
@@ -8997,7 +9110,6 @@ else
     fi
 fi
 check_durable
-check_compute_inventory
 if top="$(git rev-parse --show-toplevel 2>/dev/null)" && [ ! -e "$top/.jj" ]; then ok "cwd is a git clone of its own"; else fail "cwd is not a git clone of its own (cwd-dependent: run doctor from your checkout, not /tmp)"; fi
 out="$(gh api user 2>&1)"; case "$out" in *"Resource not accessible by integration"*) ok "gh runs as an App (never the user)";; *) fail "gh api user: $(echo "$out" | head -1) (cwd-dependent: the shim routes by repository, so run doctor from your workspace)";; esac
 # `gh auth status` in a box reads the agent config directory (scripts/gh-agent-config), whose only
@@ -9091,7 +9203,7 @@ report_probes() {
 
 cmd_doctor() {
     if docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q sysbox-runc; then ok "host: sysbox-runc runtime"; else fail "host: sysbox-runc runtime not registered"; fi
-    local tag; tag="$(image_tag)"
+    local tag; tag="$(image_tag)" || exit 1
     [[ -n "$(docker image ls -q "$tag")" ]] && ok "host: image $tag built" || echo "note host: image $tag not built (built on next launch)"
     if [[ -d "$SRC" ]]; then ok "host: $SRC ($(repos | tr '\n' ' '))"; else fail "host: $SRC missing"; fi
     if [[ -S "/run/user/$UID_/bus" ]]; then ok "host: session bus"; else fail "host: session bus missing"; fi
@@ -9149,6 +9261,9 @@ cmd_doctor() {
             fi
             local durable_env=()
             [[ -z "$DURABLE_DIR" ]] || durable_env=(-e "AGENTBOX_DURABLE_FS=$(durable_fs)")
+            # The box asks the cluster the host asks: the caller's AGENTBOX_PROBE_KUBE_CONTEXT, if any.
+            [[ -z "${AGENTBOX_PROBE_KUBE_CONTEXT:-}" ]] \
+                || durable_env+=(-e "AGENTBOX_PROBE_KUBE_CONTEXT=$AGENTBOX_PROBE_KUBE_CONTEXT")
             box_out="$(docker exec --user ubuntu -w "$ws" ${durable_env[@]+"${durable_env[@]}"} "$box" bash -c "$PROBE_FUNCS$DURABLE_CHECK$ENVOY_NATS_CHECK$DOCTOR_BOX_SCRIPT" 2>&1)" || true
         else
             fail "host: doctor box did not reach sleep-running state"

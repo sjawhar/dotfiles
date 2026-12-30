@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """scripts/gcloud-reader: one Google read as an agent reader account, through the broker.
 
-gcloud-reader asks the agent-secrets client for METADATA_READ (a token of
-metadata-reader@theorem-agent-infra), under --as legion LEGION_READ (a token of
-legion-reader@theorem-agent-infra) or under --as root-state ROOT_STATE_READ (a token of
-root-state-reader@theorem-agent-root), always with the caller's GCLOUD_READER_REASON as --reason and
+gcloud-reader asks the agent-secrets client for METADATA_READ (a token of the metadata reader
+account), under --as legion LEGION_READ (a token of the legion reader account) or under --as
+root-state ROOT_STATE_READ (a token of the root-state reader account), always with the caller's GCLOUD_READER_REASON as --reason and
 with --ttl 1h: the broker refuses a request with no lifetime on a secret whose
 max-grant is an hour. The broker releases a google-service-account secret as a bare access token
 (cybermonklabs/legion packages/envoy/internal/broker/secrets/googleserviceaccount.go, Minted{Value:
@@ -14,11 +13,12 @@ CLOUDSDK_AUTH_ACCESS_TOKEN_FILE set to it, BIGQUERYRC naming a bigqueryrc that g
 core/check_gce_metadata off, a fresh CLOUDSDK_CONFIG and gcloud's file logging off. The real-bq
 cases run the SDK's bq against stand-ins for the metadata server and the BigQuery API.
 
-Under --as legion, --id-token AUDIENCE and --aws-role ARN also mint an ID token of legion-reader@
-(iamcredentials generateIdToken, the broker's token on curl's stdin), into a 0600 file of the same
+Under --as legion, --id-token AUDIENCE and --aws-role ARN also mint an ID token of the legion reader
+account, GCLOUD_READER_ACCOUNT from the private overlay (iamcredentials generateIdToken, the broker's token on curl's stdin), into a 0600 file of the same
 directory: the command gets GCLOUD_READER_ID_TOKEN_FILE, and under --aws-role the AWS CLI's web
 identity settings and nothing else of AWS. The fake curl runs the real one against a stand-in for
 the IAM Credentials API, so the header, the body and curl's handling of an answer are curl's own.
+The broker URL and the reader account come from an overlay env.sh in a scratch checkout.
 """
 
 from __future__ import annotations
@@ -43,10 +43,13 @@ SCRIPT = DOTFILES / "scripts" / "gcloud-reader"
 TOKEN = "fake-reader-access-token"
 SDK_BIN = Path(os.environ.get("HOME", "/nonexistent")) / ".gcloud" / "google-cloud-sdk" / "bin"
 ID_TOKEN = "fake-id-token-header.fake-id-token-payload.fake-id-token-signature"
-GENERATE_ID_TOKEN = ("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"
-                     "legion-reader@theorem-agent-infra.iam.gserviceaccount.com:generateIdToken")
+READER_ACCOUNT = "legion-reader@example-project.iam.gserviceaccount.com"
+GENERATE_ID_TOKEN = f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{READER_ACCOUNT}:generateIdToken"
+BROKER_URL = "https://broker.example.com"
+OVERLAY_ENV = f"AGENT_SECRETS_URL={BROKER_URL}\nGCLOUD_READER_ACCOUNT={READER_ACCOUNT}\n"
+REASON = "PROJ-4748: the IAM policy of gs://example-bucket"
 AZURE_AUDIENCE = "api://AzureADTokenExchange"
-AWS_ROLE = "arn:aws:iam::390625802916:role/legion-reader"
+AWS_ROLE = "arn:aws:iam::123456789012:role/legion-reader"
 REAL_CURL = shutil.which("curl", path="/usr/bin:/bin") or "/nonexistent/curl"
 PRINT_TOKEN_AND_LIST_LOGS = (
     'gcloud auth print-access-token > "$LOG/printed"; '
@@ -242,9 +245,23 @@ def curlrc_problems(script: Path) -> list[str]:
     return problems
 
 
+def overlay_checkout(root: Path, env_sh: str | None = OVERLAY_ENV) -> Path:
+    """A checkout for DOTFILES_DIR: links to this checkout's agent-secrets/broker-url.sh and
+    scripts/overlay-env.sh, and, unless env_sh is None, the private overlay's env.sh."""
+    for part in ("agent-secrets/broker-url.sh", "scripts/overlay-env.sh"):
+        (root / part).parent.mkdir(parents=True, exist_ok=True)
+        (root / part).symlink_to(DOTFILES / part)
+    if env_sh is not None:
+        env = root / ".secrets" / "dotfiles" / "env.sh"
+        env.parent.mkdir(parents=True)
+        env.write_text(env_sh)
+    return root
+
+
 class Fixture:
-    def __init__(self, script: Path) -> None:
+    def __init__(self, script: Path, env_sh: str | None = OVERLAY_ENV) -> None:
         self.script = script
+        self.env_sh = env_sh
 
     def __enter__(self) -> "Fixture":
         self.tmp = tempfile.TemporaryDirectory()
@@ -254,6 +271,7 @@ class Fixture:
         self.tmpdir = root / "tmp"
         for d in (self.bin, self.log, self.tmpdir):
             d.mkdir()
+        self.checkout = overlay_checkout(root / "dotfiles", self.env_sh)
         for name, body in (("agent-secrets", AGENT_SECRETS), ("gcloud", TOOL), ("bq", TOOL), ("gsutil", TOOL), ("aws", TOOL), ("curl", CURL)):
             path = self.bin / name
             path.write_text(body)
@@ -263,14 +281,14 @@ class Fixture:
     def __exit__(self, *exc: object) -> None:
         self.tmp.cleanup()
 
-    def run(self, *args: str, env_extra: dict[str, str] | None = None, reason: str | None = "INFRA-4748: the IAM policy of gs://theorem-build-io", drop: tuple[str, ...] = (), wrapper: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
+    def run(self, *args: str, env_extra: dict[str, str] | None = None, reason: str | None = REASON, drop: tuple[str, ...] = (), wrapper: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
         env = {
             "PATH": f"{self.bin}:/usr/bin:/bin",
             "HOME": str(self.tmpdir),
             "TMPDIR": str(self.tmpdir),
             "LOG": str(self.log),
             "FAKE_TOKEN": TOKEN,
-            "DOTFILES_DIR": str(DOTFILES),
+            "DOTFILES_DIR": str(self.checkout),
             "REAL_CURL": REAL_CURL,
         }
         if reason is not None:
@@ -314,7 +332,7 @@ class GcloudReaderTest(unittest.TestCase):
         with Fixture(SCRIPT) as f:
             f.run("storage", "buckets", "list")
             argv = f.client_argv()
-            self.assertEqual(argv[: argv.index("--")], ["METADATA_READ", "--ttl", "1h", "--reason", "INFRA-4748: the IAM policy of gs://theorem-build-io"])
+            self.assertEqual(argv[: argv.index("--")], ["METADATA_READ", "--ttl", "1h", "--reason", REASON])
 
     def test_as_legion_asks_for_legion_read(self) -> None:
         with Fixture(SCRIPT) as f:
@@ -325,43 +343,79 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertNotIn("METADATA_READ", argv)
 
     def test_as_root_state_asks_for_root_state_read_with_the_reason(self) -> None:
-        """--as root-state asks for ROOT_STATE_READ alone, a token of root-state-reader@theorem-agent-root that
-        reads the objects of gs://theorem-agent-root-pulumi-state, with an hour and the caller's reason."""
-        reason = "INFRA-5373: the object list of gs://theorem-agent-root-pulumi-state"
+        """--as root-state asks for ROOT_STATE_READ alone, a token of the root-state reader account that
+        reads the objects of the state bucket, with an hour and the caller's reason."""
+        reason = "PROJ-5373: the object list of gs://example-state-bucket"
         with Fixture(SCRIPT) as f:
-            result = f.run("--as", "root-state", "--", "gcloud", "storage", "ls", "gs://theorem-agent-root-pulumi-state", reason=reason)
+            result = f.run("--as", "root-state", "--", "gcloud", "storage", "ls", "gs://example-state-bucket", reason=reason)
             self.assertEqual(result.returncode, 0, result.stderr)
             argv = f.client_argv()
             self.assertEqual(argv[: argv.index("--")], ["ROOT_STATE_READ", "--ttl", "1h", "--reason", reason])
             self.assertNotIn("METADATA_READ", argv)
             self.assertNotIn("LEGION_READ", argv)
             log = f.tool_log()
-            self.assertRegex(log["argv"], r"/gcloud storage ls gs://theorem-agent-root-pulumi-state$")
+            self.assertRegex(log["argv"], r"/gcloud storage ls gs://example-state-bucket$")
             self.assertEqual(log["token"], TOKEN)
             self.assertEqual(log["env_root_state"], "", "the command still holds ROOT_STATE_READ")
             self.assertEqual(f.curl_argv(), [], "--as root-state minted an ID token")
 
-    def test_the_client_gets_broker_env_s_url_when_the_caller_has_none(self) -> None:
+    def test_the_client_gets_the_overlays_url_when_the_caller_has_none(self) -> None:
         """A unit may lack AGENT_SECRETS_URL, an eval kernel has it only if its omp had it, and the client refuses without one."""
-        committed = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
         with Fixture(SCRIPT) as f:
             result = f.run("storage", "buckets", "list")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual((f.log / "agent-secrets.url").read_text().strip(), committed)
+            self.assertEqual((f.log / "agent-secrets.url").read_text().strip(), BROKER_URL)
         with Fixture(SCRIPT) as f:
             result = f.run("storage", "buckets", "list", env_extra={"AGENT_SECRETS_URL": "https://broker.example.test"})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((f.log / "agent-secrets.url").read_text().strip(), "https://broker.example.test")
 
-    def test_the_client_gets_broker_env_s_url_with_no_dotfiles_dir_and_no_dotfiles_in_home(self) -> None:
+    def test_the_client_gets_its_own_checkouts_overlay_url_with_no_dotfiles_dir_and_no_dotfiles_in_home(self) -> None:
         """A pod of Sami's image keeps the dotfiles at /opt/sami/dotfiles and has no ~/.dotfiles, and an eval kernel has
-        DOTFILES_DIR only if its omp has it: the script still loads broker-url.sh and the broker.env of its own checkout."""
-        committed = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
+        DOTFILES_DIR only if its omp has it: the script still loads broker-url.sh and the overlay of its own checkout.
+        Here the script is a copy in a scratch checkout, whose overlay names the broker."""
         with Fixture(SCRIPT) as f:
+            own = overlay_checkout(f.tmpdir.parent / "own")
+            copy = own / "scripts" / "gcloud-reader"
+            copy.write_text(SCRIPT.read_text())
+            copy.chmod(0o755)
             self.assertFalse((f.tmpdir / ".dotfiles").exists())
+            f.script = copy
             result = f.run("storage", "buckets", "list", drop=("DOTFILES_DIR",))
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual((f.log / "agent-secrets.url").read_text().strip(), committed)
+            self.assertEqual((f.log / "agent-secrets.url").read_text().strip(), BROKER_URL)
+
+    def test_without_the_overlay_the_broker_is_not_asked_and_the_url_is_named(self) -> None:
+        with Fixture(SCRIPT, env_sh=None) as f:
+            result = f.run("storage", "buckets", "list")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(f.client_argv(), [], "the broker was asked")
+            self.assertEqual(f.tool_log(), {})
+            self.assertIn("AGENT_SECRETS_URL", result.stderr)
+            self.assertIn(f"comes from the private overlay at {f.checkout}/.secrets/dotfiles", result.stderr)
+
+    def test_without_a_reader_account_an_id_token_is_refused_before_the_broker_is_asked(self) -> None:
+        """An overlay that names the broker and no reader account: a read with neither --id-token nor
+        --aws-role still runs; a mint is refused before any request, naming GCLOUD_READER_ACCOUNT."""
+        with Fixture(SCRIPT, env_sh=f"AGENT_SECRETS_URL={BROKER_URL}\n") as f:
+            result = f.run("--as", "legion", "--", "gcloud", "info")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for flag, value in (("--id-token", AZURE_AUDIENCE), ("--aws-role", AWS_ROLE)):
+            with self.subTest(flag), Fixture(SCRIPT, env_sh=f"AGENT_SECRETS_URL={BROKER_URL}\n") as f:
+                result, requests = f.mint("--as", "legion", flag, value, "--", "gcloud", "info")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(f.client_argv(), [], "the broker was asked")
+                self.assertEqual(requests, [])
+                self.assertIn(f"GCLOUD_READER_ACCOUNT, the reader account whose ID token --id-token and --aws-role mint, "
+                              f"comes from the private overlay at {f.checkout}/.secrets/dotfiles", result.stderr)
+
+    def test_a_reader_account_the_caller_exports_wins_over_the_overlay(self) -> None:
+        own = "caller-reader@example-project.iam.gserviceaccount.com"
+        with Fixture(SCRIPT) as f:
+            result, requests = f.mint("--as", "legion", "--id-token", AZURE_AUDIENCE, "--", "gcloud", "info",
+                                      env_extra={"GCLOUD_READER_ACCOUNT": own})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([r["path"] for r in requests], [f"/v1/projects/-/serviceAccounts/{own}:generateIdToken"])
 
     def test_a_copy_without_the_ttl_fails_the_ttl_check(self) -> None:
         """The negative control of the --ttl case: the broker refuses a request with no lifetime."""
@@ -416,7 +470,7 @@ class GcloudReaderTest(unittest.TestCase):
 
     def test_the_token_reaches_the_command_in_a_file_and_in_no_argv(self) -> None:
         with Fixture(SCRIPT) as f:
-            result = f.run("storage", "buckets", "get-iam-policy", "gs://theorem-build-io")
+            result = f.run("storage", "buckets", "get-iam-policy", "gs://example-bucket")
             self.assertEqual(result.returncode, 0, result.stderr)
             log = f.tool_log()
             self.assertEqual(log["token"], TOKEN, "the released token is written as it is, with no newline")
@@ -440,8 +494,8 @@ class GcloudReaderTest(unittest.TestCase):
             f.run("storage", "buckets", "list")
             self.assertRegex(f.tool_log()["argv"], r"/gcloud storage buckets list$")
         with Fixture(SCRIPT) as f:
-            f.run("--as", "legion", "--", "bq", "--project_id=theorem-agent-infra", "ls")
-            self.assertRegex(f.tool_log()["argv"], r"/bq --project_id=theorem-agent-infra ls$")
+            f.run("--as", "legion", "--", "bq", "--project_id=example-project", "ls")
+            self.assertRegex(f.tool_log()["argv"], r"/bq --project_id=example-project ls$")
 
     def test_gsutil_reads_no_boto_file_that_names_the_metadata_server(self) -> None:
         """gsutil cannot use the token file, and a Google VM's /etc/boto.cfg names the metadata
@@ -452,7 +506,7 @@ class GcloudReaderTest(unittest.TestCase):
         with Fixture(SCRIPT) as f:
             caller = f.tmpdir / "boto.cfg"
             caller.write_text("[GoogleCompute]\nservice_account = default\n")
-            result = f.run("gsutil", "ls", "gs://theorem-build-io", env_extra={"BOTO_CONFIG": str(caller)})
+            result = f.run("gsutil", "ls", "gs://example-bucket", env_extra={"BOTO_CONFIG": str(caller)})
             self.assertEqual(result.returncode, 0, result.stderr)
             log = f.tool_log()
             self.assertEqual(Path(log["boto"]).parent, Path(log["token_file"]).parent, log["boto"])
@@ -473,7 +527,7 @@ class GcloudReaderTest(unittest.TestCase):
 
     def test_the_command_runs_with_file_logging_off(self) -> None:
         """gcloud copies a command's output into a log file under CLOUDSDK_CONFIG/logs, so a printed
-        token lands on disk (dispatch://INFRA-4824). The command runs with file logging off, whatever
+        token lands on disk. The command runs with file logging off, whatever
         the caller set."""
         for caller in ({}, {"CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "false"}):
             with self.subTest(caller=caller), Fixture(SCRIPT) as f:
@@ -557,7 +611,7 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertEqual([p for p in metadata_reads if "/token" in p], [], "bq asked the metadata server for a token")
 
     def test_id_token_asks_generate_id_token_for_the_audience_with_the_broker_token_on_stdin(self) -> None:
-        """--id-token POSTs {"audience", "includeEmail": true} to legion-reader@'s generateIdToken,
+        """--id-token POSTs {"audience", "includeEmail": true} to the reader account's generateIdToken,
         with the broker's token in an Authorization header that curl reads from stdin, not argv."""
         for audience in (AZURE_AUDIENCE, 'https://example.test/a "quoted" \\ audience'):
             with self.subTest(audience=audience), Fixture(SCRIPT) as f:
@@ -603,7 +657,7 @@ class GcloudReaderTest(unittest.TestCase):
                   "AWS_PROFILE": "caller", "AWS_DEFAULT_PROFILE": "caller"}
         with Fixture(SCRIPT) as f:
             result, requests = f.mint("--as", "legion", "--aws-role", AWS_ROLE, "--", "aws", "sts", "get-caller-identity",
-                                      env_extra=caller, reason="INFRA-4518: the caller identity of the legion-reader role")
+                                      env_extra=caller, reason="PROJ-4518: the caller identity of the legion-reader role")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(f.client_argv()[:3], ["LEGION_READ", "--ttl", "1h"])
             self.assertEqual([json.loads(r["body"]) for r in requests], [{"audience": "sts.amazonaws.com", "includeEmail": True}])
@@ -615,7 +669,7 @@ class GcloudReaderTest(unittest.TestCase):
             self.assertEqual(log["id_token_file"], log["aws_web_identity_token_file"])
             self.assertEqual(log["id_token"], ID_TOKEN)
             self.assertEqual(log["id_token_file_mode"], "600")
-            self.assertEqual(log["aws_role_session_name"], "INFRA-4518")
+            self.assertEqual(log["aws_role_session_name"], "PROJ-4518")
             self.assertEqual(log["aws_region"], "us-west-2")
             self.assertEqual(log["home"], str(directory / "home"))
             self.assertEqual(log["home_is_dir"], "yes")
@@ -637,8 +691,8 @@ class GcloudReaderTest(unittest.TestCase):
         ':', other characters dropped, cut to 64; a reason with no ':' or with a key too short after
         that names the session gcloud-reader."""
         cases = {
-            "INFRA-4518: the caller identity": "INFRA-4518",
-            "INFRA-1: one: two": "INFRA-1",
+            "PROJ-4518: the caller identity": "PROJ-4518",
+            "PROJ-1: one: two": "PROJ-1",
             "LINUX 2221/b: a read": "LINUX2221b",
             f"{'K' * 70}: a read": "K" * 64,
             "a+b=c,d.e@f_g-h: a read": "a+b=c,d.e@f_g-h",

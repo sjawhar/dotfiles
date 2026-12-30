@@ -2,26 +2,28 @@
 """scripts/agent-session points Google's application default credentials (ADC) at the box identity.
 
 Without GOOGLE_APPLICATION_CREDENTIALS a client library reads the well-known file
-application_default_credentials.json, which holds whoever last ran an ADC login: on sami-rocqperf
+application_default_credentials.json, which holds whoever last ran an ADC login: on one dev box
 the user's own login since 2026-11-01T02:53Z. A session gets the machine's external_account
-configuration (box_credential_config.json, installers/gcloud-box.sh) unless its caller named a
-credential file of its own; the well-known file is not such a choice.
+configuration (box_credential_config.json, from the private overlay's installers/gcloud-box.sh)
+unless its caller named a credential file of its own; the well-known file is not such a choice.
 
 Technique: a scratch DOTFILES_DIR whose agent-secrets-session execs its argv (as
-test_agent_session_spend.py does), a scratch gcloud config dir (CLOUDSDK_CONFIG) holding a synthetic
+test_agent_session_gotmp.py does), a scratch gcloud config dir (CLOUDSDK_CONFIG) holding a synthetic
 external_account configuration and a synthetic user login as the well-known file, and an agent that
 is a Python with google-auth calling google.auth.default(), which builds both kinds offline. The
 Google-VM cases run the real scripts/on-google-vm against gce_metadata_stub.py, a stand-in metadata
 server that GCE_METADATA_HOST and GCE_METADATA_IP name (every other case names a closed port, so no
 case depends on the machine the suite runs on). The live case runs the same agent against this
 machine's own gcloud config dir and mints a token, printing only the account Google's tokeninfo
-names; it is skipped where the machine has no box identity.
+names, which must be the account that config impersonates; it is skipped where the machine has no
+box identity.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import stat
@@ -38,8 +40,7 @@ from iam_credentials_stub import IamCredentialsStub
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "scripts" / "agent-session"
 BOX_ACCOUNT = "agent@example-project.iam.gserviceaccount.com"
-LIVE_ACCOUNT = "dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com"
-DEV_BOX = "dev-box@theorem-agent-infra.iam.gserviceaccount.com"
+DEV_BOX = "dev-box@example-project.iam.gserviceaccount.com"
 LIVE_GCLOUD = Path(os.environ.get("HOME", "/nonexistent")) / ".config" / "gcloud"
 
 AGENT = """
@@ -111,7 +112,6 @@ class AgentSessionGoogleAdcTest(unittest.TestCase):
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
         executable(dotfiles / "scripts" / "gh-agent-config", "echo \"$HOME/.config/gh-agent\"")
         (dotfiles / "scripts" / "on-google-vm").symlink_to(DOTFILES / "scripts" / "on-google-vm")
-        shutil.copy(DOTFILES / "scripts" / "agent-spend-env.sh", dotfiles / "scripts" / "agent-spend-env.sh")
         self.gcloud = self.root / "gcloud"
         self.gcloud.mkdir()
         subject = self.root / "subject-token"
@@ -182,7 +182,8 @@ class AgentSessionGoogleAdcTest(unittest.TestCase):
     def test_a_google_vm_session_exports_no_credential_file(self) -> None:
         """A box_credential_config.json carried over from an Azure machine fetches its token from
         Azure's IMDS, which a Google VM has not; the session leaves the variable unset, and with no
-        well-known file (installers/gcloud-box.sh removes it there) ADC is the metadata server."""
+        well-known file (the private overlay's installers/gcloud-box.sh removes it there) ADC is the
+        metadata server."""
         self.well_known.unlink()
         out = self.agent(self.google_vm())
         self.assertEqual((out["kind"], out["file"]), (GCE, None))
@@ -231,9 +232,13 @@ class AgentSessionGoogleAdcTest(unittest.TestCase):
 
     @unittest.skipUnless((LIVE_GCLOUD / "box_credential_config.json").is_file(), "this machine has no box identity")
     def test_live_this_machines_session_mints_as_the_box_account(self) -> None:
+        config = json.loads((LIVE_GCLOUD / "box_credential_config.json").read_text(encoding="utf-8"))
+        found = re.search(r"serviceAccounts/([^:/]+):generateAccessToken", config.get("service_account_impersonation_url", ""))
+        self.assertIsNotNone(found, "the box config names no account to impersonate, so nothing below can be compared")
+        assert found is not None
         out = self.agent({"CLOUDSDK_CONFIG": str(LIVE_GCLOUD)}, "--refresh")
         self.assertEqual(out["kind"], EXTERNAL)
-        self.assertEqual((out["service_account_email"], out["tokeninfo_email"]), (LIVE_ACCOUNT, LIVE_ACCOUNT))
+        self.assertEqual((out["service_account_email"], out["tokeninfo_email"]), (found[1], found[1]))
 
 
 if __name__ == "__main__":

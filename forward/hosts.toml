@@ -1,5 +1,4 @@
 laptop = "sami"
 dev_vms = [
   "sami-devbox",
-  "sami-rocqperf",
 ]

@@ -24,7 +24,7 @@ AGENT_MARKERS = ("OMP_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_BRIDGE_URL", "AGE
                  "LEGION_CONTROLLER", "LEGION_DAEMON_URL")
 SESSION = "01a0fa64-b3a5-7415-b143-c2a338b5da8b"
 TRAILER = f"Omp-Session: {SESSION}"
-PUBLIC = "https://github.com/theorem-labs/oss-verify-proofs.git"
+PUBLIC = "https://github.com/example-org/public-proofs.git"
 FAKE = '#!/bin/bash\necho "$0 $*" >> "$FAKE_LOG"\nexit 1\n'
 
 
@@ -78,7 +78,7 @@ class GitTest(Base):
         self.run_ok("git", "commit", "-q", "--allow-empty", "-m", "work", cwd=repo, env=self.agent)
         return self.run_ok("git", "log", "-1", "--format=%B", cwd=repo, env=self.plain)
 
-    def test_a_public_theorem_labs_repository_keeps_it(self):
+    def test_a_public_organization_repository_keeps_it(self):
         self.assertIn(TRAILER, self.commit(self.repo(("origin", PUBLIC), ("upstream", "https://github.com/rocq-prover/rocq.git"))))
 
     def test_no_remote_under_a_temporary_root_leaves_it_off_until_a_remote_is_added(self):
@@ -221,7 +221,7 @@ class JjTest(Base):
         self.jj("commit", "-m", "work", cwd=repo)
         return self.jj("log", "-r", "@-", "--no-graph", "-T", "description", cwd=repo)
 
-    def test_a_public_theorem_labs_repository_keeps_it(self):
+    def test_a_public_organization_repository_keeps_it(self):
         self.assertIn(TRAILER, self.commit(self.colocated("pub", PUBLIC)))
         self.assertIn(TRAILER, self.commit(self.colocated("none", None, under=self.kept)))
 

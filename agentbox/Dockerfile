@@ -1,4 +1,5 @@
-ARG POD_IMAGE=us-central1-docker.pkg.dev/theorem-agent-infra/devpods/1429964253@sha256:13cb2cd7bc73093407bdf4cae29191b0761a9036006a925805c5cf8d8c1ae083
+# The pod image a box builds on: scripts/agentbox passes AGENTBOX_POD_IMAGE as --build-arg POD_IMAGE.
+ARG POD_IMAGE
 FROM ${POD_IMAGE}
 
 USER root

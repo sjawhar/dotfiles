@@ -338,7 +338,8 @@ class RecoveryFixture:
                     "OMP_SESSION_SQL_DSN_FILE": "",
                     "AGENT_SESSION_LIVE_WAIT": "0", "AGENTBOX_DISK": "0", "XDG_RUNTIME_DIR": str(root / "xdg"),
                     "AGENTBOX_COLLECT_LOG_DIR": str(root / "collector"), "FIXTURE_ROOT": str(root),
-                    "PYTHONPATH": str(DOTFILES), "FIXTURE_BUN": bun_path}
+                    "PYTHONPATH": str(DOTFILES), "FIXTURE_BUN": bun_path,
+                    "AGENT_SECRETS_URL": "https://broker.example.test"}
         write_stub(root / "bin", "docker", f'exec "{sys.executable}" "{__file__}" "$@"')
         write_stub(root / "bin", "sudo", '[[ "$1" == -n ]] || exit 1; shift\n'
                    'if [[ -e "$FIXTURE_ROOT/fail-next-sudo" ]]; then\n'
@@ -1000,6 +1001,8 @@ def test_renewal_command_needs_to_confirm_a_running_loop(recovery: RecoveryFixtu
     scripts = dotfiles / "scripts"
     scripts.mkdir(parents=True)
     (dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
+    (dotfiles / "scripts").mkdir(parents=True, exist_ok=True)
+    (dotfiles / "scripts" / "overlay-env.sh").symlink_to(DOTFILES / "scripts" / "overlay-env.sh")
     for script in ("agentbox-exec-recovery.py", "agentbox-run.ts", "omp-session-live"):
         (scripts / script).symlink_to(DOTFILES / "scripts" / script)
     write_stub(scripts, "agentbox", f'touch "$FIXTURE_ROOT/renewal-shell-ended"\nexit 0')

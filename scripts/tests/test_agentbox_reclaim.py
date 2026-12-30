@@ -81,7 +81,7 @@ class BoxReclaim(unittest.TestCase):
         """The launcher's hang-up and TERM traps, close_box's forced removal and a move's hang-up of
         a boxed session each call box_reclaim right before they stop the container. close_box's
         forced removal takes the container's anonymous volumes with it (`rm -fv`): the end of a box
-        deletes everything in it (dispatch://INFRA-1720)."""
+        deletes everything in it."""
         text = AGENTBOX.read_text(encoding="utf-8")
         for stop in ('box_reclaim "$box"; docker kill -s SIGHUP "$box"',
                      'box_reclaim "$box"\n        docker rm -fv "$box"',

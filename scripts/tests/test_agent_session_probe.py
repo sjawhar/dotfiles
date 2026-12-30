@@ -3,7 +3,7 @@
 
 omp/config.yml keeps task.completionProbe false: a running session watches every file its
 PI_CONFIG_FILES names and reads the key at each subagent start, so true there turns the unfixed
-probe on in each session of an older release (dispatch://INFRA-4027). omp/config.probe.yml sets it
+probe on in each session of an older release. omp/config.probe.yml sets it
 true, and agent-session names it, right after omp/config.yml and before the machine's
 config.local.yml, only when the omp it is about to run is a release stamped 20261117-053702 or
 later, read from the version directory of the binary's real path. No stamp, or one it cannot read,
@@ -43,10 +43,8 @@ class AgentSessionProbeTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root)
         dotfiles = self.root / "dotfiles"
         (dotfiles / "shims").mkdir(parents=True)
-        (dotfiles / "agent-spend").mkdir()
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
         executable(dotfiles / "scripts" / "gh-agent-config", "echo /nonexistent")
-        (dotfiles / "scripts" / "agent-spend-env.sh").write_text("agent_spend_env() { :; }\n", encoding="utf-8")
         omp = dotfiles / "omp"
         omp.mkdir()
         self.config, self.probe, self.local = omp / "config.yml", omp / "config.probe.yml", omp / "config.local.yml"

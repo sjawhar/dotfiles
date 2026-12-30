@@ -1,12 +1,64 @@
 #!/usr/bin/env bash
+# Link each omp rule of this checkout, omp/rules/*.md, and of its private overlay,
+# .secrets/dotfiles/omp/rules/*.md, into ~/.omp/agent/rules/. A rule of the checkout wins over an
+# overlay rule of the same name. The overlay's memory-graph.md is installers/ctx-memory.sh's to
+# link, only while the memory graph answers; a link to this checkout's old memory-graph.md shows
+# that ctx-memory.sh found it answering, so that link moves to the overlay's copy. When the
+# overlay has no copy yet (an overlay older than the move), the link goes with one line, and the
+# file MEMORY_WANTED records that it went; a later run whose overlay has the copy links it and
+# removes the record. Then remove each link in ~/.omp/agent/rules/ that points into the
+# checkout's omp/rules/ or the overlay's at a file that is gone: a link of this script whose rule
+# moved or was deleted. A link that points anywhere else stays.
 set -euo pipefail
+# shellcheck source=installers/lib.sh disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/../installers/lib.sh"
+# shellcheck source=scripts/overlay-env.sh disable=SC1091
+. "$(dirname "${BASH_SOURCE[0]}")/overlay-env.sh"
 OMP_AGENT_DIR="${HOME}/.omp/agent"
-mkdir -p "${OMP_AGENT_DIR}/rules"
+RULES_DIR="${OMP_AGENT_DIR}/rules"
+OVERLAY_RULES="${DOTFILES_DIR}/.secrets/dotfiles/omp/rules"
+MEMORY_WANTED="${XDG_STATE_HOME:-${HOME}/.local/state}/dotfiles/memory-graph-wanted"
+mkdir -p "${RULES_DIR}"
+shopt -s nullglob
 for rule in "${DOTFILES_DIR}"/omp/rules/*.md; do
+  ensure_link "${rule}" "${RULES_DIR}/$(basename "$rule")"
+done
+for rule in "${OVERLAY_RULES}"/*.md; do
   name="$(basename "$rule")"
-  [ "${name}" = "memory-graph.md" ] && continue
-  ensure_link "${rule}" "${OMP_AGENT_DIR}/rules/${name}"
+  [ "${name}" != memory-graph.md ] && [ ! -e "${DOTFILES_DIR}/omp/rules/${name}" ] || continue
+  ensure_link "${rule}" "${RULES_DIR}/${name}"
+done
+memory_rule="${RULES_DIR}/memory-graph.md"
+if [ -L "${memory_rule}" ] && [ ! -e "${memory_rule}" ]; then
+  case "$(readlink "${memory_rule}")" in
+    "${DOTFILES_DIR}"/omp/rules/memory-graph.md | "${HOME}"/.dotfiles/omp/rules/memory-graph.md)
+      if [ -f "${OVERLAY_RULES}/memory-graph.md" ]; then
+        ln -sfn "${OVERLAY_RULES}/memory-graph.md" "${memory_rule}"
+      else
+        mkdir -p "$(dirname "${MEMORY_WANTED}")"
+        printf '%s\n' "${memory_rule} pointed at $(readlink "${memory_rule}"), removed while the overlay had no memory-graph.md; omp-link-rules links the overlay's copy once it has one" >"${MEMORY_WANTED}"
+        rm -f "${memory_rule}"
+      fi ;;
+  esac
+fi
+# The record, written above or by an earlier run: the overlay's copy goes in once it exists.
+if [ -f "${MEMORY_WANTED}" ]; then
+  if [ ! -f "${OVERLAY_RULES}/memory-graph.md" ]; then
+    dotfiles_overlay_missing "The memory-graph rule"
+  else
+    # A link or file someone made at the path meanwhile is theirs: leave it, and drop the record.
+    if [ ! -e "${memory_rule}" ] && [ ! -L "${memory_rule}" ]; then
+      ln -s "${OVERLAY_RULES}/memory-graph.md" "${memory_rule}"
+    fi
+    rm -f "${MEMORY_WANTED}"
+  fi
+fi
+for link in "${RULES_DIR}"/*.md; do
+  [ -L "${link}" ] && [ ! -e "${link}" ] || continue
+  case "$(readlink "${link}")" in
+    "${DOTFILES_DIR}"/omp/rules/* | "${HOME}"/.dotfiles/omp/rules/* | "${OVERLAY_RULES}"/* | "${HOME}"/.dotfiles/.secrets/dotfiles/omp/rules/*)
+      rm -f "${link}" ;;
+  esac
 done
 for link in "${OMP_AGENT_DIR}"/extensions/*; do
   [ -L "${link}" ] && [ ! -e "${link}" ] || continue

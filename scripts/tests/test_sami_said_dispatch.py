@@ -354,8 +354,8 @@ class DispatchOption(unittest.TestCase):
         base = Path(cls.tmp.name)
         cls.root = base / "agent"
         Store(cls.root)
-        cls.server, env = start_dispatch(base)
-        cls.rows = rows(cls.root, "--dispatch", "--dispatch-user", OWNER, env=env)
+        cls.server, cls.env = start_dispatch(base)
+        cls.rows = rows(cls.root, "--dispatch", "--dispatch-user", OWNER, env=cls.env)
 
     @classmethod
     def tearDownClass(cls):
@@ -368,10 +368,10 @@ class DispatchOption(unittest.TestCase):
 
     def test_dispatch_rows_carry_refs_and_context(self):
         comment = next(r for r in self.rows if r["source"] == "DISPATCH comment")
-        self.assertEqual(comment["ref"], "dispatch://DEMO-1157/comment/8dbb79ac-7e38-47e5-8913-e5f673adaa8b")
+        self.assertEqual(comment["ref"], "DEMO-1157/comment/8dbb79ac-7e38-47e5-8913-e5f673adaa8b")
         self.assertEqual(comment["context"], "reply to ask: Does Lean start on each edge when its two ends agree?")
         answer = next(r for r in self.rows if r["source"] == "DISPATCH answer")
-        self.assertEqual(answer["ref"], "dispatch://DEMO-1157/ask/d3a51496-e7ed-4044-864a-0205e8d61e88")
+        self.assertEqual(answer["ref"], "DEMO-1157/ask/d3a51496-e7ed-4044-864a-0205e8d61e88")
         self.assertEqual(answer["session"], LEAD)
         self.assertEqual(answer["title"], "🎼 ORCH: orchestration lead")
         message = next(r for r in self.rows if r["source"] == "DISPATCH message")
@@ -392,6 +392,29 @@ class DispatchOption(unittest.TestCase):
         self.assertEqual({s["sub"] for s in FakeDispatch.subscribes}, {"sami-said"})
         self.assertIn(b"are you there", FakeDispatch.pongs)
         self.assertIn(b"mid-message", FakeDispatch.pongs)
+
+    def dispatch_rows_with(self, *args: str, **env: str) -> list[tuple[str, str]]:
+        found = rows(self.root, "--dispatch", *args, env={**self.env, **env})
+        return [(r["source"], r["text"]) for r in found if r["source"].startswith("DISPATCH")]
+
+    def overlay(self, user: str) -> str:
+        """A DOTFILES_DIR whose private overlay's env.sh names USER as SAMI_SAID_DISPATCH_USER."""
+        dot = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        (dot / ".secrets" / "dotfiles").mkdir(parents=True)
+        (dot / ".secrets" / "dotfiles" / "env.sh").write_text(f"SAMI_SAID_DISPATCH_USER={user}\n", encoding="utf-8")
+        return str(dot)
+
+    def test_the_overlay_names_the_dispatch_user(self):
+        self.assertEqual(self.dispatch_rows_with(DOTFILES_DIR=self.overlay(OWNER), SAMI_SAID_DISPATCH_USER=""),
+                         DISPATCH_ROWS)
+        other = self.dispatch_rows_with(DOTFILES_DIR=self.overlay(OTHER_AUTHOR), SAMI_SAID_DISPATCH_USER="")
+        self.assertNotEqual(other, DISPATCH_ROWS, "another overlay user lists the same rows, so the check above cannot fail")
+
+    def test_the_callers_dispatch_user_wins_over_the_overlay(self):
+        overlay = self.overlay(OTHER_AUTHOR)
+        self.assertEqual(self.dispatch_rows_with("--dispatch-user", OWNER, DOTFILES_DIR=overlay, SAMI_SAID_DISPATCH_USER=""),
+                         DISPATCH_ROWS)
+        self.assertEqual(self.dispatch_rows_with(DOTFILES_DIR=overlay, SAMI_SAID_DISPATCH_USER=OWNER), DISPATCH_ROWS)
 
 
 class DispatchRun(unittest.TestCase):

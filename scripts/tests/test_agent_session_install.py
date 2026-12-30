@@ -78,7 +78,6 @@ class AgentSessionInstallTest(unittest.TestCase):
 
         executable(self.dotfiles_scripts / "agent-secrets-session", 'printf "agent-secrets-session\\n" >> "$RECORD"\nexec "$@"')
         executable(self.dotfiles_scripts / "gh-agent-config", "echo /nonexistent")
-        (self.dotfiles_scripts / "agent-spend-env.sh").write_text("agent_spend_env() { :; }\n", encoding="utf-8")
         self.mise_body = r'''
 data="${MISE_DATA_DIR:-$HOME/.mise}"
 lock="$data/.dotfiles-install.lock"

@@ -39,7 +39,7 @@ fi
 
 brief=""
 if [[ "$request" =~ ^[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
-    msg="Your task is dispatch://$request. Read it with \`dispatch read --issue $request\`, claim it, and finish it to the goal and acceptance its spec states."
+    msg="Your task is issue $request. Read it, claim it, and finish it to the goal and acceptance its spec states."
     : "${name:=$(tr '[:upper:]' '[:lower:]' <<<"$request")}"
 elif [[ "$request" == @* || -f "$request" ]]; then
     file="${request#@}"
@@ -78,7 +78,18 @@ if ((box)); then
 else
     run=(omp "$msg")
 fi
-pane_cmd="export OMP_CONTEXT=theorem; $(printf '%q ' "${run[@]}"); exec bash"
+# The pane runs in the tmux server's environment: it gets the overlay's work context, the
+# caller's OMP_DEFAULT_CONTEXT first, or none when this machine lacks the overlay.
+# shellcheck source=SCRIPTDIR/overlay-env.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/overlay-env.sh"
+work_context="${OMP_DEFAULT_CONTEXT:-}"
+[[ -n "$work_context" ]] || work_context="$(dotfiles_overlay_value OMP_DEFAULT_CONTEXT)" || work_context=""
+pane_cmd="$(printf '%q ' "${run[@]}"); exec bash"
+if [[ "$work_context" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    pane_cmd="export OMP_CONTEXT=$work_context; $pane_cmd"
+else
+    dotfiles_overlay_missing "agent-new: the new pane starts in this machine's omp context, since the work context, OMP_DEFAULT_CONTEXT,"
+fi
 
 in_tmux=0
 [[ -n "${TMUX_PANE:-}" ]] && in_tmux=1

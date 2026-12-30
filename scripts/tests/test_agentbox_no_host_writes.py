@@ -2,8 +2,8 @@
 """`agentbox new --no-host-writes`: the box gets no writable host path it was not given.
 
 A box binds three sets of host paths writable, and a harness that runs replayed or untrusted
-sessions with their tools on can write through all three. On 2026-11-08 one did
-(dispatch://BET-831): sandboxed copies wrote another session's hand-off log, three of one
+sessions with their tools on can write through all three. On 2026-11-08 one did: sandboxed
+copies wrote another session's hand-off log, three of one
 lane's files and four folders of another's, under /home/sami/src, plus files on the durable
 disk. The third surface is the one nobody names: ~/.dotfiles/agentbox/mounts binds about fifty
 home paths read-write into every box, ~/.omp (every session's transcripts), ~/.ssh and
@@ -84,6 +84,8 @@ class AgentboxNoHostWrites(unittest.TestCase):
         write_stub(dot / "scripts", "envoy-nats-seed", "exit 1")
         write_stub(dot / "scripts", "agentbox-docker-snapshot", "exit 0")
         (dot / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
+        (dot / "scripts").mkdir(parents=True, exist_ok=True)
+        (dot / "scripts" / "overlay-env.sh").symlink_to(DOTFILES / "scripts" / "overlay-env.sh")
         (dot / "agentbox").symlink_to(DOTFILES / "agentbox")
         self.run_args = self.root / "run-args"
         self.secretsd = self.root / "secretsd.sock"
@@ -92,7 +94,7 @@ class AgentboxNoHostWrites(unittest.TestCase):
         self.env = {
             "AGENTBOX_IDENTITY_FILE": str(self.root / "not-a-box"),
             "AGENTBOX_BOX": "",
-            "AGENTBOX_HOST": "sami-rocqperf",
+            "AGENTBOX_HOST": "devbox-b",
             "HOME": str(self.home),
             "PATH": f"{stubs}:/usr/bin:/bin",
             "DOTFILES_DIR": str(dot),
@@ -419,20 +421,15 @@ class AgentboxNoHostWrites(unittest.TestCase):
                 self.assertEqual(got[0].endswith(":ro"), ro, got)
 
     def test_shared_state_a_box_writes_is_not_given_to_such_a_box(self) -> None:
-        """disk-gate's state and the N6 farm's work root are shared host state a box WRITES;
-        read-only, the gate fails on its lock and a farm run at its first write. A sandboxed box
-        gets neither, and writes its own copy inside its disk."""
+        """disk-gate's state is shared host state a box WRITES; read-only, the gate fails on its
+        lock. A sandboxed box does not get it, and writes its own copy inside its disk."""
         gate = self.root / "nvme" / "scratch" / "disk-gate"
-        n6 = self.root / "nvme" / "ossv-n6"
         gate.parent.mkdir(parents=True)
         self.env["AGENTBOX_GATE_STATE"] = str(gate)
-        self.env["AGENTBOX_N6_WORK"] = str(n6)
-        for path in (gate, n6):
-            with self.subTest(path=str(path)):
-                plain = self.dest_binds(self.binds(), str(path))
-                self.assertEqual(len(plain), 1, f"an ordinary box gets it: {plain}")
-                self.assertFalse(plain[0].endswith(":ro"), plain)
-                self.assertEqual(self.dest_binds(self.binds("--no-host-writes"), str(path)), [])
+        plain = self.dest_binds(self.binds(), str(gate))
+        self.assertEqual(len(plain), 1, f"an ordinary box gets it: {plain}")
+        self.assertFalse(plain[0].endswith(":ro"), plain)
+        self.assertEqual(self.dest_binds(self.binds("--no-host-writes"), str(gate)), [])
 
     def test_a_named_dir_that_is_a_symlinked_allow_list_entry_is_writable(self) -> None:
         """~/.aws may be a link to a directory elsewhere, as several entries are on a machine
@@ -461,20 +458,23 @@ class AgentboxNoHostWrites(unittest.TestCase):
             self.assertTrue(got, f"{destination} is bound: {binds}")
             self.assertFalse(any(b.endswith(":ro") for b in got), f"{destination}: {got}")
 
-    def test_a_named_dir_under_the_grading_farms_root_is_writable(self) -> None:
-        """box_dir_bound_why answered "every box has the grading farm's root" for a path under
-        it, so no bind of its own was made; under the flag the parent's bind is read-only, and
-        `--dir <farm root>/<run>` was silently read-only with nothing said."""
-        farm = self.root / "grade-farm"
-        (farm / "run1").mkdir(parents=True)
-        self.env["AGENTBOX_FARM_ROOT"] = str(farm)
-        plain = self.dest_binds(self.binds("--dir", f"{farm}/run1"), f"{farm}/run1")
-        self.assertEqual(plain, [], "by default the farm root is bound read-write and covers it")
-        got = self.dest_binds(self.binds("--no-host-writes", "--dir", f"{farm}/run1"), f"{farm}/run1")
-        self.assertEqual(len(got), 1, f"--dir under the farm root must be bound: {got}")
+    def test_a_named_dir_under_an_absolute_allow_list_entry_is_writable(self) -> None:
+        """box_dir_bound_why answered "every box has" an absolute rw entry of the private
+        allow-list for a path under it, so no bind of its own was made; under the flag the entry's
+        bind is read-only, and `--dir <entry>/<run>` would be silently read-only with nothing
+        said. So under the flag such a --dir gets a writable bind of its own."""
+        shared = self.root / "nvme" / "runs"
+        (shared / "run1").mkdir(parents=True)
+        mounts = self.root / "dotfiles" / ".secrets" / "dotfiles" / "agentbox" / "mounts"
+        mounts.parent.mkdir(parents=True)
+        _ = mounts.write_text(f"rw {shared}\n", encoding="utf-8")
+        plain = self.dest_binds(self.binds("--dir", f"{shared}/run1"), f"{shared}/run1")
+        self.assertEqual(plain, [], "by default the entry is bound read-write and covers it")
+        got = self.dest_binds(self.binds("--no-host-writes", "--dir", f"{shared}/run1"), f"{shared}/run1")
+        self.assertEqual(len(got), 1, f"--dir under the entry must be bound: {got}")
         self.assertFalse(got[0].endswith(":ro"), got)
-        farm_root = self.dest_binds(self.binds("--no-host-writes"), str(farm))
-        self.assertTrue(farm_root and all(b.endswith(":ro") for b in farm_root), farm_root)
+        entry = self.dest_binds(self.binds("--no-host-writes"), str(shared))
+        self.assertTrue(entry and all(b.endswith(":ro") for b in entry), entry)
 
     def test_a_dir_holding_the_boxs_own_home_is_refused(self) -> None:
         """`--dir $HOME` was refused by name, and nothing refused a directory ABOVE it: /home,

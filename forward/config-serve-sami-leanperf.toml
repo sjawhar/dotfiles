@@ -1,5 +1,0 @@
-listen = "127.0.0.1"
-peer = "127.0.0.1"
-
-bridge_port = 12801
-forward_ttl_secs = 300

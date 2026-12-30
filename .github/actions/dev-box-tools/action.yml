@@ -1,6 +1,6 @@
 name: the dev box's tools
 description: >-
-  Gives an ubuntu-24.04 runner the tools sami-devbox has, where sami-devbox keeps them, for a test
+  Gives an ubuntu-24.04 runner the tools Sami's dev box has, where the dev box keeps them, for a test
   suite of this repository: git as installers/git.sh installs it; mise as installers/mise.sh installs it, with
   mise.toml as its global configuration; uv and the suite's pins from mise.toml, each on
   PATH ahead of the runner's own; the Google Cloud SDK installers/gcloud-sdk.sh pins, at

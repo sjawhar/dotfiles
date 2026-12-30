@@ -102,7 +102,7 @@ class CldProfiles(unittest.TestCase):
 
     def test_a_profiles_cld_settings_is_its_model_route(self) -> None:
         """A profile's own settings file supplies its model route."""
-        for name, args in (("default", ()), ("theorem", ("--profile", "theorem")), ("trajectory", ("--profile", "trajectory"))):
+        for name, args in (("default", ()), ("work", ("--profile", "work")), ("trajectory", ("--profile", "trajectory"))):
             directory = self.canonical if name == "default" else self.dotfiles / ".claude-profiles" / name
             directory.mkdir(parents=True, exist_ok=True)
             (directory / "cld-settings.json").write_text('{"apiKeyHelper": "x"}', encoding="utf-8")
@@ -166,7 +166,7 @@ class CldProfiles(unittest.TestCase):
                 self.assertTrue(fields["ARGS"].endswith("-p hi"), fields["ARGS"])
 
     def test_named_profile_keeps_its_own_login(self) -> None:
-        self.assertEqual(self.fields(self.cld("--profile", "theorem"))["SETTINGS"], "unset")
+        self.assertEqual(self.fields(self.cld("--profile", "work"))["SETTINGS"], "unset")
 
     def test_no_profile_gets_an_envoy_variable(self) -> None:
         """The claude-envoy bridge reads Dispatch and Envoy from the profile's envoy.json, and each
@@ -179,24 +179,24 @@ class CldProfiles(unittest.TestCase):
         seed = runtime / "envoy" / "nats-nkey-seed-omp-session"
         seed.write_text("SU" + "A" * 56, encoding="utf-8")
         seed.chmod(0o600)
-        for name, args in (("default profile", ()), ("named profile", ("--profile", "theorem"))):
+        for name, args in (("default profile", ()), ("named profile", ("--profile", "work"))):
             with self.subTest(name):
                 fields = self.fields(self.cld(*args, XDG_RUNTIME_DIR=str(runtime)))
                 self.assertEqual(fields["ENVOY"], "unset unset unset")
 
     def test_profile_runs_claude_in_its_own_dir_without_the_flag(self) -> None:
-        profile = self.dotfiles / ".claude-profiles" / "theorem"
-        for flag in (["--profile", "theorem"], ["--profile=theorem"]):
+        profile = self.dotfiles / ".claude-profiles" / "work"
+        for flag in (["--profile", "work"], ["--profile=work"]):
             with self.subTest(flag=flag):
                 config, args = self.launched(self.cld("--resume", "abc", *flag, "-p", "hi"))
                 self.assertEqual(config, str(profile))
                 self.assertTrue(args.endswith("--resume abc -p hi"), args)
                 self.assertNotIn("--profile", args)
-                self.assertNotIn("theorem", args)
+                self.assertNotIn("work", args)
 
     def test_profile_shares_configuration_but_not_login_or_org_state(self) -> None:
-        profile = self.dotfiles / ".claude-profiles" / "theorem"
-        self.launched(self.cld("--profile", "theorem"))
+        profile = self.dotfiles / ".claude-profiles" / "work"
+        self.launched(self.cld("--profile", "work"))
         self.assertEqual(stat.S_IMODE(profile.stat().st_mode), 0o700)
         for name in SHARED:
             with self.subTest(shared=name):
@@ -220,7 +220,7 @@ class CldProfiles(unittest.TestCase):
             ((), {}, str(self.canonical)),
             ((), {"CLAUDE_CONFIG_DIR": inherited}, inherited),
             (("--profile", "default"), {"CLAUDE_CONFIG_DIR": inherited}, str(self.canonical)),
-            (("--profile", "theorem"), {"CLAUDE_CONFIG_DIR": inherited}, str(self.dotfiles / ".claude-profiles" / "theorem")),
+            (("--profile", "work"), {"CLAUDE_CONFIG_DIR": inherited}, str(self.dotfiles / ".claude-profiles" / "work")),
         ]
         for args, extra, expected in cases:
             with self.subTest(args=args, env=extra):

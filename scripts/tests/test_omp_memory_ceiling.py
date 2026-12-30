@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""shims/omp's default memory ceiling scales with the host (dispatch://INFRA-993).
+"""shims/omp's default memory ceiling scales with the host.
 
 The default is the larger of 24 GiB and MemTotal/10, in whole GiB; a caller's value is clamped at
-four times the default. sami-rocqperf (251 GiB) gets 25G; sami-devbox (2.1 TiB) gets 219G.
+four times the default. A 251 GiB host gets 25G; a 2.1 TiB dev box gets 219G.
 A machine's own `$XDG_CONFIG_HOME/omp/memory-max` (`off`, or a size) replaces the default there:
 oryx, Sami's personal machine, sets `off`.
 systemd-run is a stub that records its arguments, and /proc/meminfo is a file of the test's.
@@ -19,7 +19,7 @@ from pathlib import Path
 DOTFILES = Path(__file__).resolve().parents[2]
 SHIM = DOTFILES / "shims" / "omp"
 
-ROCQPERF_KB = 263897780
+MID_HOST_KB = 263897780
 DEVBOX_KB = 2303551644
 BOUNDARY_KB = 24 * 10 << 20
 
@@ -73,8 +73,8 @@ class OmpMemoryCeiling(unittest.TestCase):
         self.assertEqual(len(values), 1, calls)
         return values.pop(), result.stderr
 
-    def test_rocqperf_gets_a_tenth_of_its_ram(self) -> None:
-        self.assertEqual(self.ceiling(ROCQPERF_KB)[0], "25G")
+    def test_a_mid_size_host_gets_a_tenth_of_its_ram(self) -> None:
+        self.assertEqual(self.ceiling(MID_HOST_KB)[0], "25G")
 
     def test_devbox_gets_a_tenth_of_its_ram(self) -> None:
         self.assertEqual(self.ceiling(DEVBOX_KB)[0], "219G")
@@ -85,11 +85,11 @@ class OmpMemoryCeiling(unittest.TestCase):
         self.assertEqual(self.ceiling(25 * 10 << 20)[0], "25G")
 
     def test_unreadable_meminfo_keeps_24g(self) -> None:
-        self.assertEqual(self.ceiling(ROCQPERF_KB, OMP_MEMINFO="/nonexistent")[0], "24G")
+        self.assertEqual(self.ceiling(MID_HOST_KB, OMP_MEMINFO="/nonexistent")[0], "24G")
 
     def test_a_callers_value_is_clamped_at_four_times_the_default(self) -> None:
         self.assertEqual(self.ceiling(BOUNDARY_KB - 1, OMP_MEMORY_MAX="200G")[0], "96G")
-        self.assertEqual(self.ceiling(ROCQPERF_KB, OMP_MEMORY_MAX="200G")[0], "100G")
+        self.assertEqual(self.ceiling(MID_HOST_KB, OMP_MEMORY_MAX="200G")[0], "100G")
         value, stderr = self.ceiling(DEVBOX_KB, OMP_MEMORY_MAX="200G")
         self.assertEqual(value, "200G")
         value, stderr = self.ceiling(DEVBOX_KB, OMP_MEMORY_MAX="1T")
@@ -112,7 +112,7 @@ class OmpMemoryCeiling(unittest.TestCase):
         self.assertIn("AGENT omp", result.stdout, "the session did not start")
 
     def task_ceilings(self, **extra: str) -> tuple[list[str], str]:
-        """The TasksMax of each scope the shim asks systemd for on sami-devbox, and its stderr."""
+        """The TasksMax of each scope the shim asks systemd for on a 2.1 TiB dev box, and its stderr."""
         self.meminfo.write_text(f"MemTotal:       {DEVBOX_KB} kB\n", encoding="utf-8")
         result = subprocess.run([str(SHIM), "--version"], capture_output=True, text=True,
                                 env={**self.env, **extra}, check=False, timeout=60)
@@ -125,10 +125,9 @@ class OmpMemoryCeiling(unittest.TestCase):
         return values, result.stderr
 
     def test_every_scope_has_a_task_ceiling(self) -> None:
-        """With no TasksMax a scope takes systemd's DefaultTasksMax, 629,145 on sami-devbox: on
-        2026-11-25 one session's scope filled the box until a reset (dispatch://INFRA-5874). At
-        32768, 16 of 60 session scopes refused forks and omp aborted on a failed thread start
-        (dispatch://INFRA-3530), so the default is 131072."""
+        """With no TasksMax a scope takes systemd's DefaultTasksMax, 629,145 on a large dev box: on
+        2026-11-25 one session's scope filled the box until a reset. At 32768, 16 of 60 session
+        scopes refused forks and omp aborted on a failed thread start, so the default is 131072."""
         values, _ = self.task_ceilings()
         self.assertEqual(set(values), {"131072"}, "the probe and the launch must both carry it")
         values, _ = self.task_ceilings(OMP_TASKS_MAX="65536")
@@ -143,7 +142,7 @@ class OmpMemoryCeiling(unittest.TestCase):
 
     def start_unscoped(self, **extra: str) -> str:
         """Run the shim and return its stdout, asserting it asked systemd for no scope."""
-        self.meminfo.write_text(f"MemTotal:       {ROCQPERF_KB} kB\n", encoding="utf-8")
+        self.meminfo.write_text(f"MemTotal:       {MID_HOST_KB} kB\n", encoding="utf-8")
         result = subprocess.run([str(SHIM), "--version"], capture_output=True, text=True,
                                 env={**self.env, **extra}, check=False, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -162,19 +161,19 @@ class OmpMemoryCeiling(unittest.TestCase):
 
     def test_a_machine_size_replaces_the_default_and_is_clamped_like_a_callers(self) -> None:
         self.machine_says("48G")
-        self.assertEqual(self.ceiling(ROCQPERF_KB)[0], "48G")
+        self.assertEqual(self.ceiling(MID_HOST_KB)[0], "48G")
         self.machine_says("200G")
-        self.assertEqual(self.ceiling(ROCQPERF_KB)[0], "100G")
+        self.assertEqual(self.ceiling(MID_HOST_KB)[0], "100G")
 
     def test_the_callers_value_wins_over_the_machine_file(self) -> None:
         self.machine_says("off")
-        self.assertEqual(self.ceiling(ROCQPERF_KB, OMP_MEMORY_MAX="16G")[0], "16G")
+        self.assertEqual(self.ceiling(MID_HOST_KB, OMP_MEMORY_MAX="16G")[0], "16G")
         self.machine_says("48G")
         self.start_unscoped(OMP_MEMORY_MAX="off")
 
     def test_an_empty_machine_file_keeps_the_default(self) -> None:
         self.machine_says("\n")
-        self.assertEqual(self.ceiling(ROCQPERF_KB)[0], "25G")
+        self.assertEqual(self.ceiling(MID_HOST_KB)[0], "25G")
 
 
 if __name__ == "__main__":

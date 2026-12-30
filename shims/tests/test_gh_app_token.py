@@ -95,6 +95,23 @@ esac
 printf '%s\\n' "$found"
 """
 DOTFILES = MODULE_PATH.resolve().parents[1]
+BROKER_URL = "https://broker.example.com"
+
+
+def overlay_checkout(root: Path, env_sh: str | None = f"AGENT_SECRETS_URL={BROKER_URL}\n") -> Path:
+    """A DOTFILES_DIR for agent-secrets/broker-url.sh, which reads the broker URL from the private
+    overlay through that checkout's scripts/overlay-env.sh: a link to this checkout's, and, unless
+    env_sh is None, the overlay's env.sh."""
+    checkout = root / "dotfiles"
+    (checkout / "scripts").mkdir(parents=True, exist_ok=True)
+    reader = checkout / "scripts" / "overlay-env.sh"
+    if not reader.is_symlink():
+        reader.symlink_to(DOTFILES / "scripts" / "overlay-env.sh")
+    if env_sh is not None:
+        env = checkout / ".secrets" / "dotfiles" / "env.sh"
+        env.parent.mkdir(parents=True, exist_ok=True)
+        env.write_text(env_sh)
+    return checkout
 
 
 def checked_now():
@@ -193,16 +210,16 @@ class GhAppTokenTests(unittest.TestCase):
                     "SECRETSD_CONFIG": str(self.secretsd_config),
                     "CLIENT_STUB_LOG": str(self.client_log),
                     "CLIENT_STUB_RESPONSE": BROKER_RESPONSE,
-                    "DOTFILES_DIR": str(DOTFILES),
+                    "DOTFILES_DIR": str(overlay_checkout(Path(self.temp_dir.name))),
                     "NO_PROXY": "127.0.0.1",
                     "no_proxy": "127.0.0.1",
                 },
             )
         )
         # A get answers with an exported GH_TOKEN or GITHUB_TOKEN, and GH_APP_OWNER names the owner of a request with
-        # no path, so a runner that exports one would change the credential-mode cases here. patch.dict above puts
-        # them back after the test.
-        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_APP_OWNER"):
+        # no path, so a runner that exports one would change the credential-mode cases here; a runner's own broker URL
+        # would stand in for the overlay's. patch.dict above puts them back after the test.
+        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_APP_OWNER", "AGENT_SECRETS_URL", "DOTFILES_AGENT_SECRETS_URL"):
             os.environ.pop(name, None)
 
     def tearDown(self):
@@ -372,7 +389,7 @@ class GhAppTokenTests(unittest.TestCase):
         return (
             f"refused: this gh-app-token runs under the agent-secrets client or secrets of gh-app-token {pid} "
             "(GH_APP_TOKEN_CLIENT_PID), most likely as mise's [settings.github] credential_command; running "
-            "either here would start that mise again, without end (INFRA-9191)"
+            "either here would start that mise again, without end"
         )
 
     def test_the_client_and_secrets_run_with_this_gh_app_token_named(self):
@@ -449,14 +466,13 @@ class GhAppTokenTests(unittest.TestCase):
         decision = json.loads(log.read_text().splitlines()[0])
         self.assertEqual((decision["decision"], decision["detail"]), ("refused", refusal))
 
-    def test_the_client_gets_broker_env_s_url_when_the_caller_has_none(self):
-        committed = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
+    def test_the_client_gets_the_overlays_url_when_the_caller_has_none(self):
         without = {name: value for name, value in os.environ.items() if not name.startswith(("AGENT_SECRETS_", "DOTFILES_AGENT_SECRETS"))}
         without["HOME"] = self.temp_dir.name
         with patch.dict(os.environ, without, clear=True):
             rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
-        self.assertEqual(Path(f"{self.client_log}.url").read_text().strip(), committed)
+        self.assertEqual(Path(f"{self.client_log}.url").read_text().strip(), BROKER_URL)
         self.client_log.unlink()
         (self.cache_dir / gh_app_token.token_cache_file("agent", "sjawhar").name).unlink()
         with patch.dict(os.environ, {**without, "AGENT_SECRETS_URL": "https://broker.example.test"}, clear=True):
@@ -464,16 +480,31 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
         self.assertEqual(Path(f"{self.client_log}.url").read_text().strip(), "https://broker.example.test")
 
-    def test_the_client_gets_broker_env_s_url_with_no_dotfiles_dir_and_no_dotfiles_in_home(self):
-        committed = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
+    def test_the_client_gets_its_own_checkouts_overlay_url_with_no_dotfiles_dir_and_no_dotfiles_in_home(self):
+        """With no DOTFILES_DIR, broker-url.sh is given this file's own checkout (OWN_CHECKOUT), so
+        it reads that checkout's overlay, not one under HOME."""
+        own = overlay_checkout(Path(self.temp_dir.name) / "own")
         without = {name: value for name, value in os.environ.items()
                    if not name.startswith(("AGENT_SECRETS_", "DOTFILES_AGENT_SECRETS")) and name != "DOTFILES_DIR"}
         without["HOME"] = self.temp_dir.name
         self.assertFalse((Path(self.temp_dir.name) / ".dotfiles").exists())
-        with patch.dict(os.environ, without, clear=True):
+        with patch.dict(os.environ, without, clear=True), patch.object(gh_app_token, "OWN_CHECKOUT", own):
             rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
-        self.assertEqual(Path(f"{self.client_log}.url").read_text().strip(), committed)
+        self.assertEqual(Path(f"{self.client_log}.url").read_text().strip(), BROKER_URL)
+
+    def test_without_the_overlay_the_client_does_not_run_and_the_failure_says_why(self):
+        """No URL from the caller, env.local or the overlay: broker-url.sh stops before the client
+        runs, and the cause gh-app-token reports is its sentence naming the overlay."""
+        bare = overlay_checkout(Path(self.temp_dir.name) / "bare", env_sh=None)
+        without = {name: value for name, value in os.environ.items() if not name.startswith(("AGENT_SECRETS_", "DOTFILES_AGENT_SECRETS"))}
+        without.update(HOME=self.temp_dir.name, DOTFILES_DIR=str(bare))
+        with patch.dict(os.environ, without, clear=True):
+            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+        self.assertFalse(self.client_log.exists(), "the client ran with no broker URL")
+        self.assertNotEqual(stdout, "broker-token-sjawhar\n")
+        self.assertIn("AGENT_SECRETS_URL", stderr)
+        self.assertIn(f"comes from the private overlay at {bare}/.secrets/dotfiles", stderr)
 
     def test_owner_precedence_uses_flag_then_env_then_path(self):
         request = {"path": "path-owner/repo.git"}
@@ -1563,7 +1594,7 @@ class GhAppTokenTests(unittest.TestCase):
 
 class BoxEnrollmentWait(unittest.TestCase):
     """A new agent box has no broker identity for its first ~100 s, so its first GitHub call
-    waits for the enrollment instead of failing it (dispatch://INFRA-702). The wait is keyed on
+    waits for the enrollment instead of failing it. The wait is keyed on
     the enrollment.pending marker scripts/agentbox writes and keeps fresh, and on nothing else:
     a host session has no key dir of that shape, so it never waits at all.
     """
@@ -1895,7 +1926,7 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
             "SECRETS_STUB_LOG": str(self.secrets_log),
             "CLIENT_STUB_LOG": str(self.client_log),
             "CLIENT_STUB_RESPONSE": BROKER_RESPONSE,
-            "DOTFILES_DIR": str(DOTFILES),
+            "DOTFILES_DIR": str(overlay_checkout(self.root)),
         }
 
     def cache_token(self, owner, token):

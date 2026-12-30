@@ -15,14 +15,6 @@ MODELS_OUT="${OMP_AGENT_DIR}/models.yml"
 [ -L "$MODELS_OUT" ] && rm "$MODELS_OUT"
 rm -f "${DOTFILES_DIR}/omp/models.generated.yml"
 env DOTFILES_DIR="$DOTFILES_DIR" "${DOTFILES_DIR}/scripts/omp-models-build" "$MODELS_OUT"
-dev_box_omp_context() {
-    local file="${XDG_CONFIG_HOME:-$HOME/.config}/omp/context"
-    [ -e "$1" ] || return 0
-    if [ -e "$file" ] || [ -L "$file" ]; then return 0; fi
-    mkdir -p "${file%/*}"
-    printf 'theorem\n' >"$file.new.$$" && mv -f "$file.new.$$" "$file"
-}
-dev_box_omp_context /etc/dev-box
 ensure_link "${DOTFILES_DIR}/.claude/CLAUDE.md" "${OMP_AGENT_DIR}/SAMI-RULES.md"
 ensure_link "${DOTFILES_DIR}/omp/lsp.json"    "${OMP_AGENT_DIR}/lsp.json"
 ensure_link "${DOTFILES_DIR}/omp/WATCHDOG.md" "${OMP_AGENT_DIR}/WATCHDOG.md"
@@ -36,7 +28,6 @@ if [ -L "${OMP_AGENT_DIR}/extensions" ]; then rm "${OMP_AGENT_DIR}/extensions"; 
 mkdir -p "${OMP_AGENT_DIR}/extensions"
 rm -f "${OMP_AGENT_DIR}/extensions/jj-snapshot.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/session-env.ts" "${OMP_AGENT_DIR}/extensions/session-env.ts"
-ensure_link "${DOTFILES_DIR}/omp/extensions/session-project.ts" "${OMP_AGENT_DIR}/extensions/session-project.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/compaction-reminder.ts" "${OMP_AGENT_DIR}/extensions/compaction-reminder.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/viewport.ts" "${OMP_AGENT_DIR}/extensions/viewport.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/attention-queue.ts" "${OMP_AGENT_DIR}/extensions/attention-queue.ts"
@@ -138,12 +129,6 @@ install_marketplace_plugin() {
     fi
     exec {lock_fd}<&-
 }
-install_team_catalog() {
-    "${DOTFILES_DIR}/scripts/dotfiles-follow" --team-catalog --installer --repo "$DOTFILES_DIR" \
-        || echo "omp: the team catalog step exited $?; verification, tasks, engineering or dev-infra may be missing or below the lock (the lines above name each step that failed)" >&2
-}
-install_team_catalog
-install_marketplace_plugin theorem-labs/core-ops core-ops@core-ops
 install_marketplace_plugin anthropics/claude-plugins-official slack@claude-plugins-official
 
 [ -d "${HOME}/.omp/agent/skills" ] && find "${HOME}/.omp/agent/skills" -maxdepth 1 -type l -delete

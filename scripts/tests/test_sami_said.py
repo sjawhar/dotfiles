@@ -74,7 +74,7 @@ def write_history(root: Path, rows: list[tuple[str, datetime, str]]) -> None:
                 "session_id TEXT, use_count INTEGER NOT NULL DEFAULT 1)")
     for prompt, t, sid in rows:
         con.execute("INSERT INTO history (prompt, created_at, cwd, session_id) VALUES (?, ?, ?, ?)",
-                    (prompt, int(t.timestamp()), "/home/sami/src/machcsl-riscv", sid))
+                    (prompt, int(t.timestamp()), "/home/sami/src/example-riscv", sid))
     con.commit()
     con.close()
 
@@ -93,7 +93,7 @@ KICK_RENAME = "/rename 🧹 S1: delete unused grader settings"
 KICKOFF = (f'<file name="/mnt/nvme/sami/frac-verify/peers/S1-kickoff.md">\nYou lead slice S1 of the grader stream. '
            f"Set your title first: `tmux send-keys -t \"$TMUX_PANE\" -l '{KICK_RENAME}' && tmux send-keys -t \"$TMUX_PANE\" Enter`. "
            "Then plan S1 under SDD and implement it, and report to the lead over Envoy.\n</file>\n")
-ASKED = "https://dispatch.example/issues/INFRA-228/asks/c8943356 please help investigate and fix this."
+ASKED = "https://dispatch.example/issues/DEMO-228/asks/c8943356 please help investigate and fix this."
 COACH = "01a16a9e-a90d-7148-95ed-0e9e7839dbd2"
 RESUME_NOTE = "From TASKCOACH: you are resumed on Sami's word. Wrap up only, then stop and wait."
 PAUSE = "PAUSE-TOGGLE (person or scripted Escape; history.db records the resume time)"
@@ -106,8 +106,8 @@ class Store:
     def __init__(self, root: Path):
         self.root = root
         sessions = root / "sessions"
-        lead_dir = sessions / "-src-machcsl-riscv"
-        self.lead = write_session(lead_dir / f"2026-10-21T17-57-29-198Z_{LEAD}.jsonl", LEAD, "/home/sami/src/machcsl-riscv",
+        lead_dir = sessions / "-src-example-riscv"
+        self.lead = write_session(lead_dir / f"2026-10-21T17-57-29-198Z_{LEAD}.jsonl", LEAD, "/home/sami/src/example-riscv",
                                   "🎼 ORCH: orchestration lead", [
             user(at(-90), "typed before the window"),
             user(at(1), TYPED),
@@ -143,10 +143,10 @@ class Store:
         os.utime(old, (at(-120).timestamp(), at(-120).timestamp()))
         lane = lead_dir / f"2026-10-21T17-57-29-198Z_{LEAD}" / "GuardLane.jsonl"
         lane.write_text(line({"type": "session", "version": 3, "id": LANE, "timestamp": stamp(at(-60)),
-                              "cwd": "/home/sami/Code/personal/theorem", "title": "🛡️ GuardLane"})
+                              "cwd": "/home/sami/Code/personal/work", "title": "🛡️ GuardLane"})
                         + line(user(at(30), "Your brief: check the guard."))
                         + line(user(at(31), "why do you need 4 agents on this?")))
-        write_session(lead_dir / f"2026-10-28T02-35-00-000Z_{FORK}.jsonl", FORK, "/home/sami/src/machcsl-riscv",
+        write_session(lead_dir / f"2026-10-28T02-35-00-000Z_{FORK}.jsonl", FORK, "/home/sami/src/example-riscv",
                       "🎼 ORCH: orchestration lead", [
             user(at(1), TYPED),
             user(at(5), "I'm getting super excited.", tag="407cb29c-fcc3-406e-8fd8-ecc6d9076ba4"),
@@ -164,7 +164,7 @@ class Store:
             (f"/skill:ce-strategy {SKILL_ARGS}", at(14), LEAD),
             (GUIDED, at(16), LEAD),
             ("/btw what are you working on?", at(40), LEAD),
-            ("From the coach, from the transcript audit (dispatch://INFRA-167): LANE-E has no issue.", at(41), LEAD),
+            ("From the coach, from the transcript audit (DEMO-167): LANE-E has no issue.", at(41), LEAD),
             ("why do you need 4 agents on this?", at(31), LANE),
             (AFTER_FORK, at(36), FORK),
             (KICK_RENAME, at(45.2), KICKED),
@@ -173,8 +173,8 @@ class Store:
             (RESUME_NOTE, at(49.95), KICKED),
             (NUDGE, at(49.97), LEAD),
         ])
-        write_session(sessions / "-Code-personal-theorem" / f"2026-10-28T02-44-00-000Z_{KICKED}.jsonl", KICKED,
-                      "/home/sami/Code/personal/theorem", "🧹 S1", [
+        write_session(sessions / "-Code-personal-work" / f"2026-10-28T02-44-00-000Z_{KICKED}.jsonl", KICKED,
+                      "/home/sami/Code/personal/work", "🧹 S1", [
             user(at(45), KICKOFF),
             tool_call(at(45.1), "bash", {"command": f"tmux send-keys -t \"$TMUX_PANE\" -l '{KICK_RENAME}' && tmux send-keys -t \"$TMUX_PANE\" Enter"}),
             user(at(46), f"/skill:systematic-debugging {ASKED}"),
@@ -219,7 +219,7 @@ class TranscriptRules(unittest.TestCase):
         self.assertEqual(first["time"], "2026-10-28T02:01:00Z")
         self.assertEqual(first["session"], LEAD)
         self.assertEqual(first["title"], "🎼 ORCH: orchestration lead")
-        self.assertEqual(first["cwd"], "/home/sami/src/machcsl-riscv")
+        self.assertEqual(first["cwd"], "/home/sami/src/example-riscv")
         self.assertEqual([r["time"] for r in self.rows], sorted(r["time"] for r in self.rows))
 
     def test_exactly_the_typed_messages_each_from_its_source(self):
@@ -304,7 +304,7 @@ class TranscriptRules(unittest.TestCase):
         done = run(self.root, "--grep", "Raj")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout, f"2026-10-28T02:01:00Z  terminal  {LEAD}  🎼 ORCH: orchestration lead  "
-                                      f"/home/sami/src/machcsl-riscv\n    {TYPED}\n")
+                                      f"/home/sami/src/example-riscv\n    {TYPED}\n")
         self.assertIn("left out 3 prompts never typed in a terminal", done.stderr)
 
     def test_bad_arguments(self):
@@ -323,7 +323,7 @@ SENDER = "01a174f7-1434-74b1-acbe-7b0d6fcf412d"
 RECEIVER = "01a16c67-0000-7000-8000-000000000001"
 WIND = ("Sami, 22:36Z: there are too many agents on this box and the ones that are finished should be spun down. "
         "Your three pull requests are merged, so you are in that group.")
-BRIEF = ("You run design r2-b of speed lane R2 (dispatch://INFRA-167, plan Task 4.2). Your design is fewer lia/nia "
+BRIEF = ("You run design r2-b of speed lane R2 (DEMO-167, plan Task 4.2). Your design is fewer lia/nia "
          "certificate searches per goal, through a better problem reduction before the oracle. Read these first: "
          "{lanes}/r2/BRIEF.md, skill://choosing-speed-work, and the skills that BRIEF.md names. You make all decisions "
          "inside your own work. Do not ask for approval of them. Your workspace is /home/sami/src/speed-r2-b.")
@@ -335,7 +335,7 @@ LANES={lanes}
 case "$lane-$design" in
   r2-b) idea="fewer lia/nia certificate searches per goal, through a better problem reduction before the oracle" ;;
 esac
-msg="You run design $lane-$design of speed lane ${{lane^^}} (dispatch://INFRA-167, plan Task 4.2). Your design is $idea. \\
+msg="You run design $lane-$design of speed lane ${{lane^^}} (DEMO-167, plan Task 4.2). Your design is $idea. \\
 Read these first: $LANES/$lane/BRIEF.md, skill://choosing-speed-work, and the skills that BRIEF.md names. You make all \\
 decisions inside your own work. Do not ask for approval of them. Your workspace is /home/sami/src/speed-$lane-$design."
 tmux send-keys -t "$pane" -l "$msg"
@@ -485,7 +485,7 @@ class KeptBetweenRuns(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "agent"
             Store(root)
-            lead_dir = root / "sessions" / "-src-machcsl-riscv" / f"2026-10-21T17-57-29-198Z_{LEAD}"
+            lead_dir = root / "sessions" / "-src-example-riscv" / f"2026-10-21T17-57-29-198Z_{LEAD}"
             moved = Path(tmp) / "durable" / "GuardLane.jsonl"
             moved.parent.mkdir()
             (lead_dir / "GuardLane.jsonl").rename(moved)
@@ -522,6 +522,38 @@ class KeptBetweenRuns(unittest.TestCase):
             with coach.open("a") as fh:
                 fh.write(lines[-1])
             self.assertNotIn(NUDGE, [r["text"] for r in rows(root)])
+
+
+class DispatchUserWithoutTheOverlay(unittest.TestCase):
+    """--dispatch lists one Dispatch login's rows. With no --dispatch-user, no SAMI_SAID_DISPATCH_USER and no private
+    overlay to name one, it refuses in the overlay's one sentence and exits 2, before it reads anything; it never falls
+    back to a login of its own. test_sami_said_dispatch.DispatchOption runs the cases where a login is named."""
+
+    def test_dispatch_refuses_and_names_the_overlay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "agent"
+            Store(root)
+            empty = Path(tmp) / "dotfiles"
+            empty.mkdir()
+            done = run(root, "--json", "--dispatch", env={"DOTFILES_DIR": str(empty), "SAMI_SAID_DISPATCH_USER": "",
+                                                         "ENVOY_CONFIG_FILE": str(Path(tmp) / "absent.json")})
+            self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
+            lines = done.stderr.splitlines()
+            self.assertEqual(len(lines), 1, done.stderr)
+            self.assertIn("sami-said: --dispatch needs the Dispatch login", lines[0])
+            self.assertIn(f"comes from the private overlay at {empty}/.secrets/dotfiles", lines[0])
+            self.assertNotIn("@", done.stderr)
+
+    def test_without_dispatch_no_login_is_needed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "agent"
+            Store(root)
+            empty = Path(tmp) / "dotfiles"
+            empty.mkdir()
+            done = run(root, "--json", env={"DOTFILES_DIR": str(empty), "SAMI_SAID_DISPATCH_USER": ""})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("private overlay", done.stderr)
+
 
 
 if __name__ == "__main__":

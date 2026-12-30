@@ -122,13 +122,28 @@ if agent_context; then _via_ssh="${AGENT_CONTEXT_VIA_SSH:-}"; fi
 if [ -z "${AZURE_CONFIG_DIR+set}" ] && agent_context; then
     box="${AZURE_BOX_CONFIG_DIR:-$HOME/.azure-box-identity}"
     if "$self_dir/../scripts/on-google-vm"; then
-        tenant=aaa6ad34-51af-41e7-891f-f16f5c53c396
+        # The Azure tenant agent-azure signs in to is a work value: AZURE_AGENT_TENANT_ID, from the
+        # caller or else from the private overlay's env.sh (scripts/overlay-env.sh).
+        tenant="${AZURE_AGENT_TENANT_ID:-}"
+        if [ -z "$tenant" ] && [ -r "$self_dir/../scripts/overlay-env.sh" ]; then
+            # shellcheck source=scripts/overlay-env.sh
+            tenant="$(HOME="${HOME:-}" && . "$self_dir/../scripts/overlay-env.sh" && dotfiles_overlay_value AZURE_AGENT_TENANT_ID)" || tenant=""
+        fi
+        if [ -z "$tenant" ]; then
+            echo "shims/az: refusing the federated sign-in: this Google VM signs in to Azure as the agent-azure identity, and the Azure tenant it signs in to is not known here." >&2
+            if [ -r "$self_dir/../scripts/overlay-env.sh" ]; then
+                (HOME="${HOME:-}" && . "$self_dir/../scripts/overlay-env.sh" && dotfiles_overlay_missing "shims/az: AZURE_AGENT_TENANT_ID, the tenant,")
+            else
+                echo "shims/az: AZURE_AGENT_TENANT_ID comes from the private overlay at ~/.dotfiles/.secrets/dotfiles, which this machine lacks." >&2
+            fi
+            exit 1
+        fi
         id_file="${XDG_CONFIG_HOME:-$HOME/.config}/agent-azure/client-id"
         client_id="${AGENT_AZURE_CLIENT_ID:-}"
         if [ -z "$client_id" ] && [ -r "$id_file" ]; then client_id="$(tr -d '[:space:]' < "$id_file")"; fi
         if [ -z "$client_id" ]; then
             echo "shims/az: this Google VM signs in to Azure as the agent-azure identity, and its client id is not known here." >&2
-            echo "shims/az: set AGENT_AZURE_CLIENT_ID, or write it to $id_file (agent-infra box-identity output agentAzureClientId, theorem-labs/agent-infra#1146)." >&2
+            echo "shims/az: set AGENT_AZURE_CLIENT_ID, or write it to $id_file (the box-identity program's output agentAzureClientId)." >&2
             exit 1
         fi
         mkdir -p "$box"

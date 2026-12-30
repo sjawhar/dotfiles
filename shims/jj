@@ -761,6 +761,16 @@ jj_parse_command() {
     return 0
 }
 jj_parse_command
+overlay_identity() {
+    local DOTFILES_DIR="${DOTFILES_DIR:-${_shim_dir%/*}}" file name email
+    # shellcheck source=SCRIPTDIR/../scripts/overlay-env.sh
+    . "$_shim_dir/../scripts/overlay-env.sh" || return 1
+    file="$(dotfiles_overlay_file git/identities)" || return 1
+    while read -r name email _ || [[ -n "$name" ]]; do
+        [[ "$name" != "#"* && -n "$email" && "$email" == "$1" ]] && return 0
+    done < "$file"
+    return 1
+}
 working_copy_stale() {
     local found author current
     local -a read_only=()
@@ -772,9 +782,9 @@ working_copy_stale() {
     IFS=$'\t' read -r author current <<< "$found" || return 1
     [[ "$current" == "$DOTFILES_GIT_EMAIL" && "$author" != "$current" ]] || return 1
     case "$author" in
-        sami@trajectorylabs.net | sami@thecybermonk.com | sami@theorem.dev | sjawhar@users.noreply.github.com) return 0 ;;
+        sami@trajectorylabs.net | sami@thecybermonk.com | sjawhar@users.noreply.github.com) return 0 ;;
     esac
-    return 1
+    overlay_identity "$author"
 }
 reauthor_working_copy() {
     local revision repo lock

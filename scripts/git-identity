@@ -1,8 +1,8 @@
 #!/bin/bash
 # Set (or show) the commit identity for the current repo, for git and jj at once.
 #
-# Every identity signs with the same key and every one is trusted in
-# jj-allowed-signers, so any of them verifies. The catch is that they must AGREE
+# Every identity signs with the same key and every one is trusted by the allowed
+# signers file, so any of them verifies. The catch is that they must AGREE
 # within a repo: jj's signing.behavior = "own" only signs when a commit's author
 # email matches jj's configured user.email, and when it doesn't match it DROPS
 # the signature on rewrite rather than keeping it. A repo where git says
@@ -13,11 +13,12 @@
 #   git-identity                 show the effective identity for both tools
 #   git-identity tl|trajectory   use sami@trajectorylabs.net for this repo
 #   git-identity cm|cybermonk    use sami@thecybermonk.com for this repo
-#   git-identity th|theorem      use sami@theorem.dev for this repo
 #   git-identity nr|noreply      use sjawhar@users.noreply.github.com for this repo
+#   git-identity <name>          use the address the private overlay's git/identities
+#                                gives <name> (one `<name> <email>` a line)
 #
-# Every theorem-labs repository (sami@theorem.dev) and every cybermonklabs
-# repository but oh-my-pi (sami@thecybermonk.com) get their identity by rule:
+# Every cybermonklabs repository but oh-my-pi (sami@thecybermonk.com), and every
+# repository the private overlay's git/config names, get their identity by rule:
 # git matches a clone's remote URL (identities.gitconfig), and jj, through shims/jj, takes
 # the identity git resolves for the repository, in every checkout and workspace
 # wherever it lives. oh-my-pi commits as noreply by ~/src/oh-my-pi's own git
@@ -37,10 +38,15 @@
 # repo's identity, so commit with jj.
 set -euo pipefail
 
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+DOTFILES_DIR="${DOTFILES_DIR:-$(cd "$here/.." && pwd)}"
+export DOTFILES_DIR
+# shellcheck source=SCRIPTDIR/overlay-env.sh
+. "$here/overlay-env.sh"
+
 NAME="Sami Jawhar"
 TL_EMAIL="sami@trajectorylabs.net"
 CM_EMAIL="sami@thecybermonk.com"
-TH_EMAIL="sami@theorem.dev"
 NR_EMAIL="sjawhar@users.noreply.github.com"
 
 git rev-parse --git-dir >/dev/null 2>&1 || { echo "not a git repo" >&2; exit 1; }
@@ -56,26 +62,50 @@ show() {
         if [ "$g" != "$j" ] && [ "$j" = "$NR_EMAIL" ]; then
             echo "note: jj uses the noreply identity here and git does not; commit with jj here, since plain git commits keep git's identity" >&2
         elif [ "$g" != "$j" ]; then
-            echo "MISMATCH — jj will drop signatures on rewrite. Run: git-identity tl|cm|th|nr" >&2
+            echo "MISMATCH — jj will drop signatures on rewrite. Run: git-identity tl|cm|nr|<name>" >&2
         fi
     else
         echo "jj:  (not a jj repo)"
     fi
 }
 
+overlay_email() {
+    local file name email _rest
+    file=$(dotfiles_overlay_file git/identities) || return 1
+    while read -r name email _rest || [ -n "$name" ]; do
+        case "$name" in '' | '#'*) continue ;; esac
+        if [ "$name" = "$1" ] && [ -n "$email" ]; then
+            printf '%s\n' "$email"
+            return 0
+        fi
+    done <"$file"
+    return 1
+}
+
+overlay_names() {
+    local file name _rest
+    file=$(dotfiles_overlay_file git/identities) || return 0
+    while read -r name _rest || [ -n "$name" ]; do
+        case "$name" in '' | '#'*) continue ;; esac
+        printf ', %s' "$name"
+    done <"$file"
+}
+
 case "${1-}" in
     "") show ;;
     tl | trajectory | trajectorylabs) EMAIL="$TL_EMAIL" ;;
     cm | cybermonk | thecybermonk) EMAIL="$CM_EMAIL" ;;
-    th | theorem) EMAIL="$TH_EMAIL" ;;
     nr | noreply) EMAIL="$NR_EMAIL" ;;
     -h | --help)
-        sed -n '2,37p' "$0" | sed 's/^# \?//'
+        sed -n '2,38p' "$0" | sed 's/^# \?//'
         exit 0
         ;;
     *)
-        echo "unknown identity: $1 (want tl, cm, th or nr)" >&2
-        exit 1
+        EMAIL="$(overlay_email "$1")" || {
+            echo "unknown identity: $1 (want tl, cm, nr$(overlay_names))" >&2
+            dotfiles_overlay_missing "An identity named $1"
+            exit 1
+        }
         ;;
 esac
 

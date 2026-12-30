@@ -84,7 +84,19 @@ if [[ "${1:-}" == --ensure ]]; then
         "$boxed" && exit 0
         login_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
         [[ -n "$login_home" && "$HOME" -ef "$login_home" ]] || exit 0
-        systemctl --user is-enabled --quiet cloud-sql-proxy-agents-postgres.service 2>/dev/null || exit 0
+        # A host on the session database runs that database's proxy as a systemd user unit, which the
+        # private overlay installs and names. With no name, this host is not one of them: say nothing,
+        # since agent-session already says once per launch that the overlay is missing.
+        proxy_unit="${OMP_SESSION_SQL_PROXY_UNIT:-}"
+        if [[ -z "$proxy_unit" ]]; then
+            self="$(readlink -f -- "${BASH_SOURCE[0]}")"
+            export DOTFILES_DIR="${DOTFILES_DIR:-${self%/scripts/*}}"
+            # shellcheck source=SCRIPTDIR/overlay-env.sh
+            . "${self%/*}/overlay-env.sh" || exit 0
+            proxy_unit="$(dotfiles_overlay_value OMP_SESSION_SQL_PROXY_UNIT)" || exit 0
+        fi
+        [[ -n "$proxy_unit" ]] || exit 0
+        systemctl --user is-enabled --quiet "$proxy_unit" 2>/dev/null || exit 0
     fi
     if [[ "$requested" == "$f" ]] && ! "$boxed"; then "$0" || :; fi
     if [[ ! -f "$requested" || ! -s "$requested" ]]; then

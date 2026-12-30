@@ -720,6 +720,8 @@ def run_listener_with_http_url_stub(tmp_path: Path, body: str) -> str:
     scripts = dotfiles / "scripts"
     scripts.mkdir(parents=True)
     (dotfiles / "agent-secrets").symlink_to(DOTFILES / "agent-secrets", target_is_directory=True)
+    (dotfiles / "scripts").mkdir(parents=True, exist_ok=True)
+    (dotfiles / "scripts" / "overlay-env.sh").symlink_to(DOTFILES / "scripts" / "overlay-env.sh")
     (scripts / "envoy").symlink_to(DOTFILES / "scripts" / "envoy")
     helper = scripts / "http-url"
     _ = helper.write_text("#!/bin/sh\n" + body, encoding="utf-8")

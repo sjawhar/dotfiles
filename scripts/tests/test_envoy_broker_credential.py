@@ -4,7 +4,7 @@
 The case that matters is the one no person ever sees: a systemd timer's send. Four user units on
 sami-devbox run `envoy send --source envoy --message-file - <session>` every fifteen minutes with
 `Environment=PATH` and nothing else, and 128 of the 174 credential-less sends this script made in
-a day were theirs (dispatch://INFRA-7414). Such a run has no bearer in its envoy.json, no session
+a day were theirs. Such a run has no bearer in its envoy.json, no session
 marker, and none of the machine's broker route, which lives in /etc/profile.d/agent-secrets.sh
 and is read only by a login shell. The script must read that file itself, ask the Dispatch CLI
 for a credential bound to the exact method and URL curl is about to call, and send it.
@@ -12,7 +12,8 @@ for a credential bound to the exact method and URL curl is about to call, and se
 Technique: a real HTTP listener on 127.0.0.1 records each request's method, path and headers,
 against the real curl; a stub stands in for shims/dispatch (ENVOY_CREDENTIAL_COMMAND) and records
 the arguments and the broker route it was given. The last class swaps curl for a stub, to read
-the argv the script built: a token may never be in one (scripts/AGENTS.md).
+the argv the script built: a token may never be in one (scripts/AGENTS.md). The broker URL comes
+from agent-secrets/broker-url.sh, which reads an overlay env.sh fixture under a scratch DOTFILES_DIR.
 """
 
 from __future__ import annotations
@@ -79,15 +80,19 @@ def link_bun(directory: Path) -> None:
     (directory / "bun").symlink_to(bun)
 
 
-def broker_env_url() -> str:
-    """The broker agent-secrets/broker.env names, which agent-secrets/broker-url.sh gives the
-    credential command. Read from the file, so this repository's own value is never written
-    here."""
-    for line in (DOTFILES / "agent-secrets" / "broker.env").read_text(encoding="utf-8").splitlines():
-        name, _, value = line.removeprefix("export ").partition("=")
-        if name.strip() == "AGENT_SECRETS_URL":
-            return value.strip().strip("\"'")
-    raise AssertionError("agent-secrets/broker.env names no AGENT_SECRETS_URL")
+OVERLAY_URL = "https://broker.example.com"
+
+
+def overlay_checkout(root: Path, env_sh: str | None) -> Path:
+    """A DOTFILES_DIR for agent-secrets/broker-url.sh: a link to scripts/overlay-env.sh and, unless
+    env_sh is None, the private overlay's env.sh."""
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts" / "overlay-env.sh").symlink_to(DOTFILES / "scripts" / "overlay-env.sh")
+    if env_sh is not None:
+        env = root / ".secrets" / "dotfiles" / "env.sh"
+        env.parent.mkdir(parents=True)
+        _ = env.write_text(env_sh, encoding="utf-8")
+    return root
 
 
 class Listener:
@@ -145,9 +150,11 @@ class CredentialCase(unittest.TestCase):
         self.seen = self.root / "credential.env"
         self.profile = self.root / "profile.d-agent-secrets.sh"
         _ = self.profile.write_text(ROUTE, encoding="utf-8")
+        self.dotfiles = overlay_checkout(self.root / "dotfiles", f"AGENT_SECRETS_URL={OVERLAY_URL}\n")
         self.env: dict[str, str] = {
             "PATH": f"{self.stubs}:/usr/bin:/bin",
             "HOME": str(self.home),
+            "DOTFILES_DIR": str(self.dotfiles),
             "DOTFILES_AGENT_SECRETS_PROFILE": str(self.profile),
             "DOTFILES_AGENT_SECRETS_ENV_LOCAL": str(self.root / "no-env-local"),
             "ENVOY_CREDENTIAL_COMMAND": str(self.stubs / "dispatch"),
@@ -211,8 +218,19 @@ class TimerSend(CredentialCase):
         self.assertNotIn("--session", self.credential_argv())
         self.assertEqual(self.credential_saw()["AGENT_SECRETS_MACHINE_IDENTITY"], "metadata")
         self.assertEqual(self.credential_saw()["AGENT_SECRETS_MACHINE_AUDIENCE"], "agent-secrets-vm")
-        self.assertEqual(self.credential_saw()["AGENT_SECRETS_URL"], broker_env_url())
+        self.assertEqual(self.credential_saw()["AGENT_SECRETS_URL"], OVERLAY_URL)
         self.assertEqual(self.credential_saw()["AGENT_SECRETS_SESSION"], "<unset>")
+
+    def test_without_the_overlay_the_send_trades_with_the_machines_profile_route(self) -> None:
+        """No overlay env.sh: the send still trades, with the URL of the machine's route file;
+        nothing names the overlay's broker. (envoy reads the route quietly, so broker-url.sh's line
+        on the missing overlay is not in its stderr.)"""
+        no_overlay = overlay_checkout(self.root / "no-overlay", None)
+        result = self.send(TARGET, DOTFILES_DIR=str(no_overlay))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.listener.requests), 1, self.listener.requests)
+        self.assertEqual(self.listener.requests[0][2].get("authorization"), "DPoP tok")
+        self.assertEqual(self.credential_saw()["AGENT_SECRETS_URL"], "https://broker.example")
 
     def test_a_machine_with_no_credential_sends_as_before_and_says_why(self) -> None:
         """The control for the test above: with the same send and no credential to be had, the
@@ -247,7 +265,7 @@ class TimerSend(CredentialCase):
         ])
 
     def test_a_command_with_only_dispatch_session_id_trades_and_sends_under_it(self) -> None:
-        """theorem-session's agent-start sets DISPATCH_SESSION_ID for a command that is not omp,
+        """A session pod's agent-start sets DISPATCH_SESSION_ID for a command that is not omp,
         such as a schedule's run in a session pod, where the broker refuses a trade that names no
         session. With neither harness variable set, the script names it last."""
         result = self.envoy(

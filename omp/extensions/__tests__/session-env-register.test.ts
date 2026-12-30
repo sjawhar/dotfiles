@@ -52,6 +52,9 @@ beforeEach(() => {
 		].join("\n"),
 	);
 	writeFileSync(path.join(fakeBin, "jj"), "#!/bin/sh\necho /u/default.toml\n");
+	// The private overlay's jj config, so the jj chain the extension builds says nothing of the overlay here.
+	mkdirSync(path.join(home, ".dotfiles", ".secrets", "dotfiles", "jj"), { recursive: true });
+	writeFileSync(path.join(home, ".dotfiles", ".secrets", "dotfiles", "jj", "config.toml"), "");
 	chmodSync(path.join(fakeBin, "agent-secrets"), 0o755);
 	chmodSync(path.join(fakeBin, "jj"), 0o755);
 	const bucket = path.join(home, ".omp", "agent", "sessions", "--work--");
@@ -88,6 +91,7 @@ async function start(
 		"AGENT_SECRETS_HELPER_SOCK",
 		"AGENTBOX_BOX",
 		"DOTFILES_AGENT_SECRETS_POD_DIR",
+		"DOTFILES_DIR",
 	]) {
 		delete env[key];
 	}

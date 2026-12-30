@@ -2,8 +2,8 @@
 
 Inside a box an unbound path is not an error: the directory exists, it is writable, it is
 empty, and it is the box's own disk, so a session works in it for hours and loses everything
-in it when the box ends. Five sessions reported exactly that on 2026-11-05
-(dispatch://INFRA-1192/artifact/frictions-md, friction f1), each having "checked" the path by
+in it when the box ends. Five sessions reported exactly that on 2026-11-05 (a
+frictions report, friction f1), each having "checked" the path by
 listing it.
 
 agentbox/entrypoint.sh therefore asks `findmnt -T` for every path in AGENTBOX_DIRS before it

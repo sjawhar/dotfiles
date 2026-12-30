@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The box network is created with a fixed subnet.
 
-agent-infra's SSH monitor exempts box-to-host logins by the network's CIDR (monitoring/Pulumi.prod.yaml,
-sshTrustedCidrs: 172.25.0.0/24). A network created without --subnet takes whatever range Docker picks,
+A work SSH monitor exempts box-to-host logins by the network's CIDR (its trusted CIDRs list
+172.25.0.0/24). A network created without --subnet takes whatever range Docker picks,
 so a recreated network could leave that exemption pointing at the wrong addresses.
 
 Technique, as test_agentbox_dirs.py: source scripts/agentbox (its source guard runs nothing) with a

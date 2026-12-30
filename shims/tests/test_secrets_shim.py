@@ -203,12 +203,8 @@ class SecretsShim(unittest.TestCase):
             stderr = self.assert_refused(*args)
             self.assertIn('    agent-secrets ', stderr)
             self.assertIn(' --reason "<what for>" -- <command>\n', stderr)
-            self.assertIn(
-                "dispatch://INFRA-223/ask/d2bfc2df-9399-42a9-90b8-35b9f5a46d66", stderr
-            )
-            self.assertIn(
-                "dispatch://OSSV-300/ask/dc4e1c38-bd15-4999-9ef5-4c6540a2ce9a", stderr
-            )
+            self.assertIn("Legion credential broker: Sami decided so on 2026-10-25 and again on 2026-11-03", stderr)
+            self.assertNotIn("dispatch:", stderr)
             self.assertNotIn("1dc621e8", stderr)
             self.assertNotIn("omp --resume", stderr)
 
@@ -288,7 +284,7 @@ class SecretsShim(unittest.TestCase):
         self.assertEqual(self.argv_log(), [["get", "HUMAN_KEY"]])
 
     def test_every_marker_the_other_shims_read_is_an_agent_here_too(self) -> None:
-        """One marker set across all six shims (round 3 of INFRA-1538).
+        """One marker set across all six shims (third review round).
 
         This shim read OMP_SESSION_ID, PI_SESSION_FILE, CLAUDECODE and ENVOY_SESSION_ID only, so
         a boxed agent (AGENTBOX_SESSION, or the gh-app routing include and nothing else) reached

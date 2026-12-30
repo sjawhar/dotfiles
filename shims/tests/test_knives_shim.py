@@ -468,8 +468,8 @@ class KnivesShimWithoutMise(ShimFixture):
 
 
 class KnivesShimInstallsANewPin(ShimFixture):
-    """mise.toml pins a knives no install dir holds yet (2026-11-03: 3.2.2 on sami-leanperf,
-    3.2.3 on sami-rocqperf): the shim installs that version under the data dir's
+    """mise.toml pins a knives no install dir holds yet (2026-11-03: 3.2.2 on one dev box,
+    3.2.3 on another): the shim installs that version under the data dir's
     .dotfiles-install.lock, the lock the tools steps hold around their own `mise install`, and
     runs it, so gh keeps working without a person running `mise install`."""
 

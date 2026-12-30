@@ -4,7 +4,7 @@
 A box reaches the host's user manager through the session-bus relay, and that manager cannot
 adopt a process from the box's pid namespace, so every `systemd-run --user --scope -p
 MemoryMax=…` in a box died with "Failed to start transient scope unit: Connection reset by
-peer" and the capped run never happened (2026-11-04, INFRA-602's skills, omp's gate, REARM).
+peer" and the capped run never happened (2026-11-04: a skill's runs, omp's gate, REARM).
 
 Technique: the shim is driven against a cgroup TREE IN A TEMP DIR (AGENTBOX_CGROUP_ROOT), which
 holds the same files a delegated cgroup v2 root holds, so each case reads what the shim wrote
@@ -446,7 +446,7 @@ class RealCgroup(unittest.TestCase):
 
     /sys/fs/cgroup is the machine's, and every other run of the shim on it (another case of this
     class under `pytest -n`, a session's capped build in a box) makes and leaves agentbox-run-*
-    cgroups there: a case that read the whole tree failed on theirs (dispatch://INFRA-4383). So
+    cgroups there: a case that read the whole tree failed on theirs. So
     each case gives the shim a cgroup of its own as its root (AGENTBOX_CGROUP_ROOT) and reads only
     that. Root makes it, as root owns a box's own root, so the shim takes the sudo path it takes
     in a box. Its name is no agentbox-run-* one, which no run's sweep would therefore touch; it

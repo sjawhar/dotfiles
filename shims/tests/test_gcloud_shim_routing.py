@@ -79,6 +79,15 @@ def shim_array(name: str) -> list[str]:
     return result.stdout.split()
 
 
+LOGIN_CONFIGURATION = "work"
+OVERLAY_ENV = (
+    "# the values shims/gcloud reads from the private overlay\n"
+    f"GCLOUD_USER_LOGIN_CONFIGURATION={LOGIN_CONFIGURATION}\n"
+    "GCLOUD_APPLIER=applier@example-project.iam.gserviceaccount.com\n"
+    "GCLOUD_BREAK_GLASS_URL=https://example.com/docs/break-glass.md\n"
+)
+
+
 class GcloudRouting(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -96,15 +105,19 @@ class GcloudRouting(unittest.TestCase):
         self.cloudsdk_config = self.fake_home / ".config" / "gcloud"
         self.configs_dir = self.cloudsdk_config / "configurations"
         self.configs_dir.mkdir(parents=True)
-        for name in ("default", "gws-personal", "theorem"):
+        for name in ("default", "gws-personal", "work"):
             (self.configs_dir / f"config_{name}").write_text("[core]\n", encoding="utf-8")
         (self.cloudsdk_config / "active_config").write_text("box\n", encoding="utf-8")
         (self.stub_dir / "tmp").mkdir()
+        self.overlay_env = self.stub_dir / "dotfiles" / ".secrets" / "dotfiles" / "env.sh"
+        self.overlay_env.parent.mkdir(parents=True)
+        self.overlay_env.write_text(OVERLAY_ENV, encoding="utf-8")
         self.env = {
             "PATH": f"{self.stub_dir}:{SHIMS}:/usr/bin:/bin",
             "HOME": str(self.fake_home),
             "GCE_METADATA_HOST": "127.0.0.1:9",
             "TMPDIR": str(self.stub_dir / "tmp"),
+            "DOTFILES_DIR": str(self.stub_dir / "dotfiles"),
         }
 
     def tearDown(self) -> None:
@@ -156,22 +169,22 @@ class GcloudRouting(unittest.TestCase):
                 self.assertIn("FILE_LOGGING_OFF=1", result.stdout)
                 self.assertEqual(stub_argv(result), args)
         with self.subTest("account path"):
-            result = self.run_shim({"GCLOUD_ACCOUNT": "theorem"}, args=["compute", "instances", "list"])
+            result = self.run_shim({"GCLOUD_ACCOUNT": "work"}, args=["compute", "instances", "list"])
             self.assertIn("FILE_LOGGING_OFF=1", result.stdout)
         with self.subTest("caller's own setting"):
             result = self.run_shim({"CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "false"}, args=["auth", "list"])
             self.assertIn("FILE_LOGGING_OFF=false", result.stdout)
 
     def test_known_account_sets_active_config_name(self):
-        result = self.run_shim({"GCLOUD_ACCOUNT": "theorem"})
+        result = self.run_shim({"GCLOUD_ACCOUNT": "work"})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("CONFIG=theorem", result.stdout)
+        self.assertIn("CONFIG=work", result.stdout)
 
-    def test_box_auth_login_routes_to_theorem(self):
+    def test_box_auth_login_routes_to_the_overlays_login_configuration(self):
         result = self.run_shim(args=["auth", "login"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("CONFIG=theorem", result.stdout)
-        self.assertIn("configuration theorem", result.stderr)
+        self.assertIn("CONFIG=work", result.stdout)
+        self.assertIn("configuration work", result.stderr)
 
     def test_box_auth_login_uses_cloudsdk_config_override(self):
         (self.cloudsdk_config / "active_config").write_text("default\n", encoding="utf-8")
@@ -179,7 +192,7 @@ class GcloudRouting(unittest.TestCase):
         override_configs = override_root / "configurations"
         override_configs.mkdir(parents=True)
         (override_root / "active_config").write_text("box\n", encoding="utf-8")
-        (override_configs / "config_theorem").write_text("[core]\n", encoding="utf-8")
+        (override_configs / "config_work").write_text("[core]\n", encoding="utf-8")
 
         result = self.run_shim(
             {"CLOUDSDK_CONFIG": str(override_root)},
@@ -187,8 +200,33 @@ class GcloudRouting(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("CONFIG=theorem", result.stdout)
-        self.assertIn("configuration theorem", result.stderr)
+        self.assertIn("CONFIG=work", result.stdout)
+        self.assertIn("configuration work", result.stderr)
+
+    def test_without_the_overlay_box_auth_login_is_refused_and_says_where_the_name_comes_from(self):
+        """The configuration a person's own login goes to is a work value: with no overlay env.sh the
+        bare login under box is refused before gcloud runs, the refusal names
+        GCLOUD_USER_LOGIN_CONFIGURATION and the overlay, and no configuration is chosen for it."""
+        self.overlay_env.unlink()
+        self.stub_gcloud_that_must_not_run()
+        result = self.run_shim(args=["auth", "login"])
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("refusing implicit box auth login", result.stderr)
+        self.assertIn("GCLOUD_USER_LOGIN_CONFIGURATION", result.stderr)
+        self.assertIn(f"comes from the private overlay at {self.overlay_env.parent}", result.stderr)
+        self.assertNotIn("routing auth login", result.stderr)
+        with self.subTest("an explicit configuration needs no overlay"):
+            write_stub(self.stub_dir, "gcloud", 'echo "CONFIG=${CLOUDSDK_ACTIVE_CONFIG_NAME:-<unset>}"')
+            result = self.run_shim(args=["--configuration", "work", "auth", "login"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("private overlay", result.stderr)
+
+    def test_a_login_configuration_the_caller_exports_wins_over_the_overlay(self):
+        result = self.run_shim({"GCLOUD_USER_LOGIN_CONFIGURATION": "gws-personal"}, args=["auth", "login"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CONFIG=gws-personal", result.stdout)
+        self.assertIn("routing auth login to configuration gws-personal", result.stderr)
 
     def test_explicit_configuration_disables_box_auth_login_routing(self):
         for args in (
@@ -232,12 +270,12 @@ class GcloudRouting(unittest.TestCase):
         self.assertIn("CONFIG=<unset>", result.stdout)
         self.assertNotIn("routing auth login", result.stderr)
 
-    def test_missing_theorem_configuration_fails_before_running_gcloud(self):
-        (self.configs_dir / "config_theorem").unlink()
+    def test_missing_login_configuration_fails_before_running_gcloud(self):
+        (self.configs_dir / "config_work").unlink()
         self.stub_gcloud_that_must_not_run()
         result = self.run_shim(args=["auth", "login"])
         self.assertEqual(result.returncode, 1)
-        self.assertIn("gcloud config configurations create theorem --no-activate", result.stderr)
+        self.assertIn("gcloud config configurations create work --no-activate", result.stderr)
         self.assertNotIn("SHOULD-NOT-RUN", result.stdout)
         self.assertNotIn("SHOULD-NOT-RUN", result.stderr)
 
@@ -257,7 +295,7 @@ class GcloudRouting(unittest.TestCase):
         args = ["auth", "login", "--no-launch-browser", "--update-adc", "--project", "my-project"]
         result = self.run_shim(args=args)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("CONFIG=theorem", result.stdout)
+        self.assertIn("CONFIG=work", result.stdout)
         self.assertNotIn("ARG=--update-adc", result.stdout)
         self.assertEqual(stub_argv(result), ["auth", "login", "--no-launch-browser", "--project", "my-project"])
         self.assertEqual(result.stderr.count("\n"), 2)
@@ -266,10 +304,10 @@ class GcloudRouting(unittest.TestCase):
     def test_value_taking_global_flags_preserve_box_login_protection(self):
         cases = (
             (
-                ["--project", "autoformalization", "auth", "login", "--update-adc"],
-                ["--project", "autoformalization", "auth", "login"],
+                ["--project", "example-project", "auth", "login", "--update-adc"],
+                ["--project", "example-project", "auth", "login"],
             ),
-            (["--account", "sami@theorem.dev", "auth", "login"], None),
+            (["--account", "person@example.com", "auth", "login"], None),
             (["--format", "json", "auth", "login"], None),
         )
 
@@ -277,7 +315,7 @@ class GcloudRouting(unittest.TestCase):
             with self.subTest(args=args):
                 result = self.run_shim(args=args)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("CONFIG=theorem", result.stdout)
+                self.assertIn("CONFIG=work", result.stdout)
                 self.assertIn("routing auth login", result.stderr)
                 self.assertEqual(stub_argv(result), expected_args or args)
 
@@ -300,7 +338,7 @@ class GcloudRouting(unittest.TestCase):
             with self.subTest(args=args):
                 result = self.run_shim(args=args)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("CONFIG=theorem", result.stdout)
+                self.assertIn("CONFIG=work", result.stdout)
                 self.assertIn("routing auth login", result.stderr)
                 self.assertEqual(stub_argv(result), expected_args or args)
 
@@ -336,7 +374,7 @@ class GcloudRouting(unittest.TestCase):
             with self.subTest(args=args):
                 result = self.run_shim(args=args)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("CONFIG=theorem", result.stdout)
+                self.assertIn("CONFIG=work", result.stdout)
                 self.assertIn("routing auth login", result.stderr)
                 self.assertEqual(stub_argv(result), expected_args)
 
@@ -357,15 +395,15 @@ class GcloudRouting(unittest.TestCase):
             (["--configuration", "", "auth", "login", "--update-adc"], ["--configuration", "", "auth", "login"]),
             (["auth", "login", "--configuration=", "--update-adc"], ["auth", "login", "--configuration="]),
             (
-                ["--configuration=theorem", "auth", "login", "--configuration=", "--update-adc"],
-                ["--configuration=theorem", "auth", "login", "--configuration="],
+                ["--configuration=work", "auth", "login", "--configuration=", "--update-adc"],
+                ["--configuration=work", "auth", "login", "--configuration="],
             ),
         )
         for args, expected_args in cases:
             with self.subTest(args=args):
                 result = self.run_shim(args=args)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("CONFIG=theorem", result.stdout)
+                self.assertIn("CONFIG=work", result.stdout)
                 self.assertIn("routing auth login", result.stderr)
                 self.assertEqual(stub_argv(result), expected_args)
 
@@ -382,7 +420,7 @@ class GcloudRouting(unittest.TestCase):
             with self.subTest(extra_env=extra_env):
                 result = self.run_shim(extra_env, args=["auth", "login"])
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("CONFIG=theorem", result.stdout)
+                self.assertIn("CONFIG=work", result.stdout)
                 self.assertIn("routing auth login", result.stderr)
 
     def run_shim_without_home(
@@ -423,7 +461,7 @@ class GcloudRouting(unittest.TestCase):
         config = {"CLOUDSDK_CONFIG": str(self.cloudsdk_config)}
         result = self.run_shim_without_home(config, args=["auth", "login", "--update-adc"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("CONFIG=theorem", result.stdout)
+        self.assertIn("CONFIG=work", result.stdout)
         self.assertIn("routing auth login", result.stderr)
         self.assertEqual(stub_argv(result), ["auth", "login"])
         result = self.run_shim_without_home({**config, "GCLOUD_ACCOUNT": "default"})
@@ -521,7 +559,7 @@ class GcloudRouting(unittest.TestCase):
             with self.subTest(track=track):
                 result = self.run_shim(args=[track, "auth", "login", "--update-adc"])
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("CONFIG=theorem", result.stdout)
+                self.assertIn("CONFIG=work", result.stdout)
                 self.assertIn("routing auth login", result.stderr)
                 self.assertEqual(stub_argv(result), [track, "auth", "login"])
 
@@ -545,7 +583,7 @@ class GcloudRouting(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("--configuration <name>", result.stderr)
         with self.subTest(case="explicit configuration passes through"):
-            args = ["beta", "--configuration", "theorem", "auth", "login"]
+            args = ["beta", "--configuration", "work", "auth", "login"]
             result = self.run_shim(args=args)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("CONFIG=<unset>", result.stdout)
@@ -555,7 +593,7 @@ class GcloudRouting(unittest.TestCase):
         write_stub(self.stub_dir, "forward", "exit 0")
         result = self.run_shim(args=["alpha", "auth", "login"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("CONFIG=theorem", result.stdout)
+        self.assertIn("CONFIG=work", result.stdout)
         self.assertIn("DISPLAY=:0", result.stdout)
         self.assertIn("BROWSER=forward open %s", result.stdout)
 
@@ -665,7 +703,7 @@ class GcloudRouting(unittest.TestCase):
         args = ["auth", "login"] + ["--future-flag", "x"] * 40
         result = self.run_shim(args=args)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("CONFIG=theorem", result.stdout)
+        self.assertIn("CONFIG=work", result.stdout)
         self.assertEqual(stub_argv(result), args)
 
     def test_unknown_flag_refuses_a_possible_protected_command(self):
@@ -775,7 +813,7 @@ class GcloudRouting(unittest.TestCase):
     def test_explicit_configuration_login_passes_through_flags_file(self):
         flags_file = self.stub_dir / "login.yaml"
         flags_file.write_text("--update-adc:\n", encoding="utf-8")
-        args = ["--configuration", "theorem", "auth", "login", f"--flags-file={flags_file}"]
+        args = ["--configuration", "work", "auth", "login", f"--flags-file={flags_file}"]
         result = self.run_shim(args=args)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("CONFIG=<unset>", result.stdout)
@@ -785,7 +823,7 @@ class GcloudRouting(unittest.TestCase):
     def test_external_adc_refusal_ignores_flags_file(self):
         self.write_external_account_adc()
         flags_file = self.stub_dir / "login.yaml"
-        flags_file.write_text("--configuration: theorem\n", encoding="utf-8")
+        flags_file.write_text("--configuration: work\n", encoding="utf-8")
         self.stub_gcloud_that_must_not_run()
         result = self.run_shim(
             args=["auth", "application-default", "login", f"--flags-file={flags_file}"]
@@ -799,7 +837,7 @@ class GcloudRouting(unittest.TestCase):
         for operation in ("login", "revoke"):
             with self.subTest(operation=operation):
                 result = self.run_shim(
-                    args=["--configuration", "theorem", "auth", "application-default", operation]
+                    args=["--configuration", "work", "auth", "application-default", operation]
                 )
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("gcloud auth login", result.stderr)
@@ -871,9 +909,22 @@ class GcloudRouting(unittest.TestCase):
         self.stub_gcloud_that_must_not_run()
         result = self.run_shim(google, args=["auth", "application-default", "login"])
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("CLOUDSDK_ACTIVE_CONFIG_NAME=theorem agent-secrets secret create NAME", result.stderr)
+        self.assertIn("CLOUDSDK_ACTIVE_CONFIG_NAME=work agent-secrets secret create NAME", result.stderr)
         self.assertNotIn("--profile", result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_without_the_overlay_the_adc_refusal_names_no_configuration_and_says_why(self):
+        server = MetadataStub.start()
+        self.addCleanup(server.stop)
+        self.overlay_env.unlink()
+        self.stub_gcloud_that_must_not_run()
+        result = self.run_shim({"GCE_METADATA_HOST": server.host}, args=["auth", "application-default", "login"])
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("CLOUDSDK_ACTIVE_CONFIG_NAME=<login> agent-secrets secret create NAME", result.stderr)
+        self.assertIn("GCLOUD_USER_LOGIN_CONFIGURATION", result.stderr)
+        self.assertIn("comes from the private overlay at", result.stderr)
+        self.assertNotIn("=work ", result.stderr)
 
     def test_adc_is_opened_only_for_the_commands_it_can_refuse(self):
         """Ordinary calls leave the ADC unopened: a runtime monitor then sees gcloud read it,
@@ -882,7 +933,7 @@ class GcloudRouting(unittest.TestCase):
         adc.chmod(0)
         try:
             for args in (["config", "list"], ["auth", "print-access-token"],
-                         ["--configuration", "theorem", "auth", "print-access-token"]):
+                         ["--configuration", "work", "auth", "print-access-token"]):
                 with self.subTest(args=args):
                     result = self.run_shim(args=args)
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -915,7 +966,7 @@ class GcloudRouting(unittest.TestCase):
         self.assertIn("nonexistent", result.stderr)
         self.assertIn("default", result.stderr)
         self.assertIn("gws-personal", result.stderr)
-        self.assertIn("theorem", result.stderr)
+        self.assertIn("work", result.stderr.split("available configurations:")[1])
         self.assertNotIn("SHOULD-NOT-RUN", result.stdout)
         self.assertNotIn("SHOULD-NOT-RUN", result.stderr)
 
@@ -930,7 +981,7 @@ class GcloudRouting(unittest.TestCase):
 
     def test_arguments_with_spaces_survive_as_single_argv_entries(self):
         result = self.run_shim(
-            {"GCLOUD_ACCOUNT": "theorem"},
+            {"GCLOUD_ACCOUNT": "work"},
             args=["config", "set", "project", "my project name"],
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -950,9 +1001,9 @@ class GcloudRouting(unittest.TestCase):
         other_configs_root = self.stub_dir / "other-cloudsdk"
         (other_configs_root / "configurations").mkdir(parents=True)
         self.stub_gcloud_that_must_not_run()
-        result = self.run_shim({"GCLOUD_ACCOUNT": "theorem", "CLOUDSDK_CONFIG": str(other_configs_root)})
+        result = self.run_shim({"GCLOUD_ACCOUNT": "work", "CLOUDSDK_CONFIG": str(other_configs_root)})
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("theorem", result.stderr)
+        self.assertIn("GCLOUD_ACCOUNT 'work' has no gcloud configuration", result.stderr)
         self.assertNotIn("SHOULD-NOT-RUN", result.stdout)
 
     def test_find_real_gcloud_skips_sourced_shim(self):
@@ -970,12 +1021,12 @@ class GcloudRouting(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), str(self.stub_dir / "gcloud"))
 
     def test_headless_auth_login_sets_display_and_browser(self):
-        for extra_env in ({}, {"GCLOUD_ACCOUNT": "theorem"}):
+        for extra_env in ({}, {"GCLOUD_ACCOUNT": "work"}):
             with self.subTest(extra_env=extra_env):
                 write_stub(self.stub_dir, "forward", "exit 0")
                 result = self.run_shim(extra_env, args=["auth", "login"])
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("CONFIG=theorem", result.stdout)
+                self.assertIn("CONFIG=work", result.stdout)
                 self.assertIn("DISPLAY=:0", result.stdout)
                 self.assertIn("BROWSER=forward open %s", result.stdout)
 
@@ -1016,18 +1067,18 @@ class GcloudRouting(unittest.TestCase):
     )
     ADC_WRITES = (
         ({}, ["auth", "login", "--update-adc"]),
-        ({}, ["--configuration", "theorem", "auth", "login", "--no-launch-browser", "--update-adc"]),
-        ({}, ["--configuration=theorem", "auth", "login", "--update-adc"]),
-        ({"GCLOUD_ACCOUNT": "theorem"}, ["auth", "login", "--update-adc"]),
-        ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["auth", "login", "--update-adc"]),
+        ({}, ["--configuration", "work", "auth", "login", "--no-launch-browser", "--update-adc"]),
+        ({}, ["--configuration=work", "auth", "login", "--update-adc"]),
+        ({"GCLOUD_ACCOUNT": "work"}, ["auth", "login", "--update-adc"]),
+        ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "work"}, ["auth", "login", "--update-adc"]),
         ({}, ["auth", "login", "--cred-file=/tmp/key.json", "--update-adc"]),
         ({}, ["--configuration", "box", "auth", "login", "--cred-file", "/tmp/key.json", "--update-adc"]),
         ({}, ["auth", "application-default", "login"]),
         ({}, ["beta", "auth", "application-default", "login", "--no-launch-browser"]),
         ({}, ["auth", "application-default", "revoke"]),
     )
-    BREAK_GLASS_URL = "https://github.com/theorem-labs/agent-infra/blob/main/docs/break-glass.md"
-    APPLIER = "infra-applier@theorem-agent-infra.iam.gserviceaccount.com"
+    BREAK_GLASS_URL = "https://example.com/docs/break-glass.md"
+    APPLIER = "applier@example-project.iam.gserviceaccount.com"
 
     def assert_agent_refusal(self, result: subprocess.CompletedProcess[str]) -> None:
         """Every agent-session refusal: nothing ran, and the text names the box identity, the CI
@@ -1042,7 +1093,7 @@ class GcloudRouting(unittest.TestCase):
         self.assertIn("GCP_ADMIN", result.stderr)
         self.assertIn("one-hour", result.stderr)
         self.assertIn("SAMI_GCLOUD", result.stderr)
-        self.assertIn(f"never as {self.APPLIER}", result.stderr)
+        self.assertIn(f"never as the applier account {self.APPLIER}", result.stderr)
         self.assertNotIn("own login", result.stderr)
         self.assertNotIn(f"CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT={self.APPLIER}", result.stderr)
         self.assertIn("gcloud-reader", result.stderr)
@@ -1052,7 +1103,7 @@ class GcloudRouting(unittest.TestCase):
         self.assertNotIn("gcloud auth login", result.stderr)
 
     def write_user_adc(self) -> Path:
-        """The well-known ADC holding a user login, as on sami-rocqperf since 2026-11-01."""
+        """The well-known ADC holding a user login, as on a dev box since 2026-11-01."""
         adc = self.cloudsdk_config / "application_default_credentials.json"
         adc.write_text('{"type":"authorized_user"}\n', encoding="utf-8")
         return adc
@@ -1067,6 +1118,27 @@ class GcloudRouting(unittest.TestCase):
                     self.assert_agent_refusal(result)
                     self.assertIn(str(adc), result.stderr)
         self.assertEqual(adc.read_text(encoding="utf-8"), '{"type":"authorized_user"}\n')
+
+    def test_without_the_overlay_an_agent_refusal_leaves_out_the_applier_and_the_page_and_says_so(self):
+        self.write_user_adc()
+        self.overlay_env.unlink()
+        self.stub_gcloud_that_must_not_run()
+        result = self.run_shim(self.AGENT_MARKERS[0], args=["auth", "login", "--update-adc"])
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("gcloud shim: REFUSED in an agent session", result.stderr)
+        self.assertIn("never as the applier account, which is being retired", result.stderr)
+        self.assertIn("cites the break-glass page", result.stderr)
+        self.assertNotIn(self.APPLIER, result.stderr)
+        self.assertNotIn(self.BREAK_GLASS_URL, result.stderr)
+        self.assertIn("Each value left out above (GCLOUD_APPLIER,GCLOUD_BREAK_GLASS_URL) comes from the private "
+                      "overlay at", result.stderr)
+        with self.subTest("the caller's own value wins"):
+            result = self.run_shim({**self.AGENT_MARKERS[0], "GCLOUD_APPLIER": "caller@example.com",
+                                    "GCLOUD_BREAK_GLASS_URL": "https://example.com/own"},
+                                   args=["auth", "login", "--update-adc"])
+            self.assertIn("never as the applier account caller@example.com,", result.stderr)
+            self.assertIn("cites https://example.com/own,", result.stderr)
+            self.assertNotIn("private overlay", result.stderr)
 
     def test_agent_session_refusal_names_the_account_the_login_would_write(self):
         (self.configs_dir / "config_gws-personal").write_text("[core]\naccount = someone@example.com\n",
@@ -1185,13 +1257,13 @@ class GcloudRouting(unittest.TestCase):
         """Outside an agent session the user's explicit login with --update-adc reaches gcloud as he
         typed it, and a bare one under box is still routed with --update-adc dropped."""
         self.write_user_adc()
-        args = ["--configuration", "theorem", "auth", "login", "--update-adc"]
+        args = ["--configuration", "work", "auth", "login", "--update-adc"]
         result = self.run_shim(args=args)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(stub_argv(result), args)
         result = self.run_shim(args=["auth", "login", "--update-adc"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("CONFIG=theorem", result.stdout)
+        self.assertIn("CONFIG=work", result.stdout)
         self.assertNotIn("--update-adc", stub_argv(result))
 
     def test_users_own_session_routes_his_plain_login_and_refuses_the_adc_login(self):
@@ -1208,11 +1280,11 @@ class GcloudRouting(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertNotIn("SHOULD-NOT-RUN", result.stdout)
 
-    USER = "sami@theorem.dev"
-    BOX = "dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com"
+    USER = "person@example.com"
+    BOX = "box@example-project.iam.gserviceaccount.com"
 
     def write_identity_configs(self) -> None:
-        (self.configs_dir / "config_theorem").write_text(f"[core]\naccount = {self.USER}\n", encoding="utf-8")
+        (self.configs_dir / "config_work").write_text(f"[core]\naccount = {self.USER}\n", encoding="utf-8")
         (self.configs_dir / "config_box").write_text(f"[core]\naccount = {self.BOX}\n", encoding="utf-8")
 
     def test_agent_session_refuses_the_users_account(self):
@@ -1236,23 +1308,23 @@ class GcloudRouting(unittest.TestCase):
                     self.assertIn("under Sami's standing permission", result.stderr)
                     self.assertIn("Post no note of the use: Cloud audit logs record each use.", result.stderr)
 
-    HOLDER_ROUTE = "select its configuration (theorem) explicitly with --configuration on that one command"
+    HOLDER_ROUTE = "select its configuration (work) explicitly with --configuration on that one command"
 
     def test_agent_session_refuses_a_configuration_the_environment_chose_for_a_persons_login(self):
         self.write_identity_configs()
         self.stub_gcloud_that_must_not_run()
         cases = (
-            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["auth", "print-access-token"],
+            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "work"}, ["auth", "print-access-token"],
              "CLOUDSDK_ACTIVE_CONFIG_NAME"),
-            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["config", "config-helper", "--format=json"],
+            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "work"}, ["config", "config-helper", "--format=json"],
              "CLOUDSDK_ACTIVE_CONFIG_NAME"),
-            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["--configuration=", "projects", "list"],
+            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "work"}, ["--configuration=", "projects", "list"],
              "CLOUDSDK_ACTIVE_CONFIG_NAME"),
-            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"},
+            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "work"},
              ["auth", "print-access-token", f"--impersonate-service-account={self.APPLIER}"],
              "CLOUDSDK_ACTIVE_CONFIG_NAME"),
-            ({"GCLOUD_ACCOUNT": "theorem"}, ["auth", "print-access-token"], "GCLOUD_ACCOUNT"),
-            ({"GCLOUD_ACCOUNT": "theorem", "CLOUDSDK_ACTIVE_CONFIG_NAME": "box"}, ["auth", "print-access-token"],
+            ({"GCLOUD_ACCOUNT": "work"}, ["auth", "print-access-token"], "GCLOUD_ACCOUNT"),
+            ({"GCLOUD_ACCOUNT": "work", "CLOUDSDK_ACTIVE_CONFIG_NAME": "box"}, ["auth", "print-access-token"],
              "GCLOUD_ACCOUNT"),
         )
         for marker in self.AGENT_MARKERS:
@@ -1261,7 +1333,7 @@ class GcloudRouting(unittest.TestCase):
                     result = self.run_shim({**marker, **env}, args=args)
                     self.assert_agent_refusal(result)
                     self.assertIn(f"Identity: {self.USER}, a person's own Google login, from the configuration "
-                                  f"theorem, chosen by {source}.", result.stderr)
+                                  f"work, chosen by {source}.", result.stderr)
                     self.assertIn(f"unset {source}", result.stderr)
                     self.assertIn(self.HOLDER_ROUTE, result.stderr)
                     self.assertIn("under Sami's standing permission", result.stderr)
@@ -1269,7 +1341,7 @@ class GcloudRouting(unittest.TestCase):
 
     def test_a_session_copy_of_another_configuration_directory_is_not_this_callers(self):
         """The session's copy of gcloud's configuration directory (scripts/gcloud-session-config) is shared by whatever
-        shares the scratch it is in, and the first call publishes it. A copy another HOME made, here one whose theorem
+        shares the scratch it is in, and the first call publishes it. A copy another HOME made, here one whose work
         configuration holds no person's login, says nothing of this caller's directory: the same call is refused."""
         self.write_identity_configs()
         self.stub_gcloud_that_must_not_run()
@@ -1280,7 +1352,7 @@ class GcloudRouting(unittest.TestCase):
             directory.chmod(0o700)
         copy = scratch / "gcloud"
         (copy / "configurations").mkdir(parents=True)
-        (copy / "configurations" / "config_theorem").write_text("[core]\n", encoding="utf-8")
+        (copy / "configurations" / "config_work").write_text("[core]\n", encoding="utf-8")
         (copy / "configurations" / "config_box").write_text((self.configs_dir / "config_box").read_text())
         (copy / "active_config").write_text("box\n", encoding="utf-8")
         marker = copy / ".gcloud-session-copied"
@@ -1289,15 +1361,15 @@ class GcloudRouting(unittest.TestCase):
                     {**self.AGENT_MARKERS[0], "AGENT_SESSION_SCRATCH": str(scratch)})
         for session in sessions:
             with self.subTest(session=session):
-                result = self.run_shim({**session, "CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"},
+                result = self.run_shim({**session, "CLOUDSDK_ACTIVE_CONFIG_NAME": "work"},
                                        args=["auth", "print-access-token"])
                 self.assert_agent_refusal(result)
-                self.assertIn(f"Identity: {self.USER}, a person's own Google login, from the configuration theorem, "
+                self.assertIn(f"Identity: {self.USER}, a person's own Google login, from the configuration work, "
                               "chosen by CLOUDSDK_ACTIVE_CONFIG_NAME.", result.stderr)
         marker.write_text(f"{self.cloudsdk_config}\n", encoding="utf-8")
         for session in sessions:
             with self.subTest(session=session, copy="own"):
-                result = self.run_shim({**session, "CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"},
+                result = self.run_shim({**session, "CLOUDSDK_ACTIVE_CONFIG_NAME": "work"},
                                        args=["auth", "print-access-token"])
                 self.assertEqual((result.returncode, result.stdout.strip()), (0, "SHOULD-NOT-RUN"), result.stderr)
 
@@ -1306,10 +1378,10 @@ class GcloudRouting(unittest.TestCase):
         self.stub_gcloud_that_must_not_run()
         active = self.cloudsdk_config / "active_config"
         with self.subTest("active_config"):
-            active.write_text("theorem\n", encoding="utf-8")
+            active.write_text("work\n", encoding="utf-8")
             result = self.run_shim(self.AGENT_MARKERS[0], args=["auth", "print-access-token"])
             self.assert_agent_refusal(result)
-            self.assertIn(f"from the configuration theorem, chosen by active_config ({active}).", result.stderr)
+            self.assertIn(f"from the configuration work, chosen by active_config ({active}).", result.stderr)
             self.assertIn("--configuration box", result.stderr)
             self.assertIn(self.HOLDER_ROUTE, result.stderr)
         with self.subTest("no active configuration"):
@@ -1350,15 +1422,15 @@ class GcloudRouting(unittest.TestCase):
         cases = (
             ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "box"}, ["auth", "print-access-token"]),
             ({"GCLOUD_ACCOUNT": "box"}, ["config", "config-helper", "--format=json"]),
-            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["--configuration", "theorem", "auth", "print-access-token"]),
-            ({"GCLOUD_ACCOUNT": "theorem"}, ["--configuration=theorem", "config", "config-helper"]),
-            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem", "CLOUDSDK_CORE_ACCOUNT": self.BOX}, ["auth", "print-access-token"]),
+            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "work"}, ["--configuration", "work", "auth", "print-access-token"]),
+            ({"GCLOUD_ACCOUNT": "work"}, ["--configuration=work", "config", "config-helper"]),
+            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "work", "CLOUDSDK_CORE_ACCOUNT": self.BOX}, ["auth", "print-access-token"]),
             ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "gws-personal"}, ["auth", "list"]),
             ({}, ["auth", "print-access-token", self.BOX]),
             ({}, ["auth", "print-identity-token", "--audiences", "https://a.example", self.BOX]),
-            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["auth", "print-access-token", self.BOX]),
+            ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "work"}, ["auth", "print-access-token", self.BOX]),
             ({}, ["auth", "print-identity-token", "--audiences", "https://a.example"]),
-            ({}, ["--configuration", "theorem", "auth", "print-access-token", self.USER]),
+            ({}, ["--configuration", "work", "auth", "print-access-token", self.USER]),
         )
         for env, args in cases:
             with self.subTest(env=env, args=args):
@@ -1368,11 +1440,11 @@ class GcloudRouting(unittest.TestCase):
 
     def test_agent_session_keeps_changes_that_outlive_the_call_under_such_a_configuration(self):
         self.write_identity_configs()
-        for env, args in (({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["auth", "login"]),
-                          ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["auth", "login", "--cred-file=/tmp/key.json"]),
-                          ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["auth", "revoke"]),
-                          ({"GCLOUD_ACCOUNT": "theorem"}, ["config", "set", "project", "p"]),
-                          ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["config", "configurations", "activate", "box"])):
+        for env, args in (({"CLOUDSDK_ACTIVE_CONFIG_NAME": "work"}, ["auth", "login"]),
+                          ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "work"}, ["auth", "login", "--cred-file=/tmp/key.json"]),
+                          ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "work"}, ["auth", "revoke"]),
+                          ({"GCLOUD_ACCOUNT": "work"}, ["config", "set", "project", "p"]),
+                          ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "work"}, ["config", "configurations", "activate", "box"])):
             with self.subTest(env=env, args=args):
                 result = self.run_shim({**self.AGENT_MARKERS[0], **env}, args=args)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1380,10 +1452,10 @@ class GcloudRouting(unittest.TestCase):
 
     def test_a_persons_own_session_keeps_a_configuration_holding_his_login(self):
         self.write_identity_configs()
-        for env, args in (({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["auth", "print-access-token"]),
-                          ({"GCLOUD_ACCOUNT": "theorem"}, ["auth", "print-access-token"]),
+        for env, args in (({"CLOUDSDK_ACTIVE_CONFIG_NAME": "work"}, ["auth", "print-access-token"]),
+                          ({"GCLOUD_ACCOUNT": "work"}, ["auth", "print-access-token"]),
                           ({}, ["auth", "print-access-token", self.USER]),
-                          ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["auth", "login"])):
+                          ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "work"}, ["auth", "login"])):
             for ssh in ({}, {"SSH_CONNECTION": SSH_CONNECTION}, {"SSH_CONNECTION": SSH_CONNECTION, "SSH_TTY": SSH_TTY}):
                 with self.subTest(env=env, args=args, ssh=sorted(ssh)):
                     result = run_with_tty([str(SHIMS / "gcloud"), *args], env={**self.env, **ssh, **env})
@@ -1437,9 +1509,9 @@ class GcloudRouting(unittest.TestCase):
     def test_agent_session_passes_the_recorded_route_and_machine_accounts(self):
         self.write_identity_configs()
         cases = (
-            ({"CLOUDSDK_CORE_ACCOUNT": self.USER}, ["--configuration", "theorem", "auth", "print-access-token"]),
-            ({}, ["--configuration=theorem", "--account", self.USER, "projects", "list"]),
-            ({}, ["--configuration", "theorem", "auth", "print-access-token"]),
+            ({"CLOUDSDK_CORE_ACCOUNT": self.USER}, ["--configuration", "work", "auth", "print-access-token"]),
+            ({}, ["--configuration=work", "--account", self.USER, "projects", "list"]),
+            ({}, ["--configuration", "work", "auth", "print-access-token"]),
             ({"GCLOUD_ACCOUNT": "box"}, ["auth", "print-access-token"]),
             ({"CLOUDSDK_CORE_ACCOUNT": self.BOX}, ["auth", "print-access-token"]),
             ({}, ["auth", "print-access-token", f"--account={self.BOX}"]),
@@ -1458,8 +1530,8 @@ class GcloudRouting(unittest.TestCase):
         self.write_identity_configs()
         for env, args in (({"CLOUDSDK_CORE_ACCOUNT": self.USER}, ["auth", "print-access-token"]),
                           ({}, ["auth", "print-access-token", "--account", self.USER]),
-                          ({}, ["--configuration", "theorem", "auth", "print-access-token"]),
-                          ({"GCLOUD_ACCOUNT": "theorem"}, ["auth", "print-access-token"])):
+                          ({}, ["--configuration", "work", "auth", "print-access-token"]),
+                          ({"GCLOUD_ACCOUNT": "work"}, ["auth", "print-access-token"])):
             with self.subTest(env=env, args=args):
                 result = self.run_shim(env, args=args)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1472,12 +1544,12 @@ class GcloudRouting(unittest.TestCase):
         self.stub_gcloud_printing_kubeconfig()
         own = self.fake_home / ".kube" / "config.d"
         cases = (
-            (["container", "clusters", "get-credentials", "grade-us-west1", "--region", "us-west1",
-              "--project", "p"], "grade-us-west1"),
+            (["container", "clusters", "get-credentials", "example-cluster", "--region", "us-west1",
+              "--project", "p"], "example-cluster"),
             (["container", "clusters", "get-credentials", "--zone", "us-west1-a", "builds"], "builds"),
             (["--project", "p", "beta", "container", "clusters", "get-credentials", "-z", "z", "c1"], "c1"),
             (["container", "clusters", "get-credentials",
-              "projects/p/locations/us-west1/clusters/grade-us-west1"], "grade-us-west1"),
+              "projects/p/locations/us-west1/clusters/example-cluster"], "example-cluster"),
         )
         for marker in self.AGENT_MARKERS:
             for args, cluster in cases:
@@ -1491,7 +1563,7 @@ class GcloudRouting(unittest.TestCase):
 
     def test_get_credentials_keeps_a_chosen_kubeconfig_and_a_persons_shell(self):
         self.stub_gcloud_printing_kubeconfig()
-        args = ["container", "clusters", "get-credentials", "grade-us-west1", "--region", "us-west1"]
+        args = ["container", "clusters", "get-credentials", "example-cluster", "--region", "us-west1"]
         cases = (
             ({**self.AGENT_MARKERS[0], "KUBECONFIG": "/tmp/mine"}, "KUBECONFIG=/tmp/mine"),
             ({}, "KUBECONFIG=<unset>"),
@@ -1518,12 +1590,12 @@ class GcloudRouting(unittest.TestCase):
 
 class GcloudAzureCredentialOnGoogleVm(unittest.TestCase):
     """A config dir copied from an Azure box to a Google VM keeps the Azure box credential gcloud
-    stored, and gcloud reads it before the metadata server: LINUX-1248's own CLOUDSDK_CONFIG, moved
-    from sami-rocqperf to sami-devbox on 2026-11-03, failed every call with "Unable to retrieve
+    stored, and gcloud reads it before the metadata server: a session's own CLOUDSDK_CONFIG, moved
+    from an Azure box to a Google VM on 2026-11-03, failed every call with "Unable to retrieve
     Identity Pool subject token". On a Google VM the shim removes that entry from whichever dir the
     call uses, and nothing else; elsewhere it changes nothing."""
 
-    ACCOUNT = "dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com"
+    ACCOUNT = "box@example-project.iam.gserviceaccount.com"
     PERSON = "someone@example.com"
     AZURE = {"type": "external_account", "audience": "//iam.googleapis.com/projects/1/locations/global/"
              "workloadIdentityPools/azure/providers/entra", "token_url": "https://sts.googleapis.com/v1/token",
@@ -1650,8 +1722,8 @@ class GcloudAzureCredentialOnGoogleVm(unittest.TestCase):
             db.close()
 
     def test_an_unchanged_store_is_never_read_again(self) -> None:
-        """The shim's grep opened the credential store before every gcloud call, which the CWS rule
-        theorem_gcloud_credential_read reported 109 times in a week (2026-10-30..11-06). Off a
+        """The shim's grep opened the credential store before every gcloud call, which a runtime-security rule
+        on credential reads reported 109 times in a week (2026-10-30..11-06). Off a
         Google VM nothing opens the store at all; on one, a store a check found clean is not opened
         again."""
         shim, log = self.shim_counting_store_checks()
@@ -1671,8 +1743,8 @@ class GcloudAzureCredentialOnGoogleVm(unittest.TestCase):
 
     def test_a_changed_store_waits_for_the_next_boot_and_its_azure_entry_then_goes(self) -> None:
         """A clean check covers its config dir for the rest of the boot, even after the store
-        changes: on a Google VM nothing writes an Azure entry (only installers/gcloud-box.sh does, on
-        an Azure box), and until 73bc4345 every write to the store bought another read and another
+        changes: on a Google VM nothing writes an Azure entry (only the private overlay's
+        installers/gcloud-box.sh does, on an Azure box), and until 73bc4345 every write to the store bought another read and another
         CWS signal. So a dir copied from an Azure box over a path already checked this boot is
         noticed at the next boot; then the changed store is read again and the entry it gained is
         removed as before."""
@@ -1725,7 +1797,7 @@ class GcloudStorageParallelism(unittest.TestCase):
         self.home = self.root / "home"
         self.configs = self.home / ".config" / "gcloud" / "configurations"
         self.configs.mkdir(parents=True)
-        for name in ("box", "theorem"):
+        for name in ("box", "work"):
             (self.configs / f"config_{name}").write_text("[core]\naccount = a@b.iam.gserviceaccount.com\n",
                                                          encoding="utf-8")
         (self.home / ".config" / "gcloud" / "active_config").write_text("box\n", encoding="utf-8")
@@ -1748,7 +1820,7 @@ class GcloudStorageParallelism(unittest.TestCase):
     def test_storage_commands_get_the_default(self):
         for args in (["storage", "cp", "-r", "d", "gs://b/d"], ["storage", "rsync", "gs://b/d", "d"],
                      ["alpha", "storage", "ls", "gs://b"], ["--project", "p", "storage", "cat", "gs://b/o"],
-                     ["--configuration", "theorem", "storage", "rm", "gs://b/o"]):
+                     ["--configuration", "work", "storage", "rm", "gs://b/o"]):
             with self.subTest(args=args):
                 self.assertEqual(self.run_shim(args), (self.PROCESSES, self.UNSET))
 
@@ -1772,14 +1844,14 @@ class GcloudStorageParallelism(unittest.TestCase):
         """The environment outranks a configuration, so the shim sets nothing there either."""
         (self.configs / "config_box").write_text("[core]\nprocess_count = 1\n[storage]\n  process_count=24\n",
                                                  encoding="utf-8")
-        (self.configs / "config_theorem").write_text("[storage]\nthread_count = 2\n[core]\nprocess_count = 3\n",
+        (self.configs / "config_work").write_text("[storage]\nthread_count = 2\n[core]\nprocess_count = 3\n",
                                                      encoding="utf-8")
         cases = (
             ([], {}, self.UNSET),
-            (["--configuration", "theorem"], {}, self.PROCESSES),
-            (["--configuration=theorem", "--configuration="], {}, self.UNSET),
-            ([], {"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, self.PROCESSES),
-            ([], {"GCLOUD_ACCOUNT": "theorem"}, self.PROCESSES),
+            (["--configuration", "work"], {}, self.PROCESSES),
+            (["--configuration=work", "--configuration="], {}, self.UNSET),
+            ([], {"CLOUDSDK_ACTIVE_CONFIG_NAME": "work"}, self.PROCESSES),
+            ([], {"GCLOUD_ACCOUNT": "work"}, self.PROCESSES),
             ([], {"CLOUDSDK_CONFIG": str(self.root / "empty")}, self.PROCESSES),
         )
         for flags, env, expected in cases:
@@ -2100,7 +2172,7 @@ class GcloudLockedStoreRetry(unittest.TestCase):
     def test_any_groups_describe_list_and_get_iam_policy_are_run_again(self):
         """On 2026-11-03 at 01:52Z transcript-mirror.service failed when `compute instances
         describe` crashed on a locked credentials.db."""
-        for args in (["compute", "instances", "describe", "machcsl-gcp-4", "--zone", "us-east1-b"],
+        for args in (["compute", "instances", "describe", "example-vm-4", "--zone", "us-east1-b"],
                      ["--project", "p", "container", "clusters", "list"],
                      ["beta", "iam", "service-accounts", "keys", "list", "--iam-account=a@b"],
                      ["projects", "get-iam-policy", "p", "--format=json"]):
@@ -2225,7 +2297,7 @@ class GcloudLockLog(unittest.TestCase):
 class GcloudShimCopiesOnPath(unittest.TestCase):
     """Two copies of the shim on PATH must not take each other for the real gcloud: at 06:23Z on
     2026-11-03 a scratch copy ahead of shims/ and the installed shim called each other until an
-    agent box's 8192 processes were used up (dispatch://INFRA-993). A copy is skipped when it has
+    agent box's 8192 processes were used up. A copy is skipped when it has
     the same bytes or holds the shim's marker line (another version), and the real one runs."""
 
     def setUp(self) -> None:
@@ -2347,7 +2419,7 @@ class GcloudSessionConfig(unittest.TestCase):
         self.assertEqual(self.rows(self.copy / "credentials.db"), ["refresh-1"])
 
     def test_a_copy_older_than_the_active_configuration_is_copied_again(self) -> None:
-        """installers/gcloud-box.sh changes configuration box's account when the box's metadata server serves another
+        """The private overlay's installers/gcloud-box.sh changes configuration box's account when the box's metadata server serves another
         account (installers/agent-identity.sh). A copy made before that would ask the server for the old account, which
         it no longer serves, so a copy older than the active configuration's file is set aside and made again."""
         self.run_shim(["auth", "list"])
@@ -2447,16 +2519,16 @@ class GcloudSessionConfig(unittest.TestCase):
 
 
 class GcloudNonInteractiveSsh(unittest.TestCase):
-    """INFRA-1538: `ssh sami-devbox gcloud …` is an agent's command, not Sami's, so the
+    """`ssh devbox gcloud …` is an agent's command, not Sami's, so the
     agent-session rules apply to it, the shim selects the machine's own configuration for it, and
     the notice names the identity the call ENDED on — the first draft announced "the machine
     identity" before resolving one, and with active_config naming a person's configuration the
-    call ran as that person under that claim (review of INFRA-1538). A person's own session —
+    call ran as that person under that claim (found in review). A person's own session —
     one with a terminal, sshd's (SSH_TTY set) or a tmux pane's, whatever one command reads on
     stdin — and a person who sets AGENT_SHIM_PERSON=1, are unchanged."""
 
-    USER = "Sami@Theorem.dev"
-    BOX = "box-identity@theorem-agent-infra.iam.gserviceaccount.com"
+    USER = "Person@Example.com"
+    BOX = "box-identity@example-project.iam.gserviceaccount.com"
     setUp = GcloudRouting.setUp
     tearDown = GcloudRouting.tearDown
     write_user_adc = GcloudRouting.write_user_adc
@@ -2465,10 +2537,10 @@ class GcloudNonInteractiveSsh(unittest.TestCase):
 
     def write_identity_configs(self, box: bool = True) -> None:
         """A person's configuration active, as on a machine where Sami signed in."""
-        (self.configs_dir / "config_theorem").write_text(f"[core]\naccount = {self.USER}\n", encoding="utf-8")
+        (self.configs_dir / "config_work").write_text(f"[core]\naccount = {self.USER}\n", encoding="utf-8")
         if box:
             (self.configs_dir / "config_box").write_text(f"[core]\naccount = {self.BOX}\n", encoding="utf-8")
-        (self.cloudsdk_config / "active_config").write_text("theorem\n", encoding="utf-8")
+        (self.cloudsdk_config / "active_config").write_text("work\n", encoding="utf-8")
 
     def run_shim(self, extra_env: Mapping[str, str] | None = None, args: list[str] | None = None,
                  tty: bool = False) -> subprocess.CompletedProcess[str]:
@@ -2506,11 +2578,11 @@ class GcloudNonInteractiveSsh(unittest.TestCase):
 
     def test_an_explicitly_selected_human_configuration_is_named_as_itself(self) -> None:
         self.write_identity_configs()
-        result = self.run_shim(args=["--configuration", "theorem", "config", "list"])
+        result = self.run_shim(args=["--configuration", "work", "config", "list"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"configuration theorem, account {self.USER}", result.stderr)
+        self.assertIn(f"configuration work, account {self.USER}", result.stderr)
         self.assertNotIn("machine identity", result.stderr)
-        self.assertEqual(stub_argv(result), ["--configuration", "theorem", "config", "list"])
+        self.assertEqual(stub_argv(result), ["--configuration", "work", "config", "list"])
 
     def write_machine_configuration(self, name: str = "alt") -> None:
         (self.configs_dir / f"config_{name}").write_text(f"[core]\naccount = {self.SERVICE_ACCOUNT}\n",
@@ -2537,24 +2609,24 @@ class GcloudNonInteractiveSsh(unittest.TestCase):
     def test_an_environment_selected_human_configuration_is_refused(self) -> None:
         self.write_identity_configs()
         self.stub_gcloud_that_must_not_run()
-        for env, source in (({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, "CLOUDSDK_ACTIVE_CONFIG_NAME"),
-                            ({"GCLOUD_ACCOUNT": "theorem"}, "GCLOUD_ACCOUNT"),
-                            ({"GCLOUD_ACCOUNT": "theorem", "CLOUDSDK_ACTIVE_CONFIG_NAME": "box"}, "GCLOUD_ACCOUNT")):
+        for env, source in (({"CLOUDSDK_ACTIVE_CONFIG_NAME": "work"}, "CLOUDSDK_ACTIVE_CONFIG_NAME"),
+                            ({"GCLOUD_ACCOUNT": "work"}, "GCLOUD_ACCOUNT"),
+                            ({"GCLOUD_ACCOUNT": "work", "CLOUDSDK_ACTIVE_CONFIG_NAME": "box"}, "GCLOUD_ACCOUNT")):
             with self.subTest(env=env):
                 result = self.run_shim(env, args=["auth", "print-access-token"])
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertNotIn("SHOULD-NOT-RUN", result.stdout)
                 self.assertIn("gcloud shim: REFUSED in an agent session", result.stderr)
-                self.assertIn(f"Identity: {self.USER}, a person's own Google login, from the configuration theorem, "
+                self.assertIn(f"Identity: {self.USER}, a person's own Google login, from the configuration work, "
                               f"chosen by {source}.", result.stderr)
                 self.assertNotIn(self.NOTICE, result.stderr)
 
     def test_a_configuration_flag_beats_both_environment_selections(self) -> None:
         self.write_identity_configs()
         result = self.run_shim({"GCLOUD_ACCOUNT": "box", "CLOUDSDK_ACTIVE_CONFIG_NAME": "box"},
-                               args=["--configuration", "theorem", "config", "list"])
+                               args=["--configuration", "work", "config", "list"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"configuration theorem, account {self.USER}", result.stderr)
+        self.assertIn(f"configuration work, account {self.USER}", result.stderr)
 
     SERVICE_ACCOUNT = "alternate@p.iam.gserviceaccount.com"
 
@@ -2616,7 +2688,7 @@ class GcloudNonInteractiveSsh(unittest.TestCase):
                 result = self.run_shim(args=args)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("CONFIG=<unset>", result.stdout)
-                self.assertIn(f"configuration theorem, account {self.USER}", result.stderr)
+                self.assertIn(f"configuration work, account {self.USER}", result.stderr)
                 self.assertIn("outlives this call", result.stderr)
 
     def test_a_persons_ssh_session_is_the_person(self) -> None:

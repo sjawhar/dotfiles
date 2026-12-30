@@ -14,7 +14,6 @@ import os
 import shutil
 import stat
 import subprocess
-import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -55,7 +54,7 @@ class JjHarness(Harness):
         linker.chmod(linker.stat().st_mode | stat.S_IEXEC)
         fake_omp.write(self.upstream / "shims/omp")
         (self.upstream / "omp/plugins/omp-plugins.lock.json").write_text(
-            json.dumps({"plugins": {"dev-infra": {"version": "2.0.0"}}}) + "\n"
+            json.dumps({"plugins": {"example-plugin": {"version": "2.0.0"}}}) + "\n"
         )
         (self.upstream / ".gitignore").write_text(
             (self.upstream / ".gitignore").read_text() + "omp/plugins/installed_plugins.json\nomp/plugins/cache/\n"
@@ -65,9 +64,11 @@ class JjHarness(Harness):
         self.sh("git", "push", "-q", "origin", "HEAD:main", cwd=self.upstream)
 
         self.sh("jj", "git", "clone", "--quiet", "--colocate", str(self.origin), str(self.repo))
+        self.sh("git", "clone", "-q", str(self.overlay_origin), str(self.overlay))
+        (self.overlay / "secrets.local.env").write_text("X=1\n")
         installed = {
             "plugins": {
-                "dev-infra@verification-skills": [{"version": "1.0.0"}],
+                "example-plugin@example-skills": [{"version": "1.0.0"}],
             }
         }
         (self.repo / "omp/plugins/installed_plugins.json").write_text(json.dumps(installed))
@@ -76,7 +77,7 @@ class JjHarness(Harness):
         state = self.home.parent / "omp-state.json"
         os.environ["FAKE_OMP_STATE"] = str(state)
         fake_omp.write_state(state, {
-            "registrations": [["verification-skills", fake_omp.TEAM_SOURCE]],
+            "registrations": [["example-skills", fake_omp.EXAMPLE_SOURCE]],
             "version": "2.0.0",
         })
         self.local_a = self.repo / "secrets.human.d/LOCAL_A.env"
@@ -155,9 +156,8 @@ class JjFollow(JjHarness):
         self.assertIn("install", self.fake_log.read_text())
         self.assertIn("bun install --frozen-lockfile", self.fake_log.read_text())
         self.assertEqual([call["args"] for call in self.omp_calls()], [
-            ["plugin", "marketplace", "list"],
-            ["plugin", "marketplace", "update", "verification-skills"],
-            ["plugin", "upgrade", "dev-infra@verification-skills"],
+            ["plugin", "marketplace", "update", "example-skills"],
+            ["plugin", "upgrade", "example-plugin@example-skills"],
         ])
         self.assertEqual(
             status_calls,
@@ -286,6 +286,25 @@ class JjFollow(JjHarness):
         self.assertIn("only ~/.dotfiles may be moved", messages[0])
         self.assertEqual(self.origin_main(), self.target)
 
+    def test_a_dirty_overlay_behind_its_upstream_holds_the_sync(self) -> None:
+        parent = self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id")
+        self.commit_overlay("a new value", **{"dotfiles/env.sh": "EXAMPLE_HOST=devbox2\n"})
+        (self.overlay / "dotfiles/env.sh").write_text("EXAMPLE_HOST=edited-here\n")
+
+        messages = self.run_follow()
+
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("DOTFILES NOT FOLLOWING MAIN", messages[0].splitlines()[0])
+        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED", messages[0])
+        self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), parent)
+        self.assertEqual((self.overlay / "dotfiles/env.sh").read_text(), "EXAMPLE_HOST=edited-here\n")
+        self.no_tool_run()
+        self.sh("git", "checkout", "--", "dotfiles/env.sh", cwd=self.overlay)
+        cleared = self.run_follow(now=1_000_600.0)
+        self.assertEqual(len(cleared), 1, cleared)
+        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED cleared", cleared[0])
+        self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), self.target)
+
 
 class JjSyncFailures(JjHarness):
     def test_a_failed_fetch_waits_fetch_grace_runs_as_in_git_mode(self) -> None:
@@ -308,7 +327,7 @@ class JjSyncFailures(JjHarness):
         self.assertEqual(self.run_follow(), [])
 
         calls = self.omp_calls()
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 2)
         for call in calls:
             self.assertFalse(call["has_omp_profile"])
             self.assertFalse(call["has_pi_profile"])
@@ -365,7 +384,7 @@ class JjSyncFailures(JjHarness):
 
 class JjKnivesRegistry(RegistryCopy, JjHarness):
     """The registry render runs after the sync's move, as after git mode's fast-forward, and only a
-    run that reaches main judges its condition (dispatch://INFRA-3365, R5)."""
+    run that reaches main judges its condition."""
 
     def setUp(self) -> None:
         super().setUp()

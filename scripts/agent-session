@@ -128,9 +128,43 @@ export CLOUDSDK_CORE_DISABLE_FILE_LOGGING="${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:
 
 export CODEGRAPH_TELEMETRY="${CODEGRAPH_TELEMETRY:-0}"
 
-export OMP_CONTEXT=theorem
-
-export SLACK_POST_SECRET_NAME=THEOREM_BOT_SLACK_TOKEN
+# The private overlay (scripts/overlay-env.sh) names the work omp context and the broker secret
+# Envoy's slack_post posts with, and holds this launcher's hooks (agent-session.d, run before the
+# agent starts). The launcher forces both values, as it always did: a caller's
+# SLACK_POST_SECRET_NAME (a Legion pod's token) never survives into a session. A value the overlay
+# lacks is left out and said once, in one line, per launch.
+overlay_reader="${_agent_session_self%/*}/overlay-env.sh"
+[[ -r "$overlay_reader" ]] || overlay_reader="$DOTFILES_DIR/scripts/overlay-env.sh"
+# shellcheck source=SCRIPTDIR/overlay-env.sh
+. "$overlay_reader"
+unset SLACK_POST_SECRET_NAME
+overlay_lacks=()
+if ! dotfiles_overlay_file env.sh >/dev/null; then
+    overlay_lacks=("work omp context (OMP_DEFAULT_CONTEXT)" "Slack post secret name (SLACK_POST_SECRET_NAME)"
+        "hooks (agent-session.d)")
+else
+    if overlay_value="$(dotfiles_overlay_value OMP_DEFAULT_CONTEXT)" && [[ -n "$overlay_value" ]]; then
+        export OMP_CONTEXT="$overlay_value"
+    else
+        overlay_lacks+=("work omp context (OMP_DEFAULT_CONTEXT)")
+    fi
+    if overlay_value="$(dotfiles_overlay_value SLACK_POST_SECRET_NAME)" && [[ -n "$overlay_value" ]]; then
+        export SLACK_POST_SECRET_NAME="$overlay_value"
+    else
+        overlay_lacks+=("Slack post secret name (SLACK_POST_SECRET_NAME)")
+    fi
+fi
+case "${#overlay_lacks[@]}" in
+    0) ;;
+    1) dotfiles_overlay_missing "agent-session: the session's ${overlay_lacks[0]}" ;;
+    *)
+        overlay_last="${overlay_lacks[-1]}"
+        unset 'overlay_lacks[-1]'
+        printf -v overlay_list '%s, ' "${overlay_lacks[@]}"
+        dotfiles_overlay_missing "agent-session: each of the session's ${overlay_list%, } and $overlay_last"
+        ;;
+esac
+unset overlay_reader overlay_lacks overlay_value overlay_last overlay_list
 
 leak_check_switch="${_agent_session_self%/*}/leak-check.sh"
 [[ -r "$leak_check_switch" ]] || leak_check_switch="$DOTFILES_DIR/scripts/leak-check.sh"
@@ -553,8 +587,23 @@ if [[ "${agent##*/}" == omp ]]; then
     omp_probe_overlay "$prog"
 fi
 
-# shellcheck source=SCRIPTDIR/agent-spend-env.sh
-. "$DOTFILES_DIR/scripts/agent-spend-env.sh"
-agent_spend_env "$prog" "$@"
+# The private overlay's hooks, each sourced in name order with the agent's argv, so what a hook
+# exports reaches the agent. A hook that fails is named in one line; no hook stops a launch.
+run_session_hooks() {
+    local hook hook_rc
+    for hook in "$DOTFILES_DIR"/.secrets/dotfiles/agent-session.d/*.sh; do
+        [[ -f "$hook" && -r "$hook" ]] || continue
+        set +eu
+        # shellcheck source=/dev/null
+        . "$hook" "$@"
+        hook_rc=$?
+        set -euo pipefail
+        if (( hook_rc != 0 )); then
+            printf 'agent-session: the session hook %s exited %s; the session starts anyway\n' "$hook" "$hook_rc" >&2
+        fi
+    done
+}
+run_session_hooks "$prog" "$@"
+unset -f run_session_hooks
 
 exec "$DOTFILES_DIR/scripts/agent-secrets-session" "$prog" "$@"

@@ -27,8 +27,8 @@ swap_wanted=1
 if ! earlyoom_swap_ok; then
     swap_wanted=
     echo "omp-box-memory-guard: earlyoom is running without an '-s 100,...' that keeps it armed" >&2
-    echo "  with swap; NOT creating swap (it would disarm earlyoom). Land theorem-labs/agent-infra" >&2
-    echo "  PR #602 on this box first, then re-run. The slice memory.max and the guard still install." >&2
+    echo "  with swap; NOT creating swap (it would disarm earlyoom). Give earlyoom.service '-s 100,...'" >&2
+    echo "  in its arguments on this box first, then re-run. The slice memory.max and the guard still install." >&2
 fi
 
 if [ -n "$swap_wanted" ] && [ -e /etc/systemd/system/gce-disks.service ]; then

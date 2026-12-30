@@ -2,9 +2,10 @@
 """The local agent-secrets installer installs only when env.local names a broker.
 
 Technique: every subprocess has a private DOTFILES_DIR, HOME, and PATH. Its fixture copies the
-helper's unit and wrapper, while stubs first on PATH log systemctl state changes. The tested local
-installer is the checkout's own file, so its child installer uses the fixture unit without reaching
-the real user systemd manager.
+helper's unit and wrapper, links scripts/overlay-env.sh, and holds a private overlay whose env.sh
+names a broker, while stubs first on PATH log systemctl state changes. The tested local installer
+is the checkout's own file, so its child installer uses the fixture unit without reaching the real
+user systemd manager. The helper's marker hashes the unit, the wrapper and the overlay's URL.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from pathlib import Path
 
 DOTFILES = Path(__file__).resolve().parents[2]
 LOCAL_INSTALLER = DOTFILES / "installers" / "agent-secrets-local.sh"
+INSTALLER = DOTFILES / "installers" / "agent-secrets.sh"
 ROOT_INSTALLER = DOTFILES / "install.sh"
 UNIT_NAME = "agent-secrets-helper.service"
 
@@ -144,9 +146,11 @@ class AgentSecretsLocal(unittest.TestCase):
         self.agent_secrets.mkdir()
         for name in ("agent-secrets-helper.service", "agent-secrets-helper"):
             shutil.copy2(DOTFILES / "agent-secrets" / name, self.agent_secrets / name)
-        (self.agent_secrets / "broker.env").write_text(
-            "AGENT_SECRETS_URL=https://broker.example.invalid\n", encoding="utf-8"
-        )
+        (self.fixture / "scripts").mkdir()
+        (self.fixture / "scripts" / "overlay-env.sh").symlink_to(DOTFILES / "scripts" / "overlay-env.sh")
+        self.overlay_env = self.fixture / ".secrets" / "dotfiles" / "env.sh"
+        self.overlay_env.parent.mkdir(parents=True)
+        self.overlay_env.write_text("AGENT_SECRETS_URL=https://broker.example.invalid\n", encoding="utf-8")
         write_stub(self.stub_dir, "systemctl", SYSTEMCTL_STUB)
         write_stub(self.stub_dir, "mise", MISE_STUB)
         write_stub(self.stub_dir, "agent-secrets", AGENT_SECRETS_STUB)
@@ -250,8 +254,8 @@ class AgentSecretsLocal(unittest.TestCase):
     def change_wrapper(self) -> None:
         self.append_harmless_change(self.agent_secrets / "agent-secrets-helper")
 
-    def change_broker_env(self) -> None:
-        self.append_harmless_change(self.agent_secrets / "broker.env")
+    def change_overlay_url(self) -> None:
+        self.overlay_env.write_text("AGENT_SECRETS_URL=https://moved.example.invalid\n", encoding="utf-8")
 
     def assert_restarts_after_change(
         self, change: Callable[[], None], expected_marker_fragment: str | None = None
@@ -425,8 +429,8 @@ class AgentSecretsLocal(unittest.TestCase):
     def test_f_wrapper_change_restarts_without_sessions(self) -> None:
         self.assert_restarts_after_change(self.change_wrapper)
 
-    def test_f_broker_env_change_restarts_without_sessions(self) -> None:
-        self.assert_restarts_after_change(self.change_broker_env)
+    def test_f_overlay_url_change_restarts_without_sessions(self) -> None:
+        self.assert_restarts_after_change(self.change_overlay_url)
 
     def test_g_pin_change_with_sessions_does_not_restart(self) -> None:
         self.assert_defers_restart_after_change(self.change_pin)
@@ -437,8 +441,8 @@ class AgentSecretsLocal(unittest.TestCase):
     def test_g_wrapper_change_with_sessions_does_not_restart(self) -> None:
         self.assert_defers_restart_after_change(self.change_wrapper)
 
-    def test_g_broker_env_change_with_sessions_does_not_restart(self) -> None:
-        self.assert_defers_restart_after_change(self.change_broker_env)
+    def test_g_overlay_url_change_with_sessions_does_not_restart(self) -> None:
+        self.assert_defers_restart_after_change(self.change_overlay_url)
 
     def test_g_pin_change_sessions_call_fails_does_not_restart(self) -> None:
         new_calls = self.assert_keeps_helper_when_sessions_unanswered(
@@ -572,6 +576,30 @@ class AgentSecretsLocal(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_no_lifecycle_calls(self.calls()[before:])
         self.assert_positive_log()
+
+    def test_i2_without_the_overlay_env_local_still_installs_the_helper(self) -> None:
+        self.overlay_env.unlink()
+        self.write_env_local("AGENT_SECRETS_URL=https://broker.example.invalid\n")
+
+        result = self.run_local()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"systemctl --user enable --now {UNIT_NAME}", self.calls())
+        self.assertTrue(self.marker.is_file())
+
+    def test_m_the_installer_with_no_url_anywhere_is_refused_and_names_the_overlay(self) -> None:
+        """installers/agent-secrets.sh run alone (devbox/install.sh does) on a machine with neither
+        env.local nor the overlay: no unit, no systemctl call, exit 1, and one line on the overlay."""
+        self.overlay_env.unlink()
+
+        result = subprocess.run(["bash", str(INSTALLER)], capture_output=True, text=True,
+                                env=self.env, check=False, timeout=30)
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f"comes from the private overlay at {self.fixture}/.secrets/dotfiles", result.stderr)
+        self.assertFalse(os.path.lexists(self.unit))
+        self.assertFalse(any(UNIT_NAME in line for line in self.calls()))
+        self.assertFalse(self.marker.exists())
 
     def use_booting_helper(self, install: Path) -> None:
         write_stub(install / "bin", "agent-secrets-helper", BOOTING_HELPER_STUB)

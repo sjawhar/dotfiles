@@ -69,6 +69,8 @@ class AgentboxEnvoy(unittest.TestCase):
         write_stub(self.root / "dotfiles" / "scripts", "envoy-nats-seed", f'echo "{self.seed}"')
         (self.root / "dotfiles/scripts/agentbox-docker-snapshot").symlink_to(DOTFILES / "scripts/agentbox-docker-snapshot")
         (self.root / "dotfiles" / "agent-secrets").symlink_to(DOTFILES / "agent-secrets")
+        (self.root / "dotfiles" / "scripts").mkdir(parents=True, exist_ok=True)
+        (self.root / "dotfiles" / "scripts" / "overlay-env.sh").symlink_to(DOTFILES / "scripts" / "overlay-env.sh")
         self.run_args = self.root / "run-args"
         self.env = {
             "HOME": str(self.home),
@@ -98,7 +100,7 @@ class AgentboxEnvoy(unittest.TestCase):
         return [args[i + 1] for i, arg in enumerate(args) if arg == "-e"]
 
     def test_no_box_gets_an_envoy_connection_override(self) -> None:
-        for name, command in (("default profile", ("omp",)), ("named profile", ("omp", "--profile", "theorem"))):
+        for name, command in (("default profile", ("omp",)), ("named profile", ("omp", "--profile", "work"))):
             with self.subTest(name):
                 values = self.box_env(*command)
                 names = {value.split("=", 1)[0] for value in values}

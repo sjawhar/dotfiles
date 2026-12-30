@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../installers/lib.sh"
+export DOTFILES_DIR
+# shellcheck source=SCRIPTDIR/overlay-env.sh
+source "$(dirname "${BASH_SOURCE[0]}")/overlay-env.sh"
 
 if_changed=false
 if [[ $# -eq 1 && $1 == --if-changed ]]; then
@@ -10,10 +13,24 @@ elif [[ $# -ne 0 ]]; then
     exit 2
 fi
 
-source_file="${DOTFILES_DIR}/knives/repos.toml"
 registry="$HOME/.config/knives/repos.toml"
 record="${registry}.source-sha256"
 shown='~/.config/knives/repos.toml'
+if source_file="$(dotfiles_overlay_file knives/repos.toml)"; then
+    label=".secrets/dotfiles/knives/repos.toml"
+    commit="commit it in the overlay's own repository (git -C ${DOTFILES_DIR}/.secrets), and in ${DOTFILES_DIR}/knives/repos.toml as well unless it is a work entry"
+else
+    source_file="${DOTFILES_DIR}/knives/repos.toml"
+    label="knives/repos.toml"
+    commit="commit it (scripts/dotfiles-publish)"
+    rendered_from=""
+    [[ ! -f "$record" ]] || rendered_from="$(sed -n 's/^source //p' "$record")"
+    if [[ $rendered_from == */.secrets/dotfiles/knives/repos.toml ]]; then
+        dotfiles_overlay_missing "The knives registry that $shown holds"
+        echo "knives-registry-render: refused: $shown was rendered from the overlay's knives/repos.toml, so it keeps what it holds. To render ${DOTFILES_DIR}/knives/repos.toml there instead, remove $record and run scripts/knives-registry-render again." >&2
+        exit 4
+    fi
+fi
 mkdir -p "$HOME/.config/knives"
 sha="$(sha256sum <"$source_file")"
 sha="${sha%% *}"
@@ -46,7 +63,7 @@ record_text() {
 record_current() { [[ -f "$record" ]] && record_text | cmp -s - "$record"; }
 
 if $if_changed && plain_copy && record_current; then
-    echo "knives-registry-render: $shown unchanged: knives/repos.toml has sha256 $short, the workspaces path is $worktrees and this script has sha256 ${rule:0:12}, as at the last render; wrote nothing"
+    echo "knives-registry-render: $shown unchanged: $label has sha256 $short, the workspaces path is $worktrees and this script has sha256 ${rule:0:12}, as at the last render; wrote nothing"
     exit 0
 fi
 
@@ -63,10 +80,10 @@ if plain_copy && [[ -n "$last_written" ]]; then
     held="${held%% *}"
     if [[ "$held" != "$last_written" && "$held" != "$written" ]]; then
         {
-            echo "knives-registry-render: refused: $shown was edited by hand since this script last wrote it (sha256 ${last_written:0:12}; it now has sha256 ${held:0:12}), and writing the render of knives/repos.toml (sha256 $short) would delete that edit."
+            echo "knives-registry-render: refused: $shown was edited by hand since this script last wrote it (sha256 ${last_written:0:12}; it now has sha256 ${held:0:12}), and writing the render of $label (sha256 $short) would delete that edit."
             echo "Lines marked + are in $shown and not in the render; lines marked - are in the render and not in the copy:"
-            diff -u --label "render of knives/repos.toml" --label "$shown" <(render) "$registry" || true
-            echo "A registry entry belongs in ${DOTFILES_DIR}/knives/repos.toml, which every machine renders: move each + line there and commit it (scripts/dotfiles-publish), then remove $shown and run scripts/knives-registry-render to write it again. Until then the copy keeps what it holds, and knives reads it."
+            diff -u --label "render of $label" --label "$shown" <(render) "$registry" || true
+            echo "A registry entry belongs in $source_file, which every machine renders: move each + line there and $commit, then remove $shown and run scripts/knives-registry-render to write it again. Until then the copy keeps what it holds, and knives reads it."
         } >&2
         exit 3
     fi
@@ -79,12 +96,12 @@ render > "$rendered"
 written="$(sha256sum <"$rendered")"
 written="${written%% *}"
 if plain_copy && cmp -s "$rendered" "$registry"; then
-    did="$shown already held the render of knives/repos.toml (sha256 $short); wrote nothing to it"
+    did="$shown already held the render of $label (sha256 $short); wrote nothing to it"
 else
     chmod 644 "$rendered"
     mv -fT "$rendered" "$registry"
     rendered=""
-    did="wrote $shown from knives/repos.toml (sha256 $short)"
+    did="wrote $shown from $label (sha256 $short)"
 fi
 
 if ! record_current; then

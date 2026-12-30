@@ -24,9 +24,11 @@ working directory, and the text. Sources:
   dispatch-turn     a person typed it on Dispatch's Agents page and it reached the session as the
                     user's own turn. With --dispatch its author is checked against Dispatch.
   DISPATCH ...      with --dispatch: an answer, comment, message, approval or change request that
-                    --dispatch-user (default sami@theorem.dev) wrote in Dispatch, read from the
-                    Dispatch event feed on its live socket (GET /ws/live). These are not in any
-                    transcript as typed text. The live socket replays only its recent tail (about
+                    --dispatch-user wrote in Dispatch, read from the Dispatch event feed on its
+                    live socket (GET /ws/live). These are not in any transcript as typed text.
+                    --dispatch-user defaults to SAMI_SAID_DISPATCH_USER from the environment, else
+                    from the private overlay's env.sh; with neither, --dispatch refuses and exits 2.
+                    The live socket replays only its recent tail (about
                     200 events; the server bounds a resume to 256 events and 1 MiB), so --dispatch
                     serves a recent window. A window that reaches before the tail, or a feed that
                     cannot be read whole, prints no Dispatch row, says --dispatch FAILED on stderr
@@ -146,7 +148,8 @@ from pathlib import Path
 
 UTC = timezone.utc
 DEFAULT_SINCE = "24h"
-DEFAULT_DISPATCH_USER = "sami@theorem.dev"
+DISPATCH_USER_NAME = "SAMI_SAID_DISPATCH_USER"
+OVERLAY_ENV_SH = Path(__file__).resolve().parent / "overlay-env.sh"
 DEFAULT_DISPATCH_URL = "http://localhost:8766"
 SEEK_MARGIN = timedelta(minutes=30)
 SEEK_MIN_BYTES = 1 << 20
@@ -247,6 +250,28 @@ def die(msg: str, code: int = 2) -> None:
 
 def warn(msg: str) -> None:
     print(f"sami-said: {msg}", file=sys.stderr)
+
+
+def overlay_sh(function: str, argument: str) -> subprocess.CompletedProcess[str]:
+    """Run one function of scripts/overlay-env.sh on this checkout's private overlay (the caller's
+    DOTFILES_DIR, else this checkout), its stdout captured and its stderr passed on."""
+    env = {**os.environ, "DOTFILES_DIR": os.environ.get("DOTFILES_DIR") or str(OVERLAY_ENV_SH.parents[1])}
+    return subprocess.run(["sh", "-c", f'. "$0"; {function} "$1"', str(OVERLAY_ENV_SH), argument], env=env,
+                          stdout=subprocess.PIPE, text=True, timeout=10, check=False)
+
+
+def overlay_value(name: str) -> str | None:
+    """NAME's value in the private overlay's env.sh, or None when the overlay or NAME is missing."""
+    run = overlay_sh("dotfiles_overlay_value", name)
+    if run.returncode != 0:
+        return None
+    return run.stdout.rstrip("\n") or None
+
+
+def overlay_missing(what: str) -> None:
+    """Say on stderr, in one line, that WHAT comes from the private overlay this machine lacks."""
+    _ = overlay_sh("dotfiles_overlay_missing", what)
+
 
 
 def parse_when(value: str, now: datetime) -> datetime:
@@ -1402,10 +1427,10 @@ def dispatch_rows(cfg: DispatchConfig, user: str, since: datetime, until: dateti
 
 def owner_ref(e: dict, p: dict) -> str:
     if e.get("issue_key"):
-        return f"dispatch://{e['issue_key']}"
+        return str(e["issue_key"])
     project = e.get("project") or "?"
     doc = p.get("artifact_name") or p.get("block_artifact") or p.get("artifact_id") or e.get("artifact_id") or "?"
-    return f"dispatch://{project}/artifact/{doc}"
+    return f"{project}/artifact/{doc}"
 
 
 def dispatch_row(e: dict, t: datetime) -> Message | None:
@@ -1441,7 +1466,7 @@ def dispatch_row(e: dict, t: datetime) -> Message | None:
         target = str(p.get("target") or "")
         if target.startswith("session:"):
             session = Session(sid=target[len("session:"):])
-        ref = f"dispatch://{e['issue_key']}/message/{p.get('id')}" if e.get("issue_key") else f"message {p.get('id')} to {target}"
+        ref = f"{e['issue_key']}/message/{p.get('id')}" if e.get("issue_key") else f"message {p.get('id')} to {target}"
         return Message(t, "DISPATCH message", str(p.get("body") or ""), session, dispatch_id=p.get("id"), ref=ref,
                        context="broadcast" if p.get("broadcast_id") else None)
     if kind in ("artifact.approved", "artifact.changes_requested"):
@@ -1502,11 +1527,16 @@ def main() -> int:
     ap.add_argument("--max-chars", type=int, default=0, help="cut each message to N characters")
     ap.add_argument("--json", action="store_true", help="one JSON object per line")
     ap.add_argument("--dispatch", action="store_true", help="also list Dispatch answers, comments and messages")
-    ap.add_argument("--dispatch-user", default=DEFAULT_DISPATCH_USER, help=f"Dispatch login; default {DEFAULT_DISPATCH_USER}")
+    ap.add_argument("--dispatch-user", help=f"Dispatch login; default {DISPATCH_USER_NAME} from the environment or the private overlay")
     ap.add_argument("--agent-dir", action="append", default=[],
                     help="omp agent directory; default ~/.omp/agent and ~/.omp/profiles/*/agent (with this "
                          "option the transcript store is not asked for rule 9)")
     args = ap.parse_args()
+    if args.dispatch and not args.dispatch_user:
+        args.dispatch_user = os.environ.get(DISPATCH_USER_NAME) or overlay_value(DISPATCH_USER_NAME)
+        if not args.dispatch_user:
+            overlay_missing(f"sami-said: --dispatch needs the Dispatch login whose rows it lists; that login ({DISPATCH_USER_NAME}, or --dispatch-user)")
+            return 2
     started = time.monotonic()
     now = datetime.now(UTC)
     since = parse_when(args.since, now)

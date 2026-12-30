@@ -2,7 +2,7 @@
 """omp-session-active: active-work seconds of omp sessions, total and since a line.
 
 Active time sums every gap between two entries that is > 0 and <= --gap-minutes (default 30, the
-dispatch://INFRA-26 measurement rule: "gaps over 30 minutes left out"), after sorting all of a
+measurement rule "gaps over 30 minutes left out"), after sorting all of a
 file's timestamps — file order is not time order: a forked session's line-2 `type: "session"`
 header carries the fork time while its copied history keeps the original, earlier timestamps, and
 an Envoy/IRC `custom_message` entry carries the sender's own clock. --since-line N credits a gap

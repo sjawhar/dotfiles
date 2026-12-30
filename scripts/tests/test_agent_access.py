@@ -98,7 +98,6 @@ TIMED_CHECKS = {
     "kubectl": "kubectl",
     "secretsd_grants": "secrets",
     "agent_secrets_broker": "agent-secrets",
-    "dispatch": "dispatch",
 }
 PARTIAL_OUTPUT = {
     "aws": """echo '{"UserId": "AROA123:i-abc", "Arn": "arn:aws:sts::123:'""",
@@ -112,7 +111,6 @@ PARTIAL_OUTPUT = {
     "kubectl": '[[ "$1 $2" == "config current-context" ]] && { echo production; exit 0; }\necho "Username   arn:aws:sts::123:"',
     "secrets": f"printf %s {shlex.quote(SECRETS_SHIM_NOTICE)} >&2\nprintf 'SECRET GRANT\\tSCOPE\\n'",
     "agent-secrets": 'echo "agent-secrets: dialing the broker"',
-    "dispatch": 'echo "dispatch: contacting the server"',
 }
 FAILURE_PICKS = {
     "aws": ("aws", "first", "first"),
@@ -127,7 +125,6 @@ FAILURE_PICKS = {
     "kubectl auth whoami": ("kubectl", "first", "first"),
     "secretsd_grants": ("secretsd_grants", "last", "first"),
     "agent_secrets_broker": ("agent_secrets_broker", "whole", "whole"),
-    "dispatch": ("dispatch", "first", "first"),
 }
 
 
@@ -321,7 +318,7 @@ class AgentAccess(unittest.TestCase):
         self.assertIsInstance(rows, list)
         self.assertGreater(len(rows), 10)
         names = {row["name"] for row in rows}
-        for required in ("aws", "github_app", "dispatch", "modal"):
+        for required in ("aws", "github_app", "modal"):
             self.assertIn(required, names)
         for row in rows:
             for field in ("name", "status", "identity", "expiry", "command", "detail"):
@@ -430,7 +427,7 @@ fi
         gws_dir = self.home / ".config" / "gws"
         gws_dir.mkdir(parents=True)
         (gws_dir / "accounts.json").write_text(
-            json.dumps({name: {} for name in ("personal", "theorem", "trajectory")}), encoding="utf-8"
+            json.dumps({name: {} for name in ("personal", "work", "trajectory")}), encoding="utf-8"
         )
         write_stub(
             self.stub_dir,
@@ -485,8 +482,8 @@ fi
         self.assertEqual(rows["gcloud"]["status"], "live")
         self.assertEqual(rows["google_workspace_personal"]["status"], "live")
         self.assertEqual(rows["google_workspace_personal"]["identity"], "personal@example.com")
-        self.assertEqual(rows["google_workspace_theorem"]["status"], "live")
-        self.assertEqual(rows["google_workspace_theorem"]["identity"], "theorem@example.com")
+        self.assertEqual(rows["google_workspace_work"]["status"], "live")
+        self.assertEqual(rows["google_workspace_work"]["identity"], "work@example.com")
         self.assertEqual(rows["google_workspace_trajectory"]["status"], "live")
         self.assertEqual(rows["google_workspace_trajectory"]["identity"], "trajectory@example.com")
         self.assertEqual(rows["sentry"]["status"], "live")
@@ -534,12 +531,11 @@ fi
         )
         crashed = "ERROR: gcloud crashed (OperationalError): unable to open database file"
         write_stub(self.stub_dir, "aws", f"echo\necho {shlex.quote(expired)}\nexit 253")
-        write_stub(self.stub_dir, "dispatch", "printf '\\r\\ndispatch: not logged in\\n'\nexit 1")
         write_stub(self.stub_dir, "gcloud", f"printf ' \\t \\n'\necho {shlex.quote(crashed)}\nexit 1")
         result = self.run_access("--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = {row["name"]: row for row in json.loads(result.stdout)}
-        details = {"aws": expired, "dispatch": "dispatch: not logged in", "gcloud": crashed}
+        details = {"aws": expired, "gcloud": crashed}
         for name, detail in details.items():
             with self.subTest(check=name):
                 self.assertEqual((rows[name]["status"], rows[name]["detail"]), ("missing", detail))
@@ -861,18 +857,16 @@ fi
                 self.assertEqual((row["status"], row["detail"]), ("missing", detail))
 
     def test_live_answer_with_no_identity_line_reports_unknown(self) -> None:
-        """vercel and dispatch exiting 0 with no non-empty line report the identity `unknown`, as other checks do."""
+        """vercel exiting 0 with no non-empty line reports the identity `unknown`, as other checks do."""
         cases = {
             "no output": "exit 0",
             "only blank lines": "printf '\\n \\r\\n'",
         }
         for case, body in cases.items():
             write_stub(self.stub_dir, "vercel", body)
-            write_stub(self.stub_dir, "dispatch", body)
-            rows = self.access_rows()
-            for name in ("vercel", "dispatch"):
-                with self.subTest(case=case, check=name):
-                    self.assertEqual((rows[name]["status"], rows[name]["identity"]), ("live", "unknown"))
+            row = self.access_rows()["vercel"]
+            with self.subTest(case=case):
+                self.assertEqual((row["status"], row["identity"]), ("live", "unknown"))
 
     def test_broker_failure_detail_has_no_blank_lines(self) -> None:
         """agent-secrets' whole output is one line of its non-empty lines: a blank line before or between adds no space."""
@@ -951,24 +945,6 @@ fi
                     (row["status"], row["identity"]),
                     ("live", "arn:aws:sts::123:assumed-role/test/i-abc (context: unknown)"),
                 )
-
-    def test_dispatch_identity_is_stdout_and_a_failure_reports_stderr(self) -> None:
-        """A dispatch warning on stderr is not the identity; a failure reports stderr's first line, else stdout's."""
-        cases = {
-            "a warning on stderr before the identity": (
-                "echo 'dispatch: warning: config is old' >&2\necho 'session 01a20508 (Legion implementer)'",
-                ("live", "session 01a20508 (Legion implementer)", ""),
-            ),
-            "a failure with its error on stderr after stdout": (
-                "echo 'contacting the server'\necho 'dispatch: not logged in' >&2\nexit 1",
-                ("missing", "-", "dispatch: not logged in"),
-            ),
-        }
-        for case, (body, expected) in cases.items():
-            with self.subTest(case=case):
-                write_stub(self.stub_dir, "dispatch", f'[[ "$1" == whoami ]] || exit 2\n{body}')
-                row = self.access_rows()["dispatch"]
-                self.assertEqual((row["status"], row["identity"], row["detail"]), expected)
 
     def secretsd_row(self, stdout: str, stderr: str = "", code: int = 0) -> dict[str, str]:
         """Return the secretsd_grants row when `secrets grants` writes STDERR, then STDOUT, and exits CODE.
@@ -1219,6 +1195,27 @@ exit 2
         self.assertLess(names.index("anthropic_ant"), names.index("demo_platform"))
         demo = next(row for row in json.loads(result.stdout) if row["name"] == "demo_platform")
         self.assertEqual((demo["status"], demo["identity"]), ("live", "demo-identity"))
+
+    def test_a_dispatch_check_from_the_overlay_gives_one_dispatch_row(self) -> None:
+        """agent-access has no dispatch check of its own. The overlay's drop-in returns at once where
+        check_dispatch is already defined, else adds the check and its row: the row appears once."""
+        script = self.private_check_script(
+            "declare -F check_dispatch >/dev/null && return 0\n"
+            'check_dispatch() { row dispatch live demo-agent - "dispatch whoami" "from the private part"; }\n'
+            "extra_checks+=(check_dispatch)\n"
+            "extra_rows+=(dispatch)\n"
+        )
+        result = self.run_access("--json", script=script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [row for row in json.loads(result.stdout) if row["name"] == "dispatch"]
+        self.assertEqual([(row["status"], row["identity"]) for row in rows], [("live", "demo-agent")])
+        table = self.run_access(script=script)
+        self.assertEqual(table.returncode, 0, table.stderr)
+        self.assertEqual([line.split()[0] for line in table.stdout.splitlines() if line.split()].count("dispatch"), 1,
+                         table.stdout)
+        public = self.run_access("--json")
+        self.assertEqual(public.returncode, 0, public.stderr)
+        self.assertNotIn("dispatch", [row["name"] for row in json.loads(public.stdout)])
 
     def test_without_the_private_directory_only_the_public_checks_run(self) -> None:
         result = self.run_access("--json")
