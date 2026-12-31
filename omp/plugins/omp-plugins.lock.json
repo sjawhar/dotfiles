@@ -1,17 +1,17 @@
 {
   "plugins": {
     "superpowers": {
-      "version": "7.0.1",
+      "version": "7.1.0",
       "enabledFeatures": null,
       "enabled": true
     },
     "@bopstack/pi-codegraph": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "enabledFeatures": null,
       "enabled": true
     },
     "@sjawhar/opencode-knives": {
-      "version": "3.0.0",
+      "version": "7.9.1",
       "enabledFeatures": null,
       "enabled": true
     },
@@ -26,7 +26,7 @@
       "enabled": true
     },
     "secretsd": {
-      "version": "3.6.0",
+      "version": "3.8.15",
       "enabledFeatures": null,
       "enabled": true
     },
@@ -36,7 +36,7 @@
       "enabled": true
     },
     "gws-accounts": {
-      "version": "0.1.3",
+      "version": "0.2.1",
       "enabledFeatures": null,
       "enabled": true
     },
