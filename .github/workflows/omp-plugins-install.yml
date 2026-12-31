@@ -6,11 +6,13 @@ on:
     paths:
       - "omp/plugins/package.json"
       - "omp/plugins/bun.lock"
+      - "omp/plugins/omp-plugins.lock.json"
       - ".github/workflows/omp-plugins-install.yml"
   pull_request:
     paths:
       - "omp/plugins/package.json"
       - "omp/plugins/bun.lock"
+      - "omp/plugins/omp-plugins.lock.json"
       - ".github/workflows/omp-plugins-install.yml"
 
 permissions:
@@ -27,3 +29,21 @@ jobs:
       - name: bun install --frozen-lockfile with an empty cache
         working-directory: omp/plugins
         run: bun install --frozen-lockfile
+      - name: omp-plugins.lock.json names each bun-installed plugin at its installed version
+        working-directory: omp/plugins
+        run: |
+          set -o pipefail
+          names="$(jq -r --slurpfile lock omp-plugins.lock.json '.dependencies | keys[] | select($lock[0].plugins[.] != null)' package.json)"
+          [ -n "$names" ] || { echo "::error::no package.json dependency is in omp-plugins.lock.json, so nothing was compared"; exit 1; }
+          drift=0
+          while IFS= read -r name; do
+            locked="$(jq -r --arg n "$name" '.plugins[$n].version' omp-plugins.lock.json)"
+            installed="$(jq -r '.version // "none"' "node_modules/$name/package.json" 2>/dev/null || echo none)"
+            if [ "$locked" = "$installed" ]; then
+              echo "$name $locked"
+            else
+              echo "::error::omp-plugins.lock.json names $name $locked, and bun installed $installed"
+              drift=1
+            fi
+          done <<<"$names"
+          exit "$drift"
