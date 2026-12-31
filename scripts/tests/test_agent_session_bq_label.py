@@ -169,7 +169,8 @@ class Launcher:
                                      [flag, value, "query", LABEL, SQL])
 
         def test_every_argument_reaches_bq_as_it_was_given(self) -> None:
-            """The last case is SQL that starts with a comment: after `--`, bq takes it for the query, not a flag."""
+            """This checks only that the shim passes the arguments on unchanged. bq itself refuses the last case, SQL that
+            starts with `--`, with or without the shim."""
             for rest in (["--", SQL], ["""select "a", 'it''s', `b`, $HOME, \\"""], ["select 1,\n  2\n"], ["*"],
                          ["select * from d.t where x like '[ab]?'"], [""], ["", SQL, ""],
                          ["--", "--label=session:note\nselect 1"]):
