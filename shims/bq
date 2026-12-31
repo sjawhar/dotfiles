@@ -45,4 +45,49 @@ if [[ -z "$real" ]]; then
 fi
 
 export CLOUDSDK_CORE_DISABLE_FILE_LOGGING="${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:-1}"
-exec "$real" "$@"
+
+session_key='^[[:space:]]*session[[:space:]]*(:|$)'
+
+# A query after a lone `--` (`bq -- query ...`) gets no label.
+args=("$@")
+session="${OMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${DISPATCH_SESSION_ID:-}}}"
+query=-1
+labelled=""
+if [[ "$session" =~ ^[a-z0-9_-]{1,63}$ ]]; then
+	for ((i = 0; i < ${#args[@]}; i++)); do
+		arg="${args[i]}"
+		if [[ "$arg" != -* ]]; then
+			[[ "$query" -lt 0 ]] || continue
+			[[ "$arg" == query ]] || break
+			query=$i
+			continue
+		fi
+		[[ "$arg" != -- ]] || break
+		flag="${arg#-}"
+		flag="${flag#-}"
+		value="${flag#*=}"
+		if [[ "$flag" == *=* ]]; then
+			flag="${flag%%=*}"
+		else
+			case "$flag" in
+				alpha|api|api_version|apilog|application_default_credential_file|bigquery_discovery_api_key|\
+				bigqueryrc|ca_certificates_file|credential_file|dataset_id|discovery_file|flagfile|format|\
+				httplib2_debuglevel|job_id|job_property|label|location|log_dir|logger_levels|max_rows_per_request|\
+				oauth_access_token|profile_file|project_id|proxy_address|proxy_password|proxy_port|proxy_username|\
+				quota_project_id|request_reason|service_account|service_account_credential_file|\
+				service_account_private_key_file|service_account_private_key_password|stderrthreshold|trace|undefok|\
+				universe_domain|v|verbosity)
+					i=$((i + 1))
+					value="${args[i]:-}" ;;
+				*) continue ;;
+			esac
+		fi
+		case "$flag" in
+			label) [[ ! "$value" =~ $session_key ]] || labelled=1 ;;
+		esac
+	done
+fi
+if [[ "$query" -ge 0 && -z "$labelled" ]]; then
+	args=("${args[@]:0:query+1}" "--label=session:$session" "${args[@]:query+1}")
+fi
+exec "$real" ${args[@]+"${args[@]}"}

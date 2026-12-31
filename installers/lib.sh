@@ -49,7 +49,7 @@ ensure_command() {
     local name="$1" install_cmd="$2"
     local found
     found=$(command -v "$name" 2>/dev/null) || true
-    if [ -n "$found" ] && [[ "$found" != "${DOTFILES_DIR}/shims/"* ]]; then
+    if [ -n "$found" ] && [ -x "$found" ] && [[ "$found" != "${DOTFILES_DIR}/shims/"* ]]; then
         return 0
     fi
     echo "Installing ${name}..."

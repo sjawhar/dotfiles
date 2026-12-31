@@ -422,7 +422,8 @@ def utc_stamp(moment: datetime) -> str:
 def token_cache_locked():
     """Hold the lock over every token entry's writes: the mint's (get_token) and a check's
     record or drop (settle_checked_entry), so a check never replaces or removes an entry another
-    call wrote after the check began. It is never held across a network call."""
+    call wrote after the check began. It is held only to put entries in place: never across a
+    network call, a git run or a flush to disk, since every other call's check waits for it."""
     CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (CACHE_DIR / "tokens.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -483,13 +484,15 @@ def settle_checked_entry(cache_file: Path, token: str, checked_at: str | None) -
             if checked_at is None:
                 cache_file.unlink()
             else:
-                write_cache_file(cache_file, {**current, "checked_at": checked_at})
+                write_cache_file(cache_file, {**current, "checked_at": checked_at}, durable=False)
     except (OSError, ValueError, AppTokenError):
         pass
 
 
-def write_cache_file(cache_file: Path, data: dict[str, Any]) -> None:
-    """Atomically replace a mode-0600 JSON cache entry."""
+def write_cache_file(cache_file: Path, data: dict[str, Any], *, durable: bool = True) -> None:
+    """Atomically replace a mode-0600 JSON cache entry, flushed to disk first when durable. A
+    token entry is not: a torn or lost one is a miss that costs one mint, and it is written under
+    the lock every call's check waits for."""
     temporary_path: Path | None = None
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -502,7 +505,8 @@ def write_cache_file(cache_file: Path, data: dict[str, Any]) -> None:
         ) as temporary:
             temporary.write(json.dumps(data))
             temporary.flush()
-            os.fsync(temporary.fileno())
+            if durable:
+                os.fsync(temporary.fileno())
             temporary_path = Path(temporary.name)
         temporary_path.chmod(0o600)
         os.replace(temporary_path, cache_file)
@@ -1135,19 +1139,20 @@ def get_token(
     remember_covered_owners(app_id, covered)
     installation = installations.get(owner)
     try:
+        if not scope:
+            entries = [
+                (token_cache_file(profile, name), minted)
+                for name, minted in installations.items()
+                if name not in refused
+            ]
+        else:
+            entries = [(cache_file, installation)] if installation is not None else []
         with token_cache_locked():
-            if not scope:
-                for name, minted in installations.items():
-                    if name in refused:
-                        continue
-                    write_cache_file(
-                        token_cache_file(profile, name),
-                        {"token": minted["token"], "expires_at": minted["expires_at"], "checked_at": minted_at},
-                    )
-            elif installation is not None:
+            for entry_file, minted in entries:
                 write_cache_file(
-                    cache_file,
-                    {"token": installation["token"], "expires_at": installation["expires_at"], "checked_at": minted_at},
+                    entry_file,
+                    {"token": minted["token"], "expires_at": minted["expires_at"], "checked_at": minted_at},
+                    durable=False,
                 )
     except OSError as error:
         raise AppTokenError("failed to write credential cache") from error
