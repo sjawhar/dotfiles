@@ -33,11 +33,15 @@ A marketplace the private overlay's installer owns is left to it: that installer
 updater in the tools steps of scripts/dotfiles-sync and scripts/dotfiles-follow, and keeps its
 marketplaces current itself. CLAUDE_OVERLAY_MARKETPLACES names them, space-separated: the caller's
 value, else the overlay's env.sh, read through scripts/overlay-env.sh. For each name the run says so
-in one line, and makes no fetch, plugin update or install for it. Without the value, the run owns
-every marketplace, and says in one line (dotfiles_overlay_missing) that the value is missing.
+in one line, and makes no fetch, plugin update or install for it. An add registers a catalog under
+the name the catalog gives itself, which need not be the name that declares it: an add that lands on
+an owned name is taken back (add_marketplace). Without the value, the run owns every marketplace, and
+says in one line (dotfiles_overlay_missing) that the value is missing. When the overlay's value
+cannot be read, the run owns every marketplace too, and says why in one line of its own
+(overlay_owned): a missing, broken or stalled overlay never holds this update.
 
-The run exits 1 if any command fails, or if `claude` is missing while an installed plugin differs
-from its inline npm pin.
+The run exits 1 if any command fails, if an add lands on a name the overlay owns, or if `claude` is
+missing while an installed plugin differs from its inline npm pin.
 The `shims/claude` shim is a `claude` on PATH: wherever .bashrc
 set PATH it comes first, and where it finds no Claude Code each call exits 127, so a run that needs
 a call fails. That is meant: the root install.sh runs installers/claude.sh, which installs Claude
@@ -56,6 +60,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast
@@ -66,6 +71,7 @@ GITHUB_KEYS = {"source", "repo", "ref"}
 LEGION_MARKET = "legion-plugins"
 OVERLAY_MARKETS = "CLAUDE_OVERLAY_MARKETPLACES"
 OVERLAY_ENV_SH = Path(__file__).resolve().parent / "overlay-env.sh"
+OVERLAY_DEADLINE = 30  # seconds for the whole read of the overlay's value
 USER_SCOPE = ["--scope", "user"]
 JsonObject = dict[str, object]
 
@@ -102,29 +108,55 @@ def log(text: str) -> None:
     print(f"{NAME}: {text}", flush=True)
 
 
-def overlay_sh(dotfiles: Path, function: str, argument: str) -> subprocess.CompletedProcess[str] | None:
-    """Run one function of scripts/overlay-env.sh on the private overlay of DOTFILES, its stdout
-    captured and its stderr passed on; None when it could not run."""
+class OverlayUnread(Exception):
+    """Why scripts/overlay-env.sh gave no answer."""
+
+
+def overlay_sh(dotfiles: Path, function: str, argument: str, deadline: float) -> tuple[int, str]:
+    """Run one function of scripts/overlay-env.sh on the private overlay of DOTFILES, its stderr
+    passed on; its exit status and stdout. OverlayUnread when sh cannot start, the function still runs
+    at DEADLINE (a time.monotonic() value), or its stdout is not UTF-8."""
     try:
-        return subprocess.run(["sh", "-c", f'. "$0"; {function} "$1"', str(OVERLAY_ENV_SH), argument],
-                              env={**os.environ, "DOTFILES_DIR": str(dotfiles)}, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, text=True, timeout=30, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return None
+        found = subprocess.run(["sh", "-c", f'. "$0"; {function} "$1"', str(OVERLAY_ENV_SH), argument],
+                               env={**os.environ, "DOTFILES_DIR": str(dotfiles)}, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, timeout=max(deadline - time.monotonic(), 0), check=False)
+    except subprocess.TimeoutExpired:
+        raise OverlayUnread(f"{function} still ran when the read's {OVERLAY_DEADLINE} s were up") from None
+    except OSError as error:
+        raise OverlayUnread(f"sh could not start: {error}") from None
+    try:
+        return found.returncode, found.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        raise OverlayUnread(f"{function} printed bytes that are not UTF-8") from None
 
 
 def overlay_owned(dotfiles: Path) -> list[str]:
     """The marketplaces CLAUDE_OVERLAY_MARKETPLACES names: the caller's value, else the one in the
-    overlay's env.sh. With neither, [] and dotfiles_overlay_missing's one line on stderr."""
+    overlay's env.sh. With neither, [] and dotfiles_overlay_missing's one line on stderr.
+
+    dotfiles_overlay_value exits 0 with the value, or 1 when env.sh or the name is missing. When the
+    read fails instead (sh cannot start, the read still runs OVERLAY_DEADLINE seconds after it began,
+    another exit status, or stdout that is not UTF-8), [] as for a missing value, and one line on
+    stderr that says why: an overlay that cannot answer leaves no marketplace to its installer."""
     value = os.environ.get(OVERLAY_MARKETS, "")
-    if not value.strip():
-        found = overlay_sh(dotfiles, "dotfiles_overlay_value", OVERLAY_MARKETS)
-        value = found.stdout if found is not None and found.returncode == 0 else ""
-    owned = list(dict.fromkeys(value.split()))
-    if not owned:
-        _ = overlay_sh(dotfiles, "dotfiles_overlay_missing",
-                       f"{NAME}: this run leaves no marketplace to the overlay's installer, since the list "
-                       + f"of those it owns, {OVERLAY_MARKETS},")
+    if value.strip():
+        return list(dict.fromkeys(value.split()))
+    deadline = time.monotonic() + OVERLAY_DEADLINE
+    try:
+        status, value = overlay_sh(dotfiles, "dotfiles_overlay_value", OVERLAY_MARKETS, deadline)
+        if status not in (0, 1):
+            raise OverlayUnread(f"dotfiles_overlay_value exited {status}")
+        owned = list(dict.fromkeys(value.split())) if status == 0 else []
+        if not owned:
+            status, _ = overlay_sh(dotfiles, "dotfiles_overlay_missing",
+                                   f"{NAME}: this run leaves no marketplace to the overlay's installer, since "
+                                   + f"the list of those it owns, {OVERLAY_MARKETS},", deadline)
+            if status != 0:
+                raise OverlayUnread(f"dotfiles_overlay_missing exited {status}")
+    except OverlayUnread as error:
+        print(f"{NAME}: the overlay's {OVERLAY_MARKETS} could not be read ({error}), so this run leaves no "
+              + "marketplace to the overlay's installer", file=sys.stderr, flush=True)
+        return []
     return owned
 
 
@@ -137,13 +169,15 @@ class Claude:
         self.held: bytes | None = self.settings.read_bytes() if self.settings.exists() else None
         self.failures: list[str] = []
 
-    def run(self, args: list[str], *, sync_plugins: bool = False) -> str | None:
-        """Return stdout on success; on failure record the command, status and last output."""
+    def run(self, args: list[str], *, sync_plugins: bool = False, restore: bool = True) -> str | None:
+        """Return stdout on success; on failure record the command, status and last output. With
+        RESTORE false, the caller puts settings.json back."""
         env = {**self.env, "CLAUDE_CODE_SYNC_PLUGIN_INSTALL": "1"} if sync_plugins else self.env
         result = subprocess.run(
             ["claude", *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
         )
-        self.put_back()
+        if restore:
+            self.put_back()
         shown = "`claude " + " ".join(args) + "`"
         if result.returncode == 0:
             log(f"{shown} passed")
@@ -180,17 +214,84 @@ class Claude:
             log(f"{self.settings} changed during the run; left as it is")
             self.held = now
             return
+        self.replace(self.held)
+        log(f"put {self.settings} back as it was: Claude Code wrote the same settings in its own form")
+
+    def undeclare(self, names: list[str]) -> None:
+        """Give each of NAMES the extraKnownMarketplaces entry settings.json held before the run, or
+        none when it held none: a command declared it there, and the run takes that back. put_back
+        then judges what is left."""
+        if self.held is None or not names:
+            return
+        try:
+            found = as_object(cast(object, json.loads(self.settings.read_bytes())))
+            held = as_object(cast(object, json.loads(self.held)))
+        except (OSError, ValueError):
+            return
+        markets = found.get("extraKnownMarketplaces")
+        if not isinstance(markets, dict):
+            return
+        markets = cast(JsonObject, markets)
+        was = as_object(held.get("extraKnownMarketplaces"))
+        changed = False
+        for name in names:
+            if name in was and markets.get(name) != was[name]:
+                markets[name], changed = was[name], True
+            elif name not in was and name in markets:
+                del markets[name]
+                changed = True
+        if not changed:
+            return
+        if not markets and "extraKnownMarketplaces" not in held:
+            del found["extraKnownMarketplaces"]
+        self.replace(json.dumps(found, indent=2).encode("utf-8") + b"\n")
+
+    def replace(self, data: bytes) -> None:
+        """Write DATA to settings.json (to the file it links to) in one rename, with its mode."""
         target = self.settings.resolve()
         temporary = target.with_name(f".{target.name}.{os.getpid()}")
-        _ = temporary.write_bytes(self.held)
+        _ = temporary.write_bytes(data)
         shutil.copymode(target, temporary)
         _ = temporary.replace(target)
-        log(f"put {self.settings} back as it was: Claude Code wrote the same settings in its own form")
 
 
 def same_source(declared: JsonObject, registered: JsonObject) -> bool:
     """True when the registration has every field of the declaration, and the same ref or none."""
     return all(registered.get(key) == declared.get(key) for key in {*declared, "ref"})
+
+
+def add_marketplace(claude: Claude, config: Path, name: str, want: JsonObject, owned: list[str]) -> bool:
+    """`claude plugin marketplace add` of WANT, the github source settings.json declares for NAME;
+    True when it passed and NAME's plugins may be updated.
+
+    The add takes only `<repo>#<ref>`, and Claude Code registers the catalog there under the name the
+    catalog gives itself, which need not be NAME. When the add registers a name the overlay's
+    installer owns, this run has taken over what it leaves alone. It then puts back the declaration
+    the add wrote in settings.json for that name, removes the registration if the add made it (one
+    held before the add is left as it is), updates no plugin of NAME, and fails NAME in one line.
+    """
+    target = str(want["repo"]) + (f"#{want['ref']}" if want.get("ref") else "")
+    known = config / "plugins" / "known_marketplaces.json"
+    prior = read_object(known)
+    passed = claude.run(["plugin", "marketplace", "add", target], restore=False) is not None
+    try:
+        landed = [other for other, record in read_object(known).items()
+                  if other in owned and other != name and record != prior.get(other)
+                  and same_source(want, as_object(as_object(record).get("source")))]
+        claude.undeclare(landed)
+    finally:
+        claude.put_back()
+    for other in landed:
+        made = other not in prior
+        kept = "removes that registration" if made else "leaves its registration from before the add as it is"
+        reason = (f"{name}: the add of {target} registered it as {other}, which the overlay's installer owns "
+                  + f"({OVERLAY_MARKETS}): this run {kept}, takes back any declaration the add wrote for "
+                  + f"{other}, and updates no plugin of {name}")
+        claude.failures.append(reason)
+        log(reason)
+        if made:
+            _ = claude.run(["plugin", "marketplace", "remove", other])
+    return passed and not landed
 
 
 def legion_npm_pins(source: JsonObject) -> dict[str, str]:
@@ -342,11 +443,14 @@ def main() -> int:
                 claude.failures.append(f"{name}: registered as {have}, declared as {want}")
                 log(f"{name}: only a github source of a repo and a ref is registered again")
                 continue
-            target = str(want["repo"]) + (f"#{want['ref']}" if want.get("ref") else "")
-            fetch = ["plugin", "marketplace", "add", target]
-        else:
-            fetch = ["plugin", "marketplace", "update", name]
-        if claude.run(fetch) is None:
+            try:
+                if not add_marketplace(claude, config, name, want, owned):
+                    continue
+            except (OSError, ValueError) as error:
+                claude.failures.append(f"{name}: {error}")
+                log(f"{name}: {error}")
+                continue
+        elif claude.run(["plugin", "marketplace", "update", name]) is None:
             continue
         done.add(name)
         for plugin in plugins:
