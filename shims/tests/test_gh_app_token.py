@@ -1555,8 +1555,8 @@ class GhAppTokenTests(unittest.TestCase):
             return False
 
     def test_a_checks_record_is_not_flushed_to_disk(self):
-        """The record is good for a minute. It is written under the lock every call's check shares, which one check
-        waited 57.7 s for (sami-devpods, 2026-12-30), so the write adds no flush to the time that lock is held."""
+        """The record is good for a minute. It is written under the lock every call's check shares, so the write adds
+        no flush to the time that lock is held."""
         cache_file = self.cache_entry("sjawhar", "live-token", 61)
         syncs: list[bool] = []
         real_fsync = os.fsync

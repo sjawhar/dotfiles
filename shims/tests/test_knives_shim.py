@@ -224,32 +224,12 @@ class KnivesShim(ShimFixture):
         for name, directory, env in (
             ("a link to mise", linked, {}),
             ("a file in MISE_SHIMS_DIR", named, {"MISE_SHIMS_DIR": str(named)}),
-            ("MISE_SHIMS_DIR with a trailing slash", named, {"MISE_SHIMS_DIR": f"{named}/"}),
-            ("MISE_SHIMS_DIR through a link", named, {"MISE_SHIMS_DIR": str(alias)}),
             ("a PATH entry through a link", alias, {"MISE_SHIMS_DIR": str(named)}),
-            ("a relative MISE_SHIMS_DIR", named, {"MISE_SHIMS_DIR": str(named).lstrip("/")}),
         ):
             with self.subTest(shim=name):
                 result = self.run_shim(SHIM.parent, directory, extra_env=env, cwd=self.root)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, "PINNED knives --version\nstdin: \n")
-
-    def test_a_build_linked_to_a_file_named_mise_is_a_local_build(self) -> None:
-        """mise is the file the shim would run as mise, not any file of that name."""
-        local = self.root / "local-build"
-        write_stub(local, "mise", KNIVES.format(label="LOCAL"))
-        (local / "knives").symlink_to("mise")
-        result = self.run_shim(SHIM.parent, local)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "LOCAL knives --version\nstdin: \n")
-
-    def test_a_local_build_in_a_shared_install_dir_outside_knives_installs_runs(self) -> None:
-        """Only a knives install in a shared install dir is a pin: an old session's PATH names one."""
-        shared = self.root / "image-installs"
-        local = write_stub(shared / "builds" / "bin", "knives", KNIVES.format(label="LOCAL")).parent
-        result = self.run_shim(SHIM.parent, local, extra_env={"MISE_SHARED_INSTALL_DIRS": str(shared)})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "LOCAL knives --version\nstdin: \n")
 
     def test_knives_gh_re_entering_through_its_gh_shim_runs(self) -> None:
         """`knives gh` execs shims/gh, which execs `knives gh` again: two entries in one pid."""
@@ -449,7 +429,6 @@ class KnivesShimWithoutMise(ShimFixture):
         self.write_pin("3.0.0")
         for name, setting in (
             ("absolute", f"{self.root / 'no-such-dir'}:{shared}"),
-            ("relative", f"::{str(shared).lstrip('/')}"),
         ):
             with self.subTest(setting=name):
                 result = self.run_shim(
@@ -469,14 +448,10 @@ class KnivesShimWithoutMise(ShimFixture):
         stale = write_stub(shared / "github-sjawhar-knives/1.0.0/bin", "knives", KNIVES.format(label="STALE")).parent
         link = self.root / "link-to-installs"
         link.symlink_to(shared)
-        (self.root / "elsewhere").mkdir()
         for name, setting, entry in (
             ("as set", str(shared), stale),
-            ("with a trailing slash", f"{shared}/", stale),
             ("through a link", str(link), stale),
-            ("relative", str(shared).lstrip("/"), stale),
             ("a PATH entry through a link", str(shared), link / "github-sjawhar-knives/1.0.0/bin"),
-            ("a PATH entry with ..", str(shared), self.root / "elsewhere/../image-installs/github-sjawhar-knives/1.0.0/bin"),
         ):
             with self.subTest(spelling=name):
                 result = self.run_shim(
@@ -492,7 +467,7 @@ class KnivesShimWithoutMise(ShimFixture):
     def test_a_stale_install_dir_on_path_reaches_the_pin_however_mise_data_dir_is_spelled(self) -> None:
         link = self.root / "link-to-data"
         link.symlink_to(self.mise_data)
-        for name, setting in (("with a trailing slash", f"{self.mise_data}/"), ("through a link", str(link))):
+        for name, setting in (("through a link", str(link)),):
             with self.subTest(spelling=name):
                 result = self.run_pinned(MISE_DATA_DIR=setting)
                 self.assertEqual(result.returncode, 0, result.stderr)

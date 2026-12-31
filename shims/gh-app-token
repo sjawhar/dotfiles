@@ -492,8 +492,7 @@ def settle_checked_entry(cache_file: Path, token: str, checked_at: str | None) -
 def write_cache_file(cache_file: Path, data: dict[str, Any], *, durable: bool = True) -> None:
     """Atomically replace a mode-0600 JSON cache entry, flushed to disk first when durable. A
     token entry is not: a torn or lost one is a miss that costs one mint, and it is written under
-    the lock every call's check waits for, which one check waited 57.7 s for (sami-devpods,
-    2026-12-30)."""
+    the lock every call's check waits for."""
     temporary_path: Path | None = None
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)

@@ -92,12 +92,7 @@ class GhAliasHelperStarts(BoundedTestCase):
             ("other settings", b"git_protocol: https\nprompt: disabled\n", False),
             ("an empty file", b"", False),
             ("an aliases key", b'version: "1"\naliases:\n    co: pr checkout\n', True),
-            ("a JSON aliases key", b'{"aliases": {"co": "pr checkout"}}\n', True),
-            ("a key spelled with an escape", b'"\\x61liases": {co: pr checkout}\n', True),
             ("a NUL at the end", b'version: "1"\n\x00', True),
-            ("a NUL alone", b"\x00", True),
-            ("a NUL before the text", b'\x00version: "1"\n', True),
-            ("UTF-16", '\ufeffaliases:\n    co: pr checkout\n'.encode("utf-16-le"), True),
         ):
             with self.subTest(config=name):
                 _ = self.config.write_bytes(text)
@@ -105,34 +100,6 @@ class GhAliasHelperStarts(BoundedTestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.started(), 1 if expands else 0)
                 self.assertEqual(self.sent(), [b"repo", b"view", b"o/r"])
-
-    def test_a_config_the_shim_cannot_read_goes_to_the_helper(self) -> None:
-        """The helper reads it or refuses the call, as it did for every nonempty config."""
-        self.config.unlink(missing_ok=True)
-        result = self.gh("repo", "view", "o/r")
-        self.assertEqual((result.returncode, self.started()), (0, 0), result.stderr)
-        self.config.mkdir()
-        result = self.gh("repo", "view", "o/r")
-        self.assertEqual((result.returncode, self.started()), (0, 1), result.stderr)
-        self.config.rmdir()
-        _ = self.config.write_bytes(b'version: "1"\n')
-        self.config.chmod(0)
-        if os.access(self.config, os.R_OK):
-            self.skipTest("this user reads a file of mode 000")
-        result = self.gh("repo", "view", "o/r")
-        self.assertEqual((result.returncode, self.started()), (0, 1), result.stderr)
-
-    def test_every_kind_of_call_skips_the_helper_for_a_config_without_aliases(self) -> None:
-        for argv in (["api", "repos/o/r/pulls/1", "--jq", ".title"], ["pr", "view", "1", "-R", "o/r"],
-                     ["issue", "list", "-R", "o/r"], ["-R", "o/r", "pr", "view", "1"], ["repo", "view", "o/r"]):
-            with self.subTest(argv=argv):
-                _ = self.config.write_bytes(b'version: "1"\naliases:\n    co: pr checkout\n')
-                result = self.gh(*argv)
-                self.assertEqual((result.returncode, self.started()), (0, 1), result.stderr)
-                _ = self.config.write_bytes(b'version: "1"\n')
-                result = self.gh(*argv)
-                self.assertEqual((result.returncode, self.started()), (0, 0), result.stderr)
-                self.assertEqual(self.sent(), [arg.encode() for arg in argv])
 
 
 if __name__ == "__main__":

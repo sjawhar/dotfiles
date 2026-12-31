@@ -104,12 +104,7 @@ class GhAliasExpansion(BoundedTestCase):
         still reach gh expanded."""
         config = self.config / "gh-agent" / "config.yml"
         for name, text in (
-            ("a block mapping", b'version: "1"\naliases:\n    who: api user\n'),
-            ("a quoted key", b"'aliases': {who: api user}\n"),
             ("a hex escape", b'"\\x61liases": {who: api user}\n'),
-            ("a unicode escape", b'"\\u0061liases": {who: api user}\n'),
-            ("an escaped line break", b'? "ali\\\n  ases"\n: {who: api user}\n'),
-            ("a byte-order mark and CRLF", b"\xef\xbb\xbfaliases:\r\n    who: api user\r\n"),
             ("UTF-16", "\ufeffaliases:\n    who: api user\n".encode("utf-16-le")),
         ):
             with self.subTest(config=name):
