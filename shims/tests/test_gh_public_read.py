@@ -272,7 +272,7 @@ class GhPublicRead(BoundedTestCase):
             ["search", "repos", "--", "--help"],
             ["api", "-H", "Authorization: token caller-secret-value", "repos/o/r"],
         )
-        local = (["--version"], ["help"], ["version"], ["pr", "list", "--help"], ["api", "-X", "GET", "-h"])
+        local = (["--version"], ["help"], ["version"], ["pr", "list", "--help"], ["api", "-X", "GET", "-h"], ["auth", "status"])
         for name, env, why in (
             ("bypass", {**self.agent, "KNIVES_GH_BYPASS": "1"}, "KNIVES_GH_BYPASS is set"),
             ("no knives", no_knives, "no knives is on PATH"),

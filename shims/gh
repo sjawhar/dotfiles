@@ -397,7 +397,8 @@ if [[ -z "${KNIVES_GH_BYPASS:-}" ]] && command -v knives > /dev/null 2>&1; then
     _launch=(knives gh --)
 fi
 
-if ((_gh_agent)) && [[ "${_launch[0]}" != knives && -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]] &&
+# gh auth status, the one gh auth call an agent makes (above), is there to name the placeholder login.
+if ((_gh_agent)) && [[ "${_launch[0]}" != knives && -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" && "${1:-}" != auth ]] &&
     ! gh_shim_local_command "$@"; then
     if [[ -n "${KNIVES_GH_BYPASS:-}" ]]; then
         _why="KNIVES_GH_BYPASS is set, so knives gh does not route this call to a GitHub App token"
