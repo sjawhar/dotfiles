@@ -107,7 +107,6 @@ def problems(command: list[str], dotfiles_dir_set: bool = True) -> list[str]:
 
 
 def asked_name(command: list[str]) -> str:
-    """The name a command asks the broker for: the argument after its client, agent-secrets or secrets."""
     return next(command[i + 1] for i, arg in enumerate(command) if arg in ("agent-secrets", "secrets"))
 
 
@@ -129,11 +128,8 @@ def gws_broker_tiers() -> list[tuple[str, str, list[str]]]:
     return tiers
 
 
-def mailbox_gws_name_problems(account: str, key: str, command: list[str]) -> list[str]:
-    """A personal or wren mailbox command asks the broker for the name its gws tier (MAILBOX_GWS_TIERS)
-    asks, and mailbox __mint --env reads that name."""
-    tier_command = cast(list[str], json.loads((DOTFILES / "gws" / "accounts.json").read_text())[account]["tiers"][MAILBOX_GWS_TIERS[key]]["command"])
-    want, asked, env = asked_name(tier_command), asked_name(command), command[command.index("--env") + 1]
+def mailbox_gws_name_problems(account: str, key: str, command: list[str], want: str) -> list[str]:
+    asked, env = asked_name(command), command[command.index("--env") + 1]
     found: list[str] = []
     if asked != want:
         found.append(f"mailbox {account} {key} asks the broker for {asked}, and its gws tier asks for {want}")
@@ -142,9 +138,14 @@ def mailbox_gws_name_problems(account: str, key: str, command: list[str]) -> lis
     return found
 
 
-def mailbox_gws_commands() -> list[tuple[str, str, list[str]]]:
+def mailbox_gws_commands() -> list[tuple[str, str, list[str], str]]:
     mailbox = tomllib.loads((DOTFILES / "mailbox.toml").read_text())
-    return [(account, key, cast(list[str], mailbox["accounts"][account][key])) for account in ("personal", "wren") for key in MAILBOX_GWS_TIERS]
+    gws = cast(dict[str, dict[str, dict[str, dict[str, list[str]]]]], json.loads((DOTFILES / "gws" / "accounts.json").read_text()))
+    return [
+        (account, key, cast(list[str], mailbox["accounts"][account][key]), asked_name(gws[account]["tiers"][tier]["command"]))
+        for account in ("personal", "wren")
+        for key, tier in MAILBOX_GWS_TIERS.items()
+    ]
 
 
 class BrokerCallersTest(unittest.TestCase):
@@ -192,15 +193,15 @@ class BrokerCallersTest(unittest.TestCase):
         self.assertTrue(any("gws-accounts reads" in problem for problem in gws_tier_name_problems(account, tier, planted)))
 
     def test_each_personal_and_wren_mailbox_command_asks_for_its_gws_tier_s_name(self) -> None:
-        for account, key, command in mailbox_gws_commands():
+        for account, key, command, want in mailbox_gws_commands():
             with self.subTest(account=account, command=key):
-                self.assertEqual(mailbox_gws_name_problems(account, key, command), [])
+                self.assertEqual(mailbox_gws_name_problems(account, key, command, want), [])
 
     def test_a_mailbox_command_that_asks_for_another_name_than_its_gws_tier_is_caught(self) -> None:
-        account, key, command = mailbox_gws_commands()[0]
+        account, key, command, want = mailbox_gws_commands()[0]
         planted = list(command)
         planted[command.index("agent-secrets") + 1] = planted[command.index("--env") + 1] = "SAMI_" + asked_name(command)
-        found = mailbox_gws_name_problems(account, key, planted)
+        found = mailbox_gws_name_problems(account, key, planted, want)
         self.assertEqual(sum("and its gws tier asks" in problem for problem in found), 2, found)
 
 
