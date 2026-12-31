@@ -20,11 +20,12 @@ Left running (keep):
   - a process the broker started (its child): omp 19's broker stops a session-mode service itself when the session's
     lease on it ends, and keeps a persist one; omp 18's session-mode services stay too;
   - what each of those started: its children, the members of the process sessions they lead and, for a detached
-    service or an omp 18 persist one, every process with the service's OMP_SESSION_ID and PI_TOOL_CALL_ID (the bash
-    tool call that started it). The last catches a daemon a service starts the way `ssh -f` does: a second fork into
-    a session of its own, its parent gone, its output elsewhere, only its environment kept. omp 18's persist service
-    is known by its record, the meta.json its broker writes beside output.log, under the runtime directory in the
-    broker's OMP_DAEMON_RUNTIME_DIR.
+    service or a persist one, every process with the service's OMP_SESSION_ID and PI_TOOL_CALL_ID (the bash tool
+    call that started it). The last catches a daemon a service starts the way `ssh -f` does: a second fork into a
+    session of its own, its parent gone, its output elsewhere, only its environment kept. omp 19's persist service is
+    known by its row in the units table of <daemon dir>/daemon.db, the daemon directory found from the broker's
+    environment in omp 19's order; omp 18's by its record, the meta.json its broker writes beside output.log, under
+    the runtime directory in the broker's OMP_DAEMON_RUNTIME_DIR.
 Stopped: every other process, such as the session's tool processes.
 
 The session is the OMP_SESSION_ID most brokers in the scope carry (an omp gives the broker it starts its own), else
@@ -34,17 +35,24 @@ Output, tab-separated, one line each: `session <id or empty>`, then `keep <pid> 
 """
 
 import collections
+import contextlib
 import json
 import os
+import pathlib
 import re
+import sqlite3
 import sys
+from typing import cast
 
+OMP_19_BROKER = b"__omp_worker_daemon"
 OMP_18_BROKER = b"__omp_worker_daemon_broker"
-BROKERS = (b"__omp_worker_daemon", OMP_18_BROKER)
+BROKERS = (OMP_19_BROKER, OMP_18_BROKER)
 DETACHED_LOG = re.compile(r"^(/.+/(?:units|daemons)/([^/]+))/output(?:\.previous)?\.log(?: \(deleted\))?$")
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-WANTED = ("OMP_SESSION_ID", "PI_TOOL_CALL_ID", "OMP_DAEMON_RUNTIME_DIR")
+WANTED = ("OMP_SESSION_ID", "PI_TOOL_CALL_ID", "OMP_DAEMON_RUNTIME_DIR", "OMP_DAEMON_DIR", "XDG_STATE_HOME",
+          "OMP_CONFIG_ROOT", "PI_CONFIG_DIR", "HOME")
 RECORD_SLACK_S = 60
+START_TOLERANCE_MS = 1000
 Record = dict[str, object]
 
 
@@ -142,6 +150,55 @@ def records(runtime: str, wanted: dict[int, Proc]) -> dict[int, Record]:
     return found
 
 
+def daemon_dir(broker: Proc) -> str:
+    """omp 19's daemon directory for BROKER, in release 1's order (daemon/paths.ts daemonDir, utils dirs.ts
+    getDaemonDir)."""
+    env = broker.env
+    try:
+        cwd = os.readlink(f"/proc/{broker.pid}/cwd")
+    except OSError:
+        cwd = "/"
+    if env.get("OMP_DAEMON_DIR"):
+        return os.path.normpath(os.path.join(cwd, env["OMP_DAEMON_DIR"]))
+    home = env.get("HOME", "")
+    xdg = env.get("XDG_STATE_HOME", "")
+    root = os.path.normpath(os.path.join(cwd, xdg, "omp")) if xdg else ""
+    if not (root and os.path.exists(root)):
+        root = env.get("OMP_CONFIG_ROOT", "").strip()
+        if root == "~" or root.startswith(("~/", "~\\")):
+            root = home + root[1:]
+        if not os.path.isabs(root):
+            root = os.path.join(home, env.get("PI_CONFIG_DIR") or ".omp")
+    return os.path.normpath(os.path.join(root, "run", "daemon"))
+
+
+def units(db: str, wanted: dict[int, Proc]) -> dict[int, Record]:
+    """omp 19's unit of each process in WANTED, from the units table in DB, matched by pid and start (pid_started_at,
+    ms since the epoch, within omp's tolerance)."""
+    found: dict[int, Record] = {}
+    if not os.path.isfile(db):
+        return found
+    _, btime = boot()
+    hz = os.sysconf("SC_CLK_TCK")
+    try:
+        with contextlib.closing(sqlite3.connect(f"{pathlib.Path(db).as_uri()}?mode=ro", uri=True, timeout=2)) as conn:
+            rows: list[tuple[object, ...]] = conn.execute(
+                "SELECT pid, pid_started_at, label, policy FROM units WHERE pid IS NOT NULL").fetchall()
+    except sqlite3.Error:
+        return found
+    for pid, started, label, policy in rows:
+        proc = wanted.get(pid) if isinstance(pid, int) else None
+        if not proc or isinstance(started, int) and abs(started - (btime + proc.start / hz) * 1000) > START_TOLERANCE_MS:
+            continue
+        try:
+            loaded: object = json.loads(policy) if isinstance(policy, str) else None
+        except ValueError:
+            continue
+        hold = cast(dict[str, object], loaded).get("hold") if isinstance(loaded, dict) else None
+        found[proc.pid] = {"name": label, "persist": hold == "persist", "detached": hold == "detached"}
+    return found
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: omp-scope-leftovers CGROUP_DIR", file=sys.stderr)
@@ -197,14 +254,19 @@ def main() -> int:
             hold(family(pid, by_call=False), f"a process of session {proc.session}")
     roots = [pid for pid, proc in sorted(procs.items()) if proc.ppid in brokers and pid not in keep]
     own: dict[str, dict[int, Proc]] = collections.defaultdict(dict)
+    served: dict[str, dict[int, Proc]] = collections.defaultdict(dict)
     for root in roots:
         broker = procs[procs[root].ppid]
         runtime = broker.env.get("OMP_DAEMON_RUNTIME_DIR", "")
         if runtime and OMP_18_BROKER in broker.argv:
             own[runtime][root] = procs[root]
+        elif OMP_19_BROKER in broker.argv:
+            served[os.path.join(daemon_dir(broker), "daemon.db")][root] = procs[root]
     found: dict[int, Record] = {}
     for runtime, wanted in own.items():
         found.update(records(runtime, wanted))
+    for db, wanted in served.items():
+        found.update(units(db, wanted))
     for root in roots:
         record = found.get(root, {})
         if record.get("detached") or record.get("persist"):

@@ -103,9 +103,11 @@ class OmpInstallerOnDarwin(unittest.TestCase):
             ("a user's file", "mine\n", True),
             ("a link to the user's file", mine, True),
             ("a dangling link elsewhere", self.root / "gone.ts", True),
+            ("a dangling link out of the dotfiles", ours / ".." / ".." / ".." / "gone.ts", True),
             ("the dotfiles' link", ours / "viewport.ts", False),
             ("the live checkout's link", self.root / "home" / ".dotfiles" / "omp" / "extensions" / "viewport.ts", False),
             ("a dangling link into the dotfiles", ours / "gone.ts", False),
+            ("a dangling link elsewhere in the dotfiles", REPO / "omp" / "gone.ts", False),
             ("nothing", None, False),
         )
         for entry in ("omp_viewport_link", "omp-link-rules"):

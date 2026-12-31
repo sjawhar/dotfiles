@@ -13,10 +13,11 @@ Technique: run the shim's own child_scope, scope_cleanup and crash_note function
 started with BoundedTestCase.launch. The cleanup cases use a real systemd user scope whose main process ends by
 SIGABRT, or exits 0, while two children it started (one carrying OMP_SESSION_ID) keep running. The broker cases put a
 stand-in for omp 19's daemon, or for omp 18's broker, in the scope: a process with its argument that starts a service
-of the session, one of another session and detached ones that write their unit's output.log. omp 18's broker also
-starts a persist service and a session-mode one, each with the record (meta.json) omp 18 writes for it, and each forks
-a second process into a session of its own, as `ssh -f` does: the persist service's stays, the session-mode one's is
-stopped.
+of the session, one of another session and detached ones that write their unit's output.log. omp 19's daemon also
+runs a persist unit and a lease-held one as omp 19 does (its children, each in a process group of its own, with pipes
+to the daemon), with their rows in the units table of daemon.db; omp 18's broker runs a persist service and a
+session-mode one, each with the record (meta.json) omp 18 writes for it. Each of these forks a second process into a
+session of its own, as `ssh -f` does: the persist one's stays, the other's is stopped.
 """
 
 from __future__ import annotations
@@ -46,7 +47,7 @@ BROKER_MAIN = """\
 export OMP_SESSION_ID=%s
 sleep 600 </dev/null >/dev/null 2>&1 &
 echo "tool $!" >>"$1"
-rt=(); [ "$5" = daemons ] && rt=(OMP_DAEMON_RUNTIME_DIR="$4")
+rt=(); [ "$5" = daemons ] && rt=(OMP_DAEMON_RUNTIME_DIR="$4"); [ "$5" = units ] && rt=(OMP_DAEMON_DIR="$4")
 setsid env "${rt[@]}" bash "$3" "$1" "$4" "$5" "$6" </dev/null >/dev/null 2>&1 &
 echo "broker $!" >>"$1"
 for _ in $(seq 100); do grep -qx ready "$1" && break; sleep 0.1; done
@@ -77,9 +78,41 @@ if [ "$units" = daemons ]; then
     service keep true
     service sess false
 fi
+if [ "$units" = units ]; then
+    unit() {
+        exec {out}< <(PI_TOOL_CALL_ID="call-$1" exec python3 -c 'import os, sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])' \\
+            bash -c 'setsid -f bash -c "echo $1child \\$\\$ >>$0; exec sleep 600" </dev/null >/dev/null 2>&1; exec sleep 600' "$pids" "$1" </dev/null 2>&1)
+        echo "$1 $!" >>"$pids"
+        rows+=("$1" "$!" "$2")
+    }
+    rows=()
+    unit unit persist
+    unit lease leases
+    python3 - "$dir/daemon.db" "${rows[@]}" <<'EOF'
+import json, os, sqlite3, sys, time
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA journal_mode = WAL")
+db.execute("CREATE TABLE units (id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL, scope_key TEXT NOT NULL, "
+           "key TEXT NOT NULL, label TEXT NOT NULL, policy TEXT NOT NULL, proc TEXT, env_hash TEXT, snapshot TEXT NOT NULL, "
+           "pid INTEGER, pid_started_at INTEGER, child_fds TEXT, module_state TEXT, output_offset INTEGER NOT NULL DEFAULT 0, "
+           "owner TEXT, completion TEXT NOT NULL DEFAULT '{}', pending_completions TEXT NOT NULL DEFAULT '[]', "
+           "updated_at INTEGER NOT NULL)")
+btime = next(int(line.split()[1]) for line in open("/proc/stat") if line.startswith("btime "))
+args = sys.argv[2:]
+for name, pid, hold in zip(args[0::3], args[1::3], args[2::3]):
+    start = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19])
+    policy = {"hold": hold, "idleMs": 0, "onIdle": "stop", "restart": "no", "survive": "exec"}
+    db.execute("INSERT INTO units (id, kind, scope, scope_key, key, label, policy, snapshot, pid, pid_started_at, owner, "
+               "updated_at) VALUES (?, 'proc', 'global', '', ?, ?, ?, '{}', ?, ?, ?, ?)",
+               (name, name, name, json.dumps(policy), int(pid), btime * 1000 + start * 1000 // os.sysconf("SC_CLK_TCK"),
+                os.environ["OMP_SESSION_ID"], int(time.time() * 1000)))
+db.commit()
+EOF
+fi
 for _ in $(seq 100); do
     grep -q '^escape ' "$pids" && grep -q '^orphan ' "$pids" && grep -q '^old ' "$pids" &&
-        { [ "$units" != daemons ] || { grep -q '^keepchild ' "$pids" && grep -q '^sesschild ' "$pids"; }; } && break
+        { [ "$units" != daemons ] || { grep -q '^keepchild ' "$pids" && grep -q '^sesschild ' "$pids"; }; } &&
+        { [ "$units" != units ] || { grep -q '^unitchild ' "$pids" && grep -q '^leasechild ' "$pids"; }; } && break
     sleep 0.1
 done
 echo ready >>"$pids"
@@ -204,8 +237,8 @@ class CrashCleanup(BoundedTestCase):
         said = run.stdout + run.stderr
         self.assertIn("status=134", run.stdout, said)
         kept: tuple[str, ...] = ("broker", "det", "escape", "mine", "old", "orphan", "theirs")
-        kept += ("keep", "keepchild", "sess") if units == "daemons" else ()
-        stopped: tuple[str, ...] = ("tool", "sesschild") if units == "daemons" else ("tool",)
+        kept += {"daemons": ("keep", "keepchild", "sess"), "units": ("unit", "unitchild", "lease")}[units]
+        stopped = ("tool", {"daemons": "sesschild", "units": "leasechild"}[units])
         self.assertEqual(sorted(pids), sorted(kept + stopped), said)
         self.assertEqual(self.alive([pids[label] for label in stopped]), [], f"a process the session left runs: {said}")
         for label in kept:
@@ -217,6 +250,13 @@ class CrashCleanup(BoundedTestCase):
             self.assertRegex(text, rf"(?m)^pid={pids[label]} ", label)
         for label in kept:
             self.assertRegex(text, rf"(?m)^kept pid={pids[label]} ", label)
+        held = {os.readlink(f"/proc/{pids['broker']}/fd/{fd}") for fd in os.listdir(f"/proc/{pids['broker']}/fd")}
+        for label in ("unit", "lease") if units == "units" else ():
+            fields = Path(f"/proc/{pids[label]}/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+            self.assertEqual((int(fields[1]), int(fields[2])), (pids["broker"], pids[label]), label)
+            for fd in (1, 2):
+                end = os.readlink(f"/proc/{pids[label]}/fd/{fd}")
+                self.assertTrue(end.startswith("pipe:") and end in held, f"{label} fd {fd}: {end}")
 
     def test_a_resume_gets_the_record_once(self) -> None:
         self.crash_dir.mkdir(parents=True)

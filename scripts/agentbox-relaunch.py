@@ -34,8 +34,6 @@ SCRIPTS = Path(__file__).resolve().parent
 JOBS = re.compile(rb"Backgrounded as job (bg_\d+)|Spawned agent `[^`]+` \(job `([^`]+)`\)")
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 VACATE_WAIT = 30.0
-PROFILE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
-RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -282,58 +280,28 @@ def omp_root(env: dict[str, str], home: str) -> Path:
     return Path(os.path.normpath(value)) if os.path.isabs(value) else omp_join(home, env.get("PI_CONFIG_DIR") or ".omp")
 
 
-def omp_profile(value: str | None) -> str:
-    name = (value or "").strip()
-    if name == "default" or name.endswith(".") or not PROFILE.fullmatch(name) or RESERVED.fullmatch(name):
-        return ""
-    return name
-
-
-def omp_xdg_state(env: dict[str, str], cwd: str, *parts: str) -> Path | None:
+def omp_xdg_state(env: dict[str, str], cwd: str) -> Path | None:
     value = env.get("XDG_STATE_HOME", "")
-    path = Path(cwd, omp_join(value, "omp", *parts)) if value else None
+    path = Path(cwd, omp_join(value, "omp")) if value else None
     return path if path and os.path.exists(path) else None
 
 
-def omp_flag_profile(argv: list[str]) -> str | None:
-    profile = None
-    for index, arg in enumerate(argv[1:], 1):
-        if arg == "--":
-            break
-        if arg == "--profile" and index + 1 < len(argv):
-            profile = argv[index + 1]
-        elif arg.startswith("--profile="):
-            profile = arg.partition("=")[2]
-    return profile
-
-
-def omp_18_run(env: dict[str, str], argv: list[str], home: str, cwd: str) -> Path:
-    base = omp_root(env, home)
-    inherited = omp_profile(env["OMP_PROFILE"] if "OMP_PROFILE" in env else env.get("PI_PROFILE"))
-    flag = omp_flag_profile(argv)
-    profile = inherited if flag is None else omp_profile(flag)
-    root = base / "profiles" / profile if profile else base
-    agent = "" if profile else env.get("PI_CODING_AGENT_DIR", "")
-    derived = inherited or omp_profile(env.get("PI_PROFILE"))
-    if agent and derived and agent == str(base / "profiles" / derived / "agent"):
-        agent = ""
-    if not agent or Path(os.path.normpath(os.path.join(cwd, agent))) == root / "agent":
-        root = omp_xdg_state(env, cwd, *(("profiles", profile) if profile else ())) or root
-    return root / "run"
+def omp_18_records(env: dict[str, str], home: str, cwd: str) -> list[Path]:
+    roots = [omp_root(env, home), omp_xdg_state(env, cwd)]
+    return [meta for root in roots if root for state in (root, *root.glob("profiles/*"))
+            for meta in state.glob("run/daemons/*/daemons/*/meta.json")]
 
 
 def omp_19_daemon(env: dict[str, str], home: str, cwd: str) -> Path:
     if env.get("OMP_DAEMON_DIR"):
-        given = os.path.join(cwd, env["OMP_DAEMON_DIR"])
-        return Path(given if os.path.exists(given) else os.path.normpath(given))
+        return Path(os.path.normpath(os.path.join(cwd, env["OMP_DAEMON_DIR"])))
     return (omp_xdg_state(env, cwd) or omp_root(env, home)) / "run/daemon"
 
 
 def owned_service(s: Session) -> str:
     """A live service the session owns dies with its omp when it lives on the session's lease, so a relaunch waits."""
     env = environment(PROC / str(s.proc.pid))
-    argv = os.fsdecode((PROC / str(s.proc.pid) / "cmdline").read_bytes()).split("\0")
-    for meta in omp_18_run(env, argv, s.home, s.cwd).glob("daemons/*/daemons/*/meta.json"):
+    for meta in omp_18_records(env, s.home, s.cwd):
         try:
             record = message(entry(meta.read_bytes()).get("daemon"))
         except FileNotFoundError:

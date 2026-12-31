@@ -493,7 +493,7 @@ def test_dry_run_refuses_a_live_omp_18_service_the_session_owns(h: Harness, owne
     (("OMP_PROFILE=work",), "home/.omp/run/daemon", "jobs (owned service)"),
     (("OMP_DAEMON_DIR={root}/daemon",), "daemon", "jobs (owned service)"),
     (("OMP_DAEMON_DIR={root}/missing/../daemon",), "daemon", "jobs (owned service)"),
-    (("OMP_DAEMON_DIR={root}/via/../daemon",), "state/daemon", "jobs (owned service)"),
+    (("OMP_DAEMON_DIR={root}/via/../daemon",), "daemon", "jobs (owned service)"),
     (("XDG_STATE_HOME={root}/locked/state",), "home/.omp/run/daemon", "jobs (owned service)"),
     (("OMP_CONFIG_ROOT={root}/config",), "home/.omp/run/daemon", "would relaunch"),
     (("XDG_STATE_HOME={root}/state",), "home/.omp/run/daemon", "would relaunch"),
@@ -502,6 +502,7 @@ def test_dry_run_finds_the_omp_19_daemon_where_omp_19_puts_it(h: Harness, env: t
                                                                reason: str) -> None:
     root = h.home.parent
     (root / "state/omp").mkdir(parents=True)
+    (root / "state/daemon").mkdir()
     (root / "locked").mkdir(mode=0o000)
     (root / "via").symlink_to(root / "state/omp")
     h.start("idle", SID, *(item.format(root=root) for item in env))
@@ -510,8 +511,7 @@ def test_dry_run_finds_the_omp_19_daemon_where_omp_19_puts_it(h: Harness, env: t
     db.touch()
     answer = json.dumps({"daemon": {}, "reports": [{"units": [{"kind": "proc", "owner": SID, "state": "running"}]}]})
     omp = h.home / "bin/omp"
-    same = f"$(realpath -- \"$OMP_DAEMON_DIR\") == $(realpath -- {db.parent})"
-    _ = omp.write_text(f"#!/bin/bash\n[[ \"$*\" == 'ps --all --json' && {same} ]] && echo '{answer}'\n")
+    _ = omp.write_text(f"#!/bin/bash\n[[ \"$*\" == 'ps --all --json' && $OMP_DAEMON_DIR == {db.parent} ]] && echo '{answer}'\n")
     omp.chmod(0o700)
     try:
         assert any(SID in line and reason in line for line in h.launch(SID, "--dry-run").splitlines()), reason
@@ -531,9 +531,10 @@ def test_dry_run_finds_the_omp_19_daemon_where_omp_19_puts_it(h: Harness, env: t
     (("OMP_PROFILE=work", "XDG_STATE_HOME={root}/state"), "state/omp/profiles/work", "jobs (owned omp 18 service)"),
     (("--profile", "work"), "home/.omp/profiles/work", "jobs (owned omp 18 service)"),
     (("OMP_PROFILE=work", "--profile=default"), "home/.omp", "jobs (owned omp 18 service)"),
+    (("--system-prompt", "--profile=work"), "home/.omp", "jobs (owned omp 18 service)"),
     (("OMP_CONFIG_ROOT={root}/config",), "home/.omp", "would relaunch"),
-    (("XDG_STATE_HOME={root}/state", "PI_CODING_AGENT_DIR="), "home/.omp", "would relaunch"),
-    (("--profile", "work"), "home/.omp", "would relaunch"),
+    (("XDG_STATE_HOME=",), "state/omp", "would relaunch"),
+    (("OMP_CONFIG_ROOT={root}/config", "--profile", "work"), "home/.omp/profiles/work", "would relaunch"),
 ])
 def test_dry_run_finds_an_omp_18_service_where_omp_18_puts_it(h: Harness, env: tuple[str, ...], store: str,
                                                                reason: str) -> None:
