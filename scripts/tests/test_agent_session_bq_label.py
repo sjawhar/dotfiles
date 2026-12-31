@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Every `bq query` an agent session runs carries the label session:<session id>, whichever launcher started it.
+"""Every `bq query` an agent session runs carries the label session:<session id> and a cap on the bytes it may bill,
+whichever launcher started it.
 
 BigQuery's job list then says which session ran a query. shims/bq adds the label: scripts/agent-session (every host
 launcher) and session_env in scripts/agentbox (every box) both put shims/ first on PATH, and omp's session-env
 extension exports OMP_SESSION_ID when the session starts. The label is not a line in ~/.bigqueryrc, because bq exits 1
 on a label key given twice, in the file and on the command line, and the sessions of a dev box share one home.
+
+The cap is --maximum_bytes_billed=50000000000, unless the command sets its own. When BigQuery refuses a query for the
+shim's cap, the shim names the flag on stderr, since bq's message does not.
 
 Technique: a stand-in for the real bq prints the arguments it gets, each ended by a NUL. The cases run through
 agent-session, which launches a stand-in agent that runs bq. One more shows that a box's session reaches the shim:
@@ -28,9 +32,15 @@ AGENTBOX = DOTFILES / "scripts" / "agentbox"
 USER = "agent-session-bq-label-test-user"
 SID = "01a263d1-951d-7632-a688-6e6699db75bf"
 LABEL = f"--label=session:{SID}"
+CAP = "--maximum_bytes_billed=50000000000"
 SQL = "select 1"
 SESSION_VARIABLES = ("OMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "DISPATCH_SESSION_ID")
 REAL_BQ = 'for arg in "$@"; do printf "%s\\0" "$arg"; done'
+# What bq 2.1.42 printed on stdout for a query over the cap.
+REFUSAL = """BigQuery error in query operation: Error processing job 'theorem-app-
+spend:bqjob_r530ed62f6df091fb_000001a2cbc8cdec_1': Query exceeded limit for
+bytes billed: 50000000000. 277169045504 or higher required.
+"""
 
 
 def executable(path: Path, body: str) -> None:
@@ -98,24 +108,24 @@ class AgentSessionBqLabel(BqLabelCase):
                               capture_output=True, text=True, timeout=300, check=False)
 
     def test_a_query_in_a_fresh_home_gets_the_label_and_no_file_is_written(self) -> None:
-        self.assertEqual(self.bq("query", SQL, OMP_SESSION_ID=SID), ["query", LABEL, SQL])
+        self.assertEqual(self.bq("query", SQL, OMP_SESSION_ID=SID), ["query", LABEL, CAP, SQL])
         self.assertFalse((self.home / ".bigqueryrc").exists())
 
     def test_flags_before_the_command_keep_their_place(self) -> None:
         before = ["--project_id", "theorem-app-spend", "--format=json", "--quiet"]
         self.assertEqual(self.bq(*before, "query", "--nouse_legacy_sql", SQL, OMP_SESSION_ID=SID),
-                         [*before, "query", LABEL, "--nouse_legacy_sql", SQL])
+                         [*before, "query", LABEL, CAP, "--nouse_legacy_sql", SQL])
 
     def test_a_key_that_starts_with_session_is_another_label(self) -> None:
         self.assertEqual(self.bq("query", "--label=session_id:x", SQL, OMP_SESSION_ID=SID),
-                         ["query", LABEL, "--label=session_id:x", SQL])
+                         ["query", LABEL, CAP, "--label=session_id:x", SQL])
 
     def test_the_value_of_a_flag_before_the_command_is_not_the_command(self) -> None:
         for flag, value in (("-v", "1"), ("--verbosity", "1"), ("--stderrthreshold", "info"), ("--log_dir", "logs"),
                             ("--logger_levels", "a:INFO"), ("--profile_file", "profile"), ("--undefok", "other")):
             with self.subTest(flag=flag):
                 self.assertEqual(self.bq(flag, value, "query", SQL, OMP_SESSION_ID=SID),
-                                 [flag, value, "query", LABEL, SQL])
+                                 [flag, value, "query", LABEL, CAP, SQL])
 
     def test_every_argument_reaches_bq_as_it_was_given(self) -> None:
         """This checks only that the shim passes the arguments on unchanged. bq itself refuses the last case, SQL that
@@ -124,7 +134,7 @@ class AgentSessionBqLabel(BqLabelCase):
                      ["select * from d.t where x like '[ab]?'"], [""], ["", SQL, ""],
                      ["--", "--label=session:note\nselect 1"]):
             with self.subTest(rest=rest):
-                self.assertEqual(self.bq("query", *rest, OMP_SESSION_ID=SID), ["query", LABEL, *rest])
+                self.assertEqual(self.bq("query", *rest, OMP_SESSION_ID=SID), ["query", LABEL, CAP, *rest])
                 self.assertEqual(self.bq("query", *rest), ["query", *rest])
                 self.assertEqual(self.bq("ls", *rest, OMP_SESSION_ID=SID), ["ls", *rest])
 
@@ -132,11 +142,11 @@ class AgentSessionBqLabel(BqLabelCase):
         for given in (["--label=session:mine"], ["--label", "session:mine"], ["-label=session:mine"]):
             for args in (["query", *given, SQL], ["query", SQL, *given]):
                 with self.subTest(args=args):
-                    self.assertEqual(self.bq(*args, OMP_SESSION_ID=SID), args)
+                    self.assertEqual(self.bq(*args, OMP_SESSION_ID=SID), ["query", CAP, *args[1:]])
 
     def test_another_label_on_the_command_line_is_kept_beside_it(self) -> None:
         self.assertEqual(self.bq("query", "--label=team:x", SQL, OMP_SESSION_ID=SID),
-                         ["query", LABEL, "--label=team:x", SQL])
+                         ["query", LABEL, CAP, "--label=team:x", SQL])
 
     def test_a_missing_or_invalid_id_adds_nothing(self) -> None:
         self.assertEqual(self.bq("query", SQL), ["query", SQL])
@@ -147,13 +157,27 @@ class AgentSessionBqLabel(BqLabelCase):
     def test_other_harnesses_ids_are_used_when_omp_has_none(self) -> None:
         for name in ("CLAUDE_CODE_SESSION_ID", "DISPATCH_SESSION_ID"):
             with self.subTest(name=name):
-                self.assertEqual(self.bq("query", SQL, **{name: SID}), ["query", LABEL, SQL])
+                self.assertEqual(self.bq("query", SQL, **{name: SID}), ["query", LABEL, CAP, SQL])
 
     def test_other_commands_are_untouched(self) -> None:
         for args in (["ls", "query"], ["show", "--format=json", "d.query"], ["--project_id", "query", "ls"],
                      ["--quiet", "ls", "query"], ["version"], []):
             with self.subTest(args=args):
                 self.assertEqual(self.bq(*args, OMP_SESSION_ID=SID), args)
+
+    def test_the_callers_own_cap_wins(self) -> None:
+        for given in (["--maximum_bytes_billed=7"], ["--maximum_bytes_billed", "7"]):
+            for args in ([*given, SQL], [SQL, *given]):
+                with self.subTest(args=args):
+                    self.assertEqual(self.bq("query", *args, OMP_SESSION_ID=SID), ["query", LABEL, *args])
+
+    def test_a_query_refused_for_the_default_cap_names_the_flag(self) -> None:
+        executable(self.bin / "bq", f"printf %s {shlex.quote(REFUSAL)}; exit 1")
+        for given, hints in (("", 1), (CAP, 0)):
+            with self.subTest(given=given):
+                result = self.run_in_session(f"export OMP_SESSION_ID={SID}; bq query {given} 'select 1'")
+                self.assertEqual((result.returncode, result.stdout), (1, REFUSAL))
+                self.assertEqual(result.stderr.count(f"bq shim: this query hit the default {CAP}"), hints, result.stderr)
 
 
 class AgentboxBqLabel(BqLabelCase):
@@ -190,7 +214,7 @@ class AgentboxBqLabel(BqLabelCase):
                               timeout=60, check=False)
 
     def test_a_query_in_a_box_gets_the_label(self) -> None:
-        self.assertEqual(self.bq("query", SQL, OMP_SESSION_ID=SID), ["query", LABEL, SQL])
+        self.assertEqual(self.bq("query", SQL, OMP_SESSION_ID=SID), ["query", LABEL, CAP, SQL])
 
 
 if __name__ == "__main__":

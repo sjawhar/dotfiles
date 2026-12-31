@@ -47,12 +47,14 @@ fi
 export CLOUDSDK_CORE_DISABLE_FILE_LOGGING="${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:-1}"
 
 session_key='^[[:space:]]*session[[:space:]]*(:|$)'
+cap=50000000000
 
-# A query after a lone `--` (`bq -- query ...`) gets no label.
+# A query after a lone `--` (`bq -- query ...`) gets no label and no cap.
 args=("$@")
 session="${OMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${DISPATCH_SESSION_ID:-}}}"
 query=-1
 labelled=""
+capped=""
 if [[ "$session" =~ ^[a-z0-9_-]{1,63}$ ]]; then
 	for ((i = 0; i < ${#args[@]}; i++)); do
 		arg="${args[i]}"
@@ -73,6 +75,7 @@ if [[ "$session" =~ ^[a-z0-9_-]{1,63}$ ]]; then
 				alpha|api|api_version|apilog|application_default_credential_file|bigquery_discovery_api_key|\
 				bigqueryrc|ca_certificates_file|credential_file|dataset_id|discovery_file|flagfile|format|\
 				httplib2_debuglevel|job_id|job_property|label|location|log_dir|logger_levels|max_rows_per_request|\
+				maximum_bytes_billed|\
 				oauth_access_token|profile_file|project_id|proxy_address|proxy_password|proxy_port|proxy_username|\
 				quota_project_id|request_reason|service_account|service_account_credential_file|\
 				service_account_private_key_file|service_account_private_key_password|stderrthreshold|trace|undefok|\
@@ -84,10 +87,27 @@ if [[ "$session" =~ ^[a-z0-9_-]{1,63}$ ]]; then
 		fi
 		case "$flag" in
 			label) [[ ! "$value" =~ $session_key ]] || labelled=1 ;;
+			maximum_bytes_billed) capped=1 ;;
 		esac
 	done
 fi
-if [[ "$query" -ge 0 && -z "$labelled" ]]; then
-	args=("${args[@]:0:query+1}" "--label=session:$session" "${args[@]:query+1}")
+if [[ "$query" -ge 0 ]]; then
+	added=()
+	[[ -n "$labelled" ]] || added+=("--label=session:$session")
+	[[ -n "$capped" ]] || added+=("--maximum_bytes_billed=$cap")
+	args=("${args[@]:0:query+1}" ${added[@]+"${added[@]}"} "${args[@]:query+1}")
 fi
-exec "$real" ${args[@]+"${args[@]}"}
+if [[ "$query" -lt 0 || -n "$capped" ]]; then
+	exec "$real" ${args[@]+"${args[@]}"}
+fi
+
+# bq's refusal does not name the flag. bq prints it on stdout, word-wrapped and without the reason
+# bytesBilledLimitExceeded, so the shim passes stdout on and matches the message in the end of it.
+exec 3>&1
+last="$("$real" "${args[@]}" 3>&- | tee >(tail -c 4096 | tr -s '[:space:]\0' ' ') >&3
+	exit "$((PIPESTATUS[0] ? PIPESTATUS[0] : PIPESTATUS[1]))")"
+status=$?
+if [[ "$status" -ne 0 && "$last" == *"exceeded limit for bytes billed: $cap."* ]]; then
+	echo "bq shim: this query hit the default --maximum_bytes_billed=$cap (50 GB); pass your own --maximum_bytes_billed to raise it" >&2
+fi
+exit "$status"
