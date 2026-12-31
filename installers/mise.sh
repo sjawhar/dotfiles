@@ -8,6 +8,72 @@ for arg in "$@"; do
         --skip-mise) SKIP_MISE=true ;;
     esac
 done
+# mise's own release archive, installed only when its SHA-256 is the one pinned here. The sums are
+# the release's SHASUMS256.txt lines for the four .tar.gz files. To move the pin, change MISE_VERSION
+# and copy them from https://github.com/jdx/mise/releases/download/<version>/SHASUMS256.txt.
+MISE_VERSION=v2026.10.11
+MISE_SHA256_LINUX_X64=a7d0aad3d6782d42675fe0a2732b39bfc356f6cf2b554437f84c597814a2fd85
+MISE_SHA256_LINUX_ARM64=7534d514495449e267997410583833080ed0b99a0053f3b26a10691794a597b5
+MISE_SHA256_MACOS_X64=6eaffe02521c700b420ba6930dfbc528951f27c1c9896c827ab6aab7248c75f1
+MISE_SHA256_MACOS_ARM64=64592e2978459d91b9dc690352c97d59a8c2b327f586fd201468fa56afe66311
+install_mise() (
+    local os arch expected asset url actual tmp="" part="" bin="${DOTFILES_DIR}/bin"
+    trap '[ "$?" = 0 ] || echo "mise.sh: installed nothing" >&2; rm -rf ${tmp:+"$tmp"} ${part:+"$part"}' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    case "$(uname -s)" in
+        Linux) os=linux ;;
+        Darwin) os=macos ;;
+        *) echo "mise.sh: no pinned mise release for the OS $(uname -s)" >&2; exit 1 ;;
+    esac
+    case "$(uname -m)" in
+        x86_64 | amd64) arch=x64 ;;
+        aarch64 | arm64) arch=arm64 ;;
+        *) echo "mise.sh: no pinned mise release for the architecture $(uname -m)" >&2; exit 1 ;;
+    esac
+    case "$os-$arch" in
+        linux-x64) expected=$MISE_SHA256_LINUX_X64 ;;
+        linux-arm64) expected=$MISE_SHA256_LINUX_ARM64 ;;
+        macos-x64) expected=$MISE_SHA256_MACOS_X64 ;;
+        macos-arm64) expected=$MISE_SHA256_MACOS_ARM64 ;;
+    esac
+    if [[ -L $bin/mise || (-e $bin/mise && ! -f $bin/mise) ]]; then
+        echo "mise.sh: $bin/mise is not a regular file; move it aside, then run this again" >&2
+        exit 1
+    fi
+    asset="mise-${MISE_VERSION}-${os}-${arch}.tar.gz"
+    url="https://github.com/jdx/mise/releases/download/${MISE_VERSION}/${asset}"
+    tmp="$(mktemp -d)" || exit 1
+    if ! curl -fsSL --retry 3 -o "$tmp/$asset" "$url"; then
+        echo "mise.sh: could not download $url" >&2
+        exit 1
+    fi
+    if command -v sha256sum &>/dev/null; then
+        actual="$(sha256sum "$tmp/$asset")" || actual=""
+    else
+        actual="$(shasum -a 256 "$tmp/$asset")" || actual=""
+    fi
+    actual="${actual%% *}"
+    if [[ "$actual" != "$expected" ]]; then
+        echo "mise.sh: SHA-256 of $asset is $actual, expected $expected" >&2
+        exit 1
+    fi
+    # A temporary file beside bin/mise, renamed over it: an interrupted install leaves no partial
+    # bin/mise that a later run would take for an installed one.
+    mkdir -p "$bin" || exit 1
+    part="$(mktemp "$bin/.mise.XXXXXX")" || exit 1
+    if ! tar -xzOf "$tmp/$asset" mise/bin/mise >"$part" || [[ ! -s "$part" ]]; then
+        echo "mise.sh: $asset holds no mise/bin/mise" >&2
+        exit 1
+    fi
+    chmod 755 "$part" || exit 1
+    mv -f "$part" "$bin/mise" || exit 1
+    echo "mise.sh: installed mise ${MISE_VERSION} from $asset (SHA-256 checked) at $bin/mise"
+)
+if [ "${CONFIG_ONLY:-false}" != true ]; then
+    ensure_command mise install_mise
+fi
 
 mkdir -p ~/.config/mise
 ensure_link "${DOTFILES_DIR}/mise.toml" ~/.config/mise/config.toml
@@ -48,67 +114,6 @@ if command -v systemctl &>/dev/null && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
         || echo "WARNING: no reachable systemd --user manager; MISE_DATA_DIR applies at next login" >&2
 fi
 
-# mise's own release archive, installed only when its SHA-256 is the one pinned here. The sums are
-# the release's SHASUMS256.txt lines for the four .tar.gz files. To move the pin, change MISE_VERSION
-# and copy them from https://github.com/jdx/mise/releases/download/<version>/SHASUMS256.txt.
-MISE_VERSION=v2026.10.11
-MISE_SHA256_LINUX_X64=a7d0aad3d6782d42675fe0a2732b39bfc356f6cf2b554437f84c597814a2fd85
-MISE_SHA256_LINUX_ARM64=7534d514495449e267997410583833080ed0b99a0053f3b26a10691794a597b5
-MISE_SHA256_MACOS_X64=6eaffe02521c700b420ba6930dfbc528951f27c1c9896c827ab6aab7248c75f1
-MISE_SHA256_MACOS_ARM64=64592e2978459d91b9dc690352c97d59a8c2b327f586fd201468fa56afe66311
-install_mise() {
-    local os arch expected asset url tmp actual part bin="${DOTFILES_DIR}/bin"
-    case "$(uname -s)" in
-        Linux) os=linux ;;
-        Darwin) os=macos ;;
-        *) echo "mise.sh: no pinned mise release for the OS $(uname -s); installed nothing" >&2; return 1 ;;
-    esac
-    case "$(uname -m)" in
-        x86_64 | amd64) arch=x64 ;;
-        aarch64 | arm64) arch=arm64 ;;
-        *) echo "mise.sh: no pinned mise release for the architecture $(uname -m); installed nothing" >&2; return 1 ;;
-    esac
-    case "$os-$arch" in
-        linux-x64) expected=$MISE_SHA256_LINUX_X64 ;;
-        linux-arm64) expected=$MISE_SHA256_LINUX_ARM64 ;;
-        macos-x64) expected=$MISE_SHA256_MACOS_X64 ;;
-        macos-arm64) expected=$MISE_SHA256_MACOS_ARM64 ;;
-    esac
-    asset="mise-${MISE_VERSION}-${os}-${arch}.tar.gz"
-    url="https://github.com/jdx/mise/releases/download/${MISE_VERSION}/${asset}"
-    tmp="$(mktemp -d)" || return 1
-    if ! curl -fsSL --retry 3 -o "$tmp/$asset" "$url"; then
-        rm -rf "$tmp"
-        echo "mise.sh: could not download $url; installed nothing" >&2
-        return 1
-    fi
-    if command -v sha256sum &>/dev/null; then
-        actual="$(sha256sum "$tmp/$asset")" || actual=""
-    else
-        actual="$(shasum -a 256 "$tmp/$asset")" || actual=""
-    fi
-    actual="${actual%% *}"
-    if [[ "$actual" != "$expected" ]]; then
-        rm -rf "$tmp"
-        echo "mise.sh: SHA-256 of $asset is $actual, expected $expected; installed nothing" >&2
-        return 1
-    fi
-    # A temporary file beside bin/mise, renamed over it: an interrupted install leaves no partial
-    # bin/mise that a later run would take for an installed one.
-    mkdir -p "$bin"
-    part="$(mktemp "$bin/.mise.XXXXXX")" || { rm -rf "$tmp"; return 1; }
-    if ! tar -xzOf "$tmp/$asset" mise/bin/mise >"$part" || [[ ! -s "$part" ]]; then
-        rm -rf "$tmp" "$part"
-        echo "mise.sh: $asset holds no mise/bin/mise; installed nothing" >&2
-        return 1
-    fi
-    rm -rf "$tmp"
-    chmod 755 "$part"
-    mv -f "$part" "$bin/mise"
-    echo "mise.sh: installed mise ${MISE_VERSION} from $asset (SHA-256 checked) at $bin/mise"
-}
-ensure_command mise install_mise
-
 export MISE_DATA_DIR="${MISE_DATA_DIR:-$HOME/.mise}"
 [[ "$MISE_DATA_DIR" = /* ]] || MISE_DATA_DIR="$PWD/$MISE_DATA_DIR"
 
@@ -139,4 +144,5 @@ else
     done
 fi
 
-eval "$(mise activate bash)"
+_mise_activate="$(mise activate bash)"
+eval "$_mise_activate"

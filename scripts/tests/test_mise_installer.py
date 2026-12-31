@@ -27,6 +27,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 
 from scripts.tests.test_dotfiles_sync import real_binary
@@ -132,7 +133,8 @@ PLATFORMS = {
 FAKE_MISE = b"#!/bin/sh\n# the mise in the test's archive\nexit 0\n"
 STUB_CURL = r"""#!/bin/bash
 # Serves $FAKE_WEB/<host>/<path> for a URL, to the -o file or stdout, and logs the URL. Exits 22,
-# as curl -f does for an HTTP error, when the web holds no such file.
+# as curl -f does for an HTTP error, when the web holds no such file. With CURL_SIGNALS_PARENT set,
+# it then sends that signal to its parent.
 url="" out="" prev=""
 for arg in "$@"; do
     case $arg in http://* | https://*) url=$arg ;; esac
@@ -143,6 +145,14 @@ printf '%s\n' "$url" >>"$CURL_LOG"
 file="$FAKE_WEB/${url#*://}"
 [[ -f $file ]] || exit 22
 if [[ -n $out ]]; then cp "$file" "$out"; else cat "$file"; fi
+[[ -z ${CURL_SIGNALS_PARENT:-} ]] || kill -s "$CURL_SIGNALS_PARENT" "$PPID"
+"""
+STUB_SYSTEMCTL = """#!/bin/sh
+printf '%s\\n' "$*" >>"$SYSTEMCTL_LOG"
+"""
+STUB_FAILS_UNDER = """#!/bin/sh
+case "$*" in *"$FAIL_UNDER"*) exit 1 ;; esac
+exec /bin/{name} "$@"
 """
 STUB_UNAME = """#!/bin/sh
 case "$1" in
@@ -182,11 +192,13 @@ class MiseDownloadIsChecked(unittest.TestCase):
     Before, it piped https://mise.run to sh: whatever that URL served ran, and chose the binary.
 
     Technique, with no network: a stub curl first on PATH serves files from a scratch web directory
-    and logs each URL it is asked for, and a stub uname reports the OS and architecture under test.
-    Each case runs a copy of installers/mise.sh and lib.sh in a scratch dotfiles tree that has no
-    bin/mise, so ensure_command runs the download. A tampered web serves an archive that is not the
-    pinned one at every URL an installer could ask for, mise.run included (as a script that installs
-    it), so a case fails for any installer that installs bytes it did not check.
+    and logs each URL it is asked for, a stub uname reports the OS and architecture under test, and
+    a stub systemctl logs each call. Each case runs a copy of installers/mise.sh and lib.sh in a
+    scratch dotfiles tree whose bin/mise is missing or cannot run, so ensure_command runs the
+    download. A tampered web serves an archive that is not the pinned one at every URL an installer
+    could ask for, mise.run included (as a script that installs it), so a case fails for any
+    installer that installs bytes it did not check. A refused install changes no path in the tree,
+    though it can leave an empty bin/.
     """
 
     def setUp(self) -> None:
@@ -205,9 +217,9 @@ class MiseDownloadIsChecked(unittest.TestCase):
         (t / "dotfiles" / "mise").mkdir()
         (t / "dotfiles" / "mise.toml").write_text("")
         (t / "dotfiles" / "mise" / "mise.conf").write_text("")
-        for d in ("home", "web", "stub", "tmp"):
+        for d in ("home", "web", "stub", "tmp", "run"):
             (t / d).mkdir()
-        for name, text in (("curl", STUB_CURL), ("uname", STUB_UNAME)):
+        for name, text in (("curl", STUB_CURL), ("uname", STUB_UNAME), ("systemctl", STUB_SYSTEMCTL)):
             (t / "stub" / name).write_text(text)
             (t / "stub" / name).chmod(0o755)
         return t
@@ -232,10 +244,20 @@ class MiseDownloadIsChecked(unittest.TestCase):
         self.serve(t, "https://mise.run", TAMPERED_MISE_RUN.encode())
         (t / "web" / "tampered-mise").write_bytes(FAKE_MISE)
 
-    def run_installer(self, t: Path, uname_s: str, uname_m: str) -> subprocess.CompletedProcess[str]:
+    def pin(self, t: Path, platform: str, var: str) -> str:
+        installer = t / "dotfiles/installers/mise.sh"
+        text, n = re.subn(rf"^{var}=[0-9a-f]{{64}}$", f"{var}={ARCHIVE_SUM}", installer.read_text(), flags=re.M)
+        self.assertEqual(n, 1, f"installers/mise.sh pins no {var}=<sha256>")
+        installer.write_text(text)
+        url = self.url(t, platform)
+        self.serve(t, url, ARCHIVE)
+        return url
+
+    def run_installer(self, t: Path, uname_s: str, uname_m: str, **extra: str) -> subprocess.CompletedProcess[str]:
         env = {"HOME": str(t / "home"), "PATH": f"{t / 'stub'}:{SYSTEM_PATH}",
                "DOTFILES_DIR": str(t / "dotfiles"), "TMPDIR": str(t / "tmp"), "FAKE_WEB": str(t / "web"),
-               "CURL_LOG": str(t / "curl.log"), "FAKE_UNAME_S": uname_s, "FAKE_UNAME_M": uname_m}
+               "CURL_LOG": str(t / "curl.log"), "FAKE_UNAME_S": uname_s, "FAKE_UNAME_M": uname_m,
+               "XDG_RUNTIME_DIR": str(t / "run"), "SYSTEMCTL_LOG": str(t / "systemctl.log"), **extra}
         return subprocess.run(["bash", str(t / "dotfiles/installers/mise.sh"), "--skip-mise"],
                               capture_output=True, text=True, env=env, cwd=t, check=False, timeout=60)
 
@@ -243,24 +265,42 @@ class MiseDownloadIsChecked(unittest.TestCase):
         log = t / "curl.log"
         return log.read_text().splitlines() if log.exists() else []
 
-    def assert_installed_nothing(self, t: Path, r: subprocess.CompletedProcess[str]) -> None:
+    def state(self, t: Path) -> dict[str, tuple[str, str]]:
+        found: dict[str, tuple[str, str]] = {}
+        for top, dirs, files in os.walk(t):
+            for name in dirs + files:
+                p = Path(top, name)
+                rel = str(p.relative_to(t))
+                if rel == "curl.log":
+                    continue
+                if p.is_symlink():
+                    found[rel] = ("link", os.readlink(p))
+                elif p.is_dir():
+                    found[rel] = ("directory", "")
+                elif p.is_file():
+                    found[rel] = (f"file {p.stat().st_mode:o}", hashlib.sha256(p.read_bytes()).hexdigest())
+                else:
+                    found[rel] = ("other", "")
+        return found
+
+    def refused(self, t: Path, uname_s: str, uname_m: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        before = self.state(t)
+        r = self.run_installer(t, uname_s, uname_m, **extra)
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        after = self.state(t)
+        if "dotfiles/bin" not in before and after.get("dotfiles/bin") == ("directory", ""):
+            del after["dotfiles/bin"]
+        changed = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+        self.assertEqual(changed, [], f"changed paths {changed}: {r.stdout + r.stderr}")
         self.assertIn("installed nothing", r.stderr)
-        bin_dir = t / "dotfiles" / "bin"
-        self.assertEqual(sorted(p.name for p in bin_dir.iterdir()) if bin_dir.exists() else [], [])
-        self.assertEqual(list((t / "tmp").iterdir()), [], "the download is left in TMPDIR")
+        self.assertNotIn("installed mise", r.stdout)
+        return r
 
     def test_installs_the_archive_whose_sum_is_pinned(self) -> None:
         for (uname_s, uname_m), (platform, var) in PLATFORMS.items():
             with self.subTest(platform=platform):
                 t = self.tree()
-                installer = t / "dotfiles/installers/mise.sh"
-                text, n = re.subn(rf"^{var}=[0-9a-f]{{64}}$", f"{var}={ARCHIVE_SUM}",
-                                  installer.read_text(), flags=re.M)
-                self.assertEqual(n, 1, f"installers/mise.sh pins no {var}=<sha256>")
-                installer.write_text(text)
-                url = self.url(t, platform)
-                self.serve(t, url, ARCHIVE)
+                url = self.pin(t, platform, var)
                 r = self.run_installer(t, uname_s, uname_m)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 mise = t / "dotfiles" / "bin" / "mise"
@@ -275,8 +315,7 @@ class MiseDownloadIsChecked(unittest.TestCase):
             with self.subTest(platform=platform):
                 t = self.tree()
                 self.serve_tampered(t)
-                r = self.run_installer(t, uname_s, uname_m)
-                self.assert_installed_nothing(t, r)
+                r = self.refused(t, uname_s, uname_m)
                 m = re.search(rf"^{var}=([0-9a-f]{{64}})$", (t / "dotfiles/installers/mise.sh").read_text(), re.M)
                 assert m, f"installers/mise.sh pins no {var}=<sha256>"
                 self.assertIn(f"is {ARCHIVE_SUM}, expected {m.group(1)}", r.stderr)
@@ -288,16 +327,94 @@ class MiseDownloadIsChecked(unittest.TestCase):
             with self.subTest(uname_s=uname_s, uname_m=uname_m):
                 t = self.tree()
                 self.serve_tampered(t)
-                r = self.run_installer(t, uname_s, uname_m)
-                self.assert_installed_nothing(t, r)
+                r = self.refused(t, uname_s, uname_m)
                 self.assertIn(named, r.stderr)
                 self.assertEqual(self.requests(t), [])
 
     def test_a_failed_download_installs_nothing(self) -> None:
         t = self.tree()
-        r = self.run_installer(t, "Linux", "x86_64")
-        self.assert_installed_nothing(t, r)
+        r = self.refused(t, "Linux", "x86_64")
         self.assertIn(f"could not download {self.url(t, 'linux-x64')}", r.stderr)
+
+    def test_a_refusal_leaves_the_configuration_as_it_was(self) -> None:
+        t = self.tree()
+        self.serve_tampered(t)
+        for rel in (".config/mise/config.toml", ".config/environment.d/mise.conf"):
+            own = t / "own" / Path(rel).name
+            own.parent.mkdir(exist_ok=True)
+            own.write_text("the person's own\n")
+            (t / "home" / rel).parent.mkdir(parents=True)
+            (t / "home" / rel).symlink_to(own)
+        (t / "home" / ".miserc.toml").write_text(f"{MARKER}\nceiling_paths = ['/elsewhere']\n")
+        self.refused(t, "Linux", "x86_64")
+        self.assertFalse((t / "systemctl.log").exists())
+
+    def test_an_install_that_cannot_finish_leaves_every_path_as_it_was(self) -> None:
+        def stub_fails_under_bin(name: str) -> Callable[[Path], dict[str, str]]:
+            def setup(t: Path) -> dict[str, str]:
+                (t / "stub" / name).write_text(STUB_FAILS_UNDER.format(name=name))
+                (t / "stub" / name).chmod(0o755)
+                return {"FAIL_UNDER": str(t / "dotfiles" / "bin")}
+            return setup
+
+        def bin_is_a_file(t: Path) -> dict[str, str]:
+            (t / "dotfiles" / "bin").write_text("a file\n")
+            return {}
+
+        failures: dict[str, Callable[[Path], dict[str, str]]] = {
+            "mkdir fails": bin_is_a_file,
+            "chmod fails": stub_fails_under_bin("chmod"),
+            "mv fails": stub_fails_under_bin("mv"),
+            "a signal during the download": lambda t: {"CURL_SIGNALS_PARENT": "TERM"},
+        }
+        for name, setup in failures.items():
+            with self.subTest(name):
+                t = self.tree()
+                self.pin(t, *PLATFORMS[("Linux", "x86_64")])
+                self.refused(t, "Linux", "x86_64", **setup(t))
+
+        def link_to_a_directory(mise: Path) -> None:
+            (mise.parents[2] / "elsewhere").mkdir()
+            mise.symlink_to(mise.parents[2] / "elsewhere")
+
+        kinds: dict[str, Callable[[Path], None]] = {
+            "a link to a directory": link_to_a_directory,
+            "a link to nothing": lambda mise: mise.symlink_to(mise.parent / "nothing"),
+            "a directory": lambda mise: mise.mkdir(),
+            "a FIFO": lambda mise: os.mkfifo(mise),
+        }
+        for name, make in kinds.items():
+            with self.subTest(f"bin/mise is {name}"):
+                t = self.tree()
+                self.pin(t, *PLATFORMS[("Linux", "x86_64")])
+                mise = t / "dotfiles" / "bin" / "mise"
+                mise.parent.mkdir()
+                make(mise)
+                r = self.refused(t, "Linux", "x86_64")
+                self.assertIn(f"{mise} is not a regular file", r.stderr)
+                self.assertEqual(self.requests(t), [])
+
+    def test_a_mise_that_cannot_run_is_not_taken_for_an_installed_one(self) -> None:
+        with self.subTest("bin/mise is not executable"):
+            t = self.tree()
+            url = self.pin(t, *PLATFORMS[("Linux", "x86_64")])
+            mise = t / "dotfiles" / "bin" / "mise"
+            mise.parent.mkdir()
+            mise.write_text("#!/bin/sh\nexit 0\n")
+            r = self.run_installer(t, "Linux", "x86_64")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(self.requests(t), [url])
+            self.assertEqual(mise.read_bytes(), FAKE_MISE)
+            self.assertTrue(os.access(mise, os.X_OK))
+        with self.subTest("mise activate fails"):
+            t = self.tree()
+            mise = t / "dotfiles" / "bin" / "mise"
+            mise.parent.mkdir()
+            mise.write_text('#!/bin/sh\n[ "$1" != activate ] || { echo "mise: activate failed" >&2; exit 1; }\n')
+            mise.chmod(0o755)
+            r = self.run_installer(t, "Linux", "x86_64")
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("mise: activate failed", r.stderr)
 
 
 if __name__ == "__main__":
