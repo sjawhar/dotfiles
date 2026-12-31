@@ -4,7 +4,7 @@
     "tiers": {
       "read": {
         "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_PERSONAL_READ_OAUTH", "--reason", "gws personal read", "--"],
-        "description": "Read-only: Gmail, Calendar, Drive, Docs and Sheets (gmail.readonly, calendar.readonly, drive.readonly, documents.readonly, spreadsheets.readonly); reads, downloads and exports, and no change; a change goes on the modify tier. No approval: the credential broker gives it at once to Sami's own sessions"
+        "description": "Read-only: Gmail, Calendar, Drive, Docs and Sheets (gmail.readonly, calendar.readonly, drive.readonly, documents.readonly, spreadsheets.readonly); reads, downloads and exports, and no change; a change goes on the modify tier. No approval: the credential broker gives it at once to Sami's own sessions, and a machine's broker may give it at once to that machine's own sessions instead, where the key belongs to the machine's service, as on oryx"
       },
       "modify": {
         "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_PERSONAL_MODIFY_OAUTH", "--reason", "gws personal modify", "--wait", "4m", "--"],
@@ -45,8 +45,8 @@
     "description": "wren@thecybermonk.com, Wren's own Google Workspace account: an ordinary user of thecybermonk.com with no admin role, for Wren and the errand agents to read and send mail as themselves (never as Sami). Every tier is Gmail alone (no Drive, Docs, Sheets or Calendar), uses the older External client \"gws personal\" of the personal project (number 1092431965353), which no personal tier uses, and releases its agent-tier key with no approval step",
     "tiers": {
       "read": {
-        "command": ["secrets", "GWS_WREN_READ_OAUTH", "--"],
-        "description": "gmail.readonly only: read and search mail; no approval"
+        "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_WREN_READ_OAUTH", "--reason", "gws wren read", "--"],
+        "description": "gmail.readonly only: read and search mail. No approval: a machine's broker gives it at once to that machine's own sessions, where the key belongs to the machine's service, as on oryx"
       },
       "modify": {
         "command": ["secrets", "GWS_WREN_MODIFY_OAUTH", "--"],
