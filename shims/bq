@@ -48,26 +48,11 @@ export CLOUDSDK_CORE_DISABLE_FILE_LOGGING="${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:
 
 session_key='^[[:space:]]*session[[:space:]]*(:|$)'
 
-rc_labels_session() {
-	local line section="" label=""
-	[[ -f "$1" && -r "$1" ]] || return 1
-	while IFS= read -r line || [[ -n "$line" ]]; do
-		if [[ "$line" =~ ^[[:space:]]*\[(.*)\][[:space:]]*$ ]]; then
-			section="${BASH_REMATCH[1]}"
-		elif [[ "$section" == query && "$line" =~ ^[[:space:]]*-*label[[:space:]]*=(.*)$ ]]; then
-			label="${BASH_REMATCH[1]}"
-		fi
-	done <"$1"
-	[[ "$label" =~ $session_key ]]
-}
-
-# A query after a lone `--` (`bq -- query ...`) gets no label. Nor does one given a --flagfile, whose contents are not
-# read here: bq exits 1 on a second session label.
+# A query after a lone `--` (`bq -- query ...`) gets no label.
 args=("$@")
 session="${OMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${DISPATCH_SESSION_ID:-}}}"
 query=-1
 labelled=""
-rc="${BIGQUERYRC:-${HOME:+$HOME/.bigqueryrc}}"
 if [[ "$session" =~ ^[a-z0-9_-]{1,63}$ ]]; then
 	for ((i = 0; i < ${#args[@]}; i++)); do
 		arg="${args[i]}"
@@ -99,12 +84,10 @@ if [[ "$session" =~ ^[a-z0-9_-]{1,63}$ ]]; then
 		fi
 		case "$flag" in
 			label) [[ ! "$value" =~ $session_key ]] || labelled=1 ;;
-			bigqueryrc) [[ "$query" -ge 0 || -z "$value" ]] || rc="$value" ;;
-			flagfile) labelled=1 ;;
 		esac
 	done
 fi
-if [[ "$query" -ge 0 && -z "$labelled" && -n "$rc" ]] && ! rc_labels_session "$rc"; then
+if [[ "$query" -ge 0 && -z "$labelled" ]]; then
 	args=("${args[@]:0:query+1}" "--label=session:$session" "${args[@]:query+1}")
 fi
 exec "$real" ${args[@]+"${args[@]}"}
