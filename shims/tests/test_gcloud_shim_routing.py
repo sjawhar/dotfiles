@@ -1267,40 +1267,6 @@ class GcloudRouting(unittest.TestCase):
                     self.assertIn("under Sami's standing permission", result.stderr)
                     self.assertIn("Post no note of the use: Cloud audit logs record each use.", result.stderr)
 
-    def test_a_session_copy_of_another_configuration_directory_is_not_this_callers(self):
-        """The session's copy of gcloud's configuration directory (scripts/gcloud-session-config) is shared by whatever
-        shares the scratch it is in, and the first call publishes it. A copy another HOME made, here one whose theorem
-        configuration holds no person's login, says nothing of this caller's directory: the same call is refused."""
-        self.write_identity_configs()
-        self.stub_gcloud_that_must_not_run()
-        runtime = self.stub_dir / "runtime"
-        scratch = runtime / "gcloud-session" / "1"
-        for directory in (runtime, runtime / "gcloud-session", scratch):
-            directory.mkdir()
-            directory.chmod(0o700)
-        copy = scratch / "gcloud"
-        (copy / "configurations").mkdir(parents=True)
-        (copy / "configurations" / "config_theorem").write_text("[core]\n", encoding="utf-8")
-        (copy / "configurations" / "config_box").write_text((self.configs_dir / "config_box").read_text())
-        (copy / "active_config").write_text("box\n", encoding="utf-8")
-        marker = copy / ".gcloud-session-copied"
-        marker.write_text(f"{self.stub_dir / 'another-home'}/.config/gcloud\n", encoding="utf-8")
-        sessions = ({"AGENTBOX_SESSION": "1", "XDG_RUNTIME_DIR": str(runtime)},
-                    {**self.AGENT_MARKERS[0], "AGENT_SESSION_SCRATCH": str(scratch)})
-        for session in sessions:
-            with self.subTest(session=session):
-                result = self.run_shim({**session, "CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"},
-                                       args=["auth", "print-access-token"])
-                self.assert_agent_refusal(result)
-                self.assertIn(f"Identity: {self.USER}, a person's own Google login, from the configuration theorem, "
-                              "chosen by CLOUDSDK_ACTIVE_CONFIG_NAME.", result.stderr)
-        marker.write_text(f"{self.cloudsdk_config}\n", encoding="utf-8")
-        for session in sessions:
-            with self.subTest(session=session, copy="own"):
-                result = self.run_shim({**session, "CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"},
-                                       args=["auth", "print-access-token"])
-                self.assertEqual((result.returncode, result.stdout.strip()), (0, "SHOULD-NOT-RUN"), result.stderr)
-
     def test_agent_session_refuses_an_active_configuration_holding_a_persons_login(self):
         self.write_identity_configs()
         self.stub_gcloud_that_must_not_run()
@@ -1372,6 +1338,8 @@ class GcloudRouting(unittest.TestCase):
                           ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["auth", "login", "--cred-file=/tmp/key.json"]),
                           ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["auth", "revoke"]),
                           ({"GCLOUD_ACCOUNT": "theorem"}, ["config", "set", "project", "p"]),
+                          ({"GCLOUD_ACCOUNT": "theorem"}, ["config", "unset", "project"]),
+                          ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["init"]),
                           ({"CLOUDSDK_ACTIVE_CONFIG_NAME": "theorem"}, ["config", "configurations", "activate", "box"])):
             with self.subTest(env=env, args=args):
                 result = self.run_shim({**self.AGENT_MARKERS[0], **env}, args=args)
@@ -2281,169 +2249,52 @@ class GcloudShimCopiesOnPath(unittest.TestCase):
             self.assertEqual((result.returncode, result.stdout), (0, "REAL-GCLOUD-RAN\n"), result.stderr)
 
 
-class GcloudSessionConfig(unittest.TestCase):
-    """An agent session's gcloud runs on its own copy of ~/.config/gcloud, at $AGENT_SESSION_SCRATCH/gcloud, made at
-    the session's first call: the shared sqlite stores on the root disk took 2,148 fsyncs in 300 s and gave 2,000-4,200
-    `database is locked` lines an hour (2026-11-03). A caller's CLOUDSDK_CONFIG, an agentbox, a process outside an agent
-    session, and a session with no scratch directory keep the old directory; so does a command whose change must last,
-    which also sets the session's copy aside so the next call copies again."""
+class GcloudSharedConfig(unittest.TestCase):
+    """Every gcloud call, an agent session's included, runs on the shared ~/.config/gcloud: the shim leaves
+    CLOUDSDK_CONFIG as the caller set it and makes no copy of the directory, neither in the session's scratch
+    ($AGENT_SESSION_SCRATCH/gcloud) nor, for an agentbox session, in $XDG_RUNTIME_DIR/gcloud-session/<session>. Sami
+    decided on 2026-12-31 to remove the per-session copy that the shim made from 2026-11-03."""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
-        write_stub(root, "gcloud", 'echo "CLOUDSDK_CONFIG=${CLOUDSDK_CONFIG:-<unset>}"\nprintf "ARG=%s\\n" "$@"')
-        self.origin = root / "home" / ".config" / "gcloud"
-        (self.origin / "configurations").mkdir(parents=True)
-        (self.origin / "configurations" / "config_default").write_text(
-            "[core]\naccount = a@p.iam.gserviceaccount.com\n")
-        (self.origin / "active_config").write_text("default")
-        for name in ("logs", ".gcloud-shim-retry-slots", "cache"):
-            (self.origin / name).mkdir()
-            (self.origin / name / "x").write_text("x")
-        self.store("credentials.db", "refresh-1")
-        self.store("access_tokens.db", "token-1")
-        (self.origin / "credentials.db-journal").write_text("")
+        write_stub(root, "gcloud", 'echo "CLOUDSDK_CONFIG=${CLOUDSDK_CONFIG:-<unset>}"')
+        origin = root / "home" / ".config" / "gcloud"
+        (origin / "configurations").mkdir(parents=True)
+        (origin / "configurations" / "config_default").write_text("[core]\naccount = a@p.iam.gserviceaccount.com\n")
+        (origin / "active_config").write_text("default")
         self.scratch = root / "scratch"
         self.scratch.mkdir(mode=0o700)
-        self.copy = self.scratch / "gcloud"
+        self.runtime = root / "runtime"
+        self.runtime.mkdir(mode=0o700)
         self.env = {"PATH": f"{root}:{SHIMS}:/usr/bin:/bin", "HOME": str(root / "home"),
-                    "GCE_METADATA_HOST": "127.0.0.1:9", "OMP_SESSION_ID": "01a00000-0000-7000-8000-000000000000",
-                    "AGENT_SESSION_SCRATCH": str(self.scratch)}
+                    "GCE_METADATA_HOST": "127.0.0.1:9", "OMP_SESSION_ID": "01a00000-0000-7000-8000-000000000000"}
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def store(self, name: str, value: str) -> None:
-        with sqlite3.connect(self.origin / name) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS t (v TEXT)")
-            db.execute("DELETE FROM t")
-            db.execute("INSERT INTO t VALUES (?)", (value,))
-
-    def rows(self, path: Path) -> list[str]:
-        with sqlite3.connect(path) as db:
-            return [row[0] for row in db.execute("SELECT v FROM t")]
-
-    def run_shim(self, args: list[str], **extra: str | None) -> str:
-        env = {k: v for k, v in {**self.env, **extra}.items() if v is not None}
-        result = subprocess.run([str(SHIMS / "gcloud"), *args], capture_output=True, text=True, env=env, check=False)
+    def run_shim(self, args: list[str], **extra: str) -> str:
+        result = subprocess.run([str(SHIMS / "gcloud"), *args], capture_output=True, text=True,
+                                env={**self.env, **extra}, timeout=300, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         line = next(x for x in result.stdout.splitlines() if x.startswith("CLOUDSDK_CONFIG="))
         return line.removeprefix("CLOUDSDK_CONFIG=")
 
-    def test_an_agent_session_call_runs_on_its_own_copy(self) -> None:
-        self.assertEqual(self.run_shim(["auth", "print-access-token"]), str(self.copy))
-        self.assertEqual(self.rows(self.copy / "credentials.db"), ["refresh-1"])
-        self.assertEqual((self.copy / "active_config").read_text(), "default")
-        self.assertTrue((self.copy / "configurations" / "config_default").is_file())
-        self.assertTrue((self.copy / ".gcloud-session-copied").is_file())
-        for left_out in ("logs", ".gcloud-shim-retry-slots", "cache", "access_tokens.db", "credentials.db-journal"):
-            self.assertFalse((self.copy / left_out).exists(), left_out)
-        self.assertEqual(stat.S_IMODE(self.copy.stat().st_mode), 0o700)
+    def test_agent_sessions_run_on_the_shared_directory(self) -> None:
+        sessions = ({"AGENT_SESSION_SCRATCH": str(self.scratch)},
+                    {"AGENTBOX_BOX": "agentbox-0123", "XDG_RUNTIME_DIR": str(self.runtime)},
+                    {"AGENTBOX_SESSION": "1", "XDG_RUNTIME_DIR": str(self.runtime)})
+        for session in sessions:
+            for args in (["auth", "print-access-token"], ["storage", "ls"]):
+                with self.subTest(session=session, args=args):
+                    self.assertEqual(self.run_shim(args, **session), "<unset>")
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.assertEqual(list(self.runtime.iterdir()), [])
 
-    def test_the_copy_is_made_once(self) -> None:
-        self.run_shim(["config", "config-helper"])
-        self.store("credentials.db", "refresh-2")
-        self.assertEqual(self.run_shim(["storage", "ls"]), str(self.copy))
-        self.assertEqual(self.rows(self.copy / "credentials.db"), ["refresh-1"])
-
-    def test_a_copy_older_than_the_active_configuration_is_copied_again(self) -> None:
-        """installers/gcloud-box.sh changes configuration box's account when the box's metadata server serves another
-        account (installers/agent-identity.sh). A copy made before that would ask the server for the old account, which
-        it no longer serves, so a copy older than the active configuration's file is set aside and made again."""
-        self.run_shim(["auth", "list"])
-        config = self.origin / "configurations" / "config_default"
-        config.write_text("[core]\naccount = b@p.iam.gserviceaccount.com\n")
-        earlier = config.stat().st_mtime - 10
-        os.utime(self.copy / ".gcloud-session-copied", (earlier, earlier))
-        self.assertEqual(self.run_shim(["auth", "list"]), str(self.copy))
-        self.assertIn("b@p.iam.gserviceaccount.com", (self.copy / "configurations" / "config_default").read_text())
-        self.assertTrue(list(self.scratch.glob("gcloud.replaced.*")))
-        self.run_shim(["auth", "list"])
-        self.assertEqual(len(list(self.scratch.glob("gcloud.replaced.*"))), 1)
-
-    def test_a_copy_that_caught_a_change_mid_copy_is_copied_again(self) -> None:
-        """The helper copies configurations/ before it writes its marker. A change made in between leaves a copy of the
-        old account whose marker is newer than the change, so the copy is judged by what it holds, not by its time."""
-        self.run_shim(["auth", "list"])
-        config = self.origin / "configurations" / "config_default"
-        config.write_text("[core]\naccount = b@p.iam.gserviceaccount.com\n")
-        earlier = (self.copy / ".gcloud-session-copied").stat().st_mtime - 10
-        os.utime(config, (earlier, earlier))
-        self.assertEqual(self.run_shim(["auth", "list"]), str(self.copy))
-        self.assertIn("b@p.iam.gserviceaccount.com", (self.copy / "configurations" / "config_default").read_text())
-
-    def test_a_copy_of_another_home_is_not_set_aside(self) -> None:
-        """Two homes can share one session's scratch (a child with a HOME of its own). A copy made from the first home
-        stays the first home's, whatever the second home's configuration holds; the second runs on its own directory."""
-        self.run_shim(["auth", "list"])
-        other = Path(self.tmp.name) / "other-home"
-        (other / ".config" / "gcloud" / "configurations").mkdir(parents=True)
-        (other / ".config" / "gcloud" / "configurations" / "config_default").write_text(
-            "[core]\naccount = c@p.iam.gserviceaccount.com\n")
-        (other / ".config" / "gcloud" / "active_config").write_text("default")
-        self.assertEqual(self.run_shim(["auth", "list"], HOME=str(other)), "<unset>")
-        self.assertEqual((self.copy / ".gcloud-session-copied").read_text().strip(), str(self.origin))
-        self.assertFalse(list(self.scratch.glob("gcloud.replaced.*")))
-
-    def test_the_old_directory_where_this_does_not_apply(self) -> None:
+    def test_a_callers_own_configuration_directory_passes_through(self) -> None:
         own = str(Path(self.tmp.name) / "own")
-        self.assertEqual(self.run_shim(["auth", "list"], CLOUDSDK_CONFIG=own), own)
-        self.assertEqual(self.run_shim(["auth", "list"], OMP_SESSION_ID=None), "<unset>")
-        self.assertEqual(self.run_shim(["auth", "list"], AGENT_SESSION_SCRATCH=None), "<unset>")
-        self.assertFalse(self.copy.exists())
-
-    def test_a_change_that_must_last_runs_on_the_shared_directory_and_resets_the_copy(self) -> None:
-        self.run_shim(["auth", "list"])
-        for args in (["config", "set", "project", "p"], ["config", "unset", "project"],
-                     ["config", "configurations", "activate", "default"], ["init"]):
-            with self.subTest(args=args):
-                self.assertEqual(self.run_shim(args), "<unset>")
-                self.assertFalse(self.copy.exists())
-                self.store("credentials.db", "-".join(args))
-                self.assertEqual(self.run_shim(["auth", "list"]), str(self.copy))
-                self.assertEqual(self.rows(self.copy / "credentials.db"), ["-".join(args)])
-        self.assertTrue(list(self.scratch.glob("gcloud.replaced.*")))
-
-    def test_an_agentbox_session_runs_on_a_copy_in_its_runtime_directory(self) -> None:
-        runtime = Path(self.tmp.name) / "runtime"
-        runtime.mkdir(mode=0o700)
-        box_copy = runtime / "gcloud-session" / "agentbox-0123" / "gcloud"
-        got = self.run_shim(["storage", "ls"], AGENT_SESSION_SCRATCH=None, AGENTBOX_BOX="agentbox-0123",
-                            XDG_RUNTIME_DIR=str(runtime))
-        self.assertEqual(got, str(box_copy))
-        self.assertEqual(self.rows(box_copy / "credentials.db"), ["refresh-1"])
-        for directory in (box_copy.parent, box_copy.parent.parent):
-            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
-        self.assertFalse(self.copy.exists())
-        self.assertEqual(self.rows(self.origin / "credentials.db"), ["refresh-1"], "the box's seed was written")
-
-    def test_two_agentbox_sessions_of_one_user_never_share_a_copy(self) -> None:
-        """A session with no scratch keeps its copy in <XDG_RUNTIME_DIR>/gcloud-session/<its session>, the user's own
-        directory, mode 0700: two sessions that share /tmp (on the host, panes the tmux relay starts with two boxes'
-        markers) share no copy. Until 2026-11-17 both took ${TMPDIR:-/tmp}/agentbox-gcloud-session/gcloud, and the
-        second ran on the first one's copy."""
-        shared_tmp = Path(self.tmp.name) / "shared-tmp"
-        shared_tmp.mkdir()
-        runtime = Path(self.tmp.name) / "runtime"
-        runtime.mkdir(mode=0o700)
-        env = {"AGENT_SESSION_SCRATCH": None, "TMPDIR": str(shared_tmp), "XDG_RUNTIME_DIR": str(runtime)}
-        for session in ("agentbox-aaaa", "agentbox-bbbb"):
-            with self.subTest(session=session):
-                got = self.run_shim(["storage", "ls"], AGENTBOX_SESSION=session, **env)
-                self.assertEqual(got, str(runtime / "gcloud-session" / session / "gcloud"))
-        self.assertEqual(list(shared_tmp.iterdir()), [], "a copy went to the shared /tmp")
-        runtime.chmod(0o755)
-        self.assertEqual(self.run_shim(["storage", "ls"], AGENTBOX_SESSION="agentbox-cccc", **env), "<unset>")
-        runtime.chmod(0o700)
-        self.assertEqual(self.run_shim(["storage", "ls"], AGENTBOX_SESSION="agentbox-cccc",
-                                       **{**env, "XDG_RUNTIME_DIR": None}), "<unset>")
-        self.assertFalse((runtime / "gcloud-session" / "agentbox-cccc").exists())
-
-    def test_a_copy_that_cannot_be_made_leaves_the_call_on_the_shared_directory(self) -> None:
-        (self.origin / "credentials.db").write_text("not a sqlite database")
-        self.assertEqual(self.run_shim(["auth", "list"]), "<unset>")
-        self.assertFalse(self.copy.exists())
-        self.assertEqual([p for p in self.scratch.iterdir()], [], "a partial copy was left behind")
+        self.assertEqual(self.run_shim(["auth", "list"], CLOUDSDK_CONFIG=own,
+                                       AGENT_SESSION_SCRATCH=str(self.scratch)), own)
 
 
 class GcloudNonInteractiveSsh(unittest.TestCase):
