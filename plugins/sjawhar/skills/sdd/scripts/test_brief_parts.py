@@ -61,7 +61,10 @@ def test_keeps_both_kept_variants_without_their_markers_and_drops_both_others(tm
         (whole("- maybe line <!-- review_on_github: maybe -->\n"), "names neither approve nor comment"),
         (whole("- maybe line <!-- task_by_command: maybe -->\n"), "names neither yes nor no"),
         (whole(f"- yes line{YES} and more\n"), "names neither yes nor no"),
+        (whole(f"- no line{NO} and more\n"), "names neither yes nor no"),
+        (whole(f"- yes line{YES} \n"), "names neither yes nor no"),
         (whole(f"- approve line{APPROVE} and more\n"), "names neither approve nor comment"),
+        (whole(f"- comment line{COMMENT} and more\n"), "names neither approve nor comment"),
         (whole("- launcher line <!-- run_by_launcher: yes -->\n"), "still holds <!--"),
         (whole(f"- two markers{YES}{APPROVE}\n"), "still holds <!--"),
         (whole("- an <!-- aside --> in text\n"), "still holds <!--"),
@@ -120,12 +123,12 @@ fi
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
     def serve(
-        layout: str, script: Path = SCRIPT, role: str = "# Implementer\n"
+        layout: str, script: Path = SCRIPT, role: str = "# Implementer\n", common: str = "# Common\n"
     ) -> subprocess.CompletedProcess[str]:
         raw = tmp_path / f"raw.githubusercontent.com/{LEGION_REPO}/{LEGION_COMMIT}/{ROLES_PATH}"
         role_dir = raw if layout in {"whole", "unavailable"} else raw / "core"
         role_dir.mkdir(parents=True)
-        _ = (role_dir / "common.md").write_text("\n" if layout == "blank-common" else "# Common\n")
+        _ = (role_dir / "common.md").write_text("\n" if layout == "blank-common" else common, encoding="utf-8")
         if role_dir == raw:
             role += "\n## Working with Legion\n\n- daemon step\n"
         _ = (role_dir / "implementer.md").write_text("\n" if layout == "blank-role" else role, encoding="utf-8")
@@ -173,9 +176,11 @@ def test_appends_the_skill_mechanics(legion: ServeLegion, layout: str) -> None:
 def test_the_implement_brief_keeps_the_task_by_command_yes_line_and_names_no_handoff_complete(
     legion: ServeLegion, layout: str
 ) -> None:
-    done = legion(layout, role=f"# Implementer\n\n{BY_COMMAND}")
+    common = f"# Common\n\n- common yes{YES}\n- common no{NO}\n- common approve{APPROVE}\n- common comment{COMMENT}\n"
+    done = legion(layout, role=f"# Implementer\n\n{BY_COMMAND}", common=common)
     assert done.returncode == 0, done.stderr
-    assert done.stdout == f"# Common\n\n# Implementer\n\n{YES_TEXT}\n\n{MECHANICS.read_text()}"
+    brief = f"# Common\n\n- common yes\n- common approve\n\n# Implementer\n\n{YES_TEXT}\n\n"
+    assert done.stdout == brief + MECHANICS.read_text()
     assert "handoff_complete" not in done.stdout
 
 
