@@ -193,6 +193,24 @@ class AgentSessionBqLabel(BqLabelCase):
                 self.assertEqual(result.returncode, status)
                 self.assertEqual(result.stderr.count(f"bq shim: added its default {CAP}"), added, result.stderr)
 
+    def test_a_flagfile_is_read_as_bq_reads_it(self) -> None:
+        """bq 2.1.42 takes the limit of 7 in each case."""
+        executable(self.bin / "bq", f"{REAL_BQ}; exit 1")
+        strict, limits, flags = self.root / "strict.rc", self.root / "limits", self.root / "flags"
+        strict.write_text("[query]\n--maximum_bytes_billed=7\n", encoding="utf-8")
+        limits.write_text("--maximum_bytes_billed=7\n", encoding="utf-8")
+        given = f"--flagfile={flags}"
+        for text, args in ((f"--bigqueryrc={strict}\r\n", [given, "query", LABEL, SQL]),
+                           (f"--bigqueryrc\n\n{strict}\n", [given, "query", LABEL, SQL]),
+                           (f"--bigqueryrc\n# comment\n// comment\n{strict}\n", [given, "query", LABEL, SQL]),
+                           (f"--flagfile={flags}\n--flagfile={limits}\n", ["query", LABEL, given, SQL])):
+            with self.subTest(text=text):
+                flags.write_text(text, encoding="utf-8")
+                command = shlex.join(arg for arg in args if arg != LABEL)
+                result = self.run_in_session(f"export OMP_SESSION_ID={SID}; bq {command}")
+                self.assertEqual((result.returncode, result.stdout.split("\0")[:-1]), (1, args), result.stderr)
+                self.assertNotIn("bq shim", result.stderr)
+
     def test_bq_writes_to_the_callers_stdout_and_its_exit_status_is_kept(self) -> None:
         executable(self.bin / "bq", "trap '' PIPE; echo one || exit 1; sleep 0.2; echo two || exit 1")
         log = self.root / "log"

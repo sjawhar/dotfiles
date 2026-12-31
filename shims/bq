@@ -49,35 +49,31 @@ export CLOUDSDK_CORE_DISABLE_FILE_LOGGING="${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:
 session_key='^[[:space:]]*session[[:space:]]*(:|$)'
 cap=50000000000
 
-# Looks for a cap in a --flagfile and the files it names. bq can read a pipe only once, so the shim leaves it to bq and
-# takes it as one that sets a cap. The limit on the number of files ends a cycle.
-flagfiles=0
+# Adds the lines of a --flagfile to `words` as bq 2.1.42 reads them: trimmed, without blank lines and comments, with the
+# files it names in their place, except one that is being read already ($2...). A file the shim cannot read counts as
+# one that sets a cap; so does a pipe, which bq could not read after the shim.
+trimmed='[^[:space:]](.*[^[:space:]])?'
+words=()
 read_flagfile() {
-	local file="$1" line name
-	flagfiles=$((flagfiles + 1))
-	[[ "$flagfiles" -le 50 ]] || return
+	local file active text line lines
+	[[ "$1" =~ $trimmed ]] || return 0
+	file="${BASH_REMATCH[0]}"
 	[[ "$file" != \~/* ]] || file=~/"${file#*/}"
-	if [[ ! -f "$file" || ! -r "$file" ]]; then
+	for active in "${@:2}"; do
+		[[ "$active" != "$file" ]] || return 0
+	done
+	# For bq, a CR ends a line too.
+	if [[ ! -f "$file" || ! -r "$file" ]] || ! text="$(tr '\r' '\n' <"$file")" || ! mapfile -t lines <<<"$text"; then
 		capped=1
-		return
+		return 0
 	fi
-	while read -r line || [[ -n "$line" ]]; do
-		[[ "$line" == -* ]] || continue
-		name="${line%%=*}"
-		name="${name#-}"
-		case "${name#-}" in
-			maximum_bytes_billed) capped=1 ;;
-			flagfile) read_flagfile "${line#*=}" ;;
-			bigqueryrc)
-				[[ "$line" == *=* ]] || read -r line
-				use_rc "${line#*=}" ;;
+	for line in "${lines[@]}"; do
+		[[ "$line" != '#'* && "$line" != //* && "$line" =~ $trimmed ]] || continue
+		case "$line" in
+			--flagfile=* | -flagfile=*) read_flagfile "${line#*=}" "$file" "${@:2}" ;;
+			*) words+=("${BASH_REMATCH[0]}") ;;
 		esac
-	done <"$file"
-}
-
-# Takes the value of a --bigqueryrc. bq has read the file's [query] section before it parses what follows `query`.
-use_rc() {
-	[[ "$query" -ge 0 ]] || rc="${1:-${BIGQUERYRC:-}}"
+	done
 }
 
 # Whether the [query] section of a bigqueryrc file sets a cap.
@@ -90,8 +86,36 @@ rc_sets_cap() {
 		elif [[ "$section" == query && "$line" =~ ^[[:space:]]*-*maximum_bytes_billed[[:space:]]*(=|$) ]]; then
 			return 0
 		fi
-	done <"$1"
+	done < <(tr '\r' '\n' <"$1")
 	return 1
+}
+
+# Sets `capped` when the command, a --flagfile or the bigqueryrc file bq reads sets a cap.
+find_cap() {
+	local i before=0 value rc="${BIGQUERYRC:-}"
+	[[ -n "$rc" ]] || rc=~/.bigqueryrc
+	for ((i = 0; i < ${#args[@]}; i++)); do
+		[[ "$i" -ne "$query" ]] || before=${#words[@]}
+		case "${args[i]}" in
+			--flagfile=* | -flagfile=*) read_flagfile "${args[i]#*=}" ;;
+			--flagfile | -flagfile)
+				i=$((i + 1))
+				read_flagfile "${args[i]:-}" ;;
+			*) words+=("${args[i]}") ;;
+		esac
+	done
+	for ((i = 0; i < ${#words[@]}; i++)); do
+		case "${words[i]%%=*}" in
+			--maximum_bytes_billed | -maximum_bytes_billed) capped=1 ;;
+			--bigqueryrc | -bigqueryrc)
+				# bq has read the file's [query] section before it parses what follows `query`.
+				[[ "$i" -lt "$before" ]] || continue
+				value="${words[i]#*=}"
+				[[ "${words[i]}" == *=* ]] || value="${words[i + 1]:-}"
+				rc="${value:-${BIGQUERYRC:-}}" ;;
+		esac
+	done
+	! rc_sets_cap "$rc" || capped=1
 }
 
 # A query after a lone `--` (`bq -- query ...`) gets no label and no cap.
@@ -100,8 +124,6 @@ session="${OMP_SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-${DISPATCH_SESSION_ID:-}}}"
 query=-1
 labelled=""
 capped=""
-rc="${BIGQUERYRC:-}"
-[[ -n "$rc" ]] || rc=~/.bigqueryrc
 if [[ "$session" =~ ^[a-z0-9_-]{1,63}$ ]]; then
 	for ((i = 0; i < ${#args[@]}; i++)); do
 		arg="${args[i]}"
@@ -122,7 +144,6 @@ if [[ "$session" =~ ^[a-z0-9_-]{1,63}$ ]]; then
 				alpha|api|api_version|apilog|application_default_credential_file|bigquery_discovery_api_key|\
 				bigqueryrc|ca_certificates_file|credential_file|dataset_id|discovery_file|flagfile|format|\
 				httplib2_debuglevel|job_id|job_property|label|location|log_dir|logger_levels|max_rows_per_request|\
-				maximum_bytes_billed|\
 				oauth_access_token|profile_file|project_id|proxy_address|proxy_password|proxy_port|proxy_username|\
 				quota_project_id|request_reason|service_account|service_account_credential_file|\
 				service_account_private_key_file|service_account_private_key_password|stderrthreshold|trace|undefok|\
@@ -134,15 +155,11 @@ if [[ "$session" =~ ^[a-z0-9_-]{1,63}$ ]]; then
 		fi
 		case "$flag" in
 			label) [[ ! "$value" =~ $session_key ]] || labelled=1 ;;
-			maximum_bytes_billed) capped=1 ;;
-			flagfile) read_flagfile "$value" ;;
-			bigqueryrc) use_rc "$value" ;;
 		esac
 	done
 fi
 if [[ "$query" -ge 0 ]]; then
-	# The default on the command line would override a cap from the bigqueryrc file.
-	[[ -n "$capped" ]] || ! rc_sets_cap "$rc" || capped=1
+	find_cap
 	added=()
 	[[ -n "$labelled" ]] || added+=("--label=session:$session")
 	[[ -n "$capped" ]] || added+=("--maximum_bytes_billed=$cap")
