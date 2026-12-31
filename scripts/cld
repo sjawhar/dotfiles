@@ -3,7 +3,7 @@ set -euo pipefail
 
 _canonical="${DOTFILES_DIR:-$HOME/.dotfiles}/.claude"
 _shared=(CLAUDE.md AGENTS.md settings.json mcp.json agents commands hooks project-instructions
-    skills output-styles plugins)
+    skills output-styles plugins rules)
 _args=()
 _profile=""
 _profile_given=""
@@ -33,11 +33,12 @@ else
     export CLAUDE_CONFIG_DIR="${DOTFILES_DIR:-$HOME/.dotfiles}/.claude-profiles/$_profile"
     (umask 077 && mkdir -p "$CLAUDE_CONFIG_DIR")
     for _n in "${_shared[@]}"; do
+        _dst="$CLAUDE_CONFIG_DIR/$_n"
         [[ -e "$_canonical/$_n" ]] || continue
-        [[ -e "$CLAUDE_CONFIG_DIR/$_n" || -L "$CLAUDE_CONFIG_DIR/$_n" ]] \
-            || ln -s "$_canonical/$_n" "$CLAUDE_CONFIG_DIR/$_n"
+        [[ -e "$_dst" || -L "$_dst" ]] && continue
+        ln -s "$_canonical/$_n" "$_dst"
     done
-    unset _n
+    unset _n _dst
 fi
 _settings=()
 if [[ -f "$CLAUDE_CONFIG_DIR/cld-settings.json" ]]; then

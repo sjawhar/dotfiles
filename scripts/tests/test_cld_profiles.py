@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -213,6 +214,56 @@ class CldProfiles(unittest.TestCase):
         self.assertFalse((profile / "CLAUDE.md").is_symlink())
         self.assertEqual((profile / "CLAUDE.md").read_text(encoding="utf-8"), "the profile's own")
         self.assertEqual(os.readlink(profile / "settings.json"), str(self.canonical / "settings.json"))
+
+    def test_a_profile_links_the_canonical_rules_dir_only_when_there_is_one(self) -> None:
+        """A named profile links the canonical config dir's rules/ like its other shared entries, and
+        links none while the canonical dir has none."""
+        profile = self.dotfiles / ".claude-profiles" / "named"
+        _ = self.launched(self.cld("--profile", "named"))
+        self.assertFalse(os.path.lexists(profile / "rules"))
+        (self.canonical / "rules").mkdir()
+        _ = self.launched(self.cld("--profile", "named"))
+        self.assertEqual(os.readlink(profile / "rules"), str(self.canonical / "rules"))
+
+    def path_without(self, *names: str) -> str:
+        """A PATH of this test's stubs and every command in /usr/bin and /bin but NAMES."""
+        tools = self.root / f"tools-without-{'-'.join(names)}"
+        tools.mkdir()
+        for directory in ("/usr/bin", "/bin"):
+            for entry in os.scandir(directory):
+                if entry.name not in names and not os.path.lexists(tools / entry.name):
+                    (tools / entry.name).symlink_to(entry.path)
+        path = f"{self.root / 'bin'}:{tools}"
+        for name in names:
+            self.assertIsNone(shutil.which(name, path=path), name)
+        self.assertIsNotNone(shutil.which("bash", path=path))
+        return path
+
+    def test_a_named_profile_starts_without_python3(self) -> None:
+        """Linking needs no python3. (This profile has no cld-settings.json, whose clean-up uses it.)"""
+        (self.canonical / "rules").mkdir()
+        profile = self.dotfiles / ".claude-profiles" / "named"
+        config, _ = self.launched(self.cld("--profile", "named", PATH=self.path_without("python3")))
+        self.assertEqual(config, str(profile))
+        for name in (*SHARED, "rules"):
+            with self.subTest(shared=name):
+                self.assertEqual(os.readlink(profile / name), str(self.canonical / name))
+
+    def test_a_link_that_cannot_be_made_stops_the_launch(self) -> None:
+        """ln's own message says why."""
+        if os.geteuid() == 0:
+            self.skipTest("root ignores the directory's mode")
+        (self.canonical / "rules").mkdir()
+        profile = self.dotfiles / ".claude-profiles" / "named"
+        profile.mkdir(parents=True, mode=0o700)
+        profile.chmod(0o500)
+        try:
+            result = self.cld("--profile", "named")
+        finally:
+            profile.chmod(0o700)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("Permission denied", result.stderr)
+        self.assertNotIn("CONFIG=", result.stdout)
 
     def test_flag_beats_inherited_dir_which_beats_the_canonical_one(self) -> None:
         inherited = str(self.dotfiles / ".claude-profiles" / "parent")
