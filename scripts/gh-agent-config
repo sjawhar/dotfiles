@@ -7,6 +7,14 @@ account="no-user-login-in-agent-sessions"
 token="agent-session-placeholder-not-a-token.gh-must-run-through-dotfiles-shims-gh"
 
 mkdir -p "$dir"
+# mv -f below would replace the person's own hosts.yml, login and all, where one directory is a link to the other.
+if [[ "$dir" -ef "$user_cfg" ]]; then
+    echo "gh-agent-config: $dir is the person's gh config directory $user_cfg (one is a link to the other): it writes no placeholder login there, which would replace the person's. Make $dir a directory of its own." >&2
+    exit 1
+fi
+# gh cleans GH_CONFIG_DIR as text (other/link/.. is other to gh), while a file read follows the link and goes up from
+# its target: the physical path names one directory to both.
+dir="$(CDPATH='' cd -P -- "$dir" && pwd -P)"
 cfg="$dir/config.yml"
 [[ -L "$cfg" && ! -e "$cfg" ]] && rm -f "$cfg"
 if [[ ! -e "$cfg" ]]; then
@@ -17,6 +25,11 @@ if [[ ! -e "$cfg" ]]; then
     fi
 fi
 hosts="$dir/hosts.yml"
+# mv -f moves a file into a directory of that name, a link to one too, and leaves the directory as it is.
+if [[ -d "$hosts" ]]; then
+    echo "gh-agent-config: $hosts is a directory, or a link to one, not the file it writes: it writes nothing there. Move it out of $dir." >&2
+    exit 1
+fi
 want="github.com:
     users:
         $account:
@@ -30,6 +43,7 @@ want="github.com:
 text=""
 if [[ ! -f "$hosts" ]] || { IFS= read -r -d '' text < "$hosts"; } 2> /dev/null || [[ "$text" != "$want" ]]; then
     tmp="$(mktemp "$dir/.hosts.yml.XXXXXX")"
+    trap 'rm -f -- "$tmp"' EXIT
     printf '%s' "$want" > "$tmp"
     chmod 600 "$tmp"
     mv -f "$tmp" "$hosts"

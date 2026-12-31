@@ -16,10 +16,12 @@ runs through knives, a help or version call too, whose credential helper list do
 not UTF-8 text; so is a call with an option ahead of its command words, and a gh api call of a full URL whose host ends
 in github.com, from which knives reads no owner, or of a full URL whose scheme or host holds a placeholder gh fills.
 An agent call runs gh only on the hosts.yml that scripts/gh-agent-config writes, which writes any other file again
-first; every agent call is refused where hosts.yml is still another, or where the agent config's config.yml has a hosts
-entry, whose logins gh reads in place of those of hosts.yml, or a YAML anchor, alias or complex key. The shim answers
-gh auth status itself, naming the placeholder account; with a caller's token it runs gh with a new private gh config
-directory, which holds no login and which it removes on each exit, so that gh checks the caller's token alone.
+first, but none over the person's gh config or into a directory; every agent call is refused where hosts.yml is still
+another, or where the agent config's config.yml has a hosts entry, whose logins gh reads in place of those of hosts.yml,
+or, in a file that names hosts or holds a backslash or a NUL byte, a YAML anchor, alias or complex key. gh gets the
+agent config by its physical path, which it reads as the shim does. The shim answers gh auth status itself, naming the
+placeholder account; with a caller's token it runs gh with a new private gh config directory, which holds no login
+and which it removes on each exit, so that gh checks the caller's token alone.
 An exported empty GH_TOKEN, which gh reads as unset and knives as the caller's own, is dropped so that knives routes
 the call, and so is the placeholder token in GH_TOKEN or GITHUB_TOKEN, also with white space around it; and an agent's
 call tells knives (KNIVES_GH_REQUIRE_TOKEN=1) to refuse a call it would run with no token. No refusal replays an
@@ -278,7 +280,11 @@ class GhPublicRead(BoundedTestCase):
         a hosts entry, or held aliases that scripts/gh-expand-aliases could not read: it exited 1 with no quit=1, and
         git took the password of a helper named after the shipped one. shims/gh now hands git's request to gh-app-token
         before it reads gh's config: a covered owner gets the App's token, an uncovered one quit=1, and a caller's
-        token is that token, and the next helper is never asked. The first config is the control: it holds neither."""
+        token is that token, and the next helper is never asked. The first config is the control: it holds neither.
+        The hand-off once came ahead of the drop of the agent config's placeholder token, so gh-app-token took that
+        token in GH_TOKEN or GITHUB_TOKEN, white space around it too, for the caller's and gave it to git as the
+        password: the shim drops it first, as for its other calls."""
+        placeholder = placeholder_login()[1]
         next_log = self.root / "next-helper.log"
         next_helper = write_executable(
             self.root / "next-helper",
@@ -302,6 +308,10 @@ class GhPublicRead(BoundedTestCase):
                 ("sjawhar", {}, "password=broker-token-sjawhar"),
                 ("upstream", {}, ""),
                 ("upstream", {"GH_TOKEN": "caller-token"}, "password=caller-token"),
+                ("sjawhar", {"GH_TOKEN": placeholder}, "password=broker-token-sjawhar"),
+                ("upstream", {"GH_TOKEN": placeholder}, ""),
+                ("sjawhar", {"GH_TOKEN": "", "GITHUB_TOKEN": f" {placeholder}\t"}, "password=broker-token-sjawhar"),
+                ("upstream", {"GITHUB_TOKEN": f"{placeholder} "}, ""),
             ):
                 with self.subTest(config=config, owner=owner, own=own):
                     self.forget_the_calls()
@@ -728,6 +738,78 @@ class GhPublicRead(BoundedTestCase):
                 result = self.gh(argv, self.agent)
                 self.refused_before_gh(result, f"{hosts} is not the file scripts/gh-agent-config writes")
                 self.assertEqual((self.calls(self.gh_log), self.calls(self.helper_log)), ([], []))
+
+    def test_scripts_gh_agent_config_writes_over_no_persons_gh_config_and_into_no_directory(self) -> None:
+        """scripts/gh-agent-config writes the placeholder hosts.yml with mv -f, and shims/gh has it write any other file
+        again before an agent call. A review made the agent config a link to the person's gh config directory, or the
+        person's a link to the agent's: mv replaced the person's own hosts.yml, login and all. Where hosts.yml was a
+        directory, or a link to one, mv put a new file inside it on each call. scripts/gh-agent-config now writes
+        nothing where the agent config is the person's gh config directory or where hosts.yml is a directory, and says
+        why; shims/gh refuses the call, and no longer says to remove a directory. The control: with two directories,
+        the agent's file is written again and the person's stays as it was."""
+        agent, person, elsewhere = self.xdg / "gh-agent", self.xdg / "gh", self.root / "elsewhere"
+        login = b"github.com:\n    user: some-person-login\n    oauth_token: gho_fake-person-token\n"
+        settings = b'version: "1"\n'
+
+        def directory_with_a_login(path: Path) -> Path:
+            path.mkdir()
+            _ = (path / "config.yml").write_bytes(settings)
+            _ = (path / "hosts.yml").write_bytes(login)
+            return path / "hosts.yml"
+
+        def generate() -> subprocess.CompletedProcess[str]:
+            return self.launch([str(DOTFILES / "scripts" / "gh-agent-config")], cwd=self.root, timeout=60,
+                               env={"PATH": "/usr/bin:/bin", "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg)})
+
+        for name, links in (("the agent config is a link to the person's", (agent, person)),
+                            ("the person's gh config is a link to the agent's", (person, agent))):
+            link, target = links
+            hosts = directory_with_a_login(target)
+            link.symlink_to(target)
+            inode = hosts.stat().st_ino
+            with self.subTest(case=name, run="scripts/gh-agent-config"):
+                result = generate()
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"{agent} is the person's gh config directory {person}", result.stderr)
+                self.assertEqual((hosts.read_bytes(), hosts.stat().st_ino), (login, inode))
+            for argv in (READ, ["auth", "status"]):
+                with self.subTest(case=name, argv=argv):
+                    self.forget_the_calls()
+                    result = self.gh(argv, self.agent)
+                    self.refused_before_gh(result, "is not the file scripts/gh-agent-config writes")
+                    self.assertIn(f"{agent} is the person's gh config directory {person}", result.stderr)
+                    self.assertNotIn("rm -r", result.stderr)
+                    self.assertEqual((hosts.read_bytes(), hosts.stat().st_ino), (login, inode))
+            link.unlink()
+            shutil.rmtree(target)
+        _ = directory_with_a_login(person)
+        agent.mkdir()
+        elsewhere.mkdir()
+        for name, plant in (("a directory", lambda hosts: hosts.mkdir()),
+                            ("a link to a directory", lambda hosts: hosts.symlink_to(elsewhere))):
+            hosts = agent / "hosts.yml"
+            plant(hosts)
+            for argv in (READ, ["auth", "status"], READ):
+                with self.subTest(hosts=name, argv=argv):
+                    self.forget_the_calls()
+                    result = self.gh(argv, self.agent)
+                    self.refused_before_gh(result, f"{hosts} is not the file scripts/gh-agent-config writes")
+                    self.assertIn(f"{hosts} is a directory", result.stderr)
+                    self.assertNotIn("rm -r", result.stderr)
+                    self.assertEqual(sorted(path.name for path in agent.iterdir()), ["config.yml", "hosts.yml"])
+                    self.assertEqual((list(hosts.iterdir()), list(elsewhere.iterdir())), ([], []))
+            if hosts.is_symlink():
+                hosts.unlink()
+            else:
+                hosts.rmdir()
+        with self.subTest(control="two directories"):
+            self.forget_the_calls()
+            _ = (agent / "hosts.yml").write_bytes(login)
+            result = self.gh(READ, self.agent)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.calls(self.gh_log), [f"token={READ_TOKEN} public_read=1 args={through_knives(READ)}"])
+            self.assertNotEqual((agent / "hosts.yml").read_bytes(), login)
+            self.assertEqual((person / "hosts.yml").read_bytes(), login)
 
     def test_the_placeholder_token_in_gh_token_or_github_token_is_no_token_of_the_callers(self) -> None:
         """The placeholder token of scripts/gh-agent-config, exported in GH_TOKEN or GITHUB_TOKEN, went out to GitHub

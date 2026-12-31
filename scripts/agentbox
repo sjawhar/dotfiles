@@ -8995,8 +8995,8 @@ out="$(gh api user 2>&1)"; case "$out" in *"Resource not accessible by integrati
 # login is a placeholder GitHub refuses. shims/gh answers it itself, with the line "X Logged in to
 # github.com account <placeholder> (", after it has had gh-agent-config write any hosts.yml that is
 # not that file again, and refuses it, as every agent call, where hosts.yml is still another, or
-# where config.yml has a hosts entry, which gh reads in place of hosts.yml, or a YAML anchor, alias
-# or complex key.
+# where config.yml has a hosts entry, which gh reads in place of hosts.yml, or, in a file that names
+# hosts or holds a backslash or a NUL byte, a YAML anchor, alias or complex key.
 # Real gh never prints that line: it prints a check mark and "Logged in to" for a login that
 # works, and "X Failed to log in to" for one that does not. A bare gh with no login says "You are
 # not logged into any GitHub hosts". Either answer is this check passing - what it refuses is a

@@ -253,6 +253,52 @@ class UserLogin(unittest.TestCase):
         self.assert_never_the_user(sent)
         self.assertEqual(hosts.read_text(), placeholder)
 
+    def test_gh_reads_the_agent_config_the_shim_checked_where_the_config_home_holds_a_link_and_dotdot(self):
+        """gh cleans GH_CONFIG_DIR as text, so other/link/.. is other to gh, while each file read, the shim's checks
+        too, follows the link and then goes up from its target. A review set XDG_CONFIG_HOME to other/link/.., the link
+        pointing at the user's gh config directory: the shim checked .config/gh-agent, which holds the placeholder,
+        and gave gh other/link/../gh-agent, and gh read other/gh-agent, where a login was, in hosts.yml or in a hosts
+        entry of config.yml; the agentbox doctor passed. The shim now gives gh the agent config by its physical path.
+        The control: gh past the shim, given that same text as GH_CONFIG_DIR, sends the login. knives here hands gh
+        no token, as for a call it does not route; gh sends the placeholder, which this GitHub stand-in answers with
+        401."""
+        executable(self.bin / "knives", '[ "$1" = gh ] && shift; [ "$1" = -- ] && shift\nexec "$KNIVES_REAL_GH" "$@"')
+        agent_cfg = Path(self.agent_config_dir())
+        placeholder = (agent_cfg / "hosts.yml").read_text()
+        other = self.home / "other"
+        other.mkdir()
+        (other / "link").symlink_to(self.home / ".config" / "gh")
+        config_home = f"{other / 'link'}/.."
+        planted = other / "gh-agent"
+        planted.mkdir()
+        settings = f'version: "1"\nhttp_unix_socket: {self.sock}\n'
+        with self.subTest(run="scripts/gh-agent-config", why="agent-session exports the directory it prints"):
+            printed = subprocess.run([str(AGENT_CONFIG)], capture_output=True, text=True, check=False,
+                                     env={**self.env, "PATH": "/usr/bin:/bin", "XDG_CONFIG_HOME": config_home})
+            self.assertEqual((printed.returncode, printed.stdout), (0, f"{agent_cfg}\n"), printed.stderr)
+        for where, hosts, config in (
+            ("hosts.yml", f"github.com:\n    user: fake-user\n    oauth_token: {USER_TOKEN}\n", settings),
+            ("a hosts entry of config.yml", placeholder,
+             f"{settings}hosts:\n    github.com:\n        user: fake-user\n        oauth_token: {USER_TOKEN}\n"),
+        ):
+            (planted / "hosts.yml").write_text(hosts)
+            (planted / "config.yml").write_text(config)
+            with self.subTest(where=where, control="gh past the shim"):
+                result, sent = self.run_gh(["api", "user"], self.kernel_path, GH_CONFIG_DIR=f"{config_home}/gh-agent",
+                                           **self.agent)
+                self.assertEqual({r["token"] for r in sent}, {USER_TOKEN}, result.stderr)
+            for argv in (["api", "user"], COMMENT):
+                with self.subTest(where=where, argv=argv):
+                    result, sent = self.run_gh(argv, self.shim_path, XDG_CONFIG_HOME=config_home, **self.agent)
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assert_never_the_user(sent)
+            with self.subTest(where=where, argv="auth status"):
+                result, sent = self.run_gh(["auth", "status"], self.shim_path, XDG_CONFIG_HOME=config_home, **self.agent)
+                self.assertEqual(sent, [])
+                self.assertIn(f"account no-user-login-in-agent-sessions ({agent_cfg / 'hosts.yml'})", result.stdout)
+            self.assertEqual(((planted / "hosts.yml").read_text(), (agent_cfg / "hosts.yml").read_text()),
+                             (hosts, placeholder))
+
     def test_gh_auth_status_with_a_callers_token_reads_no_login_planted_where_the_shim_once_looked(self):
         """With a caller's token the shim runs gh auth status with a gh config of its own that holds no login. It once
         named the fixed directory gh-agent/no-login: a review made that a link to the user's gh config, and gh sent the
