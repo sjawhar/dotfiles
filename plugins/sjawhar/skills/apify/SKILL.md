@@ -25,4 +25,6 @@ With no Actor for the site, call a general tool directly: `apify--web-fetch` for
 
 The `apify` MCP server supplies these tools; its config above gets `APIFY_TOKEN` from `secrets`.
 
-In omp (oh-my-pi, the agent harness), a server with more than 12 tools is a global of the `eval` tool: call `apify.search_actors({…})` (the tool name with `_` for `-`), and `read help://eval/apify` for each method's arguments. A server with 12 tools or fewer has top-level tools (`mcp__apify_search_actors`).
+In omp 19 (oh-my-pi, the agent harness), a server with more than 12 tools is a global of the `eval` tool: call `apify.search_actors({…})` (the tool name with `_` for `-`), and `read help://eval/apify` for each method's arguments. A server with 12 tools or fewer has top-level tools (`mcp__apify_search_actors`).
+
+In omp 18 (a Mac, until it moves to omp 19), write JSON arguments to the tool's `xd://mcp__apify_…` path, which the session's list of MCP tool routes names. Read that path first for the argument schema.

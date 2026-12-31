@@ -7,10 +7,14 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 OMP_AGENT_DIR="${HOME}/.omp/agent"
 mkdir -p "$OMP_AGENT_DIR"
 
-if [ -L "${OMP_AGENT_DIR}/config.yml" ]; then
-    cp --remove-destination "$(readlink -f "${OMP_AGENT_DIR}/config.yml")" "${OMP_AGENT_DIR}/config.yml"
-fi
-[ -e "${OMP_AGENT_DIR}/config.yml" ] || echo '{}' > "${OMP_AGENT_DIR}/config.yml"
+omp_config_copy() {
+    if [ -L "$1" ]; then
+        cp "$(readlink -f "$1")" "$1.new.$$"
+        mv -f "$1.new.$$" "$1"
+    fi
+    [ -e "$1" ] || echo '{}' >"$1"
+}
+omp_config_copy "${OMP_AGENT_DIR}/config.yml"
 MODELS_OUT="${OMP_AGENT_DIR}/models.yml"
 [ -L "$MODELS_OUT" ] && rm "$MODELS_OUT"
 rm -f "${DOTFILES_DIR}/omp/models.generated.yml"
@@ -34,7 +38,15 @@ ensure_link "${DOTFILES_DIR}/omp/hooks"       "${OMP_AGENT_DIR}/hooks"
 
 if [ -L "${OMP_AGENT_DIR}/extensions" ]; then rm "${OMP_AGENT_DIR}/extensions"; fi
 mkdir -p "${OMP_AGENT_DIR}/extensions"
-rm -f "${OMP_AGENT_DIR}/extensions/jj-snapshot.ts" "${OMP_AGENT_DIR}/extensions/viewport.ts"
+rm -f "${OMP_AGENT_DIR}/extensions/jj-snapshot.ts"
+omp_viewport_link() {
+    if [ "$(uname -s)" = Darwin ]; then
+        ensure_link "${DOTFILES_DIR}/omp/extensions/viewport.ts" "$1/viewport.ts"
+    else
+        rm -f "$1/viewport.ts"
+    fi
+}
+omp_viewport_link "${OMP_AGENT_DIR}/extensions"
 ensure_link "${DOTFILES_DIR}/omp/extensions/session-env.ts" "${OMP_AGENT_DIR}/extensions/session-env.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/session-project.ts" "${OMP_AGENT_DIR}/extensions/session-project.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/compaction-reminder.ts" "${OMP_AGENT_DIR}/extensions/compaction-reminder.ts"

@@ -1,0 +1,86 @@
+name: omp-pin-os
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "mise.toml"
+      - "installers/mise.sh"
+      - ".github/workflows/omp-pin-os.yml"
+  pull_request:
+    paths:
+      - "mise.toml"
+      - "installers/mise.sh"
+      - ".github/workflows/omp-pin-os.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  omp-pin:
+    name: omp pin on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            want: 19.9.0-sami.20261231-143107
+            control: 18.18.6-sami.20261226-233647
+          - os: macos-15
+            want: 18.18.6-sami.20261226-233647
+            control: 19.9.0-sami.20261231-143107
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: mise, as installers/mise.sh installs it
+        run: |
+          set -euo pipefail
+          export MISE_DATA_DIR="$HOME/.mise"
+          echo "MISE_DATA_DIR=$MISE_DATA_DIR" >> "$GITHUB_ENV"
+          (cd / && PATH=/usr/bin:/bin:/usr/sbin:/sbin "$GITHUB_WORKSPACE/installers/mise.sh" --skip-mise)
+          pin="$(sed -n 's/^MISE_VERSION=v//p' installers/mise.sh)"
+          installed="$(bin/mise --version)"
+          [[ -n "$pin" && "$installed" == "$pin "* ]] ||
+            { echo "bin/mise is '$installed', not installers/mise.sh's $pin" >&2; exit 1; }
+      - name: the omp each OS installs and runs, and a control that must fail
+        env:
+          MISE_GITHUB_TOKEN: ${{ github.token }}
+          WANT: ${{ matrix.want }}
+          CONTROL: ${{ matrix.control }}
+        run: |
+          set -euo pipefail
+          mise="$GITHUB_WORKSPACE/bin/mise"
+          tool=github:sjawhar/oh-my-pi
+          row="$(grep -E "^\"$tool\" = " mise.toml)"
+          settings="$(awk '/^\[env\]/ { exit } { print }' mise.toml)"
+          printf '%s\n[tools]\n%s\n' "$settings" "$row" > "$RUNNER_TEMP/hold.toml"
+          printf '%s\n[tools]\n"%s" = "%s"\n' "$settings" "$tool" "$CONTROL" > "$RUNNER_TEMP/control.toml"
+          planned() { "$mise" install --dry-run 2>&1 | sed -n "s|^mise $tool@\([^ ]*\) .*|\1|p" | sort -u | tr '\n' ' '; }
+          check() {
+            local name=$1 config=$2 install=$3 plan current where omp=""
+            export MISE_GLOBAL_CONFIG_FILE="$config"
+            plan="$(planned)"
+            [[ "$install" != install ]] || "$mise" install
+            current="$("$mise" ls --current --json "$tool" | jq -r '[.[].version] | join(" ")')"
+            where="$("$mise" where "$tool" 2>/dev/null || echo "(not installed)")"
+            [[ ! -x "$where/bin/omp" ]] || omp="$("$where/bin/omp" --version)"
+            printf '%s: bare mise install plans [%s]; mise ls --current: %s; mise where: %s; omp --version: %s\n' \
+              "$name" "${plan% }" "$current" "$where" "${omp:-not installed}"
+            unset MISE_GLOBAL_CONFIG_FILE
+            [[ "$plan" == "$WANT " && "$current" == "$WANT" ]] || return 1
+            [[ "$install" != install ]] && return 0
+            [[ "$where" == */"$WANT" && ( "$omp" == "omp/$WANT" || "$omp" == "omp/${WANT%%-*}" ) ]]
+          }
+          (cd / && MISE_GLOBAL_CONFIG_FILE="$GITHUB_WORKSPACE/mise.toml" planned) > "$RUNNER_TEMP/full-plan"
+          echo "mise.toml, every tool: bare mise install plans [$(sed 's/ $//' "$RUNNER_TEMP/full-plan")] for $tool"
+          [[ "$(cat "$RUNNER_TEMP/full-plan")" == "$WANT " ]] || { echo "FAIL: mise.toml plans more or other than $WANT" >&2; exit 1; }
+          cd /
+          check "with the hold" "$RUNNER_TEMP/hold.toml" install || { echo "FAIL: $RUNNER_OS does not get $WANT" >&2; exit 1; }
+          if check "control, one pin of $CONTROL (no hold)" "$RUNNER_TEMP/control.toml" plan; then
+            echo "FAIL: the control passed, so this check cannot fail" >&2
+            exit 1
+          fi
+          echo "PASS: $RUNNER_OS gets $WANT; the control without the hold fails the same check, as it must"

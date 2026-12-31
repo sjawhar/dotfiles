@@ -3,6 +3,30 @@ set -euo pipefail
 
 unset MISE_TRUSTED_CONFIG_PATHS
 
+update_refused() {
+    local arg prev="" seen=""
+    for arg in "$@"; do
+        if [[ -n "$seen" ]]; then
+            [[ "$arg" == --check || "$arg" == -c ]] && return 1
+            continue
+        fi
+        [[ "$arg" == -- ]] && return 1
+        if [[ "$arg" != -* ]]; then
+            if [[ "$arg" == update ]]; then
+                seen=1
+                continue
+            fi
+            [[ "$prev" == -* && "$prev" != *=* ]] || return 1
+        fi
+        prev="$arg"
+    done
+    [[ -n "$seen" ]]
+}
+if update_refused "$@"; then
+    echo "omp: the dotfiles install omp from the oh-my-pi pin in mise.toml, and 'omp update' would put another omp in place of this launcher; move the pin instead ('omp update --check' still answers)." >&2
+    exit 2
+fi
+
 mise_paths() {
     local IFS=$' \t\n'
     local self dotfiles home dir data seen=""
