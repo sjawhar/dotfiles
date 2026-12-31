@@ -7,8 +7,8 @@ launcher) and session_env in scripts/agentbox (every box) both put shims/ first 
 extension exports OMP_SESSION_ID when the session starts. The label is not a line in ~/.bigqueryrc, because bq exits 1
 on a label key given twice, in the file and on the command line, and the sessions of a dev box share one home.
 
-The cap is --maximum_bytes_billed=50000000000, unless the command sets its own. When BigQuery refuses a query for the
-shim's cap, the shim names the flag on stderr, since bq's message does not.
+The cap is --maximum_bytes_billed=50000000000, unless the command, a --flagfile or the bigqueryrc file sets one. When a
+query with the shim's cap exits 1, the shim names the flag on stderr, since bq's message for a refused query does not.
 
 Technique: a stand-in for the real bq prints the arguments it gets, each ended by a NUL. The cases run through
 agent-session, which launches a stand-in agent that runs bq. One more shows that a box's session reaches the shim:
@@ -36,11 +36,6 @@ CAP = "--maximum_bytes_billed=50000000000"
 SQL = "select 1"
 SESSION_VARIABLES = ("OMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "DISPATCH_SESSION_ID")
 REAL_BQ = 'for arg in "$@"; do printf "%s\\0" "$arg"; done'
-# What bq 2.1.42 printed on stdout for a script whose second statement was over what the first left of the cap.
-REFUSAL = """Error in query string: Error processing job 'theorem-app-
-spend:bqjob_r283bb9a8d682fc51_000001a2cbd51276_1': Query exceeded limit for
-bytes billed: 49989514240. 277169045504 or higher required. at [1:78]
-"""
 
 
 def executable(path: Path, body: str) -> None:
@@ -171,13 +166,41 @@ class AgentSessionBqLabel(BqLabelCase):
                 with self.subTest(args=args):
                     self.assertEqual(self.bq("query", *args, OMP_SESSION_ID=SID), ["query", LABEL, *args])
 
-    def test_a_query_refused_for_the_default_cap_names_the_flag(self) -> None:
-        executable(self.bin / "bq", f"printf %s {shlex.quote(REFUSAL)}; exit 1")
-        for given, hints in (("", 1), (CAP, 0)):
-            with self.subTest(given=given):
+    def test_a_cap_in_the_bigqueryrc_file_wins(self) -> None:
+        strict, other = self.root / "strict.rc", self.root / "other.rc"
+        strict.write_text("[query]\n--maximum_bytes_billed=7\n", encoding="utf-8")
+        other.write_text("--maximum_bytes_billed=7\n[query]\n# --maximum_bytes_billed=7\n", encoding="utf-8")
+        for before, env, added in (([f"--bigqueryrc={strict}"], {}, []), (["--bigqueryrc", str(strict)], {}, []),
+                                   ([], {"BIGQUERYRC": str(strict)}, []),
+                                   ([f"--bigqueryrc={other}"], {"BIGQUERYRC": str(strict)}, [CAP])):
+            with self.subTest(before=before, env=env):
+                self.assertEqual(self.bq(*before, "query", SQL, OMP_SESSION_ID=SID, **env),
+                                 [*before, "query", LABEL, *added, SQL])
+        shutil.copy(strict, self.home / ".bigqueryrc")
+        self.assertEqual(self.bq("query", SQL, OMP_SESSION_ID=SID), ["query", LABEL, SQL])
+
+    def test_the_flag_is_named_only_when_a_query_with_the_shims_cap_exits_1(self) -> None:
+        limits, nested, other = self.root / "limits", self.root / "nested", self.root / "other"
+        limits.write_text("--maximum_bytes_billed=7\n", encoding="utf-8")
+        nested.write_text(f"--flagfile={limits}\n", encoding="utf-8")
+        other.write_text("--nouse_legacy_sql\n", encoding="utf-8")
+        for given, status, added in (("", 1, 1), (f"--flagfile={other}", 1, 1), ("", 2, 0), (CAP, 1, 0),
+                                     (f"--flagfile={limits}", 1, 0), (f"--flagfile {nested}", 1, 0),
+                                     (f"--flagfile=<(cat {limits})", 1, 0)):
+            with self.subTest(given=given, status=status):
+                executable(self.bin / "bq", f"exit {status}")
                 result = self.run_in_session(f"export OMP_SESSION_ID={SID}; bq query {given} 'select 1'")
-                self.assertEqual((result.returncode, result.stdout), (1, REFUSAL))
-                self.assertEqual(result.stderr.count(f"bq shim: this query hit the default {CAP}"), hints, result.stderr)
+                self.assertEqual(result.returncode, status)
+                self.assertEqual(result.stderr.count(f"bq shim: added its default {CAP}"), added, result.stderr)
+
+    def test_bq_writes_to_the_callers_stdout_and_its_exit_status_is_kept(self) -> None:
+        executable(self.bin / "bq", "trap '' PIPE; echo one || exit 1; sleep 0.2; echo two || exit 1")
+        log = self.root / "log"
+        for redirection, status in (("", 0), ("| head -n 1", 1), ("2>&1 | head -n 1", 1), (f"3>{log} >&-", 1)):
+            with self.subTest(redirection=redirection):
+                result = self.run_in_session(f"export OMP_SESSION_ID={SID}; set -o pipefail; bq query x {redirection}")
+                self.assertEqual(result.returncode, status, result.stderr)
+        self.assertEqual(log.read_text(encoding="utf-8"), "")
 
 
 class AgentboxBqLabel(BqLabelCase):
