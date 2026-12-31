@@ -9,7 +9,7 @@ Keep a priority project moving fast on a current plan, and let the person see wh
 
 Your check-in thread is the thread where the person checks in on your project; a refresh request names it.
 
-**Done when:** your check-in thread holds your current prioritized task list, and a check-in from the last 2 hours with its red-team findings.
+**Done when:** your check-in thread holds your current prioritized task list, and a check-in from the last 2 hours in the form of "Check in" step 3, with what its red-team changed under Doing.
 
 ## Refresh: when asked to step back or refresh your plan
 
@@ -40,12 +40,17 @@ Set your own in-process timer to wake you every 2 hours for this.
    - Where can the work go faster?
    - Has one item, blocker or promise appeared in three check-ins in a row?
 2. **Act on what it finds** in the same turn. An item in its third check-in gets a new approach, not another promise.
-3. **Post the check-in** as a reply in your check-in thread, in plain sentences and at most 200 words:
-   - what merged or reached production since the last check-in, with links;
-   - how the critical path moved, and any change to the list;
-   - what stands in the way of the next step, and what you are doing about it;
-   - what you need from whom;
-   - what the red-team found, and what you changed.
+3. **Post the check-in** as a reply in your check-in thread, in this form. Keep the bold words. Write one or two short sentences a line, and under 150 words above the tasks.
+   - **Overall:** First answer each question in this thread that the person asked and nobody answered: yes or no, then why. Then say if the work meets its deadline: on time, late or stuck, by how much, and the main reason. Without a deadline, name the next thing that the person can use, and what stands before it.
+   - **Finished:** What the person can now use or see that is new since your last check-in. A review that passed is not such a thing. If nothing: "nothing new".
+   - **Doing:** What is being made now, what the red-team changed, and your own next step.
+   - **Blocked:** Only work that stands still until a person or a system outside your team acts. Say who, what you asked them, and when. If you do not know the cause, say so, and say what you do to find it. Else "nothing".
+   - **From you:** The one decision or act that you need from the person now, with your recommendation. If they can decide it today, ask today, also for a fallback. If you need one later: "nothing now", then what comes and when. Else "nothing".
+   - **Tasks:** One line for each task under way: its name in plain words, what works now, and what is left before it is done.
+
+   Before you post:
+   - **Write for a person who reads on a phone and has never seen the code.** They know the goal and this thread, not your notes, your agents or your task names. Do not name a part, a test or a fix. Say what the person can now do with it, or what goes wrong without it. No task ids, agent names, commit ids, file names or issue keys.
+   - **Find the note, record or output behind each time, name, cause and "done".** If there is none, take it out, or say "I expect" or "not known". Do not make up a date.
 
 ## How to work
 
