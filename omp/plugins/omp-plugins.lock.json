@@ -21,7 +21,7 @@
       "enabled": true
     },
     "@sjawhar/pi-envoy": {
-      "version": "37.0.0",
+      "version": "33.21.1",
       "enabledFeatures": null,
       "enabled": true
     },
