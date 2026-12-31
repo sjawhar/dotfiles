@@ -369,15 +369,17 @@ class RoutedPushCredential(BoundedTestCase):
                     self.assertEqual((self.calls(self.helper_log), self.calls(self.gh_log)), (["agent get"], []))
 
     def test_no_form_of_github_com_falls_through_to_the_next_helper(self) -> None:
-        """git's credential.https://github.com/ matches github.com in any case, with the default port and with a
-        trailing dot, and runs the agent helper for each. On 2026-12-31 a review put a second helper after the agent
-        helper, and the agent helper declined host github.com:443 and github.com., so git took the second helper's
-        password. The agent helper answers each form, so a request for an owner the App does not cover is refused
-        there, and git asks no later helper. The control: for github.com:8443, which the route does not match, the
-        second helper answers."""
+        """git's credential.https://github.com/ matches github.com in any case, with a trailing dot, and with an empty
+        port or port 443 with leading zeros, and runs the agent helper for each. On 2026-12-31 a review put a second
+        helper after the agent helper, and the agent helper declined host github.com:443 and github.com., so git took
+        the second helper's password; a second review got it for github.com:0443, github.com: and github.com.:00443.
+        The agent helper answers each form, so a request for an owner the App does not cover is refused there, and git
+        asks no later helper. The control: for github.com:8443, which the route does not match, the second helper
+        answers."""
         for route in ROUTED:
             env = with_config(self.environment(route, {}, tripwire=True), "credential.helper", SECONDARY_HELPER)
-            for host in ("github.com:443", "github.com.", "GITHUB.COM."):
+            for host in ("github.com:443", "github.com.", "GITHUB.COM.", "github.com:0443", "github.com:",
+                         "github.com.:00443"):
                 with self.subTest(route=route, host=host):
                     self.forget_the_stub_calls()
                     result: subprocess.CompletedProcess[str] = self.launch(
@@ -395,6 +397,60 @@ class RoutedPushCredential(BoundedTestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("password=secondary-stub", result.stdout.splitlines())
                 self.assertEqual(self.calls(self.helper_log), [])
+
+    def test_a_unicode_lookalike_of_github_com_gets_nothing_from_a_helper_named_for_every_host(self) -> None:
+        """The shipped route names the agent helper for https://github.com/ alone, and git does not run it for
+        gıthub.com (dotless i) or gİthub.com (dotted capital I). A helper named for every host gets each request. On
+        2026-12-31 a review configured the agent helper that way, and git got the App's token of the request's owner
+        for the dotless-i host. The helper now answers no such host, so git gets no password; the helper log shows git
+        ran it, and the broker shows nothing was minted."""
+        env = with_config(self.environment("environment", {}, tripwire=True), "credential.helper", "!gh-app-token agent")
+        for host in ("g\u0131thub.com", "g\u0130thub.com"):
+            with self.subTest(host=host):
+                self.forget_the_stub_calls()
+                result: subprocess.CompletedProcess[str] = self.launch(
+                    ["git", "credential", "fill"], cwd=self.root, env=env, input=request("sjawhar/dotfiles.git", host),
+                    timeout=60)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertNotIn("password=", result.stdout)
+                self.assertEqual((self.calls(self.helper_log), self.calls(self.gh_log)), (["agent get"], []))
+                self.assertEqual(self.broker_and_secrets(), ([], []))
+        # The control: the same configuration answers github.com itself with the App's token, from the route's helper.
+        self.forget_the_stub_calls()
+        result = self.launch(["git", "credential", "fill"], cwd=self.root, env=env,
+                             input=request("sjawhar/dotfiles.git"), timeout=60)
+        self.assert_answered(result, "sjawhar/dotfiles.git", APP_TOKEN)
+
+    def test_a_request_with_no_path_is_refused_whatever_gh_app_owner_names(self) -> None:
+        """git sends the request's path only with credential.useHttpPath on, and the path names the owner. On
+        2026-12-31 a review turned it off with `git config --local` and put a second helper after the agent helper:
+        git's request for an owner the App does not cover got the second helper's password, and with an inherited
+        GH_APP_OWNER=sjawhar, sjawhar's owner-wide token. The agent helper refuses a request with no path, naming the
+        cause, so git asks no later helper and nothing is minted, whatever GH_APP_OWNER says."""
+        repository = self.root / "repository"
+        made: subprocess.CompletedProcess[str] = self.launch(["git", "init", "-q", str(repository)], cwd=self.root,
+                                                             env=self.agent, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        made = self.launch(["git", "config", "--local", "credential.useHttpPath", "false"], cwd=repository,
+                           env=self.agent, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        for route in ROUTED:
+            session = with_config(self.environment(route, {}, tripwire=True), "credential.helper", SECONDARY_HELPER)
+            seen: subprocess.CompletedProcess[str] = self.launch(
+                ["git", "config", "--get", "credential.useHttpPath"], cwd=repository, env=session, timeout=60)
+            self.assertEqual(seen.stdout.strip(), "false", "the control: git does not see useHttpPath off")
+            for inherited in ({}, {"GH_APP_OWNER": "sjawhar"}):
+                with self.subTest(route=route, inherited=inherited):
+                    self.forget_the_stub_calls()
+                    result: subprocess.CompletedProcess[str] = self.launch(
+                        ["git", "credential", "fill"], cwd=repository, env={**session, **inherited},
+                        input=request("METR/hawk.git"), timeout=60)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertNotIn("password=", result.stdout)
+                    self.assertIn("git's request names no path, so no owner: credential.useHttpPath is off",
+                                  result.stderr)
+                    self.assertEqual((self.calls(self.helper_log), self.calls(self.gh_log)), (["agent get"], []))
+                    self.assertEqual(self.broker_and_secrets(), ([], []))
 
 
 if __name__ == "__main__":

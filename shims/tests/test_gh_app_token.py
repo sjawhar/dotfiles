@@ -27,9 +27,9 @@ gh_app_token = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gh_app_token)
 
 GIT_CONFIG = {
-    "gh-app.agent.app-id": "3202636",
-    "gh-app.agent.broker-secret": "GITHUB_APP_SJAWHAR",
-    "gh-app.agent.fallback-secret": "FALLBACK_PAT_STUB",
+    "gh-app.machine.app-id": "3202636",
+    "gh-app.machine.broker-secret": "GITHUB_APP_SJAWHAR",
+    "gh-app.machine.fallback-secret": "FALLBACK_PAT_STUB",
 }
 
 
@@ -203,10 +203,11 @@ class GhAppTokenTests(unittest.TestCase):
         self.enterContext(patch.object(gh_app_token, "GITHUB_API", self.github.url))
         self.enterContext(patch.object(gh_app_token, "git_config", side_effect=self.config_value))
         self.enterContext(patch.object(gh_app_token, "git_config_optional", side_effect=self.git_config.get))
-        # The repository's own .gitconfig defines the agent profile, and a profile it defines never answers with a
-        # personal token (shipped_config_optional). Here it reads shipped_config, empty unless a case calls
-        # use_the_shipped_config, so the agent profile of GIT_CONFIG is a profile of a machine's own config, with the
-        # generic fallback. A case about the real file calls read_the_real_shipped_file, which ends this patch.
+        # A profile of the repository's own .gitconfig, and the agent profile whatever that file says, never answers with
+        # a personal token (shipped_profile). GIT_CONFIG's profile is machine, a profile of a machine's own config, which
+        # the shipped file does not define: it keeps the generic fallback. Here shipped_config_optional reads
+        # shipped_config, empty unless a case calls use_the_shipped_config; a case about the real file calls
+        # read_the_real_shipped_file, which ends this patch.
         self.shipped_config = {}
         shipped_config_patch = patch.object(
             gh_app_token, "shipped_config_optional", side_effect=self.shipped_config.get, create=True
@@ -258,7 +259,7 @@ class GhAppTokenTests(unittest.TestCase):
         )
 
     def refuse_owner(self, *owners):
-        self.refuse_owner_values["agent"] = list(owners)
+        self.refuse_owner_values["machine"] = list(owners)
 
     def assert_refusal_decision(self, profile, owner, detail):
         decisions = (self.cache_dir / "decisions.log").read_text().splitlines()
@@ -316,7 +317,7 @@ class GhAppTokenTests(unittest.TestCase):
         (mise_data / "shims" / "agent-secrets").write_text(CLIENT_STUB)
         (mise_data / "shims" / "agent-secrets").chmod(0o700)
         with self.mise_layout(PATH="/usr/bin:/bin", MISE_DATA_DIR=str(mise_data)):
-            rc, stdout, _ = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, _ = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"))
         self.assertEqual(
             Path(f"{self.client_log}.path").read_text().strip(),
@@ -360,7 +361,7 @@ class GhAppTokenTests(unittest.TestCase):
         with self.mise_layout(
             PATH=f"{mise}{os.pathsep}/usr/bin:/bin", MISE_DATA_DIR=str(data), MISE_STUB_AGENT_SECRETS=str(client)
         ):
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
         self.assertEqual(Path(f"{self.client_log}.path").read_text().strip(), str(client))
         self.assertEqual(self.mise_calls(), [f"{DOTFILES} 1 which agent-secrets"])
@@ -381,7 +382,7 @@ class GhAppTokenTests(unittest.TestCase):
         mise = self.mise_stub()
         data = Path(self.temp_dir.name) / "mise-data"
         with self.mise_layout(PATH=f"{mise}{os.pathsep}/usr/bin:/bin", MISE_DATA_DIR=str(data), MISE_SHIMS_DIR=str(shims)):
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
         self.assertEqual(Path(f"{self.client_log}.path").read_text().strip(), str(shims / "agent-secrets"))
 
@@ -389,7 +390,7 @@ class GhAppTokenTests(unittest.TestCase):
         mise = self.mise_stub()
         other = self.installed("agent-secrets", CLIENT_STUB)
         with self.mise_layout(PATH=f"{mise}{os.pathsep}{os.environ['PATH']}", MISE_STUB_AGENT_SECRETS=str(other)):
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
         self.assertEqual(Path(f"{self.client_log}.path").read_text().strip(), str(self.stub_dir / "agent-secrets"))
         self.assertEqual(self.mise_calls(), [])
@@ -413,7 +414,7 @@ class GhAppTokenTests(unittest.TestCase):
 
     def test_a_gh_app_token_under_another_s_client_runs_neither_the_client_nor_secrets(self):
         with patch.dict(os.environ, {"GH_APP_TOKEN_CLIENT_PID": str(os.getpid())}):
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
             with self.assertRaises(gh_app_token.AppTokenError) as secrets:
                 gh_app_token.resolve_secret("FALLBACK_PAT_STUB")
         refusal = self.refusal_under_client(os.getpid())
@@ -421,12 +422,12 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertIn(f"gh-app-token: {refusal}", stderr)
         self.assertEqual(str(secrets.exception), refusal)
         self.assertEqual((self.client_calls(), self.secrets_calls()), ([], []))
-        self.assert_refusal_decision("agent", "sjawhar", refusal)
+        self.assert_refusal_decision("machine", "sjawhar", refusal)
 
     def test_a_gh_app_token_under_another_s_client_still_answers_from_its_cache(self):
         self.cache_entry("sjawhar", "cached-token", 30)
         with patch.dict(os.environ, {"GH_APP_TOKEN_CLIENT_PID": str(os.getpid())}):
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertEqual((rc, stdout, stderr), (0, "cached-token\n", ""))
         self.assertEqual(self.client_calls(), [])
 
@@ -438,7 +439,7 @@ class GhAppTokenTests(unittest.TestCase):
                 (True, True, False),
             )
             with patch.dict(os.environ, {"GH_APP_TOKEN_CLIENT_PID": str(other.pid)}):
-                rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+                rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
         finally:
             other.kill()
             other.wait()
@@ -466,7 +467,7 @@ class GhAppTokenTests(unittest.TestCase):
             "GIT_CONFIG_NOSYSTEM": "1",
         }
         with patch.dict(os.environ, environment):
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
 
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
         self.assertEqual(Path(f"{loop}.entries").read_text(), "x")
@@ -485,13 +486,13 @@ class GhAppTokenTests(unittest.TestCase):
         without = {name: value for name, value in os.environ.items() if not name.startswith(("AGENT_SECRETS_", "DOTFILES_AGENT_SECRETS"))}
         without["HOME"] = self.temp_dir.name
         with patch.dict(os.environ, without, clear=True):
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
         self.assertEqual(Path(f"{self.client_log}.url").read_text().strip(), committed)
         self.client_log.unlink()
-        (self.cache_dir / gh_app_token.token_cache_file("agent", "sjawhar").name).unlink()
+        (self.cache_dir / gh_app_token.token_cache_file("machine", "sjawhar").name).unlink()
         with patch.dict(os.environ, {**without, "AGENT_SECRETS_URL": "https://broker.example.test"}, clear=True):
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
         self.assertEqual(Path(f"{self.client_log}.url").read_text().strip(), "https://broker.example.test")
 
@@ -502,7 +503,7 @@ class GhAppTokenTests(unittest.TestCase):
         without["HOME"] = self.temp_dir.name
         self.assertFalse((Path(self.temp_dir.name) / ".dotfiles").exists())
         with patch.dict(os.environ, without, clear=True):
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
         self.assertEqual(Path(f"{self.client_log}.url").read_text().strip(), committed)
 
@@ -513,53 +514,96 @@ class GhAppTokenTests(unittest.TestCase):
             self.assertEqual(gh_app_token.select_owner(None, request), "path-owner")
             self.assertEqual(gh_app_token.select_owner(None, {}), "environment-owner")
             self.assertEqual(gh_app_token.select_owner(None, {"path": ""}), "environment-owner")
+            # Without the environment, as main asks for git's request to a profile of the shipped .gitconfig.
+            self.assertEqual(gh_app_token.select_owner("flag-owner", {}, environment=False), "flag-owner")
+            self.assertEqual(gh_app_token.select_owner(None, request, environment=False), "path-owner")
+            self.assertIsNone(gh_app_token.select_owner(None, {}, environment=False))
+            self.assertIsNone(gh_app_token.select_owner(None, {"path": ""}, environment=False))
         self.assertEqual(gh_app_token.select_owner(None, request), "path-owner")
         self.assertIsNone(gh_app_token.select_owner(None, {}))
 
     def test_an_inherited_gh_app_owner_never_answers_a_request_for_another_owner(self):
         """git starts the helper itself, so a GH_APP_OWNER an agent's environment inherits reaches git's request too.
         On 2026-12-31 a review got the owner-wide token of sjawhar for a request for an owner the App does not cover,
-        through git and through gh, with GH_APP_OWNER=sjawhar inherited. The request's path names the owner."""
+        through git and through gh, with GH_APP_OWNER=sjawhar inherited. The request's path names the owner. A second
+        review then turned credential.useHttpPath off with `git config --local`, so git's request named no path: with
+        GH_APP_OWNER=sjawhar it got sjawhar's owner-wide token, and with none the helper declined and git took the next
+        helper's password. git's request to the agent profile takes its owner from --owner or the path alone: with
+        neither it gets quit=1 naming the cause, and nothing is minted or read."""
         self.use_the_shipped_config()
         with self.as_agent(), patch.dict(os.environ, {"GH_APP_OWNER": "sjawhar"}):
             rc, stdout, stderr = self.run_main(["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n")
-            no_path = self.run_main(["agent", "get"], stdin="host=github.com\n\n")
         self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
         self.assertIn("no App installation for owner METR", stderr)
         self.assertEqual(self.client_calls(), self.broker_command("metr"))
         self.assertEqual(self.secrets_calls(), [])
-        # The control: a request with no path still takes its owner from GH_APP_OWNER, from the cache the first filled.
-        self.assertEqual(no_path[:2], (0, "protocol=https\nhost=github.com\nusername=x-access-token\n"
-                                          "password=broker-token-sjawhar\n"), no_path[2])
+        for inherited in ({"GH_APP_OWNER": "sjawhar"}, {}):
+            with self.subTest(inherited=inherited), self.as_agent(), patch.dict(os.environ, inherited):
+                self.client_log.unlink(missing_ok=True)
+                rc, stdout, stderr = self.run_main(["agent", "get"], stdin="protocol=https\nhost=github.com\n\n")
+                self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
+                self.assertIn("git's request names no path, so no owner: credential.useHttpPath is off", stderr)
+                self.assertEqual((self.client_calls(), self.secrets_calls()), ([], []))
+        # The controls: --owner names the owner of such a request; a caller's own token answers it, before any owner
+        # is chosen; and GH_APP_OWNER still names the owner in direct usage and in git's request to another profile.
+        answer = "protocol=https\nhost=github.com\nusername=x-access-token\npassword={}\n"
+        self.git_config.update(GIT_CONFIG)
+        with self.as_agent(), patch.dict(os.environ, {"GH_APP_OWNER": "sjawhar"}):
+            flagged = self.run_main(["agent", "get", "--owner", "sjawhar"], stdin="protocol=https\nhost=github.com\n\n")
+            direct = self.run_main(["agent"])
+            with patch.dict(os.environ, {"GH_TOKEN": "ghs_exported_by_the_caller"}):
+                exported = self.run_main(["agent", "get"], stdin="protocol=https\nhost=github.com\n\n")
+            other = self.run_main(["machine", "get"], stdin="protocol=https\nhost=github.com\n\n")
+        self.assertEqual(flagged[:2], (0, answer.format("broker-token-sjawhar")), flagged[2])
+        self.assertEqual(direct[:2], (0, "broker-token-sjawhar\n"), direct[2])
+        self.assertEqual(exported[:2], (0, answer.format("ghs_exported_by_the_caller")), exported[2])
+        self.assertEqual(other[:2], (0, answer.format("broker-token-sjawhar")), other[2])
 
     def test_every_form_of_github_com_is_answered_and_no_other_host(self):
-        """git and gh may write github.com in any case, with the default port or a trailing dot, and git's own
-        credential.https://github.com/ matches all of them. On 2026-12-31 a review got another helper's password after
-        this one for host github.com:443 and github.com., which this one declined. Any other host is declined: the
-        next helper, if any, answers it."""
-        del self.git_config["gh-app.agent.fallback-secret"]
-        for host in ("github.com", "github.com:443", "github.com.", "GITHUB.COM.", "GitHub.com.:443"):
+        """git and gh may write github.com in any case, with a trailing dot, an empty port or port 443 with leading
+        zeros, and git's own credential.https://github.com/ matches all of them. On 2026-12-31 a review got another
+        helper's password after this one for host github.com:443 and github.com., which this one declined, and a
+        second review for github.com:0443, github.com: and github.com.:00443. Any other host is declined: the next
+        helper, if any, answers it."""
+        del self.git_config["gh-app.machine.fallback-secret"]
+        for host in ("github.com", "github.com:443", "github.com.", "GITHUB.COM.", "GitHub.com.:443", "github.com:0443",
+                     "github.com:", "github.com.:00443", "GitHub.COM.:"):
             with self.subTest(host=host):
-                rc, stdout, stderr = self.run_main(["agent", "get"], stdin=f"host={host}\npath=sjawhar/dotfiles.git\n\n")
+                rc, stdout, stderr = self.run_main(["machine", "get"], stdin=f"host={host}\npath=sjawhar/dotfiles.git\n\n")
                 self.assertEqual(rc, 0, stderr)
                 self.assertIn("password=broker-token-sjawhar", stdout.splitlines())
-                rc, stdout, stderr = self.run_main(["agent", "get"], stdin=f"host={host}\npath=METR/hawk.git\n\n")
+                rc, stdout, stderr = self.run_main(["machine", "get"], stdin=f"host={host}\npath=METR/hawk.git\n\n")
                 self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
         self.client_log.unlink()
         for host in ("github.com:8443", "gist.github.com", "github.com..", "github.com.example.net", "api.github.com",
-                     "github.com:443x", ""):
+                     "github.com:443x", "", "github.com:0", "github.com:000", "github.com:4430", "github.com:+443",
+                     "github.com:-443", "github.com::443"):
             with self.subTest(host=host):
-                rc, stdout, stderr = self.run_main(["agent", "get"], stdin=f"host={host}\npath=METR/hawk.git\n\n")
+                rc, stdout, stderr = self.run_main(["machine", "get"], stdin=f"host={host}\npath=METR/hawk.git\n\n")
                 self.assertEqual((rc, stdout, stderr), (0, "", ""))
         self.assertEqual((self.client_calls(), self.secrets_calls()), ([], []))
 
+    def test_a_unicode_lookalike_of_github_com_gets_no_answer(self):
+        """Python's Unicode case folding matches gıthub.com (dotless i, U+0131) and gİthub.com (dotted capital I,
+        U+0130) to github.com. On 2026-12-31 a review got the caller's token from this helper for both, and with the
+        helper configured for every host, real git got the App's token for the first. Only ASCII letters match in any
+        case: no form of either gets an answer, with a token exported or not, and nothing is minted or read."""
+        for host in ("g\u0131thub.com", "g\u0130thub.com", "G\u0130THUB.COM.", "g\u0131thub.com:443", "g\u0130thub.com.:"):
+            for exported in ({}, {"GH_TOKEN": "ghs_exported_by_the_caller"}):
+                with self.subTest(host=host, exported=exported), patch.dict(os.environ, exported):
+                    rc, stdout, stderr = self.run_main(
+                        ["machine", "get"], stdin=f"protocol=https\nhost={host}\npath=sjawhar/dotfiles.git\n\n"
+                    )
+                    self.assertEqual((rc, stdout, stderr), (0, "", ""))
+        self.assertEqual((self.client_calls(), self.secrets_calls()), ([], []))
+
     def test_broker_response_returns_requested_token_caches_every_owner_and_never_logs_it(self):
-        rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+        rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
 
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"))
         self.assertNotIn("broker-token", stderr)
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
-        self.assertEqual(gh_app_token.get_cached_token("agent", "trajectory-labs-pbc"), "broker-token-trajectory")
+        self.assertEqual(gh_app_token.get_cached_token("machine", "trajectory-labs-pbc"), "broker-token-trajectory")
         self.assertEqual(
             gh_app_token.covered_owners("3202636"),
             {"sjawhar": 111, "trajectory-labs-pbc": 222},
@@ -571,7 +615,7 @@ class GhAppTokenTests(unittest.TestCase):
 
         with patch.dict(os.environ, {"CLIENT_STUB_EXIT": "77"}):
             rc, stdout, stderr = self.run_main(
-                ["agent", "get"], stdin="host=github.com\npath=trajectory-labs-pbc/agent-c.git\n\n"
+                ["machine", "get"], stdin="host=github.com\npath=trajectory-labs-pbc/agent-c.git\n\n"
             )
 
         self.assertEqual(rc, 0)
@@ -580,11 +624,11 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
 
     def test_cached_owner_does_not_call_broker_again(self):
-        rc, _, _ = self.run_main(["agent", "--owner", "sjawhar"])
+        rc, _, _ = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertEqual(rc, 0)
         self.set_broker_response(BROKER_RESPONSE_WITHOUT_TRAJECTORY)
 
-        rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+        rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
 
         self.assertEqual((rc, stdout, stderr), (0, "broker-token-sjawhar\n", ""))
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
@@ -592,7 +636,7 @@ class GhAppTokenTests(unittest.TestCase):
     def test_an_agents_push_to_an_uncovered_owner_gets_the_fallback(self):
         with self.as_agent():
             rc, stdout, stderr = self.run_main(
-                ["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
+                ["machine", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
             )
 
         self.assertEqual(rc, 0)
@@ -605,20 +649,20 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.secrets_calls(), ["get FALLBACK_PAT_STUB --value"])
         self.assertEqual(self.client_calls(), self.broker_command("metr"))
         self.assertEqual(
-            gh_app_token.get_cached_token("agent", "trajectory-labs-pbc"),
+            gh_app_token.get_cached_token("machine", "trajectory-labs-pbc"),
             "broker-token-trajectory",
         )
         self.assertEqual(
             gh_app_token.covered_owners("3202636"),
             {"sjawhar": 111, "trajectory-labs-pbc": 222},
         )
-        self.assertFalse(gh_app_token.token_cache_file("agent", "metr").exists())
+        self.assertFalse(gh_app_token.token_cache_file("machine", "metr").exists())
 
     def test_with_no_secretsd_config_the_fallback_comes_from_the_broker(self):
         self.secretsd_config.unlink()
         with self.as_agent():
             rc, stdout, stderr = self.run_main(
-                ["agent", "get"], stdin="host=github.com\npath=can1357/oh-my-pi.git\n\n"
+                ["machine", "get"], stdin="host=github.com\npath=can1357/oh-my-pi.git\n\n"
             )
 
         self.assertEqual(rc, 0, stderr)
@@ -629,11 +673,11 @@ class GhAppTokenTests(unittest.TestCase):
             self.client_calls(),
             self.broker_command("can1357") + self.broker_command("can1357", secret="FALLBACK_PAT_STUB"),
         )
-        self.assertFalse(gh_app_token.token_cache_file("agent", "can1357").exists())
+        self.assertFalse(gh_app_token.token_cache_file("machine", "can1357").exists())
 
     def test_with_no_secretsd_config_a_broker_refusal_of_the_fallback_quits_naming_it(self):
         self.secretsd_config.unlink()
-        self.git_config["gh-app.agent.fallback-secret"] = "GH_MISSING_TOKEN"
+        self.git_config["gh-app.machine.fallback-secret"] = "GH_MISSING_TOKEN"
         cause = "agent-secrets: no agent secret has this name (UNKNOWN_SECRET)"
         stub = self.stub_dir / "agent-secrets"
         stub.write_text(
@@ -645,7 +689,7 @@ class GhAppTokenTests(unittest.TestCase):
         )
 
         rc, stdout, stderr = self.run_main(
-            ["agent", "get"], stdin="host=github.com\npath=can1357/oh-my-pi.git\n\n"
+            ["machine", "get"], stdin="host=github.com\npath=can1357/oh-my-pi.git\n\n"
         )
 
         self.assertEqual((rc, stdout), (1, "quit=1\n"))
@@ -664,7 +708,7 @@ class GhAppTokenTests(unittest.TestCase):
         try:
             with patch.object(gh_app_token, "OWN_CHECKOUT", own), patch.dict(os.environ, {"SECRETSD_CONFIG": "cfg/config.toml"}):
                 rc, stdout, stderr = self.run_main(
-                    ["agent", "get"], stdin="host=github.com\npath=can1357/oh-my-pi.git\n\n"
+                    ["machine", "get"], stdin="host=github.com\npath=can1357/oh-my-pi.git\n\n"
                 )
         finally:
             os.chdir(previous)
@@ -675,19 +719,19 @@ class GhAppTokenTests(unittest.TestCase):
 
     def test_an_agents_write_to_a_covered_owner_is_untouched(self):
         with self.as_agent():
-            rc, stdout, _ = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, _ = self.run_main(["machine", "--owner", "sjawhar"])
 
         self.assertEqual(rc, 0)
         self.assertIn("broker-token-sjawhar", stdout)
 
     def test_covered_owner_missing_from_later_broker_release_refuses_without_fallback(self):
-        rc, _, _ = self.run_main(["agent", "--owner", "sjawhar"])
+        rc, _, _ = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertEqual(rc, 0)
-        gh_app_token.token_cache_file("agent", "trajectory-labs-pbc").unlink()
+        gh_app_token.token_cache_file("machine", "trajectory-labs-pbc").unlink()
         self.set_broker_response(BROKER_RESPONSE_WITHOUT_TRAJECTORY)
 
         rc, stdout, stderr = self.run_main(
-            ["agent", "get"], stdin="host=github.com\npath=trajectory-labs-pbc/agent-c.git\n\n"
+            ["machine", "get"], stdin="host=github.com\npath=trajectory-labs-pbc/agent-c.git\n\n"
         )
 
         self.assertEqual((rc, stdout), (1, "quit=1\n"))
@@ -699,7 +743,7 @@ class GhAppTokenTests(unittest.TestCase):
             self.broker_command("sjawhar") + self.broker_command("trajectory-labs-pbc"),
         )
 
-        rc, stdout, _ = self.run_main(["agent", "--owner", "trajectory-labs-pbc"])
+        rc, stdout, _ = self.run_main(["machine", "--owner", "trajectory-labs-pbc"])
         self.assertEqual((rc, stdout), (1, ""))
         self.assertEqual(self.secrets_calls(), [])
 
@@ -755,7 +799,7 @@ class GhAppTokenTests(unittest.TestCase):
 
         def cache_miss(owner):
             try:
-                results[owner] = gh_app_token.get_token("agent", owner, refused=frozenset())
+                results[owner] = gh_app_token.get_token("machine", owner, refused=frozenset())
             except Exception as error:
                 errors.append(error)
 
@@ -789,14 +833,14 @@ class GhAppTokenTests(unittest.TestCase):
         )
 
     def test_corrupt_coverage_file_refuses_without_reading_the_fallback_pat(self):
-        rc, _, _ = self.run_main(["agent", "--owner", "sjawhar"])
+        rc, _, _ = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertEqual(rc, 0)
-        gh_app_token.token_cache_file("agent", "trajectory-labs-pbc").unlink()
+        gh_app_token.token_cache_file("machine", "trajectory-labs-pbc").unlink()
         gh_app_token.covered_owners_file("3202636").write_text("{")
         self.set_broker_response(BROKER_RESPONSE_WITHOUT_TRAJECTORY)
 
         rc, stdout, stderr = self.run_main(
-            ["agent", "get"], stdin="host=github.com\npath=trajectory-labs-pbc/agent-c.git\n\n"
+            ["machine", "get"], stdin="host=github.com\npath=trajectory-labs-pbc/agent-c.git\n\n"
         )
 
         self.assertEqual((rc, stdout), (1, "quit=1\n"))
@@ -808,7 +852,7 @@ class GhAppTokenTests(unittest.TestCase):
         self.set_broker_response(f'{{"installations": {{"sjawhar": "{sentinel}"')
 
         rc, stdout, stderr = self.run_main(
-            ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
+            ["machine", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
         )
 
         self.assertEqual((rc, stdout), (1, "quit=1\n"))
@@ -820,7 +864,7 @@ class GhAppTokenTests(unittest.TestCase):
 
     def test_owner_matching_is_case_insensitive_before_the_broker_request(self):
         rc, stdout, stderr = self.run_main(
-            ["agent", "get"], stdin="host=github.com\npath=SJAWHAR/dotfiles.git\n\n"
+            ["machine", "get"], stdin="host=github.com\npath=SJAWHAR/dotfiles.git\n\n"
         )
 
         self.assertEqual(rc, 0)
@@ -832,16 +876,16 @@ class GhAppTokenTests(unittest.TestCase):
     def assert_refusal_stops_every_token_path(self, credential_mode):
         owner = "trajectory-labs-pbc"
         self.refuse_owner(owner)
-        self.git_config["gh-app.agent.key-secret"] = "GITHUB_APP_PRIVATE_KEY"
+        self.git_config["gh-app.machine.key-secret"] = "GITHUB_APP_PRIVATE_KEY"
         old_cache_dir = Path(self.temp_dir.name) / "old-cache"
         old_cache_dir.mkdir()
-        old_cache_file = old_cache_dir / gh_app_token.token_cache_file("agent", owner).name
+        old_cache_file = old_cache_dir / gh_app_token.token_cache_file("machine", owner).name
         old_cache_file.write_text(json.dumps({
             "token": "cached-token-that-must-not-be-served",
             "expires_at": "2099-01-01T00:00:00Z",
         }))
-        detail = self.refusal_detail("agent", owner)
-        argv = ["agent", "get"] if credential_mode else ["agent", "--owner", owner]
+        detail = self.refusal_detail("machine", owner)
+        argv = ["machine", "get"] if credential_mode else ["machine", "--owner", owner]
         stdin = "host=github.com\npath=trajectory-labs-pbc/repo.git\n\n" if credential_mode else ""
 
         def forbidden(name):
@@ -866,7 +910,7 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.client_calls(), [])
         self.assertEqual(sorted(path.name for path in self.cache_dir.iterdir()), ["decisions.log"])
         self.assertFalse((old_cache_dir / gh_app_token.MOVED_NOTE).exists())
-        self.assert_refusal_decision("agent", owner, detail)
+        self.assert_refusal_decision("machine", owner, detail)
 
     def test_refused_owner_stops_every_token_path_in_direct_mode(self):
         self.assert_refusal_stops_every_token_path(credential_mode=False)
@@ -877,13 +921,13 @@ class GhAppTokenTests(unittest.TestCase):
     def test_same_owner_without_refusal_uses_cached_token_in_direct_and_credential_modes(self):
         owner = "trajectory-labs-pbc"
         gh_app_token.write_cache_file(
-            gh_app_token.token_cache_file("agent", owner),
+            gh_app_token.token_cache_file("machine", owner),
             {"token": "cached-token", "expires_at": "2099-01-01T00:00:00Z"},
         )
 
-        direct = self.run_main(["agent", "--owner", owner])
+        direct = self.run_main(["machine", "--owner", owner])
         credential = self.run_main(
-            ["agent", "get"], stdin="host=github.com\npath=trajectory-labs-pbc/repo.git\n\n"
+            ["machine", "get"], stdin="host=github.com\npath=trajectory-labs-pbc/repo.git\n\n"
         )
 
         self.assertEqual(direct, (0, "cached-token\n", ""))
@@ -897,15 +941,15 @@ class GhAppTokenTests(unittest.TestCase):
         self.refuse_owner("trajectory-labs-pbc")
         self.set_broker_response(BROKER_RESPONSE)
 
-        rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+        rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
 
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
         self.assertEqual(
             sorted(path.name for path in self.cache_dir.glob("token-*")),
-            [gh_app_token.token_cache_file("agent", "sjawhar").name],
+            [gh_app_token.token_cache_file("machine", "sjawhar").name],
         )
-        self.assertFalse(gh_app_token.token_cache_file("agent", "trajectory-labs-pbc").exists())
+        self.assertFalse(gh_app_token.token_cache_file("machine", "trajectory-labs-pbc").exists())
         self.assertEqual(
             gh_app_token.covered_owners("3202636"),
             {"sjawhar": 111, "trajectory-labs-pbc": 222},
@@ -914,11 +958,11 @@ class GhAppTokenTests(unittest.TestCase):
     def test_refuse_owner_matching_is_case_insensitive(self):
         self.refuse_owner("trajectory-labs-pbc")
         requested = "Trajectory-Labs-PBC"
-        detail = self.refusal_detail("agent", requested)
+        detail = self.refusal_detail("machine", requested)
 
-        direct = self.run_main(["agent", "--owner", requested])
+        direct = self.run_main(["machine", "--owner", requested])
         credential = self.run_main(
-            ["agent", "get"], stdin=f"host=github.com\npath={requested}/agent-c.git\n\n"
+            ["machine", "get"], stdin=f"host=github.com\npath={requested}/agent-c.git\n\n"
         )
 
         self.assertEqual(direct, (1, "", detail + "\n"))
@@ -931,11 +975,11 @@ class GhAppTokenTests(unittest.TestCase):
         self.refuse_owner(owner)
 
         with patch.dict(os.environ, {"GH_APP_OWNER": owner}):
-            rc, stdout, stderr = self.run_main(["agent"])
+            rc, stdout, stderr = self.run_main(["machine"])
 
         self.assertEqual(
             (rc, stdout, stderr),
-            (1, "", self.refusal_detail("agent", owner) + "\n"),
+            (1, "", self.refusal_detail("machine", owner) + "\n"),
         )
 
     def test_broker_pending_or_denied_names_machine_login_and_the_brokers_cause(self):
@@ -947,7 +991,7 @@ class GhAppTokenTests(unittest.TestCase):
                 os.environ, {"CLIENT_STUB_EXIT": exit_code, "CLIENT_STUB_STDERR": cause}
             ):
                 rc, stdout, stderr = self.run_main(
-                    ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
+                    ["machine", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
                 )
             self.assertEqual((rc, stdout), (1, "quit=1\n"))
             self.assertIn("agent-secrets-login", stderr)
@@ -958,7 +1002,7 @@ class GhAppTokenTests(unittest.TestCase):
         cause = "agent-secrets: nothing answered at 127.0.0.1:9: the connection was refused"
         with patch.dict(os.environ, {"CLIENT_STUB_EXIT": "1", "CLIENT_STUB_STDERR": cause}):
             rc, stdout, stderr = self.run_main(
-                ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
+                ["machine", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
             )
         self.assertEqual((rc, stdout), (1, "quit=1\n"))
         self.assertIn(cause, stderr)
@@ -977,7 +1021,7 @@ class GhAppTokenTests(unittest.TestCase):
                 os.environ, {"CLIENT_STUB_EXIT": "1", "CLIENT_STUB_STDERR": notices + cause}
             ):
                 rc, stdout, stderr = self.run_main(
-                    ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
+                    ["machine", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
                 )
                 self.assertEqual((rc, stdout), (1, "quit=1\n"))
                 self.assertIn(f"failed (exit 1): {cause}", stderr)
@@ -1010,7 +1054,7 @@ class GhAppTokenTests(unittest.TestCase):
         )
         with patch.dict(os.environ, {"CLIENT_STUB_EXIT": "1", "CLIENT_STUB_STDERR": output}):
             rc, stdout, stderr = self.run_main(
-                ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
+                ["machine", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
             )
         self.assertEqual((rc, stdout), (1, "quit=1\n"))
         self.assertIn(f"failed (exit 1): {cause}", stderr)
@@ -1034,7 +1078,7 @@ class GhAppTokenTests(unittest.TestCase):
         )
         with patch.dict(os.environ, {"CLIENT_STUB_EXIT": "2", "CLIENT_STUB_STDERR": output}):
             rc, stdout, stderr = self.run_main(
-                ["agent", "get", "--read-only"], stdin="host=github.com\npath=METR/hawk.git\n\n"
+                ["machine", "get", "--read-only"], stdin="host=github.com\npath=METR/hawk.git\n\n"
             )
         self.assertEqual((rc, stdout), (1, "quit=1\n"))
         self.assertIn("a --repo/--read-only token has no fallback", stderr)
@@ -1094,7 +1138,7 @@ class GhAppTokenTests(unittest.TestCase):
         )
         with patch.dict(os.environ, {"CLIENT_STUB_EXIT": "2", "CLIENT_STUB_STDERR": output}):
             rc, stdout, stderr = self.run_main(
-                ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
+                ["machine", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
             )
         self.assertEqual((rc, stdout), (1, "quit=1\n"))
         self.assertIn(f"failed (exit 2): {cause}", stderr)
@@ -1113,7 +1157,7 @@ class GhAppTokenTests(unittest.TestCase):
         )
         with patch.dict(os.environ, {"CLIENT_STUB_EXIT": "1", "CLIENT_STUB_STDERR": output}):
             rc, stdout, stderr = self.run_main(
-                ["agent", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
+                ["machine", "get"], stdin="host=github.com\npath=sjawhar/dotfiles.git\n\n"
             )
         self.assertEqual((rc, stdout), (1, "quit=1\n"))
         self.assertIn(f"failed (exit 1): {cause}", stderr)
@@ -1126,16 +1170,16 @@ class GhAppTokenTests(unittest.TestCase):
                 self.assertEqual(gh_app_token.broker_failure_cause(stderr), "no message")
 
     def test_uninstalled_owner_without_fallback_secret_quits(self):
-        del self.git_config["gh-app.agent.fallback-secret"]
+        del self.git_config["gh-app.machine.fallback-secret"]
 
         rc, stdout, stderr = self.run_main(
-            ["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
+            ["machine", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
         )
 
         self.assertEqual(rc, 1)
         self.assertEqual(stdout, "quit=1\n")
         self.assertIn(
-            "no App installation for owner METR and no fallback-secret on profile agent", stderr
+            "no App installation for owner METR and no fallback-secret on profile machine", stderr
         )
         self.assertEqual(self.secrets_calls(), [])
 
@@ -1157,8 +1201,10 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual([key for key in shipped if key.endswith(".fallback-secret")], [])
 
     def test_the_shipped_agent_profile_refuses_a_push_to_an_uncovered_owner(self):
-        """git's request for an owner the App does not cover gets the refusal: no personal token is read from
-        secretsd or asked of the broker, and no password is answered."""
+        """git's request for an owner the App does not cover, with no caller's token exported and no public read asked
+        for, gets the refusal: no personal token is read from secretsd or asked of the broker, and no password is
+        answered. The two exceptions, a caller's token and an inherited GH_APP_TOKEN_PUBLIC_READ=1, have their own
+        cases."""
         self.use_the_shipped_config()
         with self.as_agent():
             rc, stdout, stderr = self.run_main(["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n")
@@ -1186,9 +1232,9 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertIn("profile agent answers with no personal token", direct[2])
         self.assertEqual(self.secrets_calls(), [])
         self.assertNotIn("FALLBACK_PAT_STUB", "\n".join(self.client_calls()))
-        # The control: the same git config answers with the personal token for a profile the file does not define.
-        self.shipped_config.clear()
-        rc, stdout, stderr = self.run_main(["agent", "--owner", "METR"])
+        # The control: the same fallback-secret answers with the personal token for a profile the file does not define.
+        self.git_config.update(GIT_CONFIG)
+        rc, stdout, stderr = self.run_main(["machine", "--owner", "METR"])
         self.assertEqual((rc, stdout), (0, "ghp_stub_upstream_token\n"), stderr)
 
     def test_the_shipped_agent_profile_takes_its_public_read_repo_from_the_shipped_file_alone(self):
@@ -1233,33 +1279,80 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(self.secrets_calls(), [])
 
     def test_a_shipped_gitconfig_that_cannot_be_read_refuses_an_uncovered_owner(self):
-        """Whether a profile may answer with a personal token is read from the repository's own .gitconfig, so a file
-        that cannot be read refuses: none at the path, a directory, or one git cannot parse. git exits 1 for a path
-        that is missing or a directory, as for a key that is not set, so the helper reads the file itself. An owner
-        the App covers needs no such answer and still gets its token."""
+        """Whether a profile other than agent may answer with a personal token is read from the repository's own
+        .gitconfig, so a file that cannot be read refuses: none at the path, a directory, or one git cannot parse. git
+        exits 1 for a path that is missing or a directory, as for a key that is not set, so the helper reads the file
+        itself. The machine profile names a fallback secret here. An owner the App covers needs no such answer and
+        still gets its token."""
         self.read_the_real_shipped_file()
         broken = Path(self.temp_dir.name) / "broken"
         broken.mkdir()
-        (broken / "unparsable").write_text('[gh-app "agent\n\tapp-id = 1\n')
+        (broken / "unparsable").write_text('[gh-app "machine\n\tapp-id = 1\n')
         for name, path in (("missing", broken / "missing"), ("a directory", broken), ("unparsable", broken / "unparsable")):
             with self.subTest(name), patch.object(gh_app_token, "SHIPPED_GITCONFIG", path, create=True):
                 self.secrets_log.unlink(missing_ok=True)
-                rc, stdout, stderr = self.run_main(["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n")
+                rc, stdout, stderr = self.run_main(["machine", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n")
                 self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
-                self.assertIn(f"failed to read gh-app.agent.app-id from {path}", stderr)
+                self.assertIn(f"failed to read gh-app.machine.app-id from {path}", stderr)
                 self.assertEqual(self.secrets_calls(), [])
-                rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+                rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
                 self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
-        # The controls, on the real reader: the repository's own file defines the agent profile, and a readable file
-        # that does not define it leaves the profile its fallback.
-        rc, stdout, stderr = self.run_main(["agent", "--owner", "METR"])
-        self.assertEqual((rc, stdout), (1, ""), stderr)
-        self.assertIn("profile agent answers with no personal token", stderr)
+        # The controls, on the real reader: a readable file that does not define the profile leaves it its fallback,
+        # and the repository's own file defines the agent profile, which gets no fallback from the same git config.
         other = broken / "other"
         other.write_text('[gh-app "other"]\n\tapp-id = 1\n')
         with patch.object(gh_app_token, "SHIPPED_GITCONFIG", other, create=True):
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "METR"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "METR"])
         self.assertEqual((rc, stdout), (0, "ghp_stub_upstream_token\n"), stderr)
+        self.git_config.update(shipped_gh_app_config())
+        self.git_config["gh-app.agent.fallback-secret"] = "FALLBACK_PAT_STUB"
+        rc, stdout, stderr = self.run_main(["agent", "--owner", "METR"])
+        self.assertEqual((rc, stdout), (1, ""), stderr)
+        self.assertIn("profile agent answers with no personal token", stderr)
+
+    def test_the_agent_profile_answers_with_no_personal_token_whatever_the_shipped_file_holds(self):
+        """The agent profile counts as a profile of the repository's own .gitconfig whatever that file says. On
+        2026-12-31 a review put an empty .gitconfig beside a copy of the helper, then one that set the agent profile's
+        app-id empty, and each time a fallback-secret of the machine's own git config answered git's request for an
+        owner the App does not cover with the personal token. Each file refuses, with a public read asked for or not:
+        no personal token is read from secretsd or asked of the broker, and the public-read-repo of another git config
+        gets no token."""
+        self.read_the_real_shipped_file()
+        self.git_config.update({
+            "gh-app.agent.app-id": "3202636",
+            "gh-app.agent.broker-secret": "GITHUB_APP_SJAWHAR",
+            "gh-app.agent.fallback-secret": "FALLBACK_PAT_STUB",
+            "gh-app.agent.public-read-repo": "sjawhar/other-repo",
+        })
+        os.environ["CLIENT_STUB_READ_RESPONSE"] = PUBLIC_READ_RESPONSE
+        files = Path(self.temp_dir.name) / "shipped"
+        files.mkdir()
+        for name, contents in (
+            ("empty", ""),
+            ("an empty agent app-id", '[gh-app "agent"]\n\tapp-id =\n\tbroker-secret = GITHUB_APP_SJAWHAR\n'),
+        ):
+            shipped = files / name.replace(" ", "-")
+            shipped.write_text(contents)
+            with patch.object(gh_app_token, "SHIPPED_GITCONFIG", shipped, create=True):
+                self.assertIsNone(gh_app_token.shipped_config_optional("gh-app.agent.app-id"),
+                                  f"the control: the {name} file sets an agent app-id")
+                for asked in ({}, {gh_app_token.PUBLIC_READ_ENV: "1"}):
+                    with self.subTest(name, asked=asked), self.as_agent(), patch.dict(os.environ, asked):
+                        shutil.rmtree(self.cache_dir, ignore_errors=True)
+                        self.client_log.unlink(missing_ok=True)
+                        self.secrets_log.unlink(missing_ok=True)
+                        rc, stdout, stderr = self.run_main(["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n")
+                        direct = self.run_main(["agent", "--owner", "METR"])
+                        self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
+                        self.assertIn("profile agent answers with no personal token", stderr)
+                        self.assertEqual(direct[:2], (1, ""), direct[2])
+                        self.assertIn("profile agent answers with no personal token", direct[2])
+                        self.assertEqual(self.secrets_calls(), [])
+                        self.assertEqual(self.client_calls(), self.broker_command("metr") * 2)
+                # The control: the same fallback-secret answers a profile the file does not define.
+                self.git_config.update(GIT_CONFIG)
+                rc, stdout, stderr = self.run_main(["machine", "--owner", "METR"])
+                self.assertEqual((rc, stdout), (0, "ghp_stub_upstream_token\n"), stderr)
 
     def test_no_other_git_config_reaches_the_shipped_file_s_answer(self):
         """git reads the shipped file's bytes alone: a GIT_CONFIG_* variable or a `git -c` value is never part of
@@ -1300,19 +1393,19 @@ class GhAppTokenTests(unittest.TestCase):
         }
         for owner, valid in cases.items():
             with self.subTest(length=len(owner), owner=owner):
-                self.git_config["gh-app.agent.public-read-repo"] = f"{owner}/c"
+                self.git_config["gh-app.machine.public-read-repo"] = f"{owner}/c"
                 if valid:
-                    self.assertEqual(gh_app_token.public_read_repo("agent"), (owner, "c"))
+                    self.assertEqual(gh_app_token.public_read_repo("machine"), (owner, "c"))
                 else:
                     with self.assertRaisesRegex(gh_app_token.AppTokenError, "not OWNER/REPO"):
-                        gh_app_token.public_read_repo("agent")
+                        gh_app_token.public_read_repo("machine")
         self.assertEqual(sorted(len(owner) for owner in cases), [39, 39, 40, 40, 41, 77])
 
     def use_public_read(self) -> None:
-        """The agent profile as the shipped .gitconfig sets it up: a public-read-repo and no fallback secret, with the
-        read profile's release (PUBLIC_READ_RESPONSE) in the broker stub."""
-        del self.git_config["gh-app.agent.fallback-secret"]
-        self.git_config["gh-app.agent.public-read-repo"] = PUBLIC_READ_REPO
+        """The machine profile set up as the shipped .gitconfig sets up the agent profile: a public-read-repo and no
+        fallback secret, with the read profile's release (PUBLIC_READ_RESPONSE) in the broker stub."""
+        del self.git_config["gh-app.machine.fallback-secret"]
+        self.git_config["gh-app.machine.public-read-repo"] = PUBLIC_READ_REPO
         os.environ["CLIENT_STUB_READ_RESPONSE"] = PUBLIC_READ_RESPONSE
 
     def asking_for_a_public_read(self):
@@ -1337,7 +1430,7 @@ class GhAppTokenTests(unittest.TestCase):
         self.use_public_read()
         with self.as_agent(), self.asking_for_a_public_read():
             rc, stdout, stderr = self.run_main(
-                ["agent", "get"], stdin="host=github.com\npath=colbymchenry/codegraph.git\n\n"
+                ["machine", "get"], stdin="host=github.com\npath=colbymchenry/codegraph.git\n\n"
             )
 
         self.assertEqual(rc, 0, stderr)
@@ -1353,7 +1446,7 @@ class GhAppTokenTests(unittest.TestCase):
             {key: self.last_decision()[key] for key in ("owner", "decision", "detail")},
             {"owner": "colbymchenry", "decision": "public-read", "detail": f"repo={PUBLIC_READ_REPO} token=brok…"},
         )
-        self.assertFalse(gh_app_token.token_cache_file("agent", "colbymchenry").exists())
+        self.assertFalse(gh_app_token.token_cache_file("machine", "colbymchenry").exists())
 
     def test_a_failed_public_read_mint_says_so_and_never_says_it_answered(self):
         """The notice that a read-only token answers comes after the token is minted: a read profile's release that
@@ -1362,11 +1455,11 @@ class GhAppTokenTests(unittest.TestCase):
         os.environ["CLIENT_STUB_READ_RESPONSE"] = "not a release"
         with self.as_agent(), self.asking_for_a_public_read():
             rc, stdout, stderr = self.run_main(
-                ["agent", "get"], stdin="host=github.com\npath=colbymchenry/codegraph.git\n\n"
+                ["machine", "get"], stdin="host=github.com\npath=colbymchenry/codegraph.git\n\n"
             )
 
         self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
-        self.assertIn(f"the read-only token of {PUBLIC_READ_REPO} (gh-app.agent.public-read-repo):", stderr)
+        self.assertIn(f"the read-only token of {PUBLIC_READ_REPO} (gh-app.machine.public-read-repo):", stderr)
         self.assertNotIn("answered with the read-only token", stderr)
         self.assertEqual(self.last_decision()["decision"], "refused")
 
@@ -1376,54 +1469,58 @@ class GhAppTokenTests(unittest.TestCase):
         token. Direct usage prints it."""
         self.use_public_read()
         with self.asking_for_a_public_read():
-            first = self.run_main(["agent", "--owner", "colbymchenry"])
+            first = self.run_main(["machine", "--owner", "colbymchenry"])
             self.client_log.unlink()
-            second = self.run_main(["agent", "--owner", "can1357"])
+            second = self.run_main(["machine", "--owner", "can1357"])
 
         self.assertEqual(first[:2], (0, "broker-token-sjawhar-public-read\n"), first[2])
         self.assertEqual(second[:2], (0, "broker-token-sjawhar-public-read\n"), second[2])
         self.assertEqual(self.client_calls(), self.broker_command("can1357"))
 
     def test_a_call_that_does_not_ask_for_a_public_read_is_refused(self):
-        """git sets no GH_APP_TOKEN_PUBLIC_READ, so its push to an owner the App does not cover is refused, and the
-        refusal says how a call that only reads gets a token. Only the value 1 asks for one."""
+        """git sets no GH_APP_TOKEN_PUBLIC_READ of its own, so a git that does not inherit the variable, or a caller's
+        token, is refused for an owner the App does not cover, and the refusal says how a call that only reads gets a
+        token. Only the value 1 asks for one. A git that inherits GH_APP_TOKEN_PUBLIC_READ=1 gets the read-only token
+        (test_a_public_read_call_for_an_uncovered_owner_gets_the_read_token_of_the_public_read_repo), and one that
+        inherits a caller's token gets that token
+        (test_an_exported_token_answers_get_and_the_log_names_its_variable_not_its_value)."""
         self.use_public_read()
         for value in (None, "", "0", "yes"):
             with self.subTest(value=value):
                 self.client_log.unlink(missing_ok=True)
                 with patch.dict(os.environ, {} if value is None else {"GH_APP_TOKEN_PUBLIC_READ": value}):
                     rc, stdout, stderr = self.run_main(
-                        ["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
+                        ["machine", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
                     )
                 self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
-                self.assertIn("no App installation for owner METR and no fallback-secret on profile agent", stderr)
+                self.assertIn("no App installation for owner METR and no fallback-secret on profile machine", stderr)
                 self.assertIn("GH_APP_TOKEN_PUBLIC_READ=1", stderr)
                 self.assertEqual(self.client_calls(), self.broker_command("metr"))
                 self.assertEqual(self.last_decision()["decision"], "refused")
         self.assertEqual(self.secrets_calls(), [])
 
     def test_a_public_read_call_needs_a_public_read_repo_of_the_owner_repo_form(self):
-        del self.git_config["gh-app.agent.fallback-secret"]
+        del self.git_config["gh-app.machine.fallback-secret"]
         long_owner = "a" * 40
         for repo, cause in (
-            (None, "no fallback-secret or public-read-repo on profile agent"),
-            ("sjawhar", "gh-app.agent.public-read-repo is 'sjawhar', not OWNER/REPO"),
-            ("sjawhar/dotfiles/extra", "gh-app.agent.public-read-repo is 'sjawhar/dotfiles/extra', not OWNER/REPO"),
-            ("sjawhar/..", "gh-app.agent.public-read-repo is 'sjawhar/..', not OWNER/REPO"),
-            ("sjawhar/.", "gh-app.agent.public-read-repo is 'sjawhar/.', not OWNER/REPO"),
-            ("a-/b", "gh-app.agent.public-read-repo is 'a-/b', not OWNER/REPO"),
-            ("a--b/c", "gh-app.agent.public-read-repo is 'a--b/c', not OWNER/REPO"),
-            (f"{long_owner}/c", f"gh-app.agent.public-read-repo is '{long_owner}/c', not OWNER/REPO"),
+            (None, "no fallback-secret or public-read-repo on profile machine"),
+            ("sjawhar", "gh-app.machine.public-read-repo is 'sjawhar', not OWNER/REPO"),
+            ("sjawhar/dotfiles/extra", "gh-app.machine.public-read-repo is 'sjawhar/dotfiles/extra', not OWNER/REPO"),
+            ("sjawhar/..", "gh-app.machine.public-read-repo is 'sjawhar/..', not OWNER/REPO"),
+            ("sjawhar/.", "gh-app.machine.public-read-repo is 'sjawhar/.', not OWNER/REPO"),
+            ("a-/b", "gh-app.machine.public-read-repo is 'a-/b', not OWNER/REPO"),
+            ("a--b/c", "gh-app.machine.public-read-repo is 'a--b/c', not OWNER/REPO"),
+            (f"{long_owner}/c", f"gh-app.machine.public-read-repo is '{long_owner}/c', not OWNER/REPO"),
         ):
             with self.subTest(repo=repo):
                 self.client_log.unlink(missing_ok=True)
                 if repo is None:
-                    self.git_config.pop("gh-app.agent.public-read-repo", None)
+                    self.git_config.pop("gh-app.machine.public-read-repo", None)
                 else:
-                    self.git_config["gh-app.agent.public-read-repo"] = repo
+                    self.git_config["gh-app.machine.public-read-repo"] = repo
                 with self.asking_for_a_public_read():
                     rc, stdout, stderr = self.run_main(
-                        ["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
+                        ["machine", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
                     )
                 self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
                 self.assertIn(cause, stderr)
@@ -1433,7 +1530,7 @@ class GhAppTokenTests(unittest.TestCase):
     def test_a_public_read_call_for_a_covered_owner_gets_that_owner_s_own_token(self):
         self.use_public_read()
         with self.asking_for_a_public_read():
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
 
@@ -1444,10 +1541,10 @@ class GhAppTokenTests(unittest.TestCase):
         self.refuse_owner("SJAWHAR")
         with self.asking_for_a_public_read():
             rc, stdout, stderr = self.run_main(
-                ["agent", "get"], stdin="host=github.com\npath=colbymchenry/codegraph.git\n\n"
+                ["machine", "get"], stdin="host=github.com\npath=colbymchenry/codegraph.git\n\n"
             )
         self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
-        self.assertIn("gh-app.agent.refuse-owner", stderr)
+        self.assertIn("gh-app.machine.refuse-owner", stderr)
         self.assertIn(PUBLIC_READ_REPO, stderr)
         self.assertEqual(self.client_calls(), self.broker_command("colbymchenry"))
         self.assertEqual(self.secrets_calls(), [])
@@ -1456,14 +1553,14 @@ class GhAppTokenTests(unittest.TestCase):
         """An owner the App covered before and a release no longer holds is a contradiction, not an uncovered owner,
         whatever the caller accepts."""
         self.use_public_read()
-        rc, _, _ = self.run_main(["agent", "--owner", "sjawhar"])
+        rc, _, _ = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertEqual(rc, 0)
-        gh_app_token.token_cache_file("agent", "trajectory-labs-pbc").unlink()
+        gh_app_token.token_cache_file("machine", "trajectory-labs-pbc").unlink()
         self.set_broker_response(BROKER_RESPONSE_WITHOUT_TRAJECTORY)
         self.client_log.unlink()
         with self.asking_for_a_public_read():
             rc, stdout, stderr = self.run_main(
-                ["agent", "get"], stdin="host=github.com\npath=trajectory-labs-pbc/agent-c.git\n\n"
+                ["machine", "get"], stdin="host=github.com\npath=trajectory-labs-pbc/agent-c.git\n\n"
             )
         self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
         self.assertIn("is now missing from the App's installations", stderr)
@@ -1473,9 +1570,9 @@ class GhAppTokenTests(unittest.TestCase):
         """A machine's profile may still name a fallback secret; a call that accepts a public read gets the narrower
         token."""
         self.use_public_read()
-        self.git_config["gh-app.agent.fallback-secret"] = "FALLBACK_PAT_STUB"
+        self.git_config["gh-app.machine.fallback-secret"] = "FALLBACK_PAT_STUB"
         with self.asking_for_a_public_read():
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "METR"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "METR"])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar-public-read\n"), stderr)
         self.assertEqual(self.secrets_calls(), [])
 
@@ -1483,7 +1580,7 @@ class GhAppTokenTests(unittest.TestCase):
         self.use_public_read()
         for narrowing in (["--read-only"], ["--repo", "hawk"]):
             with self.subTest(narrowing=narrowing), self.asking_for_a_public_read():
-                rc, stdout, stderr = self.run_main(["agent", "--owner", "METR", *narrowing])
+                rc, stdout, stderr = self.run_main(["machine", "--owner", "METR", *narrowing])
                 self.assertEqual((rc, stdout), (1, ""), stderr)
                 self.assertIn("a --repo/--read-only token has no fallback", stderr)
 
@@ -1491,7 +1588,7 @@ class GhAppTokenTests(unittest.TestCase):
         """public-read-repo is what answers a public read. A profile that names none answers such a call as it
         answers any other: with its fallback secret, where it names one."""
         with self.asking_for_a_public_read():
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "METR"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "METR"])
         self.assertEqual((rc, stdout), (0, "ghp_stub_upstream_token\n"), stderr)
         self.assertEqual(self.secrets_calls(), ["get FALLBACK_PAT_STUB --value"])
         self.assertEqual(self.last_decision()["decision"], "fallback-personal-token")
@@ -1500,7 +1597,7 @@ class GhAppTokenTests(unittest.TestCase):
         """A profile may name both. A public read that its public-read-repo cannot answer is refused: the fallback
         secret is never read for it."""
         def bad_repo() -> None:
-            self.git_config["gh-app.agent.public-read-repo"] = "sjawhar/.."
+            self.git_config["gh-app.machine.public-read-repo"] = "sjawhar/.."
 
         def refused_repo_owner() -> None:
             self.refuse_owner("sjawhar")
@@ -1510,7 +1607,7 @@ class GhAppTokenTests(unittest.TestCase):
 
         for name, arrange, argv, cause in (
             ("public-read-repo not OWNER/REPO", bad_repo, [], "not OWNER/REPO"),
-            ("its owner refused here", refused_repo_owner, [], "gh-app.agent.refuse-owner"),
+            ("its owner refused here", refused_repo_owner, [], "gh-app.machine.refuse-owner"),
             ("read release does not parse", release_that_does_not_parse, [], "the read-only token of sjawhar/dotfiles"),
             ("narrowed request", lambda: None, ["--read-only"], "a --repo/--read-only token has no fallback"),
         ):
@@ -1518,12 +1615,12 @@ class GhAppTokenTests(unittest.TestCase):
                 self.secrets_log.unlink(missing_ok=True)
                 self.client_log.unlink(missing_ok=True)
                 self.refuse_owner_values.clear()
-                self.git_config["gh-app.agent.fallback-secret"] = "FALLBACK_PAT_STUB"
+                self.git_config["gh-app.machine.fallback-secret"] = "FALLBACK_PAT_STUB"
                 self.use_public_read()
-                self.git_config["gh-app.agent.fallback-secret"] = "FALLBACK_PAT_STUB"
+                self.git_config["gh-app.machine.fallback-secret"] = "FALLBACK_PAT_STUB"
                 arrange()
                 with self.asking_for_a_public_read():
-                    rc, stdout, stderr = self.run_main(["agent", "--owner", "METR", *argv])
+                    rc, stdout, stderr = self.run_main(["machine", "--owner", "METR", *argv])
                 self.assertEqual((rc, stdout), (1, ""), stderr)
                 self.assertIn(cause, stderr)
                 self.assertEqual(self.secrets_calls(), [])
@@ -1532,11 +1629,11 @@ class GhAppTokenTests(unittest.TestCase):
     def test_a_refusal_hints_at_the_public_read_only_for_a_valid_public_read_repo(self):
         """A caller that did not ask for a public read hears how to, where the profile's public-read-repo is
         OWNER/REPO; one that is not gets the refusal with no hint, never a traceback."""
-        del self.git_config["gh-app.agent.fallback-secret"]
-        self.git_config["gh-app.agent.public-read-repo"] = "bad"
-        rc, stdout, stderr = self.run_main(["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n")
+        del self.git_config["gh-app.machine.fallback-secret"]
+        self.git_config["gh-app.machine.public-read-repo"] = "bad"
+        rc, stdout, stderr = self.run_main(["machine", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n")
         self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
-        self.assertIn("no App installation for owner METR and no fallback-secret on profile agent\n", stderr)
+        self.assertIn("no App installation for owner METR and no fallback-secret on profile machine\n", stderr)
         self.assertNotIn(gh_app_token.PUBLIC_READ_ENV, stderr)
 
     def test_tokens_of_different_scopes_never_share_a_cache_entry(self):
@@ -1545,8 +1642,8 @@ class GhAppTokenTests(unittest.TestCase):
         single = gh_app_token.scope_key(gh_app_token.scope_of(["shared_tools"], True))
         pair = gh_app_token.scope_key(gh_app_token.scope_of(["shared", "tools"], True))
         self.assertNotEqual(
-            gh_app_token.token_cache_file("agent", "sjawhar", single),
-            gh_app_token.token_cache_file("agent", "sjawhar", pair),
+            gh_app_token.token_cache_file("machine", "sjawhar", single),
+            gh_app_token.token_cache_file("machine", "sjawhar", pair),
         )
 
     def test_the_shipped_agent_profile_answers_a_public_read_call_with_its_public_read_repo_s_token(self):
@@ -1575,7 +1672,7 @@ class GhAppTokenTests(unittest.TestCase):
         previous = os.getcwd()
         os.chdir(caller)
         try:
-            rc, _, stderr = self.run_main(["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n")
+            rc, _, stderr = self.run_main(["machine", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n")
         finally:
             os.chdir(previous)
         self.assertEqual(rc, 0, stderr)
@@ -1584,10 +1681,10 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertEqual(ran, [f"agent-secrets {own}", f"secrets {own}"], stderr)
 
     def test_uninstalled_owner_with_unreadable_fallback_secret_quits(self):
-        self.git_config["gh-app.agent.fallback-secret"] = "GH_MISSING_TOKEN"
+        self.git_config["gh-app.machine.fallback-secret"] = "GH_MISSING_TOKEN"
 
         rc, stdout, stderr = self.run_main(
-            ["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
+            ["machine", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
         )
 
         self.assertEqual(rc, 1)
@@ -1596,18 +1693,18 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertIn("secret 'GH_MISSING_TOKEN' not found", stderr)
 
     def test_uninstalled_owner_prints_fallback_secret_in_cli_mode(self):
-        rc, stdout, _ = self.run_main(["agent", "--owner", "METR"])
+        rc, stdout, _ = self.run_main(["machine", "--owner", "METR"])
         self.assertEqual((rc, stdout), (0, "ghp_stub_upstream_token\n"))
 
-        del self.git_config["gh-app.agent.fallback-secret"]
-        rc, stdout, stderr = self.run_main(["agent", "--owner", "METR"])
+        del self.git_config["gh-app.machine.fallback-secret"]
+        rc, stdout, stderr = self.run_main(["machine", "--owner", "METR"])
         self.assertEqual((rc, stdout), (1, ""))
         self.assertIn("no App installation for owner METR", stderr)
 
     def test_missing_owner_falls_through_in_credential_mode_only(self):
-        rc, stdout, _ = self.run_main(["agent", "get"], stdin="host=github.com\n\n")
+        rc, stdout, _ = self.run_main(["machine", "get"], stdin="host=github.com\n\n")
         self.assertEqual((rc, stdout), (0, ""))
-        rc, _, stderr = self.run_main(["agent"])
+        rc, _, stderr = self.run_main(["machine"])
         self.assertEqual(rc, 1)
         self.assertIn("target owner required", stderr)
 
@@ -1616,7 +1713,7 @@ class GhAppTokenTests(unittest.TestCase):
             gh_app_token, "get_token", side_effect=gh_app_token.AppTokenError("secret missing")
         ):
             rc, stdout, stderr = self.run_main(
-                ["agent", "get"], stdin="host=github.com\npath=sjawhar/repo.git\n\n"
+                ["machine", "get"], stdin="host=github.com\npath=sjawhar/repo.git\n\n"
             )
         self.assertEqual(rc, 1)
         self.assertIn("quit=1", stdout)
@@ -1625,7 +1722,7 @@ class GhAppTokenTests(unittest.TestCase):
 
     def test_credential_mode_emits_git_credential_response(self):
         rc, stdout, _ = self.run_main(
-            ["agent", "get"], stdin="host=github.com\npath=sjawhar/repo.git\n\n"
+            ["machine", "get"], stdin="host=github.com\npath=sjawhar/repo.git\n\n"
         )
 
         self.assertEqual(rc, 0)
@@ -1646,7 +1743,7 @@ class GhAppTokenTests(unittest.TestCase):
         for name, exported in cases:
             with self.subTest(exported=exported), patch.dict(os.environ, exported):
                 (self.cache_dir / "decisions.log").unlink(missing_ok=True)
-                rc, stdout, stderr = self.run_main(["agent", "get"], stdin=request)
+                rc, stdout, stderr = self.run_main(["machine", "get"], stdin=request)
                 self.assertEqual(rc, 0)
                 self.assertEqual(
                     stdout.splitlines(),
@@ -1670,7 +1767,7 @@ class GhAppTokenTests(unittest.TestCase):
         """Run directly, gh-app-token was asked for the App's token (shims/gh, knives and mise's credential_command put
         it in GH_TOKEN), so an exported token changes nothing there."""
         with patch.dict(os.environ, {"GH_TOKEN": "ghs_exported_by_the_caller", "GITHUB_TOKEN": "ghs_other"}):
-            rc, stdout, _ = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, _ = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"))
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
 
@@ -1682,7 +1779,7 @@ class GhAppTokenTests(unittest.TestCase):
                 with self.subTest(narrowing=narrowing):
                     self.client_log.unlink(missing_ok=True)
                     rc, stdout, stderr = self.run_main(
-                        ["agent", "get", *narrowing], stdin="protocol=https\nhost=github.com\npath=METR/hawk.git\n\n"
+                        ["machine", "get", *narrowing], stdin="protocol=https\nhost=github.com\npath=METR/hawk.git\n\n"
                     )
                     self.assertEqual((rc, stdout), (1, "quit=1\n"))
                     self.assertIn("a --repo/--read-only token has no fallback", stderr)
@@ -1697,7 +1794,7 @@ class GhAppTokenTests(unittest.TestCase):
         with patch.dict(os.environ, {"GH_TOKEN": "ghs_exported_by_the_caller"}):
             for request in ("protocol=https\nhost=github.com\n\n", "protocol=\nhost=github.com\n\n"):
                 with self.subTest(request=request):
-                    rc, stdout, _ = self.run_main(["agent", "get"], stdin=request)
+                    rc, stdout, _ = self.run_main(["machine", "get"], stdin=request)
                     self.assertEqual(
                         (rc, stdout.splitlines()),
                         (0, ["protocol=https", "host=github.com", "username=x-access-token",
@@ -1730,7 +1827,7 @@ class GhAppTokenTests(unittest.TestCase):
                 patch.object(gh_app_token, "OLD_CACHE_DIR", old), \
                 patch.object(gh_app_token, "seed_cache_dir", side_effect=seed), \
                 patch.dict(os.environ, {"GH_TOKEN": "ghs_exported_by_the_caller"}):
-            rc, stdout, _ = self.run_main(["agent", "get"], stdin="protocol=https\nhost=github.com\npath=a/b.git\n\n")
+            rc, stdout, _ = self.run_main(["machine", "get"], stdin="protocol=https\nhost=github.com\npath=a/b.git\n\n")
         self.assertEqual(rc, 0)
         self.assertIn("password=ghs_exported_by_the_caller", stdout)
         log = self.cache_dir / "decisions.log"
@@ -1775,9 +1872,9 @@ class GhAppTokenTests(unittest.TestCase):
             "token": "cached-token",
             "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
         }
-        gh_app_token.write_cache_file(gh_app_token.token_cache_file("agent", "sjawhar"), token_data)
-        self.assertEqual(gh_app_token.get_cached_token("agent", "sjawhar"), "cached-token")
-        self.assertIsNone(gh_app_token.get_cached_token("agent", "trajectory-labs-pbc"))
+        gh_app_token.write_cache_file(gh_app_token.token_cache_file("machine", "sjawhar"), token_data)
+        self.assertEqual(gh_app_token.get_cached_token("machine", "sjawhar"), "cached-token")
+        self.assertIsNone(gh_app_token.get_cached_token("machine", "trajectory-labs-pbc"))
         self.assertIsNone(gh_app_token.get_cached_token("other-profile", "sjawhar"))
 
     def test_a_profile_whose_app_id_changes_never_gets_the_old_apps_token(self):
@@ -1785,9 +1882,9 @@ class GhAppTokenTests(unittest.TestCase):
             "token": "old-app-token",
             "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
         }
-        gh_app_token.write_cache_file(gh_app_token.token_cache_file("agent", "sjawhar"), token_data)
-        self.git_config["gh-app.agent.app-id"] = "9999999"
-        rc, stdout, _ = self.run_main(["agent", "--owner", "sjawhar"])
+        gh_app_token.write_cache_file(gh_app_token.token_cache_file("machine", "sjawhar"), token_data)
+        self.git_config["gh-app.machine.app-id"] = "9999999"
+        rc, stdout, _ = self.run_main(["machine", "--owner", "sjawhar"])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"))
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
 
@@ -1796,22 +1893,22 @@ class GhAppTokenTests(unittest.TestCase):
             "token": "cached-token",
             "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=12)).isoformat(),
         }
-        gh_app_token.write_cache_file(gh_app_token.token_cache_file("agent", "sjawhar"), token_data)
+        gh_app_token.write_cache_file(gh_app_token.token_cache_file("machine", "sjawhar"), token_data)
         request = "host=github.com\npath=sjawhar/repo.git\n\n"
 
-        _, default_answer, _ = self.run_main(["agent", "get"], stdin=request)
+        _, default_answer, _ = self.run_main(["machine", "get"], stdin=request)
         with patch.dict(os.environ, {gh_app_token.MIN_LIFETIME_ENV: "1800"}):
-            _, long_answer, _ = self.run_main(["agent", "get"], stdin=request)
+            _, long_answer, _ = self.run_main(["machine", "get"], stdin=request)
 
         self.assertIn("password=cached-token", default_answer)
         self.assertIn("password=broker-token-sjawhar", long_answer)
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
-        self.assertEqual(gh_app_token.get_cached_token("agent", "sjawhar"), "broker-token-sjawhar")
+        self.assertEqual(gh_app_token.get_cached_token("machine", "sjawhar"), "broker-token-sjawhar")
 
     def test_a_fresh_broker_release_is_returned_when_the_request_exceeds_an_hour(self):
         with redirect_stderr(io.StringIO()):
             self.assertEqual(
-                gh_app_token.get_token("agent", "sjawhar", 10**9, refused=frozenset()),
+                gh_app_token.get_token("machine", "sjawhar", 10**9, refused=frozenset()),
                 "broker-token-sjawhar",
             )
         self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
@@ -1819,14 +1916,14 @@ class GhAppTokenTests(unittest.TestCase):
     def test_a_malformed_min_lifetime_refuses(self):
         with patch.dict(os.environ, {gh_app_token.MIN_LIFETIME_ENV: "an hour"}):
             rc, stdout, stderr = self.run_main(
-                ["agent", "get"], stdin="host=github.com\npath=sjawhar/repo.git\n\n"
+                ["machine", "get"], stdin="host=github.com\npath=sjawhar/repo.git\n\n"
             )
         self.assertEqual(rc, 1)
         self.assertIn("quit=1", stdout)
         self.assertIn("GH_APP_TOKEN_MIN_LIFETIME must be a whole number", stderr)
 
     def test_cache_directory_created_with_mode_0700(self):
-        gh_app_token.write_cache_file(gh_app_token.token_cache_file("agent", "sjawhar"), {})
+        gh_app_token.write_cache_file(gh_app_token.token_cache_file("machine", "sjawhar"), {})
         self.assertEqual(gh_app_token.CACHE_DIR.stat().st_mode & 0o777, 0o700)
 
     def test_a_narrowed_token_asks_for_its_profile_with_a_target(self):
@@ -1853,7 +1950,7 @@ class GhAppTokenTests(unittest.TestCase):
                 self.client_log.unlink(missing_ok=True)
                 for cached in self.cache_dir.glob("token-*"):
                     cached.unlink()
-                rc, stdout, stderr = self.run_main(["agent", *flags])
+                rc, stdout, stderr = self.run_main(["machine", *flags])
                 self.assertEqual((rc, stdout), (0, "broker-token-sjawhar-narrowed\n"), stderr)
                 self.assertEqual(self.client_calls(), self.broker_command("sjawhar", narrowing, secret))
         self.assertEqual(self.secrets_calls(), [])
@@ -1875,19 +1972,19 @@ class GhAppTokenTests(unittest.TestCase):
             "token": "owner-wide-token",
             "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
         }
-        gh_app_token.write_cache_file(gh_app_token.token_cache_file("agent", "sjawhar"), owner_wide)
+        gh_app_token.write_cache_file(gh_app_token.token_cache_file("machine", "sjawhar"), owner_wide)
         self.set_broker_response(NARROWED_RESPONSE)
-        narrowed = ["agent", "--owner", "sjawhar", "--repo", "some-repo", "--read-only"]
+        narrowed = ["machine", "--owner", "sjawhar", "--repo", "some-repo", "--read-only"]
 
         scoped = self.run_main(narrowed)
-        wide = self.run_main(["agent", "--owner", "sjawhar"])
+        wide = self.run_main(["machine", "--owner", "sjawhar"])
         again = self.run_main(narrowed)
 
         self.assertEqual(scoped[:2], (0, "broker-token-sjawhar-narrowed\n"))
         self.assertEqual(wide[:2], (0, "owner-wide-token\n"))
         self.assertEqual(again[:2], (0, "broker-token-sjawhar-narrowed\n"))
         self.assertEqual(len([arg for arg in self.client_calls() if arg == "--reason"]), 1)
-        self.assertEqual(gh_app_token.get_cached_token("agent", "sjawhar"), "owner-wide-token")
+        self.assertEqual(gh_app_token.get_cached_token("machine", "sjawhar"), "owner-wide-token")
 
     def test_a_token_narrowed_to_long_repository_names_is_minted_and_cached(self):
         """A scope's cache name is a digest alone, so its length does not grow with the scope. On 2026-12-31 a review
@@ -1895,25 +1992,25 @@ class GhAppTokenTests(unittest.TestCase):
         named for a readable form of the scope passed the 255 bytes a file name may have."""
         self.set_broker_response(NARROWED_RESPONSE)
         repos = ["a" * 100, "b" * 100]
-        narrowed = ["agent", "--owner", "sjawhar", "--read-only", "--repo", repos[0], "--repo", repos[1]]
+        narrowed = ["machine", "--owner", "sjawhar", "--read-only", "--repo", repos[0], "--repo", repos[1]]
         first = self.run_main(narrowed)
         again = self.run_main(narrowed)
         self.assertEqual(first[:2], (0, "broker-token-sjawhar-narrowed\n"), first[2])
         self.assertEqual(again[:2], (0, "broker-token-sjawhar-narrowed\n"), again[2])
         self.assertEqual(len([arg for arg in self.client_calls() if arg == "--reason"]), 1)
         scope = gh_app_token.scope_key(gh_app_token.scope_of(repos, True))
-        self.assertTrue(gh_app_token.token_cache_file("agent", "sjawhar", scope).exists())
+        self.assertTrue(gh_app_token.token_cache_file("machine", "sjawhar", scope).exists())
 
     def test_a_narrowed_request_never_falls_back_to_the_personal_token(self):
         with patch.dict(os.environ, {"CLIENT_STUB_EXIT": "1"}):
             rc, stdout, stderr = self.run_main(
-                ["agent", "get", "--read-only"], stdin="host=github.com\npath=METR/hawk.git\n\n"
+                ["machine", "get", "--read-only"], stdin="host=github.com\npath=METR/hawk.git\n\n"
             )
         self.assertEqual((rc, stdout), (1, "quit=1\n"))
         self.assertIn("a --repo/--read-only token has no fallback", stderr)
 
         self.set_broker_response(release())
-        rc, stdout, stderr = self.run_main(["agent", "--owner", "METR", "--repo", "hawk"])
+        rc, stdout, stderr = self.run_main(["machine", "--owner", "METR", "--repo", "hawk"])
         self.assertEqual((rc, stdout), (1, ""))
         self.assertIn("a --repo/--read-only token has no fallback", stderr)
         self.assertEqual(self.secrets_calls(), [])
@@ -1926,7 +2023,7 @@ class GhAppTokenTests(unittest.TestCase):
         entry = {"token": token, "expires_at": (now + left).strftime("%Y-%m-%dT%H:%M:%SZ")}
         if checked_seconds_ago is not None:
             entry["checked_at"] = (now - timedelta(seconds=checked_seconds_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        cache_file = gh_app_token.token_cache_file("agent", owner, gh_app_token.scope_key(scope))
+        cache_file = gh_app_token.token_cache_file("machine", owner, gh_app_token.scope_key(scope))
         gh_app_token.write_cache_file(cache_file, entry)
         return cache_file
 
@@ -1941,9 +2038,9 @@ class GhAppTokenTests(unittest.TestCase):
 
     def test_a_cached_token_github_revoked_is_dropped_and_minted_once_afresh(self):
         cases = (
-            ("narrowed", ["agent", "--owner", "sjawhar", "--repo", "oh-my-pi"], {"repositories": ["oh-my-pi"]},
+            ("narrowed", ["machine", "--owner", "sjawhar", "--repo", "oh-my-pi"], {"repositories": ["oh-my-pi"]},
              NARROWED_RESPONSE, "broker-token-sjawhar-narrowed"),
-            ("owner-wide", ["agent", "--owner", "sjawhar"], None, BROKER_RESPONSE, "broker-token-sjawhar"),
+            ("owner-wide", ["machine", "--owner", "sjawhar"], None, BROKER_RESPONSE, "broker-token-sjawhar"),
         )
         for name, argv, scope, response, fresh in cases:
             for checked in (61, None, -120):
@@ -1970,7 +2067,7 @@ class GhAppTokenTests(unittest.TestCase):
         self.cache_entry("sjawhar", "revoked-token", 30)
         self.github.revoked.add("revoked-token")
 
-        rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+        rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
 
         self.assertEqual((rc, stdout, stderr), (0, "revoked-token\n", ""))
         self.assertEqual(self.github.requests, [])
@@ -1980,8 +2077,8 @@ class GhAppTokenTests(unittest.TestCase):
         cache_file = self.cache_entry("sjawhar", "live-token", 61)
 
         before = datetime.now(timezone.utc)
-        first = self.run_main(["agent", "--owner", "sjawhar"])
-        second = self.run_main(["agent", "get"], stdin="host=github.com\npath=sjawhar/repo.git\n\n")
+        first = self.run_main(["machine", "--owner", "sjawhar"])
+        second = self.run_main(["machine", "get"], stdin="host=github.com\npath=sjawhar/repo.git\n\n")
         after = datetime.now(timezone.utc)
 
         self.assertEqual(first, (0, "live-token\n", ""))
@@ -2006,8 +2103,8 @@ class GhAppTokenTests(unittest.TestCase):
                     self.github.answers["cached-token"] = answer
                 before = datetime.now(timezone.utc)
                 with patch.object(gh_app_token, "GITHUB_API", api):
-                    first = self.run_main(["agent", "--owner", "sjawhar"])
-                    second = self.run_main(["agent", "--owner", "sjawhar"])
+                    first = self.run_main(["machine", "--owner", "sjawhar"])
+                    second = self.run_main(["machine", "--owner", "sjawhar"])
                 after = datetime.now(timezone.utc)
                 self.assertEqual(first, (0, "cached-token\n", ""))
                 self.assertEqual(second, (0, "cached-token\n", ""))
@@ -2021,7 +2118,7 @@ class GhAppTokenTests(unittest.TestCase):
 
         before = datetime.now(timezone.utc)
         with patch.object(gh_app_token, "LIVENESS_TIMEOUT", 0.5):
-            answer = self.run_main(["agent", "--owner", "sjawhar"])
+            answer = self.run_main(["machine", "--owner", "sjawhar"])
         after = datetime.now(timezone.utc)
 
         self.assertEqual(answer, (0, "cached-token\n", ""))
@@ -2034,7 +2131,7 @@ class GhAppTokenTests(unittest.TestCase):
         fresh = {"token": "fresh-token", "expires_at": "2099-01-01T00:00:00Z", "checked_at": checked_now()}
         self.github.during = lambda: gh_app_token.write_cache_file(cache_file, fresh)
 
-        answer = self.run_main(["agent", "--owner", "sjawhar"])
+        answer = self.run_main(["machine", "--owner", "sjawhar"])
 
         self.assertEqual(answer, (0, "cached-token\n", ""))
         self.assertEqual(json.loads(cache_file.read_text()), fresh)
@@ -2076,7 +2173,7 @@ class GhAppTokenTests(unittest.TestCase):
 
         before = datetime.now(timezone.utc)
         with patch.object(gh_app_token.os, "fsync", side_effect=fsync):
-            answer = self.run_main(["agent", "--owner", "sjawhar"])
+            answer = self.run_main(["machine", "--owner", "sjawhar"])
         after = datetime.now(timezone.utc)
 
         self.assertEqual(answer, (0, "live-token\n", ""))
@@ -2101,15 +2198,15 @@ class GhAppTokenTests(unittest.TestCase):
 
         with patch.object(gh_app_token.os, "fsync", side_effect=fsync), \
                 patch.object(gh_app_token, "git_config_optional", side_effect=lookup):
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
 
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
         self.assertEqual(self.broker_mints(), 1)
         self.assertEqual(syncs, [False])
         self.assertTrue(lookups)
         self.assertEqual(set(lookups), {False})
-        self.assertEqual(gh_app_token.get_cached_token("agent", "sjawhar"), "broker-token-sjawhar")
-        self.assertEqual(gh_app_token.get_cached_token("agent", "trajectory-labs-pbc"), "broker-token-trajectory")
+        self.assertEqual(gh_app_token.get_cached_token("machine", "sjawhar"), "broker-token-sjawhar")
+        self.assertEqual(gh_app_token.get_cached_token("machine", "trajectory-labs-pbc"), "broker-token-trajectory")
 
     def test_a_cached_token_whose_check_outlasts_the_life_asked_for_is_not_served(self):
         class Clock(datetime):
@@ -2124,7 +2221,7 @@ class GhAppTokenTests(unittest.TestCase):
 
         with patch.object(gh_app_token, "datetime", Clock), \
                 patch.dict(os.environ, {gh_app_token.MIN_LIFETIME_ENV: "1800"}):
-            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+            rc, stdout, stderr = self.run_main(["machine", "--owner", "sjawhar"])
 
         self.assertEqual(self.github.requests, [("/rate_limit", "cached-token")])
         self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
