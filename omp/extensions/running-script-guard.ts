@@ -117,6 +117,12 @@ function writeTarget(host: HostPaths, input: Record<string, unknown>): string | 
 	return typeof input.path === "string" ? host.recoverConflict(host.router.peelWriteSelector(host.unwrap(input.path), "write")).path : undefined;
 }
 
+function headerForms(host: HostPaths, target: string): string[] {
+	const forms = [target];
+	for (let next = host.unwrap(target); next !== forms[forms.length - 1]; next = host.unwrap(next)) forms.push(next);
+	return forms;
+}
+
 function onDisk(host: HostPaths, raw: string, cwd: string): string[] {
 	return host.router.canHandle(host.router.normalize(raw)) ? [] : [host.resolveToCwd(raw, cwd)];
 }
@@ -124,7 +130,7 @@ function onDisk(host: HostPaths, raw: string, cwd: string): string[] {
 async function targetsOf(host: HostPaths, toolName: string, input: Record<string, unknown>, cwd: string): Promise<string[]> {
 	if (toolName === "write") {
 		const target = writeTarget(host, input);
-		return target === undefined ? [] : onDisk(host, target, cwd);
+		return target === undefined ? [] : headerForms(host, target).flatMap(form => onDisk(host, form, cwd));
 	}
 	if (toolName === "ast_edit") {
 		const paths = typeof input.paths === "string" ? [input.paths] : Array.isArray(input.paths) ? input.paths.filter((p): p is string => typeof p === "string") : [];

@@ -939,9 +939,10 @@ describe("a pid that names a new process in the middle of one /proc scan", () =>
 
 describe("an ast_edit preview that omp applies later through write xd://resolve", () => {
 	test.each([
-		["when no shell runs the file at the apply: the apply goes through", false],
-		["when a shell started running the file after the preview: the apply is refused", true],
-	])("%s", async (_name, running) => {
+		["when no shell runs the file at the apply: the apply goes through", false, "xd://resolve"],
+		["when a shell started running the file after the preview: the apply is refused", true, "xd://resolve"],
+		["when a shell started running the file after the preview, and the apply names xd://resolve inside a hashline header: the apply is refused", true, "[xd://resolve#ABCD]"],
+	])("%s", async (_name, running, device) => {
 		const dir = workdir();
 		const g = guard(dir, guardAtDefaultDeadline);
 		const script = path.join(dir, "victim.sh");
@@ -950,7 +951,7 @@ describe("an ast_edit preview that omp applies later through write xd://resolve"
 		const preview = await g.toolCall("ast_edit", ast, dir, "preview");
 		g.toolResult("ast_edit", ast, "Staged as a proposal — files NOT modified yet. To apply: write a one-sentence reason to xd://resolve.", "preview");
 		const victim = running ? await run(dir, { short: true }) : undefined;
-		const apply = await g.toolCall("write", { path: "xd://resolve", content: "apply the rename" }, dir, "apply");
+		const apply = await g.toolCall("write", { path: device, content: "apply the rename" }, dir, "apply");
 		if (victim && !apply?.block) fs.writeFileSync(script, NEW);
 		const output = victim ? await victim.finish() : SHORT_AS_WRITTEN;
 		expect({ preview: preview?.block, block: apply?.block, output }).toEqual({ preview: undefined, block: running ? true : undefined, output: SHORT_AS_WRITTEN });
@@ -1056,6 +1057,7 @@ describe("omp's 30 s tool-call handler deadline", () => {
 describe("a write call whose path omp's write tool rewrites before it resolves it", () => {
 	test.each([
 		["a hashline header, [path#TAG]", "[victim.sh#ABCD]"],
+		["two hashline headers, [[path#TAG]#TAG], which omp's write tool unwraps twice", "[[victim.sh#ABCD]#1234]"],
 		["a leading @ before an absolute path", "@ABS"],
 		["a stray leading colon before a relative path", ":./victim.sh"],
 		["control, its plain path", "victim.sh"],
@@ -1068,6 +1070,21 @@ describe("a write call whose path omp's write tool rewrites before it resolves i
 		expect({ block: verdict?.block, reason: verdict?.reason, output: await victim.finish() }).toEqual({
 			block: true,
 			reason: expect.stringContaining(runAsScript(victim.script, victim.pid)),
+			output: SHORT_AS_WRITTEN,
+		});
+	}, 30_000);
+
+	test("naming, through three hashline headers that omp's write tool unwraps only twice, a running script whose file name is itself a header: refused", async () => {
+		const dir = workdir();
+		const g = guard(dir, guardAtDefaultDeadline);
+		const literal = path.join(dir, "[victim.sh#ABCD]");
+		fs.writeFileSync(literal, SHORT);
+		const victim = await run(dir, { short: true, launch: fifo => ["bash", literal, fifo] });
+		const verdict = await g.toolCall("write", { path: "[[[victim.sh#ABCD]#1234]#5678]", content: NEW }, dir);
+		if (!verdict?.block) fs.writeFileSync(literal, NEW);
+		expect({ block: verdict?.block, reason: verdict?.reason, output: await victim.finish() }).toEqual({
+			block: true,
+			reason: expect.stringContaining(runAsScript(literal, victim.pid)),
 			output: SHORT_AS_WRITTEN,
 		});
 	}, 30_000);
