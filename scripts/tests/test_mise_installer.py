@@ -309,6 +309,7 @@ class MiseDownloadIsChecked(unittest.TestCase):
                 self.assertEqual(self.requests(t), [url])
                 self.assertEqual(sorted(p.name for p in mise.parent.iterdir()), ["mise"])
                 self.assertEqual(list((t / "tmp").iterdir()), [], "the download is left in TMPDIR")
+                self.assertNotIn("installed nothing", r.stderr)
 
     def test_a_wrong_sum_installs_nothing(self) -> None:
         for (uname_s, uname_m), (platform, var) in PLATFORMS.items():
@@ -365,7 +366,9 @@ class MiseDownloadIsChecked(unittest.TestCase):
             "mkdir fails": bin_is_a_file,
             "chmod fails": stub_fails_under_bin("chmod"),
             "mv fails": stub_fails_under_bin("mv"),
-            "a signal during the download": lambda t: {"CURL_SIGNALS_PARENT": "TERM"},
+            "a SIGHUP during the download": lambda t: {"CURL_SIGNALS_PARENT": "HUP"},
+            "a SIGINT during the download": lambda t: {"CURL_SIGNALS_PARENT": "INT"},
+            "a SIGTERM during the download": lambda t: {"CURL_SIGNALS_PARENT": "TERM"},
         }
         for name, setup in failures.items():
             with self.subTest(name):

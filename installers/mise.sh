@@ -17,8 +17,8 @@ MISE_SHA256_LINUX_ARM64=7534d514495449e267997410583833080ed0b99a0053f3b26a106917
 MISE_SHA256_MACOS_X64=6eaffe02521c700b420ba6930dfbc528951f27c1c9896c827ab6aab7248c75f1
 MISE_SHA256_MACOS_ARM64=64592e2978459d91b9dc690352c97d59a8c2b327f586fd201468fa56afe66311
 install_mise() (
-    local os arch expected asset url actual tmp="" part="" bin="${DOTFILES_DIR}/bin"
-    trap '[ "$?" = 0 ] || echo "mise.sh: installed nothing" >&2; rm -rf ${tmp:+"$tmp"} ${part:+"$part"}' EXIT
+    rc=0 tmp="" part="" bin="${DOTFILES_DIR}/bin"
+    trap 'rc=$?; rm -rf ${tmp:+"$tmp"} ${part:+"$part"}; [ "$rc" = 0 ] || echo "mise.sh: installed nothing" >&2' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
