@@ -130,17 +130,20 @@ class BoxImageWrapper(unittest.TestCase):
         gh as it was given, and an alias reaches it as the command it stands for: the image copies
         this tree's shim and the alias helper beside it. Reading the Dockerfile's COPY lines back
         proves only that they were written, so this case stages them the way docker does, from the
-        build contexts scripts/agentbox passes, and then RUNS the staged shim."""
+        build contexts scripts/agentbox passes, and then RUNS the staged shim. The agent config is
+        the one this tree's scripts/gh-agent-config writes: the image has no copy of it, and the shim
+        runs gh on no other hosts.yml."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             stage_copies(DOTFILES, root)
             staged = root / IMAGE_DOTFILES.lstrip("/") / "shims" / "gh"
             self.assertTrue(staged.is_file(), f"the image stages no gh at {IMAGE_DOTFILES}/shims/gh")
             home = root / "home"
-            agent_config = home / ".config" / "gh-agent"
-            agent_config.mkdir(parents=True)
-            _ = (agent_config / "hosts.yml").write_text(
-                "github.com:\n    oauth_token: placeholder\n", encoding="utf-8")
+            made = subprocess.run([str(DOTFILES / "scripts" / "gh-agent-config")], capture_output=True, text=True,
+                                  check=False, timeout=60, env={"PATH": "/usr/bin:/bin", "HOME": str(home)})
+            self.assertEqual(made.returncode, 0, made.stderr)
+            agent_config = Path(made.stdout.strip())
+            self.assertEqual(agent_config, home / ".config" / "gh-agent")
             calls = root / "calls"
             binaries = root / "bin"
             binaries.mkdir()

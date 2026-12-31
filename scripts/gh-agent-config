@@ -25,7 +25,10 @@ want="github.com:
     user: $account
     oauth_token: $token
 "
-if [[ ! -f "$hosts" || "$(cat "$hosts")"$'\n' != "$want" ]]; then
+# Any byte that differs writes the file again, a newline more at its end or a NUL byte too: shims/gh runs gh on no other
+# file. read -d '' stops at a NUL byte with status 0, and reads to the end with status 1.
+text=""
+if [[ ! -f "$hosts" ]] || { IFS= read -r -d '' text < "$hosts"; } 2> /dev/null || [[ "$text" != "$want" ]]; then
     tmp="$(mktemp "$dir/.hosts.yml.XXXXXX")"
     printf '%s' "$want" > "$tmp"
     chmod 600 "$tmp"

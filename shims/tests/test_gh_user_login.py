@@ -204,32 +204,54 @@ class UserLogin(unittest.TestCase):
     def test_a_login_in_the_users_config_yml_is_refused_before_gh_runs(self):
         """gh reads the logins of a hosts entry in config.yml in place of those of hosts.yml, and scripts/gh-agent-config
         links the agent config's config.yml to the user's. The control: gh past the shim, with the agent config the
-        generator made from a user config.yml that holds a login, sends that login's token. Through the shim each
-        agent call is refused before gh runs, a routed one too, and gh auth status names no placeholder login, so the
-        agentbox doctor's check fails. The last control: a config.yml that names hosts and holds a backslash anywhere
-        but in a top-level key routes the comment to the App as before."""
+        generator made from a user config.yml that holds a login, sends that login's token, also where the key is an
+        alias (*hosts : with &hosts on another value), whose name gh takes as the key, while PyYAML and yq read the
+        value it stands for. Through the shim each agent call is refused before gh runs, a routed one too, and gh auth
+        status names no placeholder login, so the agentbox doctor's check fails. The last control: a config.yml that
+        names hosts and holds a backslash anywhere but in a top-level key routes the comment to the App as before."""
         user_config = self.home / ".config" / "gh" / "config.yml"
         settings = user_config.read_text()
-        user_config.write_text(settings + f"hosts:\n    github.com:\n        user: fake-user\n"
-                                          f"        oauth_token: {USER_TOKEN}\n")
+        login = f"{{github.com: {{user: fake-user, oauth_token: {USER_TOKEN}}}}}"
         agent_cfg = Path(self.agent_config_dir())
         self.assertEqual(os.readlink(agent_cfg / "config.yml"), str(user_config))
-        result, sent = self.run_gh(["api", "user"], self.kernel_path, GH_CONFIG_DIR=str(agent_cfg), **self.agent)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual({r["token"] for r in sent}, {USER_TOKEN})
-        for argv in (["api", "user"], COMMENT, ["auth", "status"]):
-            with self.subTest(argv=argv):
-                result, sent = self.run_gh(argv, self.shim_path, **self.agent)
-                self.assertEqual(sent, [])
-                self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
-                self.assertIn("gh shim: REFUSED", result.stderr)
-                self.assertIn(f"{agent_cfg / 'config.yml'} has a hosts entry", result.stderr)
-                self.assertNotIn(USER_TOKEN, result.stderr)
-                self.assertNotIn("no-user-login-in-agent-sessions", result.stderr)
+        for form, entry in (
+            ("a hosts mapping", f"hosts:\n    github.com:\n        user: fake-user\n        oauth_token: {USER_TOKEN}\n"),
+            ("an alias as the key", f"foo: &hosts benign\n*hosts : {login}\n"),
+            ("an alias as an explicit key", f"foo: &hosts benign\n? *hosts\n: {login}\n"),
+        ):
+            user_config.write_text(settings + entry)
+            with self.subTest(form=form, control="gh past the shim"):
+                result, sent = self.run_gh(["api", "user"], self.kernel_path, GH_CONFIG_DIR=str(agent_cfg), **self.agent)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual({r["token"] for r in sent}, {USER_TOKEN})
+            for argv in (["api", "user"], COMMENT, ["auth", "status"]):
+                with self.subTest(form=form, argv=argv):
+                    result, sent = self.run_gh(argv, self.shim_path, **self.agent)
+                    self.assertEqual(sent, [])
+                    self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+                    self.assertIn("gh shim: REFUSED", result.stderr)
+                    self.assertIn(f"{agent_cfg / 'config.yml'} has a hosts entry", result.stderr)
+                    self.assertNotIn(USER_TOKEN, result.stderr)
+                    self.assertNotIn("no-user-login-in-agent-sessions", result.stderr)
         user_config.write_text(settings + 'aliases:\n    hosts: api meta\neditor: "vim -c \\"set nowrap\\""\n')
         result, sent = self.run_gh(COMMENT, self.shim_path, **self.agent)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual({r["token"] for r in sent}, {APP_TOKEN})
+
+    def test_a_login_put_in_the_agent_configs_hosts_yml_never_reaches_github(self):
+        """gh sends the login of the agent config's hosts.yml on a call that knives does not route, and the shim took
+        any hosts.yml it found: a review replaced the file with a person's login, and gh api user outside a checkout
+        sent that token. The shim now has scripts/gh-agent-config write any hosts.yml that is not its own again before
+        gh runs. knives here hands gh no token, as for a call it does not route; gh sends the placeholder, which this
+        GitHub stand-in answers with 401, as GitHub does."""
+        executable(self.bin / "knives", '[ "$1" = gh ] && shift; [ "$1" = -- ] && shift\nexec "$KNIVES_REAL_GH" "$@"')
+        hosts = Path(self.agent_config_dir()) / "hosts.yml"
+        placeholder = hosts.read_text()
+        hosts.write_text(f"github.com:\n    user: fake-user\n    oauth_token: {USER_TOKEN}\n")
+        result, sent = self.run_gh(["api", "user"], self.shim_path, **self.agent)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assert_never_the_user(sent)
+        self.assertEqual(hosts.read_text(), placeholder)
 
     def test_gh_auth_status_with_a_callers_token_reads_no_login_planted_where_the_shim_once_looked(self):
         """With a caller's token the shim runs gh auth status with a gh config of its own that holds no login. It once

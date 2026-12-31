@@ -7,17 +7,19 @@ agent profile's public-read-repo. shims/gh, knives and gh-app-token are the real
 (secrets) are the stubs test_gh_app_token uses: the owner-wide release covers sjawhar and trajectory-labs-pbc, and the
 read profile's release covers sjawhar. The gh that knives runs records the token it was handed, and GITHUB_TOKEN
 where the call carries one. A person's call, and git's own credential request through shims/gh, do not set the
-variable.
+variable; for an agent, the shim hands git's request to gh-app-token before it reads gh's config, so that no refusal of
+its own sends git on to the next helper.
 
 No agent call reaches GitHub on the placeholder login of its gh (scripts/gh-agent-config), which GitHub answers with
 401, where shims/gh can tell: a call knives does not route to a token is refused before gh runs; so is a call that
 runs through knives, a help or version call too, whose credential helper list does not resolve to profile agent or is
 not UTF-8 text; so is a call with an option ahead of its command words, and a gh api call of a full URL whose host ends
 in github.com, from which knives reads no owner, or of a full URL whose scheme or host holds a placeholder gh fills.
-Every agent call is refused where the agent config's config.yml has a hosts entry, whose logins gh reads in place of
-those of hosts.yml. The shim answers gh auth status itself, and names the placeholder account only where the agent
-config's hosts.yml is the file scripts/gh-agent-config writes; with a caller's token it runs gh with a new private gh
-config directory, which holds no login and which it removes when gh exits, so that gh checks the caller's token alone.
+An agent call runs gh only on the hosts.yml that scripts/gh-agent-config writes, which writes any other file again
+first; every agent call is refused where hosts.yml is still another, or where the agent config's config.yml has a hosts
+entry, whose logins gh reads in place of those of hosts.yml, or a YAML anchor, alias or complex key. The shim answers
+gh auth status itself, naming the placeholder account; with a caller's token it runs gh with a new private gh config
+directory, which holds no login and which it removes on each exit, so that gh checks the caller's token alone.
 An exported empty GH_TOKEN, which gh reads as unset and knives as the caller's own, is dropped so that knives routes
 the call, and so is the placeholder token in GH_TOKEN or GITHUB_TOKEN, also with white space around it; and an agent's
 call tells knives (KNIVES_GH_REQUIRE_TOKEN=1) to refuse a call it would run with no token. No refusal replays an
@@ -268,6 +270,54 @@ class GhPublicRead(BoundedTestCase):
                               input=request, timeout=60)
         self.assertEqual(control.returncode, 0, control.stderr)
         self.assertIn(f"password={READ_TOKEN}", control.stdout.splitlines())
+
+    def test_gits_credential_request_never_reaches_the_next_helper_whatever_gh_s_config_holds(self) -> None:
+        """git asks the helpers of credential.https://github.com.helper in turn, and asks the next one where a helper
+        prints neither a password nor quit=1. The shipped .gitconfig names `!gh auth git-credential`, which shims/gh
+        hands to gh-app-token for an agent. A refusal of the shim's came first where the agent config's config.yml had
+        a hosts entry, or held aliases that scripts/gh-expand-aliases could not read: it exited 1 with no quit=1, and
+        git took the password of a helper named after the shipped one. shims/gh now hands git's request to gh-app-token
+        before it reads gh's config: a covered owner gets the App's token, an uncovered one quit=1, and a caller's
+        token is that token, and the next helper is never asked. The first config is the control: it holds neither."""
+        next_log = self.root / "next-helper.log"
+        next_helper = write_executable(
+            self.root / "next-helper",
+            '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$NEXT_HELPER_LOG"\n'
+            '[ "$1" = get ] && printf "username=next\\npassword=the-next-helpers-password\\n"\nexit 0\n',
+        )
+        with (self.home / ".gitconfig").open("a", encoding="utf-8") as gitconfig:
+            _ = gitconfig.write(f'[credential "https://github.com"]\n\thelper = !{next_helper}\n')
+        user_config = self.xdg / "gh" / "config.yml"
+        user_config.parent.mkdir()
+        env = {**self.agent, "NEXT_HELPER_LOG": str(next_log)}
+        for config, text in (
+            ("no hosts entry", 'version: "1"\n'),
+            ("an empty hosts", 'version: "1"\nhosts: {}\n'),
+            ("a login in hosts",
+             'version: "1"\nhosts:\n    github.com:\n        user: some-person-login\n        oauth_token: gho_fake\n'),
+            ("aliases that gh-expand-aliases cannot read", 'version: "1"\naliases: [\n'),
+        ):
+            _ = user_config.write_text(text, encoding="utf-8")
+            for owner, own, want in (
+                ("sjawhar", {}, "password=broker-token-sjawhar"),
+                ("upstream", {}, ""),
+                ("upstream", {"GH_TOKEN": "caller-token"}, "password=caller-token"),
+            ):
+                with self.subTest(config=config, owner=owner, own=own):
+                    self.forget_the_calls()
+                    next_log.unlink(missing_ok=True)
+                    result = self.launch(["git", "credential", "fill"], cwd=self.root, env={**env, **own},
+                                         input=f"protocol=https\nhost=github.com\npath={owner}/project.git\n\n",
+                                         timeout=60)
+                    self.assertEqual(self.calls(next_log), [], result.stderr)
+                    self.assertEqual(self.calls(self.helper_log), ["agent get"], result.stderr)
+                    if want:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn(want, result.stdout.splitlines())
+                    else:
+                        self.assertEqual(result.returncode, 128, result.stderr)
+                        self.assertNotIn("password=", result.stdout)
+                        self.assertIn("no App installation for owner upstream", result.stderr)
 
     def test_an_exported_empty_token_does_not_stop_knives_from_routing_the_call(self) -> None:
         """gh reads an exported empty GH_TOKEN or GITHUB_TOKEN as unset; knives read an empty GH_TOKEN as the caller's
@@ -611,6 +661,74 @@ class GhPublicRead(BoundedTestCase):
                         self.assertEqual(Path(used[0]).parent, self.tmpdir, "gh's config is not a new private directory")
                         self.assertFalse(os.path.lexists(used[0]), "the shim left gh's config directory behind")
 
+    def test_a_callers_gh_auth_status_leaves_no_private_directory_where_the_shim_stops_before_gh(self) -> None:
+        """With a caller's token, shims/gh makes a new private directory as gh's config for gh auth status, and removed
+        it only when gh exited: the three exits ahead of gh left it behind (no real gh, 127; knives gh entered the
+        shim three times, 70; DOTFILES_GH_SHIM at its hop limit, 127). The shim now removes it on each exit. TMPDIR is
+        the test's own, and empty before each call; the call with no system directory on PATH finds the tools it runs
+        ahead of gh in one of the test's, and the agent config that an earlier call made."""
+        _ = self.gh(["auth", "status"], self.agent)
+        tools = self.root / "tools"
+        tools.mkdir()
+        for tool in ("mktemp", "rm"):
+            found = shutil.which(tool, path="/usr/bin:/bin")
+            self.assertIsNotNone(found, f"no {tool} in /usr/bin or /bin")
+            (tools / tool).symlink_to(str(found))
+        caller = {**self.agent, "GH_TOKEN": "caller-token", "MISE_DATA_DIR": str(self.root / "no-mise")}
+        for name, env, code, said in (
+            ("no real gh", {**caller, "PATH": str(tools)}, 127, "no real gh found on PATH"),
+            ("knives gh entered the shim three times", {**caller, "KNIVES_GH_SHIM_DEPTH": "3"}, 70,
+             "knives gh is looping through this shim"),
+            ("the hop limit", {**caller, "DOTFILES_GH_SHIM": "1234 8 - ignored"}, 127,
+             "already handed a call to a gh 8 times"),
+        ):
+            with self.subTest(exit=name):
+                self.forget_the_calls()
+                self.assertEqual(list(self.tmpdir.iterdir()), [])
+                result = self.gh(["auth", "status"], env)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(said, result.stderr)
+                self.assertEqual(self.calls(self.gh_log), [])
+                self.assertEqual(list(self.tmpdir.iterdir()), [], "the shim left gh's private config directory behind")
+
+    def test_an_agents_call_runs_gh_only_on_the_hosts_yml_that_scripts_gh_agent_config_writes(self) -> None:
+        """gh sends the login of the agent config's hosts.yml on a call that knives does not route (a review saw gh api
+        user outside a checkout send a person's token put there), and shims/gh took any hosts.yml it found. The shim
+        now runs gh only where hosts.yml is, byte for byte, the file scripts/gh-agent-config writes: scripts/gh-agent-
+        config writes any other again first, a file with one more newline at its end or with a NUL byte in it too,
+        which it once took for its own, and a call is refused where hosts.yml is still another (a directory). The
+        read goes out on the read token as before; no file at all is the control, written before this change too."""
+        _ = self.gh(["auth", "status"], self.agent)
+        hosts = self.xdg / "gh-agent" / "hosts.yml"
+        want = hosts.read_bytes()
+        person = self.root / "person-hosts.yml"
+        _ = person.write_text("github.com:\n    user: some-person-login\n    oauth_token: gho_fake-person-token\n",
+                              encoding="utf-8")
+        for name, plant in (
+            ("a person's login", lambda: shutil.copy(person, hosts)),
+            ("a link to a person's hosts.yml", lambda: hosts.symlink_to(person)),
+            ("the placeholder file with one more newline", lambda: hosts.write_bytes(want + b"\n")),
+            ("the placeholder file with a NUL byte", lambda: hosts.write_bytes(want[:10] + b"\0" + want[10:])),
+            ("no file", lambda: None),
+        ):
+            with self.subTest(hosts=name):
+                self.forget_the_calls()
+                hosts.unlink()
+                _ = plant()
+                result = self.gh(READ, self.agent)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.calls(self.gh_log), [f"token={READ_TOKEN} public_read=1 args={through_knives(READ)}"])
+                self.assertFalse(hosts.is_symlink(), "hosts.yml is still a link")
+                self.assertEqual(hosts.read_bytes(), want)
+        hosts.unlink()
+        hosts.mkdir()
+        for argv in (READ, ["auth", "status"]):
+            with self.subTest(hosts="a directory", argv=argv):
+                self.forget_the_calls()
+                result = self.gh(argv, self.agent)
+                self.refused_before_gh(result, f"{hosts} is not the file scripts/gh-agent-config writes")
+                self.assertEqual((self.calls(self.gh_log), self.calls(self.helper_log)), ([], []))
+
     def test_the_placeholder_token_in_gh_token_or_github_token_is_no_token_of_the_callers(self) -> None:
         """The placeholder token of scripts/gh-agent-config, exported in GH_TOKEN or GITHUB_TOKEN, went out to GitHub
         as if it were the caller's own, and knives routed nothing. shims/gh drops it, also with white space around it,
@@ -654,17 +772,21 @@ class GhPublicRead(BoundedTestCase):
         answer once named it for any login: its line for a config that did not hold the placeholder named the
         placeholder too, and it took the placeholder's name with another token as the placeholder. Then it read
         hosts.yml line by line, and a quoted key ("oauth_token": <token>), a space before the colon, or a host in flow
-        style with a person's token got past it, while gh read that token. shims/gh now names the account only where
-        hosts.yml is, byte for byte, the file scripts/gh-agent-config writes. For any other file its answer names no
-        account, and the doctor's check fails. The doctor's pattern is the line of the shim's held answer, which real
-        gh never prints, so real gh's own lines that name the placeholder (a stub gh prints them here), as a login that
-        works or beside another login, fail the check too; real gh's "not logged" answer passes it."""
+        style with a person's token got past it, while gh read that token. Then it named no account for a hosts.yml that
+        was not, byte for byte, the file scripts/gh-agent-config writes, but the shim's other calls ran gh on such a
+        file. shims/gh now has scripts/gh-agent-config write any other file again before each agent call, gh auth
+        status too, so the answer names the placeholder of the file the shim checked, and refuses the call where the
+        file is still another (a directory): the doctor's check fails then. The doctor's pattern is the line of the
+        shim's answer, which real gh never prints, so real gh's own lines that name the placeholder (a stub gh prints
+        them here), as a login that works or beside another login, fail the check too; real gh's "not logged" answer
+        passes it."""
         check = self.doctor_gh_auth_check()
         result = self.gh(["auth", "status"], self.agent)
         self.assertIn(f"Logged in to github.com account {PLACEHOLDER_ACCOUNT} (", result.stdout)
         self.assertIn("ok gh auth: no user login", self.run_doctor_check(check, self.agent))
         hosts = self.xdg / "gh-agent" / "hosts.yml"
         self.assertTrue(hosts.is_file(), "the shim did not write the agent config where this test reads it")
+        written = hosts.read_bytes()
         person = "some-person-login"
         person_token = "gho_fake-token-of-a-person-for-this-test"
         users = "github.com:\n    users:\n"
@@ -697,10 +819,17 @@ class GhPublicRead(BoundedTestCase):
                 _ = hosts.write_text(text, encoding="utf-8")
                 result = self.gh(["auth", "status"], self.agent)
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertNotIn(PLACEHOLDER_ACCOUNT, result.stdout + result.stderr)
+                self.assertIn(f"Logged in to github.com account {PLACEHOLDER_ACCOUNT} (", result.stdout)
                 self.assertNotIn(person_token, result.stdout + result.stderr)
                 self.assertEqual(self.calls(self.gh_log), [])
-                self.assertIn("FAIL gh auth status shows a login", self.run_doctor_check(check, self.agent))
+                self.assertEqual(hosts.read_bytes(), written)
+                self.assertIn("ok gh auth: no user login", self.run_doctor_check(check, self.agent))
+        hosts.unlink()
+        hosts.mkdir()
+        with self.subTest(hosts="a directory"):
+            self.refused_before_gh(self.gh(["auth", "status"], self.agent),
+                                   f"{hosts} is not the file scripts/gh-agent-config writes")
+            self.assertIn("FAIL gh auth status shows a login", self.run_doctor_check(check, self.agent))
         stub = self.root / "stub-gh"
         for name, printed, want in (
             ("real gh: another login beside the placeholder",
@@ -731,8 +860,11 @@ class GhPublicRead(BoundedTestCase):
         alone. shims/gh now refuses each agent call before gh runs, gh auth status and a version call too, where
         config.yml has a top-level hosts key in any YAML form: gh 2.106.1 read the login of each form below, and read
         an empty or a null hosts, or one of another host alone, as no login for github.com, which leaves gh to the
-        keyring. The doctor's check fails then. A config.yml that names hosts, or holds a backslash, anywhere but in a
-        top-level key runs as before."""
+        keyring. The doctor's check fails then. gh took the name of an alias as the key (*hosts : with &hosts on another
+        value) where PyYAML and yq read the value the alias stands for, so a review's alias key got past the check; the
+        shim does not try to read anchors, aliases and complex keys as gh does, and refuses each call where config.yml
+        holds one: the last case, an anchor and an alias in values, gh reads as no hosts key. A config.yml that names
+        hosts, or holds a backslash, anywhere but in a top-level key runs as before."""
         check = self.doctor_gh_auth_check()
         _ = self.gh(["auth", "status"], self.agent)
         config = self.xdg / "gh-agent" / "config.yml"
@@ -750,6 +882,11 @@ class GhPublicRead(BoundedTestCase):
             ("another host alone", f'version: "1"\nhosts:\n    ghe.example.test:\n        oauth_token: {person_token}\n'.encode()),
             ("an empty hosts", b'version: "1"\nhosts: {}\n'),
             ("a null hosts", b'version: "1"\nhosts:\n'),
+            ("an alias as the key", f'version: "1"\nfoo: &hosts benign\n*hosts : {login}\n'.encode()),
+            ("an alias as an explicit key", f'version: "1"\nfoo: &hosts benign\n? *hosts\n: {login}\n'.encode()),
+            ("an alias as the key in UTF-16", f'version: "1"\nfoo: &hosts benign\n*hosts : {login}\n'.encode("utf-16")),
+            ("a complex key", f'version: "1"\n? [hosts]\n: {login}\n'.encode()),
+            ("an anchor and an alias in values", b'version: "1"\naliases:\n    hosts: &a api meta\n    meta: *a\n'),
         ):
             config.unlink()
             _ = config.write_bytes(text)
@@ -781,6 +918,48 @@ class GhPublicRead(BoundedTestCase):
                 result = self.gh(["auth", "status"], self.agent)
                 self.assertIn(f"Logged in to github.com account {PLACEHOLDER_ACCOUNT} (", result.stdout)
                 self.assertIn("ok gh auth: no user login", self.run_doctor_check(check, self.agent))
+
+    def config_hosts_program(self) -> str:
+        """The Python program that gh_shim_config_has_hosts in shims/gh runs on config.yml, as the shim holds it."""
+        shim = (SHIMS / "gh").read_text(encoding="utf-8")
+        body = shim.partition("\ngh_shim_config_has_hosts() {\n")[2]
+        program = body.partition("/usr/bin/python3 -I -c '")[2].partition("'")[0]
+        self.assertIn("import yaml", program, "shims/gh holds no program in gh_shim_config_has_hosts where this looks")
+        return program
+
+    def test_both_readers_of_config_yml_count_an_anchor_an_alias_or_a_complex_key_as_a_hosts_key(self) -> None:
+        """gh_shim_config_has_hosts reads config.yml with PyYAML, else with yq, and exit status 3 alone says the file has
+        no hosts key. Both read an alias as the value it stands for, and yq reads a complex key as an empty one, where
+        gh 2.106.1 took an alias's name as the key: with foo: &hosts benign, *hosts : was gh's hosts key and PyYAML's
+        and yq's benign. Each reader now counts a file with an anchor, an alias or a complex key as one with the key.
+        The program runs here as the shim holds it, with /usr/bin/python3 -I as the shim runs it, and with -S as well,
+        which hides site-packages, so that it reads with yq. The control: with no yq on PATH the -S run counts a file
+        with no hosts key as one with the key, so the -S runs above read with yq."""
+        program = self.config_hosts_program()
+        yq = shutil.which("yq")
+        if yq is None:
+            self.fail("no yq on PATH: the shim reads config.yml with yq where the system python3 has no PyYAML")
+        env = {"PATH": os.pathsep.join([str(Path(yq).parent), "/usr/bin", "/bin"]), "LANG": "C.UTF-8"}
+        shim_reader, yq_reader = ["/usr/bin/python3", "-I", "-c", program], ["/usr/bin/python3", "-I", "-S", "-c", program]
+        login = "{github.com: {user: some-person-login, oauth_token: gho_fake}}"
+        for name, text, has_key in (
+            ("an alias as the key", f"foo: &hosts benign\n*hosts : {login}\n", True),
+            ("an alias as an explicit key", f"foo: &hosts benign\n? *hosts\n: {login}\n", True),
+            ("an anchor and an alias in values", "aliases:\n    hosts: &a api meta\n    meta: *a\n", True),
+            ("an anchor alone", "aliases:\n    hosts: &a api meta\n", True),
+            ("a complex key", f"? [hosts]\n: {login}\n", True),
+            ("a complex key in flow style", "{[a]: b, hostsinfo: c}\n", True),
+            ("a hosts key", f"hosts: {login}\n", True),
+            ("no hosts key", 'version: "1"\naliases:\n    hosts: api meta\n', False),
+        ):
+            for reader, argv in (("as the shim runs it", shim_reader), ("with yq", yq_reader)):
+                with self.subTest(config=name, reader=reader):
+                    result = self.launch(argv, cwd=self.root, env=env, input=text, timeout=60)
+                    self.assertEqual(result.returncode != 3, has_key, f"exit {result.returncode}: {result.stderr}")
+        control = self.launch(yq_reader, cwd=self.root, env={**env, "PATH": "/nonexistent"}, input='version: "1"\n',
+                              timeout=60)
+        self.assertNotIn(control.returncode, (0, 3), control.stderr)
+        self.assertIn("yq", control.stderr)
 
     def test_a_gh_auth_refusal_replays_no_argument_value(self) -> None:
         """An agent's gh auth call other than status and git-credential is refused, and the refusal named the call's

@@ -181,14 +181,17 @@ gh_shim_may_hold_aliases() {
     [[ "$text" == *aliases* || "$text" == *\\* ]]
 }
 
-# Whether the gh config.yml at $1 has a top-level hosts key. gh reads the logins of config.yml's hosts in place of those
-# of hosts.yml (go-gh adds hosts.yml under a second hosts key, and reads the first), and scripts/gh-agent-config links the
-# agent config's config.yml to the person's own: gh 2.106.1 sent the token of a login there on an agent's call that
-# knives did not route, and read an empty hosts as no login, which leaves gh to the keyring. A file with no "hosts", no
-# backslash (a YAML escape spells the key: "\x68osts") and no NUL byte (UTF-16, which gh reads too) has no such key. Any
-# other is read by PyYAML, else by yq, as scripts/gh-expand-aliases reads it, and counts as having the key where neither
-# reads it (exit status 3 alone says the key is not there). An alias as the key (*a: with &a hosts) counts too, though
-# gh finds no hosts there.
+# Whether the gh config.yml at $1 may give gh a top-level hosts key. gh reads the logins of config.yml's hosts in place of
+# those of hosts.yml (go-gh adds hosts.yml under a second hosts key, and reads the first), and scripts/gh-agent-config
+# links the agent config's config.yml to the person's own: gh 2.106.1 sent the token of a login there on an agent's call
+# that knives did not route, and read an empty hosts as no login, which leaves gh to the keyring. A file with no "hosts",
+# no backslash (a YAML escape spells the key: "\x68osts") and no NUL byte (UTF-16, which gh reads too) has no such key.
+# Any other is read by PyYAML, else by yq, as scripts/gh-expand-aliases reads it, and exit status 3 alone says the key is
+# not there. A file that neither reads counts as having the key, and so does one with a YAML anchor, alias or complex
+# key anywhere: gh took the name of an alias as the key (*hosts : with &hosts on another value), where PyYAML and yq
+# take the value it stands for, and yq reads a complex key as an empty one. The shim does not try to read such a file as
+# gh does. PyYAML gives the name of each anchor and alias on its parse events, and refuses a complex key, which it cannot
+# hash; for yq, the file holds no * or & (UTF-16 holds the same byte), and no key that yq reads as empty.
 gh_shim_config_has_hosts() {
     local text="" status=0
     [[ -s "$1" ]] || return 1
@@ -204,9 +207,22 @@ data = sys.stdin.buffer.read()
 try:
     import yaml
 except ImportError:
+    if b"*" in data or b"&" in data:
+        sys.exit(4)
     yq = subprocess.run(["yq", "-o=json", ".", "-"], input=data, capture_output=True, check=True, timeout=60)
     document = json.loads(yq.stdout)
+    nodes = [document]
+    while nodes:
+        node = nodes.pop()
+        if isinstance(node, dict):
+            if "" in node:
+                sys.exit(4)
+            nodes.extend(node.values())
+        elif isinstance(node, list):
+            nodes.extend(node)
 else:
+    if any(getattr(event, "anchor", None) is not None for event in yaml.parse(data)):
+        sys.exit(4)
     document = yaml.load(data, Loader=yaml.BaseLoader)
 if not (isinstance(document, dict) and "hosts" in document):
     sys.exit(3)
@@ -242,14 +258,10 @@ gh_shim_agent_route() {
     [[ "$first" == '!gh-app-token agent' && "$effective" == '!gh-app-token agent' ]]
 }
 
-# gh auth status for an agent's call that brings no token: gh would ask GitHub about the agent config's placeholder
-# login, which GitHub answers with 401. The shim answers itself, on stdout as gh does, without running gh, and the
-# caller exits 1, gh's status for a login it cannot use. The answer names the placeholder account only where the agent
-# config's hosts.yml is, byte for byte, the file scripts/gh-agent-config writes (keep _gh_shim_hosts the same as its
-# `want`). For any other file the answer names no account, so that a check which looks for the placeholder's line in it
-# fails: a check of each line let a quoted key ("oauth_token": <token>), a space before the colon or a host in flow
-# style carry a person's token past it, and gh read that token. A config.yml with a hosts entry, which gh reads in place
-# of hosts.yml, gets no answer: every agent call is refused then (below).
+# The agent config's hosts.yml as scripts/gh-agent-config writes it, the placeholder login alone (keep this the same as
+# its `want`). gh sends the login of hosts.yml on a call that knives does not route, so no agent call runs on any other
+# file (below). gh_shim_hosts_held: whether the file at $1 is, byte for byte, this one. read -d '' stops at a NUL byte
+# with status 0, and reads to the end with status 1: only the second is the file.
 _gh_shim_hosts="github.com:
     users:
         $_gh_placeholder_user:
@@ -258,18 +270,21 @@ _gh_shim_hosts="github.com:
     user: $_gh_placeholder_user
     oauth_token: $_gh_placeholder_token
 "
+gh_shim_hosts_held() {
+    local text=""
+    [[ -f "$1" && -r "$1" ]] && ! { IFS= read -r -d '' text < "$1"; } 2> /dev/null && [[ "$text" == "$_gh_shim_hosts" ]]
+}
+
+# gh auth status for an agent's call that brings no token: gh would ask GitHub about the agent config's placeholder
+# login, which GitHub answers with 401. The shim answers itself, on stdout as gh does, without running gh, and the
+# caller exits 1, gh's status for a login it cannot use. The answer names the placeholder account: the shim gets here
+# only where hosts.yml is the file scripts/gh-agent-config writes and config.yml has no hosts entry, which gh reads in
+# place of hosts.yml (below). Its line for the account is one real gh never prints, so a check that looks for it passes
+# on this answer alone: a check of hosts.yml line by line let a quoted key ("oauth_token": <token>), a space before the
+# colon or a host in flow style carry a person's token past it, and gh read that token.
 gh_shim_auth_status() {
-    local hosts="$GH_CONFIG_DIR/hosts.yml" text="" held=""
-    # read -d '' stops at a NUL byte with status 0, and reads to the end with status 1: only the second is the file.
-    if [[ -f "$hosts" && -r "$hosts" ]] && ! { IFS= read -r -d '' text < "$hosts"; } 2> /dev/null; then
-        [[ "$text" != "$_gh_shim_hosts" ]] || held=1
-    fi
     echo "github.com"
-    if [[ -n "$held" ]]; then
-        echo "  X Logged in to github.com account $_gh_placeholder_user ($hosts): a placeholder that scripts/gh-agent-config writes, not a GitHub account. GitHub answers it with 401, so this shim runs no gh for it."
-    else
-        echo "  X $hosts holds no login, or a login other than the placeholder of scripts/gh-agent-config: delete it, and the next gh call writes the placeholder again."
-    fi
+    echo "  X Logged in to github.com account $_gh_placeholder_user ($GH_CONFIG_DIR/hosts.yml): a placeholder that scripts/gh-agent-config writes, not a GitHub account. GitHub answers it with 401, so this shim runs no gh for it."
     if [[ -n "${KNIVES_GH_BYPASS:-}" ]]; then
         echo "  - KNIVES_GH_BYPASS is set, so knives gh routes no call to a GitHub App token, and this shim refuses each call that brings no token of its own."
     elif ! command -v knives > /dev/null 2>&1; then
@@ -300,8 +315,29 @@ if agent_context; then
         _i="${GIT_CONFIG_COUNT:-0}"
         export "GIT_CONFIG_KEY_${_i}=include.path" "GIT_CONFIG_VALUE_${_i}=${_dotfiles}/gh-app-routes.gitconfig" GIT_CONFIG_COUNT="$((_i + 1))"
     fi
+    # git's own credential request (the shipped .gitconfig's !gh auth git-credential) goes to gh-app-token before the
+    # shim reads gh's config: a refusal below exits 1 with no quit=1, and git then asks the helper named after this one.
+    # It runs without GH_APP_TOKEN_PUBLIC_READ, also where a caller exported it, so that a request for an owner the App
+    # does not cover gets the refusal, never the public-read token: only an agent's own gh call sets the variable.
+    if [[ "${1:-}" == auth && "${2:-}" == git-credential ]]; then
+        unset GH_APP_TOKEN_PUBLIC_READ
+        [[ "${3:-}" == get ]] && exec gh-app-token agent get
+        exit 0
+    fi
     _agent_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/gh-agent"
-    [[ -f "$_agent_cfg/hosts.yml" && -e "$_agent_cfg/config.yml" ]] || _agent_cfg="$("$_dotfiles/scripts/gh-agent-config")"
+    # gh sends the login of hosts.yml on a call that knives does not route: a review replaced the file with a person's
+    # login, and gh api user outside a checkout sent that person's token. scripts/gh-agent-config writes any other file
+    # again (and makes config.yml where there is none), and every agent call is refused where hosts.yml is still
+    # another.
+    if ! gh_shim_hosts_held "$_agent_cfg/hosts.yml" || [[ ! -e "$_agent_cfg/config.yml" ]]; then
+        "$_dotfiles/scripts/gh-agent-config" > /dev/null || true
+        if ! gh_shim_hosts_held "$_agent_cfg/hosts.yml"; then
+            gh_shim_label 1 "$@"
+            gh_shim_refuse "$_label" \
+                "$_agent_cfg/hosts.yml is not the file scripts/gh-agent-config writes, which holds the placeholder login alone, and scripts/gh-agent-config did not write it again. gh sends the login of that file on a call that knives does not route, so the call could go out on a person's GitHub login." \
+                "remove $_agent_cfg/hosts.yml (rm -r where it is a directory), then run the call again: the call writes the placeholder file again."
+        fi
+    fi
     export GH_CONFIG_DIR="$_agent_cfg"
     _gh_agent=1
     # A login in a hosts entry of config.yml would carry the call in place of the placeholder of hosts.yml, and gh auth
@@ -309,8 +345,8 @@ if agent_context; then
     if gh_shim_config_has_hosts "$_agent_cfg/config.yml"; then
         gh_shim_label 1 "$@"
         gh_shim_refuse "$_label" \
-            "$_agent_cfg/config.yml has a hosts entry, or this shim could not read the file to tell (it reads it with PyYAML, else yq). gh reads the logins of a hosts entry in config.yml in place of those of hosts.yml, so the call could go out on a person's GitHub login. scripts/gh-agent-config makes that file a link to the person's own gh config.yml." \
-            "move the hosts entry out of the file $_agent_cfg/config.yml is or links to (ls -l shows which; gh keeps its logins in hosts.yml), then run the call again."
+            "$_agent_cfg/config.yml has a hosts entry, or holds a YAML anchor, alias or complex key, which gh does not read as this shim's YAML readers do (gh took the name of an alias as a key), or this shim could not read the file to tell (it reads it with PyYAML, else yq). gh reads the logins of a hosts entry in config.yml in place of those of hosts.yml, so the call could go out on a person's GitHub login. scripts/gh-agent-config makes that file a link to the person's own gh config.yml." \
+            "move the hosts entry out of the file $_agent_cfg/config.yml is or links to (ls -l shows which; gh keeps its logins in hosts.yml), and write any anchor, alias or complex key out in full, then run the call again."
     fi
 fi
 
@@ -375,13 +411,16 @@ if ((_gh_agent)); then
                 # With a caller's token, gh auth status also checks each login of the agent config, and so sends the
                 # placeholder to GitHub (GET /). gh runs with the call's words as given (an added --active was undone by
                 # --active=false after it, taken as the value of --template, and taken as an operand after --) and a new
-                # private directory as its config, which holds no login, so that gh checks the caller's token alone. The
-                # shim removes the directory when gh exits (below). A fixed directory (gh-agent/no-login) could hold a
-                # login, or be a link to a person's gh config: gh checked that login too, sent its token to GitHub, and
-                # printed it for --show-token.
+                # private directory as its config, which holds no login, so that gh checks the caller's token alone. A
+                # fixed directory (gh-agent/no-login) could hold a login, or be a link to a person's gh config: gh
+                # checked that login too, sent its token to GitHub, and printed it for --show-token. The shim removes the
+                # directory on each exit after it makes it, the ones ahead of gh too (no real gh, a loop through knives
+                # gh, the hop limit of DOTFILES_GH_SHIM), and on SIGINT, SIGTERM and SIGHUP, on which bash runs the trap
+                # as well; gh runs as a child of this shell for that (below).
                 _gh_status_cfg="$(mktemp -d)" || gh_shim_refuse "gh auth status" \
                     "with a caller's token, this shim runs gh auth status with a new private directory as gh's config, so that gh checks that token alone, and mktemp -d could not make one." \
                     "set TMPDIR to a directory you can write, then run the call again."
+                trap 'rm -rf -- "$_gh_status_cfg"' EXIT
                 export GH_CONFIG_DIR="$_gh_status_cfg"
             elif ! gh_shim_local_command "$@"; then
                 # gh auth status --help runs gh, which prints the help (through knives, only on the agent route: see
@@ -740,9 +779,8 @@ if ((_gh_agent)); then
 fi
 
 if [[ -n "$_gh_status_cfg" ]]; then
-    # gh runs as a child of this shell, so that the private config directory of a caller's gh auth status goes when gh
-    # exits; bash runs the trap on SIGINT, SIGTERM and SIGHUP too.
-    trap 'rm -rf -- "$_gh_status_cfg"' EXIT
+    # gh runs as a child of this shell, so that the trap above removes the private config directory of a caller's gh
+    # auth status when gh exits.
     _rc=0
     "${_launch[@]}" "$@" || _rc=$?
     exit "$_rc"
