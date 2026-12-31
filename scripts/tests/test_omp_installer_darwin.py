@@ -4,8 +4,10 @@
 omp_viewport_link (installers/lib.sh) links the viewport extension on Darwin, where omp 18 loads it, and removes the
 link elsewhere, where omp 19's TUI lacks what it imports. installers/omp.sh calls it, and so does
 scripts/omp-link-rules, which dotfiles-sync runs on every sync: a Linux host that linked viewport.ts before omp 19
-loses the link without a reinstall. omp_config_copy turns a linked ~/.omp/agent/config.yml into a copy with the cp
-both GNU and BSD have (BSD cp has no --remove-destination).
+loses the link without a reinstall. It removes only a link the dotfiles made: one to the dotfiles' viewport.ts, or a
+dangling one into the dotfiles. A user's own viewport.ts, or a link of theirs to another file, stays.
+omp_config_copy turns a linked ~/.omp/agent/config.yml into a copy with the cp both GNU and BSD have (BSD cp has no
+--remove-destination).
 
 As test_omp_dev_box_context.py does, the test extracts each installers/omp.sh function and runs it with
 installers/lib.sh, under `set -euo pipefail`, with a stand-in uname or cp first on PATH.
@@ -13,6 +15,7 @@ installers/lib.sh, under `set -euo pipefail`, with a stand-in uname or cp first 
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import tempfile
@@ -89,6 +92,42 @@ class OmpInstallerOnDarwin(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(link.is_symlink(), linked)
                 self.assertTrue((self.agent / "rules" / "slack-shared-channels.md").is_symlink())
+
+    def test_linux_removes_only_a_viewport_link_the_dotfiles_made(self) -> None:
+        self.stub("uname", '#!/bin/bash\n[ "$*" = -s ] && echo Linux\n')
+        link = self.agent / "extensions" / "viewport.ts"
+        mine = self.root / "mine.ts"
+        _ = mine.write_text("mine\n", encoding="utf-8")
+        ours = REPO / "omp" / "extensions"
+        rows: tuple[tuple[str, Path | str | None, bool], ...] = (
+            ("a user's file", "mine\n", True),
+            ("a link to the user's file", mine, True),
+            ("a dangling link elsewhere", self.root / "gone.ts", True),
+            ("the dotfiles' link", ours / "viewport.ts", False),
+            ("the live checkout's link", self.root / "home" / ".dotfiles" / "omp" / "extensions" / "viewport.ts", False),
+            ("a dangling link into the dotfiles", ours / "gone.ts", False),
+            ("nothing", None, False),
+        )
+        for entry in ("omp_viewport_link", "omp-link-rules"):
+            for name, made, kept in rows:
+                with self.subTest(entry=entry, row=name):
+                    if isinstance(made, str):
+                        _ = link.write_text(made, encoding="utf-8")
+                    elif made is not None:
+                        link.symlink_to(made)
+                    if entry == "omp_viewport_link":
+                        result = self.run_function(entry, self.agent / "extensions")
+                    else:
+                        result = subprocess.run([str(LINK_RULES)], env=self.env(), capture_output=True, text=True,
+                                                timeout=30, check=False)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(link.is_symlink() or link.exists(), kept)
+                    if isinstance(made, str):
+                        self.assertEqual(link.read_text(encoding="utf-8"), made)
+                    elif kept:
+                        self.assertEqual(os.readlink(link), str(made))
+                    if link.is_symlink() or link.exists():
+                        link.unlink()
 
     def test_a_linked_config_becomes_a_copy_with_bsd_cp(self) -> None:
         self.stub("cp", BSD_CP)

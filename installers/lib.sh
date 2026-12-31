@@ -21,10 +21,15 @@ ensure_link() {
 }
 
 omp_viewport_link() {
+    local own="${DOTFILES_DIR}/omp/extensions/viewport.ts" link="$1/viewport.ts" target
     if [ "$(uname -s)" = Darwin ]; then
-        ensure_link "${DOTFILES_DIR}/omp/extensions/viewport.ts" "$1/viewport.ts"
-    else
-        rm -f "$1/viewport.ts"
+        ensure_link "$own" "$link"
+    elif [ -L "$link" ]; then
+        target=$(readlink -- "$link") || return 0
+        case $target in
+            "$own" | "${HOME}/.dotfiles/omp/extensions/viewport.ts") rm -f -- "$link" ;;
+            "${DOTFILES_DIR}"/omp/extensions/* | "${HOME}"/.dotfiles/omp/extensions/*) [ -e "$link" ] || rm -f -- "$link" ;;
+        esac
     fi
 }
 

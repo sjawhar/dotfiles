@@ -34,6 +34,8 @@ SCRIPTS = Path(__file__).resolve().parent
 JOBS = re.compile(rb"Backgrounded as job (bg_\d+)|Spawned agent `[^`]+` \(job `([^`]+)`\)")
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 VACATE_WAIT = 30.0
+PROFILE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -202,6 +204,12 @@ def message(e: object) -> dict[str, object]:
     return cast(dict[str, object], e) if isinstance(e, dict) else {}
 
 
+def items(value: object) -> list[object]:
+    if not isinstance(value, list):
+        raise TypeError("not a JSON list")
+    return cast(list[object], value)
+
+
 def turn(path: Path) -> str:
     with path.open("rb") as stream:
         end = stream.seek(0, os.SEEK_END)
@@ -263,24 +271,83 @@ def ledger_pending(path: Path, start: int) -> bool:
     return bool(pending)
 
 
+def omp_join(*parts: str) -> Path:
+    return Path(os.path.normpath("/".join(parts)))
+
+
+def omp_root(env: dict[str, str], home: str) -> Path:
+    value = env.get("OMP_CONFIG_ROOT", "").strip()
+    if value == "~" or value.startswith(("~/", "~\\")):
+        value = home + value[1:]
+    return Path(os.path.normpath(value)) if os.path.isabs(value) else omp_join(home, env.get("PI_CONFIG_DIR") or ".omp")
+
+
+def omp_profile(value: str | None) -> str:
+    name = (value or "").strip()
+    if name == "default" or name.endswith(".") or not PROFILE.fullmatch(name) or RESERVED.fullmatch(name):
+        return ""
+    return name
+
+
+def omp_xdg_state(env: dict[str, str], cwd: str, *parts: str) -> Path | None:
+    value = env.get("XDG_STATE_HOME", "")
+    path = Path(cwd, omp_join(value, "omp", *parts)) if value else None
+    return path if path and os.path.exists(path) else None
+
+
+def omp_flag_profile(argv: list[str]) -> str | None:
+    profile = None
+    for index, arg in enumerate(argv[1:], 1):
+        if arg == "--":
+            break
+        if arg == "--profile" and index + 1 < len(argv):
+            profile = argv[index + 1]
+        elif arg.startswith("--profile="):
+            profile = arg.partition("=")[2]
+    return profile
+
+
+def omp_18_run(env: dict[str, str], argv: list[str], home: str, cwd: str) -> Path:
+    base = omp_root(env, home)
+    inherited = omp_profile(env["OMP_PROFILE"] if "OMP_PROFILE" in env else env.get("PI_PROFILE"))
+    flag = omp_flag_profile(argv)
+    profile = inherited if flag is None else omp_profile(flag)
+    root = base / "profiles" / profile if profile else base
+    agent = "" if profile else env.get("PI_CODING_AGENT_DIR", "")
+    derived = inherited or omp_profile(env.get("PI_PROFILE"))
+    if agent and derived and agent == str(base / "profiles" / derived / "agent"):
+        agent = ""
+    if not agent or Path(os.path.normpath(os.path.join(cwd, agent))) == root / "agent":
+        root = omp_xdg_state(env, cwd, *(("profiles", profile) if profile else ())) or root
+    return root / "run"
+
+
+def omp_19_daemon(env: dict[str, str], home: str, cwd: str) -> Path:
+    if env.get("OMP_DAEMON_DIR"):
+        given = os.path.join(cwd, env["OMP_DAEMON_DIR"])
+        return Path(given if os.path.exists(given) else os.path.normpath(given))
+    return (omp_xdg_state(env, cwd) or omp_root(env, home)) / "run/daemon"
+
+
 def owned_service(s: Session) -> str:
     """A live service the session owns dies with its omp when it lives on the session's lease, so a relaunch waits."""
     env = environment(PROC / str(s.proc.pid))
-    run = Path(env.get("OMP_RUN_DIR") or Path(s.home) / ".omp/run")
-    for meta in run.glob("daemons/*/daemons/*/meta.json"):
+    argv = os.fsdecode((PROC / str(s.proc.pid) / "cmdline").read_bytes()).split("\0")
+    for meta in omp_18_run(env, argv, s.home, s.cwd).glob("daemons/*/daemons/*/meta.json"):
         try:
             record = message(entry(meta.read_bytes()).get("daemon"))
         except FileNotFoundError:
             continue
         if record.get("owner") == s.sid and record.get("state") not in (None, "", "exited", "stopped", "failed"):
             return "jobs (owned omp 18 service)"
-    daemon = env.get("OMP_DAEMON_DIR") or str(Path(s.home) / (env.get("PI_CONFIG_DIR") or ".omp") / "run/daemon")
+    daemon = str(omp_19_daemon(env, s.home, s.cwd))
     if not (Path(daemon) / "daemon.db").exists():
         return ""
     try:
-        board = json.loads(subprocess.run(["omp", "ps", "--all", "--json"], capture_output=True, timeout=30, check=True,
-                                          env={**os.environ, "OMP_DAEMON_DIR": daemon}).stdout)
-        owned = [u for r in board["reports"] for u in r["units"] if u["kind"] == "proc" and u.get("owner") == s.sid]
+        board = entry(subprocess.run(["omp", "ps", "--all", "--json"], capture_output=True, timeout=30, check=True,
+                                     env={**os.environ, "OMP_DAEMON_DIR": daemon}).stdout)
+        units = [message(u) for r in items(board["reports"]) for u in items(message(r)["units"])]
+        owned = [u for u in units if u["kind"] == "proc" and u.get("owner") == s.sid]
         live = any(u["state"] not in ("exited", "failed") for u in owned)
         # With no daemon answering, omp ps reads the store and shows each live unit as exited by "daemon exited".
         unread = "daemon" not in board and any(u.get("exitReason") == "daemon exited" for u in owned)

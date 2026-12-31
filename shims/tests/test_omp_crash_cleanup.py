@@ -13,7 +13,10 @@ Technique: run the shim's own child_scope, scope_cleanup and crash_note function
 started with BoundedTestCase.launch. The cleanup cases use a real systemd user scope whose main process ends by
 SIGABRT, or exits 0, while two children it started (one carrying OMP_SESSION_ID) keep running. The broker cases put a
 stand-in for omp 19's daemon, or for omp 18's broker, in the scope: a process with its argument that starts a service
-of the session, one of another session and detached ones that write their unit's output.log.
+of the session, one of another session and detached ones that write their unit's output.log. omp 18's broker also
+starts a persist service and a session-mode one, each with the record (meta.json) omp 18 writes for it, and each forks
+a second process into a session of its own, as `ssh -f` does: the persist service's stays, the session-mode one's is
+stopped.
 """
 
 from __future__ import annotations
@@ -43,7 +46,8 @@ BROKER_MAIN = """\
 export OMP_SESSION_ID=%s
 sleep 600 </dev/null >/dev/null 2>&1 &
 echo "tool $!" >>"$1"
-setsid bash "$3" "$1" "$4" "$5" "$6" </dev/null >/dev/null 2>&1 &
+rt=(); [ "$5" = daemons ] && rt=(OMP_DAEMON_RUNTIME_DIR="$4")
+setsid env "${rt[@]}" bash "$3" "$1" "$4" "$5" "$6" </dev/null >/dev/null 2>&1 &
 echo "broker $!" >>"$1"
 for _ in $(seq 100); do grep -qx ready "$1" && break; sleep 0.1; done
 sleep 1
@@ -61,10 +65,26 @@ echo "mine $!" >>"$pids"
 OMP_SESSION_ID=%s PI_TOOL_CALL_ID=call-theirs setsid sleep 600 </dev/null >/dev/null 2>&1 &
 echo "theirs $!" >>"$pids"
 OMP_SESSION_ID=%s PI_TOOL_CALL_ID=call-gone setsid -f bash -c 'echo orphan $$ >>"$0"; exec sleep 600' "$pids" </dev/null >/dev/null 2>&1
-for _ in $(seq 100); do grep -q '^escape ' "$pids" && grep -q '^orphan ' "$pids" && grep -q '^old ' "$pids" && break; sleep 0.1; done
+if [ "$units" = daemons ]; then
+    service() {
+        mkdir -p "$dir/daemons/$1"
+        PI_TOOL_CALL_ID="call-$1" setsid bash -c 'setsid -f bash -c "echo $1child \\$\\$ >>$0; exec sleep 600" </dev/null >/dev/null 2>&1; exec sleep 600' \\
+            "$pids" "$1" </dev/null >/dev/null 2>&1 &
+        printf '{"daemon":{"name":"%%s","pid":%%s,"processStart":"%%s:%%s","state":"running","persist":%%s,"detached":false,"owner":"%s"}}' \\
+            "$1" "$!" "$(cat /proc/sys/kernel/random/boot_id)" "$(awk '{print $22}' "/proc/$!/stat")" "$2" >"$dir/daemons/$1/meta.json"
+        echo "$1 $!" >>"$pids"
+    }
+    service keep true
+    service sess false
+fi
+for _ in $(seq 100); do
+    grep -q '^escape ' "$pids" && grep -q '^orphan ' "$pids" && grep -q '^old ' "$pids" &&
+        { [ "$units" != daemons ] || { grep -q '^keepchild ' "$pids" && grep -q '^sesschild ' "$pids"; }; } && break
+    sleep 0.1
+done
 echo ready >>"$pids"
 wait
-""" % (OTHER, OTHER)
+""" % (OTHER, OTHER, SESSION)
 
 
 def functions() -> str:
@@ -183,8 +203,9 @@ class CrashCleanup(BoundedTestCase):
         run, pids = self.run_broker_scope(worker, units)
         said = run.stdout + run.stderr
         self.assertIn("status=134", run.stdout, said)
-        kept = ("broker", "det", "escape", "mine", "old", "orphan", "theirs")
-        stopped = ("tool",)
+        kept: tuple[str, ...] = ("broker", "det", "escape", "mine", "old", "orphan", "theirs")
+        kept += ("keep", "keepchild", "sess") if units == "daemons" else ()
+        stopped: tuple[str, ...] = ("tool", "sesschild") if units == "daemons" else ("tool",)
         self.assertEqual(sorted(pids), sorted(kept + stopped), said)
         self.assertEqual(self.alive([pids[label] for label in stopped]), [], f"a process the session left runs: {said}")
         for label in kept:
