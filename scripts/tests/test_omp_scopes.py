@@ -303,6 +303,7 @@ class OmpScopes(BoundedTestCase):
 
     def test_other_checkout_builds_privately_without_writing_machine_state(self) -> None:
         self.context_file("personal\n")
+        _ = self.overlay_rules()
         for args in ((), ("--profile", "work")):
             result = self.scratch.run(*args)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -311,9 +312,12 @@ class OmpScopes(BoundedTestCase):
         before = links.record(self.scratch.omp)
 
         other = links.dotfiles_tree(self.root / "other")
+        claude = str(self.root / "claude")
         for profile in (None, "work"):
             args = ("--profile", profile) if profile else ()
-            result = self.scratch.run(*args, DOTFILES_DIR=str(other), TMPDIR=str(self.root))
+            result = self.scratch.run(
+                *args, DOTFILES_DIR=str(other), TMPDIR=str(self.root), CLAUDE_CONFIG_DIR=claude,
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(links.record(self.scratch.omp), before, "machine rules, MCP and mirrors changed")
             self.assertIn("private", result.stderr)
@@ -321,6 +325,12 @@ class OmpScopes(BoundedTestCase):
             agent = self.private_agent(result.stderr, profile)
             self.assertFalse(agent.is_relative_to(self.scratch.omp))
             self.assertTrue((agent / "mcp.json").is_file())
+            with self.subTest(profile=profile, check="private rules"):
+                self.assertFalse(os.path.lexists(agent / "SAMI-RULES.md"))
+            with self.subTest(profile=profile, check="Claude fallback"):
+                self.assertEqual(fields_of(result.stdout)["CLAUDE"], claude)
+            with self.subTest(profile=profile, check="fallback notice"):
+                self.assertEqual(result.stderr.count("keeps CLAUDE_CONFIG_DIR"), 1, result.stderr)
 
     def run_bound_omp(self, checkout: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
         shim = checkout / "shims/omp"
@@ -410,7 +420,7 @@ class OmpScopes(BoundedTestCase):
         fields = self.omp(shim=shim, DOTFILES_DIR=str(image), AGENTBOX_BOX=box["AGENTBOX_BOX"],
                           OMP_CONTEXT=box["OMP_CONTEXT"])
         self.assert_context(fields, "work")
-        self.assertEqual((self.agent() / "SAMI-RULES.md").readlink(), host / ".claude" / "CLAUDE.md")
+        self.assertFalse(os.path.lexists(self.agent() / "SAMI-RULES.md"))
         self.assertEqual((self.agent() / "mcp.json").read_bytes(), (self.private / "mcp.work.json").read_bytes())
 
     def test_default_mcp_link_becomes_a_copy_and_local_edits_win(self) -> None:
@@ -446,30 +456,45 @@ class OmpScopes(BoundedTestCase):
             self.assertEqual(watching.read_text(encoding="utf-8"), "skills: {}\n")
             self.assertEqual(list(self.scratch.omp.rglob("config.scopes*")), [watching])
 
-    def test_one_launch_links_rules_and_managed_profiles_drop_claude_config_dir(self) -> None:
-        """Most machines take a change through scripts/dotfiles-follow, which never runs
-        installers/omp.sh, so the shim links ~/.omp/agent/SAMI-RULES.md to .claude/CLAUDE.md itself
-        (omp/config.yml names it in contextFiles.extra) before it drops CLAUDE_CONFIG_DIR. A mirrored
+    def overlay_rules(self) -> Path:
+        """~/.omp/agent/SAMI-RULES.md as a private overlay's installer leaves it: a link to a file of
+        that overlay, not to this checkout. The target file."""
+        rules = self.root / "overlay" / "session-rules" / "SAMI-RULES.md"
+        rules.parent.mkdir(parents=True, exist_ok=True)
+        _ = rules.write_text("# Rules\n", encoding="utf-8")
+        link = self.agent() / "SAMI-RULES.md"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(rules)
+        return rules
+
+    def test_a_launch_makes_no_rules_link(self) -> None:
+        """The launcher neither makes nor moves ~/.omp/agent/SAMI-RULES.md: whoever installs Sami's
+        rules owns that path."""
+        _ = self.omp(CLAUDE_CONFIG_DIR=str(self.root / "claude"))
+        self.assertFalse(os.path.lexists(self.agent() / "SAMI-RULES.md"))
+
+    def test_a_launch_keeps_another_rules_link_and_managed_profiles_drop_claude_config_dir(self) -> None:
+        """A link to a rules file outside this checkout stays as it is, and with it readable a launch
+        drops CLAUDE_CONFIG_DIR (omp/config.yml names SAMI-RULES.md in contextFiles.extra). A mirrored
         profile then holds a copy of it and a profile with models.overlay.yml a link to it."""
         claude = str(self.root / "claude")
+        rules = self.overlay_rules()
         link = self.agent() / "SAMI-RULES.md"
-        self.assertFalse(os.path.lexists(link))
-        self.assertEqual(self.omp("--profile", "work", CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
-        self.assertEqual(link.readlink(), self.scratch.dotfiles / ".claude" / "CLAUDE.md")
-        work_rules = self.agent("work") / "SAMI-RULES.md"
-        self.assertFalse(work_rules.is_symlink())
-        self.assertEqual(work_rules.read_bytes(), link.read_bytes())
+        self.assertEqual(self.omp("--profile", "mirrored", CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
+        self.assertEqual(link.readlink(), rules)
+        mirrored_rules = self.agent("mirrored") / "SAMI-RULES.md"
+        self.assertFalse(mirrored_rules.is_symlink())
+        self.assertEqual(mirrored_rules.read_bytes(), rules.read_bytes())
         self.assertEqual(self.omp(CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
         _ = links.shared_profile(self.scratch, "shared")
         self.assertEqual(self.omp("--profile", "shared", CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
         self.assertEqual((self.agent("shared") / "SAMI-RULES.md").readlink(), link)
+        self.assertEqual(link.readlink(), rules)
 
     def test_a_launch_without_readable_rules_keeps_claude_config_dir(self) -> None:
-        """With no .claude/CLAUDE.md to link to, CLAUDE_CONFIG_DIR is how the session gets Sami's
-        rules: the launch keeps it and says so once."""
+        """With no readable SAMI-RULES.md, CLAUDE_CONFIG_DIR is how the session gets Sami's rules: the
+        launch keeps it and says so once."""
         claude = str(self.root / "claude")
-        (self.scratch.dotfiles / ".claude").unlink()
-        (self.scratch.dotfiles / ".claude").mkdir()
         for args in ((), ("--profile", "work")):
             with self.subTest(args=args):
                 result = self.run_omp(*args, CLAUDE_CONFIG_DIR=claude)
@@ -477,16 +502,169 @@ class OmpScopes(BoundedTestCase):
                 self.assertEqual(fields_of(result.stdout)["CLAUDE"], claude)
                 self.assertEqual(result.stderr.count("CLAUDE_CONFIG_DIR"), 1, result.stderr)
 
-    def test_a_rules_file_someone_put_there_stays_and_a_stale_link_moves(self) -> None:
+    def test_a_rules_file_or_stale_link_someone_put_there_stays(self) -> None:
         link = self.agent() / "SAMI-RULES.md"
         _ = link.write_text("# Own rules\n", encoding="utf-8")
         self.assertEqual(self.omp(CLAUDE_CONFIG_DIR=str(self.root / "claude"))["CLAUDE"], "unset")
         self.assertFalse(link.is_symlink())
         self.assertEqual(link.read_text(encoding="utf-8"), "# Own rules\n")
         link.unlink()
-        link.symlink_to(self.root / "old-checkout" / ".claude" / "CLAUDE.md")
-        _ = self.omp()
-        self.assertEqual(link.readlink(), self.scratch.dotfiles / ".claude" / "CLAUDE.md")
+        old = self.root / "old-checkout" / ".claude" / "CLAUDE.md"
+        link.symlink_to(old)
+        claude = str(self.root / "claude")
+        self.assertEqual(self.omp(CLAUDE_CONFIG_DIR=claude)["CLAUDE"], claude)
+        self.assertEqual(link.readlink(), old)
+
+    def test_a_shared_profiles_own_rules_file_gives_way_only_to_an_installed_default(self) -> None:
+        """The launcher never writes the default rules path. A shared profile's own copy stays while no
+        readable default rules file resolves: none, a dangling link, a directory or a file it cannot
+        read. Once an installer puts one there, the launch moves the copy aside, links the default and
+        starts, whatever the copy held."""
+        agent = links.shared_profile(self.scratch, "shared")
+        own = agent / "SAMI-RULES.md"
+        _ = own.write_text("# Profile rules\n", encoding="utf-8")
+        default = self.agent() / "SAMI-RULES.md"
+        claude = str(self.root / "claude")
+
+        def clear_default() -> None:
+            if default.is_dir() and not default.is_symlink():
+                default.rmdir()
+            elif os.path.lexists(default):
+                default.unlink()
+
+        for state in ("absent", "dangling", "directory", "unreadable"):
+            with self.subTest(default=state):
+                clear_default()
+                if state == "dangling":
+                    default.symlink_to(self.root / "overlay" / "missing" / "SAMI-RULES.md")
+                elif state == "directory":
+                    default.mkdir()
+                elif state == "unreadable":
+                    if os.geteuid() == 0:
+                        self.skipTest("root reads a file of any mode")
+                    unreadable = self.root / "overlay" / "unreadable" / "SAMI-RULES.md"
+                    unreadable.parent.mkdir(parents=True)
+                    _ = unreadable.write_text("# Rules\n", encoding="utf-8")
+                    unreadable.chmod(0)
+                    default.symlink_to(unreadable)
+                _ = self.omp("--profile", "shared", CLAUDE_CONFIG_DIR=claude)
+                self.assertEqual(os.path.lexists(default), state != "absent")
+                self.assertEqual(default.is_dir() and not default.is_symlink(), state == "directory")
+                self.assertFalse(own.is_symlink())
+                self.assertEqual(own.read_text(encoding="utf-8"), "# Profile rules\n")
+                self.assertEqual(list(agent.glob("SAMI-RULES.md.replaced-*")), [])
+        clear_default()
+        rules = self.overlay_rules()
+        result = self.run_omp("--profile", "shared", CLAUDE_CONFIG_DIR=claude)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(default.readlink(), rules)
+        self.assertEqual(own.readlink(), default)
+        aside = list(agent.glob("SAMI-RULES.md.replaced-*"))
+        self.assertEqual([path.read_text(encoding="utf-8") for path in aside], ["# Profile rules\n"])
+        self.assertIn(f"the profile's copy is {aside[0]}", result.stderr)
+        self.assertNotIn("remove the copy", result.stderr)
+
+    def test_a_profile_directory_named_like_the_rules_file_stays(self) -> None:
+        """Only a regular file in a profile gives way to an installed default; a directory there is left
+        as it is."""
+        agent = links.shared_profile(self.scratch, "shared")
+        own = agent / "SAMI-RULES.md"
+        own.mkdir()
+        _ = (own / "note").write_text("the profile's own", encoding="utf-8")
+        _ = self.overlay_rules()
+        result = self.run_omp("--profile", "shared", CLAUDE_CONFIG_DIR=str(self.root / "claude"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(own.is_symlink())
+        self.assertEqual((own / "note").read_text(encoding="utf-8"), "the profile's own")
+        self.assertEqual(list(agent.glob("SAMI-RULES.md.replaced-*")), [])
+
+    def test_a_copy_moved_aside_stays_in_its_profile(self) -> None:
+        """A copy a launch moved aside, a rules file whatever it held or a copy with the default's
+        bytes, is the profile's own: the next launch neither moves it into the default configuration
+        nor links it into another shared profile. A copy an older launch moved into the default
+        configuration is linked into no profile either."""
+        agent = links.shared_profile(self.scratch, "shared")
+        _ = (agent / "SAMI-RULES.md").write_text("# Profile rules\n", encoding="utf-8")
+        _ = (agent / "notes.md").write_text("# Notes\n", encoding="utf-8")
+        _ = (self.agent() / "notes.md").write_text("# Notes\n", encoding="utf-8")
+        _ = self.overlay_rules()
+        claude = str(self.root / "claude")
+        for _ in range(2):
+            _ = self.omp("--profile", "shared", CLAUDE_CONFIG_DIR=claude)
+        for name, text in (("SAMI-RULES.md", "# Profile rules\n"), ("notes.md", "# Notes\n")):
+            with self.subTest(name=name):
+                self.assertEqual((agent / name).readlink(), self.agent() / name)
+                aside = list(agent.glob(f"{name}.replaced-*"))
+                self.assertEqual(len(aside), 1, aside)
+                self.assertFalse(aside[0].is_symlink())
+                self.assertEqual(aside[0].read_text(encoding="utf-8"), text)
+        self.assertEqual(list(self.agent().glob("*.replaced-*")), [])
+        _ = (self.agent() / "notes.md.replaced-20261230T000000Z").write_text("# Old notes\n", encoding="utf-8")
+        other = links.shared_profile(self.scratch, "other")
+        _ = self.omp("--profile", "other", CLAUDE_CONFIG_DIR=claude)
+        self.assertEqual((other / "SAMI-RULES.md").readlink(), self.agent() / "SAMI-RULES.md")
+        self.assertEqual(list(other.glob("*.replaced-*")), [])
+
+    def test_two_profiles_moving_their_rules_aside_in_the_same_second_both_start(self) -> None:
+        """A copy moved aside stays in its profile, so two profiles' copies of other bytes, moved aside
+        in the same second, never meet."""
+        stamp = "20261231T000000Z"
+        links.write_stub(self.scratch.stubs, "date",
+                         f'if [[ "$*" == "-u +%Y%m%dT%H%M%SZ" ]]; then echo {stamp}; else exec /usr/bin/date "$@"; fi')
+        _ = self.overlay_rules()
+        names = ("one", "two")
+        for name in names:
+            _ = (links.shared_profile(self.scratch, name) / "SAMI-RULES.md").write_text(
+                f"# {name} rules\n", encoding="utf-8")
+        claude = str(self.root / "claude")
+        for launch in range(2):
+            for name in names:
+                with self.subTest(launch=launch, profile=name):
+                    result = self.run_omp("--profile", name, CLAUDE_CONFIG_DIR=claude)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+        for name in names:
+            aside = list(self.agent(name).glob("SAMI-RULES.md.replaced-*"))
+            self.assertEqual(len(aside), 1, aside)
+            self.assertIn(stamp, aside[0].name)
+            self.assertFalse(aside[0].is_symlink())
+            self.assertEqual(aside[0].read_text(encoding="utf-8"), f"# {name} rules\n")
+
+    def test_a_path_moved_aside_twice_in_one_second_keeps_both_copies(self) -> None:
+        """Each copy moved aside has a name of its own, so a second copy of the same profile path, moved
+        aside in the same second, keeps the first."""
+        links.write_stub(self.scratch.stubs, "date",
+                         'if [[ "$*" == "-u +%Y%m%dT%H%M%SZ" ]]; then echo 20261231T000000Z; else exec /usr/bin/date "$@"; fi')
+        agent = links.shared_profile(self.scratch, "shared")
+        _ = (self.agent() / "notes.md").write_text("# Notes\n", encoding="utf-8")
+        _ = self.overlay_rules()
+        claude = str(self.root / "claude")
+        copies = {"SAMI-RULES.md": ("# First\n", "# Second\n"), "notes.md": ("# Notes\n", "# Notes\n")}
+        for launch in range(2):
+            for name, texts in copies.items():
+                (agent / name).unlink(missing_ok=True)
+                _ = (agent / name).write_text(texts[launch], encoding="utf-8")
+            _ = self.omp("--profile", "shared", CLAUDE_CONFIG_DIR=claude)
+        for name, texts in copies.items():
+            with self.subTest(name=name):
+                self.assertEqual((agent / name).readlink(), self.agent() / name)
+                aside = sorted(path.read_text(encoding="utf-8") for path in agent.glob(f"{name}.replaced-*"))
+                self.assertEqual(aside, sorted(texts))
+
+    def test_the_notice_names_the_checkout_that_is_not_installed(self) -> None:
+        """A shim from another checkout with the installed DOTFILES_DIR inherited names its own checkout;
+        the installed shim with another DOTFILES_DIR names that one."""
+        other = self.root / "other-shim"
+        (other / "shims").mkdir(parents=True)
+        _ = shutil.copy2(links.DOTFILES / "shims/omp", other / "shims/omp")
+        image = links.dotfiles_tree(self.root / "image")
+        for shim, extra, named in (
+            (other / "shims/omp", {}, other.resolve()),
+            (None, {"DOTFILES_DIR": str(image)}, image),
+        ):
+            with self.subTest(named=named):
+                result = self.run_omp(shim=shim, TMPDIR=str(self.root), **extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"omp: {named} is not the installed checkout;", result.stderr)
 
     def test_scope_selection_does_not_need_yq(self) -> None:
         links.write_stub(self.scratch.stubs, "yq", "exit 1")
