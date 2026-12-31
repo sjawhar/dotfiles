@@ -9,18 +9,18 @@ Run one issue as Legion would, in one session: you are the architect, and each t
 
 **Done when:** each plan task is done or removed by a spec version the issue owner approved, each requirement works on its real surface at the merged head, the issue is `done`, and, in goal mode, you called `goal({op:"complete"})`.
 
-Where `subagent-driven-development` or `executing-plans` disagrees, follow this skill; a lead reads only step 5.
+Where `subagent-driven-development` or `executing-plans` disagrees, follow this skill; a lead reads only step 5; when another session already architects the issue, you are a lead and report to it.
 
 ## 1. Hold the goal
 
-1. **Run in goal mode** with the objective `Deliver <ISSUE> by completing its plan.` With `goal` in your tools, call `goal({op:"get"})`: resume a paused goal; if it names another issue, ask the person to run `/goal set <objective>`. Without it, ask the person in your reply to run `/goal <objective>`, and go on.
+1. **Run in goal mode** with the objective `Deliver <ISSUE> by completing its plan.` With `goal` in your tools, call `goal({op:"get"})`: resume a paused goal; if it names another issue, ask the person to run `/goal set <objective>`. Without it, ask the person to run `/goal <objective>`, and go on.
 2. **Mirror the plan in your todo list,** one item per open task. Block an item, naming its lead, while a lead or a person holds it: goal mode wakes you after each turn while an open item is unblocked. After a compaction, reread this skill and the plan.
 3. **Never narrow or drop the goal:** a pull request note, a follow-up issue or a narrower reading removes no requirement.
 
 ## 2. Read the record
 
 1. **Read the issue:** its goal, approved spec and what changed since, plan, and each answered question, decision and rejection, with its reason and source (`skill://using-dispatch`).
-2. **Check what is built.** Send one research subagent to compare each branch, its CI and reviews, and each item marked done with the code, not a pull request's description.
+2. **Check what is built.** Send one research subagent to compare each branch, its CI and reviews, and each item marked done with the code, not a pull request's body.
 3. **Keep approved things approved.** Ask no answered question again. Propose a rejected approach again only with new evidence against its reason.
 4. **No spec, or a change to the approved design:** write the spec version as `skill://dispatch-writing-specs` says. Plan and assign the tasks it leaves alone while the owner answers.
 
@@ -30,15 +30,15 @@ In Dispatch, write each task as a `:::plan_task` block in the issue's `plan.md` 
 
 - **Plan the whole request.** Every requirement has a task. A smaller first version is not the plan.
 - **Each task ships** merged work that the requester uses on its real surface (a command, page, endpoint or job). Cut by end-to-end path, not by layer: the first usable path first, then the riskiest and most valuable.
-- **Cut over completely.** Migrate every caller, and delete the old path, its shims, aliases and dead code, unless the issue owner asked to keep it.
+- **Cut over completely.** Migrate every caller; delete the old path, its shims, aliases and dead code unless the issue owner asked to keep it.
 - **A task waits only for work it needs.** Before any lead starts, give each shared contract (interface, schema, file format) one owning task.
-- **Done means names the user, production account, existing data and command** that show it working on its real surface: production, else a shared environment such as staging, never a local simulation. A task whose data does not exist is blocked: point it at existing data that exercises the same behaviour. Only the issue owner narrows it.
+- **Done means names the user, production account, existing data and command** that show it working on its real surface: production, else staging, never a local simulation. A task whose data does not exist is blocked: point it at existing data that exercises the same behaviour. Only the issue owner narrows it.
 - **Review the plan once.** Before the first lead starts, have a fresh `task` subagent check it against every requirement; fix each gap it backs with evidence. Later edits need no review or approval.
 - **Keep the plan current.** Update a task when its lead reports, then the todo list.
 
 ## 4. Assign leads
 
-- **One lead per task:** a `task` subagent (`deep` when listed). Every agent, research included, is a `task` subagent: no new session, tmux pane or pod.
+- **One lead per task:** a `task` subagent (`deep` when listed). Every agent is a `task` subagent: no new session, tmux pane or pod.
 - **Brief the lead with:** "Read `skill://sdd` and follow step 5", the task, the issue link, its requirements with the spec version, the decisions and rejections that apply with their reasons, the canonical checkout and the skills to load.
 - **Start every task that can start, at once.** A task that needs another's unmerged work starts from that task's branch. Give a finished lead the next task in its area, and stop each helper whose result is in.
 
@@ -61,7 +61,7 @@ You own your task until its done means passes on its real surface; nobody approv
 - **Do no task's work:** no edits, builds, deploys, merges, worktrees, task measurements or research past the record.
 - **Check outcomes.** Compare a `DONE` or `DONE_WITH_CONCERNS` report's evidence with the task's done means. Send each gap back with the evidence; else mark the task done.
 - **Ask the issue owner only for their authority, taste or risk appetite**, with a Dispatch ask, and keep every other task moving.
-- **Before you end a turn, start every task that can start.** Call `wait` when only a lead's result can move the work. End a turn only while subagents run or only a person's answer is left; run no sleep or polling loop.
+- **Before you end a turn, start every task that can start.** Call `wait` when only a lead's result can move the work. End a turn only while subagents run or only a person's answer is left; never sleep or poll.
 
 ## 7. Close
 
