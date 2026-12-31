@@ -31,7 +31,7 @@ Owners drive their PRs. You, the controller, check the gates and merge under the
 - Act on packets, and on CI events for PRs that have one. Do not sweep all owners.
 - Owners drive their PRs while they are live. Every 30 minutes, find orphans: PRs whose owner is gone (`skill://envoy`, "Whether a session is live") and that nobody will packet. Close or reassign one only under a current decision from Sami that names it. Until then it stays yours: keep it registered and report it in each queue status.
 - Who sends the packet:
-  - a PR for an issue a coordinator (the `sdd` lead) owns: that coordinator's gate packet, naming the head;
+  - a PR for an issue a coordinator owns (under `sdd`, the lead of the PR's row): that coordinator's gate packet, naming the head;
   - a PR with an active gate session (the session a coordinator assigned to check its gates): that session's packet, or a verdict on the PR from any other reviewer who is not the author;
   - a PR from an uncoordinated session: the session itself, with an independent reviewer's verdict.
 - A packet from anyone but the work owner: also ask the owner whether a round is in flight before you merge, since green CI cannot tell "finished" from "between pushes".
