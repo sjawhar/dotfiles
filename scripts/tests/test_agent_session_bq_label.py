@@ -36,10 +36,10 @@ CAP = "--maximum_bytes_billed=50000000000"
 SQL = "select 1"
 SESSION_VARIABLES = ("OMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "DISPATCH_SESSION_ID")
 REAL_BQ = 'for arg in "$@"; do printf "%s\\0" "$arg"; done'
-# What bq 2.1.42 printed on stdout for a query over the cap.
-REFUSAL = """BigQuery error in query operation: Error processing job 'theorem-app-
-spend:bqjob_r530ed62f6df091fb_000001a2cbc8cdec_1': Query exceeded limit for
-bytes billed: 50000000000. 277169045504 or higher required.
+# What bq 2.1.42 printed on stdout for a script whose second statement was over what the first left of the cap.
+REFUSAL = """Error in query string: Error processing job 'theorem-app-
+spend:bqjob_r283bb9a8d682fc51_000001a2cbd51276_1': Query exceeded limit for
+bytes billed: 49989514240. 277169045504 or higher required. at [1:78]
 """
 
 

@@ -102,12 +102,13 @@ if [[ "$query" -lt 0 || -n "$capped" ]]; then
 fi
 
 # bq's refusal does not name the flag. bq prints it on stdout, word-wrapped and without the reason
-# bytesBilledLimitExceeded, so the shim passes stdout on and matches the message in the end of it.
+# bytesBilledLimitExceeded, so the shim passes stdout on and matches the message in the end of it. The
+# number in it is no use: for a later statement of a script, it is what the earlier ones left of the cap.
 exec 3>&1
 last="$("$real" "${args[@]}" 3>&- | tee >(tail -c 4096 | tr -s '[:space:]\0' ' ') >&3
 	exit "$((PIPESTATUS[0] ? PIPESTATUS[0] : PIPESTATUS[1]))")"
 status=$?
-if [[ "$status" -ne 0 && "$last" == *"exceeded limit for bytes billed: $cap."* ]]; then
+if [[ "$status" -ne 0 && "$last" == *"Query exceeded limit for bytes billed: "* ]]; then
 	echo "bq shim: this query hit the default --maximum_bytes_billed=$cap (50 GB); pass your own --maximum_bytes_billed to raise it" >&2
 fi
 exit "$status"
