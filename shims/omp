@@ -329,6 +329,7 @@ if [[ ! "${_omp_self%/shims/*}" -ef "$HOME/.dotfiles" || ! "$DOTFILES_DIR" -ef "
     if [[ ! -v DOTFILES_OMP_ADOPTION_ROOT ]]; then
         export DOTFILES_OMP_ADOPTION_ROOT="${OMP_CONFIG_ROOT:-}"
         export DOTFILES_OMP_ADOPTION_AGENT_DIR="${PI_CODING_AGENT_DIR:-}"
+        export DOTFILES_OMP_ADOPTION_CONFIG_DIR="${PI_CONFIG_DIR:-}"
     fi
     root="$(mktemp -d "${TMPDIR:-/tmp}/omp-checkout-XXXXXXXX")"
     copy_agent_settings() {
@@ -345,6 +346,9 @@ if [[ ! "${_omp_self%/shims/*}" -ef "$HOME/.dotfiles" || ! "$DOTFILES_DIR" -ef "
         copy_agent_settings "$source_root/profiles/$profile/agent" "$root/profiles/$profile/agent"
     fi
     export OMP_CONFIG_ROOT="$root"
+    # omp 19.9 reads no OMP_CONFIG_ROOT: it joins PI_CONFIG_DIR to HOME. Name the same root that way.
+    PI_CONFIG_DIR="$(/usr/bin/python3 -I -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$root" "$HOME")"
+    export PI_CONFIG_DIR
     unset PI_CODING_AGENT_DIR
     printf 'omp: %s is not the installed checkout; using private agent configuration in %s\n' "$DOTFILES_DIR" "$root" >&2
 fi

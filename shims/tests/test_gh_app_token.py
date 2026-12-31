@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import fcntl
 import importlib.util
 import http.server
 import io
@@ -701,16 +702,16 @@ class GhAppTokenTests(unittest.TestCase):
                 pass
             return covered
 
-        def raced_write_cache_file(path, data):
+        def raced_write_cache_file(path, data, **options):
             if path == coverage_file and not read_started.broken:
                 if first_owner in data:
                     if not second_write.wait(timeout=60):
                         raise RuntimeError("second coverage write did not run")
                 else:
-                    original_write_cache_file(path, data)
+                    original_write_cache_file(path, data, **options)
                     second_write.set()
                     return
-            original_write_cache_file(path, data)
+            original_write_cache_file(path, data, **options)
 
         results, errors = {}, []
 
@@ -1572,6 +1573,65 @@ class GhAppTokenTests(unittest.TestCase):
         drop.join(10)
         self.assertFalse(drop.is_alive())
         self.assertEqual(json.loads(cache_file.read_text()), fresh)
+
+    def token_cache_lock_held(self) -> bool:
+        """Whether an open of tokens.lock holds the lock: another open of the file cannot take it."""
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        with (self.cache_dir / "tokens.lock").open("a", encoding="utf-8") as other:
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(other, fcntl.LOCK_UN)
+            return False
+
+    def test_a_checks_record_is_not_flushed_to_disk(self):
+        """The record is good for a minute. It is written under the lock every call's check shares, so the write adds
+        no flush to the time that lock is held."""
+        cache_file = self.cache_entry("sjawhar", "live-token", 61)
+        syncs: list[bool] = []
+        real_fsync = os.fsync
+
+        def fsync(fd: int) -> None:
+            syncs.append(self.token_cache_lock_held())
+            real_fsync(fd)
+
+        before = datetime.now(timezone.utc)
+        with patch.object(gh_app_token.os, "fsync", side_effect=fsync):
+            answer = self.run_main(["agent", "--owner", "sjawhar"])
+        after = datetime.now(timezone.utc)
+
+        self.assertEqual(answer, (0, "live-token\n", ""))
+        self.assertEqual(self.github.requests, [("/rate_limit", "live-token")])
+        self.assert_checked_between(cache_file, before, after)
+        self.assertEqual(syncs, [])
+
+    def test_a_mint_holds_the_token_cache_lock_only_to_put_its_entries_in_place(self):
+        """A mint names each entry (a git run) before it takes the lock, and flushes to disk only the covered-owners
+        record, which never shrinks, outside it. A token entry lost to a crash costs one mint."""
+        syncs: list[bool] = []
+        lookups: list[bool] = []
+        real_fsync = os.fsync
+
+        def fsync(fd: int) -> None:
+            syncs.append(self.token_cache_lock_held())
+            real_fsync(fd)
+
+        def lookup(key: str) -> str | None:
+            lookups.append(self.token_cache_lock_held())
+            return self.git_config.get(key)
+
+        with patch.object(gh_app_token.os, "fsync", side_effect=fsync), \
+                patch.object(gh_app_token, "git_config_optional", side_effect=lookup):
+            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+
+        self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
+        self.assertEqual(self.broker_mints(), 1)
+        self.assertEqual(syncs, [False])
+        self.assertTrue(lookups)
+        self.assertEqual(set(lookups), {False})
+        self.assertEqual(gh_app_token.get_cached_token("agent", "sjawhar"), "broker-token-sjawhar")
+        self.assertEqual(gh_app_token.get_cached_token("agent", "trajectory-labs-pbc"), "broker-token-trajectory")
 
     def test_a_cached_token_whose_check_outlasts_the_life_asked_for_is_not_served(self):
         class Clock(datetime):

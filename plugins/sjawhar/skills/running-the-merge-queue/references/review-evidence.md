@@ -47,7 +47,7 @@ Not per push, not after merge. The only exceptions, none of them a waiver for ru
 - A test-only PR: one reviewer and no pair, if adversarial exercises show the assertions are non-vacuous in both directions and no gate was deleted or loosened.
 - A test-only delta on a paired PR keeps the pair, with reviewer confirmation of the new head.
 
-For `sdd` work the packet also names the head the task's reviewer approved and the architect accepted. The pair does not replace that review or the independent review.
+For `sdd` work the packet also names the head the task's reviewer approved. The pair does not replace that review or the independent review.
 
 ## Independence and identity
 

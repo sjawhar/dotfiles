@@ -63,7 +63,7 @@
       "source": {
         "source": "github",
         "repo": "sjawhar/knives",
-        "ref": "v7.7.0"
+        "ref": "v7.9.1"
       }
     },
     "gws-accounts": {
@@ -83,7 +83,7 @@
             "source": {
               "source": "npm",
               "package": "@sjawhar/claude-envoy",
-              "version": "18.21.1"
+              "version": "23.0.0"
             }
           }
         ]

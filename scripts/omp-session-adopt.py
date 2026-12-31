@@ -74,11 +74,14 @@ def agent_dir(profile_flag: str | None, *, adoption: bool = False) -> Path:
     home = Path.home()
     override_value = os.environ.get("OMP_CONFIG_ROOT", "")
     agent = os.environ.get("PI_CODING_AGENT_DIR", "")
+    config_dir = os.environ.get("PI_CONFIG_DIR", "")
     if adoption:
         override_value = os.environ.get("DOTFILES_OMP_ADOPTION_ROOT", override_value)
         agent = os.environ.get("DOTFILES_OMP_ADOPTION_AGENT_DIR", agent)
+        # The private shim launch names its scratch root in PI_CONFIG_DIR too; adopt from the source.
+        config_dir = os.environ.get("DOTFILES_OMP_ADOPTION_CONFIG_DIR", config_dir)
     override = Path(os.path.expanduser(override_value))
-    root = override if override.is_absolute() else home / (os.environ.get("PI_CONFIG_DIR") or ".omp")
+    root = override if override.is_absolute() else home / (config_dir or ".omp")
     profile = (profile_flag if profile_flag is not None
                else os.environ.get("OMP_PROFILE", os.environ.get("PI_PROFILE", ""))).strip()
     data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share") / "omp"

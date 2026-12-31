@@ -13,7 +13,7 @@ send_label           = "broker grant on Dispatch"
 credential_env_passthrough = ["SECRETSD_SESSION_TOKEN_FILE"]
 
 [accounts.wren]
-read_credential_cmd  = ["secrets", "GWS_WREN_READ_OAUTH", "--", "mailbox", "__mint", "--env", "GWS_WREN_READ_OAUTH"]
+read_credential_cmd  = ["sh", "-c", '. "${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh" && exec agent-secrets "$@"', "agent-secrets", "GWS_WREN_READ_OAUTH", "--reason", "mailbox wren read", "--", "mailbox", "__mint", "--env", "GWS_WREN_READ_OAUTH"]
 write_credential_cmd = ["secrets", "GWS_WREN_MODIFY_OAUTH", "--", "mailbox", "__mint", "--env", "GWS_WREN_MODIFY_OAUTH"]
 write_interactive    = false
 send_credential_cmd  = ["secrets", "GWS_WREN_SEND_OAUTH", "--", "mailbox", "__mint", "--env", "GWS_WREN_SEND_OAUTH"]

@@ -335,6 +335,45 @@ def test_retry_replays_command_local_session_directory(launch: Fixture, tmp_path
             f"PI_CONFIG_FILES={config}"} <= set(shlex.split(retry))
 
 
+@pytest.mark.parametrize("source", ["", ".omp-src"])
+def test_retry_of_a_private_launch_replays_its_source_config_dir(
+    launch: Fixture, source: str,
+) -> None:
+    # The private shim launch names its scratch root in PI_CONFIG_DIR, which omp 19.9 reads; the
+    # retry must name the launch's own directory, not the scratch one.
+    run, _, transcript, _, _, _ = launch
+    refused = run("--resume", str(transcript), CENSUS_FAIL="1", PI_CONFIG_DIR="../scratch/omp-checkout-x",
+                  DOTFILES_OMP_ADOPTION_ROOT="", DOTFILES_OMP_ADOPTION_AGENT_DIR="",
+                  DOTFILES_OMP_ADOPTION_CONFIG_DIR=source)
+    assert "Retry with:" in refused.stderr, refused.stderr
+    retry = shlex.split(refused.stderr.partition("Retry with:\n")[2])
+    assigned: dict[str, str] = {}
+    for word in retry[retry.index("env") + 1:]:
+        if "=" not in word:
+            break
+        key, value = word.split("=", 1)
+        assigned[key] = value  # env applies its assignments in order: the last one wins
+    assert assigned["PI_CONFIG_DIR"] == source
+    assert assigned["OMP_CONFIG_ROOT"] == ""
+
+
+@pytest.mark.parametrize("source", ["", ".omp-src"])
+def test_adoption_reads_the_source_config_dir_of_a_private_launch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str,
+) -> None:
+    agent_dir = cast(Callable[..., Path], runpy.run_path(str(DOTFILES / "scripts/omp-session-adopt.py"))["agent_dir"])
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("OMP_CONFIG_ROOT", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "no-data"))
+    monkeypatch.setenv("PI_CONFIG_DIR", "../scratch/omp-checkout-x")
+    monkeypatch.setenv("DOTFILES_OMP_ADOPTION_ROOT", "")
+    monkeypatch.setenv("DOTFILES_OMP_ADOPTION_AGENT_DIR", "")
+    monkeypatch.setenv("DOTFILES_OMP_ADOPTION_CONFIG_DIR", source)
+    assert agent_dir(None, adoption=True) == tmp_path / (source or ".omp") / "agent"
+    assert agent_dir(None) == tmp_path / "../scratch/omp-checkout-x" / "agent"
+
+
 @pytest.mark.parametrize("scan_cost", [100, 150])
 def test_named_and_candidate_censuses_share_one_budget(
     launch: Fixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], scan_cost: int,

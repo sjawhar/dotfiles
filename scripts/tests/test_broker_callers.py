@@ -135,7 +135,7 @@ def gws_broker_tiers() -> list[tuple[str, str, list[str]]]:
 
 class BrokerCallersTest(unittest.TestCase):
     def test_there_are_commands_to_check(self) -> None:
-        self.assertEqual(len(broker_commands()), 8, sorted(broker_commands()))
+        self.assertEqual(len(broker_commands()), 10, sorted(broker_commands()))
 
     def test_each_command_gives_the_client_the_url_its_name_and_its_own_reason(self) -> None:
         for name, command in broker_commands().items():
@@ -165,7 +165,7 @@ class BrokerCallersTest(unittest.TestCase):
         self.assertTrue(any("mailbox __mint --env reads" in problem for problem in problems(planted)))
 
     def test_each_gws_tier_asks_for_the_name_gws_accounts_reads(self) -> None:
-        self.assertEqual(len(gws_broker_tiers()), 4)
+        self.assertEqual(len(gws_broker_tiers()), 5)
         for account, tier, command in gws_broker_tiers():
             with self.subTest(account=account, tier=tier):
                 self.assertEqual(gws_tier_name_problems(account, tier, command), [])
