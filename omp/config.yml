@@ -196,7 +196,7 @@ advisor:
 bashInterceptor:
   enabled: true
 bash:
-  seccompTracking: false
+  reapBackground: false
 git:
   enabled: false
 memory:
