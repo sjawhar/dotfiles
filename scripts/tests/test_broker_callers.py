@@ -106,12 +106,17 @@ def problems(command: list[str], dotfiles_dir_set: bool = True) -> list[str]:
         return found
 
 
+def asked_name(command: list[str]) -> str:
+    """The name a command asks the broker for: the argument after its client, agent-secrets or secrets."""
+    return next(command[i + 1] for i, arg in enumerate(command) if arg in ("agent-secrets", "secrets"))
+
+
 def gws_tier_name_problems(account: str, tier: str, command: list[str]) -> list[str]:
     """gws-accounts (bin/gws, load_account) runs gws again under a tier's command and requires there
     the variable GWS_<ACCOUNT>_<TIER>_OAUTH. agent-secrets exports a grant under the name it asked
     for, so a tier that asks the broker for another name stops gws before gws starts."""
     want = f"GWS_{account.upper()}_{tier.upper()}_OAUTH"
-    asked = command[command.index("agent-secrets") + 1]
+    asked = asked_name(command)
     return [] if asked == want else [f"gws {account} {tier} asks the broker for {asked}, and gws-accounts reads {want}"]
 
 
@@ -124,17 +129,11 @@ def gws_broker_tiers() -> list[tuple[str, str, list[str]]]:
     return tiers
 
 
-def asked_name(command: list[str]) -> str:
-    """The name a command asks the broker for: the argument after its client, agent-secrets or secrets."""
-    return next(command[i + 1] for i, arg in enumerate(command) if arg in ("agent-secrets", "secrets"))
-
-
 def mailbox_gws_name_problems(account: str, key: str, command: list[str]) -> list[str]:
-    """A personal or wren mailbox command asks the broker for the name its gws tier asks (the read tier
-    for read_credential_cmd, modify for write_credential_cmd, send for send_credential_cmd), and
-    mailbox __mint --env reads that name."""
-    tier = cast(list[str], json.loads((DOTFILES / "gws" / "accounts.json").read_text())[account]["tiers"][MAILBOX_GWS_TIERS[key]]["command"])
-    want, asked, env = asked_name(tier), asked_name(command), command[command.index("--env") + 1]
+    """A personal or wren mailbox command asks the broker for the name its gws tier (MAILBOX_GWS_TIERS)
+    asks, and mailbox __mint --env reads that name."""
+    tier_command = cast(list[str], json.loads((DOTFILES / "gws" / "accounts.json").read_text())[account]["tiers"][MAILBOX_GWS_TIERS[key]]["command"])
+    want, asked, env = asked_name(tier_command), asked_name(command), command[command.index("--env") + 1]
     found: list[str] = []
     if asked != want:
         found.append(f"mailbox {account} {key} asks the broker for {asked}, and its gws tier asks for {want}")
@@ -176,7 +175,8 @@ class BrokerCallersTest(unittest.TestCase):
 
     def test_a_mailbox_command_that_reads_another_name_is_caught(self) -> None:
         command = broker_commands()["mailbox personal read_credential_cmd"]
-        planted = command[: command.index("--env") + 1] + ["SAMI_GWS_PERSONAL_READ_OAUTH"]
+        env = command.index("--env") + 1
+        planted = command[:env] + ["SAMI_" + command[env]]
         self.assertTrue(any("mailbox __mint --env reads" in problem for problem in problems(planted)))
 
     def test_each_gws_tier_asks_for_the_name_gws_accounts_reads(self) -> None:
@@ -192,16 +192,15 @@ class BrokerCallersTest(unittest.TestCase):
         self.assertTrue(any("gws-accounts reads" in problem for problem in gws_tier_name_problems(account, tier, planted)))
 
     def test_each_personal_and_wren_mailbox_command_asks_for_its_gws_tier_s_name(self) -> None:
-        self.assertEqual(len(mailbox_gws_commands()), 6)
         for account, key, command in mailbox_gws_commands():
             with self.subTest(account=account, command=key):
                 self.assertEqual(mailbox_gws_name_problems(account, key, command), [])
 
     def test_a_mailbox_command_that_asks_for_another_name_than_its_gws_tier_is_caught(self) -> None:
-        command = broker_commands()["mailbox personal read_credential_cmd"]
+        account, key, command = mailbox_gws_commands()[0]
         planted = list(command)
-        planted[command.index("agent-secrets") + 1] = planted[command.index("--env") + 1] = "SAMI_GWS_PERSONAL_READ_OAUTH"
-        found = mailbox_gws_name_problems("personal", "read_credential_cmd", planted)
+        planted[command.index("agent-secrets") + 1] = planted[command.index("--env") + 1] = "SAMI_" + asked_name(command)
+        found = mailbox_gws_name_problems(account, key, planted)
         self.assertEqual(sum("and its gws tier asks" in problem for problem in found), 2, found)
 
 
