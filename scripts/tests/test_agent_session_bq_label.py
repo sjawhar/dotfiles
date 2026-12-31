@@ -6,9 +6,9 @@ launcher) and session_env in scripts/agentbox (every box) both put shims/ first 
 extension exports OMP_SESSION_ID when the session starts. The label is not a line in ~/.bigqueryrc, because bq exits 1
 on a label key given twice, in the file and on the command line, and the sessions of a dev box share one home.
 
-Technique: a stand-in for the real bq prints the arguments it gets. Each case runs once per launcher. agent-session
-launches a stand-in agent that runs bq; session_env is sourced from scripts/agentbox, and bq runs in the environment
-its `-e` arguments give, as test_agent_session_gcloud_file_logging.py reads them.
+Technique: a stand-in for the real bq prints the arguments it gets, each ended by a NUL. Each case runs once per
+launcher. agent-session launches a stand-in agent that runs bq; session_env is sourced from scripts/agentbox, and bq
+runs in the environment its `-e` arguments give, as test_agent_session_gcloud_file_logging.py reads them.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ OLD_SID = "01a1f00d-0000-7000-8000-00000000a001"
 LABEL = f"--label=session:{SID}"
 SQL = "select 1"
 SESSION_VARIABLES = ("OMP_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "DISPATCH_SESSION_ID", "BIGQUERYRC")
-REAL_BQ = 'for arg in "$@"; do printf "ARG=%s\\n" "$arg"; done'
+REAL_BQ = 'for arg in "$@"; do printf "%s\\0" "$arg"; done'
 
 
 def executable(path: Path, body: str) -> None:
@@ -55,11 +55,13 @@ class Launcher:
             raise NotImplementedError
 
         def bq(self, *args: str, **session: str) -> list[str]:
-            """The arguments the real bq gets when a session with the variables SESSION runs `bq ARGS`."""
+            """The arguments the real bq gets when a session with the variables SESSION runs `bq ARGS`. The shim itself
+            prints nothing."""
             exports = "".join(f"export {name}={shlex.quote(value)}; " for name, value in session.items())
             result = self.run_in_session(f"unset {' '.join(SESSION_VARIABLES)}; {exports}bq {shlex.join(args)}")
             self.assertEqual(result.returncode, 0, result.stderr)
-            return [line.removeprefix("ARG=") for line in result.stdout.splitlines() if line.startswith("ARG=")]
+            self.assertNotIn("shims/bq", result.stderr)
+            return result.stdout.split("\0")[:-1]
 
         def rc(self, text: str) -> Path:
             path = self.home / ".bigqueryrc"
@@ -93,6 +95,88 @@ class Launcher:
             self.assertEqual(self.bq("query", SQL, OMP_SESSION_ID=SID, BIGQUERYRC=str(named)), ["query", SQL])
             flag = f"--bigqueryrc={named}"
             self.assertEqual(self.bq(flag, "query", SQL, OMP_SESSION_ID=SID), [flag, "query", SQL])
+
+        def test_an_empty_bigqueryrc_flag_leaves_the_variables_file(self) -> None:
+            named = self.root / "named-bigqueryrc"
+            for flag in (["--bigqueryrc="], ["--bigqueryrc", ""]):
+                with self.subTest(flag=flag):
+                    named.write_text("[query]\n--label=session:mine\n", encoding="utf-8")
+                    self.assertEqual(self.bq(*flag, "query", SQL, OMP_SESSION_ID=SID, BIGQUERYRC=str(named)),
+                                     [*flag, "query", SQL])
+                    named.write_text("[query]\n--label=team:x\n", encoding="utf-8")
+                    self.assertEqual(self.bq(*flag, "query", SQL, OMP_SESSION_ID=SID, BIGQUERYRC=str(named)),
+                                     [*flag, "query", LABEL, SQL])
+
+        def test_a_bigqueryrc_flag_after_query_does_not_change_the_file_checked(self) -> None:
+            """bq has read the file's [query] section by the time it parses the flags after `query`."""
+            named = self.root / "named-bigqueryrc"
+            for flag in ([f"--bigqueryrc={named}"], ["--bigqueryrc", str(named)]):
+                with self.subTest(flag=flag):
+                    named.write_text("[query]\n--label=session:mine\n", encoding="utf-8")
+                    self.rc("[query]\n--label=team:x\n")
+                    self.assertEqual(self.bq("query", *flag, SQL, OMP_SESSION_ID=SID), ["query", LABEL, *flag, SQL])
+                    named.write_text("", encoding="utf-8")
+                    self.rc(f"[query]\n--label=session:{OLD_SID}\n")
+                    self.assertEqual(self.bq("query", *flag, SQL, OMP_SESSION_ID=SID), ["query", *flag, SQL])
+
+        def test_the_last_label_line_of_the_file_counts_as_in_bq(self) -> None:
+            session, team = f"--label=session:{OLD_SID}", "--label=team:x"
+            self.rc(f"[query]\n{session}\n{team}\n")
+            self.assertEqual(self.bq("query", SQL, OMP_SESSION_ID=SID), ["query", LABEL, SQL])
+            self.rc(f"[query]\n{team}\n{session}\n")
+            self.assertEqual(self.bq("query", SQL, OMP_SESSION_ID=SID), ["query", SQL])
+
+        def test_a_last_line_with_no_newline_is_read(self) -> None:
+            self.rc(f"[query]\n--label=session:{OLD_SID}")
+            self.assertEqual(self.bq("query", SQL, OMP_SESSION_ID=SID), ["query", SQL])
+
+        def test_a_key_that_starts_with_session_is_another_label(self) -> None:
+            self.assertEqual(self.bq("query", "--label=session_id:x", SQL, OMP_SESSION_ID=SID),
+                             ["query", LABEL, "--label=session_id:x", SQL])
+            self.rc("[query]\n--label=session_id:x\n")
+            self.assertEqual(self.bq("query", SQL, OMP_SESSION_ID=SID), ["query", LABEL, SQL])
+
+        def test_a_file_that_cannot_be_read_is_passed_over_in_silence(self) -> None:
+            """bq() fails a case in which the shim prints an error."""
+            unreadable = self.root / "unreadable"
+            unreadable.write_text("[query]\n--label=team:x\n", encoding="utf-8")
+            unreadable.chmod(0)
+            for path in (self.root / "missing", self.root, unreadable):
+                with self.subTest(path=path.name):
+                    self.assertEqual(self.bq("query", SQL, OMP_SESSION_ID=SID, BIGQUERYRC=str(path)),
+                                     ["query", LABEL, SQL])
+
+        def test_with_no_home_and_no_file_named_nothing_is_added(self) -> None:
+            """bq then reads the account's own home, which the shim does not look up."""
+            self.assertEqual(self.bq("query", SQL, OMP_SESSION_ID=SID, HOME=""), ["query", SQL])
+            named = self.root / "named-bigqueryrc"
+            named.write_text("", encoding="utf-8")
+            self.assertEqual(self.bq("query", SQL, OMP_SESSION_ID=SID, HOME="", BIGQUERYRC=str(named)),
+                             ["query", LABEL, SQL])
+
+        def test_a_flagfile_gets_no_label(self) -> None:
+            """The file may set a session label, and bq exits 1 on a second one."""
+            for args in (["--flagfile=flags", "query", SQL], ["--flagfile", "flags", "query", SQL],
+                         ["query", "--flagfile=flags", SQL], ["query", SQL, "--flagfile", "flags"]):
+                with self.subTest(args=args):
+                    self.assertEqual(self.bq(*args, OMP_SESSION_ID=SID), args)
+
+        def test_the_value_of_a_flag_before_the_command_is_not_the_command(self) -> None:
+            for flag, value in (("-v", "1"), ("--verbosity", "1"), ("--stderrthreshold", "info"), ("--log_dir", "logs"),
+                                ("--logger_levels", "a:INFO"), ("--profile_file", "profile"), ("--undefok", "other")):
+                with self.subTest(flag=flag):
+                    self.assertEqual(self.bq(flag, value, "query", SQL, OMP_SESSION_ID=SID),
+                                     [flag, value, "query", LABEL, SQL])
+
+        def test_every_argument_reaches_bq_as_it_was_given(self) -> None:
+            """The last case is SQL that starts with a comment: after `--`, bq takes it for the query, not a flag."""
+            for rest in (["--", SQL], ["""select "a", 'it''s', `b`, $HOME, \\"""], ["select 1,\n  2\n"], ["*"],
+                         ["select * from d.t where x like '[ab]?'"], [""], ["", SQL, ""],
+                         ["--", "--label=session:note\nselect 1"]):
+                with self.subTest(rest=rest):
+                    self.assertEqual(self.bq("query", *rest, OMP_SESSION_ID=SID), ["query", LABEL, *rest])
+                    self.assertEqual(self.bq("query", *rest), ["query", *rest])
+                    self.assertEqual(self.bq("ls", *rest, OMP_SESSION_ID=SID), ["ls", *rest])
 
         def test_a_session_label_on_the_command_line_gets_no_second_one(self) -> None:
             for given in (["--label=session:mine"], ["--label", "session:mine"], ["-label=session:mine"]):
