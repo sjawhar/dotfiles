@@ -14,3 +14,4 @@ for link in "${OMP_AGENT_DIR}"/extensions/*; do
     "${DOTFILES_DIR}"/omp/extensions/* | "${HOME}"/.dotfiles/omp/extensions/*) rm -f "${link}" ;;
   esac
 done
+[ ! -d "${OMP_AGENT_DIR}/extensions" ] || omp_viewport_link "${OMP_AGENT_DIR}/extensions"

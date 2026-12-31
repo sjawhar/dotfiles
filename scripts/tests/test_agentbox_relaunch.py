@@ -467,6 +467,19 @@ def test_dry_run_reads_the_session_s_services_from_omp_ps(h: Harness, config_dir
     assert not h.record()
 
 
+@pytest.mark.parametrize(("owner", "state", "reason"), [(SID, "running", "jobs (owned omp 18 service)"),
+                                                        (PODS, "running", "would relaunch"),
+                                                        (SID, "exited", "would relaunch")])
+def test_dry_run_refuses_a_live_omp_18_service_the_session_owns(h: Harness, owner: str, state: str, reason: str) -> None:
+    h.start("idle")
+    meta = h.home / ".omp/run/daemons/broker/daemons/server/meta.json"
+    meta.parent.mkdir(parents=True)
+    _ = meta.write_text('{"daemon":{"owner":"' + owner + '","name":"server","state":"' + state + '"}}')
+    assert any(SID in line and reason in line for line in h.launch(SID, "--dry-run").splitlines()), reason
+    assert not h.pending.exists()
+    assert not h.record()
+
+
 def test_already_idle_relaunches_without_an_attention_event(h: Harness) -> None:
     h.start("idle")
     _ = h.launch(SID)

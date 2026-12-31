@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """installers/omp.sh on a Mac, which keeps omp 18 until release 2.
 
-omp_viewport_link links the viewport extension on Darwin, where omp 18 loads it, and removes the link elsewhere,
-where omp 19's TUI lacks what it imports. omp_config_copy turns a linked ~/.omp/agent/config.yml into a copy with
-the cp both GNU and BSD have (BSD cp has no --remove-destination).
+omp_viewport_link (installers/lib.sh) links the viewport extension on Darwin, where omp 18 loads it, and removes the
+link elsewhere, where omp 19's TUI lacks what it imports. installers/omp.sh calls it, and so does
+scripts/omp-link-rules, which dotfiles-sync runs on every sync: a Linux host that linked viewport.ts before omp 19
+loses the link without a reinstall. omp_config_copy turns a linked ~/.omp/agent/config.yml into a copy with the cp
+both GNU and BSD have (BSD cp has no --remove-destination).
 
-As test_omp_dev_box_context.py does, the test extracts each function and runs it with installers/lib.sh, under
-`set -euo pipefail`, with a stand-in uname or cp first on PATH.
+As test_omp_dev_box_context.py does, the test extracts each installers/omp.sh function and runs it with
+installers/lib.sh, under `set -euo pipefail`, with a stand-in uname or cp first on PATH.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 INSTALLER = REPO / "installers" / "omp.sh"
+LINK_RULES = REPO / "scripts" / "omp-link-rules"
 BSD_CP = """#!/bin/bash
 for arg in "$@"; do
     case $arg in --*) echo "cp: illegal option -- ${arg#--}" >&2; exit 64 ;; esac
@@ -55,10 +58,13 @@ class OmpInstallerOnDarwin(unittest.TestCase):
         path.chmod(0o755)
 
     def run_function(self, name: str, arg: Path) -> subprocess.CompletedProcess[str]:
-        script = f'set -euo pipefail\nsource "{REPO}/installers/lib.sh"\n{extract_function(name)}\n{name} "$1"\n'
-        return subprocess.run(["bash", "-c", script, "_", str(arg)],
-                              env={"HOME": str(self.root / "home"), "PATH": f"{self.bin}:/usr/bin:/bin", "DOTFILES_DIR": str(REPO)},
+        own = "" if name == "omp_viewport_link" else extract_function(name)
+        script = f'set -euo pipefail\nsource "{REPO}/installers/lib.sh"\n{own}\n{name} "$1"\n'
+        return subprocess.run(["bash", "-c", script, "_", str(arg)], env=self.env(),
                               capture_output=True, text=True, timeout=30, check=False)
+
+    def env(self) -> dict[str, str]:
+        return {"HOME": str(self.root / "home"), "PATH": f"{self.bin}:/usr/bin:/bin", "DOTFILES_DIR": str(REPO)}
 
     def test_darwin_links_the_viewport_extension_and_linux_removes_it(self) -> None:
         link = self.agent / "extensions" / "viewport.ts"
@@ -71,6 +77,18 @@ class OmpInstallerOnDarwin(unittest.TestCase):
                 if linked:
                     self.assertEqual(link.resolve(), (REPO / "omp" / "extensions" / "viewport.ts").resolve())
                     self.assertTrue(link.resolve().is_file())
+
+    def test_every_sync_links_the_viewport_on_darwin_and_removes_it_elsewhere(self) -> None:
+        link = self.agent / "extensions" / "viewport.ts"
+        link.symlink_to(REPO / "omp" / "extensions" / "viewport.ts")
+        for system, linked in (("Linux", False), ("Darwin", True), ("Linux", False)):
+            with self.subTest(system=system):
+                self.stub("uname", f'#!/bin/bash\n[ "$*" = -s ] && echo {system}\n')
+                result = subprocess.run([str(LINK_RULES)], env=self.env(), capture_output=True, text=True, timeout=30,
+                                        check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(link.is_symlink(), linked)
+                self.assertTrue((self.agent / "rules" / "slack-shared-channels.md").is_symlink())
 
     def test_a_linked_config_becomes_a_copy_with_bsd_cp(self) -> None:
         self.stub("cp", BSD_CP)

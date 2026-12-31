@@ -20,6 +20,14 @@ ensure_link() {
     ln -sfn "$1" "$2"
 }
 
+omp_viewport_link() {
+    if [ "$(uname -s)" = Darwin ]; then
+        ensure_link "${DOTFILES_DIR}/omp/extensions/viewport.ts" "$1/viewport.ts"
+    else
+        rm -f "$1/viewport.ts"
+    fi
+}
+
 ensure_clone() {
     local url="$1" dir="$2"
     [ -e "${dir}/.git" ] && return 0

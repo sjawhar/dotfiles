@@ -39,13 +39,6 @@ ensure_link "${DOTFILES_DIR}/omp/hooks"       "${OMP_AGENT_DIR}/hooks"
 if [ -L "${OMP_AGENT_DIR}/extensions" ]; then rm "${OMP_AGENT_DIR}/extensions"; fi
 mkdir -p "${OMP_AGENT_DIR}/extensions"
 rm -f "${OMP_AGENT_DIR}/extensions/jj-snapshot.ts"
-omp_viewport_link() {
-    if [ "$(uname -s)" = Darwin ]; then
-        ensure_link "${DOTFILES_DIR}/omp/extensions/viewport.ts" "$1/viewport.ts"
-    else
-        rm -f "$1/viewport.ts"
-    fi
-}
 omp_viewport_link "${OMP_AGENT_DIR}/extensions"
 ensure_link "${DOTFILES_DIR}/omp/extensions/session-env.ts" "${OMP_AGENT_DIR}/extensions/session-env.ts"
 ensure_link "${DOTFILES_DIR}/omp/extensions/session-project.ts" "${OMP_AGENT_DIR}/extensions/session-project.ts"

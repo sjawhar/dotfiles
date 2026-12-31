@@ -266,6 +266,14 @@ def ledger_pending(path: Path, start: int) -> bool:
 def owned_service(s: Session) -> str:
     """A live service the session owns dies with its omp when it lives on the session's lease, so a relaunch waits."""
     env = environment(PROC / str(s.proc.pid))
+    run = Path(env.get("OMP_RUN_DIR") or Path(s.home) / ".omp/run")
+    for meta in run.glob("daemons/*/daemons/*/meta.json"):
+        try:
+            record = message(entry(meta.read_bytes()).get("daemon"))
+        except FileNotFoundError:
+            continue
+        if record.get("owner") == s.sid and record.get("state") not in (None, "", "exited", "stopped", "failed"):
+            return "jobs (owned omp 18 service)"
     daemon = env.get("OMP_DAEMON_DIR") or str(Path(s.home) / (env.get("PI_CONFIG_DIR") or ".omp") / "run/daemon")
     if not (Path(daemon) / "daemon.db").exists():
         return ""
