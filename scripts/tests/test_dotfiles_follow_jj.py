@@ -263,17 +263,16 @@ class JjFollow(JjHarness):
         self.assertEqual(self.state_data()["tools_ok_head"], self.target)
         self.assertEqual(self.fake_log.read_text().splitlines().count("install"), 2)
 
-    def test_legion_profile_skips_omp_and_reports_the_plugin_step_failure(self) -> None:
+    def test_legion_profile_skips_only_the_omp_plugin_commands(self) -> None:
         profile = Path(os.environ["XDG_CONFIG_HOME"]) / "omp/profile"
         profile.parent.mkdir(parents=True)
         profile.write_text("legion\n")
 
-        messages = self.run_follow()
+        lines = self.logged_run(1_000_000.0)
 
-        self.assertEqual(len(messages), 1)
-        self.assertIn("TOOLS NOT INSTALLED", messages[0])
-        self.assertIn("machine profile is legion", messages[0])
+        self.assertIn("plugins: omp plugin commands are not run because the machine profile is legion", lines)
         self.assertEqual(self.omp_calls(), [])
+        self.assertEqual(self.state_data()["tools_ok_head"], self.target)
 
     def test_a_jj_checkout_other_than_home_dotfiles_is_refused(self) -> None:
         other = self.home / "other-dotfiles"

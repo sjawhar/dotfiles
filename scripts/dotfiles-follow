@@ -547,9 +547,11 @@ def install_marketplace_plugins(
     """Return why an installed marketplace pin is missing; restore the managed lock afterward.
 
     The loop gives each installed lock entry below its entry an update of its catalog and an
-    upgrade."""
+    upgrade. On a machine whose omp profile is legion it runs no omp command: it logs one line and
+    returns "", so the tools step's other parts run as for any other profile."""
     if omp_profile_is_legion():
-        return "omp plugin commands are not run because the machine profile is legion."
+        log("plugins: omp plugin commands are not run because the machine profile is legion")
+        return ""
     plugins = repo / "omp/plugins"
     lock = repo / MARKETPLACE_LOCK
     if not plugins.is_dir():

@@ -990,6 +990,34 @@ class ToolsHooks(Harness):
         self.assertFalse(self.systemctl_log.exists())
         self.assertIn(tools_passed_in(other), lines)
 
+    def test_a_legion_profile_skips_only_the_omp_plugin_commands(self) -> None:
+        """A machine whose omp profile file says legion runs no omp plugin command; Claude Code's
+        updater, the pin check and the overlay's installer run, and install_tools returns what it
+        returns for the default profile. Before, the skip returned a failure ahead of them."""
+        self.with_overlay_installer()
+        updater = self.repo / "scripts/claude-plugins-update"
+        updater.write_text('#!/bin/sh\necho "claude-plugins-update $DOTFILES_DIR" >> "$FAKE_LOG"\n')
+        updater.chmod(0o755)
+        profile = Path(os.environ["XDG_CONFIG_HOME"]) / "omp/profile"
+        profile.parent.mkdir(parents=True)
+        skipped = "plugins: omp plugin commands are not run because the machine profile is legion"
+        results: dict[str, tuple[str, list[str]]] = {}
+        said: dict[str, bool] = {}
+        for name in ("default", "legion"):
+            profile.write_text(f"{name}\n")
+            self.fake_log.unlink(missing_ok=True)
+            with unittest.mock.patch.object(FOLLOW, "log", wraps=FOLLOW.log) as logged:
+                why = FOLLOW.install_tools(self.repo, self.options())
+            ran = [line for line in self.fake_lines() if line.startswith(("claude-plugins-update", "ls --missing", "overlay install"))]
+            results[name] = (why, ran)
+            said[name] = skipped in [call.args[0] for call in logged.call_args_list]
+        self.assertEqual(results["legion"], results["default"])
+        self.assertEqual(
+            results["legion"],
+            ("", [f"claude-plugins-update {self.repo}", "ls --missing", f"overlay install {self.repo}"]),
+        )
+        self.assertEqual(said, {"default": False, "legion": True})
+
     def test_the_user_manager_is_reloaded_first(self) -> None:
         self.commit_upstream("change a tool", scripts__tool="v2\n")
         lines = self.logged_run(1_000_000.0)

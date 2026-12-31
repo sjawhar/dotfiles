@@ -119,11 +119,9 @@ for m in /mnt/nvme /mnt/durable /mnt/scratch /home "${lane_mounts[@]/#//}"; do f
 for m in /tmp /var/tmp; do findmnt -no TARGET,SOURCE,FSTYPE --mountpoint "$m" || echo "$m: the boot disk's until the next boot"; done
 swapon --show
 
-journald_conf=/etc/systemd/journald.conf.d/50-devbox.conf
-journald_old=/etc/systemd/journald.conf.d/50-sami-devbox.conf
-if [[ -e "$journald_old" ]] || ! cmp -s "$DEVBOX_DIR/journald-cap.conf" "$journald_conf"; then
+journald_conf=/etc/systemd/journald.conf.d/50-sami-devbox.conf
+if ! cmp -s "$DEVBOX_DIR/journald-cap.conf" "$journald_conf"; then
     install -D -m 644 "$DEVBOX_DIR/journald-cap.conf" "$journald_conf"
-    rm -f "$journald_old"
     systemctl restart systemd-journald.service
 fi
 journalctl --disk-usage
@@ -182,13 +180,12 @@ if ! cmp -s "$DEVBOX_DIR/user-manager-restart.conf" "$manager_restart_conf"; the
     echo "gce-host.sh: installed $manager_restart_conf"
 fi
 
-sudoers=/etc/sudoers.d/90-devbox-operator
+sudoers=/etc/sudoers.d/90-sami-devbox-operator
 printf '%s\n' "# $devbox_user, the devbox operator (devbox/gce-host.sh)." \
     "$devbox_user ALL=(ALL:ALL) NOPASSWD:ALL" >"$sudoers.new"
 chmod 440 "$sudoers.new"
 visudo -cqf "$sudoers.new" || die "sudoers: $sudoers.new does not parse"
 mv -f "$sudoers.new" "$sudoers"
-rm -f /etc/sudoers.d/90-sami-devbox-operator
 
 sed -i 's/^ENABLED="false"/ENABLED="true"/' /etc/default/sysstat
 systemctl enable --now sysstat.service

@@ -18,6 +18,7 @@ import fcntl
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -37,6 +38,19 @@ def real_binary(name: str) -> str:
     if not located:
         raise unittest.SkipTest(f"{name} is not installed")
     return located
+
+
+def kill_session(sid: int) -> None:
+    """SIGKILL every process left in session SID: a stand-in's sleep, and a timeout that made a
+    process group of its own in it."""
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if os.getsid(int(entry.name)) == sid:
+                os.kill(int(entry.name), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 class DotfilesCheckout(unittest.TestCase):
@@ -246,6 +260,59 @@ class SyncHere(DotfilesCheckout):
         self.assertEqual(self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip(), before)
         self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), main)
         self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
+
+    def test_an_overlay_fetch_that_never_returns_is_one_line_and_the_checkout_still_moves(self) -> None:
+        """A fetch of the overlay whose remote never answers (a stand-in that sleeps longer than the
+        test's limit) stops at its deadline (DOTFILES_SYNC_OVERLAY_TIMEOUT, 20 s here): the overlay is
+        not moved, one OVERLAY line says so, and the checkout's sync goes on within the limit. Before
+        each overlay git call had a deadline, such a fetch held the sync lock and the checkout stayed
+        on its old main. The deadline covers every overlay git call, so it must outlast a local one:
+        at a load average near 70, 2 s did not. The limit is generous for the same reason: one run of
+        this sync took more than 60 s."""
+        overlay, writer = self.overlay_fixture()
+        before = self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip()
+        self.overlay_commit(writer, "EXAMPLE_HOST=devbox2\n")
+        (self.upstream / "shared.txt").write_text("upstream edit\n")
+        self.commit_upstream("upstream")
+        main = self.run_ok("git", "rev-parse", "HEAD", cwd=self.upstream).strip()
+        stand_in = Path(self.temp_dir.name) / "bin/git"
+        real = os.readlink(stand_in)
+        stand_in.unlink()
+        stand_in.write_text(
+            "#!/bin/sh\n"
+            f'if [ "$1" = -C ] && [ "$2" = "{overlay}" ] && [ "$3" = fetch ]; then\n'
+            "  exec sleep 600\n"
+            "fi\n"
+            f'exec "{real}" "$@"\n'
+        )
+        stand_in.chmod(0o755)
+        control = subprocess.run(["timeout", "1", "git", "-C", str(overlay), "fetch", "--quiet"], env=self.env)
+        self.assertEqual(control.returncode, 124, "control: the stand-in stalls the overlay's fetch")
+        limit = 180
+        deadline = 20
+        sync = subprocess.Popen(
+            ["bash", str(SYNC), "--here", ""], env={**self.env, "DOTFILES_SYNC_OVERLAY_TIMEOUT": str(deadline)},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+        )
+        try:
+            stdout, stderr = sync.communicate(timeout=limit)
+        except subprocess.TimeoutExpired:
+            kill_session(sync.pid)
+            stdout, stderr = sync.communicate()
+            self.fail(f"the sync did not finish in {limit} s; shared.txt holds "
+                      + f"{(self.checkout / 'shared.txt').read_text()!r}; it said:\n{stdout}{stderr}")
+        finally:
+            kill_session(sync.pid)
+        self.assertEqual(sync.returncode, 0, stdout + stderr)
+        self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), main)
+        self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
+        self.assertEqual(self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip(), before)
+        output = stdout + stderr
+        self.assertEqual(output.count("OVERLAY: "), 1, output)
+        self.assertIn(
+            f"OVERLAY: git -C {overlay} fetch did not finish in {deadline} s, so the overlay is not moved; the checkout's sync goes on.",
+            stderr,
+        )
 
     # The three cases below, run on main 5da7740d (which had no overlay step): the unrelated change
     # exits 0 with the checkout on the new main, with or without a .secrets clone; the change to

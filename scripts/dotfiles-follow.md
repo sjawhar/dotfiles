@@ -209,9 +209,10 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
    this mise and a session's take the same per-version lock in mise's cache.
 
    The marketplace step: if `${XDG_CONFIG_HOME:-~/.config}/omp/profile` contains `legion`, follow
-   does not run omp and reports the step as failed. Otherwise, for each lock entry, a unique
-   `installed_plugins.json` record identifies its source. Lock entries with no record are silently
-   skipped: these include vendored plugins such as compound-engineering and new marketplace
+   runs no omp command and logs one line; the step's other parts, Claude Code's updater and the
+   overlay's installer included, run as for any other profile. Otherwise, for each lock entry, a
+   unique `installed_plugins.json` record identifies its source. Lock entries with no record are
+   silently skipped: these include vendored plugins such as compound-engineering and new marketplace
    plugins not yet bootstrapped (`install.sh` bootstraps them). Multiple matching records are a
    reported ambiguity. Each registered non-Bun marketplace plugin below the lowest version its
    lock entry requires gets `shims/omp plugin marketplace update <source>` and
