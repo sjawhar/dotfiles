@@ -94,21 +94,16 @@ Follow refuses to move a checkout with a missing, malformed or conflicted market
 ## What one run does
 
 0. **The private overlay**, `<checkout>/.secrets`, first, when it is a git checkout of its own:
-   `git fetch` of its upstream, then `git merge --ff-only` when it is behind and git sees no change
-   in it (an ignored file is no change), so a change of main that needs the newer overlay finds it.
-   It never stashes, resets, rebases or commits there. The overlay's state never holds or fails
-   the checkout's own steps below, which run as they would with no overlay. An overlay that is
-   present but cannot be brought to its upstream's tip stays where it is: its fetch failed, it has
-   no upstream branch, it is behind and holds a change, its fast-forward failed, or it has commits
-   its upstream lacks and lacks some of its upstream's. A failed fetch opens the condition only
-   after `--fetch-grace` runs in a row, as for the checkout's own fetch. An overlay with commits
-   its upstream lacks and none it lacks is reported. No overlay (no `.secrets`, or a `.secrets`
-   that is not a git checkout of its own): `~/.dotfiles` reports it, and another checkout only
-   logs it. An overlay at (or past) its upstream's tip with no `dotfiles/env.sh` predates the move
-   of the private values into it, so a program that reads them through `scripts/overlay-env.sh`
-   finds none: `~/.dotfiles` reports it, naming the branch to check out or the file to restore;
-   another checkout only logs it. Each of these is `PRIVATE OVERLAY NOT FOLLOWED`, and its report
-   names the command to run.
+   `git fetch` of its upstream, then `git merge --ff-only` when it is behind, so a change of main
+   that needs the newer overlay finds it. It never stashes, resets, rebases or commits there. The
+   overlay's state never holds or fails the checkout's own steps below, which run as they would
+   with no overlay. An overlay behind its upstream that cannot be brought to the tip stays where it
+   is: its fetch failed, it has no upstream branch, git refused its fast-forward (an edit there to
+   a file the commits change, for one), or it has commits its upstream lacks and lacks some of its
+   upstream's. That is `PRIVATE OVERLAY NOT FOLLOWED`, and its report names the command to run. A
+   failed fetch opens the condition only after `--fetch-grace` runs in a row, as for the
+   checkout's own fetch. An overlay at or past its upstream's tip needs nothing. No overlay (no
+   `.secrets`, or a `.secrets` that is not a git checkout of its own) is one log line.
 1. A git checkout runs `git fetch origin main`; a colocated jj checkout runs `jj git fetch` through dotfiles-sync.
 2. **Refuses** while the checkout holds any change git sees: a tracked file modified, staged,
    deleted or in conflict; an untracked file that no `.gitignore` covers; a merge, rebase or
@@ -275,7 +270,7 @@ modified here, it refuses with `MAIN CHANGES A KEPT FILE` and names the diff to 
 
 | Condition | Headline | Clears when |
 | --- | --- | --- |
-| the overlay could not be brought to its upstream's tip, is missing from `~/.dotfiles`, or has no `dotfiles/env.sh` (step 0) | `PRIVATE OVERLAY NOT FOLLOWED` | the overlay holds all of its upstream's tip and has `dotfiles/env.sh` |
+| the overlay is behind its upstream and could not be brought to the tip (step 0) | `PRIVATE OVERLAY NOT FOLLOWED` | the overlay holds all of its upstream's tip, or is gone |
 | a change git sees other than a kept file, or an invalid, missing or conflicted marketplace lock | `UNCOMMITTED CHANGES` | the lock is valid and the other checkout paths are clean |
 | `dotfiles-sync`, except a failed `jj git fetch`, refuses a colocated jj working-copy move | `DOTFILES SYNC REFUSED` | the sync moves `~/.dotfiles` and git `HEAD` equals `origin/main` |
 | HEAD has commits origin/main lacks | `NOT A FAST-FORWARD` | origin/main contains HEAD |
@@ -322,14 +317,13 @@ run is left (`pgrep -af dotfiles-follow`). After that every run takes the same l
 the follower cases build a throwaway origin and clone, with a private overlay at `.secrets` that is
 a clone of a bare repository of its own, and stand-in `mise`, `knives`, `bun` and `systemctl`.
 Refusal cases assert that HEAD, the index and each file are unchanged. `OverlayFollow` checks
-step 0: a behind overlay fast-forwards before the checkout does; a dirty overlay behind its
-upstream, a failed fetch, a diverged overlay and an overlay ahead of its upstream are reported and
-hold nothing; a `~/.dotfiles` with no overlay reports it and moves, while another checkout with
-none only logs it; an overlay at its tip with no `dotfiles/env.sh` is reported, holds nothing and
-clears once the file arrives; and a fast-forward of the overlay alone runs the tools step.
+step 0: a behind overlay fast-forwards before the checkout does; an edit git will not carry, a
+failed fetch and a diverged overlay are reported and hold nothing; an overlay ahead of its
+upstream is left as it is; a `~/.dotfiles` with no overlay, or a plain `.secrets` directory, logs
+one line and moves; and a fast-forward of the overlay alone runs the tools step.
 `OverlayHoldsNothing` runs `main()` beside an overlay with no upstream, and beside none: an
 unrelated change of main moves the checkout and a change to `secrets.env` leaves it, each as on
-main 5da7740d, which had no overlay step, and the overlay's condition is said once. `ToolsHooks`
+main 5da7740d, which had no overlay step, and the overlay with no upstream is said once. `ToolsHooks`
 checks the tools step's order, the user manager's reload and its no-manager case,
 `scripts/overlay-relink` before the reload, Claude Code's updater and the overlay's installer, and
 that another checkout runs none of them; an overlay
@@ -371,7 +365,7 @@ a rule of the checkout winning over the overlay's, the memory-graph rule's move 
 (either spelling of the old link, and the overlay without the rule), the record that brings the
 link back once a stale overlay is pulled, and the removal of its own dangling links only.
 The jj cases use a real colocated jj checkout whose `@` holds two local files, and check that the
-files keep their bytes and nothing is pushed; a dirty overlay behind its upstream is reported and
+files keep their bytes and nothing is pushed; an overlay edit git will not carry is reported and
 the sync still moves the checkout.
 The registry cases (`KnivesRegistry`, and `JjKnivesRegistry` in the jj module) run the real
 `scripts/knives-registry-render` and work out the copy it must leave without running it

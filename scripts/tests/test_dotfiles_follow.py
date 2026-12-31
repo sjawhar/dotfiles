@@ -707,8 +707,8 @@ class PinCheck(Harness):
 
 class OverlayFollow(Harness):
     """Step 0: the private overlay, ~/.dotfiles/.secrets, follows its upstream by fast-forward
-    before the checkout does. One that is present but cannot reach its upstream's tip, and a
-    missing one, are a condition and hold nothing: the checkout follows main as with no overlay."""
+    before the checkout does. One behind its upstream that cannot reach the tip is a condition and
+    holds nothing: the checkout follows main as with no overlay. A missing one is one log line."""
 
     def test_a_clean_overlay_behind_its_upstream_fast_forwards_then_the_checkout(self) -> None:
         tip = self.commit_overlay("a new value", **{"dotfiles/env.sh": "EXAMPLE_HOST=devbox2\n"})
@@ -721,7 +721,9 @@ class OverlayFollow(Harness):
         self.assertTrue([line for line in lines if "; overlay: fast-forwarded;" in line], lines)
         self.assertEqual(self.state_data()["incidents"], {})
 
-    def test_a_dirty_overlay_behind_its_upstream_is_reported_and_the_checkout_still_moves(self) -> None:
+    def test_an_edit_git_will_not_carry_holds_the_overlay_and_the_checkout_still_moves(self) -> None:
+        """An edit here to a file the overlay's upstream changes: git refuses the fast-forward, so the
+        overlay stays where it is, its condition names git's refusal, and the checkout moves."""
         old_overlay = self.overlay_head()
         tip = self.commit_overlay("a new value", **{"dotfiles/env.sh": "EXAMPLE_HOST=devbox2\n"})
         new = self.commit_upstream("change a tool", scripts__tool="v2\n")
@@ -729,8 +731,8 @@ class OverlayFollow(Harness):
         messages = self.run_follow()
         self.assertEqual(len(messages), 1, messages)
         self.assertIn("is on main, but its private overlay is not followed", messages[0].splitlines()[0])
-        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED: ", messages[0])
-        self.assertIn(" M dotfiles/env.sh", messages[0])
+        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED: `git -C ~/.dotfiles/.secrets merge --ff-only ", messages[0])
+        self.assertIn("would be overwritten by merge", messages[0])
         self.assertIn("The overlay stays at its HEAD; ~/.dotfiles still follows main.", messages[0])
         self.assertEqual((self.head(), self.overlay_head()), (new, old_overlay))
         self.assertEqual((self.overlay / "dotfiles/env.sh").read_text(), "EXAMPLE_HOST=edited-here\n")
@@ -742,30 +744,29 @@ class OverlayFollow(Harness):
         self.assertIn("PRIVATE OVERLAY NOT FOLLOWED cleared", cleared[0])
         self.assertEqual((self.head(), self.overlay_head()), (new, tip))
 
-    def test_a_missing_overlay_is_a_condition_and_holds_nothing(self) -> None:
+    def test_a_missing_overlay_is_one_line_and_holds_nothing(self) -> None:
         shutil.rmtree(self.overlay)
         new = self.commit_upstream("change a tool", scripts__tool="v2\n")
-        messages = self.run_follow()
+        lines = self.logged_run(1_000_000.0)
         self.assertEqual(self.head(), new)
-        self.assertEqual(len(messages), 1, messages)
-        self.assertIn("is on main, but its private overlay is not followed", messages[0].splitlines()[0])
-        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED: ~/.dotfiles has no private overlay: ~/.dotfiles/.secrets does not exist", messages[0])
-        self.assertIn(f"It fast-forwarded the checkout to {new[:12]} and changed nothing else", messages[0])
+        self.assertIn(
+            "overlay: ~/.dotfiles has no private overlay of its own (~/.dotfiles/.secrets does not exist); none followed",
+            lines,
+        )
         self.assertEqual(self.state_data()["tools_ok_head"], new)
-        self.assertEqual(self.run_follow(now=1_000_600.0), [], "an open condition is reported once")
-        self.sh("git", "clone", "-q", str(self.overlay_origin), str(self.overlay))
-        cleared = self.run_follow(now=1_001_200.0)
-        self.assertEqual(len(cleared), 1, cleared)
-        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED cleared", cleared[0])
+        self.assertEqual(self.state_data()["incidents"], {})
 
     def test_a_plain_secrets_directory_is_no_overlay(self) -> None:
         shutil.rmtree(self.overlay)
         (self.overlay / "dotfiles").mkdir(parents=True)
         new = self.commit_upstream("change a tool", scripts__tool="v2\n")
-        messages = self.run_follow()
+        lines = self.logged_run(1_000_000.0)
         self.assertEqual(self.head(), new)
-        self.assertEqual(len(messages), 1, messages)
-        self.assertIn("~/.dotfiles/.secrets is not a git checkout of its own", messages[0])
+        self.assertIn(
+            "overlay: ~/.dotfiles has no private overlay of its own (~/.dotfiles/.secrets is not a git checkout of its"
+            " own); none followed",
+            lines,
+        )
 
     def test_a_failed_overlay_fetch_holds_nothing_and_is_reported_after_the_grace(self) -> None:
         self.sh("git", "remote", "set-url", "origin", str(self.home / "missing.git"), cwd=self.overlay)
@@ -779,16 +780,14 @@ class OverlayFollow(Harness):
         self.assertIn("PRIVATE OVERLAY NOT FOLLOWED: `git -C ~/.dotfiles/.secrets fetch` failed on the last 3 runs", messages[0])
         self.assertEqual(self.head(), new)
 
-    def test_an_overlay_ahead_of_its_upstream_holds_nothing(self) -> None:
+    def test_an_overlay_ahead_of_its_upstream_is_left_as_it_is(self) -> None:
         (self.overlay / "dotfiles/extra").write_text("x\n")
         self.sh("git", "add", "dotfiles/extra", cwd=self.overlay)
         self.sh("git", "commit", "-q", "-m", "an unpushed overlay commit", cwd=self.overlay)
+        ahead = self.overlay_head()
         new = self.commit_upstream("change a tool", scripts__tool="v2\n")
-        messages = self.run_follow()
-        self.assertEqual(self.head(), new)
-        self.assertEqual(len(messages), 1, messages)
-        self.assertIn("is on main, but its private overlay is not followed", messages[0].splitlines()[0])
-        self.assertIn("an unpushed overlay commit", messages[0])
+        self.assertEqual(self.run_follow(), [])
+        self.assertEqual((self.head(), self.overlay_head()), (new, ahead))
 
     def test_a_diverged_overlay_is_reported_and_the_checkout_still_moves(self) -> None:
         self.commit_overlay("upstream's overlay commit", **{"dotfiles/env.sh": "EXAMPLE_HOST=devbox2\n"})
@@ -801,42 +800,6 @@ class OverlayFollow(Harness):
         self.assertEqual(len(messages), 1, messages)
         self.assertIn("is on main, but its private overlay is not followed", messages[0].splitlines()[0])
         self.assertIn("this tool never rebases", messages[0])
-
-    def test_an_overlay_with_no_env_sh_is_reported_and_holds_nothing(self) -> None:
-        """The upgrade's stale-unmerged case: the overlay is at its upstream's tip, and that tip
-        predates the move of the private values into it (no dotfiles/env.sh)."""
-        (self.overlay_upstream / "dotfiles/env.sh").unlink()
-        tip = self.commit_overlay("an overlay from before the move")
-        new = self.commit_upstream("change a tool", scripts__tool="v2\n")
-        messages = self.run_follow()
-        self.assertEqual((self.head(), self.overlay_head()), (new, tip), "nothing is held")
-        self.assertEqual(len(messages), 1, messages)
-        self.assertIn("is on main, but its private overlay is not followed", messages[0].splitlines()[0])
-        self.assertIn(
-            "PRIVATE OVERLAY NOT FOLLOWED: ~/.dotfiles/.secrets has no dotfiles/env.sh: it predates the move", messages[0]
-        )
-        self.assertIn("lacks it too: check out the overlay branch that has it", messages[0])
-        self.assertEqual(self.state_data()["tools_ok_head"], new)
-        self.assertEqual(self.run_follow(now=1_000_600.0), [], "an open condition is reported once")
-        self.commit_overlay("the move", **{"dotfiles/env.sh": "EXAMPLE_HOST=devbox\n"})
-        cleared = self.run_follow(now=1_001_200.0)
-        self.assertEqual(len(cleared), 1, cleared)
-        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED cleared", cleared[0])
-
-    def test_an_env_sh_deleted_here_names_the_restore(self) -> None:
-        (self.overlay / "dotfiles/env.sh").unlink()
-        messages = self.run_follow()
-        self.assertEqual(len(messages), 1, messages)
-        self.assertIn("has no dotfiles/env.sh", messages[0])
-        self.assertIn("-- dotfiles/env.sh)", messages[0])
-
-    def test_another_checkout_whose_overlay_has_no_env_sh_only_logs_it(self) -> None:
-        other = self.other_checkout()
-        self.sh("git", "clone", "-q", str(self.overlay_origin), str(other / ".secrets"))
-        (other / ".secrets/dotfiles/env.sh").unlink()
-        lines = self.logged_run(1_000_000.0, repo=other)
-        self.assertTrue([line for line in lines if line.startswith("overlay: ") and "has no dotfiles/env.sh: it predates" in line], lines)
-        self.assertFalse([line for line in lines if "PRIVATE OVERLAY NOT FOLLOWED" in line], lines)
 
     def test_an_overlay_fast_forward_alone_runs_the_tools_step(self) -> None:
         """The overlay's rules, links and installer change with it, so a run that fast-forwards
@@ -899,11 +862,8 @@ class OverlayHoldsNothing(Harness):
         code, reports = self.follow_main()
         self.assertEqual((code, self.head()), (0, new))
         self.assertEqual(self.state_data()["tools_ok_head"], new, "the tools step ran at the new HEAD")
-        self.assertEqual(len(reports), 1, reports)
-        self.assertIn("is on main, but its private overlay is not followed", reports[0].splitlines()[0])
-        self.assertEqual(reports[0].count("PRIVATE OVERLAY NOT FOLLOWED: "), 1, reports[0])
-        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED: ~/.dotfiles has no private overlay", reports[0])
-        self.assertEqual(sorted(self.state_data()["incidents"]), ["overlay"])
+        self.assertEqual(reports, [])
+        self.assertEqual(self.state_data()["incidents"], {})
 
     def test_a_change_to_a_kept_file_is_held_as_on_main_beside_an_overlay_with_no_upstream(self) -> None:
         old = self.head()
@@ -1125,14 +1085,16 @@ class ToolsHooks(Harness):
         self.with_overlay_installer()
         aside = Path(self.tmp.name) / "overlay-aside"
         self.overlay.rename(aside)
-        messages = self.run_follow(now=1_000_000.0)
-        self.assertIn("~/.dotfiles has no private overlay", messages[0])
+        lines = self.logged_run(1_000_000.0)
+        self.assertIn(
+            "overlay: ~/.dotfiles has no private overlay of its own (~/.dotfiles/.secrets does not exist); none followed",
+            lines,
+        )
         self.assertEqual(self.state_data()["tools_ok_overlay"], "absent")
         self.assertEqual(self.overlay_installs(), 0)
         aside.rename(self.overlay)
-        cleared = self.run_follow(now=1_000_600.0)
-        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED cleared", cleared[0])
-        self.assertEqual(self.overlay_installs(), 1)
+        lines = self.logged_run(1_000_600.0)
+        self.assertEqual(self.overlay_installs(), 1, lines)
         self.assertEqual(self.state_data()["tools_ok_overlay"], self.overlay_head())
 
     def test_a_state_file_from_before_the_pair_runs_the_tools_step_once(self) -> None:

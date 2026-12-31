@@ -188,24 +188,13 @@ class SyncHere(DotfilesCheckout):
         self.assertEqual(self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip(), tip)
         self.assertIn(f"private overlay {overlay} on {tip[:7]}", result.stdout)
         self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
-        self.assertNotIn("has no dotfiles/env.sh", result.stderr, "control: this overlay has it")
 
-    def test_an_overlay_with_no_env_sh_is_a_note_and_the_checkout_moves(self) -> None:
-        overlay, writer = self.overlay_fixture()
-        self.run_ok("git", "rm", "-q", "dotfiles/env.sh", cwd=writer)
-        self.run_ok("git", "commit", "-q", "-m", "an overlay from before the move", cwd=writer)
-        self.run_ok("git", "push", "-q", "origin", "HEAD:main", cwd=writer)
-        (self.upstream / "shared.txt").write_text("upstream edit\n")
-        self.commit_upstream("upstream")
-        result = self.sync()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f"private overlay {overlay} has no dotfiles/env.sh: it predates the move", result.stderr)
-        self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
-
-    def test_a_dirty_overlay_behind_its_upstream_is_one_line_and_the_checkout_still_moves(self) -> None:
+    def test_an_edit_git_will_not_carry_is_one_line_and_the_checkout_still_moves(self) -> None:
+        """An edit here to a file the overlay's upstream changes: git refuses the fast-forward, which
+        is one OVERLAY line with git's refusal, and the checkout's sync goes on."""
         overlay, writer = self.overlay_fixture()
         before = self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip()
-        self.overlay_commit(writer, "EXAMPLE_HOST=devbox2\n")
+        tip = self.overlay_commit(writer, "EXAMPLE_HOST=devbox2\n")
         (overlay / "dotfiles/env.sh").write_text("EXAMPLE_HOST=edited-here\n")
         (self.upstream / "shared.txt").write_text("upstream edit\n")
         self.commit_upstream("upstream")
@@ -213,7 +202,8 @@ class SyncHere(DotfilesCheckout):
         with self.subTest(skip="none"):
             result = self.sync()
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(result.stderr.count(f"OVERLAY: {overlay} is behind origin/main but holds uncommitted changes"), 1, result.stderr)
+            self.assertEqual(result.stderr.count(f"OVERLAY: git -C {overlay} merge --ff-only {tip} failed"), 1, result.stderr)
+            self.assertIn("would be overwritten by merge", result.stderr)
             self.assertIn("so the overlay is not moved; the checkout's sync goes on.", result.stderr)
             self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), main)
             self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
@@ -228,38 +218,6 @@ class SyncHere(DotfilesCheckout):
             self.assertNotIn("OVERLAY", result.stderr, "the step that says it is skipped")
             self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
             self.assertEqual(self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip(), before)
-
-    def test_an_overlay_whose_git_status_fails_is_one_line_and_the_checkout_still_moves(self) -> None:
-        """A `git status` that fails in an overlay behind its upstream says nothing about its changes,
-        so it is no clean answer: the overlay is not moved and the line names the failure. The
-        checkout's sync goes on as it would with no overlay."""
-        overlay, writer = self.overlay_fixture()
-        before = self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip()
-        self.overlay_commit(writer, "EXAMPLE_HOST=devbox2\n")
-        (self.upstream / "shared.txt").write_text("upstream edit\n")
-        self.commit_upstream("upstream")
-        main = self.run_ok("git", "rev-parse", "HEAD", cwd=self.upstream).strip()
-        stand_in = Path(self.temp_dir.name) / "bin/git"
-        real = os.readlink(stand_in)
-        stand_in.unlink()
-        stand_in.write_text(
-            "#!/bin/sh\n"
-            f'if [ "$1" = -C ] && [ "$2" = "{overlay}" ] && [ "$3" = status ]; then\n'
-            '  echo "fatal: index file corrupt (stand-in)" >&2\n'
-            "  exit 128\n"
-            "fi\n"
-            f'exec "{real}" "$@"\n'
-        )
-        stand_in.chmod(0o755)
-        control = subprocess.run(["git", "-C", str(overlay), "status", "--porcelain"], env=self.env, capture_output=True, text=True)
-        self.assertEqual(control.returncode, 128, "control: the stand-in fails the overlay's status")
-        result = self.sync()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stderr.count(f"OVERLAY: git -C {overlay} status failed, so the overlay is not moved"), 1, result.stderr)
-        self.assertIn("fatal: index file corrupt (stand-in)", result.stderr)
-        self.assertEqual(self.run_ok("git", "rev-parse", "HEAD", cwd=overlay).strip(), before)
-        self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), main)
-        self.assertEqual((self.checkout / "shared.txt").read_text(), "upstream edit\n")
 
     def test_an_overlay_fetch_that_never_returns_is_one_line_and_the_checkout_still_moves(self) -> None:
         """A fetch of the overlay whose remote never answers (a stand-in that sleeps longer than the

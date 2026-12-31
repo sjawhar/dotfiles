@@ -285,7 +285,7 @@ class JjFollow(JjHarness):
         self.assertIn("only ~/.dotfiles may be moved", messages[0])
         self.assertEqual(self.origin_main(), self.target)
 
-    def test_a_dirty_overlay_behind_its_upstream_is_reported_and_the_sync_still_moves(self) -> None:
+    def test_an_edit_git_will_not_carry_holds_the_overlay_and_the_sync_still_moves(self) -> None:
         old_overlay = self.overlay_head()
         tip = self.commit_overlay("a new value", **{"dotfiles/env.sh": "EXAMPLE_HOST=devbox2\n"})
         (self.overlay / "dotfiles/env.sh").write_text("EXAMPLE_HOST=edited-here\n")
@@ -294,7 +294,8 @@ class JjFollow(JjHarness):
 
         self.assertEqual(len(messages), 1, messages)
         self.assertIn("is on main, but its private overlay is not followed", messages[0].splitlines()[0])
-        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED", messages[0])
+        self.assertIn("PRIVATE OVERLAY NOT FOLLOWED: `git -C ~/.dotfiles/.secrets merge --ff-only ", messages[0])
+        self.assertIn("would be overwritten by merge", messages[0])
         self.assertEqual(self.jj("log", "-r", "@-", "--no-graph", "-T", "commit_id"), self.target)
         self.assertEqual(self.overlay_head(), old_overlay)
         self.assertEqual((self.overlay / "dotfiles/env.sh").read_text(), "EXAMPLE_HOST=edited-here\n")

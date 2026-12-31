@@ -264,11 +264,11 @@ overlay_follow() {
   # state never holds or fails the checkout's move, which goes on as it would with no overlay:
   # each of its git calls has a deadline (overlay_git).
   # Without one (no .secrets, or one that is not a git checkout of its own) it says so in one line.
-  # One it cannot bring to the tip (no upstream, a failed or stalled fetch or rev-parse, a change
-  # git sees while it is behind or a `git status` that fails then, commits its upstream lacks
-  # beside commits it lacks, a failed fast-forward) stays where it is, and one OVERLAY line names
-  # what to run. It always returns 0. It never stashes, resets, rebases or commits.
-  local overlay="$HOME/.dotfiles/.secrets" top upstream head tip changes limit fetched=0
+  # One at or past its upstream's tip needs nothing. One behind it that it cannot bring to the tip
+  # (no upstream, a failed or stalled fetch or rev-parse, commits its upstream lacks beside commits
+  # it lacks, a fast-forward git refuses) stays where it is, and one OVERLAY line names what to
+  # run. It always returns 0. It never stashes, resets, rebases or commits.
+  local overlay="$HOME/.dotfiles/.secrets" top upstream head tip limit fetched=0
   local goes_on="so the overlay is not moved; the checkout's sync goes on."
   limit=$(overlay_limit)
   top=$(overlay_git "$overlay" "$limit" rev-parse --show-toplevel 2>/dev/null) || top=""
@@ -292,26 +292,11 @@ overlay_follow() {
     echo "OVERLAY: git -C $overlay rev-parse HEAD @{upstream} failed, $goes_on Make it work, then sync again" >&2
     return 0
   fi
-  if [ "$head" = "$tip" ]; then
-    overlay_env_note "$overlay"
-    return 0
-  fi
-  if overlay_git "$overlay" "$limit" merge-base --is-ancestor "$tip" "$head"; then
-    echo "private overlay $overlay has commits $upstream lacks; push them (git -C $overlay push)" >&2
-    overlay_env_note "$overlay"
+  if [ "$head" = "$tip" ] || overlay_git "$overlay" "$limit" merge-base --is-ancestor "$tip" "$head"; then
     return 0
   fi
   if ! overlay_git "$overlay" "$limit" merge-base --is-ancestor "$head" "$tip"; then
     echo "OVERLAY: $overlay has commits $upstream lacks and lacks some of its commits, $goes_on Publish or drop them by hand (git -C $overlay log $upstream...HEAD)" >&2
-    return 0
-  fi
-  if ! changes=$(overlay_git "$overlay" "$limit" status --porcelain --untracked-files=all); then
-    echo "OVERLAY: git -C $overlay status failed, $goes_on Make it work (git -C $overlay status), then sync again" >&2
-    return 0
-  fi
-  if [ -n "$changes" ]; then
-    echo "OVERLAY: $overlay is behind $upstream but holds uncommitted changes, $goes_on Commit, move or delete them (git -C $overlay status), then sync again:" >&2
-    overlay_git "$overlay" "$limit" status --short >&2 || true
     return 0
   fi
   if ! overlay_git "$overlay" "$limit" merge --ff-only --quiet "$tip"; then
@@ -319,14 +304,6 @@ overlay_follow() {
     return 0
   fi
   printf 'private overlay %s on %s\n' "$overlay" "$(overlay_git "$overlay" "$limit" rev-parse --short HEAD)"
-  overlay_env_note "$overlay"
-}
-
-overlay_env_note() {
-  # An overlay with no dotfiles/env.sh predates the move of the private values into it: a program
-  # that reads them through scripts/overlay-env.sh finds none. A note; the move goes on.
-  [ ! -f "$1/dotfiles/env.sh" ] || return 0
-  echo "private overlay $1 has no dotfiles/env.sh: it predates the move of the private values into it, so programs that read them find none here. Check out the overlay branch that has it, or merge that branch into its upstream" >&2
 }
 
 sync_here() {
