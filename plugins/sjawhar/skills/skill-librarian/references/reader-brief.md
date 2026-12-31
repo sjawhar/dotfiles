@@ -16,8 +16,9 @@ Tools: `omp-session-render` (`--help` explains each of its commands). `stats` li
 session's subagent transcript files; render them the same way.
 
 Find lessons of three kinds, kept apart:
-1. DESIGN/TASTE: a design decision and its reason; the user's taste, shown by what he
-   accepted, rejected or corrected.
+1. DESIGN/TASTE/WORKFLOW: a design decision and its reason; the user's taste, shown by what he
+   accepted, rejected or corrected; how this team or workflow operates: who decides, what order
+   work goes in, what counts as done.
 2. BLIND SPOTS: a mistake the agent did not recognize. Look for user corrections, reversals and
    abandoned work. Name the skill, tool or doc that would have shown it, and what it should say.
 3. TOOL FACTS: a flag, error, quirk or workaround of a tool, CLI or API.
@@ -28,7 +29,7 @@ Verify each lesson before you report it: run the command again, read the cited f
 quoted line, or reproduce it in a throwaway directory. Quoting the transcript again is not
 verification. Report each lesson as exactly:
 LESSON: <one sentence>
-KIND: design / taste / blind spot / tool
+KIND: design / taste / workflow / blind spot / tool
 EVIDENCE: <verbatim quote + transcript line number>
 CHECKED: <the independent check you ran and its result, or UNVERIFIED>
 Put no dollar cost in any lesson, quote or check result.
