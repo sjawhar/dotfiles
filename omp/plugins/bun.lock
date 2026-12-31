@@ -6,7 +6,7 @@
       "name": "omp-plugins",
       "dependencies": {
         "@bopstack/pi-codegraph": "github:sjawhar/pi-codegraph#a7e7c416bc11d7c606923502c6a8fc680bd4be14",
-        "@sjawhar/opencode-knives": "github:sjawhar/knives#v7.9.0",
+        "@sjawhar/opencode-knives": "github:sjawhar/knives#v7.9.1",
         "@sjawhar/pi-dispatch": "1.1.34",
         "@sjawhar/pi-envoy": "33.21.1",
         "@sjawhar/pi-legion": "https://github.com/cybermonklabs/legion/releases/download/pi-legion-v35.13.4/sjawhar-pi-legion-35.13.4.tgz",
@@ -150,7 +150,7 @@
 
     "@silvia-odwyer/photon-node": ["@silvia-odwyer/photon-node@0.3.4", "", {}, "sha512-bnly4BKB3KDTFxrUIcgCLbaeVVS8lrAkri1pEzskpmxu9MdfGQTy8b8EgcD83ywD3RPMsIulY8xJH5Awa+t9fA=="],
 
-    "@sjawhar/opencode-knives": ["@sjawhar/opencode-knives@github:sjawhar/knives#6fa69b3", {}, "sjawhar-knives-6fa69b3", "sha512-8kKImqyqviijD7CQOOGZ1DFw3kJ91TWFYC62TGUAMVkDIkw04NnHrI7u2Xu2aIZJDr5mgLfzB1P+ndUmGYKy6w=="],
+    "@sjawhar/opencode-knives": ["@sjawhar/opencode-knives@github:sjawhar/knives#30abc12", {}, "sjawhar-knives-30abc12", "sha512-8pCPR0/n04L0FqVRfeD9g78nY+XvivsNDTV9dIcfPmld12pYIJfp9Qc3jXeuKighnlHcpWGcamH540tjrNsS3A=="],
 
     "@sjawhar/pi-dispatch": ["@sjawhar/pi-dispatch@1.1.34", "", {}, "sha512-7qTXTTh51Mw9rGyMvz3Yd6a2MWNP1I5PgNxKOlCSJ7Er7E+3J+4BajXapgKEPgDbbm7h8afCM6XEDRPOfTB/gQ=="],
 
