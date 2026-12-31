@@ -187,14 +187,16 @@ gh_shim_may_hold_aliases() {
 # agent. A route that is missing (an inherited include of a gh-app-routes.gitconfig that is not there, or GIT_CONFIG
 # naming another file) leaves gh on the placeholder login, and an earlier profile hands the call that profile's token.
 # The pinned knives reads that list as UTF-8 text, and on a list it cannot read (a byte 0xff in any value) it finds no
-# helper and runs gh on the placeholder login, so a list that iconv does not read as valid UTF-8 does not resolve
-# either. Where iconv cannot run, the check fails, and the route counts as not resolved. The values are never printed:
-# a helper can hold a credential.
+# helper and runs gh on the placeholder login, so a list that is not strict UTF-8 does not resolve either. The system
+# python3 decodes it strictly, as knives does: iconv took a code point past U+10FFFF (f4 90 80 80) and a five-byte
+# sequence (f8 88 80 80 80), which knives rejects. Where python3 cannot run, the check fails, and the route counts as
+# not resolved. The values are never printed: a helper can hold a credential.
 gh_shim_agent_route() {
     local helpers line first="" effective=""
     helpers="$(git config --get-all credential.https://github.com/.helper 2> /dev/null && echo .)" || return 1
     helpers="${helpers%.}"
-    printf '%s' "$helpers" | iconv -f UTF-8 -t UTF-8 > /dev/null 2>&1 || return 1
+    printf '%s' "$helpers" | /usr/bin/python3 -I -c 'import sys; sys.stdin.buffer.read().decode("utf-8", "strict")' \
+        > /dev/null 2>&1 || return 1
     helpers="${helpers%$'\n'}"
     while IFS= read -r line; do
         if [[ -z "$line" ]]; then
@@ -210,24 +212,26 @@ gh_shim_agent_route() {
 # gh auth status for an agent's call that brings no token: gh would ask GitHub about the agent config's placeholder
 # login, which GitHub answers with 401. The shim answers itself, on stdout as gh does, without running gh, and the
 # caller exits 1, gh's status for a login it cannot use. The answer names the placeholder account only where the agent
-# config holds the placeholder login alone: each user: line of its hosts.yml names the placeholder account and each
-# oauth_token: line holds the placeholder token, with at least one of each. For any other config (another account, or
-# the placeholder's name with another token) the answer names no account, so that a check which looks for the
-# placeholder's name in it fails.
+# config's hosts.yml is, byte for byte, the file scripts/gh-agent-config writes (keep _gh_shim_hosts the same as its
+# `want`). For any other file the answer names no account, so that a check which looks for the placeholder's line in it
+# fails: a check of each line let a quoted key ("oauth_token": <token>), a space before the colon or a host in flow
+# style carry a person's token past it, and gh read that token.
+_gh_shim_hosts="github.com:
+    users:
+        $_gh_placeholder_user:
+            oauth_token: $_gh_placeholder_token
+    git_protocol: https
+    user: $_gh_placeholder_user
+    oauth_token: $_gh_placeholder_token
+"
 gh_shim_auth_status() {
-    local hosts="$GH_CONFIG_DIR/hosts.yml" line users="" tokens="" other=""
-    if [[ -r "$hosts" ]]; then
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            [[ "$line" =~ ^[[:space:]]*(user|oauth_token):[[:space:]]*(.*)$ ]] || continue
-            case "${BASH_REMATCH[1]}:${BASH_REMATCH[2]}" in
-                "user:$_gh_placeholder_user") users=1 ;;
-                "oauth_token:$_gh_placeholder_token") tokens=1 ;;
-                *) other=1 ;;
-            esac
-        done < "$hosts"
+    local hosts="$GH_CONFIG_DIR/hosts.yml" text="" held=""
+    # read -d '' stops at a NUL byte with status 0, and reads to the end with status 1: only the second is the file.
+    if [[ -f "$hosts" && -r "$hosts" ]] && ! { IFS= read -r -d '' text < "$hosts"; } 2> /dev/null; then
+        [[ "$text" != "$_gh_shim_hosts" ]] || held=1
     fi
     echo "github.com"
-    if [[ -n "$users" && -n "$tokens" && -z "$other" ]]; then
+    if [[ -n "$held" ]]; then
         echo "  X Logged in to github.com account $_gh_placeholder_user ($hosts): a placeholder that scripts/gh-agent-config writes, not a GitHub account. GitHub answers it with 401, so this shim runs no gh for it."
     else
         echo "  X $hosts holds no login, or a login other than the placeholder of scripts/gh-agent-config: delete it, and the next gh call writes the placeholder again."
@@ -241,7 +245,7 @@ gh_shim_auth_status() {
     else
         echo "  - An agent's gh call runs through knives gh, which gives it the GitHub App token of the owner the call names (gh pr … -R <owner>/<repo>, gh api repos/<owner>/<repo>/…); for an owner the App does not cover, a token that reads public repositories and writes nothing."
     fi
-    echo "  - A call that brings its own token in GH_TOKEN or GITHUB_TOKEN runs on that token; gh auth status then reports that token's account alone (this shim adds --active, so that gh does not also check the placeholder)."
+    echo "  - A call that brings its own token in GH_TOKEN or GITHUB_TOKEN runs on that token; gh auth status then reports that token's account alone (this shim runs it with a gh config directory that holds no login, so that gh does not also check the placeholder)."
 }
 
 _gh_agent=0
@@ -288,9 +292,16 @@ fi
 
 if ((_gh_agent)); then
     # The placeholder token of the agent config, brought in GH_TOKEN or GITHUB_TOKEN, is no token of the caller's: gh
-    # would send it to GitHub, which answers it with 401, and knives would route nothing. Drop it.
-    [[ "${GH_TOKEN:-}" != "$_gh_placeholder_token" ]] || unset GH_TOKEN
-    [[ "${GITHUB_TOKEN:-}" != "$_gh_placeholder_token" ]] || unset GITHUB_TOKEN
+    # would send it to GitHub, which answers it with 401, and knives would route nothing. Drop it, also with white space
+    # around it, which gh's request does not carry (a review saw the placeholder arrive with a trailing space or tab
+    # trimmed).
+    for _v in GH_TOKEN GITHUB_TOKEN; do
+        _t="${!_v:-}"
+        _t="${_t#"${_t%%[![:space:]]*}"}"
+        _t="${_t%"${_t##*[![:space:]]}"}"
+        [[ "$_t" != "$_gh_placeholder_token" ]] || unset "$_v"
+    done
+    unset _v _t
     # knives reads any GH_TOKEN, an empty one too, as the caller's own token and routes nothing, while gh reads an
     # empty one as unset and falls back to GITHUB_TOKEN, else to the agent config's placeholder login, which GitHub
     # answers with 401. Where neither holds a token, drop both, so that knives routes the call; an empty GH_TOKEN
@@ -320,12 +331,11 @@ if ((_gh_agent)); then
         if [[ "${2:-}" == status ]]; then
             if [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]; then
                 # With a caller's token, gh auth status also checks each login of the agent config, and so sends the
-                # placeholder to GitHub (GET /). --active limits it to the active account: the caller's token.
-                _active=""
-                for _a in "${@:3}"; do
-                    [[ "$_a" != -a && "$_a" != --active ]] || _active=1
-                done
-                [[ -n "$_active" ]] || set -- "$@" --active
+                # placeholder to GitHub (GET /). A gh config directory that holds no login (gh reads none from a
+                # directory that is not there, and writes none for gh auth status) leaves the caller's token alone to
+                # check, with the call's words as given: an added --active was undone by --active=false after it, taken
+                # as the value of --template, and taken as an operand after --.
+                export GH_CONFIG_DIR="$GH_CONFIG_DIR/no-login"
             elif ! gh_shim_local_command "$@"; then
                 # gh auth status --help runs gh, which prints the help (through knives, only on the agent route: see
                 # below). gh auth status --json gets this answer and exit 1 too: an answer in gh's JSON would tie this
@@ -353,13 +363,14 @@ if ((_gh_agent)); then
         [[ -z "$_endpoint_unsure" ]] || _endpoints=("${@:_rest+1}")
         for _a in ${_endpoints[@]+"${_endpoints[@]}"}; do
             # gh reads an endpoint with :// as a full URL, and knives reads no owner from one. gh sends the token to a
-            # host of github.com named in any case or with a port. A host with a trailing dot is refused as well,
-            # although gh was seen to send no token to one: the shim does not rely on gh and knives reading such a
-            # host alike. gh fills {owner}, {repo}, {branch}, :owner and :repo in the endpoint before it sends it, so
-            # with one of them in the scheme or the host (gh api 'https://api.{repo}.com/…' with GH_REPO naming a
-            # repository called github), the shim cannot tell the host, and refuses the URL.
+            # host whose name ends in github.com, named in any case or with a port, whatever comes before that suffix:
+            # https://bücher.github.com/… went out to xn--bcher-kva.github.com with the token. A host with a trailing
+            # dot is refused as well, although gh was seen to send no token to one: the shim does not rely on gh and
+            # knives reading such a host alike. gh fills {owner}, {repo}, {branch}, :owner and :repo in the endpoint
+            # before it sends it, so with one of them in the scheme or the host (gh api 'https://api.{repo}.com/…' with
+            # GH_REPO naming a repository called github), the shim cannot tell the host, and refuses the URL.
             _why=""
-            if [[ "${_a,,}" =~ ^https?://([^/?#]*@)?([a-z0-9-]+\.)*github\.com\.?(:[0-9]*)?([/?#]|$) ]]; then
+            if [[ "${_a,,}" =~ ^https?://([^/?#]*@)?([^/?#@]*\.)?github\.com\.?(:[0-9]*)?([/?#]|$) ]]; then
                 _why="knives gh routes a gh api call to the token of the owner its path names (repos/<owner>/<repo>/…), and it reads no owner from a full URL: the call would go out on the agent config's placeholder login, which GitHub answers with 401, or on the token of the checkout's owner, whatever owner the URL names."
             elif [[ "$_a" == *://* ]]; then
                 _url_head="${_a#*://}"
@@ -372,11 +383,13 @@ if ((_gh_agent)); then
                 "give the endpoint as a path (gh api repos/<owner>/<repo>/…, or gh api graphql), or give the call its own token in GH_TOKEN."
         done
     fi
-    # gh-app-token answers a gh call for an owner the App does not cover with the read-only token of the agent
-    # profile's public-read-repo: it reads public repositories and writes nothing (GitHub refuses a write on it). A git
-    # that gh runs inherits this variable, and gets that token too. `gh auth git-credential get` above runs without it,
-    # and so does any other git whose own environment does not hold it: a request of theirs for such an owner is
-    # refused.
+    # A git that gh runs inherits this variable. A git that inherits a caller's GH_TOKEN or GITHUB_TOKEN gets that token
+    # from gh-app-token first, for any owner (also the installation token knives exports to gh, which reaches gh's
+    # child git). Without a caller's token, gh-app-token answers a call for an owner the App does not cover with the
+    # read-only token of the agent profile's public-read-repo, which reads public repositories and writes nothing
+    # (GitHub refuses a write on it), and so does a git that inherits this variable. `gh auth git-credential get` above
+    # runs without it, and so does any other git whose own environment holds neither: a request of theirs for such an
+    # owner that reaches the agent helper is refused.
     export GH_APP_TOKEN_PUBLIC_READ=1
     # A knives that reads this variable refuses a call it would run with no token, unless gh answers the call itself or
     # the caller brings a token: an agent's gh has only the placeholder login. An older knives ignores it; until the

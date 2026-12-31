@@ -8992,11 +8992,13 @@ check_compute_inventory
 if top="$(git rev-parse --show-toplevel 2>/dev/null)" && [ ! -e "$top/.jj" ]; then ok "cwd is a git clone of its own"; else fail "cwd is not a git clone of its own (cwd-dependent: run doctor from your checkout, not /tmp)"; fi
 out="$(gh api user 2>&1)"; case "$out" in *"Resource not accessible by integration"*) ok "gh runs as an App (never the user)";; *) fail "gh api user: $(echo "$out" | head -1) (cwd-dependent: the shim routes by repository, so run doctor from your workspace)";; esac
 # `gh auth status` in a box reads the agent config directory (scripts/gh-agent-config), whose only
-# login is a placeholder GitHub refuses; shims/gh answers it itself, and names that account only
-# where the config holds the placeholder login alone. A bare gh with no login says "not logged into
-# any GitHub hosts". Either answer is this check passing - what it refuses is a user login inside
-# the box, and for any other login the answer of the shim names no account, so it fails here.
-gs="$(gh auth status 2>&1)"; case "$gs" in *"Logged in to github.com account no-user-login-in-agent-sessions ("*|*"not logged"*) ok "gh auth: no user login";; *) fail "gh auth status shows a login: $(head -1 <<<"$gs")";; esac
+# login is a placeholder GitHub refuses. shims/gh answers it itself, with the line "X Logged in to
+# github.com account <placeholder> (" only where hosts.yml is the file gh-agent-config writes.
+# Real gh never prints that line: it prints a check mark and "Logged in to" for a login that
+# works, and "X Failed to log in to" for one that does not. A bare gh with no login says "You are
+# not logged into any GitHub hosts". Either answer is this check passing - what it refuses is a
+# user login inside the box, and any other answer, each line of real gh too, fails here.
+gs="$(gh auth status 2>&1)"; case "$gs" in *"X Logged in to github.com account no-user-login-in-agent-sessions ("*|*"You are not logged into any GitHub hosts"*) ok "gh auth: no user login";; *) fail "gh auth status shows a login: $(head -1 <<<"$gs")";; esac
 jq -e ".auths[\"https://index.docker.io/v1/\"] != null or .credHelpers[\"https://index.docker.io/v1/\"] != null or ((.credsStore // \"\") != \"\")" "$HOME/.docker/config.json" >/dev/null 2>&1 && ok "Docker Hub credential route configured" || fail "Docker config has no Docker Hub credential route"
 [ -z "${AGENT_SECRETS_HELPER_SOCK:-}" ] && [ ! -S "/run/user/$(id -u)/agent-secrets/helper.sock" ] && ok "no helper socket in the box (a box is not a host session)" || fail "helper socket reachable from the box"
 # A box with no broker identity is a supported state, not a defect: one started before the key
