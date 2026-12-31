@@ -322,9 +322,9 @@ class SiblingShimsInATestPane(MovedHome):
         result = self.launch(argv, cwd=self.root, env=env)
         return result.returncode, (result.stdout.splitlines() or [""])[0], result.stderr
 
-    def assert_runs_the_real(self, shim: str, real: Path, *args: str, path: str | None = None) -> None:
-        env = self.pane(SHIMS / shim, shim, path=path)
-        want = self.first_line([str(real), *args], {"HOME": str(self.home), "PATH": SYSTEM_PATH})
+    def assert_runs_the_real(self, shim: str, real: Path, *args: str, path: str | None = None, **extra: str) -> None:
+        env = self.pane(SHIMS / shim, shim, path=path, **extra)
+        want = self.first_line([str(real), *args], {"HOME": str(self.home), "PATH": SYSTEM_PATH, **extra})
         self.assertEqual(want[0], 0, f"{real} itself failed: {want[2]}")
         got = self.first_line([shim, *args], env)
         self.assertEqual(got[:2], want[:2], got[2])
@@ -336,7 +336,8 @@ class SiblingShimsInATestPane(MovedHome):
         self.assert_runs_the_real("knives", machine_install("github:sjawhar/knives", "knives"), "--version")
 
     def test_az(self) -> None:
-        self.assert_runs_the_real("az", mise_which("az"), "--version")
+        # az leaves a process that writes its telemetry into HOME after az exits, while the test deletes HOME.
+        self.assert_runs_the_real("az", mise_which("az"), "--version", AZURE_CORE_COLLECT_TELEMETRY="no")
 
     def test_ctx(self) -> None:
         self.assert_runs_the_real("ctx", mise_which("ctx"), "--version")
