@@ -483,7 +483,8 @@ fi
         self.assertIn("read-only token for public reads", rows["github_app"]["identity"])
         self.assertIn("a git that inherits GH_APP_TOKEN_PUBLIC_READ=1", rows["github_app"]["identity"])
         self.assertIn("a git that inherits a caller's token", rows["github_app"]["identity"])
-        self.assertIn("any other git credential request for such an owner is refused", rows["github_app"]["identity"])
+        self.assertIn("any other git credential request for such an owner that reaches the agent helper is refused",
+                      rows["github_app"]["identity"])
         self.assertNotIn("fallback", rows["github_app"]["identity"])
         self.assertEqual(rows["vercel"]["identity"], "sami-2219")
         self.assertEqual(rows["datadog_pup"]["status"], "live")

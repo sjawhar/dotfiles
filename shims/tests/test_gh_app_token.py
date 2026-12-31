@@ -587,8 +587,12 @@ class GhAppTokenTests(unittest.TestCase):
         """Python's Unicode case folding matches gıthub.com (dotless i, U+0131) and gİthub.com (dotted capital I,
         U+0130) to github.com. On 2026-12-31 a review got the caller's token from this helper for both, and with the
         helper configured for every host, real git got the App's token for the first. Only ASCII letters match in any
-        case: no form of either gets an answer, with a token exported or not, and nothing is minted or read."""
-        for host in ("g\u0131thub.com", "g\u0130thub.com", "G\u0130THUB.COM.", "g\u0131thub.com:443", "g\u0130thub.com.:"):
+        case: no form of either gets an answer, with a token exported or not, and nothing is minted or read. A second
+        review sent github.com followed by U+00A0 or U+3000, which git passes on unchanged: the request's str.strip()
+        took that suffix off before the ASCII check, and git got the caller's token or the App's. The helper now takes
+        only the line ending off, so such a host gets no answer either."""
+        for host in ("g\u0131thub.com", "g\u0130thub.com", "G\u0130THUB.COM.", "g\u0131thub.com:443", "g\u0130thub.com.:",
+                     "github.com\u00a0", "github.com\u3000", "GITHUB.COM.\u2003", "\u00a0github.com"):
             for exported in ({}, {"GH_TOKEN": "ghs_exported_by_the_caller"}):
                 with self.subTest(host=host, exported=exported), patch.dict(os.environ, exported):
                     rc, stdout, stderr = self.run_main(

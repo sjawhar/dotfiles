@@ -172,11 +172,22 @@ empty public-read-repo did so for a gh read, and a public-read-repo of a private
 the read token there. A second review put an empty file in its place, and then one that set the
 agent profile's app-id empty, and each time a fallback-secret of the machine's own git config
 answered with the personal token again, so the agent profile no longer depends on what the file
-holds. So git's request for such an owner is refused, with two exceptions kept on purpose: a git
-that inherits GH_APP_TOKEN_PUBLIC_READ=1 gets the read-only token of the shipped public-read-repo
-(public_read_asked), and a git that inherits a caller's GH_TOKEN or GITHUB_TOKEN gets that token
-(caller_token), which may be the installation token knives exports for an agent's gh call to an
-owner the App covers. A public read gets the token of the shipped public-read-repo alone.
+holds. So git's request for such an owner that reaches this helper under such a profile is
+refused, with two exceptions kept on purpose: a git that inherits a caller's GH_TOKEN or
+GITHUB_TOKEN gets that token first (caller_token), which may be the installation token knives
+exports for an agent's gh call to an owner the App covers; and a git that inherits
+GH_APP_TOKEN_PUBLIC_READ=1 gets the read-only token of the shipped public-read-repo
+(public_read_asked). A public read gets the token of the shipped public-read-repo alone.
+
+This holds for a request that reaches this helper: git runs the helpers its config names for the
+URL in the order it reads them, and an empty value clears the list so far. A repository's own
+config that clears credential.helper and names `!gh-app-token <another profile>` replaces this
+helper where gh-app-routes.gitconfig is included from a config file (a review on 2026-12-31 got
+that profile's personal token so). The GIT_CONFIG_* include that scripts/agent-session and
+scripts/agentbox export is read after every config file, so its empty value clears such a helper.
+A `git -c` comes after it and can name another helper, and a direct `gh-app-token <another
+profile>` reads no helper list at all: which secrets another profile reaches is that machine's
+config, not this profile's.
 """
 
 import argparse
@@ -1363,9 +1374,14 @@ def get_token(
 
 
 def read_credential_request() -> dict[str, str]:
+    """git's request, one key=value per line up to an empty line. Only the line ending comes off,
+    as git's own reader takes it off (a newline, and a carriage return before it): git passes a
+    host such as github.com followed by U+00A0 or U+3000 on unchanged, and str.strip() took that
+    suffix off before the ASCII host check, so a request for a host that is not github.com got a
+    token (a review on 2026-12-31)."""
     request: dict[str, str] = {}
     for raw_line in sys.stdin:
-        line = raw_line.strip()
+        line = raw_line.removesuffix("\n").removesuffix("\r")
         if not line:
             break
         if "=" in line:

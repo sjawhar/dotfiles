@@ -402,10 +402,11 @@ class RoutedPushCredential(BoundedTestCase):
         """The shipped route names the agent helper for https://github.com/ alone, and git does not run it for
         gıthub.com (dotless i) or gİthub.com (dotted capital I). A helper named for every host gets each request. On
         2026-12-31 a review configured the agent helper that way, and git got the App's token of the request's owner
-        for the dotless-i host. The helper now answers no such host, so git gets no password; the helper log shows git
-        ran it, and the broker shows nothing was minted."""
+        for the dotless-i host; a second review got it for github.com followed by U+00A0 or U+3000, which git passes on
+        unchanged and the helper's str.strip() took off. The helper now answers no such host, so git gets no password;
+        the helper log shows git ran it, and the broker shows nothing was minted."""
         env = with_config(self.environment("environment", {}, tripwire=True), "credential.helper", "!gh-app-token agent")
-        for host in ("g\u0131thub.com", "g\u0130thub.com"):
+        for host in ("g\u0131thub.com", "g\u0130thub.com", "github.com\u00a0", "github.com\u3000"):
             with self.subTest(host=host):
                 self.forget_the_stub_calls()
                 result: subprocess.CompletedProcess[str] = self.launch(
@@ -451,6 +452,38 @@ class RoutedPushCredential(BoundedTestCase):
                                   result.stderr)
                     self.assertEqual((self.calls(self.helper_log), self.calls(self.gh_log)), (["agent get"], []))
                     self.assertEqual(self.broker_and_secrets(), ([], []))
+
+    def test_a_repositorys_own_helper_replaces_the_agent_helper_only_where_the_routes_come_from_a_file(self) -> None:
+        """git runs the helpers that its config names for the URL in the order it reads them, and an empty value
+        empties the list so far. A review put an empty credential.helper and `!gh-app-token oldprofile` in a
+        repository's own config, under credential.helper and under credential.https://github.com.helper (no slash),
+        with the routes included from ~/.gitconfig, and plain git got that profile's answer, a personal token on that
+        machine: the repository's file is read after the global one. So the agent profile's guarantee covers only a
+        request that reaches the agent helper. scripts/agent-session and scripts/agentbox put the include in
+        GIT_CONFIG_*, which git reads after every file: its empty value clears what the repository named, and the agent
+        helper alone answers (refused here: the App does not cover METR). With the include in a file, the
+        repository's helper answers in its place."""
+        repository = self.root / "repository"
+        made: subprocess.CompletedProcess[str] = self.launch(["git", "init", "-q", str(repository)], cwd=self.root,
+                                                             env=self.agent, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        for key in ("credential.helper", "credential.https://github.com.helper"):
+            for value in ("", "!gh-app-token oldprofile"):
+                made = self.launch(["git", "config", "--local", "--add", key, value], cwd=repository, env=self.agent,
+                                   timeout=60)
+                self.assertEqual(made.returncode, 0, made.stderr)
+            cases: tuple[tuple[Route, list[str]], ...] = (("environment", ["agent get"]), ("file", ["oldprofile get"]))
+            for route, want in cases:
+                with self.subTest(key=key, route=route):
+                    self.forget_the_stub_calls()
+                    result: subprocess.CompletedProcess[str] = self.launch(
+                        ["git", "credential", "fill"], cwd=repository,
+                        env=self.environment(route, {}, tripwire=True), input=request("METR/hawk.git"), timeout=60)
+                    self.assertNotIn("password=", result.stdout)
+                    self.assertEqual((self.calls(self.helper_log), self.calls(self.gh_log)), (want, []))
+            made = self.launch(["git", "config", "--local", "--unset-all", key], cwd=repository, env=self.agent,
+                               timeout=60)
+            self.assertEqual(made.returncode, 0, made.stderr)
 
 
 if __name__ == "__main__":
