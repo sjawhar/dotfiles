@@ -95,6 +95,7 @@ class OmpInstallerOnDarwin(unittest.TestCase):
 
     def test_linux_removes_only_a_viewport_link_the_dotfiles_made(self) -> None:
         self.stub("uname", '#!/bin/bash\n[ "$*" = -s ] && echo Linux\n')
+        self.stub("realpath", '#!/bin/sh\necho "realpath: illegal option -- m" >&2\nexit 64\n')
         link = self.agent / "extensions" / "viewport.ts"
         mine = self.root / "mine.ts"
         _ = mine.write_text("mine\n", encoding="utf-8")

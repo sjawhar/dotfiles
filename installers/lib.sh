@@ -20,11 +20,34 @@ ensure_link() {
     ln -sfn "$1" "$2"
 }
 
+canonical_path() {
+    local dir=$1 rest="" part out=""
+    until [ -d "$dir" ]; do
+        rest="/$(basename -- "$dir")$rest"
+        dir=$(dirname -- "$dir")
+    done
+    dir=$(cd -P -- "$dir" && pwd -P) || return 1
+    rest=${rest#/}
+    while [ -n "$rest" ]; do
+        part=${rest%%/*}
+        case $rest in */*) rest=${rest#*/} ;; *) rest="" ;; esac
+        case $part in
+            "" | .) ;;
+            ..) out=${out%/*} ;;
+            *) out="$out/$part" ;;
+        esac
+    done
+    part="${dir%/}$out"
+    printf '%s\n' "${part:-/}"
+}
+
 dotfiles_path() {
     local path tree
-    path=$(realpath -m -- "$1") || return 1
+    path=$(readlink -- "$1") || return 1
+    case $path in /*) ;; *) path="$(dirname -- "$1")/$path" ;; esac
+    path=$(canonical_path "$path") || return 1
     for tree in "$DOTFILES_DIR" "${HOME}/.dotfiles"; do
-        tree=$(realpath -m -- "$tree") || continue
+        tree=$(canonical_path "$tree") || continue
         case $path in
             "$tree"/*) printf '%s\n' "${path#"$tree"/}"; return 0 ;;
         esac

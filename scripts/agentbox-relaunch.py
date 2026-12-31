@@ -292,6 +292,20 @@ def omp_18_records(env: dict[str, str], home: str, cwd: str) -> list[Path]:
             for meta in state.glob("run/daemons/*/daemons/*/meta.json")]
 
 
+def omp_18_live(record: dict[str, object]) -> bool:
+    if record.get("state") in (None, "", "exited", "stopped", "failed"):
+        return False
+    pid, start = record.get("pid"), record.get("processStart")
+    if not isinstance(pid, int):
+        return True
+    try:
+        ticks = (PROC / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[19]
+        boot_id = (PROC / "sys/kernel/random/boot_id").read_text().strip()
+    except (OSError, IndexError):
+        return False
+    return not isinstance(start, str) or start == f"{boot_id}:{ticks}"
+
+
 def omp_19_daemon(env: dict[str, str], home: str, cwd: str) -> Path:
     if env.get("OMP_DAEMON_DIR"):
         return Path(os.path.normpath(os.path.join(cwd, env["OMP_DAEMON_DIR"])))
@@ -304,9 +318,9 @@ def owned_service(s: Session) -> str:
     for meta in omp_18_records(env, s.home, s.cwd):
         try:
             record = message(entry(meta.read_bytes()).get("daemon"))
-        except FileNotFoundError:
+        except (OSError, ValueError):
             continue
-        if record.get("owner") == s.sid and record.get("state") not in (None, "", "exited", "stopped", "failed"):
+        if record.get("owner") == s.sid and omp_18_live(record):
             return "jobs (owned omp 18 service)"
     daemon = str(omp_19_daemon(env, s.home, s.cwd))
     if not (Path(daemon) / "daemon.db").exists():

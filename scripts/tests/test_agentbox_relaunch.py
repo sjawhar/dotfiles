@@ -482,6 +482,25 @@ def test_dry_run_refuses_a_live_omp_18_service_the_session_owns(h: Harness, owne
     assert not h.record()
 
 
+@pytest.mark.parametrize(("text", "reason"), [
+    ("{not json", "would relaunch"),
+    ('{"daemon":{"owner":"%(sid)s","name":"s","state":"running","pid":%(dead)d}}', "would relaunch"),
+    ('{"daemon":{"owner":"%(sid)s","name":"s","state":"running","pid":%(live)d,"processStart":"%(start)s"}}',
+     "jobs (owned omp 18 service)"),
+])
+def test_dry_run_reads_only_a_live_omp_18_record(h: Harness, text: str, reason: str) -> None:
+    h.start("idle")
+    dead = subprocess.Popen(["true"])
+    _ = dead.wait()
+    ticks = Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    meta = h.home / ".omp/profiles/old/run/daemons/broker/daemons/server/meta.json"
+    meta.parent.mkdir(parents=True)
+    _ = meta.write_text(text % {"sid": SID, "dead": dead.pid, "live": os.getpid(), "start": f"{boot}:{ticks}"})
+    assert any(SID in line and reason in line for line in h.launch(SID, "--dry-run").splitlines()), reason
+    assert not h.pending.exists()
+
+
 @pytest.mark.parametrize(("env", "daemon", "reason"), [
     ((), "home/.omp/run/daemon", "jobs (owned service)"),
     (("PI_CONFIG_DIR=.omp-launch",), "home/.omp-launch/run/daemon", "jobs (owned service)"),

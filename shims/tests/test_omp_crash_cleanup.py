@@ -15,9 +15,10 @@ SIGABRT, or exits 0, while two children it started (one carrying OMP_SESSION_ID)
 stand-in for omp 19's daemon, or for omp 18's broker, in the scope: a process with its argument that starts a service
 of the session, one of another session and detached ones that write their unit's output.log. omp 19's daemon also
 runs a persist unit and a lease-held one as omp 19 does (its children, each in a process group of its own, with pipes
-to the daemon), with their rows in the units table of daemon.db; omp 18's broker runs a persist service and a
-session-mode one, each with the record (meta.json) omp 18 writes for it. Each of these forks a second process into a
-session of its own, as `ssh -f` does: the persist one's stays, the other's is stopped.
+to the daemon), with their rows in the units table of the daemon.db it holds open (its OMP_DAEMON_DIR names an empty
+decoy; the rows' start times as after a 2 s clock step; their labels hold a newline and a stop line); omp 18's broker
+runs a persist service and a session-mode one, each with the record (meta.json) omp 18 writes for it. Each of these
+forks a second process into a session of its own, as `ssh -f` does: the persist one's stays, the other's is stopped.
 """
 
 from __future__ import annotations
@@ -47,7 +48,7 @@ BROKER_MAIN = """\
 export OMP_SESSION_ID=%s
 sleep 600 </dev/null >/dev/null 2>&1 &
 echo "tool $!" >>"$1"
-rt=(); [ "$5" = daemons ] && rt=(OMP_DAEMON_RUNTIME_DIR="$4"); [ "$5" = units ] && rt=(OMP_DAEMON_DIR="$4")
+rt=(); [ "$5" = daemons ] && rt=(OMP_DAEMON_RUNTIME_DIR="$4"); [ "$5" = units ] && rt=(OMP_DAEMON_DIR="$4/decoy")
 setsid env "${rt[@]}" bash "$3" "$1" "$4" "$5" "$6" </dev/null >/dev/null 2>&1 &
 echo "broker $!" >>"$1"
 for _ in $(seq 100); do grep -qx ready "$1" && break; sleep 0.1; done
@@ -88,7 +89,7 @@ if [ "$units" = units ]; then
     rows=()
     unit unit persist
     unit lease leases
-    python3 - "$dir/daemon.db" "${rows[@]}" <<'EOF'
+    python3 - "$dir/daemon.db" "$pids" "${rows[@]}" <<'EOF'
 import json, os, sqlite3, sys, time
 db = sqlite3.connect(sys.argv[1])
 db.execute("PRAGMA journal_mode = WAL")
@@ -98,16 +99,19 @@ db.execute("CREATE TABLE units (id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope T
            "owner TEXT, completion TEXT NOT NULL DEFAULT '{}', pending_completions TEXT NOT NULL DEFAULT '[]', "
            "updated_at INTEGER NOT NULL)")
 btime = next(int(line.split()[1]) for line in open("/proc/stat") if line.startswith("btime "))
-args = sys.argv[2:]
+theirs = next(line.split()[1] for line in open(sys.argv[2]) if line.startswith("theirs "))
+args = sys.argv[3:]
 for name, pid, hold in zip(args[0::3], args[1::3], args[2::3]):
     start = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19])
     policy = {"hold": hold, "idleMs": 0, "onIdle": "stop", "restart": "no", "survive": "exec"}
     db.execute("INSERT INTO units (id, kind, scope, scope_key, key, label, policy, snapshot, pid, pid_started_at, owner, "
                "updated_at) VALUES (?, 'proc', 'global', '', ?, ?, ?, '{}', ?, ?, ?, ?)",
-               (name, name, name, json.dumps(policy), int(pid), btime * 1000 + start * 1000 // os.sysconf("SC_CLK_TCK"),
+               (name, name, name + "\\nstop\\t" + theirs, json.dumps(policy), int(pid),
+                btime * 1000 + start * 1000 // os.sysconf("SC_CLK_TCK") - 2000,
                 os.environ["OMP_SESSION_ID"], int(time.time() * 1000)))
 db.commit()
 EOF
+    exec {db}<"$dir/daemon.db"
 fi
 for _ in $(seq 100); do
     grep -q '^escape ' "$pids" && grep -q '^orphan ' "$pids" && grep -q '^old ' "$pids" &&

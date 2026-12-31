@@ -503,10 +503,11 @@ elif [[ -n "${OMP_MEMORY_MAX:-}" ]] && command -v systemd-run >/dev/null 2>&1; t
             echo "omp: the session ended by signal $((status - 128)), and the shim could not sort what its scope ${1##*/} still holds, so it stopped nothing: $sorted" >&2 || true
             return 0
         fi
+        while read -r pid; do live[$pid]=1; done < <(find "$cg" -name cgroup.procs -exec cat {} + 2>/dev/null || true)
         while IFS=$'\t' read -r kind pid reason; do
             case $kind in
                 session) sid=$pid ;;
-                stop) stop+=("$pid") ;;
+                stop) [[ $pid =~ ^[0-9]+$ && -n ${live[$pid]:-} ]] && stop+=("$pid") ;;
                 keep) keep+=("$pid") why+=("$reason") ;;
             esac
         done <<<"$sorted"

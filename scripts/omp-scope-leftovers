@@ -23,8 +23,8 @@ Left running (keep):
     service or a persist one, every process with the service's OMP_SESSION_ID and PI_TOOL_CALL_ID (the bash tool
     call that started it). The last catches a daemon a service starts the way `ssh -f` does: a second fork into a
     session of its own, its parent gone, its output elsewhere, only its environment kept. omp 19's persist service is
-    known by its row in the units table of <daemon dir>/daemon.db, the daemon directory found from the broker's
-    environment in omp 19's order; omp 18's by its record, the meta.json its broker writes beside output.log, under
+    known by its row in the units table of the daemon.db the broker holds open (else the one its environment names,
+    in omp 19's order); omp 18's by its record, the meta.json its broker writes beside output.log, under
     the runtime directory in the broker's OMP_DAEMON_RUNTIME_DIR.
 Stopped: every other process, such as the session's tool processes.
 
@@ -52,7 +52,6 @@ UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 WANTED = ("OMP_SESSION_ID", "PI_TOOL_CALL_ID", "OMP_DAEMON_RUNTIME_DIR", "OMP_DAEMON_DIR", "XDG_STATE_HOME",
           "OMP_CONFIG_ROOT", "PI_CONFIG_DIR", "HOME")
 RECORD_SLACK_S = 60
-START_TOLERANCE_MS = 1000
 Record = dict[str, object]
 
 
@@ -150,16 +149,27 @@ def records(runtime: str, wanted: dict[int, Proc]) -> dict[int, Record]:
     return found
 
 
-def daemon_dir(broker: Proc) -> str:
-    """omp 19's daemon directory for BROKER, in release 1's order (daemon/paths.ts daemonDir, utils dirs.ts
-    getDaemonDir)."""
+def daemon_db(broker: Proc) -> str:
+    """omp 19's daemon.db for BROKER: the one it holds open, else the one its environment names in release 1's order
+    (daemon/paths.ts daemonDir, utils dirs.ts getDaemonDir)."""
+    try:
+        fds = os.listdir(f"/proc/{broker.pid}/fd")
+    except OSError:
+        fds = []
+    for fd in fds:
+        try:
+            target = os.readlink(f"/proc/{broker.pid}/fd/{fd}")
+        except OSError:
+            continue
+        if target.startswith("/") and os.path.basename(target) == "daemon.db":
+            return target
     env = broker.env
     try:
         cwd = os.readlink(f"/proc/{broker.pid}/cwd")
     except OSError:
         cwd = "/"
     if env.get("OMP_DAEMON_DIR"):
-        return os.path.normpath(os.path.join(cwd, env["OMP_DAEMON_DIR"]))
+        return os.path.normpath(os.path.join(cwd, env["OMP_DAEMON_DIR"], "daemon.db"))
     home = env.get("HOME", "")
     xdg = env.get("XDG_STATE_HOME", "")
     root = os.path.normpath(os.path.join(cwd, xdg, "omp")) if xdg else ""
@@ -168,16 +178,16 @@ def daemon_dir(broker: Proc) -> str:
         if root == "~" or root.startswith(("~/", "~\\")):
             root = home + root[1:]
         if not os.path.isabs(root):
-            root = os.path.join(home, env.get("PI_CONFIG_DIR") or ".omp")
-    return os.path.normpath(os.path.join(root, "run", "daemon"))
+            root = home + "/" + (env.get("PI_CONFIG_DIR") or ".omp")
+    return os.path.normpath(os.path.join(root, "run", "daemon", "daemon.db"))
 
 
 def units(db: str, wanted: dict[int, Proc]) -> dict[int, Record]:
-    """omp 19's unit of each process in WANTED, from the units table in DB, matched by pid and start (pid_started_at,
-    ms since the epoch, within omp's tolerance)."""
-    found: dict[int, Record] = {}
+    """omp 19's unit of each process in WANTED, from the units table in DB: the row with its pid whose pid_started_at
+    (ms since the epoch, which a clock step moves) is nearest the process's start."""
+    best: dict[int, tuple[float, Record]] = {}
     if not os.path.isfile(db):
-        return found
+        return {}
     _, btime = boot()
     hz = os.sysconf("SC_CLK_TCK")
     try:
@@ -185,18 +195,20 @@ def units(db: str, wanted: dict[int, Proc]) -> dict[int, Record]:
             rows: list[tuple[object, ...]] = conn.execute(
                 "SELECT pid, pid_started_at, label, policy FROM units WHERE pid IS NOT NULL").fetchall()
     except sqlite3.Error:
-        return found
+        return {}
     for pid, started, label, policy in rows:
         proc = wanted.get(pid) if isinstance(pid, int) else None
-        if not proc or isinstance(started, int) and abs(started - (btime + proc.start / hz) * 1000) > START_TOLERANCE_MS:
+        if not proc:
             continue
+        gap = abs(started - (btime + proc.start / hz) * 1000) if isinstance(started, int) else float("inf")
         try:
             loaded: object = json.loads(policy) if isinstance(policy, str) else None
         except ValueError:
             continue
         hold = cast(dict[str, object], loaded).get("hold") if isinstance(loaded, dict) else None
-        found[proc.pid] = {"name": label, "persist": hold == "persist", "detached": hold == "detached"}
-    return found
+        if proc.pid not in best or gap < best[proc.pid][0]:
+            best[proc.pid] = (gap, {"name": label, "persist": hold == "persist", "detached": hold == "detached"})
+    return {pid: record for pid, (_, record) in best.items()}
 
 
 def main() -> int:
@@ -261,7 +273,7 @@ def main() -> int:
         if runtime and OMP_18_BROKER in broker.argv:
             own[runtime][root] = procs[root]
         elif OMP_19_BROKER in broker.argv:
-            served[os.path.join(daemon_dir(broker), "daemon.db")][root] = procs[root]
+            served[daemon_db(broker)][root] = procs[root]
     found: dict[int, Record] = {}
     for runtime, wanted in own.items():
         found.update(records(runtime, wanted))
@@ -276,7 +288,7 @@ def main() -> int:
             hold(family(root, by_call=False), "a process omp's broker runs")
 
     lines = [f"session\t{session}"]
-    lines += [f"keep\t{pid}\t{keep[pid]}" for pid in sorted(keep)]
+    lines += [f"keep\t{pid}\t{' '.join(keep[pid].split())}" for pid in sorted(keep)]
     lines += [f"stop\t{pid}" for pid in sorted(set(procs) - set(keep))]
     print("\n".join(lines))
     return 0
