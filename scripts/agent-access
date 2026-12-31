@@ -88,7 +88,7 @@ check_github_app() {
         row github_app unknown - - "cat $dir/covered-*.json" "unreadable covered-owner cache: $f"
         return
     fi
-    row github_app live "App covers: ${owners:-unknown}; other owners: an agent's gh call, and a git it runs, gets a read-only token for public reads that writes nothing; any other git credential request is refused" \
+    row github_app live "App covers: ${owners:-unknown}; other owners: an agent's gh call gets a read-only token for public reads that writes nothing, and so does a git that inherits GH_APP_TOKEN_PUBLIC_READ=1 (a git that gh runs); a git that inherits a caller's token in GH_TOKEN or GITHUB_TOKEN (also the installation token knives gives gh, which reaches gh's child git) gets that token; any other git credential request for such an owner is refused" \
         "n/a (installation tokens auto-mint, ~1h)" "cat $dir/covered-*.json" \
         "personal gh login is refused by design (shims/gh)"
 }
