@@ -12,6 +12,35 @@ done
 mkdir -p ~/.config/mise
 ensure_link "${DOTFILES_DIR}/mise.toml" ~/.config/mise/config.toml
 
+# A command that a test runs with a HOME of its own still finds this home's
+# ~/.config/mise/config.toml when its working directory is under this home: mise looks for
+# project config in each parent directory, and loads that file as a project config that is not
+# trusted there, so every mise shim exits 1. A ceiling at this home ends that search below it.
+# mise still loads the file as the global config. It reads ~/.miserc.toml, without trust, from
+# any directory under this home when the caller's HOME is outside this home. mise compares the
+# ceiling with the working directory's real path, so the ceiling is this home's real path.
+miserc_marker="# Written by installers/mise.sh in the dotfiles. Delete this line to keep your own edits."
+write_miserc_ceiling() {
+    local file="$HOME/.miserc.toml" home want first=""
+    home="$(cd "$HOME" && pwd -P)"
+    want="$miserc_marker"$'\n'"ceiling_paths = ['$home']"
+    if [[ -e $file || -L $file ]]; then
+        { IFS= read -r first <"$file"; } 2>/dev/null || true
+        if [[ "$first" != "$miserc_marker" ]]; then
+            echo "WARNING: mise.sh: $file was not written here, so it is left as it is; add by hand:" >&2
+            echo "    ceiling_paths = ['$home']" >&2
+            return 0
+        fi
+        [[ "$(<"$file")" != "$want" ]] || return 0
+    fi
+    local tmp
+    tmp="$(mktemp "$file.XXXXXX")"
+    printf '%s\n' "$want" >"$tmp"
+    mv "$tmp" "$file"
+    echo "mise.sh: wrote $file"
+}
+write_miserc_ceiling
+
 mkdir -p ~/.config/environment.d
 ensure_link "${DOTFILES_DIR}/mise/mise.conf" ~/.config/environment.d/mise.conf
 if command -v systemctl &>/dev/null && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
