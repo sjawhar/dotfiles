@@ -292,18 +292,34 @@ def omp_18_records(env: dict[str, str], home: str, cwd: str) -> list[Path]:
             for meta in state.glob("run/daemons/*/daemons/*/meta.json")]
 
 
-def omp_18_live(record: dict[str, object]) -> bool:
+def running_start(pid: object) -> str | None:
+    if not isinstance(pid, int):
+        return None
+    try:
+        fields = (PROC / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+    return fields[19] if len(fields) > 19 and fields[0] not in ("Z", "X") else None
+
+
+def omp_18_live(meta: Path, record: dict[str, object]) -> bool:
     if record.get("state") in (None, "", "exited", "stopped", "failed"):
         return False
-    pid, start = record.get("pid"), record.get("processStart")
-    if not isinstance(pid, int):
-        return True
     try:
-        ticks = (PROC / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[19]
         boot_id = (PROC / "sys/kernel/random/boot_id").read_text().strip()
-    except (OSError, IndexError):
+    except OSError:
         return False
-    return not isinstance(start, str) or start == f"{boot_id}:{ticks}"
+    if record.get("pid") is None:
+        try:
+            broker = entry((meta.parents[2] / "broker.pid").read_bytes())
+        except (OSError, ValueError):
+            return False
+        domain = broker.get("domain")
+        if isinstance(domain, str) and domain.split("/", 1)[0] != boot_id:
+            return False
+        return running_start(broker.get("pid")) is not None
+    ticks, start = running_start(record.get("pid")), record.get("processStart")
+    return ticks is not None and (not isinstance(start, str) or start == f"{boot_id}:{ticks}")
 
 
 def omp_19_daemon(env: dict[str, str], home: str, cwd: str) -> Path:
@@ -320,7 +336,7 @@ def owned_service(s: Session) -> str:
             record = message(entry(meta.read_bytes()).get("daemon"))
         except (OSError, ValueError):
             continue
-        if record.get("owner") == s.sid and omp_18_live(record):
+        if record.get("owner") == s.sid and omp_18_live(meta, record):
             return "jobs (owned omp 18 service)"
     daemon = str(omp_19_daemon(env, s.home, s.cwd))
     if not (Path(daemon) / "daemon.db").exists():

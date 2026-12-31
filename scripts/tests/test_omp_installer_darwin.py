@@ -100,13 +100,22 @@ class OmpInstallerOnDarwin(unittest.TestCase):
         mine = self.root / "mine.ts"
         _ = mine.write_text("mine\n", encoding="utf-8")
         ours = REPO / "omp" / "extensions"
+        live = self.root / "home" / ".dotfiles" / "omp" / "extensions"
+        live.mkdir(parents=True)
+        (live / "outside-alias.ts").symlink_to(self.root / "gone.ts")
+        alias = self.root / "alias.ts"
+        alias.symlink_to(ours / "viewport.ts")
         rows: tuple[tuple[str, Path | str | None, bool], ...] = (
             ("a user's file", "mine\n", True),
             ("a link to the user's file", mine, True),
             ("a dangling link elsewhere", self.root / "gone.ts", True),
             ("a dangling link out of the dotfiles", ours / ".." / ".." / ".." / "gone.ts", True),
+            ("a dangling link out of the dotfiles past a missing directory",
+             ours / "missing" / ".." / ".." / ".." / ".." / "gone.ts", True),
+            ("a dangling link through a dotfiles link to elsewhere", live / "outside-alias.ts", True),
             ("the dotfiles' link", ours / "viewport.ts", False),
-            ("the live checkout's link", self.root / "home" / ".dotfiles" / "omp" / "extensions" / "viewport.ts", False),
+            ("a link through the user's link to the dotfiles' viewport", alias, False),
+            ("the live checkout's link", live / "viewport.ts", False),
             ("a dangling link into the dotfiles", ours / "gone.ts", False),
             ("a dangling link elsewhere in the dotfiles", REPO / "omp" / "gone.ts", False),
             ("nothing", None, False),
@@ -114,6 +123,8 @@ class OmpInstallerOnDarwin(unittest.TestCase):
         for entry in ("omp_viewport_link", "omp-link-rules"):
             for name, made, kept in rows:
                 with self.subTest(entry=entry, row=name):
+                    if link.is_symlink() or link.exists():
+                        link.unlink()
                     if isinstance(made, str):
                         _ = link.write_text(made, encoding="utf-8")
                     elif made is not None:
@@ -129,8 +140,6 @@ class OmpInstallerOnDarwin(unittest.TestCase):
                         self.assertEqual(link.read_text(encoding="utf-8"), made)
                     elif kept:
                         self.assertEqual(os.readlink(link), str(made))
-                    if link.is_symlink() or link.exists():
-                        link.unlink()
 
     def test_a_linked_config_becomes_a_copy_with_bsd_cp(self) -> None:
         self.stub("cp", BSD_CP)

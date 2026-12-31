@@ -21,31 +21,33 @@ ensure_link() {
 }
 
 canonical_path() {
-    local dir=$1 rest="" part out=""
-    until [ -d "$dir" ]; do
-        rest="/$(basename -- "$dir")$rest"
-        dir=$(dirname -- "$dir")
-    done
-    dir=$(cd -P -- "$dir" && pwd -P) || return 1
-    rest=${rest#/}
-    while [ -n "$rest" ]; do
-        part=${rest%%/*}
-        case $rest in */*) rest=${rest#*/} ;; *) rest="" ;; esac
+    local todo=$1 out="" part hops=0
+    case $todo in /*) ;; *) todo="$(pwd -P)/$todo" ;; esac
+    while [ -n "$todo" ]; do
+        part=${todo%%/*}
+        case $todo in */*) todo=${todo#*/} ;; *) todo="" ;; esac
         case $part in
             "" | .) ;;
             ..) out=${out%/*} ;;
-            *) out="$out/$part" ;;
+            *)
+                if [ -L "$out/$part" ]; then
+                    hops=$((hops + 1))
+                    [ "$hops" -le 40 ] || return 1
+                    part=$(readlink -- "$out/$part") || return 1
+                    case $part in /*) out="" ;; esac
+                    todo="$part/$todo"
+                else
+                    out="$out/$part"
+                fi
+                ;;
         esac
     done
-    part="${dir%/}$out"
-    printf '%s\n' "${part:-/}"
+    printf '%s\n' "${out:-/}"
 }
 
 dotfiles_path() {
     local path tree
-    path=$(readlink -- "$1") || return 1
-    case $path in /*) ;; *) path="$(dirname -- "$1")/$path" ;; esac
-    path=$(canonical_path "$path") || return 1
+    path=$(canonical_path "$1") || return 1
     for tree in "$DOTFILES_DIR" "${HOME}/.dotfiles"; do
         tree=$(canonical_path "$tree") || continue
         case $path in

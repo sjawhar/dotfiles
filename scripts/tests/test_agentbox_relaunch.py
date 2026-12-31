@@ -469,6 +469,16 @@ def test_dry_run_reads_the_session_s_services_from_omp_ps(h: Harness, config_dir
     assert not h.record()
 
 
+def start_mark(pid: int) -> str:
+    ticks = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip() + ":" + ticks
+
+
+def omp_18_record(owner: str, state: str = "running") -> str:
+    return json.dumps({"daemon": {"owner": owner, "name": "server", "state": state, "pid": os.getpid(),
+                                  "processStart": start_mark(os.getpid())}})
+
+
 @pytest.mark.parametrize(("owner", "state", "reason"), [(SID, "running", "jobs (owned omp 18 service)"),
                                                         (PODS, "running", "would relaunch"),
                                                         (SID, "exited", "would relaunch")])
@@ -476,29 +486,49 @@ def test_dry_run_refuses_a_live_omp_18_service_the_session_owns(h: Harness, owne
     h.start("idle")
     meta = h.home / ".omp/run/daemons/broker/daemons/server/meta.json"
     meta.parent.mkdir(parents=True)
-    _ = meta.write_text('{"daemon":{"owner":"' + owner + '","name":"server","state":"' + state + '"}}')
+    _ = meta.write_text(omp_18_record(owner, state))
     assert any(SID in line and reason in line for line in h.launch(SID, "--dry-run").splitlines()), reason
     assert not h.pending.exists()
     assert not h.record()
 
 
-@pytest.mark.parametrize(("text", "reason"), [
-    ("{not json", "would relaunch"),
-    ('{"daemon":{"owner":"%(sid)s","name":"s","state":"running","pid":%(dead)d}}', "would relaunch"),
-    ('{"daemon":{"owner":"%(sid)s","name":"s","state":"running","pid":%(live)d,"processStart":"%(start)s"}}',
-     "jobs (owned omp 18 service)"),
+@pytest.mark.parametrize(("pid", "broker", "reason"), [
+    ("broken", None, "would relaunch"),
+    ("dead", None, "would relaunch"),
+    ("live", None, "jobs (owned omp 18 service)"),
+    ("zombie", None, "would relaunch"),
+    (None, None, "would relaunch"),
+    (None, "live", "jobs (owned omp 18 service)"),
+    (None, "dead", "would relaunch"),
+    (None, "zombie", "would relaunch"),
+    (None, "another boot", "would relaunch"),
 ])
-def test_dry_run_reads_only_a_live_omp_18_record(h: Harness, text: str, reason: str) -> None:
+def test_dry_run_reads_only_a_live_omp_18_record(h: Harness, pid: str | None, broker: str | None, reason: str) -> None:
     h.start("idle")
     dead = subprocess.Popen(["true"])
     _ = dead.wait()
-    ticks = Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19]
-    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    meta = h.home / ".omp/profiles/old/run/daemons/broker/daemons/server/meta.json"
-    meta.parent.mkdir(parents=True)
-    _ = meta.write_text(text % {"sid": SID, "dead": dead.pid, "live": os.getpid(), "start": f"{boot}:{ticks}"})
-    assert any(SID in line and reason in line for line in h.launch(SID, "--dry-run").splitlines()), reason
-    assert not h.pending.exists()
+    zombie = subprocess.Popen(["true"])
+    try:
+        eventually(lambda: Path(f"/proc/{zombie.pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z")
+        procs = {"dead": dead.pid, "live": os.getpid(), "zombie": zombie.pid, "another boot": os.getpid()}
+        runtime = h.home / ".omp/profiles/old/run/daemons/broker"
+        meta = runtime / "daemons/server/meta.json"
+        meta.parent.mkdir(parents=True)
+        record: dict[str, object] = {"owner": SID, "name": "s", "state": "running"}
+        if pid in ("live", "zombie"):
+            record.update(pid=procs[pid], processStart=start_mark(procs[pid]))
+        elif pid == "dead":
+            record["pid"] = dead.pid
+        _ = meta.write_text("{not json" if pid == "broken" else json.dumps({"daemon": record}))
+        if broker:
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            boot = "00000000-0000-0000-0000-000000000000" if broker == "another boot" else boot
+            domain = f"{boot}/{os.readlink('/proc/self/ns/pid')}"
+            _ = (runtime / "broker.pid").write_text(json.dumps({"pid": procs[broker], "domain": domain}))
+        assert any(SID in line and reason in line for line in h.launch(SID, "--dry-run").splitlines()), reason
+        assert not h.pending.exists()
+    finally:
+        _ = zombie.wait()
 
 
 @pytest.mark.parametrize(("env", "daemon", "reason"), [
@@ -563,7 +593,7 @@ def test_dry_run_finds_an_omp_18_service_where_omp_18_puts_it(h: Harness, env: t
     h.start("idle", SID, *(item.format(root=root) for item in env if item not in flags), args=flags)
     meta = root / store / "run/daemons/broker/daemons/server/meta.json"
     meta.parent.mkdir(parents=True)
-    _ = meta.write_text('{"daemon":{"owner":"' + SID + '","name":"server","state":"running"}}')
+    _ = meta.write_text(omp_18_record(SID))
     assert any(SID in line and reason in line for line in h.launch(SID, "--dry-run").splitlines()), reason
     assert not h.pending.exists()
 

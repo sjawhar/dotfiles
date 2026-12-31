@@ -14,11 +14,13 @@ started with BoundedTestCase.launch. The cleanup cases use a real systemd user s
 SIGABRT, or exits 0, while two children it started (one carrying OMP_SESSION_ID) keep running. The broker cases put a
 stand-in for omp 19's daemon, or for omp 18's broker, in the scope: a process with its argument that starts a service
 of the session, one of another session and detached ones that write their unit's output.log. omp 19's daemon also
-runs a persist unit and a lease-held one as omp 19 does (its children, each in a process group of its own, with pipes
-to the daemon), with their rows in the units table of the daemon.db it holds open (its OMP_DAEMON_DIR names an empty
-decoy; the rows' start times as after a 2 s clock step; their labels hold a newline and a stop line); omp 18's broker
-runs a persist service and a session-mode one, each with the record (meta.json) omp 18 writes for it. Each of these
-forks a second process into a session of its own, as `ssh -f` does: the persist one's stays, the other's is stopped.
+runs three units as omp 19 does (its children, each in a process group of its own, with pipes to the daemon), with
+rows in the units table of the daemon.db it holds open (its OMP_DAEMON_DIR names an empty decoy; the rows' labels hold
+a newline and a stop line): a persist unit, whose row starts 50 s off its process, as after a clock step, beside a
+stale lease row with its pid nearer its start; a lease-held unit, whose row starts with it; and a unit whose only row
+is a lease row a day older than it. omp 18's broker runs a persist service and a session-mode one, each with the
+record (meta.json) omp 18 writes for it. Each of these forks a second process into a session of its own, as `ssh -f`
+does: the lease-held and session-mode ones' are stopped, the others' stay.
 """
 
 from __future__ import annotations
@@ -84,11 +86,12 @@ if [ "$units" = units ]; then
         exec {out}< <(PI_TOOL_CALL_ID="call-$1" exec python3 -c 'import os, sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])' \\
             bash -c 'setsid -f bash -c "echo $1child \\$\\$ >>$0; exec sleep 600" </dev/null >/dev/null 2>&1; exec sleep 600' "$pids" "$1" </dev/null 2>&1)
         echo "$1 $!" >>"$pids"
-        rows+=("$1" "$!" "$2")
+        rows+=("$1" "$!")
     }
     rows=()
-    unit unit persist
-    unit lease leases
+    unit unit
+    unit lease
+    unit lost
     python3 - "$dir/daemon.db" "$pids" "${rows[@]}" <<'EOF'
 import json, os, sqlite3, sys, time
 db = sqlite3.connect(sys.argv[1])
@@ -100,15 +103,17 @@ db.execute("CREATE TABLE units (id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope T
            "updated_at INTEGER NOT NULL)")
 btime = next(int(line.split()[1]) for line in open("/proc/stat") if line.startswith("btime "))
 theirs = next(line.split()[1] for line in open(sys.argv[2]) if line.startswith("theirs "))
+held = {"unit": [("persist", 50000), ("leases", -10000)], "lease": [("leases", 0)], "lost": [("leases", -86400000)]}
 args = sys.argv[3:]
-for name, pid, hold in zip(args[0::3], args[1::3], args[2::3]):
+for name, pid in zip(args[0::2], args[1::2]):
     start = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19])
-    policy = {"hold": hold, "idleMs": 0, "onIdle": "stop", "restart": "no", "survive": "exec"}
-    db.execute("INSERT INTO units (id, kind, scope, scope_key, key, label, policy, snapshot, pid, pid_started_at, owner, "
-               "updated_at) VALUES (?, 'proc', 'global', '', ?, ?, ?, '{}', ?, ?, ?, ?)",
-               (name, name, name + "\\nstop\\t" + theirs, json.dumps(policy), int(pid),
-                btime * 1000 + start * 1000 // os.sysconf("SC_CLK_TCK") - 2000,
-                os.environ["OMP_SESSION_ID"], int(time.time() * 1000)))
+    for n, (hold, offset) in enumerate(held[name]):
+        policy = {"hold": hold, "idleMs": 0, "onIdle": "stop", "restart": "no", "survive": "exec"}
+        db.execute("INSERT INTO units (id, kind, scope, scope_key, key, label, policy, snapshot, pid, pid_started_at, "
+                   "owner, updated_at) VALUES (?, 'proc', 'global', '', ?, ?, ?, '{}', ?, ?, ?, ?)",
+                   (f"{name}{n}", name, name + "\\nstop\\t" + theirs, json.dumps(policy), int(pid),
+                    btime * 1000 + start * 1000 // os.sysconf("SC_CLK_TCK") + offset,
+                    os.environ["OMP_SESSION_ID"], int(time.time() * 1000)))
 db.commit()
 EOF
     exec {db}<"$dir/daemon.db"
@@ -116,7 +121,7 @@ fi
 for _ in $(seq 100); do
     grep -q '^escape ' "$pids" && grep -q '^orphan ' "$pids" && grep -q '^old ' "$pids" &&
         { [ "$units" != daemons ] || { grep -q '^keepchild ' "$pids" && grep -q '^sesschild ' "$pids"; }; } &&
-        { [ "$units" != units ] || { grep -q '^unitchild ' "$pids" && grep -q '^leasechild ' "$pids"; }; } && break
+        { [ "$units" != units ] || { grep -q '^unitchild ' "$pids" && grep -q '^leasechild ' "$pids" && grep -q '^lostchild ' "$pids"; }; } && break
     sleep 0.1
 done
 echo ready >>"$pids"
@@ -241,7 +246,7 @@ class CrashCleanup(BoundedTestCase):
         said = run.stdout + run.stderr
         self.assertIn("status=134", run.stdout, said)
         kept: tuple[str, ...] = ("broker", "det", "escape", "mine", "old", "orphan", "theirs")
-        kept += {"daemons": ("keep", "keepchild", "sess"), "units": ("unit", "unitchild", "lease")}[units]
+        kept += {"daemons": ("keep", "keepchild", "sess"), "units": ("unit", "unitchild", "lease", "lost", "lostchild")}[units]
         stopped = ("tool", {"daemons": "sesschild", "units": "leasechild"}[units])
         self.assertEqual(sorted(pids), sorted(kept + stopped), said)
         self.assertEqual(self.alive([pids[label] for label in stopped]), [], f"a process the session left runs: {said}")
@@ -255,7 +260,7 @@ class CrashCleanup(BoundedTestCase):
         for label in kept:
             self.assertRegex(text, rf"(?m)^kept pid={pids[label]} ", label)
         held = {os.readlink(f"/proc/{pids['broker']}/fd/{fd}") for fd in os.listdir(f"/proc/{pids['broker']}/fd")}
-        for label in ("unit", "lease") if units == "units" else ():
+        for label in ("unit", "lease", "lost") if units == "units" else ():
             fields = Path(f"/proc/{pids[label]}/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
             self.assertEqual((int(fields[1]), int(fields[2])), (pids["broker"], pids[label]), label)
             for fd in (1, 2):
