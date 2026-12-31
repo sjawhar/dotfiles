@@ -347,8 +347,8 @@ class UserManagerReadFailures(Harness):
     other_timer = "other.timer"
     other_service = "other.service"
     missing_timer = "missing.timer"
-    system_timer = "agent-clean.timer"
-    system_service = "agent-clean.service"
+    system_timer = "root-job.timer"
+    system_service = "root-job.service"
     other_system_timer = "other-system.timer"
     other_system_service = "other-system.service"
 
@@ -1362,10 +1362,10 @@ class UserManagerReadFailures(Harness):
 class ExpectedCompletion(Harness):
     """The expected list must detect a timer that fires but never starts its service."""
 
-    timer = "agent-clean.timer"
-    service = "agent-clean.service"
+    timer = "root-job.timer"
+    service = "root-job.service"
     at = float(calendar.timegm(time.strptime("2026-12-20 19:00:00", "%Y-%m-%d %H:%M:%S")))
-    condition = "ConditionPathExists=/etc/agent-clean.release"
+    condition = "ConditionPathExists=/etc/root-job.release"
 
     def system_records(self) -> list[dict]:
         events = []

@@ -7,7 +7,7 @@ description: "Use when building a large project with subagents (several tasks or
 
 Run one issue as Legion would, in one session: you are the architect, and each task's lead is a subagent that runs its own team. You plan, assign and check outcomes, and never relay messages or approve steps.
 
-**Done when:** each plan task is done or removed by a spec version the issue owner approved, each requirement works on its real surface at the merged head, the issue is `done`, and, in goal mode, you called `goal({op:"complete"})`.
+**Done when:** each plan task is done or removed by a spec version the issue owner approved, the work for each requirement is merged and live (`post-merge`), the issue is `done`, and, in goal mode, you called `goal({op:"complete"})`.
 
 Where `subagent-driven-development` or `executing-plans` disagrees, follow this skill; a lead reads only step 5; when another session holds the issue's claim, you are a lead and report to it.
 
@@ -40,7 +40,7 @@ In Dispatch, write each task as a `:::plan_task` block in the issue's `plan.md` 
 
 - **One lead per task:** a `task` subagent (`deep` when listed). Every agent is a `task` subagent: no new session, tmux pane or pod.
 - **Brief the lead with:** "Read `skill://sdd` and follow step 5", the task, the issue link, its requirements with the spec version, the decisions and rejections that apply with their reasons, the canonical checkout and the skills to load.
-- **Start every task that can start, at once.** A task that needs another's unmerged work starts from that task's branch. Give a finished lead the next task in its area, and stop each helper whose result is in.
+- **Start every task that can start, at once.** A task that needs another's unmerged work starts from that task's branch. Give a finished lead the next task in its area; stop each helper whose result is in.
 
 ## 5. Lead one task
 
@@ -65,6 +65,6 @@ You own your task until its done means passes on its real surface; nobody approv
 
 ## 7. Close
 
-1. **Move the issue's status:** `in_progress` when the first lead starts, `testing` at the first `DONE`, `needs_review` when the last task is done, and `done` when your own run of each done means passes on its real surface.
+1. **Move the issue's status:** `in_progress` when the first lead starts, `testing` at the first `DONE`, `needs_review` when the last task is done, and `done` when every merge is live (`post-merge`) and the audit finds nothing open.
 2. **Audit before `done`:** the goal, each requirement, request, pending answer and local-only result, against the plan and merged work (`finding-dropped-work` when listed). Finish each open task, or have the issue owner remove it.
 3. **Close the issue** with a reason that names what shipped and the check that showed it; ask no person to look first, except for a code owner's required approval. Then call `goal({op:"complete"})`.

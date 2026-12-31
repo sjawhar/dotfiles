@@ -25,10 +25,10 @@ class FleetAlert(unittest.TestCase):
         self.root = Path(tmp.name)
         self.env = {"HOME": str(self.root / "home"), **gcloud_env(self.root)}
 
-    def post(self, message: str = "AGENT-CLEAN FAILED on box: stale-tmp failed.", *extra: str,
+    def post(self, message: str = "BOX-CLEANUP FAILED on box: tmp-stale-reap failed.", *extra: str,
              **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(FLEET_ALERT), "--program", "agent-clean", "--key", "agent-clean/box/failed",
+            [str(FLEET_ALERT), "--program", "box-cleanup", "--key", "box-cleanup/box/failed",
              "--message-file", "-", *extra],
             input=message, capture_output=True, text=True, check=False, timeout=60,
             env={**self.env, **env},
@@ -43,17 +43,17 @@ class FleetAlert(unittest.TestCase):
         self.assertEqual(calls(self.root), [f"mint {PUBLISHER}", "publish"])
         self.assertEqual(post["token"], "minted-token")
         self.assertEqual(post["notification"], {
-            "origin": "agent-infra", "program": "agent-clean", "key": "agent-clean/box/failed", "state": "firing",
-            "summary": "AGENT-CLEAN FAILED on box: stale-tmp failed.", "instructions": ""})
+            "origin": "agent-infra", "program": "box-cleanup", "key": "box-cleanup/box/failed", "state": "firing",
+            "summary": "BOX-CLEANUP FAILED on box: tmp-stale-reap failed.", "instructions": ""})
 
     def test_the_summary_is_cut_to_600_characters_and_instructions_are_carried(self) -> None:
         instructions = self.root / "instructions.txt"
-        _ = instructions.write_text("Read journalctl -u agent-clean.", encoding="utf-8")
+        _ = instructions.write_text("Read journalctl -u box-cleanup.", encoding="utf-8")
         r = self.post("x" * 700, "--instructions-file", str(instructions))
         self.assertEqual(r.returncode, 0, r.stderr)
         [post] = published(self.root)
         self.assertEqual(post["notification"]["summary"], "x" * 600)
-        self.assertEqual(post["notification"]["instructions"], "Read journalctl -u agent-clean.")
+        self.assertEqual(post["notification"]["instructions"], "Read journalctl -u box-cleanup.")
 
     def test_the_summary_is_cut_by_characters_not_bytes_whatever_the_callers_locale(self) -> None:
         r = self.post("…" * 700, LC_ALL="C", LANG="C")
@@ -93,7 +93,7 @@ class FleetAlert(unittest.TestCase):
                          f"(refusal 1 on this machine, counted in {log})")
         self.assertNotIn("minted-token", r.stdout + r.stderr)
         [line] = refusals(self.root)
-        self.assertRegex(line, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ agent-clean agent-clean/box/failed gcloud pubsub "
+        self.assertRegex(line, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ box-cleanup box-cleanup/box/failed gcloud pubsub "
                                r"topics publish exited 1: ")
 
     def test_no_token_at_all_is_said_counted_and_nothing_is_published(self) -> None:

@@ -4,7 +4,7 @@
 Its steps are tmp-empty-prune, tmp-stale-reap and session-tmp-reap. Each is killed at its step limit
 with whatever it left running, a failing step is counted and the rest still run, the run appends one
 line to the log, and a day that freed nothing counts once per UTC day. Every other cleaning is an
-agent's, by hand (devbox/box-cleanup.md), so there is no other pass, unit or timer.
+agent's, by hand, so there is no other pass, unit or timer.
 
 Technique: the real script, with BOX_CLEANUP_STEPS set to stand-in steps named as the real ones, each
 appending its name to a calls file, BOX_CLEANUP_NOW setting a run's clock, and the state, log, df,
