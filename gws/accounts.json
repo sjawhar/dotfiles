@@ -42,11 +42,11 @@
     }
   },
   "wren": {
-    "description": "wren@thecybermonk.com, Wren's own Google Workspace account: an ordinary user of thecybermonk.com with no admin role, for Wren and the errand agents to read and send mail as themselves (never as Sami). Every tier is Gmail alone (no Drive, Docs, Sheets or Calendar), uses the older External client \"gws personal\" of the personal project (number 1092431965353), which no personal tier uses. Its read key comes through the credential broker's client and its modify and send keys from secretsd, each an agent-tier key released with no approval step",
+    "description": "wren@thecybermonk.com, Wren's own Google Workspace account: an ordinary user of thecybermonk.com with no admin role, for Wren and the errand agents to read and send mail as themselves (never as Sami). Every tier is Gmail alone (no Drive, Docs, Sheets or Calendar), uses the older External client \"gws personal\" of the personal project (number 1092431965353), which no personal tier uses, and releases its agent-tier key with no approval step",
     "tiers": {
       "read": {
         "command": ["sh", "-c", ". \"${DOTFILES_DIR:-$HOME/.dotfiles}/agent-secrets/broker-url.sh\" && exec agent-secrets \"$@\"", "agent-secrets", "GWS_WREN_READ_OAUTH", "--reason", "gws wren read", "--"],
-        "description": "gmail.readonly only: read and search mail; no approval: the credential broker gives it at once to the sessions of the machine whose service owns the key, as oryx's broker does to oryx's sessions"
+        "description": "gmail.readonly only: read and search mail. No approval: a machine's broker gives it at once to that machine's own sessions, where the key belongs to the machine's service, as on oryx"
       },
       "modify": {
         "command": ["secrets", "GWS_WREN_MODIFY_OAUTH", "--"],
