@@ -11,6 +11,9 @@ AGENT_SECRETS_* variable, a fresh HOME and a recording client first on PATH, and
 broker.env's URL, the secret name first, and the command's own reason, never the placeholder "no reason given"
 that a deleted wrapper wrote in a caller's place. Two planted commands, one without the loader and
 one with the placeholder, show that each check fails on the defect it is for.
+
+The personal and wren mailbox commands must ask the broker for the names their gws tiers ask, both
+after the client and after mailbox __mint --env.
 """
 
 from __future__ import annotations
@@ -22,10 +25,12 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from typing import cast
 
 DOTFILES = Path(__file__).resolve().parents[2]
 COMMITTED_URL = (DOTFILES / "agent-secrets" / "broker.env").read_text().split("AGENT_SECRETS_URL=", 1)[1].split()[0]
 PLACEHOLDER = "no reason given"
+MAILBOX_GWS_TIERS = {"read_credential_cmd": "read", "write_credential_cmd": "modify", "send_credential_cmd": "send"}
 
 CLIENT = r"""#!/bin/sh
 for arg do printf '%s\n' "$arg"; done > "$CLIENT_LOG"
@@ -119,6 +124,30 @@ def gws_broker_tiers() -> list[tuple[str, str, list[str]]]:
     return tiers
 
 
+def asked_name(command: list[str]) -> str:
+    """The name a command asks the broker for: the argument after its client, agent-secrets or secrets."""
+    return next(command[i + 1] for i, arg in enumerate(command) if arg in ("agent-secrets", "secrets"))
+
+
+def mailbox_gws_name_problems(account: str, key: str, command: list[str]) -> list[str]:
+    """A personal or wren mailbox command asks the broker for the name its gws tier asks (the read tier
+    for read_credential_cmd, modify for write_credential_cmd, send for send_credential_cmd), and
+    mailbox __mint --env reads that name."""
+    tier = cast(list[str], json.loads((DOTFILES / "gws" / "accounts.json").read_text())[account]["tiers"][MAILBOX_GWS_TIERS[key]]["command"])
+    want, asked, env = asked_name(tier), asked_name(command), command[command.index("--env") + 1]
+    found: list[str] = []
+    if asked != want:
+        found.append(f"mailbox {account} {key} asks the broker for {asked}, and its gws tier asks for {want}")
+    if env != want:
+        found.append(f"mailbox {account} {key} reads {env} after mailbox __mint --env, and its gws tier asks for {want}")
+    return found
+
+
+def mailbox_gws_commands() -> list[tuple[str, str, list[str]]]:
+    mailbox = tomllib.loads((DOTFILES / "mailbox.toml").read_text())
+    return [(account, key, cast(list[str], mailbox["accounts"][account][key])) for account in ("personal", "wren") for key in MAILBOX_GWS_TIERS]
+
+
 class BrokerCallersTest(unittest.TestCase):
     def test_there_are_commands_to_check(self) -> None:
         self.assertEqual(len(broker_commands()), 17, sorted(broker_commands()))
@@ -147,7 +176,7 @@ class BrokerCallersTest(unittest.TestCase):
 
     def test_a_mailbox_command_that_reads_another_name_is_caught(self) -> None:
         command = broker_commands()["mailbox personal read_credential_cmd"]
-        planted = command[: command.index("--env") + 1] + ["GWS_PERSONAL_READ_OAUTH"]
+        planted = command[: command.index("--env") + 1] + ["SAMI_GWS_PERSONAL_READ_OAUTH"]
         self.assertTrue(any("mailbox __mint --env reads" in problem for problem in problems(planted)))
 
     def test_each_gws_tier_asks_for_the_name_gws_accounts_reads(self) -> None:
@@ -161,6 +190,19 @@ class BrokerCallersTest(unittest.TestCase):
         name = command.index("agent-secrets") + 1
         planted = command[:name] + ["SAMI_" + command[name]] + command[name + 1 :]
         self.assertTrue(any("gws-accounts reads" in problem for problem in gws_tier_name_problems(account, tier, planted)))
+
+    def test_each_personal_and_wren_mailbox_command_asks_for_its_gws_tier_s_name(self) -> None:
+        self.assertEqual(len(mailbox_gws_commands()), 6)
+        for account, key, command in mailbox_gws_commands():
+            with self.subTest(account=account, command=key):
+                self.assertEqual(mailbox_gws_name_problems(account, key, command), [])
+
+    def test_a_mailbox_command_that_asks_for_another_name_than_its_gws_tier_is_caught(self) -> None:
+        command = broker_commands()["mailbox personal read_credential_cmd"]
+        planted = list(command)
+        planted[command.index("agent-secrets") + 1] = planted[command.index("--env") + 1] = "SAMI_GWS_PERSONAL_READ_OAUTH"
+        found = mailbox_gws_name_problems("personal", "read_credential_cmd", planted)
+        self.assertEqual(sum("and its gws tier asks" in problem for problem in found), 2, found)
 
 
 if __name__ == "__main__":
