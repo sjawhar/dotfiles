@@ -9,7 +9,7 @@ Run one issue as Legion would, in one session: you are the architect, and each t
 
 **Done when:** each plan task is done or removed by a spec version the issue owner approved, each requirement works on its real surface at the merged head, the issue is `done`, and, in goal mode, you called `goal({op:"complete"})`.
 
-Where `subagent-driven-development` or `executing-plans` disagrees, follow this skill; a lead reads only step 5; when another session already architects the issue, you are a lead and report to it.
+Where `subagent-driven-development` or `executing-plans` disagrees, follow this skill; a lead reads only step 5; when another session holds the issue's claim, you are a lead and report to it.
 
 ## 1. Hold the goal
 
