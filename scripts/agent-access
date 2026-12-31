@@ -81,7 +81,7 @@ check_github_app() {
     f="$(find "$dir" -maxdepth 1 -name 'covered-*.json' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2-)"
     if [[ -z "$f" ]]; then
         row github_app unknown - - "ls $dir/covered-*.json" \
-            "no installation discovered yet this host; shims/gh mints on first push/API call. Personal gh login is refused by design."
+            "no installation discovered yet this host; gh-app-token mints on the first push or gh call (knives gh asks it). Personal gh login is refused by design."
         return
     fi
     if ! owners="$(jq -rn 'input | if type == "object" then keys | join(", ") else error("not a JSON object") end' "$f" 2>/dev/null)"; then
