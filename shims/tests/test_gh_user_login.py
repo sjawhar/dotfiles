@@ -15,6 +15,7 @@ that hands gh the App's token, as `knives gh` does for a routed call.
 import json
 import os
 import shutil
+import socket
 import socketserver
 import subprocess
 import tempfile
@@ -31,6 +32,7 @@ AGENT_SESSION = DOTFILES / "scripts" / "agent-session"
 USER_TOKEN = "gho_FAKEUSERTOKEN0000000000000000000000"
 APP_TOKEN = "ghs_FAKEAPPTOKEN00000000000000000000000"
 READ_TOKEN = "ghs_FAKEPUBLICREADTOKEN0000000000000000"
+CALLER_TOKEN = "fake-caller-token-for-this-test"
 HEAD = "556750abe84e20ed2e431d7dcf4b029df4d7bd9a"
 REVIEW = ["pr", "review", "1178", "-R", "o/r", "--approve", "--body", "VERDICT: APPROVE"]
 COMMENT = ["pr", "comment", "1178", "-R", "o/r", "--body", "VERDICT: APPROVE"]
@@ -198,6 +200,67 @@ class UserLogin(unittest.TestCase):
         self.assertNotIn(USER_TOKEN, (agent_cfg / "hosts.yml").read_text())
         self.assertEqual(oct((agent_cfg / "hosts.yml").stat().st_mode & 0o777), "0o600")
         self.assertEqual(os.readlink(agent_cfg / "config.yml"), str(self.home / ".config" / "gh" / "config.yml"))
+
+    def test_a_login_in_the_users_config_yml_is_refused_before_gh_runs(self):
+        """gh reads the logins of a hosts entry in config.yml in place of those of hosts.yml, and scripts/gh-agent-config
+        links the agent config's config.yml to the user's. The control: gh past the shim, with the agent config the
+        generator made from a user config.yml that holds a login, sends that login's token. Through the shim each
+        agent call is refused before gh runs, a routed one too, and gh auth status names no placeholder login, so the
+        agentbox doctor's check fails. The last control: a config.yml that names hosts and holds a backslash anywhere
+        but in a top-level key routes the comment to the App as before."""
+        user_config = self.home / ".config" / "gh" / "config.yml"
+        settings = user_config.read_text()
+        user_config.write_text(settings + f"hosts:\n    github.com:\n        user: fake-user\n"
+                                          f"        oauth_token: {USER_TOKEN}\n")
+        agent_cfg = Path(self.agent_config_dir())
+        self.assertEqual(os.readlink(agent_cfg / "config.yml"), str(user_config))
+        result, sent = self.run_gh(["api", "user"], self.kernel_path, GH_CONFIG_DIR=str(agent_cfg), **self.agent)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({r["token"] for r in sent}, {USER_TOKEN})
+        for argv in (["api", "user"], COMMENT, ["auth", "status"]):
+            with self.subTest(argv=argv):
+                result, sent = self.run_gh(argv, self.shim_path, **self.agent)
+                self.assertEqual(sent, [])
+                self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+                self.assertIn("gh shim: REFUSED", result.stderr)
+                self.assertIn(f"{agent_cfg / 'config.yml'} has a hosts entry", result.stderr)
+                self.assertNotIn(USER_TOKEN, result.stderr)
+                self.assertNotIn("no-user-login-in-agent-sessions", result.stderr)
+        user_config.write_text(settings + 'aliases:\n    hosts: api meta\neditor: "vim -c \\"set nowrap\\""\n')
+        result, sent = self.run_gh(COMMENT, self.shim_path, **self.agent)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({r["token"] for r in sent}, {APP_TOKEN})
+
+    def test_gh_auth_status_with_a_callers_token_reads_no_login_planted_where_the_shim_once_looked(self):
+        """With a caller's token the shim runs gh auth status with a gh config of its own that holds no login. It once
+        named the fixed directory gh-agent/no-login: a review made that a link to the user's gh config, and gh sent the
+        user's token to GitHub to check it, and with a login stored there gh auth status --json hosts --show-token
+        printed that token. The shim now gives gh a new private directory, which it removes when gh exits. With no
+        config, gh would ask api.github.com; a proxy on a port that refuses connections keeps every request here."""
+        agent_cfg = Path(self.agent_config_dir())
+        refuser = socket.socket()
+        self.addCleanup(refuser.close)
+        refuser.bind(("127.0.0.1", 0))
+        proxy = f"http://127.0.0.1:{refuser.getsockname()[1]}"
+        path = os.pathsep.join(entry for entry in self.shim_path.split(os.pathsep) if entry != str(self.bin))
+        fixed = agent_cfg / "no-login"
+        for planted in ("a link to the user's gh config", "a stored login"):
+            if planted == "a stored login":
+                fixed.unlink()
+                fixed.mkdir()
+                shutil.copy(self.home / ".config" / "gh" / "hosts.yml", fixed / "hosts.yml")
+                (fixed / "config.yml").write_text(f'version: "1"\nhttp_unix_socket: {self.sock}\n')
+            else:
+                fixed.symlink_to(self.home / ".config" / "gh")
+            for argv in (["auth", "status"], ["auth", "status", "--json", "hosts", "--show-token"]):
+                with self.subTest(planted=planted, argv=argv):
+                    before = sorted(self.tmp.iterdir())
+                    result, sent = self.run_gh(argv, path, GH_TOKEN=CALLER_TOKEN, HTTPS_PROXY=proxy, **self.agent)
+                    self.assertEqual(sent, [])
+                    self.assertNotIn(USER_TOKEN, result.stdout + result.stderr)
+                    self.assertNotIn("fake-user", result.stdout + result.stderr)
+                    self.assertIn("GH_TOKEN", result.stdout + result.stderr)
+                    self.assertEqual(sorted(self.tmp.iterdir()), before, "the shim left gh's config directory behind")
 
     def test_the_shim_routes_a_comment_to_the_app(self):
         result, sent = self.run_gh(COMMENT, self.shim_path, **self.agent)
