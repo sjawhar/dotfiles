@@ -40,15 +40,22 @@ cut_role() {
 
 for_approve() {
   awk '
-    index($0, "<!-- review_on_github:") {
-      line = $0
-      if (sub(/ <!-- review_on_github: approve -->$/, "", line)) { out = out line "\n"; next }
-      if ($0 ~ / <!-- review_on_github: comment -->$/) next
-      print "a review_on_github marker names neither approve nor comment: " $0 > "/dev/stderr"
-      bad = 1
-      next
+    function ends(line, tail) {
+      return length(line) >= length(tail) && substr(line, length(line) - length(tail) + 1) == tail
     }
-    { out = out $0 "\n" }
+    function variant(name, keep, drop,   tail) {
+      if (!index($0, "<!-- " name ":")) return 0
+      tail = " <!-- " name ": " keep " -->"
+      if (ends($0, tail)) { out = out substr($0, 1, length($0) - length(tail)) "\n"; return 1 }
+      if (ends($0, " <!-- " name ": " drop " -->")) return 1
+      print "a " name " marker names neither " keep " nor " drop ": " $0 > "/dev/stderr"
+      bad = 1
+      return 1
+    }
+    {
+      if (variant("review_on_github", "approve", "comment") || variant("task_by_command", "yes", "no")) next
+      out = out $0 "\n"
+    }
     END {
       if (bad) exit 1
       if (index(out, "<!--")) { print "the brief still holds <!--" > "/dev/stderr"; exit 1 }
