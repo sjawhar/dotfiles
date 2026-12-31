@@ -35,7 +35,7 @@ _.path = ['{{ env.DOTFILES_DIR | default(value=env.HOME ~ "/.dotfiles") }}/shims
 
 [tools]
 "github:sjawhar/jj" = "0.48.0-sami.20261222-222557"
-"github:sjawhar/knives" = "7.8.1"
+"github:sjawhar/knives" = "7.8.3"
 "github:cybermonklabs/legion" = "legion-v30.26.0"
 "github:sjawhar/oh-my-pi" = "18.18.6-sami.20261230-200402"
 "github:syncthing/syncthing" = "2.1.7"
