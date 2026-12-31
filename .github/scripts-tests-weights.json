@@ -76,7 +76,6 @@
   "scripts/tests/test_box_ssh_config.py": 0.1,
   "scripts/tests/test_broker_callers.py": 0.1,
   "scripts/tests/test_browser_capture.py": 1.0,
-  "scripts/tests/test_bulk_copy_cgroup_guard.py": 2.4,
   "scripts/tests/test_cache_config_installer.py": 1.3,
   "scripts/tests/test_chathub_installer.py": 6.5,
   "scripts/tests/test_claude_plugins_update.py": 4.1,
