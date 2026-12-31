@@ -27,6 +27,7 @@ from pathlib import Path
 SHIMS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SHIMS.parent / "scripts" / "tests"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bounded_launch import BoundedTestCase  # noqa: E402
 from gce_metadata_stub import MetadataStub  # noqa: E402
 from stdin_cases import SSH_CONNECTION, SSH_TTY, run_with_tty, run_without_tty  # noqa: E402
 
@@ -2249,41 +2250,41 @@ class GcloudShimCopiesOnPath(unittest.TestCase):
             self.assertEqual((result.returncode, result.stdout), (0, "REAL-GCLOUD-RAN\n"), result.stderr)
 
 
-class GcloudSharedConfig(unittest.TestCase):
+class GcloudSharedConfig(BoundedTestCase):
     """Every gcloud call, an agent session's included, runs on the shared ~/.config/gcloud: the shim leaves
     CLOUDSDK_CONFIG as the caller set it and makes no copy of the directory, neither in the session's scratch
     ($AGENT_SESSION_SCRATCH/gcloud) nor, for an agentbox session, in $XDG_RUNTIME_DIR/gcloud-session/<session>. Sami
-    decided on 2026-12-31 to remove the per-session copy that the shim made from 2026-11-03."""
+    decided on 2026-12-31 to remove the per-session copy that the shim made from 2026-11-03. The shared directory
+    exists, as a real one does: without it the shim before that change made no copy, and the subtests would pass
+    on it."""
 
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        root = Path(self.tmp.name)
-        write_stub(root, "gcloud", 'echo "CLOUDSDK_CONFIG=${CLOUDSDK_CONFIG:-<unset>}"')
-        origin = root / "home" / ".config" / "gcloud"
+        super().setUp()
+        write_stub(self.root, "gcloud", 'echo "CLOUDSDK_CONFIG=${CLOUDSDK_CONFIG:-<unset>}"')
+        origin = self.root / "home" / ".config" / "gcloud"
         (origin / "configurations").mkdir(parents=True)
         (origin / "configurations" / "config_default").write_text("[core]\naccount = a@p.iam.gserviceaccount.com\n")
         (origin / "active_config").write_text("default")
-        self.scratch = root / "scratch"
+        self.scratch = self.root / "scratch"
         self.scratch.mkdir(mode=0o700)
-        self.runtime = root / "runtime"
+        self.runtime = self.root / "runtime"
         self.runtime.mkdir(mode=0o700)
-        self.env = {"PATH": f"{root}:{SHIMS}:/usr/bin:/bin", "HOME": str(root / "home"),
+        self.env = {"PATH": f"{self.root}:{SHIMS}:/usr/bin:/bin", "HOME": str(self.root / "home"),
                     "GCE_METADATA_HOST": "127.0.0.1:9", "OMP_SESSION_ID": "01a00000-0000-7000-8000-000000000000"}
 
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
-
     def run_shim(self, args: list[str], **extra: str) -> str:
-        result = subprocess.run([str(SHIMS / "gcloud"), *args], capture_output=True, text=True,
-                                env={**self.env, **extra}, timeout=300, check=False)
+        result = self.launch([str(SHIMS / "gcloud"), *args], env={**self.env, **extra})
         self.assertEqual(result.returncode, 0, result.stderr)
-        line = next(x for x in result.stdout.splitlines() if x.startswith("CLOUDSDK_CONFIG="))
+        line = next((x for x in result.stdout.splitlines() if x.startswith("CLOUDSDK_CONFIG=")), None)
+        if line is None:
+            self.fail(f"the stub gcloud never ran: stdout {result.stdout!r}, stderr {result.stderr!r}")
         return line.removeprefix("CLOUDSDK_CONFIG=")
 
     def test_agent_sessions_run_on_the_shared_directory(self) -> None:
         sessions = ({"AGENT_SESSION_SCRATCH": str(self.scratch)},
                     {"AGENTBOX_BOX": "agentbox-0123", "XDG_RUNTIME_DIR": str(self.runtime)},
-                    {"AGENTBOX_SESSION": "1", "XDG_RUNTIME_DIR": str(self.runtime)})
+                    {"AGENTBOX_SESSION": "1", "XDG_RUNTIME_DIR": str(self.runtime)},
+                    {"AGENTBOX_BOX": "agentbox-0123", "AGENTBOX_SESSION": "1", "XDG_RUNTIME_DIR": str(self.runtime)})
         for session in sessions:
             for args in (["auth", "print-access-token"], ["storage", "ls"]):
                 with self.subTest(session=session, args=args):
@@ -2292,7 +2293,7 @@ class GcloudSharedConfig(unittest.TestCase):
         self.assertEqual(list(self.runtime.iterdir()), [])
 
     def test_a_callers_own_configuration_directory_passes_through(self) -> None:
-        own = str(Path(self.tmp.name) / "own")
+        own = str(self.root / "own")
         self.assertEqual(self.run_shim(["auth", "list"], CLOUDSDK_CONFIG=own,
                                        AGENT_SESSION_SCRATCH=str(self.scratch)), own)
 
