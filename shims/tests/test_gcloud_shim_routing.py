@@ -1543,6 +1543,7 @@ class GkeDnsEndpoint(BoundedTestCase):
             ("indented", f"[core]\n  project = {self.PROJECT}\n"),
             ("no-newline", f"[core]\nproject = {self.PROJECT}"),
             ("other-section", f"[core]\nproject = other-project\n[compute]\nproject = {self.PROJECT}\n"),
+            ("colon", f"[core]\nproject: {self.PROJECT}\n"),
         ):
             (configs / f"config_{name}").write_text(text, encoding="utf-8")
         self.env = {"PATH": f"{bin_dir}:{SHIMS}:/usr/bin:/bin", "HOME": str(self.home), "TMPDIR": str(self.tmpdir),
@@ -1569,6 +1570,7 @@ class GkeDnsEndpoint(BoundedTestCase):
             ({}, ["--configuration", "infra", *get, "theorem-us-central1", "--region", "us-central1"], None),
             ({}, ["--configuration=indented", *get, "dispatch", "--region", "us-west1"], None),
             ({}, ["--configuration=no-newline", *get, "dispatch", "--region", "us-west1"], None),
+            ({}, ["--configuration=colon", *get, "dispatch", "--region", "us-west1"], None),
             ({"KUBECONFIG": "/tmp/mine"}, [*get, "dispatch", "--region", "us-west1", "--project", self.PROJECT], None),
             ({}, [*get, "dispatch", "--region", "us-west1", "--project", self.PROJECT, "--kubecontext-override", "mine"],
              None),
