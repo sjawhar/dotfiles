@@ -1123,7 +1123,18 @@ describe("a shell that the first two /proc listings showed before it opened the 
 		const verdict = await g.toolCall("write", { path: "victim.sh", content: NEW }, dir);
 		if (!verdict?.block) fs.writeFileSync(script, NEW);
 		if (!released) fs.writeFileSync(hold, "go\n");
-		fs.writeFileSync(gate, "go\n");
+		const until2 = performance.now() + 5_000;
+		for (;;) {
+			try {
+				const fd = fs.openSync(gate, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+				fs.writeSync(fd, "go\n");
+				fs.closeSync(fd);
+				break;
+			} catch {
+				if (shell.exitCode !== null || performance.now() > until2) break;
+				await Bun.sleep(10);
+			}
+		}
 		for (;;) {
 			const { value, done } = await reader.read();
 			if (done) break;
