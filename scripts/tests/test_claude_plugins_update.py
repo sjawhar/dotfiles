@@ -72,6 +72,8 @@ def save():
 def key(source):
     if source["source"] == "settings":
         return source["name"]
+    if source["source"] == "git":
+        return source["url"]
     return source["repo"] + ("#" + source["ref"] if source.get("ref") else "")
 
 
@@ -110,7 +112,9 @@ elif args[:3] == ["plugin", "marketplace", "add"]:
     # A source no registration holds is registered under the name its catalog gives now, beside a
     # registration of its old name from another source.
     name = state["catalogs"][key(source)]["name"]
-    if name in declared and declared[name] != source:
+    # FAKE_CLAUDE_ADD_IGNORES_DECLARATIONS stands for a Claude Code that adds a catalog whose name
+    # settings.json declares from another source, where 2.1.316 refuses it.
+    if name in declared and declared[name] != source and not os.environ.get("FAKE_CLAUDE_ADD_IGNORES_DECLARATIONS"):
         refuse(f'Cannot add marketplace "{name}": its source doesn\'t match its extraKnownMarketplaces entry')
     fetch_catalog(name, source)
     # Claude Code declares the marketplace it adds in the user settings, and writes the whole file
@@ -197,6 +201,9 @@ GARDEN = {"source": "github", "repo": "gardener/catalog"}
 PINNED_BEFORE = {"source": "github", "repo": "example-org/pinned"}
 PINNED = {**PINNED_BEFORE, "ref": "v2"}
 ABSENT = {"source": "github", "repo": "example-org/absent"}
+# The overlay's value names the repositories whose catalogs its installer owns.
+SOURCES = "CLAUDE_OVERLAY_MARKETPLACE_SOURCES"
+CATALOG = "example-org/team-catalog"
 
 # .claude/settings.json's enabledPlugins names claude-plugins-official, which Claude Code registers
 # by itself and extraKnownMarketplaces does not declare.
@@ -616,7 +623,7 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         gives planting 0.5.0 as only .claude-plugin/plugin.json, and planting 0.4.0 is installed with a
         skill. With no overlay, and with an overlay that owns another marketplace, the run fetches the
         catalog and updates planting with no scope, as main does."""
-        for case, lines in {"no overlay": (), "an overlay that owns another": ("CLAUDE_OVERLAY_MARKETPLACES=team-skills",)}.items():
+        for case, lines in {"no overlay": (), "an overlay that owns another": (f"{SOURCES}={TEAM['repo']}",)}.items():
             with self.subTest(case):
                 self.prepare_manifest_only_release("garden-tools", GARDEN, "planting", ("0.4.0", "0.5.0"))
                 if lines:
@@ -644,7 +651,7 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
             TEAM["repo"]: {"name": "team-skills", "sha": "b" * 40, "plugins": {"engineering": "9.9.9"}},
             "example-org/team-mirror#v2": {"name": "team-mirror", "sha": "e" * 40, "plugins": {"verification": "0.2.0"}},
         })
-        self.with_overlay('CLAUDE_OVERLAY_MARKETPLACES="team-skills team-mirror"')
+        self.with_overlay(f'{SOURCES}="{TEAM["repo"]} {mirror["repo"]}"')
         settings = (self.checkout / ".claude" / "settings.json").read_bytes()
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -662,7 +669,7 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         self.assertEqual((self.checkout / ".claude" / "settings.json").read_bytes(), settings)
 
     def test_without_the_overlays_value_the_run_owns_every_marketplace(self) -> None:
-        """With no overlay, or an env.sh without CLAUDE_OVERLAY_MARKETPLACES, team-skills is the run's,
+        """With no overlay, or an env.sh without CLAUDE_OVERLAY_MARKETPLACE_SOURCES, team-skills is the run's,
         as on main: its catalog is fetched and engineering is updated to its manifest-only release with
         no scope. dotfiles_overlay_missing says in one line that the value is missing."""
         for case, lines in {"no overlay": (), "an env.sh without the name": ("OTHER_VALUE=example.com",)}.items():
@@ -676,12 +683,12 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
                 self.assertEqual(self.installed()["engineering@team-skills"]["version"], "9.9.9")
                 said = [line for line in r.stderr.splitlines() if MISSING in line]
                 self.assertEqual(len(said), 1, r.stderr)
-                self.assertIn("CLAUDE_OVERLAY_MARKETPLACES", said[0])
+                self.assertIn(SOURCES, said[0])
                 self.assertNotIn(OWNED, r.stdout)
 
     def test_the_callers_value_wins_over_the_overlays(self) -> None:
-        """env.sh names team-skills and the caller names garden-tools: garden-tools is left to the
-        overlay's installer, and team-skills, stale, is fetched and its plugin updated."""
+        """env.sh names team-skills's source and the caller names garden-tools's: garden-tools is left
+        to the overlay's installer, and team-skills, stale, is fetched and its plugin updated."""
         self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()},
                        "team-skills": (TEAM, LONG_AGO), "garden-tools": (GARDEN, LONG_AGO)})
         self.install({**self.current(), "helper@team-skills": ("0.1.0", "c" * 40),
@@ -691,8 +698,8 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
             TEAM["repo"]: {"name": "team-skills", "sha": "b" * 40, "plugins": {"helper": "0.2.0"}},
             GARDEN["repo"]: {"name": "garden-tools", "sha": "e" * 40, "plugins": {"planting": "0.5.0"}},
         })
-        self.with_overlay("CLAUDE_OVERLAY_MARKETPLACES=team-skills")
-        self.env["CLAUDE_OVERLAY_MARKETPLACES"] = "garden-tools"
+        self.with_overlay(f"{SOURCES}={TEAM['repo']}")
+        self.env[SOURCES] = GARDEN["repo"]
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.calls(), ["plugin marketplace update team-skills", "plugin update helper@team-skills"])
@@ -703,60 +710,170 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         self.assertIn("garden-tools", said[0])
         self.assertNotIn(MISSING, r.stderr)
 
-    def prepare_moved_pin(self, catalog: str, owned_from: Mapping[str, str] | None = None) -> bytes:
+    def owned_lines(self, r: subprocess.CompletedProcess[str], name: str) -> list[str]:
+        """The lines of R's stdout that say the overlay owns NAME."""
+        return [line for line in r.stdout.splitlines() if line.startswith(f"claude-plugins-update: {name}: {OWNED}")]
+
+    def test_the_overlays_source_under_another_name_is_left_to_its_installer(self) -> None:
+        """The red team's case: the overlay's catalog is registered as team-verification, a name no
+        list holds, stale, with engineering 0.1.0 installed and 9.9.9 in the catalog. The value names
+        its source, so the run makes no call for it and says so in one line; claude-plugins-official,
+        stale too, is fetched and its plugin updated."""
+        team = {"source": "github", "repo": CATALOG}
+        self.register({**{name: (source, LONG_AGO if name == "claude-plugins-official" else FRESH)
+                          for name, source in REGISTERED.items()}, "team-verification": (team, LONG_AGO)})
+        self.install({**self.current(), "engineering@team-verification": ("0.1.0", "a" * 40)})
+        self.declare(DECLARED, {**ENABLED, "engineering@team-verification": True})
+        self.set_state(catalogs={**CATALOGS, CATALOG: {
+            "name": "team-verification", "sha": "b" * 40, "plugins": {"engineering": "9.9.9"}}})
+        self.with_overlay(f"{SOURCES}={CATALOG}")
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["plugin marketplace update claude-plugins-official",
+                                        "plugin update superpowers@claude-plugins-official"])
+        self.assertEqual(self.installed()["engineering@team-verification"]["version"], "0.1.0")
+        said = self.owned_lines(r, "team-verification")
+        self.assertEqual(len(said), 1, r.stdout)
+        self.assertIn(CATALOG, said[0])
+        self.assertIn("1 of 5 marketplaces fetched; the others needed nothing", r.stdout)
+
+    def test_each_github_url_of_an_owned_source_is_owned_and_a_longer_name_is_not(self) -> None:
+        """A git registration of the overlay's repository is the overlay's under each of the three
+        URL forms, with and without ".git" and a trailing "/". A repository whose name only starts
+        with the owned one (example-org/team-catalog-other), as a git URL or a github source, is not:
+        the run fetches it and updates its plugin."""
+        owned = {f"team-{i}": {"source": "git", "url": prefix + CATALOG + suffix}
+                 for i, (prefix, suffix) in enumerate((prefix, suffix)
+                                                      for prefix in ("https://github.com/", "git@github.com:", "ssh://git@github.com/")
+                                                      for suffix in ("", ".git", "/", ".git/"))}
+        other = {"other-url": {"source": "git", "url": f"https://github.com/{CATALOG}-other.git"},
+                 "other-repo": {"source": "github", "repo": f"{CATALOG}-other"}}
+        self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()},
+                       **{name: (source, LONG_AGO) for name, source in {**owned, **other}.items()}})
+        self.install({**self.current(), **{f"helper@{name}": ("0.1.0", "a" * 40) for name in {**owned, **other}}})
+        self.set_state(catalogs={
+            **CATALOGS,
+            **{source["url"]: {"name": name, "sha": "b" * 40, "plugins": {"helper": "0.2.0"}} for name, source in owned.items()},
+            other["other-url"]["url"]: {"name": "other-url", "sha": "c" * 40, "plugins": {"helper": "0.3.0"}},
+            other["other-repo"]["repo"]: {"name": "other-repo", "sha": "d" * 40, "plugins": {"helper": "0.4.0"}},
+        })
+        self.with_overlay(f"{SOURCES}={CATALOG}")
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(self.calls()), sorted([
+            "plugin marketplace update other-url", "plugin update helper@other-url",
+            "plugin marketplace update other-repo", "plugin update helper@other-repo"]))
+        for name, source in owned.items():
+            with self.subTest(url=source["url"]):
+                self.assertEqual(len(self.owned_lines(r, name)), 1, r.stdout)
+                self.assertEqual(self.installed()[f"helper@{name}"]["version"], "0.1.0")
+        self.assertEqual((self.installed()["helper@other-url"]["version"],
+                          self.installed()["helper@other-repo"]["version"]), ("0.3.0", "0.4.0"))
+        self.assertEqual(self.owned_lines(r, "other-url") + self.owned_lines(r, "other-repo"), [])
+
+    def test_a_declaration_of_an_owned_source_is_not_added(self) -> None:
+        """settings.json declares team-declared from the overlay's repository at a tag. With no
+        registration of that name, and with a registration of it from another source (a moved pin
+        that main would add), the run adds nothing, says so in one line, and leaves settings.json."""
+        for case, registered in {"declared only": None, "declared over another source": FOREIGN}.items():
+            with self.subTest(case):
+                self.declare({**DECLARED, "team-declared": {"source": {"source": "github", "repo": CATALOG, "ref": "v3"}}})
+                self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()},
+                               **({"team-declared": (registered, FRESH)} if registered else {})})
+                self.set_state(catalogs={**CATALOGS, f"{CATALOG}#v3": {
+                    "name": "team-declared", "sha": "b" * 40, "plugins": {"helper": "0.2.0"}}})
+                self.with_overlay(f"{SOURCES}={CATALOG}")
+                self.log.unlink(missing_ok=True)
+                settings = (self.checkout / ".claude" / "settings.json").read_bytes()
+                r = self.update()
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.calls(), [])
+                said = self.owned_lines(r, "team-declared")
+                self.assertEqual(len(said), 1, r.stdout)
+                self.assertIn(CATALOG, said[0])
+                self.assertEqual(self.known().get("team-declared", {}).get("source"), registered)
+                self.assertEqual((self.checkout / ".claude" / "settings.json").read_bytes(), settings)
+                self.assertIn("0 of 5 marketplaces fetched; the others needed nothing", r.stdout)
+
+    def test_an_enabled_plugin_of_an_owned_name_is_not_installed(self) -> None:
+        """legion-plugins is registered from the overlay's repository, and settings.json declares it
+        inline with claude-envoy pinned and enabled but not installed, which main would install. The
+        run makes no call and installs nothing."""
+        name = "legion-plugins"
+        self.declare({name: {"source": {"source": "settings", "name": name, "plugins": [{
+            "name": "claude-envoy", "source": {"source": "npm", "package": "@sjawhar/claude-envoy", "version": "14.0.0"},
+        }]}}}, {f"claude-envoy@{name}": True})
+        self.register({name: ({"source": "github", "repo": CATALOG}, FRESH)})
+        self.install({})
+        self.set_state(catalogs={name: {"name": name, "sha": "7" * 40, "plugins": {"claude-envoy": "14.0.0"}}})
+        self.with_overlay(f"{SOURCES}={CATALOG}")
+        r = self.update()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertNotIn(f"claude-envoy@{name}", self.installed())
+        self.assertEqual(len(self.owned_lines(r, name)), 1, r.stdout)
+
+    def prepare_moved_pin(self, catalog: str, absent: bool = True) -> bytes:
         """pinned-market, registered from example-org/pinned, is declared at the tag v2, whose catalog
         calls itself CATALOG; formatter@pinned-market 1.0.0 is installed. The overlay's env.sh owns
-        absent-market, registered from OWNED_FROM, or by nobody. Returns settings.json's bytes."""
-        self.declare({**DECLARED, "pinned-market": {"source": PINNED}})
+        example-org/absent, which absent-market is registered from (ABSENT), or only declared from.
+        Returns settings.json's bytes."""
+        self.declare({**DECLARED, "pinned-market": {"source": PINNED},
+                      **({} if absent else {"absent-market": {"source": ABSENT}})})
         self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()},
                        "pinned-market": (PINNED_BEFORE, FRESH),
-                       **({"absent-market": (owned_from, FRESH)} if owned_from is not None else {})})
+                       **({"absent-market": (ABSENT, FRESH)} if absent else {})})
         self.install({**{p: v for p, v in self.current().items() if p.rpartition("@")[2] in REGISTERED},
                       "formatter@pinned-market": ("1.0.0", "a" * 40)})
         self.set_state(catalogs={**CATALOGS, "example-org/pinned#v2": {
             "name": catalog, "sha": "b" * 40, "plugins": {"formatter": "2.0.0"}}})
-        self.with_overlay("CLAUDE_OVERLAY_MARKETPLACES=absent-market")
+        self.with_overlay(f"{SOURCES}={ABSENT['repo']}")
         self.log.unlink(missing_ok=True)
         return (self.checkout / ".claude" / "settings.json").read_bytes()
 
-    def test_an_add_whose_catalog_names_an_unregistered_owned_marketplace_is_taken_back(self) -> None:
+    def test_an_add_that_replaces_an_owned_registration_is_taken_back_and_fails(self) -> None:
         """pinned-market's pin moved to example-org/pinned#v2, whose catalog calls itself
-        absent-market: a name the overlay owns and nobody registered. The add registers absent-market
-        and declares it in settings.json, so the run removes that registration, puts settings.json
+        absent-market, which the overlay's installer registered from the overlay's source. The add
+        registers example-org/pinned#v2 there: the run leaves that registration, puts settings.json
         back, updates no plugin of pinned-market, and fails in one line that names both and the
-        source. When the catalog calls itself pinned-market, the same overlay changes nothing."""
+        source. When the catalog calls itself pinned-market, the add lands on a name the overlay does
+        not own, and the run passes."""
         for catalog in ("absent-market", "pinned-market"):
             with self.subTest(catalog=catalog):
                 settings = self.prepare_moved_pin(catalog)
                 r = self.update()
                 said = [line for line in r.stdout.splitlines() if "pinned-market" in line and "absent-market" in line]
                 self.assertEqual((self.checkout / ".claude" / "settings.json").read_bytes(), settings)
-                self.assertNotIn("absent-market", self.known())
+                self.assertIn("absent-market", self.known())
                 if catalog == "pinned-market":
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     self.assertEqual(self.calls(), ["plugin marketplace add example-org/pinned#v2",
                                                     "plugin update formatter@pinned-market"])
                     self.assertEqual(self.installed()["formatter@pinned-market"]["version"], "2.0.0")
+                    self.assertEqual(self.known()["absent-market"]["source"], ABSENT)
                     self.assertEqual(said, [])
                     continue
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertEqual(self.calls(), ["plugin marketplace add example-org/pinned#v2",
-                                                "plugin marketplace remove absent-market"])
+                self.assertEqual(self.calls(), ["plugin marketplace add example-org/pinned#v2"])
                 self.assertEqual(self.known()["pinned-market"]["source"], PINNED_BEFORE)
                 self.assertEqual(self.installed()["formatter@pinned-market"]["version"], "1.0.0")
                 self.assertEqual(len(said), 1, r.stdout)
                 self.assertIn("example-org/pinned#v2", said[0])
+                self.assertIn(ABSENT["repo"], said[0])
                 self.assertIn("1 failed", r.stdout)
 
-    def test_an_add_whose_catalog_names_a_registered_owned_marketplace_leaves_it_and_fails(self) -> None:
-        """As above, but the overlay's installer had registered absent-market before the run: the run
-        removes nothing, puts settings.json back, updates no plugin of pinned-market, and fails in one
-        line."""
-        settings = self.prepare_moved_pin("absent-market", ABSENT)
+    def test_an_add_onto_a_name_declared_from_an_owned_source_is_taken_back(self) -> None:
+        """As above, but nobody registered absent-market: settings.json declares it from the overlay's
+        source, and this Claude Code adds a catalog whose name is declared from another source. The
+        add registers absent-market and declares it again, so the run removes that registration, puts
+        settings.json back, updates no plugin of pinned-market, and fails in one line."""
+        settings = self.prepare_moved_pin("absent-market", absent=False)
+        self.env["FAKE_CLAUDE_ADD_IGNORES_DECLARATIONS"] = "1"
         r = self.update()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual(self.calls(), ["plugin marketplace add example-org/pinned#v2"])
-        self.assertIn("absent-market", self.known())
+        self.assertEqual(self.calls(), ["plugin marketplace add example-org/pinned#v2",
+                                        "plugin marketplace remove absent-market"])
+        self.assertNotIn("absent-market", self.known())
         self.assertEqual((self.checkout / ".claude" / "settings.json").read_bytes(), settings)
         self.assertEqual(self.installed()["formatter@pinned-market"]["version"], "1.0.0")
         said = [line for line in r.stdout.splitlines() if "pinned-market" in line and "absent-market" in line]
@@ -765,13 +882,13 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         self.assertIn("1 failed", r.stdout)
 
     def prepare_owned_by_a_broken_overlay(self) -> Path:
-        """team-skills is stale with helper 0.1.0 installed, and the overlay's env.sh names it.
+        """team-skills is stale with helper 0.1.0 installed, and the overlay's env.sh names its source.
         Returns the checkout's copy of scripts/overlay-env.sh."""
         self.register({**{name: (source, FRESH) for name, source in REGISTERED.items()}, "team-skills": (TEAM, LONG_AGO)})
         self.install({**self.current(), "helper@team-skills": ("0.1.0", "c" * 40)})
         self.set_state(catalogs={**CATALOGS, TEAM["repo"]: {
             "name": "team-skills", "sha": "b" * 40, "plugins": {"helper": "0.2.0"}}})
-        self.with_overlay("CLAUDE_OVERLAY_MARKETPLACES=team-skills")
+        self.with_overlay(f"{SOURCES}={TEAM['repo']}")
         self.log.unlink(missing_ok=True)
         helper = self.checkout / "scripts" / OVERLAY_ENV.name
         _ = shutil.copy2(OVERLAY_ENV, helper)
@@ -788,7 +905,7 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         said = r.stderr.splitlines()
         self.assertEqual(len(said), 1, r.stderr)
         self.assertNotIn(MISSING, said[0])
-        self.assertIn(f"CLAUDE_OVERLAY_MARKETPLACES {UNREAD}", said[0])
+        self.assertIn(f"{SOURCES} {UNREAD}", said[0])
         self.assertIn(reason, said[0])
 
     def test_without_sh_the_run_owns_every_marketplace_and_says_why(self) -> None:
@@ -803,10 +920,10 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         self.assert_the_run_owns_every_marketplace(r, "sh could not start")
 
     def test_a_helper_that_exits_with_another_status_leaves_the_run_every_marketplace(self) -> None:
-        """overlay-env.sh exits 7 while it is sourced, or dotfiles_overlay_value prints team-skills and
-        returns 7: neither is a value nor a missing one."""
+        """overlay-env.sh exits 7 while it is sourced, or dotfiles_overlay_value prints team-skills's
+        source and returns 7: neither is a value nor a missing one."""
         for case, tail in {"exit while sourced": "exit 7\n",
-                           "print and return 7": "dotfiles_overlay_value() { printf '%s\\n' team-skills; return 7; }\n"}.items():
+                           "print and return 7": "dotfiles_overlay_value() { printf '%s\\n' example-org/team-skills; return 7; }\n"}.items():
             with self.subTest(case):
                 helper = self.prepare_owned_by_a_broken_overlay()
                 _ = helper.write_text(OVERLAY_ENV.read_text(encoding="utf-8") + tail, encoding="utf-8")
@@ -828,7 +945,7 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
     def test_a_value_that_is_not_utf8_leaves_the_run_every_marketplace(self) -> None:
         _ = self.prepare_owned_by_a_broken_overlay()
         _ = (self.checkout / ".secrets" / "dotfiles" / "env.sh").write_bytes(
-            b"CLAUDE_OVERLAY_MARKETPLACES=team-skills\xff\n")
+            f"{SOURCES}={TEAM['repo']}".encode() + b"\xff\n")
         r = self.update()
         self.assert_the_run_owns_every_marketplace(r, "dotfiles_overlay_value printed bytes that are not UTF-8")
 
