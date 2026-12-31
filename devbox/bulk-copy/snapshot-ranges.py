@@ -44,7 +44,7 @@ def ranges(s, e):
             sub = n // 8
             if sub < 4 << 20:
                 raise RuntimeError(f"pagelist failed at {s}: {type(last).__name__}")
-            out = []  # restart this window as 8 parts
+            out = []
             k = s
             while k <= e:
                 out += ranges(k, min(e, k + sub - 1))
@@ -65,7 +65,6 @@ with open(f"{W}/ranges.v2", "w") as fh:
     for a, b in allr:
         fh.write(f"{a} {b}\n")
 
-# Subtract what is already fetched.
 done = []
 try:
     for ln in open(f"{W}/done"):

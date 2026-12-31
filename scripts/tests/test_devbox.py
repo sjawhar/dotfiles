@@ -37,8 +37,6 @@ class Devbox(unittest.TestCase):
             self.stubs / "tailscale",
             record_call + "\nprintf '%s\\n' '{\"Peer\": {}}'",
         )
-        # The previous script starts a detached supervisor. The stub keeps a
-        # before-change test from leaving one behind.
         write_executable(self.stubs / "setsid", "exit 0")
         self.env = {
             **os.environ,

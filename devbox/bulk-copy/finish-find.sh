@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Complete a find listing that ran as sami: list, as root, the directories it could not read
-# (from the unit's journal), append them, and move NAME.find.tmp to NAME.find.
-# Usage: finish-find.sh NAME UNIT ROOT   (run in the copy directory, after UNIT ended)
 set -eu
 NAME=$1 UNIT=$2 ROOT=$3
 tmp=lists/$NAME.find.tmp

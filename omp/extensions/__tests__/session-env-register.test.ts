@@ -1,8 +1,3 @@
-// A host omp session names itself to the agent-secrets helper (dispatch://INFRA-3848), so that a
-// restart of the helper keeps the session's broker identity. Each test runs session_start in a
-// fresh process (session-env-driver.ts) with a fake `agent-secrets` first on PATH, which logs
-// each call's argv, and a listening Unix socket in place of the helper's. No test reaches this
-// machine's real helper: the child's PATH, HOME and socket are the test's own.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
@@ -20,7 +15,6 @@ let transcript = "";
 let otherTranscript = "";
 const servers: Server[] = [];
 
-/** A Unix socket listening at `file`, as the helper's would be. */
 async function listen(file: string): Promise<string> {
 	mkdirSync(path.dirname(file), { recursive: true });
 	const server = createServer();
@@ -32,17 +26,10 @@ async function listen(file: string): Promise<string> {
 }
 
 beforeEach(() => {
-	// A short prefix: a Unix socket path holds at most 107 bytes.
 	home = mkdtempSync(path.join(os.tmpdir(), "se-reg-"));
 	calls = path.join(home, "agent-secrets.calls");
 	fakeBin = path.join(home, "bin");
 	mkdirSync(fakeBin);
-	// One line per call. `identity` exits FAKE_IDENTITY_EXIT (0 by default: the caller is in a
-	// session the helper registered); session-env never asks it, so an `identity` line in the log
-	// is a failure. `register --session-id <id>` waits FAKE_REGISTER_DELAY seconds, then answers
-	// as the helper does for one process: it prints FAKE_REGISTER_ERR on stderr and exits 1 when
-	// that is set, for the id FAKE_REFUSE_ID or for every id; it refuses an id other than the one
-	// it took first; and it takes the first id it is not told to refuse.
 	writeFileSync(
 		path.join(fakeBin, "agent-secrets"),
 		[
@@ -85,10 +72,6 @@ afterEach(async () => {
 });
 
 type Started = { id: string | null; stderr: string };
-/**
- * `starts` session_start events, then, `pauseMs` later, a session_switch to each of `switches`,
- * in one fresh process; resolves once that process has exited.
- */
 async function start(
 	ctx: { kind: "main" | "sub"; file: string; starts?: number; pauseMs?: number; switches?: string[] },
 	extraEnv: Record<string, string>,
@@ -121,7 +104,6 @@ async function start(
 	return { id: exported.id, stderr: [exported.said, err].join("\n") };
 }
 
-/** The argv of each `agent-secrets` call, in order. */
 function logged(): string[] {
 	return existsSync(calls) ? readFileSync(calls, "utf8").split("\n").filter(Boolean) : [];
 }
@@ -141,22 +123,16 @@ describe("a host omp session names itself to the secrets helper", () => {
 	});
 
 	test("takesANameOfItsOwnInAPod", async () => {
-		// In a pod of Sami's image the pod's own enrollment holds the omp id as its session name,
-		// and the broker refuses a second identity under it (403 SESSION_HELD), so the helper's
-		// session takes the id with `.helper` after it.
 		const sock = await listen(path.join(home, "h.sock"));
 		const started = await start(
 			{ kind: "main", file: transcript, starts: 2 },
 			{ AGENT_SECRETS_HELPER_SOCK: sock, DOTFILES_AGENT_SECRETS_POD_DIR: path.join(home, "work", ".agent-secrets") },
 		);
-		expect(logged()).toEqual([`register --session-id ${ROOT}.helper`]);
+		expect(logged()).toEqual([`register --session-id ${ROOT}-helper`]);
 		expect(started.id).toBe(ROOT);
 	});
 
 	test("namesASessionTheLauncherDidNotRegister", async () => {
-		// identity exits 1: no launcher registered this omp (one resumed without the shims), so it
-		// has no broker identity yet. Since cybermonklabs/legion#4151 the register attaches the omp
-		// above it, this process, so the session still names itself.
 		const sock = await listen(path.join(home, "h.sock"));
 		const started = await start({ kind: "main", file: transcript }, { AGENT_SECRETS_HELPER_SOCK: sock, FAKE_IDENTITY_EXIT: "1" });
 		expect(logged()).toEqual([`register --session-id ${ROOT}`]);
@@ -164,12 +140,9 @@ describe("a host omp session names itself to the secrets helper", () => {
 	});
 
 	test.each([
-		// The fake answers in milliseconds, so a second is long after it has.
 		["after the register returned", { pauseMs: 1000 }, "0"],
 		["while the register runs", {}, "1"],
 	] as const)("keepsTheIdItNamedAcrossASessionSwitch: %s", async (_name, pause, delay) => {
-		// The helper refuses a process it has named any other id, so a second register only
-		// writes a refusal; the process keeps the broker identity it has, under ROOT.
 		const sock = await listen(path.join(home, "h.sock"));
 		const started = await start(
 			{ kind: "main", file: transcript, ...pause, switches: [otherTranscript] },
@@ -212,9 +185,6 @@ describe("a host omp session names itself to the secrets helper", () => {
 	});
 
 	test("namesOnlyTheSessionItsOwnTranscriptIs", async () => {
-		// A subagent transcript resumed on its own commits as the session it belongs to, but it
-		// runs in a process of its own: naming it would take that session's broker identity, and
-		// its grants, from another process.
 		const sock = await listen(path.join(home, "h.sock"));
 		const started = await start({ kind: "main", file: path.join(path.dirname(transcript), OWNER, "Probe.jsonl") }, { AGENT_SECRETS_HELPER_SOCK: sock });
 		expect(started.id).toBe(ROOT);
@@ -222,13 +192,8 @@ describe("a host omp session names itself to the secrets helper", () => {
 	});
 
 	test("saysAChildSessionSignsAsTheSessionItRunsInside", async () => {
-		// An omp started from inside another session's process tree (a subagent's own process, an
-		// `omp -p` review run from a session's shell) is a child of that session: the helper refuses
-		// to rename the session it is in, by design, and every agent-secrets call the child makes
-		// signs as that session. So the line says so, and neither that the child may have no broker
-		// identity nor that it should be resumed.
 		const sock = await listen(path.join(home, "h.sock"));
-		const parent = "01a299ea-608a-7f05-bda7-7378ec1cd891.helper";
+		const parent = "01a299ea-608a-7f05-bda7-7378ec1cd891-helper";
 		const started = await start(
 			{ kind: "main", file: transcript },
 			{

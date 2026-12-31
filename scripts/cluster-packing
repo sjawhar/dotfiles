@@ -28,9 +28,6 @@ import json
 import subprocess
 import sys
 
-# The manager's workers, in the order it lists them (agent-infra cluster-grants/manager.go,
-# managerWorkerNames): dispatch and theorem-us-central1 run the build Jobs, grade-us-west1 the grade
-# Jobs.
 DEFAULT_CONTEXTS = (
     "gke_theorem-agent-infra_us-west1_dispatch",
     "gke_theorem-agent-infra_us-central1_theorem-us-central1",
@@ -63,8 +60,6 @@ def mem_gib(value: str | None) -> float:
              "Pi": 1024.0**2, "Ei": 1024.0**3,
              "k": 1e3 / 1024**3, "M": 1e6 / 1024**3, "G": 1e9 / 1024**3, "T": 1e12 / 1024**3,
              "P": 1e15 / 1024**3, "E": 1e18 / 1024**3,
-             # Not a Kubernetes suffix; kept because other tools emit it and reading it as 1000
-             # is better than raising.
              "K": 1e3 / 1024**3}
     for suffix, factor in units.items():
         if value.endswith(suffix):
@@ -133,7 +128,7 @@ def main(argv=None) -> int:
     for context in options.contexts or list(DEFAULT_CONTEXTS):
         try:
             out.append(measure(context))
-        except Exception as error:  # a cluster that cannot be read is said, not guessed at
+        except Exception as error:
             print(f"cluster-packing: {error}", file=sys.stderr)
             status = 1
     if options.json:

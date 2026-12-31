@@ -42,29 +42,20 @@ from pathlib import Path
 from typing import Any, TypedDict, cast
 
 KEEP = {"comment.created", "ask.answered", "message.created", "comment.edited", "ask.created"}
-# The largest `limit` of each list the script reads, as production's GET /api/v2 names it (2026-11-30).
 PROJECTS_LIMIT = 200
 ISSUES_LIMIT = 250
 EVENTS_LIMIT = 200
-LIST_READS = 3  # the reads of a whole list, at most, when it changes during each (list_rows)
-# Dispatch's HTTP 400 codes for an `as_of` that a list cannot answer.
+LIST_READS = 3
 CUT_REFUSED = ("AS_OF_NOT_SERVED", "INVALID_AS_OF")
-# The members projects() and issues() use from their lists' rows (E2, E3; scripts/tests/dispatch_v2/calls.json's
-# `uses`): list_rows keeps a page at a cut that leaves out only other members.
 PROJECT_USES = ("key",)
 ISSUE_USES = ("key", "updated_at")
-# The API root and bearer token, resolved once by main() through dispatch_settings().
 BASE_URL = ""
 TOKEN = ""
-# The server when neither DISPATCH_URL nor dispatch.serverUrl names one, and how long a `!`
-# dispatch.token may run: envoy-client's DEFAULT_SERVER_URL and its command limit.
 DEFAULT_SERVER_URL = "http://localhost:8766"
 COMMAND_TIMEOUT_S = 10
-# JavaScript trim() and sendable() in Legion's envoy-client.
 JS_WHITESPACE = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 UNSENDABLE = re.compile(rf"[{re.escape(JS_WHITESPACE)}\x00-\x1f\x7f-\x9f]")
 NONBLANK = re.compile(f"[^{re.escape(JS_WHITESPACE)}]")
-# envoy-client's schema for each section: every key it knows and the kind of value it takes.
 SECTIONS = {
     "dispatch": {"enabled": "boolean", "serverUrl": "http", "token": "string"},
     "envoy": {

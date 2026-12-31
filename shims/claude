@@ -1,34 +1,8 @@
 #!/usr/bin/env bash
-# claude and codex wrapper (shims/codex is a link to this file): the model-spend environment
-# (scripts/agent-spend-env.sh, dispatch://INFRA-165), then the real binary of the name it was called
-# by, with its arguments, stdin and PATH untouched.
-#
-# It is for a claude or codex that something starts by name: a script or a session's bash tool running
-# `claude -p`. Those inherit their parent's collector and an omp parent's `OTEL_LOGS_EXPORTER=none`,
-# and without this Claude Code sent no record. scripts/cld still starts Claude Code through
-# scripts/agent-session, which skips this file and sets the same spend environment itself.
-# This does only the spend part of agent-session, not all of it: agent-session also registers the
-# process as a secrets-broker host session (agent-secrets-session), and a scripted run's workers
-# would each register, wait on the helper, and lose the identity they inherit from their parent.
 set -euo pipefail
 
 name="${BASH_SOURCE[0]##*/}"
 
-# mise_paths: mise as this machine runs it, whatever HOME and PATH the caller set
-# (shims/tests/test_shim_moved_home.py). A Legion test pane runs a shim with a
-# temporary HOME and the PATH <bin>:/usr/local/bin:/usr/bin:/bin, where every
-# path under HOME names nothing. Sets, once per process:
-#   _mise_bin     mise on PATH, else the dotfiles checkout's bin/mise, else the
-#                 mise the shims in a data dir link to (a copy or a worktree of
-#                 the checkout has no bin/, which is not committed)
-#   _mise_config  mise's global configuration: MISE_GLOBAL_CONFIG_FILE, else the
-#                 file under HOME when it is readable, else the checkout's
-#                 mise.toml, which installers link that file to
-#   _mise_datas   the data dirs a tool may be installed in: MISE_DATA_DIR and mise's
-#                 default ~/.local/share/mise under HOME; with no MISE_DATA_DIR,
-#                 ~/.mise (.bashrc's) and that default, under HOME, then the passwd home's
-#   _mise_data    the one to give mise: MISE_DATA_DIR, else the first that exists
-# The checkout is DOTFILES_DIR, else the one this file's own path is in.
 mise_paths() {
     local IFS=$' \t\n'
     local self dotfiles home dir data seen=""
@@ -57,7 +31,6 @@ mise_paths() {
         all=("$MISE_DATA_DIR" "${XDG_DATA_HOME:-${HOME:-}/.local/share}/mise")
     else
         all=("${HOME:-}/.mise" "${XDG_DATA_HOME:-${HOME:-}/.local/share}/mise")
-        # With HOME unset, ~ is the uid's home in the passwd database, which HOME does not move.
         local HOME
         unset HOME
         home=~
@@ -84,9 +57,6 @@ mise_paths() {
     : "${_mise_data:=${_mise_datas[0]:-}}"
 }
 
-# is_mise_shim FILE: whether FILE is mise's own shim, a file in the shims dir of
-# one of mise's data dirs or a link to mise. It reaches its tool only where mise
-# reads its config and trust list under HOME, which a moved HOME hides.
 is_mise_shim() {
     local IFS=$' \t\n'
     local data
@@ -97,16 +67,6 @@ is_mise_shim() {
     [[ -L "$1" && "$(command -p readlink -f -- "$1")" == */mise ]]
 }
 
-# --- resolve: the first `$name` on PATH past this shim's own entry that is not a wrapper ---
-# Entries ahead of this shim's own (`-ef`: its dir however PATH spells it) had their turn. A file whose
-# real path is in a `shims/` dir is a wrapper (this file, another checkout's copy), and mise's own shim
-# hands the call back to PATH when mise has no version for the directory; neither is taken. mise's
-# install dirs are: they hold the real codex. For claude, when HOME is set, ~/.local/bin comes next,
-# after the remaining PATH entries and before asking mise, under the same rules: Claude Code's
-# installer (installers/claude.sh) puts claude there, a link into ~/.local/share/claude/versions, and
-# .bashrc does not put it on PATH. On 2026-12-21 the shell of dotfiles-sync's tools step on the laptop
-# (`ssh ... bash -s`, .bashrc sourced) lacked it, and every claude it ran exited 127. Codex does not
-# get this step; its lookup is unchanged.
 IFS=':' read -ra dirs <<< "${PATH:-}"
 for i in "${!dirs[@]}"; do
     if [[ "${dirs[i]}/$name" -ef "${BASH_SOURCE[0]}" ]]; then
@@ -129,11 +89,6 @@ for dir in ${dirs[@]+"${dirs[@]}"}; do
     break
 done
 if [[ -z "$real" ]]; then
-    # A mise-managed binary (codex) whose install dir is not on this PATH. mise lives in
-    # ~/.dotfiles/bin, which a unit's or harness's PATH can leave out; then run it by its path,
-    # given mise's configuration and data dir (mise_paths). The directory's own pin first, then
-    # the machine's (`-C /`): under a moved HOME mise has no record of trusting the directory's
-    # configuration, and refuses it.
     mise_paths
     real="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which "$name" < /dev/null 2> /dev/null)" \
         || real="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which -C / "$name" < /dev/null 2> /dev/null)" || {
@@ -142,8 +97,6 @@ if [[ -z "$real" ]]; then
     }
 fi
 
-# The spend library of the dotfiles checkout this file is in, through a link to it (shims/codex),
-# not the one under HOME: a caller may give the shim a HOME of its own (shims/tests/test_shim_moved_home.py).
 spend_src="${BASH_SOURCE[0]}"
 [[ ! -L "$spend_src" ]] || spend_src="$(command -p readlink -f -- "$spend_src")"
 spend_lib="${DOTFILES_DIR:-${spend_src%/*}/..}/scripts/agent-spend-env.sh"

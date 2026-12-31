@@ -32,17 +32,14 @@ STATE_FILE = os.path.join(RUNTIME_DIR, "voxtype", "state")
 PID_FILE = os.path.join(RUNTIME_DIR, "voxtype", "pw-record.pid")
 WAV_FILE = os.path.join(RUNTIME_DIR, "voxtype", "pw-record.wav")
 
-# Seconds before warning that transcription is stuck
 TRANSCRIBE_TIMEOUT_SECS = 45
 
-# Transcriptions listed under Paste Previous, and the label length of each
 PREVIOUS_COUNT = 10
 PREVIOUS_LABEL_CHARS = 60
 
 ICONS = {
     "idle": "audio-input-microphone-symbolic",
     "recording": "media-record-symbolic",
-    # Deepgram streaming engine reports "streaming" while dictating
     "streaming": "media-record-symbolic",
     "transcribing": "emblem-synchronizing-symbolic",
     "error": "dialog-warning-symbolic",
@@ -111,7 +108,6 @@ class VoxtypeTray:
         except FileNotFoundError:
             state = "idle"
 
-        # Track how long we've been in "transcribing" state
         if state == "transcribing":
             if self.transcribing_since is None:
                 self.transcribing_since = time.monotonic()
@@ -124,7 +120,6 @@ class VoxtypeTray:
             self.transcribing_since = None
             self.stuck_notified = False
 
-        # Determine display state (show error icon if stuck)
         if self.stuck_notified:
             display_state = "error"
         else:
@@ -200,7 +195,6 @@ class VoxtypeTray:
                 ])
             )
 
-            # Kill any orphaned pw-record processes
             try:
                 result = subprocess.run(
                     ["pgrep", "-f", "pw-record.*voxtype/recordings"],
@@ -215,14 +209,12 @@ class VoxtypeTray:
             except FileNotFoundError:
                 pass
 
-            # Clean up runtime files
             for f in [PID_FILE, WAV_FILE]:
                 try:
                     os.remove(f)
                 except FileNotFoundError:
                     pass
 
-            # Detect if default source is Bluetooth, grab the address
             bt_address = None
             try:
                 result = subprocess.run(
@@ -237,13 +229,11 @@ class VoxtypeTray:
             except (FileNotFoundError, IndexError):
                 pass
 
-            # Stop voxtype
             subprocess.run(
                 ["systemctl", "--user", "stop", "voxtype.service"],
                 capture_output=True,
             )
 
-            # Disconnect BT device so the reconnect gets a fresh handle
             if bt_address:
                 subprocess.run(
                     ["bluetoothctl", "disconnect", bt_address],
@@ -251,7 +241,6 @@ class VoxtypeTray:
                 )
                 time.sleep(1)
 
-            # Restart PipeWire stack
             subprocess.run(
                 ["systemctl", "--user", "restart",
                  "pipewire.service", "pipewire-pulse.service", "wireplumber.service"],
@@ -259,7 +248,6 @@ class VoxtypeTray:
             )
             time.sleep(2)
 
-            # Reconnect BT device
             if bt_address:
                 subprocess.run(
                     ["bluetoothctl", "connect", bt_address],
@@ -267,7 +255,6 @@ class VoxtypeTray:
                 )
                 time.sleep(3)
 
-            # Start voxtype
             subprocess.run(
                 ["systemctl", "--user", "start", "voxtype.service"],
                 capture_output=True,

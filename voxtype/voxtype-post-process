@@ -1,17 +1,11 @@
 #!/bin/bash
-# Post-process hook: clean up the transcription via a Groq LLM, log to history, pass through.
-# Falls back to raw text on any error.
 set -euo pipefail
 
 HISTORY_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/voxtype/history.jsonl"
 GROQ_API="https://api.groq.com/openai/v1/chat/completions"
-# qwen3.8-27b with reasoning off beat gpt-oss-20b on 80 of Sami's dictations
-# (dispatch://HOME-426/artifact/research-md, spikes 2 and 3). Reasoning is set
-# to "none" explicitly so a change of Groq's default cannot turn it on.
 GROQ_MODEL="qwen/qwen3.8-27b"
 GROQ_REASONING_EFFORT="none"
 
-# Find jq binary, skipping mise shims (which hang in daemon context)
 JQ=""
 IFS=: read -ra path_dirs <<< "$PATH"
 for dir in "${path_dirs[@]}"; do
@@ -53,9 +47,6 @@ Can you check whether config.toml has the new key? Then run cargo test.
 PROMPT
 )
 
-# Terms that would name a customer stay out of the public vocabulary.json: the private
-# repository theorem-labs/sami (cloned at <dotfiles>/.secrets) lists them in the same form,
-# and they join the list here. A machine without that clone has only the public terms.
 PRIVATE_VOCABULARY="$(dirname "$(readlink -f "$0")")/../.secrets/dotfiles/voxtype/vocabulary.json"
 if [ -r "$PRIVATE_VOCABULARY" ]; then
     private_terms=$("$JQ" -r '.[]' "$PRIVATE_VOCABULARY" 2>/dev/null || true)
@@ -65,8 +56,6 @@ if [ -r "$PRIVATE_VOCABULARY" ]; then
     fi
 fi
 
-# Vocabulary from voxtype (newline-separated). Appended to the system prompt
-# so near-miss transcriptions get corrected to these exact spellings.
 if [ -n "${VOXTYPE_VOCABULARY:-}" ]; then
     SYSTEM_PROMPT="${SYSTEM_PROMPT}
 
@@ -78,7 +67,6 @@ mkdir -p "$(dirname "$HISTORY_FILE")"
 
 raw=$(cat)
 
-# Attempt LLM cleanup, fall back to raw on any failure
 refined=""
 if [ -n "${VOXTYPE_WHISPER_API_KEY:-}" ] && [ -n "$raw" ]; then
     payload=$("$JQ" -n \
@@ -97,8 +85,6 @@ if [ -n "${VOXTYPE_WHISPER_API_KEY:-}" ] && [ -n "$raw" ]; then
             max_completion_tokens: 4096
         }')
 
-    # The key reaches curl as a header file on a /dev/fd path (printf is a builtin), never as an
-    # argument: every user can read /proc/<pid>/cmdline.
     response=$(curl -sS --max-time 8 \
         -H @<(printf 'Authorization: Bearer %s\n' "$VOXTYPE_WHISPER_API_KEY") \
         -H "Content-Type: application/json" \
@@ -106,9 +92,6 @@ if [ -n "${VOXTYPE_WHISPER_API_KEY:-}" ] && [ -n "$raw" ]; then
         "$GROQ_API" 2>/dev/null) || true
 
     if [ -n "$response" ]; then
-        # Only accept complete responses: a run cut off by the token budget
-        # ends with finish_reason="length" mid-sentence. Anything else falls
-        # back to raw.
         finish=$(printf '%s' "$response" | "$JQ" -r '.choices[0].finish_reason // empty' 2>/dev/null) || true
         if [ "$finish" = "stop" ]; then
             refined=$(printf '%s' "$response" | "$JQ" -r '.choices[0].message.content // empty' 2>/dev/null) || true
@@ -118,9 +101,6 @@ if [ -n "${VOXTYPE_WHISPER_API_KEY:-}" ] && [ -n "$raw" ]; then
     fi
 fi
 
-# Use refined text if we got it, otherwise fall back to raw
-# Safety: if refined is >50% longer than raw, the model hallucinated — use raw
-# Safety: if refined is <40% of raw length, the model over-trimmed — use raw
 if [ -n "$refined" ] && [ ${#refined} -gt $(( ${#raw} * 3 / 2 )) ]; then
     refined=""
 fi
@@ -129,7 +109,6 @@ if [ -n "$refined" ] && [ ${#refined} -lt $(( ${#raw} * 2 / 5 )) ]; then
 fi
 output="${refined:-$raw}"
 
-# Log to JSONL history
 timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 "$JQ" -cn \
     --arg ts "$timestamp" \

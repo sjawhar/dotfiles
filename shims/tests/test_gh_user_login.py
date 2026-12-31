@@ -30,7 +30,6 @@ AGENT_CONFIG = DOTFILES / "scripts" / "gh-agent-config"
 AGENT_SESSION = DOTFILES / "scripts" / "agent-session"
 USER_TOKEN = "gho_FAKEUSERTOKEN0000000000000000000000"
 APP_TOKEN = "ghs_FAKEAPPTOKEN00000000000000000000000"
-# The upstream token gh-app-token answers for an owner with no App installation (SAMI_GH_PUBLIC_REPO_PAT).
 PAT_TOKEN = "ghp_FAKEPUBLICREPOPAT000000000000000000"
 HEAD = "556750abe84e20ed2e431d7dcf4b029df4d7bd9a"
 REVIEW = ["pr", "review", "1178", "-R", "o/r", "--approve", "--body", "VERDICT: APPROVE"]
@@ -131,7 +130,6 @@ class UserLogin(unittest.TestCase):
         self.gh = real_gh()
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        # knives gh, routed: the App's token in GH_TOKEN, then the real gh.
         executable(self.bin / "knives",
                    '[ "$1" = gh ] && shift; [ "$1" = -- ] && shift\n'
                    f'export GH_TOKEN={APP_TOKEN}\n'
@@ -140,11 +138,9 @@ class UserLogin(unittest.TestCase):
             "HOME": str(self.home), "USER": os.environ.get("USER", "u"), "LANG": "C.UTF-8",
             "XDG_RUNTIME_DIR": str(self.tmp), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={self.tmp}/no-bus",
             "TMPDIR": str(self.tmp), "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1",
-            "PUBLIC_LEAK_CHECK": "/bin/true",
             "DOTFILES_DIR": str(DOTFILES),
         }
         self.agent = {"PI_SESSION_FILE": str(self.tmp / "session.jsonl")}
-        # The 00:07Z eval kernel's order: mise's gh first, shims/ after it.
         self.kernel_path = os.pathsep.join([str(self.gh.parent), str(SHIMS), str(self.bin), "/usr/bin", "/bin"])
         self.shim_path = os.pathsep.join([str(SHIMS), str(self.gh.parent), str(self.bin), "/usr/bin", "/bin"])
 
@@ -169,7 +165,6 @@ class UserLogin(unittest.TestCase):
         self.assertNotIn(USER_TOKEN, [r["token"] for r in sent])
 
     def test_control_the_kernel_path_without_the_agent_config_acts_as_the_user(self):
-        # The incident, reproduced: a review and a comment alike go out on the user's login.
         for argv in (REVIEW, COMMENT):
             result, sent = self.run_gh(argv, self.kernel_path, **self.agent)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -185,7 +180,6 @@ class UserLogin(unittest.TestCase):
             self.assertFalse(any(r["mutation"] for r in sent))
 
     def test_the_agent_config_hides_the_keyring_from_gh_auth_too(self):
-        # Without a hosts.yml, gh falls back to the keyring's unkeyed entry here.
         env = {**self.env, "PATH": self.kernel_path, "GH_CONFIG_DIR": self.agent_config_dir()}
         token = subprocess.run([str(self.gh), "auth", "token"], env=env, capture_output=True, text=True, check=False)
         self.assertNotIn("gho_", token.stdout)
@@ -209,9 +203,6 @@ class UserLogin(unittest.TestCase):
         self.assertNotIn("REFUSED", result.stderr)
 
     def test_a_write_to_an_owner_without_the_app_goes_out_on_the_upstream_token(self):
-        # An owner with no App installation gets the upstream token, and a write there goes out on it, unchanged and
-        # with no citation. knives mints through gh-app-token, which here answers that token,
-        # and answers `--source` with the fallback, so a shim that gated writes on it would refuse this call.
         executable(self.bin / "gh-app-token",
                    '[[ " $* " == *" --source "* ]] && { echo fallback-personal-token; exit 0; }\n'
                    f'echo {PAT_TOKEN}')
@@ -257,7 +248,6 @@ class UserLogin(unittest.TestCase):
                  and not (Path.home() / ".dotfiles" / "bin" / "mise").exists(), "no mise")
 class MisePath(unittest.TestCase):
     def test_every_path_mise_builds_starts_with_shims(self):
-        # A mise shim (omp's python3 for the eval kernel) runs its tool with this PATH.
         mise = shutil.which("mise") or str(next(p for p in (DOTFILES / "bin" / "mise",
                                                             Path.home() / ".dotfiles" / "bin" / "mise") if p.exists()))
         env = {"HOME": str(Path.home()), "PATH": "/usr/bin:/bin", "MISE_GLOBAL_CONFIG_FILE": str(DOTFILES / "mise.toml"),

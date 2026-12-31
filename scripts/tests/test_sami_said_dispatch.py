@@ -30,7 +30,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import dispatch_v2_routes  # noqa: E402 - found through the path above
+import dispatch_v2_routes  # noqa: E402
 from dispatch_v2_routes import (  # noqa: E402
     BOUNDS,
     Call,
@@ -50,19 +50,15 @@ from test_sami_said import LANE, LEAD, SCRIPT, TYPED, UTC, Store, at, rows, run,
 
 
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-# Dispatch's issues page and newest-event shapes for sami-said's calls (dispatch_v2/sami-said.json).
 SAMI_SAID = json.loads((dispatch_v2_routes.DATA / "sami-said.json").read_text())
-# Production's 400 answer to an undeclared query key (dispatch_v2/query-key-unknown.json): it names `updated_since`.
 REFUSAL = json.loads((dispatch_v2_routes.DATA / "query-key-unknown.json").read_text())
-# Each route the fake serves: its handler, and the query keys it serves. A key the route declares and the fake does
-# not serve is refused, so the fake never answers a filter it ignored.
 SERVED = {
     "/api/v2/issues": ("serve_issues", {"updated_from", "limit", "offset"}),
     "/api/v2/issues/{key}/events": ("serve_events", {"sort", "limit", "offset"}),
     "/api/v2/messages/{id}": ("serve_message", {"session"}),
 }
-NEWEST = "DEMO-1157"  # the most recently updated issue: its newest event is the head of the log
-DECOY = "DEMO-2000"  # the most recently updated issue on the first page of the issues list
+NEWEST = "DEMO-1157"
+DECOY = "DEMO-2000"
 OWNER = "owner@example.invalid"
 OTHER_AUTHOR = "other@example.invalid"
 
@@ -96,42 +92,23 @@ def message_item(mid: str, t: datetime, author: str, body: str) -> dict:
 
 class FakeDispatch(http.server.BaseHTTPRequestHandler):
     events: list[dict] = []
-    issues: list[dict] = []  # GET /api/v2/issues, in the list's order
-    messages: dict[str, tuple[str, dict]] = {}  # GET /api/v2/messages/<id>: the session it was sent to, and the item
-    calls: list[Call] = []  # every request of the /api routes
+    issues: list[dict] = []
+    messages: dict[str, tuple[str, dict]] = {}
+    calls: list[Call] = []
     seen: list[str] = []
-    subscribes: list[dict] = []  # every frame a live socket read first, a subscribe
-    pongs: list[bytes] = []  # every pong's payload
-    faults: list[str] = []  # what the client sent against RFC 6455 or the live socket's frames
-    # How the live socket's event feed behaves, as Dispatch's can: None; "pause" (no event for
-    # PAUSE_S after each event of BREAK_AFTER while more remain, only pings and heartbeat frames, as
-    # a slow catch-up page is); "ended" (an ended frame (behind) there, as when the feed falls
-    # behind); "close" (close 4001 there, as at the socket's age); "dead" (close 1012 right after
-    # every events_start, as a restart loop does); "missing" (GET /ws/live answers 404, as a
-    # Dispatch before the live socket does); "refuse" (an error frame answers the subscribe);
-    # "no-head" (no issue was updated recently, so the read has no head to aim at).
+    subscribes: list[dict] = []
+    pongs: list[bytes] = []
+    faults: list[str] = []
     mode: str | None = None
-    # Where a feed breaks: inside the window's own rows, whatever id the read resumes from. Every
-    # fourth event broke it while the read began at 199; since 9f625a82 it begins at the head less
-    # sami-said's replay tail (110 here), and 24 breaks of PAUSE_S each outran the run's limit.
     BREAK_AFTER = frozenset({303, 307})
     PAUSE_S = 4.0
-    # The issues list as a list that changes while it is read. CUT: the instant the first page of each read names in
-    # its Dispatch-As-Of header, where the fake then takes `as_of` as a route that names a cut declares it (None: it
-    # names none and takes no `as_of`, as production at 36267ca7); a test that sets it runs check against
-    # dispatch_v2_routes.cut_routes, which declares `as_of` there. MOVES: the reads (the first is 1) during which, once
-    # their first page is served, its last row and the first row of the next page swap places. DROPS: the reads during
-    # which, then, the row at DROPPED_AT leaves the list. A later page sent with `as_of` leaves out of its rows what
-    # ABSENT, a Dispatch-As-Of-Absent header in production's form (dispatch_v2_routes.captured_absent), names, and sends
-    # that header, or, with REFUSE, is HTTP 400 with that body (production's error envelope). READS: the reads so far,
-    # counted by their pages at offset 0.
     cut: str | None = None
     moves: Container[int] = ()
     drops: Container[int] = ()
     absent: str | None = None
     refuse: dict | None = None
     reads = 0
-    DROPPED_AT = 1  # on the first page
+    DROPPED_AT = 1
 
     def log_message(self, *args):
         pass
@@ -187,7 +164,6 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
             FakeDispatch.reads += 1
             if self.cut:
                 self.named["Dispatch-As-Of"] = self.cut
-            # Every row is in the window, so FOUND is in the list's order.
             if FakeDispatch.reads in self.moves:
                 n = answer["limit"]
                 self.issues[n - 1], self.issues[n] = self.issues[n], self.issues[n - 1]
@@ -226,7 +202,7 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
         try:
             self.feed()
         except (BrokenPipeError, ConnectionResetError, EOFError):
-            pass  # the client gave up on a silent subscription and subscribed again
+            pass
 
     def ws_read(self) -> tuple[int, bytes]:
         """One frame from the client: its opcode and its payload, unmasked."""
@@ -279,17 +255,17 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
             self.send_frame({"type": "error", "sub": sub["sub"], "code": "INVALID_FRAME", "message": "resume.since must be a decimal event id"})
             return self.drain()
         since, head = int(sub["resume"]["since"]), max(e["id"] for e in self.events)
-        start = since if since <= head else head  # a resume above the head starts at the head
+        start = since if since <= head else head
         self.ws_send(0x9, b"are you there")
         self.send_frame({"type": "heartbeat"})
-        self.send_frame({"type": "snapshot", "sub": "pipeline", "body": {}})  # another subscription's frame
+        self.send_frame({"type": "snapshot", "sub": "pipeline", "body": {}})
         self.send_frame({"type": "events_start", "sub": sub["sub"], "since": str(start), "replay_complete": since <= head})
         if self.mode == "dead":
             return self.ws_close(1012)
         backlog = [e for e in self.events if e["id"] > start]
         for n, e in enumerate(backlog, 1):
             frame = json.dumps({"type": "event", "sub": sub["sub"], "id": str(e["id"]), "event": e}).encode()
-            if n == 2:  # one message in three frames, with a ping between two of them
+            if n == 2:
                 self.ws_send(0x1, frame[:10], fin=False)
                 self.ws_send(0x9, b"mid-message")
                 self.ws_send(0x0, frame[10:20], fin=False)
@@ -345,7 +321,7 @@ def start_dispatch(base: Path) -> tuple[http.server.ThreadingHTTPServer, dict]:
         event(304, at(39), "ask.answered", {"id": "d3a51496-e7ed-4044-864a-0205e8d61e88", "question": "Where does state live?",
                                             "answer": {"selected": ["English in git, state in Postgres"], "text": None},
                                             "author": {"kind": "session", "id": LEAD, "origin": {"session_title": "ORCH"}}}),
-        event(305, at(40), "user_state.updated", {"login": OWNER, "pins": ["x" * 70_000]}),  # a frame over 64 KiB
+        event(305, at(40), "user_state.updated", {"login": OWNER, "pins": ["x" * 70_000]}),
         event(306, at(41), "comment.created", {"id": "c-other", "body": "not the owner's"}, actor=OTHER_AUTHOR),
         event(307, at(42), "message.created", {"id": "m-lane", "body": "/rename gateway", "target": f"session:{LANE}",
                                                "author": {"id": OWNER, "kind": "user"}}, issue=None),
@@ -368,7 +344,7 @@ DISPATCH_ROWS = [
     ("DISPATCH approval", "Ship it"),
 ]
 INVENTORY = [r for r in dispatch_v2_routes.calls() if r["program"] == "sami-said"]
-RECORDED: dict[str, list[Call]] = {}  # the calls of each scenario of DispatchFeedFaults, for its inventory test
+RECORDED: dict[str, list[Call]] = {}
 
 
 class DispatchOption(unittest.TestCase):
@@ -397,7 +373,7 @@ class DispatchOption(unittest.TestCase):
         answer = next(r for r in self.rows if r["source"] == "DISPATCH answer")
         self.assertEqual(answer["ref"], "dispatch://DEMO-1157/ask/d3a51496-e7ed-4044-864a-0205e8d61e88")
         self.assertEqual(answer["session"], LEAD)
-        self.assertEqual(answer["title"], "🎼 ORCH: orchestration lead")  # the local session's title wins
+        self.assertEqual(answer["title"], "🎼 ORCH: orchestration lead")
         message = next(r for r in self.rows if r["source"] == "DISPATCH message")
         self.assertEqual((message["session"], message["title"]), (LANE, "🛡️ GuardLane"))
 
@@ -412,10 +388,10 @@ class DispatchOption(unittest.TestCase):
 
     def test_the_live_socket_is_spoken_as_rfc_6455_asks(self):
         self.assertTrue(FakeDispatch.subscribes)
-        self.assertEqual(FakeDispatch.faults, [])  # masked frames, and one events subscribe per socket
+        self.assertEqual(FakeDispatch.faults, [])
         self.assertEqual({s["sub"] for s in FakeDispatch.subscribes}, {"sami-said"})
-        self.assertIn(b"are you there", FakeDispatch.pongs)  # a ping before the feed starts
-        self.assertIn(b"mid-message", FakeDispatch.pongs)  # a ping between two frames of one message
+        self.assertIn(b"are you there", FakeDispatch.pongs)
+        self.assertIn(b"mid-message", FakeDispatch.pongs)
 
 
 class DispatchRun(unittest.TestCase):
@@ -467,7 +443,6 @@ class DispatchFeedFaults(DispatchRun):
         done, found = self.run_with("pause")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.dispatch_rows(found), DISPATCH_ROWS)
-        # Each pause, though it sends pings and heartbeat frames, outlasts the wait for an event.
         self.assertEqual(self.resumes()[-2:], ["303", "307"])
 
     def test_a_subscription_dispatch_ends_partway_is_resumed(self):
@@ -483,27 +458,19 @@ class DispatchFeedFaults(DispatchRun):
         self.assertEqual(self.resumes()[-2:], ["303", "307"])
 
     def test_reaching_the_head_ends_the_read(self):
-        # The head, 310, inside the window: nothing after it stops the read, and the live feed stays
-        # open and silent, so only reaching it ends the read (a silence would be retried, then fail).
         last = event(310, at(55), "comment.created", {"id": "c-head", "body": "the head"}, actor=OTHER_AUTHOR)
         done, found = self.run_with(None, FakeDispatch.events[:-1] + [last])
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.dispatch_rows(found), DISPATCH_ROWS)
-        # One subscription read it all, from the head less sami-said's replay tail
-        # (LIVE_REPLAY_SAFE, 200): 310 - 200.
         self.assertEqual(self.resumes(), ["110"])
 
     def test_with_no_head_silence_ends_the_read(self):
-        # No issue updated recently: no head to search below, so the read starts at the log's start,
-        # and with no event past the window to stop it, LIVE_IDLE_S of silence ends it.
         done, found = self.run_with("no-head", FakeDispatch.events[:-1])
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.dispatch_rows(found), DISPATCH_ROWS)
         self.assertEqual(self.resumes(), ["0"])
 
     def test_a_long_log_whose_tail_starts_inside_the_window_fails_loudly(self):
-        # Longer than the tail, so the read resumes inside the log, and every event it gets is in
-        # the window: what came before the tail is not read, and the run must say so.
         events = [event(i, at(10 + i * 0.01), "comment.created", {"id": f"c-{i}", "body": f"event {i}"})
                   for i in range(1, 312)]
         done, found = self.run_with(None, events)
@@ -523,7 +490,7 @@ class DispatchFeedFaults(DispatchRun):
         done, found = self.run_with("dead")
         self.assertEqual(done.returncode, 1)
         self.assertEqual(self.dispatch_rows(found), [])
-        self.assertIn(TYPED, [r["text"] for r in found])  # the transcript rows still print
+        self.assertIn(TYPED, [r["text"] for r in found])
         self.assertIn("--dispatch FAILED, so no Dispatch rows are listed", done.stderr)
         self.assertIn("never reached the newest event known at the start, 310", done.stderr)
         self.assertIn("(closed 1012) on 3 subscriptions in a row", done.stderr)
@@ -544,9 +511,9 @@ class DispatchFeedFaults(DispatchRun):
         self.assertTrue(done.stderr.rstrip().endswith("exit status 1"), done.stderr)
 
 
-SAMI_MESSAGE = "407cb29c-fcc3-406e-8fd8-ecc6d9076ba4"  # the Store's dispatch-turn that Sami wrote
-OTHER_MESSAGE = "99999999-0000-4000-8000-000000000000"  # the Store's dispatch-turn that someone else wrote
-DECOY_EVENT = 150  # an event of DECOY, older than the head
+SAMI_MESSAGE = "407cb29c-fcc3-406e-8fd8-ecc6d9076ba4"
+OTHER_MESSAGE = "99999999-0000-4000-8000-000000000000"
+DECOY_EVENT = 150
 
 
 class DispatchCalls(DispatchRun):
@@ -576,22 +543,18 @@ class DispatchCalls(DispatchRun):
         return done, found
 
     def test_the_anchor_is_the_newest_issue_over_every_page(self):
-        # v2 sorts the issues list by status and rank, not by time. A read of the first page alone takes DECOY for
-        # the most recently updated issue and aims at DECOY_EVENT, so its first subscribe resumes from 0.
         done, found = self.read_anchor()
         self.assertEqual(done.returncode, 0, done.stderr)
         limit = BOUNDS["/api/v2/issues"][1]
         keys = [i["key"] for i in FakeDispatch.issues]
-        # Three pages at that limit, NEWEST on the last of them and DECOY on the first.
         self.assertEqual(((len(keys) - 1) // limit, keys.index(NEWEST) // limit, keys.index(DECOY) // limit), (2, 2, 0))
         pages = [c for c in RECORDED["the anchor"] if c.route == "/api/v2/issues"]
-        # Every page, at the route's largest limit (plan decision 2), in the first lookback.
         self.assertEqual([(c.query.get("limit"), c.query.get("offset"), c.status) for c in pages],
                          [(str(limit), str(n * limit), 200) for n in range(3)])
         events = [(c.path, c.query, c.status) for c in RECORDED["the anchor"]
                   if c.route == "/api/v2/issues/{key}/events"]
         self.assertEqual(events, [(f"/api/v2/issues/{NEWEST}/events", {"sort": "-seq", "limit": "1"}, 200)])
-        self.assertEqual(self.resumes(), [str(310 - 200)])  # NEWEST's newest event less sami-said's replay tail
+        self.assertEqual(self.resumes(), [str(310 - 200)])
         self.assertEqual(self.dispatch_rows(found), DISPATCH_ROWS)
 
     def test_message_author_reads_the_top_level_author(self):
@@ -603,7 +566,7 @@ class DispatchCalls(DispatchRun):
                                  (f"/api/v2/messages/{OTHER_MESSAGE}", {"session": LEAD}, 200)])
         self.assertNotIn("did not name the author", done.stderr)
         turns = [(r["text"], r["author"]) for r in found if r["source"] == "dispatch-turn"]
-        self.assertEqual(turns, [("I'm getting super excited.", OWNER)])  # the other author's is left out
+        self.assertEqual(turns, [("I'm getting super excited.", OWNER)])
 
     def test_every_sami_said_call_was_recorded(self):
         """Each sami-said row of calls.json was called and served in a read of this class, matched by its method, the
@@ -630,7 +593,7 @@ class DispatchCalls(DispatchRun):
             except urllib.error.HTTPError as e:
                 return e.code, json.loads(e.read())
 
-        FakeDispatch.calls = []  # a list of this test's own, not the last read's
+        FakeDispatch.calls = []
         table = dispatch_v2_routes.refusal_routes(REFUSAL["declared"])
         with mock.patch.object(dispatch_v2_routes, "routes", return_value=table):
             self.assertEqual(get("/api/v2/issues?updated_since=2026-11-30T00:00:00Z"), (400, REFUSAL))
@@ -640,15 +603,12 @@ class DispatchCalls(DispatchRun):
         self.assertEqual([(c.route, c.status) for c in FakeDispatch.calls], [(None, 400), (None, 400), (None, 404)])
 
 
-# sami-said loaded as a module, so a test calls recent_event and reads the rows api_list returns it. Its dataclasses
-# need it in sys.modules while it loads.
 LOADER = importlib.machinery.SourceFileLoader("sami_said", str(SCRIPT))
 SAID = sys.modules[LOADER.name] = importlib.util.module_from_spec(importlib.util.spec_from_loader(LOADER.name, LOADER))
 LOADER.exec_module(SAID)
-CUT = "2026-12-01T05:06:07.123456+00:00"  # an instant with a `+`, which the query must carry as a `+`
-EVERY = range(1, 100)  # the read numbers of a list that changes on every read
-SS1 = next(r for r in INVENTORY if r["id"] == "SS1")  # the issues list recent_event reads, and the members it uses
-# A row of production's issues list (scripts/tests/dispatch_v2/lists.json).
+CUT = "2026-12-01T05:06:07.123456+00:00"
+EVERY = range(1, 100)
+SS1 = next(r for r in INVENTORY if r["id"] == "SS1")
 ISSUE_ROW = json.loads((dispatch_v2_routes.DATA / "lists.json").read_text())["issues"]["items"][0]
 
 
@@ -705,7 +665,6 @@ class DispatchWholeList(DispatchRun):
         total = len(issue_rows(datetime.now(UTC)))
         failed = f"GET /api/v2/issues: none of 3 reads held each row once: total {total}, {total - 1} distinct keys"
         self.assertEqual(str(e.exception), failed)
-        # The program's run fails as a failed read of Dispatch fails: no Dispatch row, --dispatch FAILED, status 1.
         FakeDispatch.moves, FakeDispatch.reads = EVERY, 0
         try:
             done, found = self.run_with(None, issues=issue_rows(datetime.now(UTC)))
@@ -728,8 +687,6 @@ class DispatchWholeList(DispatchRun):
         self.assertFalse([q for q in self.pages() if "as_of" in q])
 
     def test_api_list_a_row_that_leaves_before_the_readers_place_is_read_again(self):
-        # No key repeats in the first read, and the rows it keeps (the dropped row, not the row that moved up onto the
-        # first page) equal the last page's `total`: only that `total`, one less than the first page's, shows it.
         got, keys, _ = self.read(drops=(1,))
         del keys[FakeDispatch.DROPPED_AT]
         self.assertEqual(sorted(r["key"] for r in got), sorted(keys))
@@ -740,38 +697,34 @@ class DispatchWholeList(DispatchRun):
         self.assertIn(used, SS1["uses"])
         for fault in ("absent", "AS_OF_NOT_SERVED", "INVALID_AS_OF", "QUERY_KEY_UNKNOWN"):
             with self.subTest(fault=fault):
-                # /items/*/updated_at, in production's form; QUERY_KEY_UNKNOWN names `as_of`, as a pod of the release
-                # before, which does not declare it, refuses it.
                 absent, refuse = (absent_header(used), None) if fault == "absent" else (None, cut_refusal(fault))
                 got, keys, _ = self.read(cut=CUT, absent=absent, refuse=refuse)
                 self.assertEqual(sorted(r["key"] for r in got), sorted(keys))
                 self.assertEqual([r["key"] for r in got if not set(SS1["uses"]) <= set(r)], [])
                 self.assertEqual(FakeDispatch.reads, 2)
-                # The first read's second page, at the cut; then the whole list again at the present.
                 pages = [(c.query.get("as_of"), c.status) for c in FakeDispatch.calls if c.route == "/api/v2/issues"]
                 self.assertEqual(pages, [(None, 200), (CUT, 400 if refuse else 200), (None, 200), (None, 200),
                                          (None, 200)])
 
     def test_api_list_a_query_key_unknown_naming_another_key_fails_the_read(self):
-        self.assertEqual(REFUSAL["key"], "updated_since")  # production's answer as it is: not the cut's `as_of`
+        self.assertEqual(REFUSAL["key"], "updated_since")
         with self.assertRaises(urllib.error.HTTPError) as e:
             self.read(cut=CUT, refuse=REFUSAL)
         self.assertEqual(e.exception.code, 400)
-        self.assertEqual(FakeDispatch.reads, 1)  # not read again
+        self.assertEqual(FakeDispatch.reads, 1)
         pages = [(c.query.get("as_of"), c.status) for c in FakeDispatch.calls if c.route == "/api/v2/issues"]
         self.assertEqual(pages, [(None, 200), (CUT, 400)])
 
     def test_api_list_a_cut_that_leaves_out_only_unused_members_is_kept(self):
-        absent = captured_absent()  # production's: /items/*/components/ids,/items/*/components/unknown
+        absent = captured_absent()
         self.assertEqual(absent, "/items/*/components/ids,/items/*/components/unknown")
         self.assertNotIn("components", SS1["uses"])
         issues = [{**i, "components": {"ids": [f"component-{i['key']}"], "unknown": []}}
                   for i in issue_rows(datetime.now(UTC))]
         got, keys, _ = self.read(cut=CUT, absent=absent, issues=issues)
-        self.assertEqual([r["key"] for r in got], keys)  # every row once, in the list's order
+        self.assertEqual([r["key"] for r in got], keys)
         self.assertEqual(FakeDispatch.reads, 1)
         self.assertEqual([q.get("as_of") for q in self.pages()], [None, CUT, CUT])
-        # The later pages' rows, kept at the cut, lack only the components' members, which recent_event does not use.
         limit = BOUNDS["/api/v2/issues"][1]
         self.assertEqual(got[:limit], issues[:limit])
         self.assertEqual(got[limit:], [{**i, "components": {}} for i in issues[limit:]])
@@ -792,7 +745,7 @@ class DispatchWholeList(DispatchRun):
             FakeDispatch.cut = None
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.dispatch_rows(found), DISPATCH_ROWS)
-        self.assertEqual(FakeDispatch.reads, 1)  # one read of the list: CUT is the instant of each later page's read
+        self.assertEqual(FakeDispatch.reads, 1)
         for row in rows:
             pages = [c for c in FakeDispatch.calls if c.signature in signatures(row)]
             self.assertEqual([c.signature for c in pages if c.query.get("offset") == "0"], [signature(row)])
@@ -834,12 +787,12 @@ class DispatchWholeList(DispatchRun):
         finally:
             FakeDispatch.cut, FakeDispatch.absent = None, None
         self.assertEqual(whole.returncode, 0, whole.stderr)
-        self.assertEqual(whole_anchor, [f"/api/v2/issues/{NEWEST}/events"])  # NEWEST, on the last page
-        self.assertEqual(FakeDispatch.reads, 1)  # one read of the list, at the cut
+        self.assertEqual(whole_anchor, [f"/api/v2/issues/{NEWEST}/events"])
+        self.assertEqual(FakeDispatch.reads, 1)
         pages = [(c.query.get("as_of"), c.status) for c in FakeDispatch.calls if c.route == "/api/v2/issues"]
         self.assertEqual(pages, [(None, 200), (CUT, 200), (CUT, 200)])
         self.assertEqual((cut.returncode, cut.stdout), (whole.returncode, whole.stdout), cut.stderr)
-        self.assertEqual(cut_anchor, whole_anchor)  # the same issue's events, from a row the cut answered
+        self.assertEqual(cut_anchor, whole_anchor)
 
 
 if __name__ == "__main__":

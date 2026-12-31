@@ -125,82 +125,31 @@ ACT = HERE / "devbox-offbox-act"
 DEFAULT_HOST = "sami-devbox"
 DEFAULT_REGISTRY = "/mnt/durable/sami/restart-registry/sessions"
 DEFAULT_TRAIN = "/mnt/nvme/sami/tmp/verified-linux/redesign/merge-train"
-# The box's owner hears its notices in #fleet-alerts, through scripts/fleet-alert as program
-# devbox-offbox-watch, whose fan superfans/alert-areas.yaml in theorem-labs/agent-infra names. The
-# merge train's alarms are not box notices: they are the Verified Linux lane's, whose work LINUX's
-# Legion controller now holds (dispatch://INFRA-2700/spec, R2), by its role, never a fixed session
-# id: a session ends, and a role passes to its next holder.
 FLEET_ALERTS = "fleet-alerts"
 FLEET_ALERT_PROGRAM = "devbox-offbox-watch"
-# fleet-alert defaults: 60 s for the publisher mint + 20 s for the fallback mint + 20 s to
-# publish + 6 s of kill grace (2 s per call) + 14 s for startup and reporting.
 FLEET_ALERT_TIMEOUT = 120
 DEFAULT_OWNER = FLEET_ALERTS
 DEFAULT_CHIEF = "notifications.role.chief-of-staff"
 DEFAULT_TRAIN_OWNER = "notifications.role.legion-linux-controller"
 ROLE_TOPIC = "notifications.role."
-# Where a notice for a role goes when no live session holds that role: the cloud fan, which owns
-# this watch and sami-devbox's health (dispatch://INFRA-2397). On 2026-12-20 the registry's entries
-# named 24 roles, standing leads' among them, that nobody held, and the hub keeps nothing for an
-# unheld role, so each of those notices reached nobody.
 FALLBACK_ROLE = "superfan-cloud"
-# The reasons of the listener's 404 for a role with no live holder, as agent-infra's
-# envoy-cluster/fanwatch/watch.py reads them (NO_HOLDER). Any other failed answer is a read that
-# failed, which says nothing about the role.
 NO_HOLDER = ("unclaimed", "holder_lapsed")
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "devbox-offbox-watch"
 
-PRESSURE_LIMIT = 5.0          # /proc/pressure/io full avg10 above this is a stall
-STALL_ALERT_SECONDS = 600     # a stall that holds this long is an alert of its own
+PRESSURE_LIMIT = 5.0
+STALL_ALERT_SECONDS = 600
 RESTARTS_PER_10_MIN = 3
 RESTARTS_PER_HOUR = 10
-FLAP_SECONDS = 1800           # dead again within this of its restart: report, never restart again
+FLAP_SECONDS = 1800
 TRAIN_IDLE_SECONDS = 1800
-# How long a restart waits, in its own run, for omp-session-live to say the session is live. It
-# is short on purpose: a `oneshot` whose run outlives its 5-minute timer leaves the service in
-# `activating` and the timer never fires again -- which is exactly what happened at 19:46:31Z on
-# 2026-11-04, when three restarts waited 180 s each and unit-health-watch reported the timer as
-# stopped. A session that is not up yet is checked again on the next run, and gets its `after`
-# message then.
 AWAIT_SECONDS = 45
-# No remote call of a run may outlive the unit. devbox-offbox-watch.service sets
-# TimeoutStartSec=240; every ssh call below is given a timeout computed against that, so a call
-# that hangs ends as a reported failure inside the run instead of systemd killing the run.
-#
-# Measured on sami-rocqperf on 2026-11-07, from the journal, for the hour to 06:33Z:
-#
-#   * runs that COMPLETED, restart included, took 40-52 s: 05:52:27->05:53:07, 06:07:28->06:08:18
-#     (restart at 06:08:03), 06:22:30->06:23:17, 06:27:30->06:28:22.
-#   * runs that were KILLED at 240 s printed no "restarting" line at all: 05:42, 05:47, 05:57,
-#     06:02, 06:12, 06:17. They never reached a restart.
-#
-# So restarts were never the cost. The liveness call was: ask_live was given
-# `300 + 3 * len(ids)` -- 504 s at 68 auto_restart entries, more than twice the unit's limit --
-# and its box scan blocks on a container that does not answer ("the second liveness test did not
-# run (failed 1 container(s) did not answer)", 06:23Z). A call allowed to run for twice the
-# unit's life can only ever end by the unit being killed.
-#
-# An earlier fix of mine budgeted restarts instead, on the reasonable-looking theory that the
-# killed runs were the ones restarting the flapping cost lead. The journal says the opposite, and
-# the theory survived only because I had not read the run boundaries. The restart guard stays --
-# it is correct and bounds several restarts in one pass -- but it was not the bug.
 UNIT_TIMEOUT_SECONDS = 240
-# Left for cleanup, the state write and the exit after the last remote call returns.
 RESTART_MARGIN_SECONDS = 20
-# Below this there is no point starting a remote call at all: it would be cut off before it could
-# do anything useful, and a cut-off restart is worse than one deferred to the next run.
 MIN_USEFUL_SECONDS = 30
 ENTRY_KEYS = ("session", "title", "role", "tmux", "cwd", "resume", "after", "order",
               "auto_restart", "owner_note")
 STREAM_WINDOWS = ("chief", "ossv", "linux", "tasks", "grader", "infra", "rocq", "cicd")
-# The writeback-stall gate reads the facts from the probe on sami-devbox, so the test takes
-# them as arguments instead of reading this machine's own /proc.
 STALL_COMMS = ("umount", "umount2", "fusermount", "fusermount3")
-# How long one session's resume may be held by the gate, counted from the first run that held it.
-# A writeback burst that clears itself lasts seconds; the stall of 2026-11-04 lasted about 85
-# minutes and ended only with a cloud reset. Twenty minutes is far past the first and far short of
-# the second: a box still stalled after it is a person's problem, so at the limit the watch stops
-# holding the session, tells the box's owner with the exact resume command, and leaves it to them.
 STALL_HOLD_MAX = 1200.0
 
 
@@ -240,10 +189,6 @@ def budget_left(run_started: float) -> int:
     return int(UNIT_TIMEOUT_SECONDS - RESTART_MARGIN_SECONDS - (time.monotonic() - run_started))
 
 
-# --------------------------------------------------------------------------------------------
-# sami-devbox, over ssh
-
-
 class Remote:
     """The watched machine, over ssh, in one of two transports.
 
@@ -270,18 +215,12 @@ class Remote:
         command = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={self.timeout}",
                    "-o", "StrictHostKeyChecking=accept-new"]
         if self.key:
-            # The pod mounts one key and nothing else; IdentitiesOnly keeps ssh from offering any
-            # other identity it may find and being refused for it.
             command += ["-i", self.key, "-o", "IdentitiesOnly=yes"]
         command += [self.host, remote]
         return subprocess.run(command, input=stdin, capture_output=True, text=True,
                               timeout=timeout or (self.timeout + 60))
 
     def run(self, script: Path, args: list[str], timeout: int | None = None) -> subprocess.CompletedProcess:
-        # ssh joins everything after the host into ONE string and hands it to the remote shell,
-        # so each word has to carry its own quoting. Without it the first entry whose title held
-        # a space and a bracket -- "LINUX-1302 parity owner (specport run record, parity count)",
-        # 2026-11-04 19:46:54Z -- turned into a syntax error on the far side instead of a restart.
         remote = " ".join(shlex.quote(word) for word in ["bash", "-s", "--", *args])
         return self._ssh(remote, script.read_text(), timeout)
 
@@ -289,8 +228,6 @@ class Remote:
         """One forced-command call. Every word is a verb or a session id; sshd hands the string
         to devbox-offbox-act --forced, which parses it and never a shell."""
         return self._ssh(" ".join(words), "", timeout)
-
-    # The four things this watch asks of the box, each in whichever transport it has.
 
     def ask_probe(self, remote_proc: str, registry: str, train: str,
                   timeout: int | None = None) -> subprocess.CompletedProcess:
@@ -377,21 +314,6 @@ def describe_dirs(resume: str) -> str:
     return f"--dir list used ({len(dirs)}): " + " ".join(dirs)
 
 
-# --------------------------------------------------------------------------------------------
-# Where notices go
-
-
-# The marker a log monitor matches. Every alert and every refusal prints one of these lines on
-# stdout, whatever becomes of the post or the Envoy message beside it. In the dispatch cluster
-# there is no Envoy client in the pod at all and the pod's state directory dies with the pass, so
-# the log line is the only thing that leaves a finished pod: a log monitor on this marker posts to
-# #fleet-alerts and to the box-health role through the notification path the fleet already has,
-# with no second credential for the job (the INFRA lead's call on agent-infra#2194, 2026-11-05).
-# That monitor is agent-infra's monitoring/offboxwatch.go. Today it opens an incident for each kind
-# of line it matches and sends a notification for it, at most one per 300 s, to #fleet-alerts and,
-# through the alert sink's box-health route, to INFRA's Legion controller (the Envoy role
-# legion-infra-controller); the whole line stays in the pod's log. The targets this script names
-# do not change it. On sami-rocqperf it is one more line in the journal.
 ALERT_MARKER = "OFFBOX-ALERT"
 
 
@@ -427,8 +349,6 @@ def role_reading(role: str) -> tuple[str, str]:
         if record.get("holder_state") == "live":
             return "live", holder
         return "absent", f"its holder {holder} is {record.get('holder_state') or 'of no stated state'}"
-    # A refused read: `envoy role` prints the listener's body after "failed GET /v1/roles/<role>: ",
-    # and curl's "The requested URL returned error: <status>" after that.
     reason = re.search(r'"reason"\s*:\s*"([a-z_]+)"', done.stderr)
     if "returned error: 404" in done.stderr and reason and reason.group(1) in NO_HOLDER:
         return "absent", reason.group(1)
@@ -464,10 +384,8 @@ class Reporter:
             "text": text,
         }, sort_keys=True))
         if self.dry_run:
-            return False  # No receipt exists for a dry run.
+            return False
         failed = []
-        # Each role read once a send, and each session told once: an unheld role and FALLBACK_ROLE
-        # itself both resolve to the fallback's holder, who hears the notice once.
         readings: dict[str, tuple[str, str]] = {}
         told: dict[str, tuple[bool, str]] = {}
         for target in targets:
@@ -574,10 +492,6 @@ class Reporter:
             log(f"  and it could not be kept at {path}: {error}")
 
 
-# --------------------------------------------------------------------------------------------
-# State
-
-
 def load_state(path: Path) -> dict:
     try:
         state = json.loads(path.read_text())
@@ -611,10 +525,6 @@ def once(record: dict, key: str, on: bool) -> bool:
     was = bool(record.get(key))
     record[key] = on
     return on and not was
-
-
-# --------------------------------------------------------------------------------------------
-# The run
 
 
 def check_box(facts: dict[str, str], state: dict, report: Reporter, now: float,
@@ -651,18 +561,12 @@ def check_box(facts: dict[str, str], state: dict, report: Reporter, now: float,
     return True, detail
 
 
-# The three standing merge-train processes, with the pattern that finds each one. They are the
-# three the box's own liveness job watched (`operator/train_alive.sh`, run by the stream job
-# `merge-train-alive`), which this check replaces: a job armed ON sami-devbox dies with the box
-# it watches, which is the whole reason this watch runs off it.
 TRAIN_PROCESSES = {
     "revert_watch": "operator/revert_watch.py",
     "nightly_accept_load": "operator/nightly_accept_load.py",
     "snapshot_loop": "operator/snapshot.sh --loop",
 }
 
-# What the train's HANDOFF.md tells its operator to do, quoted rather than paraphrased. This
-# watch starts nothing: decision 37 keeps the five processes in their own tmux windows.
 TRAIN_RESTART = ("restart it in its agents:* tmux window, per"
                  " redesign/merge-train/HANDOFF.md. This watch starts nothing and has killed"
                  " nothing.")
@@ -677,9 +581,6 @@ def check_train(facts: dict[str, str], state: dict, report: Reporter, now: float
     targets = [operator, train_owner, owner]
     present = facts.get("train_present", "no")
     if present != "yes":
-        # A train directory that is there and cannot be read is its own alert: a probe that
-        # could not look must never be read as a quiet train. A directory that is not there at
-        # all is how this watch runs where there is no train, and stays silent.
         if once(train, "unreadable", present == "unreadable"):
             report.send([train_owner, owner], "train-unreadable",
                         f"MERGE TRAIN NOT READABLE: {train_dir} exists on the box and"
@@ -703,9 +604,6 @@ def check_train(facts: dict[str, str], state: dict, report: Reporter, now: float
                     f" cycle if the head has not moved, and otherwise requeues the testing items."
                     f" Then relay the outbox after each landing. {rule}")
 
-    # The gate lock and the three standing processes, each in three states. "Could not look" is
-    # not "it is dead": an unreadable reading gets its own alert below and is never counted as
-    # alive, which is the whole failure mode a liveness check has.
     gate = facts.get("train_gate_pid_alive", "unreadable")
     gate_was_dead = bool(train.get("gate_dead"))
     train["gate_dead"] = gate == "no"
@@ -725,8 +623,6 @@ def check_train(facts: dict[str, str], state: dict, report: Reporter, now: float
     previously = list(train.get("procs_missing") or [])
     train["procs_missing"] = missing
     if missing and missing != previously:
-        # One alert per episode, naming the whole missing set; a set that grows or shrinks is a
-        # new fact and is said again, and an unchanged one is not.
         gone = ", ".join(TRAIN_PROCESSES[name] for name in missing)
         report.send(targets, "train-procs-gone",
                     f"MERGE TRAIN PROCESS GONE: no process on the box matches {gone}"
@@ -763,23 +659,8 @@ def check_train(facts: dict[str, str], state: dict, report: Reporter, now: float
         train["events_idle"] = False
 
 
-# How recently the transcript must have been written to count on its own. A session waiting on a
-# person writes nothing for hours, so this is a positive signal only; the descriptor holder is
-# the test that answers for a quiet session.
 FRESH_SECONDS = 120
 
-# How long a box's relaunch marker counts. `agentbox restart` hangs omp up and spawns a fresh one
-# in the same container; in that gap the session is dead by every reading this watch has, and at
-# 10:10Z on 2026-11-05 a pass read exactly that and asked the host to restart a session UTIL was
-# restarting in place -- only `agentbox new`'s own duplicate guard stopped there being two of it.
-# agentbox-run.ts writes the marker before the hang-up and removes it when the new omp registers.
-# The number is 180 s: this machine's own box logs
-# (~/.cache/omp/agentbox/*.log, every restart request and its relaunch) hold 8 relaunches, 0.2 s
-# to 4.1 s from the hang-up to the new omp (median 0.6 s), so 180 s is more than forty times the
-# slowest one and covers the startup after it. It EXPIRES on purpose: a relaunch that died leaves
-# the marker behind, and a session nothing may ever restart again is worse than one restarted
-# twice -- the registration the marker waits for does not always come (on 2026-11-04 several
-# resumed sessions did not register within the waker's 600 s).
 BOX_RESTART_SECONDS = 180
 
 
@@ -804,14 +685,6 @@ def liveness(remote: Remote, ids: list[str], run_started: float) -> tuple[dict[s
     """
     if not ids:
         return {}, {}, {}, "", {}
-    # One `omp-session-live` per id (about 0.75 s), one `ps` and one descriptor pass on the host,
-    # and the box scan: 24 s over 116 containers, measured 2026-11-04.
-    #
-    # Bounded by what is left of the unit's life. `300 + 3 * len(ids)` is 504 s at 68 entries,
-    # which cannot be reached inside a 240 s unit: a call allowed to outlive its unit does not
-    # time out, it gets the unit killed. Six runs in the 90 minutes to 06:33Z on 2026-11-07 ended
-    # that way, each hung on a box that does not answer the scan. With this, the call returns and
-    # the run says which part failed.
     done = remote.ask_live(ids, FRESH_SECONDS,
                            timeout=min(300 + 3 * len(ids), max(budget_left(run_started), MIN_USEFUL_SECONDS)))
     if done.returncode != 0:
@@ -856,14 +729,10 @@ def restart(remote: Remote, entry: dict[str, str], report: Reporter, state: dict
     if dry_run:
         log("  --dry-run: nothing was run")
         return
-    # The attempt counts against the limits before it is made, whether or not it works: a resume
-    # line that fails every time is exactly the loop the limits exist to stop.
     state["restarts"].append({"at": now, "session": session})
     record = session_state(state, session)
     record["last_restart"] = now
     record["last_dirs"] = dir_list(entry["resume"])
-    # Bounded like every other remote call: 180 s is the cost of a slow box creation, but never
-    # more than this run may still spend.
     done = remote.ask_restart(entry, timeout=min(180, max(budget_left(run_started), MIN_USEFUL_SECONDS)))
     if done.returncode != 0:
         detail = (done.stderr or done.stdout).strip()[:500]
@@ -922,8 +791,6 @@ def run(args: argparse.Namespace) -> int:
 
 def run_pass(args: argparse.Namespace, shadow: dict) -> int:
     now = time.time()
-    # Wall clock for the restart budget below. monotonic, not `now`: a clock step must not hand a
-    # run more room than TimeoutStartSec actually gives it.
     run_started = time.monotonic()
     state_path = Path(args.state)
     state = load_state(state_path)
@@ -1008,18 +875,12 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
     for entry in watched:
         session = entry["session"]
         record = session_state(state, session)
-        # Alive on ANY reading, with the transcript first. A command line that does not carry the
-        # id proves nothing: session 01a1a7fc was writing its transcript at 21:26Z on 2026-11-04
-        # while no process anywhere, host or box, named it.
         reasons = alive.get(session) or []
         if reasons:
             record["last_seen_live"] = now
             log(f"{entry['title']} ({session}) is live: {reasons[0]}")
             if record.get("blocked"):
                 log(f"{entry['title']} ({session}) is live again; unblocked")
-            # A restart whose session was not up inside its own run leaves the `after` message
-            # here, so it is sent on the first run that finds the session live rather than
-            # holding a run open waiting for it.
             if record.get("pending_after") and entry.get("after"):
                 log(f"{entry['title']} ({session}) is live; sending the after message it was owed")
                 confirmed = report.send([session], "after-message", entry["after"])
@@ -1043,8 +904,6 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
         return 0
 
     if scan_failed:
-        # "Could not test" is never "dead". One of the two tests did not run, so this run reports
-        # and restarts nothing at all.
         names = ", ".join(f"{e['title']} ({e['session']})" for e in dead)
         if once(state, "scan_failed_reported", True):
             report.send([args.owner], "refuse-untestable",
@@ -1062,16 +921,11 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
 
     left_for_stall: list[str] = []
     left_for_limit: list[str] = []
-    # Sessions this run had no wall-clock room left to restart; the next run takes them.
     left_for_budget: list[str] = []
     left_for_box_restart: list[str] = []
     left_for_unknown: list[str] = []
     would_restart: list[str] = []
-    # The sessions behind each notice about several: its key names that set (session_set), so
-    # another episode for other sessions the same day is a post of its own.
     refused_ids: dict[str, list[str]] = {"stall": [], "limit": [], "box_restart": [], "unknown": []}
-    # The two notices meant for every pass, report-only and defer-budget, name the run instead,
-    # since the sink would post a set it already posted that day only once.
     this_run = f"run-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(now))}"
     for entry in dead:
         session, title = entry["session"], entry["title"]
@@ -1081,10 +935,6 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
             record["stall_handover_reported"] = False
         targets = [args.owner] + ([f"notifications.role.{entry['role']}"] if entry.get("role") else [])
 
-        # The sixth refusal: omp-session-live gave no answer about this session (exit 3, a box or
-        # an SQL lease read it could not read). "Could not test" is never "dead": an omp on SQL
-        # storage started from a prompt is seen by its lease alone, so a failed lease read is
-        # exactly where a live session looks dead to every other reading.
         why_unknown = unknown.get(session)
         if why_unknown is not None:
             left_for_unknown.append(f"{title} ({session}): {why_unknown}")
@@ -1092,13 +942,6 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
             log(f"{title} ({session}): omp-session-live gave no answer ({why_unknown}): not restarted")
             continue
 
-        # The fifth refusal: this session's box is being relaunched right now. `agentbox restart`
-        # hangs omp up and spawns a fresh one in the same container, and for those seconds the
-        # session is dead by every reading. At 10:10Z on 2026-11-05 a pass read exactly that and
-        # asked the host to restart a session UTIL was restarting in place; only `agentbox new`'s
-        # own duplicate guard stopped there being two of it, and a guard should not be the only
-        # thing between us and a duplicate. The marker expires (BOX_RESTART_SECONDS), so a
-        # relaunch that died cannot make a session unrestartable.
         age = restarting.get(session)
         if age is not None and age < BOX_RESTART_SECONDS:
             left_for_box_restart.append(f"{title} ({session}), {age} s into its relaunch")
@@ -1143,9 +986,6 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
             continue
 
         if stalled:
-            # ResumeGuard's limit: a session is held by the stall gate for at most 20 minutes.
-            # Past that the box is a person's problem, so the hold ends, the box's owner gets the exact
-            # resume command, and this watch does not resume it later on its own.
             record.setdefault("stall_hold_since", now)
             holding = now - record["stall_hold_since"]
             if holding >= STALL_HOLD_MAX:
@@ -1191,9 +1031,6 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
             log(f"report-only: would restart {title} ({session})")
             continue
 
-        # Start this restart only while the run has time to do something useful with it. A
-        # restart cut off halfway is worse than one deferred: it counts against the rate limits,
-        # may leave a half-made box, and the session is unrestarted either way.
         left = budget_left(run_started)
         if left < MIN_USEFUL_SECONDS:
             left_for_budget.append(f"{title} ({session})")
@@ -1233,9 +1070,6 @@ def run_pass(args: argparse.Namespace, shadow: dict) -> int:
                     f" It starts again by itself once those windows empty, so if this repeats,"
                     f" something is resuming in a loop or the box is broken: look before it does.",
                     about=session_set(refused_ids["limit"]))
-    # Deliberately not wrapped in `once`: each run that defers names what it deferred, because a
-    # deferral is only harmless if the next run picks it up, and a silent one would hide a session
-    # that never gets its turn.
     if left_for_budget:
         report.send([args.owner], "defer-budget",
                     f"DEFERRED TO THE NEXT RUN, {len(left_for_budget)} dead session(s) on"
@@ -1293,8 +1127,6 @@ def write_shadow(args: argparse.Namespace, facts: dict) -> None:
         "at": 0.0, "iso": "", "watcher": socket.gethostname(), "host": args.host,
         "mode": ("dry-run" if args.dry_run else "report-only" if args.report_only else "restarting"),
         "forced_command": bool(args.forced_command),
-        # What the pass reached: `ssh-down` and `no-registry` are passes with no verdict in them,
-        # which the comparison counts as agreeing only with another pass of the same shape.
         "reached": "ssh-down", "watched": [], "live": [], "dead": [], "named": [],
         "restarting": {}, "stalled": False, "scan_failed": "", "would_restart": [],
         "refused": {"stall": [], "limit": [], "box_restart": []},

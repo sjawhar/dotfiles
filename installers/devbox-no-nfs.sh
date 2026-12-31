@@ -1,5 +1,4 @@
 #!/bin/bash
-# Install the devbox module policy without loading or unloading any modules.
 set -euo pipefail
 
 dotfiles="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

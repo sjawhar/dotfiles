@@ -32,8 +32,6 @@ import pytest
 
 ENTRYPOINT = Path(__file__).resolve().parent.parent.parent / "agentbox" / "entrypoint.sh"
 
-# The stub stands in for findmnt: "/" for anything under /unbound (a path on the box's own
-# root), nothing for /silent (a path that is not there), else the path itself (bound).
 FINDMNT_STUB = """#!/bin/bash
 path=""
 while [ $# -gt 0 ]; do case "$1" in -T) path="$2"; shift;; esac; shift; done

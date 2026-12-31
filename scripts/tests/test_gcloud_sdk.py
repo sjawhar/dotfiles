@@ -43,9 +43,6 @@ case "$1" in
       printf 'disable_file_logging = true\n' >> "${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/configurations/config_$2" ;;
 esac
 """
-# STUB_CONTEXT is the current context it answers; unset, a context is current already. A
-# kubeconfig of this stand-in is one line per context: its name, its server and its CA, tab
-# separated, which is what the installer reads and writes through kubectl.
 KUBECTL = r"""#!/bin/bash
 printf '%s\n' "$*" >> "$LOG/kubectl.argv"
 entries() {
@@ -122,7 +119,6 @@ class GcloudSdkInstallerTest(unittest.TestCase):
             with self.subTest(run=run):
                 (self.log / "gcloud.argv").unlink(missing_ok=True)
                 calls = self.run_installer()
-                # The pinned-version read comes first; every command after it runs with logging off.
                 first_other = next(i for i, call in enumerate(calls) if not call.startswith("version "))
                 self.assertEqual(calls[first_other], "config set --installation core/disable_file_logging true")
 
@@ -150,7 +146,6 @@ class GcloudSdkInstallerTest(unittest.TestCase):
                 ])
                 self.assertTrue(all(i > installation for i in per_configuration), calls)
                 self.assertIn("account = box@example.com", (configurations / "config_box").read_text())
-                # A second run finds the property in every configuration and sets nothing.
                 (self.log / "gcloud.argv").unlink()
                 again = self.run_installer()
                 self.assertEqual([call for call in again if call.startswith("--configuration ")], [])

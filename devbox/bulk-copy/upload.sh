@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# Upload tar shards of one tree to the GCS relay (dispatch://INFRA-993 step 3). Restartable:
-# shards logged "ok" in $LOG are skipped.
-# Usage: upload.sh BOX TREE ROOT PARALLEL
-# Shard lists (from mkshards.py) are read from $DEVBOX_COPY_LISTS/TREE: a local directory, or a
-# gs:// prefix, streamed shard by shard, so nothing large is stored on the old box.
 set -u
 BOX=$1 TREE=$2 ROOT=$3 PAR=$4
 DIR=${DEVBOX_COPY_DIR:-/mnt/nvme/sami/scratch/devbox-copy}
@@ -12,13 +7,12 @@ LISTS=${DEVBOX_COPY_LISTS:-$DIR/lists}/$TREE
 LOG=$DIR/upload.log
 ERR=$DIR/err/$TREE
 mkdir -p "$ERR"
-# The exclusion list (logins, rebuildable outputs): no run without it.
 EXCLUDE=${DEVBOX_COPY_EXCLUDE:-$DIR/EXCLUDE}
 FILTER=$(dirname "$(readlink -f "$0")")/exclude-filter.py
 [[ -s $EXCLUDE && -x $FILTER ]] || { echo "refusing to start: no exclusion file $EXCLUDE or filter $FILTER" >&2; exit 2; }
 export BOX TREE ROOT DIR BUCKET LISTS LOG ERR EXCLUDE FILTER
 
-feed() {  # the NUL-separated list of shard $1
+feed() {
   if [[ $LISTS == gs://* ]]; then gcloud storage cat "$LISTS/$1.list" 2>>"$ERR/$1.gcs"; else cat "$LISTS/$1.list"; fi
 }
 export -f feed
@@ -26,15 +20,12 @@ export -f feed
 worker() {
   local shard=$1 obj=$BUCKET/$BOX/$TREE/$1.tar try
   grep -q "^$BOX $TREE $shard ok " "$LOG" 2>/dev/null && return 0
-  # One uploader per shard, even when two runs of a tree overlap.
   local lk; exec {lk}>"$ERR/$shard.lock"; flock -n "$lk" || return 0
   grep -q "^$BOX $TREE $shard ok " "$LOG" 2>/dev/null && return 0
   for try in 1 2 3; do
     while [[ "$(cat "$DIR/gate.state" 2>/dev/null)" != OK* ]]; do sleep 30; done
     local t0=$(date +%s)
     : >"$ERR/$shard.gcs"
-    # GNU tar: --ignore-failed-read turns unreadable/vanished files into warnings (listed in .err);
-    # --sparse stores holes as holes (test trees hold 1 TiB sparse files).
     local list=$ERR/$shard.list.tmp
     feed "$shard" | python3 "$FILTER" "$ROOT" "$EXCLUDE" >"$list" 2>"$ERR/$shard.excluded"
     local fst=("${PIPESTATUS[@]}")
@@ -62,13 +53,11 @@ worker() {
 }
 export -f worker
 
-# Manifest first, so the puller knows the shard count; the directory shard last.
 MAN=$DIR/manifest-$BOX-$TREE.tsv
 if [[ $LISTS == gs://* ]]; then gcloud storage cp "$LISTS/manifest.tsv" "$MAN" 2>/dev/null; else cp "$LISTS/manifest.tsv" "$MAN"; fi \
   && gcloud storage cp "$MAN" "$BUCKET/$BOX/$TREE/manifest.tsv" 2>/dev/null \
   || { echo "manifest copy failed for $TREE" >&2; exit 1; }
 cut -f1 "$MAN" | grep -v '^zdirs$' | xargs -P "$PAR" -I{} bash -c 'worker {}'
-# A --partial list set has no zdirs yet: its tree finishes in a later run.
 grep -q '^zdirs' "$MAN" || exit 0
 worker zdirs
 echo "$BOX $TREE tree-uploaded at=$(date +%s)" >>"$LOG"

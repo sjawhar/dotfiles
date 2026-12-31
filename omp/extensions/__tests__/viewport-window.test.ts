@@ -18,15 +18,11 @@ import {
 } from "../viewport-window";
 import { type Block, blocksOf, compose, originTable, random, rowOf, transcript, unitLengths } from "./transcript-fixtures";
 
-/** Seeded property tests: bun's default 5 s per test is too short for them on a loaded box. */
 const PROPERTY_TIMEOUT_MS = 30_000;
 
-/** Index and offset of each position, for comparison with `originTable`. */
 const origins = (positions: readonly Position<Block>[]) => positions.map(({ index, offset }) => ({ index, offset }));
 
 const CASES: Array<[string, Block[]]> = [];
-// Three seeds keep every test here fast while still killing every
-// behavior-changing mutant tried against the module.
 for (let seed = 1; seed <= 3; seed++) {
 	for (const count of [0, 1, 2, 3, 5, 12, 40]) {
 		for (const emptyRate of [0, 0.3, 0.7]) CASES.push([`seed ${seed} count ${count} empty ${emptyRate}`, transcript(count, seed * 7919, emptyRate)]);
@@ -162,7 +158,7 @@ describe("viewport-window", () => {
 		const pos: Position<Block> = { block: list[1]!, index: 1, offset: 5, source: list };
 		list[1]!.rows = ["b0", "b1"];
 		const shrunk = resolve(blocks, pos)!;
-		expect(shrunk.offset).toBe(2); // two rows plus the separator before c0
+		expect(shrunk.offset).toBe(2);
 		const row = rowOf(unitLengths(list), shrunk);
 		expect(windowAt(blocks, shrunk, 2).rows).toEqual(compose(list).slice(row, row + 2));
 	});
@@ -224,16 +220,13 @@ describe("viewport-window", () => {
 		};
 		const pos = positionFromTail(blocks, 20, 5)!;
 		const before = windowAt(blocks, pos, 5).rows;
-		// Rebuilt from the same blocks, as a rebuild that reuses settled components does: the view stays.
 		list = [...list];
 		const kept = resolve(blocks, pos)!;
 		expect(kept.block).toBe(pos.block);
 		expect(windowAt(blocks, kept, 5).rows).toEqual(before);
-		// The rebuilt list losing that block in place still falls back to its old index.
 		list.splice(kept.index, 1);
 		const fallback = resolve(blocks, kept)!;
 		expect(fallback).toEqual({ block: list[kept.index]!, index: kept.index, offset: 0, source: list });
-		// Rebuilt from new blocks: nothing to return to.
 		list = transcript(60, 13, 0.1);
 		expect(resolve(blocks, fallback)).toBeUndefined();
 		expect(settle(blocks, fallback, 5)).toBeUndefined();
@@ -289,7 +282,6 @@ describe("viewport-window", () => {
 				});
 				if (low < high) expect(() => rowsBetween(blocks, to, from), `${name} ${high}..${low}`).toThrow();
 			}
-			// A position whose block is gone from a replaced list no longer resolves.
 			const gone: Position<Block> = { block: { id: -1, rows: ["gone"] }, index: 0, offset: 0, source: [] };
 			expect(() => comparePositions(blocks, drawn[0]!, gone), name).toThrow();
 		}

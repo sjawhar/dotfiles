@@ -1,16 +1,4 @@
 #!/usr/bin/env bash
-# AWS sign-in pages open in the browser that holds the account's login.
-#
-# .bashrc's aws function runs `aws-signin aws <args>`. On a machine with a display, that puts this
-# file in BROWSER, names the profile and sso-session the args or AWS_PROFILE choose, and runs the
-# real aws. AWS CLI opens its sign-in page with `$BROWSER <url>` (Python's webbrowser) and waits
-# for that command to end, so this file, run with the URL, starts the browser in the background:
-#   - sso-session trajectorylabs (the profiles management, default, staging and contractor):
-#     Chrome's profile trajectorylabs.net, the one that holds the Trajectory start URL's login;
-#   - profile personal (`aws login`): Brave, which holds the personal account's console login;
-#   - any other sign-in: the default browser, as without this file.
-# Both sign-ins take their result on a 127.0.0.1 callback, so the browser that opens the page
-# finishes them: a URL copied from one browser into another fails.
 set -euo pipefail
 
 if [ "${1:-}" = aws ]; then
@@ -57,5 +45,4 @@ elif [ "$profile" = personal ]; then
     background brave-browser "$url"
     exit 0
 fi
-# BROWSER names this file; xdg-open falls back to it, so it goes.
 exec env -u BROWSER xdg-open "$url"

@@ -36,42 +36,17 @@
 # the evidence. The log goes to CUTOVER_DIR/a2-<UTC time>.log as well as to stdout.
 set -uo pipefail
 
-# Run through `ssh sami-devbox sami-devbox-check` this is a command in an SSH session sshd gave
-# no terminal (no SSH_TTY),
-# which the identity shims read as an agent's (INFRA-1538). The checks below merge gcloud's
-# stderr into the value they compare (`2>&1`), and one of the shims' stderr lines would then read
-# as the account. The check asks what this MACHINE holds, not what an agent session gets, so it
-# names itself a person's command; a check run inside a box still carries that box's markers and
-# is unaffected.
 export AGENT_SHIM_PERSON=1
 
 DOTFILES_DIR="${DOTFILES_DIR:-$HOME/.dotfiles}"
 CUTOVER_DIR="${SAMI_DEVBOX_CUTOVER_DIR:-/mnt/nvme/$(id -un)/cutover}"
 TAILNET=tail12ec1c.ts.net
-# The account every agent and gcloud call on the machine acts as: the plain dev box. The VM itself
-# runs as dev-sjawhar@ until its account changes at a stop; until then the metadata relay serves
-# dev-box@'s tokens (installers/agent-identity.sh), and before the switch every line that names
-# ACCOUNT fails (dispatch://INFRA-1433).
 ACCOUNT="dev-box@theorem-agent-infra.iam.gserviceaccount.com"
 APPLIER_ACCOUNT="infra-applier@theorem-agent-infra.iam.gserviceaccount.com"
-# dispatch: the checks of its objects in namespace envoy, which are not Jobs (identity_limits_check).
 KUBE_CONTEXT=gke_theorem-agent-infra_us-west1_dispatch
-# The Kueue MultiKueue manager theorem-multikueue (installers/gcloud-sdk.sh, KUBE_CLUSTERS). A box
-# creates its build Jobs and its grade Jobs there, and the manager sends each Job to a worker. So each
-# check of a right to create a Job, and each read of Jobs, asks the manager, and wants the answer that
-# agent-infra's grants on the manager give ACCOUNT.
 MANAGER_KUBE_CONTEXT=gke_theorem-agent-infra_us-central1_theorem-multikueue
-# The box-identity paths scripts from sami-rocqperf name (installers/gcloud-boxid.sh); the box half
-# gets the directory at the same path (agentbox binds it into every box). Named from HOME, not
-# `id -un`: a box's user is not the host's (ubuntu), and its HOME is the host user's /home/<user>,
-# so `id -un` named /mnt/nvme/ubuntu/boxid in the box and failed both boxid lines (2026-11-22).
 BOXID_DIR="/mnt/nvme/${HOME##*/}/boxid"
-# Where the box identity writes a scratch object: the prefix LINUX-1248's red-team runs write.
 GCS_PROBE_PREFIX=gs://theorem-build-io/out/linux/redteam
-# The file names A2 lists. A2's list names credentialed_accounts.db, which gcloud does not
-# write; the store that holds a gcloud login is credentials.db, one row per account with its
-# refresh token (googlecloudsdk/core/credentials/store.py), so host_logins also reads every
-# credentials.db for a row of type authorized_user, a person's login.
 LOGIN_FILES=(application_default_credentials.json box_credential_config.json legacy_credentials credentialed_accounts.db)
 
 fails=0
@@ -79,13 +54,8 @@ ok() { echo "ok   $*"; }
 fail() { echo "FAIL $*"; fails=$((fails + 1)); }
 note() { echo "note $*"; }
 stamp() { date -u +%FT%TZ; }
-# Whether $1, the output of `kubectl auth can-i`, is its refusal: `no`, or `no - <reason>` where the
-# API server gives one (GKE names the IAM permission and the RBAC verb that would grant it). An error,
-# `yes` and nothing at all are not one.
 refused() { [[ "$1" == no || "$1" == "no - "* ]]; }
 
-# The account the metadata server serves, read as every client reads it: through GCE_METADATA_HOST,
-# which names the host's relay on the host (once the switch is on) and the box relay in a box.
 metadata_account_check() {
     local where="$1" md="${GCE_METADATA_HOST:-metadata.google.internal}" got
     got="$(curl -fsS -m 5 --noproxy '*' -H 'Metadata-Flavor: Google' \
@@ -94,10 +64,6 @@ metadata_account_check() {
         || fail "metadata account $where: want $ACCOUNT from the metadata server at $md, got: $(tail -1 <<<"$got")"
 }
 
-# What the plain dev box may not do: mint no token of infra-applier@ (the box's token,
-# on curl's stdin, to testIamPermissions, which answers the permissions the caller holds), read no
-# Envoy Secret, and exec into no Envoy pod. An answer that is an error says
-# nothing about a grant, so it fails the line.
 identity_limits_check() {
     local where="$1" tok out got
     if tok="$(gcloud auth print-access-token 2>&1)"; then
@@ -120,16 +86,12 @@ identity_limits_check() {
         || fail "no envoy exec $where: kubectl -n envoy auth can-i create pods/exec: $(tail -1 <<<"$got")"
 }
 
-# --- the box half ----------------------------------------------------------------------------
 in_box() {
     [[ -n "${AGENTBOX_BOX:-}" ]] || { echo "sami-devbox-check --in-box runs inside an agent box" >&2; exit 2; }
     echo "== box $AGENTBOX_BOX, $(stamp)"
     ok "session runs in agent box $AGENTBOX_BOX (AGENTBOX_BOX set, /etc/agentbox-identity $( [[ -e /etc/agentbox-identity ]] && echo present || echo absent))"
 
     local out got tok
-    # Google Cloud as the box's account: the account the metadata relay serves, the account gcloud
-    # names, and a token Google itself says belongs to it, so a configured name with no working
-    # credential fails.
     metadata_account_check "in the box"
     got="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>&1)"
     [[ "$got" == "$ACCOUNT" ]] && ok "gcloud auth list: active account $got" || fail "gcloud auth list: want $ACCOUNT, got: $got"
@@ -141,10 +103,6 @@ in_box() {
     fi
     identity_limits_check "in the box"
 
-    # The build pool: the MultiKueue manager, through the box's ~/.kube. ACCOUNT may create Jobs in
-    # builds there: in each build namespace the manager gives each team account the Job verbs that it
-    # holds there on dispatch (agent-infra cluster-grants/managersubmit.go, managerSubmitGrants and
-    # managerSubmitTeam).
     got="$(kubectl --context "$MANAGER_KUBE_CONTEXT" -n builds auth can-i create jobs 2>&1)"
     [[ "$got" == yes ]] && ok "build pool: kubectl --context $MANAGER_KUBE_CONTEXT -n builds auth can-i create jobs: yes" \
         || fail "build pool: kubectl --context $MANAGER_KUBE_CONTEXT -n builds auth can-i create jobs: want yes, got: $(tail -1 <<<"$got")"
@@ -159,9 +117,6 @@ in_box() {
     moved_gcloud_config_check
     boxid_check
 
-    # The secrets broker: the box's own enrolment, which the broker made through the host's
-    # machine login, and its front door. A read through the broker needs a person's grant, so the
-    # read below is the agent tier, through secretsd and the machine's age key copied at step 2.
     if [[ -s "${AGENT_SECRETS_KEY_DIR:-/nonexistent}/enrollment" ]]; then
         ok "secrets broker: box enrolled ($(cat "$AGENT_SECRETS_KEY_DIR/enrollment"))"
     else
@@ -169,23 +124,17 @@ in_box() {
     fi
     got="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "https://secrets.$TAILNET/healthz" 2>&1)"
     [[ "$got" == 200 ]] && ok "secrets broker: https://secrets.$TAILNET/healthz 200" || fail "secrets broker: healthz answered $got"
-    # secrets prints where the value came from on stderr first; the length is the last line.
     out="$(secrets CERAMIC_API_KEY -- sh -c 'echo ${#CERAMIC_API_KEY}' 2>&1 | tail -1)"
     [[ "$out" =~ ^[0-9]+$ && "$out" -gt 0 ]] && ok "secrets: agent-tier CERAMIC_API_KEY resolves ($out characters)" || fail "secrets CERAMIC_API_KEY: $out"
 
-    # Envoy: the API through the box relay, and the NATS bus by name.
     out="$(ENVOY_MAX_TIME=5 "$DOTFILES_DIR/scripts/envoy" ps --json 2>&1)" && ok "Envoy API answers ($(jq length <<<"$out" 2>/dev/null) sessions)" || fail "Envoy API: $(head -1 <<<"$out")"
     timeout 5 bash -c "exec 3<>/dev/tcp/envoy-hub.$TAILNET/4222" 2>/dev/null && ok "Envoy NATS envoy-hub.$TAILNET:4222 reachable" || fail "Envoy NATS envoy-hub.$TAILNET:4222 unreachable"
 
-    # Dispatch, with the token in the session's envoy.json. The CLI is the omp plugin's; omp puts
-    # its directory on a session's PATH and sets DISPATCH_HOST and DISPATCH_SESSION_ID, and this
-    # script is not run by omp, so it names the CLI and sets both as a session's shell has them.
     got="$(DISPATCH_HOST="${DISPATCH_HOST:-omp}" DISPATCH_SESSION_ID="${DISPATCH_SESSION_ID:-$(cat /proc/sys/kernel/random/uuid)}" \
         "$DOTFILES_DIR/omp/plugins/node_modules/@sjawhar/pi-envoy/bin/dispatch" read --issue INFRA-993 2>&1 | head -1)"
     [[ "$got" == "Title: sami-devbox"* ]] && ok "Dispatch: dispatch read --issue INFRA-993 -> ${got:0:60}" || fail "Dispatch: dispatch read --issue INFRA-993 -> $got"
     dispatch_cli_check "in the box"
 
-    # MLflow's internal route requires a Google identity token from dev-box@.
     local mlflow_url=https://mlflow.internal.theorem.dev/health
     local mlflow_audience=805240912354-r3plbrchitp0fiho7gr8f1mvuth9vq2c.apps.googleusercontent.com
     local metadata="http://${GCE_METADATA_HOST:-metadata.google.internal}/computeMetadata/v1/instance/service-accounts/default"
@@ -214,8 +163,6 @@ in_box() {
     return "$fails"
 }
 
-# SSH access needs the individual key/pin files or a containing writable host
-# directory. A similarly named sibling is not coverage for these paths.
 host_sshd_check() {
     local h=sami-devbox f out rc=0 missing=""
     for f in ".ssh/$h" ".ssh/$h.pub" ".ssh/known_hosts.$h"; do
@@ -231,13 +178,6 @@ host_sshd_check() {
         || fail "ssh box -> $h sshd: exit $rc: $(tail -1 <<<"$out") (installers/agentbox-host-ssh.sh on the host; agentbox/box-ssh-config in the box)"
 }
 
-# Scripts written on sami-rocqperf (the cost lead's spend loaders, sre-reading, bqq) name
-# CLOUDSDK_CONFIG=/mnt/nvme/sami/boxid/gcloud-box and KUBECONFIG=/mnt/nvme/sami/boxid/infra-kubeconfig.
-# installers/gcloud-boxid.sh makes both here as the account the metadata server serves. Through
-# each, from the box: a token Google says is ACCOUNT's, and the build pool's submit on the
-# MultiKueue manager, the kubeconfig's second context (MANAGER_KUBE_CONTEXT; its current context
-# stays dispatch's). The team set gives ACCOUNT that submit (move census row U07; agent-infra
-# cluster-grants/managersubmit.go, managerSubmitGrants and managerSubmitTeam).
 boxid_check() {
     local tok got
     if tok="$(CLOUDSDK_CONFIG="$BOXID_DIR/gcloud-box" gcloud auth print-access-token 2>&1)"; then
@@ -251,11 +191,6 @@ boxid_check() {
         || fail "boxid: kubectl --kubeconfig $BOXID_DIR/infra-kubeconfig --context $MANAGER_KUBE_CONTEXT -n builds auth can-i create jobs: want yes, got: $(tail -1 <<<"$got")"
 }
 
-# A session moved here from sami-rocqperf can bring a gcloud config dir of its own (CLOUDSDK_CONFIG)
-# that holds the Azure box credential, which fails on this machine until shims/gcloud removes it
-# (LINUX-1248, 2026-11-03). So the check builds such a dir the way gcloud stores it on an Azure
-# box, and through it writes and deletes a scratch object as ACCOUNT: the repair and the
-# box identity's write to the bucket, as a moved session needs both.
 moved_gcloud_config_check() {
     local dir object out
     dir="$(mktemp -d)"
@@ -291,11 +226,6 @@ PY
     rm -rf "$dir"
 }
 
-# Private theorem-labs repositories over https: each must answer `git ls-remote <url> HEAD` with a
-# sha, as a clone needs. In the box this is the box's git (the gh-app routing include); on the
-# host it is a plain shell's git, as `agentbox move --to` runs its remote commands over ssh, so
-# the host half drops every agent marker and the routing include before it asks
-# (installers/gh-app-host.sh: on this machine shims/gh answers the user's helper through the App).
 GITHUB_REPOS=(machcsl-riscv oss-verify-proofs-internal)
 github_check() {
     local where="$1" repo out sha ref
@@ -311,29 +241,12 @@ github_check() {
     done
 }
 
-# --- the N6 farm (the OSS Verify CI/CD lead's farm runs from sessions here) -----------------------
-# What bin/ossv-n6-farm and bin/ossv-job-farm need, checked as they use it, on the host and in a
-# box, since a session runs the farm in its box:
-#   1. the repository the farm stages from (`git archive`): ~/src/oss-verify-proofs-internal, whole
-#      (not shallow, not partial), on the state disk;
-#   2. the build bucket and its URL signer: ACCOUNT reads one object of gs://theorem-build-io (the
-#      team set) and signs as build-io-signer@ (census row U23's exception);
-#   3. the farm's routes (n6_routes_check): ACCOUNT mints no token of ossv-runs-signer@ and lists
-#      nothing in gs://theorem-ossv-runs, which the farm's own pods use, and creates Jobs in
-#      builds-ossv on the MultiKueue manager;
-#   4. a release asset of the repository through shims/gh and the GitHub App;
-#   5. disk-gate on /mnt/nvme: status, and a reserve and release round trip; in a box also the
-#      farm's work root and run index bound from the host (scripts/agentbox, agentbox/mounts).
 OVPI_DIR="$HOME/src/oss-verify-proofs-internal"
 OVPI_REPO=theorem-labs/oss-verify-proofs-internal
-# The farm's namespace, where a box creates the farm's Jobs on the MultiKueue manager.
 N6_NAMESPACE=builds-ossv
-# A refusal, told apart from any other failure: an error that is not a refusal says nothing about
-# the grant, so it fails the line.
 REFUSED='PERMISSION_DENIED|[Pp]ermission .* denied|HTTPError 403|403 Forbidden'
 n6_check() {
     local where="$1" f got prefix obj n tag asset size dir out
-    # 1. The repository the farm stages from.
     got="$(git -C "$OVPI_DIR" rev-parse --is-shallow-repository 2>&1) $(git -C "$OVPI_DIR" config --get remote.origin.promisor) $(git -C "$OVPI_DIR" config --get extensions.partialclone)"
     n="$(git -C "$OVPI_DIR" archive HEAD 2>/dev/null | tar -t 2>/dev/null | head -100 | wc -l)"
     if [[ "$got" == "false  " && "$n" == 100 ]]; then
@@ -341,18 +254,13 @@ n6_check() {
     else
         fail "N6 repository $where: $OVPI_DIR: shallow/promisor/partialclone '$got', git archive HEAD | tar -t listed $n of the first 100 entries"
     fi
-    # 2. The build bucket, as the account the box writes builds with.
     prefix="$(gcloud storage ls "gs://theorem-build-io/out/ossv/" 2>/dev/null | sort | tail -1)"
     obj="$(gcloud storage ls "$prefix" 2>/dev/null | grep -v '/$' | head -1)"
     n="$(gcloud storage cat -r 0-63 "$obj" 2>/dev/null | wc -c)"
     [[ -n "$obj" && "$n" -gt 0 ]] && ok "N6 bucket $where: read $n bytes of $obj" \
         || fail "N6 bucket $where: gs://theorem-build-io: no object read under out/ossv/ (newest prefix '${prefix:-none}', object '${obj:-none}')"
-    # 3. The box's own URL signer, the farm's signer and run bucket, which the farm's own pods use,
-    #    and the farm's Jobs on the manager.
     n6_box_signer_check "$where"
     n6_routes_check "$where"
-    # 4. A release asset through shims/gh, as an agent session's call (the App's token; the marker
-    #    only for these calls): the newest published release's smallest asset.
     local -a agent=(env "AGENTBOX_SESSION=${AGENTBOX_SESSION:-sami-devbox-check}")
     tag="$("${agent[@]}" gh release list --repo "$OVPI_REPO" --exclude-drafts --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null)"
     read -r asset size < <("${agent[@]}" gh release view "$tag" --repo "$OVPI_REPO" --json assets -q '.assets | sort_by(.size) | .[0] | "\(.name) \(.size)"' 2>/dev/null)
@@ -362,8 +270,6 @@ n6_check() {
     rm -rf "$dir"
     [[ -n "$asset" && "$n" == "$size" ]] && ok "N6 releases $where: gh release download $OVPI_REPO $tag -p $asset: $n bytes" \
         || fail "N6 releases $where: gh release download $OVPI_REPO '$tag' -p '$asset' (want $size bytes, got ${n:-none}): $(tail -1 <<<"$out")"
-    # 5. disk-gate on /mnt/nvme: status answers with a floor the disk's size sets (scripts/disk-gate,
-    #    floor_gib), and a reservation is granted, counted and released.
     local name="sami-devbox-check-${where// /-}-$$" status floor size_gib
     status="$(disk-gate status 2>&1 | head -1)"
     floor="$(sed -nE 's/.* ([0-9.]+) GiB floor.*/\1/p' <<<"$status")"
@@ -378,8 +284,6 @@ n6_check() {
         && ok "N6 disk-gate $where: reserve 1 $name, seen in status, released" \
         || { fail "N6 disk-gate $where: the reserve/release round trip failed: $(tail -1 <<<"$out")"; disk-gate release "$name" >/dev/null 2>&1; }
     if [[ "$where" == "in the box" ]]; then
-        # The farm's work root and run index are the host's directories, not the box's own. The
-        # box's user is not the host's, and its HOME is the host's (/home/<host user>).
         for f in "/mnt/nvme/${HOME##*/}/ossv-n6" "$HOME/.cache/ossv-n6-runs"; do
             [[ "$(findmnt -n -o TARGET --target "$f" 2>/dev/null)" == "$f" ]] && ok "N6 farm in the box: $f is bound from the host ($(findmnt -n -o SOURCE --target "$f"))" \
                 || fail "N6 farm in the box: $f is not bound from the host (findmnt: $(findmnt -n -o TARGET,SOURCE --target "$f" 2>&1))"
@@ -387,24 +291,12 @@ n6_check() {
     fi
 }
 
-# What the move census (dispatch://INFRA-1433, move-census.md) routes off the box, read from the
-# box: the farm's URL signer ossv-runs-signer@ and its run bucket, which the farm's own pods use
-# (row U05). Each is refused, and a failure that is not a refusal (REFUSED) fails the line.
-#
-# The grade pool: the MultiKueue manager, where a box creates its grade Jobs.
-# On grade-us-west1 ACCOUNT may create no grade Job: a Legion pod submits them there as
-# grade-submit@ (the census's row U15). On the manager the RoleBinding submit of namespace grade
-# names ACCOUNT, and its Role submit holds create on Jobs (agent-infra
-# grade/testdata/manager-grade.yaml, the render of grade/managergrade_test.go's managerGradeRender).
 grade_pool_check() {
     local where="$1" got
     got="$(kubectl --context "$MANAGER_KUBE_CONTEXT" -n grade auth can-i create jobs 2>&1)"
     [[ "$got" == yes ]] && ok "grade pool $where: kubectl --context $MANAGER_KUBE_CONTEXT -n grade auth can-i create jobs: yes" \
         || fail "grade pool $where: kubectl --context $MANAGER_KUBE_CONTEXT -n grade auth can-i create jobs: want yes, got: $(tail -1 <<<"$got")"
 }
-# signer_try SA: mint SA's token and sign a blob as it. Sets sign_tok_rc, sign_tok_out (the token,
-# or the mint's error), sign_tok_note (what a line may print of it: a token's length, never the
-# token, or the mint's last error line), sign_rc, sign_out and sign_bytes (the signature's size).
 signer_try() {
     local sig
     sign_tok_out="$(gcloud auth print-access-token --impersonate-service-account="$1" 2>&1)"
@@ -421,8 +313,6 @@ signer_try() {
     sign_bytes="$(stat -c %s "$sig" 2>/dev/null || echo 0)"
     rm -f "$sig" "$sig.in"
 }
-# The box's own URL signer: census row U23's exception gives dev-box@ Token Creator on
-# build-io-signer@ alone, for interactive signed URLs of gs://theorem-build-io.
 N6_BOX_SIGNER=build-io-signer@theorem-agent-infra.iam.gserviceaccount.com
 n6_box_signer_check() {
     local where="$1" sign_tok_rc sign_tok_out sign_tok_note sign_rc sign_out sign_bytes
@@ -447,24 +337,16 @@ n6_routes_check() {
     grep -qE "$REFUSED" <<<"$out" && ! grep -q '^gs://' <<<"$out" \
         && ok "N6 bucket $where: $ACCOUNT is refused the listing of gs://theorem-ossv-runs/out/ossv/ (the farm's pods write it)" \
         || fail "N6 bucket $where: gs://theorem-ossv-runs/out/ossv/: want a refusal, got: $(tail -1 <<<"$out")"
-    # The farm's namespace on the MultiKueue manager: ACCOUNT may create Jobs there. In each build
-    # namespace, builds-ossv too, the manager gives each team account the Job verbs that it holds
-    # there on dispatch (agent-infra cluster-grants/managersubmit.go, managerSubmitGrants and
-    # managerSubmitTeam).
     got="$(kubectl --context "$MANAGER_KUBE_CONTEXT" -n "$N6_NAMESPACE" auth can-i create jobs 2>&1)"
     [[ "$got" == yes ]] && ok "N6 farm $where: kubectl --context $MANAGER_KUBE_CONTEXT -n $N6_NAMESPACE auth can-i create jobs: yes" \
         || fail "N6 farm $where: kubectl --context $MANAGER_KUBE_CONTEXT -n $N6_NAMESPACE auth can-i create jobs: want yes, got: $(tail -1 <<<"$got")"
 }
 
-# The host half of check 1: the repository is on the state disk (through the /home bind), not on root.
 n6_disk_host_check() {
     [[ "$(stat -c %d "$OVPI_DIR" 2>/dev/null)" == "$(stat -c %d /mnt/nvme)" ]] && ok "N6: $OVPI_DIR is on the state disk /mnt/nvme ($(findmnt -n -o SOURCE --target "$OVPI_DIR"))" \
         || fail "N6: $OVPI_DIR is not on /mnt/nvme: $(findmnt -n -o SOURCE,TARGET --target "$OVPI_DIR" 2>&1)"
 }
 
-# The pins: knives is mise.toml's pin, and mise has every pin of mise.toml installed. The box half
-# runs the first, the host half the second, and `--pins` runs both on the host:
-# scripts/dotfiles-follow runs it after each fast-forward and its `mise install`.
 knives_check() {
     local pin got
     pin="$(sed -n 's/^"github:sjawhar\/knives" = "\([^"]*\)".*/\1/p' "$DOTFILES_DIR/mise.toml")"
@@ -478,9 +360,8 @@ mise_check() {
     [[ -z "$missing" ]] && ok "mise: every pin in mise.toml is installed" || fail "mise ls --missing: $(tr '\n' ';' <<<"$missing")"
 }
 
-# Pinned tools, Docker's configured GHCR route, and the session's Slack MCP credential.
 tools_check() {
-    local got live model rc
+    local got model rc
     knives_check
 
     rc=0
@@ -495,41 +376,14 @@ tools_check() {
         fail "docker in the box: GHCR_PULL_TOKEN resolves but Docker has no credential route for ghcr.io"
     fi
 
-    # agent.db is not copied to this machine and it holds no person's login (INFRA-993 decision
-    # 18:24Z), so no live credential there is the expected state, named by two WAIT lines.
-    read -r got live < <(python3 - "$HOME/.omp/agent/agent.db" <<'PY' 2>&1
-import sqlite3, sys
-try:
-    db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
-    q = "select count(*) from auth_credentials where disabled_cause is null"
-    slack = db.execute(q + " and provider = 'mcp_oauth:profile:default:https://mcp.slack.com/mcp'").fetchone()[0]
-    print(slack, db.execute(q).fetchone()[0])
-except Exception as e:
-    print("error", str(e).replace(" ", "_"))
-PY
-)
-    if [[ "$got" == 1 ]]; then
-        ok "slack MCP: omp holds one live Slack credential"
-    elif [[ "$got" == 0 && "$live" == 0 ]]; then
-        echo "WAIT slack MCP: needs a person's Slack OAuth (Sami's), which the spec bars on this machine; agent.db is not copied (decided 18:24Z)"
-    else
-        fail "slack MCP: live Slack credentials: $got (all live credentials: $live)"
-    fi
-    # anthropic/ and google/ go through the model gateway with this box's per-call token (omp/models.local.yml's
-    # built-in entries, dispatch://INFRA-5923): a real turn from inside the box.
     got="$(timeout 200 omp -p "say ok" --model anthropic/claude-opus-4-8 2>&1 | tail -1)"
     [[ "${got,,}" == *ok* ]] && ok "anthropic/claude-opus-4-8 through the model gateway answers: $got" || fail "anthropic/claude-opus-4-8: $got"
-    # The slow role (omp/config.yml's first link, GPT-6.2 Sol's Daybreak name on the gateway), the
-    # gateway's Daybreak GPT-6.3 Astra (the astra agent's first link), the gateway's plain GPT-6.2 Sol and
-    # GPT-6.3 Astra (the API-credits links after Codex), and the gateway's Gemini each answer a real
-    # turn. A fail prints "Use /login" or an HTTP 4xx.
     for model in @slow openai/gpt-6.3-astra-daybreak:xhigh openai/gpt-6.2-sol:xhigh openai/gpt-6.3-astra:xhigh google/gemini-4-neon; do
         got="$(timeout 200 omp -p "say ok" --model "$model" 2>&1 | tail -1)"
         [[ "${got,,}" == *ok* ]] && ok "$model answers a real turn: $got" || fail "$model: $got"
     done
 }
 
-# jwt_claim prints one claim of a JWT's payload.
 jwt_claim() {
     local p="${1#*.}"
     p="${p%%.*}"
@@ -538,11 +392,6 @@ jwt_claim() {
     base64 -d <<<"$p" 2>/dev/null | jq -r --arg c "$2" '.[$c] // empty'
 }
 
-# The model gateway takes a Google ID token for audience model-gateway-gce as a bearer and checks
-# its account against its own list (agent-infra model-gateway/vm/ossv_box_auth.py). A2 mints that
-# token itself, as a session does: scripts/gateway-token asks the metadata server, which in a box
-# is the host's relay. Nothing is cached, so there is no file to find and no timer to be behind
-# (dispatch://INFRA-993/comment/be112388).
 gateway_check() {
     local token email aud url code
     token="$("$DOTFILES_DIR/scripts/gateway-token" 2>&1)" || {
@@ -551,34 +400,18 @@ gateway_check() {
     }
     email="$(jwt_claim "$token" email)"
     aud="$(jwt_claim "$token" aud)"
-    # This box's own account, which the gateway's list serves as team `box` with no pins
-    # (shared/boxaccounts' dev-box@ entry); the metadata relay serves its token with no mint here.
     [[ "$email" == "$ACCOUNT" && "$aud" == model-gateway-gce ]] && ok "model gateway: minted an ID token for $email, audience $aud" || fail "model gateway: minted token: want $ACCOUNT for model-gateway-gce, got ${email:-none} for ${aud:-none}"
-    # The gateway sessions use: the built-in anthropic provider's baseUrl in omp/models.local.yml.
     url="$(yq -r '.providers.anthropic.baseUrl // ""' "$DOTFILES_DIR/omp/models.local.yml" 2>/dev/null)"
     [[ -n "$url" ]] || { fail "model gateway: no anthropic baseUrl in $DOTFILES_DIR/omp/models.local.yml"; return; }
     code="$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$url/v1/models" 2>&1)"
     [[ "$code" == 200 ]] && ok "model gateway: $url/v1/models with a freshly minted token: 200" || fail "model gateway: $url/v1/models with a freshly minted token answered $code"
-    # And a token it cannot verify is refused, so the 200 above was the token's doing.
     code="$(curl -sS -m 20 -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer x.y.z' "$url/v1/models" 2>&1)"
     [[ "$code" == 401 ]] && ok "model gateway: a forged token answers 401" || fail "model gateway: a forged token answered $code, want 401"
 }
 
-# The transcript store, as a session reads it: `tq`, which reads the store at its one name,
-# https://transcripts.internal.theorem.dev, and sends this machine's Google identity token; the
-# store names this machine by its box account (agent-infra transcript-store/README.md, "Reading at
-# the store's internal name"; dispatch://INFRA-7414). reader_url in
-# ~/.config/transcript-store/config.toml overrides that address; this box sets none.
-# A read-only count of the sessions table must give a positive number:
-# stdout's last line. tq writes on stderr a warning when a host it expects has not loaded lately.
-# It names hosts by their loads, mostly other machines' (machcsl-gcp-*, linux-speedrun), so here it
-# is a note; whether the store holds THIS machine's sessions is tq_own_sessions_check's line, which
-# FAILs. Read with the count, as it was until 2026-11-22, the warning took the count's place and
-# failed the line.
 tq_check() {
     local where="$1" out err
     err="$(mktemp)"
-    # uv tool install puts tq in ~/.local/bin, which a non-login shell's PATH lacks.
     out="$(PATH="$HOME/.local/bin:$PATH" timeout 60 tq sql 'SELECT count() FROM sessions' 2>"$err" | tail -1)"
     [[ "$out" =~ ^[0-9]+$ && "$out" -gt 0 ]] && ok "transcript store $where: tq sql count of sessions -> $out" \
         || fail "transcript store $where: tq sql 'SELECT count() FROM sessions': ${out:-nothing on stdout}; stderr: $(tail -1 "$err")"
@@ -586,29 +419,12 @@ tq_check() {
     rm -f "$err"
 }
 
-# How far behind this machine's own session files the store may be: the push sends them every 10
-# minutes (agent-infra transcript-store-infra/push-logs.py, transcript-store-push.timer), the
-# box's import job starts every 10 minutes, and one of its runs may take its whole deadline, 8
-# hours (importers.go's devBoxTable). 8 h 20 min, the store's own bound for this machine.
 TRANSCRIPT_LAG_S=30000
-# How many of this machine's newest session files, of those older than that, the store must hold.
 TRANSCRIPT_PROBES=50
 
-# This machine's own sessions in the store. tq_check's count passes on a store that stopped taking
-# them, and tq's warning cannot see it either: the box's import job loads every few hours from the
-# omp_sessions database, so the host sami-devbox kept loading while the store held no session file
-# of this machine newer than 2026-11-12, and the line said so only as a note, for a fortnight
-# (dispatch://INFRA-5287). So this line names the object it judges: the TRANSCRIPT_PROBES newest
-# top-level session files under ~/.omp/agent/sessions (<dir>/<start>_<id>.jsonl, the boxes' among
-# them, since a box writes the host's tree) that started more than TRANSCRIPT_LAG_S ago must each be
-# a session of the store, by its id; a copy the store keeps as <id>@<host>:<hash> is the same
-# session. A store further behind than that FAILs, naming how many it lacks and the newest. A read
-# that finds no such file has compared nothing, so it FAILs too rather than pass.
 tq_own_sessions_check() {
     local sessions="$HOME/.omp/agent/sessions" cutoff names ids list out err rc held missing newest
     cutoff="$(date -u -d "@$(( $(date -u +%s) - TRANSCRIPT_LAG_S ))" +%Y-%m-%dT%H-%M-%S)"
-    # <start> is 2026-11-20T16-55-50-382Z, so its first 19 characters sort as the time they name. The
-    # shape is held whole, so every id that reaches the query is a UUID and nothing else.
     names="$(find "$sessions" -mindepth 2 -maxdepth 2 -name '20*_*.jsonl' -printf '%f\n' 2>/dev/null \
         | grep -E '^20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$' \
         | awk -v c="$cutoff" 'substr($0, 1, 19) < c' | sort | tail -n "$TRANSCRIPT_PROBES")"
@@ -639,7 +455,6 @@ tq_own_sessions_check() {
     rm -f "$err"
 }
 
-# --- the host half ---------------------------------------------------------------------------
 host_disks() {
     local src fstype
     for spec in "/mnt/nvme google-state" "/mnt/durable google-cold"; do
@@ -652,7 +467,6 @@ host_disks() {
             fail "disk: $mnt: want /dev/disk/by-id/$dev xfs, got ${src:-nothing} ${fstype:-}"
         fi
     done
-    # /home and the lane trees are the state disk's, bound: same device, same inode.
     local d
     for d in home theorem theorem-ext4 theorem-xfs; do
         if [[ "$(stat -c %d:%i "/$d" 2>/dev/null)" == "$(stat -c %d:%i "/mnt/nvme/$d" 2>/dev/null)" ]]; then
@@ -670,9 +484,6 @@ host_disks() {
     else
         fail "disk: /mnt/scratch: want a RAID md device, got ${src:-nothing}"
     fi
-    # /proc/swaps, the table `swapon --show` prints: swapon is in /usr/sbin, which a PATH need not
-    # hold (2026-11-22: the tmux server's PATH, which agent sessions inherit, lacked it, and
-    # `swapon: command not found` failed this line with both swap files active). Sizes are KiB.
     local swaps
     swaps="$(awk 'NR > 1 && $1 == "/mnt/scratch/swapfile" { print $3 }' /proc/swaps 2>&1)"
     if [[ "$swaps" =~ ^[0-9]+$ ]]; then
@@ -681,8 +492,6 @@ host_disks() {
         fail "swap: /mnt/scratch/swapfile not active: /proc/swaps lists: $(awk 'NR > 1 { printf "%s ", $1 }' /proc/swaps 2>&1)"
     fi
     [[ -d "/mnt/scratch/$(id -un)" && -O "/mnt/scratch/$(id -un)" ]] && ok "scratch: /mnt/scratch/$(id -un) is $(id -un)'s" || fail "scratch: /mnt/scratch/$(id -un) missing or not $(id -un)'s"
-    # /tmp and /var/tmp are bound from the scratch only at a boot (devbox/gce-disks, bind_tmp), so
-    # until the first planned reset after the change they are still the boot disk's: a WAIT.
     for d in "tmp /tmp" "var-tmp /var/tmp"; do
         read -r src mnt <<<"$d"
         if [[ "$(stat -c %d:%i "$mnt" 2>/dev/null)" == "$(stat -c %d:%i "/mnt/scratch/$src" 2>/dev/null)" ]]; then
@@ -695,25 +504,10 @@ host_disks() {
     done
 }
 
-# The boot disk holds the OS only (dispatch://INFRA-993, "Shape and disks"): sami-rocqperf's root
-# filled up, and on 2026-11-03 10 GiB of lane logs landed on sami-devbox's in /theorem. Two tests:
-# / uses at most ROOT_MAX_GIB; and no directory on the root filesystem outside the OS's own
-# (ROOT_OS_DIRS) holds more than 1 GiB, counted without those directories and without any mount
-# below it (`du -x`: /home, /var/lib/docker, /theorem and the other binds are other filesystems,
-# and a bind hides what the boot disk holds under it, which only the df test sees). /var/log is
-# the OS's while it holds at most VARLOG_MAX_GIB: journald's 2 GiB (devbox/journald-cap.conf),
-# rsyslog's text copy of the same records, which devbox/logrotate-rsyslog keeps under about 1 GiB,
-# and sysstat's month of samples (205 MiB on 2026-11-22). Until 2026-11-22 the limit was journald's
-# 2 GiB alone, which a full journal reaches by itself, while rsyslog rotated weekly with no size
-# bound: /var/log held 7.3 GiB, 4.2 GiB of it one week's syslog.1. The directory named is the
-# deepest one over the limit, so the line says where the bytes are. du runs with sudo and a time
-# bound: it took 0.4 s on 2026-11-03.
 ROOT_MAX_GIB=40
 ROOT_OS_DIRS=(/usr /var/lib/apt /var/cache/apt /boot /snap /var/lib/snapd /opt /var/log)
 ROOT_DU_SECONDS=120
 VARLOG_MAX_GIB=4
-# stdin: `du -x -B1 -0 /`; argv: the OS's directories. Prints `TOTAL <bytes> <dirs>`, `VARLOG
-# <bytes>` and one `BIG <bytes> <path>` per deepest directory over 1 GiB of its own.
 ROOT_DU_PY='
 import sys
 GIB = 1024 ** 3
@@ -747,7 +541,7 @@ host_rootfs() {
         fail "root disk: / uses ${used:-?} bytes, over ${ROOT_MAX_GIB}G (df -B1 --output=used /)"
     fi
     err="$(mktemp)"
-    # shellcheck disable=SC2024  # the error file is sami's own temp file, on purpose
+    # shellcheck disable=SC2024
     res="$(sudo -n timeout "$ROOT_DU_SECONDS" du -x -B1 -0 / 2>"$err" | python3 -c "$ROOT_DU_PY" "${ROOT_OS_DIRS[@]}"; echo "RC ${PIPESTATUS[0]} ${PIPESTATUS[1]}")"
     rc="$(sed -n 's/^RC //p' <<<"$res")"
     if [[ "$rc" == "124 "* ]]; then
@@ -781,24 +575,15 @@ host_rootfs() {
     fi
 }
 
-# sudo_find ARRAY ARGS...: `sudo -n find ARGS`, appending each path to the array named ARRAY, and
-# a FAIL when find (or sudo) exits non-zero, so a walk that failed never reads as one that found
-# nothing (find_judge).
 sudo_find() {
     local arr="$1" out err rc=0
     shift
     out="$(mktemp)" err="$(mktemp)"
-    # shellcheck disable=SC2024  # the output files are sami's own temp files, on purpose
+    # shellcheck disable=SC2024
     sudo -n find "$@" >"$out" 2>"$err" || rc=$?
     find_judge "$arr" "sudo -n find $1" "$rc" "$out" "$err"
 }
 
-# find_judge ARRAY LABEL RC OUT ERR: append the paths in file OUT to the array named ARRAY, judge
-# find's exit status RC and its error file ERR, remove both files, and return the judged status. A
-# path that sessions remove while find walks it is not a failure: find then exits 1 and says "No
-# such file or directory" for it (A2 of 08:22Z on 2026-11-03 failed on a file a lane deleted under
-# /mnt/nvme/sami/wt/SkipRecheck). Only when every error line is that one is the run a pass, with a
-# note; any other error, or a non-zero exit with no error line, stays a FAIL.
 find_judge() {
     local -n judged="$1"
     local label="$2" rc="$3" out="$4" err="$5"
@@ -812,24 +597,11 @@ find_judge() {
     return "$rc"
 }
 
-# What the login walk does not enter: directories that package managers, build tools, git and the
-# container runtime fill with what they install or generate, where gcloud, gh and az never write a
-# login (they write in a config directory: ~/.config/gcloud or CLOUDSDK_CONFIG, ~/.config/gh,
-# ~/.azure, which the walk still reaches wherever it is). A file in them with a login file's name
-# is package data (a test fixture), not a person's login. Docker's, containerd's and Sysbox's data
-# directories hold image layers and container filesystems: a login there was copied from a
-# directory the walk reads, or pulled with an image. Until 2026-11-22 the walk entered all of them:
-# three whole walks of each disk, one for the A2 names, one for credentials.db, one for
-# azureProfile.json, and on 2026-11-22, at a load of 2,000 on 288 CPUs, the first walk of
-# /mnt/nvme (426 million inodes) alone had run for over 80 minutes when it was stopped.
 LOGIN_PRUNE=(-name node_modules -o -name _opam -o -name .lake -o -name _build -o -name site-packages
     -o -name gomodcache -o -name go-build -o -name 'gocache*' -o -path '*/pkg/mod' -o -path '*.git/objects'
     -o -path /mnt/nvme/docker -o -path /mnt/nvme/containerd -o -path /mnt/nvme/sysbox)
 LOGIN_MOUNTS=(/ /mnt/nvme /mnt/durable /mnt/scratch)
 
-# login_walks ARRAY EXPR...: one pruned walk of each of LOGIN_MOUNTS for EXPR, the four at once
-# (one find per disk), each judged by find_judge; the paths go to the array named ARRAY, and the
-# time of each walk to LOGIN_WALK_TIMES. Non-zero when any walk failed.
 login_walks() {
     local arr="$1" dir i rc secs t0=$SECONDS walked=0
     local -a pids=()
@@ -838,7 +610,7 @@ login_walks() {
     for i in "${!LOGIN_MOUNTS[@]}"; do
         (
             r=0
-            # shellcheck disable=SC2024  # the output files are sami's own temp files, on purpose
+            # shellcheck disable=SC2024
             sudo -n find "${LOGIN_MOUNTS[i]}" -xdev -type d \( "${LOGIN_PRUNE[@]}" \) -prune -o \( "$@" \) -print \
                 >"$dir/$i.out" 2>"$dir/$i.err" || r=$?
             echo "$r $((SECONDS - t0))" >"$dir/$i.rc"
@@ -856,12 +628,6 @@ login_walks() {
     return "$walked"
 }
 
-# legacy_is_keyless DIR: DIR, a gcloud legacy_credentials directory, holds no person's login and no
-# long-lived secret: each adc.json in it is a keyless external_account (type external_account, no
-# private_key, no refresh_token), each .boto names only such a file (gs_external_account_file) and
-# holds no refresh token or key, and nothing else is there. A user login (authorized_user, a .boto
-# with gs_oauth2_refresh_token) and a service account key (service_account, with a private_key)
-# both fail: no session here uses a service account key.
 legacy_is_keyless() {
     local f t out rc=0
     out="$(sudo -n find "$1" -type f -print 2>&1)" || rc=$?
@@ -874,31 +640,12 @@ legacy_is_keyless() {
             adc.json)
                 [[ "$(jq -r '.type // empty' <<<"$t" 2>/dev/null)" == external_account ]] || return 1 ;;
             .boto)
-                # Its only setting lines name the external account's adc.json.
                 ! grep -vE '^[[:space:]]*(\[Credentials\]|gs_external_account_file[[:space:]]*=.*|#.*)?[[:space:]]*$' <<<"$t" | grep -q . || return 1 ;;
             *) return 1 ;;
         esac
     done <<<"$out"
 }
 
-# LOGIN_JUDGE_PY: judge, as root, each login file named on stdin (one path a line) by what it holds,
-# and print `<verdict>TAB<path>[TAB<accounts>]` a line (a tab, so a path may hold spaces). Verdicts:
-#   person   a person's login or a long-lived secret: a JSON credential with a private_key or a refresh
-#            token of Google's form (it begins `1/`: `1//0…` since 2019, `1/…` before), a gh hosts.yml with
-#            a GitHub token (gho_, ghp_, ghu_, ghs_, ghr_, github_pat_), a credentialed_accounts.db (A2
-#            names it), a gcloud credentials.db with an authorized_user row (its accounts follow);
-#   machine  a keyless external_account (an Azure box's identity: no refresh token, no key);
-#   empty    no credential at all, or only a test fixture's made-up one: a JSON or hosts.yml with no
-#            key and no token of a real form, a credentials.db with no row or no credentials table. Go
-#            tests leave such files behind by the thousand: on 2026-11-22, 7,174
-#            application_default_credentials.json holding only {"type": "authorized_user"} in
-#            TestCreateSignalHelper temp directories, each a FAIL while the check judged by name, and
-#            one TestRequesterRuleEndToEnd fixture whose refresh token is the word `example…`;
-#   gone     a file removed between the walk and this read (Go tests remove their temp files), a note
-#            as find_judge makes a path that went away during the walk;
-#   error    a file that could not be read, which says nothing, so it fails the line.
-# credentials.db is read with immutable=1: a store gcloud left a journal beside is read as it is,
-# with no lock and no write (mode=ro alone answered "attempt to write a readonly database").
 LOGIN_JUDGE_PY='
 import json, os, re, sqlite3, sys
 SECRET = re.compile(r"\"private_key\"\s*:\s*\"[^\"]+|\"refresh_token\"\s*:\s*\"1/")
@@ -940,26 +687,12 @@ for path in (line.rstrip("\n") for line in sys.stdin):
         say("error", path, type(e).__name__)
 '
 
-# login_paths_line ARRAY: the count of the paths in the array named ARRAY, the directories that hold
-# most of them, and the first five, so a line stays readable when there are thousands (run 2 of
-# 2026-11-22 printed one line of 1 MB).
 login_paths_line() {
     local -n lp="$1"
     printf '%s' "${#lp[@]}, mostly under $(printf '%s\n' "${lp[@]}" | awk -F/ '{ print "/" $2 "/" $3 "/" $4 "/" $5 }' \
         | sort | uniq -c | sort -rn | head -3 | awk '{ printf "%s%s (%s)", (NR > 1 ? ", " : ""), $2, $1 }'); e.g. ${lp[*]:0:5}"
 }
 
-# No person's login on any mounted disk: the A2 file names, a gh login, and any gcloud or Azure
-# store that holds a user's login. Every local filesystem is walked once (-xdev per mount) for all
-# of these names together, past the trees LOGIN_PRUNE names (login_walks), and each walk's time is a
-# note. Until 2026-11-22 it was walked three times, once per kind of file, and the second and third
-# walks skipped /mnt/scratch.
-# A file is judged by what it holds (LOGIN_JUDGE_PY), not by its name: A2 names the files, and gcloud,
-# Go tests and moved sessions write files of those names that hold no person's login. A
-# legacy_credentials directory is judged by legacy_is_keyless: gcloud writes it for the machine's
-# own accounts too, and `agentbox move --to` carries a session's own CLOUDSDK_CONFIG holding
-# dev-sjawhar@'s keyless external_account (three on 2026-11-03 05:25-05:39Z). Keyless and empty ones
-# are notes; a person's login, a key, and a file that could not be read are FAILs.
 host_logins() {
     local -a names=() hits=() files=() person=() machine=() empty=() gone=() unread=() profiles=() users=()
     local n f verdict path rest walked=1
@@ -992,7 +725,6 @@ host_logins() {
     elif (( walked && ${#unread[@]} == 0 )); then
         ok "logins: no ${LOGIN_FILES[*]}, gcloud credentials.db or .config/gh/hosts.yml holding a person's login on ${LOGIN_MOUNTS[*]}, past package, build, git-object and container trees"
     fi
-    # Azure: a profile whose subscriptions name a user is a person's login.
     local -a found=()
     for f in "${profiles[@]}"; do
         sudo -n cat "$f" 2>/dev/null | jq -e '[.subscriptions[]?.user.type] | any(. == "user")' >/dev/null 2>&1 && found+=("$f")
@@ -1002,13 +734,6 @@ host_logins() {
     host_omp_logins
 }
 
-# omp's own credential store on the host. Every live row is a person's login, with these exceptions:
-# the Slack MCP login, which the box half's "slack MCP" line judges, and two logins Sami added himself,
-# each matched by provider, account and creation time and a note: his Anthropic login of 2026-11-03
-# 22:40Z (interactive /login in session 01a13dca's omp, while he fixed the stalled sessions), and his
-# Codex login of 2026-11-11 00:53Z, which the implementation roles run on
-# (dispatch://INFRA-2212/comment/a2e7c2d6-c3bc-4153-964d-def0409b241e; devbox/sami-devbox-model-routes).
-# Any other row, or another login of either provider, is a FAIL.
 SAMI_ANTHROPIC_LOGIN="anthropic|email:sami@theorem.dev|1793745601"
 SAMI_CODEX_LOGIN="openai-codex|email:sami@theorem.dev|1794358386"
 host_omp_logins() {
@@ -1026,7 +751,6 @@ PY
     while IFS= read -r row; do
         [[ -z "$row" ]] && continue
         case "$row" in
-            "mcp_oauth:profile:default:https://mcp.slack.com/mcp|"*) ;;
             "$SAMI_ANTHROPIC_LOGIN") note "logins: omp agent.db holds Sami's own login, added by him 22:40Z while fixing the stall (anthropic, sami@theorem.dev, created 2026-11-03T22:40Z)" ;;
             "$SAMI_CODEX_LOGIN") note "logins: omp agent.db holds Sami's own Codex login, added by him for the implementation roles (openai-codex, sami@theorem.dev, created 2026-11-11T00:53Z)" ;;
             *) other+=("$row") ;;
@@ -1036,18 +760,13 @@ PY
         || ok "logins: omp agent.db holds no other person's login"
 }
 
-# Owners of the copied trees: to depth 3, every entry under /mnt/nvme/sami and /mnt/durable/sami is
-# sami's. tar -x made parent directories as root when a shard did not carry them (2026-11-03: an
-# agentbox move was refused on root-owned /mnt/nvme/sami/tmp/restack). The exceptions are paths
-# that root owns on sami-rocqperf too (container and root-run outputs, and the root-run cold moves),
-# found by the bulk copy's comparison on 2026-11-03; anything under them is not judged here.
 OWNER_EXCEPTIONS=(
-    /mnt/durable/sami/nvme-cold          # cold moves of 2026-11-01..03, made as root on rocqperf
-    /mnt/durable/sami/src-cold           # the same
-    /mnt/durable/sami/craft-tmp/r4       # Rocq build outputs of a root container
-    /mnt/nvme/sami/chief                 # root-owned on rocqperf
-    /mnt/nvme/sami/tmp/pr1295-probe      # Rocq build outputs of a root container
-    /mnt/nvme/sami/tmp/task12            # build logs and objects of a root container
+    /mnt/durable/sami/nvme-cold
+    /mnt/durable/sami/src-cold
+    /mnt/durable/sami/craft-tmp/r4
+    /mnt/nvme/sami/chief
+    /mnt/nvme/sami/tmp/pr1295-probe
+    /mnt/nvme/sami/tmp/task12
     /mnt/nvme/sami/keyrestore-pr/tasks/.pytest_cache
     /mnt/nvme/sami/pinship/accept/d-fastgrade
 )
@@ -1071,9 +790,6 @@ host_identity() {
     local got
     [[ "$(hostname -s)" == sami-devbox ]] && ok "host: hostname sami-devbox" || fail "host: hostname $(hostname -s)"
     [[ "$(id -u)" == 1000 && "$(id -un)" == sami ]] && ok "host: user sami uid 1000" || fail "host: user $(id -un) uid $(id -u), want sami 1000"
-    # Sami's own node (dispatch://INFRA-1099): no tag, and his login owns it. Until agent-infra
-    # #1849 applies, the node may still be the tagged one it was provisioned as; both pass, so the
-    # sign-in that removes the tag does not fail this check and block `agentbox move --to`.
     got="$(tailscale status --self --json 2>/dev/null | jq -r '"\(.Self.HostName) tags [\((.Self.Tags // []) | join(","))] owner \(.User[(.Self.UserID | tostring)].LoginName // "unknown")"')"
     case "$got" in
         "sami-devbox tags [] owner sami@theorem.dev") ok "tailnet: node sami-devbox, no tag, owner sami@theorem.dev" ;;
@@ -1081,8 +797,6 @@ host_identity() {
         *) fail "tailnet: want 'sami-devbox tags [] owner sami@theorem.dev', got '$got'" ;;
     esac
     metadata_account_check "on the host"
-    # The VM's own attached account, from the server itself and not the relay: it changes only while
-    # the VM is stopped, so until then it is a note beside the account the relay serves.
     got="$(curl -fsS -m 5 --noproxy '*' -H 'Metadata-Flavor: Google' http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/email 2>&1)"
     if [[ "$got" == "$ACCOUNT" ]]; then
         ok "host: the VM's attached account is $got"
@@ -1094,16 +808,6 @@ host_identity() {
         || fail "host: a credential file is configured: ${GOOGLE_APPLICATION_CREDENTIALS:-$HOME/.config/gcloud/box_credential_config.json}"
 }
 
-# failed_units MANAGER: the units `systemctl MANAGER --failed` lists (MANAGER --user or --system),
-# one `<kind> <unit>` per line; on an error, the error, and a non-zero exit. Kind `session` is
-# logind's session-*.scope, a login session (an ssh session killed by a client timeout leaves one
-# failed). Kind `transient` is a unit made at run time, not installed: systemd-run's (agents'
-# tests and probes, many of which fail on purpose: 255 of the 259 failed user units on 2026-11-22)
-# and a program's own scope (Chromium asks for app-org.chromium.Chromium-<pid>.scope, which fails
-# with result `resources` when the pid has ended or sits in a cgroup the manager may not move it
-# from). A unit is transient when Transient=yes or its unit file is in the manager's transient
-# directory, where a daemon-reload leaves it with Transient=no. Kind `unit` is any other: one the
-# machine was provisioned with. A unit gone between the list and the show is left out.
 failed_units() {
     local list rc=0
     list="$(systemctl "$1" --failed --no-legend --plain 2>&1)" || rc=$?
@@ -1123,9 +827,6 @@ failed_units() {
         END { emit() }'
 }
 
-# No unit failing on the machine: neither manager's failed list holds an installed unit, and
-# unit-health-watch (scripts/unit-health-watch) holds no open condition in its state file. Failed
-# login-session scopes and transient units (failed_units) are notes, not FAILs.
 host_units() {
     local got state manager kinds judged transient sessions
     for manager in --user --system; do
@@ -1156,8 +857,6 @@ host_units() {
     fi
 }
 
-# The apt packages devbox/gce-host.sh adds for lanes (2026-11-03): python3 has pip and venv (the
-# N6 farm runs `python3 -m pip install --target`), and the commands of the other packages resolve.
 host_packages() {
     local out dir c missing=""
     out="$(python3 -m pip --version 2>&1)" && ok "python3 -m pip --version: $out" || fail "python3 -m pip --version: $(tail -1 <<<"$out")"
@@ -1170,12 +869,6 @@ host_packages() {
     [[ -z "$missing" ]] && ok "lane packages: opam m4 bwrap gdb stress-ng keyctl psql Xvfb qemu-img qemu-system-x86_64 resolve" || fail "lane packages: missing command(s):$missing"
 }
 
-# The open-file soft limit of Tailscale SSH and sshd sessions (devbox/nofile.conf). The unit
-# property holds once gce-host.sh installed the drop-in; a running daemon has it only when it
-# started after the drop-in, and tailscaled restarts only at a planned reset (devbox/sami-devbox.md,
-# "Next planned reset"). /proc/<pid>/limits cannot show it: tailscaled and its be-child are Go,
-# which raises its own soft limit to the hard one (524287 seen) and gives its children the soft
-# limit it started with.
 host_nofile() {
     local unit got started installed
     for unit in tailscaled ssh; do
@@ -1197,11 +890,6 @@ host_nofile() {
     done
 }
 
-# bwrap makes its network namespace as sami: the AppArmor profile devbox/gce-host.sh installs
-# (Ubuntu 24.04 denies unprivileged user namespaces without it) is byte for byte the dotfiles'
-# copy, and a bwrap sandbox with its own network namespace and / read-only runs `true`. That
-# command line is in the private repository theorem-labs/sami, cloned at .secrets, as one line of
-# arguments.
 BWRAP_SMOKE_FILE="$DOTFILES_DIR/.secrets/dotfiles/devbox/bwrap-smoke"
 host_bwrap() {
     local want got out rc=0
@@ -1219,20 +907,6 @@ host_bwrap() {
     (( rc == 0 )) && ok "bwrap ${args[*]}: exit 0" || fail "bwrap ${args[*]}: exit $rc: $(tail -1 <<<"$out")"
 }
 
-# kubectl as a non-interactive ssh command gets it, through the kubeconfig the ossv-job-farm uses.
-# Its smoke failed on 2026-11-03 11:35Z with "Install gke-gcloud-auth-plugin": that PATH has
-# ~/.mise/shims but not ~/.local/bin, so installers/gcloud-sdk.sh links the plugin into
-# /usr/local/bin. SSH_PATH is `ssh sami@sami-devbox 'echo $PATH'` as read on 2026-11-03, and
-# MISE_DATA_DIR is set in that shell too (without it the shim installs a second kubectl). That shell
-# also gets GCE_METADATA_HOST, _ROOT and _IP from .bashrc once the host's clients read the metadata
-# relay (installers/agent-identity.sh), so each one set here is passed on. It reads the Jobs of
-# builds on the MultiKueue manager, where a box creates them (MANAGER_KUBE_CONTEXT). The box
-# account's team set reads them there, as on dispatch (move census row U07; agent-infra
-# cluster-grants/managersubmit.go, managerSubmitGrants and managerSubmitTeam). The list is one
-# request for one job (`?limit=1`); the server's remainingItemCount gives the total. It was `get jobs
-# --chunk-size 1`, one request per job: over the 1,910 jobs of 2026-11-22 that paging ran for 220 s,
-# outlived its continue token and failed with `Error from server (Expired)`, which read as an expired
-# credential.
 SSH_PATH="$HOME/.cargo/bin:$HOME/.dotfiles/shims:$HOME/.dotfiles/bin:$HOME/.dotfiles/scripts:$HOME/.npm-global/bin:$HOME/.mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
 host_plain_path_kubectl() {
     local out rc=0 name n
@@ -1247,8 +921,6 @@ host_plain_path_kubectl() {
         || fail "ssh-PATH kubectl: env -i kubectl get --raw /apis/batch/v1/namespaces/builds/jobs?limit=1: exit $rc: $(tail -1 <<<"$out" | cut -c1-300)"
 }
 
-# The Dispatch CLI by name, as a shell omp did not start finds it (shims/dispatch): on the host with
-# the plain ssh command's PATH (SSH_PATH), in a box with the box's own PATH.
 dispatch_cli_check() {
     local where="$1" out rc=0
     if [[ "$where" == "on the host" ]]; then
@@ -1259,7 +931,6 @@ dispatch_cli_check() {
     (( rc == 0 )) && ok "dispatch --help $where: exit 0" || fail "dispatch --help $where: exit $rc: $(head -1 <<<"$out")"
 }
 
-# host [--mark-ready]: the host half, then the box half. With --mark-ready it walks every disk for login files.
 host() {
     echo "== host $(hostname -s), $(stamp)"
     host_identity
@@ -1274,21 +945,13 @@ host() {
     dispatch_cli_check "on the host"
     local missing
     mise_check
-    # The gateway's built-in entries sign in with a token minted per call, and no file path is left in
-    # the built models.yml (dispatch://INFRA-993/comment/be112388). Only built-in provider ids reach the
-    # gateway (dispatch://INFRA-5923): `anthropic`, `openai` and `google` each hold its baseUrl and the
-    # key command, and no custom provider id is declared.
     local want="!$DOTFILES_DIR/scripts/gateway-token"
     missing="$(WANT="$want" yq '[.providers.anthropic.apiKey, .providers.openai.apiKey, .providers.google.apiKey] | all_c(. == strenv(WANT))' "$HOME/.omp/agent/models.yml" 2>&1)"
     [[ "$missing" == true ]] && ok "omp models.yml: anthropic, openai and google mint their gateway token per call ($want)" || fail "omp models.yml: a gateway entry does not use $want: $missing"
-    # `google-vertex` is omp's built-in id for Vertex AI, which this box calls directly for Gemini 3.1 Pro and Argon.
     missing="$(yq -r '[.providers | keys | .[] | select(. != "anthropic" and . != "openai" and . != "google" and . != "google-vertex")] | join(" ")' "$HOME/.omp/agent/models.yml" 2>&1)"
     [[ -z "$missing" ]] && ok "omp models.yml: only built-in provider ids" || fail "omp models.yml: custom provider ids declared: $missing"
     missing="$(yq -r '[.providers[] | (.apiKey // "")] | map(select(test("/ossv-box/|/verified-grader/"))) | length' "$HOME/.omp/agent/models.yml" 2>&1)"
     [[ "$missing" == 0 ]] && ok "omp models.yml: no provider reads a cached gateway credential file" || fail "omp models.yml: $missing provider(s) still read a cached gateway credential file"
-    # omp/config.local.yml routes no OpenAI role or agent and sets no `openai-codex/` chain key
-    # (devbox/sami-devbox-model-routes), so omp/config.yml's order holds: the Daybreak name on the
-    # gateway, then the Codex subscription, then the plain model on API credits (dispatch://INFRA-3905).
     local routes_got
     routes_got="$(yq -r '[.task.agentModelOverrides.sol, .task.agentModelOverrides.astra, .task.agentModelOverrides["astra-api"], .task.agentModelOverrides["gpt-api"], .modelRoles.review, .modelRoles.oracle, .modelRoles.slow, .modelRoles.deep, .retry.fallbackChains["openai-codex/gpt-6.1-sol"], .retry.fallbackChains["openai-codex/gpt-6-astra"], .retry.fallbackChains["openai-codex/gpt-6.2-sol"], .retry.fallbackChains["openai-codex/gpt-6.3-astra"], .retry.fallbackChains["openai/gpt-6.2-sol-daybreak"], .retry.fallbackChains["openai/gpt-6.3-astra-daybreak"], .retry.fallbackChains["openai/gpt-6.1-sol"], .retry.fallbackChains["openai/gpt-6-astra"], .retry.fallbackChains["openai/gpt-5.6-terra"]] | map(select(. != null) | to_json(0)) | join(" ")' "$DOTFILES_DIR/omp/config.local.yml" 2>&1)"
     if [[ -z "$routes_got" ]]; then
@@ -1298,13 +961,8 @@ host() {
     fi
     missing="$(yq '[.providers.openai.models[].id | select(test("^gpt-6.1-sol-flex"))] | length' "$HOME/.omp/agent/models.yml" 2>&1)"
     [[ "$missing" == 2 ]] && ok "omp models.yml: openai declares the gateway's two Flex tiers" || fail "omp models.yml: openai's Flex models: want 2, got: $missing"
-    # omp/config.yml's OpenAI roles and agents lead on these two, which the gateway lists with no
-    # reasoning field: without a declared row omp sends no reasoning effort (omp/models.local.yml).
     missing="$(yq '[.providers.openai.models[] | select(.id == "gpt-6.2-sol-daybreak" or .id == "gpt-6.3-astra-daybreak") | select(.reasoning == true)] | length' "$HOME/.omp/agent/models.yml" 2>&1)"
     [[ "$missing" == 2 ]] && ok "omp models.yml: openai declares the gateway's Daybreak GPT-6.2 Sol and GPT-6.3 Astra, with reasoning" || fail "omp models.yml: openai's Daybreak rows with reasoning: want 2, got: $missing"
-    # The login-file walk runs with --mark-ready (the marker says no person's login is on any disk) and
-    # alone with --logins. Its last measured run took 4,926 s (2026-11-23 04:12-05:34Z, at a load of 82
-    # to 131 on 288 CPUs), which made every default run take hours (dispatch://INFRA-5287).
     if [[ "${1:-}" == --mark-ready ]]; then
         host_logins
     else
@@ -1318,9 +976,6 @@ host() {
     n6_disk_host_check
     n6_check "on the host"
     echo "-- agentbox doctor (host and a throwaway box), for the record; A2 is decided by the lines above and the box half"
-    # Bounded, and into a file rather than a pipe: it is for the record, and on 2026-11-02 a doctor
-    # killed by its bound left its throwaway box's `sudo umount` running, which held a pipe's write
-    # end open and so held A2 for as long as the umount queue did.
     local doctor_out
     doctor_out="$(mktemp)"
     timeout -k 30 600 "$DOTFILES_DIR/scripts/agentbox" doctor </dev/null >"$doctor_out" 2>&1
@@ -1336,11 +991,6 @@ host() {
     (( fails == 0 ))
 }
 
-# The kernel is not wedged (2026-11-02: cgroup writeback left umounts, fusermount3 and sync in D
-# state, and every box teardown hung). D3 first: the throwaway boxes this run made (the doctor's,
-# agentbox-doctor*) are torn down within 5 minutes, no umount of a box is left, and no
-# agentbox-doctor* mount stays. Then D2, sync completes; then D1, last, so a teardown umount that
-# blocks past 10 minutes is caught too.
 host_kernel() {
     local boxes got deadline=$((SECONDS + 300))
     boxes="/mnt/nvme/$(id -un)/agentbox/boxes"
@@ -1351,16 +1001,12 @@ host_kernel() {
     done
     [[ -z "$got" ]] && ok "D3: box teardown: no umount of a box runs and no agentbox-doctor mount stays" \
         || fail "D3: box teardown hangs after 5 minutes: $(tr '\n' ';' <<<"$got")"
-    # sync in the background: a sync stuck in D state cannot be killed, so `timeout sync` would
-    # wait on it forever.
     local p _
     sync </dev/null >/dev/null 2>&1 & p=$!
     for _ in $(seq 60); do kill -0 "$p" 2>/dev/null || break; sleep 1; done
     if kill -0 "$p" 2>/dev/null; then fail "D2: sync did not complete in 60 s (pid $p left running)"; disown "$p"
     else ok "D2: sync completes"; fi
-    # The time since each D task last ran (/proc/<pid>/sched se.exec_start, ms since boot), so it
-    # measures time blocked, not process age.
-    # shellcheck disable=SC2016  # the inner shell and awk expand these
+    # shellcheck disable=SC2016
     local dtasks
     if ! dtasks="$(sudo -n sh -c 'up=$(cut -d" " -f1 /proc/uptime); for d in /proc/[0-9]*; do grep -q "^State:.D" $d/status 2>/dev/null || continue; s=$(awk "/^se.exec_start/{print \$3}" $d/sched 2>/dev/null); [ -n "$s" ] && echo "$up $s ${d#/proc/} $(tr " " _ < $d/comm)"; done; true' 2>&1)"; then
         fail "D1: the D-state scan did not run: $dtasks"
@@ -1381,7 +1027,6 @@ case "${1:-}" in
 esac
 
 mkdir -p "$CUTOVER_DIR" || exit 1
-# An old marker says nothing about this run: remove it first, so a failed or crashed run leaves none.
 rm -f "$CUTOVER_DIR/target-ready" || exit 1
 log="$CUTOVER_DIR/a2-$(date -u +%Y%m%dT%H%M%SZ).log"
 host "${1:-}" 2>&1 | tee "$log"
@@ -1397,8 +1042,6 @@ if (( fails == 0 )) && ! grep -qx "== 0 failed, .*" "$log"; then
     fails=1
 fi
 if (( fails == 0 )) && [[ "${1:-}" == --mark-ready ]]; then
-    # The marker names the run, and every WAIT line of it: what passed only because it waits on
-    # someone else.
     { printf '%s %s %s\n' "$(stamp)" "$(git -C "$DOTFILES_DIR" rev-parse HEAD)" "$log"
       grep '^WAIT' "$log" || true; } >"$CUTOVER_DIR/target-ready"
     echo "wrote $CUTOVER_DIR/target-ready$(grep -q '^WAIT' "$log" && echo ", with its WAIT lines")"

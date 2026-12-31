@@ -37,7 +37,6 @@ ROOT = Path(__file__).resolve().parents[2]
 SHIMS = ROOT / "shims"
 PASSWD_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
-# A tools-section pin, as the shims read one: an exact version, quoted, the key quoted or bare.
 PIN = re.compile(r'^\s*"?(?P<key>[^"=\s]+)"?\s*=\s*"(?P<pin>[0-9][0-9A-Za-z.+-]*)"')
 SECTION = re.compile(r"^\s*\[([^]]*)\]")
 
@@ -47,7 +46,8 @@ def pinned_version(tool: str, config: Path = ROOT / "mise.toml") -> str | None:
     for line in config.read_text(encoding="utf-8").splitlines():
         if (header := SECTION.match(line)) is not None:
             section = header.group(1)
-        elif section == "tools" and (pin := PIN.match(line)) is not None and pin.group("key") == tool:
+        elif (pin := PIN.match(line)) is not None and (section, pin.group("key")) in (
+                ("tools", tool), (f'tools."{tool}"', "version")):
             return pin.group("pin")
     return None
 
@@ -101,8 +101,6 @@ class JjInATestPane(MovedHome):
         self.assertEqual((result.returncode, result.stdout), (0, self.version), result.stderr)
 
     def test_mises_own_shim_on_path_is_passed_for_the_pinned_jj(self) -> None:
-        # mise's shim reads mise's config and its trust list under HOME: under a temporary one it
-        # refuses ("Config files in ~/.config/mise/config.toml are not trusted") or hands the call back.
         mise_shims = PASSWD_HOME / ".mise" / "shims"
         if not (mise_shims / "jj").exists():
             self.skipTest(f"no jj in {mise_shims}")
@@ -130,8 +128,6 @@ class GitInATestPane(MovedHome):
                         GIT_CONFIG_NOSYSTEM="1", OMP_SESSION_ID=session)
         repo = self.root / "repo"
         repo.mkdir()
-        # A remote, so the repository is no throwaway one (scripts/throwaway-repository.sh), where
-        # scripts/omp-session-trailer adds no trailer.
         for argv in (["git", "init", "-q", "-b", "main"], ["git", "remote", "add", "origin", "https://example.invalid/moved-home.git"],
                      ["git", "commit", "-q", "--allow-empty", "-m", "first"], ["git", "switch", "-q", "-c", "side"],
                      ["git", "commit", "-q", "--allow-empty", "-m", "side"], ["git", "switch", "-q", "main"],
@@ -147,8 +143,6 @@ class GhInATestPane(MovedHome):
     2026-11-17 it looked for scripts/gh-agent-config under $HOME/.dotfiles and gave no answer at all."""
 
     def test_auth_status_names_the_placeholder_login_of_the_agent_config(self) -> None:
-        # The real gh reads the agent config directory, whose only login is the placeholder (scripts/gh-agent-config).
-        # GitHub refuses that placeholder, so the exit is not 0; a gh that never got the directory names no login.
         result = self.launch(["gh", "auth", "status"], cwd=self.root, env=self.pane(SHIMS / "gh", "gh", LEGION_ROLE="worker"))
         self.assertIn("no-user-login-in-agent-sessions", f"{result.stdout}{result.stderr}")
 
@@ -206,6 +200,66 @@ class JjFixtureCheckout(MovedHome):
         self.assertEqual(len(lines), 1, result.stderr)
         self.assertIn("jj shim: no real jj found on PATH", lines[0])
         self.assertIn(f"no exact version of github:sjawhar/jj pinned in {self.dotfiles / 'mise.toml'}", lines[0])
+
+
+class TmuxTableFixture(MovedHome):
+    """shims/tmux in a dotfiles checkout of the test's own runs the tmux that checkout's mise.toml pins in a table of
+    its own, [tools."http:tmux"]: mise's http: backend downloads each platform's release asset from the URL the table
+    names and asks api.github.com for nothing. The table's version line names the install; nothing else in it does.
+    The pane's PATH holds only bash, for the shim's own `#!/usr/bin/env bash`, so the tmux that answers is the pinned
+    one past PATH."""
+
+    PLATFORMS = ('platforms.linux-x64   = { url = "https://example.invalid/tmux-linux-x86_64.tar.gz", checksum = "sha256:00" }\n'
+                 'platforms.macos-arm64 = { url = "https://example.invalid/tmux-macos-arm64.tar.gz", checksum = "sha256:00" }\n')
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.dotfiles = self.root / "dotfiles"
+        (self.dotfiles / "shims").mkdir(parents=True)
+        shutil.copy2(SHIMS / "tmux", self.dotfiles / "shims" / "tmux")
+        self.data = self.root / "mise-data"
+        stub = self.data / "installs" / "http-tmux" / "9.9.9-test" / "tmux"
+        stub.parent.mkdir(parents=True)
+        stub.write_text('#!/bin/sh\necho "STUB tmux $*"\n', encoding="utf-8")
+        stub.chmod(0o755)
+        self.bash_only = self.root / "bash-only"
+        self.bash_only.mkdir()
+        (self.bash_only / "bash").symlink_to("/bin/bash")
+        self.env = self.pane(self.dotfiles / "shims" / "tmux", "tmux", path=f"{self.bin}:{self.bash_only}",
+                             MISE_DATA_DIR=str(self.data))
+
+    def run_tmux(self, config: str) -> subprocess.CompletedProcess[str]:
+        (self.dotfiles / "mise.toml").write_text(config, encoding="utf-8")
+        return self.launch(["tmux", "-V"], cwd=self.root, env=self.env)
+
+    def test_the_tables_version_line_runs_from_the_data_dir(self) -> None:
+        result = self.run_tmux(f'[tools]\nbat = "0.26.1"\n\n[tools."http:tmux"]\nversion = "9.9.9-test"\n{self.PLATFORMS}')
+        self.assertEqual((result.returncode, result.stdout), (0, "STUB tmux -V\n"), result.stderr)
+
+    def test_a_version_line_below_the_platforms_counts_too(self) -> None:
+        result = self.run_tmux(f'[tools."http:tmux"]\n{self.PLATFORMS}version = "9.9.9-test"  # test pin\n')
+        self.assertEqual((result.returncode, result.stdout), (0, "STUB tmux -V\n"), result.stderr)
+
+    def test_another_tools_table_and_an_inexact_version_are_no_pin(self) -> None:
+        for config in (f'[tools."http:other"]\nversion = "9.9.9-test"\n{self.PLATFORMS}',
+                       f'[tools."http:tmux"]\nversion = "latest"\n{self.PLATFORMS}',
+                       f'[tools."http:tmux".platforms]\nversion = "9.9.9-test"\n'):
+            with self.subTest(config=config):
+                result = self.run_tmux(config)
+                self.assertEqual(result.returncode, 127, result.stderr)
+                self.assertEqual(result.stdout, "")
+                lines = result.stderr.splitlines()
+                self.assertEqual(len(lines), 1, result.stderr)
+                self.assertIn("tmux shim: no real tmux found on PATH", lines[0])
+                self.assertIn(f"no exact version of http:tmux pinned in {self.dotfiles / 'mise.toml'}", lines[0])
+
+    def test_a_pinned_version_with_no_install_is_refused_naming_where_it_looked(self) -> None:
+        result = self.run_tmux(f'[tools."http:tmux"]\nversion = "9.9.8-test"\n{self.PLATFORMS}')
+        self.assertEqual(result.returncode, 127, result.stderr)
+        lines = result.stderr.splitlines()
+        self.assertEqual(len(lines), 1, result.stderr)
+        self.assertIn(str(self.data / "installs" / "http-tmux" / "9.9.8-test"), lines[0])
+        self.assertIn("mise install", lines[0])
 
 
 class CheckoutWithoutMise(MovedHome):
@@ -311,7 +365,6 @@ class SiblingShimsInATestPane(MovedHome):
         self.assert_runs_the_real("gcloud", sdk_binary("gcloud"), "--version")
 
     def test_bq_from_the_sdk_when_the_pane_has_none(self) -> None:
-        # The fallback, whatever the machine's system dirs hold.
         path = f"{self.bin}:{self.system_dirs_without_the_sdk()}"
         self.assert_runs_the_real("bq", passwd_home_sdk("bq"), "version", path=path)
 
@@ -320,8 +373,6 @@ class SiblingShimsInATestPane(MovedHome):
         self.assert_runs_the_real("gcloud", passwd_home_sdk("gcloud"), "--version", path=path)
 
     def test_tmux_past_a_path_with_no_tmux_on_it(self) -> None:
-        # The pane's PATH holds the system tmux; this one holds only bash, for the shim's own
-        # `#!/usr/bin/env bash`, so the tmux that answers is the pinned one past PATH.
         bash_only = self.root / "bash-only"
         bash_only.mkdir()
         (bash_only / "bash").symlink_to("/bin/bash")
@@ -336,8 +387,6 @@ class SiblingShimsInATestPane(MovedHome):
                 (self.bin / shim).unlink()
 
     def test_omp(self) -> None:
-        # shims/omp execs scripts/agent-session from the checkout it is in, which runs the omp mise.toml pins;
-        # OMP_MEMORY_SCOPE=off keeps the launch out of a systemd scope of its own.
         real = mise_which("omp")
         want = self.first_line([str(real), "--version"], {"HOME": str(self.home), "PATH": SYSTEM_PATH})
         env = {**self.pane(SHIMS / "omp", "omp"), "OMP_MEMORY_SCOPE": "off"}
@@ -345,8 +394,6 @@ class SiblingShimsInATestPane(MovedHome):
         self.assertEqual(got[:2], want[:2], got[2])
 
     def test_codex_is_resolved(self) -> None:
-        # codex is an npm package: its own launcher then needs node, which the pane's PATH lacks and
-        # the shim passes on unchanged, so only the lookup is checked.
         mise_which("codex")
         result = self.launch(["codex", "--version"], cwd=self.root, env=self.pane(SHIMS / "claude", "codex"))
         self.assertNotIn("no codex on PATH past this shim", result.stderr)

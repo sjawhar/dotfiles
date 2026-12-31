@@ -41,9 +41,7 @@ BROKER = b"__omp_worker_daemon_broker"
 DETACHED_LOG = re.compile(r"^(/.+/daemons/([^/]+))/output(?:\.previous)?\.log(?: \(deleted\))?$")
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 WANTED = ("OMP_SESSION_ID", "PI_TOOL_CALL_ID", "OMP_DAEMON_RUNTIME_DIR")
-# A record is written after its process starts; this much earlier still counts, for the rounding of btime.
 RECORD_SLACK_S = 60
-# A broker record's `daemon` snapshot (meta.json): name, pid, processStart, persist, detached, owner, …
 Record = dict[str, object]
 
 
@@ -150,7 +148,7 @@ def main() -> int:
         try:
             procs[pid] = Proc(pid)
         except (OSError, IndexError, ValueError):
-            pass  # it ended while being read
+            pass
     children: dict[int, list[int]] = collections.defaultdict(list)
     led: dict[int, list[int]] = collections.defaultdict(list)
     calls: dict[tuple[str, str], list[int]] = collections.defaultdict(list)
@@ -218,7 +216,7 @@ def main() -> int:
         elif not record.get("owner"):
             reason, by_call = f"omp's daemon {name}", False
         else:
-            continue  # a session-mode service of this session: it ends with the session
+            continue
         hold(family(root, by_call), reason)
 
     lines = [f"session\t{session}"]

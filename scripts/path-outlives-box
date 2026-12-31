@@ -1,14 +1,4 @@
 #!/usr/bin/env bash
-# Does a write to this path outlive this box, and this machine?
-#
-# Read the mount rather than guessing from the path. The same /mnt/nvme path can
-# be host storage in one box and the container's writable layer in another.
-# A bind from the box's own workspace disk dies with the box, not with its session.
-#
-#   path-outlives-box /mnt/nvme/sami/holdout /mnt/durable/sami/keep
-#
-# Exit 0 when every path outlives this box, 1 when any does not, so a handoff writer can gate
-# on it. Read-only: it creates nothing and writes nothing.
 set -uo pipefail
 
 usage() {
@@ -37,7 +27,6 @@ for a in "$@"; do
 done
 [[ ${#paths[@]} -gt 0 ]] || { usage; exit 2; }
 
-# Name this box, so "dies with the box" names which one. A host shell has no box.
 box="${AGENTBOX_BOX:-}"
 if [[ -z "$box" && -r /proc/self/cgroup ]] && grep -qa docker /proc/self/cgroup 2>/dev/null; then
     box="$(hostname)"
@@ -45,13 +34,8 @@ fi
 where="${box:+box $box}"
 where="${where:-this host}"
 
-# A local-SSD mount is a real block device that is nonetheless empty after a machine stop, which
-# is a different hazard from an overlay and must not be reported as safe. On this fleet those are
-# the raid0 scratch mounts; a machine without one matches nothing here.
 is_local_ssd() { [[ "$1" == /mnt/scratch || "$1" == /mnt/scratch/* ]]; }
 
-# Match the mounted workspace's device and filesystem subtree, not a path name.
-# An unlimited box shares its device with the host; FSROOT still distinguishes it.
 workspace="${AGENTBOX_WORKSPACE:-}"
 if [[ -z "$workspace" && -n "$box" && -n "${AGENTBOX_BOXES:-}" ]]; then
     workspace="$AGENTBOX_BOXES/$box"

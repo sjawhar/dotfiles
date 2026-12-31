@@ -15,9 +15,6 @@ from pathlib import Path
 DOTFILES = Path(__file__).resolve().parents[2]
 SHIM = DOTFILES / "shims" / "tmux"
 
-# What mise's shim does when mise has no tmux version for the directory (a relocated HOME hides
-# mise's global config): exec the first tmux on PATH outside its own directory, which is
-# shims/tmux when the shims come first.
 HAND_BACK = """#!/bin/bash
 own="${BASH_SOURCE[0]%/*}"
 IFS=':'
@@ -47,8 +44,6 @@ class TmuxGuard(unittest.TestCase):
         hand_back = self.hand_back_dir / "tmux"
         hand_back.write_text(HAND_BACK, encoding="utf-8")
         hand_back.chmod(0o755)
-        # bash for the shim's `#!/usr/bin/env bash` on a PATH without /usr/bin, whose tmux would
-        # answer a call the test expects nothing to answer.
         self.bash_dir = root / "bash-only"
         self.bash_dir.mkdir()
         (self.bash_dir / "bash").symlink_to("/bin/bash")
@@ -65,9 +60,6 @@ class TmuxGuard(unittest.TestCase):
             "DOTFILES_DIR": str(DOTFILES),
         }
         if no_pinned_install:
-            # No tmux past PATH either: under this HOME mise has no configuration, and DOTFILES_DIR
-            # names a checkout with no mise.toml, so the shim's pinned-install lookup
-            # (shims/tests/test_shim_moved_home.py) has no pin to look up.
             env["DOTFILES_DIR"] = self.temp_dir.name
         if tmux is not None:
             env["TMUX"] = tmux
@@ -75,8 +67,6 @@ class TmuxGuard(unittest.TestCase):
             env["TMUX_ALLOW_KILL_SERVER"] = "1"
         if marker is not None:
             env["DOTFILES_TMUX_SHIM"] = marker
-        # A session of its own, so a shim that loops fails the test at the timeout and leaves no
-        # process behind.
         proc = subprocess.Popen([str(SHIM), *args], env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, start_new_session=True)
         try:
@@ -127,7 +117,6 @@ class TmuxGuard(unittest.TestCase):
                               "send-keys", "tmux kill-server", "Enter")
 
     def test_capture_pane_S_is_not_a_socket_option(self) -> None:
-        # -S after the command word is capture-pane's start line, not a server socket.
         self.assert_refused(self.run_shim("capture-pane", "-p", "-S", "-200", ";", "kill-server"))
 
     def test_a_tmux_that_hands_the_call_back_is_skipped_for_the_tmux_past_it(self) -> None:
@@ -142,8 +131,6 @@ class TmuxGuard(unittest.TestCase):
         self.assertIn(f"{self.hand_back_dir / 'tmux'} handed the call back", result.stderr)
 
     def test_a_marker_from_another_pid_skips_nothing(self) -> None:
-        # A server the shim started keeps the marker in its global environment, so every pane's
-        # tmux call inherits it under another pid; pid 1 is never the shim.
         result = self.run_shim("list-panes", path=[SHIM.parent, self.stub_dir, self.bash_dir],
                                marker=f"1 {self.stub_dir / 'tmux'}")
         self.assert_forwarded(result, "list-panes")

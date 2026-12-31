@@ -232,7 +232,6 @@ def build_session(sid: str, rows: list[dict], out: Path, a: argparse.Namespace) 
         prev = max((e[0] for e in ev if e[0] < min(lines) and e[1] == "M" and is_human(e[2])), default=0)
         issue = next((r.get("issue") for r in rows if r.get("issue")), None)
     else:
-        # Prior human row before the first message bounds the fetch.
         prev = tq(
             "SELECT max(raw_line) AS m FROM messages WHERE session_id = " + q(sid) + f" AND raw_line < {min(lines)} AND "
             "((kind = 'user' AND role = 'user') OR (role = 'custom:envoy-message' AND match(text, '\\n      kind: user')))"

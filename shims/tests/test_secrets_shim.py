@@ -173,8 +173,6 @@ class SecretsShim(unittest.TestCase):
             )
 
     def test_machine_without_the_broker_helper_sends_agents_to_secretsd(self) -> None:
-        # A machine without the helper has no broker to send an agent to, so refusing there would
-        # leave its agents with no human-tier key at all.
         self.helper_unit.unlink()
         for args in (
             ("get", "HUMAN_KEY"),
@@ -229,7 +227,6 @@ class SecretsShim(unittest.TestCase):
         self.assertIn("    omp --resume 01a1-from-file\n", stderr)
 
     def test_a_grant_another_session_holds_does_not_pass(self) -> None:
-        # The real `get --no-request` reports "grant":true when ANY session holds the key.
         self.assert_refused("HUMAN_KEY", "--", "env", GRANTED_KEYS="HUMAN_KEY")
         self.assert_refused("get", "HUMAN_KEY", GRANTED_KEYS="HUMAN_KEY")
 
@@ -252,9 +249,6 @@ class SecretsShim(unittest.TestCase):
         )
         self.assertEqual(result.stdout, b"stdout from real secrets: list\n")
 
-    # INFRA-1538: `ssh sami-devbox secrets get HUMAN_KEY` is an agent's call, so it is refused and
-    # sent to the broker; a person at a terminal (sshd's or a tmux pane's), and
-    # AGENT_SHIM_PERSON=1, still reach the YubiKey.
     def secrets_over_ssh(self, *args: str, tty: bool, **env: str):
         run = run_with_tty if tty else run_without_tty
         full_env = {**self.base_env, "SSH_CONNECTION": SSH_CONNECTION, **env}
@@ -279,8 +273,6 @@ class SecretsShim(unittest.TestCase):
                 self.assertNotIn(self.NOTICE, result.stderr)
 
     def test_a_persons_pane_with_no_ssh_tty_is_the_person(self) -> None:
-        # dispatch://INFRA-4089: a pane of a tmux server that never carried SSH_TTY holds
-        # SSH_CONNECTION and no SSH_TTY; its terminal makes it the person's, piped stdin or not.
         for stdin in (None, ""):
             with self.subTest(piped=stdin is not None):
                 self.log.unlink(missing_ok=True)

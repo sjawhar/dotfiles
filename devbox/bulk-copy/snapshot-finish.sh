@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# Finish the snapshot copy from missing.list (snapshot-missing.py): 16 rsync streams over disjoint
-# parts, all under ONE cgroup-guard (the unit's cgroup), then the verify. Run as root in unit
-# devbox-copy-snapcopy on sami-devbox (dispatch://INFRA-993 step 3). The directories go first, in
-# one pass, so later streams find their parents.
 set -euo pipefail
 C=/mnt/nvme/sami/cutover
 L=$C/snapshot-copy

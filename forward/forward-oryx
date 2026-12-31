@@ -47,12 +47,6 @@ stop_children() {
 }
 trap 'stop_children; exit 143' TERM INT
 
-# A wake from suspend leaves ssh on a connection that Cloudflare dropped while the laptop slept, and
-# ssh notices only when its keepalive gives up, about 60 s later (ServerAliveInterval 15 times
-# ServerAliveCountMax 4). logind signals the wake on the system bus (PrepareForSleep false); the
-# watcher ends on it, and the wrapper then stops ssh and the daemon so systemd reconnects at once
-# (dispatch://HOME-444). A missing gdbus or a bus that does not answer never ends the connection:
-# the watcher then waits until the wrapper stops it.
 resume_monitor=(gdbus monitor --system --dest org.freedesktop.login1 --object-path /org/freedesktop/login1)
 watch_resume() {
     local line monitor fd
@@ -70,7 +64,6 @@ watch_resume() {
 
 child_is_running() {
     local stat
-    # The child can exit between the test and the read; that is "not running".
     { stat="$(<"/proc/$1/stat")"; } 2>/dev/null || return 1
     [[ "${stat##*) }" != Z* ]]
 }

@@ -1,10 +1,4 @@
 #!/usr/bin/env bash
-# joycon: on-demand toggle for the joycond + joycon-remap Luna button-remap stack.
-#   joycon on      arm the stack: start joycond + the remap path-watcher.
-#                  Press L+R whenever; the remap launches automatically.
-#   joycon off     stop everything (nothing left running).
-#   joycon status  show what is currently active.
-# See laptop/joycon/README.md for the why. Installed by laptop/joycon.sh.
 set -euo pipefail
 
 LINK=/dev/input/joycon-combined

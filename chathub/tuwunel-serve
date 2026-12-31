@@ -1,6 +1,4 @@
 #!/bin/bash
-# Run the chat hub homeserver. Extra arguments pass through to tuwunel
-# (chathub/bootstrap-user adds an admin_execute override).
 set -euo pipefail
 
 DOTFILES="${DOTFILES_DIR:-$HOME/.dotfiles}"

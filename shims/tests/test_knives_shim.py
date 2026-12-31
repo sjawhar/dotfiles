@@ -16,7 +16,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -81,8 +80,6 @@ minimum_release_age_excludes = [
 "github:sjawhar/knives" = "{version}"  # keep equal to the plugin tag
 """
 
-# A knives build. `gh` without the depth marker re-enters through the shim in this pid, as a
-# direct `knives gh` does through shims/gh; `--nested` starts knives again as a child process.
 KNIVES = r"""
 if [[ "${{1:-}}" == gh && -z "${{STUB_GH_DEPTH:-}}" ]]; then
     STUB_GH_DEPTH=1 exec "$STUB_SHIM" "$@"
@@ -106,10 +103,9 @@ def write_stub(directory: Path, name: str, body: str) -> Path:
     return path
 
 
-class ShimFixture(unittest.TestCase):
+class ShimFixture(BoundedTestCase):
     def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp_dir.name)
+        super().setUp()
         self.stub_dir = self.root / "bin"
         write_stub(self.stub_dir, "mise", MISE_WHICH)
         self.mise_data = self.root / ".mise"
@@ -117,9 +113,6 @@ class ShimFixture(unittest.TestCase):
         self.stale_dir = installs / "1.0.0" / "bin"
         write_stub(self.stale_dir, "knives", KNIVES.format(label="STALE"))
         write_stub(installs / "2.0.0" / "bin", "knives", KNIVES.format(label="PINNED"))
-        # DOTFILES_DIR names a checkout with no mise.toml: under this HOME, which holds no mise
-        # configuration until a case writes one, the shim would otherwise read the pin of the
-        # checkout it is in (shims/tests/test_shim_moved_home.py) and run this machine's knives.
         (self.root / ".git").mkdir()
         self.env = {
             "HOME": str(self.root),
@@ -128,32 +121,23 @@ class ShimFixture(unittest.TestCase):
             "STUB_SHIM": str(SHIM),
         }
 
-    def tearDown(self) -> None:
-        self.temp_dir.cleanup()
-
     def run_shim(
         self,
         *path_dirs: Path,
         args: tuple[str, ...] = ("--version",),
         stdin: str = "",
         extra_env: dict[str, str] | None = None,
+        cwd: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        """Runs the shim with PATH = stub dir, `path_dirs` (SHIM.parent where given), system dirs."""
+        """Runs the shim with PATH = stub dir, `path_dirs` (SHIM.parent where given), system dirs. A run past
+        LOOP_TIMEOUT fails the test: the shim re-entered itself or waited on mise."""
         path = ":".join([str(self.stub_dir), *map(str, path_dirs), "/usr/bin", "/bin"])
-        try:
-            return subprocess.run(
-                [str(SHIM), *args],
-                input=stdin,
-                capture_output=True,
-                text=True,
-                env={**self.env, "PATH": path, **(extra_env or {})},
-                check=False,
-                timeout=LOOP_TIMEOUT,
-            )
-        except subprocess.TimeoutExpired:
-            pass
-        self.fail(
-            f"shims/knives was still running after {LOOP_TIMEOUT}s: it re-entered itself or waited on mise"
+        return self.launch(
+            [str(SHIM), *args],
+            cwd=cwd,
+            env={**self.env, "PATH": path, **(extra_env or {})},
+            input=stdin,
+            timeout=LOOP_TIMEOUT,
         )
 
 
@@ -223,6 +207,27 @@ class KnivesShim(ShimFixture):
         ):
             with self.subTest(wrapper=name):
                 result = self.run_shim(SHIM.parent, directory)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "PINNED knives --version\nstdin: \n")
+
+    def test_mises_own_shim_past_the_shim_is_not_a_local_build(self) -> None:
+        """mise's shim reads every tool's config before it execs the pin: seconds a call on a
+        busy pod (sami-devpods, 2026-12-31: 2.6 to 5.0 s in 7 traced gh calls). The shim reads a
+        relative MISE_SHIMS_DIR from /, as it reads a relative shared install dir."""
+        linked = self.root / "linked-shims"
+        linked.mkdir()
+        (linked / "knives").symlink_to(self.stub_dir / "mise")
+        named = self.root / "named-shims"
+        write_stub(named, "knives", KNIVES.format(label="MISE-SHIM"))
+        alias = self.root / "alias-of-named-shims"
+        alias.symlink_to(named)
+        for name, directory, env in (
+            ("a link to mise", linked, {}),
+            ("a file in MISE_SHIMS_DIR", named, {"MISE_SHIMS_DIR": str(named)}),
+            ("a PATH entry through a link", alias, {"MISE_SHIMS_DIR": str(named)}),
+        ):
+            with self.subTest(shim=name):
+                result = self.run_shim(SHIM.parent, directory, extra_env=env, cwd=self.root)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, "PINNED knives --version\nstdin: \n")
 
@@ -413,6 +418,61 @@ class KnivesShimWithoutMise(ShimFixture):
         result = self.run_pinned(STUB_PIN_MISSING="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "DEFAULT-DIR knives --version\nstdin: \n")
+
+    def test_the_pin_installed_only_in_a_shared_install_dir_runs_without_mise(self) -> None:
+        """An image keeps its tools in MISE_SHARED_INSTALL_DIRS (/opt/mise/installs), outside the
+        session's data dir; mise finds them there, and so does the shim. A relative entry is read
+        from /, as the `mise which -C /` the shim runs reads it (mise 2026.8.12 reads one from its
+        working directory, and -C / makes that /)."""
+        shared = self.root / "image-installs"
+        write_stub(shared / "github-sjawhar-knives/3.0.0/bin", "knives", KNIVES.format(label="SHARED"))
+        self.write_pin("3.0.0")
+        for name, setting in (
+            ("absolute", f"{self.root / 'no-such-dir'}:{shared}"),
+        ):
+            with self.subTest(setting=name):
+                result = self.run_shim(
+                    SHIM.parent,
+                    self.stale_dir,
+                    extra_env={"STUB_MISE_LOG": str(self.mise_log), "STUB_PIN_MISSING": "1",
+                               "MISE_SHARED_INSTALL_DIRS": setting},
+                    cwd=self.root,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "SHARED knives --version\nstdin: \n")
+                self.assertEqual(self.mise_calls(), 0)
+
+    def test_a_stale_shared_install_dir_on_path_still_reaches_the_pin(self) -> None:
+        """However the setting or the PATH entry spells the dir."""
+        shared = self.root / "image-installs"
+        stale = write_stub(shared / "github-sjawhar-knives/1.0.0/bin", "knives", KNIVES.format(label="STALE")).parent
+        link = self.root / "link-to-installs"
+        link.symlink_to(shared)
+        for name, setting, entry in (
+            ("as set", str(shared), stale),
+            ("through a link", str(link), stale),
+            ("a PATH entry through a link", str(shared), link / "github-sjawhar-knives/1.0.0/bin"),
+        ):
+            with self.subTest(spelling=name):
+                result = self.run_shim(
+                    SHIM.parent,
+                    entry,
+                    extra_env={"STUB_MISE_LOG": str(self.mise_log), "MISE_SHARED_INSTALL_DIRS": setting},
+                    cwd=self.root,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "PINNED knives --version\nstdin: \n")
+                self.assertEqual(self.mise_calls(), 0)
+
+    def test_a_stale_install_dir_on_path_reaches_the_pin_however_mise_data_dir_is_spelled(self) -> None:
+        link = self.root / "link-to-data"
+        link.symlink_to(self.mise_data)
+        for name, setting in (("through a link", str(link)),):
+            with self.subTest(spelling=name):
+                result = self.run_pinned(MISE_DATA_DIR=setting)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "PINNED knives --version\nstdin: \n")
+                self.assertEqual(self.mise_calls(), 0)
 
     def test_a_path_mise_resolved_once_is_reused_when_mise_later_fails(self) -> None:
         elsewhere = self.root / "elsewhere"

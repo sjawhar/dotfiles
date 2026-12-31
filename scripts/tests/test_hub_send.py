@@ -38,11 +38,7 @@ HOME_DISCORD_SECRET = "home-discord-secret"
 DECOY_DISCORD_SECRET = "decoy-discord-secret"
 ROOM = "!room:chathub"
 EVENT = "$ev1"
-# A request the fake holds gets this real timeout, so hub-send's own timeout handling runs
-# without the test waiting hub-send's 10 s or 30 s for it.
 HOLD_TIMEOUT = 0.05
-# The one hang guard: how long a request the fake answers may take, and how long the test waits
-# for the fake to take a request. A stall does not use it up; reaching it means the test hung.
 HANG_GUARD = 120.0
 
 
@@ -59,7 +55,7 @@ class Request:
 class FakeClock:
     def __init__(self, late: float = 0.0) -> None:
         self.now = 0.0
-        self.late = late  # a real sleep wakes a little after the time it was given
+        self.late = late
 
     def __call__(self) -> float:
         return self.now
@@ -110,10 +106,10 @@ class FakeHub:
         self.post_statuses: list[dict[str, object]] = []
         self.discord_status: dict[str, object] = {"logged_in": True, "connected": True}
         self.clock: FakeClock | None = None
-        self.released = threading.Event()  # set by close(), which ends every held request
+        self.released = threading.Event()
         self._taken = threading.Condition()
-        self.taken = 0  # requests the handler has finished deciding, in the order it took them
-        self.expect_hold = False  # what the test's urlopen told the client about this request
+        self.taken = 0
+        self.expect_hold = False
         self.hold_mismatches: list[str] = []
         self._after_added = False
         self._due_added = False
@@ -590,8 +586,6 @@ class HubSendTest(unittest.TestCase):
             bound = request_kwargs.get("timeout")
             if isinstance(bound, bool) or not isinstance(bound, (int, float)) or bound <= 0:
                 problems.append(f"hub-send sent {parsed.path} with no timeout: {bound!r}")
-            # hub-send's timeout fires only where the fake holds the request. A request the fake
-            # answers waits for its answer, so a stalled fake thread cannot time it out.
             held = self.fake.holds(request.get_method(), parsed.path)
             request_kwargs["timeout"] = HOLD_TIMEOUT if held else HANG_GUARD
             self.fake.expect_hold = held
@@ -612,9 +606,6 @@ class HubSendTest(unittest.TestCase):
                         urlopen_errors.append(error.reason)
                 raise
             finally:
-                # The next request goes out only once the fake has taken this one, so its record
-                # and its per-read modes follow hub-send's order even when a stalled fake thread
-                # takes a request after hub-send gave up on it.
                 if not self.fake.wait_taken(taken):
                     problems.append(f"the fake did not take {parsed.path} within the hang guard")
                 self.fake.expect_hold = False
@@ -707,7 +698,6 @@ class HubSendTest(unittest.TestCase):
             ],
         )
 
-    # (a) through (s), as listed in verification.md.
     def test_a_success_for_the_posted_event(self) -> None:
         self.configure_success()
         self.assert_result(self.invoke(self.text_args()), f"SENT {EVENT}", 0)
@@ -919,7 +909,6 @@ class HubSendTest(unittest.TestCase):
             if index != len(bridges) - 1:
                 self.restart_fake()
 
-    # Additional decision cases from plan.md lines 73-97.
     def test_pending_then_fail_permanent_uses_first_terminal_status(self) -> None:
         self.fake.post_statuses = [{"status": "PENDING"}, {"status": "FAIL_PERMANENT", "reason": "m.permanent"}]
         self.assert_result(self.invoke(self.text_args()), f"FAILED {EVENT}: m.permanent", 4)
@@ -1075,8 +1064,6 @@ class HubSendTest(unittest.TestCase):
                     previous = real_signal(signum, handler)
                     if not sent and getattr(handler, "__name__", "") == "handle":
                         sent.append(signum)
-                        # To the main thread: hub-send is single-threaded, while this
-                        # test's fake hub serves from other threads.
                         signal.pthread_kill(threading.main_thread().ident, number)
                     return previous
 

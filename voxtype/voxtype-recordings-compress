@@ -24,7 +24,7 @@ import time
 
 RATE = 16000
 HEADER = 44
-FMT = (1, 1, RATE, RATE * 2, 2, 16)  # PCM, mono, 16 kHz, byte rate, block align, 16-bit
+FMT = (1, 1, RATE, RATE * 2, 2, 16)
 TOLERANCE_S = 0.25
 
 
@@ -99,7 +99,7 @@ def main() -> int:
             continue
         pcm = raw_pcm_bytes(wav)
         if pcm is None or pcm <= 0:
-            skipped += 1  # not voxtype-record's layout, or no audio at all: leave it as it is
+            skipped += 1
             continue
         if args.limit and done + len(failures) >= args.limit:
             break

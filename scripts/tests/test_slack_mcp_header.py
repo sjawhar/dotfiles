@@ -16,10 +16,10 @@ import pytest
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "scripts/slack-mcp-header"
 REASON = "the slack MCP server of Sami's omp sessions (INFRA-9191 task 21)"
-REQUEST = ["request", "SLACK_MCP", "--reason", REASON, "--json"]
+REQUEST = ["request", "SAMI_SLACK_MCP", "--reason", REASON, "--json"]
 STATUS = ["status", "r1", "--json"]
-RELEASE = ["SLACK_MCP", "--reason", REASON, "--wait", "0s", "--", "sh", "-c",
-           'printf "Bearer %s" "$SLACK_MCP"']
+RELEASE = ["SAMI_SLACK_MCP", "--reason", REASON, "--wait", "0s", "--", "sh", "-c",
+           'printf "Bearer %s" "$SAMI_SLACK_MCP"']
 SESSION_ID = "01a27c74-0000-7000-8000-00000000d1f7"
 
 
@@ -70,7 +70,7 @@ else:
     if checks_session and claim.read_text(encoding="utf-8") != session:
         sys.exit(77)
     command = args[args.index("--") + 1:]
-    os.environ["SLACK_MCP"] = "stub-token"
+    os.environ["SAMI_SLACK_MCP"] = "stub-token"
     os.execvp(command[0], command)
 ''', encoding="utf-8")
         stub.chmod(0o755)
@@ -303,8 +303,6 @@ def test_a_held_lock_makes_the_call_give_up_without_asking(tmp_path: Path) -> No
 
 
 def test_the_theorem_profile_reads_slack_through_the_broker(tmp_path: Path) -> None:
-    # SLACK_MCP holds the one Slack sign-in, and Slack revokes a refresh token once it is redeemed, so
-    # an omp that also refreshed its own copy in agent.db would break the broker's chain.
     slack = json.loads((DOTFILES / "omp/mcp.theorem.json").read_text(encoding="utf-8"))["mcpServers"]["slack"]
     assert "oauth" not in slack and "auth" not in slack
     command = slack.get("headers", {}).get("Authorization", "")

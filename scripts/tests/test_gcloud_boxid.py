@@ -32,8 +32,6 @@ INSTALLER = DOTFILES / "installers" / "gcloud-boxid.sh"
 KUBECTL = shutil.which("kubectl")
 DISPATCH = "gke_theorem-agent-infra_us-west1_dispatch"
 MANAGER = "gke_theorem-agent-infra_us-central1_theorem-multikueue"
-# ~/.kube/config as installers/gcloud-sdk.sh leaves it: one context for each cluster of KUBE_CLUSTERS, each
-# with a user that runs gke-gcloud-auth-plugin, and a current context that is not dispatch's.
 CONTEXTS = (DISPATCH, "gke_theorem-agent-infra_us-west1-b_grade-us-west1",
             "gke_theorem-agent-infra_us-central1_theorem-us-central1", MANAGER)
 PLUGIN = {"apiVersion": "client.authentication.k8s.io/v1beta1", "command": "gke-gcloud-auth-plugin",
@@ -96,7 +94,6 @@ class GcloudBoxidKubeconfig(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.file.stat().st_mode), 0o600)
         view = json.loads(self.kubectl("config", "view", "--raw", "-o", "json"))
         self.assertEqual(sorted(c["name"] for c in view["clusters"]), sorted((DISPATCH, MANAGER)))
-        # No credential: each user only runs the plugin.
         for user in view["users"]:
             self.assertEqual(list(user["user"]), ["exec"], user)
             self.assertEqual(user["user"]["exec"]["command"], "gke-gcloud-auth-plugin")

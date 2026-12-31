@@ -1,15 +1,4 @@
 #!/usr/bin/env bash
-# Copy guard (dispatch://INFRA-993 step 3). Every 60 s: log IO numbers, check disk floors on this
-# box and on sami-devbox, write $DIR/gate.state ("OK" or "PAUSE <why>"), freeze or thaw units.
-# Two classes of copy units (Main, 2026-11-02 ~21:10Z, decision b):
-#   DUR_UNITS (the capped /mnt/durable copy and its listing): frozen only by a sami-devbox floor or
-#     io some avg60 above $DUR_IO_LIMIT (95) for 5 samples. Local floors do not stop it.
-#   every other devbox-copy-up-* unit (/mnt/nvme/sami, /home/sami, leanperf): frozen by any floor
-#     or io above $IO_LIMIT (50) for 5 samples. Decision b also froze them on a disk-fill-watch
-#     incident (DFW_INCIDENTS=1) until INFRA-2397 deleted that watch.
-# gate.state (read by upload.sh workers before each shard) follows the DUR rule; the log line's
-# lfloor=1 marks a local floor breach, which the /mnt/nvme driver also refuses to start under.
-# Usage: monitor.sh DEVICE...   (data disks to sample, e.g. nvme0n2 md127)
 set -u
 DEVS=("$@")
 DIR=${DEVBOX_COPY_DIR:-/mnt/nvme/sami/scratch/devbox-copy}
@@ -23,16 +12,7 @@ if [[ $HOST == sami-rocqperf ]]; then
 fi
 DEVBOX_FLOORS="/:$((50 * 1024 ** 3)) /mnt/nvme:$((400 * 1024 ** 3)) /mnt/scratch:$((500 * 1024 ** 3)) /mnt/durable:$((200 * 1024 ** 3))"
 high=0 dhigh=0
-# Disk rule for the durable units (Main, 2026-11-03 03:40Z; await only since 2026-11-04 01:0xZ):
-# freeze when DUR_DEV's await is above 20 ms for 2 samples; thaw after 2 samples under. It starts
-# held. %util is not used: on this Azure disk the lanes keep it at 80-100% with await at 2-10 ms
-# (119 of 120 samples on 2026-11-03 23:00-01:00Z), so it held the copy all night.
 DUR_DEV=${DUR_DEV:-nvme0n2} dbusy=0 dcalm=0 dheld=1
-# Read-wait rule for the other copy units (Main, 2026-11-03 ~04:40Z): freeze when the read wait
-# of any disk they read (NV_DEVS: md127's members and the root disk) is above 20 ms for 2 samples;
-# thaw after 2 samples under. md127 itself reports no wait, so its members are sampled.
-# The devices come from $DIR/nv_devs when it exists (the driver writes the disks of the tree it
-# copies: md127's members for /mnt/nvme/sami, nvme0n1 for /home); else NV_DEVS.
 NV_DEVS=${NV_DEVS:-"nvme1n1 nvme2n1 nvme3n1 nvme4n1"} nbusy=0 ncalm=0 nheld=1
 read_stats() { awk -v d="$1" '$3==d{print $4, $6, $8, $10, $13, $7, $11}' /proc/diskstats; }
 declare -A PREV
@@ -71,9 +51,6 @@ while :; do
     free=$(df -B1 --output=avail "$m" | tail -1); fl=${LOCAL_FLOORS[$m]}
     (( free < fl )) && lwhy+="floor:$HOST:$m=$free "
   done
-  # Which local alerts stop the /mnt/nvme/sami-and-home unit (Main, 2026-11-04 04:2xZ): for the
-  # /mnt/nvme/sami trees only alerts on /mnt/nvme; for home (nv_devs holds nvme0n1, the root disk)
-  # every local alert, `/` included. lfloor in the log is this answer.
   if [[ " $(cat "$DIR/nv_devs" 2>/dev/null) " == *" nvme0n1 "* ]]; then lstop=$lwhy
   else lstop=$(tr ' ' '\n' <<<"$lwhy" | grep -E '/mnt/nvme' | tr '\n' ' '); fi
   dv=$(ssh -o BatchMode=yes -o ConnectTimeout=20 sami@sami-devbox \
@@ -90,8 +67,6 @@ while :; do
   awk -v p="$psome" -v l="$IO_LIMIT" 'BEGIN{exit !(p>l)}' && high=$((high + 1)) || high=0
   awk -v p="$psome" -v l="$DUR_IO_LIMIT" 'BEGIN{exit !(p>l)}' && dhigh=$((dhigh + 1)) || dhigh=0
   (( dhigh >= 5 )) && dwhy+="io-pressure-5min>$DUR_IO_LIMIT:$psome "
-  # The disk rule freezes only the durable units; it does not touch gate.state, which the
-  # /mnt/nvme/sami workers also read (they read md127, not nvme0n2).
   units=$(systemctl list-units --plain --no-legend 'devbox-copy-up-*' 'devbox-copy-find-*' | awk '{print $1}')
   for u in $units; do
     if [[ " $DUR_UNITS " == *" $u "* ]]; then
@@ -101,7 +76,6 @@ while :; do
     fi
     if (( stop )); then sudo -n systemctl freeze "$u" 2>/dev/null; else sudo -n systemctl thaw "$u" 2>/dev/null; fi
   done
-  # $DIR/HOLD (any content, a reason) pauses every new shard; shards in flight finish.
   [[ -s $DIR/HOLD ]] && dwhy+="hold:$(head -c 80 "$DIR/HOLD" | tr -s ' \n' '_') "
   if [[ -z $dwhy ]]; then echo OK >"$DIR/gate.state.tmp"; else echo "PAUSE $dwhy" >"$DIR/gate.state.tmp"; fi
   mv "$DIR/gate.state.tmp" "$DIR/gate.state"

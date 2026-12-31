@@ -28,9 +28,6 @@ from pathlib import Path
 DOTFILES = Path(__file__).resolve().parents[2]
 SHIM = DOTFILES / "shims" / "omp"
 
-# The real specimen's shape: the stamp that broke it is nested inside `marketplaces`, not at the
-# top level. A test that puts it at the top level passes while the real file still fails — the
-# first reconstruction of this case did exactly that.
 DEFAULT = {
     "version": 1,
     "marketplaces": {

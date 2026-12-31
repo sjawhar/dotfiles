@@ -36,12 +36,11 @@ from typing import cast
 from shims.tests.bounded_launch import BoundedTestCase
 
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "session-scratch-reap"
-# Above any pid_max (at most 2**22), so no process can have it: the directory's session is gone.
 DEAD_PID = 999999990
 HOUR = 3600
-BUDGET = 15  # the deadline a test run gets, in seconds
-SLACK = 12  # allowance for the reaper's census and subprocesses, not its test runner's setup
-STALL = 60  # how long a stalled rm takes when nothing stops it
+BUDGET = 15
+SLACK = 12
+STALL = 60
 PRIVATE_PROC = ("unshare", "-Urmpf", "--kill-child", "--mount-proc")
 
 STALLING_RM = """#!/bin/sh
@@ -71,8 +70,6 @@ def unshare_works():
     ).returncode == 0
 
 
-# Run inside `unshare -rm`: make the mount ("$MOUNT_SETUP"), run the reaper, then say whether the
-# mounted file is still there, as the namespace and its mounts end with this shell.
 IN_NAMESPACE = """
 set -e
 eval "$MOUNT_SETUP"
@@ -118,7 +115,6 @@ class SessionRootTest(BoundedTestCase):
         environment = {
             "SESSION_SCRATCH_ROOT": str(self.session_root),
             "SESSION_SCRATCH_GRACE_SECONDS": "600",
-            # This box's own IO pressure must not decide a test.
             "SESSION_SCRATCH_IO_PRESSURE_MAX": "100",
             **{key: str(value) for key, value in env.items()},
         }
@@ -265,7 +261,6 @@ class SessionRootTest(BoundedTestCase):
         self.assertEqual(self.reclaimed(done.stdout), expected, "only the removed directory counts")
 
     def test_a_run_stops_at_its_deadline_and_the_next_finishes(self):
-        # Exercise the removal deadline, not how many processes this host runs.
         if shutil.which("unshare") is None:
             self.skipTest("needs unshare to give the reaper a private process table")
         probe = self.launch([*PRIVATE_PROC, "/usr/bin/true"], env={"PATH": os.defpath, "LC_ALL": "C"})
@@ -336,8 +331,6 @@ class SessionRootTest(BoundedTestCase):
 
     @unittest.skipUnless(unshare_works(), "needs `unshare -rm` to bind a directory without root")
     def test_a_bind_mount_of_the_same_filesystem_keeps_it(self):
-        # A bind mount of a directory on the same disk has the same device, so rm's
-        # --one-file-system goes through it; only the mount table shows it.
         precious = self.root / "precious"
         precious.mkdir()
         (precious / "data").write_text("precious\n")

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests for installers/docker.sh: dockerd's live-restore, docker-ce pinned at one version, and
-conntrack's TCP TIME_WAIT timeout.
+conntrack's TCP TIME_WAIT timeout. test_docker_ip_forward.py covers its IPv4 forwarding step.
 
 The installer runs with a PATH of fakes and real tools only. Each fake (sudo, curl, apt-get,
 dpkg, dpkg-query, dockerd, systemctl, sysctl, getent, id, usermod) writes one line per call to a
@@ -26,8 +26,7 @@ DOTFILES = Path(__file__).resolve().parents[2]
 INSTALLER = DOTFILES / "installers" / "docker.sh"
 LIBRARY = DOTFILES / "installers" / "lib.sh"
 CONNTRACK_CONF = DOTFILES / "devbox" / "sysctl-conntrack.conf"
-# sami-devbox's /etc/sysctl.d/90-conntrack-time-wait.conf, byte for byte, as it was written by hand
-# on 2026-11-21, before installers/docker.sh wrote that file.
+IP_FORWARD_DROP_IN = DOTFILES / "devbox" / "docker-ip-forward.conf"
 HAND_CONNTRACK_CONF = (
     "# Docker start/exit hold one host-wide bridge lock while dockerd dumps the conntrack table; 92% of\n"
     "# its entries were TCP TIME_WAIT flows kept 120 s. 15 s halves that cost (see sjawhar/dotfiles devbox).\n"
@@ -54,7 +53,6 @@ KEY_TEXT = (
 )
 INSTALL_PINNED = f"apt-get install -y docker-ce={VERSION} docker-ce-cli={VERSION}"
 DOCKER_INFO = "docker info -f {{.LiveRestoreEnabled}}"
-# sami-devbox's /etc/docker/daemon.json, byte for byte, as sysbox-ce's install script wrote it.
 SYSBOX_DAEMON_JSON = """{
     "runtimes": {
         "sysbox-runc": {
@@ -70,11 +68,9 @@ SYSBOX_DAEMON_JSON = """{
     ]
 }
 """
-# The real tools the installer, lib.sh and the fakes call. Only these and the fakes are on PATH,
-# so the machine's own docker, dockerd and systemctl are never reached.
 REAL_TOOLS = (
     "bash", "sh", "env", "jq", "mktemp", "install", "tee", "chmod", "mv", "rm", "cp", "ln", "cat",
-    "cmp", "date", "dirname", "grep", "readlink", "sleep", "timeout",
+    "cmp", "date", "dirname", "grep", "readlink", "sleep", "stat", "timeout",
 )
 
 FAKES = {
@@ -97,7 +93,6 @@ esac''',
     "dpkg": r'''echo "dpkg $*" >> "$CALL_LOG"
 [[ "$*" == --print-architecture ]] || exit 2
 echo amd64''',
-    # Answers only the two queries the installer makes, from one file per installed package.
     "dpkg-query": r'''echo "dpkg-query $*" >> "$CALL_LOG"
 format=''
 packages=()
@@ -120,7 +115,6 @@ for package in "${packages[@]}"; do
         *) echo "fake dpkg-query: unexpected format $format" >&2; exit 2 ;;
     esac
 done''',
-    # Records what it saw when it installs: the daemon.json of that moment, and its frontend.
     "apt-get": r'''echo "apt-get $*" >> "$CALL_LOG"
 [[ "${1:-}" == update && $# == 2 && "$2" == -qq ]] && exit 0
 [[ "${1:-}" == install ]] || { echo "fake apt-get: unexpected call: $*" >&2; exit 100; }
@@ -147,7 +141,6 @@ for argument in "${@:2}"; do
         *) echo latest > "$PKG_STATE/$argument" ;;
     esac
 done''',
-    # Keeps a copy of the file it was shown; refuses on DOCKERD_VALIDATE_FAILS, or on bad JSON.
     "dockerd": r'''echo "dockerd $*" >> "$CALL_LOG"
 [[ $# == 3 && "$1" == --validate && "$2" == --config-file ]] || exit 2
 cp "$3" "$VALIDATED"
@@ -156,11 +149,33 @@ if [[ "${DOCKERD_VALIDATE_FAILS:-}" == 1 ]] || ! jq -e 'type == "object"' "$3" >
     exit 1
 fi
 echo "configuration OK"''',
-    # A reload applies daemon.json's live-restore to the running dockerd, unless RELOAD_IGNORED
-    # (dockerd took the SIGHUP and did not apply the file) or RELOAD_FAILS.
     "systemctl": r'''echo "systemctl $*" >> "$CALL_LOG"
+drop_in="$INSTALL_ROOT/etc/systemd/system/docker.service.d/50-ip-forward.conf"
+loaded="$INSTALL_ROOT.loaded-50-ip-forward.conf"
+started="$INSTALL_ROOT.docker-started"
+reloaded="$INSTALL_ROOT.reloaded"
+no_bus() { echo "Failed to connect to bus: fake failure" >&2; exit 1; }
 case "$*" in
-    "is-active --quiet docker.service") [[ "${DOCKER_ACTIVE:-}" == 1 ]] ;;
+    "is-active --quiet docker.service") [[ "${DOCKER_ACTIVE:-}" == 1 || -e "$started" ]] ;;
+    "show docker.service -p ActiveState --value")
+        [[ "${UNIT_QUERY_FAILS:-}" != 1 ]] || no_bus
+        [[ "${ACTIVE_STATE_FAILS_AFTER_RELOAD:-}" != 1 || ! -e "$reloaded" ]] || no_bus
+        if [[ -n "${DOCKER_STATE:-}" ]]; then echo "$DOCKER_STATE"
+        elif [[ "${DOCKER_ACTIVE:-}" == 1 || -e "$started" ]]; then echo active; else echo inactive; fi ;;
+    "show docker.service -p UnitFileState --value")
+        [[ "${UNIT_QUERY_FAILS:-}" != 1 ]] || no_bus
+        if [[ "${DOCKER_UNIT_MISSING:-}" == 1 ]]; then echo; elif [[ "${DOCKER_DISABLED:-}" == 1 ]]; then echo disabled; else echo enabled; fi ;;
+    "daemon-reload")
+        [[ "${DOCKER_STARTS_BEFORE_RELOAD:-}" != 1 ]] || : > "$started"
+        [[ "${DAEMON_RELOAD_FAILS:-}" != 1 ]] || exit 1
+        if [[ "${DROP_IN_RESTORED_DURING_RELOAD:-}" == 1 ]]; then
+            cp "$drop_in" "$drop_in.old" && echo "# another run" >> "$drop_in"
+        fi
+        if [[ -e "$drop_in" ]]; then cp "$drop_in" "$loaded"; else rm -f "$loaded"; fi
+        [[ "${DROP_IN_RESTORED_DURING_RELOAD:-}" != 1 ]] || mv -f "$drop_in.old" "$drop_in"
+        [[ "${DROP_IN_CHANGES_DURING_RELOAD:-}" != 1 ]] || echo "# another run" >> "$drop_in"
+        : > "$reloaded"
+        ;;
     "reload docker.service")
         [[ "${RELOAD_FAILS:-}" != 1 ]] || exit 1
         if [[ "${RELOAD_IGNORED:-}" != 1 ]]; then
@@ -169,9 +184,6 @@ case "$*" in
         ;;
     *) echo "fake systemctl: unexpected call: $*" >&2; exit 2 ;;
 esac''',
-    # `sysctl -q -p FILE` writes each `key = value` line of FILE to INSTALL_ROOT/proc/sys, and, as
-    # procps sysctl does, fails with status 1 when that entry does not exist (procfs makes no new
-    # one); SYSCTL_IGNORED: it exits 0 and writes nothing.
     "sysctl": r'''echo "sysctl $*" >> "$CALL_LOG"
 [[ $# == 3 && "$1" == -q && "$2" == -p ]] || { echo "fake sysctl: unexpected call: $*" >&2; exit 2; }
 [[ "${SYSCTL_IGNORED:-}" != 1 ]] || exit 0
@@ -184,7 +196,6 @@ while read -r key equals value; do
     [[ -f "$entry" ]] || { echo "sysctl: cannot stat ${entry#"$INSTALL_ROOT"}: No such file or directory" >&2; exit 1; }
     printf '%s\n' "$value" > "$entry"
 done < "$3"''',
-    # The running dockerd's live-restore, as the last reload left it.
     "docker": r'''echo "docker $*" >> "$CALL_LOG"
 [[ "$*" == "info -f {{.LiveRestoreEnabled}}" ]] || exit 2
 # exec, so that timeout's signal reaches the process that holds the output pipe.
@@ -238,6 +249,8 @@ class Machine:
         devbox.mkdir()
         self.conntrack_source = devbox / CONNTRACK_CONF.name
         _ = shutil.copy2(CONNTRACK_CONF, self.conntrack_source)
+        self.ip_forward_source = devbox / IP_FORWARD_DROP_IN.name
+        _ = shutil.copy2(IP_FORWARD_DROP_IN, self.ip_forward_source)
 
         self.bin_dir = self.root / "bin"
         self.bin_dir.mkdir()
@@ -267,7 +280,10 @@ class Machine:
         self.keyring = self.apt_dir / "keyrings/docker.asc"
         self.sysctl_dir = self.install_root / "etc/sysctl.d"
         self.conntrack_conf = self.sysctl_dir / "90-conntrack-time-wait.conf"
-        # The kernel's value, at its default until a test or the fake sysctl changes it.
+        self.ip_forward_drop_in = self.install_root / "etc/systemd/system/docker.service.d/50-ip-forward.conf"
+        self.ip_forward_run_conf = self.install_root / "run/sysctl.d/90-docker-ip-forward.conf"
+        self.ip_forward_loaded = self.install_root / "run/docker-ip-forward.loaded"
+        self.systemd_loaded = self.root / "install-root.loaded-50-ip-forward.conf"
         self.time_wait = self.install_root / "proc/sys/net/netfilter/nf_conntrack_tcp_timeout_time_wait"
         self.time_wait.parent.mkdir(parents=True)
         _ = self.time_wait.write_text("120\n", encoding="utf-8")
@@ -373,7 +389,6 @@ class LiveRestore(InstallerCase):
         self.assertNotEqual(staged, m.daemon_json)
         self.assertEqual(m.validated.read_bytes(), m.daemon_json.read_bytes())
         self.assertEqual(m.calls_of("systemctl reload"), ["systemctl reload docker.service"])
-        # The running dockerd is asked after the reload, and it reports live-restore on.
         calls = m.calls()
         self.assertIn(DOCKER_INFO, calls[calls.index("systemctl reload docker.service") :])
         self.assertEqual(m.running_live_restore.read_text(encoding="utf-8").strip(), "true")
@@ -433,7 +448,6 @@ class LiveRestore(InstallerCase):
         self.assert_mode(m.docker_dir, 0o755)
         self.assertEqual(m.docker_dir_names(), {"daemon.json"})
         self.assertEqual(len(m.calls_of("dockerd ")), 1, m.calls())
-        # dockerd is not running: its next start reads the file, and nothing reloads.
         self.assertEqual(m.calls_of("systemctl "), ["systemctl is-active --quiet docker.service"])
 
     def test_live_restore_false_becomes_true_with_a_backup(self) -> None:
@@ -578,7 +592,6 @@ class PinnedVersion(InstallerCase):
             self.assert_mode(path, 0o644)
         self.assertEqual(m.installed("docker-ce"), VERSION)
         self.assertEqual(m.installed("docker-ce-cli"), VERSION)
-        # The daemon.json step is off unless DOCKER_LIVE_RESTORE=1.
         self.assertFalse(m.docker_dir.exists())
 
     def test_at_the_pin_installs_nothing(self) -> None:

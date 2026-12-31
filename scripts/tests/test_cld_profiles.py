@@ -14,7 +14,6 @@ from pathlib import Path
 DOTFILES = Path(__file__).resolve().parents[2]
 CLD = DOTFILES / "scripts" / "cld"
 
-# What .gitignore tracks under .claude, plus plugins; a trailing "/" marks a directory.
 TRACKED = tuple(
     line.strip()[len("!.claude/"):]
     for line in (DOTFILES / ".gitignore").read_text(encoding="utf-8").splitlines()
@@ -22,9 +21,6 @@ TRACKED = tuple(
 )
 SHARED = (*TRACKED, "plugins/")
 PER_ACCOUNT = (".claude.json", ".credentials.json", "policy-limits.json", "remote-settings.json", "projects/")
-# The stub claude reports the --settings value it got, the variables that override an
-# envoy.json field, and the secrets-broker route Claude Code would run with: a --settings file's
-# env map applies over the environment it was started with.
 STUB = """#!/bin/bash
 echo "CONFIG=${CLAUDE_CONFIG_DIR:-unset}"
 echo "ARGS=$*"

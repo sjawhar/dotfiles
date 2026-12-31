@@ -45,20 +45,13 @@ class TmuxGuard(unittest.TestCase):
         self.server = self.root / "server"
         self.guard_sock = self.root / "guard"
         self.tmux = tmux_binary()
-        # A server of this test's own, with no user config: ~/.tmux.conf restores the workspace
-        # snapshot, which would resurrect this host's real sessions into the test server.
         self.srv("new-session", "-d", "-s", "own", "cat")
         self.srv("new-session", "-d", "-s", "other", "cat")
         self.addCleanup(self.kill_test_server)
         self.own_pane = self.srv("display-message", "-p", "-t", "own", "#{pane_id}").strip()
         self.other_pane = self.srv("display-message", "-p", "-t", "other", "#{pane_id}").strip()
-        # The box's own pane is a split of the `own` window, so the test can kill it and still
-        # have a window to look at - which is also the real shape: a box owns one pane of a
-        # window it shares with nothing else.
         self.box_pane = self.srv("split-window", "-d", "-t", "own", "-P", "-F", "#{pane_id}",
                                  "cat").strip()
-        # A runtime directory of this test's own, so the command files the guard writes for a
-        # box's run-shell stay inside it instead of reaching this user's /run/user/<uid>.
         self.runtime = self.root / "run"
         self.runtime.mkdir(mode=0o700)
         self.commands = self.runtime / "agentbox-tmux-guard-commands"
@@ -115,8 +108,6 @@ class TmuxGuard(unittest.TestCase):
 
     def panes(self) -> set[str]:
         return set(self.srv("list-panes", "-a", "-F", "#{pane_id}").split())
-
-    # ── what must be refused ─────────────────────────────────────────────────────────────────
 
     def test_kill_server_is_refused_and_the_server_lives(self) -> None:
         done = self.box("kill-server")
@@ -194,8 +185,6 @@ class TmuxGuard(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertTrue(self.server_alive())
 
-    # ── what a lead must still be able to do ─────────────────────────────────────────────────
-
     def test_a_lead_steers_another_sessions_pane(self) -> None:
         marker = "HELLO-FROM-A-BOXED-LEAD"
         sent = self.box("send-keys", "-t", self.other_pane, "-l", marker)
@@ -233,21 +222,17 @@ class TmuxGuard(unittest.TestCase):
         make a pane, and with an `env` prefix for run-shell and the rest, which take no -e.
         """
         out = self.root / "pane-env.txt"
-        # printenv, not "$AGENTBOX_SESSION": the shell expands its own variables before `env`
-        # sets them, so only a program that reads the environment it is given sees the marker.
         write = f"printenv AGENTBOX_SESSION > {out}"
         for command, args in (
             ("new-window", ("new-window", "-d")),
             ("split-window", ("split-window", "-d", "-t", self.box_pane)),
             ("respawn-window", ("respawn-window", "-k", "-t", self.other_pane)),
-            # run-shell makes no pane: `scripts/agentbox move` starts the box relauncher with it.
             ("run-shell", ("run-shell", "-b", "-t", self.box_pane)),
         ):
             with self.subTest(command=command):
                 out.unlink(missing_ok=True)
                 done = self.box(*args, f"{write}; sleep 5")
                 self.assertEqual(done.returncode, 0, done.stderr)
-                # The shell's `>` makes the file before printenv writes to it: wait for the line itself.
                 for _ in range(100):
                     if out.exists() and out.stat().st_size:
                         break
@@ -266,7 +251,6 @@ class TmuxGuard(unittest.TestCase):
                 out.unlink(missing_ok=True)
                 done = self.box("run-shell", "-b", "-t", self.box_pane, shape.format(out=out))
                 self.assertEqual(done.returncode, 0, done.stderr)
-                # The shell's `>` makes the file before printenv writes to it: wait for the line itself.
                 for _ in range(100):
                     if out.exists() and out.stat().st_size:
                         break
@@ -274,18 +258,12 @@ class TmuxGuard(unittest.TestCase):
                 self.assertTrue(out.exists(), "the command never ran")
                 self.assertEqual(out.read_text().strip(), "agentbox-testbox01")
 
-    # A boxed caller's command passes through the box's shims/tmux AND through this relay.
-    # Exactly one of them may rewrite it, and it is this one, on the machine the tmux server
-    # runs on. While both doubled every `#`, a marked box's `${#v}` arrived as `${##v}` and
-    # read 0, and tmux leaves `##` alone before `[`, so a literal `#[fg=red]` arrived doubled
-    # (round 7 of dispatch://INFRA-1538). The command now travels in a file of its own.
     MARKED = {"OMP_SESSION_ID": "01a00000-0000-7000-8000-000000000000"}
 
     def ran(self, command: str, out: Path, **extra: str) -> str:
         out.unlink(missing_ok=True)
         done = self.box("run-shell", "-b", "-t", self.box_pane, command, **extra)
         self.assertEqual(done.returncode, 0, done.stderr)
-        # The shell's `>` makes the file before the command writes to it: wait for the output itself.
         for _ in range(100):
             if out.exists() and out.stat().st_size:
                 break
@@ -322,7 +300,6 @@ class TmuxGuard(unittest.TestCase):
                 self.assertEqual(got, "#{@opt}", "the format was expanded")
 
     def test_the_relay_marks_a_boxed_agents_shell_command(self) -> None:
-        # The relay cannot see the box's environment, so it sets the two markers it knows.
         out = self.root / "markers.txt"
         for label, extra in (("unmarked box", {}), ("marked box", self.MARKED)):
             with self.subTest(caller=label):
@@ -331,8 +308,6 @@ class TmuxGuard(unittest.TestCase):
                 self.assertEqual(got, "agentbox-testbox01 1")
 
     def test_a_command_directory_that_is_not_this_users_own_is_refused(self) -> None:
-        # `makedirs(exist_ok=True)` plus `chmod` would follow a symlink someone else put there
-        # (round 8 of dispatch://INFRA-1538).
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir()
         self.commands.parent.mkdir(parents=True, exist_ok=True)
@@ -351,7 +326,6 @@ class TmuxGuard(unittest.TestCase):
                         f'printf "%s" queued > {out}',
                         ";", "pipe-pane", "-t", "%999", "cat > /dev/null")
         self.assertNotEqual(done.returncode, 0, "the second command was meant to fail")
-        # The shell's `>` makes the file before printf writes to it: wait for the output itself.
         for _ in range(100):
             if out.exists() and out.stat().st_size:
                 break
@@ -396,8 +370,6 @@ class TmuxGuard(unittest.TestCase):
             with self.subTest(name=name):
                 done = self.box(name, "-F", "1", "display-message -p ok", "display -p no")
                 self.assertEqual((done.returncode, done.stdout), (0, "ok\n"), done.stderr)
-        # `||:`, `!=:` and `!:` expand their operands once; both are false here, so tmux takes the
-        # second branch.
         done = self.box("if-shell", "-F", "-t", pane, f"#{{||:#{{!=:#{{pane_id}},{pane}}},#{{!:1}}}}",
                         "display-message -p differs", "display-message -p same")
         self.assertEqual((done.returncode, done.stdout), (0, "same\n"), done.stderr)
@@ -410,13 +382,9 @@ class TmuxGuard(unittest.TestCase):
                         ["if-shell", "-F", "#{E:@x}", "display-message -p x"],
                         ["if-shell", "-F", "#{q;E:@x}", "display-message -p x"],
                         ["if-shell", "-F", "#{T:@x}", "display-message -p x"],
-                        # format.c expands an s modifier's arguments twice: `#####{l:(}` becomes
-                        # `#(` and the second expansion starts the job.
                         ["if-shell", "-F", f"#{{s|a|#####{{l:(}}touch {sentinel})|:pane_id}}",
                          "display-message -p x"],
                         ["if-shell", "-F", "#{s|a|#{@x}|:pane_id}", "display-message -p x"],
-                        # Refused for its s opener alone: `#{foo}` is a plain variable, and a box
-                        # can set foo to `#(…)` with set-environment.
                         ["if-shell", "-F", "#{s|a|#{foo}|:pane_id}", "display-message -p x"],
                         ["if-shell", "-F", "#{@x}", "display-message -p x"],
                         ["if-shell", "-F", "1", "display -p a", "display -p b", "display -p c"],

@@ -38,11 +38,7 @@ class OmpScopes(BoundedTestCase):
         return self.scratch.omp / "agent" if profile is None else self.scratch.omp / "profiles" / profile / "agent"
 
     def run_omp(self, *args: str, shim: Path | None = None, **extra: str) -> subprocess.CompletedProcess[str]:
-        # The scratch checkout's own shim by default: HOME/.dotfiles names that checkout, so its
-        # launches count as the installed one's and write the scratch agent dir (shims/omp's
-        # live-checkout guard sends any other checkout's launch to private configuration).
         shim = shim or self.scratch.dotfiles / "shims" / "omp"
-        # BoundedTestCase.launch returns strings when text=True.
         return cast("subprocess.CompletedProcess[str]", self.launch(  # pyright: ignore[reportUnknownMemberType]
             [str(shim), *args], env={**self.scratch.env, **extra}, text=True, timeout=60,
         ))
@@ -161,8 +157,6 @@ class OmpScopes(BoundedTestCase):
         return root / "agent" if profile is None else root / "profiles" / profile / "agent"
 
     def test_other_checkout_builds_privately_without_writing_machine_state(self) -> None:
-        # A machine install uses this checkout; a later launch from a different tree must
-        # not repoint its existing rules or rebuild its default or named profile files.
         self.context_file("theorem\n")
         for args in ((), ("--profile", "theorem")):
             result = self.scratch.run(*args)
@@ -184,7 +178,6 @@ class OmpScopes(BoundedTestCase):
             self.assertTrue((agent / "mcp.json").is_file())
 
     def run_bound_omp(self, checkout: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-        # Run with the same PATH ordering as agentbox, without a shared Docker daemon.
         shim = checkout / "shims/omp"
         command = [str(shim)]
         if bun := shutil.which("bun"):
@@ -259,7 +252,7 @@ class OmpScopes(BoundedTestCase):
 
     def test_box_uses_host_checkout_and_theorem_context(self) -> None:
         host = self.scratch.dotfiles
-        shim = host / "shims" / "omp"  # default_layout's own copy of the shim
+        shim = host / "shims" / "omp"
         image = links.dotfiles_tree(self.root / "opt" / "sami")
         self.context_file("personal\n")
         box = self.box_session_env()
@@ -365,7 +358,7 @@ class CommittedScopes(unittest.TestCase):
 
     def test_mcp_contexts_enable_and_deny_the_expected_servers(self) -> None:
         for context, servers, disabled in (
-            ("theorem", {"apify", "slack"}, {"chathub", "retell"}),
+            ("theorem", {"apify", "slack"}, {"chathub", "retell", "slack:slack"}),
             ("personal", {"apify", "chathub", "retell"}, {"slack", "slack:slack"}),
         ):
             with self.subTest(context=context):

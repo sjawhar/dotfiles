@@ -22,22 +22,18 @@ const waitHistory = [waitCall, waitResult];
 const waitEntries: Entry[] = waitHistory.map(message => ({ type: "message", message }));
 const sessionInit = (task: string): Entry => ({ type: "session_init", systemPrompt: "you are a subagent", task, tools: [] });
 const compaction: Entry = { type: "compaction", summary: "paraphrase" };
-/** A pasted sdd invocation as omp puts it on the branch: the skill's body, then the arguments. */
 const SDD_INVOCATION = `${sddSkill.replace(/^---\n[\s\S]*?\n---\n/, "").trim()}\n\nship it`;
 const sddInvocation = user(SDD_INVOCATION);
-/** The entry omp persists when the user invokes `/skill:sdd`. */
 const sddSkillPrompt: Entry = {
 	type: "custom_message",
 	customType: "skill-prompt",
 	content: `[IMPORTANT: User invoked the "sdd" skill; follow its instructions. Full skill below.]\n\n${sddSkill}`,
 	display: true,
 };
-/** A model-invoked load: the assistant's `read` tool call on the skill URI. */
 const sddSkillRead: Entry = {
 	type: "message",
 	message: { role: "assistant", content: [{ type: "toolCall", name: "read", arguments: { path: "skill://sdd" } }] },
 };
-/** An IRC message delivered to an idle agent, as the fork persists it. */
 const ircIncoming = (from: string, message: string): Entry => ({
 	type: "custom_message",
 	customType: "irc:incoming",
@@ -45,7 +41,6 @@ const ircIncoming = (from: string, message: string): Entry => ({
 	display: true,
 	details: { id: `${from}-1`, from, message },
 });
-/** The parent's IRC message to a running subagent: a steer rendered from the fork's parent-irc template. */
 const parentSteer = (message: string): Entry => ({
 	type: "message",
 	message: {
@@ -68,7 +63,6 @@ const context = (kind: Kind, branch: Entry[], idle: boolean, tokens?: number) =>
 
 const SESSION_ID = "01a00000-0000-7000-8000-000000000001";
 
-/** One session binding of the extension, driven through a fake `pi`. */
 function bind() {
 	const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 	const sent: Sent[] = [];
@@ -85,10 +79,17 @@ function bind() {
 		entries,
 		compact: (kind: Kind, branch: Entry[], idle: boolean) =>
 			emit("session_compact", { compactionEntry: branch.findLast(entry => entry.type === "compaction") ?? compaction }, context(kind, branch, idle)),
+		compactWithoutParent: (branch: Entry[]) =>
+			emit(
+				"session_compact",
+				{ compactionEntry: branch.findLast(entry => entry.type === "compaction") ?? compaction },
+				{ ...context("sub", branch, true), agent: { kind: "sub", parentId: undefined } }
+			),
 		request: async (kind: Kind, branch: Entry[], messages: unknown[]) => {
 			const result = await emit("context", { type: "context", messages }, context(kind, branch, false));
 			return (result as { messages?: unknown[] } | undefined)?.messages ?? messages;
 		},
+		open: (event: "session_start" | "session_switch", kind: Kind, branch: Entry[]) => emit(event, { type: event }, context(kind, branch, true)),
 		shakeStart: (kind: Kind, tokens: number) =>
 			emit("auto_compaction_start", { reason: "threshold", action: "shake" }, context(kind, [], false, tokens)),
 		shakeEnd: (kind: Kind, branch: Entry[], idle: boolean, outcome: Record<string, unknown>, tokens?: number) =>
@@ -103,15 +104,6 @@ function bind() {
 const subagentLead = async () =>
 	(await Bun.file(new URL("../compaction-reminder-subagent.md", import.meta.url)).text()).trim();
 
-/**
- * Shake's top-level XML grammar, from `packages/agent/src/compaction/shake.ts`
- * (`OPENING_XML`, `CLOSING_XML`, `scanTextForBlockRanges`) at omp
- * 18.4.3-sami.20260929-152920. A matching tag on its own line opens a span, and a
- * span of 400+ tokens in a custom message is one elidable region — which is why the
- * restated text must not sit inside one. Models tags only: a fenced block inside the
- * restated text is still a region of its own. Re-prove against the fork with
- * `collectShakeRegions` when omp moves.
- */
 function xmlSpansOf(text: string): Array<{ start: number; end: number }> {
 	const opening = /^<([a-z_-]+)(?:\s+[^>]*)?>$/;
 	const closing = /^<\/([a-z_-]+)>$/;
@@ -150,8 +142,6 @@ describe("compaction-reminder", () => {
 
 	test("the assignment is the branch's session_init task, not its first user message", () => {
 		const session = bind();
-		// A `/tan` clone: the fork carries the parent session's whole transcript, then
-		// the clone records its own session_init and prompts with its own work.
 		session.compact(
 			"sub",
 			[
@@ -220,7 +210,6 @@ describe("compaction-reminder", () => {
 
 	test("a steer counts by its flag, whatever its wrapper says", () => {
 		const session = bind();
-		// The parent-irc template's first line, reworded: the steer is still the latest instruction.
 		const reworded: Entry = {
 			type: "message",
 			message: {
@@ -251,7 +240,6 @@ describe("compaction-reminder", () => {
 
 	test("the executor's budget notice is not a follow-up, so the parent's steer before it stays the latest", () => {
 		const session = bind();
-		// `buildBudgetNotice` in the fork's task/executor.ts, sent as a steer with the parent's own fields.
 		const budgetNotice: Entry = {
 			type: "message",
 			message: {
@@ -297,6 +285,16 @@ describe("compaction-reminder", () => {
 
 		expect(session.sent).toHaveLength(1);
 		expect(session.sent[0].message.content).toBe(await subagentLead());
+	});
+
+	test("an irc:incoming entry without details does not stop a subagent with no parent id getting its reminder", async () => {
+		const session = bind();
+		const bare: Entry = { type: "custom_message", customType: "irc:incoming", content: "<irc>\nhello\n</irc>", display: true };
+		await session.compactWithoutParent([sessionInit(ASSIGNMENT), user(ASSIGNMENT), bare, compaction]);
+
+		expect(session.sent).toHaveLength(1);
+		expect(session.sent[0].message.content.startsWith(await subagentLead())).toBe(true);
+		expect(session.sent[0].message.content).toContain(ASSIGNMENT);
 	});
 
 	test("no span shake would elide encloses the restated assignment or follow-up", () => {
@@ -392,8 +390,6 @@ describe("compaction-reminder", () => {
 		expect(await session.request("sub", branch, [])).toEqual([]);
 		branch.push(...waitEntries);
 
-		// The fork awaits maintenance, not the turn_end subscribers or the ensuing
-		// sendMessage call. The next request can be prepared before either queue delivers.
 		let next: unknown[];
 		if (method === "compaction") {
 			branch.push({ ...compaction, id: "cut-1" });
@@ -414,13 +410,31 @@ describe("compaction-reminder", () => {
 			}),
 		]);
 
-		// Native delivery still owns the single transcript entry. Once it reaches
-		// the request history, the extension must not inject a second copy.
 		expect(session.sent).toHaveLength(1);
 		expect(session.sent[0].options.deliverAs).toBe("aside");
 		const recorded = { role: "custom", ...session.sent[0].message, timestamp: 1 };
 		expect(recorded.display).toBe(true);
 		expect(await session.request("sub", branch, [...history, recorded])).toEqual([...history, recorded]);
+	});
+
+	test("a session opened or switched onto a branch that already ends in a compaction is reminded only of a later one", async () => {
+		const prefixes: Array<[Kind, Entry[], string]> = [
+			["sub", [sessionInit(ASSIGNMENT), user(ASSIGNMENT)], "post-compaction-subagent-reminder"],
+			["main", [user(ASSIGNMENT), sddSkillPrompt], "post-compaction-reminder"],
+		];
+		for (const event of ["session_start", "session_switch"] as const) {
+			for (const [kind, prefix, customType] of prefixes) {
+				const session = bind();
+				const branch = [...prefix, assistant("working"), { ...compaction, id: "cut-1" }];
+				await session.open(event, kind, branch);
+				expect({ event, kind, messages: await session.request(kind, branch, []) }).toEqual({ event, kind, messages: [] });
+				expect({ event, kind, sent: session.sent }).toEqual({ event, kind, sent: [] });
+
+				branch.push(assistant("more work"), { ...compaction, id: "cut-2" });
+				expect(await session.request(kind, branch, [])).toEqual([expect.objectContaining({ customType })]);
+				expect(session.sent).toHaveLength(1);
+			}
+		}
 	});
 
 	test("a pending next-turn reminder keeps its first request as the prefix of later requests", async () => {
@@ -457,7 +471,6 @@ describe("compaction-reminder", () => {
 	test("a top-level session that never invoked sdd gets nothing, compaction or shake", () => {
 		const session = bind();
 		session.compact("main", [sessionInit(ASSIGNMENT), user(ASSIGNMENT), compaction], true);
-		// The skill text only quoted inside a message, or injected by the harness, is no invocation.
 		const quoted = user(`Look at this:\n${SDD_INVOCATION}`);
 		const synthetic: Entry = { type: "message", message: { role: "user", content: [{ type: "text", text: SDD_INVOCATION }], synthetic: true } };
 		const otherSkill: Entry = { type: "custom_message", customType: "skill-prompt", content: '[IMPORTANT: User invoked the "analyze" skill; follow its instructions.]', display: true };

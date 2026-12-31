@@ -28,10 +28,6 @@ class GitCommitTrailerTest(unittest.TestCase):
             "[gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tallowedSignersFile = " + str(signers) + "\n"
             "[commit]\n\tgpgsign = true\n[init]\n\tdefaultBranch = main\n"
         )
-        # SSH_CONNECTION in a session with no terminal is an agent's command too (INFRA-1538), so a
-        # person's environment here drops it, and SSH_TTY and TMUX with it, wherever this suite is run from.
-        # It drops GIT_AUTHOR_* and GIT_COMMITTER_* too: the identity is the gitconfig's above, and
-        # prepare-commit-msg stamps a replayed commit only when its author is that identity.
         identity = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
         dropped = (*AGENT_MARKERS, "SSH_CONNECTION", "SSH_TTY", "TMUX", "AGENT_SHIM_PERSON", *identity)
         base = {k: v for k, v in os.environ.items() if k not in dropped and not k.startswith("GIT_CONFIG_")}
@@ -40,8 +36,6 @@ class GitCommitTrailerTest(unittest.TestCase):
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
         self.git("init", "-q", env=self.plain)
-        # A remote, so scripts/omp-session-trailer does not count this mkdtemp repository as a
-        # throwaway one (test_session_trailer_optout.py covers that rule).
         self.git("remote", "add", "origin", "https://example.invalid/repo.git", env=self.plain)
         self.git("commit", "-q", "--allow-empty", "-m", "init", env=self.plain)
 
@@ -174,10 +168,6 @@ class GitCommitTrailerTest(unittest.TestCase):
         self.assertEqual(self.trailers(), [SESSION])
 
     def test_a_hooks_path_the_caller_set_on_the_command_line_is_still_the_one_that_runs(self):
-        # shims/git's last -c core.hooksPath=git-hooks/ must change only the trailer. A hooks directory chosen in
-        # GIT_CONFIG_PARAMETERS (as a `git -c core.hooksPath=…` hands it to every git its hooks run) won over the
-        # repository's own when git-hooks/hook dropped all of GIT_CONFIG_PARAMETERS; it must win, as with plain git,
-        # and its hook must see the caller's GIT_CONFIG_PARAMETERS, not the shim's entry.
         marker = self.tmp / "marker"
         for name in ("own", "selected"):
             hooks = self.tmp / name

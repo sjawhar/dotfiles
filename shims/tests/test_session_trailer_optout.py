@@ -43,8 +43,6 @@ class Base(unittest.TestCase):
         self.log.touch()
         config = self.tmp / "gitconfig"
         config.write_text("[user]\n\tname = Agent\n\temail = agent@example.com\n[init]\n\tdefaultBranch = main\n")
-        # SSH_CONNECTION in a session with no terminal is an agent's command too (INFRA-1538), so a
-        # person's environment here drops it, and SSH_TTY and TMUX with it, wherever this suite is run from.
         dropped = (*AGENT_MARKERS, "SSH_CONNECTION", "SSH_TTY", "TMUX", "AGENT_SHIM_PERSON", "JJ_CONFIG")
         base = {k: v for k, v in os.environ.items() if k not in dropped and not k.startswith("GIT_CONFIG_")}
         self.plain = {
@@ -105,8 +103,6 @@ class GitTest(Base):
         self.assertIn(TRAILER, self.commit(self.tmp / "wt"))
 
     def test_a_clone_of_a_temporary_origin_leaves_it_off_until_a_github_remote_is_added(self):
-        # A test fixture's clone of its own bare origin.git (dispatch://INFRA-4003): every remote is a
-        # local path under a temporary root, so the clone is a throwaway repository too (scripts/throwaway-repository.sh).
         seed = self.repo()
         self.run_ok("git", "commit", "-q", "--allow-empty", "-m", "base", cwd=seed, env=self.plain)
         self.run_ok("git", "clone", "-q", "--bare", str(seed), str(self.tmp / "origin.git"), cwd=self.tmp, env=self.plain)
@@ -117,7 +113,6 @@ class GitTest(Base):
         self.assertIn(TRAILER, self.commit(clone))
 
     def test_a_symlinked_tmpdir_still_counts(self):
-        # The root is under self.kept, so only $TMPDIR, reached through a symlink, can match it.
         root = self.kept / "session-tmp"
         root.mkdir()
         link = self.kept / "tmp-link"
@@ -141,7 +136,6 @@ class GitTest(Base):
         self.assertEqual(self.commit(repo).strip(), "work")
 
     def test_a_merge_in_a_throwaway_repository_carries_none(self):
-        # A merge takes no --trailer: shims/git points core.hooksPath at git-hooks/ only where the script says yes.
         repo = self.repo()
         self.run_ok("git", "commit", "-q", "--allow-empty", "-m", "base", cwd=repo, env=self.plain)
         self.run_ok("git", "checkout", "-q", "-b", "side", cwd=repo, env=self.plain)
@@ -189,7 +183,6 @@ class GitTest(Base):
             ask(kept),
             (0, f"on: omp.sessionTrailer is unset; no remote, but the git common directory {os.path.realpath(kept / '.git')} is under no temporary root\n"),
         )
-        # Not a repository (the ceiling keeps git from finding one above it, such as a home directory under git).
         self.assertEqual(ask(self.kept, GIT_CEILING_DIRECTORIES=str(self.kept.parent)), (0, "on: omp.sessionTrailer is unset and git remote failed\n"))
 
 
@@ -200,8 +193,6 @@ class JjTest(Base):
         self.agent["PATH"] = os.pathsep.join([str(self.tmp / "fake-bin"), str(SHIMS), str(Path(jj).parent), self.agent["PATH"]])
         user = self.tmp / "jj-user.toml"
         user.write_text('[user]\nname = "Agent"\nemail = "agent@example.com"\n[signing]\nbehavior = "drop"\n')
-        # What omp/extensions/session-env.ts writes, where it writes it: under ~/.cache (self.kept), which is no
-        # temporary root, as a real session's overlay is not.
         self.overlay_text = (
             f"[templates]\ncommit_trailers = '\"{TRAILER}\"'\n\n[revset-aliases]\n"
             f"\"immutable_heads()\" = 'builtin_immutable_heads() | (ancestors(visible_heads(), 4) ~ ::builtin_immutable_heads() ~ description(glob:\"*{TRAILER}*\") ~ empty() ~ present(@) ~ (description(exact:\"\") ~ working_copies()))'\n"
@@ -238,14 +229,11 @@ class JjTest(Base):
         self.assertEqual(self.commit(self.colocated("none", None)), "work\n")
 
     def test_a_throwaway_repository_keeps_the_trailer_of_a_session_the_test_made(self):
-        # Legion's commit-trailers test starts an omp pane whose overlay is in its scratch root, under a temporary
-        # root, and asserts the pane's commit in a scratch repository carries the pane's trailer.
         overlay = self.tmp / f"omp-attribution-{SESSION}.toml"
         overlay.write_text(self.overlay_text)
         self.agent["JJ_CONFIG"] = f"{self.user}:{overlay}"
         self.assertIn(TRAILER, self.commit(self.colocated("none", None)))
         self.assertEqual(self.commit(self.colocated("out", None, opt_out=True)), "work\n")
-        # One overlay that is a real session's leaves it off again.
         self.agent["JJ_CONFIG"] = f"{self.user}:{overlay}:{self.kept / f'omp-attribution-{SESSION}.toml'}"
         self.assertEqual(self.commit(self.colocated("mixed", None)), "work\n")
 

@@ -1,25 +1,4 @@
 #!/usr/bin/env bash
-# Pre-push preflight for an agent-c chain branch: refuse to push a head that CI will red on arrival.
-# Usage: agentc-preflight-push-chain <branch> [--base <ref>]
-#   (run from a plain git clone of agent-c whose origin is GitHub, at the head to push)
-#
-# The base is the branch the head will LAND ON: the open pull request's base branch when one
-# exists (a stacked branch lands on its parent, not on main -- checking it against main reports
-# rounds-old conflicts the parent chain has already resolved, measured 2026-09-25 on
-# content-split-a3: six conflicts vs main, zero vs its base), else origin/main. `--base` overrides.
-#
-# Three checks, each one a defect this chain has already paid for:
-#   1. HEAD merges cleanly onto the current base (merge-tree, no checkout).
-#   2. The MERGED tree has exactly one alembic head (the base's newest migration may have
-#      moved under the branch since its last merge round -- the 0150/0157 two-heads red).
-#   3. A migration the branch adds carries a number no open PR or main already claims
-#      (the 0164 collision with #20093).
-# Then, when the head carries agent-c's own `meta/scripts/preflight.sh` (#20130), the CI lanes the
-# change triggers, computed by CI's router (classify_pr.py) rather than by a brief's enumeration --
-# merge round 10 (2026-09-26) ran the five basedpyright lanes its brief named and missed
-# `platform/tests`, its own gated lane, while main had rewritten a helper there by 623 lines; the
-# textually clean semantic conflict reddened that lane for two hours. Informational: the lanes
-# print, nothing here runs them, and their absence is not a PREFLIGHT FAIL.
 set -euo pipefail
 branch="${1:?branch}"
 base=""

@@ -45,7 +45,6 @@ import sys
 from pathlib import Path
 
 PREFIX = "SHADOW-PASS "
-# What a disagreement is about. Each is read from both passes and compared as a set.
 COMPARED = ("dead", "would_restart")
 REFUSALS = ("stall", "limit", "box_restart")
 

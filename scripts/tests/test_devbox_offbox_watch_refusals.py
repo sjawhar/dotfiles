@@ -127,9 +127,6 @@ def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return run
 
 
-# --- the six refusals --------------------------------------------------------------------------
-
-
 def test_a_writeback_stall_refuses_every_restart(harness) -> None:
     box, sent, _ = harness(live_text(f"live {SESSION} 0"),
                            probe=probe_text(pressure_io_full_avg10="9.4"))
@@ -199,7 +196,6 @@ def test_an_answer_omp_session_live_could_not_give_refuses_a_restart(harness) ->
     message = [text for kind, text in sent if kind == "refuse-unknown"]
     assert len(message) == 1 and SESSION in message[0] and why in message[0], sent
     assert not state.get("sessions", {}).get(SESSION, {}).get("last_seen_live")
-    # The control: the same session read dead is restarted.
     box, _, _ = harness(live_text(f"live {SESSION} 0"))
     assert box.restarted == [SESSION]
 
@@ -211,9 +207,6 @@ def test_a_restart_whose_check_gets_no_answer_says_so(harness, monkeypatch: pyte
     restarted = [text for kind, text in sent if kind == "restart"]
     assert len(restarted) == 1 and "could not tell whether it is up" in restarted[0], sent
 
-
-
-# --- report-only, the shadow log and the two transports ------------------------------------------
 
 
 def test_report_only_restarts_nothing_and_names_what_it_would_have(harness) -> None:
@@ -318,17 +311,9 @@ def test_every_refusal_prints_one_structured_line_for_a_log_monitor(
     assert box.restarted == []
 
 
-# --- where its notices go -----------------------------------------------------------------------
-
-# The merge train's alarms: LINUX's Legion controller (dispatch://INFRA-2700/spec, R2).
 TRAIN_TOPIC = "notifications.role.legion-linux-controller"
 STALL_REFUSAL_KEY = f"devbox-offbox-watch/sami-devbox/refuse-stall/{SESSION}"
-# A second registered session, for a refusal that is about other sessions.
 OTHER = "01a1b0b0-0000-7000-8000-000000000002"
-# An envoy that records each call and answers as the CLI does. `role --json <role>` reads Envoy's
-# role record: STUB_ENVOY_ROLES holds one `<role> <holder> <holder_state>` line for each role that
-# has a holder, and every other role is refused as the listener refuses it, 404 unclaimed, or with
-# STUB_ENVOY_ROLE_REFUSAL's status. `send` answers with a confirmed receipt.
 ENVOY_STUB = r"""#!/bin/bash
 printf '%s\n' "$*" >>"$STUB_ENVOY_RECORD"
 case "$1" in
@@ -425,13 +410,12 @@ def test_a_box_notice_that_could_not_be_posted_is_kept_and_logged(
     assert f"COULD NOT POST to #fleet-alerts: {refused}" in out
     assert "refusals.log): NOT RESTARTED, 1 dead session(s) on sami-devbox" in out
     assert "told #fleet-alerts" not in out
-    # Handled as an undelivered message: kept under undelivered/, with why, and logged.
     [kept] = (tmp_path / "undelivered").glob("*-refuse-stall.txt")
     text = kept.read_text()
     assert f"#fleet-alerts: {refused}" in text
     assert "NOT RESTARTED, 1 dead session(s) on sami-devbox" in text
     assert f"kept at {kept}" in out
-    assert len(published(gcloud)) == 1  # the one publish gcloud refused
+    assert len(published(gcloud)) == 1
     assert not record.exists(), record.read_text()
 
 
@@ -485,7 +469,6 @@ def test_a_refusal_for_other_sessions_the_same_day_is_a_post_of_its_own(
         stalled_pass(directory, monkeypatch, state=limited, probe=probe_text().replace(SESSION, session),
                      live=live_text(f"live {session} 0"))
     limit = "devbox-offbox-watch/sami-devbox/refuse-limit"
-    # Another set is another key; the same set is the same key, which the sink posts once a day.
     assert [post["notification"]["key"] for post in published(gcloud)] == [
         f"{limit}/{SESSION}", f"{limit}/{OTHER}", f"{limit}/{SESSION}"]
     assert not record.exists(), record.read_text()
@@ -519,10 +502,6 @@ def test_a_notice_meant_for_every_pass_is_posted_every_pass(
     assert not record.exists(), record.read_text()
 
 
-# --- a role that nobody holds --------------------------------------------------------------------
-
-# The cloud fan, which owns this watch and sami-devbox's health (dispatch://INFRA-2397), and a
-# session that holds another role.
 FAN = "01a263d1-aa38-73ee-b58a-08e23149d24b"
 HOLDER = "01a23eca-35ba-70ea-88ae-91658b449b9e"
 UNHELD = "role lead-infra has no live holder (unclaimed); its notice goes to superfan-cloud instead"

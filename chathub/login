@@ -37,8 +37,8 @@ BOTS = {
 SUCCESS = re.compile(r"successfully logged in|logged in as|login successful", re.I)
 FAILURE = re.compile(r"login failed|failed to log in|timed out|cancell?ed|error", re.I)
 QUIET_SECS = 120
-SCREEN_URL = "http://localhost:6080/"  # on Sami's laptop, while chathub/login-screen runs
-SCREEN_LOCAL = "http://127.0.0.1:6080/status.json"  # chathub/login-screen's own address
+SCREEN_URL = "http://localhost:6080/"
+SCREEN_LOCAL = "http://127.0.0.1:6080/status.json"
 MAX_KEEP_MINUTES = 720
 
 HS = os.environ["MATRIX_HUB_URL"].rstrip("/")
@@ -84,7 +84,7 @@ class Screen:
 
     def __init__(self, network):
         self.network = network
-        self.lock = None  # the open lock file once this run holds the page
+        self.lock = None
         self.refused = False
 
     def _hold(self):
@@ -152,8 +152,6 @@ class Bot:
 
     def follow(self):
         """Follow the replies to the last command; return the exit code described above."""
-        # Bot replies are the bot's events after ours, read newest-first each round; a
-        # forward page from the room's "now" token returns nothing on Tuwunel.
         last_reply = time.time()
         while time.time() - last_reply < QUIET_SECS:
             chunk = call("GET", f"/_matrix/client/v3/rooms/{self.room}/messages?dir=b&limit=50").get("chunk", [])
@@ -169,7 +167,7 @@ class Bot:
                 self.seen.add(ev["event_id"])
                 last_reply = time.time()
                 content = ev.get("content", {})
-                content = content.get("m.new_content", content)  # QR rotations arrive as edits
+                content = content.get("m.new_content", content)
                 if content.get("msgtype") == "m.image" and content.get("url"):
                     self.show(content["url"])
                     continue
@@ -229,7 +227,7 @@ def main():
             if code == 0 or time.time() >= deadline:
                 break
             if code == 2:
-                continue  # the code may still be live: keep following it
+                continue
             screen.publish("renewing", "Getting a new code…")
             print("(starting the login again for a new code)", flush=True)
             time.sleep(3)

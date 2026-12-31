@@ -50,8 +50,6 @@ CASES = (
     ({"a": 1}, {"a": 2}, False),
 )
 
-# Follow compares a missing value as None. The installer reads null, missing, and empty strings as
-# empty arguments, then rejects an empty argument before it compares values.
 EMPTY_CASES = (
     (None, "1", False, False),
     (MISSING, "1", False, False),
@@ -65,8 +63,6 @@ EMPTY_CASES = (
     ("", None, False, False),
 )
 
-# These raw JSON rows exercise the installer's real reads. Number spellings such as 1.10 and 1.1
-# can differ between jq and Python, so no shared row requires agreement on them.
 RAW_CASES = (
     ('{"a":1,"b":2}', '{"a":1,"b":2}', True),
     ('{"a":1,"b":2}', '{"b":2,"a":1}', True),

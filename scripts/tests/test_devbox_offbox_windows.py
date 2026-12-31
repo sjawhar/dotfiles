@@ -70,7 +70,6 @@ def workspace(tmp_path: Path, socket_dir: Path):
     yield {"tmux": command, "name": name, "env": env, "registry": registry,
            "cwd": cwd, "marker": marker, "resume": resume, "wait": wait}
     release.touch()
-    # Each process observes the release file and exits on its own; never kill a pane/server.
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         done = subprocess.run([str(tmux), "has-session", "-t", f"={name}"], env=env,

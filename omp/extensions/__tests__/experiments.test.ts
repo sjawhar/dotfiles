@@ -8,9 +8,7 @@ import { draw, ENTRY_TYPE, type ExperimentRecord, FEATURES, resolve, resolveGate
 import { assign, type LiveRecord, liveExperiments, parseConfig } from "../experiments/live";
 import { DEFAULT_RULES, ompModules } from "./omp-interceptor";
 
-// The entry imports the judge log's binding, which imports @oh-my-pi/pi-ai; that resolves only inside omp.
 mock.module("@oh-my-pi/pi-ai", () => ({ completeSimple: async () => undefined, retryTransientCompletion: (run: () => unknown) => run() }));
-// The bash gate's binding imports omp's interceptor modules, which resolve only inside omp: these are the same modules by path, and the rules omp would read.
 mock.module("@oh-my-pi/pi-coding-agent/exec/settings", () => ({ cfgBashInterceptorEnabled: { override() {} }, cfgBashInterceptorPatterns: { get: () => DEFAULT_RULES } }));
 mock.module("@oh-my-pi/pi-coding-agent/tools/bash-interceptor", () => ompModules.interceptor);
 mock.module("@oh-my-pi/pi-coding-agent/tools/shell-tokenize", () => ompModules.tokenize);
@@ -32,7 +30,6 @@ describe("the draw", () => {
 			expect(on).toBeLessThan(250);
 		}
 		for (const a of FEATURES) for (const b of FEATURES) if (a < b) expect(ids.filter(id => draw(id, a) !== draw(id, b)).length).toBeGreaterThan(150);
-		// 2 ** FEATURES.length combinations need more ids than the bounds above: 400 draws leave many of them unseen.
 		const many = Array.from({ length: 2_000 }, (_, i) => `01a0f000-0000-7000-8000-${String(i).padStart(12, "0")}`);
 		const combinations = new Set(many.map(id => FEATURES.map(f => (draw(id, f) ? 1 : 0)).join("")));
 		expect(combinations.size).toBe(2 ** FEATURES.length);
@@ -177,8 +174,6 @@ describe("the extension", () => {
 		await sub.start();
 		expect(sub.records()).toEqual(root.records());
 	});
-	// These sessions resolve no @judgeLog role, so a judge_log run ends in its one warning, which its
-	// rejected rating reaches before the start event's emit returns.
 	test("a feature runs only while its gate is on", async () => {
 		const off = await bind({ OMP_EXPERIMENT_JUDGE_LOG: "off" });
 		await off.start();
@@ -236,7 +231,6 @@ describe("the extension", () => {
 			file = join(directory, "live-experiment.json");
 		});
 		afterEach(() => rmSync(directory, { recursive: true, force: true }));
-		// Written to a new file and renamed over the old, as an editor's save is, so each write is seen.
 		const declare = (...experiments: unknown[]) => {
 			writeFileSync(`${file}.next`, JSON.stringify({ experiments }));
 			renameSync(`${file}.next`, file);
@@ -307,7 +301,6 @@ describe("the extension", () => {
 						}
 						if (run === 1) group.push(exposure.arm!);
 					}
-					// The later run matched the first, so it added no record.
 					expect(liveRecords(session, "run")).toHaveLength(1);
 				}
 				groups.push(group);
@@ -387,7 +380,6 @@ describe("the extension", () => {
 			const worker = await bindLive(id(903), { file: childFile(rewriteRoot, "Worker"), kind: "sub" });
 			await worker.start();
 			expect((await worker.beforeAgentStart(prompt))?.systemPrompt).toEqual(applied);
-			// The request already carries the pair's new text, the deletion included: nothing to correct.
 			expect(await worker.providerRequest(anthropic(applied))).toBeUndefined();
 			expect(await worker.beforeAgentStart([prompt[0], "<critical>\n- Keep going.\n</critical>"])).toBeUndefined();
 			expect(lastRun(worker)!.experiments[0]).toMatchObject({ arm: "rewrite", status: "failed" });
@@ -412,7 +404,6 @@ describe("the extension", () => {
 			const nested = report({ name: "e4b-checks-v1", when: { experiment: "base-v1", arm: "current" } });
 			declare(base, nested);
 			const find = (baseArm: string) => {
-				// The arm depends only on the name and the id, so the nested experiment is hashed on its own.
 				for (let i = 1; i < 400; i++) if (armOf(base, id(i)) === baseArm && armOf({ ...nested, when: undefined }, id(i)) === "rewrite") return id(i);
 				throw new Error("no root found");
 			};
@@ -441,7 +432,6 @@ describe("the extension", () => {
 
 			declare(report());
 			expect((await root.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(REWRITTEN);
-			// A turn omp starts without a preparation, after a prompt rebuild, carries today's text.
 			const woken = await root.providerRequest(anthropic(PROMPT, RULE.current)) as AnthropicPayload;
 			expect(woken.system.map(block => block.text)).toEqual(REWRITTEN);
 			expect(woken.messages[0].content).toBe(RULE.current);
@@ -482,6 +472,28 @@ describe("the extension", () => {
 			await resumed.start();
 			expect((await resumed.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(REWRITTEN);
 			expect(liveRecords(resumed, "run")).toHaveLength(1);
+		});
+
+		test("a root opened or switched onto its own branch adds no request record that branch already holds", async () => {
+			declare(report());
+			const rootId = rootIn(report(), "rewrite");
+			const root = await bindLive(rootId);
+			await root.start();
+			await root.beforeAgentStart(PROMPT);
+			expect(((await root.providerRequest(anthropic(PROMPT))) as AnthropicPayload).system.map(block => block.text)).toEqual(REWRITTEN);
+			expect(liveRecords(root, "request")).toHaveLength(1);
+			const seed = [...root.entries, { type: "message" }];
+
+			const opened = await bindLive(rootId, { seed });
+			await opened.start();
+			const switched = await bindLive(rootIn(report(), "current"));
+			await switched.start();
+			await switched.switchTo({ id: rootId, file: rootFile(rootId), entries: [...seed], kind: "main" });
+			for (const [name, binding] of [["opened", opened], ["switched", switched]] as const) {
+				const woken = await binding.providerRequest(anthropic(PROMPT)) as AnthropicPayload;
+				expect({ name, system: woken.system.map(block => block.text) }).toEqual({ name, system: REWRITTEN });
+				expect({ name, records: liveRecords(binding, "request") }).toEqual({ name, records: liveRecords(root, "request") });
+			}
 		});
 
 		test("a subagent whose file names no root is excluded; a root with no file uses its own id", async () => {
@@ -548,8 +560,7 @@ describe("the extension", () => {
 			expect(await live.request({ system: "omp base" }, run(controlRoot))).toEqual({});
 		});
 
-		test("the vendor-base transform loads <agent dir>/vendor-base/vendor-base.ts, applies it in its arm with the subagent flag, and finds a later install", async () => {
-			// Outside omp the agent directory comes from PI_CODING_AGENT_DIR (omp-interceptor stubs @oh-my-pi/pi-utils without getAgentDir).
+		test("the vendor-base transform loads <agent dir>/vendor-base/vendor-base.ts, applies it in its arm with the subagent flag and the session's active tools, and finds a later install", async () => {
 			const agentDir = join(directory, "agent");
 			process.env.PI_CODING_AGENT_DIR = agentDir;
 			const base = { name: "base-v1", startsAt, current: "current", arms, transform: "vendor-base" };
@@ -564,21 +575,21 @@ describe("the extension", () => {
 			mkdirSync(join(agentDir, "vendor-base"), { recursive: true });
 			writeFileSync(join(agentDir, "vendor-base", "vendor-base.ts"), [
 				"export function vendorBase(blocks, model, opts) {",
-				"\treturn model?.provider === \"anthropic\" ? [`Vendor base for ${opts.subagent ? \"a subagent\" : \"a main agent\"}.`, ...blocks.slice(1)] : undefined;",
+				"\treturn model?.provider === \"anthropic\" ? [`Vendor base for ${opts.subagent ? \"a subagent\" : \"a main agent\"} with ${opts.tools}.`, ...blocks.slice(1)] : undefined;",
 				"}",
 				"export function vendorBasePayload(payload, model, opts) {",
-				"\treturn { ...payload, system: `Vendor base for ${opts.subagent ? \"a subagent\" : \"a main agent\"}.` };",
+				"\treturn { ...payload, system: `Vendor base for ${opts.subagent ? \"a subagent\" : \"a main agent\"} with ${opts.tools}.` };",
 				"}",
 			].join("\n"));
-			expect((await root.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(["Vendor base for a main agent.", PROMPT[1]]);
+			const tools = "bash,read,grep,glob,edit,write";
+			expect((await root.beforeAgentStart(PROMPT))?.systemPrompt).toEqual([`Vendor base for a main agent with ${tools}.`, PROMPT[1]]);
 			expect(lastRun(root)!.experiments.map(({ status, version }) => [status, version])).toEqual([["applied", "v1"], ["excluded", undefined]]);
 			const worker = await bindLive(id(906), { file: childFile(vendorRoot, "Worker"), kind: "sub" });
 			await worker.start();
-			expect((await worker.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(["Vendor base for a subagent.", PROMPT[1]]);
-			expect(await worker.providerRequest({ system: "omp base" })).toEqual({ system: "Vendor base for a subagent." });
+			expect((await worker.beforeAgentStart(PROMPT))?.systemPrompt).toEqual([`Vendor base for a subagent with ${tools}.`, PROMPT[1]]);
+			expect(await worker.providerRequest({ system: "omp base" })).toEqual({ system: `Vendor base for a subagent with ${tools}.` });
 			expect(liveRecords(worker, "request").at(-1)!.experiments).toEqual([{ experiment: "base-v1", arm: "rewrite", status: "applied", version: "v1" }]);
 
-			// A new install, written to a new file renamed over the old, reaches the running session at its next run.
 			const next = join(agentDir, "vendor-base", "vendor-base.ts.next");
 			writeFileSync(next, [
 				"export const VERSION = \"v2-test\";",
@@ -597,8 +608,6 @@ describe("the extension", () => {
 		});
 
 		describe("the default transform", () => {
-			// Each run-layer call marks block 0 again, so a second application shows; the request change,
-			// like vendorBasePayload, leaves a request that already carries the vendor text alone.
 			const VENDOR_BASE = [
 				"export const VERSION = \"v2-test\";",
 				"export function vendorBase(blocks) { return [\"[vendor] \" + blocks[0], ...blocks.slice(1)]; }",
@@ -629,7 +638,6 @@ describe("the extension", () => {
 				const worker = await bindLive(id(907), { file: childFile(rootId, "Worker"), kind: "sub" });
 				await worker.start();
 				expect((await worker.beforeAgentStart(PROMPT))?.systemPrompt).toEqual(VENDOR_PROMPT);
-				// A turn omp starts without a preparation carries omp's text; the request gets the vendor text.
 				expect(await root.providerRequest({ system: "omp base" })).toEqual({ system: "[vendor] omp base" });
 				expect(liveRecords(root, "request")).toEqual([expect.objectContaining({ experiments: [APPLIED] })]);
 				expect(await root.providerRequest({ system: "[vendor] omp base" })).toBeUndefined();

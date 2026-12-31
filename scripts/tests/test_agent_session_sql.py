@@ -150,16 +150,16 @@ elif 'SELECT json_build_array(path, start_offset, total_bytes, content)' in quer
             print(json.dumps([path, len(data[:cut].encode()), total, data[cut:]]))
 elif "sha256(" in query:
     contents = json.loads(os.environ.get("ROW_CONTENTS", "{}"))
-    for path, prefix, size in re.findall(r"\\('((?:[^']|'')+)', (\\d+)::bigint, (\\d+)::bigint\\)", query):
+    for path, prefix in re.findall(r"\\('((?:[^']|'')+)', (\\d+)::bigint\\)", query):
         path = path.replace("''", "'")
         if path in rows:
-            if path == os.environ.get("UNVERIFIED_PATH"):
-                print(json.dumps([path, None]))
-                continue
             data = contents[path].encode() if path in contents else Path(path).read_bytes()
-            if len(data) == int(size):
-                cut = data[:int(prefix)]
-                print(json.dumps([path, [[0, len(cut), hashlib.sha256(cut).hexdigest()]] if cut else []]))
+            if path == os.environ.get("UNVERIFIED_PATH"):
+                print(json.dumps([path, len(data), None]))
+                continue
+            cut = data[:int(prefix)]
+            print(json.dumps([path, len(data),
+                              [[0, len(cut), hashlib.sha256(cut).hexdigest()]] if cut else []]))
 else:
     sizes = json.loads(os.environ.get("ROW_LENGTHS", "{}"))
     dirs = re.findall(r"""path COLLATE "C" >= '([^']+)'""", query)
@@ -335,6 +335,45 @@ def test_retry_replays_command_local_session_directory(launch: Fixture, tmp_path
             f"PI_CONFIG_FILES={config}"} <= set(shlex.split(retry))
 
 
+@pytest.mark.parametrize("source", ["", ".omp-src"])
+def test_retry_of_a_private_launch_replays_its_source_config_dir(
+    launch: Fixture, source: str,
+) -> None:
+    # The private shim launch names its scratch root in PI_CONFIG_DIR, which omp 19.9 reads; the
+    # retry must name the launch's own directory, not the scratch one.
+    run, _, transcript, _, _, _ = launch
+    refused = run("--resume", str(transcript), CENSUS_FAIL="1", PI_CONFIG_DIR="../scratch/omp-checkout-x",
+                  DOTFILES_OMP_ADOPTION_ROOT="", DOTFILES_OMP_ADOPTION_AGENT_DIR="",
+                  DOTFILES_OMP_ADOPTION_CONFIG_DIR=source)
+    assert "Retry with:" in refused.stderr, refused.stderr
+    retry = shlex.split(refused.stderr.partition("Retry with:\n")[2])
+    assigned: dict[str, str] = {}
+    for word in retry[retry.index("env") + 1:]:
+        if "=" not in word:
+            break
+        key, value = word.split("=", 1)
+        assigned[key] = value  # env applies its assignments in order: the last one wins
+    assert assigned["PI_CONFIG_DIR"] == source
+    assert assigned["OMP_CONFIG_ROOT"] == ""
+
+
+@pytest.mark.parametrize("source", ["", ".omp-src"])
+def test_adoption_reads_the_source_config_dir_of_a_private_launch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str,
+) -> None:
+    agent_dir = cast(Callable[..., Path], runpy.run_path(str(DOTFILES / "scripts/omp-session-adopt.py"))["agent_dir"])
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("OMP_CONFIG_ROOT", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "no-data"))
+    monkeypatch.setenv("PI_CONFIG_DIR", "../scratch/omp-checkout-x")
+    monkeypatch.setenv("DOTFILES_OMP_ADOPTION_ROOT", "")
+    monkeypatch.setenv("DOTFILES_OMP_ADOPTION_AGENT_DIR", "")
+    monkeypatch.setenv("DOTFILES_OMP_ADOPTION_CONFIG_DIR", source)
+    assert agent_dir(None, adoption=True) == tmp_path / (source or ".omp") / "agent"
+    assert agent_dir(None) == tmp_path / "../scratch/omp-checkout-x" / "agent"
+
+
 @pytest.mark.parametrize("scan_cost", [100, 150])
 def test_named_and_candidate_censuses_share_one_budget(
     launch: Fixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], scan_cost: int,
@@ -487,7 +526,7 @@ def test_obsolete_storage_list_does_not_override_the_runtime_dsn(launch: Fixture
 def test_adopt_ignores_jsonl_in_artifact_directories(launch: Fixture) -> None:
     run, _, transcript, child, rows, _ = launch
     tree = transcript.with_suffix("")
-    for directory in ("LoCaL/nested", "sub/BTW-History", "annotation-drafts", "sub/URL-SEARCH"):
+    for directory in ("LoCaL/nested", "sub/BTW-History", "annotation-drafts", "sub/URL-SEARCH", "CaRrY"):
         artifact = tree / directory / "event.jsonl"
         artifact.parent.mkdir(parents=True)
         artifact.touch()
@@ -576,7 +615,7 @@ def test_named_restart_imports_nothing_from_its_workspace(
 
     assert resumed.returncode == 0, resumed.stderr
     assert resumed.stdout.splitlines() == ["sql", str(dsn), "0", "1"]
-    assert events.read_bytes() == before  # No new payload or COPY.
+    assert events.read_bytes() == before
     assert rows.read_bytes() == original
 
 
@@ -633,7 +672,7 @@ def test_filename_prefix_searches_only_configured_scope(launch: Fixture, selecto
         session_dir = str(custom) if selector == "env" else ""
         result = run("--resume", prefix, PI_CODING_AGENT_SESSION_DIR=session_dir)
 
-    assert result.returncode == 0, result.stderr  # The fixture omp does not resolve the selector.
+    assert result.returncode == 0, result.stderr
     expected = {str(transcript), str(child)} if selector == "default" else set()
     assert set(cast(dict[str, int], json.loads(rows.read_text()))) == expected
 
@@ -908,7 +947,6 @@ def test_named_resume_requires_matching_stored_tree(launch: Fixture, selector: s
             assert "larger than" in got.stderr
         elif change == "local-only-empty":
             assert "missing from the stored session tree" in got.stderr
-        # An unnamed launch still leaves all choices to omp.
         assert run("--continue").returncode == 0
     assert rows.read_text() == original
     assert {path: path.read_bytes() for path in local} == local
@@ -1006,7 +1044,6 @@ def test_legacy_divergence_requires_matching_audit(launch: Fixture, case: str, t
 
 def test_stored_backfills_a_legacy_prefix_then_accepts_sql_rewrites(launch: Fixture) -> None:
     run, _, transcript, child, rows, _ = launch
-    # Seed rows as the old importer left them: matching bytes and no adoption record.
     _ = rows.write_text(json.dumps({str(path): 1 for path in (transcript, child)}))
     checked = run("stored", str(transcript))
     assert checked.returncode == 0, checked.stderr
@@ -1016,8 +1053,6 @@ def test_stored_backfills_a_legacy_prefix_then_accepts_sql_rewrites(launch: Fixt
     rewrote = run("stored", str(transcript), ROW_CONTENTS=json.dumps(sql),
                   ROW_LENGTHS=json.dumps({path: len(body.encode()) for path, body in sql.items()}))
     assert rewrote.returncode == 0, rewrote.stderr
-    # A later SQL child can be recorded, but even an edited file that now matches
-    # SQL must not displace a previously recorded copy.
     original_child = child.read_text()
     sql[str(child)] = original_child.replace('"child"', '"Child"')
     _ = child.write_text(sql[str(child)])
@@ -1261,7 +1296,6 @@ def test_pre_rollout_box_prints_host_command_that_resumes_same_session(launch: F
     assert shlex.split(hint) == [
         "agentbox", "new", "--drop-gone-dirs", "--dir", str(work), "--", "omp", "--resume", str(transcript),
     ]
-    # Continue at the container boundary with the route that agentbox new mounts.
     _ = dsn.write_bytes(route)
     resumed = run("--resume", str(transcript))
     assert resumed.returncode == 0 and resumed.stdout.splitlines()[0] == "sql", resumed.stderr

@@ -76,16 +76,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-# The names the tests use: the team catalog's source and its name before and after the rename of
-# dispatch://INFRA-4807, and a catalog of another repository.
 TEAM_SOURCE = "theorem-labs/verification-skills"
 OLD_NAME = "agent-skills"
 NEW_NAME = "theorem-skills"
 OTHER_NAME = "other-cat"
 OTHER_SOURCE = "example/other"
 TEAM_PLUGINS = ("verification", "tasks", "engineering", "dev-infra")
-# The lock the tests commit: the four at 0.1.0, below 0.2.0, the version the fake gives a plugin
-# whose catalog names none.
 TEAM_LOCK = json.dumps({
     "plugins": {plugin: {"version": "0.1.0", "enabledFeatures": None, "enabled": True} for plugin in TEAM_PLUGINS},
     "settings": {},

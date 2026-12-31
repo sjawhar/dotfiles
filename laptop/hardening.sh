@@ -5,7 +5,6 @@ source "$(dirname "${BASH_SOURCE[0]}")/../installers/lib.sh"
 echo "--- Hardening ---"
 
 
-# --- UFW firewall ---
 if command -v ufw &>/dev/null; then
     if ! sudo ufw status | grep -q "Status: active"; then
         echo "Enabling UFW firewall..."
@@ -21,7 +20,6 @@ else
     sudo ufw --force enable
 fi
 
-# --- Unattended upgrades (automatic security patches) ---
 if ! dpkg -s unattended-upgrades &>/dev/null; then
     echo "Installing unattended-upgrades..."
     sudo apt-get install -y -qq unattended-upgrades >/dev/null
@@ -35,24 +33,17 @@ if [ ! -f "$AUTO_UPGRADES_CONF" ]; then
         | sudo tee "$AUTO_UPGRADES_CONF" >/dev/null
 fi
 
-# --- DNS-over-TLS (opportunistic) via systemd-resolved ---
 RESOLVED_CONF="/etc/systemd/resolved.conf"
 if [ -f "$RESOLVED_CONF" ] && ! grep -q '^DNSOverTLS=opportunistic' "$RESOLVED_CONF" 2>/dev/null; then
     echo "Enabling DNS-over-TLS (opportunistic)..."
     if grep -q '^#\?DNSOverTLS=' "$RESOLVED_CONF"; then
         sudo sed -i 's/^#\?DNSOverTLS=.*/DNSOverTLS=opportunistic/' "$RESOLVED_CONF"
     else
-        # Append under [Resolve] section
         sudo sed -i '/^\[Resolve\]/a DNSOverTLS=opportunistic' "$RESOLVED_CONF"
     fi
     sudo systemctl restart systemd-resolved
 fi
 
-# --- USBGuard (block rogue USB devices) ---
-# See usbguard-rules.conf for policy design and new-dock workflow.
-# We do NOT use generate-policy — it over-constrains with parent-hash and
-# via-port, which breaks when you change docks. The rules.conf is manually
-# curated.
 SCRIPT_DIR="$(dirname "${BASH_SOURCE[0]}")"
 if ! dpkg -s usbguard &>/dev/null; then
     echo "Installing USBGuard..."
@@ -66,7 +57,6 @@ if [ -f "$SCRIPT_DIR/usbguard-rules.conf" ]; then
     sudo systemctl restart usbguard
 fi
 
-# --- Firmware updates ---
 if command -v fwupdmgr &>/dev/null; then
     echo ""
     echo "Checking for firmware updates..."

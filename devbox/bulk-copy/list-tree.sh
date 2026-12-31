@@ -1,15 +1,10 @@
 #!/usr/bin/env bash
-# Fresh listing of a tree for the bulk copy (dispatch://INFRA-993 step 3), run as root on the old
-# box. Prunes the directories named by `path` rules (relative to ROOT) in the given rule files,
-# so cut trees are not walked. Writes `KIND SIZE PATH` NUL records to OUT (on /mnt/durable).
-# Usage: list-tree.sh ROOT OUT RULEFILE...
 set -eu
 ROOT=$1 OUT=$(realpath -m "$2"); shift 2
 prunes=$(mktemp)
 for f in "$@"; do awk -v r="$ROOT/" '$1=="path" && index($2, r)==1 {print substr($2, length(r)+1)}' "$f"; done \
   | sort -u >"$prunes"
 cd "$ROOT"
-# find -prune via a test: python decides prune per directory from the set (thousands of rules).
 python3 - "$prunes" "$OUT.tmp" <<'PY'
 import os, stat, sys
 prunes = set(x for x in open(sys.argv[1], "rb").read().split(b"\n") if x)

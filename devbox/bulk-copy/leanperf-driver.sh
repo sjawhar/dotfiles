@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# sami-leanperf upload order (dispatch://INFRA-993 step 3): the two local-NVMe trees first,
-# in parallel, then /theorem, then the home (to the stage). Run in ~/devbox-copy.
 cd ~/devbox-copy || exit 1
 export DEVBOX_COPY_DIR=$HOME/devbox-copy
 ./upload.sh sami-leanperf theorem-xfs /theorem-xfs 24 &

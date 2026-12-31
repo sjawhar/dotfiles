@@ -159,8 +159,6 @@ else:
 FRESH = "fresh"
 LONG_AGO = "2026-11-17T11:24:18.193Z"
 
-# What .claude/settings.json declares after the pins of 2026-12-20: knives, gws-accounts and
-# ctx-memory at a tag, legion-plugins declared but never registered on the machine, sjawhar unpinned.
 DECLARED = {
     "sjawhar": {"source": {"source": "github", "repo": "sjawhar/dotfiles"}},
     "knives": {"source": {"source": "github", "repo": "sjawhar/knives", "ref": "v7.4.0"}},
@@ -179,7 +177,6 @@ CATALOGS = {
     "sjawhar/legion": {"name": "legion-plugins", "sha": "6" * 40, "plugins": {"claude-envoy": "1.0.0"}},
 }
 
-# Each registration as plugins/known_marketplaces.json holds it once its pin is current.
 REGISTERED = {
     "claude-plugins-official": {"source": "github", "repo": "anthropics/claude-plugins-official"},
     "sjawhar": {"source": "github", "repo": "sjawhar/dotfiles"},
@@ -239,7 +236,6 @@ class FakeClaudeMachine(unittest.TestCase):
             "DOTFILES_TOOLS_TIMEOUT": "60",
             **GIT_ENV,
         }
-        # ~/.dotfiles: this repository's marketplace and its one plugin, committed.
         (self.checkout / "scripts").mkdir(parents=True)
         _ = shutil.copy2(SCRIPT, self.checkout / "scripts" / SCRIPT.name)
         (self.checkout / ".claude-plugin").mkdir()
@@ -253,7 +249,6 @@ class FakeClaudeMachine(unittest.TestCase):
         self.plugins_dir = self.checkout / ".claude" / "plugins"
         self.plugins_dir.mkdir(parents=True)
         self.declare(DECLARED)
-        # Every catalog fetched just now, every plugin at its catalog: nothing to do.
         self.register({name: (source, FRESH) for name, source in REGISTERED.items()})
         self.install({
             "superpowers@claude-plugins-official": ("7.0.2", "5" * 40),
@@ -331,7 +326,6 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         self.assertIn("0 of 5 marketplaces fetched; the others needed nothing", r.stdout)
 
     def test_a_moved_pin_is_registered_again_and_its_plugin_moves_to_the_tag(self) -> None:
-        # The machine of 2026-12-20 07:50Z: knives registered from its default branch at 4.0.1.
         self.register({name: ({"source": "github", "repo": "sjawhar/knives"} if name == "knives" else source, FRESH)
                        for name, source in REGISTERED.items()})
         self.install({**{p: (r["version"], r["gitCommitSha"]) for p, r in self.installed().items()},
@@ -343,7 +337,6 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         self.assertEqual(self.installed()["knives@knives"]["version"], "7.4.0")
         self.assertEqual(self.known()["knives"]["source"], DECLARED["knives"]["source"])
         self.assertIn("claude-plugins-update: knives@knives: 4.0.1 -> 7.4.0", r.stdout)
-        # The add rewrote the tracked settings.json in another form; the run put its bytes back.
         self.assertIn("Claude Code wrote the same settings in its own form", r.stdout)
         self.assertEqual((self.checkout / ".claude" / "settings.json").read_bytes(), settings)
 
@@ -428,7 +421,6 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.calls(), ["plugin marketplace update sjawhar", "plugin update sjawhar@sjawhar"])
         self.assertEqual(self.installed()["sjawhar@sjawhar"]["gitCommitSha"], head)
-        # The next run finds the plugin at HEAD and starts no process.
         self.log.unlink()
         r = self.update()
         self.assertEqual((r.returncode, self.calls()), (0, []), r.stdout + r.stderr)
@@ -440,7 +432,6 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         self.assertEqual((r.returncode, self.calls()), (0, []), r.stdout + r.stderr)
 
     def test_a_checkout_behind_the_installed_plugin_needs_nothing(self) -> None:
-        # The plugin came from a main this checkout has not moved onto yet.
         _ = (self.checkout / "plugins" / "sjawhar" / "skills" / "SKILL.md").write_text("ahead\n", encoding="utf-8")
         ahead = self.commit("on main, not yet here")
         _ = self.git("reset", "-q", "--hard", self.base)
@@ -481,7 +472,6 @@ class UpdatesToTheDeclaration(FakeClaudeMachine):
         self.assertIn("simulated failure", r.stdout)
         self.assertEqual(self.calls(), ["plugin marketplace update claude-plugins-official",
                                         "plugin marketplace update ctx-memory", "plugin update ctx-memory@ctx-memory"])
-        # The failed catalog stays stale, so the next run fetches it again.
         self.assertEqual(self.known()["claude-plugins-official"]["lastUpdated"], LONG_AGO)
 
     def test_a_failed_plugin_update_fails_the_run_after_the_others(self) -> None:

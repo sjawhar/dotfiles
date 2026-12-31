@@ -90,7 +90,7 @@ def test_a_pending_pod_raises_demand_without_raising_capacity(monkeypatch):
 
 
 def test_a_node_with_no_instance_type_label_is_named_rather_than_dropped():
-    assert "unknown" not in mod.DEFAULT_CONTEXTS  # guard against a careless rename
+    assert "unknown" not in mod.DEFAULT_CONTEXTS
 
 
 def test_with_no_context_it_reads_each_worker_of_the_multikueue_manager(monkeypatch, capsys):

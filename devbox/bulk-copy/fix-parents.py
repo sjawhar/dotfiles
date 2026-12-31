@@ -24,7 +24,7 @@ for line in sys.stdin.buffer:
         seen.add(parent)
         chain.append(parent)
         parent = os.path.dirname(parent)
-    for p in reversed(chain):  # top-down, so a parent is fixed before its children
+    for p in reversed(chain):
         full = os.path.join(target, p)
         try:
             st = os.lstat(full)

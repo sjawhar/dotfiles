@@ -28,7 +28,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import fitz  # pymupdf
+import fitz
 
 ATOM = "{http://www.w3.org/2005/Atom}"
 ARX = "{http://arxiv.org/schemas/atom}"
@@ -143,7 +143,7 @@ def main() -> int:
             p["text_path"] = str(txt_path)
             p["text_chars"] = len(text)
             print(f"[{i}/{len(papers)}] {pid}: {len(text)} chars  {p['title'][:70]}")
-        except Exception as exc:  # noqa: BLE001 - report and skip, don't abort batch
+        except Exception as exc:  # noqa: BLE001
             p["error"] = str(exc)
             print(f"[{i}/{len(papers)}] {pid}: FAILED — {exc}", file=sys.stderr)
         manifest.append(p)

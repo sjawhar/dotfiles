@@ -100,12 +100,6 @@ if [ -n "${EMAIL-}" ]; then
         jj config set "$JJ_SCOPE" user.email "$EMAIL"
         jj config set "$JJ_SCOPE" user.name "$NAME"
 
-        # Config only affects future commits, so the change already in the
-        # working copy keeps the old author — leaving it mismatched, which is
-        # exactly the state where jj drops the signature on the next rewrite.
-        # Re-author @ to close that gap. Skipped when @ is immutable or carries
-        # a bookmark, since re-authoring changes the commit id and that would
-        # mean a force push for anything already pushed.
         marks=$(jj log --no-graph -r @ -T 'if(immutable, "immutable ") ++ bookmarks.map(|b| b.name()).join(",")' 2>/dev/null || true)
         if [ -z "$marks" ]; then
             jj metaedit --update-author --quiet 2>/dev/null || true

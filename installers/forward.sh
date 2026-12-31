@@ -13,8 +13,6 @@ fail() {
     exit 1
 }
 
-# systemd 255's list-unit-files exits 1 and prints nothing, on stdout or stderr,
-# when no unit file matches; a real failure prints its reason on stderr.
 list_unit_files() {
     local errors status=0
     { errors="$(systemctl --user list-unit-files --no-legend --no-pager "$@" 2>&1 >&3 3>&-)" || status=$?; } 3>&1
@@ -25,8 +23,6 @@ list_unit_files() {
     return "$status"
 }
 
-# Print each unit name from the unit-file and unit-instance listings once, in
-# their discovery order. A caller keeps responsibility for filtering the names.
 find_units() {
     local unit_files
     local unit_instances
@@ -50,8 +46,6 @@ ${unit_instances}"
     return 0
 }
 
-# Oryx is not a Tailscale VM pair. Its dedicated forward-oryx service is
-# installed after the ordinary daemon and browser-relay work below.
 tunnel_pairs=(oryx)
 
 is_tunnel_pair() {
@@ -343,7 +337,6 @@ oryx_foreign_listener() {
         address="${local_address%:*}"
         address="${address%%%*}"
         case "$port" in 12801|12802|12805|8776|9030|4223|47820) ;; *) continue ;; esac
-        # A wildcard listener on the port blocks ssh's 127.0.0.1 bind as surely as a loopback one.
         case "$address" in
             127.0.0.1|0.0.0.0|'*'|'[::]'|'[::ffff:127.0.0.1]'|'[::ffff:0.0.0.0]')
                 ORYX_LISTENER="$listener"
@@ -451,7 +444,6 @@ oryx_start() {
     elif oryx_is_stale; then
         stale=1
     elif (( $? != 1 )); then
-        # oryx_is_stale: 0 stale, 1 current, 2 could not tell (ORYX_ERROR says why).
         return 1
     fi
     if (( stale )); then
@@ -537,12 +529,6 @@ oryx_cloudflared() {
     oryx_status cloudflared "cloudflared is installed"
 }
 
-# The laptop's personal-context sessions use oryx's personal ctx server through the tunnel's port
-# 47820 (forward-oryx.ssh-config, dispatch://HOME-380). shims/ctx picks that server where the
-# deployment root ($XDG_DATA_HOME/ctx-personal) holds `server-url`, and runs the release that
-# `ctx-version` names. That release is oryx's own, read from oryx, so client and server agree;
-# after a bump on oryx, run this installer again. Without these files, a personal session on the
-# laptop would put its ctx searches and records in the team tree.
 oryx_ctx() {
     local data_home root version name
     case "${XDG_DATA_HOME:-}" in
@@ -600,9 +586,6 @@ fi
 command -v python3 >/dev/null || fail "$role" "install Python 3.11 or newer, then rerun this installer."
 command -v tailscale >/dev/null || fail "$role" "install Tailscale, join the tailnet, then rerun this installer."
 
-# Resolve and validate the entire inventory before replacing a config or touching
-# units. Atomic replacement detaches an old config symlink without writing through
-# it into the committed per-pair file, which remains available until migration step 4.
 python3 - "$DOTFILES_DIR" "$role" "$host" "$config_home/forward/config.toml" <<'PY'
 import ipaddress
 import json
@@ -691,20 +674,17 @@ if ! "$MISE" which forward >/dev/null 2>&1; then
     "$MISE" install forward
 fi
 if [[ "$role" = daemon ]] && ! "$MISE" which omp >/dev/null 2>&1; then
-    "$MISE" install "github:sjawhar/oh-my-pi@latest"
+    "$MISE" install "github:sjawhar/oh-my-pi"
 fi
 
 mkdir -p "${HOME}/.config/systemd/user"
 for unit in "${units[@]}"; do
     ensure_link "${DOTFILES_DIR}/forward/${unit}" "${HOME}/.config/systemd/user/${unit}"
 done
-# These files are the obsolete ambient browser bypass, not migration artifacts.
 rm -f "${config_home}/omp/browser-relay.yml" "${config_home}/environment.d/browser-relay.conf"
 systemctl --user daemon-reload || fail "$role" "could not reload user units; run from the target machine's user session."
 
 if [[ "$role" = daemon ]]; then
-    # Include enabled-but-unloaded and active-but-disabled instances, including
-    # retired names no longer in hosts.toml. Preserve every unit/config/SSH file.
     if legacy_unit_names="$(find_units 'forward-daemon@*.service' 'forward-tunnel@*.service')"; then
         :
     else
@@ -725,7 +705,6 @@ if [[ "$role" = daemon ]]; then
         pair="${unit#*@}"
         pair="${pair%.service}"
         if is_tunnel_pair "$pair"; then
-            # The oryx part below disables and removes these two old instances.
             continue
         fi
         systemctl --user disable --now "$unit" \
@@ -734,8 +713,6 @@ if [[ "$role" = daemon ]]; then
 fi
 
 if [[ "$role" = serve ]]; then
-    # The legacy SSH bridge owns the same PC/SC socket, even when disabled but
-    # still active. Stop it before starting serve, retaining its unit for step 4.
     bridge_files="$(systemctl --user list-unit-files --no-legend --no-pager --type=service)" \
         || fail "$role" "cannot list pcscd-bridge.service; check systemctl --user before retrying migration step 3."
     bridge_active="$(systemctl --user list-units --all --full --plain --no-legend --no-pager pcscd-bridge.service)" \
@@ -762,18 +739,12 @@ for unit in "${units[@]}"; do
     service="${unit%.service}"
     systemctl --user enable --now "$service" \
         || fail "$role" "could not enable $service; inspect journalctl --user -u $service."
-    # A prior attempt may have replaced config before a later install step failed.
-    # Restart on every deliberate install, even when the file is already current.
     systemctl --user restart "$service" \
         || fail "$role" "could not restart $service with the generated config; inspect journalctl --user -u $service."
 done
 
 if [ "${1:-}" = daemon ]; then
     "$MISE" exec "github:sjawhar/oh-my-pi" -- omp browser-relay install --dir "$HOME/.omp/browser-relay/extension"
-    # A Flatpak Chrome cannot see ~/.omp by default, so "Load unpacked" below
-    # would not even be able to open the directory. Grant read-only access to
-    # exactly that path; the sandbox already shares the network namespace, so
-    # the extension can still reach the relay on host loopback.
     if command -v flatpak >/dev/null 2>&1 \
         && flatpak info com.google.Chrome >/dev/null 2>&1; then
         flatpak override --user \

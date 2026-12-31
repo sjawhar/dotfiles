@@ -1,55 +1,12 @@
 #!/bin/bash
-# gce-disks: bring up sami-devbox's disks at every boot, before the user manager, ssh logins and
-# Docker start (devbox/gce-disks.service; dispatch://INFRA-993, "Shape and disks", "Boot order").
-#
-#   - the state disk (by-id google-state) at /mnt/nvme and the cold disk (google-cold) at
-#     /mnt/durable. The VM's startup script (agent-infra bootstrap/samidevbox.go) puts XFS on a
-#     blank one; this script never formats either and refuses a disk that holds no XFS, because a
-#     state disk that looks blank to a script is far more likely misattached than empty;
-#   - /home bound from /mnt/nvme/home, and Docker's, containerd's and Sysbox's data directories
-#     (/var/lib/docker, /var/lib/containerd, /var/lib/sysbox) bound from /mnt/nvme, so no daemon
-#     config or package conffile has to name another path and the 500 GiB boot disk holds none of
-#     their data (every agent box runs its own dockerd, whose images Sysbox keeps under
-#     /var/lib/sysbox);
-#   - /theorem, /theorem-ext4 and /theorem-xfs, the paths sami-leanperf's lanes write, bound from
-#     /mnt/nvme/<name>;
-#   - every local NVMe SSD as one RAID 0 (md name `scratch`, XFS label `scratch`) at /mnt/scratch,
-#     with a 256 GiB swap file and /mnt/scratch/<user> for uid 1000. A stop of the VM erases every
-#     local SSD, so the next start needs a fresh array. After a reboot it reuses or assembles the array.
-#     For an inactive array, scratch_array uses libblkid's probe (disk_type) on each SSD before
-#     mdadm creates or assembles it. It creates only over blank SSDs, or assembles only when all
-#     SSDs are RAID members with one UUID. Other SSD signatures, bad checksums and failed probes
-#     stop before either mdadm action.
-#     mount_scratch then probes the array before mkfs.xfs or ensure_mount, even if already active.
-#     It retains XFS and formats only when the probe finds no signature on the array.
-#     Other array signatures, bad checksums and failed probes stop here, possibly after mdadm --assemble.
-#   - /tmp and /var/tmp bound from /mnt/scratch/tmp and /mnt/scratch/var-tmp, during boot only.
-#
-# Every step looks first and changes only what is missing, so it runs at every boot and by hand
-# (`systemctl start gce-disks` after a failure). It never unmounts, stops an array, formats a
-# state or cold disk, creates the scratch array or its XFS over a disk not shown blank, or removes
-# a file other than a swap file of the wrong size, an entry of the boot disk's /var/tmp that it
-# moves to the scratch one, and at a boot, before the bind, what the boot's cleanup removes from
-# the scratch /tmp and /var/tmp (bind_tmp). A failed step
-# does not stop the steps that do not depend on it (a broken scratch array still leaves /home
-# mounted for whoever logs in to repair it), but the script then exits non-zero and does not write
-# /run/gce-disks/ready, so the unit is red and the units whose drop-in asserts that file
-# (devbox/gce-disks-ready.conf: user@1000, docker, containerd, sysbox-mgr) refuse to start on the
-# boot disk's empty directories.
-#
-# GCE_DISKS_SWAP_SIZE (default 256G) and GCE_METADATA_HOST (default 169.254.169.254, an address,
-# since DNS may not be up this early) override the defaults, so a test can run it on loop devices.
 set -euo pipefail
-# Without this, a command substitution such as md="$(scratch_array)" runs with set -e off, and a
-# failed mdadm inside it would go unnoticed.
 shopt -s inherit_errexit
 
 readonly BY_ID=/dev/disk/by-id
-# The image's first user, made by the guest agent from the ssh key; the unit's Before= names
-# user@1000.service for the same reason.
 readonly DEVBOX_UID=1000
 readonly READY=/run/gce-disks/ready
 readonly SWAPFILE=/mnt/scratch/swapfile
+readonly TRASH=/mnt/scratch/.gce-disks-trash
 swap_size="${GCE_DISKS_SWAP_SIZE:-256G}"
 
 log() { echo "gce-disks: $*"; }
@@ -58,8 +15,6 @@ die() {
     exit 1
 }
 
-# wait_for PATH SECONDS: the guest environment's udev rules make the by-id links once the kernel
-# has the device, which can trail the start of this unit.
 wait_for() {
     local i
     for ((i = 0; i < $2; i++)); do
@@ -69,8 +24,6 @@ wait_for() {
     return 1
 }
 
-# ensure_mount DEV DIR OPTIONS: mount XFS DEV on DIR unless it is mounted there already; a
-# different device on DIR is a failure, never stacked over.
 ensure_mount() {
     local want have
     want="$(stat -Lc '%Hr:%Lr' "$1")"
@@ -85,10 +38,9 @@ ensure_mount() {
     log "$2: mounted $1 ($3)"
 }
 
-# same_dir A B: A and B are the same directory (a bind mount shows the same device and inode).
 same_dir() { [[ "$(stat -c %d:%i "$1")" == "$(stat -c %d:%i "$2")" ]]; }
 
-mount_data_disk() { # NAME DIR
+mount_data_disk() {
     local dev="$BY_ID/google-$1" fstype
     wait_for "$dev" 300 || die "$dev did not appear in 300 s: is the $1 disk attached as device name $1?"
     fstype="$(blkid -p -s TYPE -o value "$dev" || true)"
@@ -99,10 +51,6 @@ mount_data_disk() { # NAME DIR
 mount_state() { mount_data_disk state /mnt/nvme; }
 mount_cold() { mount_data_disk cold /mnt/durable; }
 
-# /home from the state disk. On the first mount the boot disk's /home already holds what the
-# guest agent made from the instance's ssh key (/home/<user>/.ssh/authorized_keys), and whatever
-# the provisioning run put there; each entry the state disk does not have yet is copied before the
-# bind hides it, so that key is not lost. An entry the state disk has is never overwritten.
 bind_home() {
     local src=/mnt/nvme/home entry name
     mountpoint -q /mnt/nvme || die "/home: /mnt/nvme is not mounted"
@@ -124,9 +72,6 @@ bind_home() {
     log "/home: bound from $src"
 }
 
-# bind_data NAME TARGET: TARGET bound from /mnt/nvme/NAME. A daemon that ran before this unit
-# existed left its data in TARGET on the boot disk: that is copied when /mnt/nvme/NAME is empty,
-# and refused when both hold data, since merging two Docker data roots is not a copy.
 bind_data() {
     local src="/mnt/nvme/$1" target="$2"
     mountpoint -q /mnt/nvme || die "$target: /mnt/nvme is not mounted"
@@ -150,11 +95,6 @@ bind_docker() { bind_data docker /var/lib/docker; }
 bind_containerd() { bind_data containerd /var/lib/containerd; }
 bind_sysbox() { bind_data sysbox /var/lib/sysbox; }
 
-# bind_lane NAME: /NAME bound from /mnt/nvme/NAME. sami-leanperf's lanes name their trees by
-# /theorem, /theorem-ext4 and /theorem-xfs (devbox/sami-devbox.md, "The old leanperf paths"), and
-# on 2026-11-03 10 GiB of lane logs landed on the boot disk there in the 5 hours before the bind.
-# A tree the state disk lacks is made uid 1000's, as it is on sami-leanperf, since the lanes write
-# it as that user; an existing one is never chowned, since it holds data.
 bind_lane() {
     local src="/mnt/nvme/$1" entry
     mountpoint -q /mnt/nvme || die "/$1: /mnt/nvme is not mounted"
@@ -169,8 +109,6 @@ bind_theorem() { bind_lane theorem; }
 bind_theorem_ext4() { bind_lane theorem-ext4; }
 bind_theorem_xfs() { bind_lane theorem-xfs; }
 
-# The local SSDs by kernel name. C4 names them google-local-nvme-ssd-N, older shapes
-# google-local-ssd-N; a partition link is not a member.
 local_ssds() {
     local link
     for link in "$BY_ID"/google-local-nvme-ssd-* "$BY_ID"/google-local-ssd-*; do
@@ -178,8 +116,6 @@ local_ssds() {
     done | sort -u
 }
 
-# How many local SSDs the metadata server says the VM has, or nothing when it does not answer
-# (early in boot before the network, or in a test).
 metadata_ssd_count() {
     local body
     body="$(curl -fsS -m 2 --noproxy '*' -H 'Metadata-Flavor: Google' \
@@ -187,9 +123,6 @@ metadata_ssd_count() {
     { grep -o '"type": *"LOCAL-SSD"' <<<"$body" || true; } | wc -l
 }
 
-# Wait until the set of local SSDs stops changing for 3 s, and for as many as the metadata server
-# lists when it answers: a RAID 0 created over a device short would leave that SSD out until the
-# next stop, and a reboot would then find members of two kinds.
 settle_ssds() {
     local i prev="" cur stable=0 want
     udevadm settle --timeout=120 2>/dev/null || true
@@ -214,14 +147,6 @@ settle_ssds() {
     printf '%s\n' "$cur"
 }
 
-# disk_type DEV: the TYPE that libblkid's safe probe finds on DEV (xfs, linux_raid_member, ...), or
-# nothing when the probe finishes and finds no signature. It fails when DEV cannot be opened or has
-# no size, and when the probe fails, finds signatures that contradict each other, finds a partition
-# table, or finds a superblock whose checksum is bad. Not `blkid -p`: it exits 2 both for no
-# signature and for a failed probe, and libblkid's default flags can pass over a damaged superblock,
-# which BADCSUM reports (SBBADCSUM). Keep this body identical to agent-infra
-# bootstrap/samidevbox.go's disk_type (devBoxDisks). It needs python3 with ctypes and libblkid.so.1,
-# which devbox/gce-host.sh installs; without them it fails, and so does the step that called it.
 disk_type() {
     python3 - "$1" <<'PY'
 import ctypes as C
@@ -282,19 +207,11 @@ finally:
 PY
 }
 
-# The active md array that holds every SSD, assembled from their superblocks after a reboot, or
-# created over all of them after a start (blank SSDs). Prints the md device. An SSD is blank only
-# when disk_type finds no signature on it, and a member only when disk_type finds a RAID superblock
-# whose array UUID mdadm --examine reads; any other SSD stops the step before mdadm creates or
-# assembles anything. mdadm --examine fails alike on a blank SSD, on one that holds another file
-# system and on one it cannot read, so its failure never makes an SSD blank.
 scratch_array() {
     local -a ssds holders=() uuids=()
     local dev h md members list kind uuid
-    # Not `< <(settle_ssds)`: a process substitution's exit status is lost, and its die with it.
     list="$(settle_ssds)"
     mapfile -t ssds <<<"$list"
-    # Already active: this script ran earlier this boot, or udev's incremental assembly did.
     for dev in "${ssds[@]}"; do
         for h in /sys/class/block/"${dev##*/}"/holders/*; do
             if [[ -e "$h" ]]; then holders+=("${h##*/}"); fi
@@ -341,40 +258,18 @@ scratch_array() {
 mount_scratch() {
     local md fstype
     md="$(scratch_array)"
-    # disk_type, not blkid: only a probe that finishes and finds no signature leads to mkfs.xfs.
     fstype="$(disk_type "$md")" || die "scratch: cannot identify the signatures on $md; not formatting or mounting it"
     case "$fstype" in
     "")
         log "scratch: making XFS (label scratch) on $md"
-        # -K: a fresh local SSD is already unmapped; discarding 18 TiB at mkfs only slows the boot.
         mkfs.xfs -q -K -L scratch "$md"
         ;;
     xfs) ;;
     *) die "scratch: $md holds $fstype, not XFS" ;;
     esac
-    # No `discard`: Ubuntu's weekly fstrim.timer trims it without a cost on every delete.
     ensure_mount "$md" /mnt/scratch noatime
 }
 
-# /tmp and /var/tmp bound from /mnt/scratch/tmp and /mnt/scratch/var-tmp (mode 1777): the spec's
-# "Shape and disks" puts /tmp-class data on the disk a stop may erase, and agents write gigabytes
-# there. Only while the machine boots, before multi-user.target (which is ordered after this
-# unit): a bind over a live /tmp would hide every file, socket and lock that running sessions hold
-# in it, so a run on a running machine (gce-host.sh's restart, a run by hand) leaves both for the
-# next boot.
-#
-# By the time this unit runs, systemd-tmpfiles-setup has cleaned the boot disk's /tmp (tmp.conf's
-# `D /tmp`), and only the units that started before this one hold anything there: their PrivateTmp
-# directories (systemd-resolved, chrony), which stay theirs on the boot disk until the next boot's
-# cleanup. That cleanup ran on the boot disk, not on the scratch, so this step does the scratch's
-# part of it, before the bind, while no unit can see these directories: /tmp starts each boot
-# empty, and /var/tmp loses only earlier boots' PrivateTmp directories (`R!
-# /var/tmp/systemd-private-*`). After the bind, systemd-tmpfiles makes the boot entries (the X11
-# directories), with --create only: with --remove it also deleted a PrivateTmp directory of the
-# running boot in a test (2026-11-03), which a unit that started after the bind would hold. The
-# boot disk's /var/tmp entries move to the scratch one, so a reboot keeps them as it did.
-# tmp.mount is not installed on this image; if someone enables it, /tmp is a tmpfs mount before
-# this unit runs, and this step fails rather than stack on it.
 bind_tmp() {
     local pair name target src entry bound=()
     mountpoint -q /mnt/scratch || die "tmp: /mnt/scratch is not mounted"
@@ -391,10 +286,8 @@ bind_tmp() {
             log "$target: still the boot disk's; it is bound from $src at the next boot, never over a live $target"
             continue
         fi
-        if [[ "$target" == /tmp ]]; then
-            find "$src" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-        else
-            find "$src" -mindepth 1 -maxdepth 1 -name 'systemd-private-*' -exec rm -rf -- {} +
+        set_aside "$name" "$src" "$TRASH"
+        if [[ "$target" == /var/tmp ]]; then
             shopt -s nullglob dotglob
             for entry in /var/tmp/*; do
                 [[ "${entry##*/}" == systemd-private-* ]] && continue
@@ -412,9 +305,19 @@ bind_tmp() {
         bound+=(--prefix="$target")
     done
     if ((${#bound[@]})); then
-        # Not a failure of the step: tmpfiles exits non-zero for a single entry it could not make.
         systemd-tmpfiles --create --boot "${bound[@]}" || log "tmp: systemd-tmpfiles --create --boot ${bound[*]} exited $?"
     fi
+}
+
+set_aside() {
+    local name="$1" src="$2" trash="$3" old
+    local -a only=()
+    [[ "$name" == tmp ]] || only=(-name 'systemd-private-*')
+    install -d -m 700 "$trash"
+    old="$(mktemp -d "$trash/XXXXXXXX")"
+    mkdir "$old/$name"
+    find "$src" -mindepth 1 -maxdepth 1 "${only[@]}" -exec mv --no-copy -t "$old/$name" -- {} +
+    log "$src: moved what the boot's cleanup removes to $old/$name"
 }
 
 swap() {
@@ -428,8 +331,6 @@ swap() {
     have="$(stat -c %s "$SWAPFILE" 2>/dev/null || echo 0)"
     if [[ "$have" != "$want" || "$(blkid -p -s TYPE -o value "$SWAPFILE" 2>/dev/null || true)" != swap ]]; then
         rm -f "$SWAPFILE"
-        # fallocate is enough on XFS: swapon takes its unwritten extents (Linux 4.18 and later),
-        # so the file costs no write of 256 GiB at each start.
         fallocate -l "$swap_size" "$SWAPFILE"
         chmod 600 "$SWAPFILE"
         mkswap -L scratch-swap "$SWAPFILE" >/dev/null
@@ -439,9 +340,6 @@ swap() {
     log "swap: $SWAPFILE active"
 }
 
-# /mnt/scratch/<user> with the same layout as /mnt/nvme/<user>, so .bashrc, scripts/agent-session
-# and the devbox timers change only the root: TMPDIR (tmp), GOTMPDIR (gotmp), each agent session's
-# TMPDIR (session-tmp), GOCACHE (gocache), UV_CACHE_DIR (cache/uv), PIP_CACHE_DIR (cache/pip).
 user_scratch() {
     local entry user gid dir sub
     mountpoint -q /mnt/scratch || die "user scratch: /mnt/scratch is not mounted"
@@ -453,24 +351,16 @@ user_scratch() {
         install -d -o "$DEVBOX_UID" -g "$gid" -m 700 "$dir/$sub"
     done
     log "user scratch: $dir ready for $user"
-    # The user's own directory on the state disk, which a fresh XFS root does not have: the
-    # cutover dir, the watchers' state and every /mnt/nvme/<user> path the old boxes used live
-    # there, and .bashrc and agent-session read it to place their caches. Never mode-changed or
-    # chowned when it exists: it holds data.
     if mountpoint -q /mnt/nvme && [[ ! -d "/mnt/nvme/$user" ]]; then
         install -d -o "$DEVBOX_UID" -g "$gid" -m 755 "/mnt/nvme/$user"
         log "state disk: made /mnt/nvme/$user for $user"
     fi
 }
 
-# run STEP: one step in a subshell, so `set -e` and die stop that step alone. Never called as a
-# condition: bash ignores `set -e` inside anything run from an if, && or ||.
 declare -A done_ok=()
 failed=()
 run() {
     local rc
-    # set +e here so the step's failure does not end the script; set -e again inside the
-    # subshell, which would otherwise inherit the +e.
     set +e
     (
         set -e
@@ -501,7 +391,6 @@ fi
 run mount_cold
 run mount_scratch
 if [[ -n "${done_ok[mount_scratch]:-}" ]]; then
-    # First, so that as few units as possible start before it and use the boot disk's /tmp.
     run bind_tmp
     run swap
     run user_scratch

@@ -76,8 +76,6 @@ class BoxLaunch:
             "AGENT_SECRETS_MACHINE_IDENTITY": "pool",
             "AGENT_SECRETS_MACHINE_AUDIENCE": "caller-audience",
             "STUB_RUN_ARGS": str(self.run_args),
-            # The machine's two route files, in this tree: the launcher must read the files, not
-            # what it inherited, and never the running machine's own (which has a route).
             "DOTFILES_AGENT_SECRETS_ENV_LOCAL": str(self.config),
             "DOTFILES_AGENT_SECRETS_PROFILE": str(self.profile),
         }
@@ -215,10 +213,6 @@ class AgentboxBrokerRoute(unittest.TestCase):
         )
         self.assertEqual(self.launch.route(), [])
 
-    # /etc/profile.d/agent-secrets.sh is where machine provisioning writes the route, and only a
-    # LOGIN shell reads that directory. Until 2026-12-16 the launcher read env.local alone, so no
-    # box on this machine — which has no env.local — got a route, and the sessions in four boxes
-    # sent 484 messages to the Envoy hub in a day with no credential (dispatch://INFRA-7414).
     def test_the_profile_file_gives_the_route_when_env_local_is_absent(self) -> None:
         self.launch.write_profile(
             "export AGENT_SECRETS_URL=https://broker.example\n"
@@ -230,9 +224,6 @@ class AgentboxBrokerRoute(unittest.TestCase):
             "AGENT_SECRETS_MACHINE_IDENTITY=metadata",
             "AGENT_SECRETS_MACHINE_AUDIENCE=agent-secrets-vm",
         ])
-        # The control: with neither file the same launch gives no route at all, so the two lines
-        # above came from the file and not from the launcher's own environment, which holds a
-        # pool route throughout (BoxLaunch.env).
         self.launch.profile.unlink()
         self.assertEqual(self.launch.route(), [])
 

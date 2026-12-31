@@ -18,7 +18,6 @@ from pathlib import Path
 from unittest import mock
 
 SHIM = Path(__file__).resolve().parent.parent / "google-user-token"
-# Set for the run in the shim's environment, so that run tests the shim instead of delegating.
 IN_SHIM_ENVIRONMENT = "GOOGLE_USER_TOKEN_TESTS_IN_SHIM_ENV"
 
 if os.environ.get(IN_SHIM_ENVIRONMENT):
@@ -40,7 +39,6 @@ def uv(*args: str) -> str:
 
 def script_python(script: Path) -> str:
     """The interpreter uv builds for `script` from its `# /// script` header."""
-    # `find` only locates the environment; with none built it names a bare interpreter.
     uv("sync", "--quiet", "--script", str(script))
     return uv("python", "find", "--script", str(script)).strip()
 

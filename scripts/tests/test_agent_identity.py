@@ -43,7 +43,6 @@ SDK_BIN = Path(os.environ.get("HOME", "/nonexistent")) / ".gcloud" / "google-clo
 REAL = "dev-sjawhar@theorem-agent-infra.iam.gserviceaccount.com"
 TARGET = "dev-box@theorem-agent-infra.iam.gserviceaccount.com"
 GCE_VARS = ("GCE_METADATA_HOST", "GCE_METADATA_ROOT", "GCE_METADATA_IP")
-# Ubuntu's ~/.profile reads ~/.bashrc, and installers/shell.sh makes ~/.bashrc read the dotfiles' one.
 PROFILE = 'export KEEP=1\nif [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi\n'
 
 SYSTEMCTL = r'''#!/bin/bash
@@ -86,7 +85,6 @@ class AgentIdentity(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root)
         self.home = self.root / "home"
         self.home.mkdir()
-        # arm_user_service links units from $HOME/.dotfiles, the installed checkout.
         (self.home / ".dotfiles").symlink_to(DOTFILES)
         (self.home / ".profile").write_text(PROFILE, encoding="utf-8")
         minimal = self.root / "dotfiles"
@@ -100,8 +98,6 @@ class AgentIdentity(unittest.TestCase):
         write_stub(stubs, "systemctl", SYSTEMCTL)
         write_stub(stubs, "tmux", TMUX)
         write_stub(stubs, "sleep", "#!/bin/bash\nexit 0\n")
-        # installers/gcloud-boxid.sh copies the dispatch and manager contexts out of ~/.kube/config (test_gcloud_boxid.py
-        # holds what it writes); STUB_KUBECTL_FAIL fails it.
         write_stub(stubs, "kubectl", "#!/bin/bash\n[[ -z \"${STUB_KUBECTL_FAIL:-}\" ]] || exit 1\necho 'apiVersion: v1'\n")
         (self.root / "nvme").mkdir()
         self.boxid = self.root / "nvme" / "boxid"
@@ -112,7 +108,6 @@ class AgentIdentity(unittest.TestCase):
             "DOTFILES_DIR": str(DOTFILES),
             "CLOUDSDK_CONFIG": str(self.config),
             "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "1",
-            # The real metadata server (the Google-VM test) and the host relay.
             "AGENTBOX_GCE_METADATA_UPSTREAM": self.relay.host,
             "AGENT_IDENTITY_RELAY": self.relay.host,
             "GCLOUD_BOX_IMDS_URL": "http://127.0.0.1:9",
@@ -151,7 +146,6 @@ class AgentIdentity(unittest.TestCase):
     def test_without_the_account_file_nothing_changes(self) -> None:
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stderr)
-        # devbox/install.sh runs this on every install: the usual state, no switch, prints no error.
         self.assertEqual(result.stderr, "")
         self.assertIn("nothing changed", result.stdout)
         self.assertFalse(self.account_file().exists())
@@ -177,25 +171,18 @@ class AgentIdentity(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(self.account_file().read_text(encoding="utf-8").strip(), TARGET)
         wanted = {name: self.relay.host for name in GCE_VARS}
-        # 1. environment.d, for the systemd user units, and the running manager.
         self.assertEqual(dict(line.split("=", 1) for line in self.env_d().read_text(encoding="utf-8").splitlines()), wanted)
         self.assertIn("systemctl --user set-environment " + " ".join(f"{k}={v}" for k, v in wanted.items()), self.calls())
-        # 2. A fresh login shell, through .bashrc: the relay; an agent box's own relay is kept.
         self.assertEqual(self.login_shell(), wanted)
         box = dict.fromkeys(GCE_VARS, "172.25.0.1:8169")
         self.assertEqual(self.login_shell(**box), box)
         self.assertEqual((self.home / ".profile").read_text(encoding="utf-8"), PROFILE)
-        # 3. tmux's global environment.
         for name, value in wanted.items():
             self.assertIn(f"tmux set-environment -g {name} {value}", self.calls())
-        # The relays: the host's is armed, a running box relay restarts to serve the new account.
         self.assertIn("systemctl --user enable --now agent-identity-relay.service", self.calls())
         self.assertIn("systemctl --user restart agentbox-imds", self.calls())
-        # gcloud's configuration box names the account the relay serves, in ~/.config/gcloud and in
-        # the boxid config dir that scripts from sami-rocqperf name.
         self.assertEqual(self.box_account(), TARGET)
         self.assertEqual(self.box_account(self.boxid / "gcloud-box"), TARGET)
-        # No token cached as the old account outlives the switch.
         self.assertEqual([cache for cache in self.token_caches() if cache.exists()], [])
 
     def sdk_token(self, config: Path) -> str:
@@ -225,9 +212,6 @@ class AgentIdentity(unittest.TestCase):
 
             stub.answer = answer
 
-        # gcloud keeps each account's token in its config dir (access_tokens.db) and reuses it until near its
-        # expiry. The VM's are near it, so the REAL token stored before the switch is asked for again after the
-        # revert, from whichever server the client names; in use the relay passes that same VM token through.
         tokens(vm, lambda: STUB_BEARER, 60)
         tokens(self.relay, lambda: f"relay-token-of-{self.relay.account}", 3599)
         before = {**self.env, "AGENTBOX_GCE_METADATA_UPSTREAM": vm.host, **dict.fromkeys(GCE_VARS, vm.host)}
@@ -237,7 +221,6 @@ class AgentIdentity(unittest.TestCase):
             self.assertEqual(seed.returncode, 0, seed.stderr + seed.stdout)
         configs = (self.config, self.boxid / "gcloud-box")
         self.assertEqual([self.box_account(config) for config in configs], [REAL, REAL])
-        # The switch, then the revert, after which the relay passes the VM's own account through.
         for account in (TARGET, REAL):
             with self.subTest(account=account):
                 self.relay.account = account
@@ -261,7 +244,6 @@ class AgentIdentity(unittest.TestCase):
 
     def test_the_old_account_is_the_revert(self) -> None:
         self.run_installer(TARGET)
-        # With the VM's own account in the file, the relay passes the real server's answer through.
         self.relay.account = REAL
         result = self.run_installer(REAL)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -333,7 +315,6 @@ class AgentIdentity(unittest.TestCase):
         self.assertFalse(self.env_d().exists())
         self.assertFalse([c for c in self.calls() if "set-environment" in c], self.calls())
         self.assertFalse(self.config.exists())
-        # The agent boxes' relay keeps running, and no client loses a cached token, for a switch that does not happen.
         self.assertNotIn("systemctl --user restart agentbox-imds", self.calls())
         self.assertTrue(all(cache.exists() for cache in self.token_caches()))
 
@@ -465,7 +446,6 @@ class TheHostRelayUnit(unittest.TestCase):
         default = next(line for line in INSTALLER.read_text(encoding="utf-8").splitlines()
                        if line.startswith("RELAY="))
         host, port = default.split(":-", 1)[1].rstrip("}\"").split(":")
-        # %h is the user's home: arm_user_service links the unit from ~/.dotfiles.
         argv = shlex.split(unit["Service"]["ExecStart"])
         self.assertEqual(argv, ["/usr/bin/python3", "%h/.dotfiles/scripts/agentbox-gce-metadata-relay", host, port, f"{host}/32"])
         self.assertTrue(os.access(argv[0], os.X_OK), argv[0])

@@ -22,7 +22,7 @@ from typing import Callable, cast
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from non_utf8_name import READ_AS, process_named  # noqa: E402 - found through the path above
+from non_utf8_name import READ_AS, process_named  # noqa: E402
 
 MODULE = Path(__file__).resolve().parents[1] / "tmux-resurrect-omp"
 spec = importlib.util.spec_from_loader("tmux_resurrect_omp",
@@ -59,7 +59,7 @@ class ProfileSurvivesRestore(unittest.TestCase):
     """
 
     SID = "01a19700-0000-7000-8000-0000000e0003"
-    RESTORE_LIST = "omp --resume"  # @resurrect-processes "~omp --resume" in .tmux.conf
+    RESTORE_LIST = "omp --resume"
     temp: tempfile.TemporaryDirectory[str]
     root: Path
     fake_omp: Path
@@ -72,7 +72,7 @@ class ProfileSurvivesRestore(unittest.TestCase):
         moved.mkdir()
         self.addCleanup(setattr, resurrect, "MOVED_INDEX", resurrect.MOVED_INDEX)
         setattr(resurrect, "MOVED_INDEX", moved)
-        self.fake_omp = self.root / "omp"  # comm "omp", like the real binary
+        self.fake_omp = self.root / "omp"
         _ = self.fake_omp.write_bytes(Path("/bin/sleep").read_bytes())
         self.fake_omp.chmod(0o755)
 
@@ -114,7 +114,7 @@ class ProfileSurvivesRestore(unittest.TestCase):
         self.assertEqual(self.restored_command(pid, "omp", "omp"), f"omp --resume {self.SID}")
 
     def test_an_idle_session_takes_its_profile_from_the_command_line(self) -> None:
-        shell = Popen(["sleep", "30"])  # a pane with no omp under it: argv is all there is
+        shell = Popen(["sleep", "30"])
         self.addCleanup(shell.wait)
         self.addCleanup(shell.kill)
         restored = self.restored_command(

@@ -47,7 +47,6 @@ def _create_temp_skill_claude(
     commands_dir = project_root / ".claude" / "commands"
     commands_dir.mkdir(parents=True, exist_ok=True)
     command_file = commands_dir / f"{clean_name}.md"
-    # Use YAML block scalar to avoid breaking on quotes in description
     indented_desc = "\n  ".join(skill_description.split("\n"))
     content = (
         f"---\n"
@@ -90,8 +89,6 @@ def _run_claude_query(
     if model:
         cmd.extend(["--model", model])
 
-    # Remove CLAUDECODE env var to allow nesting claude -p inside a
-    # Claude Code session.
     env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
 
     process = subprocess.Popen(
@@ -136,7 +133,6 @@ def _run_claude_query(
                 except json.JSONDecodeError:
                     continue
 
-                # Early detection via stream events
                 if event.get("type") == "stream_event":
                     se = event.get("event", {})
                     se_type = se.get("type", "")
@@ -164,7 +160,6 @@ def _run_claude_query(
                         if se_type == "message_stop":
                             return False
 
-                # Fallback: full assistant message
                 elif event.get("type") == "assistant":
                     message = event.get("message", {})
                     for content_item in message.get("content", []):

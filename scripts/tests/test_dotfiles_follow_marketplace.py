@@ -97,7 +97,6 @@ class MarketplaceFixture(Harness):
         wanted = json.loads(self.lock_v1)
         for name in ("dev-infra", "verification-skills", "core-ops"):
             wanted["plugins"][name]["version"] = "2.0.0"
-        # A lock entry for a Bun dependency must not be treated as a marketplace pin.
         wanted["plugins"]["@sjawhar/pi-envoy"]["version"] = "99.0.0"
         wanted["plugins"]["compound-engineering"] = {
             "version": "3.32.0", "enabledFeatures": None, "enabled": True,
@@ -154,8 +153,6 @@ class MarketplacePlugins(MarketplaceFixture):
             ],
             "catalogs": {fake_omp.TEAM_SOURCE: {"name": "verification-skills"}},
         })
-        # The fake rewrites the lock on every call, so a clean lock after a run shows that follow
-        # put it back, whichever commands ran.
         os.environ["FAKE_OMP_REWRITE_LOCK"] = "1"
 
     def test_changed_pins_upgrade_unchanged_and_bun_pins_do_not(self) -> None:
@@ -175,8 +172,6 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assertEqual(self.version("slack"), "1.0.0")
         self.assertEqual(self.version("@sjawhar/pi-envoy"), "1.0.0")
         self.assert_clean_lock()
-        # Retrying tools at this HEAD fetches the team catalog again, and must not re-upgrade
-        # anything already at its pin.
         self.assertEqual(FOLLOW.install_tools(self.repo, self.options()), "")
         self.assertEqual(self.calls()[6:], [
             ["plugin", "marketplace", "list"],
@@ -185,11 +180,6 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assert_clean_lock()
 
     def test_only_home_dotfiles_upgrades_marketplace_plugins(self) -> None:
-        # Main's code ran shims/omp plugin marketplace update and plugin upgrade for any --repo, and
-        # ~/.omp/plugins links to ~/.dotfiles/omp/plugins (installers/omp.sh), so an upgrade from
-        # another checkout could write this machine's plugins. Both rows hold the lock entries of
-        # the target commit (2.0.0) above the same installed records (1.0.0). A run of another clone
-        # makes no omp call and logs why; its control, a run of ~/.dotfiles, upgrades as before.
         other = self.other_checkout()
         other_installed = other / "omp/plugins/installed_plugins.json"
         other_installed.write_text(self.installed_path.read_text())
@@ -268,8 +258,6 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assert_clean_lock()
 
     def test_ambiguous_marketplace_source_is_reported_and_other_plugins_continue(self) -> None:
-        # A plugin outside the team catalog's four, installed under a second ID. One of the four
-        # under a catalog that no registration holds is a plugin the team catalog step moves.
         installed = json.loads(self.installed_path.read_text())
         installed["plugins"]["verification-skills@another-source"] = installed["plugins"]["verification-skills@verification-skills"]
         self.installed_path.write_text(json.dumps(installed))
@@ -461,9 +449,6 @@ class MarketplacePlugins(MarketplaceFixture):
         why = FOLLOW.install_tools(self.repo, self.options())
         self.assertIn("catalog refresh failed", why)
         self.assertIn("exited 8", why)
-        # The step's update fails, so it tries `marketplace add`, which Oh My Pi refuses while the
-        # name is registered. With that catalog not fetched, no plugin of it is upgraded, and
-        # follow's loop goes on to core-ops.
         self.assertEqual(self.calls(), [
             ["plugin", "marketplace", "list"],
             ["plugin", "marketplace", "update", "verification-skills"],
@@ -541,7 +526,6 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assertIn("KNIVES REGISTRY NOT WRITTEN", opened[0])
         self.assertEqual(self.head(), self.target)
         self.assertEqual(self.run_follow(now=1_000_600.0), [])
-        # Not reported again while it holds, even two hours later.
         self.assertEqual(self.run_follow(now=1_007_200.0), [])
         os.environ["FAKE_OMP_FAIL"] = ""
         knives.chmod(0o755)
@@ -774,7 +758,6 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assertNotEqual((self.repo / "omp/plugins/omp-plugins.lock.json").read_text(), self.want_lock)
         self.assertEqual(self.state_data()["last_outcome"], "tools")
         self.assertNotEqual(self.state_data().get("tools_ok_head"), self.target)
-        # The retry should act only on versions not brought to their pins.
         failed_calls = self.calls()
         self.assertEqual(failed_calls[:3], [
             ["plugin", "marketplace", "list"],
@@ -784,7 +767,6 @@ class MarketplacePlugins(MarketplaceFixture):
         retry_verification = self.version("verification-skills") != "2.0.0"
         retry_core_ops = self.version("core-ops") != "2.0.0"
         os.environ["FAKE_OMP_HANG"] = ""
-        # Restore the known input explicitly; the follower cannot identify who owns the edit.
         (self.repo / FOLLOW.MARKETPLACE_LOCK).write_text(self.want_lock)
         cleared = self.run_follow(now=1_000_600.0)
         self.assertEqual(len(cleared), 1)
@@ -834,9 +816,6 @@ class MarketplacePlugins(MarketplaceFixture):
 
     def test_marketplace_budget_stops_launching_commands_and_restores_lock(self) -> None:
         self.take_upstream()
-        # The 2 s budget gives a loaded machine time to start the fake omp and log its calls (the
-        # team catalog step's list, then its update). The delay of the update is far past the
-        # budget, so the step ends early only when the budget stops it.
         delay = 10
         os.environ["FAKE_OMP_DELAY"] = str(delay)
         timeout = self.options().mise_timeout
@@ -853,35 +832,13 @@ class MarketplacePlugins(MarketplaceFixture):
         self.assert_clean_lock()
 
 
-# ------------------------------------------------------------------------------- the team catalog
-
-# The names of INFRA-5366's plan: S the team catalog's source, A and B its name before and after the
-# rename of dispatch://INFRA-4807, O a catalog of another repository, and the four plugins it moves.
 S = fake_omp.TEAM_SOURCE
 A = fake_omp.OLD_NAME
 B = fake_omp.NEW_NAME
 O = fake_omp.OTHER_NAME
 FOUR = fake_omp.TEAM_PLUGINS
-# Oh My Pi 18.18.6's stdout of `omp plugin marketplace list`: no registration, one, two, and two in
-# colour. They were captured from the build mise.toml pins, v18.18.6-sami.20261119-162325, with
-# these commands, run in scripts/tests/omp-marketplace-list/:
-#
-#   COPY=$(mktemp -d)/cat && git clone -q https://github.com/theorem-labs/verification-skills "$COPY"   # main of the catalog, named agent-skills
-#   H=$(mktemp -d) && git config -f "$H/.gitconfig" url."file://$COPY".insteadOf https://github.com/theorem-labs/verification-skills.git
-#   E="env -u OMP_PROFILE -u PI_PROFILE -u PI_CODING_AGENT_DIR -u XDG_DATA_HOME -u PI_CONFIG_DIR -u PI_CONFIG_FILES -u FORCE_COLOR HOME=$H XDG_CONFIG_HOME=$H/.config XDG_CACHE_HOME=$H/.cache XDG_STATE_HOME=$H/.local/state"
-#   $E omp plugin marketplace list > none.txt                       # no registration
-#   $E omp plugin marketplace add theorem-labs/verification-skills && $E omp plugin marketplace list > one.txt
-#   # INFRA-4807's rename in the copy: the name, and each @agent-skills dependency, in .claude-plugin/marketplace.json,
-#   # plugins/tasks/.claude-plugin/plugin.json and plugins/verification/.claude-plugin/plugin.json
-#   sed -i 's/"agent-skills"/"theorem-skills"/; s/@agent-skills/@theorem-skills/g' "$COPY"/.claude-plugin/marketplace.json "$COPY"/plugins/tasks/.claude-plugin/plugin.json "$COPY"/plugins/verification/.claude-plugin/plugin.json
-#   git -C "$COPY" -c user.name=t -c user.email=t@t commit -qam rename
-#   $E omp plugin marketplace add theorem-labs/verification-skills && $E omp plugin marketplace list > two.txt
-#   $E FORCE_COLOR=1 omp plugin marketplace list > two-color.txt
 FIXTURES = Path(__file__).resolve().with_name("omp-marketplace-list")
-# The mode prints each failure on stderr as one line that starts so, with its details indented
-# under it.
 MODE_FAILURE = "dotfiles-follow: team catalog: "
-# The limit on one run of the mode or of a fake: it only stops a stuck run.
 GUARD = 120
 
 LIST = ["plugin", "marketplace", "list"]
@@ -958,7 +915,6 @@ class MarketplaceList(unittest.TestCase):
         self.assertEqual(FOLLOW.marketplace_registrations(self.fixture("two-color.txt")), [(A, S), (B, S)])
 
     def test_p5_text_of_no_known_shape_raises(self) -> None:
-        # An output the step cannot read is never read as "no registration".
         for text in (
             "",
             "\n",
@@ -1010,8 +966,6 @@ class TeamCatalogStep(unittest.TestCase):
         home = self.root / "home"
         home.mkdir()
         self.machines = 0
-        # Nothing of this process's environment but what the runs need: no OMP_PROFILE, PI_PROFILE
-        # or PI_CODING_AGENT_DIR of the session that runs the tests.
         self.env = {
             "PATH": os.pathsep.join([str(self.fakebin), str(Path(sys.executable).parent), "/usr/local/bin", "/usr/bin", "/bin"]),
             "HOME": str(home),
@@ -1172,7 +1126,6 @@ class TeamCatalogStep(unittest.TestCase):
         registrations = [(B, S), (O, fake_omp.OTHER_SOURCE)]
         machine = self.machine(existing, registrations, B)
         self.with_replacement(machine)
-        # A project's newer row and a same-version user payload must not hide the old skills.
         records_path = machine.lock.parent / "installed_plugins.json"
         records = json.loads(records_path.read_text())
         legacy = machine.repo / "legacy"
@@ -1540,7 +1493,6 @@ class TeamCatalogStep(unittest.TestCase):
         started = time.monotonic()
         with unittest.mock.patch.object(FOLLOW, "MARKETPLACE_TIMEOUT", 10.0):
             run = self.follow(machine)
-        # Without the budget, the install that sleeps would run to its own limit.
         self.assertLess(time.monotonic() - started, FOLLOW.MARKETPLACE_COMMAND_TIMEOUT)
         self.assertEqual(self.calls(machine), fake_omp.move_calls(A, B)[:10], run.context())
         self.assertTrue([block for block in run.failures if "budget" in block], run.context())
@@ -2096,9 +2048,6 @@ class TeamCatalogFollow(MarketplaceFixture):
         self.assert_clean_lock()
 
     def test_fi3_a_plugin_of_the_team_catalog_outside_the_four_gets_no_second_update(self) -> None:
-        # The fixture's catalog of the team source is still named verification-skills, so nothing
-        # moves, and dev-infra (one of the four) is upgraded by the step, verification-skills (not
-        # one of the four) by the loop, with no second update of the catalog the step fetched.
         self.take_upstream()
         fake_omp.write_state(self.fake_state, {"registrations": [
             ["verification-skills", S],

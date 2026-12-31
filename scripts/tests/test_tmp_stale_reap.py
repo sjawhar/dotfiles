@@ -24,9 +24,9 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "tmp-stale-reap"
-BUDGET = 15  # the deadline a test pass gets, in seconds
-SLACK = 12  # what a loaded box may add: the cut step's 2 s, the cursor write, process starts
-STALL = 60  # how long a stalled step takes when nothing stops it
+BUDGET = 15
+SLACK = 12
+STALL = 60
 
 STALLING = """#!/bin/sh
 # A {tool} that stalls on the path in {var}, as one on a stalled disk does.
@@ -158,8 +158,6 @@ class BoundedPassTest(unittest.TestCase):
         self.assertTrue((self.root / "z-stale").exists())
         self.assertEqual(self.cursor(), str(self.root / "m-slow"))
 
-        # The holder has gone and the disk answers again: the next pass starts at the cursor,
-        # goes on to the end, and wraps round to the entry before it.
         holder.unlink()
         status, out, _ = self.reap()
         self.assertEqual(status, 0, out)
@@ -313,7 +311,7 @@ class BoundedPassTest(unittest.TestCase):
         for pid in pids:
             (proc / str(pid) / "fd").mkdir(parents=True)
             for link in ("cwd", "exe", "root"):
-                (proc / str(pid) / link).symlink_to("/dev/null")  # a file, which cleanup's chmod walk skips
+                (proc / str(pid) / link).symlink_to("/dev/null")
         (proc / "17999" / "fd" / "3").symlink_to(self.root / "held" / "data")
         one_list = sum(len(f"{proc}/{pid}/{kind}") + 1 + 8 for pid in pids for kind in ("fd", "cwd", "exe", "root"))
         self.assertGreater(one_list, os.sysconf("SC_ARG_MAX"))
@@ -332,8 +330,6 @@ class BoundedPassTest(unittest.TestCase):
         (self.root / "mounted" / "mnt").mkdir(parents=True)
         self.entries("stale")
         mounted = self.root / "mounted" / "mnt" / "data"
-        # The mounted root and its file are older than the 1.8 s window by the time the pass looks
-        # (touch cannot set a ctime, so the script waits), so no age rule keeps it instead.
         script = ('mount -t tmpfs none "$1" && echo precious > "$2" && touch -d "1 hour ago" "$2" "$1" && sleep 3 '
                   '|| exit 9\n"$3" --apply; rc=$?\nif [ -f "$2" ]; then echo "MOUNTED FILE SURVIVED"; fi\nexit $rc\n')
         done = subprocess.run(

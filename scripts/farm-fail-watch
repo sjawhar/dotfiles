@@ -61,48 +61,18 @@ import sys
 
 GIB = 1 << 30
 
-# A resource is AT its bound when its peak reaches this share of it. The kernel kills a
-# container AT memory.max, and the kubelet evicts a pod at or past its ephemeral-storage
-# request, so the resource that ended the job reads at or above 1.0 -- but the last sample
-# before a kill is a sample, not the instant of death (the sampler here reads every 15 s),
-# so a peak a little under the bound still counts.
 AT_BOUND = 0.95
-# NEAR its bound: close enough that it cannot be ruled out while the other is at its bound.
 NEAR_BOUND = 0.80
-# The margin a new size gets over the measured peak, matching the farm's own disk rule
-# (max(4Gi, 1.3 x the peak)) and its memory margin.
 MARGIN = 1.3
-# The memory case's other arm: when the largest single process held less than this share of
-# the limit, no single process can be made to fit by a bigger pod -- the job ran too many at
-# once, and serialising is the fix, not memory.
 SERIALISE_SHARE = 0.5
-# The memory case's fallback when the sampler recorded no per-process memory (CURL,
-# 2026-11-04 21:25Z). The job's CPU peak -- not the last sample, which reads 1.00 for a job
-# that ran wide and wound down before the kill -- against the job's
-# core count: at or above this share of it, many processes were running when the total
-# reached the limit -- the parallel case. farm/20261104t204327z-bda302 read 29.336 of 31.0
-# cores (95%) with a 56.8 GiB peak at its 56Gi limit: 29 processes of about 2 GiB each.
 PARALLEL_SHARE = 0.7
-# At or below this many cores, the others had finished and one process was alone: the
-# single oversized step, the one shape a bigger pod fixes.
 ALONE_CORES = 1.5
-# The N6 farm's runs bucket, where a run's job.json and result.json live when this machine
-# has no job-buckets record of the run (devbox/sami-devbox-check, N6_BUCKETS).
 RUNS_BUCKET = "gs://theorem-ossv-runs"
-# The build workers of the Kueue MultiKueue manager theorem-multikueue, in the order the manager
-# lists them (agent-infra cluster-grants/manager.go, managerWorkerNames): the manager sends a
-# builds-ossv Job to dispatch or to theorem-us-central1, and runs no pod itself.
-# read_pod says why it reads each of them.
 BUILD_WORKERS = (
     "gke_theorem-agent-infra_us-west1_dispatch",
     "gke_theorem-agent-infra_us-central1_theorem-us-central1",
 )
 
-# Monitoring samples every 60 s, occasionally 120 s. Allow 5 s of timestamp jitter,
-# 0.10 GiB of drawdown from the running high, and pauses shorter than five minutes.
-# A sustained climb needs ten minutes of coverage and at least 0.25 GiB gained in
-# EVERY five-minute window (ending at the next sample). This rejects a late spike or
-# a five-minute plateau without requiring every rounded reading to rise strictly.
 SERIES_MAX_GAP = 125
 SERIES_MIN_SPAN = 600
 SERIES_WINDOW = 300
@@ -161,9 +131,6 @@ def bound_text(raw, byte_count: float | None) -> str:
     return f"{raw} ({gib(byte_count)})" if raw else gib(byte_count)
 
 
-# --- the evidence -------------------------------------------------------------------------
-
-
 def number(value) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
@@ -189,8 +156,6 @@ def pod_evidence(pod: dict | None) -> dict:
         requests = resources.get("requests") or {}
         found["memory_limit_text"] = limits.get("memory") or requests.get("memory")
         found["memory_limit_bytes"] = size_bytes(found["memory_limit_text"])
-        # Ephemeral storage is evicted against the REQUEST, which is what the pod is
-        # guaranteed; a limit above it does not keep the pod alive on a squeezed node.
         found["disk_request_text"] = (
             requests.get("ephemeral-storage") or limits.get("ephemeral-storage"))
         found["disk_request_bytes"] = size_bytes(found["disk_request_text"])
@@ -203,8 +168,6 @@ def pod_evidence(pod: dict | None) -> dict:
     return {key: value for key, value in found.items() if value is not None}
 
 
-# The nodes' own record of every container the kernel or the kubelet killed. It outlives the
-# pod, the Job and result.json, so it is the last place a killed pod can still be named.
 FAILURES_RECORD = os.environ.get(
     "FARM_FAILURES_RECORD", "/mnt/durable/sami/tmp/farm-util/failures.jsonl")
 
@@ -244,15 +207,6 @@ def failures_evidence(run: str | None, path: str | None = None) -> dict:
                 found["killed_rss_bytes"] = int(killed) * 1024
                 found["killed_task"] = row.get("task")
                 found["killed_container"] = row.get("container")
-                # The denominator must be the limit of the thing that ran out. Harbor runs its
-                # agent and its verifier each in a NESTED container capped at 32 GiB inside a
-                # 96 GiB pod: two `lean` kills at 20.4 GiB were 64% of the container and 21% of
-                # the pod, and this code judged them against the pod and answered "serialise --
-                # too many at once" when the right answer was a bigger limit (BET-628,
-                # 2026-11-06). The record carries the nested container's id and an EMPTY
-                # `resources`, so where it records no limit of its own, no share is computed and
-                # no verdict is reached: a missing denominator must produce no answer rather than
-                # a confident wrong one.
                 limit = size_bytes(((row.get("resources") or {}).get("limits") or {}).get("memory"))
                 if limit:
                     found["killed_limit_bytes"] = limit
@@ -281,13 +235,6 @@ def evidence(job: dict | None, result: dict | None, pod: dict | None,
         "unit": unit_name((job.get("labels") or {}).get("ossv-unit")),
         "kind": (job.get("labels") or {}).get("ossv-kind"),
         "pod": from_pod.get("name") or failed.get("name"),
-        # Owner keys, best first. `theorem.dev/omp-session` is the one a submitter should stamp
-        # (INFRA lead, 2026-11-05): the farm's failure notifier routes by it, and the scratch
-        # script behind the unlabelled `pi-shjob-*` Jobs now writes it on the Job and the pod
-        # template. `ossv-owner` stays here because existing Jobs carry it, and it is read LAST
-        # on purpose: in cluster-grants that key also EXEMPTS a Job from build-cpu-burst
-        # admission, so a lane that adds it to get itself attributed changes its own scheduling
-        # as a side effect. Do not advise anyone to add `ossv-owner`; advise the omp-session key.
         "owner": ((job.get("omp_session") or {}).get("id")
                   or (job.get("labels") or {}).get("theorem.dev/omp-session")
                   or (job.get("labels") or {}).get("ossv-owner")),
@@ -306,20 +253,10 @@ def evidence(job: dict | None, result: dict | None, pod: dict | None,
         "disk_peak_bytes": number(result.get("disk_peak_bytes")),
         "disk_peak_kind": result.get("disk_peak_kind"),
         "oom_kill": number(result.get("oom_kill")) or 0,
-        # The sampler records this only when it saw the processes; absent for a job that
-        # died between two samples, as farm/20261104t210028z-2d717d did (23 s of life).
         "largest_process_bytes": number(
             result.get("largest_process_bytes") or result.get("max_rss_bytes")),
-        # How many processes the sampler saw at the peak. Named in the serialise advice,
-        # because "the largest process held 21 of 48 GiB" invites the reader to look for the
-        # missing 27 GiB somewhere exotic -- files on a memory-backed filesystem, say -- when
-        # the ordinary answer is the other seven workers. On 2026-11-05 the box-health lead
-        # read exactly that gap as files and told a lane so; the pod ran eight workers under
-        # one parent and the measurement inside it showed file and shmem both 0.
         "process_count": number(
             result.get("process_count") or result.get("sampled_process_count")),
-        # The last sample's cores, the stand-in for the per-process test when the log has
-        # no per-process memory in it (CURL, 2026-11-04 21:25Z).
         "cpu_last_cores": number(result.get("cpu_last_cores")),
         "cpu_peak": number(result.get("cpu_peak")),
         "cpu_limit_cores": number(result.get("cpu_limit_cores")),
@@ -330,18 +267,10 @@ def evidence(job: dict | None, result: dict | None, pod: dict | None,
         "store": job.get("store"),
         "recent_disk_peaks": [number(peak.get("disk_peak_bytes"))
                               for peak in (job.get("size") or {}).get("recent_peaks") or []],
-        # History is one unbounded-growth warning, not the only check: shell-offload jobs
-        # have none. Their own Monitoring series can still show a sustained climb.
         "recent_memory_peaks": [number(peak.get("memory_peak_bytes"))
                                 for peak in (job.get("size") or {}).get("recent_peaks") or []],
     }
     if not found.get("pod"):
-        # The cluster and result.json can both have lost the pod: a lane that deletes a killed
-        # Job, rather than let it retry at a limit that already killed it, is doing the right
-        # thing and takes the pod with it. Without a name read_memory_shape returns `unknown /
-        # no pod name`, which is the ONE answer the raise-or-fix rule cannot branch on -- so the
-        # advice went branchless exactly for the lanes that cleaned up properly (CURL, 9edfc2,
-        # 2026-11-06). The nodes' record has the name: 654 of 654 kernel-oom rows carry one.
         recovered = failures_evidence(found.get("run"), failures)
         for key, value in recovered.items():
             if found.get(key) is None:
@@ -373,9 +302,6 @@ def read_memory_shape(found: dict) -> dict:
     if not text:
         return dict(unknown, reason="pod-memory-series could not be read (no points or API access)")
 
-    # Parse timestamped rows, not the helper's peak summary or bars. Never combine
-    # sidecars with the job; shell-offload pods may instead have one differently named
-    # container. Multiple streams for one container are ambiguous, not one trajectory.
     containers = {}
     points = None
     for line in text.splitlines():
@@ -423,9 +349,6 @@ def read_memory_shape(found: dict) -> dict:
             return {"status": "checked"}
     return {"status": "unbounded", "minutes": span / 60,
             "rate_gib_per_minute": (points[-1][1] - points[0][1]) / (span / 60)}
-
-
-# --- the verdict --------------------------------------------------------------------------
 
 
 def verdict(found: dict) -> dict:
@@ -502,11 +425,6 @@ def retry_line(found: dict) -> str | None:
             " grows until it is stopped, which more memory does not fix.")
 
 
-# How many lines of the end of job.log are searched for a proof-script error, and the most
-# that is quoted back. Measured on the OSS Verify curl lane's three runs of 2026-11-06
-# (CURL, 02:33Z): a clean run of the tree held no `Error:` line at all in 28,060 lines;
-# the two that died at the same 10Gi limit carried one 2 and 50 lines from the end. 40 was
-# the window the lane first proposed and it misses the second of those, so 200 is used.
 LOG_TAIL_LINES = 200
 LOG_ERROR_QUOTE = 6
 
@@ -599,14 +517,6 @@ def _memory_sizing(found: dict) -> str:
     peak = found.get("memory_peak_bytes")
     limit = found.get("memory_limit_bytes")
     largest = found.get("largest_process_bytes")
-    # The serialise test reads the CPU PEAK, not the last sample. `cpu_last_cores` is one
-    # reading taken at the end, so a job that ran four workers and wound down to one before the
-    # kill reads 1.00 and was called "one process alone -- only a bigger pod fixes it", when the
-    # truth is width and the fix is `-j fewer`. CURL hit this on both of their 2026-11-06 kills
-    # (95bd3f and 5de4a4, each `cores peak 4.00 of 4` against `cpu_last_cores 1.00`), repeated
-    # the wrong conclusion to their lane and had to retract it fifteen minutes later. The peak
-    # is the only one of the two that answers "were many processes running when the total
-    # reached the limit?", which is the question the test is asking.
     cores = found.get("cpu_peak")
     cores_from = "cpu_peak"
     if cores is None:
@@ -635,9 +545,6 @@ def _memory_sizing(found: dict) -> str:
                   " growth has not been checked. Read the series before buying memory.")
     sized = (f"--memory {whole_gib(MARGIN * peak)} (1.3 x the {gib(peak)} peak)"
              if peak is not None else None)
-    # Every raise assumes bounded growth. History independently warns when a recent run
-    # of the same unit and kind peaked above this run's limit: this peak may be what the
-    # job was given, not what it needs.
     unbounded = None
     recent = [p for p in found.get("recent_memory_peaks") or [] if p]
     if recent and limit and max(recent) > limit:
@@ -650,9 +557,6 @@ def _memory_sizing(found: dict) -> str:
     count = found.get("process_count")
     if largest is not None and limit:
         if largest < SERIALISE_SHARE * limit:
-            # Name the count and the arithmetic. A reader given only the largest process looks
-            # for the rest of the limit somewhere else and can reach for an exotic answer;
-            # given "8 processes, the largest 21 GiB", the rest is obviously the other seven.
             many = (f" The sampler saw {int(count)} processes, so the rest of the"
                     f" {gib(limit)} is the other {int(count) - 1}, not memory held somewhere"
                     " the samples do not show." if count and count > 1 else "")
@@ -687,9 +591,6 @@ def _memory_sizing(found: dict) -> str:
         advice += (f" {weaker}, which is neither the parallel case nor one process alone, so"
                    " the serialise test is unsettled; keep the next run's per-process samples.")
     elif found.get("killed_rss_bytes"):
-        # The record named the killed task but not the limit of the container it died in --
-        # a nested container, typically. Say the size and stop: a share against the pod's
-        # limit is the wrong fraction and produced the wrong instruction once already.
         advice += (f" The kernel killed {found.get('killed_task') or 'a task'} at"
                    f" {gib(found['killed_rss_bytes'])}, but the record does not carry the memory"
                    " limit of the container it died in, so NO serialise-or-raise verdict is"
@@ -799,9 +700,6 @@ def message(found: dict, call: dict | None = None) -> str:
         if warning:
             lines.append(warning)
     return "\n".join(lines)
-
-
-# --- reading a real job ---------------------------------------------------------------------
 
 
 def run_text(args: list[str], timeout: int = 90) -> str | None:
@@ -998,8 +896,6 @@ def collect(run_id: str, contexts: Sequence[str]) -> tuple[dict, list[str]]:
         found["pod"] = names[-1]
     if verdict(found)["resource"] in ("memory", "both"):
         found["memory_shape"] = read_memory_shape(found)
-        # Only for a memory kill, and only after the shape: the log is tens of thousands of
-        # lines, and a disk kill's cause is never a proof-script error.
         if bucket:
             found["script_error"] = read_script_error(bucket, run)
             parent = (job or {}).get("oom_retry_of")
@@ -1055,8 +951,6 @@ def main(argv: list[str] | None = None) -> int:
     call = verdict(found)
     unsaid = missing
     if options.pod and not found.get("pod_found"):
-        # collect_pod's one entry in missing is pod_not_read's text. It is the headline here, so
-        # "Could not be read:" does not give it again.
         [headline] = missing
         unsaid = []
         text = f"{headline[0].upper()}{headline[1:]}."
@@ -1064,9 +958,6 @@ def main(argv: list[str] | None = None) -> int:
             text += ("\nCatch the next one while it is still there, or keep the kill yourself: the"
                      " kernel's own line in the node's journal survives the pod.")
     elif options.pod and not found.get("reason") and found.get("exit_code") is None:
-        # A pod still running, or one that ended without being killed, has no kill to explain.
-        # message() would render its killed-job sentence with None in every slot, which reads
-        # like a failed read rather than an absent failure.
         text = (f"{options.pod}: no kill to explain — the container reports no termination"
                 f" reason and no exit code"
                 + (", and it is still running." if not found.get("finished_at")

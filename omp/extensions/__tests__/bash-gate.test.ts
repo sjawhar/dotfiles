@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { intercept } from "../experiments/bash-gate-core";
 import { DEFAULT_RULES, LOADED_OMP_VERSION, OMP, OMP_VERSION } from "./omp-interceptor";
 
-// Every tool a rule of omp's defaults names, so each rule can block.
 const TOOLS = ["bash", "read", "grep", "glob", "edit", "write", "hub"];
 const run = (command: string, leadingOnly: boolean, extra: Record<string, unknown> = {}, tools = TOOLS) => intercept(OMP, { command, ...extra }, DEFAULT_RULES, tools, leadingOnly);
 const ARMS = [
@@ -10,8 +9,6 @@ const ARMS = [
 	["off", false],
 ] as const;
 
-// omp's defaults change between releases (19.4.10 dropped the `nohup` and trailing `&` rule), so the
-// rows below hold only for the omp the dev box runs.
 test("the omp under test is the release mise.toml's omp pin builds on", () => {
 	expect(LOADED_OMP_VERSION).toBe(OMP_VERSION);
 });
@@ -31,7 +28,6 @@ describe("a read-only rule (read, grep, glob)", () => {
 	});
 	test("on: a leading `cd <path> &&`, which the bash tool turns into the working directory, does not hide the step after it", () => {
 		expect(run("cd /tmp && cat f", true)).toBeDefined();
-		// Given a working directory, the tool runs the `cd` itself, so `cat f` is a later step.
 		expect(run("cd /tmp && cat f", true, { cwd: "/" })).toBeUndefined();
 	});
 });

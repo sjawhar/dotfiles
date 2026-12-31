@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# One-screen status of the step 3 bulk copy, run on sami-rocqperf.
 D=/mnt/durable/sami/devbox-copy
 tail -2 $D/monitor-sami-rocqperf.log | cut -c1-400
 for u in up-rocqperf up-rocqperf-nvme find-durable; do

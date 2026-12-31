@@ -20,7 +20,7 @@ import sys
 import time
 
 TIMEOUT_S = 2.0
-ACTIVATED = 2  # zcosmic_toplevel_handle_v1.state.activated
+ACTIVATED = 2
 
 
 class Wayland:
@@ -30,7 +30,7 @@ class Wayland:
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.connect(path)
         self.buf = bytearray()
-        self.next = 2  # 1 is wl_display
+        self.next = 2
 
     def new_id(self) -> int:
         self.next += 1
@@ -60,7 +60,7 @@ class Wayland:
 
     def roundtrip(self, handle, deadline: float) -> None:
         callback = self.new_id()
-        self.send(1, 0, struct.pack("<I", callback))  # wl_display.sync
+        self.send(1, 0, struct.pack("<I", callback))
         for obj, op, payload in self.events(deadline):
             if obj == callback:
                 return
@@ -83,11 +83,11 @@ def focused_title() -> str:
     deadline = time.monotonic() + TIMEOUT_S
     wl = Wayland()
     registry = wl.new_id()
-    wl.send(1, 1, struct.pack("<I", registry))  # wl_display.get_registry
+    wl.send(1, 1, struct.pack("<I", registry))
     globals_: dict[str, tuple[int, int]] = {}
 
     def on_registry(obj: int, op: int, payload: bytes) -> None:
-        if obj == registry and op == 0:  # wl_registry.global
+        if obj == registry and op == 0:
             (name,) = struct.unpack_from("<I", payload)
             interface, offset = string(payload, 4)
             (version,) = struct.unpack_from("<I", payload, offset)
@@ -107,18 +107,17 @@ def focused_title() -> str:
         return obj
 
     toplevel_list = bind("ext_foreign_toplevel_list_v1", 1, 1)
-    # get_cosmic_toplevel and the done event arrived in version 2.
     info = bind("zcosmic_toplevel_info_v1", 2, 3)
     titles: dict[int, str] = {}
     cosmic: dict[int, int] = {}
     activated: list[int] = []
 
     def on_event(obj: int, op: int, payload: bytes) -> None:
-        if obj == toplevel_list and op == 0:  # ext_foreign_toplevel_list_v1.toplevel
+        if obj == toplevel_list and op == 0:
             titles[struct.unpack_from("<I", payload)[0]] = ""
-        elif obj in titles and op == 2:  # ext_foreign_toplevel_handle_v1.title
+        elif obj in titles and op == 2:
             titles[obj] = string(payload, 0)[0]
-        elif obj in cosmic and op == 8:  # zcosmic_toplevel_handle_v1.state
+        elif obj in cosmic and op == 8:
             (size,) = struct.unpack_from("<I", payload)
             if ACTIVATED in struct.unpack_from(f"<{size // 4}I", payload, 4):
                 activated.append(cosmic[obj])
@@ -127,9 +126,9 @@ def focused_title() -> str:
     for handle in titles:
         cosmic_handle = wl.new_id()
         cosmic[cosmic_handle] = handle
-        wl.send(info, 1, struct.pack("<II", cosmic_handle, handle))  # get_cosmic_toplevel
+        wl.send(info, 1, struct.pack("<II", cosmic_handle, handle))
     for obj, op, payload in wl.events(deadline):
-        if obj == info and op == 2:  # zcosmic_toplevel_info_v1.done
+        if obj == info and op == 2:
             break
         on_event(obj, op, payload)
     if not activated:

@@ -55,10 +55,7 @@ TEN_Z = float(
 )
 ELEVEN_Z = TEN_Z + 3600
 DESCRIPTION = "Alert when an Envoy role's holder process is gone, or an agent tmux pane sits at a shell"
-# What socket.gethostname() reads on sami-devbox, where this watch runs.
 DEVBOX_FQDN = "sami-devbox.us-west4-a.c.theorem-agent-infra.internal"
-# What a run's message is posted under: its program, the machine's short name and the run's UTC
-# stamp, since this watch says each fact once by itself.
 RUN_KEY = "unit-health-watch/sami-devbox/20261102T110000Z"
 
 
@@ -273,10 +270,7 @@ class Harness(unittest.TestCase):
         }
         for directory in self.input_dirs.values():
             directory.mkdir()
-        # The stand-in gcloud the real scripts/fleet-alert publishes to, and its record.
         self.gcloud = Path(self.tmp.name) / "gcloud"
-        # Where any Envoy client of the run would send (ENVOY_URL, with a stand-in credential and no
-        # envoy.json of this machine's): the watch must send it nothing, whatever it would answer.
         self.listener = Listener()
         envoy = Path(self.tmp.name) / "envoy"
         envoy.mkdir()
@@ -284,8 +278,6 @@ class Harness(unittest.TestCase):
             unittest.mock.patch.object(WATCH, "last_own_line", lambda *a: (None, "")),
             unittest.mock.patch.dict(os.environ, {"BOX_HEALTH_OWNER": "", **gcloud_env(self.gcloud),
                                                   **envoy_cli_env(envoy, self.listener.url)}),
-            # The machine this watch runs on, by the name Python reads there: its own host
-            # decides nothing about these messages.
             unittest.mock.patch.object(WATCH.socket, "gethostname", lambda: DEVBOX_FQDN),
         ]
         for patch in self.patches:
@@ -355,14 +347,14 @@ class UserManagerReadFailures(Harness):
     other_timer = "other.timer"
     other_service = "other.service"
     missing_timer = "missing.timer"
-    system_timer = "agent-clean.timer"
-    system_service = "agent-clean.service"
+    system_timer = "root-job.timer"
+    system_service = "root-job.service"
     other_system_timer = "other-system.timer"
     other_system_service = "other-system.service"
 
     def setUp(self) -> None:
         super().setUp()
-        self.patches.pop(0).stop()  # Exercise the service-output journal boundary too.
+        self.patches.pop(0).stop()
 
     def commands(self, failure: str = "", system_enabled: bool | None = None,
                  user_missing: bool = True):
@@ -1370,10 +1362,10 @@ class UserManagerReadFailures(Harness):
 class ExpectedCompletion(Harness):
     """The expected list must detect a timer that fires but never starts its service."""
 
-    timer = "agent-clean.timer"
-    service = "agent-clean.service"
+    timer = "root-job.timer"
+    service = "root-job.service"
     at = float(calendar.timegm(time.strptime("2026-12-20 19:00:00", "%Y-%m-%d %H:%M:%S")))
-    condition = "ConditionPathExists=/etc/agent-clean.release"
+    condition = "ConditionPathExists=/etc/root-job.release"
 
     def system_records(self) -> list[dict]:
         events = []
@@ -1951,7 +1943,6 @@ class TheIncidentHour(Harness):
         self.assertTrue(text.startswith("UNIT RUNS NOT COMPLETING on "))
         self.assertIn("NO RUN COMPLETED - completed 0 of 118 runs", text)
         self.assertIn("RUNS KILLED AT THE TIME LIMIT - 116 of 118 runs", text)
-        # The detail is in the report the message names.
         report = self.report_of(text)
         self.assertIn(
             "118 started, 0 completed, 116 killed at its 25s start limit (TimeoutStartSec)",
@@ -2072,7 +2063,6 @@ class TheKillShare(Harness):
         self.assertEqual(found, {})
 
     def test_killed_share_above_threshold_alerts(self) -> None:
-        # 83 runs: 47 completed, 36 killed at the time limit.
         found = WATCH.judge(
             timer_unit(),
             self.counts(done=47, killed=36),
@@ -2137,8 +2127,6 @@ class ADeadTimer(Harness):
         self.assertEqual(set(found), {"stuck"})
 
     def test_an_hourly_run_inside_its_limit_is_not_stuck(self) -> None:
-        # An hourly unit with no start limit: the fixture's 25 s TimeoutStartSec would make a
-        # 40 min oneshot run one that systemd failed to end, which is stuck.
         unit = timer_unit(
             period=3600.0,
             timeout_start=None,
@@ -2198,7 +2186,6 @@ class ALongRunAgainstItsOwnHistory(Harness):
         "timeout_start": None,
         "documentation": [],
     }
-    # 98 runs of 6 min and 2 of 40 min: p95 6 min, p99 and longest 40 min.
     ARCHIVE_RUNS = [360.0] * 49 + [2400.0] + [360.0] * 49 + [2400.0]
 
     def run_long(self, age: float, durations=None, **overrides) -> Told:
@@ -2238,7 +2225,6 @@ class ALongRunAgainstItsOwnHistory(Harness):
         self.assertIn("over its 80min limit (2 x its p99 run time of 40min", text)
 
     def test_the_limit_stops_where_systemd_should_have_ended_the_run(self) -> None:
-        # p99 40 min: twice that is past TimeoutStartSec 50 min + TimeoutStopSec 90 s.
         self.assertEqual(self.run_long(50 * 60, durations=[2400.0] * 20).said, [])
         text = self.run_long(53 * 60, durations=[2400.0] * 20).texts[0]
         self.assertIn("over its 52min limit (its TimeoutStartSec + TimeoutStopSec)", text)
@@ -2272,7 +2258,6 @@ class ALongRunAgainstItsOwnHistory(Harness):
         self.assertEqual(told.said, [])
 
     def test_the_two_period_floor_holds_when_twice_the_p99_is_shorter(self) -> None:
-        # Every 20 min, no start limit, p99 20 min; the floor is 42 min.
         runs = [1200.0] * 20
         self.assertEqual(self.run_long(41 * 60, durations=runs, **self.ARCHIVE).said, [])
         text = self.run_long(43 * 60, durations=runs, **self.ARCHIVE).texts[0]
@@ -2355,7 +2340,6 @@ class EveryMessage(Harness):
             for name in self.NAMES[:3]
         ]
         sent += self.run_watch(fine + stopped[3:], [], ELEVEN_Z + 300).texts
-        # Opened and cleared in one pass: one message.
         sent += self.run_watch(
             [timer_unit(last_trigger=ELEVEN_Z + 590)] + stopped[3:4],
             incident_hour(),
@@ -2385,7 +2369,6 @@ class Routing(Harness):
     approved R2: alerts reach each fan through Slack, and no alert route names a fan's role). There
     is no other route: BOX_HEALTH_OWNER, whose session once heard them over Envoy, is not read."""
 
-    # A session id as BOX_HEALTH_OWNER named one, and a value the watch once refused at start.
     OWNERS = ("01a19999-0000-7000-8000-000000000001", "not-a-session-id")
 
     REFUSED = ("COULD NOT POST to #fleet-alerts: fleet-alert exited 1: fleet-alert: NOT POSTED: gcloud pubsub"
@@ -2399,7 +2382,6 @@ class Routing(Harness):
         self.assertEqual((notification["program"], notification["key"]), ("unit-health-watch", RUN_KEY))
         self.assertTrue(notification["summary"].startswith(
             "UNIT RUNS NOT COMPLETING on sami-devbox, for the box's owner: "), notification)
-        # The summary is the whole message the run composed, and the log says it was posted.
         self.assertIn(f"told #fleet-alerts: {notification['summary']}\n", out.getvalue())
         self.assertEqual(told.envoy, [])
 
@@ -2407,22 +2389,19 @@ class Routing(Harness):
         with unittest.mock.patch.dict(os.environ, {"STUB_GCLOUD_PUBLISH_EXIT": "1"}), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             told = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z)
-        self.assertEqual(len(told.posts), 1)  # the one publish gcloud refused
+        self.assertEqual(len(told.posts), 1)
         self.assertIn(self.REFUSED, out.getvalue())
         self.assertIn("refusals.log): UNIT RUNS NOT COMPLETING on sami-devbox", out.getvalue())
         self.assertNotIn("told #fleet-alerts", out.getvalue())
         self.assertEqual(told.envoy, [])
 
     def test_a_run_message_whose_post_failed_is_posted_by_the_next_pass_under_its_key(self) -> None:
-        # One failed gcloud or Pub/Sub call used to lose the message for good: its news was
-        # recorded as said, and nothing kept the message.
         with unittest.mock.patch.dict(os.environ, {"STUB_GCLOUD_PUBLISH_EXIT": "1"}), \
                 contextlib.redirect_stdout(io.StringIO()):
             failed = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z)
-        self.assertEqual([key for key, _ in failed.posts], [RUN_KEY])  # the publish gcloud refused
+        self.assertEqual([key for key, _ in failed.posts], [RUN_KEY])
         with contextlib.redirect_stdout(io.StringIO()) as out:
             told = self.run_watch([timer_unit(last_trigger=ELEVEN_Z + 50)], incident_hour(), ELEVEN_Z + 60)
-        # The same message under the same key: the sink claims a key once per UTC day.
         self.assertEqual(told.posts, failed.posts)
         self.assertIn(f"told #fleet-alerts: {told.texts[0]}\n", out.getvalue())
         self.assertNotIn("pending_alerts", json.loads(self.state.read_text()))
@@ -2438,15 +2417,12 @@ class Routing(Harness):
                     told = self.run_watch([timer_unit(last_trigger=at - 10)], incident_hour(), at)
                 keys.append([key for key, _ in told.posts])
                 logs.append(out.getvalue())
-        # Tried by the pass that found it and on exactly three more, and not on a fifth.
         self.assertEqual(keys, [[RUN_KEY]] * 4 + [[]])
         dropped = f"dropped the run's message {RUN_KEY} after 4 failed tries: UNIT RUNS NOT COMPLETING on sami-devbox"
         self.assertEqual([dropped in log for log in logs], [False, False, False, True, False], logs[3])
         self.assertNotIn("pending_alerts", json.loads(self.state.read_text()))
 
     def test_a_run_message_that_was_posted_is_not_posted_again(self) -> None:
-        # The control: a post that was taken leaves nothing to retry, so the next pass, with
-        # nothing new, posts nothing.
         with contextlib.redirect_stdout(io.StringIO()):
             first = self.run_watch([timer_unit()], incident_hour(), ELEVEN_Z)
             again = self.run_watch([timer_unit(last_trigger=ELEVEN_Z + 50)], incident_hour(), ELEVEN_Z + 60)
@@ -2455,9 +2431,6 @@ class Routing(Harness):
         self.assertNotIn("pending_alerts", json.loads(self.state.read_text()))
 
     def test_whatever_envoy_would_answer_no_notice_goes_to_envoy(self) -> None:
-        # The control for the old routes, a publish to the box owner's role and a send to a fixed
-        # session: whatever a listener would answer, the run makes no Envoy request at all, and
-        # its one notice is the post.
         for code in (200, 202, 404, 500):
             with self.subTest(code=code):
                 self.answer(code)
@@ -2468,10 +2441,6 @@ class Routing(Harness):
                 self.assertEqual([key for key, _ in told.posts], [RUN_KEY])
 
     def test_a_box_health_owner_in_the_environment_is_ignored(self) -> None:
-        # Until this change a session id there heard the run's message over Envoy instead, through
-        # a send no deadline could cut short, and any other value stopped the watch at start. Now
-        # the message is posted once through fleet-alert, and whatever the listener would answer,
-        # no request reaches it.
         for owner in self.OWNERS:
             for code in (200, 202):
                 with self.subTest(owner=owner, code=code):
@@ -2533,10 +2502,9 @@ class DeadSessions(Harness):
     def test_a_post_that_fails_is_said_and_told_again_the_next_pass(self) -> None:
         with unittest.mock.patch.dict(os.environ, {"STUB_GCLOUD_PUBLISH_EXIT": "1"}):
             told, said, data, out = self.report()
-        self.assertEqual(len(told.posts), 1)  # the one publish gcloud refused
+        self.assertEqual(len(told.posts), 1)
         self.assertIn(Routing.REFUSED, out)
         self.assertIn(f"refusals.log): SESSION GONE AND NOT RESTARTED on {DEVBOX_FQDN}: {self.SESSION}", out)
-        # Not recorded as said, so the next pass tells it again.
         self.assertEqual(said, [])
         self.assertNotIn(self.SESSION, data["dead_sessions"])
         told, said, data, _ = self.report(data=data)
@@ -2544,7 +2512,6 @@ class DeadSessions(Harness):
         self.assertEqual(said, [self.SESSION])
 
     def test_whatever_envoy_would_answer_no_gone_session_goes_to_envoy(self) -> None:
-        # The control for the old routes, a publish to the entry's lead and to the box owner's role.
         for code in (200, 202, 404, 500):
             with self.subTest(code=code):
                 self.answer(code)
@@ -2610,8 +2577,6 @@ class SlowPosts:
         return True, ""
 
 
-# The run's time for its notices: 30 s inside devbox/unit-health-watch.service's 180 s
-# TimeoutStartSec, as scripts/unit-health-watch.md says. Written here, not read from the watch.
 BUDGET = 150.0
 OWNER = "01a19999-0000-7000-8000-000000000001"
 
@@ -2644,8 +2609,6 @@ class DeliveryDeadline(Harness):
         return out.getvalue()
 
     def test_slow_posts_stop_at_the_deadline_and_the_next_pass_tells_the_rest(self) -> None:
-        # Each post takes 60 s: the run's message ends at 60 s, the first gone session at 120 s,
-        # the second is cut off at the 150 s deadline, and the last three are not tried.
         slow = SlowPosts(60.0, self.state)
         out = self.deliver(slow, [timer_unit()], incident_hour(), ELEVEN_Z)
         deadline = SlowPosts.START + BUDGET
@@ -2655,21 +2618,16 @@ class DeliveryDeadline(Harness):
             self.assertLessEqual(call["timeout"], deadline - call["at"], call)
         self.assertLessEqual(slow.now, deadline)
         self.assertEqual(out.count("COULD NOT POST to #fleet-alerts: not tried, 0 s are left"), 3, out)
-        # When the second gone session's post began, the file already held the run's news and the
-        # first gone session as said: a kill there would post neither again.
         saved = slow.calls[2]["saved"]
         self.assertTrue(saved["incidents"], saved)
         self.assertEqual(list(saved["dead_sessions"]), [self.GONE[0]])
         self.assertEqual(list(json.loads(self.state.read_text())["dead_sessions"]), [self.GONE[0]])
-        # The next pass has nothing new about the units, and quick posts: it tells the four left,
-        # and not the first again.
         quick = SlowPosts(1.0, self.state)
         self.deliver(quick, [timer_unit()], incident_hour(), ELEVEN_Z + 60)
         self.assertEqual([call["key"] for call in quick.calls], [self.gone_key(session) for session in self.GONE[1:]])
         self.assertEqual(sorted(json.loads(self.state.read_text())["dead_sessions"]), sorted(self.GONE))
 
     def test_quick_posts_deliver_everything_in_one_pass(self) -> None:
-        # The control: with time to spare, the budget holds nothing back.
         quick = SlowPosts(1.0, self.state)
         self.deliver(quick, [timer_unit()], incident_hour(), ELEVEN_Z)
         self.assertEqual(sorted(call["key"] for call in quick.calls),
@@ -2677,10 +2635,6 @@ class DeliveryDeadline(Harness):
         self.assertEqual(sorted(json.loads(self.state.read_text())["dead_sessions"]), sorted(self.GONE))
 
     def test_with_a_box_health_owner_set_every_notice_still_posts_inside_the_budget(self) -> None:
-        # Until this change a session BOX_HEALTH_OWNER named heard every notice over Envoy, through
-        # a send whose urllib timeout bounds each blocking step and not the whole request, so no
-        # deadline could cut it short. Now the owner is not read: every notice is a post, which
-        # fleet-alert's subprocess timeout cuts at what is left, exactly as with no owner set.
         slow = SlowPosts(60.0, self.state)
         with unittest.mock.patch.dict(os.environ, {"BOX_HEALTH_OWNER": OWNER}):
             self.deliver(slow, [timer_unit()], incident_hour(), ELEVEN_Z)
@@ -2690,8 +2644,6 @@ class DeliveryDeadline(Harness):
         self.assertEqual(self.listener.posts, [])
 
     def test_a_run_message_not_tried_for_lack_of_time_is_posted_by_the_next_pass(self) -> None:
-        # The work before delivery leaves 5 s of the 150: the run's message is not tried. Its news
-        # is recorded as said all the same, so only the message kept for it can still say it.
         slow = SlowPosts(1.0, self.state)
         out = self.deliver(slow, [timer_unit()], incident_hour(), ELEVEN_Z, gone=[], before=BUDGET - 5)
         self.assertEqual(slow.calls, [])
@@ -2701,7 +2653,6 @@ class DeliveryDeadline(Harness):
         self.assertEqual([call["key"] for call in quick.calls], [RUN_KEY])
         self.assertTrue(quick.calls[0]["text"].startswith("UNIT RUNS NOT COMPLETING on sami-devbox"))
         self.assertNotIn("pending_alerts", json.loads(self.state.read_text()))
-        # A clear posts nothing, now or on the next pass, and keeps no pending message.
         recovered: list[dict] = []
         for index in range(119):
             recovered += run_records(ELEVEN_Z + 10 + index * 30.0, "done", f"rec{index:04d}", seconds=2.0)
@@ -2715,8 +2666,6 @@ class DeliveryDeadline(Harness):
         self.assertNotIn("pending_alerts", json.loads(self.state.read_text()))
 
     def test_a_pass_with_no_time_to_try_a_failed_message_counts_no_failed_try(self) -> None:
-        # A refused try counts; a pass that had no time to try counts nothing, so the message is
-        # still tried four times in all before it is dropped.
         calls: list[int] = []
         for index, before in enumerate((0.0, BUDGET - 5, 0.0, 0.0, 0.0, 0.0)):
             at = ELEVEN_Z + 60 * index

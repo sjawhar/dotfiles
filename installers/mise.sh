@@ -12,7 +12,35 @@ done
 mkdir -p ~/.config/mise
 ensure_link "${DOTFILES_DIR}/mise.toml" ~/.config/mise/config.toml
 
-# Make MISE_DATA_DIR (set in .bashrc) also visible to systemd --user services.
+# A command that a test runs with a HOME of its own still finds this home's
+# ~/.config/mise/config.toml when its working directory is under this home: mise looks for
+# project config in each parent directory, and loads that file as a project config that is not
+# trusted there, so every mise shim exits 1. A ceiling at this home ends that search below it.
+# mise still loads the file as the global config. It reads ~/.miserc.toml, without trust, from
+# any directory under this home when the caller's HOME is outside this home. mise compares the
+# ceiling with the working directory's real path, so the ceiling is this home's real path.
+miserc_marker="# Written by installers/mise.sh in the dotfiles. Delete this line to keep your own edits."
+write_miserc_ceiling() {
+    local file="$HOME/.miserc.toml" home want first=""
+    home="$(cd "$HOME" && pwd -P)"
+    want="$miserc_marker"$'\n'"ceiling_paths = ['$home']"
+    if [[ -e $file || -L $file ]]; then
+        { IFS= read -r first <"$file"; } 2>/dev/null || true
+        if [[ "$first" != "$miserc_marker" ]]; then
+            echo "WARNING: mise.sh: $file was not written here, so it is left as it is; add by hand:" >&2
+            echo "    ceiling_paths = ['$home']" >&2
+            return 0
+        fi
+        [[ "$(<"$file")" != "$want" ]] || return 0
+    fi
+    local tmp
+    tmp="$(mktemp "$file.XXXXXX")"
+    printf '%s\n' "$want" >"$tmp"
+    mv "$tmp" "$file"
+    echo "mise.sh: wrote $file"
+}
+write_miserc_ceiling
+
 mkdir -p ~/.config/environment.d
 ensure_link "${DOTFILES_DIR}/mise/mise.conf" ~/.config/environment.d/mise.conf
 if command -v systemctl &>/dev/null && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
@@ -20,13 +48,9 @@ if command -v systemctl &>/dev/null && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
         || echo "WARNING: no reachable systemd --user manager; MISE_DATA_DIR applies at next login" >&2
 fi
 
-# mise.toml cannot pin mise itself, so its version is pinned here. A machine that
-# already has mise keeps its binary; this pins a fresh install.
 MISE_VERSION=v2026.10.11
 ensure_command mise "curl -fsSL https://mise.run | MISE_VERSION=${MISE_VERSION} MISE_INSTALL_PATH=\"${DOTFILES_DIR}/bin/mise\" sh"
 
-# mise's data dir, absolute as scripts/dotfiles-follow makes it: the install goes there, and its
-# .dotfiles-install.lock is the one the dotfiles' other installs take.
 export MISE_DATA_DIR="${MISE_DATA_DIR:-$HOME/.mise}"
 [[ "$MISE_DATA_DIR" = /* ]] || MISE_DATA_DIR="$PWD/$MISE_DATA_DIR"
 
@@ -34,15 +58,8 @@ if [ "$SKIP_MISE" = true ]; then
     echo "Skipping mise install (--skip-mise)"
 else
     echo "Installing tools via mise..."
-    # A directory it cannot make shows up as flock's failure to open the lock, a failed try.
     mkdir -p "$MISE_DATA_DIR" 2>/dev/null || true
-    # Under the lock, with DOTFILES_INSTALL_LOCK_HELD=1 so a knives call under the install does not
-    # wait on it; under a caller that holds the lock and set the marker, without it. Where there is
-    # no flock(1) (macOS), the install runs without the lock but with the marker, as shims/knives
-    # runs its own: a knives call under it then does not start a second install. A wait of 600 s
-    # for the lock is a failed try: flock exits 75, and the line printed names the lock. Each branch
-    # runs _mise_install, which makes mise's own 75 a 1, so 75 means only that the wait ran out.
-    # shellcheck disable=SC2016  # the inner bash expands $? and $rc; this shell must not
+    # shellcheck disable=SC2016
     _mise_install='rc=0; mise install || rc=$?; [ "$rc" != 75 ] || rc=1; exit "$rc"'
     for _ in {1..3}; do
         _mise_rc=0

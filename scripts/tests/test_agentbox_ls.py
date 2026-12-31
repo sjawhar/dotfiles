@@ -23,7 +23,6 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "agentbox"
-# The test's own limit: a cmd_ls that walks the tree with du runs into it and fails.
 HANG_GUARD = 60
 
 
@@ -57,7 +56,6 @@ class AgentboxLs(unittest.TestCase):
             "AGENTBOX_BOXES": str(self.boxes),
             "AGENTBOX_DISKS": str(self.disks),
             "AGENTBOX_LS_DU_WAIT": "2",
-            # The script sources $DOTFILES_DIR/agent-secrets/broker-url.sh: this tree's.
             "DOTFILES_DIR": str(SCRIPT.parents[1]),
         }
 
@@ -90,8 +88,6 @@ cmd_ls
         line = next(x for x in result.stdout.splitlines() if "agentbox-000000000002" in x)
         self.assertIn(f"{used.stdout.splitlines()[-1].strip()} on its own filesystem", line)
         self.assertIn("agentbox-000000000001", result.stdout.splitlines()[1], "the table comes first")
-        # Two du calls (the plain tree and the image), each cut at AGENTBOX_LS_DU_WAIT=2, and no wait
-        # on the mounted tree.
         self.assertLess(took, 20, result.stdout)
 
     def test_a_du_past_its_wait_says_the_size_was_not_measured(self) -> None:
@@ -103,7 +99,6 @@ cmd_ls
         self.assertNotIn("agentbox-000000000001  ", result.stdout, "a running box is no left tree")
 
     def test_a_du_that_finishes_prints_its_size(self) -> None:
-        # The control of the case above: the real du, which ends at once on a small tree.
         (self.root / "bin" / "du").unlink()
         result, _ = self.ls()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

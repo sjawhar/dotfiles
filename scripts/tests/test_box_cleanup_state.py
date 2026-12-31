@@ -24,7 +24,6 @@ from typing import cast, final
 
 SCRIPT = Path(__file__).resolve().parents[2] / "devbox" / "box-cleanup"
 STEP = "stand-in"
-# A name no step of the run has, with a streak past the three runs that make an alert.
 GONE = "removed-step"
 STEP_KEYS = ("step_fails", "step_last_exit", "step_alerted")
 StepState = dict[str, dict[str, int]]

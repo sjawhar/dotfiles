@@ -15,7 +15,6 @@ DOTFILES = Path(__file__).resolve().parents[2]
 ENTRYPOINT = DOTFILES / "agentbox" / "entrypoint.sh"
 SSH_CONFIG = DOTFILES / "agentbox" / "box-ssh-config"
 MISE_TRUST_MARKER = "# mise trusts this box's own directory"
-# The real mise, as the tests find it on sami-devbox and in CI (the checkout's bin/), else on PATH.
 MISE = next((str(p) for p in (DOTFILES / "bin" / "mise",) if os.access(p, os.X_OK)), None) or shutil.which("mise")
 
 
@@ -26,7 +25,6 @@ def mise_trust_block() -> str:
     return MISE_TRUST_MARKER + text.split(MISE_TRUST_MARKER, 1)[1].split("# The session's HOME starts empty", 1)[0]
 
 
-# setpriv as the session user: the tests already run as one, so the stub runs what follows `env`.
 SETPRIV = 'setpriv() { while [ "$1" != env ]; do shift; done; "$@"; }\n'
 
 
@@ -39,7 +37,6 @@ class AgentboxStartup(unittest.TestCase):
             mounted = home / ".gcloud"
             own.mkdir(parents=True)
             (mounted / "sdk").mkdir(parents=True)
-            # Both directories have the same st_dev. Bind mounts cannot be detected by device.
             self.assertEqual(own.stat().st_dev, mounted.stat().st_dev)
             prefix = ENTRYPOINT.read_text().split("mkdir -p /var/log", 1)[0]
             setup = r'''
@@ -103,7 +100,6 @@ findmnt() { printf '%s\n' "$FINDMNT_JSON"; }
                 helper.chmod(0o755)
             source = ENTRYPOINT.read_text()
             block = source.split("# Private agent-c images:", 1)[1].split("# A mounted host SSH", 1)[0]
-            # Restore the opening comment after extracting the production startup block.
             block = "# Private agent-c images:" + block
             setup = r'''
 setpriv() { while [ "$1" != env ]; do shift; done; "$@"; }
@@ -189,7 +185,6 @@ secrets() { echo unexpected-login >&2; return 1; }
                 directory.mkdir(parents=True)
                 (directory / "mise.toml").write_text('[env]\nAGENTBOX_TRUST_PROBE = "loaded"\n')
             config = root / "global.toml"
-            # The image's global config in small: paranoid, trusting its own roots only.
             config.write_text('[settings]\nparanoid = true\ntrusted_config_paths = ["~/src"]\n')
             env = {k: v for k, v in os.environ.items() if not k.startswith("MISE_")}
             env |= {"HOME": str(home), "PATH": f"{Path(mise).parent}:/usr/bin:/bin",
@@ -226,13 +221,11 @@ secrets() { echo unexpected-login >&2; return 1; }
             root = Path(temporary)
             calls, stubs = root / "calls", root / "bin"
             stubs.mkdir()
-            # An executable, not a shell function: the step runs mise through `env`.
             stub = ('#!/bin/sh\nprintf "%s|%s|%s\\n" "$PWD" "$MISE_GLOBAL_CONFIG_FILE" "$*" >>"$CALLS"\n'
                     + 'echo "mise ERROR read-only file" >&2\nexit 1\n')
             (stubs / "mise").write_text(stub)
             (stubs / "mise").chmod(0o755)
             env = {k: v for k, v in os.environ.items() if not k.startswith(("MISE_", "AGENTBOX_"))}
-            # CALLS reaches the stub because the test's setpriv keeps the environment; the real one resets it.
             env |= {"HOME": str(root), "PATH": f"{stubs}:/usr/bin:/bin", "CALLS": str(calls),
                     "AGENTBOX_USER": "ubuntu", "MISE_GLOBAL_CONFIG_FILE": "/opt/mise/config.toml"}
             block = mise_trust_block() + "echo after\n"

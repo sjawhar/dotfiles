@@ -64,15 +64,12 @@ import sys
 
 MARKERS = (".local-only", ".no-offbox")
 ME = "no-offbox"
-# The errors of a path gone when read: removed while the check runs, or a symlink that leads
-# nowhere. Such a path holds no marker. Every other error (EACCES) leaves its answer unknown.
 GONE = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
 
 
 def config_files(name):
     homes = [os.path.expanduser("~")]
     if os.geteuid() == 0:
-        # root (sudo, a system unit) answers for every person's rule: each login user's file.
         homes += [u.pw_dir for u in pwd.getpwall() if u.pw_uid >= 1000 and u.pw_dir.startswith("/home/")]
     seen = []
     for home in homes:
@@ -126,8 +123,6 @@ class Checker:
         self.old_allow: list[str] = old_allow or []
         self.new_allow: list[str] = new_allow or []
         self.marker_cache = {}
-        # One regex over every pattern, so a walk of millions of paths tests each path once; the
-        # pattern it matched is found only for a path that matches.
         parts = [r"\A" + fnmatch.translate(lowpat) if is_glob else re.escape(lowpat) for _, lowpat, is_glob, _ in patterns]
         self.any = re.compile("|".join(parts), re.IGNORECASE | re.DOTALL) if parts else None
 

@@ -45,11 +45,9 @@ class HostCredential(unittest.TestCase):
         stubs, real = self.tmp / "stubs", self.tmp / "real"
         stubs.mkdir()
         real.mkdir()
-        # Ahead of shims/ on PATH, so the shim's `exec gh-app-token` reaches it.
         executable(stubs / "gh-app-token",
                    f'{{ echo "gh-app-token $*"; cat; }} >> "{self.calls}"\n'
                    'printf "username=x-access-token\\npassword=ghs_APPSTUB\\n"')
-        # Past shims/ on PATH: the real gh the shim falls through to.
         executable(real / "gh", f'echo "real gh $*" >> "{self.calls}"; cat > /dev/null; exit 1')
         self.env = {
             "HOME": str(self.home), "LANG": "C.UTF-8", "TMPDIR": str(self.tmp),
@@ -96,7 +94,6 @@ class HostCredential(unittest.TestCase):
         self.assertEqual(self.recorded(), ["real gh auth git-credential get"])
 
     def test_only_the_machine_file_can_choose_the_host_profile(self):
-        # Not the shared ~/.gitconfig, which every machine reads, and not a repository's config.
         self.shared_config(PROFILE)
         repo = self.tmp / "repo"
         subprocess.run(["git", "init", "-q", str(repo)], env=self.env, check=True)
@@ -105,14 +102,11 @@ class HostCredential(unittest.TestCase):
         self.assertEqual(self.recorded(), ["real gh auth git-credential get"])
 
     def test_other_gh_calls_reach_the_real_gh(self):
-        # Their token is test_gh_host_token.py's subject; here only that the real gh runs them.
         self.machine_config(PROFILE)
         self.gh("api", "user")
         self.assertEqual(self.recorded()[-1], "real gh api user")
 
     def test_git_through_the_user_helper_gets_the_app_token(self):
-        # ~/.gitconfig's own shape (the helper list reset, then gh's helper, for github.com) beside
-        # the machine file: with both present, git 2.43's `config --global` reads ~/.gitconfig alone.
         self.shared_config('[credential "https://github.com"]\n\thelper =\n\thelper = !gh auth git-credential\n'
                            "[credential]\n\tuseHttpPath = true\n")
         self.machine_config(PROFILE)
@@ -122,13 +116,6 @@ class HostCredential(unittest.TestCase):
         self.assertIn("password=ghs_APPSTUB", result.stdout)
         self.assertEqual(self.recorded()[0], "gh-app-token agent get")
 
-    # INFRA-1538, and its review: a command over SSH with no terminal in its session is an
-    # agent's, and the host profile is no exception to that — the agent-secrets client that
-    # `gh-app-token` runs acts as the signed-in person or the machine outside a session, the profile installers/gh-app-host.sh writes IS
-    # `agent`, and the exception the first draft made lifted such a call out of every other agent
-    # safeguard too. So `ssh sami-devbox git clone …` now answers through the agent route, and
-    # only a person's own session (SSH_TTY set) keeps the host route. The profile name tells the
-    # two apart: the host route passes it on, the agent route says `agent`.
     HOST_PROFILE = "[gh-app]\n\thost-profile = hostprof\n"
 
     def test_a_credential_request_over_ssh_takes_the_agent_route(self):
@@ -139,8 +126,6 @@ class HostCredential(unittest.TestCase):
         self.assertEqual(self.recorded()[0], "gh-app-token agent get")
 
     def test_a_persons_ssh_session_keeps_the_host_route(self):
-        # Git hands a credential helper its request down a pipe, so this case has no terminal on
-        # stdin and must still be the person's (review of INFRA-1538).
         self.machine_config(self.HOST_PROFILE)
         for run in (run_without_tty, run_with_tty):
             with self.subTest(run=run.__name__):
@@ -151,8 +136,6 @@ class HostCredential(unittest.TestCase):
                 self.assertEqual(self.recorded()[0], "gh-app-token hostprof get")
 
     def test_git_in_a_persons_ssh_session_keeps_the_host_route(self):
-        # The whole chain the review drove: git in the person's interactive SSH shell, through
-        # ~/.gitconfig's `!gh auth git-credential` helper, which reads its request from a pipe.
         self.shared_config('[credential "https://github.com"]\n\thelper =\n\thelper = !gh auth git-credential\n'
                            "[credential]\n\tuseHttpPath = true\n")
         self.machine_config(self.HOST_PROFILE)
@@ -164,9 +147,6 @@ class HostCredential(unittest.TestCase):
         self.assertEqual(self.recorded()[0], "gh-app-token hostprof get")
 
     def test_git_in_a_persons_pane_with_no_ssh_tty_keeps_the_host_route(self):
-        # dispatch://INFRA-4089: the same chain in Sami's own pane of a tmux server that never
-        # carried SSH_TTY: SSH_CONNECTION and no SSH_TTY. The helper reads its request from a pipe,
-        # and the pane's terminal is still its session's, so it is his.
         self.shared_config('[credential "https://github.com"]\n\thelper =\n\thelper = !gh auth git-credential\n'
                            "[credential]\n\tuseHttpPath = true\n")
         self.machine_config(self.HOST_PROFILE)

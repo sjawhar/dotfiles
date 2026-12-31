@@ -1,6 +1,3 @@
--- Neovim Configuration
-
--- Basic settings
 vim.opt.number = true
 vim.opt.mouse = "a"
 vim.opt.ignorecase = true
@@ -23,7 +20,6 @@ vim.opt.timeoutlen = 300
 
 vim.g.mapleader = " "
 
--- Bootstrap lazy.nvim
 local lazypath = vim.fn.stdpath("data") .. "/lazy/lazy.nvim"
 if not vim.uv.fs_stat(lazypath) then
   local out = vim.fn.system({
@@ -38,9 +34,7 @@ if not vim.uv.fs_stat(lazypath) then
 end
 vim.opt.rtp:prepend(lazypath)
 
--- Plugins
 require("lazy").setup({
-  -- Colorscheme
   {
     "folke/tokyonight.nvim",
     lazy = false,
@@ -50,10 +44,8 @@ require("lazy").setup({
     end,
   },
 
-  -- Auto-detect indentation
   { "tpope/vim-sleuth" },
 
-  -- Treesitter (Neovim 0.11+ has built-in treesitter highlighting)
   {
     "nvim-treesitter/nvim-treesitter",
     build = ":TSUpdate",
@@ -64,13 +56,11 @@ require("lazy").setup({
     },
   },
 
-  -- Claude Code integration (exposes editor state to Claude Code CLI)
   {
     "coder/claudecode.nvim",
     config = true,
   },
 
-  -- Completion
   {
     "hrsh7th/nvim-cmp",
     dependencies = {
@@ -126,7 +116,6 @@ require("lazy").setup({
     end,
   },
 
-  -- AI completion (Codeium)
   {
     "Exafunction/codeium.vim",
     event = "BufEnter",
@@ -138,7 +127,6 @@ require("lazy").setup({
     end,
   },
 
-  -- Fuzzy finder
   {
     "nvim-telescope/telescope.nvim",
     branch = "master",
@@ -154,7 +142,6 @@ require("lazy").setup({
     },
   },
 
-  -- File tree
   {
     "nvim-tree/nvim-tree.lua",
     dependencies = { "nvim-tree/nvim-web-devicons" },
@@ -166,7 +153,6 @@ require("lazy").setup({
     end,
   },
 
-  -- Status line
   {
     "nvim-lualine/lualine.nvim",
     dependencies = { "nvim-tree/nvim-web-devicons" },
@@ -178,7 +164,6 @@ require("lazy").setup({
     end,
   },
 
-  -- Git signs
   {
     "lewis6991/gitsigns.nvim",
     config = function()
@@ -199,7 +184,6 @@ require("lazy").setup({
     end,
   },
 
-  -- Autopairs
   {
     "windwp/nvim-autopairs",
     event = "InsertEnter",
@@ -208,7 +192,6 @@ require("lazy").setup({
     end,
   },
 
-  -- Comment toggling
   {
     "numToStr/Comment.nvim",
     config = function()
@@ -216,7 +199,6 @@ require("lazy").setup({
     end,
   },
 
-  -- Surround
   {
     "kylechui/nvim-surround",
     event = "VeryLazy",
@@ -225,7 +207,6 @@ require("lazy").setup({
     end,
   },
 
-  -- Indent guides
   {
     "lukas-reineke/indent-blankline.nvim",
     main = "ibl",
@@ -237,7 +218,6 @@ require("lazy").setup({
     end,
   },
 
-  -- Diagnostics list
   {
     "folke/trouble.nvim",
     dependencies = { "nvim-tree/nvim-web-devicons" },
@@ -250,7 +230,6 @@ require("lazy").setup({
     end,
   },
 
-  -- Which-key
   {
     "folke/which-key.nvim",
     event = "VeryLazy",
@@ -267,7 +246,6 @@ require("lazy").setup({
   },
 })
 
--- Native LSP (Neovim 0.11+)
 if vim.fn.has("nvim-0.11") == 1 then
   vim.lsp.config.pyright = {
     cmd = { "basedpyright-langserver", "--stdio" },
@@ -285,7 +263,6 @@ if vim.fn.has("nvim-0.11") == 1 then
   vim.lsp.enable({ "pyright" })
 end
 
--- LSP keymaps
 vim.api.nvim_create_autocmd("LspAttach", {
   callback = function(event)
     local map = function(keys, func, desc)
@@ -306,7 +283,6 @@ vim.api.nvim_create_autocmd("LspAttach", {
   end,
 })
 
--- Diagnostic display
 vim.diagnostic.config({
   virtual_text = { spacing = 4, prefix = "●" },
   signs = true,
@@ -316,7 +292,6 @@ vim.diagnostic.config({
   float = { border = "rounded", source = true },
 })
 
--- Keymaps
 vim.keymap.set("n", "<leader>w", "<cmd>w<cr>", { desc = "Save" })
 vim.keymap.set("n", "<leader>q", "<cmd>q<cr>", { desc = "Quit" })
 vim.keymap.set("n", "<Esc>", "<cmd>nohlsearch<cr>")

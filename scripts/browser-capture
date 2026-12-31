@@ -3,22 +3,6 @@
 # requires-python = ">=3.12"
 # dependencies = ["websockets>=13"]
 # ///
-#
-# ─── How to run ───
-# On PATH as `browser-capture` (scripts/ is prepended in .bashrc); uv is pinned in mise.toml.
-#   browser-capture --domain DOMAIN --cookie NAME --secret KEY [--tab SUBSTRING]
-#                   --relay-url URL [--source NAME]
-#
-# Exit codes:
-#   0 — cookie stored
-#   1 — invalid invocation, hardening failure, or safe internal failure
-#   2 — browser relay unreachable or extension disconnected
-#   3 — no tab matches the domain
-#   4 — several tabs match the domain
-#   5 — no matching-domain cookie has the requested name
-#   6 — several matching-domain cookies have the requested name
-#   7 — secrets CLI unavailable or could not store the cookie
-# ──────────────────
 """Capture one browser cookie selected by tab and cookie-domain matching.
 
 Cookie values are intentionally never formatted, logged, written to a file, or
@@ -107,7 +91,7 @@ def cdp_endpoint(relay_url: str) -> tuple[str, str, str]:
 def probe_relay(version_url: str) -> None:
     """Distinguish an unavailable relay from an unconnected Chrome extension."""
     try:
-        with urllib.request.urlopen(version_url, timeout=5):  # noqa: S310 — caller chooses relay endpoint
+        with urllib.request.urlopen(version_url, timeout=5):  # noqa: S310
             pass
     except urllib.error.HTTPError as error:
         if error.code == 503:

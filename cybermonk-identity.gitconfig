@@ -1,6 +1,3 @@
-# The sami@thecybermonk.com identity, included by .gitconfig for every clone of
-# a cybermonklabs or sjawhar repository. jj takes the identity git resolves,
-# through shims/jj.
 [user]
 	email = sami@thecybermonk.com
 	name = Sami Jawhar

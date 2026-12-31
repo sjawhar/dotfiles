@@ -64,7 +64,6 @@ def main() -> None:
         if session == os.environ.get("OMP_SESSION_ID"):
             say("the head is this session's own commit, nobody told")
             return
-        # stdin, not an argv word: `envoy send` refuses a command-line body in an agent session.
         sent = subprocess.run(
             ["envoy", "send", "--message-file", "-", session],
             input=text, capture_output=True, text=True, timeout=60,
@@ -73,7 +72,7 @@ def main() -> None:
             say(f"told {session}")
         else:
             say(f"could not tell {session}: {sent.stderr.strip()[:200]}")
-    except Exception as error:  # noqa: BLE001 - the caller's own work matters more
+    except Exception as error:  # noqa: BLE001
         say(f"could not tell the author: {error}")
 
 

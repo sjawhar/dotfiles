@@ -21,10 +21,6 @@ from unittest import mock
 
 from bounded_launch import BOX_SCOPE_RUNNER, BoundedTestCase, scope_runner, write_executable
 
-# A systemctl for launch's reads of its host scope (BoundedTestCase.scope_result), put first on PATH. It answers `show`,
-# for the properties asked, with answers.json's "early" answer until "delay" s after its first read and with its "late"
-# answer from then on, as the user manager answers for a scope whose end it handles late. It logs each read as early or
-# late, and does nothing for any other command (reset-failed).
 SYSTEMCTL_STUB = """
 import json
 import sys
@@ -51,19 +47,12 @@ if "show" in sys.argv[1:]:
 
 class BoundedLaunch(BoundedTestCase):
     def test_harness_launch_kills_its_group_and_caps_tasks(self) -> None:
-        # The bound itself, made to fire: a child that outlives the timeout while it holds the output pipes, and a
-        # command that starts more tasks than its budget allows.
         pid_file = self.root / "sleeper.pid"
-        # 10 s, not 2: the timeout must fire after the shell wrote the pid file. In a suite run with six workers at a
-        # load average near 600, the 2 s bound fired before the file was written (FileNotFoundError, 2026-11-21 11:05Z,
-        # INFRA-4943), and five runs of this test alone at a load near 460 passed.
         with self.assertRaisesRegex(AssertionError, "process group were killed"):
             self.launch(["/bin/sh", "-c", f"sleep 300 & echo $! > {shlex.quote(str(pid_file))}; wait"], timeout=10)
         sleeper = Path(f"/proc/{int(pid_file.read_text(encoding='ascii'))}/stat")
 
         def gone() -> bool:
-            # One read: a process reaped after an exists() check makes the read fail with ESRCH, which is gone too
-            # (ProcessLookupError in the 14:18Z suite run of 2026-11-17).
             try:
                 return sleeper.read_text(encoding="ascii").rsplit(")", 1)[1].split()[0] == "Z"
             except (ProcessLookupError, FileNotFoundError):
@@ -98,10 +87,6 @@ class BoundedLaunch(BoundedTestCase):
         self.assertGreater(int(result.stdout), 0, "the command could not fork at all")
 
     def test_harness_launch_names_an_oom_kill_and_a_plain_sigkill(self) -> None:
-        # The memory bound made to fire: a child of the command that runs past the limit takes the whole command with
-        # it, the shell that would go on to write a file included, and the failure names the limit; a SIGKILL with no
-        # OOM kill behind it is named as only that (on the host -9; in a box 137, the same as an exit of 137), and an
-        # exit of 137 in a box too.
         self.memory_limit = "64M"
         after = self.root / "after"
         eater = "x = bytearray()\nfor _ in range(400):\n    x += bytearray(1024 * 1024)\n"
@@ -137,13 +122,6 @@ class BoundedLaunch(BoundedTestCase):
         return [(float(at), answer) for at, answer in (line.split() for line in lines)]
 
     def test_harness_launch_names_an_oom_kill_the_user_manager_records_late(self) -> None:
-        # The race of the shims-tests runs that failed at random (50563186319; INFRA-6922): the kernel's group kill ends
-        # the command, and the user manager records Result=oom-kill only when it handles the kernel's notice that the
-        # cgroup's memory events or its population changed, which can come after launch's first read. Until then a read
-        # shows the scope still running (or, from a read that fails, nothing). launch reads until a read shows the scope
-        # ended and names the OOM kill. A read that shows the OOM kill while the manager still stops the scope does not
-        # end the wait, so the scope's failed state is reset only once the scope ended, and the unit does not stay
-        # loaded.
         if scope_runner() == BOX_SCOPE_RUNNER:
             self.skipTest("in an agent box launch names no host scope: shims/systemd-run reports an OOM kill itself")
         oom = {"ActiveState": "failed", "Result": "oom-kill"}
@@ -157,9 +135,6 @@ class BoundedLaunch(BoundedTestCase):
                                  "launch did not read until the scope ended, or read on after it")
 
     def test_harness_launch_names_a_plain_sigkill_once_the_scope_ends_or_its_wait_runs_out(self) -> None:
-        # The control of that wait: a SIGKILL with no OOM kill behind it is still named a plain SIGKILL. launch reads no
-        # more once a read shows the scope ended, and when no read ever shows it, launch stops at its deadline rather
-        # than hang. The deadline is 2 s here, not the harness's own, so the second case runs out its wait quickly.
         if scope_runner() == BOX_SCOPE_RUNNER:
             self.skipTest("in an agent box launch names no host scope: shims/systemd-run reports an OOM kill itself")
         self.scope_result_deadline = 2
@@ -177,10 +152,9 @@ class BoundedLaunch(BoundedTestCase):
             def kill_and_name() -> None:
                 try:
                     self.launch(["/bin/sh", "-c", "kill -KILL $$"], timeout=60)
-                except Exception as error:  # an error other than the failure is named in the assertion below
+                except Exception as error:
                     named.append(f"{type(error).__name__}: {error}")
 
-            # In a thread, so a wait that never ends fails this case by name instead of holding the suite.
             runner = threading.Thread(target=kill_and_name, daemon=True)
             runner.start()
             runner.join(timeout=120)
@@ -190,9 +164,6 @@ class BoundedLaunch(BoundedTestCase):
             self.assertLess(times[-1] - times[0], self.scope_result_deadline + 10, "launch read on past its deadline")
 
     def test_harness_task_limit_counts_only_the_commands_own_tasks(self) -> None:
-        # The failure the per-uid cap had: once a command runs, other processes of this uid start more tasks than the
-        # command's whole limit, and the command must still fork. Under RLIMIT_NPROC at the uid's tasks plus a margin,
-        # such forks failed with EAGAIN.
         self.task_limit = 64
         ready, go = self.root / "ready", self.root / "go"
         child = (
@@ -239,9 +210,6 @@ class BoundedLaunch(BoundedTestCase):
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "32"), result.stderr)
 
     def test_harness_task_limit_stops_a_fork_loop_and_leaves_the_box_forking(self) -> None:
-        # The protection the limit is for, made to fire: a command whose every copy forks again without end, as a shim
-        # that finds itself does, stays at its limit and dies whole at its timeout, while this process, outside its
-        # cgroup, starts more processes than that limit.
         self.task_limit = 64
         where = self.root / "cgroup"
         loop = (
@@ -265,7 +233,7 @@ class BoundedLaunch(BoundedTestCase):
                         if want in Path(f"/proc/{entry.name}/cgroup").read_bytes():
                             found.append(entry.name)
                     except OSError:
-                        pass  # the process exited while /proc was read
+                        pass
             return found
 
         seen: dict[str, object] = {}

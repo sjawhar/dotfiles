@@ -59,7 +59,6 @@ from typing import cast
 
 NAME = "claude-plugins-update"
 STALE_AFTER = timedelta(hours=24)
-# The keys of a declared source that a `claude plugin marketplace add` argument can carry.
 GITHUB_KEYS = {"source", "repo", "ref"}
 LEGION_MARKET = "legion-plugins"
 TEAM_SOURCE = "theorem-labs/verification-skills"
@@ -462,7 +461,6 @@ def main() -> int:
         retiring: set[str] | None = set()
         if canonical_team and LEGACY_IDS & plugins.keys():
             try:
-                # A previous run may have fetched the catalog and then refused the cutover.
                 retiring = pending_legacy_updates(claude, config, plugins)
             except (OSError, ValueError) as error:
                 retiring = None

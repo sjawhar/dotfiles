@@ -30,11 +30,9 @@ from pathlib import Path
 
 DOTFILES = Path(__file__).resolve().parents[2]
 SCRIPT = DOTFILES / "scripts" / "agent-session"
-ENDPOINT = "http://100.64.0.1"  # as the spend setup writes it: svc:spend's tailnet address
+ENDPOINT = "http://100.64.0.1"
 HEADERS = ("OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
            "OTEL_EXPORTER_OTLP_METRICS_HEADERS")
-# The span switches of Claude Code, with the value its launch gives each, which every other launch takes off, and omp's
-# content switch, which every launch takes off.
 CLAUDE_SWITCHES = {
     "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
     "OTEL_LOG_TOOL_DETAILS": "1",
@@ -43,7 +41,7 @@ CLAUDE_SWITCHES = {
 }
 OMP_SWITCH = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
 SWITCHES = (*CLAUDE_SWITCHES, OMP_SWITCH)
-HOST = "box-7"  # the host name each run gets (HOSTNAME, which bash keeps when its environment sets it)
+HOST = "box-7"
 PARENT = "01a13dca-e979-7264-af32-f654ef57a6f5"
 CHILD = "01a179b6-0b94-75ec-ac3b-2a5b132018c0"
 
@@ -73,13 +71,11 @@ class AgentSessionSpendTest(unittest.TestCase):
         (dotfiles / "agent-spend" / "person").write_text("sami@theorem.dev\n")
         executable(dotfiles / "scripts" / "agent-secrets-session", 'exec "$@"')
         shutil.copy(DOTFILES / "scripts" / "agent-spend-env.sh", dotfiles / "scripts" / "agent-spend-env.sh")
-        # No omp runs any session here. agent-session resumes only on that answer (exit 1): a
-        # liveness check that is missing, or exits otherwise, refuses the resume.
         executable(dotfiles / "scripts" / "omp-session-live", "exit 1")
         self.config = self.root / "config"
         (self.config / "agent-spend").mkdir(parents=True)
         (self.config / "agent-spend" / "endpoint").write_text(f"{ENDPOINT}\n")
-        self.token = self.config / "agent-spend" / "token"  # what a setup before the tailnet endpoint left; never read
+        self.token = self.config / "agent-spend" / "token"
         self.sessions = self.config / "agent-spend" / "sessions"
         self.agent = self.root / "omp"
         executable(
@@ -218,11 +214,6 @@ class AgentSessionSpendTest(unittest.TestCase):
         self.assertEqual(self.run_agent({})["THEOREM_PROJECT"], "shared")
 
     def test_tailnet_endpoint_without_token_exports_and_sets_no_header(self) -> None:
-        # An endpoint file and no token file: omp gets the endpoint and the tags, and no header and no content switch
-        # (with it omp put each call's whole conversation on its chat span, which grew with the session past what the
-        # collector takes in one request); an inherited header (an earlier setup's token in omp's traces header, a
-        # generic one Codex's metrics exporter would send to OpenAI) and an inherited content switch are dropped;
-        # Claude Code gets its logs and traces exporters and its span switches, and no content switch of omp's.
         inherited = {h: "Authorization=Bearer old" for h in HEADERS}
         out = self.run_agent({"THEOREM_PROJECT": "rocq-speed", **inherited, OMP_SWITCH: "true"})
         self.assertEqual(out["OTEL_EXPORTER_OTLP_ENDPOINT"], ENDPOINT)
@@ -251,7 +242,6 @@ class AgentSessionSpendTest(unittest.TestCase):
         self.assertNotIn("t0ken", "".join(out.values()))
 
     def test_the_machine_default_in_every_shell_is_not_an_inherited_project(self) -> None:
-        # The setup's env.sh puts the machine's default project in every shell; the working directory still decides.
         (self.config / "agent-spend" / "default-project").write_text("legion\n")
         task_repo = self.root / "src" / "binary-equivalence-example"
         task_repo.mkdir(parents=True)
@@ -274,13 +264,10 @@ class AgentSessionSpendTest(unittest.TestCase):
         )
 
     def test_omp_names_its_machine_once_by_a_name_that_survives_as_a_tag(self) -> None:
-        # The setup's shell line gives every shell host.name: omp keeps that one and adds no second.
         out = self.run_agent(
             {"OTEL_EXPORTER_OTLP_ENDPOINT": ENDPOINT, "OTEL_RESOURCE_ATTRIBUTES": f"theorem.project=rocq-speed,host.name={HOST}"}
         )
         self.assertEqual(out["OTEL_RESOURCE_ATTRIBUTES"], f"host.name={HOST},theorem.project=rocq-speed,theorem.person=sami@theorem.dev")
-        # The setup's rule: 1 to 255 of A-Z a-z 0-9 . _ @ + -, else no host.name at all, never one cut or escaped; a
-        # UTF-8 locale, in which a letter range can take in other letters, changes nothing.
         for host in ("Box-7.tail_1@x+y", "a" * 255):
             out = self.run_agent({"THEOREM_PROJECT": "rocq-speed", "HOSTNAME": host})
             self.assertTrue(out["OTEL_RESOURCE_ATTRIBUTES"].endswith(f",host.name={host}"), host)

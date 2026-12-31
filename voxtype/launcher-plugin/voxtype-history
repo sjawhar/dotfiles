@@ -27,8 +27,6 @@ PASTE = os.path.join(
     "voxtype",
     "voxtype-paste",
 )
-# The launcher must be gone and focus back on the target window before
-# voxtype-paste synthesizes Ctrl+Shift+V.
 PASTE_DELAY_S = "0.3"
 CONTEXT_COPY = 0
 
@@ -47,8 +45,8 @@ def pipe_to(argv, text):
 class Plugin:
     def __init__(self):
         self.stamp = object()
-        self.entries = []  # (ts, text, lowered text), newest first
-        self.shown = []  # text of each result of the last search, by result id
+        self.entries = []
+        self.shown = []
 
     def _reload(self):
         current = stamp()
@@ -110,7 +108,7 @@ def main():
         if request == "Exit":
             break
         if not isinstance(request, dict):
-            continue  # Close, Interrupt: nothing held, nothing running
+            continue
         if "Search" in request:
             plugin.search(request["Search"])
         elif "Activate" in request:

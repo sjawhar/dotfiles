@@ -1,36 +1,4 @@
 #!/usr/bin/env bash
-# fleet-alert: post one notice about this box in #fleet-alerts, through the alert sink's Slack route.
-#
-# Usage: fleet-alert --program NAME --key KEY --message-file PATH|- [--instructions-file PATH]
-#
-# The box's own timers and tools post their notices here, and to no Envoy role or session:
-# dispatch://INFRA-7300's approved R2 has alerts reach each fan through Slack, and no alert route
-# names a fan's role. The route is the one theorem-labs/agent-infra's omp-session-sql/failed.sh
-# posts through (its `post`): a JSON notification, {origin "agent-infra", program, key, state
-# "firing", summary, instructions}, published to the alert sink's Slack topic. The sink posts it in
-# #fleet-alerts as one line, `agent-infra alert from <program>: <summary>` (envoy-cluster/
-# alertsink.go, programPost), and posts one such line per key and UTC day: KEY names the thing
-# that is wrong, so a repeat on the same day is not posted again. superfans/alert-areas.yaml gives
-# the post its fan by PROGRAM. The summary is the message's first 600 characters; the
-# instructions reach the sink's Envoy record alone, not the post.
-#
-# Where it publishes, and as whom: the alert sink's Slack topic and the account the sink lets
-# publish, the same two values failed.sh names (SLACK_TOPIC and ALERT_PUBLISHER's default). They
-# are defaults here so that every box that runs this repository posts, the dev boxes and the agent
-# boxes alike, with nothing to install: neither is a secret, and this repository already names both
-# the project and the account (devbox/sami-devbox-check's ACCOUNT). FLEET_ALERT_TOPIC
-# (projects/<project>/topics/<topic>) and FLEET_ALERT_PUBLISHER override them for another
-# deployment. Like failed.sh, it mints an access token for the publisher from the Application
-# Default Credentials, and falls back to the Application Default Credentials' own token when that
-# mint fails (a box whose credentials are the publisher's own, as an agent box's metadata relay
-# serves, cannot mint its own token that way) or the publisher is set empty. The publisher mint
-# gets FLEET_ALERT_MINT_SECONDS (default 60 s); the fallback mint and publish get 20 s each.
-#
-# Exit 0 when Pub/Sub took the message. Exit 1 when it was not published: one line on stderr that
-# starts `fleet-alert: NOT POSTED: ` and says why, and one line appended to the refusal log
-# (FLEET_ALERT_REFUSALS, default ~/.local/state/fleet-alert/refusals.log: its UTC time, the
-# program, the key and why), whose line count is the number of notices this machine's user could
-# not post. Exit 2 on a usage error. It never prints a token.
 set -uo pipefail
 
 usage() { printf 'usage: fleet-alert --program NAME --key KEY --message-file PATH|- [--instructions-file PATH]\n' >&2; exit 2; }
@@ -48,7 +16,6 @@ while (($#)); do
 done
 [[ -n $program && -n $key && -n $message_file ]] || usage
 
-# not_posted WHY: say WHY on stderr, count it in the refusal log, and exit 1.
 refusals=${FLEET_ALERT_REFUSALS:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/fleet-alert/refusals.log}
 not_posted() {
   local count='' note
@@ -86,8 +53,6 @@ fi
 for tool in gcloud jq timeout; do
   command -v "$tool" > /dev/null 2>&1 || not_posted "no $tool on PATH"
 done
-# jq reads the message on stdin and cuts it by characters, whatever the caller's locale: a timer runs
-# in the C locale, where bash's own cut counts bytes and could split a character.
 payload=$(printf '%s' "$message" | jq -cRs --arg program "$program" --arg key "$key" \
   --arg instructions "$instructions" \
   '{origin: "agent-infra", program: $program, key: $key, state: "firing", summary: .[0:600], instructions: $instructions}') ||

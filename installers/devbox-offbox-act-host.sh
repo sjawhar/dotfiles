@@ -1,20 +1,4 @@
 #!/bin/bash
-# Install the pinned acting half of the off-box watch ON the machine it acts on.
-#
-# Standalone installer (like devbox-offbox-watch.sh) -- not sourced by install.sh. Run it on
-# sami-devbox, the machine being watched; the watch itself runs elsewhere.
-#
-# Why a pinned copy exists at all: the watch on sami-rocqperf ships scripts/devbox-offbox-act over
-# ssh stdin, so the two halves can never be a publish apart. The watch in the dispatch cluster
-# cannot do that (dispatch://INFRA-993): its key in this machine's authorized_keys carries a forced
-# command, and a forced command gets no stdin of its own. So the host holds a copy, this installs
-# it, and an update is a deliberate run of this installer -- never a publish of the dotfiles.
-#
-# It pins the acting scripts and prints the restricted key line. With --public-key FILE it also
-# writes its own authorized_keys, read only by the separate tailnet OpenSSH listener on 2222.
-# Its key directory is created by the listener deployment, root-owned 0755 on the boot disk.
-# Installing a public key needs root or passwordless sudo; the acting scripts stay user-owned.
-# It never changes ~/.ssh/authorized_keys, the primary SSH service, or any tailnet setting.
 set -euo pipefail
 
 name=devbox-offbox-act-host
@@ -23,25 +7,6 @@ host="${DEVBOX_OFFBOX_HOST:-sami-devbox}"
 install_dir="${DEVBOX_OFFBOX_ACT_DIR:-/mnt/durable/sami/offbox-act}"
 authorized_keys_dir="${DEVBOX_OFFBOX_AUTHORIZED_KEYS_DIR:-/etc/ssh/offbox-watch}"
 
-# The addresses the key may be used from, for the line this prints. A tailnet node that joins
-# ephemerally has a new address every run, so there is no list to write: the cluster job's sidecar
-# is therefore a persistent node, and `--from <its address>` is read once with
-# `tailscale ip -4 <node name>`. This script never invents one, and it never prints a `from=` that
-# is not a restriction.
-#
-# Every element is PARSED, in both families, rather than compared against one spelling of one
-# range. On 2026-11-05 a substring check for `100.64.0.0/10` accepted `fd7a:115c:a1e0::/48` (the
-# same tailnet in IPv6), `100.64.0.0/9`, `100.64.0.0/8`, `0.0.0.0/0`, `*` and `TODO`, and printed
-# each as "only <value> may use the key at all" (the INFRA lead's gate of agent-infra#2194). A
-# `from=` that admits every node on the tailnet is not a restriction, and a printed line claiming
-# it is, is worse than no line.
-#
-# So an element must be ONE address -- bare, or a /32 or /128 of it -- which is what a node has:
-# a range is refused whatever its size, a name is refused because a name is not an address, and
-# anything unparseable is refused. Loopback is refused too, added with the 2222 listener: the
-# connection arrives through Tailscale's proxy, so a receiver-side loopback address is what the
-# transport looks like, not what the caller is, and pinning to it would admit anything that
-# reaches the listener by that route.
 from=""
 public_key=""
 while (( $# )); do
@@ -57,9 +22,6 @@ if [[ -n "$public_key" && -z "$from" ]]; then
     exit 2
 fi
 if [ -n "$from" ]; then
-    # Checked and normalised in one step: sshd's `from=` is a comma-separated list, and a person
-    # who passes two addresses with a space between them must not get a line sshd reads as one
-    # malformed pattern.
     if ! from="$(python3 - "$from" <<'EOF'
 import ipaddress
 import sys
@@ -121,8 +83,6 @@ for file in devbox-offbox-act devbox-offbox-probe; do
     [ -r "$here/scripts/$file" ] || { echo "$name: no $here/scripts/$file" >&2; exit 1; }
 done
 
-# OpenSSH resolves the key path and checks every ancestor through /. Verify that same chain
-# before installing anything; never repair a shared directory's permissions for this listener.
 root=()
 if [[ -n "$public_key" ]]; then
     if [[ ! -d "$authorized_keys_dir" ]]; then
@@ -160,13 +120,9 @@ commit="$(cd "$here" && GIT_OPTIONAL_LOCKS=0 git log -1 --format=%H -- scripts/d
 
 mkdir -p "$install_dir"
 for file in devbox-offbox-act devbox-offbox-probe; do
-    # Written to a temporary file and renamed, so a key's forced command never reads half a file.
     install -m 0555 "$here/scripts/$file" "$install_dir/$file.new"
     mv "$install_dir/$file.new" "$install_dir/$file"
 done
-# The record of what is installed, written beside the files. 0444, and written through a
-# temporary name, so running this installer again replaces it instead of failing on the
-# read-only file it left last time.
 {
     echo "installed=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "commit=$commit"
@@ -184,8 +140,6 @@ else
     key_line="restrict,command=\"$install_dir/devbox-offbox-act --forced\" ssh-ed25519 $key_data devbox-offbox-watch@dispatch-cluster"
 fi
 if [[ -n "$public_key" ]]; then
-    # sshd opens this public file as the login user: root-owned 0600 would be unreadable.
-    # Only root can replace it in the verified directory. No listener is started here.
     printf '%s\n' "$key_line" | "${root[@]}" install -o root -g root -m 0644 \
         /dev/stdin "$authorized_keys_dir/authorized_keys.new"
     "${root[@]}" mv -f "$authorized_keys_dir/authorized_keys.new" "$authorized_keys_dir/authorized_keys"

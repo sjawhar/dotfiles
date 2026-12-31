@@ -57,7 +57,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 MARKER = '"customType":"experiments"'
-SHIPPED = 1790877600  # 2026-10-01T18:00Z: the extension's first draws; older files carry none
+SHIPPED = 1790877600
 EXCLUDE_DEFAULT = r"^-tmp-(agentc-1508|exp-verify)"
 UUID_RE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 
@@ -196,7 +196,6 @@ def load_turns(message_paths, sessions):
                 sids += r.get("also_in") or []
             for sid in sids:
                 if sid in sessions and at >= utc(sessions[sid]["since"]):
-                    # Two rows of one session at one time are two turns: the id carries the text.
                     digest = hashlib.sha256(r["text"].encode()).hexdigest()[:12]
                     turns.append({"id": f"{sid}|{r['ts']}|{digest}", "sid": sid, "text": r["text"][:1500]})
     return list({t["id"]: t for t in turns}.values())
@@ -244,7 +243,6 @@ async def label_turns(turns, cache_path, jev_labels_path=None, model="default", 
     sem = asyncio.Semaphore(concurrency)
 
     async def run(chunk):
-        # Short positional ids: the model drops the timestamp half of "<session>|<ts>".
         prompt = "\n\n".join(f"--- id t{i}\n{t['text']}" for i, t in enumerate(chunk))
         async with sem:
             for _ in range(3):
