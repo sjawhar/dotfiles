@@ -329,6 +329,43 @@ class GhPublicRead(BoundedTestCase):
                         self.assertNotIn("password=", result.stdout)
                         self.assertIn("no App installation for owner upstream", result.stderr)
 
+    def test_gits_request_on_the_sessions_route_takes_no_placeholder_token_for_the_callers(self) -> None:
+        """scripts/agent-session exports an include of gh-app-routes.gitconfig, after which git asks
+        `!gh-app-token agent` itself, not through shims/gh. gh-app-token took the placeholder token of
+        scripts/gh-agent-config in GH_TOKEN or GITHUB_TOKEN, white space around it too, for the caller's and gave it to
+        git as the password, as the shim's hand-off once did. gh-app-token now skips it, as the shim drops it, and takes
+        the next variable's token where there is one. The controls: a caller's own token, and no token. GIT_TRACE
+        shows that git ran gh-app-token itself and no gh."""
+        placeholder = placeholder_login()[1]
+        routes = DOTFILES / "gh-app-routes.gitconfig"
+        env = {**self.agent, "GIT_TRACE": "1", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "include.path",
+               "GIT_CONFIG_VALUE_0": str(routes)}
+        for owner, own, want in (
+            ("sjawhar", {"GH_TOKEN": placeholder}, "password=broker-token-sjawhar"),
+            ("upstream", {"GH_TOKEN": placeholder}, ""),
+            ("sjawhar", {"GH_TOKEN": "", "GITHUB_TOKEN": f" {placeholder}\t"}, "password=broker-token-sjawhar"),
+            ("upstream", {"GITHUB_TOKEN": f"{placeholder} "}, ""),
+            ("upstream", {"GH_TOKEN": placeholder, "GITHUB_TOKEN": "caller-token"}, "password=caller-token"),
+            ("upstream", {"GH_TOKEN": "caller-token"}, "password=caller-token"),
+            ("sjawhar", {}, "password=broker-token-sjawhar"),
+            ("upstream", {}, ""),
+        ):
+            with self.subTest(owner=owner, own=own):
+                self.forget_the_calls()
+                result = self.launch(["git", "credential", "fill"], cwd=self.root, env={**env, **own},
+                                     input=f"protocol=https\nhost=github.com\npath={owner}/project.git\n\n", timeout=60)
+                self.assertEqual(self.calls(self.helper_log), ["agent get"], result.stderr)
+                self.assertIn("gh-app-token agent", result.stderr)
+                self.assertNotIn("git-credential", result.stderr)
+                self.assertNotIn(placeholder, result.stdout)
+                if want:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(want, result.stdout.splitlines())
+                else:
+                    self.assertEqual(result.returncode, 128, result.stderr)
+                    self.assertNotIn("password=", result.stdout)
+                    self.assertIn("no App installation for owner upstream", result.stderr)
+
     def test_an_exported_empty_token_does_not_stop_knives_from_routing_the_call(self) -> None:
         """gh reads an exported empty GH_TOKEN or GITHUB_TOKEN as unset; knives read an empty GH_TOKEN as the caller's
         own and routed nothing, so gh ran on the agent config's placeholder and GitHub answered 401. An empty GH_TOKEN
@@ -796,7 +833,7 @@ class GhPublicRead(BoundedTestCase):
                     self.refused_before_gh(result, f"{hosts} is not the file scripts/gh-agent-config writes")
                     self.assertIn(f"{hosts} is a directory", result.stderr)
                     self.assertNotIn("rm -r", result.stderr)
-                    self.assertEqual(sorted(path.name for path in agent.iterdir()), ["config.yml", "hosts.yml"])
+                    self.assertEqual(sorted(path.name for path in agent.iterdir()), ["hosts.yml"])
                     self.assertEqual((list(hosts.iterdir()), list(elsewhere.iterdir())), ([], []))
             if hosts.is_symlink():
                 hosts.unlink()
@@ -810,6 +847,105 @@ class GhPublicRead(BoundedTestCase):
             self.assertEqual(self.calls(self.gh_log), [f"token={READ_TOKEN} public_read=1 args={through_knives(READ)}"])
             self.assertNotEqual((agent / "hosts.yml").read_bytes(), login)
             self.assertEqual((person / "hosts.yml").read_bytes(), login)
+
+    def test_scripts_gh_agent_config_writes_over_no_login_gh_reads_as_the_persons(self) -> None:
+        """gh reads the person's gh config at XDG_CONFIG_HOME/gh cleaned as text (other/link/.. is other), while a file
+        read follows the link and goes up from its target. A review set XDG_CONFIG_HOME to other/link/.., the link
+        pointing at .config/gh, and made the agent config a link to other/gh, where gh found the person's login:
+        scripts/gh-agent-config compared the agent config with .config/gh alone, and replaced that login. Another made
+        the agent config a link to a directory named gh and a newline: $(pwd -P) dropped the newline, and the generator
+        replaced the login in gh beside it. scripts/gh-agent-config now writes nothing where the agent config is the
+        person's gh config directory by either reading, or where its path holds a newline, which no caller that reads
+        the printed path as a line keeps; shims/gh refuses the call, also where the gh beside it holds the placeholder
+        login alone, as it gives gh no other directory than the one it checked. The control: the agent config a
+        directory of its own under the same XDG_CONFIG_HOME, which gets the placeholder, and the person's login stays."""
+        login = b"github.com:\n    user: some-person-login\n    oauth_token: gho_fake-person-token\n"
+        layout = self.root / "layout"
+        config, other = layout / ".config", layout / "other"
+        made = self.root / "made"
+        made.mkdir()
+
+        def generate(xdg: str) -> subprocess.CompletedProcess[str]:
+            return self.launch([str(DOTFILES / "scripts" / "gh-agent-config")], cwd=self.root, timeout=60,
+                               env={"PATH": "/usr/bin:/bin", "HOME": str(self.home), "XDG_CONFIG_HOME": xdg})
+
+        self.assertEqual(generate(str(made)).returncode, 0)
+        placeholder = (made / "gh-agent" / "hosts.yml").read_bytes()
+
+        def person_at(path: Path, hosts: bytes = login) -> Path:
+            path.mkdir(parents=True)
+            _ = (path / "config.yml").write_bytes(b'version: "1"\n')
+            _ = (path / "hosts.yml").write_bytes(hosts)
+            return path / "hosts.yml"
+
+        def refused(xdg: str, hosts: Path, written: bytes, why: str) -> None:
+            inode = hosts.stat().st_ino
+            with self.subTest(xdg=xdg, run="scripts/gh-agent-config"):
+                result = generate(xdg)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn(why, result.stderr)
+                self.assertEqual((hosts.read_bytes(), hosts.stat().st_ino), (written, inode))
+            for argv in (READ, ["auth", "status"]):
+                with self.subTest(xdg=xdg, argv=argv):
+                    self.forget_the_calls()
+                    result = self.gh(argv, {**self.agent, "XDG_CONFIG_HOME": xdg})
+                    self.refused_before_gh(result, "is not the file scripts/gh-agent-config writes")
+                    self.assertEqual((hosts.read_bytes(), hosts.stat().st_ino), (written, inode))
+
+        (config / "gh").mkdir(parents=True)
+        hosts = person_at(other / "gh")
+        (other / "link").symlink_to(config / "gh")
+        (config / "gh-agent").symlink_to(other / "gh")
+        refused(f"{other / 'link'}/..", hosts, login, "is the person's gh config directory")
+        (config / "gh-agent").unlink()
+        _ = hosts.write_bytes(login)
+        with self.subTest(control="the agent config a directory of its own"):
+            result = generate(f"{other / 'link'}/..")
+            self.assertEqual((result.returncode, result.stdout), (0, f"{os.path.realpath(config / 'gh-agent')}\n"),
+                             result.stderr)
+            self.assertEqual((config / "gh-agent" / "hosts.yml").read_bytes(), placeholder)
+            self.assertEqual(hosts.read_bytes(), login)
+        shutil.rmtree(layout)
+        for name, written in (("a login", login), ("the placeholder login alone", placeholder)):
+            hosts = person_at(config / "gh", written)
+            _ = person_at(config / "gh\n", placeholder)
+            (config / "gh-agent").symlink_to("gh\n")
+            with self.subTest(beside=name):
+                refused(str(config), hosts, written, "holds a newline")
+                self.assertEqual((config / "gh\n" / "hosts.yml").read_bytes(), placeholder)
+            shutil.rmtree(layout)
+
+    def test_scripts_gh_agent_config_moves_its_file_into_no_directory_made_after_its_check(self) -> None:
+        """scripts/gh-agent-config writes nothing where hosts.yml is a directory, and checks that before it writes its
+        temporary file. A review made the directory, or a link to one, in that time, with a chmod that ran the real one
+        first: mv -f moved the temporary file into it, and the generator exited 0. With mv -T the file goes to the path
+        itself: over a link, which then is the placeholder file, and not over a directory, where mv fails and the
+        generator's exit trap removes the file."""
+        xdg, elsewhere = self.root / "race", self.root / "race-elsewhere"
+        agent = xdg / "gh-agent"
+        hook = self.root / "race-bin"
+        _ = write_executable(hook / "chmod", '#!/bin/sh\n/usr/bin/env PATH=/usr/bin:/bin chmod "$@" || exit\n'
+                             'case "$RACE" in dir) mkdir "$RACE_AT" ;; link) ln -s "$RACE_TO" "$RACE_AT" ;; esac\n')
+        for race in ("dir", "link"):
+            shutil.rmtree(xdg, ignore_errors=True)
+            shutil.rmtree(elsewhere, ignore_errors=True)
+            agent.mkdir(parents=True)
+            elsewhere.mkdir()
+            with self.subTest(race=race):
+                result = self.launch([str(DOTFILES / "scripts" / "gh-agent-config")], cwd=self.root, timeout=60,
+                                     env={"PATH": f"{hook}:/usr/bin:/bin", "HOME": str(self.home),
+                                          "XDG_CONFIG_HOME": str(xdg), "RACE": race,
+                                          "RACE_AT": str(agent / "hosts.yml"), "RACE_TO": str(elsewhere)})
+                self.assertEqual([path.name for path in agent.iterdir() if path.name.startswith(".hosts.yml.")], [])
+                self.assertEqual(list(elsewhere.iterdir()), [])
+                hosts = agent / "hosts.yml"
+                if race == "dir":
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(list(hosts.iterdir()), [])
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse(hosts.is_symlink())
+                    self.assertIn(PLACEHOLDER_TOKEN, hosts.read_text(encoding="utf-8"))
 
     def test_the_placeholder_token_in_gh_token_or_github_token_is_no_token_of_the_callers(self) -> None:
         """The placeholder token of scripts/gh-agent-config, exported in GH_TOKEN or GITHUB_TOKEN, went out to GitHub

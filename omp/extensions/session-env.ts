@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
@@ -92,15 +92,33 @@ const SCRIPTS = path.join(path.dirname(realpathSync(import.meta.path)), "..", ".
 const GH_AGENT_CONFIG = path.join(SCRIPTS, "gh-agent-config");
 const ON_GOOGLE_VM = path.join(SCRIPTS, "on-google-vm");
 
+// scripts/gh-agent-config prints the directory it wrote and a newline. Only that newline goes: a directory's name may
+// end in white space, and trim() had a link to "gh " give the person's gh.
+function writtenGhConfig(script: string, args: string[], env: NodeJS.ProcessEnv): string | undefined {
+	try {
+		const printed = execFileSync(script, args, { env, encoding: "utf8", timeout: 10_000 });
+		return printed.length > 1 && printed.endsWith("\n") ? printed.slice(0, -1) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export function agentGhConfigDir(env: NodeJS.ProcessEnv = process.env, script = GH_AGENT_CONFIG): string | undefined {
 	const userDir = path.join(env.XDG_CONFIG_HOME || path.join(env.HOME || homedir(), ".config"), "gh");
 	const current = env.GH_CONFIG_DIR;
 	if (current && path.resolve(current) !== path.resolve(userDir)) return current;
+	const agentDir = writtenGhConfig(script, [], env);
+	if (agentDir !== undefined) return agentDir;
+	// The script refuses an agent directory that is the person's, or that holds a directory named hosts.yml. A gh run
+	// past shims/gh reads GH_CONFIG_DIR: unset, or the person's, it read the person's login. A new private directory gets
+	// the placeholder login, or, where even that is not written, holds no login at all.
+	let own: string;
 	try {
-		return execFileSync(script, { env, encoding: "utf8", timeout: 10_000 }).trim() || undefined;
+		own = mkdtempSync(path.join(tmpdir(), "gh-agent-"));
 	} catch {
 		return undefined;
 	}
+	return writtenGhConfig(script, [own], env) ?? own;
 }
 
 export function agentGoogleCredentials(env: NodeJS.ProcessEnv = process.env, onGoogleVm = ON_GOOGLE_VM): string | undefined {

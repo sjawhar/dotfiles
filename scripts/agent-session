@@ -112,7 +112,14 @@ if [[ -z "${GH_CONFIG_DIR:-}" || "${GH_CONFIG_DIR%/}" == "$user_gh_cfg" ]]; then
     if gh_cfg="$("$DOTFILES_DIR/scripts/gh-agent-config")"; then
         export GH_CONFIG_DIR="$gh_cfg"
     else
-        echo "agent-session: scripts/gh-agent-config failed; GH_CONFIG_DIR is not set, so only shims/gh keeps gh off the user's login" >&2
+        # scripts/gh-agent-config refuses an agent gh config directory that is the person's, or that holds a directory
+        # named hosts.yml (it says why above). A gh run past shims/gh, by its absolute path, reads GH_CONFIG_DIR: unset,
+        # or the person's, it read the person's login. The session gets a new private directory with the placeholder
+        # login, or, where even that is not written, with no login at all.
+        gh_tmp="$(mktemp -d)"
+        gh_cfg="$("$DOTFILES_DIR/scripts/gh-agent-config" "$gh_tmp")" || gh_cfg="$gh_tmp"
+        export GH_CONFIG_DIR="$gh_cfg"
+        echo "agent-session: scripts/gh-agent-config refused the agent gh config directory, so GH_CONFIG_DIR is $gh_cfg, a new private directory that holds no login of the person's; shims/gh refuses each agent call until the agent gh config directory is fixed" >&2
     fi
 fi
 

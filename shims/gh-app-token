@@ -11,7 +11,8 @@ Git credential-helper usage (wired up in gh-app-routes.gitconfig):
   gh-app-token <profile> get
 
 A `get` for github.com answers with the caller's GH_TOKEN, else GITHUB_TOKEN (an empty value
-counts as unset), as gh does, for every owner, an owner the App does not cover included: the
+counts as unset, as gh reads it, and so does the placeholder token of scripts/gh-agent-config,
+as shims/gh drops it), for every owner, an owner the App does not cover included: the
 caller chose that identity or inherited it (caller_token), and GitHub records the push as it.
 Before it answers, the helper asks no broker and no secretsd and reads no token cache, and
 refuse-owner does not apply: it guards the App's own tokens, and a caller's token reaches the
@@ -1391,6 +1392,9 @@ def read_credential_request() -> dict[str, str]:
 
 
 CALLER_TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN")
+# The placeholder token scripts/gh-agent-config writes into an agent's gh config (keep it the same as there): GitHub
+# answers it with 401, so it is no token of the caller's.
+AGENT_PLACEHOLDER_TOKEN = "agent-session-placeholder-not-a-token.gh-must-run-through-dotfiles-shims-gh"
 
 
 class CallerToken(NamedTuple):
@@ -1402,6 +1406,10 @@ def caller_token() -> CallerToken | None:
     """The token the caller exported, with its variable's name, read as gh reads it: GH_TOKEN,
     else GITHUB_TOKEN, an empty value counting as unset. None when neither holds one.
 
+    The placeholder token of scripts/gh-agent-config, white space around it too, counts as unset, as
+    shims/gh drops it: git asks this helper itself where scripts/agent-session exports the include of
+    gh-app-routes.gitconfig, and a review's git got that token as its password.
+
     Any git that inherits such a token gets it as its password for any owner, so its request for an
     owner the App does not cover gets that password, not the refusal: an exception to that refusal
     (module docstring), kept on purpose. This helper cannot tell a token the caller chose from one
@@ -1410,7 +1418,7 @@ def caller_token() -> CallerToken | None:
     the installation's own repositories, and writes nothing in another owner's."""
     for variable in CALLER_TOKEN_VARIABLES:
         token = os.environ.get(variable, "")
-        if token:
+        if token and token.strip(" \t\n\r\v\f") != AGENT_PLACEHOLDER_TOKEN:
             return CallerToken(variable=variable, token=token)
     return None
 
