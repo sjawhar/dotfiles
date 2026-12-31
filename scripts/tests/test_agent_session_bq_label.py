@@ -139,6 +139,14 @@ class AgentSessionBqLabel(BqLabelCase):
                 with self.subTest(args=args):
                     self.assertEqual(self.bq(*args, OMP_SESSION_ID=SID), ["query", CAP, *args[1:]])
 
+    def test_a_session_label_in_a_file_gets_no_second_one(self) -> None:
+        labels, rc = self.root / "labels", self.root / "labels.rc"
+        labels.write_text("--label\nsession:mine\n", encoding="utf-8")
+        rc.write_text("[query]\nlabel = session:mine\n", encoding="utf-8")
+        for args, env in ((["query", f"--flagfile={labels}", SQL], {}), (["query", SQL], {"BIGQUERYRC": str(rc)})):
+            with self.subTest(args=args, env=env):
+                self.assertEqual(self.bq(*args, OMP_SESSION_ID=SID, **env), ["query", CAP, *args[1:]])
+
     def test_another_label_on_the_command_line_is_kept_beside_it(self) -> None:
         self.assertEqual(self.bq("query", "--label=team:x", SQL, OMP_SESSION_ID=SID),
                          ["query", LABEL, CAP, "--label=team:x", SQL])
@@ -233,6 +241,67 @@ class AgentSessionBqLabel(BqLabelCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual(result.stdout.split("\0")[:-1], [*before, "query", LABEL, SQL])
                 self.assertNotRegex(result.stderr, "bq shim|shims/bq")
+
+    def test_the_value_of_an_option_is_not_an_option(self) -> None:
+        """bq 2.1.42 takes the limit of 7 from strict.rc in the cases without CAP, and no limit in the others."""
+        strict, other, flags = self.root / "strict.rc", self.root / "other.rc", self.root / "flags"
+        limits = self.root / "limits"
+        strict.write_text("[query]\n--maximum_bytes_billed=7\n", encoding="utf-8")
+        limits.write_text("--maximum_bytes_billed=7\n", encoding="utf-8")
+        other.write_text("", encoding="utf-8")
+        flags.write_text(f"--request_reason\n--bigqueryrc={other}\n", encoding="utf-8")
+        limit, rc = "--maximum_bytes_billed=7", {"BIGQUERYRC": str(strict)}
+        for before, after, env, added in (
+                (["--request_reason", f"--bigqueryrc={other}"], [], rc, []),
+                ([f"--flagfile={flags}"], [], rc, []),
+                ([f"--request_reason=--bigqueryrc={other}"], [], rc, []),
+                (["--request_reason", limit], [], {}, [CAP]),
+                ([], ["--display_name", limit], {}, [CAP]),
+                (["--undefok=maximum_bytes_billed", limit], [], {}, [CAP]),
+                ([], ["--undefok", "flagfile", f"--flagfile={limits}"], {}, [CAP])):
+            with self.subTest(before=before, after=after):
+                self.assertEqual(self.bq(*before, "query", *after, SQL, OMP_SESSION_ID=SID, **env),
+                                 [*before, "query", LABEL, *added, *after, SQL])
+
+    def test_a_flagfile_can_end_with_an_option_that_takes_the_next_argument(self) -> None:
+        flags = self.root / "flags"
+        for option, value in (("--project_id", "my-project"), ("--request_reason", "query"),
+                              ("--bigqueryrc", "none.rc")):
+            with self.subTest(option=option):
+                flags.write_text(f"{option}\n", encoding="utf-8")
+                before = [f"--flagfile={flags}", value]
+                self.assertEqual(self.bq(*before, "query", SQL, OMP_SESSION_ID=SID),
+                                 [*before, "query", LABEL, CAP, SQL])
+                self.assertEqual(self.bq(*before, "ls", OMP_SESSION_ID=SID), [*before, "ls"])
+
+    def test_a_query_after_a_lone_double_dash_gets_the_label_and_the_cap(self) -> None:
+        for before in (["--"], ["--", "--project_id", "my-project"], ["--quiet", "--", "--"]):
+            with self.subTest(before=before):
+                self.assertEqual(self.bq(*before, "query", SQL, OMP_SESSION_ID=SID),
+                                 [*before, "query", LABEL, CAP, SQL])
+
+    def test_a_flagfile_that_holds_the_command_or_is_a_pipe_comes_from_the_shim(self) -> None:
+        """The stand-in puts the lines of a flagfile that it gets from the shim in the place of the argument."""
+        executable(self.bin / "bq", 'for arg in "$@"; do case "$arg" in --flagfile=/proc/*) while read -r line; do '
+                                    '[[ -z "$line" ]] || printf "%s\\0" "$line"; done <"${arg#*=}" ;; '
+                                    '*) printf "%s\\0" "$arg" ;; esac; done')
+        flags, limit = self.root / "flags", "--maximum_bytes_billed=7"
+        for text, command, expected in (
+                ("query\n", f"bq --flagfile={flags} x", ["query", LABEL, CAP, "x"]),
+                ("--quiet\n# comment\nquery\n--dry_run\nx\n", f"bq --flagfile {flags}",
+                 ["--quiet", "query", LABEL, CAP, "--dry_run", "x", "--flagfile="]),
+                (f"query\n{limit}\n", f"bq --flagfile={flags} x", ["query", LABEL, limit, "x"]),
+                ("--project_id\n", f"bq --flagfile=<(cat {flags}) p query x",
+                 ["--project_id", "p", "query", LABEL, CAP, "x"]),
+                (f"{limit}\n", f"bq query --flagfile=/dev/stdin x < <(cat {flags})", ["query", LABEL, limit, "x"]),
+                ("--quiet\n--flagfile=/dev/stdin\n", f"bq --flagfile={flags} x < <(echo query)",
+                 ["--quiet", "query", LABEL, CAP, "x"]),
+                ("--quiet\n", f"bq --flagfile=/dev/stdin ls < <(cat {flags})", ["--quiet", "ls"])):
+            with self.subTest(text=text, command=command):
+                flags.write_text(text, encoding="utf-8")
+                result = self.run_in_session(f"export OMP_SESSION_ID={SID}; {command}")
+                self.assertEqual((result.returncode, result.stdout.split("\0")[:-1]), (0, expected), result.stderr)
+                self.assertNotIn("shims/bq", result.stderr)
 
     def test_bq_writes_to_the_callers_stdout_and_its_exit_status_is_kept(self) -> None:
         executable(self.bin / "bq", "trap '' PIPE; echo one || exit 1; sleep 0.2; echo two || exit 1")
