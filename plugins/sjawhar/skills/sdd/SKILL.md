@@ -5,9 +5,9 @@ description: "Use when building a large project autonomously with subagents (sev
 
 # Subagent-driven development
 
-Run Legion's workflow inside this session as the architect of one issue, from planning through its production check. Each task gets a lead: a `task` subagent that builds it with its own subagents, has its own tester and reviewer check it, and lands it. You plan, unblock and accept.
+Run Legion's workflow inside this session as the architect of one issue, from planning through its close. Each task gets a lead: a `task` subagent that builds it with its own subagents, has its own tester and reviewer check it, and lands it. You plan, unblock and accept.
 
-**Done when:** each requirement works at the merged head in production, the issue is `done`, and the final audit finds nothing open; or when only an open ask waits for a person's answer.
+**Done when:** the work for each requirement is merged and live (`post-merge`), the issue is `done`, and the final audit finds nothing open; or when only an open ask waits for a person's answer.
 
 Where a stock workflow skill (`subagent-driven-development`, `executing-plans`) disagrees with this one, follow this one.
 
@@ -46,7 +46,7 @@ Before the first lead starts and after each plan change, `task(agent="astra")` r
 
 - **Each lead runs its own loop.** Its tester and reviewer report to it, and it fixes what they find. Relay nothing between a lead and its agents.
 - **Answer only what needs the architect:** a lead's missing fact (`NEEDS_CONTEXT`), a plan change, your acceptance. Answer from the spec and the record. Ask the issue owner only for their authority, taste or risk appetite, with a Dispatch ask, and keep every other task moving while it waits. Authorized work needs no second approval.
-- **Do no task work yourself:** no edits, builds, deploys, merges, worktrees, task measurements, or research past the record. Your own runs are your acceptance and the production check. A failing task goes back to its lead with the evidence.
+- **Do no task work yourself:** no edits, builds, deploys, merges, worktrees, task measurements, or research past the record. Your own runs are your acceptance. A failing task goes back to its lead with the evidence.
 - **Before you end a turn, start every task that can start.** Until the issue is `done`, end a turn only while subagents run or while only a person's answer is left. Subagent results arrive on their own: run no sleep or polling loop.
 - **Message a person or a session only** with a question, a plan change, your acceptance or the close.
 

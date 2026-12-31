@@ -2,7 +2,7 @@
 
 Rewrite or shorten a skill so that it keeps each rule an agent needs and loses the rest.
 
-**Done when:** steps 1, 2 and 4 pass on each skill you rewrite, step 3 passes on the skills it selects, each step's output is in the commit message or the pull request, and the week of checks after it merges is posted.
+**Done when:** steps 1, 2 and 4 pass on each skill you rewrite, step 3 passes on the skills it selects, and each step's output is in the commit message or the pull request.
 
 - **Have fresh agents run steps 1 and 2, never you:** an author does not see the gaps in their own text.
 
@@ -104,6 +104,4 @@ It counts explicit `read` calls only.
 1. **Run `check_skill.py`** on each skill, as SKILL.md's "Step 5: Check the skill" says.
 2. **Move a rule that would not fit** into a reference, with its whole block, named at its step.
 3. **Never go over the limits** `check_skill.py --help` gives to keep a rule.
-4. **Watch the week after it merges.** Run the check on each rewritten skill daily for a week, logging its sizes to `~/.cache/skill-sizes.tsv` (`check_skill.py --help` gives the option): rewritten instruction files regrow.
-5. **Post the week's rows** on the rewrite's pull request.
-6. **Shrink a skill that goes over a limit** as SKILL.md, "Step 4: Remove rules", says.
+4. **Shrink a skill that goes over a limit** as SKILL.md, "Step 4: Remove rules", says.
