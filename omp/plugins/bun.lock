@@ -150,7 +150,7 @@
 
     "@silvia-odwyer/photon-node": ["@silvia-odwyer/photon-node@0.3.4", "", {}, "sha512-bnly4BKB3KDTFxrUIcgCLbaeVVS8lrAkri1pEzskpmxu9MdfGQTy8b8EgcD83ywD3RPMsIulY8xJH5Awa+t9fA=="],
 
-    "@sjawhar/opencode-knives": ["@sjawhar/opencode-knives@github:sjawhar/knives#30abc12", {}, "sjawhar-knives-30abc12", "sha512-8pCPR0/n04L0FqVRfeD9g78nY+XvivsNDTV9dIcfPmld12pYIJfp9Qc3jXeuKighnlHcpWGcamH540tjrNsS3A=="],
+    "@sjawhar/opencode-knives": ["@sjawhar/opencode-knives@github:sjawhar/knives#30abc124", {}, "sjawhar-knives-30abc124", "sha512-8pCPR0/n04L0FqVRfeD9g78nY+XvivsNDTV9dIcfPmld12pYIJfp9Qc3jXeuKighnlHcpWGcamH540tjrNsS3A=="],
 
     "@sjawhar/pi-dispatch": ["@sjawhar/pi-dispatch@1.1.34", "", {}, "sha512-7qTXTTh51Mw9rGyMvz3Yd6a2MWNP1I5PgNxKOlCSJ7Er7E+3J+4BajXapgKEPgDbbm7h8afCM6XEDRPOfTB/gQ=="],
 
