@@ -1643,11 +1643,39 @@ mount_args() {
         return 1
     fi
     a+=(-v "$image_omp:/opt/sami/dotfiles/shims/omp:ro")
-    local link
+    local link private staged account name
     while read -r p; do
         if [[ ! -e "$HOME/$p" ]]; then
             case "$p" in .npmrc|.gitconfig) continue ;; esac
             mkdir -p "$HOME/$p"
+        fi
+        if $NO_HOST_WRITES && [[ "$p" == .config/gws ]]; then
+            private="$BOXES/$box/home-private/$p"
+            if [[ ! -d "$private" ]]; then
+                staged="$private.partial"
+                rm -rf -- "$staged"
+                # shellcheck disable=SC2174
+                if ! { mkdir -p -m 700 "$BOXES/$box/home-private" "${staged%/*}" &&
+                    chmod 700 "$BOXES/$box/home-private" "${staged%/*}"; }; then
+                    die "could not make ${staged%/*} for the box's copy of ~/$p"
+                fi
+                cp -a "$(readlink -f "$HOME/$p")" "$staged" ||
+                    echo "agentbox: ~/$p copied only in part into $private; an account whose store is missing there has no route in this box" >&2
+                mkdir -p "$staged"
+                for account in "$HOME/$p"/*/; do
+                    name="$(basename "$account")"
+                    account="$staged/$name"
+                    [[ -d "$account" || -L "$account" ]] || continue
+                    if [[ -L "$account" ]]; then
+                        echo "agentbox: ~/$p/$name is a link to $(readlink -f "$HOME/$p/$name"); the box has that account's store only where that path is bound in it, and a call that counts there writes the host's file" >&2
+                        continue
+                    fi
+                    rm -f "$account/gwscli-requests"
+                done
+                mv -T -- "$staged" "$private" || die "could not move $staged to $private"
+            fi
+            a+=(-v "$private:$HOME/$p")
+            continue
         fi
         if ! $NO_HOST_WRITES && link="$(home_dotfiles_link "$p")"; then
             mkdir -p "$(dirname "$BOXES/$box/home/$p")"
@@ -1776,7 +1804,7 @@ session_env() {
     e+=(-e "GOCACHE=$cache/go-build" -e "GOMODCACHE=$cache/go-mod")
     e+=(-e "npm_config_cache=$cache/npm" -e "BUN_INSTALL_CACHE_DIR=$cache/bun")
     e+=(-e "UV_CACHE_DIR=$cache/uv" -e "PIP_CACHE_DIR=$cache/pip")
-    e+=(-e "PATH=$DOTFILES_DIR/shims:/opt/agentbox/docker-helpers:$DOTFILES_DIR/scripts:/opt/legion/bin:/opt/omp/bin:/opt/codegraph/bin:/opt/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/sami/bin:$HOME/.local/bin:$HOME/.pulumi/bin")
+    e+=(-e "PATH=$DOTFILES_DIR/shims:/opt/agentbox/docker-helpers:$DOTFILES_DIR/scripts:/opt/legion/bin:/opt/omp/bin:/opt/codegraph/bin:/opt/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/sami/bin:/opt/sami/dotfiles/bin:$HOME/.local/bin:$HOME/.pulumi/bin")
     e+=(-e OMP_PROFILE)
     e+=(-e "JJ_CONFIG=$HOME/.config/jj/config.toml:$DOTFILES_DIR/.jjconfig.toml")
     e+=(-e PLAYWRIGHT_SKIP_BROWSER_GC=1)

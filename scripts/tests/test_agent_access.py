@@ -358,6 +358,35 @@ class AgentAccess(unittest.TestCase):
         self.assertEqual(rows["google_workspace_work"]["status"], "live")
         self.assertEqual(rows["google_workspace_work"]["identity"], "work@example.com")
 
+    def test_an_account_held_to_gwscli_is_probed_with_gwscli(self) -> None:
+        """gws refuses an account held to gwscli, so its row runs gwscli gmail list_labels; "cli": "gws" and no cli keep gws."""
+        write_stub(
+            self.stub_dir,
+            "gws",
+            '[ "$GWS_ACCOUNT" != held ] || { echo "gws-accounts: account held is held to gwscli" >&2; exit 1; }\n'
+            'printf \'{"emailAddress":"%s@example.com"}\' "$GWS_ACCOUNT"',
+        )
+        write_stub(
+            self.stub_dir,
+            "gwscli",
+            '[ "$GWS_ACCOUNT $1 $2" = "held gmail list_labels" ] || { echo "unexpected gwscli call: $GWS_ACCOUNT $*" >&2; exit 1; }\n'
+            "printf '{\"labels\":[]}'",
+        )
+        gws_dir = self.home / ".config" / "gws"
+        gws_dir.mkdir(parents=True)
+        registry = {"held": {"cli": "gwscli"}, "plain": {"cli": "gws"}, "work": {}}
+        (gws_dir / "accounts.json").write_text(json.dumps(registry), encoding="utf-8")
+        result = self.run_access("--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = {row["name"]: row for row in json.loads(result.stdout)}
+        self.assertEqual(rows["google_workspace_held"]["status"], "live", rows["google_workspace_held"])
+        self.assertEqual(rows["google_workspace_held"]["identity"], "unknown")
+        self.assertEqual(rows["google_workspace_held"]["command"], "GWS_ACCOUNT=held gwscli gmail list_labels")
+        self.assertEqual(rows["google_workspace_plain"]["status"], "live", rows["google_workspace_plain"])
+        self.assertEqual(rows["google_workspace_plain"]["identity"], "plain@example.com")
+        self.assertEqual(rows["google_workspace_work"]["status"], "live")
+        self.assertEqual(rows["google_workspace_work"]["identity"], "work@example.com")
+
     def test_gws_unusable_registry_reports_one_missing_row(self) -> None:
         """A registry jq cannot read as a non-empty object gives one missing google_workspace row."""
         write_stub(
