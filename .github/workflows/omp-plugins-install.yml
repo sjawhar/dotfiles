@@ -1,0 +1,29 @@
+name: omp-plugins-install
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "omp/plugins/package.json"
+      - "omp/plugins/bun.lock"
+      - ".github/workflows/omp-plugins-install.yml"
+  pull_request:
+    paths:
+      - "omp/plugins/package.json"
+      - "omp/plugins/bun.lock"
+      - ".github/workflows/omp-plugins-install.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+      - name: bun install --frozen-lockfile with an empty cache
+        working-directory: omp/plugins
+        run: bun install --frozen-lockfile
