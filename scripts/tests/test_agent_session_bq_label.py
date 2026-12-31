@@ -211,6 +211,29 @@ class AgentSessionBqLabel(BqLabelCase):
                 self.assertEqual((result.returncode, result.stdout.split("\0")[:-1]), (1, args), result.stderr)
                 self.assertNotIn("bq shim", result.stderr)
 
+    def test_white_space_and_a_nul_are_read_as_bq_reads_them(self) -> None:
+        """bq 2.1.42 takes the limit of 7 in each case. It trims with str.strip(), but not the name in `--flagfile x`."""
+        executable(self.bin / "bq", f"{REAL_BQ}; exit 1")
+        pad = "".join(char for char in map(chr, range(0x3001)) if char.isspace() and char not in "\r\n")
+        limit, rc, flags = "--maximum_bytes_billed=7", self.root / "strict.rc", self.root / "flags"
+        plain = f"[query]\n{limit}\n"
+        for rc_text, flags_text, name, before in (
+                (f"[query]\n\u00a0{limit}\n", "", "flags", [f"--bigqueryrc={rc}"]),
+                (f"[query]\n{pad}--maximum_bytes_billed{pad}=7\n", "", "flags", [f"--bigqueryrc={rc}"]),
+                (f"{pad}[query]{pad}\n{limit}\n", "", "flags", [f"--bigqueryrc={rc}"]),
+                (plain, f"--bigqueryrc={rc}{pad}\n", "flags", [f"--flagfile={flags}"]),
+                (plain, f"--bigqueryrc={rc}\n", "flags ", ["--flagfile", f"{flags} "]),
+                (plain, f"--bigqueryrc={rc}\n#\0\n", "flags", [f"--flagfile={flags}"])):
+            with self.subTest(rc=rc_text, flags=flags_text, before=before):
+                rc.write_text(rc_text, encoding="utf-8")
+                flags.write_text("", encoding="utf-8")
+                (self.root / name).write_text(flags_text, encoding="utf-8")
+                command = shlex.join([*before, "query", SQL])
+                result = self.run_in_session(f"export OMP_SESSION_ID={SID}; bq {command}")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout.split("\0")[:-1], [*before, "query", LABEL, SQL])
+                self.assertNotRegex(result.stderr, "bq shim|shims/bq")
+
     def test_bq_writes_to_the_callers_stdout_and_its_exit_status_is_kept(self) -> None:
         executable(self.bin / "bq", "trap '' PIPE; echo one || exit 1; sleep 0.2; echo two || exit 1")
         log = self.root / "log"

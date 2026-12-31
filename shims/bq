@@ -49,29 +49,41 @@ export CLOUDSDK_CORE_DISABLE_FILE_LOGGING="${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:
 session_key='^[[:space:]]*session[[:space:]]*(:|$)'
 cap=50000000000
 
+# Puts $1 in `trimmed` without the white space at its ends: the characters that Python's str.strip() removes for bq, as
+# UTF-8 bytes. [[:space:]] has fewer and depends on the locale.
+space=$'([ \t\n\v\f\r\x1c\x1d\x1e\x1f]|\xc2\x85|\xc2\xa0|\xe1\x9a\x80|\xe2\x80\x80|\xe2\x80\x81|\xe2\x80\x82'
+space+=$'|\xe2\x80\x83|\xe2\x80\x84|\xe2\x80\x85|\xe2\x80\x86|\xe2\x80\x87|\xe2\x80\x88|\xe2\x80\x89|\xe2\x80\x8a'
+space+=$'|\xe2\x80\xa8|\xe2\x80\xa9|\xe2\x80\xaf|\xe2\x81\x9f|\xe3\x80\x80)+'
+trim() {
+	trimmed="$1"
+	[[ ! "$trimmed" =~ ^$space ]] || trimmed="${trimmed:${#BASH_REMATCH[0]}}"
+	[[ ! "$trimmed" =~ $space$ ]] || trimmed="${trimmed:0:${#trimmed} - ${#BASH_REMATCH[0]}}"
+}
+
 # Adds the lines of a --flagfile to `words` as bq 2.1.42 reads them: trimmed, without blank lines and comments, with the
 # files it names in their place, except one that is being read already ($2...). A file the shim cannot read counts as
 # one that sets a cap; so does a pipe, which bq could not read after the shim.
-trimmed='[^[:space:]](.*[^[:space:]])?'
 words=()
 read_flagfile() {
-	local file active text line lines
-	[[ "$1" =~ $trimmed ]] || return 0
-	file="${BASH_REMATCH[0]}"
+	local file="$1" active text line lines
+	[[ -n "$file" ]] || return 0
 	[[ "$file" != \~/* ]] || file=~/"${file#*/}"
 	for active in "${@:2}"; do
 		[[ "$active" != "$file" ]] || return 0
 	done
-	# For bq, a CR ends a line too.
-	if [[ ! -f "$file" || ! -r "$file" ]] || ! text="$(tr '\r' '\n' <"$file")" || ! mapfile -t lines <<<"$text"; then
+	# For bq, a CR ends a line too. Bash cannot hold a NUL.
+	if [[ ! -f "$file" || ! -r "$file" ]] || ! text="$(tr '\r\0' '\n\1' <"$file")" || ! mapfile -t lines <<<"$text"; then
 		capped=1
 		return 0
 	fi
 	for line in "${lines[@]}"; do
-		[[ "$line" != '#'* && "$line" != //* && "$line" =~ $trimmed ]] || continue
+		trim "$line"
+		[[ "$line" != '#'* && "$line" != //* && -n "$trimmed" ]] || continue
 		case "$line" in
-			--flagfile=* | -flagfile=*) read_flagfile "${line#*=}" "$file" "${@:2}" ;;
-			*) words+=("${BASH_REMATCH[0]}") ;;
+			--flagfile=* | -flagfile=*)
+				trim "${line#*=}"
+				read_flagfile "$trimmed" "$file" "${@:2}" ;;
+			*) words+=("$trimmed") ;;
 		esac
 	done
 }
@@ -81,10 +93,12 @@ rc_sets_cap() {
 	local line section=""
 	[[ -f "$1" && -r "$1" ]] || return 1
 	while IFS= read -r line || [[ -n "$line" ]]; do
-		if [[ "$line" =~ ^[[:space:]]*\[(.*)\][[:space:]]*$ ]]; then
-			section="${BASH_REMATCH[1]}"
-		elif [[ "$section" == query && "$line" =~ ^[[:space:]]*-*maximum_bytes_billed[[:space:]]*(=|$) ]]; then
-			return 0
+		trim "$line"
+		if [[ "$trimmed" == \[*\] ]]; then
+			section="${trimmed:1:-1}"
+		elif [[ "$section" == query ]]; then
+			trim "${line%%=*}"
+			[[ ! "$trimmed" =~ ^-*maximum_bytes_billed$ ]] || return 0
 		fi
 	done < <(tr '\r' '\n' <"$1")
 	return 1
@@ -97,7 +111,9 @@ find_cap() {
 	for ((i = 0; i < ${#args[@]}; i++)); do
 		[[ "$i" -ne "$query" ]] || before=${#words[@]}
 		case "${args[i]}" in
-			--flagfile=* | -flagfile=*) read_flagfile "${args[i]#*=}" ;;
+			--flagfile=* | -flagfile=*)
+				trim "${args[i]#*=}"
+				read_flagfile "$trimmed" ;;
 			--flagfile | -flagfile)
 				i=$((i + 1))
 				read_flagfile "${args[i]:-}" ;;
