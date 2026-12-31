@@ -265,7 +265,8 @@ def ledger_pending(path: Path, start: int) -> bool:
 
 def owned_service(s: Session) -> str:
     """A live service the session owns dies with its omp when it lives on the session's lease, so a relaunch waits."""
-    daemon = environment(PROC / str(s.proc.pid)).get("OMP_DAEMON_DIR") or str(Path(s.home) / ".omp/run/daemon")
+    env = environment(PROC / str(s.proc.pid))
+    daemon = env.get("OMP_DAEMON_DIR") or str(Path(s.home) / (env.get("PI_CONFIG_DIR") or ".omp") / "run/daemon")
     if not (Path(daemon) / "daemon.db").exists():
         return ""
     try:

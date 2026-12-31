@@ -448,9 +448,10 @@ def test_dry_run_classifies_sessions_without_writing(h: Harness, mode: str, extr
     assert not h.record()
 
 
-def test_dry_run_reads_the_session_s_services_from_omp_ps(h: Harness) -> None:
-    h.start("idle")
-    db = h.home / ".omp/run/daemon/daemon.db"
+@pytest.mark.parametrize("config_dir", [None, ".omp-launch"])
+def test_dry_run_reads_the_session_s_services_from_omp_ps(h: Harness, config_dir: str | None) -> None:
+    h.start("idle", SID, *([f"PI_CONFIG_DIR={config_dir}"] if config_dir else []))
+    db = h.home / (config_dir or ".omp") / "run/daemon/daemon.db"
     db.parent.mkdir(parents=True)
     db.touch()
     omp, mine = h.home / "bin/omp", {"kind": "proc", "owner": SID, "state": "running"}
