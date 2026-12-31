@@ -106,6 +106,32 @@ mise_paths() {
 
 mise_paths
 _mise_root="$_mise_data"
+IFS=':' read -ra _mise_installs <<< "${MISE_SHARED_INSTALL_DIRS:-}"
+_mise_shared=()
+for _root in ${_mise_installs[@]+"${_mise_installs[@]}"}; do
+    [[ -z "$_root" ]] || _mise_shared+=("/${_root#/}")
+done
+_mise_shims="${MISE_SHIMS_DIR:+/${MISE_SHIMS_DIR#/}}"
+mise_shim() {
+    [[ "$1/knives" -ef "$_mise_bin" || ( -n "$_mise_shims" && "$1" -ef "$_mise_shims" ) ]]
+}
+_mise_owned=() _mise_owned_read=""
+mise_install() {
+    local dir
+    if [[ -z "$_mise_owned_read" ]]; then
+        _mise_owned_read=1
+        local -a dirs=(${_mise_datas[@]+"${_mise_datas[@]}"})
+        for dir in ${_mise_shared[@]+"${_mise_shared[@]}"}; do
+            dirs+=("$dir/github-sjawhar-knives")
+        done
+        ((${#dirs[@]})) || return 1
+        mapfile -d '' -t _mise_owned < <(command -p realpath -zm -- "${dirs[@]}")
+    fi
+    for dir in ${_mise_owned[@]+"${_mise_owned[@]}"}; do
+        [[ "$dir" != / && "$1" == "$dir"/* ]] && return 0
+    done
+    return 1
+}
 IFS=':' read -ra _dirs <<< "$PATH"
 for _i in "${!_dirs[@]}"; do
     if [[ "${_dirs[_i]}/knives" -ef "${BASH_SOURCE[0]}" ]]; then
@@ -116,8 +142,10 @@ done
 _knives=""
 for _d in "${_dirs[@]}"; do
     [[ -n "$_d" && "$_d" != "$_mise_root"/* && -f "$_d/knives" && -x "$_d/knives" ]] || continue
+    mise_shim "$_d" && continue
     _real="$(realpath "$_d/knives")"
     [[ "${_real%/*}" == */shims ]] && continue
+    mise_install "$_real" && continue
     _knives="$_d/knives"
     break
 done
@@ -135,8 +163,12 @@ if [[ -z "$_knives" ]]; then
     _tried=()
     _cache=""
     if [[ -n "$_pin" ]]; then
+        _installs=()
         for _root in "${_mise_datas[@]}"; do
-            _candidate="$_root/installs/github-sjawhar-knives/$_pin/bin/knives"
+            _installs+=("$_root/installs")
+        done
+        for _root in "${_installs[@]}" ${_mise_shared[@]+"${_mise_shared[@]}"}; do
+            _candidate="$_root/github-sjawhar-knives/$_pin/bin/knives"
             _tried+=("$_candidate")
             if [[ -f "$_candidate" && -x "$_candidate" ]]; then
                 _knives="$_candidate"
