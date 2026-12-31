@@ -729,7 +729,7 @@ def test_missing_importer_blocks_resume(launch: Fixture) -> None:
     importer.unlink()
     got = run("--resume", SID)
     assert got.returncode != 0
-    assert "omp-session-sql/install.sh" in got.stderr
+    assert "importer missing at" in got.stderr and "install the session store's importer" in got.stderr
     assert rows.read_text() == "{}"
     assert got.stdout == ""
 
@@ -743,20 +743,48 @@ def test_sql_only_resume_sets_exclusive(launch: Fixture) -> None:
 
 
 
-@pytest.mark.parametrize("older", ["without-part-fingerprints", "without-stage"])
-def test_fresh_import_requires_a_current_importer(launch: Fixture, older: str) -> None:
-    run, _, _, _, rows, importer = launch
+# An importer from before 2026-12-25: PINNED_BEGIN, and a part writer of four arguments that writes each
+# COPY row under the file's path.
+LEGACY_IMPORTER = """
+PINNED_BEGIN = "BEGIN;\\n" + PINNED_SETTINGS
+del PINNED_SETTINGS
+_current_writer = write_import_script_with_parts
+def write_import_script_with_parts(fh, path, size, mtime_ms):
+    return _current_writer(fh, path, size, mtime_ms, path)
+"""
+
+
+@pytest.mark.parametrize("command", ["check-tree", "--resume"])
+def test_an_importer_from_before_stage_still_adopts(launch: Fixture, command: str) -> None:
+    """Main's adopter works with the importer from before 2026-12-25, so this one does too: a machine
+    whose importer is not updated yet needs no reinstall by hand."""
+    run, _, transcript, child, rows, importer = launch
+    _ = importer.write_text(importer.read_text() + LEGACY_IMPORTER)
+    got = run(command, str(transcript))
+    assert got.returncode == 0, got.stderr
+    copied = [json.loads(line) for line in rows.with_name("copied.jsonl").read_text().splitlines()]
+    assert copied == [sorted([str(transcript), str(child)])]
+    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child)}
+
+
+@pytest.mark.parametrize("command", ["check-tree", "--resume"])
+@pytest.mark.parametrize("shape", ["without-part-fingerprints", "stage-without-settings",
+                                   "four-arguments-without-begin", "fails-to-load"])
+def test_an_importer_of_neither_shape_is_refused(launch: Fixture, shape: str, command: str) -> None:
+    run, _, transcript, _, rows, importer = launch
     current = importer.read_text()
-    if older == "without-part-fingerprints":
-        old = current.replace("def write_import_script_with_parts(", "def write_import_script(")
-    else:
-        # An importer from before `stage`: PINNED_BEGIN, and a part writer of four arguments.
-        old = current.replace("PINNED_SETTINGS =", "PINNED_BEGIN =") + (
-            "def write_import_script_with_parts(fh, path, size, mtime_ms):\n"
-            + "    raise AssertionError('the adopter called an importer that takes no stage')\n")
+    old = {
+        "without-part-fingerprints": current.replace("def write_import_script_with_parts(", "def write_import_script("),
+        "stage-without-settings": current + "\ndel PINNED_SETTINGS\n",
+        "four-arguments-without-begin": current + (
+            "\ndef write_import_script_with_parts(fh, path, size, mtime_ms):\n"
+            + "    raise AssertionError('the adopter used a part writer without its pinned settings')\n"),
+        "fails-to-load": "import omp_session_adopt_test_missing_module\n" + current,
+    }[shape]
     _ = importer.write_text(old)
-    got = run("--resume", SID)
-    assert got.returncode == 3 and "reinstall the sweep" in got.stderr, got.stderr
+    got = run(command, str(transcript))
+    assert got.returncode == 3 and "reinstall" in got.stderr, got.stderr
+    assert "Traceback" not in got.stderr, got.stderr
     assert not got.stdout and json.loads(rows.read_text()) == {}
 
 
