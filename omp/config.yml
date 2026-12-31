@@ -191,6 +191,8 @@ advisor:
   enabled: true
 bashInterceptor:
   enabled: true
+bash:
+  reapBackground: false
 git:
   enabled: false
 memory:
