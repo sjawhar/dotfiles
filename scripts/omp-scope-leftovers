@@ -7,16 +7,19 @@ shims/omp runs each session in a scope of its own and, when omp ends by a signal
 one per user), serves every session and is meant to outlive the omp that started it, yet it runs in that
 omp's scope, and so do the services it starts. At 09:24Z on 2026-12-24 one broker ran in session 01a280fc's scope with
 35 services of about 15 other sessions; at 09:02:10Z that day a planned restart of session 01a29a1d stopped its
-scope's broker and the detached service sb77-restored-resume-quota with it (dispatch://INFRA-9191).
+scope's broker and the detached service sb77-restored-resume-quota with it (dispatch://INFRA-9191). omp 18's broker
+(`omp __omp_worker_daemon_broker`) is a broker too: an omp 18 session still running when its checkout moves to omp 19
+ends by a signal when it is relaunched, and its scope can hold the broker that serves the other omp 18 sessions.
 
 Left running (keep):
   - each broker;
   - a detached service, wherever its broker is: a process whose stdout or stderr is the output.log of a unit
-    (<daemon dir>/units/<id>/), which a detached service writes itself;
+    (omp 19: <daemon dir>/units/<id>/; omp 18: <runtime dir>/daemons/<name>/);
   - a process that carries another session's OMP_SESSION_ID: only the broker brings one into this scope, and what it
     started can outlive its service (a bazel server a service's build forked, in the readings of 2026-12-24);
-  - a process the broker started (its child): the broker stops a session-mode service itself when the session's
-    lease on it ends, and keeps a persist one;
+  - a process the broker started (its child): omp 19's broker stops a session-mode service itself when the session's
+    lease on it ends, and keeps a persist one; omp 18's session-mode services stay too, as omp 18's records are not
+    read;
   - what each of those started: its children, the members of the process sessions they lead and, for a detached
     service, every process with the service's OMP_SESSION_ID and PI_TOOL_CALL_ID (the bash tool call that started
     it). The last catches a daemon a service starts the way `ssh -f` does: a second fork into a session of its own,
@@ -34,8 +37,8 @@ import os
 import re
 import sys
 
-BROKER = b"__omp_worker_daemon"
-DETACHED_LOG = re.compile(r"^(/.+/units/([^/]+))/output(?:\.previous)?\.log(?: \(deleted\))?$")
+BROKERS = (b"__omp_worker_daemon", b"__omp_worker_daemon_broker")
+DETACHED_LOG = re.compile(r"^(/.+/(?:units|daemons)/([^/]+))/output(?:\.previous)?\.log(?: \(deleted\))?$")
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 WANTED = ("OMP_SESSION_ID", "PI_TOOL_CALL_ID")
 
@@ -112,7 +115,7 @@ def main() -> int:
             led[proc.sid].append(proc.pid)
         if proc.call:
             calls[proc.call].append(proc.pid)
-    brokers = {pid for pid, proc in procs.items() if BROKER in proc.argv}
+    brokers = {pid for pid, proc in procs.items() if any(name in proc.argv for name in BROKERS)}
 
     def family(seed: int, by_call: bool) -> set[int]:
         out, todo = {seed}, [seed]

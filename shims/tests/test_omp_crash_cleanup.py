@@ -11,9 +11,9 @@ with it.
 
 Technique: run the shim's own child_scope, scope_cleanup and crash_note functions, taken from shims/omp, in a bash
 started with BoundedTestCase.launch. The cleanup cases use a real systemd user scope whose main process ends by
-SIGABRT, or exits 0, while two children it started (one carrying OMP_SESSION_ID) keep running. The broker case puts a
-stand-in for omp 19's daemon in the scope: a process with its argument that starts a service of the session, one of
-another session and detached ones that write their unit's output.log.
+SIGABRT, or exits 0, while two children it started (one carrying OMP_SESSION_ID) keep running. The broker cases put a
+stand-in for omp 19's daemon, or for omp 18's broker, in the scope: a process with its argument that starts a service
+of the session, one of another session and detached ones that write their unit's output.log.
 """
 
 from __future__ import annotations
@@ -43,18 +43,18 @@ BROKER_MAIN = """\
 export OMP_SESSION_ID=%s
 sleep 600 </dev/null >/dev/null 2>&1 &
 echo "tool $!" >>"$1"
-setsid bash "$3" "$1" "$4" __omp_worker_daemon </dev/null >/dev/null 2>&1 &
+setsid bash "$3" "$1" "$4" "$5" "$6" </dev/null >/dev/null 2>&1 &
 echo "broker $!" >>"$1"
 for _ in $(seq 100); do grep -qx ready "$1" && break; sleep 0.1; done
 sleep 1
 eval "$2"
 """ % SESSION
 BROKER = """\
-pids=$1 dir=$2
-mkdir -p "$dir/units/det" "$dir/units/old"
-PI_TOOL_CALL_ID=call-old setsid -f bash -c 'echo old $$ >>"$0"; exec sleep 600' "$pids" </dev/null >>"$dir/units/old/output.log" 2>&1
+pids=$1 dir=$2 units=$3
+mkdir -p "$dir/$units/det" "$dir/$units/old"
+PI_TOOL_CALL_ID=call-old setsid -f bash -c 'echo old $$ >>"$0"; exec sleep 600' "$pids" </dev/null >>"$dir/$units/old/output.log" 2>&1
 PI_TOOL_CALL_ID=call-det setsid bash -c 'setsid -f bash -c "echo escape \\$\\$ >>$0; exec sleep 600" </dev/null >/dev/null 2>&1; sleep 600; :' "$pids" \\
-    </dev/null >>"$dir/units/det/output.log" 2>&1 &
+    </dev/null >>"$dir/$units/det/output.log" 2>&1 &
 echo "det $!" >>"$pids"
 PI_TOOL_CALL_ID=call-mine setsid sleep 600 </dev/null >/dev/null 2>&1 &
 echo "mine $!" >>"$pids"
@@ -132,13 +132,14 @@ class CrashCleanup(BoundedTestCase):
         self.addCleanup(lambda: [os.kill(pid, 9) for pid in self.alive(pids)])
         return run, sorted(set(pids))
 
-    def run_broker_scope(self) -> tuple[subprocess.CompletedProcess, dict[str, int]]:
-        """A scope whose main process starts a tool process and a broker with its services, then ends by SIGABRT."""
+    def run_broker_scope(self, worker: str, units: str) -> tuple[subprocess.CompletedProcess, dict[str, int]]:
+        """A scope whose main process starts a tool process and a broker (argument WORKER, unit logs under UNITS) with
+        its services, then ends by SIGABRT."""
         labels = self.root / "pids"
         main, broker = self.root / "main.sh", self.root / "broker.sh"
         main.write_text(BROKER_MAIN, encoding="utf-8")
         broker.write_text(BROKER, encoding="utf-8")
-        run = self.wrapped(str(main), str(labels), "kill -ABRT $$", str(broker), str(self.root / "daemon"))
+        run = self.wrapped(str(main), str(labels), "kill -ABRT $$", str(broker), str(self.root / "daemon"), units, worker)
         pids: dict[str, int] = {}
         for line in labels.read_text(encoding="ascii").splitlines() if labels.exists() else []:
             label, _, pid = line.partition(" ")
@@ -172,7 +173,14 @@ class CrashCleanup(BoundedTestCase):
 
     @unittest.skipUnless(user_scopes_work(), "needs systemd user scopes")
     def test_a_signal_end_leaves_the_broker_and_its_services(self) -> None:
-        run, pids = self.run_broker_scope()
+        self.check_broker_scope("__omp_worker_daemon", "units")
+
+    @unittest.skipUnless(user_scopes_work(), "needs systemd user scopes")
+    def test_a_signal_end_leaves_omp_18_s_broker_and_its_services(self) -> None:
+        self.check_broker_scope("__omp_worker_daemon_broker", "daemons")
+
+    def check_broker_scope(self, worker: str, units: str) -> None:
+        run, pids = self.run_broker_scope(worker, units)
         said = run.stdout + run.stderr
         self.assertIn("status=134", run.stdout, said)
         kept = ("broker", "det", "escape", "mine", "old", "orphan", "theirs")
