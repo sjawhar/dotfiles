@@ -52,13 +52,17 @@ jobs:
           CONTROL: ${{ matrix.control }}
         run: |
           set -euo pipefail
+          export NO_COLOR=1
           mise="$GITHUB_WORKSPACE/bin/mise"
           tool=github:sjawhar/oh-my-pi
           row="$(grep -E "^\"$tool\" = " mise.toml)"
           settings="$(awk '/^\[env\]/ { exit } { print }' mise.toml)"
           printf '%s\n[tools]\n%s\n' "$settings" "$row" > "$RUNNER_TEMP/hold.toml"
           printf '%s\n[tools]\n"%s" = "%s"\n' "$settings" "$tool" "$CONTROL" > "$RUNNER_TEMP/control.toml"
-          planned() { "$mise" install --dry-run 2>&1 | sed -n "s|^mise $tool@\([^ ]*\) .*|\1|p" | sort -u | tr '\n' ' '; }
+          planned() {
+            "$mise" install --dry-run > "$RUNNER_TEMP/dry-run.log" 2>&1 || echo "(mise install --dry-run exited $?)" >> "$RUNNER_TEMP/dry-run.log"
+            sed -n "s|^mise $tool@\([^ ]*\) .*|\1|p" "$RUNNER_TEMP/dry-run.log" | sort -u | tr '\n' ' '
+          }
           check() {
             local name=$1 config=$2 install=$3 plan current where omp=""
             export MISE_GLOBAL_CONFIG_FILE="$config"
@@ -76,7 +80,8 @@ jobs:
           }
           (cd / && MISE_GLOBAL_CONFIG_FILE="$GITHUB_WORKSPACE/mise.toml" planned) > "$RUNNER_TEMP/full-plan"
           echo "mise.toml, every tool: bare mise install plans [$(sed 's/ $//' "$RUNNER_TEMP/full-plan")] for $tool"
-          [[ "$(cat "$RUNNER_TEMP/full-plan")" == "$WANT " ]] || { echo "FAIL: mise.toml plans more or other than $WANT" >&2; exit 1; }
+          [[ "$(cat "$RUNNER_TEMP/full-plan")" == "$WANT " ]] ||
+            { echo "FAIL: mise.toml plans more or other than $WANT; mise install --dry-run said:" >&2; cat "$RUNNER_TEMP/dry-run.log" >&2; exit 1; }
           cd /
           check "with the hold" "$RUNNER_TEMP/hold.toml" install || { echo "FAIL: $RUNNER_OS does not get $WANT" >&2; exit 1; }
           if check "control, one pin of $CONTROL (no hold)" "$RUNNER_TEMP/control.toml" plan; then
