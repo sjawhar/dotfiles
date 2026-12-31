@@ -29,7 +29,7 @@ SPEC.loader.exec_module(gh_app_token)
 GIT_CONFIG = {
     "gh-app.agent.app-id": "3202636",
     "gh-app.agent.broker-secret": "GITHUB_APP_SJAWHAR",
-    "gh-app.agent.fallback-secret": "SAMI_GH_PUBLIC_REPO_PAT",
+    "gh-app.agent.fallback-secret": "FALLBACK_PAT_STUB",
 }
 
 
@@ -50,12 +50,14 @@ BROKER_RESPONSE = release(
 )
 BROKER_RESPONSE_WITHOUT_TRAJECTORY = release(sjawhar=(111, "broker-token-sjawhar"))
 NARROWED_RESPONSE = release(sjawhar=(111, "broker-token-sjawhar-narrowed"))
+PUBLIC_READ_RESPONSE = release(sjawhar=(111, "broker-token-sjawhar-public-read"))
+PUBLIC_READ_REPO = "sjawhar/dotfiles"
 
 SECRETS_STUB = """#!/bin/sh
 printf '%s\\n' "$*" >> "$SECRETS_STUB_LOG"
 printf '%s\\n' "${GH_APP_TOKEN_CLIENT_PID:-}" > "$SECRETS_STUB_LOG.parent"
 case "$2" in
-  SAMI_GH_PUBLIC_REPO_PAT) printf '%s\\n' ghp_stub_upstream_token ;;
+  FALLBACK_PAT_STUB) printf '%s\\n' ghp_stub_upstream_token ;;
   *) printf '%s\\n' "secrets: secret '$2' not found" >&2; exit 1 ;;
 esac
 """
@@ -71,10 +73,13 @@ if [ -n "${CLIENT_STUB_EXIT:-}" ]; then
   [ -z "${CLIENT_STUB_STDERR:-}" ] || printf '%s\\n' "$CLIENT_STUB_STDERR" >&2
   exit "$CLIENT_STUB_EXIT"
 fi
-if [ "$1" = SAMI_GH_PUBLIC_REPO_PAT ]; then
+if [ "$1" = FALLBACK_PAT_STUB ]; then
   printf '%s\\n' ghp_broker_upstream_token
   exit 0
 fi
+case "$1" in
+  *_READ) [ -z "${CLIENT_STUB_READ_RESPONSE:-}" ] || { printf '%s' "$CLIENT_STUB_READ_RESPONSE"; exit 0; } ;;
+esac
 printf '%s' "$CLIENT_STUB_RESPONSE"
 """
 LOOP_CLIENT_STUB = """#!/bin/sh
@@ -96,6 +101,18 @@ esac
 printf '%s\\n' "$found"
 """
 DOTFILES = MODULE_PATH.resolve().parents[1]
+SHIPPED_GITCONFIG = DOTFILES / ".gitconfig"
+
+
+def shipped_gh_app_config() -> dict[str, str]:
+    """Every gh-app.* key the repository's own .gitconfig sets, the file each machine's ~/.gitconfig includes."""
+    result = subprocess.run(
+        ["git", "config", "--file", str(SHIPPED_GITCONFIG), "--get-regexp", r"^gh-app\."],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return dict(line.split(" ", 1) for line in result.stdout.splitlines())
 
 
 def checked_now():
@@ -200,10 +217,10 @@ class GhAppTokenTests(unittest.TestCase):
                 },
             )
         )
-        # A get answers with an exported GH_TOKEN or GITHUB_TOKEN, and GH_APP_OWNER names the owner of a request with
-        # no path, so a runner that exports one would change the credential-mode cases here. patch.dict above puts
-        # them back after the test.
-        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_APP_OWNER"):
+        # A get answers with an exported GH_TOKEN or GITHUB_TOKEN, GH_APP_OWNER names the owner of a request with no
+        # path, and GH_APP_TOKEN_PUBLIC_READ asks for the public-read token, so a runner that exports one would change
+        # the credential-mode cases here. patch.dict above puts them back after the test.
+        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_APP_OWNER", gh_app_token.PUBLIC_READ_ENV):
             os.environ.pop(name, None)
 
     def tearDown(self):
@@ -277,7 +294,7 @@ class GhAppTokenTests(unittest.TestCase):
         (mise_data / "shims" / "secrets").chmod(0o700)
         with self.mise_layout(PATH="/usr/bin:/bin", MISE_DATA_DIR=str(mise_data)):
             self.assertEqual(
-                gh_app_token.resolve_secret("SAMI_GH_PUBLIC_REPO_PAT"), "ghp_stub_upstream_token"
+                gh_app_token.resolve_secret("FALLBACK_PAT_STUB"), "ghp_stub_upstream_token"
             )
 
     def test_the_broker_is_asked_through_mise_shims_when_the_caller_removed_them_from_path(self):
@@ -340,7 +357,7 @@ class GhAppTokenTests(unittest.TestCase):
         mise = self.mise_stub()
         data = Path(self.temp_dir.name) / "mise-data"
         with self.mise_layout(PATH=f"{mise}{os.pathsep}/usr/bin:/bin", MISE_DATA_DIR=str(data), MISE_STUB_SECRETS=str(secrets)):
-            self.assertEqual(gh_app_token.resolve_secret("SAMI_GH_PUBLIC_REPO_PAT"), "ghp_stub_upstream_token")
+            self.assertEqual(gh_app_token.resolve_secret("FALLBACK_PAT_STUB"), "ghp_stub_upstream_token")
         self.assertEqual(self.mise_calls(), [f"{DOTFILES} 1 which secrets"])
 
     def test_the_broker_is_asked_through_mise_s_shims_dir_where_mise_which_names_nothing(self):
@@ -378,14 +395,14 @@ class GhAppTokenTests(unittest.TestCase):
 
     def test_the_client_and_secrets_run_with_this_gh_app_token_named(self):
         self.assertEqual(gh_app_token.client_command()[1]["GH_APP_TOKEN_CLIENT_PID"], str(os.getpid()))
-        self.assertEqual(gh_app_token.resolve_secret("SAMI_GH_PUBLIC_REPO_PAT"), "ghp_stub_upstream_token")
+        self.assertEqual(gh_app_token.resolve_secret("FALLBACK_PAT_STUB"), "ghp_stub_upstream_token")
         self.assertEqual(Path(f"{self.secrets_log}.parent").read_text().strip(), str(os.getpid()))
 
     def test_a_gh_app_token_under_another_s_client_runs_neither_the_client_nor_secrets(self):
         with patch.dict(os.environ, {"GH_APP_TOKEN_CLIENT_PID": str(os.getpid())}):
             rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
             with self.assertRaises(gh_app_token.AppTokenError) as secrets:
-                gh_app_token.resolve_secret("SAMI_GH_PUBLIC_REPO_PAT")
+                gh_app_token.resolve_secret("FALLBACK_PAT_STUB")
         refusal = self.refusal_under_client(os.getpid())
         self.assertEqual((rc, stdout), (1, ""))
         self.assertIn(f"gh-app-token: {refusal}", stderr)
@@ -531,9 +548,9 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertIn("password=ghp_stub_upstream_token", stdout)
         self.assertNotIn("quit=1", stdout)
         self.assertIn("METR", stderr)
-        self.assertIn("SAMI_GH_PUBLIC_REPO_PAT", stderr)
+        self.assertIn("FALLBACK_PAT_STUB", stderr)
         self.assertIn("personal", stderr)
-        self.assertEqual(self.secrets_calls(), ["get SAMI_GH_PUBLIC_REPO_PAT --value"])
+        self.assertEqual(self.secrets_calls(), ["get FALLBACK_PAT_STUB --value"])
         self.assertEqual(self.client_calls(), self.broker_command("metr"))
         self.assertEqual(
             gh_app_token.get_cached_token("agent", "trajectory-labs-pbc"),
@@ -554,11 +571,11 @@ class GhAppTokenTests(unittest.TestCase):
 
         self.assertEqual(rc, 0, stderr)
         self.assertIn("password=ghp_broker_upstream_token", stdout)
-        self.assertIn("SAMI_GH_PUBLIC_REPO_PAT", stderr)
+        self.assertIn("FALLBACK_PAT_STUB", stderr)
         self.assertEqual(self.secrets_calls(), [])
         self.assertEqual(
             self.client_calls(),
-            self.broker_command("can1357") + self.broker_command("can1357", secret="SAMI_GH_PUBLIC_REPO_PAT"),
+            self.broker_command("can1357") + self.broker_command("can1357", secret="FALLBACK_PAT_STUB"),
         )
         self.assertFalse(gh_app_token.token_cache_file("agent", "can1357").exists())
 
@@ -569,7 +586,7 @@ class GhAppTokenTests(unittest.TestCase):
         stub = self.stub_dir / "agent-secrets"
         stub.write_text(
             stub.read_text().replace(
-                'if [ "$1" = SAMI_GH_PUBLIC_REPO_PAT ]; then',
+                'if [ "$1" = FALLBACK_PAT_STUB ]; then',
                 f'if [ "$1" = GH_MISSING_TOKEN ]; then\n  printf \'%s\\n\' \'{cause}\' >&2\n  exit 1\nfi\nif false; then',
                 1,
             )
@@ -601,7 +618,7 @@ class GhAppTokenTests(unittest.TestCase):
             os.chdir(previous)
         self.assertEqual(rc, 0, stderr)
         self.assertIn("password=ghp_stub_upstream_token", stdout)
-        self.assertEqual(self.secrets_calls(), ["get SAMI_GH_PUBLIC_REPO_PAT --value"])
+        self.assertEqual(self.secrets_calls(), ["get FALLBACK_PAT_STUB --value"])
         self.assertEqual(self.client_calls(), self.broker_command("can1357"))
 
     def test_an_agents_write_to_a_covered_owner_is_untouched(self):
@@ -1068,6 +1085,292 @@ class GhAppTokenTests(unittest.TestCase):
         self.assertIn(
             "no App installation for owner METR and no fallback-secret on profile agent", stderr
         )
+        self.assertEqual(self.secrets_calls(), [])
+
+    def use_the_shipped_config(self):
+        """Answer every gh-app.* key from the repository's own .gitconfig instead of GIT_CONFIG."""
+        shipped = shipped_gh_app_config()
+        self.assertIn("gh-app.agent.app-id", shipped, "the shipped .gitconfig was not read")
+        self.git_config.clear()
+        self.git_config.update(shipped)
+
+    def test_no_shipped_profile_names_a_fallback_secret(self):
+        """Sami decided on 2026-12-30 that the personal-token fallback goes (dispatch://INFRA-6812, comment
+        5c5e0f6e under ask 6fe4941d): a fallback-secret in the .gitconfig every machine includes makes an agent's
+        request for an owner the App does not cover act as that token's person."""
+        shipped = shipped_gh_app_config()
+        self.assertIn("gh-app.agent.broker-secret", shipped, "the shipped .gitconfig was not read")
+        self.assertEqual([key for key in shipped if key.endswith(".fallback-secret")], [])
+
+    def test_the_shipped_agent_profile_refuses_a_push_to_an_uncovered_owner(self):
+        """git's request for an owner the App does not cover gets the refusal: no personal token is read from
+        secretsd or asked of the broker, and no password is answered."""
+        self.use_the_shipped_config()
+        with self.as_agent():
+            rc, stdout, stderr = self.run_main(["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n")
+            direct = self.run_main(["agent", "--owner", "METR"])
+
+        self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
+        self.assertIn("no App installation for owner METR", stderr)
+        self.assertEqual((direct[0], direct[1]), (1, ""), direct[2])
+        self.assertIn("no App installation for owner METR", direct[2])
+        self.assertEqual(self.secrets_calls(), [])
+        self.assertEqual(self.client_calls(), self.broker_command("metr") * 2)
+
+    def use_public_read(self) -> None:
+        """The agent profile as the shipped .gitconfig sets it up: a public-read-repo and no fallback secret, with the
+        read profile's release (PUBLIC_READ_RESPONSE) in the broker stub."""
+        del self.git_config["gh-app.agent.fallback-secret"]
+        self.git_config["gh-app.agent.public-read-repo"] = PUBLIC_READ_REPO
+        os.environ["CLIENT_STUB_READ_RESPONSE"] = PUBLIC_READ_RESPONSE
+
+    def asking_for_a_public_read(self):
+        """The caller's request for the public-read token, as shims/gh makes it for an agent's gh call."""
+        return patch.dict(os.environ, {gh_app_token.PUBLIC_READ_ENV: "1"})
+
+    def public_read_mint(self, repo: str = PUBLIC_READ_REPO) -> list[str]:
+        """The broker call for the read profile's token narrowed to repo, a repository of the owner it names."""
+        return self.broker_command(repo.split("/")[0], ("--target", repo), secret="GITHUB_APP_SJAWHAR_READ")
+
+    def last_decision(self) -> dict[str, str]:
+        decision: dict[str, str] = json.loads((self.cache_dir / "decisions.log").read_text().splitlines()[-1])
+        return decision
+
+    def test_a_public_read_call_for_an_uncovered_owner_gets_the_read_token_of_the_public_read_repo(self):
+        """GitHub answers a read of a public repository with any valid token, so a call that reads public data of an
+        owner the App does not cover stays authenticated (a call with no token gets 60 an hour per address) on a token
+        that can do little else: the read profile's (contents:read, metadata:read), narrowed to public-read-repo, a
+        public repository of an owner the App covers. On 2026-12-30 such a token read pull request 4020 of
+        colbymchenry/codegraph, by REST and by GraphQL, on the 12500-an-hour limit of sjawhar's installation, and got
+        404 for a private repository of sjawhar outside its one repository. No personal token is read."""
+        self.use_public_read()
+        with self.as_agent(), self.asking_for_a_public_read():
+            rc, stdout, stderr = self.run_main(
+                ["agent", "get"], stdin="host=github.com\npath=colbymchenry/codegraph.git\n\n"
+            )
+
+        self.assertEqual(rc, 0, stderr)
+        self.assertEqual(
+            stdout.splitlines(),
+            ["protocol=https", "host=github.com", "username=x-access-token", "password=broker-token-sjawhar-public-read"],
+        )
+        self.assertIn("no App installation for owner colbymchenry", stderr)
+        self.assertIn(f"read-only token of {PUBLIC_READ_REPO}", stderr)
+        self.assertEqual(self.secrets_calls(), [])
+        self.assertEqual(self.client_calls(), self.broker_command("colbymchenry") + self.public_read_mint())
+        self.assertEqual(
+            {key: self.last_decision()[key] for key in ("owner", "decision", "detail")},
+            {"owner": "colbymchenry", "decision": "public-read", "detail": f"repo={PUBLIC_READ_REPO} token=brok…"},
+        )
+        self.assertFalse(gh_app_token.token_cache_file("agent", "colbymchenry").exists())
+
+    def test_a_failed_public_read_mint_says_so_and_never_says_it_answered(self):
+        """The notice that a read-only token answers comes after the token is minted: a read profile's release that
+        does not parse gets the refusal naming public-read-repo, and no line claiming an answer."""
+        self.use_public_read()
+        os.environ["CLIENT_STUB_READ_RESPONSE"] = "not a release"
+        with self.as_agent(), self.asking_for_a_public_read():
+            rc, stdout, stderr = self.run_main(
+                ["agent", "get"], stdin="host=github.com\npath=colbymchenry/codegraph.git\n\n"
+            )
+
+        self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
+        self.assertIn(f"the read-only token of {PUBLIC_READ_REPO} (gh-app.agent.public-read-repo):", stderr)
+        self.assertNotIn("answered with the read-only token", stderr)
+        self.assertEqual(self.last_decision()["decision"], "refused")
+
+    def test_the_public_read_token_is_cached_and_serves_every_uncovered_owner(self):
+        """The read token is a narrowed token like any other, cached under its own scope: a second uncovered owner
+        asks the broker for the owner-wide release alone, which says the owner is not covered, and gets the same
+        token. Direct usage prints it."""
+        self.use_public_read()
+        with self.asking_for_a_public_read():
+            first = self.run_main(["agent", "--owner", "colbymchenry"])
+            self.client_log.unlink()
+            second = self.run_main(["agent", "--owner", "can1357"])
+
+        self.assertEqual(first[:2], (0, "broker-token-sjawhar-public-read\n"), first[2])
+        self.assertEqual(second[:2], (0, "broker-token-sjawhar-public-read\n"), second[2])
+        self.assertEqual(self.client_calls(), self.broker_command("can1357"))
+
+    def test_a_call_that_does_not_ask_for_a_public_read_is_refused(self):
+        """git sets no GH_APP_TOKEN_PUBLIC_READ, so its push to an owner the App does not cover is refused, and the
+        refusal says how a call that only reads gets a token. Only the value 1 asks for one."""
+        self.use_public_read()
+        for value in (None, "", "0", "yes"):
+            with self.subTest(value=value):
+                self.client_log.unlink(missing_ok=True)
+                with patch.dict(os.environ, {} if value is None else {"GH_APP_TOKEN_PUBLIC_READ": value}):
+                    rc, stdout, stderr = self.run_main(
+                        ["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
+                    )
+                self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
+                self.assertIn("no App installation for owner METR and no fallback-secret on profile agent", stderr)
+                self.assertIn("GH_APP_TOKEN_PUBLIC_READ=1", stderr)
+                self.assertEqual(self.client_calls(), self.broker_command("metr"))
+                self.assertEqual(self.last_decision()["decision"], "refused")
+        self.assertEqual(self.secrets_calls(), [])
+
+    def test_a_public_read_call_needs_a_public_read_repo_of_the_owner_repo_form(self):
+        del self.git_config["gh-app.agent.fallback-secret"]
+        long_owner = "a" * 40
+        for repo, cause in (
+            (None, "no fallback-secret or public-read-repo on profile agent"),
+            ("sjawhar", "gh-app.agent.public-read-repo is 'sjawhar', not OWNER/REPO"),
+            ("sjawhar/dotfiles/extra", "gh-app.agent.public-read-repo is 'sjawhar/dotfiles/extra', not OWNER/REPO"),
+            ("sjawhar/..", "gh-app.agent.public-read-repo is 'sjawhar/..', not OWNER/REPO"),
+            ("sjawhar/.", "gh-app.agent.public-read-repo is 'sjawhar/.', not OWNER/REPO"),
+            ("a-/b", "gh-app.agent.public-read-repo is 'a-/b', not OWNER/REPO"),
+            ("a--b/c", "gh-app.agent.public-read-repo is 'a--b/c', not OWNER/REPO"),
+            (f"{long_owner}/c", f"gh-app.agent.public-read-repo is '{long_owner}/c', not OWNER/REPO"),
+        ):
+            with self.subTest(repo=repo):
+                self.client_log.unlink(missing_ok=True)
+                if repo is None:
+                    self.git_config.pop("gh-app.agent.public-read-repo", None)
+                else:
+                    self.git_config["gh-app.agent.public-read-repo"] = repo
+                with self.asking_for_a_public_read():
+                    rc, stdout, stderr = self.run_main(
+                        ["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n"
+                    )
+                self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
+                self.assertIn(cause, stderr)
+                self.assertEqual(self.client_calls(), self.broker_command("metr"))
+        self.assertEqual(self.secrets_calls(), [])
+
+    def test_a_public_read_call_for_a_covered_owner_gets_that_owner_s_own_token(self):
+        self.use_public_read()
+        with self.asking_for_a_public_read():
+            rc, stdout, stderr = self.run_main(["agent", "--owner", "sjawhar"])
+        self.assertEqual((rc, stdout), (0, "broker-token-sjawhar\n"), stderr)
+        self.assertEqual(self.client_calls(), self.broker_command("sjawhar"))
+
+    def test_a_public_read_call_takes_no_token_of_an_owner_this_machine_refuses(self):
+        """refuse-owner says this machine mints nothing for that owner, and the public-read token is one of its
+        tokens."""
+        self.use_public_read()
+        self.refuse_owner("SJAWHAR")
+        with self.asking_for_a_public_read():
+            rc, stdout, stderr = self.run_main(
+                ["agent", "get"], stdin="host=github.com\npath=colbymchenry/codegraph.git\n\n"
+            )
+        self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
+        self.assertIn("gh-app.agent.refuse-owner", stderr)
+        self.assertIn(PUBLIC_READ_REPO, stderr)
+        self.assertEqual(self.client_calls(), self.broker_command("colbymchenry"))
+        self.assertEqual(self.secrets_calls(), [])
+
+    def test_a_public_read_call_for_an_owner_dropped_from_the_release_is_refused(self):
+        """An owner the App covered before and a release no longer holds is a contradiction, not an uncovered owner,
+        whatever the caller accepts."""
+        self.use_public_read()
+        rc, _, _ = self.run_main(["agent", "--owner", "sjawhar"])
+        self.assertEqual(rc, 0)
+        gh_app_token.token_cache_file("agent", "trajectory-labs-pbc").unlink()
+        self.set_broker_response(BROKER_RESPONSE_WITHOUT_TRAJECTORY)
+        self.client_log.unlink()
+        with self.asking_for_a_public_read():
+            rc, stdout, stderr = self.run_main(
+                ["agent", "get"], stdin="host=github.com\npath=trajectory-labs-pbc/agent-c.git\n\n"
+            )
+        self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
+        self.assertIn("is now missing from the App's installations", stderr)
+        self.assertEqual(self.client_calls(), self.broker_command("trajectory-labs-pbc"))
+
+    def test_a_public_read_call_gets_the_read_token_before_a_profile_s_fallback_secret(self):
+        """A machine's profile may still name a fallback secret; a call that accepts a public read gets the narrower
+        token."""
+        self.use_public_read()
+        self.git_config["gh-app.agent.fallback-secret"] = "FALLBACK_PAT_STUB"
+        with self.asking_for_a_public_read():
+            rc, stdout, stderr = self.run_main(["agent", "--owner", "METR"])
+        self.assertEqual((rc, stdout), (0, "broker-token-sjawhar-public-read\n"), stderr)
+        self.assertEqual(self.secrets_calls(), [])
+
+    def test_a_narrowed_request_for_an_uncovered_owner_gets_no_public_read_token(self):
+        self.use_public_read()
+        for narrowing in (["--read-only"], ["--repo", "hawk"]):
+            with self.subTest(narrowing=narrowing), self.asking_for_a_public_read():
+                rc, stdout, stderr = self.run_main(["agent", "--owner", "METR", *narrowing])
+                self.assertEqual((rc, stdout), (1, ""), stderr)
+                self.assertIn("a --repo/--read-only token has no fallback", stderr)
+
+    def test_a_public_read_call_on_a_profile_with_no_public_read_repo_gets_its_fallback_secret(self):
+        """public-read-repo is what answers a public read. A profile that names none answers such a call as it
+        answers any other: with its fallback secret, where it names one."""
+        with self.asking_for_a_public_read():
+            rc, stdout, stderr = self.run_main(["agent", "--owner", "METR"])
+        self.assertEqual((rc, stdout), (0, "ghp_stub_upstream_token\n"), stderr)
+        self.assertEqual(self.secrets_calls(), ["get FALLBACK_PAT_STUB --value"])
+        self.assertEqual(self.last_decision()["decision"], "fallback-personal-token")
+
+    def test_a_refused_public_read_never_reads_the_profile_s_fallback_secret(self):
+        """A profile may name both. A public read that its public-read-repo cannot answer is refused: the fallback
+        secret is never read for it."""
+        def bad_repo() -> None:
+            self.git_config["gh-app.agent.public-read-repo"] = "sjawhar/.."
+
+        def refused_repo_owner() -> None:
+            self.refuse_owner("sjawhar")
+
+        def release_that_does_not_parse() -> None:
+            os.environ["CLIENT_STUB_READ_RESPONSE"] = "not a release"
+
+        for name, arrange, argv, cause in (
+            ("public-read-repo not OWNER/REPO", bad_repo, [], "not OWNER/REPO"),
+            ("its owner refused here", refused_repo_owner, [], "gh-app.agent.refuse-owner"),
+            ("read release does not parse", release_that_does_not_parse, [], "the read-only token of sjawhar/dotfiles"),
+            ("narrowed request", lambda: None, ["--read-only"], "a --repo/--read-only token has no fallback"),
+        ):
+            with self.subTest(name), patch.dict(os.environ, {}):
+                self.secrets_log.unlink(missing_ok=True)
+                self.client_log.unlink(missing_ok=True)
+                self.refuse_owner_values.clear()
+                self.git_config["gh-app.agent.fallback-secret"] = "FALLBACK_PAT_STUB"
+                self.use_public_read()
+                self.git_config["gh-app.agent.fallback-secret"] = "FALLBACK_PAT_STUB"
+                arrange()
+                with self.asking_for_a_public_read():
+                    rc, stdout, stderr = self.run_main(["agent", "--owner", "METR", *argv])
+                self.assertEqual((rc, stdout), (1, ""), stderr)
+                self.assertIn(cause, stderr)
+                self.assertEqual(self.secrets_calls(), [])
+                self.assertNotIn("FALLBACK_PAT_STUB", "\n".join(self.client_calls()))
+
+    def test_a_refusal_hints_at_the_public_read_only_for_a_valid_public_read_repo(self):
+        """A caller that did not ask for a public read hears how to, where the profile's public-read-repo is
+        OWNER/REPO; one that is not gets the refusal with no hint, never a traceback."""
+        del self.git_config["gh-app.agent.fallback-secret"]
+        self.git_config["gh-app.agent.public-read-repo"] = "bad"
+        rc, stdout, stderr = self.run_main(["agent", "get"], stdin="host=github.com\npath=METR/hawk.git\n\n")
+        self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
+        self.assertIn("no App installation for owner METR and no fallback-secret on profile agent\n", stderr)
+        self.assertNotIn(gh_app_token.PUBLIC_READ_ENV, stderr)
+
+    def test_tokens_of_different_scopes_never_share_a_cache_entry(self):
+        """The readable part of a scope's cache name writes `,` as `_`: repository shared_tools and the pair shared,
+        tools read alike there, and the cache must still keep them apart."""
+        single = gh_app_token.scope_key(gh_app_token.scope_of(["shared_tools"], True))
+        pair = gh_app_token.scope_key(gh_app_token.scope_of(["shared", "tools"], True))
+        self.assertNotEqual(
+            gh_app_token.token_cache_file("agent", "sjawhar", single),
+            gh_app_token.token_cache_file("agent", "sjawhar", pair),
+        )
+
+    def test_the_shipped_agent_profile_answers_a_public_read_call_with_its_public_read_repo_s_token(self):
+        self.use_the_shipped_config()
+        repo = self.git_config.get("gh-app.agent.public-read-repo")
+        self.assertIsNotNone(repo, "the shipped agent profile names no public-read-repo")
+        assert repo is not None
+        os.environ["CLIENT_STUB_READ_RESPONSE"] = release(**{repo.split("/")[0]: (111, "broker-token-public-read")})
+        with self.as_agent(), self.asking_for_a_public_read():
+            rc, stdout, stderr = self.run_main(
+                ["agent", "get"], stdin="host=github.com\npath=colbymchenry/codegraph.git\n\n"
+            )
+        self.assertEqual(rc, 0, stderr)
+        self.assertIn("password=broker-token-public-read", stdout.splitlines())
+        self.assertEqual(self.client_calls(), self.broker_command("colbymchenry") + self.public_read_mint(repo))
         self.assertEqual(self.secrets_calls(), [])
 
     def test_the_client_and_secrets_run_in_the_shims_own_checkout(self):
@@ -1935,7 +2238,7 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
             '[gh-app "agent"]\n'
             "\tapp-id = 123\n"
             "\tbroker-secret = GITHUB_APP_SJAWHAR\n"
-            "\tfallback-secret = SAMI_GH_PUBLIC_REPO_PAT\n"
+            "\tfallback-secret = FALLBACK_PAT_STUB\n"
         )
         self.legion_xdg_config_home = self.root / "legion-xdg-config"
         self.legion_xdg_config_home.mkdir()
@@ -2194,20 +2497,27 @@ class RefuseOwnerReadsOnlyTheMachinesOwnConfig(unittest.TestCase):
         self.assertEqual(self.calls(self.secrets_log), [])
         self.assertEqual(self.calls(self.client_log), [])
 
-
-class RepositoryFallbackSecretIsStored(unittest.TestCase):
-    def test_the_agent_profiles_fallback_secret_is_a_key_of_secrets_env(self):
-        repo = Path(__file__).resolve().parents[2]
-        name = subprocess.run(
-            ["git", "config", "--file", str(repo / ".gitconfig"), "gh-app.agent.fallback-secret"],
-            capture_output=True, text=True, check=True,
-        ).stdout.strip()
-        keys = {
-            line.split("=", 1)[0]
-            for line in (repo / "secrets.env").read_text(encoding="utf-8").splitlines()
-            if "=" in line and not line.startswith("#")
-        }
-        self.assertIn(name, keys)
+    def test_a_config_value_that_is_not_utf8_is_refused_and_recorded(self):
+        """git config hands back the bytes the file holds. A value that is not UTF-8 gets the helper's refusal, quit=1
+        and a decision, whether or not the caller asked for a public read: a refusal of a caller that did not reads
+        public-read-repo for its hint."""
+        (self.home / ".gitconfig").write_bytes(
+            b'[gh-app "agent"]\n\tapp-id = 123\n\tbroker-secret = GITHUB_APP_SJAWHAR\n'
+            b"\tpublic-read-repo = sjawhar/dot\xfffiles\n"
+        )
+        for asked, cause in (
+            ({}, "no App installation for owner METR and no fallback-secret on profile agent\n"),
+            ({"GH_APP_TOKEN_PUBLIC_READ": "1"}, "git config gh-app.agent.public-read-repo is not UTF-8"),
+        ):
+            with self.subTest(asked=asked):
+                rc, stdout, stderr = self.run_shim(
+                    {**self.env, **asked}, "get", stdin="host=github.com\npath=METR/hawk.git\n\n"
+                )
+                self.assertEqual((rc, stdout), (1, "quit=1\n"), stderr)
+                self.assertIn(cause, stderr)
+                decision = json.loads((self.cache / "decisions.log").read_text().splitlines()[-1])
+                self.assertEqual((decision["owner"], decision["decision"]), ("METR", "refused"))
+        self.assertEqual(self.calls(self.secrets_log), [])
 
 
 if __name__ == "__main__":

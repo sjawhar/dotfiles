@@ -147,10 +147,12 @@ class BoxImageWrapper(unittest.TestCase):
             gh = binaries / "gh"
             _ = gh.write_text('#!/bin/bash\nprintf "%s\\0" "$@" >> "$CALLS"\nexit 0\n', encoding="utf-8")
             gh.chmod(0o755)
+            # KNIVES_GH_BYPASS hands the call to gh itself, which an agent's call reaches only with a token of its own:
+            # the shim refuses an agent call that would reach GitHub with no token.
             base = {"PATH": os.pathsep.join([str(binaries), "/usr/bin", "/bin"]), "HOME": str(home),
                     "XDG_CONFIG_HOME": str(home / ".config"), "TMPDIR": str(root),
                     "CALLS": str(calls), "OMP_SESSION_ID": SESSION,
-                    "GIT_CONFIG_NOSYSTEM": "1", "KNIVES_GH_BYPASS": "1"}
+                    "GIT_CONFIG_NOSYSTEM": "1", "KNIVES_GH_BYPASS": "1", "GH_TOKEN": "caller-token"}
 
             for config, argv in (("", ["pr", "view", "17"]), ('{"aliases": {"pv": "pr view"}}', ["pv", "17"])):
                 with self.subTest(config=config):

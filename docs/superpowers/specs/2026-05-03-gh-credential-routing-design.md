@@ -1,7 +1,7 @@
 # Design: per-repo GitHub credential routing for agents
 
 **Date:** 2026-05-03
-**Status:** Ready for review
+**Status:** Superseded. An agent's call never falls through to the user's own login (§3, §6, §7, §9 and §11 say it does). Since 2026-12-30 (dispatch://INFRA-6812), for an owner the GitHub App does not cover, an agent's gh call, and a git that gh runs, gets a read-only App token that reads public repositories and writes nothing, and any other git credential request is refused. An agent's gh call that would reach GitHub on no token of its own is refused as well: with `KNIVES_GH_BYPASS` set, with no knives on PATH, or with a full github.com URL in `gh api`. `shims/gh-app-token`'s docstring and `shims/gh` say how.
 
 ## 1. Problem
 

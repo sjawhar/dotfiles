@@ -26,7 +26,7 @@ OTHER_TOKEN = "ghs_the_other_variable"
 GITCONFIG = """[gh-app "agent"]
     app-id = 123
     broker-secret = GITHUB_APP_SJAWHAR
-    fallback-secret = SAMI_GH_PUBLIC_REPO_PAT
+    fallback-secret = FALLBACK_PAT_STUB
 """
 USER_HELPER = (
     '[credential "https://github.com"]\n\thelper =\n\thelper = !gh auth git-credential\n'
@@ -81,9 +81,9 @@ class GhPushCredential(BoundedTestCase):
             result.stdout.splitlines(),
             ["protocol=https", "host=github.com", "username=x-access-token", "password=ghp_stub_upstream_token"],
         )
-        self.assertIn("using the personal token SAMI_GH_PUBLIC_REPO_PAT", result.stderr)
+        self.assertIn("using the personal token FALLBACK_PAT_STUB", result.stderr)
         self.assertNotIn("refusing", result.stderr)
-        self.assertEqual(self.calls(self.secrets_log), ["get SAMI_GH_PUBLIC_REPO_PAT --value"])
+        self.assertEqual(self.calls(self.secrets_log), ["get FALLBACK_PAT_STUB --value"])
         self.assertEqual(
             self.calls(self.client_log),
             ["GITHUB_APP_SJAWHAR", "--reason", "gh-app-token metr", "--", "printenv", "GITHUB_APP_SJAWHAR"],
@@ -104,7 +104,7 @@ class GhPushCredential(BoundedTestCase):
         result = self.fill()
         self.assertEqual(result.returncode, 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}")
         self.assertIn("password=ghp_stub_upstream_token", result.stdout.splitlines())
-        self.assertEqual(self.calls(self.secrets_log), ["get SAMI_GH_PUBLIC_REPO_PAT --value"])
+        self.assertEqual(self.calls(self.secrets_log), ["get FALLBACK_PAT_STUB --value"])
         self.assertEqual(
             self.calls(self.client_log),
             ["GITHUB_APP_SJAWHAR", "--reason", "gh-app-token metr", "--", "printenv", "GITHUB_APP_SJAWHAR"],

@@ -79,9 +79,11 @@ class GhShimStdout(BoundedTestCase):
             "GH_LOG": str(self.gh_log),
             "GH_ANSWER": str(answer),
         }
+        # KNIVES_GH_BYPASS hands an agent's call to gh itself, which the shim allows only for a call that carries its
+        # own token: an agent's gh has no login, and the shim refuses a call that would reach GitHub with none.
         self.sessions = {
-            "marker": {**base, "OMP_SESSION_ID": SESSION},
-            "ssh": {**base, "SSH_CONNECTION": "10.0.0.1 54321 10.0.0.2 22"},
+            "marker": {**base, "OMP_SESSION_ID": SESSION, "GH_TOKEN": "caller-token"},
+            "ssh": {**base, "SSH_CONNECTION": "10.0.0.1 54321 10.0.0.2 22", "GH_TOKEN": "caller-token"},
         }
         self.person = base
 

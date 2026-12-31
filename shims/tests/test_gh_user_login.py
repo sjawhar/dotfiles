@@ -30,7 +30,7 @@ AGENT_CONFIG = DOTFILES / "scripts" / "gh-agent-config"
 AGENT_SESSION = DOTFILES / "scripts" / "agent-session"
 USER_TOKEN = "gho_FAKEUSERTOKEN0000000000000000000000"
 APP_TOKEN = "ghs_FAKEAPPTOKEN00000000000000000000000"
-PAT_TOKEN = "ghp_FAKEPUBLICREPOPAT000000000000000000"
+READ_TOKEN = "ghs_FAKEPUBLICREADTOKEN0000000000000000"
 HEAD = "556750abe84e20ed2e431d7dcf4b029df4d7bd9a"
 REVIEW = ["pr", "review", "1178", "-R", "o/r", "--approve", "--body", "VERDICT: APPROVE"]
 COMMENT = ["pr", "comment", "1178", "-R", "o/r", "--body", "VERDICT: APPROVE"]
@@ -77,9 +77,12 @@ class Handler(BaseHTTPRequestHandler):
         with open(self.log_path, "a") as log:
             log.write(json.dumps({"path": self.path, "token": token,
                                   "mutation": query.lstrip().startswith("mutation")}) + "\n")
-        login = {USER_TOKEN: "fake-user", APP_TOKEN: "fake-app[bot]", PAT_TOKEN: "fake-upstream-user"}.get(token)
+        login = {USER_TOKEN: "fake-user", APP_TOKEN: "fake-app[bot]", READ_TOKEN: "fake-app[bot]"}.get(token)
         if login is None:
             return self._reply(401, {"message": "Bad credentials", "status": "401"})
+        if token == READ_TOKEN and query.lstrip().startswith("mutation"):
+            return self._reply(200, {"data": {"addComment": None}, "errors": [
+                {"type": "FORBIDDEN", "message": "Resource not accessible by integration"}]})
         if "addPullRequestReview" in query:
             if login == "fake-app[bot]":
                 return self._reply(200, {"data": {"addPullRequestReview": None}, "errors": [
@@ -202,18 +205,23 @@ class UserLogin(unittest.TestCase):
         self.assertEqual({r["token"] for r in sent}, {APP_TOKEN})
         self.assertNotIn("REFUSED", result.stderr)
 
-    def test_a_write_to_an_owner_without_the_app_goes_out_on_the_upstream_token(self):
+    def test_a_write_to_an_owner_without_the_app_goes_out_on_the_public_read_token_and_github_refuses_it(self):
+        """gh-app-token answers a gh call for an owner the App does not cover with a read-only token when the shim asks
+        for one (GH_APP_TOKEN_PUBLIC_READ, shims/gh-app-token), and refuses otherwise. The shim lets the write through
+        to GitHub, which refuses it: the write never goes out as the user, or on any token that could make it."""
         executable(self.bin / "gh-app-token",
-                   '[[ " $* " == *" --source "* ]] && { echo fallback-personal-token; exit 0; }\n'
-                   f'echo {PAT_TOKEN}')
+                   f'[[ "${{GH_APP_TOKEN_PUBLIC_READ:-}}" == 1 ]] && {{ echo {READ_TOKEN}; exit 0; }}\n'
+                   'echo "gh-app-token: no App installation for owner upstream" >&2; exit 1')
         executable(self.bin / "knives",
                    '[ "$1" = gh ] && shift; [ "$1" = -- ] && shift\n'
-                   'export GH_TOKEN="$(gh-app-token agent --owner upstream)"\n'
+                   'GH_TOKEN="$(gh-app-token agent --owner upstream)" || exit 1\n'
+                   'export GH_TOKEN\n'
                    'exec "$KNIVES_REAL_GH" "$@"')
         argv = ["pr", "comment", "1178", "-R", "upstream/r", "--body", "a comment"]
         result, sent = self.run_gh(argv, os.pathsep.join([str(self.bin), self.shim_path]), **self.agent)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual({r["token"] for r in sent}, {PAT_TOKEN})
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Resource not accessible by integration", result.stderr)
+        self.assertEqual({r["token"] for r in sent}, {READ_TOKEN})
         self.assertEqual(sum(r["mutation"] for r in sent), 1)
         self.assertNotIn("REFUSED", result.stderr)
 

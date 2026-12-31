@@ -36,7 +36,7 @@
 [gh-app "agent"]
 	app-id = 4943528
 	broker-secret = GITHUB_APP_SJAWHAR
-	fallback-secret = SAMI_GH_PUBLIC_REPO_PAT
+	public-read-repo = sjawhar/dotfiles
 
 [gpg]
 	format = ssh

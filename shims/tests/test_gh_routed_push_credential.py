@@ -5,10 +5,10 @@ gitconfig that ~/.gitconfig includes. The include empties git's helper list for 
 `!gh-app-token agent`, so git runs gh-app-token itself and never reaches shims/gh. Here ~/.gitconfig includes the
 repository's own .gitconfig, and the include is the repository's own gh-app-routes.gitconfig; git, shims/gh and
 gh-app-token are the real ones in real processes. Only the broker client (agent-secrets) and the secrets store
-(secrets) are stubs, the ones test_gh_app_token uses: the broker's release covers sjawhar and not METR, so a METR push
-gets the profile's fallback token. A `gh-app-token` first on PATH records each run of the real one before it hands
-over, and in a routed case a `gh` ahead of shims/gh records any call and fails it, so a routed case also shows that
-git never asked gh."""
+(secrets) are stubs, the ones test_gh_app_token uses: the broker's release covers sjawhar and not METR, and the shipped
+profile names no fallback secret, so a METR push is refused. A `gh-app-token` first on PATH records each run of the real
+one before it hands over, and in a routed case a `gh` ahead of shims/gh records any call and fails it, so a routed case
+also shows that git never asked gh."""
 from __future__ import annotations
 
 import os
@@ -31,11 +31,11 @@ CALLER_TOKEN = "ghs_exported_by_the_caller"
 OTHER_TOKEN = "ghs_the_other_variable"
 APP_TOKEN = "broker-token-sjawhar"
 FALLBACK_TOKEN = "ghp_stub_upstream_token"
+FALLBACK_SECRET = "FALLBACK_PAT_STUB"
 GH_TRIPWIRE = '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$GH_TRIPWIRE_LOG"\nexit 1\n'
 HELPER_RECORDER = '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$HELPER_LOG"\nexec "$REAL_HELPER" "$@"\n'
 MINTING = "gh-app-token: minting token for profile agent (owner={}) through the broker...\n"
-FALLBACK_WARNING = ("gh-app-token: no App installation for owner METR; using the personal token "
-                    "SAMI_GH_PUBLIC_REPO_PAT - this call will act as its user, not as the App\n")
+REFUSAL = "gh-app-token: no App installation for owner METR"
 # The one line each fix writes when it answers with the caller's token; shims/gh's is the same after its prefix.
 NOTICE = re.compile(r"^(gh shim|gh-app-token): github\.com credential answered with the caller's (GH_TOKEN|GITHUB_TOKEN)\b",
                     re.MULTILINE)
@@ -160,10 +160,11 @@ class RoutedPushCredential(BoundedTestCase):
 
     def test_a_routed_fill_with_nothing_exported_still_mints_as_before(self) -> None:
         """The control for the case above: with nothing exported, or each variable exported empty (gh reads an empty
-        one as unset), the App answers for an owner it covers and the fallback token for one it does not, and stderr
-        is what it was: a line naming the profile and owner when the App's token is minted, nothing when it comes
-        from the cache, the fallback's warning for an owner the App does not cover. None of them names the identity
-        GitHub will record."""
+        one as unset), the App answers for an owner it covers, and stderr is what it was: a line naming the profile and
+        owner when the App's token is minted, nothing when it comes from the cache. None of them names the identity
+        GitHub will record. An owner the App does not cover is refused: the shipped profile names no fallback secret
+        (dispatch://INFRA-6812, comment 5c5e0f6e under ask 6fe4941d), so no personal token is read, from secretsd or
+        the broker, and git gets no password."""
         broker = ["GITHUB_APP_SJAWHAR", "--reason", "gh-app-token sjawhar", "--", "printenv", "GITHUB_APP_SJAWHAR"]
         for route in ROUTED:
             for exported in ({}, {"GH_TOKEN": "", "GITHUB_TOKEN": ""}):
@@ -178,10 +179,11 @@ class RoutedPushCredential(BoundedTestCase):
                     self.assert_answered(cached, "sjawhar/dotfiles.git", APP_TOKEN)
                     self.assertEqual((cached.stderr, self.calls(self.client_log)), ("", []))
                     self.forget_the_stub_calls()
-                    fallback = self.fill(route, "METR/hawk.git", exported)
-                    self.assert_answered(fallback, "METR/hawk.git", FALLBACK_TOKEN)
-                    self.assertEqual(fallback.stderr, MINTING.format("metr") + FALLBACK_WARNING)
-                    self.assertEqual(self.calls(self.secrets_log), ["get SAMI_GH_PUBLIC_REPO_PAT --value"])
+                    refused = self.fill(route, "METR/hawk.git", exported)
+                    self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                    self.assertNotIn("password=", refused.stdout)
+                    self.assertTrue(refused.stderr.startswith(MINTING.format("metr") + REFUSAL), refused.stderr)
+                    self.assertEqual(self.broker_and_secrets(), (broker[:2] + ["gh-app-token metr"] + broker[3:], []))
                     self.assertEqual((self.calls(self.helper_log), self.calls(self.gh_log)), (["agent get"], []))
 
     def test_gh_token_is_read_before_github_token_as_gh_reads_it(self) -> None:
@@ -279,11 +281,14 @@ class RoutedPushCredential(BoundedTestCase):
         caller's token itself and never runs gh-app-token; without it, the shim hands the request to gh-app-token,
         which answers. Either way git gets one answer, the caller's token, and stderr one notice, from whichever of
         the two ran last. The machine's profile is hostprof, not agent, so the recorder's line says which of the two
-        routes ran; with nothing exported the recorder sees gh-app-token run, so it can see it."""
+        routes ran; with nothing exported the recorder sees gh-app-token run, so it can see it. Then, with nothing
+        exported, the agent route's push to METR is refused, as the shipped agent profile names no fallback secret, and
+        the host route's gets hostprof's own fallback secret, the generic option a machine's profile may still name."""
         _ = (self.xdg / "git").mkdir()
         _ = (self.xdg / "git" / "config").write_text("[gh-app]\n\thost-profile = hostprof\n", encoding="utf-8")
         person = {name: value for name, value in self.agent.items() if name != "OMP_SESSION_ID"}
-        for label, env, profile in (("agent route", self.agent, "agent"), ("host route", person, "hostprof")):
+        routes = (("agent route", self.agent, "agent", None), ("host route", person, "hostprof", FALLBACK_TOKEN))
+        for label, env, profile, minted_password in routes:
             with self.subTest(route=label):
                 self.forget_the_stub_calls()
                 launched = {**env, **self.environment(None, {"GH_TOKEN": CALLER_TOKEN}, tripwire=False)}
@@ -292,7 +297,7 @@ class RoutedPushCredential(BoundedTestCase):
                 _ = (self.home / ".gitconfig").write_text(
                     f"[include]\n\tpath = {DOTFILES / '.gitconfig'}\n"
                     '[gh-app "hostprof"]\n\tapp-id = 4943528\n\tbroker-secret = GITHUB_APP_SJAWHAR\n'
-                    "\tfallback-secret = SAMI_GH_PUBLIC_REPO_PAT\n", encoding="utf-8")
+                    f"\tfallback-secret = {FALLBACK_SECRET}\n", encoding="utf-8")
                 exported = self.launch(["git", "credential", "fill"], cwd=self.root, env=launched,
                                        input=request("METR/hawk.git"), timeout=60)
                 self.assert_answered(exported, "METR/hawk.git", CALLER_TOKEN)
@@ -306,7 +311,14 @@ class RoutedPushCredential(BoundedTestCase):
                 del launched["GH_TOKEN"]
                 minted = self.launch(["git", "credential", "fill"], cwd=self.root, env=launched,
                                      input=request("METR/hawk.git"), timeout=60)
-                self.assert_answered(minted, "METR/hawk.git", FALLBACK_TOKEN)
+                if minted_password is None:
+                    self.assertNotEqual(minted.returncode, 0, minted.stdout)
+                    self.assertNotIn("password=", minted.stdout)
+                    self.assertIn(REFUSAL, minted.stderr)
+                    self.assertEqual(self.calls(self.secrets_log), [])
+                else:
+                    self.assert_answered(minted, "METR/hawk.git", minted_password)
+                    self.assertEqual(self.calls(self.secrets_log), [f"get {FALLBACK_SECRET} --value"])
                 self.assertEqual(NOTICE.findall(minted.stderr), [])
                 self.assertEqual(self.calls(self.helper_log), [f"{profile} get"])
 

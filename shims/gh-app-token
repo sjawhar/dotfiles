@@ -44,13 +44,14 @@ after it was minted, and every agent-profile call for its repository on that mac
 dead token and a 401 until the cache entry was replaced by hand.
 
 A profile lives in git config and needs the App id (which names its covered-owner file) and
-the secrets-broker secret holding the App's key; a fallback secret is optional:
+the secrets-broker secret holding the App's key; the rest is optional:
   [gh-app "<profile>"]
-      app-id          = ...
-      broker-secret   = GITHUB_APP_<PERSON>  ; a github-app secret of the secrets broker
-      fallback-secret = NAME_OF_SECRET       ; a personal access token: secretsd's, else the broker's
-      key-secret      = NAME_OF_SECRET       ; this machine only: mint from secretsd (below)
-      refuse-owner    = LOGIN                ; this machine only, one value per owner (below)
+      app-id           = ...
+      broker-secret    = GITHUB_APP_<PERSON>  ; a github-app secret of the secrets broker
+      public-read-repo = OWNER/REPO           ; a public repository of an owner the App covers (below)
+      fallback-secret  = NAME_OF_SECRET       ; a personal access token: secretsd's, else the broker's
+      key-secret       = NAME_OF_SECRET       ; this machine only: mint from secretsd (below)
+      refuse-owner     = LOGIN                ; this machine only, one value per owner (below)
 
 A machine refuses an owner for a profile by naming it in refuse-owner, in its own
 `~/.config/git/config`. Only that file counts, whatever XDG_CONFIG_HOME is; ~/.gitconfig and a
@@ -106,8 +107,8 @@ profile's read secret, its broker-secret with _READ appended (GITHUB_APP_<PERSON
 holds contents:read and metadata:read), in place of broker-secret itself (GITHUB_APP_<PERSON>,
 which holds the App's own permissions): the broker serves each as a named profile and mints the
 narrowed token with GitHub's access_tokens body. A narrowed token has its own cache entry, so it
-never reuses or replaces the owner-wide one, and it never falls back to the personal token,
-which cannot be narrowed.
+never reuses or replaces the owner-wide one, and it never falls back: not to the personal token,
+which cannot be narrowed, and not to the public-read token, which is narrowed to another repository.
 
 The target owner comes from --owner, then GH_APP_OWNER, then the owner segment of the
 credential request's path (requires credential.useHttpPath). Whether an owner is covered is
@@ -119,12 +120,27 @@ request:
   chain. The fallback secret is never read then, so a broker outage cannot swap identity on
   our own repositories.
 - Owner missing from the release but in the covered-owner file: refuse. A release that drops
-  an owner it covered before is a contradiction, not permission to act as the human.
-- Owner never covered: answer with the profile's fallback secret (the user's personal access
-  token for upstream repositories the App is not installed on), read with `secrets get`, or, on a
-  machine with no secretsd config (a pod of Sami's image), from the broker under the same name.
-  No fallback-secret configured, or the secret unreadable: `quit=1` naming the cause. Nothing
-  ever falls through to the next helper or to the user's keyring login.
+  an owner it covered before is a contradiction, not permission to answer with any other token.
+- Owner never covered, and the caller set GH_APP_TOKEN_PUBLIC_READ=1 (that value alone): answer
+  with the profile's public-read token, the read secret's token (above) narrowed to
+  public-read-repo. GitHub answers a read of a public repository with any valid token, so the
+  call stays authenticated (with no token GitHub allows 60 calls an hour per address) on the
+  budget of that repository owner's installation, and the token reads nothing private outside
+  public-read-repo and writes nothing. On 2026-12-30 such a token, narrowed to sjawhar/dotfiles,
+  read pull request 4020 of colbymchenry/codegraph by REST and by GraphQL on the 12500-an-hour
+  limit of sjawhar's installation, and got 404 for a private repository of sjawhar. shims/gh sets
+  the variable for each gh call of an agent, and a git that such a gh runs inherits it: a write
+  on this token reaches GitHub and GitHub refuses it. Any other git sets nothing, so its push to
+  such an owner is refused here (below). Such a caller gets this token before any fallback
+  secret. A public-read-repo that is not OWNER/REPO, or whose owner this machine refuses:
+  `quit=1` naming the cause. No public-read-repo: the fallback secret, as for any other caller.
+- Owner never covered, any other caller: answer with the profile's fallback secret (a personal
+  access token for upstream repositories the App is not installed on), read with `secrets get`,
+  or, on a machine with no secretsd config (a pod of Sami's image), from the broker under the
+  same name. The shipped agent profile names none (Sami's decision of 2026-12-30,
+  dispatch://INFRA-6812), so git's push to such an owner is refused. No fallback-secret
+  configured, or the secret unreadable: `quit=1` naming the cause. Nothing ever falls through to
+  the next helper or to the user's keyring login.
 """
 
 import argparse
@@ -132,6 +148,7 @@ import base64
 import binascii
 import contextlib
 import fcntl
+import hashlib
 import http.client
 import json
 import os
@@ -242,6 +259,10 @@ ENROLLMENT_MARKER = "enrollment.pending"
 ENROLLMENT_MARKER_FRESH_SECONDS = 160
 ENROLLMENT_WAIT_SECONDS = 300
 CLIENT_STDERR_PREFIX = "agent-secrets: "
+PUBLIC_READ_ENV = "GH_APP_TOKEN_PUBLIC_READ"
+# GitHub's rules for a login and a repository name: no leading, trailing or double hyphen in a login of at most 39
+# characters, and a repository name of at most 100 characters that is not . or ..
+REPOSITORY_SPEC = re.compile(r"[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}/(?!\.\.?$)[A-Za-z0-9._-]{1,100}")
 
 
 class AppTokenError(Exception):
@@ -263,12 +284,15 @@ class BrokerInstallation(TypedDict):
 
 
 def git_config_optional(key: str) -> str | None:
-    result = subprocess.run(
-        ["git", "config", "--get", key],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["git", "config", "--get", key],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except UnicodeDecodeError as error:
+        raise AppTokenError(f"git config {key} is not UTF-8") from error
     value = result.stdout.strip()
     if result.returncode != 0 or not value:
         return None
@@ -369,9 +393,12 @@ def broker_secret_for(profile: str, scope: dict[str, Any] | None) -> str:
 def token_cache_file(profile: str, owner: str, scope: str = "") -> Path:
     """The cache entry for one profile, App, owner and scope. The profile's App id is part of
     the key, so a profile whose app-id changes never gets the old App's token back (2026-10-26:
-    a corrected review profile kept answering with the first App's cached token)."""
+    a corrected review profile kept answering with the first App's cached token). A scope's
+    readable part writes `,`, `;` and `=` as `_`, so repositories shared_tools and shared,tools
+    would share it; a digest of the scope itself follows it."""
     app_id = git_config_optional(f"gh-app.{profile}.app-id") or "none"
-    suffix = f"--{cache_component(scope)}" if scope else ""
+    digest = hashlib.sha256(scope.encode()).hexdigest()[:16]
+    suffix = f"--{cache_component(scope)}-{digest}" if scope else ""
     return CACHE_DIR / (
         f"token-{cache_component(profile)}--app-{cache_component(app_id)}"
         f"--{cache_component(owner)}{suffix}.json"
@@ -577,10 +604,10 @@ def covered_owners(app_id: str) -> dict[str, int]:
 def log_decision(profile: str, owner: str, request: dict[str, str], decision: str, detail: str) -> None:
     """One line per invocation in the cache dir, so a misattributed action is
     answerable after the fact: which owner was resolved, from what path, and
-    whether the App, the personal token, or a refusal answered. Of the token, only its
-    first four characters - for a GitHub token, the prefix that says which kind it was (ghs_
-    App, ghp_ personal) - and never the broker's output. 2026-09-17: two review verdicts went
-    out as the human and nothing recorded which of these paths produced them.
+    whether the App, the public-read token, the personal token, or a refusal answered. Of
+    the token, only its first four characters - for a GitHub token, the prefix that says which
+    kind it was (ghs_ App, ghp_ personal) - and never the broker's output. 2026-09-17: two
+    review verdicts went out as the human and nothing recorded which of these paths produced them.
     """
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -793,8 +820,8 @@ def client_command() -> tuple[list[str], dict[str, str]]:
 
 
 def resolve_secret(name: str) -> str:
-    """Read a secret from secretsd: the upstream personal-access-token fallback, and on a machine
-    that set key-secret, the App's key."""
+    """Read a secret from secretsd: a profile's fallback secret (a personal access token), and on a
+    machine that set key-secret, the App's key."""
     environment = mise_tool_environment()
     try:
         result = subprocess.run(
@@ -825,27 +852,97 @@ def secretsd_config() -> Path:
     return OWN_CHECKOUT / config
 
 
-def fallback_token(profile: str, owner: str) -> str:
-    """The profile's personal access token for an owner the App is not installed on.
-
-    Read on every request, from secretsd, or from the broker where this machine has no secretsd
-    config: a pod of Sami's image has none, and there `secrets get` failed every upstream call
-    (INFRA-9191). The token is static, so no cache file is written for it. Never silent: the
-    identity about to act is the human's, and the caller has no other way to tell.
-    """
+def refuse_dropped_owner(profile: str, owner: str) -> None:
+    """Refuse an owner the covered-owner file holds and the App's release does not: a contradiction,
+    not an owner the App does not cover, so no other token answers for it."""
     app_id = git_config(f"gh-app.{profile}.app-id")
     known = covered_owners(app_id).get(owner.casefold())
     if known is not None:
         raise AppTokenError(
             f"owner {owner} was installed for App {app_id} (installation {known}) and is now "
-            "missing from the App's installations; refusing to fall back to the personal token. If "
-            f"the App really was uninstalled there, delete {covered_owners_file(app_id)} to "
-            "re-enable the fallback for it"
+            "missing from the App's installations; refusing to answer with any other token. If the "
+            f"App really was uninstalled there, delete {covered_owners_file(app_id)} so that it counts "
+            "as an owner the App does not cover"
         )
+
+
+class Repository(NamedTuple):
+    owner: str
+    name: str
+
+    def __str__(self) -> str:
+        return f"{self.owner}/{self.name}"
+
+
+def public_read_asked() -> bool:
+    """Whether the caller asked for a public read: PUBLIC_READ_ENV set to 1, that value alone."""
+    return os.environ.get(PUBLIC_READ_ENV) == "1"
+
+
+def public_read_repo(profile: str) -> Repository | None:
+    """The profile's public-read-repo, or None where it names none. A value that is not OWNER/REPO
+    raises AppTokenError."""
+    key = f"gh-app.{profile}.public-read-repo"
+    value = git_config_optional(key)
+    if value is None:
+        return None
+    if not REPOSITORY_SPEC.fullmatch(value):
+        raise AppTokenError(f"{key} is {value!r}, not OWNER/REPO")
+    owner, name = value.split("/")
+    return Repository(owner, name)
+
+
+def public_read_token(
+    profile: str, owner: str, repo: Repository, min_lifetime: int, refused: frozenset[str]
+) -> str:
+    """The read secret's token narrowed to repo, for a caller that reads public data of owner, an
+    owner the App was never installed on (module docstring). It is minted and cached as any
+    --repo --read-only token of repo's owner is, and never for an owner this machine refuses."""
+    if repo.owner.casefold() in refused:
+        raise AppTokenError(
+            f"no App installation for owner {owner}, and owner {repo.owner} of gh-app.{profile}.public-read-repo "
+            f"{repo} is refused for profile {profile} on this machine (gh-app.{profile}.refuse-owner): no token"
+        )
+    try:
+        token = get_token(profile, repo.owner, min_lifetime, scope_of([repo.name], True), refused=refused)
+    except AppTokenError as error:
+        raise AppTokenError(f"the read-only token of {repo} (gh-app.{profile}.public-read-repo): {error}") from error
+    print(
+        f"gh-app-token: no App installation for owner {owner}; answered with the read-only token of {repo} "
+        f"(gh-app.{profile}.public-read-repo): it reads public repositories and writes nothing",
+        file=sys.stderr,
+    )
+    return token
+
+
+def fallback_token(profile: str, owner: str, public_read: bool) -> str:
+    """The profile's personal access token for an owner the App is not installed on.
+
+    Read on every request, from secretsd, or from the broker where this machine has no secretsd
+    config: a pod of Sami's image has none, and there `secrets get` failed every upstream call
+    (INFRA-9191). The token is static, so no cache file is written for it. Never silent: the
+    identity about to act is the human's, and the caller has no other way to tell. With no
+    fallback-secret, the refusal of a caller that did not ask for a public read (public_read)
+    says how one gets a token, where the profile names a valid public-read-repo.
+    """
     fallback_secret = git_config_optional(f"gh-app.{profile}.fallback-secret")
     if fallback_secret is None:
+        if public_read:
+            raise AppTokenError(
+                f"no App installation for owner {owner} and no fallback-secret or public-read-repo on profile {profile}"
+            )
+        try:
+            repo = public_read_repo(profile)
+        except AppTokenError:
+            repo = None
+        hint = (
+            f"; a call that only reads public data sets {PUBLIC_READ_ENV}=1 for the read-only token of {repo}, "
+            "as gh in an agent session does"
+            if repo
+            else ""
+        )
         raise AppTokenError(
-            f"no App installation for owner {owner} and no fallback-secret on profile {profile}"
+            f"no App installation for owner {owner} and no fallback-secret on profile {profile}{hint}"
         )
     print(
         f"gh-app-token: no App installation for owner {owner}; using the personal token "
@@ -1333,16 +1430,25 @@ def main(argv: list[str] | None = None) -> int:
         if CACHE_DIR == DEFAULT_CACHE_DIR:
             seed_cache_dir(CACHE_DIR, OLD_CACHE_DIR)
         scope = scope_of(args.repo, args.read_only)
+        lifetime = required_lifetime()
+        detail = ""
         try:
-            token = get_token(args.profile, owner, required_lifetime(), scope, refused=refused)
+            token = get_token(args.profile, owner, lifetime, scope, refused=refused)
             decision = "app"
         except UninstalledOwnerError:
             if scope:
                 raise AppTokenError(
                     f"no App installation for owner {owner}; a --repo/--read-only token has no fallback"
                 ) from None
-            token = fallback_token(args.profile, owner)
-            decision = "fallback-personal-token"
+            refuse_dropped_owner(args.profile, owner)
+            public_read = public_read_asked()
+            repo = public_read_repo(args.profile) if public_read else None
+            if repo is not None:
+                token = public_read_token(args.profile, owner, repo, lifetime, refused)
+                decision, detail = "public-read", f"repo={repo} "
+            else:
+                token = fallback_token(args.profile, owner, public_read)
+                decision = "fallback-personal-token"
     except AppTokenError as error:
         message = f"gh-app-token: {error}"
         print(message, file=sys.stderr)
@@ -1361,7 +1467,7 @@ def main(argv: list[str] | None = None) -> int:
         print_credential(request, token)
     else:
         print(token)
-    log_decision_after_answer(args.profile, owner, request, decision, f"token={token[:4]}…")
+    log_decision_after_answer(args.profile, owner, request, decision, f"{detail}token={token[:4]}…")
     return 0
 
 
