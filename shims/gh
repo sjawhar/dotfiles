@@ -84,6 +84,14 @@ gh_shim_alias_helper() {
     _alias_helper="${src%/*}/../scripts/gh-expand-aliases"
 }
 
+gh_shim_may_hold_aliases() {
+    local text=""
+    [[ -s "$1" ]] || return 1
+    [[ -f "$1" && -r "$1" ]] || return 0
+    { IFS= read -r -d '' text < "$1"; } 2> /dev/null && return 0
+    [[ "$text" == *aliases* || "$text" == *\\* ]]
+}
+
 _gh_agent=0
 if agent_context; then
     _gh_src="${BASH_SOURCE[0]}"
@@ -110,7 +118,7 @@ fi
 
 # The rules below, and the choice of owner whose App token a call gets, read the command an alias
 # stands for, not the alias's name.
-if [[ -s "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/gh}/config.yml" ]]; then
+if gh_shim_may_hold_aliases "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/gh}/config.yml"; then
     gh_shim_alias_helper
     exec {_alias_fd}< <("$_alias_helper" "$@")
     _alias_pid=$!

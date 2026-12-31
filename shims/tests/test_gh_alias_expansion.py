@@ -98,6 +98,26 @@ class GhAliasExpansion(BoundedTestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(calls, [("ghs_caller", expanded if configured else argv)])
 
+    def test_each_spelling_of_the_aliases_key_reaches_gh_expanded(self) -> None:
+        """shims/gh starts the helper only for a config whose text holds `aliases`, a backslash or a NUL
+        (test_gh_alias_helper_starts.py). The helper's YAML reader takes each config here as one alias, so each must
+        still reach gh expanded."""
+        config = self.config / "gh-agent" / "config.yml"
+        for name, text in (
+            ("a block mapping", b'version: "1"\naliases:\n    who: api user\n'),
+            ("a quoted key", b"'aliases': {who: api user}\n"),
+            ("a hex escape", b'"\\x61liases": {who: api user}\n'),
+            ("a unicode escape", b'"\\u0061liases": {who: api user}\n'),
+            ("an escaped line break", b'? "ali\\\n  ases"\n: {who: api user}\n'),
+            ("a byte-order mark and CRLF", b"\xef\xbb\xbfaliases:\r\n    who: api user\r\n"),
+            ("UTF-16", "\ufeffaliases:\n    who: api user\n".encode("utf-16-le")),
+        ):
+            with self.subTest(config=name):
+                _ = config.write_bytes(text)
+                result, calls = self.gh(self.agent, "who")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, [("ghs_caller", ["api", "user"])])
+
     def test_an_agents_alias_of_a_refused_command_is_refused(self) -> None:
         for argv in (["wait-build", "10"], ["tok"]):
             with self.subTest(argv=argv):
