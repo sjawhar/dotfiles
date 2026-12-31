@@ -55,6 +55,17 @@ def credential(path: str, password: str) -> list[str]:
     return ["protocol=https", "host=github.com", f"path={path}", "username=x-access-token", f"password={password}"]
 
 
+def with_config(env: dict[str, str], key: str, value: str) -> dict[str, str]:
+    """ENV with KEY=VALUE added to its GIT_CONFIG_* list, after every entry it holds: git reads it after every file."""
+    index = int(env.get("GIT_CONFIG_COUNT", "0"))
+    return {**env, "GIT_CONFIG_COUNT": str(index + 1), f"GIT_CONFIG_KEY_{index}": key, f"GIT_CONFIG_VALUE_{index}": value}
+
+
+# A credential helper that answers every request with its own password.
+SECONDARY_HELPER = "!f() { printf 'username=secondary\\npassword=secondary-stub\\n'; }; f"
+NO_PERSONAL_TOKEN = "and profile agent answers with no personal token"
+
+
 class RoutedPushCredential(BoundedTestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -321,6 +332,69 @@ class RoutedPushCredential(BoundedTestCase):
                     self.assertEqual(self.calls(self.secrets_log), [f"get {FALLBACK_SECRET} --value"])
                 self.assertEqual(NOTICE.findall(minted.stderr), [])
                 self.assertEqual(self.calls(self.helper_log), [f"{profile} get"])
+
+    def test_a_fallback_secret_in_any_other_git_config_never_answers_an_uncovered_owner(self) -> None:
+        """On 2026-12-31 a review added gh-app.agent.fallback-secret with `git config --local` in a session with the
+        shipped route, and git's request for an owner the App does not cover got the personal token. The agent profile
+        is the repository's own .gitconfig's, and reads no fallback secret from any git config: the request is refused,
+        and no personal token is read, from secretsd or the broker. Each case first shows git sees the value there."""
+        repository = self.root / "repository"
+        made: subprocess.CompletedProcess[str] = self.launch(["git", "init", "-q", str(repository)], cwd=self.root,
+                                                             env=self.agent, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        made = self.launch(["git", "config", "--local", "gh-app.agent.fallback-secret", FALLBACK_SECRET],
+                           cwd=repository, env=self.agent, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        broker = ["GITHUB_APP_SJAWHAR", "--reason", "gh-app-token metr", "--", "printenv", "GITHUB_APP_SJAWHAR"]
+        for route in ROUTED:
+            session = self.environment(route, {}, tripwire=True)
+            places = {
+                "a repository's config": (session, repository),
+                "GIT_CONFIG_*": (with_config(session, "gh-app.agent.fallback-secret", FALLBACK_SECRET), self.root),
+            }
+            for place, (env, cwd) in places.items():
+                with self.subTest(route=route, place=place):
+                    seen: subprocess.CompletedProcess[str] = self.launch(
+                        ["git", "config", "--get", "gh-app.agent.fallback-secret"], cwd=cwd, env=env, timeout=60)
+                    self.assertEqual(seen.stdout.strip(), FALLBACK_SECRET, "the control: git did not see the value")
+                    shutil.rmtree(self.home / ".cache", ignore_errors=True)
+                    self.forget_the_stub_calls()
+                    result: subprocess.CompletedProcess[str] = self.launch(
+                        ["git", "credential", "fill"], cwd=cwd, env=env, input=request("METR/hawk.git"), timeout=60)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertNotIn("password=", result.stdout)
+                    self.assertIn(REFUSAL, result.stderr)
+                    self.assertIn(NO_PERSONAL_TOKEN, result.stderr)
+                    self.assertEqual(self.broker_and_secrets(), (broker, []))
+                    self.assertEqual((self.calls(self.helper_log), self.calls(self.gh_log)), (["agent get"], []))
+
+    def test_no_form_of_github_com_falls_through_to_the_next_helper(self) -> None:
+        """git's credential.https://github.com/ matches github.com in any case, with the default port and with a
+        trailing dot, and runs the agent helper for each. On 2026-12-31 a review put a second helper after the agent
+        helper, and the agent helper declined host github.com:443 and github.com., so git took the second helper's
+        password. The agent helper answers each form, so a request for an owner the App does not cover is refused
+        there, and git asks no later helper. The control: for github.com:8443, which the route does not match, the
+        second helper answers."""
+        for route in ROUTED:
+            env = with_config(self.environment(route, {}, tripwire=True), "credential.helper", SECONDARY_HELPER)
+            for host in ("github.com:443", "github.com.", "GITHUB.COM."):
+                with self.subTest(route=route, host=host):
+                    self.forget_the_stub_calls()
+                    result: subprocess.CompletedProcess[str] = self.launch(
+                        ["git", "credential", "fill"], cwd=self.root, env=env, input=request("METR/hawk.git", host),
+                        timeout=60)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertNotIn("password=", result.stdout)
+                    self.assertIn(REFUSAL, result.stderr)
+                    self.assertEqual((self.calls(self.helper_log), self.calls(self.gh_log)), (["agent get"], []))
+                    self.assertEqual(self.calls(self.secrets_log), [])
+            with self.subTest(route=route, host="github.com:8443"):
+                self.forget_the_stub_calls()
+                result = self.launch(["git", "credential", "fill"], cwd=self.root, env=env,
+                                     input=request("METR/hawk.git", "github.com:8443"), timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("password=secondary-stub", result.stdout.splitlines())
+                self.assertEqual(self.calls(self.helper_log), [])
 
 
 if __name__ == "__main__":

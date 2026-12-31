@@ -110,10 +110,12 @@ narrowed token with GitHub's access_tokens body. A narrowed token has its own ca
 never reuses or replaces the owner-wide one, and it never falls back: not to the personal token,
 which cannot be narrowed, and not to the public-read token, which is narrowed to another repository.
 
-The target owner comes from --owner, then GH_APP_OWNER, then the owner segment of the
-credential request's path (requires credential.useHttpPath). Whether an owner is covered is
-decided from the broker's release and the covered-owner file alone, never from a failed
-request:
+The target owner comes from --owner, then the owner segment of the credential request's path
+(requires credential.useHttpPath), then GH_APP_OWNER, which names the owner of a request with no
+path: an inherited GH_APP_OWNER never answers a request for one owner with another owner's
+token. A request names github.com in any case, with a trailing dot or the default port 443, as
+git and gh do; any other host gets no answer. Whether an owner is covered is decided from the
+broker's release and the covered-owner file alone, never from a failed request:
 
 - Owner in the release: answer with its token. Any broker failure (a pending or denied
   request, an error, a release that does not parse) emits `quit=1`, which stops git's helper
@@ -137,10 +139,17 @@ request:
 - Owner never covered, any other caller: answer with the profile's fallback secret (a personal
   access token for upstream repositories the App is not installed on), read with `secrets get`,
   or, on a machine with no secretsd config (a pod of Sami's image), from the broker under the
-  same name. The shipped agent profile names none (Sami's decision of 2026-12-30,
-  dispatch://INFRA-6812), so git's push to such an owner is refused. No fallback-secret
-  configured, or the secret unreadable: `quit=1` naming the cause. Nothing ever falls through to
-  the next helper or to the user's keyring login.
+  same name. No fallback-secret configured, or the secret unreadable: `quit=1` naming the cause.
+  Nothing ever falls through to the next helper or to the user's keyring login.
+
+A profile of the repository's own .gitconfig (SHIPPED_GITCONFIG; the agent profile, which
+gh-app-routes.gitconfig and shims/gh name) never answers with a personal token, whatever any git
+config says, and takes its public-read-repo from that file alone (Sami's decision of 2026-12-30,
+dispatch://INFRA-6812). On 2026-12-31 a review showed what reading them from any git config
+allowed: a fallback-secret added with `git config --local` answered git's request for an owner
+the App does not cover with the personal token, an empty public-read-repo did so for a gh read,
+and a public-read-repo of a private repository moved the read token there. So git's push to such
+an owner is refused, and a public read gets the token of the shipped public-read-repo alone.
 """
 
 import argparse
@@ -260,9 +269,11 @@ ENROLLMENT_MARKER_FRESH_SECONDS = 160
 ENROLLMENT_WAIT_SECONDS = 300
 CLIENT_STDERR_PREFIX = "agent-secrets: "
 PUBLIC_READ_ENV = "GH_APP_TOKEN_PUBLIC_READ"
-# GitHub's rules for a login and a repository name: no leading, trailing or double hyphen in a login of at most 39
-# characters, and a repository name of at most 100 characters that is not . or ..
-REPOSITORY_SPEC = re.compile(r"[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}/(?!\.\.?$)[A-Za-z0-9._-]{1,100}")
+# GitHub's rules for a login and a repository name: a login of at most 39 characters with no leading, trailing or
+# double hyphen, and a repository name of at most 100 characters that is not . or ..
+REPOSITORY_SPEC = re.compile(r"(?=[A-Za-z0-9-]{1,39}/)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/(?!\.\.?$)[A-Za-z0-9._-]{1,100}")
+# The host of a request for github.com, as git and gh may write it: any case, a trailing dot, the default port.
+GITHUB_HOST = re.compile(r"github\.com\.?(?::443)?", re.IGNORECASE)
 
 
 class AppTokenError(Exception):
@@ -393,12 +404,12 @@ def broker_secret_for(profile: str, scope: dict[str, Any] | None) -> str:
 def token_cache_file(profile: str, owner: str, scope: str = "") -> Path:
     """The cache entry for one profile, App, owner and scope. The profile's App id is part of
     the key, so a profile whose app-id changes never gets the old App's token back (2026-10-26:
-    a corrected review profile kept answering with the first App's cached token). A scope's
-    readable part writes `,`, `;` and `=` as `_`, so repositories shared_tools and shared,tools
-    would share it; a digest of the scope itself follows it."""
+    a corrected review profile kept answering with the first App's cached token). A scope is
+    named by a digest of itself alone: a readable form of it made the names of two scopes the same
+    (repositories shared_tools and shared,tools), and made the name of a scope of two long
+    repository names longer than the 255 bytes a file name may have."""
     app_id = git_config_optional(f"gh-app.{profile}.app-id") or "none"
-    digest = hashlib.sha256(scope.encode()).hexdigest()[:16]
-    suffix = f"--{cache_component(scope)}-{digest}" if scope else ""
+    suffix = f"--scope-{hashlib.sha256(scope.encode()).hexdigest()[:32]}" if scope else ""
     return CACHE_DIR / (
         f"token-{cache_component(profile)}--app-{cache_component(app_id)}"
         f"--{cache_component(owner)}{suffix}.json"
@@ -695,6 +706,42 @@ def secrets_executable(environment: dict[str, str]) -> str:
 
 
 OWN_CHECKOUT = Path(__file__).resolve().parents[1]
+SHIPPED_GITCONFIG = OWN_CHECKOUT / ".gitconfig"
+
+
+def shipped_config_optional(key: str) -> str | None:
+    """key in the repository's own .gitconfig (SHIPPED_GITCONFIG) alone, or None where that file does
+    not set it or sets it empty. This process reads the file and git parses the bytes from stdin
+    (--file -) in /: no repository's config, no other config file, no include, no GIT_CONFIG_*
+    variable and no `git -c` reaches the answer. A file this process cannot read (none at the path,
+    a directory, no permission) or git cannot parse raises AppTokenError: the answer decides whether
+    a personal token may answer, so a file that cannot be read never says "no profile here". git
+    itself is never handed the path: it exits 1, as for a key that is not set, for a path that is
+    missing, a directory or unreadable."""
+    failure = f"failed to read {key} from {SHIPPED_GITCONFIG}"
+    try:
+        contents = SHIPPED_GITCONFIG.read_bytes()
+        result = subprocess.run(
+            ["git", "config", "--file", "-", "--get", key],
+            input=contents,
+            capture_output=True,
+            check=False,
+            cwd="/",
+        )
+        value = result.stdout.decode()
+    except (OSError, UnicodeDecodeError) as error:
+        raise AppTokenError(failure) from error
+    if result.returncode == 1 and not value:
+        return None
+    if result.returncode != 0:
+        raise AppTokenError(failure)
+    return value.strip() or None
+
+
+def shipped_profile(profile: str) -> bool:
+    """Whether the repository's own .gitconfig defines profile (an app-id for it), as it defines the
+    agent profile."""
+    return shipped_config_optional(f"gh-app.{profile}.app-id") is not None
 
 
 BROKER_URL_SH = OWN_CHECKOUT / "agent-secrets" / "broker-url.sh"
@@ -875,15 +922,22 @@ class Repository(NamedTuple):
 
 
 def public_read_asked() -> bool:
-    """Whether the caller asked for a public read: PUBLIC_READ_ENV set to 1, that value alone."""
+    """Whether the caller asked for a public read: PUBLIC_READ_ENV set to 1, that value alone.
+
+    git starts the helper itself, so a value an agent's environment inherits also reaches a plain
+    `git credential fill`. That is kept: the answer is then the read profile's token (contents:read,
+    metadata:read) narrowed to the public public-read-repo, which reads nothing a call with no token
+    cannot, and GitHub answered a write with it with 403 "Resource not accessible by integration"
+    (2026-12-30, dispatch://INFRA-6812/artifact/dotfiles-gh-app-live-verification-md)."""
     return os.environ.get(PUBLIC_READ_ENV) == "1"
 
 
 def public_read_repo(profile: str) -> Repository | None:
-    """The profile's public-read-repo, or None where it names none. A value that is not OWNER/REPO
-    raises AppTokenError."""
+    """The profile's public-read-repo, or None where it names none: for a profile of the repository's
+    own .gitconfig the value that file sets, never one of any other git config (module docstring),
+    else git config's. A value that is not OWNER/REPO raises AppTokenError."""
     key = f"gh-app.{profile}.public-read-repo"
-    value = git_config_optional(key)
+    value = shipped_config_optional(key) if shipped_profile(profile) else git_config_optional(key)
     if value is None:
         return None
     if not REPOSITORY_SPEC.fullmatch(value):
@@ -921,15 +975,21 @@ def fallback_token(profile: str, owner: str, public_read: bool) -> str:
     Read on every request, from secretsd, or from the broker where this machine has no secretsd
     config: a pod of Sami's image has none, and there `secrets get` failed every upstream call
     (INFRA-9191). The token is static, so no cache file is written for it. Never silent: the
-    identity about to act is the human's, and the caller has no other way to tell. With no
-    fallback-secret, the refusal of a caller that did not ask for a public read (public_read)
-    says how one gets a token, where the profile names a valid public-read-repo.
+    identity about to act is the human's, and the caller has no other way to tell. A profile of
+    the repository's own .gitconfig reads no fallback-secret from any git config: it never answers
+    with a personal token (module docstring). With no fallback-secret, the refusal of a caller that
+    did not ask for a public read (public_read) says how one gets a token, where the profile names a
+    valid public-read-repo.
     """
-    fallback_secret = git_config_optional(f"gh-app.{profile}.fallback-secret")
+    shipped = shipped_profile(profile)
+    fallback_secret = None if shipped else git_config_optional(f"gh-app.{profile}.fallback-secret")
     if fallback_secret is None:
         if public_read:
+            no_repo = f"{SHIPPED_GITCONFIG} names no gh-app.{profile}.public-read-repo"
             raise AppTokenError(
-                f"no App installation for owner {owner} and no fallback-secret or public-read-repo on profile {profile}"
+                f"no App installation for owner {owner}, profile {profile} answers with no personal token, and {no_repo}"
+                if shipped
+                else f"no App installation for owner {owner} and no fallback-secret or public-read-repo on profile {profile}"
             )
         try:
             repo = public_read_repo(profile)
@@ -942,7 +1002,9 @@ def fallback_token(profile: str, owner: str, public_read: bool) -> str:
             else ""
         )
         raise AppTokenError(
-            f"no App installation for owner {owner} and no fallback-secret on profile {profile}{hint}"
+            f"no App installation for owner {owner}, and profile {profile} answers with no personal token{hint}"
+            if shipped
+            else f"no App installation for owner {owner} and no fallback-secret on profile {profile}{hint}"
         )
     print(
         f"gh-app-token: no App installation for owner {owner}; using the personal token "
@@ -1186,9 +1248,10 @@ def mint_from_secretsd(
 
 
 def select_owner(explicit_owner: str | None, request: dict[str, str]) -> str | None:
-    """Apply --owner > GH_APP_OWNER > credential-request-path precedence."""
+    """Apply --owner > credential-request-path > GH_APP_OWNER precedence: GH_APP_OWNER names the
+    owner of a request with no path, never another owner than the path's (module docstring)."""
     path_owner = request.get("path", "").lstrip("/").split("/", 1)[0]
-    return explicit_owner or os.environ.get("GH_APP_OWNER") or path_owner or None
+    return explicit_owner or path_owner or os.environ.get("GH_APP_OWNER") or None
 
 
 def get_token(
@@ -1280,7 +1343,12 @@ class CallerToken(NamedTuple):
 
 def caller_token() -> CallerToken | None:
     """The token the caller exported, with its variable's name, read as gh reads it: GH_TOKEN,
-    else GITHUB_TOKEN, an empty value counting as unset. None when neither holds one."""
+    else GITHUB_TOKEN, an empty value counting as unset. None when neither holds one.
+
+    The installation token knives exports for an agent's gh call to a covered owner also reaches a
+    git that call starts, and answers that git's request for any owner. That is this exception, and
+    is kept: an installation token acts only in its own installation's repositories, so for another
+    owner it can write nothing."""
     for variable in CALLER_TOKEN_VARIABLES:
         token = os.environ.get(variable, "")
         if token:
@@ -1390,7 +1458,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if credential_mode and request.get("host", "").casefold() != "github.com":
+    if credential_mode and not GITHUB_HOST.fullmatch(request.get("host", "")):
         return 0
 
     narrowed = bool(args.repo or args.read_only)
