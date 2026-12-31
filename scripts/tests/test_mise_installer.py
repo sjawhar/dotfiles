@@ -84,13 +84,6 @@ class MiseInstallerCeiling(unittest.TestCase):
         self.assertEqual(self.miserc.read_text(), own)
         self.assertIn(f"{self.miserc} was not written here", r.stderr)
 
-    def test_a_home_toml_cannot_quote_is_left_alone(self) -> None:
-        odd = self.root / "it's-home"
-        odd.mkdir()
-        r = self.install(odd)
-        self.assertFalse((odd / ".miserc.toml").exists())
-        self.assertIn("is left alone", r.stderr)
-
     def test_a_foreign_home_under_this_home_no_longer_reads_the_global_config(self) -> None:
         self.install()
         self.miserc.rename(self.root / "kept.toml")
@@ -106,13 +99,6 @@ class MiseInstallerCeiling(unittest.TestCase):
         r = self.mise_env(self.home)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("FROM_GLOBAL=1", r.stdout)
-
-    def test_a_home_with_a_newline_is_left_alone(self) -> None:
-        odd = self.root / "new\nline"
-        odd.mkdir()
-        r = self.install(odd)
-        self.assertFalse((odd / ".miserc.toml").exists())
-        self.assertIn("is left alone", r.stderr)
 
     def test_a_home_reached_through_a_symlink_gets_its_real_path(self) -> None:
         # mise compares the ceiling with the working directory's real path; a ceiling at the

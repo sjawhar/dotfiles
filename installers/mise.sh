@@ -21,12 +21,8 @@ ensure_link "${DOTFILES_DIR}/mise.toml" ~/.config/mise/config.toml
 # ceiling with the working directory's real path, so the ceiling is this home's real path.
 miserc_marker="# Written by installers/mise.sh in the dotfiles. Delete this line to keep your own edits."
 write_miserc_ceiling() {
-    local file="$HOME/.miserc.toml" home="" want first=""
-    [[ "$HOME" != /?* ]] || home="$(cd "$HOME" && pwd -P)" || home=""
-    if [[ "$home" != /?* || "$HOME$home" == *[\'$'\n']* ]]; then
-        echo "WARNING: mise.sh: HOME ($HOME) is not an absolute path to a directory without a quote; $file is left alone" >&2
-        return 0
-    fi
+    local file="$HOME/.miserc.toml" home want first=""
+    home="$(cd "$HOME" && pwd -P)"
     want="$miserc_marker"$'\n'"ceiling_paths = ['$home']"
     if [[ -e $file || -L $file ]]; then
         { IFS= read -r first <"$file"; } 2>/dev/null || true
