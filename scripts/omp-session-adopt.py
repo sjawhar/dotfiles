@@ -21,7 +21,7 @@ from collections import Counter
 from collections.abc import Collection, Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Protocol, TextIO, TypedDict, cast
+from typing import BinaryIO, Callable, Protocol, TextIO, TypedDict, cast
 from urllib.parse import urlsplit
 
 
@@ -42,10 +42,16 @@ AdoptionRecords = dict[str, dict[str, AdoptedFile]]
 
 
 class Importer(Protocol):
-    PINNED_BEGIN: str
+    PINNED_SETTINGS: str
     header_session_id: Callable[[str], str | None]
     title_of: Callable[[bytes], tuple[str | None, str | None]]
-    write_import_script_with_parts: Callable[["CopyRows", str, int, int], tuple[str, int, int, list[Part]]]
+
+    def write_import_script_with_parts(
+        self, fh: "CopyRows", path: str, size: int, mtime_ms: int, stage: str, store: str | None = None,
+        copy: object = None, limit: int | None = None, ctime_ns: int | None = None, *,
+        source: BinaryIO | None = None, check_send: Callable[[str], None] | None = None,
+        before_commit: Callable[[], None] | None = None,
+    ) -> tuple[str, int, int, list[Part]]: ...
 
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -1015,7 +1021,7 @@ def adopt(dsn: str, root: Path) -> None:
 def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
                 stored: dict[Path, tuple[int, int]], prefixes: PrefixParts, importer: Importer, *,
                 refresh_snapshot: bool = False) -> bool:
-    if not hasattr(importer, "write_import_script_with_parts"):
+    if not all(hasattr(importer, name) for name in ("write_import_script_with_parts", "PINNED_SETTINGS")):
         raise Refusal("the session importer is too old; reinstall the sweep from agent-infra's omp-session-sql/install.sh")
     sid = importer.header_session_id(str(root))
     if sid is None or not re.fullmatch(UUID, sid):
@@ -1057,8 +1063,10 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
                 try:
                     with path.open("rb") as source:
                         title, updated = importer.title_of(source.read(8192))
+                    # The importer writes the COPY rows under `stage`. The manifest and the checks below
+                    # read each file's parts under its own path, so that path is the stage.
                     _, size, _, parts = importer.write_import_script_with_parts(
-                        stream, str(path), before.st_size, before.st_mtime_ns // 1_000_000,
+                        stream, str(path), before.st_size, before.st_mtime_ns // 1_000_000, str(path),
                     )
                     digest = local_digest(path, before)
                 except (OSError, ValueError) as error:
@@ -1078,7 +1086,7 @@ def import_tree(dsn: str, root: Path, stats: dict[Path, os.stat_result],
                     raise Refusal(f"{path} changed during adoption; close its writer and run omp --resume again")
             values = ",\n".join(manifest)
             budget_ms = min(2_147_483_647, max(1, int(remaining_time(deadline) * 1_000)))
-            _ = begin.write(importer.PINNED_BEGIN + f"""
+            _ = begin.write("BEGIN;\n" + importer.PINNED_SETTINGS + f"""
 SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 SET LOCAL standard_conforming_strings = on;
 SET LOCAL statement_timeout = '{budget_ms}ms';

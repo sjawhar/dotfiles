@@ -98,6 +98,9 @@ if 'INSERT INTO public.omp_session_files' in query:
     assert query.count('COMMIT;') == 1 and len(inserts) > 0
     assert query.count('COPY public.omp_session_files_parts') == 1
     assert query.count('INSERT INTO public.omp_session_files (') == 1
+    rows_sent = query.split(' FROM STDIN;\\n', 1)[1].split('\\\\.\\n', 1)[0]
+    with table.with_name('copied.jsonl').open('a') as log:
+        log.write(json.dumps(sorted({row.split('\\t', 1)[0] for row in rows_sent.splitlines()})) + '\\n')
     if os.environ.get('LOCKED_IMPORT'):
         before_dml = query[:query.index('INSERT INTO')]
         limits = {name: int(ms) for name, ms in re.findall(
@@ -185,19 +188,27 @@ else:
 import hashlib
 from pathlib import Path
 import os
-PINNED_BEGIN = "BEGIN;\\n"
+PINNED_SETTINGS = ("SET LOCAL search_path = pg_catalog, pg_temp;\\n"
+                   "SET LOCAL restrict_nonsystem_relation_kind = 'view, foreign-table';\\n"
+                   "SET LOCAL row_security = off;\\n")
 def header_session_id(path):
     return json.loads(Path(path).read_text().splitlines()[0])["id"]
 def title_of(head):
     return None, None
-def write_import_script_with_parts(stream, path, size, mtime_ms):
+# The importer's own signature. Like the importer, it writes each COPY row under `stage`, and its
+# statements around the COPY (moving the rows to `store`, then COMMIT) are not the adopter's to send.
+def write_import_script_with_parts(fh, path, size, mtime_ms, stage, store=None, copy=None, limit=None,
+                                   ctime_ns=None, *, source=None, check_send=None, before_commit=None):
     assert size == Path(path).stat().st_size
     with Path(os.environ["ROWS"]).with_name("spool-events").open("a") as events:
         events.write("prepared transcript\\n")
-    stream.write("COPY public.omp_session_files_parts (path, start_offset, content) FROM STDIN;\\n")
+    fh.write("BEGIN ISOLATION LEVEL REPEATABLE READ;\\n")
+    fh.write("COPY public.omp_session_files_parts (path, start_offset, content) FROM STDIN;\\n")
     if size:
-        stream.write(f"{path}\\t0\\tfixture\\n")
-    stream.write("\\\\.\\n")
+        fh.write(f"{stage}\\t0\\tfixture\\n")
+    fh.write("\\\\.\\n")
+    fh.write(f"UPDATE public.omp_session_files_parts SET path = '{store or path}' WHERE path = '{stage}';\\n")
+    fh.write("COMMIT;\\n")
     raw = Path(path).read_bytes()
     stored = raw.replace(bytes(1), b"\\\\u0000")
     digest = hashlib.sha256(stored).hexdigest()
@@ -232,6 +243,18 @@ def test_tree_is_prepared_before_sql_starts(launch: Fixture) -> None:
     assert rows.with_name("spool-events").read_text().splitlines() == [
         "prepared transcript", "prepared transcript", "database input is a regular file: True",
     ]
+
+
+@pytest.mark.parametrize("command", ["check-tree", "--resume"])
+def test_import_sends_each_files_parts_under_its_own_path(launch: Fixture, command: str) -> None:
+    """The importer writes its COPY rows under the `stage` it is given, and the adopter's manifest and
+    checks read each file's parts under the file's own path: the adopter passes that path as `stage`."""
+    run, _, transcript, child, rows, _ = launch
+    got = run(command, str(transcript))
+    assert got.returncode == 0, got.stderr
+    copied = [json.loads(line) for line in rows.with_name("copied.jsonl").read_text().splitlines()]
+    assert copied == [sorted([str(transcript), str(child)])]
+    assert set(cast(dict[str, int], json.loads(rows.read_text()))) == {str(transcript), str(child)}
 
 
 def test_import_sets_server_deadlines_before_dml_and_reports_lock_timeout(launch: Fixture) -> None:
@@ -459,14 +482,15 @@ module = runpy.run_path(sys.argv[1])
 fn = module["import_tree"]
 fn.__globals__["import_timeout"] = lambda _: float(sys.argv[3])
 path = Path(sys.argv[2])
-def serialize(stream, path, size, mtime):
+def serialize(stream, path, size, mtime_ms, stage, store=None, copy=None, limit=None,
+              ctime_ns=None, *, source=None, check_send=None, before_commit=None):
     stream.write("COPY fixture FROM STDIN;\\\\n")
     stream.write("private transcript bytes" * 100000 + "\\\\n")
     print("serializer stalled", flush=True)
     time.sleep(5)
     stream.write("\\\\\\\\.\\\\n")
     return "unused", size, 0, []
-fixture = SimpleNamespace(header_session_id=lambda _: path.stem.rsplit("_", 1)[1],
+fixture = SimpleNamespace(PINNED_SETTINGS="", header_session_id=lambda _: path.stem.rsplit("_", 1)[1],
                           title_of=lambda _: (None, None), write_import_script_with_parts=serialize)
 try:
     fn("postgres://unused", path, {path: path.stat()}, {}, {}, fixture)
@@ -719,9 +743,17 @@ def test_sql_only_resume_sets_exclusive(launch: Fixture) -> None:
 
 
 
-def test_fresh_import_requires_an_importer_with_part_fingerprints(launch: Fixture) -> None:
+@pytest.mark.parametrize("older", ["without-part-fingerprints", "without-stage"])
+def test_fresh_import_requires_a_current_importer(launch: Fixture, older: str) -> None:
     run, _, _, _, rows, importer = launch
-    old = importer.read_text().replace("def write_import_script_with_parts(", "def write_import_script(")
+    current = importer.read_text()
+    if older == "without-part-fingerprints":
+        old = current.replace("def write_import_script_with_parts(", "def write_import_script(")
+    else:
+        # An importer from before `stage`: PINNED_BEGIN, and a part writer of four arguments.
+        old = current.replace("PINNED_SETTINGS =", "PINNED_BEGIN =") + (
+            "def write_import_script_with_parts(fh, path, size, mtime_ms):\n"
+            + "    raise AssertionError('the adopter called an importer that takes no stage')\n")
     _ = importer.write_text(old)
     got = run("--resume", SID)
     assert got.returncode == 3 and "reinstall the sweep" in got.stderr, got.stderr
