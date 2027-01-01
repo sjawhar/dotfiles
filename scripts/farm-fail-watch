@@ -73,6 +73,11 @@ BUILD_WORKERS = (
     "gke_theorem-agent-infra_us-central1_theorem-us-central1",
 )
 
+# Where a farm pod is looked for when nothing names its namespace: builds, the one build namespace that the farm's Jobs
+# go to since INFRA-9385, then builds-ossv, where they went before, until builds-ossv drains. A run's job.json names
+# the namespace of its own Job, and `--pod NAMESPACE/POD` names one.
+FARM_NAMESPACES = ("builds", "builds-ossv")
+
 SERIES_MAX_GAP = 125
 SERIES_MIN_SPAN = 600
 SERIES_WINDOW = 300
@@ -827,8 +832,25 @@ def read_pod(namespace: str, pod: str, contexts: Sequence[str]) -> tuple[dict | 
     return None, unread
 
 
+def read_farm_pod(namespaces: Sequence[str], pod: str,
+                  contexts: Sequence[str]) -> tuple[dict | None, str | None, dict[str, str]]:
+    """read_pod in each of namespaces in turn: the pod and its namespace from the first that holds it, else None and
+    None; and each worker that kubectl could not read before the pod was found (cluster -> error). With more than one
+    namespace, each error names its namespace, and a worker unread in two keeps both errors."""
+    unread: dict[str, str] = {}
+    for namespace in namespaces:
+        found, missed = read_pod(namespace, pod, contexts)
+        for cluster, error in missed.items():
+            if len(namespaces) > 1:
+                error = f"in {namespace}: {error}"
+            unread[cluster] = f"{unread[cluster]}; {error}" if cluster in unread else error
+        if found is not None:
+            return found, namespace, unread
+    return None, None, unread
+
+
 def collect_pod(ref: str, contexts: Sequence[str]) -> tuple[dict, list[str]]:
-    """The evidence for a pod named directly: "<namespace>/<pod>", or "<pod>" in builds-ossv.
+    """The evidence for a pod named directly: "<namespace>/<pod>", or "<pod>" in FARM_NAMESPACES.
 
     A lane outside OSS Verify has a pod name and no run id. The failure notice tells the owner
     to run this tool on the pod "for the shape", and before this it could not be done: the job
@@ -843,16 +865,20 @@ def collect_pod(ref: str, contexts: Sequence[str]) -> tuple[dict, list[str]]:
     anything, and refusing to look at the series because of that would deny the shape to
     exactly the lane this path exists for.
     """
-    namespace, _, name = ref.rpartition("/")
-    namespace = namespace or "builds-ossv"
+    given, _, name = ref.rpartition("/")
+    namespaces = (given,) if given else FARM_NAMESPACES
     missing: list[str] = []
-    pod, unread = read_pod(namespace, name, contexts)
+    pod, namespace, unread = read_farm_pod(namespaces, name, contexts)
     if pod is None:
-        missing.append(pod_not_read(f"{namespace}/{name}", contexts, unread))
+        missing.append(pod_not_read(f"{given}/{name}" if given else f"{name} in {' or '.join(namespaces)}",
+                                    contexts, unread))
     found = evidence(None, None, pod)
     if unread:
         found["workers_unread"] = unread
-    found.setdefault("namespace", namespace)
+    if namespace or given:
+        found.setdefault("namespace", namespace or given)
+    else:
+        found["namespaces_read"] = list(namespaces)
     found["pod_found"] = pod is not None
     if not found.get("pod"):
         found["pod"] = name
@@ -880,16 +906,19 @@ def collect(run_id: str, contexts: Sequence[str]) -> tuple[dict, list[str]]:
     else:
         missing.append("the run's bucket (no job-buckets record, no OSSV_RUNS_BUCKET)")
     pod = None
+    where: str | None = None
     unread: dict[str, str] = {}
     names = [pod.get("name") for pod in ((result or {}).get("failed_pods") or []) if pod.get("name")]
-    namespace = (job or {}).get("namespace") or "builds-ossv"
+    recorded = (job or {}).get("namespace")
     if names:
-        pod, unread = read_pod(namespace, names[-1], contexts)
+        pod, where, unread = read_farm_pod((recorded,) if recorded else FARM_NAMESPACES, names[-1], contexts)
         if pod is None:
             missing.append(pod_not_read(names[-1], contexts, unread))
     else:
         missing.append("the pod (no failed pod recorded)")
     found = evidence(job, result, pod)
+    if where:
+        found.setdefault("namespace", where)
     if unread:
         found["workers_unread"] = unread
     if not found.get("pod") and names:
@@ -937,10 +966,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="print the evidence and the verdict")
     parser.add_argument("--pod", metavar="NAMESPACE/POD",
                         help="read a pod directly instead of a farm run, for a lane outside OSS"
-                             " Verify that has a pod name and no run id; the namespace defaults"
-                             " to builds-ossv. There is no farm record on this path, so the"
-                             " answer carries the pod's own limits and the memory shape, and no"
-                             " peak or sizing advice")
+                             " Verify that has a pod name and no run id; with no namespace, the pod"
+                             " is looked for in builds, then in builds-ossv. There is no farm record"
+                             " on this path, so the answer carries the pod's own limits and the"
+                             " memory shape, and no peak or sizing advice")
     options = parser.parse_args(argv)
     if bool(options.job) == bool(options.pod):
         parser.error("give exactly one of the job id or --pod NAMESPACE/POD")

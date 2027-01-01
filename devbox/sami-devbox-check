@@ -243,7 +243,8 @@ github_check() {
 
 OVPI_DIR="$HOME/src/oss-verify-proofs-internal"
 OVPI_REPO=theorem-labs/oss-verify-proofs-internal
-N6_NAMESPACE=builds-ossv
+# The namespace where the N6 farm creates its Jobs on the manager: builds, the one build namespace, since INFRA-9385.
+N6_NAMESPACE=builds
 REFUSED='PERMISSION_DENIED|[Pp]ermission .* denied|HTTPError 403|403 Forbidden'
 n6_check() {
     local where="$1" f got prefix obj n tag asset size dir out

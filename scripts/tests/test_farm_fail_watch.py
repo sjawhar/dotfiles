@@ -974,10 +974,49 @@ class APodNamedDirectly(unittest.TestCase):
         self.assertIn("no kill to explain", text)
         self.assertNotIn("None", text)
 
-    def test_the_namespace_defaults_to_the_farms_own(self) -> None:
+    def test_with_no_namespace_the_pod_is_looked_for_in_builds_then_in_builds_ossv(self) -> None:
+        """The farm's Jobs go to builds since INFRA-9385 and went to builds-ossv before: until builds-ossv drains, a
+        pod named with no namespace is looked for in both, builds first."""
         with patch.object(WATCH, "read_pod", return_value=(None, {})) as read_pod:
-            WATCH.collect_pod("just-a-pod", ["test-context"])
-        self.assertEqual(read_pod.call_args.args[:2], ("builds-ossv", "just-a-pod"))
+            found, missing = WATCH.collect_pod("just-a-pod", ["test-context"])
+        self.assertEqual([c.args[:2] for c in read_pod.call_args_list],
+                         [("builds", "just-a-pod"), ("builds-ossv", "just-a-pod")])
+        self.assertNotIn("namespace", found)
+        self.assertEqual(found["namespaces_read"], ["builds", "builds-ossv"])
+        [entry] = missing
+        self.assertTrue(entry.startswith("the pod just-a-pod in builds or builds-ossv, which no worker holds"), entry)
+
+    def test_a_pod_found_in_builds_is_not_looked_for_in_builds_ossv(self) -> None:
+        live = {"metadata": {"name": "just-a-pod"}, "status": {}}
+        with patch.object(WATCH, "read_pod", return_value=(live, {})) as read_pod:
+            found, missing = WATCH.collect_pod("just-a-pod", ["test-context"])
+        self.assertEqual([c.args[:2] for c in read_pod.call_args_list], [("builds", "just-a-pod")])
+        self.assertEqual((found["namespace"], found["pod_found"], missing), ("builds", True, []))
+
+    def test_a_pod_only_builds_ossv_holds_is_found_there(self) -> None:
+        live = {"metadata": {"name": "just-a-pod"}, "status": {}}
+        with patch.object(WATCH, "read_pod", side_effect=[(None, {}), (live, {})]):
+            found, missing = WATCH.collect_pod("just-a-pod", ["test-context"])
+        self.assertEqual((found["namespace"], found["pod_found"], missing), ("builds-ossv", True, []))
+
+    def test_a_namespace_given_is_the_only_one_read(self) -> None:
+        with patch.object(WATCH, "read_pod", return_value=(None, {})) as read_pod:
+            found, _ = WATCH.collect_pod("builds-bet/a-pod", ["test-context"])
+        self.assertEqual([c.args[:2] for c in read_pod.call_args_list], [("builds-bet", "a-pod")])
+        self.assertEqual(found["namespace"], "builds-bet")
+
+    def test_a_worker_unread_in_both_namespaces_keeps_both_errors(self) -> None:
+        """A worker that kubectl cannot read in builds and then in builds-ossv: the message names both errors, each with
+        its namespace, so the second does not hide the first."""
+        with patch.object(WATCH, "read_pod", side_effect=[(None, {"dispatch": "kubectl did not answer in 90 s"}),
+                                                          (None, {"dispatch": "Error from server (Forbidden): no"})]):
+            found, missing = WATCH.collect_pod("just-a-pod", ["test-context"])
+        self.assertEqual(found["workers_unread"],
+                         {"dispatch": "in builds: kubectl did not answer in 90 s; "
+                                      "in builds-ossv: Error from server (Forbidden): no"})
+        [entry] = missing
+        self.assertIn("in builds: kubectl did not answer in 90 s", entry)
+        self.assertIn("in builds-ossv: Error from server (Forbidden): no", entry)
 
     def test_a_run_id_and_a_pod_together_are_refused(self) -> None:
         for argv in (["farm/run", "--pod", "ns/pod"], []):
@@ -1066,6 +1105,31 @@ class APodNoWorkerHoldsIsSaidToBeGone(unittest.TestCase):
         self.assertTrue(entry.startswith("the pod ossv-farm-20261104t210028z-2d717d-kx45t-qw6vn, which no worker"
                                          " holds"), entry)
         self.assert_says_gone(entry)
+
+    def test_a_farm_run_reads_its_pod_in_the_namespace_its_job_json_names(self) -> None:
+        """A run's job.json names the namespace of its Job: builds since INFRA-9385, builds-ossv before. A job.json
+        with no namespace leaves both to look in, builds first, until builds-ossv drains."""
+        for recorded, want in (("builds", ["builds"]), ("builds-ossv", ["builds-ossv"]),
+                               (None, ["builds", "builds-ossv"])):
+            with self.subTest(recorded=recorded):
+                job = job_record()
+                if recorded is None:
+                    del job["namespace"]
+                else:
+                    job["namespace"] = recorded
+                with patch.object(WATCH, "read_object", side_effect=[job, result_record(2025984000, 21106288640)]), \
+                        patch.object(WATCH, "read_pod", return_value=(None, {})) as read_pod:
+                    WATCH.collect("farm/20261104t210028z-2d717d", list(WATCH.BUILD_WORKERS))
+                self.assertEqual([c.args[0] for c in read_pod.call_args_list], want)
+
+    def test_a_farm_run_whose_pod_is_found_by_the_fallback_records_that_namespace(self) -> None:
+        job = job_record()
+        del job["namespace"]
+        with patch.object(WATCH, "read_object", side_effect=[job, result_record(2025984000, 21106288640)]), \
+                patch.object(WATCH, "read_pod", side_effect=[(None, {}), (pod(), {})]), \
+                patch.object(WATCH, "run_text", return_value=""):
+            found, _ = WATCH.collect("farm/20261104t210028z-2d717d", list(WATCH.BUILD_WORKERS))
+        self.assertEqual(found["namespace"], "builds-ossv")
 
     def test_the_pod_not_found_notice(self) -> None:
         import contextlib

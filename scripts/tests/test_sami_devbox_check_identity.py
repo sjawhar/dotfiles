@@ -246,7 +246,7 @@ class RoutedOffTheBox(CheckCase):
 
     def plain_dev_box(self) -> None:
         self.set(f"kubectl.{MANAGER}.grade", "yes")
-        self.set(f"kubectl.{MANAGER}.builds-ossv", "yes")
+        self.set(f"kubectl.{MANAGER}.builds", "yes")
         self.set(f"mint.{FARM_SIGNER}", "refused")
         self.set(f"sign.{FARM_SIGNER}", "refused")
         self.set("ls.ossv-runs", "refused")
@@ -261,7 +261,7 @@ class RoutedOffTheBox(CheckCase):
 
     def test_each_answer_fails_only_its_own_line(self) -> None:
         for label, name, value in (("grade pool", f"kubectl.{MANAGER}.grade", "no"),
-                                   ("N6 farm", f"kubectl.{MANAGER}.builds-ossv", "no"),
+                                   ("N6 farm", f"kubectl.{MANAGER}.builds", "no"),
                                    ("N6 bucket", "ls.ossv-runs", "ok"),
                                    ("N6 signer", f"mint.{FARM_SIGNER}", "ok"),
                                    ("N6 signer", f"sign.{FARM_SIGNER}", "ok")):
@@ -274,9 +274,9 @@ class RoutedOffTheBox(CheckCase):
     def test_the_job_rights_are_asked_of_the_manager_and_not_of_a_worker(self) -> None:
         """A grant on dispatch or on grade-us-west1 says nothing about the manager, where a box creates its Jobs."""
         (self.root / f"kubectl.{MANAGER}.grade").unlink()
-        (self.root / f"kubectl.{MANAGER}.builds-ossv").unlink()
+        (self.root / f"kubectl.{MANAGER}.builds").unlink()
         self.set(f"kubectl.{GRADE}.grade", "yes")
-        self.set(f"kubectl.{DISPATCH}.builds-ossv", "yes")
+        self.set(f"kubectl.{DISPATCH}.builds", "yes")
         got = self.lines()
         self.assertEqual((got["grade pool"], got["N6 farm"]), ("FAIL", "FAIL"))
 
@@ -293,7 +293,7 @@ class RoutedOffTheBox(CheckCase):
                 self.assertEqual(self.lines()[label], "FAIL")
 
     def test_a_grant_passes_and_every_other_answer_fails(self) -> None:
-        for label, name in (("grade pool", f"kubectl.{MANAGER}.grade"), ("N6 farm", f"kubectl.{MANAGER}.builds-ossv")):
+        for label, name in (("grade pool", f"kubectl.{MANAGER}.grade"), ("N6 farm", f"kubectl.{MANAGER}.builds")):
             for answer, want in CAN_I_GRANT_ANSWERS:
                 with self.subTest(label=label, answer=answer):
                     self.plain_dev_box()
