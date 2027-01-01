@@ -433,3 +433,7 @@ release = "https://github.com/theorem-labs/pulumi-kubernetes.git"
 base = "master"
 ledger = "sjawhar/.knives-ledger"
 forbidden = ["INFRA-"]
+
+[repos.pulumi-kubernetes.series."v4.35"]
+base = "base/v4.35.0"
+base_remote = "origin"
