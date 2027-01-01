@@ -311,7 +311,9 @@ def omp_18_broker_runs(runtime: Path, boot_id: str) -> bool:
             return False
         argv = (PROC / str(pid) / "cmdline").read_bytes().split(b"\0")
         served = environment(PROC / str(pid)).get("OMP_DAEMON_RUNTIME_DIR", "")
-        return b"__omp_worker_daemon_broker" in argv and os.path.isabs(served) and os.path.samefile(served, runtime)
+        if served and not os.path.isabs(served):
+            served = os.path.join(os.readlink(PROC / str(pid) / "cwd"), served)
+        return b"__omp_worker_daemon_broker" in argv and bool(served) and os.path.samefile(served, runtime)
     except (OSError, ValueError):
         return False
 

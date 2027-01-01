@@ -480,9 +480,11 @@ def omp_18_record(owner: str, state: str = "running") -> str:
                                   "processStart": start_mark(os.getpid())}})
 
 
-@pytest.mark.parametrize(("owner", "state", "reason"), [(SID, "running", "jobs (owned omp 18 service)"),
-                                                        (PODS, "running", "would relaunch"),
-                                                        (SID, "exited", "would relaunch")])
+@pytest.mark.parametrize(("owner", "state", "reason"), [
+    pytest.param(SID, "running", "jobs (owned omp 18 service)", id="own-running"),
+    pytest.param(PODS, "running", "would relaunch", id="another-session-running"),
+    pytest.param(SID, "exited", "would relaunch", id="own-exited"),
+])
 def test_dry_run_refuses_a_live_omp_18_service_the_session_owns(h: Harness, owner: str, state: str, reason: str) -> None:
     h.start("idle")
     meta = h.home / ".omp/run/daemons/broker/daemons/server/meta.json"
@@ -501,6 +503,8 @@ def test_dry_run_refuses_a_live_omp_18_service_the_session_owns(h: Harness, owne
     (None, None, "would relaunch"),
     (None, "broker", "jobs (owned omp 18 service)"),
     (None, "broker without a domain", "jobs (owned omp 18 service)"),
+    (None, "broker with a relative runtime", "jobs (owned omp 18 service)"),
+    (None, "broker with a relative runtime from another directory", "would relaunch"),
     (None, "unrelated", "would relaunch"),
     (None, "other runtime", "would relaunch"),
     (None, "dead", "would relaunch"),
@@ -517,8 +521,11 @@ def test_dry_run_reads_only_a_live_omp_18_record(h: Harness, pid: str | None, br
     _ = dead.wait()
     zombie = subprocess.Popen(["true"])
     served = other if broker == "other runtime" else runtime
+    relative = broker is not None and "relative runtime" in broker
     stand_in = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)", "__omp_worker_daemon_broker"],
-                                env={**os.environ, "OMP_DAEMON_RUNTIME_DIR": str(served)})
+                                cwd=other if broker and "another directory" in broker else h.home,
+                                env={**os.environ,
+                                     "OMP_DAEMON_RUNTIME_DIR": str(served.relative_to(h.home) if relative else served)})
     try:
         eventually(lambda: Path(f"/proc/{zombie.pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z")
         procs = {"dead": dead.pid, "live": os.getpid(), "zombie": zombie.pid, "unrelated": os.getpid()}
