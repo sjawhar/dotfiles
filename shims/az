@@ -92,12 +92,10 @@ is_mise_shim() {
     [[ -L "$1" && "$(command -p readlink -f -- "$1")" == */mise ]]
 }
 
-if [ -z "$real" ] || { is_mise_shim "$real" && [ "$_mise_config" != "${XDG_CONFIG_HOME:-${HOME:-}/.config}/mise/config.toml" ]; }; then
+if [ -z "$real" ] || is_mise_shim "$real"; then
     mise_paths
-    found="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which -C / az --tool pipx:azure-cli 2>/dev/null)" || found=""
-    if [ -n "$found" ] && [ -x "$found" ]; then
-        real="$found"
-    fi
+    real="$(MISE_DATA_DIR="$_mise_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$_mise_bin" which -C / az --tool pipx:azure-cli 2>/dev/null)" || real=""
+    [ -x "$real" ] || real=""
 fi
 [ -n "$real" ] || { echo "shims/az: no real az on PATH ($PATH), and $_mise_bin, given $_mise_config and the data dir $_mise_data, names none" >&2; exit 127; }
 
