@@ -138,9 +138,9 @@ project_names_backend() {
 
 login_names_backend() {
     local creds current
-    creds="${PULUMI_HOME:-$HOME/.pulumi}/credentials.json"
+    creds="${PULUMI_HOME:-${HOME:-}/.pulumi}/credentials.json"
     [ -f "$creds" ] || return 1
-    current="$(jq -r '.current // empty' "$creds" 2>/dev/null)" \
+    current="$([ -n "${PATH:-}" ] && jq -r '.current // empty' "$creds" 2>/dev/null)" \
         || current="$(command -p jq -r '.current // empty' "$creds" 2>/dev/null)" || current=""
     [ -n "$current" ]
 }
