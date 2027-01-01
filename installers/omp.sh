@@ -27,7 +27,6 @@ dev_box_omp_context() {
     printf 'theorem\n' >"$file.new.$$" && mv -f "$file.new.$$" "$file"
 }
 dev_box_omp_context /etc/dev-box
-ensure_link "${DOTFILES_DIR}/.claude/CLAUDE.md" "${OMP_AGENT_DIR}/SAMI-RULES.md"
 ensure_link "${DOTFILES_DIR}/omp/lsp.json"    "${OMP_AGENT_DIR}/lsp.json"
 ensure_link "${DOTFILES_DIR}/omp/WATCHDOG.md" "${OMP_AGENT_DIR}/WATCHDOG.md"
 ensure_link "${DOTFILES_DIR}/omp/WATCHDOG.yml" "${OMP_AGENT_DIR}/WATCHDOG.yml"

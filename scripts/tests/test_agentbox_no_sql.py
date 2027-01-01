@@ -114,10 +114,10 @@ class SessionStoreInAgentbox(unittest.TestCase):
         checkout_script.chmod(0o755)
         agent = self.home / ".omp/agent"
         overlay = agent / "config.scopes.theorem.yml"
-        rules = agent / "SAMI-RULES.md"
+        lsp = agent / "lsp.json"
         _ = overlay.write_text("skills: {customDirectories: [installed]}\n")
-        rules.symlink_to(live / ".claude/CLAUDE.md")
-        before = (overlay.read_bytes(), rules.readlink())
+        lsp.symlink_to(live / "omp/lsp.json")
+        before = (overlay.read_bytes(), lsp.readlink())
         bootstrap = self.root / "bootstrap"
         _ = bootstrap.write_text(
             f"""before_new() {{
@@ -141,7 +141,7 @@ trap before_new DEBUG
         self.assertEqual(result.returncode, 3, result.stderr)
         self.assertIn("use the installed agentbox", result.stderr)
         self.assertFalse(self.run_args.exists(), "must refuse before starting the container's omp runner")
-        self.assertEqual((overlay.read_bytes(), rules.readlink()), before)
+        self.assertEqual((overlay.read_bytes(), lsp.readlink()), before)
         installed = launch(live, live / "scripts/agentbox")
         self.assertEqual(installed.returncode, 0, installed.stderr)
         runner_argv = self.run_args.read_text().splitlines()
@@ -159,7 +159,7 @@ trap before_new DEBUG
         )
         self.assertEqual(launched.returncode, 0, launched.stderr)
         self.assertEqual(launched.stdout.splitlines(), [str(live), "--resume", SID])
-        self.assertEqual((overlay.read_bytes(), rules.readlink()), before)
+        self.assertEqual((overlay.read_bytes(), lsp.readlink()), before)
 
 
     def test_sql_route_in_agentbox(self) -> None:

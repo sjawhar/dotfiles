@@ -317,15 +317,6 @@ if [[ ! "${_omp_self%/shims/*}" -ef "$HOME/.dotfiles" || ! "$DOTFILES_DIR" -ef "
     unset PI_CODING_AGENT_DIR
     printf 'omp: %s is not the installed checkout; using private agent configuration in %s\n' "$DOTFILES_DIR" "$root" >&2
 fi
-rules_link="$root/agent/SAMI-RULES.md"
-rules_src="$DOTFILES_DIR/.claude/CLAUDE.md"
-if [[ ! -e "$rules_link" && ! -L "$rules_link" ]] \
-    || { [[ -L "$rules_link" && ! -d "$rules_link" ]] && [[ "$(readlink "$rules_link")" != "$rules_src" ]]; }; then
-    mkdir -p "$root/agent"
-    { ln -s "$rules_src" "$root/agent/.SAMI-RULES.md.new.$$" \
-        && mv -f "$root/agent/.SAMI-RULES.md.new.$$" "$rules_link"; } 2>/dev/null \
-        || rm -f "$root/agent/.SAMI-RULES.md.new.$$"
-fi
 if [[ -n "$profile" && ! -e "$root/profiles/$profile/.no-shared-setup" ]]; then
     overlay_models="$root/profiles/$profile/agent/models.overlay.yml"
     if [[ -f "$overlay_models" ]]; then
@@ -338,7 +329,7 @@ if [[ -n "$profile" && ! -e "$root/profiles/$profile/.no-shared-setup" ]]; then
         share_links "$root" "$root/profiles/$profile" agent profiles run .share.lock .no-shared-setup
         share_links "$root/agent" "$root/profiles/$profile/agent" \
             models.yml models.overlay.yml 'models.yml.new.*' '*-wal' '*-shm' \
-            mcp.json 'mcp.json.*' 'config.scopes*' .mirror-src '.SAMI-RULES.md.new.*'
+            mcp.json 'mcp.json.*' 'config.scopes*' .mirror-src
         envoy_json="$root/profiles/$profile/agent/envoy.json"
         [[ -e "$envoy_json" || -L "$envoy_json" ]] ||
             ln -s "${XDG_CONFIG_HOME:-$HOME/.config}/legion/envoy.json" "$envoy_json"
@@ -360,15 +351,7 @@ if [[ -n "$profile" && ! -e "$root/profiles/$profile/.no-shared-setup" ]]; then
 fi
 
 if [[ -z "$profile" || ! -e "$root/profiles/$profile/.no-shared-setup" ]]; then
-    rules_file="$root/agent/SAMI-RULES.md"
-    [[ -z "$profile" ]] || rules_file="$root/profiles/$profile/agent/SAMI-RULES.md"
-    if [[ -f "$rules_file" && -r "$rules_file" ]]; then
-        unset CLAUDE_CONFIG_DIR
-    elif [[ -n "${CLAUDE_CONFIG_DIR:-}" ]]; then
-        echo "omp: $rules_file is not a readable file, so this session keeps CLAUDE_CONFIG_DIR for Sami's rules (and Claude Code's stale plugin skills with them)" >&2
-    else
-        echo "omp: $rules_file is not a readable file and CLAUDE_CONFIG_DIR is unset, so this session has no rules file of Sami's" >&2
-    fi
+    unset CLAUDE_CONFIG_DIR
     agent_dir="$root/agent"
     [[ -z "$profile" ]] || agent_dir="$root/profiles/$profile/agent"
     [[ -n "$missing_context" ]] || mirror_copy "$context_mcp" "$agent_dir" mcp.json
