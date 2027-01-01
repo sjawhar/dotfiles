@@ -30,7 +30,7 @@ thing. Report what you ran, what you saw, and every defect.
   - `RAN`: observed through the real surface (the command, URL or record a user touches, not a test, a fixture or a log line).
   - `BLOCKED`: the failed command and its authoritative record (the CI run, issue or record, linked), never a person's name. Check a blocker another session reports against that record. Not merge-ready.
   - `WAIVED-BY-SAMI`: a named blocker that Sami explicitly waived, linked to his words. It covers that blocker on that change only.
-- Size, kind, green CI and approvals are not waivers. Never skip a scenario because it is slow.
+- Size, kind, green CI and approvals are not waivers. Run the slow scenario once, at the end.
 - This adds to the repository's required checks and replaces none of them.
 
 ## Merge-ready

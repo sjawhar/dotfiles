@@ -19,7 +19,7 @@ gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: "<node
 ```
 
 - A summary finding has no thread. It still needs a reply with its ID and disposition.
-- Resume the reviewer when each unresolved thread's newest comment is your `Fixed` or `Declined` with evidence, not when the push lands. Paginate threads before you compare counts.
+- Resume the reviewer when each unresolved thread's newest comment is your `Fixed`, `Declined` with evidence, or non-blocking note, not when the push lands. Paginate threads before you compare counts.
 - A verdict at the new head, or one carried from an older head, does not replace the `ce-simplify-code` pass, the `thermonuclear-deep-review` and `thermonuclear-code-quality` reviews, or the `oracle` agent's check of the end-to-end evidence.
 
 ## The next review
