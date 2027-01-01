@@ -69,7 +69,6 @@ each URL below is read inside it with `curl -fsS --unix-socket "$DISPATCH_PROXY_
 - scripts/tests/dispatch_v2/lists.json, the projects and issues lists (an envelope with `total` above `limit`):
   "$U/api/v2/projects?limit=2", "$U/api/v2/issues?project=<project>&limit=2".
 - events.json in that directory, an events envelope: "$U/api/v2/issues/<key>/events?after=10&limit=2".
-- message.json in that directory: "$U/api/v2/messages/<id>".
 - as-of-headers-v1-issues.txt gives the earlier API version's response headers for a page read at a cut.
   Its pointers name `/issues/*`, that version's list member, where `/api/v2` names `/items/*`.
 - query-key-unknown.json, the refusal of an undeclared query key (read with -sS, not -fsS, to keep the 400 answer):

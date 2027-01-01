@@ -48,7 +48,7 @@ How a typed message is told apart from text injected into the user role. Structu
      notice the c shortcut sends, advisor and file-mention notes).
   3. message.attribution "agent" is dropped: a parent's brief, an IRC relay, a compaction handoff.
      message.synthetic true is dropped: an automatic continue.
-  4. message.tag present: the Dispatch message id of a person's typed input, delivered by Envoy
+  4. message.tag present: the Dispatch comment id of a person's typed input, delivered by Envoy
      (pi-envoy runTypedInput). Kept as dispatch-turn; no further check.
   5. custom_message "skill-prompt" with attribution "user": the user ran /skill:NAME ARGS. Kept
      as the text "/skill:NAME ARGS" from details.name and details.args; the skill body is dropped.
@@ -1069,13 +1069,13 @@ def api_list(cfg: DispatchConfig, path: str, query: dict, limit: int,
                        f"{len(rows)} distinct keys")
 
 
-def message_author(cfg: DispatchConfig, mid: str | None, sid: str) -> str | None:
-    """Who wrote a Dispatch message: for a turn whose message.created event is before the scanned
+def comment_author(cfg: DispatchConfig, cid: str | None, sid: str) -> str | None:
+    """Who wrote a Dispatch comment: for a turn whose comment.created event is before the scanned
     stretch of the log (a delivery replayed hours later, after a resume)."""
-    if not mid:
+    if not cid:
         return None
     try:
-        found = api_get(cfg, f"/api/v2/messages/{urllib.parse.quote(mid)}", {"session": sid})
+        found = api_get(cfg, f"/api/v2/comments/{urllib.parse.quote(cid)}", {"session": sid})
     except (OSError, urllib.error.URLError, ValueError):
         return None
     author = (found.get("author") or {}).get("id") if isinstance(found, dict) else None
@@ -1351,10 +1351,9 @@ def start_id(cfg: DispatchConfig, now: datetime) -> tuple[int, int | None]:
 
 
 def dispatch_rows(cfg: DispatchConfig, user: str, since: datetime, until: datetime, now: datetime):
-    """User-authored Dispatch events in [since, until), and every message.created author in it."""
+    """User-authored Dispatch events in [since, until), and every comment.created author in it."""
     rows: list[Message] = []
     authors: dict[str, str] = {}
-    titles: dict[str, str] = {}
     after, head = start_id(cfg, now)
     backlog_seen = 0
     earliest_t = None
@@ -1371,12 +1370,10 @@ def dispatch_rows(cfg: DispatchConfig, user: str, since: datetime, until: dateti
             break
         actor = e.get("actor") or {}
         p = e.get("payload") or {}
-        if e.get("type") == "message.created":
+        if e.get("type") == "comment.created":
             a = (p.get("author") or {}).get("id") or actor.get("id")
             if p.get("id") and a:
                 authors[str(p["id"])] = str(a)
-        elif e.get("type") == "message.delivery" and p.get("message_id") and p.get("title"):
-            titles[str(p["message_id"])] = str(p["title"])
         if t < since or t >= until or actor.get("kind") != "user" or actor.get("id") != user:
             continue
         row = dispatch_row(e, t)
@@ -1394,9 +1391,6 @@ def dispatch_rows(cfg: DispatchConfig, user: str, since: datetime, until: dateti
                                f"window start {iso(since)}: it serves only its recent tail (~{LIVE_REPLAY_SAFE} "
                                f"events), so these Dispatch rows would be incomplete -- narrow the window, or "
                                f"read older Dispatch history another way")
-    for row in rows:
-        if row.source == "DISPATCH message" and row.session is not None and not row.session.title:
-            row.session.title = titles.get(str(row.dispatch_id), "")
     return rows, authors
 
 
@@ -1423,6 +1417,11 @@ def dispatch_row(e: dict, t: datetime) -> Message | None:
             session = Session(sid=str(author.get("id")), title=str(origin.get("session_title") or ""), cwd=str(origin.get("cwd") or ""))
         return Message(t, "DISPATCH answer", text or "(no text)", session, dispatch_id=p.get("id"),
                        ref=f"{owner_ref(e, p)}/ask/{p.get('id')}", context=p.get("question"))
+    if kind == "comment.created" and p.get("direct_session_id"):
+        sid = str(p["direct_session_id"])
+        return Message(t, "DISPATCH message", str(p.get("body") or ""), Session(sid=sid), dispatch_id=p.get("id"),
+                       ref=f"comment {p.get('id')} to session:{sid}",
+                       context="broadcast" if p.get("broadcast_id") else None)
     if kind == "comment.created":
         text = str(p.get("body") or "")
         sug = p.get("suggestion")
@@ -1437,13 +1436,6 @@ def dispatch_row(e: dict, t: datetime) -> Message | None:
             context = f"reply to comment {p['reply_to']}"
         return Message(t, "DISPATCH comment", text, None, dispatch_id=p.get("id"),
                        ref=f"{owner_ref(e, p)}/comment/{p.get('id')}", context=context)
-    if kind == "message.created":
-        target = str(p.get("target") or "")
-        if target.startswith("session:"):
-            session = Session(sid=target[len("session:"):])
-        ref = f"dispatch://{e['issue_key']}/message/{p.get('id')}" if e.get("issue_key") else f"message {p.get('id')} to {target}"
-        return Message(t, "DISPATCH message", str(p.get("body") or ""), session, dispatch_id=p.get("id"), ref=ref,
-                       context="broadcast" if p.get("broadcast_id") else None)
     if kind in ("artifact.approved", "artifact.changes_requested"):
         label = "DISPATCH approval" if kind == "artifact.approved" else "DISPATCH changes requested"
         return Message(t, label, str(p.get("reason") or "(no reason)"), None,
@@ -1627,9 +1619,9 @@ def main() -> int:
             kept = []
             for m in typed:
                 if m.source == "dispatch-turn" and not m.beyond:
-                    author = authors.get(m.dispatch_id) or message_author(cfg, m.dispatch_id, m.session.sid if m.session else "")
+                    author = authors.get(m.dispatch_id) or comment_author(cfg, m.dispatch_id, m.session.sid if m.session else "")
                     if author is None:
-                        warn(f"--dispatch: Dispatch did not name the author of message {m.dispatch_id}; it is kept unchecked")
+                        warn(f"--dispatch: Dispatch did not name the author of comment {m.dispatch_id}; it is kept unchecked")
                     elif author != args.dispatch_user:
                         continue
                     m.author = author

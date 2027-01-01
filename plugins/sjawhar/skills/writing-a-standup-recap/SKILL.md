@@ -32,11 +32,11 @@ be right without his edits. You are the editor: subagents draft and review, and 
    reviewers with a list of what changed. After three rounds, deliver with the unresolved defect named.
 7. Rebuild, screenshot the page whole, and read every chart as an image. A corrected markdown file does not change
    a served chart.
-8. Deliver where Sami reads: a reply in the standup room, the Dispatch message thread of his morning meeting with
-   the chief of staff and the Legion controllers. Find its opening message with a `dispatch search` for
-   `department-heads standup room`, then post the reply with `dispatch message` as a reply to that message (its
-   `--help` gives the flags). The reply holds the link and at most three lines on
-   how it was checked and what was left out. An artifact on an issue is not delivered.
+8. Deliver where Sami reads: a reply in the standup room, the Dispatch comment thread of his morning meeting with
+   the chief of staff and the Legion controllers. Find its opening comment with a `dispatch search` for
+   `department-heads standup room`, then post the reply with `dispatch comment --reply-to` and that comment's id.
+   The reply holds the link and at most three lines on how it was checked and what was left out. An artifact on an
+   issue is not delivered.
 
 If Sami asked where his own attention went, read `references/attention.md` and give it to one analyst. That result
 goes to him alone, never on the team page.

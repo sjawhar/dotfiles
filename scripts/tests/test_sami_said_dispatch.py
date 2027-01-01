@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """scripts/sami-said --dispatch against a local fake of Dispatch's routes: GET /api/v2/issues
-(three pages, by limit and offset), /api/v2/issues/<key>/events, /api/v2/messages/<id> and the event
+(three pages, by limit and offset), /api/v2/issues/<key>/events, /api/v2/comments/<id> and the event
 feed on the GET /ws/live socket. The fake runs dispatch_v2_routes.check on each /api/v2 call,
 records it, and answers what production refuses as production does: an undeclared query key with
 400 QUERY_KEY_UNKNOWN (dispatch_v2/query-key-unknown.json), a route it does not serve with 404.
@@ -55,7 +55,7 @@ REFUSAL = json.loads((dispatch_v2_routes.DATA / "query-key-unknown.json").read_t
 SERVED = {
     "/api/v2/issues": ("serve_issues", {"updated_from", "limit", "offset"}),
     "/api/v2/issues/{key}/events": ("serve_events", {"sort", "limit", "offset"}),
-    "/api/v2/messages/{id}": ("serve_message", {"session"}),
+    "/api/v2/comments/{id}": ("serve_comment", {"session"}),
 }
 NEWEST = "DEMO-1157"
 DECOY = "DEMO-2000"
@@ -83,17 +83,22 @@ def issue_rows(now: datetime) -> list[dict]:
     return rows
 
 
-def message_item(mid: str, t: datetime, author: str, body: str) -> dict:
-    """GET /api/v2/messages/<id> as production answers it: the message's fields at the top level
-    (scripts/tests/dispatch_v2/message.json)."""
-    return {"id": mid, "issue_key": None, "author": {"kind": "user", "id": author}, "body": body,
-            "created_at": stamp(t), "replies": []}
+def comment_item(cid: str, t: datetime, author: str, body: str) -> dict:
+    """GET /api/v2/comments/<id> of a direct comment: the comment's fields at the top level."""
+    return {"id": cid, "issue_key": None, "direct_session_id": LEAD, "author": {"kind": "user", "id": author},
+            "body": body, "created_at": stamp(t), "replies": []}
+
+
+def direct(cid: str, body: str, author: str, sid: str) -> dict:
+    """The payload of the comment.created event of a comment that AUTHOR wrote to session SID on the Agents page."""
+    return {"id": cid, "body": body, "author": {"id": author, "kind": "user"}, "direct_session_id": sid,
+            "mentions": [{"target": f"session:{sid}", "delivery": "steer"}]}
 
 
 class FakeDispatch(http.server.BaseHTTPRequestHandler):
     events: list[dict] = []
     issues: list[dict] = []
-    messages: dict[str, tuple[str, dict]] = {}
+    comments: dict[str, tuple[str, dict]] = {}
     calls: list[Call] = []
     seen: list[str] = []
     subscribes: list[dict] = []
@@ -180,11 +185,11 @@ class FakeDispatch(http.server.BaseHTTPRequestHandler):
                        reverse=order == "-seq")
         return page("/api/v2/issues/{key}/events", found, query)
 
-    def serve_message(self, params: dict, query: dict) -> dict:
-        session, item = self.messages.get(params["id"], (None, None))
+    def serve_comment(self, params: dict, query: dict) -> dict:
+        session, item = self.comments.get(params["id"], (None, None))
         if item is None or query.get("session") != session:
             raise Refused(404, {"code": "NOT_FOUND",
-                                "error": f"fake: no message {params['id']} sent to session {query.get('session')}"})
+                                "error": f"fake: no comment {params['id']} sent to session {query.get('session')}"})
         return item
 
     def upgrade(self):
@@ -307,14 +312,13 @@ def start_dispatch(base: Path) -> tuple[http.server.ThreadingHTTPServer, dict]:
     FakeDispatch.mode, FakeDispatch.cut, FakeDispatch.reads = None, None, 0
     FakeDispatch.moves, FakeDispatch.drops, FakeDispatch.absent, FakeDispatch.refuse = (), (), None, None
     FakeDispatch.seen, FakeDispatch.subscribes, FakeDispatch.pongs, FakeDispatch.faults = [], [], [], []
-    FakeDispatch.issues, FakeDispatch.messages, FakeDispatch.calls = issue_rows(datetime.now(UTC)), {}, []
+    FakeDispatch.issues, FakeDispatch.comments, FakeDispatch.calls = issue_rows(datetime.now(UTC)), {}, []
     FakeDispatch.events = older + [
         event(300, at(-65), "comment.created", {"id": "c-early", "body": "before the window"}),
-        event(301, at(5), "message.created", {"id": "407cb29c-fcc3-406e-8fd8-ecc6d9076ba4", "body": "I'm getting super excited.",
-                                              "author": {"id": OWNER, "kind": "user"}, "target": f"session:{LEAD}"},
-              issue=None),
-        event(302, at(6), "message.created", {"id": "99999999-0000-4000-8000-000000000000", "body": "Someone else's Dispatch message.",
-                                              "author": {"id": OTHER_AUTHOR, "kind": "user"}, "target": f"session:{LEAD}"},
+        event(301, at(5), "comment.created", direct("407cb29c-fcc3-406e-8fd8-ecc6d9076ba4", "I'm getting super excited.",
+                                                    OWNER, LEAD), issue=None),
+        event(302, at(6), "comment.created", direct("99999999-0000-4000-8000-000000000000",
+                                                    "Someone else's Dispatch message.", OTHER_AUTHOR, LEAD),
               actor=OTHER_AUTHOR, issue=None),
         event(303, at(38), "comment.created", {"id": "8dbb79ac-7e38-47e5-8913-e5f673adaa8b", "body": "Why are we relitigating it?",
                                                "ask_question": "Does Lean start on each edge when its two ends agree?"}),
@@ -323,9 +327,9 @@ def start_dispatch(base: Path) -> tuple[http.server.ThreadingHTTPServer, dict]:
                                             "author": {"kind": "session", "id": LEAD, "origin": {"session_title": "ORCH"}}}),
         event(305, at(40), "user_state.updated", {"login": OWNER, "pins": ["x" * 70_000]}),
         event(306, at(41), "comment.created", {"id": "c-other", "body": "not the owner's"}, actor=OTHER_AUTHOR),
-        event(307, at(42), "message.created", {"id": "m-lane", "body": "/rename gateway", "target": f"session:{LANE}",
-                                               "author": {"id": OWNER, "kind": "user"}}, issue=None),
-        event(308, at(42.1), "message.delivery", {"message_id": "m-lane", "title": "⛩️ GATE: gateway"}, actor="system", issue=None),
+        event(307, at(42), "comment.created", direct("m-lane", "/rename gateway", OWNER, LANE), issue=None),
+        event(308, at(42.1), "comment.delivery", {"comment_id": "m-lane", "target": f"session:{LANE}", "attempt": 1,
+                                                  "state": "sent", "direct_session_id": LANE}, actor="system", issue=None),
         event(309, at(50), "artifact.approved", {"name": "spec.md", "reason": "Ship it", "version": 9}),
         event(310, at(130), "comment.created", {"id": "c-late", "body": "after the window"}),
     ]
@@ -376,6 +380,7 @@ class DispatchOption(unittest.TestCase):
         self.assertEqual(answer["title"], "🎼 ORCH: orchestration lead")
         message = next(r for r in self.rows if r["source"] == "DISPATCH message")
         self.assertEqual((message["session"], message["title"]), (LANE, "🛡️ GuardLane"))
+        self.assertEqual(message["ref"], f"comment m-lane to session:{LANE}")
 
     def test_dispatch_turns_are_checked_and_not_repeated(self):
         turns = [r for r in self.rows if r["source"] == "dispatch-turn"]
@@ -395,7 +400,7 @@ class DispatchOption(unittest.TestCase):
 
 
 class DispatchRun(unittest.TestCase):
-    """--dispatch runs over one Store against one fake Dispatch, each with the events, the messages and the live
+    """--dispatch runs over one Store against one fake Dispatch, each with the events, the comments and the live
     socket's mode that the fake serves for that run."""
 
     @classmethod
@@ -413,16 +418,16 @@ class DispatchRun(unittest.TestCase):
         cls.tmp.cleanup()
 
     def run_with(self, mode: str | None, events: list[dict] | None = None,
-                 messages: dict[str, tuple[str, dict]] | None = None,
+                 comments: dict[str, tuple[str, dict]] | None = None,
                  issues: list[dict] | None = None) -> tuple[subprocess.CompletedProcess, list[dict]]:
         kept, kept_issues = FakeDispatch.events, FakeDispatch.issues
         FakeDispatch.mode, FakeDispatch.subscribes, FakeDispatch.calls = mode, [], []
         FakeDispatch.events, FakeDispatch.issues = events or kept, issues or kept_issues
-        FakeDispatch.messages = messages or {}
+        FakeDispatch.comments = comments or {}
         try:
             done = run(self.root, "--json", "--dispatch", "--dispatch-user", OWNER, env=self.env)
         finally:
-            FakeDispatch.events, FakeDispatch.issues, FakeDispatch.messages = kept, kept_issues, {}
+            FakeDispatch.events, FakeDispatch.issues, FakeDispatch.comments = kept, kept_issues, {}
         return done, [json.loads(line) for line in done.stdout.splitlines()]
 
     def dispatch_rows(self, found: list[dict]) -> list[tuple[str, str]]:
@@ -518,8 +523,8 @@ DECOY_EVENT = 150
 
 class DispatchCalls(DispatchRun):
     """The REST calls of --dispatch (call inventory rows SS1 to SS3): the issues list, read whole for its most recently
-    updated issue; that issue's newest event, where the feed's read aims; and the author of a message whose
-    message.created event the read did not reach."""
+    updated issue; that issue's newest event, where the feed's read aims; and the author of a direct comment
+    whose comment.created event the read did not reach."""
 
     def decoy_events(self) -> list[dict]:
         """The fake's events, with DECOY_EVENT an event of DECOY."""
@@ -531,15 +536,15 @@ class DispatchCalls(DispatchRun):
         RECORDED["the anchor"] = FakeDispatch.calls
         return done, found
 
-    def read_message_authors(self) -> tuple[subprocess.CompletedProcess, list[dict]]:
-        """A read whose feed holds neither message.created event of the Store's two dispatch-turns, so sami-said asks
-        Dispatch who wrote each message."""
+    def read_comment_authors(self) -> tuple[subprocess.CompletedProcess, list[dict]]:
+        """A read whose feed holds neither comment.created event of the Store's two dispatch-turns, so sami-said asks
+        Dispatch who wrote each one."""
         events = [e for e in FakeDispatch.events if e["id"] not in (301, 302)]
-        messages = {SAMI_MESSAGE: (LEAD, message_item(SAMI_MESSAGE, at(5), OWNER, "I'm getting super excited.")),
-                    OTHER_MESSAGE: (LEAD, message_item(OTHER_MESSAGE, at(6), OTHER_AUTHOR,
+        comments = {SAMI_MESSAGE: (LEAD, comment_item(SAMI_MESSAGE, at(5), OWNER, "I'm getting super excited.")),
+                    OTHER_MESSAGE: (LEAD, comment_item(OTHER_MESSAGE, at(6), OTHER_AUTHOR,
                                                        "Someone else's Dispatch message."))}
-        done, found = self.run_with(None, events, messages)
-        RECORDED["the message author"] = FakeDispatch.calls
+        done, found = self.run_with(None, events, comments)
+        RECORDED["the comment author"] = FakeDispatch.calls
         return done, found
 
     def test_the_anchor_is_the_newest_issue_over_every_page(self):
@@ -557,13 +562,13 @@ class DispatchCalls(DispatchRun):
         self.assertEqual(self.resumes(), [str(310 - 200)])
         self.assertEqual(self.dispatch_rows(found), DISPATCH_ROWS)
 
-    def test_message_author_reads_the_top_level_author(self):
-        done, found = self.read_message_authors()
+    def test_comment_author_reads_the_top_level_author(self):
+        done, found = self.read_comment_authors()
         self.assertEqual(done.returncode, 0, done.stderr)
-        asked = sorted((c.path, c.query, c.status) for c in RECORDED["the message author"]
-                       if c.route == "/api/v2/messages/{id}")
-        self.assertEqual(asked, [(f"/api/v2/messages/{SAMI_MESSAGE}", {"session": LEAD}, 200),
-                                 (f"/api/v2/messages/{OTHER_MESSAGE}", {"session": LEAD}, 200)])
+        asked = sorted((c.path, c.query, c.status) for c in RECORDED["the comment author"]
+                       if c.route == "/api/v2/comments/{id}")
+        self.assertEqual(asked, [(f"/api/v2/comments/{SAMI_MESSAGE}", {"session": LEAD}, 200),
+                                 (f"/api/v2/comments/{OTHER_MESSAGE}", {"session": LEAD}, 200)])
         self.assertNotIn("did not name the author", done.stderr)
         turns = [(r["text"], r["author"]) for r in found if r["source"] == "dispatch-turn"]
         self.assertEqual(turns, [("I'm getting super excited.", OWNER)])
@@ -574,7 +579,7 @@ class DispatchCalls(DispatchRun):
         rows. A read whose test did not run (a run with -k) is made here first, so a run that called nothing cannot
         pass."""
         self.assertTrue(INVENTORY, f"{dispatch_v2_routes.CALLS} holds no sami-said row")
-        for name, read in (("the anchor", self.read_anchor), ("the message author", self.read_message_authors)):
+        for name, read in (("the anchor", self.read_anchor), ("the comment author", self.read_comment_authors)):
             if name not in RECORDED:
                 read()
         missing, outside = inventory_gaps(INVENTORY, RECORDED)
