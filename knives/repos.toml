@@ -404,7 +404,6 @@ base_remote = "origin"
 upstream = "https://github.com/agent-substrate/substrate.git"
 origin = "https://github.com/sjawhar/substrate.git"
 release = "https://github.com/cybermonklabs/substrate.git"
-forbidden = ["INFRA-"]
 
 [repos.buck2]
 upstream = "https://github.com/meta/buck2"
@@ -420,7 +419,6 @@ release = "https://github.com/theorem-labs/reclient.git"
 upstream = "https://github.com/kata-containers/kata-containers.git"
 origin = "https://github.com/sjawhar/kata-containers.git"
 release = "https://github.com/cybermonklabs/kata-containers.git"
-forbidden = ["INFRA-"]
 
 [repos.control-tower]
 upstream = "https://github.com/linuxarena/control-tower"
