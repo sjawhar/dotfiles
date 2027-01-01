@@ -489,7 +489,7 @@ _envoy_send() {
     if [ $# -lt 1 ] || { [ -z "$message_file" ] && [ $# -lt 2 ]; }; then
         echo "Usage: envoy send [--source envoy] --message-file <path> <target>" >&2
         echo "       envoy send [--source envoy] <target> <message>   (refused in an agent session)" >&2
-        echo "  target: session ID (UUID) for direct send, or topic for publish" >&2
+        echo "  target: session ID (UUID or subagent~<parent>~<UUID>) for direct send, or topic for publish" >&2
         echo "  --message-file: the message's bytes, from a path or - for stdin" >&2
         return 1
     fi
@@ -520,7 +520,8 @@ _envoy_send() {
     local endpoint payload
     local -a body
     if [ -n "$message_file" ]; then body=(--rawfile m "$MESSAGE_FILE"); else body=(--arg m "$message"); fi
-    if [[ "$target" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    local uuid='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+    if [[ "$target" =~ ^($uuid|subagent~[A-Za-z0-9+/_-]+=*~$uuid)$ ]]; then
         endpoint="/v1/messages/send"
         payload=$(jq -n "${body[@]}" --arg t "$target" --arg s "$source" --arg ss "$source_session" \
             '{ target_session: $t, message: $m, source: $s } + (if $ss == "" then {} else { source_session: $ss } end)')
@@ -671,7 +672,7 @@ Usage: envoy <command> [args]
 Commands:
   ps [--json] [--local] [--sub-agents]    list live sessions registered with Envoy
   role [--json] <role>                    print the session id holding <role>
-  send [--source envoy] <target> <msg>    send to a session UUID, else publish to a topic
+  send [--source envoy] <target> <msg>    send to a session or subagent address, else publish to a topic
   notify <topic> <msg>                    publish as envoy (send --source envoy)
   broadcast [--all-machines|--machine <id>] [--untitled] [--dir <substr>] [--dry-run] <msg>
                                           direct-send to every live titled session
