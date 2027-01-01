@@ -351,7 +351,8 @@ if [[ -n "$profile" && ! -e "$root/profiles/$profile/.no-shared-setup" ]]; then
 fi
 
 if [[ -z "$profile" || ! -e "$root/profiles/$profile/.no-shared-setup" ]]; then
-    unset CLAUDE_CONFIG_DIR
+    # omp loads the CLAUDE.md of Claude Code's own directory from this variable.
+    export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$DOTFILES_DIR/.claude}"
     agent_dir="$root/agent"
     [[ -z "$profile" ]] || agent_dir="$root/profiles/$profile/agent"
     [[ -n "$missing_context" ]] || mirror_copy "$context_mcp" "$agent_dir" mcp.json

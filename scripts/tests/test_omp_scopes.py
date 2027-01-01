@@ -291,12 +291,14 @@ class OmpScopes(BoundedTestCase):
             self.assertEqual(watching.read_text(encoding="utf-8"), "skills: {}\n")
             self.assertEqual(list(self.scratch.omp.rglob("config.scopes*")), [watching])
 
-    def test_a_launch_drops_claude_config_dir(self) -> None:
-        """With CLAUDE_CONFIG_DIR set, omp loads Claude Code's stale plugin skills, so the shim drops
-        it. The shim makes no link to .claude/CLAUDE.md, which is Claude Code's."""
-        claude = str(self.root / "claude")
+    def test_a_launch_loads_claude_md_from_claude_codes_directory(self) -> None:
+        """omp reads CLAUDE.md in CLAUDE_CONFIG_DIR: the one the launch was given, else the dotfiles'
+        .claude. The shim makes no link to the file."""
+        own = str(self.root / "claude")
         for args in ((), ("--profile", "theorem")):
-            self.assertEqual(self.omp(*args, CLAUDE_CONFIG_DIR=claude)["CLAUDE"], "unset")
+            with self.subTest(args=args):
+                self.assertEqual(self.omp(*args)["CLAUDE"], str(self.scratch.dotfiles / ".claude"))
+                self.assertEqual(self.omp(*args, CLAUDE_CONFIG_DIR=own)["CLAUDE"], own)
         rules = (self.scratch.dotfiles / ".claude" / "CLAUDE.md").resolve()
         self.assertTrue(rules.is_file())
         self.assertEqual([p for p in self.scratch.omp.rglob("*") if p.is_symlink() and p.resolve() == rules], [])

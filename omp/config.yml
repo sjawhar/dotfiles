@@ -239,6 +239,10 @@ pty:
   notify: "off"
 features:
   yieldToAsk: "off"
+# CLAUDE_CONFIG_DIR turns Claude Code's own files on (its CLAUDE.md), and with them the copies of its
+# plugins, which the skill directories below already hold.
+disabledProviders:
+  - claude-plugins
 skills:
   customDirectories:
     - ~/src/dojo/skills
