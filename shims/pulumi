@@ -107,13 +107,14 @@ if [ -z "$real" ] || is_mise_shim "$real"; then
             done
         fi
     fi
+    # MISE_GLOBAL_CONFIG_FILE, even at mise's default path, stops mise reading the conf.d/*.toml and
+    # config.local.toml beside that file, so it is named only when the config is somewhere else.
+    # A trusted project's pin first, then the global one. Under CI or MISE_YES, mise 2026.8.12 trusts and records
+    # the caller's mise.toml to answer, paranoid or not, so the project lookup runs with both off.
+    # No comment inside the $( ): bash 3.2, macOS's /bin/bash, reads an apostrophe there as a quote.
     found="$(
-        # MISE_GLOBAL_CONFIG_FILE, even at mise's default path, stops mise reading the conf.d/*.toml and
-        # config.local.toml beside that file, so it is named only when the config is somewhere else.
         [ "$_mise_config" = "${XDG_CONFIG_HOME:-${HOME:-}/.config}/mise/config.toml" ] || export MISE_GLOBAL_CONFIG_FILE="$_mise_config"
         export MISE_DATA_DIR="$ask_data"
-        # A trusted project's pin first, then the global one. Under CI or MISE_YES, mise 2026.8.12 trusts and records
-        # the caller's mise.toml to answer, paranoid or not, so the project lookup runs with both off.
         CI=false MISE_YES=0 "$ask_mise" which pulumi 2>/dev/null || "$ask_mise" which -C / pulumi 2>/dev/null
     )" || found=""
     real=""
