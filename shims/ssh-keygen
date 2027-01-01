@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-self="$(readlink -f "${BASH_SOURCE[0]}")"
-run_from="$(dirname "${BASH_SOURCE[0]}")"
+self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")"
+run_from="$(command -p dirname -- "${BASH_SOURCE[0]}")"
 
 real=""
 own=-1

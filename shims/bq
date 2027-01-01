@@ -1,8 +1,8 @@
 #!/bin/bash
 set -u
 
-self="$(readlink -f "${BASH_SOURCE[0]}")"
-run_from="$(dirname "${BASH_SOURCE[0]}")"
+self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")"
+run_from="$(command -p dirname -- "${BASH_SOURCE[0]}")"
 
 real=""
 own=-1
@@ -32,7 +32,7 @@ if [[ -z "$real" ]]; then
 		[[ "$home" == /?* ]] || continue
 		candidate="${home}/.gcloud/google-cloud-sdk/bin/bq"
 		tried+=("$candidate")
-		if [[ -x "$candidate" && "$(readlink -f "$candidate")" != "$self" ]]; then
+		if [[ -x "$candidate" && "$(command -p readlink -f -- "$candidate")" != "$self" ]]; then
 			real="$candidate"
 			break
 		fi

@@ -214,13 +214,23 @@ effective_option_value() {
     printf '%s' "$value"
 }
 
+# id, sleep and flock run from PATH when PATH names them (tests replace them there; flock may be outside the default
+# path), else from the system's default path. With PATH empty, `command -v` and bash look in the working directory,
+# so on_path answers no.
+on_path() {
+    [[ -n "${PATH:-}" ]] && command -v "$1" > /dev/null
+}
+path_or_default() {
+    if on_path "$1"; then "$@"; else command -p "$@"; fi
+}
+
 needs_forward_browser() {
     case "${GCLOUD_COMMAND_WORDS[0]:-}" in
         auth | init) ;;
         *) return 1 ;;
     esac
     [[ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}${MIR_SOCKET:-}" ]] || return 1
-    command -v forward &>/dev/null
+    on_path forward
 }
 
 resolve_user_home() {
@@ -228,7 +238,7 @@ resolve_user_home() {
     if [[ -n "${HOME+set}" ]]; then
         home="$HOME"
     else
-        id -un >/dev/null 2>&1 || return 1
+        path_or_default id -un >/dev/null 2>&1 || return 1
         home=~
     fi
     while [[ "$home" == */ ]]; do
@@ -270,7 +280,7 @@ is_external_account_adc() {
 
 adc_is_box_identity() {
     is_external_account_adc && return 0
-    box_is_active && "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../scripts/on-google-vm"
+    box_is_active && "$(command -p dirname -- "$(command -p readlink -f -- "${BASH_SOURCE[0]}")")/../scripts/on-google-vm"
 }
 
 identity_is_selected() {
@@ -332,9 +342,9 @@ persists_config_change() {
 }
 private_dir() {
     if [[ -n "${2:-}" && ! -e "$1" && ! -L "$1" ]]; then
-        mkdir -m 0700 -- "$1" 2> /dev/null || true
+        command -p mkdir -m 0700 -- "$1" 2> /dev/null || true
     fi
-    [[ -d "$1" && ! -L "$1" && -O "$1" && "$(stat -c %a -- "$1" 2> /dev/null)" == 700 ]]
+    [[ -d "$1" && ! -L "$1" && -O "$1" && "$(command -p stat -c %a -- "$1" 2> /dev/null)" == 700 ]]
 }
 use_session_config() {
     agent_context || return 0
@@ -351,7 +361,7 @@ use_session_config() {
     [[ -n "$scratch" ]] && private_dir "$scratch" || return 0
     target="$scratch/gcloud"
     if persists_config_change "$@"; then
-        [[ -e "$target" ]] && { mv -f -- "$target" "$target.replaced.$$" 2> /dev/null || true; }
+        [[ -e "$target" ]] && { command -p mv -f -- "$target" "$target.replaced.$$" 2> /dev/null || true; }
         return 0
     fi
     resolve_user_home 2> /dev/null || return 0
@@ -367,11 +377,11 @@ use_session_config() {
         IFS= read -r -d '' now 2> /dev/null < "$origin/$file" || true
         IFS= read -r -d '' was 2> /dev/null < "$target/$file" || true
         if [[ "$now_active" != "$was_active" || "$now" != "$was" ]]; then
-            mv -f -- "$target" "$target.replaced.$$" 2> /dev/null || true
+            command -p mv -f -- "$target" "$target.replaced.$$" 2> /dev/null || true
         fi
     fi
     if [[ ! -f "$target/$GCLOUD_SESSION_COPIED" ]]; then
-        "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../scripts/gcloud-session-config" "$origin" "$target" \
+        "$(command -p dirname -- "$(command -p readlink -f -- "${BASH_SOURCE[0]}")")/../scripts/gcloud-session-config" "$origin" "$target" \
             > /dev/null 2>&1 || return 0
     fi
     copied=""
@@ -403,7 +413,7 @@ effective_configuration() {
     name="$(effective_option_value --configuration "$@")"
     [[ -n "$name" ]] || name="${CLOUDSDK_ACTIVE_CONFIG_NAME:-${GCLOUD_ACCOUNT:-}}"
     resolve_config_root
-    [[ -n "$name" ]] || name="$(cat "${GCLOUD_CONFIG_ROOT}/active_config" 2>/dev/null || true)"
+    [[ -n "$name" ]] || name="$(command -p cat "${GCLOUD_CONFIG_ROOT}/active_config" 2>/dev/null || true)"
     printf '%s' "${name:-default}"
 }
 
@@ -429,7 +439,7 @@ resolve_effective_identity() {
     [[ -n "$_eff_config" ]] || _eff_config="${CLOUDSDK_ACTIVE_CONFIG_NAME:-}"
     if [[ -z "$_eff_config" ]]; then
         resolve_config_root
-        _eff_config="$(cat "${GCLOUD_CONFIG_ROOT}/active_config" 2> /dev/null || true)"
+        _eff_config="$(command -p cat "${GCLOUD_CONFIG_ROOT}/active_config" 2> /dev/null || true)"
     fi
     [[ -n "$_eff_config" ]] || _eff_config=default
     _eff_explicit_account=1
@@ -577,7 +587,7 @@ refuse_user_account_in_agent_session() {
         else
             [[ -z "${AGENT_CONTEXT_VIA_SSH:-}" ]] || return 0
             resolve_config_root
-            if [[ -n "$(cat "${GCLOUD_CONFIG_ROOT}/active_config" 2> /dev/null || true)" ]]; then
+            if [[ -n "$(command -p cat "${GCLOUD_CONFIG_ROOT}/active_config" 2> /dev/null || true)" ]]; then
                 chosen="chosen by active_config (${GCLOUD_CONFIG_ROOT}/active_config)"
             else
                 chosen="which gcloud uses when no configuration is active"
@@ -711,13 +721,13 @@ refuse_instance_create_without_run_limit() {
 GCLOUD_SHIM_MARKER="# dotfiles gcloud shim: find_real_gcloud skips any file that holds this exact line."
 find_real_gcloud() {
     local self candidate resolved
-    self="$(readlink -f "${BASH_SOURCE[0]}")"
+    self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")"
     while IFS= read -r candidate; do
-        resolved="$(readlink -f "$candidate")"
+        resolved="$(command -p readlink -f -- "$candidate")"
         [[ "$resolved" == "$self" ]] && continue
         [[ ":${GCLOUD_SHIM_PASSED:-}:" == *":$resolved:"* ]] && continue
-        cmp -s "$resolved" "$self" && continue
-        grep -qxF "$GCLOUD_SHIM_MARKER" "$resolved" 2>/dev/null && continue
+        command -p cmp -s "$resolved" "$self" && continue
+        command -p grep -qxF "$GCLOUD_SHIM_MARKER" "$resolved" 2>/dev/null && continue
         printf '%s\n' "$candidate"
         return 0
     done < <(type -ap gcloud)
@@ -731,7 +741,7 @@ find_real_gcloud() {
         [[ "$home" == /?* ]] || continue
         candidate="$home/.gcloud/google-cloud-sdk/bin/gcloud"
         tried+=("$candidate")
-        if [[ -x "$candidate" && "$(readlink -f "$candidate")" != "$self" ]]; then
+        if [[ -x "$candidate" && "$(command -p readlink -f -- "$candidate")" != "$self" ]]; then
             printf '%s\n' "$candidate"
             return 0
         fi
@@ -778,7 +788,7 @@ route_get_credentials_kubeconfig() {
     }
     home="$GCLOUD_USER_HOME"
     dir="${home}/.kube/config.d"
-    mkdir -p -m 700 "$dir"
+    command -p mkdir -p -m 700 "$dir"
     export KUBECONFIG="${dir}/${cluster}"
     echo "gcloud shim: writing ${cluster}'s credentials to ${KUBECONFIG}, not ~/.kube/config (every session on this machine shares that file and its current-context). Use it with: export KUBECONFIG=${KUBECONFIG}" >&2
 }
@@ -794,10 +804,10 @@ azure_check_marker() {
     else
         return 1
     fi
-    digest="$(printf '%s' "$dir" | sha256sum 2>/dev/null)" || return 1
+    digest="$(printf '%s' "$dir" | command -p sha256sum 2>/dev/null)" || return 1
     digest="${digest%% *}"
     [[ -n "$digest" ]] || return 1
-    mkdir -p -m 700 "$base" 2>/dev/null || return 1
+    command -p mkdir -p -m 700 "$base" 2>/dev/null || return 1
     printf '%s/azure-check.%s\n' "$base" "$digest"
 }
 
@@ -818,7 +828,7 @@ drop_azure_credential_on_google_vm() {
     fi
     store="$dir/credentials.db"
     [[ -f "$store" ]] || return 0
-    stamp="$(stat -c '%y %s %i' -- "$store" 2>/dev/null)" || stamp=""
+    stamp="$(command -p stat -c '%y %s %i' -- "$store" 2>/dev/null)" || stamp=""
     boot="$(azure_check_boot)"
     marker="$(azure_check_marker "$dir")" || marker=""
     if [[ -n "$marker" && -r "$marker" ]]; then
@@ -831,17 +841,22 @@ drop_azure_credential_on_google_vm() {
         [[ -r /sys/class/dmi/id/product_name ]] && dmi="$(</sys/class/dmi/id/product_name)"
         [[ "$dmi" == "Google Compute Engine" ]] || return 0
     fi
-    bin="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../scripts"
+    bin="$(command -p dirname -- "$(command -p readlink -f -- "${BASH_SOURCE[0]}")")/../scripts"
     "$bin/on-google-vm" || return 0
-    report="$("$bin/gcloud-drop-azure-credential" "$dir" 2>&1)" || true
-    [[ -n "$report" ]] && sed 's/^/gcloud shim: /' <<<"$report" >&2
+    # The script starts with `#!/usr/bin/env python3`: give it the default path when PATH has no python3.
+    if on_path python3; then
+        report="$("$bin/gcloud-drop-azure-credential" "$dir" 2>&1)" || true
+    else
+        report="$(PATH="$(command -p getconf PATH)" "$bin/gcloud-drop-azure-credential" "$dir" 2>&1)" || true
+    fi
+    [[ -n "$report" ]] && command -p sed 's/^/gcloud shim: /' <<<"$report" >&2
     if [[ -n "$marker" ]]; then
         if [[ -z "$report" ]]; then
             printf 'absent|%s|%s\n' "$stamp" "$boot" >"$marker.$$" 2>/dev/null &&
-                mv -f "$marker.$$" "$marker" 2>/dev/null ||
-                rm -f "$marker.$$" 2>/dev/null
+                command -p mv -f "$marker.$$" "$marker" 2>/dev/null ||
+                command -p rm -f "$marker.$$" 2>/dev/null
         else
-            rm -f "$marker" 2>/dev/null
+            command -p rm -f "$marker" 2>/dev/null
         fi
     fi
     return 0
@@ -851,7 +866,7 @@ exec_real_gcloud() {
     local real_gcloud="$1"
     shift
     local passed_target
-    passed_target="$(readlink -f "$real_gcloud")"
+    passed_target="$(command -p readlink -f -- "$real_gcloud")"
     export GCLOUD_SHIM_PASSED="${GCLOUD_SHIM_PASSED:+$GCLOUD_SHIM_PASSED:}$passed_target"
     export CLOUDSDK_CORE_DISABLE_FILE_LOGGING="${CLOUDSDK_CORE_DISABLE_FILE_LOGGING:-1}"
     drop_azure_credential_on_google_vm
@@ -871,7 +886,7 @@ limit_storage_parallelism() {
     local real_gcloud="$1"
     shift
     [[ "${GCLOUD_COMMAND_WORDS[0]:-}" == storage && -z "${CLOUDSDK_STORAGE_PROCESS_COUNT+set}" ]] || return 0
-    local -a files=("$(dirname "$(readlink -f "$real_gcloud")")/../properties")
+    local -a files=("$(command -p dirname -- "$(command -p readlink -f -- "$real_gcloud")")/../properties")
     if [[ -n "${CLOUDSDK_CONFIG:-}" ]] || resolve_user_home; then
         resolve_config_root
         files+=("${GCLOUD_CONFIG_ROOT}/configurations/config_$(effective_configuration "$@")")
@@ -989,11 +1004,11 @@ run_streamed_attempt() {
             local status=0
             "$@" || status=$?
             printf '%s\n' "$status" >"${dir}/status"
-        } 2>&1 1>&3 3>&- | tee -- "${dir}/err" >&2 3>&-
+        } 2>&1 1>&3 3>&- | command -p tee -- "${dir}/err" >&2 3>&-
     } 3>&1 | {
-        head -c 1 >"${dir}/first"
-        cat -- "${dir}/first"
-        cat
+        command -p head -c 1 >"${dir}/first"
+        command -p cat -- "${dir}/first"
+        command -p cat
     } || :
 }
 
@@ -1004,8 +1019,8 @@ run_held_attempt() {
             local status=0
             "$@" || status=$?
             printf '%s\n' "$status" >"${dir}/status"
-        } 2>&1 1>&3 3>&- | cat >"${dir}/err" 3>&-
-    } 3>&1 | cat >"${dir}/out" || :
+        } 2>&1 1>&3 3>&- | command -p cat >"${dir}/err" 3>&-
+    } 3>&1 | command -p cat >"${dir}/out" || :
 }
 
 GCLOUD_LOCK_SUBCOMMAND=""
@@ -1039,7 +1054,7 @@ lock_caller() {
 
 log_lock_hits() {
     local outcome="$1" err="${GCLOUD_RETRY_DIR}/err" line kinds=""
-    grep -qF -- "database is locked" "$err" 2>/dev/null || return 0
+    command -p grep -qF -- "database is locked" "$err" 2>/dev/null || return 0
     while IFS= read -r line || [[ -n "$line" ]]; do
         if [[ "$line" =~ $GCLOUD_LOCK_ERROR ]]; then
             if [[ "$line" == *"gcloud crashed"* ]]; then
@@ -1050,7 +1065,7 @@ log_lock_hits() {
         elif [[ "$line" == *"database is locked"* ]]; then
             [[ "$kinds" == *token-cache* ]] || kinds+=" token-cache"
         fi
-    done 2>/dev/null < <(grep -F -- "database is locked" "$err" 2>/dev/null) || :
+    done 2>/dev/null < <(command -p grep -F -- "database is locked" "$err" 2>/dev/null) || :
     [[ -n "$kinds" ]] || return 0
     local log dir now kind
     if [[ -n "${GCLOUD_LOCK_LOG:-}" ]]; then
@@ -1059,9 +1074,9 @@ log_lock_hits() {
         resolve_user_home 2>/dev/null || return 0
         log="${GCLOUD_USER_HOME}/.local/state/gcloud-shim/locks.tsv"
     fi
-    dir="$(dirname -- "$log")"
-    [[ -d "$dir" ]] || mkdir -p -- "$dir" 2>/dev/null || return 0
-    now="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || return 0
+    dir="$(command -p dirname -- "$log")"
+    [[ -d "$dir" ]] || command -p mkdir -p -- "$dir" 2>/dev/null || return 0
+    now="$(command -p date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || return 0
     lock_caller
     for kind in $kinds; do
         if [[ "$kind" != token-cache ]]; then
@@ -1079,14 +1094,14 @@ GCLOUD_LOCK_SLOT_DIR=""
 take_retry_slot() {
     local deadline="$1" wait slot
     exec 9>&-
-    ((GCLOUD_LOCK_RETRY_SLOTS > 0)) && command -v flock >/dev/null 2>&1 || return 0
+    ((GCLOUD_LOCK_RETRY_SLOTS > 0)) && { on_path flock || command -pv flock >/dev/null 2>&1; } || return 0
     if [[ -z "$GCLOUD_LOCK_SLOT_DIR" ]]; then
         if [[ -n "${CLOUDSDK_CONFIG:-}" ]] || resolve_user_home 2>/dev/null; then
             resolve_config_root
             GCLOUD_LOCK_SLOT_DIR="${GCLOUD_CONFIG_ROOT}/.gcloud-shim-retry-slots"
         fi
         [[ -n "$GCLOUD_LOCK_SLOT_DIR" ]] || GCLOUD_LOCK_RETRY_SLOTS=0
-        mkdir -p -m 700 -- "$GCLOUD_LOCK_SLOT_DIR" 2>/dev/null || GCLOUD_LOCK_RETRY_SLOTS=0
+        command -p mkdir -p -m 700 -- "$GCLOUD_LOCK_SLOT_DIR" 2>/dev/null || GCLOUD_LOCK_RETRY_SLOTS=0
         ((GCLOUD_LOCK_RETRY_SLOTS > 0)) || return 0
     fi
     while :; do
@@ -1096,40 +1111,40 @@ take_retry_slot() {
         ((wait > 5)) && wait=5
         slot="${GCLOUD_LOCK_SLOT_DIR}/$((RANDOM % GCLOUD_LOCK_RETRY_SLOTS))"
         { exec 9>>"$slot"; } 2>/dev/null || return 0
-        flock -w "$wait" 9 2>/dev/null && return 0
+        path_or_default flock -w "$wait" 9 2>/dev/null && return 0
         exec 9>&-
     done
 }
 
 GCLOUD_RETRY_DIR=""
 run_with_lock_retry() {
-    local status attempt=1 delay_ms retry deadline
+    local status attempt=1 delay_ms delay retry deadline
     lock_retry_clock
     deadline=$((GCLOUD_LOCK_NOW + GCLOUD_LOCK_RETRY_SECONDS))
-    GCLOUD_RETRY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gcloud-shim.XXXXXX")" || exec "$@"
-    trap 'rm -rf "$GCLOUD_RETRY_DIR"' EXIT
+    GCLOUD_RETRY_DIR="$(command -p mktemp -d "${TMPDIR:-/tmp}/gcloud-shim.XXXXXX")" || exec "$@"
+    trap 'command -p rm -rf "$GCLOUD_RETRY_DIR"' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
     while :; do
         status=0
         if ((GCLOUD_LOCK_RETRY_STREAM)); then
-            rm -f -- "${GCLOUD_RETRY_DIR}/status"
+            command -p rm -f -- "${GCLOUD_RETRY_DIR}/status"
             run_streamed_attempt "$@" 9>&-
-            status="$(cat -- "${GCLOUD_RETRY_DIR}/status" 2>/dev/null || echo 1)"
+            status="$(command -p cat -- "${GCLOUD_RETRY_DIR}/status" 2>/dev/null || echo 1)"
             if ((status == 0)) || [[ -s "${GCLOUD_RETRY_DIR}/first" ]] ||
-                ! grep -qxE -- "$GCLOUD_LOCK_ERROR" "${GCLOUD_RETRY_DIR}/err"; then
+                ! command -p grep -qxE -- "$GCLOUD_LOCK_ERROR" "${GCLOUD_RETRY_DIR}/err"; then
                 log_lock_hits gave-up
                 exit "$status"
             fi
         else
-            rm -f -- "${GCLOUD_RETRY_DIR}/status"
+            command -p rm -f -- "${GCLOUD_RETRY_DIR}/status"
             run_held_attempt "$@" 9>&-
-            status="$(cat -- "${GCLOUD_RETRY_DIR}/status" 2>/dev/null || echo 1)"
-            if ((status == 0)) || ! grep -qxE -- "$GCLOUD_LOCK_ERROR" "${GCLOUD_RETRY_DIR}/err"; then
+            status="$(command -p cat -- "${GCLOUD_RETRY_DIR}/status" 2>/dev/null || echo 1)"
+            if ((status == 0)) || ! command -p grep -qxE -- "$GCLOUD_LOCK_ERROR" "${GCLOUD_RETRY_DIR}/err"; then
                 log_lock_hits gave-up
-                cat -- "${GCLOUD_RETRY_DIR}/out"
-                cat -- "${GCLOUD_RETRY_DIR}/err" >&2
+                command -p cat -- "${GCLOUD_RETRY_DIR}/out"
+                command -p cat -- "${GCLOUD_RETRY_DIR}/err" >&2
                 exit "$status"
             fi
         fi
@@ -1140,14 +1155,16 @@ run_with_lock_retry() {
         if ((GCLOUD_LOCK_NOW + (delay_ms + 999) / 1000 < deadline)); then
             printf 'gcloud shim: another gcloud held a sqlite store in the configuration directory past the SDK busy timeout (attempt %d; running it again for up to %d s in all); next attempt in %d.%03d s.\n' \
                 "$attempt" "$GCLOUD_LOCK_RETRY_SECONDS" "$((delay_ms / 1000))" "$((delay_ms % 1000))" >&2
-            sleep "$((delay_ms / 1000)).$(printf '%03d' "$((delay_ms % 1000))")"
+            delay="$((delay_ms / 1000)).$(printf '%03d' "$((delay_ms % 1000))")"
+            # sleep from PATH, where the lock-retry tests put a stub that records each wait.
+            path_or_default sleep "$delay"
             take_retry_slot "$deadline" && retry=1
         fi
         if ((!retry)); then
             log_lock_hits gave-up
             if ((!GCLOUD_LOCK_RETRY_STREAM)); then
-                cat -- "${GCLOUD_RETRY_DIR}/out"
-                cat -- "${GCLOUD_RETRY_DIR}/err" >&2
+                command -p cat -- "${GCLOUD_RETRY_DIR}/out"
+                command -p cat -- "${GCLOUD_RETRY_DIR}/err" >&2
             fi
             exit "$status"
         fi
