@@ -346,7 +346,7 @@ class NoOffbox(unittest.TestCase):
                     f.unlink()
 
     def test_a_tar_list_is_checked_entry_by_entry_without_a_walk(self) -> None:
-        """The bulk copy's form: tar --no-recursion lists of paths relative to the root."""
+        """The list form: tar --no-recursion lists of paths relative to the root."""
         self.patterns("embargo")
         self.tree("sami/ok")
         marked = self.tree("sami/nvme-cold/tmp/lanec/t51/runs")
