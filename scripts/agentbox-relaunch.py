@@ -302,6 +302,20 @@ def running_start(pid: object) -> str | None:
     return fields[19] if len(fields) > 19 and fields[0] not in ("Z", "X") else None
 
 
+def omp_18_broker_runs(runtime: Path, boot_id: str) -> bool:
+    try:
+        broker = entry((runtime / "broker.pid").read_bytes())
+        domain = f"{boot_id}/{os.readlink(PROC / 'self/ns/pid')}"
+        pid = broker.get("pid")
+        if broker.get("domain") not in (None, domain) or running_start(pid) is None:
+            return False
+        argv = (PROC / str(pid) / "cmdline").read_bytes().split(b"\0")
+        served = environment(PROC / str(pid)).get("OMP_DAEMON_RUNTIME_DIR", "")
+        return b"__omp_worker_daemon_broker" in argv and os.path.isabs(served) and os.path.samefile(served, runtime)
+    except (OSError, ValueError):
+        return False
+
+
 def omp_18_live(meta: Path, record: dict[str, object]) -> bool:
     if record.get("state") in (None, "", "exited", "stopped", "failed"):
         return False
@@ -310,14 +324,7 @@ def omp_18_live(meta: Path, record: dict[str, object]) -> bool:
     except OSError:
         return False
     if record.get("pid") is None:
-        try:
-            broker = entry((meta.parents[2] / "broker.pid").read_bytes())
-        except (OSError, ValueError):
-            return False
-        domain = broker.get("domain")
-        if isinstance(domain, str) and domain.split("/", 1)[0] != boot_id:
-            return False
-        return running_start(broker.get("pid")) is not None
+        return omp_18_broker_runs(meta.parents[2], boot_id)
     ticks, start = running_start(record.get("pid")), record.get("processStart")
     return ticks is not None and (not isinstance(start, str) or start == f"{boot_id}:{ticks}")
 

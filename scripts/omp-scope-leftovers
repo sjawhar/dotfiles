@@ -24,10 +24,10 @@ Left running (keep):
     call that started it). The last catches a daemon a service starts the way `ssh -f` does: a second fork into a
     session of its own, its parent gone, its output elsewhere, only its environment kept. omp 19's persist service is
     known by a row with its pid in the units table of the daemon.db the broker holds open (else the one its
-    environment names, in omp 19's order), and a broker child is taken for a session-mode one only when such a row
-    starts within omp's 1 s of it and no row with its pid holds it (a stale row or a clock step leaves it kept); omp
-    18's by its record, the meta.json its broker writes beside output.log, under the runtime directory in the broker's
-    OMP_DAEMON_RUNTIME_DIR.
+    environment names, in omp 19's order), and a broker child is taken for a lease-held one only when such a row
+    holds it by "leases", starts within omp's 1 s of it, and no row with its pid holds it otherwise (a stale row, a
+    clock step or another hold leaves it kept); omp 18's by its record, the meta.json its broker writes beside
+    output.log, under the runtime directory in the broker's OMP_DAEMON_RUNTIME_DIR.
 Stopped: every other process, such as the session's tool processes.
 
 The session is the OMP_SESSION_ID most brokers in the scope carry (an omp gives the broker it starts its own), else
@@ -186,8 +186,9 @@ def daemon_db(broker: Proc) -> str:
 
 
 def units(db: str, wanted: dict[int, Proc]) -> dict[int, Record]:
-    """omp 19's unit of each process in WANTED, from the units table in DB: held when a row with its pid holds it, or
-    when no row with its pid starts within omp's 1 s of it (pid_started_at is ms since the epoch)."""
+    """omp 19's unit of each process in WANTED, from the units table in DB: held unless a row with its pid holds it by
+    "leases" and starts within omp's 1 s of it (pid_started_at is ms since the epoch) and no row with its pid holds it
+    as persist or detached."""
     found: dict[int, Record] = {}
     named: set[int] = set()
     rows: list[tuple[object, ...]] = []
@@ -212,7 +213,8 @@ def units(db: str, wanted: dict[int, Proc]) -> dict[int, Record]:
         hold = cast(dict[str, object], loaded).get("hold") if isinstance(loaded, dict) else None
         if hold in ("persist", "detached"):
             found[proc.pid] = {"name": label, "persist": hold == "persist", "detached": hold == "detached"}
-        elif isinstance(started, int) and abs(started - (btime + proc.start / hz) * 1000) <= START_TOLERANCE_MS:
+        elif hold == "leases" and isinstance(started, int) and abs(
+                started - (btime + proc.start / hz) * 1000) <= START_TOLERANCE_MS:
             named.add(proc.pid)
     for pid in wanted:
         if pid not in found and pid not in named:

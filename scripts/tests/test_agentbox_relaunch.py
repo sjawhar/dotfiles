@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -18,7 +19,7 @@ from typing import cast, final
 import pytest
 
 DOTFILES = Path(__file__).resolve().parents[2]
-SID = "01daaaaa-0000-7000-8000-000000000001"
+SID = "01daaaaa-0000-7000-8000-" + os.urandom(6).hex()
 PODS = "01a27c74-ab7d-718f-b08c-01a5d5e21ec2"
 FAKE = r'''
 import ctypes, json, os, signal, subprocess, sys, time, tty
@@ -498,20 +499,29 @@ def test_dry_run_refuses_a_live_omp_18_service_the_session_owns(h: Harness, owne
     ("live", None, "jobs (owned omp 18 service)"),
     ("zombie", None, "would relaunch"),
     (None, None, "would relaunch"),
-    (None, "live", "jobs (owned omp 18 service)"),
+    (None, "broker", "jobs (owned omp 18 service)"),
+    (None, "broker without a domain", "jobs (owned omp 18 service)"),
+    (None, "unrelated", "would relaunch"),
+    (None, "other runtime", "would relaunch"),
     (None, "dead", "would relaunch"),
     (None, "zombie", "would relaunch"),
     (None, "another boot", "would relaunch"),
+    (None, "another pid namespace", "would relaunch"),
 ])
 def test_dry_run_reads_only_a_live_omp_18_record(h: Harness, pid: str | None, broker: str | None, reason: str) -> None:
     h.start("idle")
+    runtime = h.home / ".omp/profiles/old/run/daemons/broker"
+    other = h.home / "other-runtime"
+    other.mkdir()
     dead = subprocess.Popen(["true"])
     _ = dead.wait()
     zombie = subprocess.Popen(["true"])
+    served = other if broker == "other runtime" else runtime
+    stand_in = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)", "__omp_worker_daemon_broker"],
+                                env={**os.environ, "OMP_DAEMON_RUNTIME_DIR": str(served)})
     try:
         eventually(lambda: Path(f"/proc/{zombie.pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z")
-        procs = {"dead": dead.pid, "live": os.getpid(), "zombie": zombie.pid, "another boot": os.getpid()}
-        runtime = h.home / ".omp/profiles/old/run/daemons/broker"
+        procs = {"dead": dead.pid, "live": os.getpid(), "zombie": zombie.pid, "unrelated": os.getpid()}
         meta = runtime / "daemons/server/meta.json"
         meta.parent.mkdir(parents=True)
         record: dict[str, object] = {"owner": SID, "name": "s", "state": "running"}
@@ -523,12 +533,17 @@ def test_dry_run_reads_only_a_live_omp_18_record(h: Harness, pid: str | None, br
         if broker:
             boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
             boot = "00000000-0000-0000-0000-000000000000" if broker == "another boot" else boot
-            domain = f"{boot}/{os.readlink('/proc/self/ns/pid')}"
-            _ = (runtime / "broker.pid").write_text(json.dumps({"pid": procs[broker], "domain": domain}))
+            namespace = "pid:[1]" if broker == "another pid namespace" else os.readlink("/proc/self/ns/pid")
+            lease: dict[str, object] = {"pid": procs.get(broker, stand_in.pid)}
+            if broker != "broker without a domain":
+                lease["domain"] = f"{boot}/{namespace}"
+            _ = (runtime / "broker.pid").write_text(json.dumps(lease))
         assert any(SID in line and reason in line for line in h.launch(SID, "--dry-run").splitlines()), reason
         assert not h.pending.exists()
     finally:
         _ = zombie.wait()
+        stand_in.kill()
+        _ = stand_in.wait()
 
 
 @pytest.mark.parametrize(("env", "daemon", "reason"), [

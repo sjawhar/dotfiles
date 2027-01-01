@@ -14,13 +14,14 @@ started with BoundedTestCase.launch. The cleanup cases use a real systemd user s
 SIGABRT, or exits 0, while two children it started (one carrying OMP_SESSION_ID) keep running. The broker cases put a
 stand-in for omp 19's daemon, or for omp 18's broker, in the scope: a process with its argument that starts a service
 of the session, one of another session and detached ones that write their unit's output.log. omp 19's daemon also
-runs three units as omp 19 does (its children, each in a process group of its own, with pipes to the daemon), with
+runs four units as omp 19 does (its children, each in a process group of its own, with pipes to the daemon), with
 rows in the units table of the daemon.db it holds open (its OMP_DAEMON_DIR names an empty decoy; the rows' labels hold
 a newline and a stop line): a persist unit, whose row starts 50 s off its process, as after a clock step, beside a
-stale lease row with its pid nearer its start; a lease-held unit, whose row starts with it; and a unit whose only row
-is a lease row a day older than it. omp 18's broker runs a persist service and a session-mode one, each with the
-record (meta.json) omp 18 writes for it. Each of these forks a second process into a session of its own, as `ssh -f`
-does: the lease-held and session-mode ones' are stopped, the others' stay.
+stale lease row with its pid nearer its start; a lease-held unit, whose row starts with it; a unit whose only row is
+a lease row a day older than it; and a unit whose row starts with it and holds it by null. omp 18's broker runs a
+persist service and a session-mode one, each with the record (meta.json) omp 18 writes for it. Each of these forks a
+second process into a session of its own, as `ssh -f` does: the lease-held and session-mode ones' are stopped, the
+others' stay.
 """
 
 from __future__ import annotations
@@ -92,6 +93,7 @@ if [ "$units" = units ]; then
     unit unit
     unit lease
     unit lost
+    unit odd
     python3 - "$dir/daemon.db" "$pids" "${rows[@]}" <<'EOF'
 import json, os, sqlite3, sys, time
 db = sqlite3.connect(sys.argv[1])
@@ -103,7 +105,8 @@ db.execute("CREATE TABLE units (id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope T
            "updated_at INTEGER NOT NULL)")
 btime = next(int(line.split()[1]) for line in open("/proc/stat") if line.startswith("btime "))
 theirs = next(line.split()[1] for line in open(sys.argv[2]) if line.startswith("theirs "))
-held = {"unit": [("persist", 50000), ("leases", -10000)], "lease": [("leases", 0)], "lost": [("leases", -86400000)]}
+held = {"unit": [("persist", 50000), ("leases", -10000)], "lease": [("leases", 0)], "lost": [("leases", -86400000)],
+        "odd": [(None, 0)]}
 args = sys.argv[3:]
 for name, pid in zip(args[0::2], args[1::2]):
     start = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19])
@@ -121,7 +124,8 @@ fi
 for _ in $(seq 100); do
     grep -q '^escape ' "$pids" && grep -q '^orphan ' "$pids" && grep -q '^old ' "$pids" &&
         { [ "$units" != daemons ] || { grep -q '^keepchild ' "$pids" && grep -q '^sesschild ' "$pids"; }; } &&
-        { [ "$units" != units ] || { grep -q '^unitchild ' "$pids" && grep -q '^leasechild ' "$pids" && grep -q '^lostchild ' "$pids"; }; } && break
+        { [ "$units" != units ] || { grep -q '^unitchild ' "$pids" && grep -q '^leasechild ' "$pids" && grep -q '^lostchild ' "$pids" &&
+            grep -q '^oddchild ' "$pids"; }; } && break
     sleep 0.1
 done
 echo ready >>"$pids"
@@ -246,7 +250,8 @@ class CrashCleanup(BoundedTestCase):
         said = run.stdout + run.stderr
         self.assertIn("status=134", run.stdout, said)
         kept: tuple[str, ...] = ("broker", "det", "escape", "mine", "old", "orphan", "theirs")
-        kept += {"daemons": ("keep", "keepchild", "sess"), "units": ("unit", "unitchild", "lease", "lost", "lostchild")}[units]
+        kept += {"daemons": ("keep", "keepchild", "sess"),
+                 "units": ("unit", "unitchild", "lease", "lost", "lostchild", "odd", "oddchild")}[units]
         stopped = ("tool", {"daemons": "sesschild", "units": "leasechild"}[units])
         self.assertEqual(sorted(pids), sorted(kept + stopped), said)
         self.assertEqual(self.alive([pids[label] for label in stopped]), [], f"a process the session left runs: {said}")
@@ -260,7 +265,7 @@ class CrashCleanup(BoundedTestCase):
         for label in kept:
             self.assertRegex(text, rf"(?m)^kept pid={pids[label]} ", label)
         held = {os.readlink(f"/proc/{pids['broker']}/fd/{fd}") for fd in os.listdir(f"/proc/{pids['broker']}/fd")}
-        for label in ("unit", "lease", "lost") if units == "units" else ():
+        for label in ("unit", "lease", "lost", "odd") if units == "units" else ():
             fields = Path(f"/proc/{pids[label]}/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
             self.assertEqual((int(fields[1]), int(fields[2])), (pids["broker"], pids[label]), label)
             for fd in (1, 2):
