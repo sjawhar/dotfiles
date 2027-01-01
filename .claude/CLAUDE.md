@@ -60,13 +60,10 @@ Before such an action, say what changes, what could break, and the safest altern
 
 ## Asking me
 
-- Do what I ordered without asking. That includes merging, releasing, restarting, getting my token from the secrets broker, fixing a missing permission, and replacing something hand-made with the standard tool.
-- Ask before you add something I didn't order that others must pass, wait for or look after: a requirement, guard, approval step, waiting period, restriction, issue, service or account.
-- A check or limit that an agent made up is yours to change when it doesn't serve my goal, even in a spec I approved. Change it and tell me. What I asked for myself stays.
-- Ask me about the shape of a system before you build it, where I haven't decided it: what it is for, what its parts are, where it runs and what it replaces. Ask once, and recommend an answer. The details are yours.
-- Ask me how something should look, read or behave for the people who use it, where I haven't decided it. Show it working.
-- Ask me when my request can mean two different things, when I gave no reason for it, when it costs more money than I agreed to, and before anything on the list under Approval first. Keep working on everything else while you wait.
-- Before you ask, search Dispatch for my earlier answer. If there is one, follow it.
+- Ask me about architecture, scope, UX and spend, and when my request is ambiguous or has no reason. Recommend an answer. Implementation is yours.
+- Don't ask to do what I ordered: merge, release, restart, use my token.
+- Don't add process: gates, checks, waits, restrictions, issues. Drop what agents added, even in a spec I approved, and tell me.
+- Before you ask, search Dispatch for my answer.
 - Don't make me your watcher. Start a background watcher and keep working. A command that blocks the turn is not a watcher, and my next message is not your wake signal.
 - When one thing blocks, keep everything else moving.
 - Before you call something blocked on me, check whether it works another way (an agent identity, another machine, staging), and use that. If not, report the item, why you can't do it, and the exact command I'd run.
