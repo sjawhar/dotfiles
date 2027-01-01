@@ -2,12 +2,13 @@ import { mock } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Interceptor, Rule } from "../experiments/bash-gate-core";
-import { ompPin } from "./omp-pin";
 
 mock.module("@oh-my-pi/pi-utils", () => ({ logger: { debug() {}, warn() {}, error() {} }, parseFlag: (value: string) => ["1", "y", "yes", "true"].includes(value.toLowerCase()) }));
 
 const MISE_TOML = join(import.meta.dir, "../../../mise.toml");
-export const OMP_VERSION = ompPin(readFileSync(MISE_TOML, "utf8"), process.platform);
+const pin = /^"github:sjawhar\/oh-my-pi" = \[\{ version = "(\d+\.\d+\.\d+)(?:-[^"]*)?", os = \["linux"\]/m.exec(readFileSync(MISE_TOML, "utf8"));
+if (!pin) throw new Error(`omp-interceptor: ${MISE_TOML} has no Linux "github:sjawhar/oh-my-pi" row`);
+export const OMP_VERSION = pin[1];
 
 function locate(subpath: string): string {
 	const specifier = `@oh-my-pi/pi-coding-agent@${OMP_VERSION}/${subpath}`;

@@ -10,9 +10,7 @@ for rule in "${DOTFILES_DIR}"/omp/rules/*.md; do
 done
 for link in "${OMP_AGENT_DIR}"/extensions/*; do
   [ -L "${link}" ] && [ ! -e "${link}" ] || continue
-  path="$(dotfiles_path "${link}")" || continue
-  case "${path}" in
-    omp/extensions/*) rm -f "${link}" ;;
+  case "$(readlink "${link}")" in
+    "${DOTFILES_DIR}"/omp/extensions/* | "${HOME}"/.dotfiles/omp/extensions/*) rm -f "${link}" ;;
   esac
 done
-[ ! -d "${OMP_AGENT_DIR}/extensions" ] || omp_viewport_link "${OMP_AGENT_DIR}/extensions"

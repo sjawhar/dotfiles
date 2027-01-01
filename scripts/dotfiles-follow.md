@@ -342,7 +342,7 @@ strings. Number spelling, such as 1.10 against 1.1, can differ between jq and Py
 scope, so no shared row requires agreement on it. Its raw rows are written into the two files as
 JSON text, so the installer reads them as stored.
 The marketplace, team catalog and jj cases share one fake omp, `scripts/tests/fake_omp.py`. It
-models the Oh My Pi that `mise.toml` pins (18.18.6): `plugin marketplace list` prints that
+models Oh My Pi 18.18.6: `plugin marketplace list` prints that
 release's text; `plugin marketplace update` refuses an update across a change of the catalog's
 name; `plugin marketplace add` registers the catalog under its current name beside any other;
 `plugin install` refuses a plugin installed under another ID, and installs nothing while the lock

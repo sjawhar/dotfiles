@@ -210,15 +210,6 @@ describe("the extension", () => {
 		await bind({});
 		expect(persistCleared).toEqual([{}]);
 	});
-	test("an omp without launch.persist (omp 18) loads it and has nothing to take back", async () => {
-		const { takeBackLaunchPersist } = await import("../service-lifetime");
-		const settings = { owner: "this session" };
-		const cleared: unknown[] = [];
-		const pi = { pi: { settings } } as never;
-		expect(() => takeBackLaunchPersist({ cfgToolsApproval: {} }, pi)).not.toThrow();
-		takeBackLaunchPersist({ cfgLaunchPersist: { clearOverride: (s: unknown) => cleared.push(s) } }, pi);
-		expect(cleared).toEqual([settings]);
-	});
 
 	describe("live experiments", () => {
 		const RULE = {

@@ -20,55 +20,6 @@ ensure_link() {
     ln -sfn "$1" "$2"
 }
 
-canonical_path() {
-    local todo=$1 out="" part hops=0
-    case $todo in /*) ;; *) todo="$(pwd -P)/$todo" ;; esac
-    while [ -n "$todo" ]; do
-        part=${todo%%/*}
-        case $todo in */*) todo=${todo#*/} ;; *) todo="" ;; esac
-        case $part in
-            "" | .) ;;
-            ..) out=${out%/*} ;;
-            *)
-                if [ -L "$out/$part" ]; then
-                    hops=$((hops + 1))
-                    [ "$hops" -le 40 ] || return 1
-                    part=$(readlink -- "$out/$part") || return 1
-                    case $part in /*) out="" ;; esac
-                    todo="$part/$todo"
-                else
-                    out="$out/$part"
-                fi
-                ;;
-        esac
-    done
-    printf '%s\n' "${out:-/}"
-}
-
-dotfiles_path() {
-    local path tree
-    path=$(canonical_path "$1") || return 1
-    for tree in "$DOTFILES_DIR" "${HOME}/.dotfiles"; do
-        tree=$(canonical_path "$tree") || continue
-        case $path in
-            "$tree"/*) printf '%s\n' "${path#"$tree"/}"; return 0 ;;
-        esac
-    done
-    return 1
-}
-
-omp_viewport_link() {
-    local link="$1/viewport.ts" path
-    if [ "$(uname -s)" = Darwin ]; then
-        ensure_link "${DOTFILES_DIR}/omp/extensions/viewport.ts" "$link"
-    elif [ -L "$link" ] && path=$(dotfiles_path "$link"); then
-        case $path in
-            omp/extensions/viewport.ts) rm -f -- "$link" ;;
-            *) [ -e "$link" ] || rm -f -- "$link" ;;
-        esac
-    fi
-}
-
 ensure_clone() {
     local url="$1" dir="$2"
     [ -e "${dir}/.git" ] && return 0
