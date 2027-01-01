@@ -1,3 +1,6 @@
-#!/usr/bin/env bash
-curl -fsS -m 2 --noproxy '*' -o /dev/null -H 'Metadata-Flavor: Google' \
+#!/bin/bash
+# curl from PATH, where tests put a stand-in; from the system's default path when PATH names none, as for shims/az
+# and shims/gcloud run with an empty PATH.
+if [[ -n "${PATH:-}" ]] && command -v curl > /dev/null; then curl=(curl); else curl=(command -p curl); fi
+"${curl[@]}" -fsS -m 2 --noproxy '*' -o /dev/null -H 'Metadata-Flavor: Google' \
     "http://${GCE_METADATA_HOST:-metadata.google.internal}/computeMetadata/v1/instance/id" 2>/dev/null || exit 1
