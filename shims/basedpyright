@@ -9,7 +9,7 @@ while [[ "$dir" != "/" ]]; do
     if [[ -x "$dir/.venv/bin/basedpyright" ]]; then
         exec "$dir/.venv/bin/basedpyright" "$@"
     fi
-    dir="$(dirname "$dir")"
+    dir="$(command -p dirname -- "$dir")" || break
 done
 
 mise_paths() {

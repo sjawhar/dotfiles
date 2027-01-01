@@ -44,7 +44,7 @@ As a program it has two commands. No test runs either against a network.
   dispatch_v2_routes.py missing OPENAPI.json
       Prints each row of calls.json that the document does not serve (no operation for its method and path, or an
       operation that does not declare one of its query keys). Then, for each `at_cut` key of each row, `<id> <key>
-      declared` or `<id> <key> not declared` (on the three reads by offset, SS1, E2 and E3, `<id> as_of ...`).
+      declared` or `<id> <key> not declared` (on the two reads by offset, E2 and E3, `<id> as_of ...`).
       These lines record what the document serves and do not change the exit status: 1 when a row is not served,
       else 0.
 
@@ -69,7 +69,6 @@ each URL below is read inside it with `curl -fsS --unix-socket "$DISPATCH_PROXY_
 - scripts/tests/dispatch_v2/lists.json, the projects and issues lists (an envelope with `total` above `limit`):
   "$U/api/v2/projects?limit=2", "$U/api/v2/issues?project=<project>&limit=2".
 - events.json in that directory, an events envelope: "$U/api/v2/issues/<key>/events?after=10&limit=2".
-- message.json in that directory: "$U/api/v2/messages/<id>".
 - as-of-headers-v1-issues.txt gives the earlier API version's response headers for a page read at a cut.
   Its pointers name `/issues/*`, that version's list member, where `/api/v2` names `/items/*`.
 - query-key-unknown.json, the refusal of an undeclared query key (read with -sS, not -fsS, to keep the 400 answer):
@@ -78,7 +77,6 @@ each URL below is read inside it with `curl -fsS --unix-socket "$DISPATCH_PROXY_
   release that does not declare the key answers it during a rolling release (read with -sS on 2026-12-01,
   production /healthz 36267ca7):
   "$U/api/v2/issues?project=<project>&limit=2&offset=2&as_of=<RFC 3339 time>".
-- sami-said.json: "$U/api/v2/issues?updated_from=<T>&limit=2", "$U/api/v2/issues/<key>/events?sort=-seq&limit=1".
 """
 
 from __future__ import annotations

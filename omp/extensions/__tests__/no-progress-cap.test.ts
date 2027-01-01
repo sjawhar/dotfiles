@@ -7,6 +7,7 @@ import { DEFAULT_RULES, ompModules } from "./omp-interceptor";
 mock.module("@oh-my-pi/pi-natives", () => ({ editInspect: () => ({ paths: [] }) }));
 mock.module("@oh-my-pi/pi-ai", () => ({ completeSimple: async () => undefined, retryTransientCompletion: (run: () => unknown) => run() }));
 mock.module("@oh-my-pi/pi-coding-agent/exec/settings", () => ({ cfgBashInterceptorEnabled: { override() {} }, cfgBashInterceptorPatterns: { get: () => DEFAULT_RULES } }));
+mock.module("@oh-my-pi/pi-coding-agent/tools/settings", () => ({ cfgLaunchPersist: { clearOverride() {} } }));
 mock.module("@oh-my-pi/pi-coding-agent/tools/bash-interceptor", () => ompModules.interceptor);
 mock.module("@oh-my-pi/pi-coding-agent/tools/shell-tokenize", () => ompModules.tokenize);
 process.env.OMP_RUNNING_SCRIPT_GUARD_MS = "60000";

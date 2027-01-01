@@ -92,15 +92,40 @@ const SCRIPTS = path.join(path.dirname(realpathSync(import.meta.path)), "..", ".
 const GH_AGENT_CONFIG = path.join(SCRIPTS, "gh-agent-config");
 const ON_GOOGLE_VM = path.join(SCRIPTS, "on-google-vm");
 
-export function agentGhConfigDir(env: NodeJS.ProcessEnv = process.env, script = GH_AGENT_CONFIG): string | undefined {
+// Where scripts/gh-agent-config refuses the agent gh config directory (the person's, or one whose hosts.yml is a
+// directory or the person's file), a gh run past shims/gh read GH_CONFIG_DIR unset, or the person's, and with it the
+// person's login. /dev/null is no directory: gh reads no config, login or keyring there, and stops.
+export const NO_GH_CONFIG = "/dev/null";
+
+function sameDirectory(a: string, b: string): boolean {
+	try {
+		const [x, y] = [statSync(a), statSync(b)];
+		return x.dev === y.dev && x.ino === y.ino;
+	} catch {
+		return false;
+	}
+}
+
+export function agentGhConfigDir(env: NodeJS.ProcessEnv = process.env, script = GH_AGENT_CONFIG): string {
 	const userDir = path.join(env.XDG_CONFIG_HOME || path.join(env.HOME || homedir(), ".config"), "gh");
 	const current = env.GH_CONFIG_DIR;
-	if (current && path.resolve(current) !== path.resolve(userDir)) return current;
+	// A GH_CONFIG_DIR other than the person's gh config directory is a launcher's choice for the agent, and stays. gh
+	// reads it cleaned as text, as path.resolve does, and a link leads to the same directory: each such spelling of the
+	// person's directory is the person's.
+	const given = current ? path.resolve(current) : undefined;
+	const persons =
+		given === undefined ||
+		given === path.resolve(userDir) ||
+		sameDirectory(given, path.resolve(userDir)) ||
+		sameDirectory(given, userDir);
+	if (current && !persons) return current;
 	try {
-		return execFileSync(script, { env, encoding: "utf8", timeout: 10_000 }).trim() || undefined;
-	} catch {
-		return undefined;
-	}
+		// The script prints the directory and a newline. Only that newline goes: trim() had a link to "gh " (a name
+		// that ends in a space) give the person's gh.
+		const printed = execFileSync(script, { env, encoding: "utf8", timeout: 10_000 });
+		if (printed.length > 1 && printed.endsWith("\n")) return printed.slice(0, -1);
+	} catch {}
+	return NO_GH_CONFIG;
 }
 
 export function agentGoogleCredentials(env: NodeJS.ProcessEnv = process.env, onGoogleVm = ON_GOOGLE_VM): string | undefined {
