@@ -9,16 +9,15 @@ does not trust. shims/secrets and shims/pulumi took their tool from PATH the sam
 Technique: this machine's mise, reached through links to it named for each tool, as mise's shims are: PATH holds mise
 only where SYSTEM_PATH does, and DOTFILES_DIR names a dir with no bin/mise. A HOME whose ~/.config/mise/config.toml,
 mise's default global configuration, pins each tool with paranoid on, and MISE_SYSTEM_CONFIG_DIR naming an empty dir.
-Each pinned install is a stub that prints its name, its arguments and the PROJECT_ENV it got. The project's mise.toml
-sets PROJECT_ENV, and mise refuses that mise.toml before and after each call, so a fixture mise trusts, or a shim that
-trusts the file, fails the case. Each case runs each shim in the test's root, where no mise.toml applies, and in the
-project.
+Each pinned install is a stub that prints its tool, its version, its arguments and the PROJECT_ENV it got. The project's
+mise.toml sets PROJECT_ENV, and mise refuses that mise.toml before and after each call, so a fixture mise trusts, or a
+shim that trusts the file, fails the case. Each case runs each shim in the test's root, where no mise.toml applies, and
+in the project.
 """
 from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 from pathlib import Path
 from typing import override
 
@@ -26,9 +25,8 @@ from bounded_launch import BoundedTestCase, write_executable
 
 SHIMS = Path(__file__).resolve().parents[1]
 SYSTEM_PATH = "/usr/bin:/bin"
-GLOBAL_CONFIG = """[settings]
-paranoid = true
-
+SETTINGS = "[settings]\nparanoid = true\n"
+PINS = """
 [tool_alias]
 secrets = "github:sjawhar/forward"
 
@@ -37,17 +35,19 @@ secrets = "github:sjawhar/forward"
 pulumi = "3.0.0"
 secrets = "1.0.0"
 """
-# Each shim's tool, and where mise puts the pinned install of it under the data dir's installs.
-INSTALLS = {
-    "az": "pipx-azure-cli/2.0.0/bin/az",
-    "pulumi": "pulumi/3.0.0/pulumi/pulumi",
-    "secrets": "secrets/1.0.0/bin/secrets",
+# Each shim's tool: the dir mise installs it in under the data dir's installs, the version PINS pins, and the
+# executable's path inside the install.
+TOOLS = {
+    "az": ("pipx-azure-cli", "2.0.0", "bin/az"),
+    "pulumi": ("pulumi", "3.0.0", "pulumi/pulumi"),
+    "secrets": ("secrets", "1.0.0", "bin/secrets"),
 }
 
 
 class PinnedToolShimsInAProjectMiseDoesNotTrust(BoundedTestCase):
     mise: str = ""
     home: Path = Path()
+    config: Path = Path()
     project: Path = Path()
     env: dict[str, str] = {}
 
@@ -59,9 +59,9 @@ class PinnedToolShimsInAProjectMiseDoesNotTrust(BoundedTestCase):
             self.skipTest(f"no mise on PATH or at {mise}")
         self.mise = str(Path(mise).resolve())
         self.home = self.root / "home"
-        config = self.home / ".config" / "mise" / "config.toml"
-        config.parent.mkdir(parents=True)
-        _ = config.write_text(GLOBAL_CONFIG, encoding="utf-8")
+        self.config = self.home / ".config" / "mise" / "config.toml"
+        self.config.parent.mkdir(parents=True)
+        _ = self.config.write_text(SETTINGS + PINS, encoding="utf-8")
         system = self.root / "mise-system"
         system.mkdir()
         no_dotfiles = self.root / "no-dotfiles"
@@ -73,45 +73,60 @@ class PinnedToolShimsInAProjectMiseDoesNotTrust(BoundedTestCase):
         self.env = {"HOME": str(self.home), "MISE_SYSTEM_CONFIG_DIR": str(system), "DOTFILES_DIR": str(no_dotfiles),
                     "MISE_OFFLINE": "1"}
 
+    def install(self, data: Path, tool: str, version: str) -> None:
+        """A stub install of TOOL at VERSION in the mise data dir DATA."""
+        directory, _, executable = TOOLS[tool]
+        _ = write_executable(data / "installs" / directory / version / executable,
+                             f'#!/bin/sh\necho "{tool} {version} args=$* project_env=${{PROJECT_ENV-unset}}"\n')
+
     def installs(self, data: Path) -> None:
-        """A stub pinned install of each tool in the mise data dir DATA."""
-        for tool, install in INSTALLS.items():
-            _ = write_executable(data / "installs" / install,
-                                 f'#!/bin/sh\necho "{tool} args=$* project_env=${{PROJECT_ENV-unset}}"\n')
+        """A stub install of each tool at its pin in the mise data dir DATA."""
+        for tool, (_, version, _) in TOOLS.items():
+            self.install(data, tool, version)
 
     def links(self, directory: Path) -> Path:
         """Links to mise in DIRECTORY, one named for each tool, as mise makes its shims."""
         directory.mkdir(parents=True)
-        for tool in INSTALLS:
+        for tool in TOOLS:
             (directory / tool).symlink_to(self.mise)
         return directory
 
-    def assert_mise_refuses_the_project(self, links: Path, env: dict[str, str]) -> None:
-        refused = self.launch([str(links / "az"), "version"], cwd=self.project, env=env)
+    def assert_mise_refuses(self, project: Path, links: Path, env: dict[str, str]) -> None:
+        """mise's own shim refuses PROJECT's mise.toml, with CI unset."""
+        env = {name: value for name, value in env.items() if name != "CI"}
+        refused = self.launch([str(links / "az"), "version"], cwd=project, env=env)
         self.assertEqual((refused.returncode, refused.stdout), (1, ""), refused.stderr)
         self.assertIn("not trusted", refused.stderr)
 
-    def assert_each_shim_runs_the_pinned_install(self, links: Path, env: dict[str, str]) -> None:
+    def assert_each_shim_runs(self, links: Path, env: dict[str, str], *, project: Path | None = None,
+                              versions: dict[str, str] | None = None) -> None:
+        """Each shim, in the test's root and in PROJECT (self.project, which mise refuses, unless given), runs its
+        tool at the version VERSIONS names (the pin in PINS for a tool it does not name)."""
         env = {**env, "PATH": f"{SHIMS}{os.pathsep}{links}{os.pathsep}{SYSTEM_PATH}"}
-        for tool in INSTALLS:
-            for where, cwd in (("outside", self.root), ("project", self.project)):
+        untrusted = project is None
+        project = project or self.project
+        for tool, (_, pin, _) in TOOLS.items():
+            version = (versions or {}).get(tool, pin)
+            for where, cwd in (("outside", self.root), ("project", project)):
                 with self.subTest(shim=tool, where=where):
-                    self.assert_mise_refuses_the_project(links, env)
+                    if untrusted:
+                        self.assert_mise_refuses(project, links, env)
                     result = self.launch([str(SHIMS / tool), "version"], cwd=cwd, env=env)
                     self.assertEqual((result.returncode, result.stdout),
-                                     (0, f"{tool} args=version project_env=unset\n"), result.stderr)
-                    self.assert_mise_refuses_the_project(links, env)
+                                     (0, f"{tool} {version} args=version project_env=unset\n"), result.stderr)
+                    if untrusted:
+                        self.assert_mise_refuses(project, links, env)
 
     def test_each_shim_runs_the_pinned_install_there(self) -> None:
         data = self.root / "mise-data"
         self.installs(data)
-        self.assert_each_shim_runs_the_pinned_install(self.links(data / "shims"), {**self.env, "MISE_DATA_DIR": str(data)})
+        self.assert_each_shim_runs(self.links(data / "shims"), {**self.env, "MISE_DATA_DIR": str(data)})
 
     def test_with_no_pinned_install_each_shim_stops_the_same_way_there(self) -> None:
         data = self.root / "mise-data"
         links = self.links(data / "shims")
         env = {**self.env, "MISE_DATA_DIR": str(data), "PATH": f"{SHIMS}{os.pathsep}{links}{os.pathsep}{SYSTEM_PATH}"}
-        for tool in INSTALLS:
+        for tool in TOOLS:
             for where, cwd in (("outside", self.root), ("project", self.project)):
                 with self.subTest(shim=tool, where=where):
                     result = self.launch([str(SHIMS / tool), "version"], cwd=cwd, env=env)
@@ -125,8 +140,7 @@ class PinnedToolShimsInAProjectMiseDoesNotTrust(BoundedTestCase):
             self.skipTest(f"a mise on {SYSTEM_PATH} is a way to mise too")
         data = self.root / "mise-data"
         self.installs(data)
-        self.assert_each_shim_runs_the_pinned_install(self.links(self.root / "mise-shims"),
-                                                      {**self.env, "MISE_DATA_DIR": str(data)})
+        self.assert_each_shim_runs(self.links(self.root / "mise-shims"), {**self.env, "MISE_DATA_DIR": str(data)})
 
     def test_with_mise_data_dir_unset_the_data_dir_is_the_one_holding_the_shim(self) -> None:
         """An empty ~/.mise, the first data dir the shims look for, beside mise's own default, ~/.local/share/mise,
@@ -134,4 +148,61 @@ class PinnedToolShimsInAProjectMiseDoesNotTrust(BoundedTestCase):
         (self.home / ".mise").mkdir()
         data = self.home / ".local" / "share" / "mise"
         self.installs(data)
-        self.assert_each_shim_runs_the_pinned_install(self.links(data / "shims"), self.env)
+        self.assert_each_shim_runs(self.links(data / "shims"), self.env)
+
+    def test_an_explicit_mise_data_dir_is_kept_whatever_data_dir_holds_the_shim(self) -> None:
+        """A pod's layout too: MISE_DATA_DIR names the dir with the installs, and the shims on PATH are in
+        ~/.local/share/mise/shims, another dir the shims would take for a data dir, which holds no install."""
+        data = self.root / "mise-data"
+        self.installs(data)
+        links = self.links(self.home / ".local" / "share" / "mise" / "shims")
+        self.assert_each_shim_runs(links, {**self.env, "MISE_DATA_DIR": str(data)})
+
+    def test_pins_beside_the_global_config_count(self) -> None:
+        """mise reads the conf.d/*.toml and config.local.toml beside ~/.config/mise/config.toml only when
+        MISE_GLOBAL_CONFIG_FILE is unset."""
+        data = self.root / "mise-data"
+        self.installs(data)
+        links = self.links(data / "shims")
+        for beside in ("conf.d/pins.toml", "config.local.toml"):
+            with self.subTest(pins=beside):
+                _ = self.config.write_text(SETTINGS, encoding="utf-8")
+                pins = self.config.parent / beside
+                pins.parent.mkdir(exist_ok=True)
+                _ = pins.write_text(PINS, encoding="utf-8")
+                self.assert_each_shim_runs(links, {**self.env, "MISE_DATA_DIR": str(data)})
+                pins.unlink()
+
+    def test_in_an_agent_shell_the_project_stays_untrusted(self) -> None:
+        """Agent shells set CI=true. Under CI, mise 2026.8.12 trusts the mise.toml it is asked to read, paranoid or
+        not, and records that trust, so a lookup that reads the caller's directory must run with CI and MISE_YES off.
+        mise 2026.10.11 does not, so only an older mise can fail this case."""
+        data = self.root / "mise-data"
+        self.installs(data)
+        self.assert_each_shim_runs(self.links(data / "shims"), {**self.env, "MISE_DATA_DIR": str(data), "CI": "true"})
+
+    def test_in_a_trusted_project_pulumi_runs_its_pin_and_az_and_secrets_the_global_one(self) -> None:
+        """A project mise trusts by path (trusted_config_paths) that pins pulumi 3.1.0: shims/pulumi asks for the
+        project's pin first, with CI off as well. shims/az and shims/secrets ask mise only with -C /."""
+        trusted = self.root / "trusted"
+        project = trusted / "project"
+        project.mkdir(parents=True)
+        _ = (project / "mise.toml").write_text(f'[tools]\npulumi = "3.1.0"\n\n[env]\nPROJECT_ENV = "{project}"\n',
+                                               encoding="utf-8")
+        _ = self.config.write_text(f'{SETTINGS}trusted_config_paths = ["{trusted}"]\n{PINS}', encoding="utf-8")
+        data = self.root / "mise-data"
+        self.installs(data)
+        self.install(data, "pulumi", "3.1.0")
+        links = self.links(data / "shims")
+        for ci in ("unset", "true"):
+            with self.subTest(ci=ci):
+                env = {**self.env, "MISE_DATA_DIR": str(data), **({"CI": ci} if ci != "unset" else {})}
+                result = self.launch([str(SHIMS / "pulumi"), "version"], cwd=project,
+                                     env={**env, "PATH": f"{SHIMS}{os.pathsep}{links}{os.pathsep}{SYSTEM_PATH}"})
+                self.assertEqual((result.returncode, result.stdout),
+                                 (0, "pulumi 3.1.0 args=version project_env=unset\n"), result.stderr)
+                for tool in ("az", "secrets"):
+                    result = self.launch([str(SHIMS / tool), "version"], cwd=project,
+                                         env={**env, "PATH": f"{SHIMS}{os.pathsep}{links}{os.pathsep}{SYSTEM_PATH}"})
+                    self.assertEqual((result.returncode, result.stdout),
+                                     (0, f"{tool} {TOOLS[tool][1]} args=version project_env=unset\n"), result.stderr)

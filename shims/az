@@ -109,7 +109,12 @@ if [ -z "$real" ] || is_mise_shim "$real"; then
             done
         fi
     fi
-    real="$(MISE_DATA_DIR="$ask_data" MISE_GLOBAL_CONFIG_FILE="$_mise_config" "$ask_mise" which -C / az --tool pipx:azure-cli 2>/dev/null)" || real=""
+    real="$(
+        # MISE_GLOBAL_CONFIG_FILE, even at mise's default path, stops mise reading the conf.d/*.toml and
+        # config.local.toml beside that file, so it is named only when the config is somewhere else.
+        [ "$_mise_config" = "${XDG_CONFIG_HOME:-${HOME:-}/.config}/mise/config.toml" ] || export MISE_GLOBAL_CONFIG_FILE="$_mise_config"
+        MISE_DATA_DIR="$ask_data" "$ask_mise" which -C / az --tool pipx:azure-cli 2>/dev/null
+    )" || real=""
     [ -x "$real" ] || real=""
 fi
 [ -n "$real" ] || { echo "shims/az: no real az on PATH ($PATH), and $ask_mise, given $_mise_config and the data dir $ask_data, names none" >&2; exit 127; }
