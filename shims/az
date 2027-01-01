@@ -1,9 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
-self="$(readlink -f "${BASH_SOURCE[0]}")"
-self_dir="$(dirname "$self")"
-run_from="$(dirname "${BASH_SOURCE[0]}")"
+self="$(command -p readlink -f -- "${BASH_SOURCE[0]}")"
+self_dir="$(command -p dirname -- "$self")"
+run_from="$(command -p dirname -- "${BASH_SOURCE[0]}")"
 
 real=""
 own=-1
@@ -22,8 +22,8 @@ for i in "${!path_dirs[@]}"; do
     d="${path_dirs[i]}"
     [ -n "$d" ] && [ "$i" -gt "$own" ] || continue
     if [ -x "$d/az" ] && ! [ "$d/az" -ef "$self" ]; then
-        resolved="$(readlink -f "$d/az")"
-        [ "$(basename "$(dirname "$resolved")")" != shims ] || continue
+        resolved="$(command -p readlink -f -- "$d/az")"
+        [ "$(command -p basename -- "$(command -p dirname -- "$resolved")")" != shims ] || continue
         real="$d/az"
         break
     fi
@@ -140,28 +140,28 @@ if [ -z "${AZURE_CONFIG_DIR+set}" ] && agent_context; then
         fi
         id_file="${XDG_CONFIG_HOME:-$HOME/.config}/agent-azure/client-id"
         client_id="${AGENT_AZURE_CLIENT_ID:-}"
-        if [ -z "$client_id" ] && [ -r "$id_file" ]; then client_id="$(tr -d '[:space:]' < "$id_file")"; fi
+        if [ -z "$client_id" ] && [ -r "$id_file" ]; then client_id="$(command -p tr -d '[:space:]' < "$id_file")"; fi
         if [ -z "$client_id" ]; then
             echo "shims/az: this Google VM signs in to Azure as the agent-azure identity, and its client id is not known here." >&2
             echo "shims/az: set AGENT_AZURE_CLIENT_ID, or write it to $id_file (the box-identity program's output agentAzureClientId)." >&2
             exit 1
         fi
-        mkdir -p "$box"
+        command -p mkdir -p "$box"
         exec 9> "$box/.agent-azure-login.lock"
-        flock 9
+        command -p flock 9
         stamp="$box/.agent-azure-login"
-        if [ ! -f "$box/azureProfile.json" ] || [ "$(cat "$stamp" 2> /dev/null)" != "$client_id" ] \
-            || [ -z "$(find "$stamp" -mmin -20 2> /dev/null)" ]; then
+        if [ ! -f "$box/azureProfile.json" ] || [ "$(command -p cat "$stamp" 2> /dev/null)" != "$client_id" ] \
+            || [ -z "$(command -p find "$stamp" -mmin -20 2> /dev/null)" ]; then
             metadata="http://${GCE_METADATA_HOST:-metadata.google.internal}/computeMetadata/v1"
-            if ! token="$(curl -fsS -m 10 --noproxy '*' -H 'Metadata-Flavor: Google' \
+            if ! token="$(command -p curl -fsS -m 10 --noproxy '*' -H 'Metadata-Flavor: Google' \
                 "$metadata/instance/service-accounts/default/identity?audience=api://AzureADTokenExchange&format=full")" \
                 || [ -z "$token" ]; then
                 echo "shims/az: no Google ID token for audience api://AzureADTokenExchange from the metadata server ($metadata)." >&2
                 exit 1
             fi
-            if ! out="$(printf '%s' "$token" | AZURE_CONFIG_DIR="$box" timeout 120 "$real" login --service-principal \
+            if ! out="$(printf '%s' "$token" | AZURE_CONFIG_DIR="$box" command -p timeout 120 "$real" login --service-principal \
                 --username "$client_id" --tenant "$tenant" --federated-token @/dev/stdin --only-show-errors --output none 2>&1)"; then
-                rm -f "$stamp"
+                command -p rm -f "$stamp"
                 echo "shims/az: az login --service-principal --federated-token as agent-azure ($client_id) failed:" >&2
                 printf '%s\n' "$out" >&2
                 exit 1
@@ -172,11 +172,11 @@ if [ -z "${AZURE_CONFIG_DIR+set}" ] && agent_context; then
         export AZURE_CONFIG_DIR="$box"
     elif [ -f "$box/azureProfile.json" ]; then
         export AZURE_CONFIG_DIR="$box"
-    elif mkdir -p "$box" 2> /dev/null \
-        && AZURE_CONFIG_DIR="$box" timeout 60 "$real" login --identity --only-show-errors > /dev/null 2>&1 \
+    elif command -p mkdir -p "$box" 2> /dev/null \
+        && AZURE_CONFIG_DIR="$box" command -p timeout 60 "$real" login --identity --only-show-errors > /dev/null 2>&1 \
         && [ -f "$box/azureProfile.json" ]; then
         export AZURE_CONFIG_DIR="$box"
-    elif grep -q '"type"[[:space:]]*:[[:space:]]*"user"' "$HOME/.azure/azureProfile.json" 2> /dev/null; then
+    elif command -p grep -q '"type"[[:space:]]*:[[:space:]]*"user"' "$HOME/.azure/azureProfile.json" 2> /dev/null; then
         echo "shims/az: $box holds no box identity, \`az login --identity\` there did not make one," >&2
         echo "shims/az: and ~/.azure holds a user login an agent must not use. Name a config dir to run this." >&2
         exit 1
